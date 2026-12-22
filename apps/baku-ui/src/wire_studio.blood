@@ -1,0 +1,135 @@
+namespace baku
+
+// baku.overlay/1 and the anim.keys.* timeline, decoded from BKU1 replies
+// 0x8c and 0x8d. Positions stay in Blender Z-up world metres; only the
+// viewport converts them to the renderer's Y-up frame.
+pub const MAX_BONES: u64 = 512
+pub const MAX_HANDLES: u64 = 256
+pub const GIZMO_NONE: u8 = 0
+pub const GIZMO_TRANSLATE: u8 = 1
+pub const GIZMO_ROTATE: u8 = 2
+
+struct OverlayBone { a: [f32;3] = [0.0f32;3], b: [f32;3] = [0.0f32;3], color: u32 = 0x94a3b8, width: f32 = 1.5 }
+
+struct OverlayHandle {
+    id: str, label: str, pos: [f32;3] = [0.0f32;3], rot: [f32;4] = [0.0f32,0.0,0.0,1.0]
+    color: u32 = 0xf5c542, radius: f32 = 7.0, pinned: bool = false, selected: bool = false, gizmo: u8 = 0
+}
+
+struct OverlayPage {
+    show_joints: bool = true, studio_floor: bool = false
+    bones: Vec<OverlayBone> = [], handles: Vec<OverlayHandle> = []
+}
+
+// author: 0 animator, 1 agent. Ease: 0 auto, 1 linear, 2 step, 3 ease.
+struct AnimKey { frame: i64, author: u8 = 0, ease_in: u8 = 0, ease_out: u8 = 0 }
+
+struct AnimTrack {
+    actor: str, clip: str, length: i64, fps: f64, looping: bool
+    keys: Vec<AnimKey> = [], sparkline: Vec<f32> = []
+}
+
+struct AnimTimeline {
+    active_clip: str = "", tracks: Vec<AnimTrack> = []
+    // The ease the next key takes, the ruler's zoom and the fetch state are the client's own.
+    ease_in: u8 = 0, ease_out: u8 = 0, zoom: f32 = 1.0, loaded: bool = false, reload: bool = true
+}
+
+pub fn ease_name(ease: u8) -> str {
+    match ease { 1 => "Linear", 2 => "Step", 3 => "Ease", _ => "Auto" }
+}
+
+fn handle_token(s: str) -> bool {
+    if s.len == 0 || s.len > 64 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !alnum && b != 95 && b != 45 && b != 46 { return false }
+    }
+    true
+}
+
+fn handle_text(s: str) -> bool {
+    if s.trim() == "" || s.len > 64 { return false }
+    for i in 0..s.len { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+fn WireReader.triple(mut r: WireReader) -> [f32;3] fails { WireError } {
+    let x = r.single()?
+    let y = r.single()?
+    let z = r.single()?
+    [x,y,z]
+}
+
+fn WireReader.color(mut r: WireReader) -> u32 fails { WireError } {
+    let c = r.word()?
+    if c > 0xffffff { fail WireError.Invalid }
+    c.to_u32()
+}
+
+fn WireReader.overlay(mut r: WireReader) -> OverlayPage fails { WireError } {
+    let page = OverlayPage {}
+    page.show_joints = r.flag()?
+    page.studio_floor = r.flag()?
+    let bones = r.count()?
+    if bones > MAX_BONES { fail WireError.Invalid }
+    for i in 0..bones {
+        let a = r.triple()?
+        let b = r.triple()?
+        let color = r.color()?
+        let width = r.single()?
+        if width < 0.25 || width > 12.0 { fail WireError.Invalid }
+        page.bones.push(OverlayBone { a,b,color,width })
+    }
+    let handles = r.count()?
+    if handles > MAX_HANDLES { fail WireError.Invalid }
+    let ids = std.Set.new<str>()
+    for i in 0..handles {
+        let id = r.string()?
+        let label = r.string()?
+        let pos = r.triple()?
+        let qx = r.single()?
+        let qy = r.single()?
+        let qz = r.single()?
+        let qw = r.single()?
+        let color = r.color()?
+        let radius = r.single()?
+        let pinned = r.flag()?
+        let selected = r.flag()?
+        let gizmo = r.byte()?
+        if !handle_token(id) || !handle_text(label) || !ids.insert(id.clone()) || radius < 2.0 || radius > 32.0 || gizmo > 2 {
+            fail WireError.Invalid
+        }
+        page.handles.push(OverlayHandle { id,label,pos,rot:[qx,qy,qz,qw],color,radius,pinned,selected,gizmo })
+    }
+    page
+}
+
+fn WireReader.timeline(mut r: WireReader) -> AnimTimeline fails { WireError } {
+    let t = AnimTimeline { reload:false, loaded:true }
+    t.active_clip = r.string()?
+    let n = r.count()?
+    for i in 0..n {
+        let actor = r.string()?
+        let clip = r.string()?
+        let length = r.signed()?
+        let fps = r.single()?.to_f64()
+        let looping = r.flag()?
+        if actor == "" || clip == "" || length < 0 || fps <= 0.0 || fps > 1000.0 { fail WireError.Invalid }
+        let track = AnimTrack { actor,clip,length,fps,looping }
+        let keys = r.count()?
+        for j in 0..keys {
+            let frame = r.signed()?
+            let author = r.byte()?
+            let ease_in = r.byte()?
+            let ease_out = r.byte()?
+            if author > 1 || ease_in > 3 || ease_out > 3 { fail WireError.Invalid }
+            track.keys.push(AnimKey { frame,author,ease_in,ease_out })
+        }
+        let samples = r.count()?
+        for j in 0..samples { track.sparkline.push(r.single()?) }
+        t.tracks.push(track)
+    }
+    t
+}

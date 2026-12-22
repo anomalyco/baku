@@ -64,10 +64,10 @@ fn paint_parameter(r: RailInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     c
 }
 
-fn parameter_rail(mut v: ui.View<Msg>, i: u64, channel: u64, fraction: f64, ink: u32, dim: bool) {
+fn parameter_rail(mut v: ui.View<Msg>, i: u64, channel: u64, fraction: f64, ink: u32, dim: bool, width: f32) {
     let box = open_stack(mut v, "slider$channel",.Fill,.Fixed(24.0))
     ax(mut v,"panel.rail.$i.$channel","Adjust value","$fraction")
-    put_canvas(mut v, "bar",ui.Size { w:INNER-20.0,h:24.0 },
+    put_canvas(mut v, "bar",ui.Size { w:width,h:24.0 },
         RailInk { fraction:std.num.clamp(fraction,0.0,1.0).to_f32(),color:ink,dim },paint_parameter)
     v.decorative()
     v.end(move box)
@@ -83,15 +83,17 @@ fn panel_number(amount: f64, step: f64) -> str {
     std.text.fmt_f64_fixed(amount,precision)
 }
 
-fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64) {
+// `width` is the content width: the sidebar's, or a floating Studio card's.
+fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
     let c = s.vp.ext.page.controls[i]
     let dim = s.vp.read_only || s.vp.offline
     let ink = if dim { MUTED } else { TEXT }
-    let caption = header_name(c.label,22)
+    let narrow = width < 280.0
+    let caption = header_name(c.label,if narrow { 14u64 } else { 22u64 })
     let key = "panel.control.${c.id}"
     let expanded = s.vp.ext.menu == i
     if c.kind == "button" {
-        button(mut v,s.kit,Btn { key,label:c.label.clone(),shown:header_name(c.label,30),fill:true,height:30.0,ground:CARD,dim },
+        button(mut v,s.kit,Btn { key,label:c.label.clone(),shown:header_name(c.label,if narrow { 24u64 } else { 30u64 }),fill:true,height:30.0,ground:CARD,dim },
             .Panel { action:"invoke",i,choice:0 })
         return
     }
@@ -121,7 +123,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64) {
         }
         "select" => {
             for option in c.options {
-                if option.value == display { word(mut v,"choice",header_name(option.label,15),12.0,MEDIUM,MUTED); break }
+                if option.value == display { word(mut v,"choice",header_name(option.label,if narrow { 10u64 } else { 15u64 }),12.0,MEDIUM,MUTED); break }
             }
             word(mut v,"expand",if expanded { "▴" } else { "▾" },14.0,MEDIUM,MUTED)
         }
@@ -129,17 +131,17 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64) {
             block(mut v,"swatch",.Fixed(46.0),.Fixed(18.0),panel_color(c.value),4.0)
             word(mut v,"expand",if expanded { "▴" } else { "▾" },14.0,MEDIUM,MUTED)
         }
-        _ => word(mut v,"value",header_name(display,17),11.5,MONO,MUTED)
+        _ => word(mut v,"value",header_name(display,if narrow { 11u64 } else { 17u64 }),11.5,MONO,MUTED)
     }
     v.end(move row)
     v.end(move cell)
     if c.kind == "slider" {
-        parameter_rail(mut v,i,0,(number_value(c.value)-c.low)/(c.high-c.low),ACCENT,dim)
+        parameter_rail(mut v,i,0,(number_value(c.value)-c.low)/(c.high-c.low),ACCENT,dim,width)
     } else if c.kind == "select" && expanded {
         for j in 0..c.options.len() {
             let option = c.options[j]
             let text = option.label
-            button(mut v,s.kit,Btn { key:"panel.option.${c.id}.$j",label:text.clone(),shown:header_name(text,27),fill:true,
+            button(mut v,s.kit,Btn { key:"panel.option.${c.id}.$j",label:text.clone(),shown:header_name(text,if narrow { 22u64 } else { 27u64 }),fill:true,
                 selected:option.value == display,ground:CARD,tone:Tone.Ghost,height:26.0 },.Panel { action:"select",i,choice:j })
         }
     } else if c.kind == "color" && expanded {
@@ -148,7 +150,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64) {
             let color = [0xf38981u32,0x83dca8,0x80b9ff][j]
             let title = ["Red","Green","Blue"][j]
             label(mut v,"channel$j","$title  ${std.text.fmt_f64_fixed(f,3)}",0.0,18.0,11.0,MONO,color)
-            parameter_rail(mut v,i,j,f,color,dim)
+            parameter_rail(mut v,i,j,f,color,dim,width)
         }
     }
 }
@@ -191,7 +193,7 @@ fn extension_panel(s: Studio, mut v: ui.View<Msg>) {
         if open {
             for j in part.start..part.end {
                 let group = open_col(mut v, "param$j",.Fill,.Hug,0.0)
-                parameter(s,mut v,j)
+                parameter(s,mut v,j,INNER-20.0)
                 v.end(move group)
             }
         }
@@ -207,7 +209,7 @@ fn parameter_input(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
     if s.tab < FIRST_EXTENSION || s.vp.read_only || s.vp.offline || s.desk.panel != 0 { return false }
     match input {
         .Down { x,y } => {
-            if x < w.slab.v.vw-SIDE { return false }
+            if !studio_mode(s) && x < w.slab.v.vw-SIDE { return false }
             let bytes = w.a11y.curr.bytes.view_of()
             for node in w.a11y.curr.nodes {
                 let info = std.text.from_utf8_slice(bytes[node.value_at.to_u64()..(node.value_at+node.value_len).to_u64()]) ?? ""

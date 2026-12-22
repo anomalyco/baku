@@ -1105,3 +1105,362 @@ test "3D viewport lasso ranks multi-object silhouettes and resolves authored per
         assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
     }
 }
+fn studio_ctl(id: str, label: str, kind: str, op: str, param: str) -> PanelControl {
+    PanelControl { id:id.clone(),label:label.clone(),kind:kind.clone(),op:op.clone(),param:param.clone() }
+}
+
+fn clip_ctl(id: str, label: str, selected: bool, looping: bool, tag: str) -> PanelControl {
+    let c = studio_ctl(id,label,"clip_row","clip_select","")
+    c.selected = selected; c.looping = looping; c.tag = tag.clone()
+    c.extra_input = .Object { keys:["clip"],items:[.Str { value:label.clone() }] }
+    c.duplicate_op = "clip_duplicate"; c.delete_op = "clip_delete"; c.rename_op = "clip_rename"
+    c.value = .Bool { value:selected }
+    c
+}
+
+fn segment_ctl(id: str, label: str, param: str, value: str, options: [str], shortcuts: [str]) -> PanelControl {
+    let c = studio_ctl(id,label,"segmented","set_pose",param)
+    for i in 0..options.len { c.options.push(PanelChoice { value:options[i].lower(),label:options[i].clone(),shortcut:shortcuts[i].clone() }) }
+    c.value = .Str { value:value.clone() }
+    c.extra_input = .Object { keys:[],items:[] }
+    c
+}
+
+// A page shaped like the studio character rig's: ten tools in four
+// groups, four actor groups of clips and an inspector with every kind.
+fn demo_studio_page() -> PanelPage {
+    let p = PanelPage {}
+    let tools = [["pull","Pull","W"],["rotate","Rotate","E"],["balance","Balance","B"],["joints","Joints","H"],["front","Front",""],
+        ["side","Side",""],["three_quarter","3/4",""],["back","Back",""],["top","Top",""],["frame","Frame","F"]]
+    let groups = [1u8,1,2,2,3,3,3,3,3,4]
+    for i in 0..tools.len {
+        let t = tools[i]
+        p.toolbar.push(ToolbarItem { id:t[0].clone(),label:t[1].clone(),shortcut:t[2].clone(),active:i == 0,tone:if i == 0 { "primary" } else { "ghost" },
+            group:groups[i],op:if i < 4 { "set_mode" } else { "set_view" },input:.Object { keys:["mode"],items:[.Str { value:t[0].clone() }] } })
+    }
+    p.has_drawer = true
+    p.drawer = StudioDrawer { tab:"clips",tab_op:"set_drawer_tab",tabs:[PanelChoice { value:"clips",label:"Clips" },PanelChoice { value:"sequences",label:"Sequences" }] }
+    let actors = ["Manny","Quinn","Hero female shinobi","Hero female body"]
+    let rows = [["0","manny-jab","jab","Quinn"],["1","quinn-cross","cross",""],["1","quinn-fight","fight-stance","loop"],["1","quinn-idle","idle","loop"],
+        ["1","quinn-jab","jab","Manny"],["2","shinobi-new","new-clip",""],["2","shinobi-new-2","new-clip-2","selected"]]
+    for a in 0..actors.len {
+        let start = p.controls.len()
+        for r in rows {
+            if r[0] != "$a" { continue }
+            let tag = if r[3] == "loop" || r[3] == "selected" { "" } else { r[3].clone() }
+            p.controls.push(clip_ctl(r[1],r[2],r[3] == "selected",r[3] == "loop",tag))
+        }
+        p.drawer.groups.push(DrawerGroup { id:"grp-$a",title:actors[a].clone(),action_label:"+ New",action_op:"clip_new",
+            action_input:.Object { keys:["actor"],items:[.Str { value:actors[a].clone() }] },start,end:p.controls.len() })
+    }
+    p.has_inspector = true
+    p.inspector = StudioInspector { title:"Left wrist",subtitle:"Hero female shinobi",badge:"Animator",badge_tone:"animator" }
+    let pin = p.controls.len()
+    p.controls.push(segment_ctl("pin","Pin","pin","off",["Off","Floor"],["P",""]))
+    let hands = p.controls.len()
+    p.controls.push(segment_ctl("hand-left","Left","left","relaxed",["Relaxed","Fist","Open"],["","",""]))
+    p.controls.push(segment_ctl("hand-right","Right","right","relaxed",["Relaxed","Fist","Open"],["","",""]))
+    let motion = p.controls.len()
+    let reach = studio_ctl("reach","Reach","number","set_param","reach")
+    reach.value = .Number { value:0.5 }; reach.low = 0.0; reach.high = 1.0; reach.step = 0.05; reach.unit = "m"
+    p.controls.push(reach)
+    let pair = studio_ctl("offset","Offset","vec2","set_param","")
+    pair.param_x = "x"; pair.param_y = "z"; pair.vec2_val = [0.1,-0.2]; pair.low = -1.0; pair.high = 1.0; pair.step = 0.05
+    pair.value = .List { items:[.Number { value:0.1 },.Number { value:-0.2 }] }
+    p.controls.push(pair)
+    let badge = studio_ctl("author","Last edit","badge","","")
+    badge.badge_text = "Agent"; badge.badge_tone = "agent"; badge.value = .Str { value:"Agent" }
+    p.controls.push(badge)
+    let slider = studio_ctl("stiffness","Stiffness","slider","set_param","stiffness")
+    slider.value = .Number { value:0.25 }; slider.step = 0.05
+    p.controls.push(slider)
+    let toggle = studio_ctl("ik","Full-body IK","toggle","set_param","ik")
+    toggle.value = .Bool { value:true }
+    p.controls.push(toggle)
+    let select = studio_ctl("space","Space","select","set_param","space")
+    select.value = .Str { value:"world" }
+    select.options = [PanelChoice { value:"world",label:"World" },PanelChoice { value:"local",label:"Local" }]
+    p.controls.push(select)
+    let color = studio_ctl("tint","Tint","color","set_param","rgb")
+    color.value = .List { items:[.Number { value:0.2 },.Number { value:0.5 },.Number { value:0.9 }] }
+    p.controls.push(color)
+    let reset = studio_ctl("reset","Reset pose","button","reset_pose","")
+    reset.value = .Object { keys:[],items:[] }
+    p.controls.push(reset)
+    let joint = studio_ctl("joint","Joint","readonly","","")
+    joint.value = .Str { value:"l_wrist" }
+    p.controls.push(joint)
+    p.inspector.sections = [PanelSection { id:"pin-card",title:"Pin",collapsible:false,start:pin,end:hands },
+        PanelSection { id:"hands",title:"Hands",collapsible:false,start:hands,end:motion },
+        PanelSection { id:"motion",title:"Motion",collapsible:true,start:motion,end:p.controls.len() }]
+    p
+}
+
+fn demo_overlay() -> OverlayPage {
+    let o = OverlayPage { studio_floor:true }
+    let joints = [["head","Head"],["chest","Chest"],["pelvis","Pelvis"],["l_wrist","Left wrist"],["r_wrist","Right wrist"],
+        ["l_knee","Left knee"],["r_knee","Right knee"],["l_ankle","Left ankle"],["r_ankle","Right ankle"]]
+    let at = [[0.0f32,0.02,1.62],[0.0f32,0.0,1.3],[0.0f32,0.0,0.95],[0.24f32,-0.18,1.28],[-0.24f32,-0.1,1.1],
+        [0.1f32,0.0,0.5],[-0.1f32,0.0,0.5],[0.1f32,0.0,0.08],[-0.1f32,0.0,0.08]]
+    let colors = [0xf5c542u32,0xf5c542,0xf5c542,0x3b82f6,0xef4444,0x3b82f6,0xef4444,0x3b82f6,0xef4444]
+    for i in 0..joints.len {
+        o.handles.push(OverlayHandle { id:joints[i][0].clone(),label:joints[i][1].clone(),pos:at[i],color:colors[i],
+            radius:if i < 3 { 8.0 } else { 6.5 },pinned:i == 2 || i >= 7,selected:i == 3,gizmo:if i == 3 { GIZMO_TRANSLATE } else { GIZMO_NONE } })
+    }
+    for pair in [[0u64,1],[1,2],[1,3],[1,4],[2,5],[2,6],[5,7],[6,8]] {
+        o.bones.push(OverlayBone { a:at[pair[0]],b:at[pair[1]] })
+    }
+    o
+}
+
+fn studio_fixture() -> Studio needs { std.sys.Fs } {
+    let s = sample()
+    s.scene = true
+    s.live.session = "studio"
+    s.vp = SceneView { session:"studio", version:1 }
+    s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }),aspect:1.6 }
+    s.vp.rig = engine.Rig { y:0.9,distance:3.4,yaw:0.35,pitch:0.12 }
+    s.vp.time = SceneTime { start:0,end:120,fps:60.0,shown:51,frame:51 }
+    s.vp.ext.listed = true
+    s.vp.ext.tabs = [PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"figure.walk",
+        actions:["set_mode","set_view","set_drawer_tab","clip_new","clip_select","clip_duplicate","clip_delete","clip_rename",
+            "set_pose","set_param","reset_pose","drag_handle","select_handle"],
+        overlay_op:"overlay_state",drag_op:"drag_handle",select_op:"select_handle" }]
+    s.tab = FIRST_EXTENSION
+    panel_target(mut s.vp.ext,"baku.humanoid",s.object)
+    let reply = Rpc { page:demo_studio_page() }
+    extension_reply(mut s.vp,Query { cmd:"ext.panel",id:"baku.humanoid",selection:s.object.clone() },mut reply,"")
+    let shapes = Rpc { overlay:demo_overlay() }
+    extension_reply(mut s.vp,Query { cmd:"ext.overlay",id:"baku.humanoid",selection:s.object.clone() },mut shapes,"")
+    let keys = Rpc { timeline:AnimTimeline { active_clip:"new-clip-2",loaded:true,reload:false,tracks:[
+        AnimTrack { actor:"Hero female shinobi",clip:"new-clip-2",length:120,fps:60.0,looping:true,
+            keys:[AnimKey { frame:0,author:1 },AnimKey { frame:51 },AnimKey { frame:90,ease_in:3 }],
+            sparkline:[0.0f32,0.1,0.3,0.6,0.9,1.0,0.7,0.4,0.2,0.1,0.05,0.0] },
+        AnimTrack { actor:"Left hand",clip:"new-clip-2",length:120,fps:60.0,looping:false,keys:[AnimKey { frame:30,author:1 }] }] } }
+    extension_reply(mut s.vp,Query { cmd:"anim.keys.list",id:"baku.humanoid" },mut keys,"")
+    s.vp.ext.reload = false; s.vp.ext.overlay_reload = false; s.vp.ext.keys_reload = false
+    s
+}
+
+fn studio_frame(s: Studio, width: f32, height: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(node_budget(s.project)+studio_budget(s.vp.ext),width,height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step(s,mut sh,ui.OutlineText {})
+    w
+}
+
+test "Anim Studio HUD is full bleed with floating cards and a keyframe timeline that audit clean from 900x800 to 2560x1440" {
+    provide { std.sys.SystemFs } {
+        let s = studio_fixture()
+        assert studio_mode(s) && studio_timeline(s) && s.vp.ext.page.is_studio()
+        s.vp.ref_video.visible = true
+        for size in [[900.0f32,800.0],[1180.0f32,820.0],[1280.0f32,800.0],[1320.0f32,860.0],[1400.0f32,900.0],[1440.0f32,900.0],[2560.0f32,1440.0]] {
+            let w = studio_frame(s,size[0],size[1])
+            let canvas = centre(w,"baku.viewport.3d")
+            assert std.f32.abs(canvas.w-size[0]) < 0.6 && std.f32.abs(canvas.h-viewer_height(s,size[1])) < 0.6
+            assert ax_id(w,"baku.inspector.ext.baku.humanoid").is_none()
+            for id in ["baku.studio.tool.pull","baku.studio.tool.frame","baku.studio.exit","baku.studio.drawer.tab.clips",
+                "baku.studio.group.grp-0","baku.panel.control.shinobi-new-2","baku.panel.duplicate.shinobi-new-2","baku.panel.delete.shinobi-new-2",
+                "baku.panel.segment.pin.0","baku.panel.step.reach.1","baku.panel.step.offset.3","baku.studio.reference.mute",
+                "baku.studio.time.play","baku.studio.key.add","baku.studio.key.delete","baku.studio.key.ease_in","baku.studio.key.ease_out",
+                "baku.studio.reference.toggle","baku.studio.length.increase","baku.studio.loop","baku.studio.zoom.in","baku.studio.track.add"] {
+                assert !ax_id(w,id).is_none()
+            }
+            let tool = centre(w,"baku.studio.tool.pull")
+            assert tool.y-tool.h/2.0 >= HEADER+TOOLBAR_Y && over_hud(w,tool.x,tool.y)
+            let drawer = centre(w,"baku.panel.control.shinobi-new-2")
+            assert drawer.x < DRAWER_X+DRAWER_W && over_hud(w,drawer.x,drawer.y)
+            let mute = centre(w,"baku.studio.reference.mute")
+            assert mute.x-mute.w/2.0 >= PIP_X && over_hud(w,mute.x,mute.y)
+            let key = centre(w,"baku.studio.key.add")
+            assert key.y > size[1]-STUDIO_TIMELINE_H && !over_hud(w,key.x,key.y)
+            let issue = check_frame(w,s,true)
+            if issue != "" { dbg("${size[0]}x${size[1]}: $issue") }
+            assert issue == ""
+            if size[0] == 1440.0 { assert audit(w) == 0 }
+        }
+        // The Agent and Animator legend earns its place only on a wide window.
+        assert ax_id(studio_frame(s,900.0,800.0),"baku.studio.key.add").is_none() == false
+        s.vp.ref_video.visible = false
+        let plain = studio_frame(s,1440.0,900.0)
+        assert ax_id(plain,"baku.studio.reference.mute").is_none() && check_frame(plain,s,true) == ""
+    }
+}
+
+test "Anim Studio toolbar, drawer, inspector, keys and shortcuts dispatch declared operations only" {
+    provide { std.sys.SystemFs } {
+        let s = studio_fixture()
+        let w = studio_frame(s,1440.0,900.0)
+        assert press(mut w,mut s,"baku.studio.tool.rotate")
+        assert s.vp.ext.queue.len() == 1 && s.vp.ext.queue[0].operation == "set_mode" && s.vp.ext.queue[0].input.member("mode").text() == "rotate"
+        assert press(mut w,mut s,"baku.studio.tool.side")
+        assert s.vp.rig.yaw > 1.5 && s.vp.rig.yaw < 1.6 && !s.vp.rig.gate
+        assert press(mut w,mut s,"baku.studio.drawer.tab.sequences")
+        assert s.vp.ext.page.drawer.tab == "sequences" && s.vp.ext.queue[2].input.member("tab").text() == "sequences"
+        assert press(mut w,mut s,"baku.studio.group.grp-1")
+        assert s.vp.ext.queue[3].operation == "clip_new" && s.vp.ext.queue[3].input.member("actor").text() == "Quinn"
+        assert press(mut w,mut s,"baku.panel.control.quinn-idle")
+        assert s.vp.ext.queue[4].operation == "clip_select" && s.vp.ext.queue[4].input.member("clip").text() == "idle"
+        assert press(mut w,mut s,"baku.panel.duplicate.shinobi-new-2") && press(mut w,mut s,"baku.panel.delete.shinobi-new-2")
+        assert s.vp.ext.queue[5].operation == "clip_duplicate" && s.vp.ext.queue[6].operation == "clip_delete"
+        assert press(mut w,mut s,"baku.panel.segment.hand-left.1")
+        assert s.vp.ext.queue[7].operation == "set_pose" && s.vp.ext.queue[7].input.member("left").text() == "fist"
+        assert press(mut w,mut s,"baku.panel.step.reach.1")
+        assert number_value(s.vp.ext.queue[8].input.member("reach")) > 0.54
+        assert press(mut w,mut s,"baku.panel.step.reach.1")
+        assert s.vp.ext.queue.len() == 9 && number_value(s.vp.ext.queue[8].input.member("reach")) > 0.59
+        assert press(mut w,mut s,"baku.panel.step.offset.3")
+        let pair = s.vp.ext.queue[9].input
+        assert number_value(pair.member("x")) == 0.1 && number_value(pair.member("z")) > -0.16
+        s.vp.ext.queue.clear()
+        assert press(mut w,mut s,"baku.studio.key.add")
+        let set = s.vp.ext.queue[0]
+        assert set.cmd == "anim.keys.edit" && set.operation == "anim.keys.set" && set.id == "baku.humanoid"
+        assert set.input.member("frame") == WireValue.Int { value:51 } && set.input.member("actor").text() == "Hero female shinobi"
+        assert set.input.member("author").text() == "animator" && set.input.member("ease_in").text() == "auto"
+        assert press(mut w,mut s,"baku.studio.key.ease_in")
+        assert s.vp.anim.ease_in == 1 && s.vp.ext.queue[1].input.member("ease_in").text() == "linear"
+        assert press(mut w,mut s,"baku.studio.key.delete") && s.vp.ext.queue[2].operation == "anim.keys.delete"
+        assert press(mut w,mut s,"baku.studio.length.decrease") && s.vp.anim.tracks[0].length == 119
+        assert s.vp.ext.queue[3].operation == "anim.clip.set_length" && s.vp.ext.queue[3].input.member("length") == WireValue.Int { value:119 }
+        assert press(mut w,mut s,"baku.studio.loop") && !s.vp.anim.tracks[0].looping && s.vp.ext.queue[4].operation == "anim.clip.set_loop"
+        assert press(mut w,mut s,"baku.studio.track.add") && s.vp.ext.queue[5].operation == "anim.track.add"
+        assert press(mut w,mut s,"baku.studio.zoom.in") && s.vp.anim.zoom == 2.0
+        assert press(mut w,mut s,"baku.studio.reference.toggle") && s.vp.ref_video.visible
+        assert press(mut w,mut s,"baku.studio.mute") && s.vp.ref_video.muted
+        for q in s.vp.ext.queue {
+            let b = std.bytes.Bytes.new()
+            assert (encode_query(mut b,q,"studio","t") ?? 0) == 142
+        }
+        // Letter keys reach the declared shortcut: W the Pull tool, P the pin's other option.
+        s.vp.ext.queue.clear()
+        app_on(mut s,Msg.Anim { action:"key",i:119,choice:0 })
+        assert s.vp.ext.queue[0].input.member("mode").text() == "pull"
+        app_on(mut s,Msg.Anim { action:"key",i:112,choice:0 })
+        assert s.vp.ext.queue[1].input.member("pin").text() == "floor"
+        // Read-only sessions keep the camera presets but send nothing.
+        s.vp.ext.queue.clear()
+        s.vp.read_only = true
+        app_on(mut s,Msg.Anim { action:"tool",i:4,choice:0 })
+        assert s.vp.ext.queue.len() == 0 && s.vp.rig.yaw == 0.0
+        app_on(mut s,Msg.Anim { action:"key_add",i:0,choice:0 })
+        assert s.vp.ext.queue.len() == 0
+        assert press(mut w,mut s,"baku.studio.exit") && s.tab == 0 && !studio_mode(s)
+    }
+}
+
+test "joint overlay projects Blender Z-up handles, selects dots and drags the gizmo along one axis with coalesced writes" {
+    provide { std.sys.SystemFs } {
+        let s = studio_fixture()
+        let pane_w = 1440.0f32
+        let pane_h = viewer_height(s,900.0)
+        // Blender +X is the character's left: with the camera in front it projects to the right.
+        let l = engine.project_world(s.vp.packet,engine.Rig { y:0.9,distance:3.4,yaw:0.0,pitch:0.0 },pane_w,pane_h,0.24,0.0,1.28)
+        let r = engine.project_world(s.vp.packet,engine.Rig { y:0.9,distance:3.4,yaw:0.0,pitch:0.0 },pane_w,pane_h,-0.24,0.0,1.28)
+        let head = engine.project_world(s.vp.packet,engine.Rig { y:0.9,distance:3.4,yaw:0.0,pitch:0.0 },pane_w,pane_h,0.0,0.0,1.62)
+        assert l.len() == 3 && r.len() == 3 && l[0] > r[0] && head[1] < l[1] && l[2] > 0.0 && l[2] < 1.0
+        assert engine.project_world(s.vp.packet,engine.Rig { y:0.9,distance:3.4 },pane_w,pane_h,0.0,-100.0,1.0).len() == 0 ||
+            engine.project_world(s.vp.packet,engine.Rig { y:0.9,distance:3.4 },pane_w,pane_h,0.0,100.0,1.0).len() == 0
+        let top = HEADER+s.kit.hair
+        // A click on the right wrist selects it and asks the extension.
+        let rw = studio_project(s,pane_w,pane_h,s.vp.ext.overlay.handles[4].pos)
+        assert overlay_input(mut s,.Down { x:rw[0],y:top+rw[1] },0.0,top,pane_w,pane_h,false)
+        assert overlay_input(mut s,.Up { x:rw[0],y:top+rw[1] },0.0,top,pane_w,pane_h,false)
+        assert s.object == "handle:r_wrist" && selected_handle(s) == 4 && s.vp.ext.queue.len() == 1
+        assert s.vp.ext.queue[0].operation == "select_handle" && s.vp.ext.queue[0].input.member("id").text() == "r_wrist"
+        // Back on the left wrist, its translate gizmo's X arrow drags along Blender X only.
+        let lw = studio_project(s,pane_w,pane_h,s.vp.ext.overlay.handles[3].pos)
+        assert overlay_input(mut s,.Down { x:lw[0],y:top+lw[1] },0.0,top,pane_w,pane_h,false)
+        assert overlay_input(mut s,.Up { x:lw[0],y:top+lw[1] },0.0,top,pane_w,pane_h,false)
+        assert selected_handle(s) == 3
+        s.vp.ext.queue.clear()
+        let g = gizmo_shape(s,pane_w,pane_h,3)
+        assert g.valid && g.tip_ok[0]
+        let len = std.f32.sqrt((g.tips[0]-g.ox)*(g.tips[0]-g.ox)+(g.tips[1]-g.oy)*(g.tips[1]-g.oy))
+        assert len > 20.0 && len <= GIZMO_PT+0.5
+        let mx = g.ox+0.75*(g.tips[0]-g.ox)
+        let my = g.oy+0.75*(g.tips[1]-g.oy)
+        assert gizmo_part(g,mx,my) == 1
+        let before = s.vp.ext.overlay.handles[3].pos
+        assert overlay_input(mut s,.Down { x:mx,y:top+my },0.0,top,pane_w,pane_h,false)
+        for step in 1..6u64 {
+            let t = step.to_f32()*0.2
+            assert overlay_input(mut s,.Move { x:mx+t*(g.tips[0]-g.ox),y:top+my+t*(g.tips[1]-g.oy) },0.0,top,pane_w,pane_h,false)
+        }
+        assert overlay_input(mut s,.Up { x:mx,y:top+my },0.0,top,pane_w,pane_h,false)
+        let after = s.vp.ext.overlay.handles[3].pos
+        assert after[0]-before[0] > 0.5*g.length && after[0]-before[0] < 1.5*g.length
+        assert std.f32.abs(after[1]-before[1]) < 0.0001 && std.f32.abs(after[2]-before[2]) < 0.0001
+        assert s.vp.ext.queue.len() == 3
+        assert s.vp.ext.queue[0].input.member("phase").text() == "start" && s.vp.ext.queue[1].input.member("phase").text() == "move"
+        assert s.vp.ext.queue[2].input.member("phase").text() == "end" && s.vp.ext.queue[2].input.member("mode").text() == "translate"
+        assert number_value(s.vp.ext.queue[2].input.member("pos").at(0)) > before[0].to_f64()
+        // A rotate gizmo turns about one axis and keeps a unit quaternion.
+        s.vp.ext.overlay.handles[3].gizmo = GIZMO_ROTATE
+        s.vp.ext.queue.clear()
+        let ring = gizmo_shape(s,pane_w,pane_h,3)
+        let hit = 0u64
+        let at = 0u64
+        let far = 0.0f32
+        for j in 0..75u64 {
+            if !ring.ring_ok[j] { continue }
+            let part = gizmo_part(ring,ring.rings[2*j],ring.rings[2*j+1])
+            let dx = ring.rings[2*j]-ring.ox
+            let dy = ring.rings[2*j+1]-ring.oy
+            if part >= 7 && dx*dx+dy*dy > far { hit = part; at = j; far = dx*dx+dy*dy }
+        }
+        assert hit >= 7 && hit <= 9
+        let rx = ring.rings[2*at]
+        let ry = ring.rings[2*at+1]
+        assert overlay_input(mut s,.Down { x:rx,y:top+ry },0.0,top,pane_w,pane_h,false)
+        assert overlay_input(mut s,.Move { x:rx+(ry-ring.oy)*0.5,y:top+ry-(rx-ring.ox)*0.5 },0.0,top,pane_w,pane_h,false)
+        assert overlay_input(mut s,.Up { x:rx,y:top+ry },0.0,top,pane_w,pane_h,false)
+        let q = s.vp.ext.overlay.handles[3].rot
+        let norm = q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]
+        assert norm > 0.999 && norm < 1.001 && q[3] < 0.9999
+        assert s.vp.ext.queue[0].input.member("mode").text() == "rotate"
+        // The HUD keeps its own buttons: a press over one never reaches the overlay.
+        assert !overlay_input(mut s,.Down { x:lw[0],y:top+lw[1] },0.0,top,pane_w,pane_h,true)
+        let w = studio_frame(s,1440.0,900.0)
+        assert check_frame(w,s,true) == ""
+    }
+}
+
+test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enters the studio of an overlay extension" {
+    provide { std.sys.SystemFs } {
+        let s = studio_fixture()
+        let width = 1440.0f32
+        let height = 900.0f32
+        let lanes = height-STUDIO_TIMELINE_H+TL_CONTROLS+s.kit.hair
+        let left = TL_HEADER_W+s.kit.hair
+        let view = lane_view(s)
+        let w = lane_width(width,s.kit.hair)
+        let x = left+lane_x(view,90,w)+4.0
+        assert timeline_input(mut s,.Down { x,y:lanes+TL_RULER+TL_ROW*0.5 },width,height)
+        assert s.vp.time.frame == 90 && s.vp.time.pending && s.vp.time.dragging
+        assert timeline_input(mut s,.Move { x:left+lane_x(view,30,w),y:lanes },width,height)
+        assert s.vp.time.frame == 30
+        assert timeline_input(mut s,.Up { x:left+lane_x(view,30,w),y:lanes },width,height) && !s.vp.time.dragging
+        assert !timeline_input(mut s,.Down { x,y:lanes-20.0 },width,height)
+        // Zoomed, the ruler follows the playhead and keeps the frame under it.
+        s.vp.anim.zoom = 4.0
+        s.vp.time.shown = 100
+        let zoomed = lane_view(s)
+        assert zoomed.span == 30 && zoomed.left == 85 && lane_frame(zoomed,lane_x(zoomed,100,w),w) == 100
+        // Listing an extension with an overlay operation opens its studio at once.
+        let fresh = sample()
+        fresh.scene = true
+        fresh.live.session = "studio"
+        fresh.vp = SceneView { session:"studio",version:1 }
+        let meta = Rpc { tabs:[PanelTab { id:"plain",title:"Plain",icon:"",actions:[] },
+            PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
+        extension_reply(mut fresh.vp,Query { cmd:"ext.list" },mut meta,"")
+        studio_entry(mut fresh)
+        assert fresh.tab == FIRST_EXTENSION+1 && extension_target(fresh) == "baku.humanoid"
+        // A tab already chosen among the extensions stays chosen.
+        fresh.tab = FIRST_EXTENSION
+        studio_entry(mut fresh)
+        assert fresh.tab == FIRST_EXTENSION
+    }
+}

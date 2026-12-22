@@ -10,6 +10,7 @@ pub struct SceneView {
     session: str = ""
     cycles: bool = false, requested: bool = false, refresh: bool = false
     menu: bool = false, read_only: bool = false, ext: Extensions = Extensions {}
+    anim: AnimTimeline = AnimTimeline {}, ref_video: RefVideo = RefVideo {}
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
     lasso: LassoState = LassoState {}
@@ -134,11 +135,16 @@ fn over_hud(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
 // Size the actual pane, not the entire window or the film resolution.
 // Both dimensions matter: a same-aspect resize still needs a new surface.
 fn size_scene(mut vp: SceneView, width: f32, height: f32, pixels: ui.PixelSize, hair: f32) -> bool {
-    if width <= SIDE+hair || height <= HEADER+hair || pixels.w == 0 || pixels.h == 0 { return false }
+    size_pane(mut vp,width,height,width-SIDE-hair,height-HEADER-hair,pixels)
+}
+
+// The pane in points within a window of width x height points.
+fn size_pane(mut vp: SceneView, width: f32, height: f32, pane_w: f32, pane_h: f32, pixels: ui.PixelSize) -> bool {
+    if width <= 0.0 || height <= 0.0 || pane_w <= 0.0 || pane_h <= 0.0 || pixels.w == 0 || pixels.h == 0 { return false }
     let sx = pixels.w.to_f32()/width
     let sy = pixels.h.to_f32()/height
-    let w = std.num.max(1u64,((width-SIDE-hair)*sx+0.5).to_u64())
-    let h = std.num.max(1u64,((height-HEADER-hair)*sy+0.5).to_u64())
+    let w = std.num.max(1u64,(pane_w*sx+0.5).to_u64())
+    let h = std.num.max(1u64,(pane_h*sy+0.5).to_u64())
     if vp.pixel_w == w && vp.pixel_h == h && vp.rig.scale == sy { return false }
     vp.pixel_w = w
     vp.pixel_h = h
@@ -157,10 +163,12 @@ fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
 
 fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input: ui.Input, mods: u32, width: f32, height: f32) -> bool needs { std.sys.Fs } {
     if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.version == 0 { return false }
-    if scene_drag(mut s,input,width-SIDE-s.kit.hair,height) { return true }
+    let deck = !studio_timeline(s)
+    if !deck && timeline_input(mut s,input,width,height) { return true }
+    if deck && scene_drag(mut s,input,width-SIDE-s.kit.hair,height) { return true }
     let preview = s.vp.cycles && !s.vp.preview.image.is_none()
     let picture = if preview { s.vp.preview } else { s.vp.surface }
-    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,picture.aspect,preview)
+    let area = canvas_rect(viewer_width(s,width),viewer_height(s,height),picture.aspect,preview)
     let iw = area.w
     let ih = area.h
     let left = area.x
@@ -181,11 +189,16 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
             _ => ()
         }
     }
+    let hud = match input { .Down { x,y } | .Move { x,y } => over_hud(window,x,y), _ => false }
+    if !s.vp.lasso.active {
+        if reference_input(mut s,input,left,top,iw,ih,hud) { return true }
+        if overlay_input(mut s,input,left,top,iw,ih,hud) { return true }
+    }
     match input {
         .Down { x,y } => {
-            if s.vp.menu && !over_hud(window,x,y) { s.vp.menu = false; return true }
-            if y >= height-14.0-SCENE_DECK { return false }
-            let in_view = !over_hud(window,x,y) && x >= left && x < left+iw && y >= top && y < top+ih
+            if s.vp.menu && !hud { s.vp.menu = false; return true }
+            if deck && y >= height-14.0-SCENE_DECK { return false }
+            let in_view = !hud && x >= left && x < left+iw && y >= top && y < top+ih
             if s.vp.lasso.active && (mods & 2u32) == 0 {
                 if !in_view { return false }
                 s.vp.held = false
@@ -221,7 +234,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input:
         }
         .Cancel => { s.vp.held = false; return false }
         .Wheel { x,y,dy } | .Pan { x,y,dy } => {
-            if y >= height-14.0-SCENE_DECK || s.vp.menu || over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
+            if (deck && y >= height-14.0-SCENE_DECK) || s.vp.menu || over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
             if dy == 0.0 { return false }
             leave_render(mut s.vp)
             s.vp.fitted = false
@@ -296,6 +309,16 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     }
     v.end(move image)
     draw_lasso_overlay(s, mut v, frame)
+    let studio = studio_mode(s)
+    if studio && !picture.image.is_none() { overlay_layer(s,mut v,width,height) }
+    if studio {
+        let hud = open_stack(mut v, "hud",.Fill,.Fill)
+        apply_style(mut v, ui.Style { overlay:true })
+        studio_hud(s,mut v,width,height)
+        v.end(move hud)
+        v.end(move stack)
+        return
+    }
 
     let hud = open_col(mut v, "hud",.Fill,.Fill,0.0)
     apply_style(mut v, ui.Style { overlay:true,pad:ui.Insets.all(14.0) })
@@ -339,7 +362,7 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         v.end(move note)
         v.spacer("notice-gap",.Fill,.Fixed(6.0))
     }
-    scene_deck(s,mut v,width)
+    if !studio_timeline(s) { scene_deck(s,mut v,width) }
     v.end(move hud)
     v.end(move stack)
 }
@@ -362,7 +385,8 @@ fn adopt_scene(mut s: Studio, move p: engine.Packet) {
     s.vp.version += 1
     s.vp.dirty = true
     clear_scene_lint(mut s)
-    let name = if s.vp.packet.objects.contains(s.object) { s.object.clone() } else { "" }
+    // A Studio joint handle is the extension's selection, not a scene object.
+    let name = if s.vp.packet.objects.contains(s.object) || s.object.starts_with("handle:") { s.object.clone() } else { "" }
     if name == "" && s.object != "" {
         for node in s.vp.tree.nodes {
             if node.kind != "GROUP" && node.name == s.object { name = s.object.clone(); break }
@@ -394,15 +418,16 @@ fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
 }
 
 // Capture a local playback pose without seeking the shared session. Wait
-// for the matching tracks before binding a single completed surface.
+// for the matching tracks, or keep the watched pose when the host has no
+// pack, then for the extension pages the frame shows, before binding a
+// single completed surface. The link stays open for --press round trips.
 fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, frame: i64) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
     connect(mut s,mut link)
-    defer link.close()
     if !live_view(s) { return false }
-    let _ = size_scene(mut s.vp,1440.0,900.0,sh.pixel_size(),s.kit.hair)
     let deadline = std.sys.Clock.now()+120000000000
-    while std.sys.Clock.now() < deadline {
+    let posed = false
+    while std.sys.Clock.now() < deadline && !posed {
         if link.state.revision == 0 {
             let _ = watch_scene(mut s,mut link,mut gpu)
             if s.vp.offline { return false }
@@ -411,24 +436,80 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
             s.vp.time.seek(frame)
         }
         let _ = poll_pack(mut s,mut link,mut gpu)
-        if link.pack.unavailable { return false }
-        if link.pack.show(link.state,mut s.vp,frame) {
-            s.vp.time.pending = false
+        if link.pack.unavailable {
+            if s.vp.packet.frame != frame && !s.vp.read_only {
+                if link.seek.raw < 0 && !s.vp.time.waiting {
+                    s.vp.time.sent = frame
+                    s.vp.time.waiting = true
+                    let _ = link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame })
+                }
+                if link.seek.raw >= 0 {
+                    let st = link.seek.poll()
+                    if st != 0 { link.seek.close(); if st < 0 { s.vp.time.waiting = false } }
+                }
+                let _ = watch_scene(mut s,mut link,mut gpu)
+                if s.vp.packet.frame != frame { sleep_ns(200000); continue }
+            }
+            s.vp.time.waiting = false
+            s.vp.time.frame = s.vp.packet.frame
+            s.vp.time.shown = s.vp.packet.frame
+            posed = true
+        } else if link.pack.show(link.state,mut s.vp,frame) {
             s.vp.time.shown = frame
-            let w = s.vp.pixel_w
-            let h = s.vp.pixel_h
-            if !present_scene(s,mut gpu,mut sh,w,h) { return false }
-            s.vp.surface = ViewportSurface { image:ui.ImageId.external(SCENE_SLOT), aspect:w.to_f32()/h.to_f32() }
-            s.vp.presented += 1
-            s.vp.dirty = false
-            if link.trace { std.sys.Stdio.eprintln("Captured frame=$frame skins=${link.pack.skins.len()} shared=${gpu.shared} pixels=${w}x$h") }
-            return true
-        }
+            posed = true
+        } else { sleep_ns(200000) }
+    }
+    if !posed { return false }
+    s.vp.time.pending = false
+    let _ = size_pane(mut s.vp,1440.0,900.0,1440.0,900.0-HEADER-s.kit.hair-STUDIO_TIMELINE_H,sh.pixel_size())
+    frame_scene(mut s,false)
+    s.vp.rig.yaw = 0.0
+    s.vp.rig.pitch = 0.10
+    if !settle_studio(mut s,mut link,mut gpu,std.sys.Clock.now()+30000000000) { return false }
+    if link.trace { std.sys.Stdio.eprintln("Captured frame=$frame skins=${link.pack.skins.len()} shared=${gpu.shared} studio=${studio_mode(s)}") }
+    capture_present(mut s,mut gpu,mut sh)
+}
+
+fn studio_idle(s: Studio, link: SceneLink) -> bool {
+    if !s.vp.ext.listed || link.panels.raw >= 0 || s.vp.ext.queue.len() > 0 || link.seek.raw >= 0 ||
+        s.vp.time.pending || s.vp.time.waiting { return false }
+    let id = extension_target(s)
+    id == "" || (s.vp.ext.id == id && s.vp.ext.selection == s.object && !s.vp.ext.reload &&
+        !s.vp.ext.overlay_reload && !s.vp.ext.keys_reload)
+}
+
+// Pump the watch, seeks and extension calls until nothing is in flight,
+// then a little longer for the scene delta an edit sends after its reply.
+fn settle_studio(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, deadline: u64) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
+    let quiet = 0u64
+    while std.sys.Clock.now() < deadline {
+        let _ = watch_scene(mut s,mut link,mut gpu)
+        if s.vp.offline { return false }
+        if s.vp.ext.queue.len() > 0 || link.seek.raw >= 0 || s.vp.time.waiting { let _ = poll_frame(mut s,mut link) }
+        let _ = poll_extensions(mut s,mut link)
+        if studio_idle(s,link) {
+            if quiet == 0 { quiet = std.sys.Clock.now()+400000000 }
+            if std.sys.Clock.now() >= quiet { return true }
+        } else { quiet = 0 }
         sleep_ns(200000)
     }
     false
 }
 
+// Size the pane the layout will show and present one surface into it.
+fn capture_present(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
+    needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
+    let _ = size_pane(mut s.vp,1440.0,900.0,viewer_width(s,1440.0),viewer_height(s,900.0),sh.pixel_size())
+    let w = s.vp.pixel_w
+    let h = s.vp.pixel_h
+    if !present_scene(s,mut gpu,mut sh,w,h) { return false }
+    s.vp.surface = ViewportSurface { image:ui.ImageId.external(SCENE_SLOT), aspect:w.to_f32()/h.to_f32() }
+    s.vp.presented += 1
+    s.vp.dirty = false
+    let _ = ref_video_sync(mut s,mut sh)
+    true
+}
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }

@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { EditThreads, PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
+    provide { EditThreads, PlateDecoder, RefVideoDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
         let args = std.os.args()
         // Keep the pthread callback reachable on the native linker.
         if false { let _ = edit_entry(0) }
@@ -55,7 +55,7 @@ fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
     false
 }
 
-fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
+fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, RefVideoDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -77,6 +77,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     let output = option(args, "--screenshot", "")
     let s = Studio { project, live: live(runtime,farm,session), scene: standalone || args.contains("--scene") }
     let link = SceneLink { root:runtime.clone(), trace:args.contains("--scene-stats") }
+    let reference = option(args,"--reference","")
+    if reference != "" { s.vp.ref_video = RefVideo { path:std.sys.Fs.resolve(reference) ?? reference.clone(),visible:true } }
     let endpoint = option(args,"--opencode-server",std.os.env("OPENCODE_SERVER") ?? "")
     if !set_connection(mut s.chat,endpoint,option(args,"--opencode-session","")) {
         std.sys.Stdio.eprintln(s.chat.invalid)
@@ -164,9 +166,11 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     let pose = option(args,"--scene-frame","")
     if pose != "" {
         let frame = std.num.parse_i64(pose) ?? 1048575
-        if output == "" || !s.scene || direct != "" || args.contains("--press") || session == "" ||
+        if output == "" || !s.scene || direct != "" || session == "" ||
             !capture_scene(mut s,mut link,mut gpu,mut sh,frame) {
             std.sys.Stdio.eprintln("Scene capture requires --session, --screenshot and an available playback frame.")
+            link.close()
+            ref_video_close(mut s,mut sh)
             sh.clear_external(SCENE_SLOT)
             gpu.close()
             sh.close()
@@ -179,7 +183,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         sh.close()
         return 5
     }
-    let reserved = node_budget(s.project)
+    let reserved = node_budget(s.project)+studio_budget(s.vp.ext)
     let w = ui.Scene.open<Msg>(reserved, 1440.0, 900.0)
     w.prefer(.Instant)
     s.gallery = args.contains("--gallery")
@@ -197,6 +201,17 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         for id in pressed.split(",") {
             if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); plates.close(mut s,mut sh); sh.close(); return 5 }
             s.event = ""
+            // A scene capture pumps every round trip the press started, then repaints.
+            if pose != "" && (!settle_studio(mut s,mut link,mut gpu,std.sys.Clock.now()+30000000000) || !capture_present(mut s,mut gpu,mut sh)) {
+                std.sys.Stdio.eprintln("Scene unavailable after $id")
+                link.close(); ref_video_close(mut s,mut sh); sh.clear_external(SCENE_SLOT); gpu.close(); plates.close(mut s,mut sh); sh.close()
+                return 5
+            }
+            if node_budget(s.project)+studio_budget(s.vp.ext) > reserved {
+                reserved = node_budget(s.project)+studio_budget(s.vp.ext)
+                w = ui.Scene.open<Msg>(reserved,1440.0,900.0)
+                w.prefer(.Instant)
+            }
             if s.directory.scan || s.remote.opening != "" {
                 if !capture_workspace(mut s,workers,home) { plates.close(mut s,mut sh); sh.close(); return 5 }
                 if node_budget(s.project) > reserved {
@@ -227,7 +242,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         }
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
         let ok = sh.screenshot(output)
-        if pose != "" { sh.clear_external(SCENE_SLOT); gpu.close() }
+        if pose != "" { link.close(); ref_video_close(mut s,mut sh); sh.clear_external(SCENE_SLOT); gpu.close() }
         plates.close(mut s,mut sh)
         sh.close()
         return if ok { 0u8 } else { 4u8 }
@@ -390,7 +405,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             connect(mut s,mut link)
             w.invalidate()
         }
-        if live_view(s) && size_scene(mut s.vp,w.slab.v.vw,w.slab.v.vh,sh.pixel_size(),s.kit.hair) {
+        if live_view(s) && size_pane(mut s.vp,w.slab.v.vw,w.slab.v.vh,viewer_width(s,w.slab.v.vw),viewer_height(s,w.slab.v.vh),sh.pixel_size()) {
             if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
         }
         if scroll_tree(mut s,w) { w.invalidate() }
@@ -418,12 +433,11 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         }
         link.measure = (playback_bench && bench.warm > 0 && !bench.restore) || (local_bench && local.warm > 0)
         if update_scene(mut s,mut link,mut gpu,mut sh) { w.invalidate() }
+        if live_view(s) && ref_video_sync(mut s,mut sh) { w.invalidate() }
         if s.event != "" { emit(mut s, home, sh) }
         // Reserve from the validated panel, including an open option list.
         if s.tab >= FIRST_EXTENSION && live_view(s) {
-            let page = s.vp.ext.page
-            let options = if s.vp.ext.menu < page.controls.len() { page.controls[s.vp.ext.menu].options.len() } else { 0u64 }
-            let need = 1024+page.sections.len()*8+page.controls.len()*14+options*9+s.vp.ext.tabs.len()*9
+            let need = node_budget(s.project)+studio_budget(s.vp.ext)
             if need > reserved {
                 reserved = need+512
                 let size = ui.Size { w:w.slab.v.vw,h:w.slab.v.vh }
@@ -478,6 +492,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     }
     link.close()
     plates.close(mut s,mut sh)
+    ref_video_close(mut s,mut sh)
     sh.clear_external(SCENE_SLOT)
     gpu.close()
     sh.close()

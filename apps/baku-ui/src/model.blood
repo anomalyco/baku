@@ -6,7 +6,7 @@ pub enum Msg {
     Drawer { panel: u64 }, Disclosure { key: str }, Destination { kind: str, path: str }, Prompt { change: ui.FieldChange }, Send
     View { action: str }, CameraView { name: str }, Shade { i: u64 }
     Transport { action: str }, Search { change: ui.FieldChange }, Filter { kind:u64 }, Branch { i:u64 }, Entity { i:u64 },
-    Panel { action:str, i:u64, choice:u64 },
+    Panel { action:str, i:u64, choice:u64 }, Anim { action:str, i:u64, choice:u64 },
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     CompareView { mode: CompareMode }, CompareTake { i: u64 }, PinB, Swap, PickB
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
@@ -179,6 +179,7 @@ impl ui.App<Msg> for Studio {
                 }
             }
             .Panel { action,i,choice } => panel_click(mut s.vp,action,i,choice)
+            .Anim { action,i,choice } => studio_action(mut s,action,i,choice)
             .Play => {
                 if !s.playing && s.frame + 1 == s.project.total { seek(mut s, 0) }
                 s.playing = !s.playing

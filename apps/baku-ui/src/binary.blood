@@ -8,6 +8,12 @@ const OP_DELTA: u8 = 131
 const WIRE_ID: u32 = 1
 const ENVELOPE: u64 = 12
 
+// The closed anim.keys.edit vocabulary; anything else never leaves the client.
+fn keys_operation(op: str) -> bool {
+    op == "anim.keys.set" || op == "anim.keys.delete" || op == "anim.track.add" ||
+        op == "anim.clip.set_length" || op == "anim.clip.set_loop"
+}
+
 fn wire_frame(mut b: std.bytes.Bytes, frame: i64) fails { WireError } {
     if frame < -1048574 || frame > 1048574 { fail WireError.Invalid }
     b.push_u32_le(if frame < 0 { (4294967296+frame).to_u32() } else { frame.to_u32() })
@@ -25,6 +31,9 @@ fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -> u8
         "ext.panel" => 8
         "ext.invoke" => 9
         "scene.lint" => 10
+        "ext.overlay" => 12
+        "anim.keys.list" => 13
+        "anim.keys.edit" => 14
         _ => fail WireError.Invalid
     }
     let peer = machine_of(target)
@@ -59,7 +68,7 @@ fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -> u8
             b.push_byte(1); wire_frame(mut b,q.last)?
             b.push_byte(1); b.push_byte(if q.skin { 1 } else { 0 })
         }
-        8 => {
+        8 | 12 => {
             if q.id == "" || q.selection.contains("\0") { fail WireError.Invalid }
             wire_string(mut b,q.id)?
             if q.selection == "" { b.push_u32_le(0) }
@@ -73,6 +82,12 @@ fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -> u8
             write_dynamic(mut b,q.input,1,mut left)?
         }
         10 => { b.push_byte(1); b.push_u32_le(20); b.push_byte(0) }
+        14 => {
+            if !keys_operation(q.operation) || !(q.input is .Object { .. }) { fail WireError.Invalid }
+            wire_string(mut b,q.operation)?
+            let left = 262144u64
+            write_dynamic(mut b,q.input,1,mut left)?
+        }
         _ => ()
     }
     let n = b.len()-start
@@ -126,13 +141,15 @@ fn decode_frame(mut rpc: Rpc) fails { WireError } {
         134 => rpc.pack_header = .Some(r.pack()?)
         135 => rpc.tabs = r.tabs()?
         136 => rpc.page = r.panel()?
-        137 => {
+        137 | 142 => {
             let ok = r.flag()?
             rpc.revision = r.wide()?
             rpc.value = r.dynamic(1)?
-            if !ok { rpc.op = OP_ERROR; rpc.error = "Extension edit failed" }
+            if !ok { rpc.op = OP_ERROR; rpc.error = if op == 137 { "Extension edit failed" } else { "Keyframe edit failed" } }
         }
         138 => rpc.findings = r.findings()?
+        140 => rpc.overlay = r.overlay()?
+        141 => rpc.timeline = r.timeline()?
         _ => fail WireError.Invalid
     }
     if r.at != n || r.raw > SNAPSHOT_LIMIT || n-r.raw > HEADER_LIMIT { fail WireError.Invalid }

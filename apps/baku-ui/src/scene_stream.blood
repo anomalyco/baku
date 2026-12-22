@@ -40,7 +40,10 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
         s.details.clear()
     }
     if s.tab >= 4 { s.tab = 0 }
-    s.vp = SceneView {}
+    // The reference clip belongs to the window, not the session.
+    let reference = s.vp.ref_video.clone()
+    reference.shown = -2147483648
+    s.vp = SceneView { ref_video:reference }
     if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
     // Only attaching to a live session replaces the film transport.
     // Switching between plate views preserves its playback state.

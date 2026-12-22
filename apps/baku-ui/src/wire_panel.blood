@@ -1,7 +1,9 @@
 namespace baku
 
-// Decode straight into the inspector's flat section/control arrays. Only
-// button arguments and readonly values use the recursive value codec.
+// Decode straight into the inspector's flat section/control arrays. Drawer
+// groups and inspector sections index the same array, so one message shape
+// (`Panel { i }`) reaches every control. Only inputs and readonly values use
+// the recursive value codec.
 fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
     let n = r.count()?
     let tabs: Vec<PanelTab> = []
@@ -10,47 +12,73 @@ fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
         let id = r.string()?
         r.skip_string()?
         r.skip_string()?
-        let _ = r.strings()?
+        let operations = r.strings()?
         if !r.flag()? { continue }
         let title = r.string()?
         let icon = r.optional()?
         let state = r.string()?
+        let overlay_op = r.optional()?
+        let drag_op = r.optional()?
+        let select_op = r.optional()?
         let actions = r.strings()?
         if id == "" || state == "" || title.trim() == "" || title.len > 48 || !seen.insert(id.clone()) { continue }
-        tabs.push(PanelTab { id,title,icon,actions })
+        if (overlay_op != "" && !operations.contains(overlay_op)) || (drag_op != "" && !actions.contains(drag_op)) ||
+            (select_op != "" && !actions.contains(select_op)) { continue }
+        tabs.push(PanelTab { id,title,icon,actions,overlay_op,drag_op,select_op })
     }
     tabs
 }
 
+// An omitted input arrives as null and means the empty object.
+fn WireReader.input(mut r: WireReader) -> WireValue fails { WireError } {
+    let value = r.dynamic(1)?
+    if value is .Null { return .Object { keys:[],items:[] } }
+    if !(value is .Object { .. }) { fail WireError.Invalid }
+    value
+}
+
+fn WireReader.bounds(mut r: WireReader, mut c: PanelControl) fails { WireError } {
+    c.low = r.single()?.to_f64()
+    c.high = r.single()?.to_f64()
+    c.step = r.single()?.to_f64()
+    if c.low >= c.high || c.step <= 0.0 { fail WireError.Invalid }
+}
+
+fn badge_tone(tone: str) -> bool { tone == "animator" || tone == "agent" || tone == "neutral" || tone == "accent" }
+
 fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError } {
     let tag = r.byte()?
-    let kinds = ["slider","toggle","select","color","button","readonly"]
-    if tag >= 6 { fail WireError.Invalid }
+    let kinds = ["slider","toggle","select","color","button","readonly","segmented","number","vec2","badge","clip_row"]
+    if tag > 10 { fail WireError.Invalid }
     let id = r.string()?
     let label = r.string()?
-    let op = if tag < 5 { r.string()? } else { "" }
-    let param = if tag < 4 { r.string()? } else { "" }
-    if id == "" || label == "" || (tag < 5 && op == "") || (tag < 4 && param == "") { fail WireError.Invalid }
+    let operated = tag != 5 && tag != 9 && tag != 10
+    let named = tag < 4 || tag == 6 || tag == 7
+    let op = if operated { r.string()? } else { "" }
+    let param = if named { r.string()? } else { "" }
+    if id == "" || label == "" || (operated && op == "") || (named && param == "") { fail WireError.Invalid }
     let c = PanelControl { id,label,kind:kinds[tag.to_u64()].clone(),op,param }
     match tag {
-        0 => {
+        0 | 7 => {
             let value = r.single()?.to_f64()
-            c.low = r.single()?.to_f64()
-            c.high = r.single()?.to_f64()
-            c.step = r.single()?.to_f64()
+            r.bounds(mut c)?
             c.unit = r.optional()?
-            if c.low >= c.high || c.step <= 0.0 || value < c.low || value > c.high { fail WireError.Invalid }
+            if value < c.low || value > c.high { fail WireError.Invalid }
             c.value = .Number { value }
         }
         1 => { c.value = .Bool { value:r.flag()? } }
-        2 => {
+        2 | 6 => {
             let current = r.string()?
+            if tag == 6 { c.extra_input = r.input()? }
             let n = r.count()?
+            if tag == 6 && (n == 0 || n > 8) { fail WireError.Invalid }
             let found = false
             for i in 0..n {
                 let value = r.string()?
                 if value == current { found = true }
-                c.options.push(PanelChoice { value,label:r.string()? })
+                let label = r.string()?
+                let shortcut = if tag == 6 { r.optional()? } else { "" }
+                c.options.push(PanelChoice { value,label,shortcut })
             }
             if !found { fail WireError.Invalid }
             c.value = .Str { value:current }
@@ -64,10 +92,36 @@ fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError } {
             }
             c.value = .List { items }
         }
-        4 => {
-            c.value = r.dynamic(1)?
-            if c.value is .Null { c.value = .Object { keys:[],items:[] } }
-            if !(c.value is .Object { .. }) { fail WireError.Invalid }
+        4 => { c.value = r.input()? }
+        8 => {
+            c.param_x = r.string()?
+            c.param_y = r.string()?
+            c.axis_x = r.string()?
+            c.axis_y = r.string()?
+            let x = r.single()?.to_f64()
+            let y = r.single()?.to_f64()
+            r.bounds(mut c)?
+            if c.param_x == "" || c.param_y == "" || c.param_x == c.param_y { fail WireError.Invalid }
+            c.vec2_val = [x,y]
+            c.value = .List { items:[.Number { value:x },.Number { value:y }] }
+        }
+        9 => {
+            c.badge_text = r.string()?
+            c.badge_tone = r.string()?
+            if !badge_tone(c.badge_tone) { fail WireError.Invalid }
+            c.value = .Str { value:c.badge_text.clone() }
+        }
+        10 => {
+            c.selected = r.flag()?
+            c.looping = r.flag()?
+            c.tag = r.optional()?
+            c.op = r.string()?
+            c.extra_input = r.input()?
+            c.rename_op = r.optional()?
+            c.duplicate_op = r.optional()?
+            c.delete_op = r.optional()?
+            if c.op == "" { fail WireError.Invalid }
+            c.value = .Bool { value:c.selected }
         }
         _ => {
             c.value = r.dynamic(1)?
@@ -77,23 +131,86 @@ fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError } {
     c
 }
 
-fn WireReader.panel(mut r: WireReader) -> PanelPage fails { WireError } {
+// Every section, group and control id is unique across the whole page: each
+// becomes one accessibility identity.
+fn WireReader.controls_into(mut r: WireReader, mut page: PanelPage, mut ids: std.Set<str>) fails { WireError } {
+    let count = r.count()?
+    for j in 0..count {
+        let c = r.control()?
+        if !ids.insert(c.id.clone()) { fail WireError.Invalid }
+        page.controls.push(c)
+    }
+}
+
+fn WireReader.sections(mut r: WireReader, mut page: PanelPage, mut ids: std.Set<str>) -> Vec<PanelSection> fails { WireError } {
     let n = r.count()?
-    let page = PanelPage {}
-    let ids = std.Set.new<str>()
+    let sections: Vec<PanelSection> = []
     for i in 0..n {
         let id = r.string()?
         let title = r.string()?
         if id == "" || title == "" || !ids.insert(id.clone()) { fail WireError.Invalid }
         let collapsible = r.flag()?
         let start = page.controls.len()
-        let count = r.count()?
-        for j in 0..count {
-            let c = r.control()?
-            if !ids.insert(c.id.clone()) { fail WireError.Invalid }
-            page.controls.push(c)
+        r.controls_into(mut page,mut ids)?
+        sections.push(PanelSection { id,title,collapsible,start,end:page.controls.len() })
+    }
+    sections
+}
+
+fn WireReader.panel(mut r: WireReader) -> PanelPage fails { WireError } {
+    let page = PanelPage {}
+    let ids = std.Set.new<str>()
+    let sections = r.sections(mut page,mut ids)?
+    page.sections = sections
+    let n = r.count()?
+    let tools = std.Set.new<str>()
+    for i in 0..n {
+        let id = r.string()?
+        let label = r.string()?
+        let shortcut = r.optional()?
+        let icon = r.optional()?
+        let active = r.flag()?
+        let tone = r.string()?
+        let group = r.byte()?
+        let op = r.string()?
+        let input = r.input()?
+        if id == "" || label == "" || op == "" || !tools.insert(id.clone()) { fail WireError.Invalid }
+        page.toolbar.push(ToolbarItem { id,label,shortcut,icon,active,tone,group,op,input })
+    }
+    if r.flag()? {
+        page.has_drawer = true
+        page.drawer.tab = r.string()?
+        page.drawer.tab_op = r.string()?
+        let tabs = r.count()?
+        for i in 0..tabs {
+            let value = r.string()?
+            let label = r.string()?
+            if value == "" || label == "" { fail WireError.Invalid }
+            page.drawer.tabs.push(PanelChoice { value,label })
         }
-        page.sections.push(PanelSection { id,title,collapsible,start,end:page.controls.len() })
+        if tabs > 0 && page.drawer.tab_op == "" { fail WireError.Invalid }
+        let groups = r.count()?
+        for g in 0..groups {
+            let id = r.string()?
+            let title = r.string()?
+            let action_label = r.optional()?
+            let action_op = r.optional()?
+            let action_input = r.input()?
+            if id == "" || title == "" || !ids.insert(id.clone()) || (action_label == "") != (action_op == "") { fail WireError.Invalid }
+            let start = page.controls.len()
+            r.controls_into(mut page,mut ids)?
+            page.drawer.groups.push(DrawerGroup { id,title,action_label,action_op,action_input,start,end:page.controls.len() })
+        }
+    }
+    if r.flag()? {
+        page.has_inspector = true
+        page.inspector.title = r.string()?
+        page.inspector.subtitle = r.optional()?
+        page.inspector.badge = r.optional()?
+        page.inspector.badge_tone = r.optional()?
+        if page.inspector.title == "" { fail WireError.Invalid }
+        let sections = r.sections(mut page,mut ids)?
+        page.inspector.sections = sections
     }
     page
 }

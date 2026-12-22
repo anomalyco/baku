@@ -1,0 +1,339 @@
+namespace baku
+
+// The Studio's keyframe timeline under the full-bleed viewport: transport
+// and key controls in one row, then a frame ruler over one lane per track
+// with its motion sparkline and diamonds, filled for the animator's keys
+// and hollow for the agent's. It never clips: nothing here scrolls.
+const TL_CONTROLS: f32 = 38.0
+const TL_HEADER_W: f32 = 124.0
+const TL_RULER: f32 = 20.0
+const TL_ROW: f32 = 22.0
+const LANE_PAD: f32 = 8.0
+pub const MAX_LANE_KEYS: u64 = 60
+pub const MAX_SPARK: u64 = 96
+pub const MAX_LANES: u64 = 4
+const SPARK_INK: u32 = 0x60a5fa
+
+fn anim_active(t: AnimTimeline) -> u64 {
+    for i in 0..t.tracks.len() { if t.tracks[i].clip == t.active_clip { return i } }
+    if t.tracks.len() > 0 { 0 } else { NONE }
+}
+
+// The frames on screen: [left, left+span], following the playhead once zoomed.
+@derive(Copy)
+struct LaneView { left: i64, span: i64 }
+
+fn lane_view(s: Studio) -> LaneView {
+    let t = s.vp.time
+    let total = std.num.max(1i64,t.end-t.start)
+    let span = std.num.max(8i64,(total.to_f32()/std.num.max(1.0f32,s.vp.anim.zoom)).to_i64())
+    if span >= total { return LaneView { left:t.start,span:total } }
+    LaneView { left:std.num.clamp(t.shown-span/2,t.start,t.end-span),span }
+}
+
+fn lane_x(view: LaneView, frame: i64, w: f32) -> f32 {
+    LANE_PAD+(frame-view.left).to_f32()/view.span.to_f32()*std.f32.max(1.0,w-2.0*LANE_PAD)
+}
+
+fn lane_frame(view: LaneView, x: f32, w: f32) -> i64 {
+    let f = (x-LANE_PAD)/std.f32.max(1.0,w-2.0*LANE_PAD)
+    view.left+(std.num.clamp(f,0.0f32,1.0f32)*view.span.to_f32()+0.5).floor().to_i64()
+}
+
+// The first multiple of a positive step at or after a frame, either side of zero.
+fn ceil_multiple(frame: i64, step: i64) -> i64 {
+    let q = frame/step
+    let m = q*step
+    if m < frame { m+step } else { m }
+}
+
+fn lane_width(width: f32, hair: f32) -> f32 { std.f32.max(1.0,width-TL_HEADER_W-hair) }
+
+// Ruler labels at least as far apart as their widest number needs.
+fn ruler_step(view: LaneView, w: f32) -> i64 {
+    let digits = std.num.max(places(std.num.max(view.left.abs(),(view.left+view.span).abs()).to_u64()),2u64).to_f32()
+    let need = digits*6.6+14.0
+    let steps = [1i64,2,5,10,20,25,50,100,200,250,500,1000,2000,5000,10000,50000,100000,500000]
+    for step in steps {
+        if lane_x(view,view.left+step,w)-lane_x(view,view.left,w) >= need { return step }
+    }
+    1000000
+}
+
+struct RulerInk { play: f32, ticks: u64 = 0, tx: [f32;160] = [0.0f32;160], major: [bool;160] = [false;160] }
+
+fn paint_ruler(r: RulerInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let h = c.bounds.h
+    for i in 0..r.ticks {
+        c.line(ui.canvas.Pt.new(r.tx[i],h-(if r.major[i] { 7.0f32 } else { 3.5f32 })),ui.canvas.Pt.new(r.tx[i],h),
+            ui.canvas.StrokeStyle { width:1.0,ink:rgb(if r.major[i] { 0x71717a } else { 0x52525b }) })
+    }
+    if r.play >= 0.0 {
+        c.line(ui.canvas.Pt.new(r.play,4.0),ui.canvas.Pt.new(r.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ANIMATOR_INK) })
+        c.tri_solid(ui.canvas.Pt.new(r.play-5.0,2.0),ui.canvas.Pt.new(r.play+5.0,2.0),ui.canvas.Pt.new(r.play,9.0),rgb(ANIMATOR_INK),0u32)
+    }
+    c
+}
+
+struct LaneInk {
+    play: f32 = -1.0, active: bool = false
+    keys: u64 = 0, kx: [f32;60] = [0.0f32;60], agent: [bool;60] = [false;60], here: [bool;60] = [false;60]
+    spark: u64 = 0, sx: [f32;96] = [0.0f32;96], sy: [f32;96] = [0.0f32;96]
+}
+
+fn diamond(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color, hollow: bool) {
+    let n = ui.canvas.Pt.new(x,y-r)
+    let e = ui.canvas.Pt.new(x+r,y)
+    let s = ui.canvas.Pt.new(x,y+r)
+    let w = ui.canvas.Pt.new(x-r,y)
+    if hollow {
+        let st = ui.canvas.StrokeStyle { width:1.6,ink,caps:ui.CAP_ROUND }
+        c.line(n,e,st); c.line(e,s,st); c.line(s,w,st); c.line(w,n,st)
+    } else {
+        c.tri_solid(n,e,s,ink,0u32)
+        c.tri_solid(n,s,w,ink,0u32)
+    }
+}
+
+fn paint_lane(l: LaneInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let mid = h*0.5
+    c.line(ui.canvas.Pt.new(0.0,h-0.5),ui.canvas.Pt.new(w,h-0.5),ui.canvas.StrokeStyle { width:1.0,ink:rgb(0x27272a) })
+    let line = if l.active { ui.Color.srgb(96,165,250,0.9) } else { ui.Color.srgb(148,163,184,0.55) }
+    for i in 1..l.spark {
+        c.line(ui.canvas.Pt.new(l.sx[i-1],l.sy[i-1]),ui.canvas.Pt.new(l.sx[i],l.sy[i]),ui.canvas.StrokeStyle { width:1.3,ink:line,caps:ui.CAP_ROUND })
+    }
+    if l.play >= 0.0 { c.line(ui.canvas.Pt.new(l.play,0.0),ui.canvas.Pt.new(l.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ANIMATOR_INK) }) }
+    for i in 0..l.keys {
+        let r = if l.here[i] { 5.5f32 } else { 4.5f32 }
+        if l.agent[i] { diamond(mut c,l.kx[i],mid,r,rgb(AGENT_INK),true) }
+        else { diamond(mut c,l.kx[i],mid,r,rgb(if l.here[i] { 0x93c5fd } else { ANIMATOR_INK }),false) }
+    }
+    c
+}
+
+fn lane_ink(s: Studio, t: AnimTrack, active: bool, view: LaneView, w: f32, h: f32) -> LaneInk {
+    let l = LaneInk { active }
+    let shown = s.vp.time.shown
+    if shown >= view.left && shown <= view.left+view.span { l.play = lane_x(view,shown,w) }
+    for key in t.keys {
+        if l.keys >= MAX_LANE_KEYS { break }
+        if key.frame < view.left || key.frame > view.left+view.span { continue }
+        l.kx[l.keys] = lane_x(view,key.frame,w)
+        l.agent[l.keys] = key.author == 1
+        l.here[l.keys] = key.frame == shown
+        l.keys += 1
+    }
+    // Samples span the clip from the scene start; draw what is on screen.
+    let n = t.sparkline.len()
+    if n > 1 {
+        let peak = 0.0f32
+        for v in t.sparkline { peak = std.f32.max(peak,std.f32.abs(v)) }
+        if peak <= 0.0 { peak = 1.0 }
+        let length = std.num.max(1i64,t.length)
+        let stride = std.num.max(1u64,(n+MAX_SPARK-1)/MAX_SPARK)
+        let j = 0u64
+        while j < n && l.spark < MAX_SPARK {
+            let frame = s.vp.time.start+(j.to_f32()/(n-1).to_f32()*length.to_f32()+0.5).floor().to_i64()
+            if frame >= view.left && frame <= view.left+view.span {
+                l.sx[l.spark] = lane_x(view,frame,w)
+                l.sy[l.spark] = h-3.0-(std.f32.abs(t.sparkline[j])/peak)*(h-6.0)
+                l.spark += 1
+            }
+            j += stride
+        }
+    }
+    l
+}
+
+// Fixed widths in three tiers keep every target apart down to 900 points.
+fn timeline_controls(s: Studio, mut v: ui.View<Msg>, width: f32) {
+    let k = s.kit
+    let t = s.vp.time
+    let wide = width >= 1400.0
+    let narrow = width < 1320.0
+    let live = (!s.vp.read_only || t.ready.len() > 0) && !s.vp.offline
+    let edit = !s.vp.read_only && !s.vp.offline
+    let row = open_aligned(mut v, "studio-controls", .Fill, .Fixed(TL_CONTROLS), 4.0, .Center)
+    apply_pad(mut v, ui.Insets.xy(10.0,0.0))
+    let names = ["First frame","Previous frame",if t.playing { "Pause" } else { "Play" },"Next frame","Last frame"]
+    let symbols = ["backward.end.fill","backward.frame.fill",if t.playing { "pause.fill" } else { "play.fill" },"forward.frame.fill","forward.end.fill"]
+    let ids = ["first","back","play","next","last"]
+    for i in 0..5u64 {
+        button(mut v,k,Btn { key:"studio.time.${ids[i]}",label:names[i].clone(),symbol:symbols[i].clone(),icon_only:true,
+            tone:if i == 2 { Tone.Primary } else { Tone.Quiet },round:true,width:28.0,height:28.0,dim:!live,
+            value:"frame=${t.shown}" },.Transport { action:ids[i].clone() })
+    }
+    let r = s.vp.ref_video
+    button(mut v,k,Btn { key:"studio.mute",label:if r.muted { "Unmute reference" } else { "Mute reference" },value:"muted=${r.muted}",
+        symbol:if r.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },icon_only:true,tone:Tone.Quiet,round:true,
+        width:28.0,height:28.0,selected:r.muted },.Anim { action:"mute",i:0,choice:0 })
+    v.spacer("readout-gap", .Fixed(6.0), .Fill)
+    let total = t.end-t.start+1
+    let seconds = std.text.fmt_f64_fixed((t.shown-t.start).to_f64()/t.fps,2)
+    let rate = std.text.fmt_f64_fixed(t.fps,if t.fps == t.fps.floor() { 0u64 } else { 2u64 })
+    let readout = if narrow { "${t.shown}/${total}" } else { "${t.shown} / ${total} f · ${seconds}s · $rate fps" }
+    label(mut v, "readout", short(readout,if narrow { 15u64 } else { 30u64 }), if narrow { 104.0 } else { 206.0 }, 24.0, 11.5, MONO, TEXT)
+    studio_pill(mut v,k,"studio.reference.toggle","Reference","visible=${r.visible} path=${r.path}",if narrow { "Ref" } else { "Reference" },"",
+        r.visible,if narrow { 42.0 } else { 86.0 },26.0,.Anim { action:"reference",i:0,choice:0 })
+    v.spacer("left", .Fill, .Fill)
+    let here = key_at(s) != NONE
+    button(mut v,k,Btn { key:"studio.key.add",label:"Add key",shown:"Key",symbol:"plus",icon_only:narrow,width:if narrow { 28.0 } else { 0.0 },
+        height:26.0,tone:Tone.Neutral,dim:!edit,value:"frame=${t.shown}" },.Anim { action:"key_add",i:0,choice:0 })
+    button(mut v,k,Btn { key:"studio.key.delete",label:"Delete key",shown:"Delete",symbol:"xmark",icon_only:narrow,width:if narrow { 28.0 } else { 0.0 },
+        height:26.0,tone:Tone.Neutral,dim:!edit || !here,value:"frame=${t.shown} key=$here" },.Anim { action:"key_delete",i:0,choice:0 })
+    let ein = ease_name(s.vp.anim.ease_in)
+    let eout = ease_name(s.vp.anim.ease_out)
+    studio_pill(mut v,k,"studio.key.ease_in","Ease in $ein","ease=${ein.lower()}",if narrow { "In" } else { "In: $ein" },
+        if narrow { short(ein,1) } else { "" },false,if narrow { 42.0 } else { 88.0 },26.0,.Anim { action:"ease_in",i:0,choice:0 })
+    studio_pill(mut v,k,"studio.key.ease_out","Ease out $eout","ease=${eout.lower()}",if narrow { "Out" } else { "Out: $eout" },
+        if narrow { short(eout,1) } else { "" },false,if narrow { 50.0 } else { 96.0 },26.0,.Anim { action:"ease_out",i:0,choice:0 })
+    if wide {
+        v.spacer("legend-gap", .Fixed(6.0), .Fill)
+        put_canvas(mut v,"animator-mark",ui.Size { w:12.0,h:12.0 },LegendInk { agent:false },paint_legend)
+        v.decorative()
+        word(mut v,"animator","Animator",11.5,MEDIUM,MUTED)
+        put_canvas(mut v,"agent-mark",ui.Size { w:12.0,h:12.0 },LegendInk { agent:true },paint_legend)
+        v.decorative()
+        word(mut v,"agent","Agent",11.5,MEDIUM,MUTED)
+    }
+    v.spacer("right", .Fill, .Fill)
+    let track = active_track(s)
+    let length = if track == NONE { 0i64 } else { s.vp.anim.tracks[track].length }
+    let looping = track != NONE && s.vp.anim.tracks[track].looping
+    let clip = track != NONE && edit
+    if !narrow { word(mut v,"length-name","Length",11.5,MEDIUM,MUTED) }
+    button(mut v,k,Btn { key:"studio.length.decrease",label:"Shorten clip",symbol:"minus",icon_only:true,width:24.0,height:24.0,
+        tone:Tone.Quiet,dim:!clip,value:"length=$length" },.Anim { action:"length",i:0,choice:0 })
+    label_at(mut v,"length",short("$length",7),48.0,24.0,11.5,MONO,TEXT,.Center)
+    button(mut v,k,Btn { key:"studio.length.increase",label:"Lengthen clip",symbol:"plus",icon_only:true,width:24.0,height:24.0,
+        tone:Tone.Quiet,dim:!clip,value:"length=$length" },.Anim { action:"length",i:0,choice:1 })
+    if !narrow { word(mut v,"length-unit","f",11.5,MEDIUM,MUTED) }
+    studio_pill(mut v,k,"studio.loop","Loop clip","looping=$looping","Loop","",looping,48.0,26.0,.Anim { action:"loop",i:0,choice:0 })
+    button(mut v,k,Btn { key:"studio.zoom.out",label:"Zoom out",symbol:"minus",icon_only:true,width:24.0,height:24.0,tone:Tone.Quiet,
+        value:"zoom=${s.vp.anim.zoom}" },.Anim { action:"zoom",i:0,choice:0 })
+    button(mut v,k,Btn { key:"studio.zoom.in",label:"Zoom in",symbol:"plus",icon_only:true,width:24.0,height:24.0,tone:Tone.Quiet,
+        value:"zoom=${s.vp.anim.zoom}" },.Anim { action:"zoom",i:0,choice:1 })
+    v.end(move row)
+}
+
+@derive(Copy)
+struct LegendInk { agent: bool }
+
+fn paint_legend(l: LegendInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    diamond(mut c,6.0,6.0,4.5,rgb(if l.agent { AGENT_INK } else { ANIMATOR_INK }),l.agent)
+    c
+}
+
+fn studio_timeline_bar(s: Studio, mut v: ui.View<Msg>, width: f32) {
+    let k = s.kit
+    let bar = open_col(mut v, "studio-timeline", .Fill, .Fixed(STUDIO_TIMELINE_H), 0.0)
+    paint(mut v, BASE, 0.0)
+    timeline_controls(s,mut v,width)
+    rule(mut v, k, "controls-edge", BASE)
+    let area = open_row(mut v, "studio-lanes", .Fill, .Fill, 0.0)
+    let a = s.vp.anim
+    let active = anim_active(a)
+    let visible_tracks: Vec<u64> = []
+    for ti in 0..a.tracks.len() {
+        if a.active_clip == "" || a.tracks[ti].clip == a.active_clip { visible_tracks.push(ti) }
+    }
+    if visible_tracks.len() == 0 {
+        for ti in 0..a.tracks.len() { visible_tracks.push(ti) }
+    }
+    let lanes = std.num.min(visible_tracks.len(),MAX_LANES)
+    let heads = open_col(mut v, "track-heads", .Fixed(TL_HEADER_W), .Fill, 0.0)
+    apply_pad(mut v, ui.Insets.xy(8.0,0.0))
+    let add = open_aligned(mut v, "track-add", .Fill, .Fixed(TL_RULER), 0.0, .Center)
+    button(mut v,k,Btn { key:"studio.track.add",label:"Add track",shown:"Track",symbol:"plus",height:20.0,tone:Tone.Quiet,
+        dim:s.vp.read_only || s.vp.offline,value:"tracks=${a.tracks.len()}" },.Anim { action:"track_add",i:0,choice:0 })
+    v.end(move add)
+    for i in 0..lanes {
+        let ti = visible_tracks[i]
+        label(mut v,"track$i",short(a.tracks[ti].actor,13),0.0,TL_ROW,11.5,if ti == active { BOLD } else { MEDIUM },if ti == active { TEXT } else { MUTED })
+    }
+    if a.tracks.len() == 0 {
+        label(mut v,"no-tracks",if a.loaded { "No tracks" } else { "Loading keys…" },0.0,TL_ROW,11.5,MEDIUM,MUTED)
+    }
+    v.end(move heads)
+    vrule(mut v, k, "heads-edge", BASE)
+    let w = lane_width(width,k.hair)
+    let view = lane_view(s)
+    let lanes_box = open_col(mut v, "lanes", .Fill, .Fill, 0.0)
+    ax(mut v,"studio.timeline","Keyframe timeline","start=${s.vp.time.start} end=${s.vp.time.end} frame=${s.vp.time.shown} tracks=${a.tracks.len()} clip=${a.active_clip} zoom=${a.zoom}")
+    let ruler = open_stack(mut v, "ruler", .Fill, .Fixed(TL_RULER))
+    let step = ruler_step(view,w)
+    let ink = RulerInk { play:if s.vp.time.shown >= view.left && s.vp.time.shown <= view.left+view.span { lane_x(view,s.vp.time.shown,w) } else { -1.0f32 } }
+    let minor = std.num.max(1i64,step/5)
+    let f = ceil_multiple(view.left,minor)
+    while f <= view.left+view.span && ink.ticks < 160 {
+        ink.tx[ink.ticks] = lane_x(view,f,w)
+        ink.major[ink.ticks] = f % step == 0
+        ink.ticks += 1
+        f += minor
+    }
+    put_canvas(mut v,"ticks",ui.Size { w,h:TL_RULER },ink,paint_ruler)
+    v.decorative()
+    let numbers = open_row(mut v, "numbers", .Fill, .Fill, 0.0)
+    v.decorative()
+    let first_label = ceil_multiple(view.left,step)
+    let x0 = lane_x(view,first_label,w)
+    let spacing = lane_x(view,first_label+step,w)-x0
+    v.spacer("lead", .Fixed(x0+3.0), .Fill)
+    let n = 0u64
+    let at = first_label
+    while at <= view.left+view.span && x0+3.0+(n+1).to_f32()*spacing <= w && n < 64 {
+        label(mut v,"n$n","$at",spacing,14.0,9.5,MONO,MUTED)
+        n += 1
+        at += step
+    }
+    v.end(move numbers)
+    v.end(move ruler)
+    for i in 0..lanes {
+        put_canvas(mut v,"lane$i",ui.Size { w,h:TL_ROW },lane_ink(s,a.tracks[visible_tracks[i]],visible_tracks[i] == active,view,w,TL_ROW),paint_lane)
+        v.decorative()
+    }
+    v.end(move lanes_box)
+    v.end(move area)
+    v.end(move bar)
+}
+
+// Click or drag over the lanes scrubs; within six points of a diamond the
+// playhead lands on its key.
+fn timeline_input(mut s: Studio, input: ui.Input, width: f32, height: f32) -> bool {
+    if !studio_timeline(s) || s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return false }
+    let top = height-STUDIO_TIMELINE_H+TL_CONTROLS+s.kit.hair
+    let left = TL_HEADER_W+s.kit.hair
+    let w = lane_width(width,s.kit.hair)
+    let view = lane_view(s)
+    match input {
+        .Down { x,y } => {
+            if y < top || y >= height || x < left || x >= width { return false }
+            let frame = lane_frame(view,x-left,w)
+            let row = if y >= top+TL_RULER { ((y-top-TL_RULER)/TL_ROW).floor().to_u64() } else { NONE }
+            if row < std.num.min(s.vp.anim.tracks.len(),MAX_LANES) {
+                let best = 6.0f32
+                for key in s.vp.anim.tracks[row].keys {
+                    let d = std.f32.abs(lane_x(view,key.frame,w)-(x-left))
+                    if d <= best { best = d; frame = key.frame }
+                }
+            }
+            s.vp.held = false
+            s.vp.menu = false
+            leave_render(mut s.vp)
+            s.vp.time.playing = false
+            s.vp.time.dragging = true
+            s.vp.time.seek(frame)
+        }
+        .Move { x,.. } | .Up { x,.. } => {
+            if !s.vp.time.dragging { return false }
+            s.vp.time.seek(lane_frame(view,x-left,w))
+            if input is .Up { .. } { s.vp.time.dragging = false }
+        }
+        .Cancel => { s.vp.time.dragging = false; return false }
+        _ => return false
+    }
+    s.event = "scene.scrub"
+    true
+}

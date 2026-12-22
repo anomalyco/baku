@@ -1,0 +1,576 @@
+namespace baku
+
+// Anim Studio: a full-bleed viewport under floating cards. The extension
+// supplies the toolbar, drawer and inspector through baku.panel/1, so
+// nothing here knows a rig; it only lays the cards out so no two targets
+// ever touch, from 900 x 800 up.
+pub const STUDIO_TIMELINE_H: f32 = 148.0
+const TOOLBAR_Y: f32 = 10.0
+const TOOLBAR_H: f32 = 36.0
+const CARD_Y: f32 = 56.0
+const CARD_PAD: f32 = 8.0
+const DRAWER_X: f32 = 12.0
+const DRAWER_W: f32 = 228.0
+const INSPECTOR_W: f32 = 304.0
+const PIP_X: f32 = 252.0
+const PIP_Y: f32 = 62.0
+pub const MAX_STUDIO_TOOLS: u64 = 16
+pub const MAX_STUDIO_GROUPS: u64 = 24
+pub const MAX_CARD_CONTROLS: u64 = 64
+const BLUE: u32 = 0x2563eb
+const GLASS: u32 = 0x18181b
+const ANIMATOR_INK: u32 = 0x3b82f6
+const AGENT_INK: u32 = 0xa855f7
+
+fn studio_mode(s: Studio) -> bool {
+    live_view(s) && s.desk.panel == 0 && s.vp.ext.id != "" && s.vp.ext.id == extension_target(s) && s.vp.ext.page.is_studio()
+}
+
+fn studio_timeline(s: Studio) -> bool {
+    studio_mode(s) || (live_view(s) && s.desk.panel == 0 && s.vp.anim.tracks.len() > 0)
+}
+
+fn viewer_width(s: Studio, width: f32) -> f32 { if studio_mode(s) { width } else { width-SIDE-s.kit.hair } }
+
+fn viewer_height(s: Studio, height: f32) -> f32 {
+    height-HEADER-s.kit.hair-(if studio_timeline(s) { STUDIO_TIMELINE_H+s.kit.hair } else { 0.0f32 })
+}
+
+fn studio_card(mut v: ui.View<Msg>, k: Kit, pad: f32) {
+    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(24,24,27,0.96)),radius:R_LG+2.0,squircle:true,
+        border_w:k.hair,border:.Some(rgb(0x3f3f46)),pad:ui.Insets.all(pad) })
+}
+
+// A pill on a floating card: Rune's hit target, royal blue while active,
+// with an optional quieter shortcut after its label.
+fn studio_pill(mut v: ui.View<Msg>, k: Kit, key: str, label: str, value: str, shown: str, note: str, active: bool,
+    width: f32, height: f32, move msg: Msg) {
+    let fixed = width > 0.0
+    let group = open_stack(mut v, key, if fixed { .Fixed(width) } else { .Hug }, .Fixed(height))
+    put_button_box(mut v, "hit", "", .Fill, .Fill, ui.Font.body(), move msg)
+    let id = v.last_id()
+    let fill = if active { if id == k.held { 0x1d4ed8u32 } else { BLUE } }
+        else if id == k.held { mix(GLASS,WHITE,PRESSED) } else if id == k.hot { mix(GLASS,WHITE,HOVER) } else { GLASS }
+    apply_style(mut v, ui.Style { radius:R_SM+1.0,squircle:true,bg:.Some(rgb(fill)) })
+    ax(mut v, key, label, value)
+    let content = open_aligned(mut v, "content", if fixed { .Fill } else { .Hug }, .Fill, 5.0, .Center)
+    v.decorative()
+    apply_pad(mut v, ui.Insets.xy(if fixed { 0.0 } else { 9.0 }, 0.0))
+    if fixed { v.spacer("lead", .Fill, .Fill) }
+    word(mut v, "label", shown, 12.0, MEDIUM, if active { WHITE } else { TEXT })
+    if note != "" { word(mut v, "note", note, 10.5, MONO, if active { WHITE } else { MUTED }) }
+    if fixed { v.spacer("tail", .Fill, .Fill) }
+    v.end(move content)
+    v.end(move group)
+}
+
+fn tone_ink(tone: str) -> u32 {
+    match tone { "agent" => AGENT_INK, "animator" => ANIMATOR_INK, "accent" => ACCENT, _ => GHOST }
+}
+
+fn tone_text(tone: str) -> u32 {
+    match tone { "agent" => 0xd8b4fe, "animator" => 0x93c5fd, "accent" => ACCENT, _ => MUTED }
+}
+
+// An Animator or Agent badge: the tone's wash, rim and lighter ink.
+fn tone_pill(mut v: ui.View<Msg>, k: Kit, key: str, text: str, tone: str) {
+    let ink = tone_ink(tone)
+    let group = open_aligned(mut v, key, .Hug, .Fixed(20.0), 0.0, .Center)
+    apply_style(mut v, ui.Style { corners:.Capsule,bg:.Some(rgb(mix(GLASS,ink,0.2))),border_w:k.hair,
+        border:.Some(rgb(mix(GLASS,ink,0.45))),pad:ui.Insets.xy(8.0,0.0) })
+    word(mut v, "label", short(text,14), 11.0, MEDIUM, tone_text(tone))
+    v.end(move group)
+}
+
+fn tool_cost(item: ToolbarItem, notes: bool) -> f32 {
+    let label = std.num.min(item.label.len,14u64).to_f32()*7.4+20.0
+    label+(if notes && item.shortcut != "" { std.num.min(item.shortcut.len,3u64).to_f32()*6.6+5.0 } else { 0.0f32 })+2.0
+}
+
+fn toolbar_width(page: PanelPage, count: u64, notes: bool) -> f32 {
+    let w = 16.0f32+78.0
+    for i in 0..count {
+        w += tool_cost(page.toolbar[i],notes)
+        if i > 0 && page.toolbar[i].group != page.toolbar[i-1].group { w += 11.0 }
+    }
+    w
+}
+
+fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
+    let page = s.vp.ext.page
+    let room = width-24.0
+    let count = std.num.min(page.toolbar.len(),MAX_STUDIO_TOOLS)
+    let notes = toolbar_width(page,count,true) <= room
+    while count > 0 && toolbar_width(page,count,notes) > room { count -= 1 }
+    let line = open_row(mut v, "toolbar-slot", .Fill, .Fixed(TOOLBAR_H), 0.0)
+    v.spacer("left", .Fill, .Fill)
+    let pill = open_aligned(mut v, "studio-toolbar", .Hug, .Fixed(TOOLBAR_H), 2.0, .Center)
+    studio_card(mut v,s.kit,4.0)
+    for i in 0..count {
+        let item = page.toolbar[i]
+        if i > 0 && item.group != page.toolbar[i-1].group {
+            v.spacer("gap$i", .Fixed(4.0), .Fill)
+            block(mut v, "divider$i", .Fixed(1.0), .Fixed(18.0), 0x3f3f46, 0.0)
+            v.spacer("after$i", .Fixed(4.0), .Fill)
+        }
+        let note = if notes { short(item.shortcut,3) } else { "" }
+        studio_pill(mut v,s.kit,"studio.tool.${item.id}",item.label,"active=${item.active} shortcut=${item.shortcut} op=${item.op}",
+            short(item.label,14),note,item.active,0.0,28.0,.Anim { action:"tool",i,choice:0 })
+    }
+    v.spacer("exit-gap", .Fixed(4.0), .Fill)
+    block(mut v, "exit-divider", .Fixed(1.0), .Fixed(18.0), 0x3f3f46, 0.0)
+    v.spacer("exit-after", .Fixed(4.0), .Fill)
+    studio_pill(mut v,s.kit,"studio.exit","Show panels","tab=${s.tab}","Panels","",false,0.0,28.0,.Anim { action:"exit",i:0,choice:0 })
+    v.end(move pill)
+    v.spacer("right", .Fill, .Fill)
+    v.end(move line)
+}
+
+fn control_height(c: PanelControl, menu: bool) -> f32 {
+    match c.kind {
+        "clip_row" => 26.0
+        "segmented" | "number" => 28.0
+        "vec2" => 48.0
+        "badge" => 24.0
+        "slider" => 53.0
+        "button" => 30.0
+        "select" => 29.0+(if menu { 26.0*c.options.len().to_f32() } else { 0.0f32 })
+        "color" => 29.0+(if menu { 126.0f32 } else { 0.0f32 })
+        _ => 29.0
+    }
+}
+
+fn controls_height(e: Extensions, start: u64, end: u64, gap: f32) -> f32 {
+    let h = 0.0f32
+    for i in start..std.num.min(end,start+MAX_CARD_CONTROLS) { h += control_height(e.page.controls[i],e.menu == i)+gap }
+    h
+}
+
+// Steppers, a pair, a badge and a clip row join the sidebar's parameter
+// molds; every target is a `baku.panel.*` identity keyed by control id.
+fn studio_control(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let c = s.vp.ext.page.controls[i]
+    let k = s.kit
+    let dim = s.vp.read_only || s.vp.offline
+    match c.kind {
+        "clip_row" => {
+            let row = open_row(mut v, "clip$i", .Fill, .Fixed(26.0), 2.0)
+            let main = open_stack(mut v, "row", .Fill, .Fill)
+            put_button_box(mut v, "hit", "", .Fill, .Fill, ui.Font.body(), .Panel { action:"clip",i,choice:0 })
+            let id = v.last_id()
+            let fill = if c.selected { mix(GLASS,BLUE,0.34) } else if id == k.held { mix(GLASS,WHITE,PRESSED) } else if id == k.hot { mix(GLASS,WHITE,HOVER) } else { GLASS }
+            apply_style(mut v, ui.Style { radius:R_SM,squircle:true,bg:.Some(rgb(fill)) })
+            ax(mut v, "panel.control.${c.id}", c.label, "selected=${c.selected} looping=${c.looping} tag=${c.tag}")
+            let line = open_aligned(mut v, "line", .Fill, .Fill, 5.0, .Center)
+            v.decorative()
+            apply_pad(mut v, ui.Insets.xy(8.0,0.0))
+            let room = width-16.0-(if c.looping { 18.0f32 } else { 0.0f32 })-(if c.tag != "" { 58.0f32 } else { 0.0f32 })-
+                (if c.selected { 52.0f32 } else { 0.0f32 })
+            word(mut v, "name", header_name(c.label,std.num.max(4u64,(room/7.0).to_u64())), 12.0, if c.selected { MEDIUM } else { ui.FACE_REGULAR }, TEXT)
+            v.spacer("push", .Fill, .Fill)
+            if c.looping {
+                put_canvas(mut v, "loop", ui.Size { w:14.0,h:14.0 }, Glyph { shape:26,size:12.0,ink:rgb(MUTED) }, glyph_paint)
+                v.decorative()
+            }
+            if c.tag != "" { chip(mut v, k, "tag", short(c.tag,6), Role.Muted, fill) }
+            v.end(move line)
+            v.end(move main)
+            if c.selected && c.duplicate_op != "" {
+                button(mut v,k,Btn { key:"panel.duplicate.${c.id}",label:"Duplicate ${c.label}",symbol:"doc.on.doc",icon_only:true,
+                    width:24.0,height:24.0,tone:Tone.Ghost,ground:GLASS,dim },.Panel { action:"clip",i,choice:1 })
+            }
+            if c.selected && c.delete_op != "" {
+                button(mut v,k,Btn { key:"panel.delete.${c.id}",label:"Delete ${c.label}",symbol:"xmark",icon_only:true,
+                    width:24.0,height:24.0,tone:Tone.Ghost,ground:GLASS,dim },.Panel { action:"clip",i,choice:2 })
+            }
+            v.end(move row)
+        }
+        "segmented" => {
+            let row = open_aligned(mut v, "seg$i", .Fill, .Fixed(28.0), 3.0, .Center)
+            label(mut v, "name", header_name(c.label,7), 44.0, 28.0, 12.0, MEDIUM, MUTED)
+            let n = std.num.min(c.options.len(),8u64)
+            let each = ((width-47.0-3.0*(n-1).to_f32())/n.to_f32()).floor()
+            let chars = std.num.max(2u64,((each-6.0)/6.1).to_u64())
+            let current = c.value.text()
+            for j in 0..n {
+                let option = c.options[j]
+                let room = option.label.len+(if option.shortcut != "" { option.shortcut.len+2 } else { 0u64 })
+                let note = if option.shortcut != "" && room <= chars { option.shortcut.clone() } else { "" }
+                studio_pill(mut v,k,"panel.segment.${c.id}.$j",option.label,"selected=${option.value == current} value=${option.value}",
+                    short(option.label,chars),note,option.value == current,each,24.0,.Panel { action:"segment",i,choice:j })
+            }
+            v.end(move row)
+        }
+        "number" => {
+            let row = open_aligned(mut v, "num$i", .Fill, .Fixed(28.0), 4.0, .Center)
+            word(mut v, "name", header_name(c.label,12), 12.0, MEDIUM, if dim { MUTED } else { TEXT })
+            v.spacer("push", .Fill, .Fill)
+            stepper(mut v,k,c,i,0,dim)
+            let unit = if c.unit == "" { "" } else { " ${short(c.unit,4)}" }
+            label_at(mut v, "value", short("${panel_number(number_value(c.value),c.step)}$unit",9), 64.0, 22.0, 11.5, MONO, TEXT, .Center)
+            stepper(mut v,k,c,i,1,dim)
+            v.end(move row)
+        }
+        "vec2" => {
+            let box = open_col(mut v, "pair$i", .Fill, .Fixed(48.0), 2.0)
+            label(mut v, "name", header_name(c.label,26), 0.0, 18.0, 12.0, MEDIUM, if dim { MUTED } else { TEXT })
+            let row = open_aligned(mut v, "axes", .Fill, .Fixed(26.0), 2.0, .Center)
+            for axis in 0..2u64 {
+                if axis == 1 { v.spacer("between", .Fill, .Fill) }
+                label_at(mut v, "axis$axis", short(if axis == 0 { c.axis_x } else { c.axis_y },1), 12.0, 22.0, 11.0, MEDIUM, MUTED, .Center)
+                stepper(mut v,k,c,i,2*axis,dim)
+                let value = if c.vec2_val.len() == 2 { c.vec2_val[axis] } else { 0.0 }
+                label_at(mut v, "value$axis", short(panel_number(value,c.step),7), 46.0, 22.0, 11.0, MONO, TEXT, .Center)
+                stepper(mut v,k,c,i,2*axis+1,dim)
+            }
+            v.end(move row)
+            v.end(move box)
+        }
+        "badge" => {
+            let row = open_aligned(mut v, "badge$i", .Fill, .Fixed(24.0), 6.0, .Center)
+            word(mut v, "name", header_name(c.label,16), 12.0, MEDIUM, MUTED)
+            v.spacer("push", .Fill, .Fill)
+            tone_pill(mut v, k, "tone", c.badge_text, c.badge_tone)
+            v.end(move row)
+        }
+        _ => {
+            let group = open_col(mut v, "param$i", .Fill, .Hug, 0.0)
+            parameter(s,mut v,i,width)
+            v.end(move group)
+        }
+    }
+}
+
+// choice: 0 decrease, 1 increase; a pair adds 2 for its second axis.
+fn stepper(mut v: ui.View<Msg>, k: Kit, c: PanelControl, i: u64, choice: u64, dim: bool) {
+    let up = choice%2 == 1
+    let axis = if c.kind == "vec2" { if choice < 2 { ".${c.axis_x}" } else { ".${c.axis_y}" } } else { "" }
+    button(mut v,k,Btn { key:"panel.step.${c.id}.$choice",label:"${if up { "Increase" } else { "Decrease" }} ${c.label}$axis",
+        symbol:if up { "plus" } else { "minus" },icon_only:true,width:20.0,height:22.0,tone:Tone.Ghost,ground:GLASS,dim },
+        .Panel { action:"step",i,choice })
+}
+
+fn drawer_height(s: Studio) -> f32 {
+    let d = s.vp.ext.page.drawer
+    let h = 2.0*CARD_PAD+(if d.tabs.len() > 0 { 32.0f32 } else { 0.0f32 })
+    for g in 0..std.num.min(d.groups.len(),MAX_STUDIO_GROUPS) {
+        h += 30.0+controls_height(s.vp.ext,d.groups[g].start,d.groups[g].end,2.0)
+    }
+    h
+}
+
+fn studio_drawer(s: Studio, mut v: ui.View<Msg>, room: f32) {
+    let k = s.kit
+    let d = s.vp.ext.page.drawer
+    let inner = DRAWER_W-2.0*CARD_PAD
+    let card = open_col(mut v, "studio-drawer", .Fixed(DRAWER_W), .Fixed(std.num.min(room,drawer_height(s))), 6.0)
+    studio_card(mut v,k,CARD_PAD)
+    let tabs = std.num.min(d.tabs.len(),4u64)
+    if tabs > 0 {
+        let row = open_aligned(mut v, "tabs", .Fill, .Fixed(26.0), 2.0, .Center)
+        let each = ((inner-2.0*(tabs-1).to_f32())/tabs.to_f32()).floor()
+        for j in 0..tabs {
+            let tab = d.tabs[j]
+            studio_pill(mut v,k,"studio.drawer.tab.${tab.value}",tab.label,"selected=${tab.value == d.tab}",
+                short(tab.label,((each-12.0)/7.4).to_u64()),"",tab.value == d.tab,each,24.0,.Anim { action:"drawer_tab",i:0,choice:j })
+        }
+        v.end(move row)
+    }
+    let scroll = open_scroll(mut v, "groups", .Fill, .Fill, 2.0)
+    for gi in 0..std.num.min(d.groups.len(),MAX_STUDIO_GROUPS) {
+        let g = d.groups[gi]
+        let head = open_aligned(mut v, "group$gi", .Fill, .Fixed(28.0), 6.0, .Center)
+        word(mut v, "title", header_name(g.title,if g.action_label != "" { 19u64 } else { 27u64 }), 12.0, BOLD, TEXT)
+        v.spacer("push", .Fill, .Fill)
+        if g.action_label != "" {
+            studio_pill(mut v,k,"studio.group.${g.id}","${g.action_label} in ${g.title}","op=${g.action_op}",short(g.action_label,7),"",false,0.0,22.0,
+                .Anim { action:"group",i:gi,choice:0 })
+        }
+        v.end(move head)
+        for j in g.start..std.num.min(g.end,g.start+MAX_CARD_CONTROLS) { studio_control(s,mut v,j,inner) }
+    }
+    v.end(move scroll)
+    v.end(move card)
+}
+
+fn inspector_height(s: Studio) -> f32 {
+    let ins = s.vp.ext.page.inspector
+    let h = 2.0*CARD_PAD+30.0+(if ins.subtitle != "" { 18.0f32 } else { 0.0f32 })
+    for part in ins.sections { h += 26.0+controls_height(s.vp.ext,part.start,part.end,2.0) }
+    h
+}
+
+fn studio_inspector(s: Studio, mut v: ui.View<Msg>, room: f32) {
+    let k = s.kit
+    let ins = s.vp.ext.page.inspector
+    let inner = INSPECTOR_W-2.0*CARD_PAD
+    let card = open_col(mut v, "studio-inspector", .Fixed(INSPECTOR_W), .Fixed(std.num.min(room,inspector_height(s))), 2.0)
+    studio_card(mut v,k,CARD_PAD)
+    let head = open_aligned(mut v, "head", .Fill, .Fixed(28.0), 6.0, .Center)
+    word(mut v, "title", header_name(ins.title,if ins.badge != "" { 17u64 } else { 25u64 }), 14.0, BOLD, TEXT)
+    v.spacer("push", .Fill, .Fill)
+    if ins.badge != "" { tone_pill(mut v, k, "badge", ins.badge, ins.badge_tone) }
+    v.end(move head)
+    if ins.subtitle != "" { label(mut v, "subtitle", header_name(ins.subtitle,36), 0.0, 18.0, 11.5, ui.FACE_REGULAR, MUTED) }
+    let scroll = open_scroll(mut v, "sections", .Fill, .Fill, 2.0)
+    for p in 0..ins.sections.len() {
+        let part = ins.sections[p]
+        label(mut v, "section$p", header_name(part.title,34), 0.0, 24.0, 12.0, BOLD, TEXT)
+        for j in part.start..std.num.min(part.end,part.start+MAX_CARD_CONTROLS) { studio_control(s,mut v,j,inner) }
+    }
+    v.end(move scroll)
+    v.end(move card)
+}
+
+fn pip_size(r: RefVideo, width: f32) -> ui.Size {
+    let aspect = std.num.clamp(ref_video_aspect(r),0.45f32,2.4f32)
+    let max_h = if width >= 1280.0 { 340.0f32 } else { 220.0f32 }
+    let max_w = if width >= 1280.0 { 300.0f32 } else { 204.0f32 }
+    let h = std.f32.min(max_h,max_w/aspect).floor()
+    let w = std.f32.max(96.0,(h*aspect).floor())
+    ui.Size { w, h:std.f32.max(96.0,h) }
+}
+
+fn pip_origin(s: Studio, width: f32, height: f32) -> ui.Rect {
+    let size = pip_size(s.vp.ref_video,width)
+    let x = std.num.clamp(PIP_X+s.vp.ref_video.dx,0.0f32,std.f32.max(0.0,width-size.w))
+    let y = std.num.clamp(PIP_Y+s.vp.ref_video.dy,0.0f32,std.f32.max(0.0,height-size.h))
+    ui.Rect.new(x,y,size.w,size.h)
+}
+
+fn reference_pip(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let r = s.vp.ref_video
+    let at = pip_origin(s,width,height)
+    let slot = open_col(mut v, "reference-slot", .Fill, .Fill, 0.0)
+    apply_pad(mut v, ui.Insets { left:at.x,top:at.y,right:0.0,bottom:0.0 })
+    let card = open_stack(mut v, "studio-reference", .Fixed(at.w), .Fixed(at.h))
+    apply_style(mut v, ui.Style { bg:.Some(rgb(DEEP)),radius:R_LG,squircle:true,border_w:s.kit.hair,border:.Some(rgb(0x52525b)) })
+    let index = ref_video_index(r,s.vp.time,s.vp.time.shown)
+    ax(mut v,"studio.reference.video","Reference video","frame=$index scene_frame=${s.vp.time.shown} muted=${r.muted} path=${r.path}")
+    let picture = open_col(mut v, "picture", .Fill, .Fill, 0.0)
+    if !r.image.is_none() && index >= 0 {
+        let fit = canvas_rect(at.w,at.h,ref_video_aspect(r),true)
+        apply_pad(mut v, ui.Insets { left:fit.x,top:fit.y,right:0.0,bottom:0.0 })
+        v.image("frame",ui.Size { w:fit.w,h:fit.h },r.image)
+        v.decorative()
+    } else {
+        v.spacer("above", .Fill, .Fill)
+        label_at(mut v, "empty", if r.error != "" { short(r.error,30) } else if index < 0 { "Outside reference" } else { "Reference" }, 0.0, 20.0, 11.5, MEDIUM, MUTED, .Center)
+        v.spacer("below", .Fill, .Fill)
+    }
+    v.end(move picture)
+    let corner = open_col(mut v, "corner", .Fill, .Fill, 0.0)
+    apply_pad(mut v, ui.Insets.all(6.0))
+    button(mut v,s.kit,Btn { key:"studio.reference.mute",label:if r.muted { "Unmute reference" } else { "Mute reference" },
+        value:"muted=${r.muted}",symbol:if r.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },icon_only:true,
+        width:24.0,height:24.0,round:true,glass:true,selected:r.muted },.Anim { action:"mute",i:0,choice:0 })
+    v.end(move corner)
+    v.end(move card)
+    v.end(move slot)
+}
+
+// Dragging the reference card anywhere but its mute badge moves it.
+fn reference_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h: f32, hud: bool) -> bool {
+    if !studio_mode(s) || !s.vp.ref_video.visible { return false }
+    match input {
+        .Down { x,y } => {
+            if hud { return false }
+            let r = pip_origin(s,w,h)
+            if x < left+r.x || x >= left+r.right() || y < top+r.y || y >= top+r.bottom() { return false }
+            s.vp.ref_video.dragging = true
+            s.vp.ref_video.gx = x-s.vp.ref_video.dx
+            s.vp.ref_video.gy = y-s.vp.ref_video.dy
+            s.vp.held = false
+            true
+        }
+        .Move { x,y } => {
+            if !s.vp.ref_video.dragging { return false }
+            s.vp.ref_video.dx = x-s.vp.ref_video.gx
+            s.vp.ref_video.dy = y-s.vp.ref_video.gy
+            true
+        }
+        .Up { .. } | .Cancel => {
+            if !s.vp.ref_video.dragging { return false }
+            s.vp.ref_video.dragging = false
+            true
+        }
+        _ => false
+    }
+}
+
+// The HUD layers over the full-bleed pane: toolbar, drawer, inspector and
+// the reference card, each placed by its own padded layer.
+fn studio_hud(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let page = s.vp.ext.page
+    let room = std.f32.max(60.0,height-CARD_Y-12.0)
+    let top = open_col(mut v, "toolbar-layer", .Fill, .Fill, 0.0)
+    apply_pad(mut v, ui.Insets { left:12.0,top:TOOLBAR_Y,right:12.0,bottom:0.0 })
+    if page.toolbar.len() > 0 { studio_toolbar(s,mut v,width) }
+    v.spacer("clear", .Fill, .Fill)
+    if s.status != "" || s.vp.ext.error != "" {
+        let row = open_row(mut v, "notice-row", .Fill, .Fixed(26.0), 0.0)
+        v.spacer("left", .Fill, .Fill)
+        let note = open_aligned(mut v, "notice", .Hug, .Fixed(26.0), 0.0, .Center)
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
+        word(mut v, "message", short(first(s.status,s.vp.ext.error),42), 11.5, MEDIUM, TEXT)
+        v.end(move note)
+        v.spacer("right", .Fill, .Fill)
+        v.end(move row)
+        v.spacer("foot", .Fill, .Fixed(12.0))
+    }
+    v.end(move top)
+    if page.has_drawer {
+        let layer = open_col(mut v, "drawer-layer", .Fill, .Fill, 0.0)
+        apply_pad(mut v, ui.Insets { left:DRAWER_X,top:CARD_Y,right:0.0,bottom:0.0 })
+        studio_drawer(s,mut v,room)
+        v.end(move layer)
+    }
+    if page.has_inspector {
+        let layer = open_col(mut v, "inspector-layer", .Fill, .Fill, 0.0)
+        apply_pad(mut v, ui.Insets { left:std.f32.max(0.0,width-INSPECTOR_W-12.0),top:CARD_Y,right:0.0,bottom:0.0 })
+        studio_inspector(s,mut v,room)
+        v.end(move layer)
+    }
+    if s.vp.ref_video.visible { reference_pip(s,mut v,width,height) }
+}
+
+fn camera_preset(mut s: Studio, item: ToolbarItem) -> bool {
+    let raw = first(item.input.member("preset").text(),first(item.input.member("view").text(),item.id.clone()))
+    let key = if raw.starts_with("tool-cam-") { raw[9..raw.len].clone() }
+        else if raw.starts_with("cam-") { raw[4..raw.len].clone() }
+        else if raw.starts_with("tool-") { raw[5..raw.len].clone() }
+        else { raw }
+    let (yaw,pitch) = match key {
+        "front" => (0.0f32,0.06f32)
+        "side" | "right" => (1.5707963f32,0.06f32)
+        "left" => (-1.5707963f32,0.06f32)
+        "three_quarter" | "3/4" => (0.7853982f32,0.22f32)
+        "back" => (3.1415927f32,0.06f32)
+        "top" => (0.0f32,1.45f32)
+        "frame" => { frame_scene(mut s,s.object != "" && !s.object.starts_with("handle:")); return true }
+        _ => return false
+    }
+    leave_render(mut s.vp)
+    s.vp.rig.gate = false
+    s.vp.rig.yaw = yaw
+    s.vp.rig.pitch = pitch
+    s.vp.fitted = false
+    s.vp.dirty = true
+    true
+}
+
+fn active_track(s: Studio) -> u64 { anim_active(s.vp.anim) }
+
+fn keys_input(s: Studio, extra: [str], values: [WireValue]) -> WireValue {
+    let names: Vec<str> = []
+    let items: Vec<WireValue> = []
+    let t = active_track(s)
+    if t != NONE {
+        names.push("actor"); items.push(.Str { value:s.vp.anim.tracks[t].actor.clone() })
+        names.push("clip"); items.push(.Str { value:s.vp.anim.tracks[t].clip.clone() })
+    }
+    for i in 0..extra.len { names.push(extra[i].clone()); items.push(values[i].clone()) }
+    .Object { keys:names,items }
+}
+
+fn key_at(s: Studio) -> u64 {
+    let t = active_track(s)
+    if t == NONE { return NONE }
+    let keys = s.vp.anim.tracks[t].keys
+    for i in 0..keys.len() { if keys[i].frame == s.vp.time.shown { return i } }
+    NONE
+}
+
+fn ease_word(ease: u8) -> str { ease_name(ease).lower() }
+
+fn set_key(mut s: Studio) {
+    let frame = s.vp.time.shown
+    let input = keys_input(s,["frame","author","ease_in","ease_out"],[.Int { value:frame },.Str { value:"animator" },
+        .Str { value:ease_word(s.vp.anim.ease_in) },.Str { value:ease_word(s.vp.anim.ease_out) }])
+    let _ = keys_edit(mut s.vp.ext,"anim.keys.set",input)
+}
+
+// Letter keys reach the toolbar item, then the segmented option, that
+// declares the shortcut; a repeated option shortcut flips a two-way choice.
+fn studio_key(mut s: Studio, ch: u64) {
+    let page = s.vp.ext.page
+    for i in 0..page.toolbar.len() {
+        let key = page.toolbar[i].shortcut.lower()
+        if key.len == 1 && key.byte(0).to_u64() == ch { studio_action(mut s,"tool",i,0); return }
+    }
+    for i in 0..page.controls.len() {
+        let c = page.controls[i]
+        if c.kind != "segmented" { continue }
+        for j in 0..c.options.len() {
+            let key = c.options[j].shortcut.lower()
+            if key.len != 1 || key.byte(0).to_u64() != ch { continue }
+            let pick = if c.options[j].value == c.value.text() && c.options.len() == 2 { 1-j } else { j }
+            panel_click(mut s.vp,"segment",i,pick)
+            return
+        }
+    }
+    if ch == 102 { scene_action(mut s,"frame") }
+}
+
+fn studio_action(mut s: Studio, action: str, i: u64, choice: u64) {
+    if !live_view(s) { return }
+    match action {
+        "exit" => { s.tab = 0; s.event = "inspector"; return }
+        "reference" => { s.vp.ref_video.visible = !s.vp.ref_video.visible; s.event = "studio.reference"; return }
+        "mute" => { s.vp.ref_video.muted = !s.vp.ref_video.muted; s.event = "studio.reference.mute"; return }
+        "zoom" => { s.vp.anim.zoom = std.num.clamp(s.vp.anim.zoom*(if choice == 1 { 2.0f32 } else { 0.5f32 }),1.0f32,64.0f32); return }
+        "key" => { studio_key(mut s,i); return }
+        _ => ()
+    }
+    let page = s.vp.ext.page
+    if action == "tool" && i < page.toolbar.len() {
+        let _ = camera_preset(mut s,page.toolbar[i])
+        s.event = "studio.tool"
+    }
+    if s.vp.read_only || s.vp.offline { return }
+    match action {
+        "tool" => {
+            if i < page.toolbar.len() { let _ = ext_invoke(mut s.vp.ext,page.toolbar[i].op,page.toolbar[i].input) }
+        }
+        "drawer_tab" => {
+            if choice < page.drawer.tabs.len() && page.drawer.tabs[choice].value != page.drawer.tab {
+                let value = page.drawer.tabs[choice].value.clone()
+                if ext_invoke(mut s.vp.ext,page.drawer.tab_op,.Object { keys:["tab"],items:[.Str { value:value.clone() }] }) {
+                    s.vp.ext.page.drawer.tab = value
+                }
+            }
+        }
+        "group" => {
+            if i < page.drawer.groups.len() { let _ = ext_invoke(mut s.vp.ext,page.drawer.groups[i].action_op,page.drawer.groups[i].action_input) }
+        }
+        "key_add" => set_key(mut s)
+        "key_delete" => {
+            let _ = keys_edit(mut s.vp.ext,"anim.keys.delete",keys_input(s,["frame","author"],[.Int { value:s.vp.time.shown },.Str { value:"animator" }]))
+        }
+        "ease_in" | "ease_out" => {
+            let next = ((if action == "ease_in" { s.vp.anim.ease_in } else { s.vp.anim.ease_out })+1u8)%4u8
+            if action == "ease_in" { s.vp.anim.ease_in = next } else { s.vp.anim.ease_out = next }
+            if key_at(s) != NONE { set_key(mut s) }
+        }
+        "length" => {
+            let t = active_track(s)
+            if t == NONE { return }
+            let length = std.num.max(1i64,s.vp.anim.tracks[t].length+(if choice == 1 { 1i64 } else { -1i64 }))
+            if keys_edit(mut s.vp.ext,"anim.clip.set_length",keys_input(s,["length"],[.Int { value:length }])) {
+                s.vp.anim.tracks[t].length = length
+            }
+        }
+        "loop" => {
+            let t = active_track(s)
+            if t == NONE { return }
+            let looping = !s.vp.anim.tracks[t].looping
+            if keys_edit(mut s.vp.ext,"anim.clip.set_loop",keys_input(s,["looping"],[.Bool { value:looping }])) {
+                s.vp.anim.tracks[t].looping = looping
+            }
+        }
+        "track_add" => {
+            let _ = keys_edit(mut s.vp.ext,"anim.track.add",keys_input(s,["frame"],[.Int { value:s.vp.time.shown }]))
+        }
+        _ => ()
+    }
+}

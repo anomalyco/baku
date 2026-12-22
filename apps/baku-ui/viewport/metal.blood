@@ -66,6 +66,24 @@ fn Rig.resolved(c: Rig, p: Packet, w: f32, h: f32) -> Option<ResolvedView> {
     c.orbiter().resolve(w,h)
 }
 
+// Blender Z-up world metres to pane points through the same view the
+// renderer draws: [x, y, depth 0..1], or empty in front of the near plane.
+pub fn project_world(p: Packet, c: Rig, w: f32, h: f32, bx: f32, by: f32, bz: f32) -> Vec<f32> {
+    if w <= 0.0 || h <= 0.0 { return [] }
+    let .Some(v) = c.resolved(p,w,h) else { return [] }
+    let m = v.view_proj.m
+    let x = bx
+    let y = bz
+    let z = -by
+    let cw = m[3]*x+m[7]*y+m[11]*z+m[15]
+    if !(cw > 0.000001) { return [] }
+    let cx = (m[0]*x+m[4]*y+m[8]*z+m[12])/cw
+    let cy = (m[1]*x+m[5]*y+m[9]*z+m[13])/cw
+    let cz = (m[2]*x+m[6]*y+m[10]*z+m[14])/cw
+    if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || cz < 0.0 || cz > 1.0 { return [] }
+    [(cx*0.5+0.5)*w,(0.5-cy*0.5)*h,cz]
+}
+
 pub fn Rig.pose(c: Rig, p: Packet) -> Vec<f32> {
     if c.gate { return c.current(p).pose.clone() }
     let a = c.orbiter()
@@ -252,7 +270,7 @@ fn camera_gizmos(mut o: Overlay, v: ResolvedView, p: Packet, c: Rig) {
     for highlight in [false,true] {
         for cam in p.cameras {
             let active = cam.name == p.camera
-            if active != highlight || cam.name == viewed { continue }
+            if active != highlight || cam.name == viewed || cam.name == "StudioCamera" { continue }
             let pt = camera_points(cam,depth)
             if pt.len() != 8 { continue }
             let far = camera_points(cam,depth*2.65)
@@ -403,7 +421,8 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     for i in 0..p.parts.len() {
         let part = p.parts[i]
         if !part.visible { continue }
-        let tint = if mode == 1 { triple(part.color,0) } else if mode == 3 && flagged.contains(part.name) {
+        let authored = part.color.len() >= 3 && (std.f32.abs(part.color[0]-1.0) > 0.01 || std.f32.abs(part.color[1]-1.0) > 0.01 || std.f32.abs(part.color[2]-1.0) > 0.01)
+        let tint = if mode == 1 || (mode == 0 && authored) { triple(part.color,0) } else if mode == 3 && flagged.contains(part.name) {
             vec3(0.94,0.085,0.034)
         } else { vec3(0.54,0.56,0.6) }
         if part.slot >= base { return false }

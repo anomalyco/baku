@@ -76,6 +76,8 @@ pub fn Rig.pose(c: Rig, p: Packet) -> Vec<f32> {
     let ez = c.z + std.f32.cos(c.yaw) * cp * c.distance
     [ex, ey, ez, c.x, c.y, c.z, 0.0, 1.0, 0.0, c.fov, c.near(), c.far()]
 }
+// Without a native scene there is no view to project through.
+pub fn project_world(p: Packet, c: Rig, w: f32, h: f32, bx: f32, by: f32, bz: f32) -> Vec<f32> { [] }
 pub fn Rig.frame(mut c: Rig, p: Packet, name: str) { c.fit(p.bounds, c.aspect(p)) }
 
 pub fn Monitor.clear_skin(mut m: Monitor) {}

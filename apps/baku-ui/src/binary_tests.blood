@@ -155,3 +155,277 @@ test "BKU1 skipped metadata still requires complete UTF-8 and consumes exactly i
     let cut = WireReader { data:b.view_of()[0..5] }
     assert (try cut.skip_string()).is_err()
 }
+fn bk_str(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len.to_u32()); b.push_str(s) }
+fn bk_opt(mut b: std.bytes.Bytes, s: str) { if s == "" { b.push_byte(0) } else { b.push_byte(1); bk_str(mut b,s) } }
+fn bk_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+fn bk_map(mut b: std.bytes.Bytes, key: str, value: str) {
+    b.push_byte(7); b.push_u32_le(1); bk_str(mut b,key); b.push_byte(4); bk_str(mut b,value)
+}
+
+test "BKU1 ext.overlay, anim.keys.list and anim.keys.edit requests are byte exact and answer 0x8c..0x8e" {
+    let data = std.bytes.Bytes.new()
+    let overlay = Query { cmd:"ext.overlay",id:"h",selection:"A" }
+    assert (encode_query(mut data,overlay,"r:x","") ?? 0) == 140
+    assert std.bytes.eq(data.view_of(),[66u8,75,85,49,12,2,0,0,1,0,0,0,24,0,0,0,1,0,0,0,114,1,0,0,0,120,
+        1,0,0,0,104,1,0,0,0,1,0,0,0,65])
+    data.clear()
+    assert (encode_query(mut data,Query { cmd:"anim.keys.list" },"r:x","") ?? 0) == 141
+    assert std.bytes.eq(data.view_of(),[66u8,75,85,49,13,2,0,0,1,0,0,0,10,0,0,0,1,0,0,0,114,1,0,0,0,120])
+    data.clear()
+    let edit = Query { cmd:"anim.keys.edit",operation:"anim.clip.set_loop",input:.Object { keys:["looping"],items:[.Bool { value:true }] } }
+    assert (encode_query(mut data,edit,"r:x","") ?? 0) == 142
+    let b = data.view_of()
+    assert b[4] == 14 && std.bytes.load_u32_le(b,12).to_u64()+16 == b.len
+    let tail = std.bytes.Bytes.new()
+    bk_str(mut tail,"anim.clip.set_loop")
+    tail.push_byte(7); tail.push_u32_le(1); bk_str(mut tail,"looping"); tail.push_byte(1); tail.push_byte(1)
+    assert std.bytes.eq(b[26..b.len],tail.view_of())
+    for bad in ["anim.keys.nuke",""] {
+        assert (try encode_query(mut data,Query { cmd:"anim.keys.edit",operation:bad.clone(),input:.Object { keys:[],items:[] } },"r:x","")).is_err()
+    }
+    assert (try encode_query(mut data,Query { cmd:"anim.keys.edit",operation:"anim.keys.set" },"r:x","")).is_err()
+    assert (try encode_query(mut data,Query { cmd:"ext.overlay" },"r:x","")).is_err()
+    assert control_method("anim.keys.edit") && control_method("ext.invoke") && control_method("scene.set_frame")
+    assert !control_method("anim.keys.list") && !control_method("ext.overlay")
+    assert broker_path("/r","anim.keys.edit").ends_with("control.sock") && broker_path("/r","ext.overlay").ends_with("watch.sock")
+}
+
+fn studio_list_body(drag: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2)
+    bk_str(mut b,"baku.humanoid"); bk_str(mut b,"1.0.0"); bk_str(mut b,"Studio character rig")
+    b.push_u32_le(4)
+    for op in ["panel_state","overlay_state","drag_handle","select_handle"] { bk_str(mut b,op) }
+    b.push_byte(1)
+    bk_str(mut b,"Anim Studio"); bk_opt(mut b,"figure.walk"); bk_str(mut b,"panel_state")
+    bk_opt(mut b,"overlay_state"); bk_opt(mut b,drag); bk_opt(mut b,"select_handle")
+    b.push_u32_le(2); bk_str(mut b,"drag_handle"); bk_str(mut b,"select_handle")
+    bk_str(mut b,"plain"); bk_str(mut b,"1"); bk_str(mut b,"")
+    b.push_u32_le(1); bk_str(mut b,"state")
+    b.push_byte(1)
+    bk_str(mut b,"Plain"); bk_opt(mut b,""); bk_str(mut b,"state")
+    bk_opt(mut b,""); bk_opt(mut b,""); bk_opt(mut b,"")
+    b.push_u32_le(0)
+    b
+}
+
+test "BKU1 0x87 PanelSpec carries overlay, drag and select operations and rejects undeclared ones" {
+    let ok = reply_fixture(135,studio_list_body("drag_handle").view_of())
+    assert ok.inspect() == 1 && ok.tabs.len() == 2
+    let t = ok.tabs[0]
+    assert t.id == "baku.humanoid" && t.title == "Anim Studio" && t.icon == "figure.walk"
+    assert t.overlay_op == "overlay_state" && t.drag_op == "drag_handle" && t.select_op == "select_handle"
+    assert ok.tabs[1].overlay_op == "" && ok.tabs[1].drag_op == "" && ok.tabs[1].actions.len() == 0
+    // A drag operation outside the declared actions drops just that extension.
+    let bad = reply_fixture(135,studio_list_body("overlay_state").view_of())
+    assert bad.inspect() == 1 && bad.tabs.len() == 1 && bad.tabs[0].id == "plain"
+    let body = studio_list_body("drag_handle")
+    for i in 0..body.len() {
+        let cut = reply_fixture(135,body.view_of()[0..i])
+        assert cut.inspect() == -1
+    }
+}
+
+fn studio_panel_body() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    // sections
+    b.push_u32_le(1); bk_str(mut b,"pose"); bk_str(mut b,"Pose"); b.push_byte(0)
+    b.push_u32_le(11)
+    b.push_byte(0); bk_str(mut b,"stiff"); bk_str(mut b,"Stiffness"); bk_str(mut b,"set"); bk_str(mut b,"k")
+    bk_f32(mut b,0.5); bk_f32(mut b,0.0); bk_f32(mut b,1.0); bk_f32(mut b,0.25); bk_opt(mut b,"")
+    b.push_byte(1); bk_str(mut b,"pin"); bk_str(mut b,"Pinned"); bk_str(mut b,"set"); bk_str(mut b,"pinned"); b.push_byte(1)
+    b.push_byte(2); bk_str(mut b,"space"); bk_str(mut b,"Space"); bk_str(mut b,"set"); bk_str(mut b,"space"); bk_str(mut b,"world")
+    b.push_u32_le(2); bk_str(mut b,"world"); bk_str(mut b,"World"); bk_str(mut b,"local"); bk_str(mut b,"Local")
+    b.push_byte(3); bk_str(mut b,"tint"); bk_str(mut b,"Tint"); bk_str(mut b,"set"); bk_str(mut b,"rgb")
+    bk_f32(mut b,0.1); bk_f32(mut b,0.2); bk_f32(mut b,0.3)
+    b.push_byte(4); bk_str(mut b,"reset"); bk_str(mut b,"Reset"); bk_str(mut b,"set"); b.push_byte(0)
+    b.push_byte(5); bk_str(mut b,"joint"); bk_str(mut b,"Joint"); b.push_byte(4); bk_str(mut b,"l_wrist")
+    b.push_byte(6); bk_str(mut b,"mode"); bk_str(mut b,"Mode"); bk_str(mut b,"set_mode"); bk_str(mut b,"mode"); bk_str(mut b,"pull")
+    bk_map(mut b,"side","left")
+    b.push_u32_le(2); bk_str(mut b,"pull"); bk_str(mut b,"Pull"); bk_opt(mut b,"W"); bk_str(mut b,"rotate"); bk_str(mut b,"Rotate"); bk_opt(mut b,"")
+    b.push_byte(7); bk_str(mut b,"reach"); bk_str(mut b,"Reach"); bk_str(mut b,"set"); bk_str(mut b,"amount")
+    bk_f32(mut b,0.5); bk_f32(mut b,0.0); bk_f32(mut b,1.0); bk_f32(mut b,0.25); bk_opt(mut b,"m")
+    b.push_byte(8); bk_str(mut b,"offset"); bk_str(mut b,"Offset"); bk_str(mut b,"set"); bk_str(mut b,"x"); bk_str(mut b,"z")
+    bk_str(mut b,"X"); bk_str(mut b,"Z"); bk_f32(mut b,0.1); bk_f32(mut b,-0.2); bk_f32(mut b,-1.0); bk_f32(mut b,1.0); bk_f32(mut b,0.05)
+    b.push_byte(9); bk_str(mut b,"who"); bk_str(mut b,"Author"); bk_str(mut b,"Agent"); bk_str(mut b,"agent")
+    b.push_byte(10); bk_str(mut b,"row"); bk_str(mut b,"Idle"); b.push_byte(0); b.push_byte(0); bk_opt(mut b,"")
+    bk_str(mut b,"clip_select"); b.push_byte(0); bk_opt(mut b,""); bk_opt(mut b,""); bk_opt(mut b,"")
+    // toolbar
+    b.push_u32_le(2)
+    bk_str(mut b,"pull"); bk_str(mut b,"Pull"); bk_opt(mut b,"W"); bk_opt(mut b,""); b.push_byte(1); bk_str(mut b,"primary")
+    b.push_byte(1); bk_str(mut b,"set_mode"); bk_map(mut b,"mode","pull")
+    bk_str(mut b,"front"); bk_str(mut b,"Front"); bk_opt(mut b,""); bk_opt(mut b,"camera"); b.push_byte(0); bk_str(mut b,"ghost")
+    b.push_byte(2); bk_str(mut b,"set_mode"); b.push_byte(0)
+    // drawer
+    b.push_byte(1); bk_str(mut b,"clips"); bk_str(mut b,"set_drawer_tab")
+    b.push_u32_le(2); bk_str(mut b,"clips"); bk_str(mut b,"Clips"); bk_str(mut b,"sequences"); bk_str(mut b,"Sequences")
+    b.push_u32_le(1); bk_str(mut b,"grp-shinobi"); bk_str(mut b,"Hero female shinobi"); bk_opt(mut b,"+ New"); bk_opt(mut b,"clip_new")
+    bk_map(mut b,"actor","Shinobi")
+    b.push_u32_le(1)
+    b.push_byte(10); bk_str(mut b,"clip-walk"); bk_str(mut b,"Walk"); b.push_byte(1); b.push_byte(1); bk_opt(mut b,"Quinn")
+    bk_str(mut b,"clip_select"); bk_map(mut b,"clip","walk"); bk_opt(mut b,""); bk_opt(mut b,"clip_duplicate"); bk_opt(mut b,"clip_delete")
+    // inspector
+    b.push_byte(1); bk_str(mut b,"Shinobi"); bk_opt(mut b,"Hero female shinobi"); bk_opt(mut b,"Animator"); bk_opt(mut b,"animator")
+    b.push_u32_le(1); bk_str(mut b,"joint-card"); bk_str(mut b,"Joint"); b.push_byte(1)
+    b.push_u32_le(1); b.push_byte(5); bk_str(mut b,"joint-name"); bk_str(mut b,"Name"); b.push_byte(4); bk_str(mut b,"Left wrist")
+    b
+}
+
+test "BKU1 0x88 decodes all eleven controls, toolbar, drawer and inspector in contract order" {
+    let body = studio_panel_body()
+    let r = reply_fixture(136,body.view_of())
+    assert r.inspect() == 1
+    let p = r.page
+    assert p.is_studio() && p.sections.len() == 1 && p.controls.len() == 13
+    let kinds = ["slider","toggle","select","color","button","readonly","segmented","number","vec2","badge","clip_row"]
+    for i in 0..11u64 { assert p.controls[i].kind == kinds[i] }
+    let seg = p.controls[6]
+    assert seg.param == "mode" && seg.options.len() == 2 && seg.options[0].shortcut == "W" && seg.options[1].shortcut == ""
+    assert seg.extra_input.member("side").text() == "left" && seg.value.text() == "pull"
+    assert p.controls[7].unit == "m" && number_value(p.controls[7].value) == 0.5 && p.controls[7].step == 0.25
+    let pair = p.controls[8]
+    assert pair.param_x == "x" && pair.param_y == "z" && pair.axis_y == "Z" && pair.vec2_val.len() == 2
+    assert pair.vec2_val[1] < -0.19 && pair.low == -1.0
+    assert p.controls[9].badge_text == "Agent" && p.controls[9].badge_tone == "agent"
+    assert p.controls[10].op == "clip_select" && !p.controls[10].selected && p.controls[10].extra_input == WireValue.Object { keys:[],items:[] }
+    assert p.toolbar.len() == 2 && p.toolbar[0].active && p.toolbar[0].shortcut == "W" && p.toolbar[0].group == 1
+    assert p.toolbar[0].input.member("mode").text() == "pull" && p.toolbar[1].icon == "camera" && p.toolbar[1].tone == "ghost"
+    assert p.has_drawer && p.drawer.tab == "clips" && p.drawer.tab_op == "set_drawer_tab" && p.drawer.tabs.len() == 2
+    let g = p.drawer.groups[0]
+    assert g.title == "Hero female shinobi" && g.action_label == "+ New" && g.action_input.member("actor").text() == "Shinobi"
+    assert g.start == 11 && g.end == 12
+    let row = p.controls[11]
+    assert row.kind == "clip_row" && row.selected && row.looping && row.tag == "Quinn" && row.duplicate_op == "clip_duplicate"
+    assert row.delete_op == "clip_delete" && row.rename_op == "" && row.extra_input.member("clip").text() == "walk"
+    assert p.has_inspector && p.inspector.badge == "Animator" && p.inspector.badge_tone == "animator"
+    assert p.inspector.sections.len() == 1 && p.inspector.sections[0].start == 12 && p.controls[12].value.text() == "Left wrist"
+    let tab = PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["set","set_mode","clip_select","set_drawer_tab","clip_new","clip_duplicate","clip_delete"] }
+    assert declared_panel(tab,p)
+    let _ = try tab.actions.pop()
+    assert !declared_panel(tab,p)
+    for i in 0..body.len() {
+        let cut = reply_fixture(136,body.view_of()[0..i])
+        assert cut.inspect() == -1
+    }
+    // A badge tone outside the closed set, a twelfth tag or a duplicate id is invalid.
+    let tone = studio_panel_body()
+    let at = 0u64
+    let raw = tone.view_of()
+    for i in 0..raw.len-5 { if raw[i] == 97 && raw[i+1] == 103 && raw[i+2] == 101 && raw[i+3] == 110 && raw[i+4] == 116 { at = i } }
+    tone.put_u32_le(at,1852139362u32)
+    let wrong = reply_fixture(136,tone.view_of())
+    assert wrong.inspect() == -1
+    let tag = std.bytes.Bytes.new()
+    tag.push_u32_le(1); bk_str(mut tag,"s"); bk_str(mut tag,"S"); tag.push_byte(0); tag.push_u32_le(1); tag.push_byte(11)
+    bk_str(mut tag,"x"); bk_str(mut tag,"X"); tag.push_u32_le(0); tag.push_byte(0); tag.push_byte(0)
+    let eleven = reply_fixture(136,tag.view_of())
+    assert eleven.inspect() == -1
+    let plain = std.bytes.Bytes.new()
+    plain.push_u32_le(0); plain.push_u32_le(0); plain.push_byte(0); plain.push_byte(0)
+    let empty = reply_fixture(136,plain.view_of())
+    assert empty.inspect() == 1 && !empty.page.is_studio()
+}
+
+fn overlay_body(color: u32, radius: f32, gizmo: u8, twin: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1); b.push_byte(1)
+    b.push_u32_le(1)
+    for v in [0.0f32,0.0,0.9,0.0,0.0,1.15] { bk_f32(mut b,v) }
+    b.push_u32_le(0x94a3b8); bk_f32(mut b,1.5)
+    b.push_u32_le(2)
+    for i in 0..2u64 {
+        bk_str(mut b,if i == 0 || twin { "l_wrist" } else { "pelvis" }); bk_str(mut b,if i == 0 { "Left wrist" } else { "Pelvis" })
+        for v in [0.24f32,-0.18,1.28,0.0,0.0,0.0,1.0] { bk_f32(mut b,v) }
+        b.push_u32_le(if i == 0 { color } else { 0xf5c542 }); bk_f32(mut b,if i == 0 { radius } else { 9.0 })
+        b.push_byte(if i == 1 { 1 } else { 0 }); b.push_byte(if i == 0 { 1 } else { 0 }); b.push_byte(if i == 0 { gizmo } else { 0 })
+    }
+    b
+}
+
+test "BKU1 0x8c overlay keeps Blender coordinates and enforces colors, radii, gizmos and unique handles" {
+    let r = reply_fixture(140,overlay_body(0x3b82f6,7.0,1,false).view_of())
+    assert r.inspect() == 1
+    let o = r.overlay
+    assert o.show_joints && o.studio_floor && o.bones.len() == 1 && o.bones[0].b[2] == 1.15f32 && o.bones[0].color == 0x94a3b8
+    assert o.handles.len() == 2 && o.handles[0].id == "l_wrist" && o.handles[0].pos[1] == -0.18f32 && o.handles[0].rot[3] == 1.0f32
+    assert o.handles[0].selected && o.handles[0].gizmo == GIZMO_TRANSLATE && o.handles[1].pinned && o.handles[1].label == "Pelvis"
+    for bad in [overlay_body(0x1000000,7.0,1,false),overlay_body(0x3b82f6,40.0,1,false),overlay_body(0x3b82f6,1.0,1,false),
+        overlay_body(0x3b82f6,7.0,3,false),overlay_body(0x3b82f6,7.0,1,true)] {
+        let broken = reply_fixture(140,bad.view_of())
+        assert broken.inspect() == -1
+    }
+    let body = overlay_body(0xef4444,7.0,2,false)
+    for i in 0..body.len() {
+        let cut = reply_fixture(140,body.view_of()[0..i])
+        assert cut.inspect() == -1
+    }
+}
+
+test "BKU1 0x8d keys keep authorship and ease; 0x8e reports a failed edit" {
+    let b = std.bytes.Bytes.new()
+    bk_str(mut b,"walk")
+    b.push_u32_le(1)
+    bk_str(mut b,"Shinobi"); bk_str(mut b,"walk"); b.push_u32_le(48); bk_f32(mut b,24.0); b.push_byte(1)
+    b.push_u32_le(2)
+    b.push_u32_le(1); b.push_byte(0); b.push_byte(0); b.push_byte(3)
+    b.push_u32_le(4294967295u32); b.push_byte(1); b.push_byte(1); b.push_byte(2)
+    b.push_u32_le(3); for v in [0.0f32,0.5,1.0] { bk_f32(mut b,v) }
+    let r = reply_fixture(141,b.view_of())
+    assert r.inspect() == 1
+    let t = r.timeline
+    assert t.loaded && !t.reload && t.active_clip == "walk" && t.tracks.len() == 1
+    let k = t.tracks[0]
+    assert k.actor == "Shinobi" && k.length == 48 && k.fps == 24.0 && k.looping && k.sparkline.len() == 3
+    assert k.keys[0].frame == 1 && k.keys[0].author == 0 && k.keys[0].ease_out == 3
+    assert k.keys[1].frame == -1 && k.keys[1].author == 1 && k.keys[1].ease_in == 1 && ease_name(k.keys[1].ease_out) == "Step"
+    for i in 0..b.len() {
+        let cut = reply_fixture(141,b.view_of()[0..i])
+        assert cut.inspect() == -1
+    }
+    let author = std.bytes.Bytes.new()
+    author.push_bytes(b.view_of())
+    author.put_u32_le(48,2)
+    let wrong = reply_fixture(141,author.view_of())
+    assert wrong.inspect() == -1
+    let done = std.bytes.Bytes.new()
+    done.push_byte(1); done.push_u64_le(9); done.push_byte(0)
+    let ok = reply_fixture(142,done.view_of())
+    assert ok.inspect() == 1 && ok.op == 142 && ok.revision == 9
+    done.put_u32_le(0,0)
+    let failed = reply_fixture(142,done.view_of())
+    assert failed.inspect() == -1 && failed.error == "Keyframe edit failed"
+}
+
+test "studio scheduling: drag moves coalesce at 50 Hz, phases never merge and writes refresh panel, overlay and keys" {
+    let vp = SceneView { session:"x" }
+    let list = next_extension(mut vp.ext,0)
+    let meta = Rpc { tabs:[PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
+    extension_reply(mut vp,list,mut meta,"")
+    panel_target(mut vp.ext,"h","")
+    assert vp.ext.overlay_op == "overlay_state" && vp.ext.keys_reload
+    let panel = next_extension(mut vp.ext,1)
+    let overlay = next_extension(mut vp.ext,2)
+    let keys = next_extension(mut vp.ext,3)
+    assert panel.cmd == "ext.panel" && overlay.cmd == "ext.overlay" && keys.cmd == "anim.keys.list" && keys.id == "h"
+    assert next_extension(mut vp.ext,4).cmd == ""
+    vp.ext.grab.active = true
+    for phase in ["start","move","move","move","end"] {
+        let input = with_member(with_member(.Object { keys:[],items:[] },"id",.Str { value:"l_wrist" }),"phase",.Str { value:phase.clone() })
+        drag_query(mut vp.ext,"drag_handle",input)
+    }
+    assert vp.ext.queue.len() == 3 && vp.ext.queue[1].input.member("phase").text() == "move"
+    let start = next_extension(mut vp.ext,100000000)
+    assert start.input.member("phase").text() == "start"
+    assert next_extension(mut vp.ext,100000001).cmd == ""
+    let step = next_extension(mut vp.ext,120000001)
+    assert step.input.member("phase").text() == "move"
+    extension_reply(mut vp,step,mut meta,"")
+    assert vp.ext.reload && vp.ext.overlay_reload && vp.ext.keys_reload
+    // The drag owns the overlay: replies wait until it ends.
+    let late = Rpc { overlay:OverlayPage { handles:[OverlayHandle { id:"stale",label:"Stale" }] } }
+    extension_reply(mut vp,Query { cmd:"ext.overlay",id:"h" },mut late,"")
+    assert vp.ext.overlay.handles.len() == 0
+    let _ = next_extension(mut vp.ext,140000002)
+    vp.ext.grab.active = false
+    assert next_extension(mut vp.ext,200000000).cmd == "ext.panel"
+}

@@ -136,7 +136,17 @@ pub const MAX_ROWS: u64 = 24
 const TREE_WINDOW: u64 = 128
 
 pub fn node_budget(p: Project) -> u64 {
-    3712 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + TREE_WINDOW * 12
+    // The Studio HUD, its timeline and the reference card reserve a fixed share.
+    3712 + 6144 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + TREE_WINDOW * 12
+}
+
+/// What one frame of a validated extension page can add on top of `node_budget`.
+pub fn studio_budget(e: Extensions) -> u64 {
+    let page = e.page
+    let options = 0u64
+    for c in page.controls { options += c.options.len() }
+    1024 + page.sections.len()*8 + page.controls.len()*24 + options*9 + page.toolbar.len()*12 +
+        page.drawer.groups.len()*12 + page.drawer.tabs.len()*9 + e.tabs.len()*9
 }
 
 pub fn workspace(s: Studio, mut v: ui.View<Msg>) {
@@ -177,7 +187,10 @@ pub fn workspace(s: Studio, mut v: ui.View<Msg>) {
         if live_view(s) {
             v.key(.Char { ch: 48 }, ui.Mods {}, .View { action: "reset" })
             v.key(.Char { ch: 97 }, ui.Mods {}, .View { action: "all" })
-            v.key(.Char { ch: 102 }, ui.Mods {}, .View { action: "frame" })
+            if studio_mode(s) {
+                // Pull, Rotate, Balance, Joints, Pin and Frame: whatever the page binds to them.
+                for ch in [119u64,101,98,104,112,102] { v.key(.Char { ch:ch.to_u32() }, ui.Mods {}, .Anim { action:"key",i:ch,choice:0 }) }
+            } else { v.key(.Char { ch: 102 }, ui.Mods {}, .View { action: "frame" }) }
             v.key(.Char { ch: 99 }, ui.Mods {}, .View { action: "gate" })
             v.key(.Char { ch: 108 }, ui.Mods {}, .View { action: "lasso" })
         } else { v.key(.Char { ch: 48 }, ui.Mods {}, .Fit) }
@@ -204,9 +217,10 @@ pub fn workspace(s: Studio, mut v: ui.View<Msg>) {
         switcher(s,mut v)
         vrule(mut v,k,"left-edge",BASE)
     }
+    let studio = studio_mode(s)
     let main = open_col(mut v, "viewer", .Fill, .Fill, 0.0)
     if live_view(s) {
-        scene_canvas(s,mut v,width-SIDE-k.hair,height-HEADER-k.hair)
+        scene_canvas(s,mut v,viewer_width(s,width),viewer_height(s,height))
     } else if s.scene {
         stage_view(if s.ab { s.surface_b } else { s.surface },monitor_value(s),width-SIDE-k.hair,height-HEADER-k.hair,k,mut v)
     } else {
@@ -220,12 +234,16 @@ pub fn workspace(s: Studio, mut v: ui.View<Msg>) {
         transport(s, mut v)
     }
     v.end(move main)
-    if s.desk.panel != WORKSPACES {
+    if s.desk.panel != WORKSPACES && !studio {
         vrule(mut v,k,"side",BASE)
         if s.desk.panel == DIRECTOR { director_chat(s,mut v) }
         else { inspector(s,mut v) }
     }
     v.end(move middle)
+    if studio_timeline(s) {
+        rule(mut v, k, "studio-edge", BASE)
+        studio_timeline_bar(s, mut v, width)
+    }
     if !s.scene {
         rule(mut v, k, "foot", BASE)
         timeline(s, mut v, width)

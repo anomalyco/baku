@@ -187,6 +187,13 @@ fn glyph_paint(g: Glyph, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
             c.line(gp(g,c,0.66,0.64),gp(g,c,0.88,0.86),st)
             c.arc(gp(g,c,0.66,0.64),s*0.07,0.0,6.2832,st)
         }
+        // A loop: two arcs chasing each other, each with a barb.
+        26 => {
+            c.arc(gp(g,c,0.5,0.5),s*0.32,3.6,5.9,st)
+            c.arc(gp(g,c,0.5,0.5),s*0.32,0.46,2.75,st)
+            c.line(gp(g,c,0.8,0.36),gp(g,c,0.88,0.2),st); c.line(gp(g,c,0.8,0.36),gp(g,c,0.64,0.3),st)
+            c.line(gp(g,c,0.2,0.64),gp(g,c,0.12,0.8),st); c.line(gp(g,c,0.2,0.64),gp(g,c,0.36,0.7),st)
+        }
         _ => { c.arc(gp(g, c, 0.5, 0.5), s * 0.16, 0.0, 6.2832, stroke(g, s * 0.32)) }
     }
     c
@@ -198,7 +205,7 @@ fn shape_of(symbol: str) -> u8 {
         "backward.end.fill" => 5, "forward.end.fill" => 6, "flag.fill" | "flag" => 7, "checkmark" | "checkmark.circle" | "checkmark.seal" => 8
         "xmark" | "xmark.circle" => 9, "exclamationmark.triangle" | "exclamationmark.triangle.fill" => 10
         "plus" => 11, "minus" => 12, "cpu" => 13, "waveform" => 14, "cube" => 15, "video" => 16, "sun.max" => 17
-        "hammer" | "hammer.fill" => 18, "stop.fill" => 19, "doc.on.doc" => 20, "triangle" => 21, "rig" => 22, "axes" => 23, "folder" => 24, "lasso" => 25, _ => 0
+        "hammer" | "hammer.fill" => 18, "stop.fill" => 19, "doc.on.doc" => 20, "triangle" => 21, "rig" => 22, "axes" => 23, "folder" => 24, "lasso" => 25, "repeat" => 26, _ => 0
     }
 }
 

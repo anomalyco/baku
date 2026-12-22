@@ -1,0 +1,593 @@
+namespace baku
+
+// The viewport's 3D annotations: a studio floor, the rig's bones and joint
+// handles, and a translate or rotate gizmo on the selected handle. Every
+// position stays in Blender Z-up metres until `engine.project_world` turns
+// it into pane points; the drag math works on those projections, so it
+// follows any orbit, gate camera or pane size.
+pub const MAX_DRAWN_BONES: u64 = 240
+pub const MAX_DRAWN_HANDLES: u64 = 60
+const RING_STEPS: u64 = 24
+const GIZMO_PT: f32 = 64.0
+const PICK_PT: f32 = 6.0
+const SELECT_INK: u32 = 0xfacc15
+const PIN_INK: u32 = 0x18181b
+const AXIS_INK: [u32;3] = [0xef4444u32,0x22c55e,0x3b82f6]
+
+// A handle drag: which handle, which gizmo part (0 the dot itself, pulled in
+// the camera-facing plane; 1..3 an axis; 4..6 the plane normal to an axis;
+// 7..9 a rotation ring), the pointer where it began and the handle's pose
+// at that moment. `armed` waits for the pointer to travel before a drag
+// reaches the extension, so a click only selects.
+struct HandleGrab {
+    active: bool = false, armed: bool = false, handle: u64 = NONE, part: u64 = 0, moved: bool = false
+    x: f32 = 0.0, y: f32 = 0.0
+    pos: [f32;3] = [0.0f32;3], rot: [f32;4] = [0.0f32,0.0,0.0,1.0]
+    hover: u64 = 0, hover_handle: u64 = NONE
+}
+
+fn axis_unit(k: u64) -> [f32;3] {
+    if k == 0 { [1.0f32,0.0,0.0] } else if k == 1 { [0.0f32,1.0,0.0] } else { [0.0f32,0.0,1.0] }
+}
+
+fn studio_project(s: Studio, w: f32, h: f32, p: [f32;3]) -> Vec<f32> {
+    engine.project_world(s.vp.packet,s.vp.rig,w,h,p[0],p[1],p[2])
+}
+
+fn offset(p: [f32;3], k: u64, d: f32) -> [f32;3] {
+    let q = p
+    q[k] = q[k]+d
+    q
+}
+
+fn selected_handle(s: Studio) -> u64 {
+    let o = s.vp.ext.overlay
+    let n = std.num.min(o.handles.len(),MAX_DRAWN_HANDLES)
+    for i in 0..n { if s.object == "handle:${o.handles[i].id}" { return i } }
+    for i in 0..n { if o.handles[i].selected { return i } }
+    NONE
+}
+
+// The gizmo as drawn and as hit: its origin, the three axis tips at about
+// GIZMO_PT points, the depth of each tip and each ring's polyline.
+struct GizmoShape {
+    valid: bool = false, kind: u8 = 0, length: f32 = 1.0
+    ox: f32 = 0.0, oy: f32 = 0.0, depth: f32 = 0.0
+    tips: [f32;9] = [0.0f32;9], tip_ok: [bool;3] = [false;3]
+    rings: [f32;150] = [0.0f32;150], ring_ok: [bool;75] = [false;75]
+}
+
+fn gizmo_shape(s: Studio, w: f32, h: f32, i: u64) -> GizmoShape {
+    if i >= s.vp.ext.overlay.handles.len() { return GizmoShape {} }
+    let handle = s.vp.ext.overlay.handles[i]
+    gizmo_at(s,w,h,handle.pos,handle.gizmo)
+}
+
+fn gizmo_at(s: Studio, w: f32, h: f32, pos: [f32;3], kind: u8) -> GizmoShape {
+    let g = GizmoShape {}
+    if kind == GIZMO_NONE || kind > GIZMO_ROTATE { return g }
+    let o = studio_project(s,w,h,pos)
+    if o.len() != 3 { return g }
+    g.ox = o[0]; g.oy = o[1]; g.depth = o[2]; g.kind = kind
+    let ppm = 0.0f32
+    for k in 0..3u64 {
+        let t = studio_project(s,w,h,offset(pos,k,1.0))
+        if t.len() == 3 { ppm = std.f32.max(ppm,std.f32.sqrt((t[0]-o[0])*(t[0]-o[0])+(t[1]-o[1])*(t[1]-o[1]))) }
+    }
+    if ppm < 0.0001 { return g }
+    g.length = GIZMO_PT/ppm
+    for k in 0..3u64 {
+        let t = studio_project(s,w,h,offset(pos,k,g.length))
+        if t.len() == 3 { g.tips[3*k] = t[0]; g.tips[3*k+1] = t[1]; g.tips[3*k+2] = t[2]; g.tip_ok[k] = true }
+    }
+    if g.kind == GIZMO_ROTATE {
+        let radius = g.length*0.85
+        for k in 0..3u64 {
+            let u = (k+1)%3
+            let v = (k+2)%3
+            for j in 0..RING_STEPS+1 {
+                let a = j.to_f32()*6.2831853/RING_STEPS.to_f32()
+                let p = offset(offset(pos,u,radius*std.f32.cos(a)),v,radius*std.f32.sin(a))
+                let t = studio_project(s,w,h,p)
+                let at = k*(RING_STEPS+1)+j
+                if t.len() == 3 { g.rings[2*at] = t[0]; g.rings[2*at+1] = t[1]; g.ring_ok[at] = true }
+            }
+        }
+    }
+    g.valid = true
+    g
+}
+
+fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx-ax
+    let dy = by-ay
+    let n = dx*dx+dy*dy
+    let t = if n < 0.0001 { 0.0f32 } else { std.num.clamp(((px-ax)*dx+(py-ay)*dy)/n,0.0f32,1.0f32) }
+    let ex = ax+t*dx-px
+    let ey = ay+t*dy-py
+    std.f32.sqrt(ex*ex+ey*ey)
+}
+
+// Plane squares sit between 22% and 42% of the two in-plane axes.
+fn plane_corner(g: GizmoShape, u: u64, v: u64, a: f32, b: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(g.ox+a*(g.tips[3*u]-g.ox)+b*(g.tips[3*v]-g.ox),g.oy+a*(g.tips[3*u+1]-g.oy)+b*(g.tips[3*v+1]-g.oy))
+}
+
+fn gizmo_part(g: GizmoShape, x: f32, y: f32) -> u64 {
+    if !g.valid { return 0 }
+    let best = 0u64
+    let nearest = PICK_PT
+    if g.kind == GIZMO_TRANSLATE {
+        for k in 0..3u64 {
+            let u = (k+1)%3
+            let v = (k+2)%3
+            if !g.tip_ok[u] || !g.tip_ok[v] { continue }
+            // Solve the pointer in the plane's two screen axes.
+            let ax = g.tips[3*u]-g.ox
+            let ay = g.tips[3*u+1]-g.oy
+            let bx = g.tips[3*v]-g.ox
+            let by = g.tips[3*v+1]-g.oy
+            let det = ax*by-ay*bx
+            if std.f32.abs(det) < 1.0 { continue }
+            let a = ((x-g.ox)*by-(y-g.oy)*bx)/det
+            let b = (ax*(y-g.oy)-ay*(x-g.ox))/det
+            if a >= 0.2 && a <= 0.44 && b >= 0.2 && b <= 0.44 { return 4+k }
+        }
+        for k in 0..3u64 {
+            if !g.tip_ok[k] { continue }
+            let d = segment_distance(x,y,g.ox,g.oy,g.tips[3*k],g.tips[3*k+1])
+            if d < nearest { nearest = d; best = 1+k }
+        }
+    } else if g.kind == GIZMO_ROTATE {
+        for k in 0..3u64 {
+            for j in 0..RING_STEPS {
+                let a = k*(RING_STEPS+1)+j
+                if !g.ring_ok[a] || !g.ring_ok[a+1] { continue }
+                let d = segment_distance(x,y,g.rings[2*a],g.rings[2*a+1],g.rings[2*a+2],g.rings[2*a+3])
+                if d < nearest { nearest = d; best = 7+k }
+            }
+        }
+    }
+    best
+}
+
+fn handle_at(s: Studio, w: f32, h: f32, x: f32, y: f32) -> u64 {
+    let o = s.vp.ext.overlay
+    if !o.show_joints { return NONE }
+    let best = NONE
+    let depth = 2.0f32
+    for i in 0..std.num.min(o.handles.len(),MAX_DRAWN_HANDLES) {
+        let p = studio_project(s,w,h,o.handles[i].pos)
+        if p.len() != 3 { continue }
+        let dx = p[0]-x
+        let dy = p[1]-y
+        let r = o.handles[i].radius+4.0
+        if dx*dx+dy*dy <= r*r && p[2] < depth { depth = p[2]; best = i }
+    }
+    best
+}
+
+fn quat_mul(a: [f32;4], b: [f32;4]) -> [f32;4] {
+    [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+     a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+     a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+     a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let t = a
+    while t > 3.1415927 { t -= 6.2831853 }
+    while t < -3.1415927 { t += 6.2831853 }
+    t
+}
+
+// The pose a drag reached: pointer travel projected onto the grabbed axis,
+// plane or ring. A dot moves in whichever world plane faces the camera most.
+fn drag_pose(s: Studio, w: f32, h: f32, x: f32, y: f32) -> (bool,[f32;3],[f32;4]) {
+    let grab = s.vp.ext.grab
+    let pos = grab.pos
+    let rot = grab.rot
+    if grab.handle >= s.vp.ext.overlay.handles.len() { return (false,pos,rot) }
+    // Measure from where the drag began; a dot without a gizmo still has axes.
+    let kind = s.vp.ext.overlay.handles[grab.handle].gizmo
+    let g = gizmo_at(s,w,h,grab.pos,if kind == GIZMO_NONE { GIZMO_TRANSLATE } else { kind })
+    if !g.valid { return (false,pos,rot) }
+    let dx = x-grab.x
+    let dy = y-grab.y
+    let part = grab.part
+    if part >= 1 && part <= 3 {
+        let k = part-1
+        let ax = g.tips[3*k]-g.ox
+        let ay = g.tips[3*k+1]-g.oy
+        let n = ax*ax+ay*ay
+        if !g.tip_ok[k] || n < 4.0 { return (false,pos,rot) }
+        pos[k] = pos[k]+(dx*ax+dy*ay)/n*g.length
+        return (true,pos,rot)
+    }
+    if part >= 7 && part <= 9 {
+        let k = part-7
+        let a0 = std.f32.atan2(grab.y-g.oy,grab.x-g.ox)
+        let a1 = std.f32.atan2(y-g.oy,x-g.ox)
+        let toward = g.tip_ok[k] && g.tips[3*k+2] < g.depth
+        let angle = if toward { -wrap_angle(a1-a0) } else { wrap_angle(a1-a0) }
+        let e = axis_unit(k)
+        let half = angle*0.5
+        let q = [e[0]*std.f32.sin(half),e[1]*std.f32.sin(half),e[2]*std.f32.sin(half),std.f32.cos(half)]
+        return (true,pos,quat_mul(q,rot))
+    }
+    let normal = if part >= 4 && part <= 6 { part-4 } else { 3u64 }
+    let best = 0.0f32
+    for k in 0..3u64 {
+        let u = (k+1)%3
+        let v = (k+2)%3
+        if !g.tip_ok[u] || !g.tip_ok[v] { continue }
+        let det = std.f32.abs((g.tips[3*u]-g.ox)*(g.tips[3*v+1]-g.oy)-(g.tips[3*u+1]-g.oy)*(g.tips[3*v]-g.ox))
+        if normal == 3 && det > best { best = det; normal = k + 10 }
+    }
+    if normal >= 10 { normal -= 10 }
+    if normal > 2 { return (false,pos,rot) }
+    let u = (normal+1)%3
+    let v = (normal+2)%3
+    let ax = g.tips[3*u]-g.ox
+    let ay = g.tips[3*u+1]-g.oy
+    let bx = g.tips[3*v]-g.ox
+    let by = g.tips[3*v+1]-g.oy
+    let det = ax*by-ay*bx
+    if std.f32.abs(det) < 1.0 { return (false,pos,rot) }
+    pos[u] = pos[u]+(dx*by-dy*bx)/det*g.length
+    pos[v] = pos[v]+(ax*dy-ay*dx)/det*g.length
+    (true,pos,rot)
+}
+
+fn float_list(values: [f32]) -> WireValue {
+    let items: Vec<WireValue> = []
+    for x in values { items.push(.Number { value:x.to_f64() }) }
+    .List { items }
+}
+
+fn grab_mode(part: u64) -> str { if part == 0 { "pull" } else if part >= 7 { "rotate" } else { "translate" } }
+
+fn send_drag(mut e: Extensions, phase: str) {
+    let tab_drag = studio_drag_op(e)
+    if tab_drag == "" || e.grab.handle >= e.overlay.handles.len() { return }
+    let h = e.overlay.handles[e.grab.handle]
+    let input = WireValue.Object { keys:["id","mode","phase","pos","rot"],items:[.Str { value:h.id.clone() },
+        .Str { value:grab_mode(e.grab.part) },.Str { value:phase.clone() },float_list(h.pos),float_list(h.rot)] }
+    drag_query(mut e,tab_drag,input)
+}
+
+fn studio_drag_op(e: Extensions) -> str {
+    for tab in e.tabs { if tab.id == e.id { return tab.drag_op.clone() } }
+    ""
+}
+
+fn studio_select_op(e: Extensions) -> str {
+    for tab in e.tabs { if tab.id == e.id { return tab.select_op.clone() } }
+    ""
+}
+
+fn pick_handle(mut s: Studio, i: u64) {
+    let n = s.vp.ext.overlay.handles.len()
+    if i >= n { return }
+    let id = s.vp.ext.overlay.handles[i].id.clone()
+    for j in 0..n { s.vp.ext.overlay.handles[j].selected = j == i }
+    choose_object(mut s,"handle:$id")
+    let op = studio_select_op(s.vp.ext)
+    if op != "" && !s.vp.read_only { let _ = ext_invoke(mut s.vp.ext,op,.Object { keys:["id"],items:[.Str { value:id }] }) }
+}
+
+// Pointer routing over the pane, after the HUD buttons and before the
+// camera: the selected handle's gizmo, then any joint dot.
+fn overlay_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h: f32, hud: bool) -> bool {
+    if !studio_mode(s) || s.vp.offline { return false }
+    match input {
+        .Down { x,y } => {
+            if hud || x < left || y < top || x >= left+w || y >= top+h { return false }
+            let px = x-left
+            let py = y-top
+            let chosen = selected_handle(s)
+            let part = if chosen == NONE { 0u64 } else { gizmo_part(gizmo_shape(s,w,h,chosen),px,py) }
+            let target = if part > 0 { chosen } else { handle_at(s,w,h,px,py) }
+            if target == NONE { return false }
+            if part == 0 && target != chosen { pick_handle(mut s,target) }
+            let handle = s.vp.ext.overlay.handles[target]
+            s.vp.ext.grab = HandleGrab { armed:!s.vp.read_only, handle:target, part, x:px, y:py, pos:handle.pos, rot:handle.rot,
+                hover:part, hover_handle:target }
+            s.vp.held = false
+            return true
+        }
+        .Move { x,y } => {
+            let px = x-left
+            let py = y-top
+            if s.vp.held || s.vp.time.dragging || s.vp.ref_video.dragging { return false }
+            if !s.vp.ext.grab.armed {
+                let chosen = selected_handle(s)
+                let part = if hud || chosen == NONE { 0u64 } else { gizmo_part(gizmo_shape(s,w,h,chosen),px,py) }
+                let over = if hud || part > 0 { NONE } else { handle_at(s,w,h,px,py) }
+                if part == s.vp.ext.grab.hover && over == s.vp.ext.grab.hover_handle { return false }
+                s.vp.ext.grab.hover = part
+                s.vp.ext.grab.hover_handle = over
+                return true
+            }
+            let dx = px-s.vp.ext.grab.x
+            let dy = py-s.vp.ext.grab.y
+            if !s.vp.ext.grab.active && dx*dx+dy*dy < 9.0 { return true }
+            let (ok,pos,rot) = drag_pose(s,w,h,px,py)
+            if !ok { return true }
+            let i = s.vp.ext.grab.handle
+            if !s.vp.ext.grab.active {
+                s.vp.ext.grab.active = true
+                send_drag(mut s.vp.ext,"start")
+            }
+            s.vp.ext.overlay.handles[i].pos = pos
+            s.vp.ext.overlay.handles[i].rot = rot
+            s.vp.ext.grab.moved = true
+            send_drag(mut s.vp.ext,"move")
+            return true
+        }
+        .Up { .. } | .Cancel => {
+            if !s.vp.ext.grab.armed { return false }
+            if s.vp.ext.grab.active { send_drag(mut s.vp.ext,"end") }
+            s.vp.ext.grab.active = false
+            s.vp.ext.grab.armed = false
+            refresh_studio(mut s.vp.ext)
+            return true
+        }
+        _ => ()
+    }
+    false
+}
+
+// Painters. Each canvas holds at most 256 strokes and 128 triangles, so the
+// floor, the bones, the joints and the gizmo each own one.
+struct FloorInk {
+    lines: u64 = 0, seg: [f32;640] = [0.0f32;640], major: [bool;160] = [false;160]
+    shadow: bool = false, sx: f32 = 0.0, sy: f32 = 0.0, ring: [f32;48] = [0.0f32;48]
+    triad: [f32;6] = [0.0f32;6], h: f32 = 0.0
+}
+
+fn paint_floor(f: FloorInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..f.lines {
+        let ink = if f.major[i] { ui.Color.srgb(203,213,225,0.34) } else { ui.Color.srgb(148,163,184,0.16) }
+        c.line(ui.canvas.Pt.new(f.seg[4*i],f.seg[4*i+1]),ui.canvas.Pt.new(f.seg[4*i+2],f.seg[4*i+3]),
+            ui.canvas.StrokeStyle { width:if f.major[i] { 1.2 } else { 0.8 },ink })
+    }
+    if f.shadow {
+        let core = ui.Color.srgb(0,0,0,0.42)
+        let rim = ui.Color.srgb(0,0,0,0.0)
+        let centre = ui.canvas.Pt.new(f.sx,f.sy)
+        for j in 0..24u64 {
+            let k = (j+1)%24
+            c.tri(centre,ui.canvas.Pt.new(f.ring[2*j],f.ring[2*j+1]),ui.canvas.Pt.new(f.ring[2*k],f.ring[2*k+1]),core,rim,rim,0u32)
+        }
+    }
+    // The world axis triad, X red, Y green and Z blue, in the lower left.
+    let o = ui.canvas.Pt.new(30.0,f.h-30.0)
+    for k in 0..3u64 {
+        let tip = ui.canvas.Pt.new(o.x+f.triad[2*k]*20.0,o.y+f.triad[2*k+1]*20.0)
+        let ink = rgb(AXIS_INK[k])
+        c.line(o,tip,ui.canvas.StrokeStyle { width:2.0,ink,caps:ui.CAP_ROUND })
+        let lx = o.x+f.triad[2*k]*29.0
+        let ly = o.y+f.triad[2*k+1]*29.0
+        let st = ui.canvas.StrokeStyle { width:1.3,ink,caps:ui.CAP_ROUND }
+        if k == 0 {
+            c.line(ui.canvas.Pt.new(lx-2.5,ly-3.0),ui.canvas.Pt.new(lx+2.5,ly+3.0),st)
+            c.line(ui.canvas.Pt.new(lx+2.5,ly-3.0),ui.canvas.Pt.new(lx-2.5,ly+3.0),st)
+        } else if k == 1 {
+            c.line(ui.canvas.Pt.new(lx-2.5,ly-3.0),ui.canvas.Pt.new(lx,ly),st)
+            c.line(ui.canvas.Pt.new(lx+2.5,ly-3.0),ui.canvas.Pt.new(lx,ly),st)
+            c.line(ui.canvas.Pt.new(lx,ly),ui.canvas.Pt.new(lx,ly+3.0),st)
+        } else {
+            c.line(ui.canvas.Pt.new(lx-2.5,ly-3.0),ui.canvas.Pt.new(lx+2.5,ly-3.0),st)
+            c.line(ui.canvas.Pt.new(lx+2.5,ly-3.0),ui.canvas.Pt.new(lx-2.5,ly+3.0),st)
+            c.line(ui.canvas.Pt.new(lx-2.5,ly+3.0),ui.canvas.Pt.new(lx+2.5,ly+3.0),st)
+        }
+    }
+    c
+}
+
+fn floor_ink(s: Studio, w: f32, h: f32) -> FloorInk {
+    let f = FloorInk { h }
+    // -4 m..+4 m every half metre, each line in four pieces so a line that
+    // passes behind the eye loses only its hidden part.
+    for axis in 0..2u64 {
+        for i in 0..17u64 {
+            let at = -4.0+0.5*i.to_f32()
+            for piece in 0..4u64 {
+                let a0 = -4.0+2.0*piece.to_f32()
+                let p0 = if axis == 0 { [at,a0,0.0f32] } else { [a0,at,0.0f32] }
+                let p1 = if axis == 0 { [at,a0+2.0,0.0f32] } else { [a0+2.0,at,0.0f32] }
+                let a = studio_project(s,w,h,p0)
+                let b = studio_project(s,w,h,p1)
+                if a.len() != 3 || b.len() != 3 || f.lines >= 160 { continue }
+                f.seg[4*f.lines] = a[0]; f.seg[4*f.lines+1] = a[1]; f.seg[4*f.lines+2] = b[0]; f.seg[4*f.lines+3] = b[1]
+                f.major[f.lines] = i == 8
+                f.lines += 1
+            }
+        }
+    }
+    let hs = s.vp.ext.overlay.handles
+    if hs.len() > 0 {
+        let cx = 0.0f32
+        let cy = 0.0f32
+        for handle in hs { cx += handle.pos[0]; cy += handle.pos[1] }
+        cx = cx/hs.len().to_f32()
+        cy = cy/hs.len().to_f32()
+        let centre = studio_project(s,w,h,[cx,cy,0.0f32])
+        f.shadow = centre.len() == 3
+        if f.shadow { f.sx = centre[0]; f.sy = centre[1] }
+        for j in 0..24u64 {
+            let a = j.to_f32()*6.2831853/24.0
+            let p = studio_project(s,w,h,[cx+0.42*std.f32.cos(a),cy+0.3*std.f32.sin(a),0.0f32])
+            if p.len() != 3 { f.shadow = false; break }
+            f.ring[2*j] = p[0]; f.ring[2*j+1] = p[1]
+        }
+    }
+    let r = s.vp.rig
+    let target = [r.x,-r.z,r.y]
+    let o = studio_project(s,w,h,target)
+    for k in 0..3u64 {
+        let t = studio_project(s,w,h,offset(target,k,0.05*std.f32.max(r.distance,0.01)))
+        if o.len() != 3 || t.len() != 3 { continue }
+        let dx = t[0]-o[0]
+        let dy = t[1]-o[1]
+        let n = std.f32.sqrt(dx*dx+dy*dy)
+        if n > 0.0001 { f.triad[2*k] = dx/n*std.num.min(1.0f32,n/4.0); f.triad[2*k+1] = dy/n*std.num.min(1.0f32,n/4.0) }
+    }
+    f
+}
+
+struct BoneInk { n: u64 = 0, seg: [f32;960] = [0.0f32;960], color: [u32;240] = [0u32;240] }
+
+fn paint_bones(b: BoneInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..b.n {
+        let color = b.color[i]
+        let ink = ui.Color.srgb(((color>>16)&255u32).to_u8(),((color>>8)&255u32).to_u8(),(color&255u32).to_u8(),0.78)
+        c.line(ui.canvas.Pt.new(b.seg[4*i],b.seg[4*i+1]),ui.canvas.Pt.new(b.seg[4*i+2],b.seg[4*i+3]),
+            ui.canvas.StrokeStyle { width:1.6,ink,caps:ui.CAP_ROUND })
+    }
+    c
+}
+
+fn bone_ink(s: Studio, w: f32, h: f32) -> BoneInk {
+    let b = BoneInk {}
+    for bone in s.vp.ext.overlay.bones {
+        if b.n >= MAX_DRAWN_BONES { break }
+        let p = studio_project(s,w,h,bone.a)
+        let q = studio_project(s,w,h,bone.b)
+        if p.len() != 3 || q.len() != 3 { continue }
+        b.seg[4*b.n] = p[0]; b.seg[4*b.n+1] = p[1]; b.seg[4*b.n+2] = q[0]; b.seg[4*b.n+3] = q[1]
+        b.color[b.n] = bone.color
+        b.n += 1
+    }
+    b
+}
+
+// flags: 1 pinned, 2 selected, 4 hovered. Drawn far to near.
+struct JointInk {
+    n: u64 = 0, x: [f32;60] = [0.0f32;60], y: [f32;60] = [0.0f32;60], r: [f32;60] = [0.0f32;60]
+    color: [u32;60] = [0u32;60], flags: [u8;60] = [0u8;60]
+}
+
+fn paint_joints(j: JointInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..j.n {
+        let p = ui.canvas.Pt.new(j.x[i],j.y[i])
+        let r = j.r[i]
+        if (j.flags[i] & 1u8) != 0 {
+            c.arc(p,r+3.8,0.0,6.2832,ui.canvas.StrokeStyle { width:3.2,ink:rgb(PIN_INK) })
+        }
+        c.arc(p,r*0.5,0.0,6.2832,ui.canvas.StrokeStyle { width:r,ink:rgb(j.color[i]) })
+        c.arc(p,r,0.0,6.2832,ui.canvas.StrokeStyle { width:1.1,ink:ui.Color.srgb(255,255,255,0.55) })
+        if (j.flags[i] & 6u8) != 0 {
+            let lit = (j.flags[i] & 2u8) != 0
+            c.arc(p,r+(if (j.flags[i] & 1u8) != 0 { 7.0f32 } else { 4.0f32 }),0.0,6.2832,
+                ui.canvas.StrokeStyle { width:if lit { 2.0 } else { 1.4 },ink:if lit { rgb(SELECT_INK) } else { ui.Color.srgb(255,255,255,0.7) } })
+        }
+    }
+    c
+}
+
+fn joint_ink(s: Studio, w: f32, h: f32) -> JointInk {
+    let j = JointInk {}
+    let o = s.vp.ext.overlay
+    let chosen = selected_handle(s)
+    let depth: Vec<f32> = []
+    let order: Vec<u64> = []
+    let points: Vec<f32> = []
+    for i in 0..std.num.min(o.handles.len(),MAX_DRAWN_HANDLES) {
+        let p = studio_project(s,w,h,o.handles[i].pos)
+        if p.len() != 3 { continue }
+        order.push(i)
+        depth.push(p[2])
+        points.push(p[0]); points.push(p[1])
+    }
+    let rank: Vec<u64> = []
+    for i in 0..order.len() { rank.push(i) }
+    rank.sort_unstable_by(|a,b| std.Ord.cmp(depth[b],depth[a]))
+    for r in rank {
+        let i = order[r]
+        let handle = o.handles[i]
+        j.x[j.n] = points[2*r]; j.y[j.n] = points[2*r+1]
+        j.r[j.n] = std.num.clamp(handle.radius,2.0f32,32.0f32)
+        j.color[j.n] = handle.color
+        j.flags[j.n] = (if handle.pinned { 1u8 } else { 0u8 }) | (if i == chosen { 2u8 } else { 0u8 }) |
+            (if i == s.vp.ext.grab.hover_handle { 4u8 } else { 0u8 })
+        j.n += 1
+    }
+    j
+}
+
+struct GizmoInk { g: GizmoShape = GizmoShape {}, hot: u64 = 0 }
+
+fn paint_gizmo(k: GizmoInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let g = k.g
+    if !g.valid { return c }
+    let o = ui.canvas.Pt.new(g.ox,g.oy)
+    if g.kind == GIZMO_TRANSLATE {
+        for n in 0..3u64 {
+            let u = (n+1)%3
+            let v = (n+2)%3
+            if !g.tip_ok[u] || !g.tip_ok[v] { continue }
+            let hot = k.hot == 4+n
+            let ink = if hot { rgb(SELECT_INK) } else { let a = AXIS_INK[n]; ui.Color.srgb(((a>>16)&255u32).to_u8(),((a>>8)&255u32).to_u8(),(a&255u32).to_u8(),0.32) }
+            let q0 = plane_corner(g,u,v,0.22,0.22)
+            let q1 = plane_corner(g,u,v,0.42,0.22)
+            let q2 = plane_corner(g,u,v,0.42,0.42)
+            let q3 = plane_corner(g,u,v,0.22,0.42)
+            c.tri_solid(q0,q1,q2,ink,0u32)
+            c.tri_solid(q0,q2,q3,ink,0u32)
+        }
+        for n in 0..3u64 {
+            if !g.tip_ok[n] { continue }
+            let tip = ui.canvas.Pt.new(g.tips[3*n],g.tips[3*n+1])
+            let ink = rgb(if k.hot == 1+n { SELECT_INK } else { AXIS_INK[n] })
+            c.line(o,tip,ui.canvas.StrokeStyle { width:if k.hot == 1+n { 3.2 } else { 2.4 },ink,caps:ui.CAP_ROUND })
+            let dx = tip.x-o.x
+            let dy = tip.y-o.y
+            let len = std.f32.sqrt(dx*dx+dy*dy)
+            if len < 2.0 { continue }
+            let ux = dx/len
+            let uy = dy/len
+            c.tri_solid(ui.canvas.Pt.new(tip.x+ux*10.0,tip.y+uy*10.0),ui.canvas.Pt.new(tip.x-uy*4.8,tip.y+ux*4.8),
+                ui.canvas.Pt.new(tip.x+uy*4.8,tip.y-ux*4.8),ink,0u32)
+        }
+        c.arc(o,3.0,0.0,6.2832,ui.canvas.StrokeStyle { width:6.0,ink:rgb(0xf4f4f5) })
+    } else if g.kind == GIZMO_ROTATE {
+        for n in 0..3u64 {
+            let ink = rgb(if k.hot == 7+n { SELECT_INK } else { AXIS_INK[n] })
+            let st = ui.canvas.StrokeStyle { width:if k.hot == 7+n { 3.2 } else { 2.0 },ink,caps:ui.CAP_ROUND }
+            for j in 0..RING_STEPS {
+                let a = n*(RING_STEPS+1)+j
+                if !g.ring_ok[a] || !g.ring_ok[a+1] { continue }
+                c.line(ui.canvas.Pt.new(g.rings[2*a],g.rings[2*a+1]),ui.canvas.Pt.new(g.rings[2*a+2],g.rings[2*a+3]),st)
+            }
+        }
+        c.arc(o,2.5,0.0,6.2832,ui.canvas.StrokeStyle { width:5.0,ink:rgb(0xf4f4f5) })
+    }
+    c
+}
+
+// The full-pane annotation layer between the picture and the HUD cards.
+fn overlay_layer(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let o = s.vp.ext.overlay
+    let size = ui.Size { w,h }
+    let layer = open_stack(mut v, "studio-overlay",.Fixed(w),.Fixed(h))
+    v.decorative()
+    if o.studio_floor || studio_mode(s) {
+        put_canvas(mut v,"floor",size,floor_ink(s,w,h),paint_floor)
+        v.decorative()
+    }
+    if o.show_joints {
+        put_canvas(mut v,"bones",size,bone_ink(s,w,h),paint_bones)
+        v.decorative()
+        put_canvas(mut v,"joints",size,joint_ink(s,w,h),paint_joints)
+        v.decorative()
+        let chosen = selected_handle(s)
+        if chosen != NONE {
+            let hot = if s.vp.ext.grab.armed { s.vp.ext.grab.part } else { s.vp.ext.grab.hover }
+            put_canvas(mut v,"gizmo",size,GizmoInk { g:gizmo_shape(s,w,h,chosen),hot },paint_gizmo)
+            v.decorative()
+        }
+    }
+    v.end(move layer)
+}

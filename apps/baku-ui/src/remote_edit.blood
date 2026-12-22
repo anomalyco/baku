@@ -103,7 +103,7 @@ fn EditStream.poll(mut stream: EditStream) -> Option<EditResult> needs { std.sys
         stream.raw = std.os.into_raw(move fd)
         match n {
             .Err(e) => {
-                if e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) { return .None }
+                if ((e.kind is .WouldBlock) || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))) { return .None }
                 return .Some(EditResult { call:q,code:"Offline" })
             }
             .Ok(size) => if size == 0 { return .Some(EditResult { call:q,code:"Offline" }) }

@@ -1,0 +1,71 @@
+namespace baku
+
+// The Studio's reference clip: decoded on the window thread one frame at a
+// time, frame-locked to the scene frame on screen. Frame N of the session
+// shows frame N - start of the clip; nothing plays on its own clock.
+const REF_VIDEO_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 5 }
+const REF_VIDEO_W: u32 = 480
+
+extern service RefVideoDecoder {
+    fn open(path: [u8], mut info: [u32]) -> u64 = "baku_ref_video_open"
+    fn frame(handle: u64, seconds: f64, mut out: [u8], w: u32, h: u32) -> i32 = "baku_ref_video_frame"
+    fn close(handle: u64) = "baku_ref_video_close"
+}
+
+struct RefVideo {
+    path: str = "", visible: bool = false, muted: bool = false, error: str = ""
+    handle: u64 = 0, opened: bool = false, w: u32 = 0, h: u32 = 0, fps: f64 = 24.0, frames: u64 = 0
+    shown: i64 = -2147483648, image: ui.ImageId = ui.ImageId.none(), pixels: Vec<u8> = []
+    // Where the card was dragged to, from its resting place.
+    dx: f32 = 0.0, dy: f32 = 0.0, dragging: bool = false, gx: f32 = 0.0, gy: f32 = 0.0
+}
+
+fn ref_video_aspect(r: RefVideo) -> f32 {
+    if r.w == 0 || r.h == 0 { 16.0/9.0 } else { r.w.to_f32()/r.h.to_f32() }
+}
+
+// The clip's frame for a scene frame, or -1 past either end.
+fn ref_video_index(r: RefVideo, t: SceneTime, frame: i64) -> i64 {
+    let index = frame-t.start
+    if index < 0 || (r.frames > 0 && index >= r.frames.to_i64()) { -1 } else { index }
+}
+
+fn ref_video_sync(mut s: Studio, mut sh: ui.Window) -> bool needs { RefVideoDecoder, ui.WindowHost } {
+    if !std.os.macos() || !s.vp.ref_video.visible || s.vp.ref_video.path == "" { return false }
+    if !s.vp.ref_video.opened {
+        s.vp.ref_video.opened = true
+        let info = [0u32,0,0,0]
+        let path = std.bytes.of_str(s.vp.ref_video.path)
+        let handle = RefVideoDecoder.open(path.view_of(),mut info)
+        if handle == 0 || info[0] == 0 || info[1] == 0 { s.vp.ref_video.error = "Reference unavailable"; return true }
+        s.vp.ref_video.handle = handle
+        s.vp.ref_video.fps = std.f64.max(1.0,info[2].to_f64()/1000.0)
+        s.vp.ref_video.frames = info[3].to_u64()
+        s.vp.ref_video.w = REF_VIDEO_W
+        s.vp.ref_video.h = std.num.max(2u32,(REF_VIDEO_W.to_f32()*info[1].to_f32()/info[0].to_f32()).to_u32()/2*2)
+        s.vp.ref_video.pixels = Vec.filled(s.vp.ref_video.w.to_u64()*s.vp.ref_video.h.to_u64()*4,0u8)
+    }
+    let frame = s.vp.time.shown
+    if s.vp.ref_video.handle == 0 || frame == s.vp.ref_video.shown { return false }
+    s.vp.ref_video.shown = frame
+    let index = ref_video_index(s.vp.ref_video,s.vp.time,frame)
+    if index < 0 { return false }
+    let w = s.vp.ref_video.w
+    let h = s.vp.ref_video.h
+    if RefVideoDecoder.frame(s.vp.ref_video.handle,index.to_f64()/s.vp.ref_video.fps,mut s.vp.ref_video.pixels,w,h) == 0 {
+        s.vp.ref_video.error = "Reference frame $index unavailable"
+        return true
+    }
+    if !sh.upload_external(REF_VIDEO_SLOT,s.vp.ref_video.pixels.view_of(),w.to_u64(),h.to_u64(),.Rgba8) { return false }
+    s.vp.ref_video.image = ui.ImageId.external(REF_VIDEO_SLOT)
+    s.vp.ref_video.error = ""
+    true
+}
+
+fn ref_video_close(mut s: Studio, mut sh: ui.Window) needs { RefVideoDecoder, ui.WindowHost } {
+    if !std.os.macos() { return }
+    if s.vp.ref_video.handle != 0 { RefVideoDecoder.close(s.vp.ref_video.handle) }
+    if !s.vp.ref_video.image.is_none() { sh.clear_external(REF_VIDEO_SLOT) }
+    s.vp.ref_video.handle = 0
+    s.vp.ref_video.image = ui.ImageId.none()
+}

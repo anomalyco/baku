@@ -10,11 +10,11 @@ Package {
         Dep { name: "image", allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["baku_panel_*", "baku_decode_pair", "connect", "pthread_create", "pthread_join", "baku_edit_entry"]
+        symbols: ["baku_panel_*", "baku_decode_pair", "baku_ref_video_*", "connect", "pthread_create", "pthread_join", "baku_edit_entry"]
         macos: Link {
-            c_sources: ["open_panel.m", "plate_decode.m"]
+            c_sources: ["open_panel.m", "plate_decode.m", "ref_video.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "UniformTypeIdentifiers", "QuartzCore", "ImageIO", "CoreGraphics"]
+            frameworks: ["AppKit", "UniformTypeIdentifiers", "QuartzCore", "ImageIO", "CoreGraphics", "AVFoundation", "CoreMedia", "CoreVideo"]
         }
     } }
 }

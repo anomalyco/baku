@@ -170,7 +170,7 @@ pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) ne
         .Plain { fd } => {
             let state: Read = match (try std.sys.Net.recv_upto(fd,mut data,32768)) {
                 .Ok(n) => if n == 0 { .Closed } else { ingest(mut events,data) }
-                .Err(err) => if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) { .Pending }
+                .Err(err) => if ((err.kind is .WouldBlock) || (err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))) { .Pending }
                     else { .Failed { error:.Unreachable } }
             }
             (Stream.Plain { fd:move fd },state)
