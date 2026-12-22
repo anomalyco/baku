@@ -674,8 +674,10 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Bone", "tail") => Vector("tail", 3),
         ("Bone", "roll") => Number("roll", -MAX, MAX),
         ("Bone", "length") => Number("length", 0., MAX),
+        ("Bone", "select") => Bit("flag", 1 << 0),
         ("Bone", "use_connect") => Bit("flag", 1 << 4),
         ("Bone", "use_deform") => InvBit("flag", 1 << 12),
+        ("bPoseChannel", "select") => Bit("flag", 1 << 6),
         ("bPoseChannel", "location") => Vector("loc", 3),
         ("bPoseChannel", "scale") => Vector(
             if record.field("scale").is_some() {
@@ -835,6 +837,70 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("OceanModifierData", "use_foam") => Bit("flag", 1 << 0),
         ("OceanModifierData", "use_normals") => Bit("flag", 1 << 1),
         ("OceanModifierData", "foam_layer_name") => Text("foamlayername"),
+        ("DataTransferModifierData", "use_object_transform") => Bit("flags", 1 << 0),
+        ("DataTransferModifierData", "use_max_distance") => Bit("flags", 1 << 1),
+        ("DataTransferModifierData", "invert_vertex_group") => Bit("flags", 1 << 2),
+        ("DataTransferModifierData", "max_distance") => Number("map_max_distance", 0., MAX),
+        ("DataTransferModifierData", "ray_radius") => Number("map_ray_radius", 0., MAX),
+        ("DataTransferModifierData", "islands_precision") => Number("islands_precision", 0., 1.),
+        ("DataTransferModifierData", "mix_factor") => Number("mix_factor", 0., 1.),
+        ("DataTransferModifierData", "mix_mode") => Enum(
+            "mix_mode",
+            &[
+                ("REPLACE", 0),
+                ("ABOVE_THRESHOLD", 1),
+                ("BELOW_THRESHOLD", 2),
+                ("MIX", 16),
+                ("ADD", 17),
+                ("SUB", 18),
+                ("MUL", 19),
+            ],
+        ),
+        ("DataTransferModifierData", "vert_mapping") => Enum(
+            "vmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0100_0110),
+                ("EDGE_NEAREST", 0x0100_0120),
+                ("EDGEINTERP_NEAREST", 0x0100_0520),
+                ("POLY_NEAREST", 0x0100_0180),
+                ("POLYINTERP_NEAREST", 0x0100_0580),
+                ("POLYINTERP_VNORPROJ", 0x0100_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0100_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "edge_mapping") => Enum(
+            "emap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("VERT_NEAREST", 0x0200_0110),
+                ("NEAREST", 0x0200_0120),
+                ("POLY_NEAREST", 0x0200_0180),
+                ("EDGEINTERP_VNORPROJ", 0x0200_0610),
+            ],
+        ),
+        ("DataTransferModifierData", "loop_mapping") => Enum(
+            "lmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST_NORMAL", 0x0400_0950),
+                ("NEAREST_POLYNOR", 0x0400_0990),
+                ("NEAREST_POLY", 0x0400_0180),
+                ("POLYINTERP_NEAREST", 0x0400_0580),
+                ("POLYINTERP_LNORPROJ", 0x0400_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0400_0680),
+            ],
+        ),
+        ("DataTransferModifierData", "poly_mapping") => Enum(
+            "pmap_mode",
+            &[
+                ("TOPOLOGY", 0x0F00_0000),
+                ("NEAREST", 0x0800_0180),
+                ("NORMAL", 0x0800_0880),
+                ("POLYINTERP_PNORPROJ", 0x0800_0680),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0800_0680),
+            ],
+        ),
         (ty, "vertex_group")
             if ty.ends_with("ModifierData") && record.field("defgrp_name").is_some() =>
         {
@@ -1948,6 +2014,9 @@ impl NativeEngine {
             (Kind::Constraint, _) if self.get_constraint_extra(v, path)?.is_some() => {
                 return Ok(self.get_constraint_extra(v, path)?.unwrap());
             }
+            (Kind::Modifier, _) if self.get_modifier_extra(h, v, path)?.is_some() => {
+                return Ok(self.get_modifier_extra(h, v, path)?.unwrap());
+            }
             _ => {}
         }
         if kind == Kind::Scene
@@ -2038,6 +2107,10 @@ impl NativeEngine {
             return Ok(());
         }
         if kind == Kind::Constraint && self.set_constraint_extra(h, path, &value)? {
+            self.note_animated_write(h, path, -1);
+            return Ok(());
+        }
+        if kind == Kind::Modifier && self.set_modifier_extra(h, path, &value)? {
             self.note_animated_write(h, path, -1);
             return Ok(());
         }
@@ -3790,6 +3863,466 @@ impl NativeEngine {
             }
         }
         Ok(true)
+    }
+
+    /// Assign or clear the source mesh object on a `DataTransferModifierData` record.
+    pub fn set_data_transfer_object(
+        &mut self,
+        modifier: Handle,
+        source: Option<Handle>,
+    ) -> Result<()> {
+        self.writable(modifier)?;
+        self.check_driven(modifier, "object")?;
+        if self.value(modifier)?.ty() != "DataTransferModifierData" {
+            return Err(ShimError::invalid("expected DataTransferModifierData"));
+        }
+        let target_old = match source {
+            None => 0,
+            Some(target) => {
+                let tv = self.value(target)?;
+                if tv.ty() != "Object" || tv.int("type") != 1 {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object expects a mesh Object",
+                    ));
+                }
+                if target.old() == modifier.owner() {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object cannot point at its own owner",
+                    ));
+                }
+                target.old()
+            }
+        };
+        let key = modifier.key;
+        self.edit(move |e| e.ptr(key, "ob_source", target_old))
+    }
+
+    fn get_modifier_extra(
+        &self,
+        h: Handle,
+        v: Record<'_>,
+        path: &str,
+    ) -> Result<Option<Value>> {
+        if v.ty() != "DataTransferModifierData" {
+            return Ok(None);
+        }
+        const USE_VERT: u32 = 1 << 28;
+        const USE_EDGE: u32 = 1 << 29;
+        const USE_LOOP: u32 = 1 << 30;
+        const USE_POLY: u32 = 1 << 31;
+        let flags = v.int("flags") as i32 as u32;
+        let dt = v.int("data_types") as i32 as u32;
+        let out = match path {
+            "object" | "ob_source" => {
+                let src_old = v.ptr("ob_source");
+                if src_old == 0 {
+                    Value::Null
+                } else if let Some(src) = self.document().get(src_old) {
+                    json!(src.id_name())
+                } else {
+                    Value::Null
+                }
+            }
+            "use_vert_data" => json!(flags & USE_VERT != 0),
+            "use_edge_data" => json!(flags & USE_EDGE != 0),
+            "use_loop_data" => json!(flags & USE_LOOP != 0),
+            "use_poly_data" => json!(flags & USE_POLY != 0),
+            "data_types_verts" => {
+                let mut items = Vec::new();
+                if dt & (1 << 0) != 0 {
+                    items.push("VGROUP_WEIGHTS");
+                }
+                if dt & (1 << 3) != 0 {
+                    items.push("BEVEL_WEIGHT_VERT");
+                }
+                if dt & ((1 << 16) | (1 << 27)) != 0 {
+                    items.push("COLOR_VERTEX");
+                }
+                json!(items)
+            }
+            "data_types_edges" => {
+                let mut items = Vec::new();
+                if dt & (1 << 8) != 0 {
+                    items.push("SHARP_EDGE");
+                }
+                if dt & (1 << 9) != 0 {
+                    items.push("SEAM");
+                }
+                if dt & (1 << 10) != 0 {
+                    items.push("CREASE");
+                }
+                if dt & (1 << 11) != 0 {
+                    items.push("BEVEL_WEIGHT_EDGE");
+                }
+                if dt & (1 << 12) != 0 {
+                    items.push("FREESTYLE_EDGE");
+                }
+                json!(items)
+            }
+            "data_types_loops" => {
+                let mut items = Vec::new();
+                if dt & (1 << 17) != 0 {
+                    items.push("CUSTOM_NORMAL");
+                }
+                if dt & ((1 << 28) | (1 << 29)) != 0 {
+                    items.push("COLOR_CORNER");
+                }
+                if dt & (1 << 24) != 0 {
+                    items.push("UV");
+                }
+                json!(items)
+            }
+            "data_types_polys" => {
+                let mut items = Vec::new();
+                if dt & (1 << 25) != 0 {
+                    items.push("SMOOTH");
+                }
+                if dt & (1 << 26) != 0 {
+                    items.push("FREESTYLE_FACE");
+                }
+                if dt & (1 << 30) != 0 {
+                    items.push("MATERIAL");
+                }
+                json!(items)
+            }
+            "layers_vgroup_select_src"
+            | "layers_vcol_loop_select_src"
+            | "layers_uv_select_src"
+            | "layers_vcol_vert_select_src" => {
+                let slot = match path {
+                    "layers_vgroup_select_src" => 0,
+                    "layers_vcol_loop_select_src" => 2,
+                    "layers_uv_select_src" => 3,
+                    _ => 4,
+                };
+                let code = v
+                    .field("layers_select_src")
+                    .and_then(|f| f.at(slot))
+                    .map_or(-2, |e| e.int("") as i32);
+                match code {
+                    -1 => json!("ACTIVE"),
+                    -2 => json!("ALL"),
+                    -257 => json!("BONE_SELECT"),
+                    -258 => json!("BONE_DEFORM"),
+                    idx if idx >= 0 => {
+                        let resolved = self.dt_layer_name(v.ptr("ob_source"), slot, idx as usize);
+                        resolved.map_or_else(|| json!(idx), |name| json!(name))
+                    }
+                    other => json!(other),
+                }
+            }
+            "layers_vgroup_select_dst"
+            | "layers_vcol_loop_select_dst"
+            | "layers_uv_select_dst"
+            | "layers_vcol_vert_select_dst" => {
+                let slot = match path {
+                    "layers_vgroup_select_dst" => 0,
+                    "layers_vcol_loop_select_dst" => 2,
+                    "layers_uv_select_dst" => 3,
+                    _ => 4,
+                };
+                let code = v
+                    .field("layers_select_dst")
+                    .and_then(|f| f.at(slot))
+                    .map_or(-2, |e| e.int("") as i32);
+                match code {
+                    -1 => json!("ACTIVE"),
+                    -2 => json!("NAME"),
+                    -3 => json!("INDEX"),
+                    idx if idx >= 0 => {
+                        let resolved = self.dt_layer_name(h.owner(), slot, idx as usize);
+                        resolved.map_or_else(|| json!(idx), |name| json!(name))
+                    }
+                    other => json!(other),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
+    }
+
+    fn dt_layer_names(&self, obj_old: u64, slot: usize) -> Vec<String> {
+        if obj_old == 0 {
+            return Vec::new();
+        }
+        let Some(obj) = self.document().get(obj_old) else {
+            return Vec::new();
+        };
+        let mesh_old = obj.ptr("data");
+        if mesh_old == 0 {
+            return Vec::new();
+        }
+        let Ok(mesh) = self.document().mesh(mesh_old) else {
+            return Vec::new();
+        };
+        match slot {
+            0 => {
+                if !mesh.vertex_groups.is_empty() {
+                    mesh.vertex_groups
+                } else {
+                    obj.list("defbase")
+                        .map(|g| g.string("name").to_owned())
+                        .collect()
+                }
+            }
+            3 => mesh.uv_maps.into_iter().map(|u| u.name).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn dt_layer_name(&self, obj_old: u64, slot: usize, idx: usize) -> Option<String> {
+        self.dt_layer_names(obj_old, slot).into_iter().nth(idx)
+    }
+
+    fn set_modifier_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
+        let v = self.value(h)?;
+        if v.ty() != "DataTransferModifierData" {
+            return Ok(false);
+        }
+        const USE_VERT: u32 = 1 << 28;
+        const USE_EDGE: u32 = 1 << 29;
+        const USE_LOOP: u32 = 1 << 30;
+        const USE_POLY: u32 = 1 << 31;
+        const VERT_ALL: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 16) | (1 << 27);
+        const EDGE_ALL: u32 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        const LOOP_ALL: u32 = (1 << 17) | (1 << 24) | (1 << 28) | (1 << 29);
+        const POLY_ALL: u32 = (1 << 25) | (1 << 26) | (1 << 30);
+
+        let key = h.key;
+        match path {
+            "object" | "ob_source" => {
+                if value.is_null() {
+                    self.set_data_transfer_object(h, None)?;
+                } else if let Some(name) = value.as_str() {
+                    if name.is_empty() {
+                        self.set_data_transfer_object(h, None)?;
+                    } else {
+                        let target = self.find(Kind::Object, name)?;
+                        self.set_data_transfer_object(h, Some(target))?;
+                    }
+                } else {
+                    return Err(ShimError::value(
+                        "DataTransferModifier.object expects an Object name or null",
+                    ));
+                }
+            }
+            "use_vert_data" | "use_edge_data" | "use_loop_data" | "use_poly_data" => {
+                let enabled = value
+                    .as_bool()
+                    .ok_or_else(|| ShimError::value("expected boolean"))?;
+                let (use_bit, clear_mask) = match path {
+                    "use_vert_data" => (USE_VERT, VERT_ALL),
+                    "use_edge_data" => (USE_EDGE, EDGE_ALL),
+                    "use_loop_data" => (USE_LOOP, LOOP_ALL),
+                    _ => (USE_POLY, POLY_ALL),
+                };
+                let mut flags = v.int("flags") as i32 as u32;
+                let mut dt = v.int("data_types") as i32 as u32;
+                if enabled {
+                    flags |= use_bit;
+                } else {
+                    flags &= !use_bit;
+                    dt &= !clear_mask;
+                }
+                let next_flags = i64::from(flags as i32);
+                let next_dt = i64::from(dt as i32);
+                self.edit(move |e| {
+                    e.int(key, "flags", next_flags)?;
+                    e.int(key, "data_types", next_dt)
+                })?;
+            }
+            "data_types_verts"
+            | "data_types_edges"
+            | "data_types_loops"
+            | "data_types_polys" => {
+                let names: Vec<&str> = if let Some(s) = value.as_str() {
+                    vec![s]
+                } else if let Some(arr) = value.as_array() {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        list.push(
+                            item.as_str()
+                                .ok_or_else(|| ShimError::value("expected enum flag string"))?,
+                        );
+                    }
+                    list
+                } else {
+                    return Err(ShimError::value(
+                        "expected an array of enum flag strings or a single flag string",
+                    ));
+                };
+                let (domain_mask, use_bit, table): (u32, u32, &[(&str, u32)]) = match path {
+                    "data_types_verts" => (
+                        VERT_ALL,
+                        USE_VERT,
+                        &[
+                            ("VGROUP_WEIGHTS", 1 << 0),
+                            ("BEVEL_WEIGHT_VERT", 1 << 3),
+                            ("COLOR_VERTEX", (1 << 16) | (1 << 27)),
+                        ],
+                    ),
+                    "data_types_edges" => (
+                        EDGE_ALL,
+                        USE_EDGE,
+                        &[
+                            ("SHARP_EDGE", 1 << 8),
+                            ("SEAM", 1 << 9),
+                            ("CREASE", 1 << 10),
+                            ("BEVEL_WEIGHT_EDGE", 1 << 11),
+                            ("FREESTYLE_EDGE", 1 << 12),
+                        ],
+                    ),
+                    "data_types_loops" => (
+                        LOOP_ALL,
+                        USE_LOOP,
+                        &[
+                            ("CUSTOM_NORMAL", 1 << 17),
+                            ("COLOR_CORNER", (1 << 28) | (1 << 29)),
+                            ("UV", 1 << 24),
+                        ],
+                    ),
+                    _ => (
+                        POLY_ALL,
+                        USE_POLY,
+                        &[
+                            ("SMOOTH", 1 << 25),
+                            ("POLY_SMOOTH", 1 << 25),
+                            ("FREESTYLE_FACE", 1 << 26),
+                            ("MATERIAL", 1 << 30),
+                        ],
+                    ),
+                };
+                let mut bits = 0u32;
+                for label in names {
+                    let found = table
+                        .iter()
+                        .find(|(item, _)| *item == label)
+                        .ok_or_else(|| ShimError::value(path))?
+                        .1;
+                    bits |= found;
+                }
+                let mut dt = (v.int("data_types") as i32 as u32 & !domain_mask) | bits;
+                let mut flags = v.int("flags") as i32 as u32;
+                if bits != 0 {
+                    flags |= use_bit;
+                }
+                // Keep UI flags consistent with remaining active bits.
+                if dt & VERT_ALL != 0 {
+                    flags |= USE_VERT;
+                }
+                if dt & EDGE_ALL != 0 {
+                    flags |= USE_EDGE;
+                }
+                if dt & LOOP_ALL != 0 {
+                    flags |= USE_LOOP;
+                }
+                if dt & POLY_ALL != 0 {
+                    flags |= USE_POLY;
+                }
+                let _ = &mut dt;
+                let next_dt = i64::from(dt as i32);
+                let next_flags = i64::from(flags as i32);
+                self.edit(move |e| {
+                    e.int(key, "data_types", next_dt)?;
+                    e.int(key, "flags", next_flags)
+                })?;
+            }
+            "layers_vgroup_select_src"
+            | "layers_vcol_loop_select_src"
+            | "layers_uv_select_src"
+            | "layers_vcol_vert_select_src" => {
+                let slot = match path {
+                    "layers_vgroup_select_src" => 0usize,
+                    "layers_vcol_loop_select_src" => 2,
+                    "layers_uv_select_src" => 3,
+                    _ => 4,
+                };
+                let code: i32 = if let Some(n) = value.as_i64() {
+                    let idx = i32::try_from(n).map_err(|_| ShimError::range(path))?;
+                    if idx < 0 && !matches!(idx, -1 | -2 | -257 | -258) {
+                        return Err(ShimError::range(path));
+                    }
+                    idx
+                } else if let Some(s) = value.as_str() {
+                    match s {
+                        "ACTIVE" => -1,
+                        "ALL" => -2,
+                        "BONE_SELECT" => -257,
+                        "BONE_DEFORM" => -258,
+                        name => {
+                            let names = self.dt_layer_names(v.ptr("ob_source"), slot);
+                            let idx = names
+                                .iter()
+                                .position(|n| n == name)
+                                .ok_or_else(|| ShimError::value(path))?;
+                            i32::try_from(idx).map_err(|_| ShimError::range(path))?
+                        }
+                    }
+                } else {
+                    return Err(ShimError::value(path));
+                };
+                self.write_dt_layer_slot(key, "layers_select_src", slot, code)?;
+            }
+            "layers_vgroup_select_dst"
+            | "layers_vcol_loop_select_dst"
+            | "layers_uv_select_dst"
+            | "layers_vcol_vert_select_dst" => {
+                let slot = match path {
+                    "layers_vgroup_select_dst" => 0usize,
+                    "layers_vcol_loop_select_dst" => 2,
+                    "layers_uv_select_dst" => 3,
+                    _ => 4,
+                };
+                let code: i32 = if let Some(n) = value.as_i64() {
+                    let idx = i32::try_from(n).map_err(|_| ShimError::range(path))?;
+                    if idx < 0 && !(-3..=-1).contains(&idx) {
+                        return Err(ShimError::range(path));
+                    }
+                    idx
+                } else if let Some(s) = value.as_str() {
+                    match s {
+                        "ACTIVE" => -1,
+                        "NAME" => -2,
+                        "INDEX" => -3,
+                        name => {
+                            let names = self.dt_layer_names(h.owner(), slot);
+                            let idx = names
+                                .iter()
+                                .position(|n| n == name)
+                                .ok_or_else(|| ShimError::value(path))?;
+                            i32::try_from(idx).map_err(|_| ShimError::range(path))?
+                        }
+                    }
+                } else {
+                    return Err(ShimError::value(path));
+                };
+                self.write_dt_layer_slot(key, "layers_select_dst", slot, code)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn write_dt_layer_slot(
+        &mut self,
+        key: Key,
+        field: &'static str,
+        slot: usize,
+        code: i32,
+    ) -> Result<()> {
+        self.edit(move |e| {
+            let endian = e.file.header().endian;
+            let dst = e.field(key, field)?;
+            let start = slot * 4;
+            let slice = dst
+                .get_mut(start..start + 4)
+                .ok_or_else(|| ShimError::range(field))?;
+            match endian {
+                ba_blend::Endian::Little => slice.copy_from_slice(&code.to_le_bytes()),
+                ba_blend::Endian::Big => slice.copy_from_slice(&code.to_be_bytes()),
+            }
+            Ok(())
+        })
     }
 }
 

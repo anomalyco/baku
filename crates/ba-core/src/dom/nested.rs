@@ -70,6 +70,23 @@ fn floats_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[f32]) 
     Ok(())
 }
 
+fn ints_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, values: &[i32]) -> Result<()> {
+    if has_field(e, ty, field) {
+        let endian = e.file.header().endian;
+        let dst = e.field(key, field)?;
+        if dst.len() != values.len() * 4 {
+            return Err(ShimError::value(format!("invalid {field} int array")));
+        }
+        for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            match endian {
+                ba_blend::Endian::Little => *chunk = v.to_le_bytes(),
+                ba_blend::Endian::Big => *chunk = v.to_be_bytes(),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ptr_if(e: &mut Edit<'_>, key: Key, ty: &str, field: &str, value: u64) -> Result<()> {
     if has_field(e, ty, field) {
         e.ptr(key, field, value)?;
@@ -1041,6 +1058,20 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
             int_if(e, key, ty, "repeat_y", 1)?;
             floats_if(e, key, ty, "size", &[1.0_f32])?;
             floats_if(e, key, ty, "foam_fade", &[0.98_f32])?;
+        }
+        49 => {
+            int_if(e, key, ty, "vmap_mode", 0x0100_0110)?;
+            int_if(e, key, ty, "emap_mode", 0x0200_0120)?;
+            int_if(e, key, ty, "lmap_mode", 0x0400_0990)?;
+            int_if(e, key, ty, "pmap_mode", 0x0800_0180)?;
+            floats_if(e, key, ty, "map_max_distance", &[1.0_f32])?;
+            floats_if(e, key, ty, "map_ray_radius", &[0.0_f32])?;
+            floats_if(e, key, ty, "islands_precision", &[0.0_f32])?;
+            ints_if(e, key, ty, "layers_select_src", &[-2_i32; 5])?;
+            ints_if(e, key, ty, "layers_select_dst", &[-2_i32; 5])?;
+            int_if(e, key, ty, "mix_mode", 0)?;
+            floats_if(e, key, ty, "mix_factor", &[1.0_f32])?;
+            int_if(e, key, ty, "flags", 1)?;
         }
         _ => {}
     }
