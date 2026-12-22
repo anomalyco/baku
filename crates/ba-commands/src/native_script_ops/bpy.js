@@ -260,9 +260,9 @@ function __attribute(mesh, row) {
   const data = __indexed_view(p, () => __host.mlen(mesh.__h, elements), (i) => {
     const item = {};
     if (data_type === "FLOAT_COLOR" || data_type === "BYTE_COLOR") {
-      const vec = () => __custom_vec(4, undefined, () => __host.mget(mesh.__h, coll, "color", i), (a) => __host.mset(mesh.__h, coll, "color", i, a));
-      __member(item, "color", vec, function (v) { __host.mset(mesh.__h, coll, "color", i, __unwrap(v)); });
-      __member(item, "color_srgb", vec, function (v) { __host.mset(mesh.__h, coll, "color", i, __unwrap(v)); });
+      const vec = (field) => () => __custom_vec(4, undefined, () => __host.mget(mesh.__h, coll, field, i), (a) => __host.mset(mesh.__h, coll, field, i, a));
+      __member(item, "color", vec("color"), function (v) { __host.mset(mesh.__h, coll, "color", i, __unwrap(v)); });
+      __member(item, "color_srgb", vec("color_srgb"), function (v) { __host.mset(mesh.__h, coll, "color_srgb", i, __unwrap(v)); });
     } else if (data_type === "FLOAT_VECTOR") {
       __member(item, "vector", function () { return __custom_vec(3, "v", () => __host.mget(mesh.__h, coll, "vector", i), (a) => __host.mset(mesh.__h, coll, "vector", i, a)); }, function (v) { __host.mset(mesh.__h, coll, "vector", i, __unwrap(v)); });
     } else if (data_type === "FLOAT2") {
@@ -409,6 +409,8 @@ function __eval_ob(h) {
 function __object_members(p) {
   __method(p, "select_set", function (state) { __host.sel(this.__h, !!state); });
   __method(p, "select_get", function () { return __host.selget(this.__h); });
+  __method(p, "hide_set", function (state) { __host.set(this.__h, "hide_viewport", !!state); });
+  __method(p, "hide_get", function () { return !!__host.get(this.__h, "hide_viewport"); });
   __method(p, "visible_get", function () { return !this.hide_viewport; });
   __method(p, "shape_key_add", function (opts, from_mix) {
     let name = "Key", mix = true;
@@ -726,6 +728,36 @@ function __font_install(fonts) {
     return __wrap(__host.fontload(filepath, check));
   });
 }
+function __mesh_data_install(meshes) {
+  __method(meshes, "new_from_object", function (object, preserve, depsgraph) {
+    let target = object, keep = false, dep = depsgraph;
+    if (target !== null && typeof target === "object" && target.__h === undefined) {
+      const opts = target;
+      if (opts.object === undefined || opts.object === null || opts.object.__h === undefined) {
+        throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
+      }
+      for (const key of Object.keys(opts)) {
+        if (!["object", "preserve_all_data_layers", "depsgraph"].includes(key)) {
+          throw __err(TypeError, "D.meshes.new_from_object(): unknown argument '" + key + "'", "RNA_TYPE");
+        }
+      }
+      target = opts.object;
+      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
+      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
+    } else if (preserve !== undefined && preserve !== null && typeof preserve === "object" && !Array.isArray(preserve) && preserve.__h === undefined && preserve.constructor === Object) {
+      const opts = preserve;
+      if (opts.preserve_all_data_layers !== undefined) keep = !!opts.preserve_all_data_layers;
+      if (opts.depsgraph !== undefined) dep = opts.depsgraph;
+    } else {
+      keep = !!preserve;
+    }
+    if (target === null || target === undefined || target.__h === undefined) {
+      throw __err(TypeError, "D.meshes.new_from_object(object, ...): expected an Object", "RNA_TYPE");
+    }
+    const deps = dep !== null && typeof dep === "object" && dep.__h !== undefined ? dep.__h : undefined;
+    return __wrap(__host.meshnewfromobject(target.__h, keep, deps));
+  });
+}
 function __refused_members(p, type, names) { for (const name of names) { __method(p, name, function () { __host.fnrefuse(type, name); }); } }
 const __PROTOS = new Map();
 function __proto(type) {
@@ -795,6 +827,7 @@ function __wrap(h) {
     if (info.of === "Library") { __lib_install(o); }
     else if (info.of === "Image") { __img_install(o); }
     else if (info.of === "Font") { __font_install(o); }
+    else if (info.of === "Mesh") { __mesh_data_install(o); }
     else if (info.of === "edit_bones") { __eb_install(o); }
   }
   else if (info.k === "rec") { o = __host.hi(__proto(info.t), __RG, __RS, __RD); }

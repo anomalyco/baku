@@ -5,8 +5,10 @@
 //! `RNA_READ_ONLY`, `RNA_REMOVED`) before any byte of the document changes.
 
 use super::scope::{Run, with_run};
+use ba_blend::mesh::{AttributeValues, CustomNormals, GenericAttribute, Mesh as BlendMesh, MeshDomain};
 use ba_core::dom::{
-    BA_ERR_NOT_FOUND, Handle, Kind, RnaRef, RnaValue, ShimError, mesh::MeshGeometry,
+    BA_ERR_NOT_FOUND, Handle, Kind, MeshAttributeDomain, MeshAttributeType,
+    MeshAttributeValues, RnaRef, RnaValue, ShimError, mesh::MeshGeometry,
 };
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{Args, HostCtx, HostError, HostFunction, HostValue, TypedArray, Val};
@@ -2224,6 +2226,429 @@ fn mesh_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val
     }
 }
 
+fn mesh_attr_domain(domain: MeshDomain) -> Option<MeshAttributeDomain> {
+    Some(match domain {
+        MeshDomain::Point => MeshAttributeDomain::Point,
+        MeshDomain::Edge => MeshAttributeDomain::Edge,
+        MeshDomain::Face => MeshAttributeDomain::Face,
+        MeshDomain::Corner => MeshAttributeDomain::Corner,
+        MeshDomain::Other => return None,
+    })
+}
+
+fn source_layer_counts(mesh: &BlendMesh) -> [usize; 4] {
+    [
+        mesh.positions.len(),
+        mesh.edges.len(),
+        mesh.face_count(),
+        mesh.corner_verts.len(),
+    ]
+}
+
+fn copy_mesh_layers(
+    run: &mut Run<'_>,
+    target: Handle,
+    source: &BlendMesh,
+    generic: &[GenericAttribute],
+    counts: [usize; 4],
+) -> Rna<()> {
+    let domain_count = |domain: MeshDomain| -> Option<usize> {
+        match domain {
+            MeshDomain::Point => Some(counts[0]),
+            MeshDomain::Edge => Some(counts[1]),
+            MeshDomain::Face => Some(counts[2]),
+            MeshDomain::Corner => Some(counts[3]),
+            MeshDomain::Other => None,
+        }
+    };
+    for layer in &source.float2_attributes {
+        let Some(domain) = mesh_attr_domain(layer.domain) else {
+            continue;
+        };
+        if Some(layer.values.len()) != domain_count(layer.domain) {
+            continue;
+        }
+        let flat: Vec<f32> = layer.values.iter().flatten().copied().collect();
+        run.engine.mesh_attribute_set(
+            target,
+            &layer.name,
+            domain,
+            MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(&flat),
+        )?;
+    }
+    for color in &source.colors {
+        let Some(domain) = mesh_attr_domain(color.domain) else {
+            continue;
+        };
+        if Some(color.values.len()) != domain_count(color.domain) {
+            continue;
+        }
+        let flat: Vec<f32> = color.values.iter().flatten().copied().collect();
+        run.engine.mesh_attribute_set(
+            target,
+            &color.name,
+            domain,
+            MeshAttributeType::FloatColor,
+            MeshAttributeValues::Floats(&flat),
+        )?;
+    }
+    for attr in generic {
+        if attr.name == "custom_normal" {
+            continue;
+        }
+        let Some(domain) = mesh_attr_domain(attr.domain) else {
+            continue;
+        };
+        match &attr.values {
+            AttributeValues::Bool(values)
+                if Some(values.len()) == domain_count(attr.domain) =>
+            {
+                let ints: Vec<i32> = values.iter().map(|&value| i32::from(value)).collect();
+                run.engine.mesh_attribute_set(
+                    target,
+                    &attr.name,
+                    domain,
+                    MeshAttributeType::Bool,
+                    MeshAttributeValues::Ints(&ints),
+                )?;
+            }
+            AttributeValues::Int(values)
+                if Some(values.len()) == domain_count(attr.domain) =>
+            {
+                run.engine.mesh_attribute_set(
+                    target,
+                    &attr.name,
+                    domain,
+                    MeshAttributeType::Int,
+                    MeshAttributeValues::Ints(values),
+                )?;
+            }
+            AttributeValues::Float(values)
+                if Some(values.len()) == domain_count(attr.domain) =>
+            {
+                run.engine.mesh_attribute_set(
+                    target,
+                    &attr.name,
+                    domain,
+                    MeshAttributeType::Float,
+                    MeshAttributeValues::Floats(values),
+                )?;
+            }
+            AttributeValues::Vector(values)
+                if Some(values.len()) == domain_count(attr.domain) =>
+            {
+                let flat: Vec<f32> = values.iter().flatten().copied().collect();
+                run.engine.mesh_attribute_set(
+                    target,
+                    &attr.name,
+                    domain,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(&flat),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(CustomNormals::Float(domain, values)) = &source.custom_normals
+        && let Some(target_domain) = mesh_attr_domain(*domain)
+        && Some(values.len()) == domain_count(*domain)
+    {
+        let flat: Vec<f32> = values.iter().flatten().copied().collect();
+        run.engine.mesh_attribute_set(
+            target,
+            "custom_normal",
+            target_domain,
+            MeshAttributeType::FloatVector,
+            MeshAttributeValues::Floats(&flat),
+        )?;
+    }
+    Ok(())
+}
+
+/// `D.meshes.new_from_object(object, preserve_all_data_layers=False, depsgraph=None)`.
+fn mesh_new_from_object(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let object = run.refs.record(number(&args, 0)?)?;
+        if run.engine.kind(object)? != Kind::Object {
+            return Err(ShimError::value(
+                "D.meshes.new_from_object(object): expected an Object",
+            ));
+        }
+        let object_value = run.engine.value(object)?;
+        let object_name = object_value.id_name().to_owned();
+        let data_handle = run.engine.ptr(object, "data")?;
+        let data_handle = data_handle.filter(|handle| {
+            run.engine
+                .value(*handle)
+                .is_ok_and(|value| value.ty() == "Mesh")
+        });
+        let data_type = if data_handle.is_some() {
+            "Mesh".to_owned()
+        } else {
+            run.engine
+                .ptr(object, "data")?
+                .and_then(|handle| {
+                    run.engine
+                        .value(handle)
+                        .ok()
+                        .map(|value| value.ty().to_owned())
+                })
+                .unwrap_or_default()
+        };
+        let data_name = run
+            .engine
+            .ptr(object, "data")?
+            .and_then(|handle| {
+                let value = run.engine.value(handle).ok()?;
+                value
+                    .field("id.name")
+                    .is_some()
+                    .then(|| value.id_name().to_owned())
+            })
+            .unwrap_or_else(|| object_name.clone());
+        let mut base_mode = data_type == "Mesh";
+        let source_mesh = if data_type == "Mesh" {
+            data_handle.and_then(|handle| run.engine.mesh_read(handle).ok())
+        } else {
+            None
+        };
+        let source_generic = if data_type == "Mesh" {
+            data_handle
+                .and_then(|handle| run.engine.mesh_generic_attributes(handle).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if base_mode {
+            let modifiers = run.engine.modifiers(object)?;
+            let has_shape_keys = data_handle.is_some_and(|handle| {
+                run.engine
+                    .value(handle)
+                    .is_ok_and(|value| value.ptr("key") != 0)
+            });
+            if !modifiers.is_empty() || has_shape_keys {
+                base_mode = false;
+            }
+        }
+        let mut evaluated = None;
+        if !base_mode {
+            run.engine.depsgraph_update()?;
+            match run.engine.evaluated_mesh_named(&object_name) {
+                Ok(mesh) => evaluated = Some(mesh),
+                Err(error) => {
+                    if source_mesh.is_some() {
+                        base_mode = true;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let new_mesh = run.engine.create(Kind::Mesh, &data_name)?;
+        let mut slots = run.engine.material_slots(object)?;
+        if slots.is_empty()
+            && let Some(handle) = data_handle
+        {
+            slots = run.engine.material_slots(handle).unwrap_or_default();
+        }
+        let slot_count = slots.len();
+        for material in slots.into_iter().flatten() {
+            run.engine.append_material(new_mesh, material)?;
+        }
+        if base_mode {
+            let Some(source) = source_mesh.as_ref() else {
+                return Err(ShimError::value(
+                    "D.meshes.new_from_object(object): no mesh data to copy",
+                ));
+            };
+            let face_count = source.face_count();
+            let geometry = MeshGeometry {
+                positions: source.positions.clone(),
+                edges: source.edges.clone(),
+                face_offsets: source.face_offsets.clone(),
+                corner_verts: source.corner_verts.clone(),
+                uvs: Vec::new(),
+                material_indices: if source.material_indices.len() == face_count {
+                    source.material_indices.clone()
+                } else {
+                    Vec::new()
+                },
+                sharp_face: source.sharp_face.clone(),
+                sharp_edge: source.sharp_edge.clone(),
+            };
+            run.engine.mesh_replace(new_mesh, &geometry)?;
+            copy_mesh_layers(
+                run,
+                new_mesh,
+                source,
+                &source_generic,
+                source_layer_counts(source),
+            )?;
+        } else {
+            let Some(evaluated) = evaluated else {
+                return Err(ShimError::value(
+                    "D.meshes.new_from_object(object): no evaluated mesh",
+                ));
+            };
+            let triangle_count = evaluated.triangles.len();
+            let mut kept = Vec::with_capacity(triangle_count);
+            let mut corner_verts = Vec::with_capacity(triangle_count * 3);
+            let mut face_offsets = Vec::with_capacity(triangle_count + 1);
+            if triangle_count > 0 {
+                face_offsets.push(0);
+            }
+            let mut edges = Vec::new();
+            let mut edge_lookup = std::collections::HashMap::<(i32, i32), i32>::new();
+            for (index, triangle) in evaluated.triangles.iter().enumerate() {
+                if triangle[0] == triangle[1]
+                    || triangle[1] == triangle[2]
+                    || triangle[0] == triangle[2]
+                {
+                    continue;
+                }
+                let indices = [
+                    i32::try_from(triangle[0])
+                        .map_err(|_| ShimError::range("mesh vertex index overflow"))?,
+                    i32::try_from(triangle[1])
+                        .map_err(|_| ShimError::range("mesh vertex index overflow"))?,
+                    i32::try_from(triangle[2])
+                        .map_err(|_| ShimError::range("mesh vertex index overflow"))?,
+                ];
+                kept.push(index);
+                corner_verts.extend_from_slice(&indices);
+                for [a, b] in [
+                    [indices[0], indices[1]],
+                    [indices[1], indices[2]],
+                    [indices[2], indices[0]],
+                ] {
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    edge_lookup.entry(key).or_insert_with(|| {
+                        let edge = edges.len() as i32;
+                        edges.push([a, b]);
+                        edge
+                    });
+                }
+                face_offsets.push(
+                    i32::try_from(corner_verts.len())
+                        .map_err(|_| ShimError::range("mesh corner count overflow"))?,
+                );
+            }
+            let face_count = kept.len();
+            let mut material_indices = Vec::with_capacity(face_count);
+            for &index in &kept {
+                let raw = evaluated
+                    .tri_material
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0) as i32;
+                let value = if slot_count == 0 {
+                    0
+                } else {
+                    raw.clamp(0, slot_count as i32 - 1)
+                };
+                material_indices.push(value);
+            }
+            let sharp_face = if evaluated.tri_flags.len() == triangle_count {
+                kept.iter()
+                    .map(|&index| evaluated.tri_flags[index] == 0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let geometry = MeshGeometry {
+                positions: evaluated.positions.clone(),
+                edges,
+                face_offsets,
+                corner_verts,
+                uvs: Vec::new(),
+                material_indices,
+                sharp_face,
+                sharp_edge: Vec::new(),
+            };
+            run.engine.mesh_replace(new_mesh, &geometry)?;
+            let corner_count = geometry.corner_verts.len();
+            if let Some(source) = source_mesh.as_ref() {
+                copy_mesh_layers(
+                    run,
+                    new_mesh,
+                    source,
+                    &source_generic,
+                    [
+                        evaluated.positions.len(),
+                        geometry.edges.len(),
+                        face_count,
+                        corner_count,
+                    ],
+                )?;
+            }
+            if !evaluated.uvs.is_empty() && evaluated.uvs.len() == triangle_count * 3 {
+                let uv_name = source_mesh
+                    .as_ref()
+                    .and_then(|mesh| {
+                        let name = mesh
+                            .uv_maps
+                            .iter()
+                            .find(|layer| {
+                                std::sync::Arc::ptr_eq(&layer.values, &mesh.uvs)
+                                    || *layer.values == *mesh.uvs
+                            })
+                            .map(|layer| layer.name.clone())
+                            .unwrap_or_default();
+                        (!name.is_empty()).then_some(name)
+                    })
+                    .unwrap_or_else(|| "UVMap".to_owned());
+                let mut flat = Vec::with_capacity(corner_count * 2);
+                for &index in &kept {
+                    for corner in 0..3 {
+                        flat.extend_from_slice(&evaluated.uvs[index * 3 + corner]);
+                    }
+                }
+                if flat.len() == corner_count * 2 {
+                    run.engine.mesh_attribute_set(
+                        new_mesh,
+                        &uv_name,
+                        MeshAttributeDomain::Corner,
+                        MeshAttributeType::Float2,
+                        MeshAttributeValues::Floats(&flat),
+                    )?;
+                }
+            }
+            if !evaluated.normals.is_empty() {
+                if evaluated.corner_normals && evaluated.normals.len() == triangle_count * 3 {
+                    let mut flat = Vec::with_capacity(corner_count * 3);
+                    for &index in &kept {
+                        for corner in 0..3 {
+                            flat.extend_from_slice(&evaluated.normals[index * 3 + corner]);
+                        }
+                    }
+                    if flat.len() == corner_count * 3 {
+                        run.engine.mesh_attribute_set(
+                            new_mesh,
+                            "custom_normal",
+                            MeshAttributeDomain::Corner,
+                            MeshAttributeType::FloatVector,
+                            MeshAttributeValues::Floats(&flat),
+                        )?;
+                    }
+                } else if evaluated.normals.len() == evaluated.positions.len() {
+                    let flat: Vec<f32> =
+                        evaluated.normals.iter().flatten().copied().collect();
+                    run.engine.mesh_attribute_set(
+                        new_mesh,
+                        "custom_normal",
+                        MeshAttributeDomain::Point,
+                        MeshAttributeType::FloatVector,
+                        MeshAttributeValues::Floats(&flat),
+                    )?;
+                }
+            }
+        }
+        run.touched = true;
+        Ok(wrap_record(run, new_mesh))
+    })
+}
+
 /// `mesh.from_pydata(vertices, edges, faces)`, as flat columns.
 fn mesh_from_pydata(args: Vec<HostValue>) -> Host {
     step("from_pydata", |run| {
@@ -3727,9 +4152,10 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
             }
             return match info.data_type {
                 "FLOAT_COLOR" | "BYTE_COLOR" => {
+                    let field = if attr == "color_srgb" { "color_srgb" } else { "color" };
                     let vals = run
                         .engine
-                        .foreach_get_floats(handle, &collection, "color", 4)?;
+                        .foreach_get_floats(handle, &collection, field, 4)?;
                     Ok(HostValue::from_json(&json!(&vals[idx * 4..idx * 4 + 4])))
                 }
                 "FLOAT_VECTOR" => {
@@ -3903,13 +4329,14 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
             }
             match info.data_type {
                 "FLOAT_COLOR" | "BYTE_COLOR" => {
+                    let field = if attr == "color_srgb" { "color_srgb" } else { "color" };
                     let item = parse_floats(4)?;
-                    let mut vals =
-                        run.engine
-                            .foreach_get_floats(handle, &collection, "color", 4)?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_floats(handle, &collection, field, 4)?;
                     vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
                     run.engine
-                        .foreach_set_floats(handle, &collection, "color", &vals)?;
+                        .foreach_set_floats(handle, &collection, field, &vals)?;
                 }
                 "FLOAT_VECTOR" => {
                     let item = parse_floats(3)?;
@@ -5180,6 +5607,7 @@ pub(super) fn functions() -> HostValue {
         ("attrs", mesh_attributes),
         ("attrnew", mesh_attribute_new),
         ("pydata", mesh_from_pydata),
+        ("meshnewfromobject", mesh_new_from_object),
         ("warn", warn),
         ("imgdirty", image_dirty_fn),
         ("imgscale", image_scale_fn),

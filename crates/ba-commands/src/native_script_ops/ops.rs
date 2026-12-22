@@ -168,6 +168,43 @@ struct Shape {
     positions: Vec<[f32; 3]>,
     faces: Vec<Vec<i32>>,
     edges: Vec<[i32; 2]>,
+    uvs: Vec<[f32; 2]>,
+}
+
+fn spherical_uv(point: [f32; 3]) -> [f32; 2] {
+    let [x, y, z] = point;
+    let length = (x * x + y * y + z * z).sqrt();
+    if length <= 1e-12 {
+        return [0.5, 0.5];
+    }
+    let u = (y.atan2(x) / TAU + 0.5).clamp(0.0, 1.0);
+    let v = (0.5 + (z / length).clamp(-1.0, 1.0).asin() / PI).clamp(0.0, 1.0);
+    [u, v]
+}
+
+fn planar_uvs(positions: &[[f32; 3]], faces: &[Vec<i32>]) -> Vec<[f32; 2]> {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for point in positions {
+        min[0] = min[0].min(point[0]);
+        max[0] = max[0].max(point[0]);
+        min[1] = min[1].min(point[1]);
+        max[1] = max[1].max(point[1]);
+    }
+    let width = (max[0] - min[0]).max(1e-12);
+    let height = (max[1] - min[1]).max(1e-12);
+    faces
+        .iter()
+        .flat_map(|face| {
+            face.iter().map(|&vertex| {
+                let point = positions[vertex as usize];
+                [
+                    ((point[0] - min[0]) / width).clamp(0.0, 1.0),
+                    ((point[1] - min[1]) / height).clamp(0.0, 1.0),
+                ]
+            })
+        })
+        .collect()
 }
 
 fn ring(count: usize, radius: f32, z: f32) -> impl Iterator<Item = [f32; 3]> {
@@ -183,6 +220,7 @@ fn plane(size: f32) -> Shape {
         positions: vec![[-h, -h, 0.], [h, -h, 0.], [-h, h, 0.], [h, h, 0.]],
         faces: vec![vec![0, 1, 3, 2]],
         edges: Vec::new(),
+        uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
     }
 }
 
@@ -194,17 +232,29 @@ fn cube(size: f32) -> Shape {
             [sign(4), sign(2), sign(1)]
         })
         .collect();
+    let faces = vec![
+        vec![0, 1, 3, 2],
+        vec![2, 3, 7, 6],
+        vec![6, 7, 5, 4],
+        vec![4, 5, 1, 0],
+        vec![2, 6, 4, 0],
+        vec![7, 3, 1, 5],
+    ];
+    let mut uvs = Vec::with_capacity(faces.len() * 4);
+    for (face, _) in faces.iter().enumerate() {
+        let column = (face % 3) as f32;
+        let row = (face / 3) as f32;
+        let u0 = column / 3.0;
+        let u1 = (column + 1.0) / 3.0;
+        let v0 = row / 2.0;
+        let v1 = (row + 1.0) / 2.0;
+        uvs.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+    }
     Shape {
         positions,
-        faces: vec![
-            vec![0, 1, 3, 2],
-            vec![2, 3, 7, 6],
-            vec![6, 7, 5, 4],
-            vec![4, 5, 1, 0],
-            vec![2, 6, 4, 0],
-            vec![7, 3, 1, 5],
-        ],
+        faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -218,21 +268,40 @@ fn uv_sphere(segments: usize, rings: usize, radius: f32) -> Shape {
     let at = |ring: usize, segment: usize| (1 + (ring - 1) * segments + segment % segments) as i32;
     let bottom = (positions.len() - 1) as i32;
     let mut faces = Vec::with_capacity(segments * rings);
+    let mut uvs = Vec::with_capacity(segments * rings * 4);
+    let segments_f = segments as f32;
+    let rings_f = rings as f32;
     for j in 0..segments {
         faces.push(vec![0, at(1, j), at(1, j + 1)]);
+        let u0 = j as f32 / segments_f;
+        let u1 = (j + 1) as f32 / segments_f;
+        let pole_u = (j as f32 + 0.5) / segments_f;
+        let ring_v = 1.0 - 1.0 / rings_f;
+        uvs.extend([[pole_u, 1.0], [u0, ring_v], [u1, ring_v]]);
     }
     for i in 1..rings - 1 {
+        let v0 = 1.0 - i as f32 / rings_f;
+        let v1 = 1.0 - (i + 1) as f32 / rings_f;
         for j in 0..segments {
             faces.push(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+            let u0 = j as f32 / segments_f;
+            let u1 = (j + 1) as f32 / segments_f;
+            uvs.extend([[u0, v0], [u0, v1], [u1, v1], [u1, v0]]);
         }
     }
     for j in 0..segments {
         faces.push(vec![bottom, at(rings - 1, j + 1), at(rings - 1, j)]);
+        let u0 = j as f32 / segments_f;
+        let u1 = (j + 1) as f32 / segments_f;
+        let pole_u = (j as f32 + 0.5) / segments_f;
+        let ring_v = 1.0 / rings_f;
+        uvs.extend([[pole_u, 0.0], [u1, ring_v], [u0, ring_v]]);
     }
     Shape {
         positions,
         faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -240,24 +309,33 @@ fn uv_sphere(segments: usize, rings: usize, radius: f32) -> Shape {
 /// new centre vertex. `up` is whether the cap faces +Z.
 fn cap(shape: &mut Shape, first: i32, n: i32, z: f32, up: bool, fill: &str) {
     let ring = |j: i32| first + j % n;
+    let ring_uv = |j: i32| -> [f32; 2] {
+        let angle = TAU * j as f32 / n as f32;
+        [0.5 + 0.5 * angle.cos(), 0.5 + 0.5 * angle.sin()]
+    };
     match fill {
         "NGON" => {
-            let face: Vec<i32> = (0..n).map(ring).collect();
-            shape.faces.push(if up {
-                face
+            let indices: Vec<i32> = (0..n).collect();
+            let ordered: Vec<i32> = if up {
+                indices
             } else {
-                face.into_iter().rev().collect()
-            });
+                indices.into_iter().rev().collect()
+            };
+            let uvs: Vec<[f32; 2]> = ordered.iter().map(|&j| ring_uv(j)).collect();
+            shape.faces.push(ordered.iter().map(|&j| ring(j)).collect());
+            shape.uvs.extend(uvs);
         }
         "TRIFAN" => {
             let centre = shape.positions.len() as i32;
             shape.positions.push([0., 0., z]);
             for j in 0..n {
-                shape.faces.push(if up {
-                    vec![centre, ring(j), ring(j + 1)]
+                if up {
+                    shape.faces.push(vec![centre, ring(j), ring(j + 1)]);
+                    shape.uvs.extend([[0.5, 0.5], ring_uv(j), ring_uv(j + 1)]);
                 } else {
-                    vec![centre, ring(j + 1), ring(j)]
-                });
+                    shape.faces.push(vec![centre, ring(j + 1), ring(j)]);
+                    shape.uvs.extend([[0.5, 0.5], ring_uv(j + 1), ring_uv(j)]);
+                }
             }
         }
         _ => {}
@@ -274,7 +352,9 @@ fn frustum(vertices: usize, bottom: f32, top: f32, depth: f32, caps: &str) -> Sh
         positions: Vec::new(),
         faces: Vec::new(),
         edges: Vec::new(),
+        uvs: Vec::new(),
     };
+    let nf = n as f32;
     match (bottom == 0., top == 0.) {
         // An apex below, a ring above.
         (true, _) => {
@@ -282,6 +362,9 @@ fn frustum(vertices: usize, bottom: f32, top: f32, depth: f32, caps: &str) -> Sh
             shape.positions.extend(ring(vertices, top, h));
             for j in 0..n {
                 shape.faces.push(vec![0, 1 + next(j), 1 + j]);
+                let u0 = j as f32 / nf;
+                let u1 = (j + 1) as f32 / nf;
+                shape.uvs.extend([[(j as f32 + 0.5) / nf, 0.0], [u1, 1.0], [u0, 1.0]]);
             }
             cap(&mut shape, 1, n, h, true, caps);
         }
@@ -291,6 +374,9 @@ fn frustum(vertices: usize, bottom: f32, top: f32, depth: f32, caps: &str) -> Sh
             shape.positions.push([0., 0., h]);
             for j in 0..n {
                 shape.faces.push(vec![j, next(j), n]);
+                let u0 = j as f32 / nf;
+                let u1 = (j + 1) as f32 / nf;
+                shape.uvs.extend([[u0, 0.0], [u1, 0.0], [(j as f32 + 0.5) / nf, 1.0]]);
             }
             cap(&mut shape, 0, n, -h, false, caps);
         }
@@ -299,6 +385,9 @@ fn frustum(vertices: usize, bottom: f32, top: f32, depth: f32, caps: &str) -> Sh
             shape.positions.extend(ring(vertices, top, h));
             for j in 0..n {
                 shape.faces.push(vec![j, next(j), n + next(j), n + j]);
+                let u0 = j as f32 / nf;
+                let u1 = (j + 1) as f32 / nf;
+                shape.uvs.extend([[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]]);
             }
             cap(&mut shape, 0, n, -h, false, caps);
             cap(&mut shape, n, n, h, true, caps);
@@ -320,15 +409,24 @@ fn grid(xs: usize, ys: usize, size: f32) -> Shape {
     }
     let at = |x: usize, y: usize| (y * (xs + 1) + x) as i32;
     let mut faces = Vec::with_capacity(xs * ys);
+    let mut uvs = Vec::with_capacity(xs * ys * 4);
+    let xf = xs as f32;
+    let yf = ys as f32;
     for y in 0..ys {
         for x in 0..xs {
             faces.push(vec![at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)]);
+            let u0 = x as f32 / xf;
+            let u1 = (x + 1) as f32 / xf;
+            let v0 = y as f32 / yf;
+            let v1 = (y + 1) as f32 / yf;
+            uvs.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
         }
     }
     Shape {
         positions,
         faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -338,6 +436,7 @@ fn circle(vertices: usize, radius: f32, fill: &str) -> Shape {
         positions: ring(vertices, radius, 0.).collect(),
         faces: Vec::new(),
         edges: Vec::new(),
+        uvs: Vec::new(),
     };
     if fill == "NOTHING" {
         shape.edges = (0..n).map(|j| [j, (j + 1) % n]).collect();
@@ -431,10 +530,16 @@ fn ico_sphere(subdivisions: usize, radius: f32) -> Shape {
         p[1] *= radius;
         p[2] *= radius;
     }
+    let faces: Vec<Vec<i32>> = tris.into_iter().map(|t| t.to_vec()).collect();
+    let uvs = faces
+        .iter()
+        .flat_map(|face| face.iter().map(|&v| spherical_uv(positions[v as usize])))
+        .collect();
     Shape {
         positions,
-        faces: tris.into_iter().map(|t| t.to_vec()).collect(),
+        faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -447,11 +552,14 @@ fn torus(
     let total = major_segments * minor_segments;
     let mut positions = Vec::with_capacity(total);
     let mut faces = Vec::with_capacity(total);
+    let mut uvs = Vec::with_capacity(total * 4);
+    let major_f = major_segments as f32;
+    let minor_f = minor_segments as f32;
     for i in 0..major_segments {
-        let phi = TAU * i as f32 / major_segments as f32;
+        let phi = TAU * i as f32 / major_f;
         let (sp, cp) = phi.sin_cos();
         for j in 0..minor_segments {
-            let theta = TAU * j as f32 / minor_segments as f32;
+            let theta = TAU * j as f32 / minor_f;
             let (st, ct) = theta.sin_cos();
             let r = major_radius + ct * minor_radius;
             positions.push([r * cp, r * sp, st * minor_radius]);
@@ -462,12 +570,18 @@ fn torus(
             let v2 = (i_next * minor_segments + j_next) as i32;
             let v3 = (i * minor_segments + j_next) as i32;
             faces.push(vec![v0, v1, v2, v3]);
+            let u0 = i as f32 / major_f;
+            let u1 = (i + 1) as f32 / major_f;
+            let w0 = j as f32 / minor_f;
+            let w1 = (j + 1) as f32 / minor_f;
+            uvs.extend([[u0, w0], [u1, w0], [u1, w1], [u0, w1]]);
         }
     }
     Shape {
         positions,
         faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -592,10 +706,12 @@ fn monkey(size: f32) -> Shape {
         p[1] *= scale;
         p[2] *= scale;
     }
+    let uvs = planar_uvs(&positions, &faces);
     Shape {
         positions,
         faces,
         edges: Vec::new(),
+        uvs,
     }
 }
 
@@ -661,7 +777,13 @@ fn add_object(
     Ok(object)
 }
 
-fn add_mesh(engine: &mut NativeEngine, name: &str, shape: Shape, placement: &Placement) -> Rna<()> {
+fn add_mesh(
+    engine: &mut NativeEngine,
+    name: &str,
+    shape: Shape,
+    placement: &Placement,
+    calc_uvs: bool,
+) -> Rna<()> {
     let mesh = engine.create(Kind::Mesh, name)?;
     let mut face_offsets = Vec::with_capacity(shape.faces.len() + 1);
     let mut corner_verts = Vec::new();
@@ -678,6 +800,11 @@ fn add_mesh(engine: &mut NativeEngine, name: &str, shape: Shape, placement: &Pla
         sharp_face: vec![true; shape.faces.len()],
         face_offsets,
         corner_verts,
+        uvs: if calc_uvs {
+            shape.uvs
+        } else {
+            Vec::new()
+        },
         ..MeshGeometry::default()
     };
     engine.mesh_replace(mesh, &geometry)?;
@@ -875,12 +1002,12 @@ fn execute(
                 )));
             }
         };
-        if kwargs.get("calc_uvs") != Some(&Value::Bool(false)) {
-            warnings.push(
-                "the new mesh has no UV map: this engine's primitives make none (calc_uvs)".into(),
-            );
+        let calc_uvs = kwargs.get("calc_uvs") != Some(&Value::Bool(false))
+            && kwargs.get("generate_uvs") != Some(&Value::Bool(false));
+        if !calc_uvs {
+            warnings.push("the new mesh has no UV map (calc_uvs is false)".into());
         }
-        add_mesh(engine, name, shape, &placement)?;
+        add_mesh(engine, name, shape, &placement, calc_uvs)?;
         return Ok("FINISHED");
     }
     match op {
@@ -1211,11 +1338,39 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
             };
             let started = Instant::now();
             let jail = std::sync::Arc::clone(&run.jail);
+            fn resolve_override_value(run: &super::scope::Run<'_>, v: &Value) -> Value {
+                match v {
+                    Value::Object(map) if map.len() == 1 && map.contains_key("__r") => map["__r"]
+                        .as_f64()
+                        .and_then(|id| run.refs.record(id).ok())
+                        .and_then(|h| run.engine.value(h).ok())
+                        .map(|rec| Value::String(rec.id_name().to_owned()))
+                        .unwrap_or_else(|| v.clone()),
+                    Value::Array(items) => Value::Array(
+                        items
+                            .iter()
+                            .map(|item| resolve_override_value(run, item))
+                            .collect(),
+                    ),
+                    _ => v.clone(),
+                }
+            }
+            let resolved_overrides = if overrides.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(
+                    overrides
+                        .iter()
+                        .map(|(k, v)| (k.clone(), resolve_override_value(run, v)))
+                        .collect(),
+                )
+            };
             let result = entry(&mut super::host_io::HostIoCall {
                 engine: &mut *run.engine,
                 jail: &jail,
                 files: run.commands.files(),
                 kwargs: &kwargs,
+                overrides: resolved_overrides,
             });
             run.stats.record(&name, &result, None, started);
             return match result {

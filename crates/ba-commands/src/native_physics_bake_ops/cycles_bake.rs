@@ -7,11 +7,14 @@
 
 use super::bake_maps::{Staging, destination};
 use super::{Host, NativeContext, invalid, scene, state};
+use ba_blend::mesh::Mesh as BlendMesh;
 use ba_core::dom::NativeEngine;
+use ba_core::dom::eval::EvaluatedMesh;
 use ba_protocol::{CommandError, ErrorCode};
-use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot};
+use ba_scene_graph::shader::{Link, MaterialGraph, Node, Value as ShaderValue};
+use ba_scene_graph::{Affine, Id, NULL, Scene, Snapshot, wire};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +22,20 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const PASSES: &[&str] = &["COMBINED", "DIFFUSE", "EMIT", "AO", "NORMAL"];
+const PASSES: &[&str] = &[
+    "COMBINED",
+    "DIFFUSE",
+    "GLOSSY",
+    "TRANSMISSION",
+    "EMIT",
+    "NORMAL",
+    "AO",
+    "ROUGHNESS",
+    "SHADOW",
+    "UV",
+    "ENVIRONMENT",
+];
+const PASS_FILTERS: &[&str] = &["DIRECT", "INDIRECT", "COLOR"];
 const DEVICES: &[&str] = &["CPU", "METAL", "OPTIX"];
 
 /// Slab and arena limits of the worker's scene reader.
@@ -49,9 +65,19 @@ pub fn params_schema() -> Value {
             "path": {"type": "string", "minLength": 1},
             "type": {"type": "string", "enum": PASSES},
             "resolution": {"type": "integer", "minimum": 1, "maximum": 4096},
+            "width": {"type": "integer", "minimum": 1, "maximum": 16384},
+            "height": {"type": "integer", "minimum": 1, "maximum": 16384},
             "samples": {"type": "integer", "minimum": 1, "maximum": 65536},
             "margin": {"type": "integer", "minimum": 0, "maximum": 16384},
             "device": {"type": "string", "enum": DEVICES},
+            "pass_filter": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string", "enum": PASS_FILTERS}}
+                ]
+            },
+            "uv_map": {"type": "string", "minLength": 1},
+            "uv_layer": {"type": "string", "minLength": 1},
             "uv": {
                 "type": "array",
                 "items": {
@@ -102,10 +128,14 @@ struct Request {
     path: PathBuf,
     exr: bool,
     pass: String,
+    pass_filter: String,
     resolution: u32,
+    width: u32,
+    height: u32,
     samples: u32,
     margin: u32,
     device: String,
+    uv_map: Option<String>,
     /// One UV pair per triangle corner, for a mesh without a UV map.
     uv: Option<Vec<[f32; 2]>>,
     unwrap: bool,
@@ -180,17 +210,88 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             Some(pairs)
         }
     };
+    let filter = match params.get("pass_filter") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            invalid(
+                                "Invalid bake parameters: params.pass_filter: entries must be strings",
+                                params_hint(),
+                            )
+                        })?
+                        .to_owned(),
+                );
+            }
+            out.join(",")
+        }
+        Some(_) => {
+            return Err(invalid(
+                "Invalid bake parameters: params.pass_filter: expected a string or array",
+                params_hint(),
+            ));
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut tokens = Vec::new();
+    for token in filter.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if !PASS_FILTERS.contains(&token) {
+            return Err(invalid(
+                format!(
+                    "Invalid bake parameters: params.pass_filter: unknown filter '{token}' (use {})",
+                    PASS_FILTERS.join(", ")
+                ),
+                params_hint(),
+            ));
+        }
+        if seen.insert(token.to_owned()) {
+            tokens.push(token.to_owned());
+        }
+    }
+    let pass_filter = tokens.join(",");
+    let uv_map = {
+        let a = params.get("uv_map").and_then(Value::as_str);
+        let b = params.get("uv_layer").and_then(Value::as_str);
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(invalid(
+                    "Invalid bake parameters: params.uv_map: uv_map and uv_layer name different UV maps",
+                    params_hint(),
+                ));
+            }
+            (Some(name), _) | (_, Some(name)) => Some(name.to_owned()),
+            _ => None,
+        }
+    };
+    let unwrap = params.get("unwrap") == Some(&Value::Bool(true));
+    if uv_map.is_some() && (unwrap || uv.is_some()) {
+        return Err(invalid(
+            "cannot combine uv_map/uv_layer with uv or unwrap",
+            params_hint(),
+        ));
+    }
+    let resolution = integer(params, "resolution", 1024);
+    let width = integer(params, "width", resolution);
+    let height = integer(params, "height", resolution);
     Ok(Request {
         object: text("object", ""),
         path: destination(host, &requested)?,
         exr,
         pass: text("type", "COMBINED"),
-        resolution: integer(params, "resolution", 1024),
+        pass_filter,
+        resolution,
+        width,
+        height,
         samples: integer(params, "samples", 16),
         margin: integer(params, "margin", 0),
         device: text("device", "CPU"),
+        uv_map,
         uv,
-        unwrap: params.get("unwrap") == Some(&Value::Bool(true)),
+        unwrap,
     })
 }
 
@@ -348,6 +449,275 @@ fn project(scene: &mut Scene, target: Id) {
     }
 }
 
+fn color_bytes(value: f32) -> [u8; 4] {
+    (if value == 0. { 0. } else { value }).to_le_bytes()
+}
+
+fn authored_corners(authored: &BlendMesh, evaluated: &EvaluatedMesh) -> Option<Vec<[usize; 3]>> {
+    if authored.positions.len() != evaluated.positions.len() {
+        return None;
+    }
+    let mut corners = Vec::with_capacity(evaluated.triangles.len());
+    let mut triangles = evaluated.triangles.iter();
+    for face in 0..authored.face_count() {
+        let start = usize::try_from(*authored.face_offsets.get(face)?).ok()?;
+        let verts = authored.face_verts(face)?;
+        for _ in 0..verts.len().checked_sub(2)? {
+            let triangle = triangles.next()?;
+            let mut mapped = [0usize; 3];
+            for (slot, &vertex) in mapped.iter_mut().zip(triangle) {
+                let vertex = i32::try_from(vertex).ok()?;
+                *slot = start + verts.iter().position(|&candidate| candidate == vertex)?;
+            }
+            corners.push(mapped);
+        }
+    }
+    triangles.next().is_none().then_some(corners)
+}
+
+fn carried_uv_name(authored: &BlendMesh) -> Option<String> {
+    authored
+        .uv_maps
+        .iter()
+        .find(|layer| Arc::ptr_eq(&layer.values, &authored.uvs))
+        .or_else(|| {
+            authored
+                .uv_maps
+                .iter()
+                .find(|layer| layer.values.as_ref() == authored.uvs.as_ref())
+        })
+        .map(|layer| layer.name.clone())
+}
+
+fn layer_triangle_uvs(
+    object: &str,
+    authored: &BlendMesh,
+    evaluated: &EvaluatedMesh,
+    layer_name: &str,
+    carried_name: Option<&str>,
+) -> Result<Vec<[f32; 2]>, CommandError> {
+    let map = authored.uv_map(layer_name).ok_or_else(|| {
+        state(
+            format!("UV map '{layer_name}' not found on object '{object}'"),
+            format!(
+                "Available UV maps: {}.",
+                authored
+                    .uv_maps
+                    .iter()
+                    .map(|layer| layer.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    })?;
+    if map.values.len() != authored.corner_verts.len() {
+        return Err(state(
+            format!(
+                "UV map '{layer_name}' on object '{object}' does not match its face corners"
+            ),
+            "Check the mesh UV layer and bake again.",
+        ));
+    }
+    if let Some(corners) = authored_corners(authored, evaluated) {
+        let mut out = Vec::with_capacity(evaluated.triangles.len() * 3);
+        for triangle in corners {
+            for corner in triangle {
+                out.push(map.values[corner]);
+            }
+        }
+        return Ok(out);
+    }
+    if carried_name == Some(layer_name) && evaluated.uvs.len() == evaluated.triangles.len() * 3 {
+        return Ok(evaluated.uvs.clone());
+    }
+    Err(state(
+        format!("UV map '{layer_name}' does not reach the evaluated mesh of object '{object}'"),
+        "Apply the modifiers that change the faces, or make that UV map the active map, then bake again.",
+    ))
+}
+
+fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph> {
+    let mut out = graph.clone();
+    let texcoord: BTreeSet<u32> = out
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.ty == "texture_coordinate")
+        .map(|(&id, _)| id)
+        .collect();
+    let uv_links = out
+        .links
+        .iter()
+        .any(|link| link.out == "UV" && texcoord.contains(&link.src));
+    let unlinked: Vec<u32> = out
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.ty == "image_texture")
+        .filter_map(|(&id, _)| {
+            (!out
+                .links
+                .iter()
+                .any(|link| link.dst == id && link.inlet == "vector"))
+            .then_some(id)
+        })
+        .collect();
+    if !uv_links && unlinked.is_empty() {
+        return None;
+    }
+    let attr_id = out.nodes.keys().next_back().copied().unwrap_or(0) + 1;
+    let mut params = BTreeMap::new();
+    params.insert(
+        "attribute",
+        ShaderValue::Str(format!(".cycles.uv.{render_uv}")),
+    );
+    out.nodes.insert(
+        attr_id,
+        Node {
+            ty: "attribute",
+            params,
+        },
+    );
+    for link in &mut out.links {
+        if link.out == "UV" && texcoord.contains(&link.src) {
+            link.src = attr_id;
+            link.out = "vector";
+        }
+    }
+    for target in unlinked {
+        out.links.push(Link {
+            src: attr_id,
+            out: "vector",
+            dst: target,
+            inlet: "vector",
+        });
+    }
+    let mut keep = BTreeSet::new();
+    keep.insert(0u32);
+    loop {
+        let mut changed = false;
+        for link in &out.links {
+            if keep.contains(&link.dst)
+                && !keep.contains(&link.src)
+                && out.nodes.contains_key(&link.src)
+            {
+                keep.insert(link.src);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out.nodes.retain(|id, _| keep.contains(id));
+    out.links
+        .retain(|link| keep.contains(&link.src) && keep.contains(&link.dst));
+    Some(out)
+}
+
+fn rewrite_materials(scene: &mut Scene, entity: Id, geometry: Id, render_uv: &str) -> bool {
+    let Some(mesh) = scene.meshes.get(&geometry) else {
+        return false;
+    };
+    let slots = mesh.slots.clone();
+    let mut mapping = HashMap::new();
+    for old in slots {
+        if mapping.contains_key(&old) {
+            continue;
+        }
+        let Some(graph) = scene.materials.get(&old) else {
+            continue;
+        };
+        let Some(rewritten) = rewrite_graph(graph, render_uv) else {
+            continue;
+        };
+        let hash = blake3::hash(
+            &[
+                &b"bake target material"[..],
+                &old,
+                &entity,
+                &geometry,
+            ]
+            .concat(),
+        );
+        let mut private = [0u8; 16];
+        private.copy_from_slice(&hash.as_bytes()[..16]);
+        scene.materials.insert(private, rewritten);
+        mapping.insert(old, private);
+    }
+    if mapping.is_empty() {
+        return false;
+    }
+    if let Some(mesh) = scene.meshes.get_mut(&geometry) {
+        for slot in &mut mesh.slots {
+            if let Some(new) = mapping.get(slot) {
+                *slot = *new;
+            }
+        }
+    }
+    true
+}
+
+fn emit_uv_attribute(
+    scene: &mut Scene,
+    geometry: Id,
+    owner: &str,
+    label: &str,
+    uvs: &[[f32; 2]],
+) -> Result<(), CommandError> {
+    let mesh = scene
+        .meshes
+        .get(&geometry)
+        .ok_or_else(|| state("missing bake mesh", "Pass a mesh bake target."))?;
+    if uvs.len() != mesh.indices.len() * 3 {
+        return Err(state(
+            "UV attribute does not match bake triangles",
+            "Bake again after evaluating the mesh.",
+        ));
+    }
+    let positions: Vec<u8> = mesh
+        .positions
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(color_bytes)
+        .collect();
+    let indices: Vec<u8> = mesh
+        .indices
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut data = b"BAATTR01".to_vec();
+    data.extend(wire::slab_hash(
+        13,
+        7,
+        12,
+        mesh.positions.len() as u64,
+        &positions,
+    ));
+    data.extend(wire::slab_hash(
+        13,
+        9,
+        12,
+        mesh.indices.len() as u64,
+        &indices,
+    ));
+    data.extend((owner.len() as u32).to_le_bytes());
+    data.extend(owner.as_bytes());
+    data.extend((label.len() as u32).to_le_bytes());
+    data.extend(label.as_bytes());
+    data.push(1);
+    for uv in uvs {
+        for value in [uv[0], uv[1], 0., 1.] {
+            data.extend(color_bytes(value));
+        }
+    }
+    let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+    let id: [u8; 16] = hash[..16].try_into().unwrap();
+    scene.assets.0.entry(id).or_insert(data);
+    Ok(())
+}
+
 /// The scene the worker bakes and the entity it bakes.
 #[derive(Debug)]
 struct Export {
@@ -444,6 +814,27 @@ fn place_uvs(
     Ok((private, generated))
 }
 
+fn ensure_private_geometry(scene: &mut Scene, entity: Id, geometry: Id) -> Id {
+    let shared = scene
+        .entities
+        .values()
+        .any(|other| other.id != entity && other.geometry == geometry);
+    if !shared {
+        return geometry;
+    }
+    let Some(copy) = scene.meshes.get(&geometry).cloned() else {
+        return geometry;
+    };
+    let hash = blake3::hash(&[&b"bake target"[..], &geometry, &entity].concat());
+    let mut private: Id = [0; 16];
+    private.copy_from_slice(&hash.as_bytes()[..16]);
+    scene.meshes.insert(private, copy);
+    if let Some(target) = scene.entities.get_mut(&entity) {
+        target.geometry = private;
+    }
+    private
+}
+
 fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandError> {
     let object = &request.object;
     let handle = scene::object(engine, object).map_err(|_| {
@@ -456,11 +847,19 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     if scene::object_type(engine, handle)? != "MESH" {
         return Err(state("bake target is not a mesh", "Pass a mesh object."));
     }
-    let has_uv_map = !engine
+    let authored = engine
         .mesh_read(handle)
+        .map_err(|error| scene::shim(&format!("reading bake target '{object}'"), error))?;
+    let has_uv_map = !authored.uv_maps.is_empty();
+    let data = engine
+        .ptr(handle, "data")
         .map_err(|error| scene::shim(&format!("reading bake target '{object}'"), error))?
-        .uv_maps
-        .is_empty();
+        .ok_or_else(|| state("bake target has no mesh data", "Pass a mesh object."))?;
+    let mesh_value = engine
+        .value(data)
+        .map_err(|error| scene::shim(&format!("reading bake target '{object}'"), error))?;
+    let active_name = mesh_value.string("active_uv_map_attribute").to_owned();
+    let default_name = mesh_value.string("default_uv_map_attribute").to_owned();
     let evaluated = engine
         .evaluated_mesh_named(object)
         .map_err(|error| scene::shim(&format!("evaluating bake target '{object}'"), error))?;
@@ -469,18 +868,80 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
     };
     let mut scene = ba_core::scene::rebuild(&engine.snapshot())
         .map_err(|error| failed("Reading the evaluated scene", &format!("{error:#}")))?;
-    let (geometry, generated) = place_uvs(
+    let (mut geometry, generated) = place_uvs(
         &mut scene,
         evaluated.entity,
         evaluated.geometry,
         has_uv_map,
         request,
     )?;
-    scene.render.width = request.resolution;
-    scene.render.height = request.resolution;
+    let carried = carried_uv_name(&authored);
+    let mut new_uv = None;
+    let mut render_uv_name = None;
+    if let Some(name) = request.uv_map.as_deref() {
+        let uvs = layer_triangle_uvs(
+            object,
+            &authored,
+            &evaluated,
+            name,
+            carried.as_deref(),
+        )?;
+        new_uv = Some(uvs);
+        let render = if !default_name.is_empty() {
+            default_name.as_str()
+        } else {
+            active_name.as_str()
+        };
+        if !render.is_empty()
+            && render != name
+            && authored.uv_map(render).is_some()
+        {
+            render_uv_name = Some(render.to_owned());
+        }
+    } else if request.uv.is_none()
+        && !generated
+        && !default_name.is_empty()
+        && carried.as_deref() != Some(default_name.as_str())
+        && authored.uv_map(&default_name).is_some()
+    {
+        let uvs = layer_triangle_uvs(
+            object,
+            &authored,
+            &evaluated,
+            &default_name,
+            carried.as_deref(),
+        )?;
+        new_uv = Some(uvs);
+    }
+    if let Some(uv) = new_uv {
+        geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
+        if let Some(mesh) = scene.meshes.get_mut(&geometry) {
+            mesh.uv = uv;
+        }
+    }
+    let mut render_attribute = None;
+    if let Some(render_uv) = &render_uv_name {
+        let uvs = layer_triangle_uvs(
+            object,
+            &authored,
+            &evaluated,
+            render_uv,
+            carried.as_deref(),
+        )?;
+        geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
+        if rewrite_materials(&mut scene, evaluated.entity, geometry, render_uv) {
+            render_attribute = Some((render_uv.clone(), uvs));
+        }
+    }
+    scene.render.width = request.width;
+    scene.render.height = request.height;
     scene.render.samples = request.samples;
     scene.render.shutter = [0.; 2];
     project(&mut scene, geometry);
+    if let Some((render_uv, uvs)) = &render_attribute {
+        let label = format!(".cycles.uv.{render_uv}");
+        emit_uv_attribute(&mut scene, geometry, object, &label, uvs)?;
+    }
     let snapshot = scene
         .build()
         .map_err(|error| failed("Encoding the scene for the worker", &error))?;
@@ -547,14 +1008,14 @@ fn arguments(
             &request.pass,
             "--bake-margin",
             &request.margin.to_string(),
-            if request.exr {
-                "--out-exr"
-            } else {
-                "--out-png"
-            },
         ]
         .map(OsString::from),
     );
+    if !request.pass_filter.is_empty() {
+        args.push("--bake-pass-filter".into());
+        args.push(request.pass_filter.clone().into());
+    }
+    args.push(if request.exr { "--out-exr" } else { "--out-png" }.into());
     args.push(output.into());
     args
 }
@@ -797,7 +1258,7 @@ fn texels(stdout: &[u8]) -> Option<u64> {
 /// RGBA for EXR, raw 16-bit RGBA for PNG.
 fn check_image(path: &Path, request: &Request) -> Result<(), String> {
     let image = image::open(path).map_err(|error| error.to_string())?;
-    if image.width() != request.resolution || image.height() != request.resolution {
+    if image.width() != request.width || image.height() != request.height {
         return Err("wrong lightmap dimensions".into());
     }
     if request.exr {
@@ -906,9 +1367,9 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         "type": request.pass,
         "texels": covered,
         "bytes": bytes,
-        "width": request.resolution,
-        "height": request.resolution,
-        "resolution": request.resolution,
+        "width": request.width,
+        "height": request.height,
+        "resolution": request.width.max(request.height),
         "device": request.device,
         "samples": request.samples,
         "margin": request.margin,
@@ -1059,11 +1520,17 @@ mod tests {
         }
         for (key, value) in [
             ("object", json!("")),
-            ("type", json!("ROUGHNESS")),
+            ("type", json!("POSITION")),
             ("type", json!("ao")),
             ("resolution", json!(0)),
             ("resolution", json!(4097)),
             ("resolution", json!(12.5)),
+            ("width", json!(0)),
+            ("width", json!(16385)),
+            ("height", json!(0)),
+            ("height", json!(16385)),
+            ("pass_filter", json!(["DIRECT", "BOGUS"])),
+            ("uv_map", json!("")),
             ("samples", json!(0)),
             ("samples", json!(65537)),
             ("margin", json!(-1)),
@@ -1105,10 +1572,14 @@ mod tests {
                 path: base.join("maps/Light.PNG"),
                 exr: false,
                 pass: "COMBINED".into(),
+                pass_filter: String::new(),
                 resolution: 1024,
+                width: 1024,
+                height: 1024,
                 samples: 16,
                 margin: 0,
                 device: "CPU".into(),
+                uv_map: None,
                 uv: None,
                 unwrap: false,
             }
@@ -1127,10 +1598,14 @@ mod tests {
                 path: base.join("ao.exr"),
                 exr: true,
                 pass: "AO".into(),
+                pass_filter: String::new(),
                 resolution: 256,
+                width: 256,
+                height: 256,
                 samples: 4,
                 margin: 8,
                 device: "METAL".into(),
+                uv_map: None,
                 uv: Some(vec![[0., 0.5], [1., 0.], [0.25, 1.]]),
                 unwrap: true,
             }
@@ -2227,5 +2702,109 @@ mod tests {
         assert_eq!(result["uv"], "generated");
         assert!(result["texels"].as_u64().unwrap() > 0);
         assert_eq!(listing(&base), ["ao.exr", "bare.png", "combined.png"]);
+    }
+
+    #[test]
+    fn pass_filter_width_height_and_named_uv_are_parsed() {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let req = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "map.png", "type": "GLOSSY",
+                "width": 512, "samples": 2, "margin": 3,
+                "pass_filter": "DIRECT, COLOR, DIRECT",
+                "uv_map": "LightmapUV",
+            }),
+        );
+        assert_eq!(req.width, 512);
+        assert_eq!(req.height, 1024);
+        assert_eq!(req.pass_filter, "DIRECT,COLOR");
+        assert_eq!(req.uv_map.as_deref(), Some("LightmapUV"));
+        let req = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "map.png", "type": "SHADOW",
+                "height": 64, "width": 128, "pass_filter": ["INDIRECT"],
+                "uv_layer": "Atlas",
+            }),
+        );
+        assert_eq!((req.width, req.height), (128, 64));
+        assert_eq!(req.pass_filter, "INDIRECT");
+        assert_eq!(req.uv_map.as_deref(), Some("Atlas"));
+        let mut args = arguments(
+            &req,
+            [7; 16],
+            Path::new("a"),
+            Path::new("b"),
+            Path::new("c.png"),
+        );
+        let filter = args.iter().position(|arg| arg == "--bake-pass-filter").unwrap();
+        assert_eq!(args[filter + 1], "INDIRECT");
+        assert_eq!(args[filter + 2], "--out-png");
+        args.clear();
+        let error = parse(
+            &DirectHost::rooted(&base),
+            &json!({"object": "Cube", "path": "a.png", "pass_filter": "DIRECT,BOGUS"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.message.contains("pass_filter"));
+    }
+
+    #[test]
+    fn named_uv_material_rewrite_uses_attribute_and_prunes_old_nodes() {
+        use std::collections::BTreeMap;
+        let graph = MaterialGraph {
+            nodes: BTreeMap::from([
+                (
+                    1,
+                    Node {
+                        ty: "texture_coordinate",
+                        params: BTreeMap::new(),
+                    },
+                ),
+                (
+                    2,
+                    Node {
+                        ty: "image_texture",
+                        params: BTreeMap::new(),
+                    },
+                ),
+            ]),
+            links: vec![
+                Link {
+                    src: 1,
+                    out: "UV",
+                    dst: 2,
+                    inlet: "vector",
+                },
+                Link {
+                    src: 2,
+                    out: "Color",
+                    dst: 0,
+                    inlet: "surface",
+                },
+            ],
+        };
+        let rewritten = rewrite_graph(&graph, "UVMap").unwrap();
+        let attr = rewritten
+            .nodes
+            .values()
+            .find(|node| node.ty == "attribute")
+            .unwrap();
+        assert_eq!(
+            attr.params.get("attribute"),
+            Some(&ShaderValue::Str(".cycles.uv.UVMap".into()))
+        );
+        assert!(!rewritten.nodes.contains_key(&1));
+        assert!(rewritten.nodes.contains_key(&2));
+        assert!(rewritten.links.iter().any(|link| {
+            link.dst == 2
+                && link.inlet == "vector"
+                && link.out == "vector"
+                && rewritten.nodes[&link.src].ty == "attribute"
+        }));
+        assert!(rewrite_graph(&MaterialGraph::principled([0.5; 3]), "UVMap").is_none());
     }
 }

@@ -513,3 +513,15 @@ mod collider_eval;
 #[cfg(feature = "script")]
 #[path = "softbody_gpu.rs"]
 mod softbody_gpu;
+
+#[cfg(feature = "script")]
+#[path = "dev89_mesh_and_bpy_fixes.rs"]
+mod dev89_mesh_and_bpy_fixes;
+
+#[cfg(feature = "script")]
+#[path = "gltf_dev89.rs"]
+mod gltf_dev89;
+
+#[cfg(feature = "script")]
+#[path = "fluid_dev89.rs"]
+mod fluid_dev89;

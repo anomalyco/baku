@@ -34,6 +34,54 @@ fn triangulate(
     crate::triangulate::triangles(count, point, output)
 }
 
+/// Expand polygon corners into triangle corners and their owning face indices,
+/// in the same loop order as lowering. Degenerate triangles are skipped like
+/// the lowering path.
+pub(super) fn expanded_faces(
+    mesh: &BlendMesh,
+    positions: &[[f32; 3]],
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    for &vertex in &mesh.corner_verts {
+        if vertex < 0 || vertex as usize >= positions.len() {
+            bail!("corner vertex index out of range");
+        }
+    }
+    let mut corners = Vec::new();
+    let mut faces = Vec::new();
+    let mut triangles = Vec::new();
+    let mut exact = true;
+    for (face, pair) in mesh.face_offsets.windows(2).enumerate() {
+        let start = usize::try_from(pair[0]).map_err(|_| anyhow!("negative face offset"))?;
+        let end = usize::try_from(pair[1]).map_err(|_| anyhow!("negative face offset"))?;
+        if start > end || end > mesh.corner_verts.len() {
+            bail!("invalid face offsets");
+        }
+        triangles.clear();
+        triangulate(
+            end - start,
+            |i| positions[mesh.corner_verts[start + i] as usize],
+            &mut triangles,
+            &mut exact,
+        )?;
+        for triangle in &triangles {
+            let raw = [start + triangle[0], start + triangle[1], start + triangle[2]];
+            let verts = [
+                mesh.corner_verts[raw[0]],
+                mesh.corner_verts[raw[1]],
+                mesh.corner_verts[raw[2]],
+            ];
+            if verts[0] == verts[1] || verts[1] == verts[2] || verts[0] == verts[2] {
+                continue;
+            }
+            for &corner in &raw {
+                corners.push(corner);
+                faces.push(face);
+            }
+        }
+    }
+    Ok((corners, faces))
+}
+
 /// Blender 5.3 stores flat faces in the optional `sharp_face` boolean layer.
 /// When the layer is absent (or shorter) every face is smooth, matching RNA
 /// `use_smooth` and Cycles' smooth flag.
@@ -579,7 +627,7 @@ fn lower_attributes(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
                 m.corner_verts[corners[2]],
             ];
             if verts[0] == verts[1] || verts[1] == verts[2] || verts[0] == verts[2] {
-                bail!("duplicate vertex in face");
+                continue;
             }
             indices.push([
                 u32::try_from(verts[0]).map_err(|_| anyhow!("mesh too large"))?,
@@ -784,18 +832,22 @@ pub(super) fn fresh(m: &MeshView<'_>, slot_map: &[i32]) -> Result<Geometry> {
     let mut corner_verts = Vec::new();
     let mut edges = Vec::new();
     let mut edge_lookup = HashMap::new();
-    if triangle_count > 0 {
-        face_offsets.try_reserve_exact(triangle_count + 1)?;
-        corner_verts.try_reserve_exact(triangle_count * 3)?;
-        edges.try_reserve_exact(triangle_count * 3)?;
-        face_offsets.push(0);
+    if let Some(raw) = m.uv
+        && raw.len() != triangle_count * 3
+    {
+        bail!("uv count does not match triangle corners");
+    }
+    let mut material_indices = Vec::with_capacity(triangle_count);
+    let mut uvs = Vec::new();
+    if m.uv.is_some() {
+        uvs.try_reserve_exact(triangle_count * 3)?;
     }
     for triangle_index in 0..triangle_count {
         let triangle = m
             .triangle(triangle_index)
             .ok_or_else(|| anyhow!("invalid triangle indices"))?;
         if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2] {
-            bail!("duplicate vertex in triangle");
+            continue;
         }
         let mut indices = [0i32; 3];
         for (corner, &vertex) in triangle.iter().enumerate() {
@@ -803,8 +855,20 @@ pub(super) fn fresh(m: &MeshView<'_>, slot_map: &[i32]) -> Result<Geometry> {
                 bail!("triangle vertex index out of range");
             }
             indices[corner] = i32::try_from(vertex).map_err(|_| anyhow!("mesh too large"))?;
-            corner_verts.push(indices[corner]);
         }
+        let row = m.tri_material[triangle_index];
+        let local = usize::try_from(u32::from_le_bytes(row))
+            .map_err(|_| anyhow!("material slot index out of range"))?;
+        let global = *slot_map
+            .get(local)
+            .ok_or_else(|| anyhow!("local material slot out of range"))?;
+        if global < 0 {
+            bail!("negative global material index");
+        }
+        if face_offsets.is_empty() {
+            face_offsets.push(0);
+        }
+        corner_verts.extend_from_slice(&indices);
         for [a, b] in [
             [indices[0], indices[1]],
             [indices[1], indices[2]],
@@ -820,33 +884,16 @@ pub(super) fn fresh(m: &MeshView<'_>, slot_map: &[i32]) -> Result<Geometry> {
         }
         face_offsets
             .push(i32::try_from(corner_verts.len()).map_err(|_| anyhow!("mesh too large"))?);
-    }
-
-    let mut material_indices = Vec::with_capacity(triangle_count);
-    for row in m.tri_material {
-        let local = usize::try_from(u32::from_le_bytes(*row))
-            .map_err(|_| anyhow!("material slot index out of range"))?;
-        let global = *slot_map
-            .get(local)
-            .ok_or_else(|| anyhow!("local material slot out of range"))?;
-        if global < 0 {
-            bail!("negative global material index");
-        }
         material_indices.push(global);
-    }
-
-    let mut uvs = Vec::new();
-    if let Some(raw) = m.uv {
-        if raw.len() != triangle_count * 3 {
-            bail!("uv count does not match triangle corners");
-        }
-        uvs.try_reserve_exact(raw.len())?;
-        for row in raw {
-            let uv = [decode_f32_le(&row[..4]), decode_f32_le(&row[4..])];
-            if uv.iter().any(|value| !value.is_finite()) {
-                bail!("non-finite uv");
+        if let Some(raw) = m.uv {
+            for corner in 0..3 {
+                let row = &raw[triangle_index * 3 + corner];
+                let uv = [decode_f32_le(&row[..4]), decode_f32_le(&row[4..])];
+                if uv.iter().any(|value| !value.is_finite()) {
+                    bail!("non-finite uv");
+                }
+                uvs.push(uv);
             }
-            uvs.push(uv);
         }
     }
 
@@ -1138,7 +1185,13 @@ mod tests {
 
         let mut m = quad_mesh();
         m.corner_verts = vec![0, 0, 2, 3];
-        assert!(lower(&m, vec![id(1), id(2)]).is_err());
+        let degenerate = lower(&m, vec![id(1), id(2)]).unwrap();
+        assert!(
+            degenerate
+                .indices
+                .iter()
+                .all(|tri| tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2])
+        );
     }
 
     fn fresh_view<'a>(

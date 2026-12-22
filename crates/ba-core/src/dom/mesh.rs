@@ -357,27 +357,81 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         }
     }
 
-    let mut seen = vec![0u32; n];
-    for face in 0..face_count {
+    let mut has_repeat = false;
+    'scan: for face in 0..face_count {
         let start = usize::try_from(input.face_offsets[face]).unwrap();
         let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
-        let stamp = u32::try_from(face + 1).map_err(|_| ShimError::range("too many faces"))?;
+        let mut seen = HashSet::with_capacity(end.saturating_sub(start));
         for &vertex in &input.corner_verts[start..end] {
-            let slot = &mut seen[vertex as usize];
-            if *slot == stamp {
-                return Err(ShimError::value("duplicate vertex in face"));
+            if !seen.insert(vertex) {
+                has_repeat = true;
+                break 'scan;
             }
-            *slot = stamp;
         }
     }
 
-    let mut corner_edges = Vec::with_capacity(corner_count);
-    for face in 0..face_count {
-        let start = usize::try_from(input.face_offsets[face]).unwrap();
-        let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
+    let mut corner_map: Option<Vec<usize>> = None;
+    let mut face_map: Option<Vec<usize>> = None;
+    let corner_verts;
+    let face_offsets;
+    if has_repeat {
+        let mut kept_corners = Vec::with_capacity(corner_count);
+        let mut kept_faces = Vec::with_capacity(face_count);
+        let mut corners = Vec::with_capacity(corner_count);
+        let mut ends = Vec::with_capacity(face_count);
+        for face in 0..face_count {
+            let start = usize::try_from(input.face_offsets[face]).unwrap();
+            let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
+            let mut seen = HashSet::with_capacity(end.saturating_sub(start));
+            let map_start = kept_corners.len();
+            let corners_start = corners.len();
+            for (corner, &vertex) in input.corner_verts[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (start + i, v))
+            {
+                if seen.insert(vertex) {
+                    kept_corners.push(corner);
+                    corners.push(vertex);
+                }
+            }
+            if corners.len().saturating_sub(corners_start) < 3 {
+                kept_corners.truncate(map_start);
+                corners.truncate(corners_start);
+                continue;
+            }
+            kept_faces.push(face);
+            ends.push(
+                i32::try_from(corners.len()).map_err(|_| ShimError::range("mesh too large"))?,
+            );
+        }
+        let mut offsets = Vec::new();
+        if !ends.is_empty() {
+            offsets.push(0);
+            offsets.extend(ends);
+        }
+        corner_map = Some(kept_corners);
+        face_map = Some(kept_faces);
+        corner_verts = corners;
+        face_offsets = offsets;
+    } else {
+        corner_verts = input.corner_verts.clone();
+        face_offsets = if face_count == 0 {
+            Vec::new()
+        } else {
+            input.face_offsets.clone()
+        };
+    }
+    let face_count = face_offsets.len().saturating_sub(1);
+
+    let old_edge_count = edges.len();
+    let mut corner_edges = Vec::with_capacity(corner_verts.len());
+    for pair in face_offsets.windows(2) {
+        let start = usize::try_from(pair[0]).unwrap();
+        let end = usize::try_from(pair[1]).unwrap();
         for corner in start..end {
-            let a = input.corner_verts[corner];
-            let b = input.corner_verts[if corner + 1 == end { start } else { corner + 1 }];
+            let a = corner_verts[corner];
+            let b = corner_verts[if corner + 1 == end { start } else { corner + 1 }];
             let key = edge_key(a, b);
             let index = if let Some(&index) = edge_lookup.get(&key) {
                 index
@@ -393,26 +447,59 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
             corner_edges.push(index);
         }
     }
-    if !input.sharp_edge.is_empty() && input.sharp_edge.len() != edges.len() {
-        return Err(ShimError::value("sharp edge count does not match edges"));
-    }
-
-    let face_offsets = if face_count == 0 {
+    let sharp_edge = if input.sharp_edge.is_empty() {
         Vec::new()
+    } else if input.sharp_edge.len() == edges.len()
+        || (has_repeat && input.sharp_edge.len() == old_edge_count)
+    {
+        let mut flags = input.sharp_edge.clone();
+        if flags.len() < edges.len() {
+            flags.resize(edges.len(), false);
+        }
+        flags
     } else {
-        input.face_offsets.clone()
+        return Err(ShimError::value("sharp edge count does not match edges"));
     };
+
+    let material_indices = if input.material_indices.is_empty() {
+        Vec::new()
+    } else if let Some(map) = &face_map {
+        map.iter()
+            .map(|&index| input.material_indices.get(index).copied().unwrap_or(0))
+            .collect()
+    } else {
+        input.material_indices.clone()
+    };
+    let sharp_face = if input.sharp_face.is_empty() {
+        Vec::new()
+    } else if let Some(map) = &face_map {
+        map.iter()
+            .map(|&index| input.sharp_face.get(index).copied().unwrap_or(false))
+            .collect()
+    } else {
+        input.sharp_face.clone()
+    };
+    let uvs = if input.uvs.is_empty() {
+        Vec::new()
+    } else if let Some(map) = &corner_map {
+        map.iter()
+            .map(|&index| input.uvs.get(index).copied().unwrap_or([0.0, 0.0]))
+            .collect()
+    } else {
+        input.uvs.clone()
+    };
+
     Ok(BuiltGeometry {
         positions: input.positions.clone(),
         edges,
-        corner_verts: input.corner_verts.clone(),
+        corner_verts,
         corner_edges,
         face_offsets,
         face_count,
-        uvs: input.uvs.clone(),
-        material_indices: input.material_indices.clone(),
-        sharp_face: input.sharp_face.clone(),
-        sharp_edge: input.sharp_edge.clone(),
+        uvs,
+        material_indices,
+        sharp_face,
+        sharp_edge,
     })
 }
 
@@ -797,6 +884,16 @@ impl NativeEngine {
     pub fn mesh_read(&self, h: Handle) -> Result<ba_blend::mesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
         Ok(self.document().mesh(mesh.old())?)
+    }
+
+    /// Read generic boolean, integer, float and vector attributes of a mesh.
+    pub fn mesh_generic_attributes(
+        &self,
+        h: Handle,
+    ) -> Result<Vec<ba_blend::mesh::GenericAttribute>> {
+        let mesh = self.mesh_read(h)?;
+        let (attributes, _) = self.document().generic_attributes(&mesh)?;
+        Ok(attributes)
     }
 
     /// Read validated geometry in the writer/edit representation.
@@ -1554,13 +1651,13 @@ fn blend_mesh_to_bmesh(mesh: &ba_blend::mesh::Mesh) -> Result<crate::bmesh::Mesh
         faces,
     };
     out.validate()
-        .map_err(|error| ShimError::invalid(error.to_string()))?;
+        .map_err(|error| ShimError::invalid(format!("{error:#}")))?;
     Ok(out)
 }
 
 fn bmesh_to_geometry(mesh: &crate::bmesh::Mesh, summary: &MeshSummary) -> Result<MeshGeometry> {
     mesh.validate()
-        .map_err(|error| ShimError::invalid(error.to_string()))?;
+        .map_err(|error| ShimError::invalid(format!("{error:#}")))?;
     let mut edges = Vec::with_capacity(mesh.edges.len());
     for &[a, b] in &mesh.edges {
         let a = i32::try_from(a).map_err(|_| ShimError::range("mesh vertex index overflow"))?;
@@ -1648,7 +1745,7 @@ impl NativeEngine {
         let input = self.bmesh_read(mesh)?;
         let output = input
             .apply(ops)
-            .map_err(|error| ShimError::value(error.to_string()))?;
+            .map_err(|error| ShimError::value(format!("{error:#}")))?;
         let summary = self.mesh_summary_for(mesh)?;
         let geometry = bmesh_to_geometry(&output, &summary)?;
         self.replace_geometry_on(mesh, &geometry)?;

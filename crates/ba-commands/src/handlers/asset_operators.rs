@@ -52,6 +52,18 @@ fn run(
     params: Map<String, Value>,
     what: &str,
 ) -> Result<Value, CommandError> {
+    run_extra(call, op, command, params, what, &[])
+}
+
+/// [`run`], allowing `extra` glTF option keys the command spec does not list yet.
+fn run_extra(
+    call: &mut HostIoCall<'_>,
+    op: &str,
+    command: &str,
+    params: Map<String, Value>,
+    what: &str,
+    extra: &[&str],
+) -> Result<Value, CommandError> {
     let named = |error: CommandError| CommandError {
         message: format!("Operator '{op}': {}", error.message),
         ..error
@@ -70,7 +82,15 @@ fn run(
         ));
     };
     ba_spec::coerce_params(&mut params, &spec.params_schema);
-    ba_spec::check(command, &params, &spec.params_schema).map_err(|invalid| {
+    let mut checked = params.clone();
+    if !extra.is_empty()
+        && let Some(object) = checked.as_object_mut()
+    {
+        for key in extra {
+            object.remove(*key);
+        }
+    }
+    ba_spec::check(command, &checked, &spec.params_schema).map_err(|invalid| {
         named(
             CommandError::new(ErrorCode::ValidationError, invalid.message)
                 .with_hint(invalid.hint)
@@ -111,11 +131,44 @@ fn run(
 /// `export_scene.gltf`: `asset.export` as GLB or glTF.
 pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "export_scene.gltf";
-    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_draco_mesh_compression_enable, export_meshopt_compression_enable";
+    const SUPPORTED: &str = "filepath, export_format (GLB, GLTF_SEPARATE), use_selection, export_apply, export_animations, export_draco_mesh_compression_enable, export_meshopt_compression_enable, export_yup, export_cameras, export_lights, export_extras, export_attributes, export_vertex_color, export_image_format, export_tangents, export_texcoords, export_normals, export_materials, export_copyright";
+    const EXTRA: &[&str] = &[
+        "export_yup",
+        "export_cameras",
+        "export_lights",
+        "export_extras",
+        "export_attributes",
+        "export_vertex_color",
+        "export_image_format",
+        "export_tangents",
+        "export_texcoords",
+        "export_normals",
+        "export_materials",
+        "export_copyright",
+    ];
     const WHAT: &str = "the .glb or .gltf to write";
     let mut params = Map::new();
-    // Stock applies no modifiers unless asked to.
+    // Stock applies no modifiers and leaves cameras/lights out unless asked.
     params.insert("apply_modifiers".into(), json!(false));
+    params.insert("export_cameras".into(), json!(false));
+    params.insert("export_lights".into(), json!(false));
+    let mut ignored = Vec::new();
+    let unsupported_value = |key: &str, value: &Value| {
+        let rendered = value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string());
+        CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "Operator '{OP}': the option '{key}' value '{rendered}' is not supported by the native implementation"
+            ),
+        )
+        .with_hint(format!(
+            "The native {OP} implements: {SUPPORTED}. Drop '{key}', or call the ba command for it."
+        ))
+        .with_details(json!({"op": OP, "unsupported": key, "value": value}))
+    };
     for (key, value) in call.kwargs {
         match key.as_str() {
             "filepath" => {
@@ -125,7 +178,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 let format = match value.as_str() {
                     Some("GLB") => "GLB",
                     Some("GLTF_SEPARATE") => "GLTF",
-                    _ => return Err(unsupported(OP, key, SUPPORTED)),
+                    _ => return Err(unsupported_value(key, value)),
                 };
                 params.insert("format".into(), json!(format));
             }
@@ -152,10 +205,64 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                     _ => return Err(unsupported(OP, key, SUPPORTED)),
                 }
             }
-            _ => return Err(unsupported(OP, key, SUPPORTED)),
+            "export_texture_dir" => return Err(unsupported(OP, key, SUPPORTED)),
+            "export_use_gltfpack" => {
+                if value.as_bool() != Some(false) {
+                    return Err(unsupported(OP, key, SUPPORTED));
+                }
+            }
+            "export_meshopt_extension" => {
+                if value.as_str() == Some("EXT_meshopt_compression") || value.is_null() {
+                    // The native writer always writes EXT_meshopt_compression.
+                } else if value.as_str().is_some() {
+                    return Err(unsupported_value(key, value));
+                }
+            }
+            "export_image_format" => {
+                match value.as_str().map(str::to_ascii_uppercase).as_deref() {
+                    Some("AUTO") | Some("JPEG") => {
+                        params.insert(key.clone(), value.clone());
+                    }
+                    _ => return Err(unsupported_value(key, value)),
+                }
+            }
+            "export_yup" | "export_cameras" | "export_lights" | "export_extras"
+            | "export_attributes" | "export_vertex_color" | "export_tangents"
+            | "export_texcoords" | "export_normals" | "export_materials"
+            | "export_copyright" => {
+                params.insert(key.clone(), value.clone());
+            }
+            _ => {
+                // Standard Blender UI/behaviour flags the native writer leaves at its own
+                // equivalent: warn and ignore rather than refuse a valid operator call.
+                ignored.push(key.clone());
+            }
         }
     }
-    run(call, OP, "asset.export", params, WHAT)
+    let mut result = run_extra(call, OP, "asset.export", params, WHAT, EXTRA)?;
+    if !ignored.is_empty() {
+        let warnings = result["warnings"]
+            .as_array_mut()
+            .map(|list| {
+                for key in &ignored {
+                    list.push(json!(format!(
+                        "Operator '{OP}': option '{key}' was ignored by the native implementation"
+                    )));
+                }
+                list.len()
+            });
+        if warnings.is_none() && !result["warnings"].is_array() {
+            result["warnings"] = json!(
+                ignored
+                    .iter()
+                    .map(|key| format!(
+                        "Operator '{OP}': option '{key}' was ignored by the native implementation"
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(result)
 }
 
 /// `import_scene.gltf`: `asset.import` of a .glb or .gltf.

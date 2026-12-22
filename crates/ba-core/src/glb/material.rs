@@ -6,25 +6,95 @@ use ba_scene_graph::{
     H, Id, MaterialGraph, Scene,
     shader::{Node, Value},
 };
-use serde_json::json;
+use serde_json::{Map, Value as Json, json};
 use std::{collections::BTreeMap, io::Write, sync::Arc};
 
+/// A KHR_texture_transform payload: only fields differing from identity are set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextureTransform {
+    pub offset: Option<[f32; 2]>,
+    pub rotation: Option<f32>,
+    pub scale: Option<[f32; 2]>,
+}
+
+impl TextureTransform {
+    pub fn is_empty(&self) -> bool {
+        self.offset.is_none() && self.rotation.is_none() && self.scale.is_none()
+    }
+
+    fn to_json(&self) -> Result<Json> {
+        ensure!(
+            self.offset.is_none_or(|o| o.iter().all(|v| v.is_finite()))
+                && self.rotation.is_none_or(f32::is_finite)
+                && self.scale.is_none_or(|s| s.iter().all(|v| v.is_finite())),
+            "non-finite texture transform"
+        );
+        let mut map = Map::new();
+        if let Some(offset) = self.offset {
+            map.insert("offset".into(), json!(offset));
+        }
+        if let Some(rotation) = self.rotation {
+            map.insert("rotation".into(), json!(rotation));
+        }
+        if let Some(scale) = self.scale {
+            map.insert("scale".into(), json!(scale));
+        }
+        Ok(Json::Object(map))
+    }
+}
+
+/// What the authored document knows of one glTF texture: encoded PNG or JPEG
+/// bytes, the UV set it reads and an optional KHR_texture_transform.
+#[derive(Clone, Debug, Default)]
+pub struct TextureNote {
+    pub bytes: Option<Arc<[u8]>>,
+    /// Index of the mesh's TEXCOORD_n set (0 when omitted).
+    pub tex_coord: u32,
+    pub transform: Option<TextureTransform>,
+    /// Normal map strength/scale.
+    pub scale: Option<f32>,
+    /// Occlusion strength.
+    pub strength: Option<f32>,
+}
+
 /// What the authored document knows of a material that the frame does not
-/// carry: its name, and the images of the inputs a glTF material samples.
-/// Images are encoded PNG or JPEG files.
+/// carry: its name, the images of the inputs a glTF material samples, and the
+/// factors and extensions the node graph held.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialNote {
     pub name: String,
+    pub base_color: Option<TextureNote>,
     /// Roughness in green, metallic in blue.
-    pub metallic_roughness: Option<Arc<[u8]>>,
-    /// The tangent-space normal map and its scale.
-    pub normal: Option<(Arc<[u8]>, f32)>,
-    pub emissive: Option<Arc<[u8]>>,
+    pub metallic_roughness: Option<TextureNote>,
+    /// The tangent-space normal map and its scale/UV set.
+    pub normal: Option<TextureNote>,
+    /// Ambient occlusion in red.
+    pub occlusion: Option<TextureNote>,
+    pub emissive: Option<TextureNote>,
+    pub base_color_factor: Option<[f32; 4]>,
+    pub metallic_factor: Option<f32>,
+    pub roughness_factor: Option<f32>,
+    pub emissive_factor: Option<[f32; 3]>,
+    /// KHR_materials_emissive_strength when greater than 1.
+    pub emissive_strength: Option<f32>,
+    pub alpha_mode: Option<String>,
+    pub alpha_cutoff: Option<f32>,
+    pub double_sided: Option<bool>,
+    pub extras: Option<Json>,
 }
 
 impl MaterialNote {
-    fn textured(&self) -> bool {
-        self.metallic_roughness.is_some() || self.normal.is_some() || self.emissive.is_some()
+    pub fn textured(&self) -> bool {
+        [
+            &self.base_color,
+            &self.metallic_roughness,
+            &self.normal,
+            &self.occlusion,
+            &self.emissive,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|texture| texture.bytes.is_some())
     }
 }
 
@@ -133,12 +203,35 @@ impl Document {
         Ok(Some(index))
     }
 
+    fn texture_info(&mut self, note: &TextureNote) -> Result<Option<Json>> {
+        let Some(bytes) = &note.bytes else {
+            return Ok(None);
+        };
+        let Some(index) = self.noted_image(bytes)? else {
+            return Ok(None);
+        };
+        let mut info = json!({"index": index});
+        if note.tex_coord != 0 {
+            info["texCoord"] = json!(note.tex_coord);
+        }
+        if let Some(transform) = &note.transform
+            && !transform.is_empty()
+        {
+            info["extensions"] = json!({
+                "KHR_texture_transform": transform.to_json()?
+            });
+            self.extensions_used.insert("KHR_texture_transform".into());
+        }
+        Ok(Some(info))
+    }
+
     pub(super) fn material(&mut self, scene: &Scene, id: Id, uv: bool) -> Result<usize> {
         let graph = scene.materials.get(&id).context("missing GLB material")?;
         let surface = input(graph, 0, "surface");
-        let image = surface.and_then(|(src, _, _)| base_image(graph, src));
+        let graph_image = surface.and_then(|(src, _, _)| base_image(graph, src));
         let note = self.notes.get(&id).cloned().unwrap_or_default();
-        let binding = (id, uv && (image.is_some() || note.textured()));
+        let has_texture = graph_image.is_some() || note.textured();
+        let binding = (id, uv && has_texture);
         if let Some(&i) = self.bindings.get(&binding) {
             return Ok(i);
         }
@@ -147,18 +240,27 @@ impl Document {
             Some(Value::F32(v)) => *v,
             _ => default,
         };
-        let mut color = match param("base_color").or_else(|| param("color")) {
-            Some(Value::F3(rgb)) => *rgb,
-            _ => [0.8; 3],
+        let mut color = match note.base_color_factor {
+            Some(factor) => [factor[0], factor[1], factor[2]],
+            None => match param("base_color").or_else(|| param("color")) {
+                Some(Value::F3(rgb)) => *rgb,
+                _ => [0.8; 3],
+            },
         };
+        let alpha = note
+            .base_color_factor
+            .map(|factor| factor[3])
+            .unwrap_or_else(|| scalar("alpha", 1.));
         let pure_emission = surface.is_some_and(|(_, n, _)| n.ty == "emission");
-        if pure_emission {
+        if pure_emission && note.base_color_factor.is_none() {
             color = [0.; 3];
         }
-        let alpha = scalar("alpha", 1.);
-        let mut linked_alpha = false;
-        let metallic = scalar("metallic", 0.);
-        let roughness = scalar("roughness", 0.5);
+        let metallic = note
+            .metallic_factor
+            .unwrap_or_else(|| scalar("metallic", 0.));
+        let roughness = note
+            .roughness_factor
+            .unwrap_or_else(|| scalar("roughness", 0.5));
         ensure!(
             color
                 .into_iter()
@@ -167,72 +269,151 @@ impl Document {
             "non-finite PBR parameter"
         );
         let unit = |v: f32| v.clamp(0., 1.);
-        let mut pbr = json!({"metallicFactor":unit(metallic),"roughnessFactor":unit(roughness)});
-        if uv
-            && let Some((hash, uses_alpha)) = image
-            && let Some(index) = self.image(scene, hash)?
-        {
-            pbr["baseColorTexture"] = json!({"index":index});
-            color = [1.; 3];
-            linked_alpha = uses_alpha;
+        let mut pbr = json!({
+            "metallicFactor": unit(metallic),
+            "roughnessFactor": unit(roughness),
+        });
+        let mut linked_alpha = false;
+        if uv {
+            let mut wrote_base = false;
+            if let Some(texture) = &note.base_color
+                && texture.bytes.is_some()
+                && let Some(info) = self.texture_info(texture)?
+            {
+                pbr["baseColorTexture"] = info;
+                if note.base_color_factor.is_none() {
+                    color = [1.; 3];
+                }
+                wrote_base = true;
+            }
+            if !wrote_base
+                && let Some((hash, uses_alpha)) = graph_image
+                && let Some(index) = self.image(scene, hash)?
+            {
+                pbr["baseColorTexture"] = json!({"index": index});
+                color = [1.; 3];
+                linked_alpha = uses_alpha;
+            }
         }
         let [r, g, b] = color.map(unit);
         pbr["baseColorFactor"] = json!([r, g, b, unit(alpha)]);
-        let mut material = json!({"pbrMetallicRoughness":pbr,"doubleSided":true});
-        if alpha < 1. || linked_alpha {
+        let mut material = json!({
+            "pbrMetallicRoughness": pbr,
+            "doubleSided": note.double_sided.unwrap_or(true),
+        });
+        if let Some(mode) = &note.alpha_mode {
+            material["alphaMode"] = json!(mode);
+            if let Some(cutoff) = note.alpha_cutoff {
+                ensure!(cutoff.is_finite(), "non-finite alpha cutoff");
+                material["alphaCutoff"] = json!(cutoff);
+            }
+        } else if alpha < 1. || linked_alpha {
             material["alphaMode"] = json!("BLEND");
         }
-        let (emission, strength) = if pure_emission {
-            (param("color"), scalar("strength", 1.))
-        } else {
-            (param("emission_color"), scalar("emission_strength", 0.))
-        };
-        if let Some(Value::F3(rgb)) = emission {
+
+        // Emissive radiance: authored notes carry the final factor and strength;
+        // a standalone graph is read from its BSG1 parameters.
+        let mut extension_strength: Option<f32> = None;
+        let mut emissive_factor: Option<[f32; 3]> = None;
+        if note.emissive_factor.is_some()
+            || note.emissive_strength.is_some()
+            || note.emissive.is_some()
+        {
+            let factor = note.emissive_factor.unwrap_or([0.; 3]);
+            let strength = note.emissive_strength.unwrap_or(1.0);
             ensure!(
-                strength.is_finite() && rgb.iter().all(|v| v.is_finite()),
+                factor.iter().all(|v| v.is_finite()) && strength.is_finite(),
                 "non-finite emission"
             );
-            if strength > 0. {
-                let radiance = rgb.map(|v| f64::from(v.max(0.)) * f64::from(strength));
-                let peak = radiance.into_iter().fold(1., f64::max);
-                material["emissiveFactor"] = json!(radiance.map(|v| v / peak));
-                if peak > 1. {
-                    material["extensions"] =
-                        json!({"KHR_materials_emissive_strength":{"emissiveStrength":peak}});
+            if factor.iter().any(|v| *v > 0.) {
+                emissive_factor = Some(factor.map(unit));
+            }
+            if strength > 1.0 {
+                extension_strength = Some(strength);
+            }
+            if uv
+                && let Some(texture) = &note.emissive
+                && texture.bytes.is_some()
+                && let Some(info) = self.texture_info(texture)?
+            {
+                material["emissiveTexture"] = info;
+                if emissive_factor.is_none() {
+                    emissive_factor = Some([1.; 3]);
                 }
             }
+        } else {
+            let (emission, strength) = if pure_emission {
+                (param("color"), scalar("strength", 1.))
+            } else {
+                (param("emission_color"), scalar("emission_strength", 0.))
+            };
+            if let Some(Value::F3(rgb)) = emission {
+                ensure!(
+                    strength.is_finite() && rgb.iter().all(|v| v.is_finite()),
+                    "non-finite emission"
+                );
+                if strength > 0. {
+                    let radiance = rgb.map(|v| f64::from(v.max(0.)) * f64::from(strength));
+                    let peak = radiance.into_iter().fold(1., f64::max);
+                    emissive_factor = Some(radiance.map(|v| (v / peak) as f32));
+                    if peak > 1. {
+                        extension_strength = Some(peak as f32);
+                    }
+                }
+            }
+        }
+        if let Some(factor) = emissive_factor {
+            material["emissiveFactor"] = json!(factor);
+        }
+        if let Some(strength) = extension_strength {
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_emissive_strength"] =
+                json!({"emissiveStrength": strength});
+            self.extensions_used
+                .insert("KHR_materials_emissive_strength".into());
         }
         if !note.name.is_empty() {
             material["name"] = json!(note.name);
         }
+        if let Some(extras) = &note.extras {
+            material["extras"] = extras.clone();
+        }
         if uv {
-            if let Some(bytes) = &note.metallic_roughness
-                && let Some(index) = self.noted_image(bytes)?
+            if let Some(texture) = &note.metallic_roughness
+                && texture.bytes.is_some()
+                && let Some(info) = self.texture_info(texture)?
             {
-                // The image holds the values: the factors only scale it.
                 let pbr = &mut material["pbrMetallicRoughness"];
-                pbr["metallicRoughnessTexture"] = json!({"index":index});
-                pbr["metallicFactor"] = json!(1.0);
-                pbr["roughnessFactor"] = json!(1.0);
-            }
-            if let Some((bytes, scale)) = &note.normal
-                && let Some(index) = self.noted_image(bytes)?
-            {
-                ensure!(scale.is_finite(), "non-finite normal scale");
-                material["normalTexture"] = json!({"index":index,"scale":scale});
-            }
-            if let Some(bytes) = &note.emissive
-                && strength > 0.
-                && let Some(index) = self.noted_image(bytes)?
-            {
-                material["emissiveTexture"] = json!({"index":index});
-                material["emissiveFactor"] = json!(vec![strength.min(1.); 3]);
-                if strength > 1. {
-                    material["extensions"] =
-                        json!({"KHR_materials_emissive_strength":{"emissiveStrength":strength}});
-                } else if let Some(object) = material.as_object_mut() {
-                    object.remove("extensions");
+                pbr["metallicRoughnessTexture"] = info;
+                if note.metallic_factor.is_none() {
+                    pbr["metallicFactor"] = json!(1.0);
                 }
+                if note.roughness_factor.is_none() {
+                    pbr["roughnessFactor"] = json!(1.0);
+                }
+            }
+            if let Some(texture) = &note.normal
+                && texture.bytes.is_some()
+                && let Some(mut info) = self.texture_info(texture)?
+            {
+                let scale = texture.scale.unwrap_or(1.0);
+                ensure!(scale.is_finite(), "non-finite normal scale");
+                info["scale"] = json!(scale);
+                material["normalTexture"] = info;
+            }
+            if let Some(texture) = &note.occlusion
+                && texture.bytes.is_some()
+                && let Some(mut info) = self.texture_info(texture)?
+            {
+                if let Some(strength) = texture.strength {
+                    ensure!(strength.is_finite(), "non-finite occlusion strength");
+                    info["strength"] = json!(strength);
+                }
+                material["occlusionTexture"] = info;
             }
         }
         let index = self.materials.len();

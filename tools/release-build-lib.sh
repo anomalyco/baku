@@ -55,7 +55,7 @@ includedir=\${prefix}/include
 Name: baku
 Description: Baku standalone C ABI
 Version: $version
-Libs: -L\${libdir} -lba_ffi
+Libs: -L\${libdir} -lba_ffi -Wl,-rpath,\${libdir}
 Cflags: -I\${includedir}
 EOF
 
@@ -191,21 +191,29 @@ fi
 # A real scene round trip without requiring a GPU on the build runner. With the worker in
 # the archive, also a CPU render: nothing names the worker, so the library has to find the
 # one beside it, and the program checks every pixel it gets back.
-cc -std=c11 -I"$sdk/include" "$root/crates/ba-ffi/tests/sdk_smoke.c" -L"$sdk/lib" -lba_ffi \
-  -Wl,-rpath,"$sdk/lib" -lm -o smoke
+# The rpath comes from baku.pc alone, so the program runs from an empty environment.
+if command -v pkg-config >/dev/null; then
+  cc -std=c11 "$root/crates/ba-ffi/tests/sdk_smoke.c" \
+    $(PKG_CONFIG_PATH="$sdk/lib/pkgconfig" pkg-config --cflags --libs baku) -lm -o smoke
+else
+  cc -std=c11 -I"$sdk/include" "$root/crates/ba-ffi/tests/sdk_smoke.c" -L"$sdk/lib" -lba_ffi \
+    -Wl,-rpath,"$sdk/lib" -lm -o smoke
+fi
 env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke ${cycles:+render}
 if [ -n "${BLOOD:-}" ]; then
-  mkdir blood
-  cp "$sdk"/bindings/blood/*.blood blood/
+  blood="$sdk/blood"
+  mkdir -p "$blood"
+  cp "$sdk"/bindings/blood/*.blood "$blood/"
   (
-    cd blood
+    cd "$blood"
     "$BLOOD" load .
     "$BLOOD" check
     "$BLOOD" lint
     LIBRARY_PATH="$sdk/lib" "$BLOOD" build baku.main -o smoke
-    env -i PATH=/usr/bin:/bin HOME="$PWD" LD_LIBRARY_PATH="$sdk/lib" DYLD_LIBRARY_PATH="$sdk/lib" ./smoke
+    if [ "$PLATFORM" = linux-x64 ]; then ln -sfn ../lib lib; fi
+    env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
   )
-  [ -z "$cycles" ] || [ -s blood/beauty.exr ] || die "The Blood smoke did not render with the bundled worker"
+  [ -z "$cycles" ] || [ -s "$blood/beauty.exr" ] || die "The Blood smoke did not render with the bundled worker"
   echo "Blood bindings: checked, linted, built and run with $("$BLOOD" --version)"
 fi
 mv "$archive" "$out/"

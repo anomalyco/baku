@@ -2,13 +2,76 @@
 //! use auxiliary vertex/corner attributes, matched by the canonical mesh
 //! position and triangle digests. A topology edit cannot reuse old corners.
 use super::{BlenderNode, Definition, MaterialGraph, Scene, Value};
-use ba_blend::{Blend, material::Material, mesh::Mesh};
+use ba_blend::{
+    Blend,
+    material::Material,
+    mesh::{AttributeValues, Mesh, MeshDomain},
+};
 use ba_scene_graph::wire;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const POINTINESS: &str = ".cycles.pointiness";
 const UV: &str = ".cycles.uv.";
+const ATTR: &str = ".cycles.attr.";
+
+fn generic_label(name: &str) -> String {
+    format!("{ATTR}{name}")
+}
+
+fn attribute_values(
+    file: &Blend<'_>,
+    mesh: &Mesh,
+    name: &str,
+) -> Option<(MeshDomain, Vec<[f32; 4]>)> {
+    if let Ok((attributes, _)) = file.generic_attributes(mesh)
+        && let Some(attribute) = attributes.into_iter().find(|attribute| attribute.name == name)
+    {
+        let values = match attribute.values {
+            AttributeValues::Bool(values) => values
+                .into_iter()
+                .map(|value| {
+                    let f = if value { 1.0 } else { 0.0 };
+                    [f, f, f, 1.0]
+                })
+                .collect(),
+            AttributeValues::Int(values) => values
+                .into_iter()
+                .map(|value| {
+                    let f = value as f32;
+                    [f, f, f, 1.0]
+                })
+                .collect(),
+            AttributeValues::Float(values) => values
+                .into_iter()
+                .map(|value| [value, value, value, 1.0])
+                .collect(),
+            AttributeValues::Vector(values) => values
+                .into_iter()
+                .map(|[x, y, z]| [x, y, z, 1.0])
+                .collect(),
+        };
+        return Some((attribute.domain, values));
+    }
+    if let Some(layer) = mesh
+        .float2_attributes
+        .iter()
+        .find(|layer| layer.name == name)
+    {
+        return Some((
+            layer.domain,
+            layer
+                .values
+                .iter()
+                .map(|&[u, v]| [u, v, 0.0, 1.0])
+                .collect(),
+        ));
+    }
+    if let Some(color) = mesh.colors.iter().find(|color| color.name == name) {
+        return Some((color.domain, color.values.clone()));
+    }
+    None
+}
 
 pub(super) fn pointiness_socket(node: &BlenderNode, socket: &str) -> bool {
     matches!(
@@ -119,10 +182,9 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     let wanted: BTreeSet<_> = graph
         .nodes
         .values()
+        .filter(|n| n.ty == "attribute")
         .filter_map(|n| match n.params.get("attribute") {
-            Some(Value::Str(name)) if name == POINTINESS || name.starts_with(UV) => {
-                Some(name.clone())
-            }
+            Some(Value::Str(name)) if !name.is_empty() => Some(name.clone()),
             _ => None,
         })
         .collect();
@@ -163,6 +225,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     let active = |label: &str| present.contains(label) && !auxiliary.contains(label);
     for (&id, node) in &mut graph.nodes {
         if let Some(Value::Str(name)) = node.params.get("attribute")
+            && name.starts_with(UV)
             && active(name)
         {
             *node = Definition::new("texture_coordinate").node;
@@ -175,12 +238,21 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     // user switch the graph back to the active map for successful users.
     let wanted: Vec<_> = wanted
         .iter()
-        .filter(|name| name.as_str() == POINTINESS || (present.contains(*name) && !active(name)))
+        .filter(|name| {
+            if name.as_str() == POINTINESS {
+                true
+            } else if name.starts_with(UV) {
+                present.contains(*name) && !active(name)
+            } else {
+                true
+            }
+        })
         .collect();
     if wanted.is_empty() {
         return;
     }
     let mut budget = usize::MAX;
+    let mut staged_generic = BTreeSet::new();
     // Use the same convex-polygon loop order as the main mesh pipeline.
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
@@ -195,7 +267,23 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
         };
         for name in &wanted {
             let label = name.as_str();
+            let is_uv = label.starts_with(UV);
+            let is_pointiness = label == POINTINESS;
+            let is_generic = !is_uv && !is_pointiness;
             let mut mesh = mesh.clone();
+            let mut generic_source = None;
+            if is_generic {
+                let Some((domain, values)) = attribute_values(file, &mesh, label) else {
+                    continue;
+                };
+                let expanded = match domain {
+                    MeshDomain::Corner | MeshDomain::Face => {
+                        super::super::geometry::expanded_faces(&mesh, &mesh.positions).ok()
+                    }
+                    _ => None,
+                };
+                generic_source = Some((domain, values, expanded));
+            }
             if let Some(name) = label.strip_prefix(UV) {
                 let Some(map) = mesh.uv_map(name) else {
                     continue;
@@ -210,7 +298,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                     mesh.normals.clear();
                     mesh.custom_normals = None;
                 }
-            } else {
+            } else if is_pointiness {
                 mesh.sharp_face.fill(false);
                 mesh.sharp_edge.fill(false);
                 mesh.custom_normals = None;
@@ -218,9 +306,9 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             let slots = vec![[1; 16]; o.material_slots.len().max(1)];
             let mut cage = None;
             let has_stack = o.modifiers.iter().any(|m| m.show_render);
-            let lowered = if label != POINTINESS && has_stack {
+            let lowered = if !is_pointiness && has_stack {
                 super::super::eval::lower(file, &mut mesh, &o, &slots, None, &mut budget)
-            } else if label == POINTINESS && has_stack {
+            } else if is_pointiness && has_stack {
                 super::super::eval::lower_with_cage(
                     file,
                     &mut mesh,
@@ -239,19 +327,96 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             if lowered.indices.is_empty() {
                 continue;
             }
-            let corners = label != POINTINESS;
-            let values = if corners {
-                lowered.uv.iter().map(|&[u, v]| [u, v, 0., 1.]).collect()
-            } else if let Some(v) = pointiness(cage.as_ref().unwrap_or(&mesh), &lowered.normals) {
-                v
+            let (corners, values): (bool, Vec<[f32; 4]>) = if is_uv {
+                (
+                    true,
+                    lowered
+                        .uv
+                        .iter()
+                        .map(|&[u, v]| [u, v, 0., 1.])
+                        .collect(),
+                )
+            } else if is_pointiness {
+                let Some(values) = pointiness(cage.as_ref().unwrap_or(&mesh), &lowered.normals)
+                else {
+                    continue;
+                };
+                (false, values)
             } else {
-                continue;
+                let Some((domain, source, expanded)) = generic_source.take() else {
+                    continue;
+                };
+                match domain {
+                    MeshDomain::Point => {
+                        if source.len() != mesh.positions.len()
+                            || source.len() != lowered.positions.len()
+                        {
+                            continue;
+                        }
+                        (false, source)
+                    }
+                    MeshDomain::Corner => {
+                        let Some((loops, _)) = expanded else {
+                            continue;
+                        };
+                        if source.len() != mesh.corner_verts.len()
+                            || loops.len() != lowered.indices.len() * 3
+                        {
+                            continue;
+                        }
+                        let mut values = Vec::with_capacity(loops.len());
+                        let mut valid = true;
+                        for &corner in &loops {
+                            if let Some(&value) = source.get(corner) {
+                                values.push(value);
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        (true, values)
+                    }
+                    MeshDomain::Face => {
+                        let Some((_, face_ids)) = expanded else {
+                            continue;
+                        };
+                        if source.len() != mesh.face_count()
+                            || face_ids.len() != lowered.indices.len() * 3
+                        {
+                            continue;
+                        }
+                        let mut values = Vec::with_capacity(face_ids.len());
+                        let mut valid = true;
+                        for &face in &face_ids {
+                            if let Some(&value) = source.get(face) {
+                                values.push(value);
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        (true, values)
+                    }
+                    _ => continue,
+                }
             };
             if values.is_empty()
                 || !values.iter().flatten().all(|v| v.is_finite())
             {
                 continue;
             }
+            let emit_label = if is_generic {
+                staged_generic.insert(label.to_owned());
+                generic_label(label)
+            } else {
+                label.to_owned()
+            };
             let p: Vec<_> = lowered
                 .positions
                 .iter()
@@ -277,8 +442,8 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             data.extend(wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t));
             data.extend((o.name.len() as u32).to_le_bytes());
             data.extend(o.name.as_bytes());
-            data.extend((label.len() as u32).to_le_bytes());
-            data.extend(label.as_bytes());
+            data.extend((emit_label.len() as u32).to_le_bytes());
+            data.extend(emit_label.as_bytes());
             data.push(u8::from(corners));
             data.extend(
                 values
@@ -293,6 +458,23 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 .entry(h[..16].try_into().unwrap())
                 .or_insert(data);
         }
+    }
+    for node in graph.nodes.values_mut() {
+        if node.ty != "attribute" {
+            continue;
+        }
+        let Some(Value::Str(name)) = node.params.get("attribute").cloned() else {
+            continue;
+        };
+        if name.is_empty()
+            || name == POINTINESS
+            || name.starts_with(UV)
+            || !staged_generic.contains(&name)
+        {
+            continue;
+        }
+        node.params
+            .insert("attribute", Value::Str(generic_label(&name)));
     }
 }
 

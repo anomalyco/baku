@@ -755,7 +755,10 @@ fn attribute_candidates(collection: &str, attribute: &str) -> Result<Option<Vec<
     let mut candidates = Vec::new();
     let component_split = |name: &str, candidates: &mut Vec<String>| {
         if let Some((base, last)) = name.rsplit_once('.')
-            && matches!(last, "vector" | "color" | "value" | "uv" | "co" | "data")
+            && matches!(
+                last,
+                "vector" | "color" | "color_srgb" | "value" | "uv" | "co" | "data"
+            )
         {
             push_candidate(candidates, base);
         }
@@ -778,7 +781,7 @@ fn attribute_candidates(collection: &str, attribute: &str) -> Result<Option<Vec<
             if attribute.is_empty()
                 || matches!(
                     attribute,
-                    "vector" | "color" | "value" | "uv" | "co" | "data"
+                    "vector" | "color" | "color_srgb" | "value" | "uv" | "co" | "data"
                 )
             {
                 push_candidate(&mut candidates, rest);
@@ -1120,7 +1123,19 @@ fn read_floats(
                                 attr.name, layout.width
                             )));
                         }
-                        return read_attr_floats(mesh, attr, None, width);
+                        let mut values = read_attr_floats(mesh, attr, None, width)?;
+                        let color_srgb = attribute == "color_srgb"
+                            || attribute.ends_with(".color_srgb")
+                            || collection == "color_srgb"
+                            || collection.ends_with(".color_srgb");
+                        if color_srgb && width == 4 {
+                            for rgba in values.as_chunks_mut::<4>().0 {
+                                rgba[0] = linear_to_srgb(rgba[0]);
+                                rgba[1] = linear_to_srgb(rgba[1]);
+                                rgba[2] = linear_to_srgb(rgba[2]);
+                            }
+                        }
+                        return Ok(values);
                     }
                 }
                 return Err(ShimError::missing(format!("attribute {attribute:?}")));
@@ -1269,12 +1284,14 @@ enum Encoding {
     F32,
     I32,
     U8Bool,
+    SrgbRgba8,
+    LinearRgba8,
 }
 
 fn encoding_size(encoding: Encoding) -> usize {
     match encoding {
         Encoding::F32 | Encoding::I32 => 4,
-        Encoding::U8Bool => 1,
+        Encoding::U8Bool | Encoding::SrgbRgba8 | Encoding::LinearRgba8 => 1,
     }
 }
 
@@ -1325,6 +1342,16 @@ fn existing_attr_plan(
     endian: Endian,
     invert_bool: bool,
 ) -> Result<TargetPlan> {
+    existing_attr_plan_color(attr, expected_count, endian, invert_bool, true)
+}
+
+fn existing_attr_plan_color(
+    attr: &AttrInfo,
+    expected_count: Option<usize>,
+    endian: Endian,
+    invert_bool: bool,
+    byte_color_linear_to_srgb: bool,
+) -> Result<TargetPlan> {
     let layout = attr_layout(attr.data_type).ok_or_else(|| {
         ShimError::value(format!("unsupported attribute type {}", attr.data_type))
     })?;
@@ -1349,9 +1376,11 @@ fn existing_attr_plan(
         DT_INT32 | DT_INT32_2D => Encoding::I32,
         DT_BOOL => Encoding::U8Bool,
         DT_BYTE_COLOR => {
-            return Err(ShimError::unsupported(
-                "byte color attributes are not writable through float buffers",
-            ));
+            if byte_color_linear_to_srgb {
+                Encoding::SrgbRgba8
+            } else {
+                Encoding::LinearRgba8
+            }
         }
         _ => {
             return Err(ShimError::unsupported(format!(
@@ -1389,9 +1418,13 @@ fn generic_attribute_plan(
 ) -> Result<TargetPlan> {
     let candidates = attribute_candidates(collection, attribute)?
         .ok_or_else(|| ShimError::unsupported(format!("unsupported collection '{collection}'")))?;
+    let srgb_values = !(attribute == "color_srgb"
+        || attribute.ends_with(".color_srgb")
+        || collection == "color_srgb"
+        || collection.ends_with(".color_srgb"));
     for candidate in candidates {
         if let Some(attr) = attrs.iter().find(|a| a.name == candidate) {
-            return existing_attr_plan(attr, None, endian, false);
+            return existing_attr_plan_color(attr, None, endian, false, srgb_values);
         }
     }
     Err(ShimError::missing(format!("attribute {attribute:?}")))
@@ -1632,7 +1665,12 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
 }
 
 fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
-    if plan.scalar != Scalar::Float || plan.encoding != Encoding::F32 {
+    if plan.scalar != Scalar::Float
+        || !matches!(
+            plan.encoding,
+            Encoding::F32 | Encoding::SrgbRgba8 | Encoding::LinearRgba8
+        )
+    {
         return Err(ShimError::value("expected a Float32Array target"));
     }
     let expected = plan
@@ -1648,7 +1686,7 @@ fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
     if values.iter().any(|v| !v.is_finite()) {
         return Err(ShimError::value("non-finite float in buffer"));
     }
-    let item_bytes = plan.width * 4;
+    let item_bytes = plan.width * encoding_size(plan.encoding);
     if plan.count == 0 {
         return Ok(Payload {
             bytes: Vec::new(),
@@ -1658,14 +1696,34 @@ fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
     }
     let encode_item = |chunk: &[f32]| -> Vec<u8> {
         let mut item = vec![0u8; item_bytes];
-        for (c, &value) in chunk.iter().enumerate() {
-            put_f32(plan.endian, &mut item[c * 4..], value);
+        match plan.encoding {
+            Encoding::F32 => {
+                for (c, &value) in chunk.iter().enumerate() {
+                    put_f32(plan.endian, &mut item[c * 4..], value);
+                }
+            }
+            Encoding::SrgbRgba8 => {
+                item[0] = unit_to_byte(linear_to_srgb(chunk[0]));
+                item[1] = unit_to_byte(linear_to_srgb(chunk[1]));
+                item[2] = unit_to_byte(linear_to_srgb(chunk[2]));
+                item[3] = unit_to_byte(chunk[3]);
+            }
+            Encoding::LinearRgba8 => {
+                for (c, &value) in chunk.iter().enumerate() {
+                    item[c] = unit_to_byte(value);
+                }
+            }
+            Encoding::I32 | Encoding::U8Bool => unreachable!("float encodings only"),
         }
         item
     };
+    let total_bytes = plan
+        .count
+        .checked_mul(item_bytes)
+        .ok_or_else(|| ShimError::range("buffer too large"))?;
     if plan.single {
         let first = encode_item(&values[..plan.width]);
-        let mut bytes = Vec::with_capacity(values.len() * 4);
+        let mut bytes = Vec::with_capacity(total_bytes);
         bytes.extend_from_slice(&first);
         let mut uniform = true;
         for chunk in values[plan.width..].chunks_exact(plan.width) {
@@ -1688,7 +1746,7 @@ fn encode_floats(plan: &TargetPlan, values: &[f32]) -> Result<Payload> {
             promote: true,
         });
     }
-    let mut bytes = Vec::with_capacity(values.len() * 4);
+    let mut bytes = Vec::with_capacity(total_bytes);
     for chunk in values.chunks_exact(plan.width) {
         bytes.extend_from_slice(&encode_item(chunk));
     }
@@ -1732,7 +1790,9 @@ fn encode_ints(plan: &TargetPlan, values: &[i32]) -> Result<Payload> {
                     let flag = (value != 0) ^ plan.invert_bool;
                     dst[0] = u8::from(flag);
                 }
-                Encoding::F32 => return Err(ShimError::value("expected a Float32Array target")),
+                Encoding::F32 | Encoding::SrgbRgba8 | Encoding::LinearRgba8 => {
+                    return Err(ShimError::value("expected a Float32Array target"));
+                }
             }
         }
         Ok(item)

@@ -285,7 +285,7 @@ int run(int argc, char **argv)
   --oidn (alias --denoise)
   --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
     [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
-  --bake-object HEX_ID --bake-type TYPE [--bake-margin PX]
+  --bake-object HEX_ID --bake-type TYPE [--bake-margin PX] [--bake-pass-filter CSV]
   --lease-object HEX_ID --lease JSON
 ba-cycles-worker --serve stdio [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h | --help
@@ -349,6 +349,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
                              arg == "--aovs" || arg == "--holdout-object" ||
                              arg == "--depth-bg" || arg == "--bake-object" ||
                              arg == "--bake-type" || arg == "--bake-margin" ||
+                             arg == "--bake-pass-filter" ||
                              arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
@@ -362,7 +363,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   const bool baking = options.contains("--bake-object");
   const bool leased = options.contains("--lease");
   require(baking == options.contains("--bake-type") &&
-              (baking || !options.contains("--bake-margin")) &&
+              (baking ||
+               (!options.contains("--bake-margin") && !options.contains("--bake-pass-filter"))) &&
               (!baking || (!leased && !validate && !denoise)),
           "expected --bake-object ID --bake-type TYPE [--bake-margin PX] without OIDN");
   require(leased == options.contains("--lease-object") && (!leased || !validate),
@@ -470,8 +472,10 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   configure(*session.scene, settings, aov_mode ? &aovs : nullptr);
   if (baking) {
     auto *target = sync.target(options.at("--bake-object")).node;
-    auto texels =
-        bake(session, params, target, settings, options.at("--bake-type"), margin, exr, png);
+    const std::string pass_filter =
+        options.contains("--bake-pass-filter") ? options.at("--bake-pass-filter") : "";
+    auto texels = bake(session, params, target, settings, options.at("--bake-type"),
+                      pass_filter, margin, exr, png);
     std::cout << "{\"texels\":" << texels << "}\n";
     return 0;
   }

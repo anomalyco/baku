@@ -5,7 +5,7 @@ use ba_core::dom::{Kind, NativeEngine};
 use ba_fluid_gpu::GpuWhitewater;
 use ba_fluid_gpu::export::{BfluidFrame, write_bfluid_bytes};
 use ba_fluid_gpu::mesher::FluidMesh;
-use ba_fluid_gpu::sequence::{Layer, Sequence};
+use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -15,7 +15,7 @@ pub struct Frame {
     pub frame: u32,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
-    /// Empty for a spray sample, which is loose points.
+    /// Eight triangles per spray droplet, three per liquid triangle.
     pub triangles: Vec<[u32; 3]>,
 }
 
@@ -179,14 +179,12 @@ pub fn write(dir: &Path, seed: u64) -> Take {
                 meta: [0.004 + 0.01 * rng.unit(), 2.0, 0.0, slot as f32],
             })
             .collect();
+        let surface = Surface::droplets(&drops, 24.0).unwrap();
         let points = Frame {
             frame,
-            positions: drops
-                .iter()
-                .map(|drop| [drop.pos_life[0], drop.pos_life[1], drop.pos_life[2]])
-                .collect(),
-            normals: vec![[0.0, 0.0, 1.0]; drops.len()],
-            triangles: Vec::new(),
+            positions: surface.mesh.positions,
+            normals: surface.mesh.normals,
+            triangles: surface.mesh.indices.as_chunks::<3>().0.to_vec(),
         };
         let bytes = write_bfluid_bytes(&BfluidFrame {
             frame,

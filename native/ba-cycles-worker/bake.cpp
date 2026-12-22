@@ -188,16 +188,43 @@ struct Atlas : OutputDriver {
 } // namespace
 
 size_t bake(Session &session, SessionParams params, Object *target, const Settings &job,
-            const std::string &type, int margin, const std::string &exr, const std::string &png)
+            const std::string &type, const std::string &pass_filter, int margin,
+            const std::string &exr, const std::string &png)
 {
   auto &scene = *session.scene;
   require(scene.need_motion() == Scene::MOTION_NONE, "baking requires a still snapshot");
   const std::map<std::string, PassType> types{{"COMBINED", PASS_COMBINED},
                                               {"DIFFUSE", PASS_DIFFUSE},
+                                              {"GLOSSY", PASS_GLOSSY},
+                                              {"TRANSMISSION", PASS_TRANSMISSION},
                                               {"EMIT", PASS_EMISSION},
                                               {"NORMAL", PASS_NORMAL},
-                                              {"AO", PASS_AO}};
+                                              {"AO", PASS_AO},
+                                              {"ROUGHNESS", PASS_ROUGHNESS},
+                                              {"SHADOW", PASS_SHADOW_CATCHER},
+                                              {"UV", PASS_UV},
+                                              {"ENVIRONMENT", PASS_BACKGROUND}};
   require(types.contains(type), "invalid bake type");
+  bool filter_direct = false, filter_indirect = false, filter_color = false;
+  if (!pass_filter.empty()) {
+    size_t start = 0;
+    for (;;) {
+      const auto comma = pass_filter.find(',', start);
+      const auto token = pass_filter.substr(
+          start, comma == std::string::npos ? std::string::npos : comma - start);
+      if (token == "DIRECT")
+        filter_direct = true;
+      else if (token == "INDIRECT")
+        filter_indirect = true;
+      else if (token == "COLOR")
+        filter_color = true;
+      else
+        require(false, "invalid bake pass filter");
+      if (comma == std::string::npos)
+        break;
+      start = comma + 1;
+    }
+  }
   check_gpu_work(gpu_work_states(*session.device), job.width, job.height, job.samples);
   auto driver = std::make_unique<Atlas>(job.width, job.height);
   auto *atlas = driver.get();
@@ -210,10 +237,19 @@ size_t bake(Session &session, SessionParams params, Object *target, const Settin
   // configure() creates Combined before the session is reset.
   auto *pass = scene.passes.back();
   pass->set_type(types.at(type));
-  const bool lit = type == "COMBINED" || type == "DIFFUSE";
-  pass->set_include_albedo(lit);
-  scene.integrator->set_use_direct_light(lit);
-  scene.integrator->set_use_indirect_light(lit);
+  const bool lit = type == "COMBINED" || type == "DIFFUSE" || type == "GLOSSY" ||
+                   type == "TRANSMISSION" || type == "SHADOW";
+  const bool filtered = !pass_filter.empty();
+  pass->set_include_albedo(filtered ? filter_color : lit);
+  scene.integrator->set_use_direct_light(filtered ? filter_direct : lit);
+  scene.integrator->set_use_indirect_light(filtered ? filter_indirect : lit);
+  if (type == "SHADOW") {
+    target->set_is_shadow_catcher(true);
+    scene.integrator->set_use_diffuse(true);
+    scene.integrator->set_use_glossy(true);
+    scene.integrator->set_use_transmission(true);
+    scene.integrator->set_use_emission(true);
+  }
   if (type == "DIFFUSE") {
     scene.integrator->set_use_glossy(false);
     scene.integrator->set_use_transmission(false);

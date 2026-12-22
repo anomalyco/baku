@@ -52,7 +52,7 @@ const initial = () => ({
     scene:{frame_current:1,frame_start:1,frame_end:250,camera:null,world:null,
         render:{engine:"CYCLES",resolution_x:1920,resolution_y:1080,resolution_percentage:100,
             fps:24,fps_base:1,filepath:"",film_transparent:false,dither_intensity:1,image_settings:{file_format:"PNG",color_mode:"RGBA"}},
-        cycles:{samples:64,device:"CPU",use_denoising:true,max_bounces:12,use_adaptive_sampling:true,adaptive_threshold:0.01,adaptive_min_samples:0},
+        cycles:{samples:4096,device:"CPU",use_denoising:true,max_bounces:12,use_adaptive_sampling:true,adaptive_threshold:0.01,adaptive_min_samples:0},
         view_settings:{view_transform:"Standard",look:"None",exposure:0,gamma:1}}
 });
 const snapshot=__call("studio.read",{});
@@ -130,15 +130,17 @@ function selectOnly(o) {
     state.active=o?.name ?? null;
     changed();
 }
+const EULER_ORDERS=["XYZ","XZY","YXZ","YZX","ZXY","ZYX"];
+const eulerOrder=o=>EULER_ORDERS.includes(o.rotation_mode)?o.rotation_mode:"XYZ";
 function live(o,key,T) {
-    const read=()=>T===Quaternion?Euler(o.rotation).to_quaternion().q:new Float32Array(o[key]);
+    const read=()=>T===Quaternion?Euler(o.rotation,eulerOrder(o)).to_quaternion().q:new Float32Array(o[key]);
     const write=a=>{
         drain();
         o[key]=T===Quaternion?Quaternion(a).to_euler().toArray():Array.from(a);
         changed();
     };
     const v=__own(Object.create(T.prototype),T===Quaternion?"q":"v",read,write);
-    if(T===Euler) v.order="XYZ";
+    if(T===Euler) Object.defineProperty(v,"order",{configurable:true,get:()=>eulerOrder(o),set:order=>{ if(!EULER_ORDERS.includes(order)) throw new TypeError("Object.rotation_euler.order: invalid euler order '"+order+"'"); o.rotation_mode=order; changed(); }});
     if(T!==Vector){
         const axes=T===Quaternion?["w","x","y","z"]:["x","y","z"];
         for (const [i,axis] of axes.entries()) {
@@ -217,7 +219,47 @@ function meshData(data,initialOwner) {
             }});
         },
         calc_loop_triangles:__flush,
-        get loop_triangles(){return group("Mesh.loop_triangles",{length:countTriangles()});}
+        get loop_triangles(){return group("Mesh.loop_triangles",{length:countTriangles()});},
+        get uv_layers(){
+            const o=owner();
+            const records=o && Array.isArray(o.uv) ? [{name:"UVMap",data:o.uv}] : [];
+            const layers=records.map((layer)=>{
+                const data=layer.data;
+                const dataApi=closed("MeshUVLoopLayer.data",{get length(){return data.length;},
+                    foreach_get:(attr,arr)=>{
+                        if(Array.isArray(arr)||ArrayBuffer.isView(arr)){let at=0;for(const uv of data){arr[at++]=uv[0];arr[at++]=uv[1];}return;}
+                        throw new TypeError("foreach_get takes an array");
+                    },
+                    foreach_set:(attr,arr)=>{
+                        if(!Array.isArray(arr)&&!ArrayBuffer.isView(arr))throw new TypeError("foreach_set takes an array");
+                        const values=Array.from(arr);
+                        for(let i=0;i<data.length;i++){data[i]=[values[i*2]??0,values[i*2+1]??0];}
+                        if(o){o.uv=data;changed();}
+                    }
+                },key=>{
+                    if(!/^\d+$/.test(key)) return unsupported("MeshUVLoopLayer.data."+key);
+                    const idx=Number(key);
+                    if(idx>=data.length) return null;
+                    const uv=data[idx];
+                    return group("MeshUVLoop",{get uv(){return Vector(uv);},get vector(){return Vector(uv);}});
+                });
+                return closed("MeshUVLoopLayer",{get name(){return layer.name;},get data(){return dataApi;},get uv(){return dataApi;},get active(){return true;},get active_render(){return true;},get active_index(){return 0;}});
+            });
+            return closed("Mesh.uv_layers",{
+                get length(){return layers.length;},
+                get active(){return layers.length?layers[0]:null;},
+                get active_index(){return layers.length?0:-1;},
+                keys:()=>layers.map(l=>l.name),
+                values:()=>layers.slice(),
+                items:()=>layers.map(l=>[l.name,l]),
+                get:(k,d)=>{const found=typeof k==="number"?layers[k<0?layers.length+k:k]:layers.find(l=>l.name===String(k));return found===undefined?(d===undefined?null:d):found;},
+                [Symbol.iterator](){return layers[Symbol.iterator]();}
+            },key=>{
+                if(/^\d+$/.test(key)) return layers[Number(key)];
+                const found=layers.find(l=>l.name===String(key));
+                return found??unsupported("Mesh.uv_layers."+key);
+            });
+        }
     };
     return closed("bpy.types.Mesh",fields);
 }
@@ -294,6 +336,8 @@ function object(r) {
             get users_collection(){return o.collections.map(name=>D.collections.get(name));},
             get hide_render(){return !!o.hide_render;},set hide_render(v){o.hide_render=!!v;changed();},
             get hide_viewport(){return !!o.hide_viewport;},set hide_viewport(v){o.hide_viewport=!!v;changed();},
+            hide_set:v=>{o.hide_viewport=!!v;changed();},
+            hide_get:()=>!!o.hide_viewport,
             get location(){return live(o,"location",Vector);},
             set location(v){drain();o.location=arrayOf(v);changed();},
             get rotation_euler(){return live(o,"rotation",Euler);},
@@ -301,9 +345,29 @@ function object(r) {
             get rotation_quaternion(){return live(o,"rotation",Quaternion);},
             set rotation_quaternion(v){drain();o.rotation=Quaternion(v).to_euler().toArray();changed();},
             get rotation_mode(){return o.rotation_mode || "XYZ";},
-            set rotation_mode(v){if(!["QUATERNION","XYZ"].includes(v))return unsupported("Object.rotation_mode:"+v);o.rotation_mode=v;changed();},
+            set rotation_mode(v){if(!["AXIS_ANGLE","QUATERNION",...EULER_ORDERS].includes(v))return unsupported("Object.rotation_mode:"+v);o.rotation_mode=v;changed();},
             get scale(){return live(o,"scale",Vector);},set scale(v){drain();o.scale=arrayOf(v);changed();},
-            get matrix_world(){return Matrix.LocRotScale(Vector(o.location),Euler(o.rotation),Vector(o.scale));},
+            get matrix_world(){return Matrix.LocRotScale(Vector(o.location),Euler(o.rotation,eulerOrder(o)),Vector(o.scale));},
+            set matrix_world(v){
+                let m;
+                if(v && typeof v==="object" && typeof v.toFlat==="function") m=Matrix(v.toFlat());
+                else if(Array.isArray(v) && v.length===16 && typeof v[0]==="number") m=Matrix(v);
+                else if(Array.isArray(v) && v.length===4 && v.every(row=>Array.isArray(row) && row.length===4)) m=Matrix(v);
+                else return unsupported("Object.matrix_world");
+                drain();
+                const [loc,quat,size]=m.decompose();
+                o.location=loc.toArray();
+                o.scale=size.toArray();
+                const mode=o.rotation_mode || "XYZ";
+                if(mode==="AXIS_ANGLE"){
+                    o.rotation=quat.to_euler("XYZ").toArray();
+                    const [axis,angle]=quat.to_axis_angle();
+                    const a=axis.toArray();
+                    o.rotation_axis_angle=[a[0],a[1],a[2],angle];
+                }else if(mode==="QUATERNION") o.rotation=quat.to_euler("XYZ").toArray();
+                else o.rotation=quat.to_euler(EULER_ORDERS.includes(mode)?mode:"XYZ").toArray();
+                changed();
+            },
             get dimensions(){__flush();return Vector(stats(o).dimensions);},
             set dimensions(v){
                 __flush();
@@ -464,9 +528,18 @@ function meshAdd(cmd) {
         const result=call(cmd,p);
         if(result.object){
             const o=registerMesh(result.object);
-            if(cmd==="mesh.primitive_plane_add"){o.primitive="plane";o.faces=[[0,1,2,3]];}
+            const calcUvs=p.calc_uvs!==false && p.generate_uvs!==false;
+            if(cmd==="mesh.primitive_plane_add"){o.primitive=calcUvs?"plane":null;o.faces=[[0,1,2,3]];}
             if(cmd==="mesh.primitive_cube_add")o.faces=call("studio.cube_faces",{});
             if(cmd==="mesh.from_buffers" && Array.isArray(p.faces) && p.faces.some(f=>Array.isArray(f) && f.length>3))o.faces=p.faces.map(arrayOf);
+            if(calcUvs && cmd==="mesh.primitive_plane_add") o.uv=[[0,0],[1,0],[1,1],[0,1]];
+            else if(calcUvs && cmd==="mesh.primitive_cube_add"){
+                const faces=o.faces||[];const uv=[];
+                faces.forEach((_,fi)=>{const u0=(fi%3)/3,u1=(fi%3+1)/3,v0=Math.floor(fi/3)/2,v1=(Math.floor(fi/3)+1)/2;uv.push([u0,v0],[u1,v0],[u1,v1],[u0,v1]);});
+                o.uv=uv;
+            }
+            else if(calcUvs && Array.isArray(result.uvs)) o.uv=result.uvs;
+            else if(!calcUvs) o.uv=null;
             selectOnly(o);
         }
         return result;

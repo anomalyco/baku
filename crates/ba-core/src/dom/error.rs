@@ -150,7 +150,7 @@ impl From<ShimError> for ErrorCode {
 
 impl From<anyhow::Error> for ShimError {
     fn from(error: anyhow::Error) -> Self {
-        Self::new(BA_ERR_INTERNAL, RNA_ERROR, error.to_string())
+        Self::new(BA_ERR_INTERNAL, RNA_ERROR, format!("{error:#}"))
     }
 }
 

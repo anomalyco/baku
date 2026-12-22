@@ -296,6 +296,95 @@ fn grid(p: &Value) -> Result<Geometry> {
     Ok(Geometry { positions, indices })
 }
 
+fn spherical_uv(point: [f32; 3]) -> [f32; 2] {
+    let [x, y, z] = point;
+    let length = (x * x + y * y + z * z).sqrt();
+    if length <= 1e-12 {
+        return [0.5, 0.5];
+    }
+    let u = (y.atan2(x) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
+    let v = (0.5 + (z / length).clamp(-1.0, 1.0).asin() / std::f32::consts::PI).clamp(0.0, 1.0);
+    [u, v]
+}
+
+fn box_uvs(g: &Geometry) -> Vec<[f32; 2]> {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in &g.positions {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    }
+    let span = [
+        (hi[0] - lo[0]).max(1e-12),
+        (hi[1] - lo[1]).max(1e-12),
+        (hi[2] - lo[2]).max(1e-12),
+    ];
+    g.indices
+        .iter()
+        .flatten()
+        .map(|&index| {
+            let p = g.positions[index as usize];
+            [
+                ((p[0] - lo[0]) / span[0]).clamp(0.0, 1.0),
+                ((p[1] - lo[1]) / span[1]).clamp(0.0, 1.0),
+            ]
+        })
+        .collect()
+}
+
+pub(crate) fn primitive_uvs(cmd: &str, p: &Value, g: &Geometry) -> Option<Vec<[f32; 2]>> {
+    match cmd {
+        "mesh.primitive_grid_add" => {
+            let nx = p.get("x_subdivisions").and_then(Value::as_u64).unwrap_or(10) as f32;
+            let ny = p.get("y_subdivisions").and_then(Value::as_u64).unwrap_or(10) as f32;
+            let size = p.get("size").and_then(Value::as_f64).unwrap_or(2.0) as f32;
+            let half = size * 0.5;
+            Some(
+                g.indices
+                    .iter()
+                    .flatten()
+                    .map(|&index| {
+                        let point = g.positions[index as usize];
+                        [
+                            ((point[0] + half) / size * nx / nx.max(1.0)).clamp(0.0, 1.0),
+                            ((point[1] + half) / size * ny / ny.max(1.0)).clamp(0.0, 1.0),
+                        ]
+                    })
+                    .collect(),
+            )
+        }
+        "mesh.primitive_ico_sphere_add" => Some(
+            g.indices
+                .iter()
+                .flatten()
+                .map(|&index| spherical_uv(g.positions[index as usize]))
+                .collect(),
+        ),
+        "mesh.primitive_cone_add" => Some(
+            g.indices
+                .iter()
+                .flatten()
+                .map(|&index| {
+                    let point = g.positions[index as usize];
+                    let angle = point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5;
+                    let z = g
+                        .positions
+                        .iter()
+                        .map(|p| p[2])
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), value| {
+                            (lo.min(value), hi.max(value))
+                        });
+                    let span = (z.1 - z.0).max(1e-12);
+                    [angle.clamp(0.0, 1.0), ((point[2] - z.0) / span).clamp(0.0, 1.0)]
+                })
+                .collect(),
+        ),
+        _ => Some(box_uvs(g)),
+    }
+}
+
 pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)> {
     let keys: &[&str] = match cmd {
         "mesh.primitive_ico_sphere_add" => &[
@@ -305,6 +394,7 @@ pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)
             "rotation_euler",
             "scale",
             "material",
+            "calc_uvs",
             "radius",
             "subdivisions",
         ],
@@ -315,6 +405,7 @@ pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)
             "rotation_euler",
             "scale",
             "material",
+            "calc_uvs",
             "radius1",
             "radius2",
             "radius",
@@ -330,6 +421,7 @@ pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)
             "rotation_euler",
             "scale",
             "material",
+            "calc_uvs",
             "size",
             "x_subdivisions",
             "y_subdivisions",

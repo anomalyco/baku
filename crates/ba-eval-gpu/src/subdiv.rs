@@ -9,7 +9,7 @@
 
 use crate::{Mesh, Pass};
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const SHADER: &str = include_str!("subdiv.wgsl");
 const MAX_WORK_VERTS: usize = 8_000_000;
@@ -1466,6 +1466,64 @@ fn build_output_faces(layout: &Layout, mesh: &Mesh, base: &BaseInfo) -> Result<V
     Ok(faces)
 }
 
+fn sanitize_repeated_faces(mesh: &Mesh) -> Result<Mesh> {
+    let mut faces = Vec::with_capacity(mesh.faces.len());
+    for face in &mesh.faces {
+        let mut seen = HashSet::with_capacity(face.len());
+        let mut dedup = Vec::with_capacity(face.len());
+        for &vertex in face {
+            if seen.insert(vertex) {
+                dedup.push(vertex);
+            }
+        }
+        if dedup.len() >= 3 {
+            faces.push(dedup);
+        }
+    }
+    let mut used = vec![false; mesh.positions.len()];
+    let mut needed = HashSet::new();
+    for face in &faces {
+        for (ci, &vertex) in face.iter().enumerate() {
+            let slot = used
+                .get_mut(vertex as usize)
+                .ok_or_else(|| anyhow::anyhow!("subdiv: face references an out-of-range vertex"))?;
+            *slot = true;
+            let next = face[(ci + 1) % face.len()];
+            let key = (vertex.min(next), vertex.max(next));
+            if key.0 != key.1 {
+                needed.insert(key);
+            }
+        }
+    }
+    let mut edges = Vec::with_capacity(mesh.edges.len() + needed.len());
+    let mut seen_edges = HashSet::with_capacity(mesh.edges.len() + needed.len());
+    for &[a, b] in &mesh.edges {
+        if a as usize >= mesh.positions.len() || b as usize >= mesh.positions.len() || a == b {
+            continue;
+        }
+        let key = (a.min(b), a.max(b));
+        let keep = needed.contains(&key) || (!used[a as usize] && !used[b as usize]);
+        if keep && seen_edges.insert(key) {
+            edges.push([a, b]);
+        }
+    }
+    for face in &faces {
+        for ci in 0..face.len() {
+            let a = face[ci];
+            let b = face[(ci + 1) % face.len()];
+            let key = (a.min(b), a.max(b));
+            if seen_edges.insert(key) {
+                edges.push([a, b]);
+            }
+        }
+    }
+    Ok(Mesh {
+        positions: mesh.positions.clone(),
+        faces,
+        edges,
+    })
+}
+
 pub(crate) fn build(
     mesh: &Mesh,
     levels: u32,
@@ -1475,6 +1533,17 @@ pub(crate) fn build(
     if !(1..=3).contains(&levels) {
         bail!("subdiv: levels must be 1..=3, got {levels}");
     }
+    let repeated = mesh.faces.iter().any(|face| {
+        let mut seen = HashSet::with_capacity(face.len());
+        face.iter().any(|&vertex| !seen.insert(vertex))
+    });
+    let normalized;
+    let mesh = if repeated {
+        normalized = sanitize_repeated_faces(mesh)?;
+        &normalized
+    } else {
+        mesh
+    };
     let base = analyze_base(mesh)?;
     let resolution = (1usize << levels) + 1;
     let layout = build_layout(mesh, resolution)?;

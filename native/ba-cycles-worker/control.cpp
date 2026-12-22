@@ -62,6 +62,9 @@ bool receive(Request &job)
   if (command == "bake") {
     job.bake_object = msg.at("bake_object").get<std::string>();
     job.bake_type = msg.at("bake_type").get<std::string>();
+    job.bake_pass_filter = msg.contains("bake_pass_filter")
+                               ? msg.at("bake_pass_filter").get<std::string>()
+                               : "";
     job.margin = msg.contains("bake_margin") ? number(msg.at("bake_margin"), 32767) : 0;
     job.exr = msg.value("out_exr", "");
     job.png = msg.value("out_png", "");

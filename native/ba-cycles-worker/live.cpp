@@ -221,7 +221,8 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height);
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
-  auto n = bake(session, params, target, settings, job.bake_type, job.margin, job.exr, job.png);
+  auto n = bake(session, params, target, settings, job.bake_type, job.bake_pass_filter,
+                job.margin, job.exr, job.png);
   std::cout << "{\"revision\":" << job.revision << ",\"request_id\":" << job.request_id
             << ",\"texels\":" << n << "}" << std::endl;
   require(bool(std::cout), "bake notification failed");

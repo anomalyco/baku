@@ -401,6 +401,235 @@ fn droplet_material(engine: &mut NativeEngine, look: &BeerLambertLiquidShader) -
     finish(graph, &name)
 }
 
+
+/// Cycles optics for a precipitation take: camera streaks, wet receivers, glass drops.
+pub(super) struct RainMaterials {
+    streaks: Option<String>,
+    puddle: Option<String>,
+    film: Option<String>,
+    drops: Option<[String; 4]>,
+}
+
+fn rain_look(_config: &ba_fluid_gpu::precipitation::RainConfig, blood: bool) -> BeerLambertLiquidShader {
+    let preset = if blood {
+        ba_fluid_gpu::LiquidPreset::ArterialBlood
+    } else {
+        ba_fluid_gpu::LiquidPreset::Water
+    };
+    ba_fluid_gpu::materials::liquid_material_preset(preset)
+}
+
+fn rain_graph(
+    engine: &mut NativeEngine,
+    version: u8,
+    label: &str,
+    key: &impl serde::Serialize,
+    build: impl FnOnce(&mut Graph<'_>) -> Result<()>,
+) -> Result<String> {
+    let digest =
+        blake3::hash(&serde_json::to_vec(key).map_err(|e| e.to_string())?).to_hex();
+    let name = format!("BA Rain v{version} · {label} · {}", &digest[..16]);
+    let (mut graph, fresh) = managed(engine, &name)?;
+    if !fresh {
+        return Ok(graph.material);
+    }
+    build(&mut graph)?;
+    finish(graph, &name)
+}
+
+impl RainMaterials {
+    pub(super) fn resolve(
+        engine: &mut NativeEngine,
+        config: &ba_fluid_gpu::precipitation::RainConfig,
+    ) -> Result<Self> {
+        use ba_fluid_gpu::precipitation::{PuddlePreset, RainPreset, SurfacePreset};
+        let streaks = config
+            .show_streaks
+            .then(|| {
+                let look = rain_look(config, config.preset == RainPreset::BloodRain);
+                let optics = config.optics;
+                rain_graph(engine, 1, "streaks", &(&look, optics), |graph| {
+                    principled(graph, &look)?;
+                    let [r, g, b] = optics.tint;
+                    graph.color(PRINCIPLED, "Base Color", [r, g, b, 0.9])?;
+                    graph.color(PRINCIPLED, "Emission Color", [r, g, b, 1.0])?;
+                    graph.scalar(
+                        PRINCIPLED,
+                        "Emission Strength",
+                        (optics.glint * 0.08).clamp(0.0, 2.0),
+                    )?;
+                    graph.scalar(PRINCIPLED, "IOR", look.ior)?;
+                    graph.scalar(
+                        PRINCIPLED,
+                        "Roughness",
+                        optics.roughness.hypot(0.08).min(1.0),
+                    )?;
+                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.84)?;
+                    graph.scalar(PRINCIPLED, "Coat Weight", look.coat_weight.max(0.32))?;
+                    graph.scalar(
+                        PRINCIPLED,
+                        "Coat Roughness",
+                        look.coat_roughness.max(0.04),
+                    )
+                })
+            })
+            .transpose()?;
+        let receiver = |engine: &mut NativeEngine,
+                        label: &str,
+                        key: &(BeerLambertLiquidShader, f32, bool),
+                        film: bool|
+         -> Result<String> {
+            let (look, roughness, blood) = key;
+            rain_graph(engine, 1, label, key, |graph| {
+                let mut filled = look.clone();
+                filled.roughness = *roughness;
+                principled(graph, &filled)?;
+                thin_wall(graph, &filled)?;
+                graph.scalar(PRINCIPLED, "Transmission Weight", 0.97)?;
+                graph.scalar(PRINCIPLED, "IOR", filled.ior)?;
+                graph.scalar(PRINCIPLED, "Coat Weight", filled.coat_weight.max(0.32))?;
+                graph.scalar(
+                    PRINCIPLED,
+                    "Coat Roughness",
+                    filled.coat_roughness.max(0.04),
+                )?;
+                if film {
+                    graph.scalar(PRINCIPLED, "Roughness", 0.05)?;
+                }
+                let _ = blood;
+                Ok(())
+            })
+        };
+        let puddle = match &config.puddle {
+            Some(puddle) => {
+                let blood = puddle.preset == PuddlePreset::BloodPool;
+                let look = rain_look(config, blood);
+                let key = (look, config.optics.roughness, blood);
+                Some(receiver(engine, "puddle", &key, false)?)
+            }
+            None if config.shallow_water.is_some() => {
+                let look = rain_look(config, config.preset == RainPreset::BloodRain);
+                let key = (look, config.optics.roughness, false);
+                Some(receiver(engine, "puddle", &key, false)?)
+            }
+            None => None,
+        };
+        let film = match &config.thin_film {
+            Some(film_cfg) if config.surface_drops.is_none() => {
+                let blood = config.preset == RainPreset::BloodRain
+                    || film_cfg.density > 1030.0;
+                let look = rain_look(config, blood);
+                let key = (look, config.optics.roughness, blood);
+                Some(receiver(engine, "film", &key, true)?)
+            }
+            _ => None,
+        };
+        let drops = match &config.surface_drops {
+            Some(drops) => {
+                let blood = drops.preset == SurfacePreset::BloodOnGlass;
+                let mut look = rain_look(config, blood);
+                if blood {
+                    look.volume_absorption_density *= 8.0;
+                    look.volume_scatter_density *= 8.0;
+                }
+                let make = |engine: &mut NativeEngine, label: &str, version: u8, outside: f32| {
+                    let key = (
+                        &look,
+                        drops.roughness,
+                        outside,
+                        drops.glass_contact,
+                        drops.mist,
+                        label,
+                    );
+                    rain_graph(engine, version, label, &key, |graph| {
+                        principled(graph, &look)?;
+                        graph.scalar(PRINCIPLED, "IOR", look.ior / outside)?;
+                        graph.scalar(PRINCIPLED, "Roughness", drops.roughness.max(0.02))?;
+                        if label == "mist" {
+                            graph.scalar(PRINCIPLED, "Transmission Weight", 1.0)?;
+                            graph.scalar(PRINCIPLED, "Roughness", 0.42)?;
+                            graph.color(PRINCIPLED, "Base Color", [1.0, 1.0, 1.0, 1.0])?;
+                        } else {
+                            graph.scalar(PRINCIPLED, "Transmission Weight", 0.995)?;
+                            let [r, g, b] = look.clear_tint;
+                            graph.color(PRINCIPLED, "Base Color", [r, g, b, 1.0])?;
+                        }
+                        Ok(())
+                    })
+                };
+                let front = make(engine, "front", 5, 1.0)?;
+                let contact = make(
+                    engine,
+                    "contact",
+                    5,
+                    if drops.glass_contact { 1.50 } else { 1.0 },
+                )?;
+                let trail = make(engine, "trail", 3, 1.0)?;
+                let mist = make(engine, "mist", 3, 1.0)?;
+                Some([front, contact, trail, mist])
+            }
+            None => None,
+        };
+        Ok(Self {
+            streaks,
+            puddle,
+            film,
+            drops,
+        })
+    }
+
+    pub(super) fn bind(
+        &self,
+        engine: &mut NativeEngine,
+        object: &str,
+        layer: &str,
+        user: Option<Handle>,
+    ) -> Result<()> {
+        if layer == "surface_drops" {
+            let names = self
+                .drops
+                .as_ref()
+                .ok_or("rain has no surface drops")?;
+            let handle = engine.find(Kind::Object, object).map_err(text)?;
+            let mut slots = engine.material_slots(handle).map_err(text)?;
+            for (index, name) in names.iter().enumerate() {
+                let material = engine.find(Kind::Material, name).map_err(text)?;
+                match slots.get(index).copied() {
+                    None => {
+                        engine.append_material(handle, material).map_err(text)?;
+                        slots.push(Some(material));
+                    }
+                    Some(Some(current)) if current == material => {}
+                    Some(_) => engine
+                        .set_material_slot(handle, index, Some(material))
+                        .map_err(text)?,
+                }
+            }
+            return Ok(());
+        }
+        let automatic = match layer {
+            "rain" => self.streaks.as_ref(),
+            "shallow_water" | "puddle" => self.puddle.as_ref(),
+            "thin_film" => self.film.as_ref(),
+            _ => None,
+        };
+        let material = match (user, automatic) {
+            (Some(handle), _) => handle,
+            (_, Some(name)) => engine.find(Kind::Material, name).map_err(text)?,
+            _ => return Ok(()),
+        };
+        let handle = engine.find(Kind::Object, object).map_err(text)?;
+        match engine.material_slots(handle).map_err(text)?.first() {
+            None => engine.append_material(handle, material).map_err(text)?,
+            Some(Some(current)) if *current == material => {}
+            Some(_) => engine
+                .set_material_slot(handle, 0, Some(material))
+                .map_err(text)?,
+        }
+        Ok(())
+    }
+}
+
 /// The materials of one take, by name: the ones the request names per layer, and the
 /// automatic ones.
 pub(super) struct Materials {

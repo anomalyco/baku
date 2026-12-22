@@ -233,6 +233,27 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return error.exit;
     };
 
+    // The lightmap bake command accepts kebab-case flags as well as the canonical
+    // snake_case parameter names (--uv-map, --pass-filter, --width, ...).
+    let normalized;
+    let tokens = if command == "bake" {
+        normalized = tokens
+            .iter()
+            .map(|token| {
+                let Some(rest) = token.strip_prefix("--") else {
+                    return token.clone();
+                };
+                if let Some((name, value)) = rest.split_once('=') {
+                    format!("--{}={value}", name.replace('-', "_"))
+                } else {
+                    format!("--{}", rest.replace('-', "_"))
+                }
+            })
+            .collect::<Vec<_>>();
+        normalized.as_slice()
+    } else {
+        tokens
+    };
     let mut params = match params::coerce_params(&spec, tokens) {
         Ok(params) => params,
         Err(error) => {

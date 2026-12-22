@@ -188,11 +188,16 @@ pub fn bake_spec() -> ba_spec::CommandSpec {
         "properties":{
             "object":{"type":"string","minLength":1},
             "path":{"type":"string","minLength":1},
-            "type":{"type":"string","enum":["COMBINED","DIFFUSE","EMIT","AO","NORMAL"]},
+            "type":{"type":"string","enum":["COMBINED","DIFFUSE","GLOSSY","TRANSMISSION","EMIT","NORMAL","AO","ROUGHNESS","SHADOW","UV","ENVIRONMENT"]},
             "resolution":{"type":"integer","minimum":1,"maximum":4096},
+            "width":{"type":"integer","minimum":1,"maximum":16384},
+            "height":{"type":"integer","minimum":1,"maximum":16384},
             "samples":{"type":"integer","minimum":1,"maximum":65536},
             "margin":{"type":"integer","minimum":0,"maximum":16384},
             "device":{"type":"string","enum":["CPU","METAL","OPTIX"]},
+            "pass_filter":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string","enum":["DIRECT","INDIRECT","COLOR"]}}]},
+            "uv_map":{"type":"string","minLength":1},
+            "uv_layer":{"type":"string","minLength":1},
             "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
             "unwrap":{"type":"boolean"}
         }

@@ -1858,7 +1858,8 @@ mod tests {
             (Cube, "modifiers[\"Push\"].no_such_setting", Undecided),
             (Cube, "modifiers[\"Push\"][\"custom\"]", Undecided),
             (Rig, "pose.bones[\"Root\"].location[0]", Undecided),
-            (Scene, "cycles.samples", Undecided),
+            (Scene, "cycles.samples", Valid),
+            (Scene, "cycles.no_such_setting", Undecided),
         ];
         let mut wrong = Vec::new();
         for (of, path, verdict) in rows {

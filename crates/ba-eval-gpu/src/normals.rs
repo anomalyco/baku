@@ -117,9 +117,6 @@ fn validate_mesh(mesh: &Mesh) -> Result<()> {
             if v as usize >= verts {
                 bail!("normals: face {fi} corner {ci} references vertex {v} out of range");
             }
-            if face[..ci].contains(&v) {
-                bail!("normals: face {fi} repeats vertex {v} (unsupported)");
-            }
         }
     }
     if corners_total > u32::MAX as usize {
@@ -874,7 +871,12 @@ mod tests {
             vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             vec![vec![0, 1, 1]],
         );
-        assert!(build(&repeated, None).is_err());
+        let repeated_pass = build(&repeated, None).unwrap();
+        for v in 0..repeated.positions.len() {
+            assert!(packed_eval(&repeated_pass.data, &repeated.positions, 0, v)
+                .iter()
+                .all(|value| value.is_finite()));
+        }
         let bad_pos = mesh(
             vec![[0.0, f32::NAN, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             vec![vec![0, 1, 2]],

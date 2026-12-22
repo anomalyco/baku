@@ -15,6 +15,7 @@ pub struct HostIoCall<'a> {
     pub jail: &'a Jail,
     pub files: &'a mut dyn FileTracking,
     pub kwargs: &'a Map<String, Value>,
+    pub overrides: Value,
 }
 
 /// An entry point: it reads and writes under the jail, journals what it writes, and returns
@@ -98,6 +99,18 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         "asset.export",
         "Call ba.export.glb with the file's path.",
         crate::handlers::asset_operators::export_scene_gltf,
+    ),
+    bound(
+        "object.bake",
+        "render_bake::bpy_bake",
+        "Call ba bake or bake into an image with a native renderer.",
+        crate::render_bake::bpy_bake,
+    ),
+    bound(
+        "object.bake_image",
+        "render_bake::bpy_bake_image",
+        "Call ba bake or bake into an image with a native renderer.",
+        crate::render_bake::bpy_bake_image,
     ),
     unbound(
         "cycles.denoise_animation",

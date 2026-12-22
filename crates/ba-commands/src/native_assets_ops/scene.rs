@@ -72,12 +72,12 @@ pub fn wanted(
     Ok(None)
 }
 
-fn socket_value(engine: &NativeEngine, node: Handle, name: &str) -> Option<Value> {
+pub(super) fn socket_value(engine: &NativeEngine, node: Handle, name: &str) -> Option<Value> {
     let socket = engine.find_socket(node, name).ok()?;
     engine.get_json(socket, "default_value").ok()
 }
 
-fn floats<const N: usize>(value: Option<Value>) -> Option<[f32; N]> {
+pub(super) fn floats<const N: usize>(value: Option<Value>) -> Option<[f32; N]> {
     let list = value?;
     let list = list.as_array()?;
     let mut out = [0.0; N];
@@ -98,7 +98,7 @@ fn image_bytes(engine: &NativeEngine, image: Handle) -> Option<Vec<u8>> {
 }
 
 /// The node feeding an input, with the identifier of the output it leaves by.
-fn source_of(
+pub(super) fn source_of(
     engine: &NativeEngine,
     tree: Handle,
     node: Handle,
@@ -124,7 +124,7 @@ fn source_of(
     Some((source, identifier))
 }
 
-fn kind_of(engine: &NativeEngine, node: Handle) -> String {
+pub(super) fn kind_of(engine: &NativeEngine, node: Handle) -> String {
     engine
         .value(node)
         .map(|v| v.string("idname").to_owned())

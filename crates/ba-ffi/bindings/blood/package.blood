@@ -11,8 +11,20 @@ Package {
             "ba_fluid_step_ns", "ba_fluid_read_mask", "ba_fluid_free",
             "ba_render_bsg1", "ba_render_bsg1_with_options"
         ]
-        macos: Link { libs: ["ba_ffi"] }
-        linux: Link { libs: ["ba_ffi"] }
+        macos: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        linux: Link {
+            libs: ["ba_ffi"]
+            ld_flags: [
+                "-Wl,-rpath,$$ORIGIN"
+                "-Wl,-rpath,$$ORIGIN/lib"
+            ]
+        }
         windows: Link { libs: ["ba_ffi.dll"] }
     } }
 }

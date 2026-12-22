@@ -1,5 +1,5 @@
 //! Same confined VM as the daemon. Only caller-provided JS is admitted.
-use crate::{Draft, FallbackRequired, commands::only, fallback};
+use crate::{Draft, FallbackRequired, commands::only, fallback, fs_api};
 use anyhow::{Result, ensure};
 use psychoscript::{Failure, HostFunction, HostValue, Limits, Runtime};
 use serde_json::{Value, json};
@@ -50,6 +50,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             "code",
             "path",
             "root",
+            "module_paths",
             "params",
             "timeout_ms",
             "max_heap_mb",
@@ -73,6 +74,28 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             Some(root)
         }
         _ => anyhow::bail!("script root must be a path"),
+    };
+    let modules: Vec<PathBuf> = match &p["module_paths"] {
+        Value::Null => Vec::new(),
+        Value::Array(list) => {
+            let mut out = Vec::new();
+            for entry in list {
+                let path = entry.as_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "script.run: module_paths: expected an array of directory paths"
+                    )
+                })?;
+                let path = std::fs::canonicalize(path)?;
+                ensure!(
+                    path.is_dir(),
+                    "script.run: module path '{}' is not a directory",
+                    path.display()
+                );
+                out.push(path);
+            }
+            out
+        }
+        _ => anyhow::bail!("script.run: module_paths: expected an array of directory paths"),
     };
     for key in [
         "timeout_ms",
@@ -137,6 +160,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         max_value_depth: Some(256),
         ..Default::default()
     };
+    let fs_root = draft.root.clone();
     let state = Arc::new(Mutex::new((
         std::mem::take(draft),
         None::<String>,
@@ -174,6 +198,12 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         cx.host_items_with_delete(a.get(0), a.get(1), a.get(2), a.get(3))
     });
     let params = HostValue::from_json(p.get("params").unwrap_or(&json!({})));
+    let fs_state = Arc::new(Mutex::new(fs_api::Fs::new(
+        fs_root,
+        modules,
+        fs_api::MAX_TRANSFER,
+    )));
+    let fs = fs_api::object(fs_state.clone());
     let runtime = Runtime::make()
         .offload(false)
         .limits(limits)
@@ -182,6 +212,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
                 ("__call", HostValue::from(call.clone())),
                 ("__hostItems", items.clone().into()),
                 ("params", params.clone()),
+                ("fs", fs.clone()),
             ]
         });
     let program = runtime
@@ -190,16 +221,31 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
     let outcome = runtime.execute(&program);
     let mut state = state.lock().unwrap();
     if let Some(reason) = state.1.take() {
+        fs_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rollback();
         return Err(fallback(reason));
     }
-    let result = outcome.json().map_err(|e| {
-        let message = e.message_lossy();
-        anyhow::anyhow!("{:?}: {message}", e.kind)
-    })?;
-    ensure!(
-        start.elapsed().as_millis() <= u128::from(timeout),
-        "script timeout"
-    );
+    let result = match outcome.json() {
+        Ok(result) => result,
+        Err(e) => {
+            fs_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rollback();
+            let message = e.message_lossy();
+            return Err(anyhow::anyhow!("{:?}: {message}", e.kind));
+        }
+    };
+    if start.elapsed().as_millis() > u128::from(timeout) {
+        fs_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rollback();
+        anyhow::bail!("script timeout");
+    }
+    fs_state.lock().unwrap_or_else(|e| e.into_inner()).commit();
     *draft = std::mem::take(&mut state.0);
     let mut out = json!({"result":result,"logs":outcome.log_lines(),"truncated":outcome.truncated,"summary":{"elapsed_ms":start.elapsed().as_secs_f64()*1000.}});
     if state.2.used

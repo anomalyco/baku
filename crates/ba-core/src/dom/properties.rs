@@ -2,6 +2,7 @@
 //! pointers, length fields, internal flags or cache state as numeric setters.
 use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
 use ba_blend::{Blend, Value as Record};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 
 const MAX_CHILD_NAME: usize = 63;
@@ -782,6 +783,159 @@ fn number(v: &Value) -> Result<f64> {
         .filter(|v| v.is_finite())
         .ok_or_else(|| ShimError::value("expected a finite number"))
 }
+fn matrix_number(value: &Value) -> Result<f32> {
+    let number = value
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| ShimError::value("expected a finite matrix element"))?;
+    let float = number as f32;
+    if !float.is_finite() {
+        return Err(ShimError::range("matrix element outside f32 range"));
+    }
+    Ok(float)
+}
+
+/// Read a 4x4 matrix from a mathutils-style column-major flat array or four
+/// row-major rows, returning a standard column-vector transform.
+fn object_matrix(value: &Value) -> Result<Mat4> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| ShimError::value("matrix_world expects a 4x4 matrix"))?;
+    if items.len() == 16 && items.iter().all(Value::is_number) {
+        let mut flat = [0.0f32; 16];
+        for (slot, value) in flat.iter_mut().zip(items) {
+            *slot = matrix_number(value)?;
+        }
+        return Ok(Mat4::from_cols_array(&flat));
+    }
+    if items.len() != 4 {
+        return Err(ShimError::value(
+            "matrix_world expects four rows or 16 numbers",
+        ));
+    }
+    let mut rows = [[0.0f32; 4]; 4];
+    for (row, item) in rows.iter_mut().zip(items) {
+        let cells = item
+            .as_array()
+            .filter(|cells| cells.len() == 4)
+            .ok_or_else(|| ShimError::value("matrix_world rows must hold four numbers"))?;
+        for (cell, value) in row.iter_mut().zip(cells) {
+            *cell = matrix_number(value)?;
+        }
+    }
+    let column = |column: usize| {
+        Vec3::new(rows[0][column], rows[1][column], rows[2][column]).extend(rows[3][column])
+    };
+    Ok(Mat4::from_cols(column(0), column(1), column(2), column(3)))
+}
+
+fn parse_flat_matrix(value: &Value) -> Result<Mat4> {
+    let items = value
+        .as_array()
+        .filter(|items| items.len() == 16)
+        .ok_or_else(|| ShimError::missing("object world matrix"))?;
+    let mut flat = [0.0f32; 16];
+    for (slot, value) in flat.iter_mut().zip(items) {
+        *slot = matrix_number(value)?;
+    }
+    Ok(Mat4::from_cols_array(&flat))
+}
+
+fn matrix_euler(rotation: &Mat3, mode: i32) -> [f32; 3] {
+    let (axes, parity) = match mode {
+        2 => ([0usize, 2, 1], true),
+        3 => ([1, 0, 2], true),
+        4 => ([1, 2, 0], false),
+        5 => ([2, 0, 1], false),
+        6 => ([2, 1, 0], true),
+        _ => ([0, 1, 2], false),
+    };
+    let (i, j, k) = (axes[0], axes[1], axes[2]);
+    let at = |a: usize, b: usize| f64::from(rotation.col(a)[b]);
+    let cy = (at(i, i).powi(2) + at(i, j).powi(2)).sqrt();
+    let mut e1 = [0.0f64; 3];
+    let mut e2 = [0.0f64; 3];
+    if cy > 16.0 * 1.192_092_9e-7 {
+        e1[i] = at(j, k).atan2(at(k, k));
+        e1[j] = (-at(i, k)).atan2(cy);
+        e1[k] = at(i, j).atan2(at(i, i));
+        e2[i] = (-at(j, k)).atan2(-at(k, k));
+        e2[j] = (-at(i, k)).atan2(-cy);
+        e2[k] = (-at(i, j)).atan2(-at(i, i));
+    } else {
+        e1[i] = (-at(k, j)).atan2(at(j, j));
+        e1[j] = (-at(i, k)).atan2(cy);
+        e1[k] = 0.0;
+        e2 = e1;
+    }
+    if parity {
+        for value in e1.iter_mut().chain(e2.iter_mut()) {
+            *value = -*value;
+        }
+    }
+    let d1 = e1.iter().map(|value| value.abs()).sum::<f64>();
+    let d2 = e2.iter().map(|value| value.abs()).sum::<f64>();
+    let chosen = if d1 > d2 { e2 } else { e1 };
+    chosen.map(|value| value as f32)
+}
+
+type DecomposedTransform = ([f32; 3], [f32; 3], [f32; 3], Quat, ([f32; 3], f32));
+
+fn decompose_matrix(matrix: &Mat4, mode: i32) -> Result<DecomposedTransform> {
+    let translation = [matrix.w_axis.x, matrix.w_axis.y, matrix.w_axis.z];
+    let mut columns = [
+        matrix.x_axis.truncate(),
+        matrix.y_axis.truncate(),
+        matrix.z_axis.truncate(),
+    ];
+    let mut scale = [0.0f32; 3];
+    for (column, size) in columns.iter_mut().zip(scale.iter_mut()) {
+        let length = column.length();
+        *size = length;
+        *column = if length > 1e-20 && length.is_finite() {
+            *column / length
+        } else {
+            Vec3::ZERO
+        };
+    }
+    let determinant = columns[0].dot(columns[1].cross(columns[2]));
+    if determinant < 0.0 {
+        for column in &mut columns {
+            *column = -*column;
+        }
+        for size in &mut scale {
+            *size = -*size;
+        }
+    }
+    let rotation = Mat3::from_cols(columns[0], columns[1], columns[2]);
+    let mut quat = Quat::from_mat3(&rotation);
+    if !quat.is_finite() {
+        quat = Quat::IDENTITY;
+    }
+    if quat.length_squared() > 0.0 {
+        quat = quat.normalize();
+    }
+    let euler = matrix_euler(&rotation, mode);
+    let (axis, angle) = quat.to_axis_angle();
+    let (axis, angle) = if axis.is_finite() && angle.is_finite() {
+        let axis = if axis.length_squared() > 1e-20 {
+            axis.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        (axis, angle)
+    } else {
+        ([0.0, 1.0, 0.0], 0.0)
+    };
+    if !translation.iter().all(|value| value.is_finite())
+        || !scale.iter().all(|value| value.is_finite())
+        || !euler.iter().all(|value| value.is_finite())
+    {
+        return Err(ShimError::value("non-finite transform value"));
+    }
+    Ok((translation, scale, euler, quat, (axis, angle)))
+}
+
 fn vector(value: &Value, n: usize) -> Result<Vec<f32>> {
     let values = value
         .as_array()
@@ -1460,6 +1614,19 @@ impl NativeEngine {
                         .as_flattened()
                 ));
             }
+            (Kind::Object, "rotation_axis_angle") => {
+                let axis = if v.field("rotAxis").is_some() {
+                    v.floats::<3>("rotAxis")
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let angle = if v.field("rotAngle").is_some() {
+                    v.float("rotAngle")
+                } else {
+                    0.0
+                };
+                return Ok(json!([axis[0], axis[1], axis[2], angle]));
+            }
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
             (Kind::Font, "filepath") => return Ok(json!(self.font_filepath(h)?)),
@@ -1675,6 +1842,76 @@ impl NativeEngine {
         }
         match (kind, path) {
             (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
+            (Kind::Object, "matrix_world") => {
+                let target = object_matrix(&value)?;
+                let object = self.value(h)?;
+                let parent_old = object.ptr("parent");
+                let rotation_mode = if object.field("rotmode").is_some() {
+                    object.int("rotmode") as i32
+                } else {
+                    1
+                };
+                let has_rot_axis = object.field("rotAxis").is_some()
+                    && object.field("rotAngle").is_some();
+                let scale_key = if object.field("scale").is_some() {
+                    "scale"
+                } else {
+                    "size"
+                };
+                let parent_inverse = if parent_old != 0 && object.field("parentinv").is_some() {
+                    let values = object.floats::<16>("parentinv");
+                    if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    }
+                } else {
+                    Mat4::IDENTITY
+                };
+                let local = if parent_old != 0 {
+                    let parent = self.handle(Key::id(parent_old))?;
+                    let parent_world = self.get_json(parent, "matrix_world")?;
+                    let parent_world = parse_flat_matrix(&parent_world)?;
+                    let basis = parent_world * parent_inverse;
+                    let determinant = basis.determinant();
+                    if !determinant.is_finite() || determinant.abs() <= 1e-30 {
+                        return Err(ShimError::value(
+                            "matrix_world parent transform is not invertible",
+                        ));
+                    }
+                    basis.inverse() * target
+                } else {
+                    target
+                };
+                if !local.is_finite() {
+                    return Err(ShimError::value("non-finite transform value"));
+                }
+                let (location, scale, euler, quat, (axis, angle)) =
+                    decompose_matrix(&local, rotation_mode)?;
+                let key = h.key;
+                return self.edit(move |e| {
+                    e.floats(key, "loc", &location)?;
+                    e.floats(key, scale_key, &scale)?;
+                    match rotation_mode {
+                        0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
+                        -1 if has_rot_axis => {
+                            e.floats(key, "rotAxis", &axis)?;
+                            e.floats(key, "rotAngle", &[angle])?;
+                        }
+                        _ => e.floats(key, "rot", &euler)?,
+                    }
+                    Ok(())
+                });
+            }
+            (Kind::Object, "rotation_axis_angle") => {
+                let values = vector(&value, 4)?;
+                let key = h.key;
+                return self.edit(move |e| {
+                    e.floats(key, "rotAxis", &values[..3])?;
+                    e.floats(key, "rotAngle", &values[3..])?;
+                    Ok(())
+                });
+            }
             (Kind::Object, "instance_type") => {
                 let bits = match string()? {
                     "NONE" => 0,
@@ -2106,9 +2343,7 @@ impl NativeEngine {
         let raw = self.scene_cycles_setting(scene, key)?;
         let raw = raw.as_ref();
         if key == "samples" {
-            return cycles_int(raw)
-                .map(|n| json!(n))
-                .ok_or_else(|| ShimError::missing("Scene.cycles.samples"));
+            return Ok(json!(cycles_int(raw).unwrap_or(4096)));
         }
         if let Some(&(_, default)) = CYCLES_BOOLS.iter().find(|(name, _)| *name == key) {
             return Ok(json!(cycles_bool(raw, default)));
@@ -3052,7 +3287,7 @@ mod tests {
         engine.idprop_set(scene, "cycles", json!({"max_bounces": 9, "samples": 7}))?;
         // The renderer and the getter read the system group, which holds neither.
         assert_eq!(render_profile(&engine)[0], "12");
-        assert!(engine.get_json(scene, "cycles.samples").is_err());
+        assert_eq!(engine.get_json(scene, "cycles.samples")?, json!(4096));
         engine.set_json(scene, "cycles.max_bounces", json!(3))?;
         assert_eq!(render_profile(&engine)[0], "3");
         assert_eq!(engine.get_json(scene, "cycles.max_bounces")?, json!(3));

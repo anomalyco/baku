@@ -19,7 +19,7 @@ struct Request {
   int width, height, denoise_start;
   std::optional<bool> denoise;
   std::vector<int> milestones;
-  std::string bake_object, bake_type, exr, png;
+  std::string bake_object, bake_type, bake_pass_filter, exr, png;
   int margin = 0;
   std::string lease_object, lease;
 };

@@ -8,13 +8,24 @@ use super::{
     DEFAULT_OUTPUT_OBJECT, RAIN_MANIFEST, count, fluid_error, get, option, output_name, round_ms,
     validation,
 };
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use super::Playback;
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    ShimError,
+};
 use ba_fluid_gpu::FluidError;
+use ba_fluid_gpu::gpu_context::GpuContext;
+use ba_fluid_gpu::mesher::FluidMesh;
+use ba_fluid_gpu::precipitation::{
+    DropletMesher, RainConfig, RainFrame, RainSequence, Streak,
+};
 use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
 use ba_protocol::{CommandError, ErrorCode};
+use glam::{Vec3, Vec4};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Custom property on a keyed collection and its objects: the take's output name.
@@ -33,18 +44,156 @@ fn text(error: ShimError) -> String {
     error.to_string()
 }
 
+/// Point attributes published by fluid playback, which may be replaced when a seek
+/// changes the mesh topology.
+fn is_fluid_attribute(name: &str) -> bool {
+    name.starts_with("mix_")
+        || matches!(
+            name,
+            "velocity"
+                | "custom_normal"
+                | "material_index"
+                | "height"
+                | "thickness"
+                | "wet_mask"
+                | "foam"
+                | "receiver"
+                | "capillary"
+                | "bed"
+                | "radius"
+                | "age"
+                | "lifetime"
+                | "kind"
+                | "slot"
+                | "film_radius"
+                | "fog_radius"
+                | "wall_limit"
+                | "foam_density"
+                | "foam_edge"
+                | "foam_age"
+                | "edge_foam"
+                | "flow_a"
+                | "flow_b"
+                | "flow_mix"
+                | "ripple"
+                | "drop_axes"
+                | "rain_weight"
+                | "rain_kind"
+                | "rain_clear"
+                | "rain_path_m"
+                | "rain_rim"
+        )
+}
+
+/// Replace the geometry of `name` with a fresh mesh when its old point attributes cannot
+/// change size in place. The object keeps its transform, visibility animation, modifiers
+/// and material slots; the old mesh is removed once nothing else uses it.
+fn swap_mesh(
+    engine: &mut NativeEngine,
+    name: &str,
+    object: Handle,
+    mesh: &ba_fluid_gpu::mesher::FluidMesh,
+) -> Result<(), CommandError> {
+    let old_mesh = engine
+        .ptr(object, "data")
+        .map_err(|e| error(text(e)))?
+        .ok_or_else(|| error(format!("'{name}' has no mesh datablock")))?;
+    let old_mesh_name = engine
+        .value(old_mesh)
+        .map_err(|e| error(text(e)))?
+        .id_name()
+        .to_owned();
+    let slots = engine.material_slots(object).map_err(|e| error(text(e)))?;
+    let mut serial = 0u32;
+    let temp_name = loop {
+        let candidate = format!("__baku_fluid_mesh_{serial}");
+        if engine.find(Kind::Object, &candidate).is_err()
+            && engine.find(Kind::Mesh, &candidate).is_err()
+        {
+            break candidate;
+        }
+        serial += 1;
+    };
+    engine
+        .mesh_upload(
+            &temp_name,
+            mesh.positions.as_flattened(),
+            bytemuck::cast_slice(&mesh.indices),
+            &vec![3; mesh.triangle_count()],
+            true,
+        )
+        .map_err(|e| error(text(e)))?;
+    let temp_object = engine.find(Kind::Object, &temp_name).map_err(|e| error(text(e)))?;
+    let new_mesh = engine
+        .ptr(temp_object, "data")
+        .map_err(|e| error(text(e)))?
+        .ok_or_else(|| error("fresh fluid mesh has no datablock".into()))?;
+    let placeholder = slots.iter().find_map(|slot| *slot);
+    for slot in &slots {
+        match slot {
+            Some(material) => engine
+                .append_material(new_mesh, *material)
+                .map_err(|e| error(text(e)))?,
+            None => {
+                if let Some(material) = placeholder {
+                    engine
+                        .append_material(new_mesh, material)
+                        .map_err(|e| error(text(e)))?;
+                    let count = engine.material_slots(new_mesh).map_err(|e| error(text(e)))?.len();
+                    engine
+                        .set_material_slot(new_mesh, count - 1, None)
+                        .map_err(|e| error(text(e)))?;
+                }
+            }
+        }
+    }
+    engine
+        .set_ptr(object, "data", Some(new_mesh))
+        .map_err(|e| error(text(e)))?;
+    for (index, material) in slots.iter().enumerate() {
+        let current = engine
+            .material_slots(object)
+            .map_err(|e| error(text(e)))?
+            .get(index)
+            .copied()
+            .flatten();
+        if current != *material {
+            engine
+                .set_material_slot(object, index, *material)
+                .map_err(|e| error(text(e)))?;
+        }
+    }
+    engine.remove(temp_object).map_err(|e| error(text(e)))?;
+    let shared = engine.items(Kind::Object).into_iter().any(|other| {
+        engine
+            .value(other)
+            .is_ok_and(|value| value.ptr("data") == old_mesh.old())
+    });
+    if !shared && engine.remove(old_mesh).is_ok() && !old_mesh_name.is_empty() {
+        let _ = engine.set_str(new_mesh, "name", &old_mesh_name);
+    }
+    Ok(())
+}
+
 /// Create the mesh object `name`, or replace its geometry, from a cache surface: smooth
-/// triangles, or loose vertices for spray. The cache reader validated every index. An
-/// existing object keeps its mesh datablock, and with it the material slots, transform
-/// and modifiers.
-///
-/// The engine replaces geometry only when every other attribute of the mesh keeps its
-/// size, so a mesh that carries extra point data refuses a surface with another vertex
-/// count.
+/// triangles and its point attributes. The cache reader validated every index. An
+/// existing object keeps its mesh datablock and material slots, transform, visibility
+/// animation and modifiers; a seek whose attributes would change size or meaning swaps
+/// to a fresh mesh so fluid attributes are removed and recreated cleanly.
 pub(super) fn upload(
     engine: &mut NativeEngine,
     name: &str,
     surface: &Surface,
+) -> Result<(), CommandError> {
+    upload_mesh(engine, name, surface, None)
+}
+
+/// Like [`upload`], and optionally sets per-face `material_index` values.
+pub(super) fn upload_mesh(
+    engine: &mut NativeEngine,
+    name: &str,
+    surface: &Surface,
+    faces: Option<&[i32]>,
 ) -> Result<(), CommandError> {
     let existing = engine.find(Kind::Object, name).ok();
     if let Some(object) = existing
@@ -53,27 +202,121 @@ pub(super) fn upload(
         return Err(error(format!("'{name}' must be a mesh in Object mode")));
     }
     let mesh = &surface.mesh;
-    if mesh.vertex_count() > i32::MAX as usize || mesh.indices.len() > i32::MAX as usize {
+    let vertex_count = mesh.vertex_count();
+    let face_count = mesh.triangle_count();
+    if vertex_count > i32::MAX as usize || mesh.indices.len() > i32::MAX as usize {
         return Err(error("mesh exceeds Blender index limits".into()));
     }
-    engine
-        .mesh_upload(
-            name,
-            mesh.positions.as_flattened(),
-            bytemuck::cast_slice(&mesh.indices),
-            &vec![3; mesh.triangle_count()],
-            true,
-        )
-        .map_err(|e| {
-            let failure = error(text(e));
-            if existing.is_some() {
-                failure.with_hint(format!(
-                    "Publish into a new object, or remove the extra attributes of '{name}'."
-                ))
-            } else {
-                failure
-            }
-        })
+    let conflict = if let Some(object) = existing {
+        let expected_point = |name: &str| match name {
+            "velocity" => mesh.velocities.len() == vertex_count,
+            "custom_normal" => mesh.normals.len() == vertex_count,
+            "material_index" => false,
+            other => surface
+                .scalars
+                .iter()
+                .any(|(scalar, values)| *scalar == other && values.len() == vertex_count),
+        };
+        let expected_faces = faces.is_some_and(|values| values.len() == face_count);
+        engine
+            .mesh_attributes(object)
+            .map(|attributes| {
+                attributes.iter().any(|attribute| {
+                    if !is_fluid_attribute(&attribute.name) {
+                        return false;
+                    }
+                    match attribute.domain {
+                        "POINT" => {
+                            attribute.len != vertex_count || !expected_point(&attribute.name)
+                        }
+                        "FACE" if attribute.name == "material_index" => {
+                            attribute.len != face_count
+                                || !expected_faces
+                                || faces.is_some_and(|values| values.len() != face_count)
+                        }
+                        _ => false,
+                    }
+                })
+            })
+            .map_err(|e| error(text(e)))?
+    } else {
+        false
+    };
+    if conflict {
+        let object = existing.expect("conflict belongs to an existing object");
+        swap_mesh(engine, name, object, mesh)?;
+    } else {
+        engine
+            .mesh_upload(
+                name,
+                mesh.positions.as_flattened(),
+                bytemuck::cast_slice(&mesh.indices),
+                &vec![3; mesh.triangle_count()],
+                true,
+            )
+            .map_err(|e| {
+                let failure = error(text(e));
+                if existing.is_some() {
+                    failure.with_hint(format!(
+                        "Publish into a new object, or remove the extra attributes of '{name}'."
+                    ))
+                } else {
+                    failure
+                }
+            })?;
+    }
+    if vertex_count == 0 {
+        return Ok(());
+    }
+    let object = engine.find(Kind::Object, name).map_err(|e| error(text(e)))?;
+    let set = |engine: &mut NativeEngine,
+               name: &str,
+               ty: MeshAttributeType,
+               values: &[f32]|
+     -> Result<(), CommandError> {
+        engine
+            .mesh_attribute_set(
+                object,
+                name,
+                MeshAttributeDomain::Point,
+                ty,
+                MeshAttributeValues::Floats(values),
+            )
+            .map_err(|e| error(text(e)))
+    };
+    if mesh.velocities.len() == vertex_count {
+        set(
+            engine,
+            "velocity",
+            MeshAttributeType::FloatVector,
+            mesh.velocities.as_flattened(),
+        )?;
+    }
+    if mesh.normals.len() == vertex_count {
+        set(
+            engine,
+            "custom_normal",
+            MeshAttributeType::FloatVector,
+            mesh.normals.as_flattened(),
+        )?;
+    }
+    for (name, values) in &surface.scalars {
+        if values.len() == vertex_count {
+            set(engine, name, MeshAttributeType::Float, values)?;
+        }
+    }
+    if let Some(values) = faces.filter(|values| values.len() == face_count && face_count > 0) {
+        engine
+            .mesh_attribute_set(
+                object,
+                "material_index",
+                MeshAttributeDomain::Face,
+                MeshAttributeType::Int,
+                MeshAttributeValues::Ints(values),
+            )
+            .map_err(|e| error(text(e)))?;
+    }
+    Ok(())
 }
 
 /// Upload the last sample of each layer: the liquid into `base`, every other layer into
@@ -451,6 +694,437 @@ pub(crate) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
     Some([lo, hi])
 }
 
+
+// ---------------------------------------------------------------------------
+// Precipitation (rain.json) playback
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RainGeometry {
+    surface: Surface,
+    faces: Option<Vec<i32>>,
+    streaks: usize,
+    beads: usize,
+    sliding: usize,
+    trails: usize,
+    meshing_ms: f64,
+}
+
+#[derive(Default)]
+pub(super) struct RainUpload {
+    pub(super) names: Vec<String>,
+    pub(super) vertices: usize,
+    pub(super) triangles: usize,
+    pub(super) streaks: usize,
+    pub(super) beads: usize,
+    pub(super) sliding: usize,
+    pub(super) trails: usize,
+    pub(super) drop_mesh_ms: f64,
+    pub(super) decode_ms: f64,
+    pub(super) upload_ms: f64,
+    pub(super) bounds: Option<[[f32; 3]; 2]>,
+}
+
+fn rain_layer_available(config: &RainConfig, layer: &str) -> bool {
+    match layer {
+        "rain" => config.show_streaks,
+        "shallow_water" => config.puddle.is_some() || config.shallow_water.is_some(),
+        "thin_film" => config.thin_film.is_some() && config.surface_drops.is_none(),
+        "surface_drops" => config.surface_drops.is_some(),
+        _ => false,
+    }
+}
+
+fn rain_layers(config: &RainConfig) -> Vec<&'static str> {
+    ["rain", "shallow_water", "thin_film", "surface_drops"]
+        .into_iter()
+        .filter(|layer| rain_layer_available(config, layer))
+        .collect()
+}
+
+fn rain_attributes(config: &RainConfig, layer: &str) -> Vec<&'static str> {
+    match layer {
+        "rain" => vec!["rain_weight", "rain_kind"],
+        "shallow_water" if config.puddle.is_some() => vec![
+            "custom_normal",
+            "velocity",
+            "height",
+            "foam",
+            "thickness",
+            "wet_mask",
+            "rain_rim",
+        ],
+        "shallow_water" => Layer::ShallowWater.attributes().to_vec(),
+        "thin_film" => Layer::ThinFilm.attributes().to_vec(),
+        "surface_drops" => vec!["custom_normal", "rain_clear", "rain_path_m", "material_index"],
+        _ => vec![],
+    }
+}
+
+/// Expand cached shutter intervals into tapered, camera-facing ribbons.
+fn rain_streak_surface(config: &RainConfig, streaks: &[Streak]) -> Result<Surface, CommandError> {
+    const FAN: [u32; 6] = [0, 1, 3, 1, 2, 3];
+    let eye = config.camera.map(|camera| Vec3::from(camera.origin));
+    let mut positions = Vec::with_capacity(streaks.len() * 4);
+    let mut indices = Vec::with_capacity(streaks.len() * FAN.len());
+    let mut weights = Vec::with_capacity(streaks.len() * 4);
+    let mut kinds = Vec::with_capacity(streaks.len() * 4);
+    for streak in streaks {
+        let open = Vec4::from(streak.tail);
+        let close = Vec4::from(streak.head);
+        let radius = 0.5 * close.w;
+        let glint = open.w;
+        let mut tail = open.truncate();
+        let mut head = close.truncate();
+        let center = (tail + head) * 0.5;
+        if radius <= f32::EPSILON * center.abs().max_element().max(1.0) {
+            continue;
+        }
+        let facing = eye.map_or(-Vec3::Y, |p| (p - center).normalize_or(-Vec3::Y));
+        let across = facing.cross(head - tail);
+        let projected = across.length();
+        let side = across
+            .try_normalize()
+            .unwrap_or_else(|| facing.any_orthonormal_vector());
+        if projected < close.w {
+            let half = side.cross(facing) * radius;
+            tail = center - half;
+            head = center + half;
+        }
+        let peak = glint * (close.w / projected.max(close.w)).sqrt();
+        let phase = (glint * 23.0).fract();
+        let offset = side * (1.16 * radius);
+        let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.2 * radius);
+        let vertices = [tail, ridge - offset, head, ridge + offset];
+        let vertex_weights = [
+            0.0,
+            peak * (0.92 - 0.4 * phase),
+            0.0,
+            peak * (0.52 + 0.4 * phase),
+        ];
+        let kind = streak.motion[3];
+        if !kind.is_finite()
+            || !vertices.iter().all(|v| v.is_finite())
+            || !vertex_weights.iter().all(|w| w.is_finite())
+        {
+            return Err(error("non-finite rain mesh data".into()));
+        }
+        let base = positions.len() as u32;
+        vertices.iter().for_each(|v| positions.push(v.to_array()));
+        indices.extend(FAN.map(|i| base + i));
+        weights.extend(vertex_weights);
+        kinds.extend([kind; 4]);
+    }
+    Ok(Surface {
+        mesh: FluidMesh {
+            positions,
+            indices,
+            ..Default::default()
+        },
+        scalars: vec![("rain_weight", weights), ("rain_kind", kinds)],
+    })
+}
+
+fn rain_geometry(
+    config: &RainConfig,
+    frame: &RainFrame,
+    layer: &str,
+    mesher: Option<&DropletMesher>,
+) -> Result<RainGeometry, CommandError> {
+    match layer {
+        "rain" => Ok(RainGeometry {
+            surface: rain_streak_surface(config, &frame.streaks)?,
+            streaks: frame.streaks.len(),
+            ..Default::default()
+        }),
+        "shallow_water" => Ok(RainGeometry {
+            surface: frame.water_surface(config).unwrap_or_default(),
+            ..Default::default()
+        }),
+        "thin_film" => Ok(RainGeometry {
+            surface: frame.film_surface(config).unwrap_or_default(),
+            ..Default::default()
+        }),
+        "surface_drops" => {
+            let mesher = mesher.ok_or_else(|| error("surface drops need a GPU to mesh".into()))?;
+            let before = Instant::now();
+            let mesh = mesher.mesh(&frame.beads).map_err(fluid_error)?;
+            let meshing_ms = before.elapsed().as_secs_f64() * 1000.0;
+            let vertices = mesh.positions.len();
+            if vertices > i32::MAX as usize / 3
+                || mesh.indices.len() > i32::MAX as usize
+                || !mesh.indices.len().is_multiple_of(3)
+                || mesh.materials.len() != mesh.indices.len() / 3
+                || mesh.normals.len() != vertices
+                || mesh.clear.len() != vertices
+                || mesh.path_m.len() != vertices
+                || mesh
+                    .path_m
+                    .iter()
+                    .any(|v| !v.is_finite() || *v < 0.0)
+                || mesh
+                    .indices
+                    .iter()
+                    .any(|&i| i < 0 || i as usize >= vertices)
+                || mesh.materials.iter().any(|&i| !(0..4).contains(&i))
+                || !mesh
+                    .positions
+                    .iter()
+                    .chain(&mesh.normals)
+                    .flatten()
+                    .all(|v| v.is_finite())
+                || !mesh.clear.iter().all(|v| (0.0..=1.0).contains(v))
+            {
+                return Err(error("invalid surface drop geometry or attribute column".into()));
+            }
+            let mut sliding = 0usize;
+            let mut beads = 0usize;
+            let mut trails = 0usize;
+            for bead in &frame.beads {
+                if bead.body[2] > 0.0 {
+                    beads += 1;
+                    sliding += usize::from(bead.motion[2] > 0.0);
+                }
+                trails += usize::from(bead.trail[2] > 0.0);
+            }
+            Ok(RainGeometry {
+                surface: Surface {
+                    mesh: FluidMesh {
+                        positions: mesh.positions,
+                        normals: mesh.normals,
+                        indices: mesh.indices.into_iter().map(|i| i as u32).collect(),
+                        ..Default::default()
+                    },
+                    scalars: vec![
+                        ("rain_clear", mesh.clear),
+                        ("rain_path_m", mesh.path_m),
+                    ],
+                },
+                faces: Some(mesh.materials),
+                beads,
+                sliding,
+                trails,
+                meshing_ms,
+                ..Default::default()
+            })
+        }
+        _ => Err(error(format!("unknown rain layer '{layer}'"))),
+    }
+}
+
+/// Publish a rain sequence, mirroring the liquid playback modes.
+pub(super) fn publish_rain(
+    ctx: &mut NativeContext<'_>,
+    dir: &Path,
+    seq: &RainSequence,
+    base: &str,
+    playback: Playback,
+    seek: Option<(u32, &str)>,
+    device: Option<Arc<GpuContext>>,
+) -> Result<RainUpload, CommandError> {
+    let mut out = RainUpload::default();
+    if playback == Playback::None {
+        return Ok(out);
+    }
+    let keyed = playback == Playback::Keyed;
+    let last = seek.map_or(seq.last, |(frame, _)| frame);
+    let first = if keyed { seq.first } else { last };
+    let needs_mesher = seq.config.surface_drops.is_some()
+        && seek.is_none_or(|(_, target)| target == "surface_drops");
+    let mut slot_guard = None;
+    let device = if needs_mesher {
+        Some(match device {
+            Some(device) => device,
+            None => {
+                slot_guard = Some(ctx.host.gpu_slot()?);
+                GpuContext::acquire().map_err(fluid_error)?
+            }
+        })
+    } else {
+        None
+    };
+    let mesher = match (&seq.config.surface_drops, device) {
+        (Some(drops), Some(device)) if needs_mesher => {
+            Some(DropletMesher::new(device, drops).map_err(fluid_error)?)
+        }
+        _ => None,
+    };
+    let layers: Vec<&str> = match seek {
+        Some((_, layer)) => vec![layer],
+        None => rain_layers(&seq.config),
+    };
+    let started = Instant::now();
+    let mut decoded = std::time::Duration::ZERO;
+    let mut planned: Vec<(String, u32, String, RainGeometry)> = Vec::new();
+    for frame in first..=last {
+        if ctx.host.cancelled() {
+            return Err(fluid_error(FluidError::Cancelled));
+        }
+        let before = Instant::now();
+        let sample = seq.load(dir, frame).map_err(fluid_error)?;
+        decoded += before.elapsed();
+        for &layer in &layers {
+            let geometry = rain_geometry(&seq.config, &sample, layer, mesher.as_ref())?;
+            out.drop_mesh_ms += geometry.meshing_ms;
+            if keyed && geometry.surface.mesh.positions.is_empty() {
+                continue;
+            }
+            let name = if keyed {
+                format!("{base}.{layer}.{frame:04}")
+            } else if seek.is_some() || layer == "rain" {
+                base.to_owned()
+            } else {
+                format!("{base}.{layer}")
+            };
+            planned.push((layer.to_owned(), frame, name, geometry));
+        }
+    }
+    out.names = planned.iter().map(|(_, _, name, _)| name.clone()).collect();
+    for (_, _, _, geometry) in &planned {
+        out.vertices += geometry.surface.mesh.vertex_count();
+        out.triangles += geometry.surface.mesh.triangle_count();
+        out.streaks += geometry.streaks;
+        out.beads += geometry.beads;
+        out.sliding += geometry.sliding;
+        out.trails += geometry.trails;
+    }
+    if let Some((_, _, _, geometry)) = planned.last()
+        && !geometry.surface.mesh.positions.is_empty()
+    {
+        out.bounds = bounds(&geometry.surface.mesh.positions);
+    }
+    let engine = &mut *ctx.engine;
+    if keyed {
+        let looks = take_previous(engine, base)?;
+        for (_, _, name, _) in &planned {
+            if engine.find(Kind::Object, name).is_ok() {
+                return Err(error(format!(
+                    "object '{name}' is in use; choose a new output_object"
+                )));
+            }
+        }
+        let materials = material::RainMaterials::resolve(engine, &seq.config).map_err(error)?;
+        scene::ensure_collection(engine, base)?;
+        set_owner(engine, Kind::Collection, base, base).map_err(error)?;
+        for (layer, frame, name, _) in &planned {
+            upload(engine, name, &Surface::default())?;
+            scene::move_to_collection(engine, name, base)?;
+            set_owner(engine, Kind::Object, name, base).map_err(error)?;
+            materials
+                .bind(engine, name, layer, looks.get(name).copied())
+                .map_err(error)?;
+            visibility(engine, name, *frame, frame.saturating_add(1)).map_err(error)?;
+        }
+        let mut patches = engine.field_edits();
+        for (_, _, name, _) in &planned {
+            scene::shape_keys(
+                engine,
+                &mut patches,
+                name,
+                &VISIBILITY,
+                scene::KeyShape::Constant,
+            )?;
+        }
+        engine.apply_fields(patches)?;
+        for (_, _, name, geometry) in &planned {
+            upload_mesh(
+                engine,
+                name,
+                &geometry.surface,
+                geometry.faces.as_deref(),
+            )?;
+        }
+    } else {
+        let materials = material::RainMaterials::resolve(engine, &seq.config).map_err(error)?;
+        for (layer, _, name, geometry) in &planned {
+            let user = material::user_material(engine, name);
+            upload_mesh(
+                engine,
+                name,
+                &geometry.surface,
+                geometry.faces.as_deref(),
+            )?;
+            materials.bind(engine, name, layer, user).map_err(error)?;
+        }
+    }
+    out.decode_ms = round_ms(decoded.as_secs_f64() * 1000.0);
+    out.drop_mesh_ms = round_ms(out.drop_mesh_ms);
+    out.upload_ms = round_ms(
+        (started.elapsed().saturating_sub(decoded)).as_secs_f64() * 1000.0,
+    );
+    drop(slot_guard);
+    Ok(out)
+}
+
+fn rain_load(
+    ctx: &mut NativeContext<'_>,
+    map: &Map<String, Value>,
+    dir: &Path,
+    import: bool,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let seq = RainSequence::open(dir).map_err(fluid_error)?;
+    if import {
+        let base = output_name(map, "output_object")?;
+        check_limits(&base, seq.last)?;
+        let result = publish_rain(
+            ctx,
+            dir,
+            &seq,
+            &base,
+            Playback::Keyed,
+            None,
+            None,
+        )?;
+        return Ok(json!({
+            "collection": base, "uploads": result.names.len(), "layers": seq.summary(),
+            "frame_start": seq.first, "frame_end": seq.last, "stride": 1,
+            "vertices": result.vertices, "triangles": result.triangles,
+            "streaks": result.streaks, "beads": result.beads, "sliding": result.sliding,
+            "trails": result.trails, "drop_mesh_ms": result.drop_mesh_ms,
+            "decode_ms": result.decode_ms, "upload_ms": result.upload_ms,
+            "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        }));
+    }
+    let frame = count(get(map, "frame").unwrap_or(&Value::Null), "frame")?;
+    if !(seq.first..=seq.last).contains(&frame) || get(map, "object").is_none() {
+        return Err(validation(
+            "Missing target object or frame outside the rain sequence",
+            format!("Pass object and a frame in {}..={}.", seq.first, seq.last),
+        ));
+    }
+    let object = output_name(map, "object")?;
+    let mut layer = option::<String>(map, "layer")?.unwrap_or_else(|| "rain".into());
+    if layer == "puddle" {
+        layer = "shallow_water".into();
+    }
+    if !rain_layer_available(&seq.config, &layer) {
+        return Err(validation(
+            format!("Unavailable rain layer '{layer}'"),
+            "Choose rain, shallow_water (puddle), thin_film or surface_drops from the baked layers.",
+        ));
+    }
+    let attributes = rain_attributes(&seq.config, &layer);
+    let result = publish_rain(
+        ctx,
+        dir,
+        &seq,
+        &object,
+        Playback::Last,
+        Some((frame, &layer)),
+        None,
+    )?;
+    Ok(json!({
+        "object": object, "frame": frame, "layer": layer, "attributes": attributes,
+        "bounds": result.bounds, "uploads": result.names.len(),
+        "vertices": result.vertices, "triangles": result.triangles,
+        "streaks": result.streaks, "decode_ms": result.decode_ms,
+        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
+        "drop_mesh_ms": result.drop_mesh_ms, "upload_ms": result.upload_ms,
+        "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+    }))
+}
+
 /// `fluid.import_sequence` (`import`) and `fluid.load_sequence_frame` over the sequence in
 /// `dir`.
 pub(super) fn load(
@@ -464,7 +1138,7 @@ pub(super) fn load(
         .try_exists()
         .map_err(|e| fluid_error(e.into()))?
     {
-        return Err(super::rain_unavailable());
+        return rain_load(ctx, map, dir, import);
     }
     let started = Instant::now();
     let mut seq = Sequence::open(dir).map_err(fluid_error)?;
@@ -535,6 +1209,7 @@ mod tests {
     use super::super::super::testing::{self, Session};
     use super::super::synthetic::{self, Frame, Take};
     use super::*;
+    use std::path::PathBuf;
 
     fn session(root: &Path) -> Session {
         Session::rooted(testing::factory(), root)
@@ -545,6 +1220,82 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         synthetic::write(&dir, seed)
     }
+
+    #[derive(serde::Serialize)]
+    struct TestRainSample {
+        streaks: u32,
+        blake3: String,
+    }
+
+    #[derive(serde::Serialize)]
+    struct TestRainSequence {
+        version: u32,
+        config: RainConfig,
+        first: u32,
+        last: u32,
+        samples: Vec<TestRainSample>,
+    }
+
+    /// Write a two-frame RN01 cache with one then two streaks, without a solver or GPU.
+    fn written_rain(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = RainConfig::resolve(&json!({"drops": 16, "show_streaks": true})).unwrap();
+        let mut samples = Vec::new();
+        for (frame, count) in [(1u32, 1usize), (2, 2)] {
+            let streaks: Vec<Streak> = (0..count)
+                .map(|i| Streak {
+                    head: [i as f32, 1.0, 2.0, 0.004],
+                    tail: [i as f32, 0.0, 1.0, 0.8],
+                    motion: [0.0, 0.0, -9.0, i as f32],
+                })
+                .collect();
+            let mut bytes = Vec::new();
+            for word in [
+                u32::from_le_bytes(*b"RN01"),
+                frame,
+                streaks.len() as u32,
+                0,
+                0,
+            ] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            for streak in &streaks {
+                for lane in streak
+                    .head
+                    .iter()
+                    .chain(&streak.tail)
+                    .chain(&streak.motion)
+                {
+                    bytes.extend_from_slice(&lane.to_le_bytes());
+                }
+            }
+            std::fs::write(dir.join(format!("rain_{frame:04}.bin")), &bytes).unwrap();
+            samples.push(TestRainSample {
+                streaks: streaks.len() as u32,
+                blake3: blake3::hash(&bytes).to_hex().to_string(),
+            });
+        }
+        let sequence = TestRainSequence {
+            version: 1,
+            config,
+            first: 1,
+            last: 2,
+            samples,
+        };
+        let digest = blake3::hash(&serde_json::to_vec(&sequence).unwrap()).to_hex();
+        let index = json!({
+            "sequence": serde_json::to_value(&sequence).unwrap(),
+            "blake3": digest.to_string(),
+        });
+        std::fs::write(
+            dir.join(RAIN_MANIFEST),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
 
     fn count(engine: &NativeEngine, kind: Kind) -> usize {
         engine.items(kind).len()
@@ -688,27 +1439,35 @@ mod tests {
                 assert_eq!(result["triangles"], expected.triangles.len());
                 assert_eq!(result["uploads"], 1);
                 assert_eq!(result["bounds"], json!(bounds(&expected.positions)));
-                // The mesh carries positions and topology only, and the result says so:
-                // none of the layer's point attributes is on it.
+                // The mesh carries its solved point attributes and reports them.
                 let carried = mesh_attributes(&session.engine, &object).unwrap();
                 let sequence = Sequence::open(&root.path().join("take")).unwrap();
                 let named = sequence.attributes(layer);
                 assert!(named.contains(&"velocity"));
-                for name in named {
-                    assert!(
-                        !carried.iter().any(|found| found == name),
-                        "{name}: {carried:?}"
-                    );
+                if expected.positions.is_empty() {
+                    assert_eq!(result["attributes"], json!([]));
+                } else {
+                    let present: Vec<&str> = named
+                        .iter()
+                        .copied()
+                        .filter(|name| carried.iter().any(|found| found == name))
+                        .collect();
+                    assert!(present.contains(&"velocity"), "{present:?}");
+                    assert_eq!(result["attributes"], json!(present));
                 }
                 assert!(
                     carried.iter().any(|found| found == "position"),
                     "{carried:?}"
                 );
-                assert_eq!(result["attributes"], json!([]));
             }
         }
-        // One mesh per target, however often it was replaced.
+        // One mesh per target, however often it was replaced, and the
+        // object's mesh datablock keeps its name across topology swaps.
         assert_eq!(count(&session.engine, Kind::Mesh), 1 + 2);
+        let liquid = session.engine.find(Kind::Object, "Seek.liquid").unwrap();
+        let mesh = session.engine.ptr(liquid, "data").unwrap().unwrap();
+        let mesh_name = session.engine.value(mesh).unwrap().id_name().to_owned();
+        assert_eq!(mesh_name, "Seek.liquid");
         // The default layer is the liquid.
         let result = session
             .run(
@@ -718,6 +1477,79 @@ mod tests {
             .unwrap();
         assert_eq!(result["layer"], "liquid");
         synthetic::assert_geometry(&session.engine, "Default", &take.liquid[0]);
+    }
+
+
+    #[test]
+    fn rain_json_imports_and_seeks_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        written_rain(root.path(), "rain");
+        let imported = session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "rain", "output_object": "RainTake"}),
+            )
+            .unwrap();
+        assert_eq!(imported["collection"], "RainTake");
+        assert_eq!(imported["uploads"], 2);
+        assert_eq!(imported["frame_start"], 1);
+        assert_eq!(imported["frame_end"], 2);
+        assert_eq!(imported["streaks"], 3);
+        assert_eq!(imported["triangles"], 6);
+        assert_eq!(imported["layers"]["rain"]["frames"], 2);
+        let first = "RainTake.rain.0001";
+        let carried = mesh_attributes(&session.engine, first).unwrap();
+        assert!(carried.iter().any(|name| name == "rain_weight"), "{carried:?}");
+        assert!(carried.iter().any(|name| name == "rain_kind"), "{carried:?}");
+        let handle = session.engine.find(Kind::Object, first).unwrap();
+        let geometry = session.engine.mesh_geometry(handle).unwrap();
+        assert_eq!(geometry.positions.len(), 4);
+        assert_eq!(geometry.corner_verts.len(), 6);
+
+        let seek = |session: &mut Session, frame: u32, object: &str| {
+            session
+                .run(
+                    "fluid.load_sequence_frame",
+                    json!({"sequence_dir": "rain", "frame": frame, "object": object}),
+                )
+                .unwrap()
+        };
+        let result = seek(&mut session, 2, "RainSeek");
+        assert_eq!(result["layer"], "rain");
+        assert_eq!(result["vertices"], 8);
+        assert_eq!(result["triangles"], 4);
+        assert_eq!(result["attributes"], json!(["rain_weight", "rain_kind"]));
+        assert!(result["bounds"].is_array());
+        let result = seek(&mut session, 1, "RainSeek");
+        assert_eq!(result["vertices"], 4);
+        assert_eq!(result["triangles"], 2);
+        let handle = session.engine.find(Kind::Object, "RainSeek").unwrap();
+        let attributes = session.engine.mesh_attributes(handle).unwrap();
+        for name in ["rain_weight", "rain_kind"] {
+            let attribute = attributes
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .unwrap_or_else(|| panic!("missing {name}: {attributes:?}"));
+            assert_eq!(attribute.len, 4);
+        }
+        let error = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "rain", "frame": 1, "object": "RainSeek",
+                    "layer": "shallow_water"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.message.contains("Unavailable rain layer"), "{error:?}");
+        let error = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "rain", "frame": 9, "object": "RainSeek"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.message.contains("outside the rain sequence"), "{error:?}");
     }
 
     #[test]
@@ -908,15 +1740,6 @@ mod tests {
                 "{error:?}"
             );
         }
-        // A rain cache is refused by name.
-        std::fs::write(root.path().join("take").join(RAIN_MANIFEST), b"{}").unwrap();
-        let error = session
-            .run("fluid.import_sequence", seek(json!({})))
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidState);
-        assert!(error.message.contains("rain"), "{error:?}");
-        assert_eq!(session.engine.exact_save(), named);
-
         // The host decides what may be read; its refusal names the key.
         let error = session
             .run(

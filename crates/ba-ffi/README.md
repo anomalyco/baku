@@ -17,8 +17,14 @@ and point `sdk` at the extracted directory:
 ```sh
 sdk="/absolute/path/to/baku-lib-<version>-<platform>"
 export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-cc -std=c11 main.c $(pkg-config --cflags --libs baku) -Wl,-rpath,"$sdk/lib" -o app
+cc -std=c11 main.c $(pkg-config --cflags --libs baku) -o app
 ```
+
+`baku.pc` adds the SDK library directory to the link rpath
+(`-Wl,-rpath,$sdk/lib`), so the binary loads `libba_ffi.so` or
+`libba_ffi.dylib` without `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`. If the
+library is installed elsewhere, adjust `Libs` or add the directory with the
+platform's linker flag.
 
 On Windows extract `windows-x64.zip` into its own directory. Use `include`
 for headers, link `lib\ba_ffi.dll.lib` with MSVC and put the SDK's `bin` on
@@ -80,17 +86,43 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
 
 Copy `bindings/blood/baku.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
-as an explicit service. With Blood 0.0.17, run in a scratch directory
-from the repo root (or set `sdk` as above to use the prebuilt SDK):
+as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`
+and `ld_flags` with relative rpaths: `@executable_path/../lib` and
+`@loader_path/../lib` on macOS, and `$ORIGIN` plus `$ORIGIN/lib` on Linux.
+Place the built binary where those rpaths resolve the library (on macOS in a
+sibling directory of `lib/` such as `bin/`; on Linux in `lib/` or in a
+directory with a `lib` child pointing at the SDK's `lib`), and it loads the
+library without manual `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`. For C callers,
+`pkg-config --cflags --libs baku` embeds the SDK rpath the same way.
+
+With the prebuilt SDK:
+
+```sh
+sdk="/absolute/path/to/baku-lib-<version>-<platform>"
+out="$sdk/blood"
+mkdir -p "$out"
+cp "$sdk"/bindings/blood/*.blood "$out/"
+(
+  cd "$out"
+  blood load . && blood check && blood lint
+  LIBRARY_PATH="$sdk/lib" blood build baku.main -o smoke
+  # Keep a lib/ sibling pointing at the SDK library on Linux.
+  [ "$(uname -s)" != Linux ] || ln -sfn ../lib lib
+  env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke
+)
+```
+
+From a source checkout, build the library first and place the Blood binary
+beside it (or keep `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` set for a scratch
+directory):
 
 ```sh
 libdir="$PWD/target/release"
-if [ -n "${sdk:-}" ]; then libdir="$sdk/lib"; fi
 out="$(mktemp -d)"
-cp "${sdk:-crates/ba-ffi}"/bindings/blood/*.blood "$out/"
+cp crates/ba-ffi/bindings/blood/*.blood "$out/"
 (cd "$out" && blood load . && blood check && blood lint &&
- LIBRARY_PATH="$libdir" blood build baku.main -o smoke &&
- LD_LIBRARY_PATH="$libdir" DYLD_LIBRARY_PATH="$libdir" ./smoke)
+ LIBRARY_PATH="$libdir" blood build baku.main -o "$libdir/baku-smoke" &&
+ LD_LIBRARY_PATH="$libdir" DYLD_LIBRARY_PATH="$libdir" "$libdir/baku-smoke")
 ```
 
 The smoke program exercises mesh creation, transforms, geometry nodes,

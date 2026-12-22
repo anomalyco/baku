@@ -49,7 +49,28 @@ const EPSILON: f32 = 1e-6;
 #[derive(Default)]
 pub(crate) struct Textures {
     pub assets: ba_scene_graph::AssetIndex,
-    links: Vec<(usize, &'static str, ba_scene_graph::H, &'static str)>,
+    links: Vec<TextureLink>,
+    uv_nodes: Vec<UvNode>,
+}
+
+struct TextureLink {
+    material: usize,
+    inlet: &'static str,
+    hash: ba_scene_graph::H,
+    space: &'static str,
+    uv: Option<usize>,
+}
+
+struct UvNode {
+    material: usize,
+    uv_map: String,
+    from_instancer: bool,
+    binding: UvBinding,
+}
+
+enum UvBinding {
+    TextureCoordinate,
+    Attribute,
 }
 
 /// Import a Blender file into a typed writer scene.
@@ -103,6 +124,7 @@ pub fn import_with_textures(
     let cameras: HashMap<u64, BlendCamera> =
         blend.cameras().map(|camera| (camera.old, camera)).collect();
     let lights: HashMap<u64, BlendLight> = blend.lights().map(|light| (light.old, light)).collect();
+    resolve_uv_bindings(&blend, &meshes, &material_map, textures);
 
     let mut mesh_names = HashSet::from(["Camera".to_owned(), "Light".to_owned()]);
     let mut camera_object: Option<Object> = None;
@@ -137,6 +159,7 @@ pub fn import_with_textures(
                 let geometry =
                     import_geometry(&blend, &object, mesh, &material_map, &scene.materials)
                         .with_context(|| format!("mesh '{}'", object.name))?;
+                stage_uv_attributes(&mut *textures, &object, mesh, &geometry, &material_map);
                 let transform = transform_from_blend_matrix(object.matrix_world)
                     .with_context(|| format!("object '{}'", object.name))?;
                 scene.meshes.push(MeshObject {
@@ -372,6 +395,179 @@ fn import_geometry(
     })
 }
 
+fn resolve_uv_bindings(
+    blend: &Blend<'_>,
+    meshes: &HashMap<u64, BlendMesh>,
+    material_map: &HashMap<u64, usize>,
+    textures: &mut Textures,
+) {
+    let mut users: HashMap<usize, Vec<u64>> = HashMap::new();
+    for object in blend.objects() {
+        if object.ty != ObjectType::Mesh {
+            continue;
+        }
+        let mut materials: HashSet<usize> = object
+            .material_slots
+            .iter()
+            .filter_map(|slot| material_map.get(&slot.material).copied())
+            .collect();
+        if object.material_slots.is_empty() && material_map.values().any(|&index| index == 0) {
+            materials.insert(0);
+        }
+        for material in materials {
+            users.entry(material).or_default().push(object.data);
+        }
+    }
+    for node in &mut textures.uv_nodes {
+        let mut present = false;
+        let mut auxiliary = false;
+        if !node.uv_map.is_empty()
+            && !node.from_instancer
+            && let Some(mesh_ids) = users.get(&node.material)
+        {
+            for &mesh_old in mesh_ids {
+                if let Some(mesh) = meshes.get(&mesh_old) {
+                    if let Some(map) = mesh.uv_map(&node.uv_map) {
+                        present = true;
+                        if !std::sync::Arc::ptr_eq(&mesh.uvs, &map.values) {
+                            auxiliary = true;
+                        }
+                    } else if !mesh.uvs.is_empty() {
+                        auxiliary = true;
+                    }
+                }
+            }
+        }
+        node.binding = if node.from_instancer
+            || node.uv_map.is_empty()
+            || (present && !auxiliary)
+        {
+            UvBinding::TextureCoordinate
+        } else {
+            UvBinding::Attribute
+        };
+    }
+}
+
+fn stage_uv_attributes(
+    textures: &mut Textures,
+    object: &Object,
+    mesh: &BlendMesh,
+    geometry: &Geometry,
+    material_map: &HashMap<u64, usize>,
+) {
+    let mut materials: HashSet<usize> = object
+        .material_slots
+        .iter()
+        .filter_map(|slot| material_map.get(&slot.material).copied())
+        .collect();
+    if object.material_slots.is_empty() && material_map.values().any(|&index| index == 0) {
+        materials.insert(0);
+    }
+    let mut labels = Vec::new();
+    for node in &textures.uv_nodes {
+        if !matches!(node.binding, UvBinding::Attribute)
+            || !materials.contains(&node.material)
+            || node.uv_map.is_empty()
+            || labels.contains(&node.uv_map)
+        {
+            continue;
+        }
+        if mesh.uv_map(&node.uv_map).is_some() {
+            labels.push(node.uv_map.clone());
+        }
+    }
+    if labels.is_empty() {
+        return;
+    }
+    let positions: Vec<u8> = geometry
+        .positions
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(color_bytes)
+        .collect();
+    let face_count = geometry.face_offsets.len().saturating_sub(1);
+    let mut indices = Vec::new();
+    let mut corners = Vec::new();
+    for face in 0..face_count {
+        let (Ok(start), Ok(end)) = (
+            usize::try_from(geometry.face_offsets[face]),
+            usize::try_from(geometry.face_offsets[face + 1]),
+        ) else {
+            continue;
+        };
+        let Some(verts) = geometry.corner_verts.get(start..end) else {
+            continue;
+        };
+        if verts.len() < 3 || verts.iter().any(|&vertex| vertex < 0) {
+            continue;
+        }
+        let first = verts[0] as u32;
+        for offset in 1..verts.len() - 1 {
+            indices.push([first, verts[offset] as u32, verts[offset + 1] as u32]);
+            corners.extend([start, start + offset, start + offset + 1]);
+        }
+    }
+    let tri_bytes: Vec<u8> = indices
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let position_hash = ba_scene_graph::wire::slab_hash(
+        13,
+        7,
+        12,
+        geometry.positions.len() as u64,
+        &positions,
+    );
+    let index_hash =
+        ba_scene_graph::wire::slab_hash(13, 9, 12, indices.len() as u64, &tri_bytes);
+    let assets = &mut textures.assets;
+    for label_name in labels {
+        let Some(map) = mesh.uv_map(&label_name) else {
+            continue;
+        };
+        if map.values.len() != geometry.corner_verts.len() {
+            continue;
+        }
+        let mut values = Vec::with_capacity(corners.len() * 16);
+        let mut valid = true;
+        for &corner in &corners {
+            let Some(&[u, v]) = map.values.get(corner) else {
+                valid = false;
+                break;
+            };
+            if !(u.is_finite() && v.is_finite() && u.abs() <= 1e10 && v.abs() <= 1e10) {
+                valid = false;
+                break;
+            }
+            values.extend([u, v, 0., 1.].into_iter().flat_map(color_bytes));
+        }
+        if !valid {
+            continue;
+        }
+        let label = format!(".cycles.uv.{label_name}");
+        let mut data = b"BAATTR01".to_vec();
+        data.extend(position_hash);
+        data.extend(index_hash);
+        data.extend((object.name.len() as u32).to_le_bytes());
+        data.extend(object.name.as_bytes());
+        data.extend((label.len() as u32).to_le_bytes());
+        data.extend(label.as_bytes());
+        data.push(1);
+        data.extend(values);
+        let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+        let id = <[u8; 16]>::try_from(&hash[..16]).unwrap();
+        assets.0.entry(id).or_insert(data);
+    }
+}
+
+fn color_bytes(value: f32) -> [u8; 4] {
+    (if value == 0. { 0. } else { value }).to_le_bytes()
+}
+
 fn shader_from_material(
     material: &Material,
     blend: &Blend<'_>,
@@ -385,6 +581,7 @@ fn shader_from_material(
     };
     if let Some(tree) = material.node_tree() {
         let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut uv_by_node: HashMap<u64, usize> = HashMap::new();
         for node in &tree.nodes {
             match node.idname.as_str() {
                 "ShaderNodeOutputMaterial"
@@ -393,8 +590,24 @@ fn shader_from_material(
                 | "ShaderNodeValToRGB"
                 | "ShaderNodeBump" => {}
                 "ShaderNodeTexImage" => continue,
+                "ShaderNodeUVMap" => {
+                    let storage = blend
+                        .get(node.old)
+                        .and_then(|value| value.follow("storage"))
+                        .context("malformed ShaderNodeUVMap")?;
+                    let uv_map = storage.string("uv_map").to_owned();
+                    let uv_index = textures.uv_nodes.len();
+                    textures.uv_nodes.push(UvNode {
+                        material: index,
+                        uv_map,
+                        from_instancer: (node.custom1 & 1) != 0,
+                        binding: UvBinding::TextureCoordinate,
+                    });
+                    uv_by_node.insert(node.old, uv_index);
+                    continue;
+                }
                 other => bail!(
-                    "unsupported shader node '{other}'; only Principled, Image Texture, Noise, Color Ramp and Bump are representable"
+                    "unsupported shader node '{other}'; only Principled, Image Texture, UV Map, Noise, Color Ramp and Bump are representable"
                 ),
             }
             *counts.entry(node.idname.as_str()).or_default() += 1;
@@ -422,13 +635,14 @@ fn shader_from_material(
             let from_ok = socket_matches(
                 &link.from_socket_name,
                 &link.from_socket_identifier,
-                &["BSDF", "Fac", "Factor", "Color", "Normal"],
+                &["BSDF", "Fac", "Factor", "Color", "Normal", "UV"],
             );
             let to_ok = socket_matches(
                 &link.to_socket_name,
                 &link.to_socket_identifier,
                 &[
                     "Surface",
+                    "Vector",
                     "Fac",
                     "Factor",
                     "Height",
@@ -438,6 +652,19 @@ fn shader_from_material(
                 ],
             );
             let pair_ok = match (from.idname.as_str(), to.idname.as_str()) {
+                ("ShaderNodeUVMap", "ShaderNodeTexImage")
+                    if socket_matches(
+                        &link.from_socket_name,
+                        &link.from_socket_identifier,
+                        &["UV"],
+                    ) && socket_matches(
+                        &link.to_socket_name,
+                        &link.to_socket_identifier,
+                        &["Vector"],
+                    ) =>
+                {
+                    true
+                }
                 ("ShaderNodeTexImage", "ShaderNodeBsdfPrincipled")
                     if link.from_socket_name == "Color"
                         && matches!(
@@ -470,7 +697,29 @@ fn shader_from_material(
                     } else {
                         "emission_color"
                     };
-                    textures.links.push((index, inlet, hash, space));
+                    let uv = tree.links.iter().find_map(|input| {
+                        if input.muted || input.to_node != from.old {
+                            return None;
+                        }
+                        if !socket_matches(
+                            &input.to_socket_name,
+                            &input.to_socket_identifier,
+                            &["Vector"],
+                        ) {
+                            return None;
+                        }
+                        let source = tree.nodes.iter().find(|node| node.old == input.from_node)?;
+                        (source.idname == "ShaderNodeUVMap")
+                            .then(|| uv_by_node.get(&source.old).copied())
+                            .flatten()
+                    });
+                    textures.links.push(TextureLink {
+                        material: index,
+                        inlet,
+                        hash,
+                        space,
+                        uv,
+                    });
                     true
                 }
                 ("ShaderNodeBsdfPrincipled", "ShaderNodeOutputMaterial") => {
@@ -1013,29 +1262,78 @@ pub fn export_with_textures(
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut graph = build_graph(scene, width, height, samples)?;
     graph.assets.clone_from(&textures.assets);
-    for &(index, inlet, hash, space) in &textures.links {
+    let mut uv_ids: HashMap<(usize, usize), (u32, &'static str)> = HashMap::new();
+    for link in &textures.links {
         let mat = graph
             .materials
-            .get_mut(&id(5, index))
+            .get_mut(&id(5, link.material))
             .context("missing textured material")?;
-        let src = mat.nodes.len() as u32 + 1;
+        let uv = if let Some(uv_index) = link.uv {
+            let node = textures
+                .uv_nodes
+                .get(uv_index)
+                .context("missing UV map shader node")?;
+            ensure!(
+                node.material == link.material,
+                "UV map node belongs to another material"
+            );
+            Some(if let Some(&existing) = uv_ids.get(&(link.material, uv_index)) {
+                existing
+            } else {
+                let next = mat.nodes.keys().next_back().copied().unwrap_or(0) + 1;
+                let (ty, params, out) = match &node.binding {
+                    UvBinding::TextureCoordinate => (
+                        "texture_coordinate",
+                        BTreeMap::from([(
+                            "from_dupli",
+                            Value::Bool(node.from_instancer),
+                        )]),
+                        "UV",
+                    ),
+                    UvBinding::Attribute => (
+                        "attribute",
+                        BTreeMap::from([(
+                            "attribute",
+                            Value::Str(format!(".cycles.uv.{}", node.uv_map)),
+                        )]),
+                        "vector",
+                    ),
+                };
+                mat.nodes
+                    .insert(next, GraphNode { ty, params });
+                let pair = (next, out);
+                uv_ids.insert((link.material, uv_index), pair);
+                pair
+            })
+        } else {
+            None
+        };
+        let src = mat.nodes.keys().next_back().copied().unwrap_or(0) + 1;
         mat.nodes.insert(
             src,
             GraphNode {
                 ty: "image_texture",
                 params: BTreeMap::from([
-                    ("filename", Value::Asset(hash)),
-                    ("colorspace", Value::Enum(space.into())),
+                    ("filename", Value::Asset(link.hash)),
+                    ("colorspace", Value::Enum(link.space.into())),
                     ("alpha_type", Value::Enum("auto".into())),
                 ]),
             },
         );
-        mat.nodes.get_mut(&1).unwrap().params.remove(inlet);
+        if let Some((uv_src, uv_out)) = uv {
+            mat.links.push(GraphLink {
+                src: uv_src,
+                out: uv_out,
+                dst: src,
+                inlet: "vector",
+            });
+        }
+        mat.nodes.get_mut(&1).unwrap().params.remove(link.inlet);
         mat.links.push(GraphLink {
             src,
             out: "color",
             dst: 1,
-            inlet,
+            inlet: link.inlet,
         });
     }
     let snapshot = graph.build().context("invalid BSG1 scene")?;
@@ -1694,6 +1992,396 @@ mod tests {
         file.data_mut(id).unwrap()[offset..offset + 4].copy_from_slice(&0.9f32.to_le_bytes());
         let reopened = import(file.as_bytes())?;
         assert!(approx3(reopened.world_color, scene.world_color));
+        Ok(())
+    }
+
+
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xe2, 0x21, 0xbc, 0x33, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn uv_map_blend(
+        dir: &std::path::Path,
+        uv_map: &str,
+        from_instancer: bool,
+        secondary: bool,
+    ) -> Result<std::path::PathBuf> {
+        std::fs::write(dir.join("atlas.png"), PNG)?;
+        let code = format!(
+            r#"
+            bpy.ops.mesh.primitive_plane_add({{name:"Quad"}});
+            const ob=D.objects["Quad"];
+            const mat=D.materials.new("M"); mat.use_nodes=true;
+            ob.data.materials.append(mat);
+            const nt=mat.node_tree, tex=nt.nodes.new("ShaderNodeTexImage"), uv=nt.nodes.new("ShaderNodeUVMap");
+            tex.image=D.images.load("atlas.png");
+            uv.uv_map="{uv_map}";
+            nt.links.new(uv.outputs["UV"], tex.inputs["Vector"]);
+            nt.links.new(tex.outputs["Color"], nt.nodes.get("Principled BSDF").inputs["Base Color"]);
+            const unused=nt.nodes.new("ShaderNodeUVMap"); unused.uv_map="{uv_map}";
+            "#
+        );
+        let session = dir.join(format!("session-{uv_map}-{from_instancer}-{secondary}"));
+        std::fs::create_dir_all(&session)?;
+        ba_native_script::execute(
+            &session,
+            "script.run",
+            &serde_json::json!({ "root": dir, "code": code }),
+        )
+        .context("script.run")?;
+        let blend_path = dir.join("uv.blend");
+        ba_native_script::execute(
+            &session,
+            "session.save",
+            &serde_json::json!({ "path": blend_path }),
+        )
+        .context("session.save")?;
+        let saved = std::fs::read(&blend_path)?;
+        let mut bytes = Blend::parse(&saved)?.to_bytes(Compression::Raw)?;
+        if from_instancer {
+            patch_uv_map_custom1(&mut bytes)?;
+        }
+        if secondary {
+            bytes = add_secondary_uv(&bytes, "Secondary")?;
+        }
+        std::fs::write(&blend_path, bytes)?;
+        Ok(blend_path)
+    }
+
+    fn patch_uv_map_custom1(bytes: &mut [u8]) -> Result<()> {
+        let file = Blend::parse(bytes)?;
+        let material = file.materials().next().context("missing test material")?;
+        let tree = material
+            .node_tree()
+            .context("missing test material node tree")?;
+        let node_old = tree
+            .node_by_idname("ShaderNodeUVMap")
+            .context("missing test UV map node")?
+            .old;
+        let value = file.get(node_old).context("missing UV map node data")?;
+        let field = value.field("custom1").context("missing custom1")?;
+        let len = field.bytes().len();
+        let start = file.block(node_old).context("missing UV node block")?.start + field.offset();
+        let raw = 1i16.to_le_bytes();
+        bytes[start..start + len].copy_from_slice(&raw[..len]);
+        Ok(())
+    }
+
+    fn add_secondary_uv(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+        let file = Blend::parse(bytes)?;
+        let header = file.header();
+        let mesh = file.meshes().next().context("missing mesh")??;
+        let corner_count = mesh.corner_verts.len();
+        ensure!(mesh.uvs.len() == corner_count, "test mesh UV count");
+        let mesh_value = file.get(mesh.old).context("missing mesh data")?;
+        let attrs_ptr = mesh_value.ptr("attribute_storage.dna_attributes");
+        let attrs_count = mesh_value.int("attribute_storage.dna_attributes_num") as usize;
+        let attrs_block = *file.block(attrs_ptr).context("missing attribute array")?;
+        let attrs_sdna = attrs_block.sdna;
+        let attr_size = file
+            .dna()
+            .structure(attrs_sdna)
+            .context("missing Attribute schema")?
+            .size;
+        let attrs_payload = file.payload(&attrs_block);
+        let mut uv_attr_bytes = None;
+        let mut uv_array_block = None;
+        for index in 0..attrs_count {
+            let row = &attrs_payload[index * attr_size..(index + 1) * attr_size];
+            let name_offset = file
+                .dna()
+                .field(attrs_sdna, "name")
+                .context("missing Attribute.name")?
+                .offset;
+            let name_ptr = u64::from_le_bytes(row[name_offset..name_offset + 8].try_into()?);
+            let label = file.block(name_ptr).and_then(|block| {
+                std::str::from_utf8(file.payload(block))
+                    .ok()
+                    .map(|text| text.trim_end_matches('\0').to_owned())
+            });
+            if label.as_deref() == Some("UVMap") {
+                uv_attr_bytes = Some(row.to_vec());
+                let data_offset = file
+                    .dna()
+                    .field(attrs_sdna, "data")
+                    .context("missing Attribute.data")?
+                    .offset;
+                let data_ptr =
+                    u64::from_le_bytes(row[data_offset..data_offset + 8].try_into()?);
+                uv_array_block = file.block(data_ptr).cloned();
+                break;
+            }
+        }
+        let uv_attr = uv_attr_bytes.context("missing UVMap attribute")?;
+        let uv_array = uv_array_block.context("missing UVMap attribute array")?;
+        let uv_array_payload = file.payload(&uv_array).to_vec();
+        let array_sdna = uv_array.sdna;
+        let array_size = file
+            .dna()
+            .structure(array_sdna)
+            .context("missing AttributeArray schema")?
+            .size;
+        ensure!(
+            uv_array_payload.len() >= array_size,
+            "truncated attribute array"
+        );
+
+        let mut next_old = file
+            .blocks()
+            .iter()
+            .map(|block| block.old)
+            .max()
+            .unwrap_or(0)
+            .checked_add(0x100)
+            .context("block address overflow")?
+            & !0xf;
+        let mut alloc = || {
+            next_old += 0x10;
+            next_old
+        };
+
+        let mut name_payload = name.as_bytes().to_vec();
+        name_payload.push(0);
+        let name_old = alloc();
+        let mut data_payload = Vec::with_capacity(corner_count * 8);
+        for uv in mesh.uvs.iter() {
+            data_payload.extend_from_slice(&(uv[0] + 0.25).to_le_bytes());
+            data_payload.extend_from_slice(&(uv[1] - 0.25).to_le_bytes());
+        }
+        let data_old = alloc();
+        let mut array_payload = uv_array_payload;
+        let data_field = file
+            .dna()
+            .field(array_sdna, "data")
+            .context("missing AttributeArray.data")?
+            .offset;
+        array_payload[data_field..data_field + 8].copy_from_slice(&data_old.to_le_bytes());
+        let array_old = alloc();
+        let attr_sdna = attrs_sdna;
+        let name_field = file
+            .dna()
+            .field(attr_sdna, "name")
+            .context("missing Attribute.name")?
+            .offset;
+        let data_ptr_field = file
+            .dna()
+            .field(attr_sdna, "data")
+            .context("missing Attribute.data")?
+            .offset;
+        let mut new_attr = uv_attr;
+        new_attr[name_field..name_field + 8].copy_from_slice(&name_old.to_le_bytes());
+        new_attr[data_ptr_field..data_ptr_field + 8]
+            .copy_from_slice(&array_old.to_le_bytes());
+        let mut new_attrs = attrs_payload.to_vec();
+        new_attrs.extend(new_attr);
+        let new_attrs_old = alloc();
+
+        let mut addition = Vec::new();
+        let mut push_block = |code: [u8; 4], sdna: usize, old: u64, count: usize, payload: &[u8]| -> Result<()> {
+            let block = ba_blend::Block {
+                code,
+                old,
+                sdna,
+                count,
+                len: payload.len(),
+                start: 0,
+            };
+            addition.extend(block.encode(header)?);
+            addition.extend_from_slice(payload);
+            Ok(())
+        };
+        push_block(*b"DATA", 0, name_old, 1, &name_payload)?;
+        push_block(*b"DATA", 0, data_old, 1, &data_payload)?;
+        push_block(*b"DATA", array_sdna, array_old, 1, &array_payload)?;
+        push_block(
+            *b"DATA",
+            attrs_sdna,
+            new_attrs_old,
+            attrs_count + 1,
+            &new_attrs,
+        )?;
+
+        let mut raw = bytes.to_vec();
+        let mesh_start = file.block(mesh.old).context("missing mesh block")?.start;
+        let attrs_field = mesh_value
+            .field("attribute_storage.dna_attributes")
+            .context("missing dna_attributes")?;
+        let count_field = mesh_value
+            .field("attribute_storage.dna_attributes_num")
+            .context("missing dna_attributes_num")?;
+        raw[mesh_start + attrs_field.offset()..mesh_start + attrs_field.offset() + 8]
+            .copy_from_slice(&new_attrs_old.to_le_bytes());
+        let count_len = count_field.bytes().len();
+        let count_raw = ((attrs_count + 1) as i64).to_le_bytes();
+        raw[mesh_start + count_field.offset()..mesh_start + count_field.offset() + count_len]
+            .copy_from_slice(&count_raw[..count_len]);
+        let mesh_block = file.block(mesh.old).context("missing mesh block")?;
+        let insert = mesh_block.start + mesh_block.len;
+        raw.splice(insert..insert, addition);
+        Ok(raw)
+    }
+
+    fn open_and_export_bsg1(
+        blend: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        use std::ffi::CString;
+        let open = CString::new(blend.to_str().context("blend path")?)?;
+        let descriptor_path = dir.join("scene.bsg");
+        let arena_path = dir.join("scene.arena");
+        let descriptor = CString::new(descriptor_path.to_str().context("descriptor path")?)?;
+        let arena = CString::new(arena_path.to_str().context("arena path")?)?;
+        let last_error = || unsafe {
+            std::ffi::CStr::from_ptr(crate::ba_last_error())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut handle = 0u64;
+        let status = unsafe { crate::ba_scene_open_blend(open.as_ptr(), &mut handle) };
+        ensure!(
+            status == crate::BaStatus::Ok,
+            "open failed: {:?}: {}",
+            status,
+            last_error()
+        );
+        let status = unsafe {
+            crate::ba_scene_export_bsg1(
+                handle,
+                descriptor.as_ptr(),
+                arena.as_ptr(),
+                64,
+                64,
+                4,
+            )
+        };
+        unsafe { crate::ba_scene_free(handle) };
+        ensure!(
+            status == crate::BaStatus::Ok,
+            "export failed: {:?}: {}",
+            status,
+            last_error()
+        );
+        Ok((std::fs::read(descriptor_path)?, std::fs::read(arena_path)?))
+    }
+
+    #[test]
+    fn imports_and_exports_uv_map_nodes_with_active_uv_and_from_instancer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blend = uv_map_blend(dir.path(), "UVMap", false, false)?;
+        let (descriptor, arena) = open_and_export_bsg1(&blend, dir.path())?;
+        let view = parse_published(&descriptor, &arena);
+        let root = view.root_record();
+        let materials = view.bytes(root.materials).unwrap();
+        let ids: Vec<_> = materials
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .map(|row| <[u8; 16]>::try_from(&row[..16]).unwrap())
+            .collect();
+        let graph = view.material(ids[0]).context("material")?;
+        let coordinate = graph
+            .nodes
+            .values()
+            .find(|node| node.ty == "texture_coordinate")
+            .context("texture coordinate node")?;
+        assert_eq!(
+            coordinate.params.get("from_dupli"),
+            Some(&Value::Bool(false))
+        );
+        let (coord_id, _) = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.ty == "texture_coordinate")
+            .context("coordinate id")?;
+        let image = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.ty == "image_texture")
+            .context("image node")?;
+        assert!(graph.links.iter().any(|link| {
+            link.src == *coord_id
+                && link.out == "UV"
+                && link.dst == *image.0
+                && link.inlet == "vector"
+        }));
+        assert!(arena_payloads(&descriptor, &arena)?
+            .iter()
+            .all(|payload| !payload.starts_with(b"BAATTR01")));
+
+        let blend = uv_map_blend(dir.path(), "UVMap", true, false)?;
+        let (descriptor, arena) = open_and_export_bsg1(&blend, dir.path())?;
+        let view = parse_published(&descriptor, &arena);
+        let root = view.root_record();
+        let materials = view.bytes(root.materials).unwrap();
+        let id = <[u8; 16]>::try_from(&materials[..16]).unwrap();
+        let graph = view.material(id).context("material")?;
+        let coordinate = graph
+            .nodes
+            .values()
+            .find(|node| node.ty == "texture_coordinate")
+            .context("texture coordinate node")?;
+        assert_eq!(
+            coordinate.params.get("from_dupli"),
+            Some(&Value::Bool(true))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn imports_and_exports_secondary_uv_map_attribute() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blend = uv_map_blend(dir.path(), "Secondary", false, true)?;
+        let (descriptor, arena) = open_and_export_bsg1(&blend, dir.path())?;
+        let view = parse_published(&descriptor, &arena);
+        let root = view.root_record();
+        let materials = view.bytes(root.materials).unwrap();
+        let ids: Vec<_> = materials
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .map(|row| <[u8; 16]>::try_from(&row[..16]).unwrap())
+            .collect();
+        let graph = view.material(ids[0]).context("material")?;
+        let attribute = graph
+            .nodes
+            .values()
+            .find(|node| node.ty == "attribute")
+            .context("attribute node")?;
+        assert_eq!(
+            attribute.params.get("attribute"),
+            Some(&Value::Str(".cycles.uv.Secondary".into()))
+        );
+        let (attr_id, _) = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.ty == "attribute")
+            .context("attribute id")?;
+        let image = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.ty == "image_texture")
+            .context("image node")?;
+        assert!(graph.links.iter().any(|link| {
+            link.src == *attr_id
+                && link.out == "vector"
+                && link.dst == *image.0
+                && link.inlet == "vector"
+        }));
+        let attrs: Vec<_> = arena_payloads(&descriptor, &arena)?
+            .into_iter()
+            .filter(|payload| payload.starts_with(b"BAATTR01"))
+            .collect();
+        assert_eq!(attrs.len(), 1);
+        let attr = attrs[0];
+        assert!(attr.windows(b"Quad".len()).any(|w| w == b"Quad"));
+        assert!(
+            attr.windows(b".cycles.uv.Secondary".len())
+                .any(|w| w == b".cycles.uv.Secondary")
+        );
         Ok(())
     }
 

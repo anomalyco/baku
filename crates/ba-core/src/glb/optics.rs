@@ -17,7 +17,20 @@ const SPHERE: f64 = 4.0 * PI;
 
 /// Append camera and punctual light nodes, their root definitions, and the
 /// required root extension metadata. Mesh nodes are owned by the caller.
+#[allow(dead_code)]
 pub(super) fn append(scene: &Scene, root: &mut Value, nodes: &mut Vec<Value>) -> Result<()> {
+    let options = super::ExportOptions::default();
+    let entities = super::EntityNotes::new();
+    append_with(scene, root, nodes, &options, &entities)
+}
+
+pub(super) fn append_with(
+    scene: &Scene,
+    root: &mut Value,
+    nodes: &mut Vec<Value>,
+    options: &super::ExportOptions,
+    entities: &super::EntityNotes,
+) -> Result<()> {
     ensure!(root.is_object(), "GLB root must be an object");
     let mut cameras = BTreeMap::new();
     for camera in scene.cameras.values() {
@@ -36,10 +49,15 @@ pub(super) fn append(scene: &Scene, root: &mut Value, nodes: &mut Vec<Value>) ->
         lights.insert(light.entity, light);
     }
     for entity in scene.entities.values().filter(|e| super::exportable(e)) {
+        let note = entities.get(&entity.id);
         if let Some(camera) = cameras.get(&entity.id).copied() {
-            append_camera(scene, entity, camera, root, nodes)?;
-        } else if let Some(light) = lights.get(&entity.id).copied() {
-            append_light(scene, entity, light, root, nodes)?;
+            if options.cameras {
+                append_camera(scene, entity, camera, root, nodes, options.y_up, note)?;
+            }
+        } else if let Some(light) = lights.get(&entity.id).copied()
+            && options.lights
+        {
+            append_light(scene, entity, light, root, nodes, options.y_up, note)?;
         }
     }
     Ok(())
@@ -51,17 +69,22 @@ fn append_camera(
     camera: &Camera,
     root: &mut Value,
     nodes: &mut Vec<Value>,
+    y_up: bool,
+    note: Option<&super::EntityNote>,
 ) -> Result<()> {
     let name = super::name(scene, entity)?;
     let mut definition = camera_definition(camera, &scene.render)?;
     if let Some(name) = &name {
         definition["name"] = json!(name);
     }
+    if let Some(extras) = note.and_then(|note| note.camera_extras.as_ref()) {
+        definition["extras"] = extras.clone();
+    }
     let mut node = json!({});
     if let Some(name) = &name {
         node["name"] = json!(name);
     }
-    transform(&mut node, entity.transform)?;
+    transform(&mut node, entity.transform, y_up)?;
     let index = push_array(root, "cameras", definition)?;
     node["camera"] = json!(index);
     nodes.push(node);
@@ -74,16 +97,21 @@ fn append_light(
     light: &Light,
     root: &mut Value,
     nodes: &mut Vec<Value>,
+    y_up: bool,
+    note: Option<&super::EntityNote>,
 ) -> Result<()> {
     let name = super::name(scene, entity)?;
     let mut node = json!({});
     if let Some(name) = &name {
         node["name"] = json!(name);
     }
-    transform(&mut node, entity.transform)?;
+    transform(&mut node, entity.transform, y_up)?;
     if let Some(mut definition) = light_definition(light)? {
         if let Some(name) = &name {
             definition["name"] = json!(name);
+        }
+        if let Some(extras) = note.and_then(|note| note.light_extras.as_ref()) {
+            definition["extras"] = extras.clone();
         }
         let index = push_light(root, definition)?;
         node["extensions"] = json!({"KHR_lights_punctual":{"light":index}});
@@ -308,18 +336,30 @@ fn round_near(value: f64, target: f64) -> f64 {
     }
 }
 
-/// Convert a Blender row-major affine to glTF +Y up and write its TRS, or an
-/// explicit matrix when the affine cannot be decomposed without shear loss.
-fn transform(node: &mut Value, affine: [f32; 12]) -> Result<()> {
+/// Convert a Blender row-major affine to glTF +Y up (or keep +Z up when
+/// `y_up` is false) and write its TRS, or an explicit matrix when the affine
+/// cannot be decomposed without shear loss.
+fn transform(node: &mut Value, affine: [f32; 12], y_up: bool) -> Result<()> {
     let t = affine.map(f64::from);
     ensure!(t.iter().all(|v| v.is_finite()), "non-finite GLB transform");
     // Affine rows are [a b c x; d e f y; g h i z]. Applying [x,z,-y] to
     // Blender's columns gives glTF columns; camera and light local axes keep
     // their -Z forward convention, so this is a left-multiplication.
-    let c0 = DVec3::new(t[0], t[8], -t[4]);
-    let c1 = DVec3::new(t[1], t[9], -t[5]);
-    let c2 = DVec3::new(t[2], t[10], -t[6]);
-    let translation = DVec3::new(t[3], t[11], -t[7]);
+    let (c0, c1, c2, translation) = if y_up {
+        (
+            DVec3::new(t[0], t[8], -t[4]),
+            DVec3::new(t[1], t[9], -t[5]),
+            DVec3::new(t[2], t[10], -t[6]),
+            DVec3::new(t[3], t[11], -t[7]),
+        )
+    } else {
+        (
+            DVec3::new(t[0], t[4], t[8]),
+            DVec3::new(t[1], t[5], t[9]),
+            DVec3::new(t[2], t[6], t[10]),
+            DVec3::new(t[3], t[7], t[11]),
+        )
+    };
     if let Some((translation, rotation, scale)) = decompose([c0, c1, c2], translation) {
         let mut translation = translation.to_array();
         let mut rotation = rotation;

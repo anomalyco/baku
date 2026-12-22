@@ -10,18 +10,24 @@ use super::{
     NativeContext, animation, draco, elapsed_ms, failed, fbx,
     files::{Output, Payload, same_file, stage_beside},
     flag, gltf, invalid, meshopt,
-    model::Model,
     names, obj, required_text,
     scene::{self, Selection},
     stl, text,
 };
 use ba_core::{
-    dom::{Kind, NativeEngine, media::decode_image_pixels},
-    glb::{MaterialNote, MaterialNotes},
+    dom::{
+        Handle, Kind, NativeEngine,
+        media::{ImagePixels, decode_image_pixels},
+    },
+    glb::{
+        CustomAttributeNote, EntityNote, EntityNotes, ExportOptions, MaterialNote, MaterialNotes,
+        MeshNote, TextureNote, TextureTransform,
+    },
 };
 use ba_protocol::{CommandError, ErrorCode};
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -252,57 +258,2057 @@ fn frame(params: &Value, key: &str) -> Result<Option<i64>, CommandError> {
     }
 }
 
-/// An image as a glTF file may embed it: PNG and JPEG as they are, anything
-/// else decoded and written as PNG.
-fn embeddable(bytes: &[u8]) -> Option<Arc<[u8]>> {
-    match image::guess_format(bytes) {
-        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) => Some(bytes.into()),
-        Ok(image::ImageFormat::Tiff) => super::image::tiff_to_png(bytes).ok().map(Into::into),
-        _ => decode_image_pixels(bytes)
-            .and_then(|pixels| pixels.encoded("PNG"))
-            .ok()
-            .map(Into::into),
+/// Whether bytes are a PNG file.
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Whether bytes are a JPEG file.
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\xd8\xff")
+}
+
+#[derive(Clone, Debug)]
+struct Rgba8 {
+    width: u32,
+    height: u32,
+    data: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+enum RawImage {
+    Encoded(Arc<[u8]>),
+    Bytes(Arc<[u8]>),
+    Pixels(Arc<Rgba8>),
+}
+
+fn channel_u8(value: f32) -> u8 {
+    if !value.is_finite() {
+        0
+    } else {
+        (value.clamp(0., 1.) * 255.).round() as u8
     }
 }
 
-/// Each material's name and the images of its metallic-roughness, normal and
-/// emission inputs, by its id in the evaluated frame.
-fn material_notes(engine: &NativeEngine, warnings: &mut Vec<String>) -> MaterialNotes {
-    let mut notes = MaterialNotes::new();
-    for handle in engine.items(Kind::Material) {
-        let Ok(Some(id)) = engine.material_frame_id(handle) else {
-            continue;
-        };
-        let mut model = Model::default();
-        let Ok(material) = scene::read_material(engine, handle, &mut model) else {
-            continue;
-        };
-        let mut image = |index: Option<usize>, what: &str| {
-            let texture = &model.textures[index?];
-            let bytes = embeddable(&texture.bytes);
-            if bytes.is_none() {
-                warnings.push(format!(
-                    "material '{}': the {what} image '{}' cannot be read and is not exported",
-                    material.name, texture.name
-                ));
+fn pixels_to_rgba8(pixels: &ImagePixels) -> Rgba8 {
+    let width = pixels.width;
+    let height = pixels.height;
+    let row = width as usize * 4;
+    let mut data = Vec::with_capacity(pixels.rgba.len());
+    for y in (0..height as usize).rev() {
+        for pixel in pixels.rgba[y * row..(y + 1) * row].as_chunks::<4>().0 {
+            for &value in pixel {
+                data.push(channel_u8(value));
             }
-            bytes
+        }
+    }
+    Rgba8 {
+        width,
+        height,
+        data: data.into(),
+    }
+}
+
+fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8, String> {
+    if let Ok(image) = image::load_from_memory(bytes) {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        return Ok(Rgba8 {
+            width,
+            height,
+            data: rgba.into_raw().into(),
+        });
+    }
+    let pixels = decode_image_pixels(bytes).map_err(|error| error.message)?;
+    Ok(pixels_to_rgba8(&pixels))
+}
+
+/// Read one authored Image once: packed or external bytes when there are any,
+/// otherwise its pixels. The live document is never touched.
+fn read_raw_image(
+    engine: &NativeEngine,
+    files: &dyn super::files::FileHost,
+    handle: Handle,
+    doc_path: &str,
+) -> Result<RawImage, CommandError> {
+    let value = engine
+        .value(handle)
+        .map_err(|error| failed(format!("glTF export image: {}", error.message)))?;
+    let name = value.id_name().to_owned();
+    let packed = engine.image_packed_bytes(handle).ok().flatten();
+    let ephemeral = engine.image_is_ephemeral_packed(handle);
+    if let Some(bytes) = packed {
+        if !ephemeral {
+            if bytes.starts_with(b"v/1\x01") {
+                let pixels = engine
+                    .image_pixels(handle)
+                    .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
+                return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))));
+            }
+            return Ok(classify_image_bytes(bytes));
+        }
+        if is_png(&bytes) || is_jpeg(&bytes) {
+            return Ok(RawImage::Encoded(bytes.into()));
+        }
+        let pixels = engine
+            .image_pixels(handle)
+            .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
+        return Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))));
+    }
+    let raw_fp = engine.image_filepath(handle).unwrap_or_default();
+    if !raw_fp.is_empty() {
+        let lib_path = value.follow("id.lib").map(|lib| {
+            let fp = if lib.field("filepath").is_some() && !lib.string("filepath").is_empty() {
+                lib.string("filepath")
+            } else {
+                lib.string("name")
+            };
+            fp.to_owned()
+        });
+        let base_blend = if let Some(ref lfp) = lib_path {
+            let lexp = crate::expand_path(lfp, doc_path)
+                .map_err(|e| failed(format!("glTF export library '{lfp}': {}", e.message)))?;
+            let lres = files
+                .source(Path::new(&lexp))
+                .map_err(|e| failed(format!("glTF export library '{lfp}': {}", e.message)))?;
+            lres.to_string_lossy().into_owned()
+        } else {
+            doc_path.to_owned()
         };
-        notes.insert(
+        let expanded = crate::expand_path(&raw_fp, &base_blend)
+            .map_err(|e| failed(format!("glTF export texture '{raw_fp}': {}", e.message)))?;
+        let resolved = files
+            .source(Path::new(&expanded))
+            .map_err(|e| failed(format!("glTF export texture '{raw_fp}': {}", e.message)))?;
+        let bytes = files
+            .read(&resolved)
+            .map_err(|e| failed(format!("glTF export texture '{raw_fp}': {}", e.message)))?;
+        if bytes.is_empty() {
+            return Err(failed(format!(
+                "glTF export texture '{raw_fp}': the file is empty"
+            )));
+        }
+        return Ok(classify_image_bytes(bytes));
+    }
+    let source = value.int("source");
+    let gen_x = value.int("gen_x");
+    let gen_y = value.int("gen_y");
+    if source == 4 && gen_x > 0 && gen_y > 0 {
+        let width = u32::try_from(gen_x)
+            .ok()
+            .filter(|w| *w > 0 && *w <= 32768)
+            .ok_or_else(|| failed(format!("glTF export image '{name}': invalid width")))?;
+        let height = u32::try_from(gen_y)
+            .ok()
+            .filter(|h| *h > 0 && *h <= 32768)
+            .ok_or_else(|| failed(format!("glTF export image '{name}': invalid height")))?;
+        if u64::from(width) * u64::from(height) > 268_435_456 {
+            return Err(failed(format!(
+                "glTF export image '{name}': generated image is too large"
+            )));
+        }
+        let color = value.floats::<4>("gen_color");
+        let pixel = color.map(channel_u8);
+        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+        for _ in 0..width as usize * height as usize {
+            data.extend_from_slice(&pixel);
+        }
+        return Ok(RawImage::Pixels(Arc::new(Rgba8 {
+            width,
+            height,
+            data: data.into(),
+        })));
+    }
+    let pixels = engine
+        .image_pixels(handle)
+        .map_err(|error| failed(format!("glTF export image '{name}': {}", error.message)))?;
+    Ok(RawImage::Pixels(Arc::new(pixels_to_rgba8(&pixels))))
+}
+
+fn classify_image_bytes(bytes: Vec<u8>) -> RawImage {
+    if is_png(&bytes) || is_jpeg(&bytes) {
+        RawImage::Encoded(bytes.into())
+    } else {
+        RawImage::Bytes(bytes.into())
+    }
+}
+
+fn encode_png_rgba8(width: u32, height: u32, data: &[u8], rgb: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(if rgb {
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    });
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    if rgb {
+        let mut bytes = Vec::with_capacity(data.len() / 4 * 3);
+        for pixel in data.as_chunks::<4>().0 {
+            bytes.extend_from_slice(&pixel[..3]);
+        }
+        writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
+    } else {
+        writer.write_image_data(data).map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn encode_jpeg_rgba8(width: u32, height: u32, data: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(
+            &rgb,
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn encode_rgba8(image: &Rgba8, format: &str) -> Result<Arc<[u8]>, String> {
+    if format == "JPEG" {
+        return encode_jpeg_rgba8(image.width, image.height, &image.data, 75).map(Into::into);
+    }
+    let opaque = image
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|pixel| pixel[3] == 255);
+    encode_png_rgba8(image.width, image.height, &image.data, opaque).map(Into::into)
+}
+
+fn passthrough(raw: &RawImage, format: &str) -> Option<Arc<[u8]>> {
+    match raw {
+        RawImage::Encoded(bytes) => {
+            if format == "AUTO" || is_jpeg(bytes) {
+                Some(bytes.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PackKey {
+    channels: [Option<(u64, u8)>; 4],
+}
+
+fn register_pack(
+    key: PackKey,
+    packs: &mut Vec<PackKey>,
+    indices: &mut HashMap<PackKey, usize>,
+) -> usize {
+    if let Some(&index) = indices.get(&key) {
+        return index;
+    }
+    let index = packs.len();
+    packs.push(key);
+    indices.insert(key, index);
+    index
+}
+
+fn pack_rgba8(key: &PackKey, decoded: &HashMap<u64, Arc<Rgba8>>) -> Result<Arc<[u8]>, String> {
+    let mut width = 0u32;
+    let mut height = 0u32;
+    for channel in key.channels.iter().flatten() {
+        let source = decoded
+            .get(&channel.0)
+            .ok_or_else(|| "packed image source was not decoded".to_string())?;
+        width = width.max(source.width);
+        height = height.max(source.height);
+    }
+    let width = width.max(1);
+    let height = height.max(1);
+    let mut data = vec![255u8; width as usize * height as usize * 4];
+    for (out_channel, slot) in key.channels.iter().enumerate() {
+        let Some((handle, channel)) = slot else {
+            continue;
+        };
+        let source = &decoded[handle];
+        for y in 0..height as usize {
+            let sy = if source.height == height {
+                y
+            } else {
+                (y * source.height as usize / height as usize)
+                    .min(source.height as usize - 1)
+            };
+            for x in 0..width as usize {
+                let sx = if source.width == width {
+                    x
+                } else {
+                    (x * source.width as usize / width as usize)
+                        .min(source.width as usize - 1)
+                };
+                let src = (sy * source.width as usize + sx) * 4 + *channel as usize;
+                let dst = (y * width as usize + x) * 4 + out_channel;
+                data[dst] = source.data[src];
+            }
+        }
+    }
+    encode_png_rgba8(width, height, &data, false).map(Into::into)
+}
+
+fn node_kind(engine: &NativeEngine, node: Handle) -> String {
+    engine
+        .value(node)
+        .map(|value| value.string("idname").to_owned())
+        .unwrap_or_default()
+}
+
+fn socket_value(engine: &NativeEngine, socket: Handle) -> Option<Value> {
+    engine.get_json(socket, "default_value").ok()
+}
+
+fn socket_float(engine: &NativeEngine, socket: Handle) -> Option<f32> {
+    let value = socket_value(engine, socket)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_array().and_then(|list| list.first()).and_then(Value::as_f64))
+        .map(|value| value as f32)
+}
+
+fn socket_floats<const N: usize>(engine: &NativeEngine, socket: Handle) -> Option<[f32; N]> {
+    scene::floats::<N>(socket_value(engine, socket))
+}
+
+/// The source node, source output socket and output identifier feeding a socket.
+fn linked_socket(
+    engine: &NativeEngine,
+    tree: Handle,
+    socket: Handle,
+) -> Option<(Handle, Handle, String)> {
+    let links = engine.links(tree).ok()?;
+    let nodes = engine.nodes(tree).ok()?;
+    for link in links {
+        let value = engine.value(link).ok()?;
+        let flag = value.int("flag");
+        if value.ptr("tosock") != socket.old() || flag & 16 != 0 {
+            continue;
+        }
+        let from_node_old = value.ptr("fromnode");
+        let from_sock_old = value.ptr("fromsock");
+        let source = nodes.iter().copied().find(|node| node.old() == from_node_old)?;
+        let output = engine
+            .outputs(source)
+            .ok()?
+            .into_iter()
+            .find(|output| output.old() == from_sock_old)?;
+        let identifier = engine.value(output).ok()?.string("identifier").to_owned();
+        return Some((source, output, identifier));
+    }
+    None
+}
+
+fn socket_by_names(engine: &NativeEngine, node: Handle, names: &[&str]) -> Option<Handle> {
+    for name in names {
+        if let Ok(socket) = engine.find_socket(node, name) {
+            return Some(socket);
+        }
+    }
+    None
+}
+
+fn input_socket(engine: &NativeEngine, node: Handle, names: &[&str]) -> Option<Handle> {
+    socket_by_names(engine, node, names)
+}
+
+fn node_string_property(engine: &NativeEngine, node: Handle, key: &str) -> Option<String> {
+    if let Ok(value) = engine.get_json(node, key)
+        && let Some(text) = value.as_str()
+        && !text.is_empty()
+    {
+        return Some(text.to_owned());
+    }
+    let value = engine.value(node).ok()?;
+    if value.field(key).is_some() {
+        let text = value.string(key);
+        if !text.is_empty() {
+            return Some(text.to_owned());
+        }
+    }
+    if let Some(storage) = value.follow("storage")
+        && storage.field(key).is_some()
+    {
+        let text = storage.string(key);
+        if !text.is_empty() {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn socket_default_f32(engine: &NativeEngine, socket: Handle) -> Option<f32> {
+    socket_float(engine, socket)
+}
+
+/// A scalar read through a linked Value/Math(MULTIPLY) node or an unlinked socket default.
+fn scalar_input(engine: &NativeEngine, tree: Handle, node: Handle, names: &[&str]) -> Option<f32> {
+    let socket = input_socket(engine, node, names)?;
+    let Some((source, output, _)) = linked_socket(engine, tree, socket) else {
+        return socket_default_f32(engine, socket);
+    };
+    match node_kind(engine, source).as_str() {
+        "ShaderNodeValue" => socket_default_f32(engine, output)
+            .or_else(|| input_socket(engine, source, &["Value"]).and_then(|s| socket_default_f32(engine, s))),
+        "ShaderNodeMath" => {
+            if engine.value(source).ok()?.string("operation") != "MULTIPLY" {
+                return None;
+            }
+            let a = input_socket(engine, source, &["Value"]).and_then(|s| {
+                if linked_socket(engine, tree, s).is_none() {
+                    socket_default_f32(engine, s)
+                } else {
+                    None
+                }
+            });
+            let inputs = engine.inputs(source).ok()?;
+            let second = inputs.get(1).copied().and_then(|s| {
+                if linked_socket(engine, tree, s).is_none() {
+                    socket_default_f32(engine, s)
+                } else {
+                    None
+                }
+            });
+            match (a, second) {
+                (Some(a), Some(b)) => Some(a * b),
+                (Some(value), None) | (None, Some(value)) => Some(value),
+                _ => None,
+            }
+        }
+        _ => socket_default_f32(engine, socket),
+    }
+}
+
+fn mapping_transform(
+    engine: &NativeEngine,
+    mapping: Handle,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+) -> Option<TextureTransform> {
+    let vector_type = engine.value(mapping).ok()?.int("custom1") as i32;
+    let location = input_socket(engine, mapping, &["Location"])
+        .and_then(|s| socket_floats::<3>(engine, s))
+        .unwrap_or([0.; 3]);
+    let rotation = input_socket(engine, mapping, &["Rotation"])
+        .and_then(|s| socket_floats::<3>(engine, s))
+        .unwrap_or([0.; 3]);
+    let scale = input_socket(engine, mapping, &["Scale"])
+        .and_then(|s| socket_floats::<3>(engine, s))
+        .unwrap_or([1.; 3]);
+    if rotation[0] != 0.0 || rotation[1] != 0.0 {
+        warnings.push(format!(
+            "material '{material_name}': only Z rotation can be exported as a texture transform"
+        ));
+        return None;
+    }
+    if vector_type == 3 {
+        warnings.push(format!(
+            "material '{material_name}': Mapping type NORMAL cannot be exported, texture transform skipped"
+        ));
+        return None;
+    }
+    let mut offset = [location[0], location[1]];
+    let mut angle = rotation[2];
+    let mut factors = [scale[0], scale[1]];
+    match vector_type {
+        1 => {
+            if (angle.abs() > 1e-5 && (factors[0] - factors[1]).abs() > 1e-5)
+                || factors[0].abs() < 1e-5
+                || factors[1].abs() < 1e-5
+            {
+                warnings.push(format!(
+                    "material '{material_name}': Mapping type TEXTURE cannot be inverted, texture transform skipped"
+                ));
+                return None;
+            }
+            let (sin, cos) = (-angle).sin_cos();
+            let (x, y) = (-offset[0], -offset[1]);
+            offset = [
+                (cos * x - sin * y) / factors[0],
+                (sin * x + cos * y) / factors[1],
+            ];
+            angle = -angle;
+            factors = [1.0 / factors[0], 1.0 / factors[1]];
+        }
+        2 => offset = [0.0, 0.0],
+        _ => {}
+    }
+    let (sin, cos) = angle.sin_cos();
+    let gltf_offset = [
+        offset[0] - factors[1] * sin,
+        1.0 - offset[1] - factors[1] * cos,
+    ];
+    let transform = TextureTransform {
+        offset: (gltf_offset[0] != 0.0 || gltf_offset[1] != 0.0).then_some(gltf_offset),
+        rotation: (angle != 0.0).then_some(angle),
+        scale: (factors[0] != 1.0 || factors[1] != 1.0).then_some(factors),
+    };
+    (!transform.is_empty()).then_some(transform)
+}
+
+#[derive(Clone, Default)]
+struct Binding {
+    tex_coord: u32,
+    transform: Option<TextureTransform>,
+}
+
+#[derive(Clone)]
+struct ImageRef {
+    handle: Handle,
+    binding: Binding,
+}
+
+#[derive(Clone)]
+struct ChannelRef {
+    handle: Handle,
+    channel: usize,
+    binding: Binding,
+}
+
+fn texture_binding(
+    engine: &NativeEngine,
+    tree: Handle,
+    texture: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+) -> Binding {
+    let mut binding = Binding::default();
+    let mut node = texture;
+    for _ in 0..16 {
+        let Some(vector) = input_socket(engine, node, &["Vector"]) else {
+            break;
+        };
+        let Some((source, _, output)) = linked_socket(engine, tree, vector) else {
+            break;
+        };
+        match node_kind(engine, source).as_str() {
+            "ShaderNodeMapping" => {
+                if binding.transform.is_none() {
+                    binding.transform =
+                        mapping_transform(engine, source, warnings, material_name);
+                }
+                node = source;
+            }
+            "ShaderNodeUVMap" => {
+                if let Some(name) = node_string_property(engine, source, "uv_map")
+                    && let Some(index) = uv_names.iter().position(|candidate| candidate == &name)
+                {
+                    binding.tex_coord = index as u32;
+                }
+                break;
+            }
+            "ShaderNodeTexCoord" => {
+                if output == "UV" {
+                    binding.tex_coord = active_uv as u32;
+                }
+                break;
+            }
+            "ShaderNodeAttribute" => {
+                if let Some(name) = node_string_property(engine, source, "attribute_name")
+                    && let Some(index) = uv_names.iter().position(|candidate| candidate == &name)
+                {
+                    binding.tex_coord = index as u32;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    binding
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_from_source(
+    engine: &NativeEngine,
+    tree: Handle,
+    source: Handle,
+    output: &str,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+    depth: usize,
+) -> Option<ImageRef> {
+    if depth > 24 {
+        return None;
+    }
+    match node_kind(engine, source).as_str() {
+        "ShaderNodeTexImage" => {
+            let handle = engine.ptr(source, "image").ok().flatten()?;
+            let binding =
+                texture_binding(engine, tree, source, uv_names, active_uv, warnings, material_name);
+            Some(ImageRef { handle, binding })
+        }
+        "ShaderNodeNormalMap" | "ShaderNodeBump" => {
+            let socket = input_socket(engine, source, &["Color", "Height"])?;
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                depth + 1,
+            )
+        }
+        "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateXYZ" => {
+            let socket = input_socket(engine, source, &["Color", "Image"])?;
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                depth + 1,
+            )
+        }
+        _ => {
+            let _ = output;
+            for input in engine.inputs(source).ok()? {
+                if linked_socket(engine, tree, input).is_some()
+                    && let Some(found) = image_from_socket(
+                        engine,
+                        tree,
+                        input,
+                        uv_names,
+                        active_uv,
+                        warnings,
+                        material_name,
+                        depth + 1,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_from_socket(
+    engine: &NativeEngine,
+    tree: Handle,
+    socket: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+    depth: usize,
+) -> Option<ImageRef> {
+    if depth > 24 {
+        return None;
+    }
+    let (source, _, output) = linked_socket(engine, tree, socket)?;
+    image_from_source(
+        engine,
+        tree,
+        source,
+        &output,
+        uv_names,
+        active_uv,
+        warnings,
+        material_name,
+        depth + 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_from_source(
+    engine: &NativeEngine,
+    tree: Handle,
+    source: Handle,
+    output: &str,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+    depth: usize,
+) -> Option<ChannelRef> {
+    if depth > 24 {
+        return None;
+    }
+    match node_kind(engine, source).as_str() {
+        "ShaderNodeTexImage" => {
+            let handle = engine.ptr(source, "image").ok().flatten()?;
+            let binding =
+                texture_binding(engine, tree, source, uv_names, active_uv, warnings, material_name);
+            Some(ChannelRef {
+                handle,
+                channel: 0,
+                binding,
+            })
+        }
+        "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateXYZ" => {
+            let channel = match output {
+                "Red" | "X" => 0,
+                "Green" | "Y" => 1,
+                "Blue" | "Z" => 2,
+                "Alpha" | "W" => 3,
+                _ => 0,
+            };
+            let socket = input_socket(engine, source, &["Color", "Image"])?;
+            let mut inner = channel_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                depth + 1,
+            )?;
+            inner.channel = channel;
+            Some(inner)
+        }
+        _ => {
+            let _ = output;
+            for input in engine.inputs(source).ok()? {
+                if linked_socket(engine, tree, input).is_some()
+                    && let Some(found) = channel_from_socket(
+                        engine,
+                        tree,
+                        input,
+                        uv_names,
+                        active_uv,
+                        warnings,
+                        material_name,
+                        depth + 1,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_from_socket(
+    engine: &NativeEngine,
+    tree: Handle,
+    socket: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+    depth: usize,
+) -> Option<ChannelRef> {
+    if depth > 24 {
+        return None;
+    }
+    let (source, _, output) = linked_socket(engine, tree, socket)?;
+    channel_from_source(
+        engine,
+        tree,
+        source,
+        &output,
+        uv_names,
+        active_uv,
+        warnings,
+        material_name,
+        depth + 1,
+    )
+}
+
+fn group_tree_name(engine: &NativeEngine, group: Handle) -> Option<String> {
+    let old = engine.value(group).ok()?.ptr("id");
+    if old == 0 {
+        return None;
+    }
+    let tree = engine
+        .items(Kind::ShaderNodeTree)
+        .into_iter()
+        .find(|handle| handle.old() == old)?;
+    Some(engine.value(tree).ok()?.id_name().to_owned())
+}
+
+fn occlusion_from_groups(
+    engine: &NativeEngine,
+    tree: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+) -> Option<ChannelRef> {
+    for node in engine.nodes(tree).ok()? {
+        if node_kind(engine, node) != "ShaderNodeGroup" {
+            continue;
+        }
+        let is_gltf = group_tree_name(engine, node).is_some_and(|name| {
+            name == "glTF Settings" || name.starts_with("glTF Material Output")
+        });
+        let socket = input_socket(engine, node, &["Occlusion"]);
+        if !is_gltf && socket.is_none() {
+            continue;
+        }
+        if let Some(socket) = socket
+            && linked_socket(engine, tree, socket).is_some()
+            && let Some(found) = channel_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                material_name,
+                0,
+            )
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn base_color_from_socket(
+    engine: &NativeEngine,
+    tree: Handle,
+    socket: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    warnings: &mut Vec<String>,
+    material_name: &str,
+) -> (Option<ImageRef>, Option<ChannelRef>) {
+    let Some((source, _, output)) = linked_socket(engine, tree, socket) else {
+        return (None, None);
+    };
+    if matches!(
+        node_kind(engine, source).as_str(),
+        "ShaderNodeMix" | "ShaderNodeMixRGB"
+    ) && engine
+        .value(source)
+        .ok()
+        .is_some_and(|value| value.string("blend_type") == "MULTIPLY")
+    {
+        let Some(inputs) = engine.inputs(source).ok() else {
+            return (None, None);
+        };
+        let mut images = Vec::new();
+        for input in inputs {
+            if linked_socket(engine, tree, input).is_some()
+                && let Some(image) = image_from_socket(
+                    engine,
+                    tree,
+                    input,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    material_name,
+                    0,
+                )
+            {
+                images.push((input, image));
+            }
+        }
+        if let Some((_, base)) = images.first().cloned() {
+            let occlusion = images.iter().skip(1).find_map(|(input, _)| {
+                channel_from_socket(
+                    engine,
+                    tree,
+                    *input,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    material_name,
+                    0,
+                )
+            });
+            return (Some(base), occlusion);
+        }
+        let _ = output;
+    }
+    (
+        image_from_source(
+            engine,
+            tree,
+            source,
+            &output,
+            uv_names,
+            active_uv,
+            warnings,
+            material_name,
+            0,
+        ),
+        None,
+    )
+}
+
+#[derive(Clone)]
+struct PlannedMaterial {
+    id: ba_scene_graph::Id,
+    name: String,
+    base_color: Option<(ImageRef, Binding)>,
+    base_color_factor: [f32; 4],
+    alpha_mode: Option<String>,
+    alpha_cutoff: Option<f32>,
+    rough: Option<ChannelRef>,
+    metal: Option<ChannelRef>,
+    roughness_factor: f32,
+    metallic_factor: f32,
+    normal: Option<(ImageRef, f32)>,
+    occlusion: Option<ChannelRef>,
+    emissive: Option<ImageRef>,
+    emissive_factor: Option<[f32; 3]>,
+    emissive_strength: Option<f32>,
+    extras: Option<Value>,
+}
+
+struct PreparedRoles {
+    base: Option<(ImageRef, Binding)>,
+    metallic_roughness: Option<(OutRef, Binding)>,
+    normal: Option<(OutRef, Binding, f32)>,
+    occlusion: Option<(OutRef, Binding)>,
+    emissive: Option<(OutRef, Binding)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutRef {
+    Source(u64),
+    Pack(usize),
+}
+
+fn collect_extras(engine: &NativeEngine, handle: Handle) -> Option<Value> {
+    let keys = engine.idprop_keys(handle).ok()?;
+    let mut map = Map::new();
+    for key in keys {
+        if matches!(
+            key.as_str(),
+            "cycles" | "cycles_visibility" | "cycles_curves" | "glTF2ExportSettings"
+        ) || key.starts_with("gltf")
+        {
+            continue;
+        }
+        if let Ok(value) = engine.idprop_get(handle, &key)
+            && !value.is_null()
+        {
+            map.insert(key, value);
+        }
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn analyze_material(
+    engine: &NativeEngine,
+    handle: Handle,
+    uv_names: &[String],
+    active_uv: usize,
+    export_extras: bool,
+    warnings: &mut Vec<String>,
+) -> Option<PlannedMaterial> {
+    let id = engine.material_frame_id(handle).ok().flatten()?;
+    let value = engine.value(handle).ok()?;
+    let name = value.id_name().to_owned();
+    let extras = if export_extras {
+        collect_extras(engine, handle)
+    } else {
+        None
+    };
+    let Some(tree) = engine.node_tree(handle).ok().flatten() else {
+        return Some(PlannedMaterial {
             id,
+            name,
+            base_color: None,
+            base_color_factor: [0.8, 0.8, 0.8, 1.0],
+            alpha_mode: None,
+            alpha_cutoff: None,
+            rough: None,
+            metal: None,
+            roughness_factor: 0.5,
+            metallic_factor: 0.0,
+            normal: None,
+            occlusion: None,
+            emissive: None,
+            emissive_factor: None,
+            emissive_strength: None,
+            extras,
+        });
+    };
+    let nodes = engine.nodes(tree).ok()?;
+    let principled = nodes
+        .iter()
+        .copied()
+        .find(|node| node_kind(engine, *node) == "ShaderNodeBsdfPrincipled");
+    let emission_node = nodes
+        .iter()
+        .copied()
+        .find(|node| node_kind(engine, *node) == "ShaderNodeEmission");
+    let surface = principled.or(emission_node);
+    let Some(surface) = surface else {
+        return Some(PlannedMaterial {
+            id,
+            name,
+            base_color: None,
+            base_color_factor: [0.8, 0.8, 0.8, 1.0],
+            alpha_mode: None,
+            alpha_cutoff: None,
+            rough: None,
+            metal: None,
+            roughness_factor: 0.5,
+            metallic_factor: 0.0,
+            normal: None,
+            occlusion: None,
+            emissive: None,
+            emissive_factor: None,
+            emissive_strength: None,
+            extras,
+        });
+    };
+    let is_principled = principled == Some(surface);
+    let _ = &value;
+    let base_socket = if is_principled {
+        input_socket(engine, surface, &["Base Color", "BaseColor"])
+    } else {
+        None
+    };
+    let base_default = base_socket
+        .and_then(|socket| socket_floats::<4>(engine, socket))
+        .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+    let (base_image, mix_occlusion) = if let Some(socket) = base_socket {
+        base_color_from_socket(
+            engine,
+            tree,
+            socket,
+            uv_names,
+            active_uv,
+            warnings,
+            &name,
+        )
+    } else {
+        (None, None)
+    };
+    let alpha_socket = if is_principled {
+        input_socket(engine, surface, &["Alpha"])
+    } else {
+        None
+    };
+    let alpha_value = alpha_socket
+        .and_then(|socket| socket_default_f32(engine, socket))
+        .unwrap_or(1.0)
+        .clamp(0., 1.);
+    let alpha_linked = alpha_socket.is_some_and(|socket| linked_socket(engine, tree, socket).is_some());
+    let base_color_factor = if !is_principled {
+        [0., 0., 0., 1.]
+    } else if base_image.is_some() {
+        [1., 1., 1., alpha_value]
+    } else {
+        [
+            base_default[0].clamp(0., 1.),
+            base_default[1].clamp(0., 1.),
+            base_default[2].clamp(0., 1.),
+            alpha_value,
+        ]
+    };
+    let rough_socket = is_principled
+        .then(|| input_socket(engine, surface, &["Roughness"]))
+        .flatten();
+    let metal_socket = is_principled
+        .then(|| input_socket(engine, surface, &["Metallic"]))
+        .flatten();
+    let rough = rough_socket.and_then(|socket| {
+        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0)
+    });
+    let metal = metal_socket.and_then(|socket| {
+        channel_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name, 0)
+    });
+    let roughness_factor = if rough.is_some() {
+        1.0
+    } else {
+        rough_socket
+            .and_then(|socket| socket_default_f32(engine, socket))
+            .unwrap_or(0.5)
+    };
+    let metallic_factor = if metal.is_some() {
+        1.0
+    } else {
+        metal_socket
+            .and_then(|socket| socket_default_f32(engine, socket))
+            .unwrap_or(0.0)
+    };
+    let mut occlusion = occlusion_from_groups(
+        engine,
+        tree,
+        uv_names,
+        active_uv,
+        warnings,
+        &name,
+    )
+    .or(mix_occlusion);
+    // An ORM image packed as R=AO, G=roughness, B=metallic already carries
+    // occlusion in its red channel; expose that channel when no other
+    // occlusion link names one.
+    if occlusion.is_none()
+        && let (Some(rough), Some(metal)) = (&rough, &metal)
+        && rough.handle.old() == metal.handle.old()
+        && rough.channel == 1
+        && metal.channel == 2
+    {
+        occlusion = Some(ChannelRef {
+            handle: rough.handle,
+            channel: 0,
+            binding: rough.binding.clone(),
+        });
+    }
+    if occlusion.is_none()
+        && let Some(socket) = base_socket
+    {
+        let (_, mix_occ) =
+            base_color_from_socket(engine, tree, socket, uv_names, active_uv, warnings, &name);
+        occlusion = mix_occ;
+    }
+    if is_principled
+        && occlusion.is_none()
+        && let Ok(group_nodes) = engine.nodes(tree)
+    {
+        for node in group_nodes {
+            if node_kind(engine, node) != "ShaderNodeGroup" {
+                continue;
+            }
+            if group_tree_name(engine, node).is_some_and(|group_name| {
+                group_name == "glTF Settings"
+                    || group_name.starts_with("glTF Material Output")
+            }) && let Some(socket) = input_socket(engine, node, &["Occlusion"])
+                && linked_socket(engine, tree, socket).is_some()
+            {
+                occlusion = channel_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                );
+                if occlusion.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let normal = if is_principled {
+        input_socket(engine, surface, &["Normal"]).and_then(|socket| {
+            let (source, _, _) = linked_socket(engine, tree, socket)?;
+            let kind = node_kind(engine, source);
+            if kind == "ShaderNodeNormalMap" {
+                let tangent = engine
+                    .value(source)
+                    .ok()
+                    .and_then(|value| value.follow("storage"))
+                    .is_none_or(|storage| storage.int("space") == 0);
+                if !tangent {
+                    return None;
+                }
+                let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
+                let color = input_socket(engine, source, &["Color"])?;
+                let mut image = image_from_socket(
+                    engine,
+                    tree,
+                    color,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )?;
+                if let Some(uv_name) = node_string_property(engine, source, "uv_map")
+                    && let Some(index) = uv_names.iter().position(|candidate| candidate == &uv_name)
+                {
+                    image.binding.tex_coord = index as u32;
+                }
+                Some((image, strength))
+            } else {
+                image_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )
+                .map(|image| (image, 1.0))
+            }
+        })
+    } else {
+        None
+    };
+    let (emission_color_socket, emission_strength_socket, default_strength) = if is_principled {
+        (
+            input_socket(engine, surface, &["Emission Color", "Emission"]),
+            input_socket(engine, surface, &["Emission Strength"]),
+            0.0,
+        )
+    } else {
+        (
+            input_socket(engine, surface, &["Color"]),
+            input_socket(engine, surface, &["Strength"]),
+            1.0,
+        )
+    };
+    let emission_raw_strength = emission_strength_socket
+        .and_then(|socket| scalar_input(engine, tree, surface, &[engine.value(socket).ok()?.string("name").to_owned()].iter().map(String::as_str).collect::<Vec<_>>()))
+        .or_else(|| {
+            emission_strength_socket
+                .and_then(|socket| {
+                    let name = engine.value(socket).ok()?.string("name").to_owned();
+                    if linked_socket(engine, tree, socket).is_none() {
+                        socket_default_f32(engine, socket)
+                    } else if name == "Emission Strength" || name == "Strength" {
+                        scalar_input(engine, tree, surface, &[name.as_str()])
+                    } else {
+                        None
+                    }
+                })
+        })
+        .unwrap_or(default_strength);
+    let emission_raw_strength = if emission_raw_strength.is_finite() {
+        emission_raw_strength.max(0.0)
+    } else {
+        0.0
+    };
+    let emissive_image = if emission_raw_strength > 0.0 {
+        emission_color_socket.and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let emission_color_default = emission_color_socket
+        .and_then(|socket| {
+            socket_floats::<3>(engine, socket).or_else(|| {
+                socket_floats::<4>(engine, socket).map(|c| [c[0], c[1], c[2]])
+            })
+        })
+        .unwrap_or([0.; 3]);
+    let mut emission_color = emission_color_default.map(|v| v.max(0.0));
+    if emissive_image.is_some()
+        && emission_color.iter().all(|&value| value <= 0.0)
+    {
+        emission_color = [1.; 3];
+    }
+    let mut emission_radiance = emission_color.map(|value| value * emission_raw_strength);
+    let peak = emission_radiance
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+    let mut emissive_strength = None;
+    if peak > 1.0 {
+        emissive_strength = Some(peak);
+        emission_radiance = emission_radiance.map(|value| value / peak);
+    }
+    let emissive_factor = (emissive_image.is_some()
+        || emission_radiance.iter().any(|&value| value > 0.0))
+        .then_some(emission_radiance);
+    let emissive_image = if emission_raw_strength > 0.0 {
+        emissive_image
+    } else {
+        None
+    };
+    let alpha_mode = if alpha_linked || alpha_value < 1.0 {
+        Some("BLEND".into())
+    } else {
+        None
+    };
+    Some(PlannedMaterial {
+        id,
+        name,
+        base_color: base_image.map(|image| {
+            let binding = image.binding.clone();
+            (image, binding)
+        }),
+        base_color_factor,
+        alpha_mode,
+        alpha_cutoff: None,
+        rough,
+        metal,
+        roughness_factor,
+        metallic_factor,
+        normal,
+        occlusion,
+        emissive: emissive_image,
+        emissive_factor,
+        emissive_strength,
+        extras,
+    })
+}
+
+fn prepare_images(
+    engine: &NativeEngine,
+    files: &dyn super::files::FileHost,
+    plans: &mut [PlannedMaterial],
+    image_format: &str,
+    doc_path: &str,
+    warnings: &mut Vec<String>,
+) -> Result<PreparedImages, CommandError> {
+    let mut handles: HashMap<u64, Handle> = HashMap::new();
+    let mut add = |handle: Handle| {
+        handles.entry(handle.old()).or_insert(handle);
+    };
+    for plan in plans.iter() {
+        if let Some((image, _)) = &plan.base_color {
+            add(image.handle);
+        }
+        if let Some((image, _)) = &plan.normal {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.emissive {
+            add(image.handle);
+        }
+        if let Some(channel) = &plan.rough {
+            add(channel.handle);
+        }
+        if let Some(channel) = &plan.metal {
+            add(channel.handle);
+        }
+        if let Some(channel) = &plan.occlusion {
+            add(channel.handle);
+        }
+    }
+    let mut raw: HashMap<u64, RawImage> = HashMap::new();
+    for (&old, &handle) in &handles {
+        raw.insert(
+            old,
+            read_raw_image(engine, files, handle, doc_path)?,
+        );
+    }
+    let mut source_needed: HashSet<u64> = HashSet::new();
+    let mut decode_needed: HashSet<u64> = HashSet::new();
+    let mut packs: Vec<PackKey> = Vec::new();
+    let mut pack_indices: HashMap<PackKey, usize> = HashMap::new();
+    let mut roles: Vec<PreparedRoles> = Vec::with_capacity(plans.len());
+    for plan in plans.iter() {
+        let base = plan
+            .base_color
+            .as_ref()
+            .map(|(image, binding)| {
+                source_needed.insert(image.handle.old());
+                (image.clone(), binding.clone())
+            });
+        let normal = plan.normal.as_ref().map(|(image, scale)| {
+            source_needed.insert(image.handle.old());
+            (
+                OutRef::Source(image.handle.old()),
+                image.binding.clone(),
+                *scale,
+            )
+        });
+        let emissive = plan.emissive.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let mut metallic_roughness = None;
+        let mut occlusion_ref = None;
+        let mut occlusion_binding = plan.occlusion.as_ref().map(|c| c.binding.clone());
+        let is_passthrough_mr = match (&plan.rough, &plan.metal) {
+            (Some(rough), Some(metal)) => {
+                rough.handle.old() == metal.handle.old()
+                    && rough.channel == 1
+                    && metal.channel == 2
+            }
+            _ => false,
+        };
+        if is_passthrough_mr {
+            let handle = plan
+                .rough
+                .as_ref()
+                .map(|c| c.handle)
+                .or_else(|| plan.metal.as_ref().map(|c| c.handle))
+                .unwrap();
+            source_needed.insert(handle.old());
+            let binding = plan
+                .rough
+                .as_ref()
+                .map(|c| c.binding.clone())
+                .or_else(|| plan.metal.as_ref().map(|c| c.binding.clone()))
+                .unwrap_or_default();
+            metallic_roughness = Some((OutRef::Source(handle.old()), binding));
+            if let Some(occlusion) = &plan.occlusion {
+                if occlusion.handle.old() == handle.old() && occlusion.channel == 0 {
+                    occlusion_ref = Some(OutRef::Source(handle.old()));
+                } else if occlusion.channel == 0 {
+                    source_needed.insert(occlusion.handle.old());
+                    occlusion_ref = Some(OutRef::Source(occlusion.handle.old()));
+                } else {
+                    let mut channels = [None; 4];
+                    channels[0] = Some((occlusion.handle.old(), occlusion.channel as u8));
+                    decode_needed.insert(occlusion.handle.old());
+                    occlusion_ref = Some(OutRef::Pack(register_pack(
+                        PackKey { channels },
+                        &mut packs,
+                        &mut pack_indices,
+                    )));
+                }
+            }
+        } else if plan.rough.is_some() || plan.metal.is_some() {
+            let mut channels = [None; 4];
+            if let Some(occlusion) = &plan.occlusion {
+                channels[0] = Some((occlusion.handle.old(), occlusion.channel as u8));
+                decode_needed.insert(occlusion.handle.old());
+            }
+            if let Some(rough) = &plan.rough {
+                channels[1] = Some((rough.handle.old(), rough.channel as u8));
+                decode_needed.insert(rough.handle.old());
+            }
+            if let Some(metal) = &plan.metal {
+                channels[2] = Some((metal.handle.old(), metal.channel as u8));
+                decode_needed.insert(metal.handle.old());
+            }
+            let key = PackKey { channels };
+            let index = register_pack(key, &mut packs, &mut pack_indices);
+            let binding = plan
+                .rough
+                .as_ref()
+                .map(|c| c.binding.clone())
+                .or_else(|| plan.metal.as_ref().map(|c| c.binding.clone()))
+                .unwrap_or_default();
+            metallic_roughness = Some((OutRef::Pack(index), binding));
+            if plan.occlusion.is_some() {
+                occlusion_ref = Some(OutRef::Pack(index));
+            }
+        } else if let Some(occlusion) = &plan.occlusion {
+            if occlusion.channel == 0 {
+                source_needed.insert(occlusion.handle.old());
+                occlusion_ref = Some(OutRef::Source(occlusion.handle.old()));
+            } else {
+                let mut channels = [None; 4];
+                channels[0] = Some((occlusion.handle.old(), occlusion.channel as u8));
+                decode_needed.insert(occlusion.handle.old());
+                let index = register_pack(PackKey { channels }, &mut packs, &mut pack_indices);
+                occlusion_ref = Some(OutRef::Pack(index));
+            }
+        }
+        if occlusion_ref.is_none() {
+            occlusion_binding = None;
+        }
+        roles.push(PreparedRoles {
+            base,
+            metallic_roughness,
+            normal,
+            occlusion: occlusion_ref.zip(occlusion_binding),
+            emissive,
+        });
+    }
+    for &handle in &source_needed {
+        if passthrough(&raw[&handle], image_format).is_none() {
+            decode_needed.insert(handle);
+        }
+    }
+    let mut decoded: HashMap<u64, Arc<Rgba8>> = HashMap::new();
+    let decode_jobs: Vec<_> = decode_needed
+        .iter()
+        .map(|&handle| match &raw[&handle] {
+            RawImage::Pixels(pixels) => (handle, Some(pixels.clone()), None),
+            RawImage::Encoded(bytes) | RawImage::Bytes(bytes) => {
+                (handle, None, Some(bytes.clone()))
+            }
+        })
+        .collect();
+    let decoded_results: Vec<(u64, Result<Arc<Rgba8>, String>)> = decode_jobs
+        .into_par_iter()
+        .map(|(handle, pixels, bytes)| {
+            let result = match pixels {
+                Some(pixels) => Ok(pixels),
+                None => decode_rgba8(&bytes.unwrap_or_default()).map(Arc::new),
+            };
+            (handle, result)
+        })
+        .collect();
+    for (handle, result) in decoded_results {
+        match result {
+            Ok(pixels) => {
+                decoded.insert(handle, pixels);
+            }
+            Err(error) => warnings.push(format!(
+                "glTF export: an image could not be decoded: {error}"
+            )),
+        }
+    }
+    let mut source_outputs: HashMap<u64, Arc<[u8]>> = HashMap::new();
+    let mut encode_jobs: Vec<(u64, Arc<Rgba8>, String)> = Vec::new();
+    for &handle in &source_needed {
+        if let Some(bytes) = passthrough(&raw[&handle], image_format) {
+            source_outputs.insert(handle, bytes);
+        } else if let Some(pixels) = decoded.get(&handle) {
+            encode_jobs.push((handle, pixels.clone(), image_format.to_owned()));
+        }
+    }
+    let encoded_results: Vec<_> = encode_jobs
+        .into_par_iter()
+        .map(|(handle, pixels, format)| (handle, encode_rgba8(&pixels, &format)))
+        .collect();
+    for (handle, result) in encoded_results {
+        match result {
+            Ok(bytes) => {
+                source_outputs.insert(handle, bytes);
+            }
+            Err(error) => warnings.push(format!(
+                "glTF export: an image could not be encoded: {error}"
+            )),
+        }
+    }
+    for (index, pack) in packs.iter().enumerate() {
+        let _ = index;
+        if !pack
+            .channels
+            .iter()
+            .flatten()
+            .all(|(handle, _)| decoded.contains_key(handle))
+        {
+            warnings.push("glTF export: a packed texture source could not be decoded".into());
+        }
+    }
+    let pack_results: Vec<_> = packs
+        .iter()
+        .enumerate()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(index, key)| (index, pack_rgba8(key, &decoded)))
+        .collect();
+    let mut pack_outputs: Vec<Arc<[u8]>> = vec![Arc::from([]); packs.len()];
+    let mut pack_valid = vec![true; packs.len()];
+    for (index, result) in pack_results {
+        match result {
+            Ok(bytes) => pack_outputs[index] = bytes,
+            Err(error) => {
+                warnings.push(format!("glTF export: packed texture: {error}"));
+                pack_valid[index] = false;
+            }
+        }
+    }
+    let _ = pack_valid;
+    Ok((source_outputs, pack_outputs, roles))
+}
+
+fn to_material_notes(
+    plans: &[PlannedMaterial],
+    roles: &[PreparedRoles],
+    source_outputs: &HashMap<u64, Arc<[u8]>>,
+    pack_outputs: &[Arc<[u8]>],
+) -> MaterialNotes {
+    let resolve = |reference: OutRef| -> Option<Arc<[u8]>> {
+        match reference {
+            OutRef::Source(handle) => source_outputs.get(&handle).cloned(),
+            OutRef::Pack(index) => pack_outputs.get(index).cloned().filter(|bytes| !bytes.is_empty()),
+        }
+    };
+    let mut notes = MaterialNotes::new();
+    for (plan, role) in plans.iter().zip(roles) {
+        let base_color = role.base.as_ref().and_then(|(image, binding)| {
+            let bytes = source_outputs.get(&image.handle.old())?.clone();
+            Some(TextureNote {
+                bytes: Some(bytes),
+                tex_coord: binding.tex_coord,
+                transform: binding.transform.clone(),
+                scale: None,
+                strength: None,
+            })
+        });
+        let metallic_roughness = role
+            .metallic_roughness
+            .as_ref()
+            .and_then(|(reference, binding)| {
+                let bytes = resolve(*reference)?;
+                Some(TextureNote {
+                    bytes: Some(bytes),
+                    tex_coord: binding.tex_coord,
+                    transform: binding.transform.clone(),
+                    scale: None,
+                    strength: None,
+                })
+            });
+        let normal = role.normal.as_ref().and_then(|(reference, binding, scale)| {
+            let bytes = resolve(*reference)?;
+            Some(TextureNote {
+                bytes: Some(bytes),
+                tex_coord: binding.tex_coord,
+                transform: binding.transform.clone(),
+                scale: Some(*scale),
+                strength: None,
+            })
+        });
+        let occlusion = role.occlusion.as_ref().and_then(|(reference, binding)| {
+            let bytes = resolve(*reference)?;
+            Some(TextureNote {
+                bytes: Some(bytes),
+                tex_coord: binding.tex_coord,
+                transform: binding.transform.clone(),
+                scale: None,
+                strength: None,
+            })
+        });
+        let emissive = role.emissive.as_ref().and_then(|(reference, binding)| {
+            let bytes = resolve(*reference)?;
+            Some(TextureNote {
+                bytes: Some(bytes),
+                tex_coord: binding.tex_coord,
+                transform: binding.transform.clone(),
+                scale: None,
+                strength: None,
+            })
+        });
+        notes.insert(
+            plan.id,
             MaterialNote {
-                metallic_roughness: image(
-                    material.metallic_roughness_texture,
-                    "metallic-roughness",
-                ),
-                normal: image(material.normal_texture, "normal")
-                    .map(|bytes| (bytes, material.normal_scale)),
-                emissive: image(material.emissive_texture, "emission"),
-                name: material.name.clone(),
+                name: plan.name.clone(),
+                base_color,
+                metallic_roughness,
+                normal,
+                occlusion,
+                emissive,
+                base_color_factor: Some(plan.base_color_factor),
+                metallic_factor: Some(plan.metallic_factor),
+                roughness_factor: Some(plan.roughness_factor),
+                emissive_factor: plan.emissive_factor,
+                emissive_strength: plan.emissive_strength,
+                alpha_mode: plan.alpha_mode.clone(),
+                alpha_cutoff: plan.alpha_cutoff,
+                double_sided: Some(true),
+                extras: plan.extras.clone(),
             },
         );
     }
     notes
+}
+
+type PreparedImages = (HashMap<u64, Arc<[u8]>>, Vec<Arc<[u8]>>, Vec<PreparedRoles>);
+
+#[allow(clippy::too_many_arguments)]
+fn material_notes(
+    engine: &NativeEngine,
+    files: &dyn super::files::FileHost,
+    uv_names: &[String],
+    active_uv: usize,
+    export_extras: bool,
+    image_format: &str,
+    doc_path: &str,
+    warnings: &mut Vec<String>,
+) -> Result<MaterialNotes, CommandError> {
+    let mut plans = Vec::new();
+    for handle in engine.items(Kind::Material) {
+        if let Some(plan) = analyze_material(
+            engine,
+            handle,
+            uv_names,
+            active_uv,
+            export_extras,
+            warnings,
+        ) {
+            plans.push(plan);
+        }
+    }
+    let (source_outputs, pack_outputs, roles) =
+        prepare_images(engine, files, &mut plans, image_format, doc_path, warnings)?;
+    Ok(to_material_notes(
+        &plans,
+        &roles,
+        &source_outputs,
+        &pack_outputs,
+    ))
+}
+
+fn authored_corner_map(
+    authored: &ba_blend::mesh::Mesh,
+    mesh: &ba_scene_graph::Mesh,
+) -> Option<Vec<(usize, usize, usize)>> {
+    let offsets = &authored.face_offsets;
+    if offsets.len() < 2 {
+        return mesh.indices.is_empty().then(Vec::new);
+    }
+    if offsets.iter().any(|&value| value < 0) || offsets[0] != 0 {
+        return None;
+    }
+    let expected: usize = offsets
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]) as usize)
+        .map(|count| count.saturating_sub(2))
+        .sum();
+    if expected != mesh.indices.len() {
+        return None;
+    }
+    let faces = offsets.len() - 1;
+    let mut map = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut triangle = 0usize;
+    for face in 0..faces {
+        let start = offsets[face] as usize;
+        let end = offsets[face + 1] as usize;
+        let count = end.saturating_sub(start).saturating_sub(2);
+        for _ in 0..count {
+            let tri = *mesh.indices.get(triangle)?;
+            triangle += 1;
+            for vertex in tri {
+                let corner = (start..end)
+                    .find(|&corner| authored.corner_verts.get(corner).copied() == Some(vertex as i32))?;
+                map.push((corner, face, vertex as usize));
+            }
+        }
+    }
+    (triangle == mesh.indices.len()).then_some(map)
+}
+
+fn expand_floats(
+    data: &[f32],
+    width: usize,
+    domain: ba_blend::mesh::MeshDomain,
+    map: &[(usize, usize, usize)],
+) -> Option<Vec<f32>> {
+    let mut out = Vec::with_capacity(map.len() * width);
+    for &(corner, face, vertex) in map {
+        let element = match domain {
+            ba_blend::mesh::MeshDomain::Point => vertex,
+            ba_blend::mesh::MeshDomain::Face => face,
+            ba_blend::mesh::MeshDomain::Corner => corner,
+            _ => return None,
+        };
+        let start = element.checked_mul(width)?;
+        let slice = data.get(start..start + width)?;
+        out.extend(slice.iter().map(|value| if value.is_finite() { *value } else { 0.0 }));
+    }
+    Some(out)
+}
+
+fn expand_pairs<T: Copy + Default>(
+    data: &[T],
+    domain: ba_blend::mesh::MeshDomain,
+    map: &[(usize, usize, usize)],
+) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(map.len());
+    for &(corner, face, vertex) in map {
+        let element = match domain {
+            ba_blend::mesh::MeshDomain::Point => vertex,
+            ba_blend::mesh::MeshDomain::Face => face,
+            ba_blend::mesh::MeshDomain::Corner => corner,
+            _ => return None,
+        };
+        out.push(*data.get(element)?);
+    }
+    Some(out)
+}
+
+fn custom_attribute_name(name: &str) -> String {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with('_') || upper.starts_with("KHR_") {
+        upper
+    } else {
+        format!("_{upper}")
+    }
+}
+
+fn build_entity_notes(
+    engine: &NativeEngine,
+    scene: &ba_scene_graph::Scene,
+    name_of: &impl Fn(ba_scene_graph::H) -> String,
+    params: &GltfParams,
+    warnings: &mut Vec<String>,
+) -> Result<(EntityNotes, Vec<String>, usize), CommandError> {
+    let mut notes = EntityNotes::new();
+    let mut uv_names: Vec<String> = Vec::new();
+    let mut active_uv_name: Option<String> = None;
+    for entity in scene.entities.values() {
+        let name = name_of(entity.name);
+        if name.is_empty() {
+            continue;
+        }
+        let object = engine.find(Kind::Object, &name).ok();
+        let mut note = EntityNote::default();
+        let data_handle = object.and_then(|object| engine.ptr(object, "data").ok().flatten());
+        if params.extras {
+            if let Some(object) = object {
+                note.node_extras = collect_extras(engine, object);
+            }
+            if let Some(data) = data_handle {
+                let ty = engine.value(data).map(|value| value.ty().to_owned()).unwrap_or_default();
+                match ty.as_str() {
+                    "Camera" => note.camera_extras = collect_extras(engine, data),
+                    "Lamp" | "Light" => note.light_extras = collect_extras(engine, data),
+                    _ => {}
+                }
+            }
+        }
+        if entity.geometry != [0; 16]
+            && let Some(object) = object
+            && let Ok(authored) = engine.mesh_read(object)
+            && let Some(bsg_mesh) = scene.meshes.get(&entity.geometry)
+        {
+            let map = authored_corner_map(&authored, bsg_mesh);
+            for layer in &authored.uv_maps {
+                if !uv_names.contains(&layer.name) {
+                    uv_names.push(layer.name.clone());
+                }
+            }
+            if active_uv_name.is_none()
+                && let Some(data) = data_handle
+                && let Ok(value) = engine.value(data)
+            {
+                let active = value.string("active_uv_map_attribute").to_owned();
+                if !active.is_empty() {
+                    active_uv_name = Some(active);
+                }
+            }
+            let mut mesh_note = MeshNote::default();
+            if let Some(map) = &map {
+                if !authored.uv_maps.is_empty() {
+                    for layer in &authored.uv_maps {
+                        if layer.domain != ba_blend::mesh::MeshDomain::Corner
+                            || layer.values.len() != authored.corner_verts.len()
+                        {
+                            continue;
+                        }
+                        if let Some(values) = expand_pairs(&layer.values, layer.domain, map) {
+                            mesh_note.uv_layers.push(values);
+                        }
+                    }
+                } else if !authored.uvs.is_empty()
+                    && authored.uvs.len() == authored.corner_verts.len()
+                    && let Some(values) = expand_pairs(authored.uvs.as_ref(), ba_blend::mesh::MeshDomain::Corner, map)
+                {
+                    mesh_note.uv_layers.push(values);
+                }
+                let choose: Vec<usize> = match params.vertex_color.as_str() {
+                    "NONE" => Vec::new(),
+                    "ACTIVE" => {
+                        let mut chosen = None;
+                        if let Some(data) = data_handle
+                            && let Ok(value) = engine.value(data)
+                        {
+                            let active = value.string("active_color_attribute").to_owned();
+                            let default = value.string("default_color_attribute").to_owned();
+                            for candidate in [active, default] {
+                                if !candidate.is_empty()
+                                    && let Some(index) = authored
+                                        .colors
+                                        .iter()
+                                        .position(|layer| layer.name == candidate)
+                                {
+                                    chosen = Some(index);
+                                    break;
+                                }
+                            }
+                        }
+                        chosen.or_else(|| (!authored.colors.is_empty()).then_some(0)).into_iter().collect()
+                    }
+                    _ => (0..authored.colors.len()).collect(),
+                };
+                for index in choose {
+                    if let Some(layer) = authored.colors.get(index)
+                        && matches!(
+                            layer.domain,
+                            ba_blend::mesh::MeshDomain::Point
+                                | ba_blend::mesh::MeshDomain::Corner
+                                | ba_blend::mesh::MeshDomain::Face
+                        )
+                        && let Some(values) = expand_pairs(&layer.values, layer.domain, map)
+                    {
+                        mesh_note.colors.push(values);
+                    }
+                }
+                if params.attributes {
+                    let uv_set: HashSet<&str> = authored.uv_maps.iter().map(|layer| layer.name.as_str()).collect();
+                    let color_set: HashSet<&str> = authored.colors.iter().map(|layer| layer.name.as_str()).collect();
+                    let skip = |name: &str| {
+                        name.starts_with('.')
+                            || matches!(
+                                name,
+                                "position" | "sharp_face" | "sharp_edge" | "material_index"
+                            )
+                            || uv_set.contains(name)
+                            || color_set.contains(name)
+                    };
+                    if let Ok((generic, _)) = engine.document().generic_attributes(&authored) {
+                        for attr in generic {
+                            if skip(&attr.name) || attr.domain == ba_blend::mesh::MeshDomain::Edge {
+                                continue;
+                            }
+                            let (values, width) = match &attr.values {
+                                ba_blend::mesh::AttributeValues::Bool(values) => (
+                                    values.iter().map(|v| if *v { 1.0 } else { 0.0 }).collect::<Vec<f32>>(),
+                                    1,
+                                ),
+                                ba_blend::mesh::AttributeValues::Int(values) => (
+                                    values.iter().map(|v| *v as f32).collect::<Vec<f32>>(),
+                                    1,
+                                ),
+                                ba_blend::mesh::AttributeValues::Float(values) => (values.clone(), 1),
+                                ba_blend::mesh::AttributeValues::Vector(values) => (
+                                    values.iter().flat_map(|v| *v).collect::<Vec<f32>>(),
+                                    3,
+                                ),
+                            };
+                            let values = if attr.single && values.len() == width {
+                                let count = match attr.domain {
+                                    ba_blend::mesh::MeshDomain::Point => authored.positions.len(),
+                                    ba_blend::mesh::MeshDomain::Face => authored.face_count(),
+                                    ba_blend::mesh::MeshDomain::Corner => authored.corner_verts.len(),
+                                    _ => 0,
+                                };
+                                values.iter().copied().cycle().take(count * width).collect()
+                            } else {
+                                values
+                            };
+                            if let Some(expanded) = expand_floats(&values, width, attr.domain, map) {
+                                mesh_note.custom.push(CustomAttributeNote {
+                                    name: custom_attribute_name(&attr.name),
+                                    width,
+                                    values: expanded,
+                                });
+                            }
+                        }
+                    }
+                    for layer in &authored.float2_attributes {
+                        if skip(&layer.name)
+                            || matches!(layer.domain, ba_blend::mesh::MeshDomain::Edge | ba_blend::mesh::MeshDomain::Other)
+                        {
+                            continue;
+                        }
+                        let flat: Vec<f32> = layer.values.iter().flat_map(|uv| *uv).collect();
+                        if let Some(expanded) = expand_floats(&flat, 2, layer.domain, map) {
+                            mesh_note.custom.push(CustomAttributeNote {
+                                name: custom_attribute_name(&layer.name),
+                                width: 2,
+                                values: expanded,
+                            });
+                        }
+                    }
+                }
+                if params.extras
+                    && let Some(data) = data_handle
+                {
+                    mesh_note.extras = collect_extras(engine, data);
+                }
+            }
+            note.mesh = Some(mesh_note);
+        }
+        if note.node_extras.is_some()
+            || note.mesh.is_some()
+            || note.camera_extras.is_some()
+            || note.light_extras.is_some()
+        {
+            notes.insert(entity.id, note);
+        }
+    }
+    let _ = warnings;
+    let active_uv = active_uv_name
+        .as_deref()
+        .and_then(|name| uv_names.iter().position(|candidate| candidate == name))
+        .unwrap_or(0);
+    Ok((notes, uv_names, active_uv))
+}
+
+#[derive(Clone, Debug)]
+struct GltfParams {
+    y_up: bool,
+    cameras: bool,
+    lights: bool,
+    extras: bool,
+    attributes: bool,
+    vertex_color: String,
+    image_format: String,
+    tangents: bool,
+    texcoords: bool,
+    normals: bool,
+    materials: bool,
+    copyright: Option<String>,
+}
+
+fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
+    let vertex_color = text(params, "export_vertex_color")?
+        .unwrap_or("MATERIAL")
+        .to_ascii_uppercase();
+    if !matches!(
+        vertex_color.as_str(),
+        "NONE" | "ACTIVE" | "ALL" | "MATERIAL" | "NAME"
+    ) {
+        return Err(invalid(
+            format!("Invalid export_vertex_color '{vertex_color}'"),
+            "Use NONE, ACTIVE, ALL or MATERIAL.",
+        ));
+    }
+    let image_format = text(params, "export_image_format")?
+        .unwrap_or("AUTO")
+        .to_ascii_uppercase();
+    match image_format.as_str() {
+        "AUTO" | "JPEG" => {}
+        "KTX2" => {
+            return Err(unsupported(
+                "export_image_format 'KTX2' is not supported by the native glTF writer",
+                "Use AUTO or JPEG.",
+            ));
+        }
+        other => {
+            return Err(invalid(
+                format!("Unsupported export_image_format '{other}'"),
+                "Use AUTO or JPEG.",
+            ));
+        }
+    }
+    let materials = match params.get("export_materials") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => match value.to_ascii_uppercase().as_str() {
+            "NONE" => false,
+            "EXPORT" | "PLACEHOLDER" | "" => true,
+            other => {
+                return Err(invalid(
+                    format!("Invalid export_materials '{other}'"),
+                    "Use EXPORT, PLACEHOLDER or NONE.",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(invalid(
+                "export_materials must be a string or boolean",
+                "Use EXPORT, PLACEHOLDER or NONE.",
+            ));
+        }
+    };
+    let copyright = text(params, "export_copyright")?
+        .map(str::to_owned)
+        .filter(|value| !value.is_empty());
+    Ok(GltfParams {
+        y_up: flag(params, "export_yup", true)?,
+        cameras: flag(params, "export_cameras", true)?,
+        lights: flag(params, "export_lights", true)?,
+        extras: flag(params, "export_extras", false)?,
+        attributes: flag(params, "export_attributes", false)?,
+        vertex_color,
+        image_format,
+        tangents: flag(params, "export_tangents", false)?,
+        texcoords: flag(params, "export_texcoords", true)?,
+        normals: flag(params, "export_normals", true)?,
+        materials,
+        copyright,
+    })
 }
 
 fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
@@ -461,9 +2467,11 @@ fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
 /// file, `ba_core::glb`'s measurements and the names of the entities written.
 fn stage_glb(
     engine: &NativeEngine,
+    files: &dyn super::files::FileHost,
     wanted: Option<&HashSet<String>>,
     destination: &Path,
     warnings: &mut Vec<String>,
+    params: &GltfParams,
 ) -> Result<(tempfile::TempPath, Value, Vec<String>), CommandError> {
     let error = |e: anyhow::Error| failed(format!("glTF export failed: {e:#}"));
     let snapshot = engine.snapshot();
@@ -487,6 +2495,42 @@ fn stage_glb(
             .lights
             .retain(|_, light| kept.contains_key(&light.entity));
     }
+    // The evaluated frame carries a mesh's material slot table; a script that
+    // appends a material to the mesh data leaves the object's slot table alone,
+    // so keep the written mesh's slots in step with the authored datablocks.
+    let entity_ids: Vec<ba_scene_graph::Id> = scene.entities.keys().copied().collect();
+    for eid in entity_ids {
+        let (geom, ename) = {
+            let entity = &scene.entities[&eid];
+            (entity.geometry, name_of(entity.name))
+        };
+        if geom == [0; 16] || ename.is_empty() {
+            continue;
+        }
+        let Ok(object) = engine.find(Kind::Object, &ename) else {
+            continue;
+        };
+        let Ok(slots) = engine.material_slots(object) else {
+            continue;
+        };
+        if slots.is_empty() {
+            continue;
+        }
+        let Some(mesh) = scene.meshes.get_mut(&geom) else {
+            continue;
+        };
+        let existing = mesh.slots.clone();
+        let mut resolved = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.into_iter().enumerate() {
+            let fallback = existing.get(index).copied().unwrap_or([0; 16]);
+            let id = slot
+                .and_then(|material| engine.material_frame_id(material).ok().flatten())
+                .filter(|id| scene.materials.contains_key(id))
+                .unwrap_or(fallback);
+            resolved.push(id);
+        }
+        mesh.slots = resolved;
+    }
     // What the writer makes a node of: a triangle mesh, a camera or a light.
     let mut written = Vec::new();
     for entity in scene.entities.values() {
@@ -495,28 +2539,64 @@ fn stage_glb(
                 .meshes
                 .get(&entity.geometry)
                 .is_some_and(|mesh| !mesh.indices.is_empty());
-        let optic = scene.cameras.values().any(|c| c.entity == entity.id)
-            || scene.lights.values().any(|l| l.entity == entity.id);
+        let camera = params.cameras && scene.cameras.values().any(|c| c.entity == entity.id);
+        let light = params.lights && scene.lights.values().any(|l| l.entity == entity.id);
         let name = name_of(entity.name);
-        if (entity.visibility != 0 || entity.flags & 1 != 0) && (drawn || optic) && !name.is_empty()
+        if (entity.visibility != 0 || entity.flags & 1 != 0)
+            && (drawn || camera || light)
+            && !name.is_empty()
         {
             written.push(name);
         }
     }
-    for light in scene.lights.values() {
-        if light.kind == 4
-            && let Some(ent) = scene.entities.get(&light.entity)
-            && (ent.visibility != 0 || ent.flags & 1 != 0)
-        {
-            let lname = name_of(ent.name);
-            warnings.push(format!(
-                "light '{lname}': AREA lights have no KHR_lights_punctual equivalent; exported transform node only"
-            ));
+    if params.lights {
+        for light in scene.lights.values() {
+            if light.kind == 4
+                && let Some(ent) = scene.entities.get(&light.entity)
+                && (ent.visibility != 0 || ent.flags & 1 != 0)
+            {
+                let lname = name_of(ent.name);
+                warnings.push(format!(
+                    "light '{lname}': AREA lights have no KHR_lights_punctual equivalent; exported transform node only"
+                ));
+            }
         }
     }
+    let (entities, uv_names, active_uv) =
+        build_entity_notes(engine, &scene, &name_of, params, warnings)?;
+    let notes = if params.materials {
+        material_notes(
+            engine,
+            files,
+            &uv_names,
+            active_uv,
+            params.extras,
+            &params.image_format,
+            engine.file_path().as_str(),
+            warnings,
+        )?
+    } else {
+        MaterialNotes::new()
+    };
+    let scene_extras = params
+        .extras
+        .then(|| engine.active_scene().ok().and_then(|scene| collect_extras(engine, scene)))
+        .flatten();
+    let options = ExportOptions {
+        y_up: params.y_up,
+        cameras: params.cameras,
+        lights: params.lights,
+        extras: params.extras,
+        texcoords: params.texcoords,
+        normals: params.normals,
+        tangents: params.tangents,
+        materials: params.materials,
+        copyright: params.copyright.clone(),
+        scene_extras,
+    };
     let staged = stage_beside(destination)?;
-    let notes = material_notes(engine, warnings);
-    let report = ba_core::glb::export_noted(&scene, &staged, true, notes).map_err(error)?;
+    let report = ba_core::glb::export_with(&scene, &staged, true, notes, entities, options)
+        .map_err(error)?;
     Ok((staged, report, written))
 }
 
@@ -744,98 +2824,15 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 ));
             }
         }
-        // Confine external Image paths on exported materials through ctx.files, and materialize
-        // EXR / external textures as temporary PNG bytes on a private checkpoint so ba_core::glb
-        // embeds them and max_texture_edge resizes them without mutating the live document.
-        let mut temp_tex_cp = None;
-        let doc_path = ctx.engine.file_path();
-        for mat_h in ctx.engine.items(Kind::Material) {
-            let Some(tree_h) = ctx.engine.ptr(mat_h, "node_tree").ok().flatten() else {
-                continue;
-            };
-            let Ok(nodes) = ctx.engine.nodes(tree_h) else {
-                continue;
-            };
-            for node_h in nodes {
-                let Some(img_h) = ctx.engine.ptr(node_h, "image").ok().flatten() else {
-                    continue;
-                };
-                let packed = ctx.engine.image_packed_bytes(img_h).ok().flatten();
-                let is_ephemeral = ctx.engine.image_is_ephemeral_packed(img_h);
-                if let Some(bytes) = packed
-                    && !is_ephemeral
-                {
-                    if bytes.starts_with(b"v/1\x01")
-                        && let Ok(px) = ctx.engine.image_pixels(img_h)
-                        && let Ok(png) = px.encoded("PNG")
-                    {
-                        if temp_tex_cp.is_none() {
-                            temp_tex_cp = Some(ctx.engine.checkpoint());
-                        }
-                        let _ = ctx.engine.set_image_packed_bytes(img_h, &png);
-                    }
-                    continue;
-                }
-                if is_ephemeral
-                    && let Ok(px) = ctx.engine.image_pixels(img_h)
-                    && let Ok(png) = px.encoded("PNG")
-                {
-                    if temp_tex_cp.is_none() {
-                        temp_tex_cp = Some(ctx.engine.checkpoint());
-                    }
-                    let _ = ctx.engine.set_image_packed_bytes(img_h, &png);
-                    continue;
-                }
-                let raw_fp = ctx.engine.image_filepath(img_h).unwrap_or_default();
-                if !raw_fp.is_empty() {
-                    let lib_path = ctx
-                        .engine
-                        .value(img_h)
-                        .ok()
-                        .and_then(|v| v.follow("id.lib"))
-                        .map(|lib| {
-                            let fp = if lib.field("filepath").is_some()
-                                && !lib.string("filepath").is_empty()
-                            {
-                                lib.string("filepath")
-                            } else {
-                                lib.string("name")
-                            };
-                            fp.to_owned()
-                        });
-                    let base_blend = if let Some(ref lfp) = lib_path {
-                        let lexp = crate::expand_path(lfp, &doc_path).map_err(|e| {
-                            failed(format!("glTF export library '{lfp}': {}", e.message))
-                        })?;
-                        let lres = ctx.files.source(Path::new(&lexp)).map_err(|e| {
-                            failed(format!("glTF export library '{lfp}': {}", e.message))
-                        })?;
-                        lres.to_string_lossy().into_owned()
-                    } else {
-                        doc_path.clone()
-                    };
-                    let expanded = crate::expand_path(&raw_fp, &base_blend)
-                        .map_err(|e| failed(format!("glTF export texture '{raw_fp}': {}", e.message)))?;
-                    let resolved = ctx.files.source(Path::new(&expanded)).map_err(|e| {
-                        failed(format!("glTF export texture '{raw_fp}': {}", e.message))
-                    })?;
-                    let bytes = ctx.files.read(&resolved).map_err(|e| {
-                        failed(format!("glTF export texture '{raw_fp}': {}", e.message))
-                    })?;
-                    if let Some(embed) = embeddable(&bytes) {
-                        if temp_tex_cp.is_none() {
-                            temp_tex_cp = Some(ctx.engine.checkpoint());
-                        }
-                        let _ = ctx.engine.set_image_packed_bytes_for_export(img_h, &embed);
-                    }
-                }
-            }
-        }
-        let stage_res = stage_glb(ctx.engine, wanted.as_ref(), &path, &mut warnings);
-        if let Some(cp) = temp_tex_cp {
-            let _ = ctx.engine.restore(&cp);
-        }
-        let (staged, report, written) = stage_res?;
+        let gltf_params = parse_gltf_params(params)?;
+        let (staged, report, written) = stage_glb(
+            ctx.engine,
+            &*ctx.files,
+            wanted.as_ref(),
+            &path,
+            &mut warnings,
+            &gltf_params,
+        )?;
         objects = written;
         if qa {
             if report["triangles"].as_u64() == Some(0) {

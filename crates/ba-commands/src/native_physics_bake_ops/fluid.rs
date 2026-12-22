@@ -34,7 +34,8 @@ use ba_fluid_gpu::config::{
     BoundaryMask, DomainConfig, GasConfig, GasPreset, LiquidPreset, SolverMode,
 };
 use ba_fluid_gpu::emitter::{EmitterKeyframe, GasEmitter, LiquidEmitter};
-use ba_fluid_gpu::precipitation::RAIN_MANIFEST;
+use ba_fluid_gpu::gpu_context::GpuContext;
+use ba_fluid_gpu::precipitation::{RAIN_MANIFEST, RainConfig, RainSequence};
 use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
@@ -1918,23 +1919,203 @@ fn water_patch(
 
 /// Whether the request asks for the precipitation solver.
 fn rain_requested(map: &Map<String, Value>) -> bool {
-    let is_rain = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("rain"))
-    };
     map.contains_key("rain")
         || ["scenario", "scene"]
             .iter()
-            .any(|k| get(map, k).is_some_and(is_rain))
+            .any(|key| get(map, key).is_some_and(rain_is))
 }
 
-fn rain_unavailable() -> CommandError {
-    CommandError::new(
-        ErrorCode::InvalidState,
-        "GPU rain (gpu_fluid.rain, scenario: \"rain\" or a rain.json sequence) is not available on the native scene engine",
-    )
-    .with_hint("Bake or import a liquid, gas or coupled gpu_fluid sequence instead.")
+fn rain_is(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("rain"))
+}
+
+fn rain_check_empty(dir: &Path) -> Result<(), CommandError> {
+    let conflict = || {
+        validation(
+            format!("Rain cache directory '{}' is in use", dir.display()),
+            "Use a new or empty sequence_dir.",
+        )
+    };
+    match dir.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fluid_error(error.into())),
+        Ok(meta) if !meta.is_dir() => return Err(conflict()),
+        Ok(_) => {}
+    }
+    if std::fs::read_dir(dir)
+        .map_err(|error| fluid_error(error.into()))?
+        .next()
+        .is_some()
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+fn run_rain_bake(
+    ctx: &mut NativeContext<'_>,
+    objects: &[String],
+    first: u32,
+    last: u32,
+    map: &Map<String, Value>,
+    overwrite: bool,
+) -> Result<Value, CommandError> {
+    for (key, value) in map {
+        match key.as_str() {
+            "rain" | "playback" | "sequence_dir" | "output_object" | "overwrite" => {}
+            "scenario" | "scene"
+                if rain_is(value)
+                    && !(map.contains_key("scenario") && map.contains_key("scene")) => {}
+            _ => {
+                return Err(validation(
+                    format!("Invalid gpu_fluid.{key} for rain"),
+                    "Use scenario: \"rain\" and put the preset and physical settings inside rain: {...}.",
+                ));
+            }
+        }
+    }
+    if first == 0 {
+        return Err(validation("Rain starts at frame 1", "Use frame_start >= 1."));
+    }
+    let cfg = RainConfig::resolve(map.get("rain").unwrap_or(&json!({}))).map_err(fluid_error)?;
+    let base = output_name(map, "output_object")?;
+    let playback: Playback = option(map, "playback")?.unwrap_or(if first == last {
+        Playback::Last
+    } else {
+        Playback::Keyed
+    });
+    if playback != Playback::None {
+        playback::check_limits(&base, last)?;
+    }
+    let blend_file = ctx.engine.file_path();
+    let root = {
+        let paths = Paths {
+            blend_file: &blend_file,
+            host: Some(&*ctx.host),
+        };
+        directory(&paths, map, "sequence_dir", true).map_err(CommandError::from)?
+    }
+    .map(std::path::absolute)
+    .transpose()
+    .map_err(|error| fluid_error(error.into()))?;
+    let started = Instant::now();
+    if !overwrite
+        && let Some(dir) = &root
+        && dir.join(RAIN_MANIFEST).exists()
+    {
+        let seq = RainSequence::open(dir).map_err(fluid_error)?;
+        if seq.first != first || seq.last != last || seq.config != cfg {
+            return Err(validation(
+                "Rain cache does not match this solve",
+                "Choose a new sequence_dir.",
+            ));
+        }
+        for frame in first..=last {
+            if ctx.host.cancelled() {
+                return Err(fluid_error(FluidError::Cancelled));
+            }
+            seq.load(dir, frame).map_err(fluid_error)?;
+        }
+        let elapsed = round_ms(started.elapsed().as_secs_f64() * 1000.0);
+        return Ok(json!({
+            "count": 0, "baked": [],
+            "skipped": [{"object": base, "kind": "FLUID", "reason": "already_baked"}],
+            "errors": [], "frame_start": first, "frame_end": last, "frame_step": 1,
+            "total_frames": 0, "types": ["fluid"], "requested_objects": objects, "solver": "GPU",
+            "gpu_fluid": {
+                "mode": "rain", "output_object": base, "overwrite": false,
+                "manifest": dir.join(RAIN_MANIFEST), "sequence_dir": dir,
+                "layers": seq.summary(), "upload_ms": 0.0,
+            },
+            "elapsed_ms": elapsed,
+        }));
+    }
+    if !ctx.host.gpu_enabled() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "GPU fluid needs a GPU, and this session has none enabled",
+        )
+        .with_hint("Enable the GPU for this session, then run the bake again."));
+    }
+    let scratch = match &root {
+        Some(dir) => {
+            rain_check_empty(dir)?;
+            staging_parent(dir).and_then(tempfile::tempdir_in)
+        }
+        None => tempfile::tempdir(),
+    }
+    .map_err(|error| fluid_error(error.into()))?;
+    let slot = ctx.host.gpu_slot()?;
+    let device = if cfg.surface_drops.is_some() && playback != Playback::None {
+        Some(GpuContext::acquire().map_err(fluid_error)?)
+    } else {
+        None
+    };
+    let host = &*ctx.host;
+    let seq = RainSequence::bake(&cfg, first, last, scratch.path(), || host.cancelled())
+        .map_err(fluid_error)?;
+    if device.is_none() {
+        drop(slot);
+    }
+    let mut batch = MapBatch::default();
+    if let Some(dir) = &root {
+        rain_check_empty(dir)?;
+        batch
+            .stage_cache(scratch.path(), dir)
+            .map_err(|error| fluid_error(error.into()))?;
+    }
+    let out_dir = root.as_deref().unwrap_or(scratch.path());
+    let result = batch.publish(ctx, overwrite, |ctx| {
+        if ctx.host.cancelled() {
+            return Err(fluid_error(FluidError::Cancelled));
+        }
+        playback::publish_rain(
+            ctx,
+            out_dir,
+            &seq,
+            &base,
+            playback,
+            None,
+            device.clone(),
+        )
+    })?;
+    let elapsed = round_ms(started.elapsed().as_secs_f64() * 1000.0);
+    let frames = last - first + 1;
+    let layers = seq.summary();
+    let mesh = json!({
+        "frames": frames, "uploads": result.names.len(),
+        "vertices": result.vertices, "triangles": result.triangles,
+        "streaks": result.streaks, "overflow": false,
+        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
+        "drop_mesh_ms": result.drop_mesh_ms,
+    });
+    let details = json!({
+        "mode": "rain", "preset": cfg.preset, "rain": cfg, "fps": cfg.fps,
+        "drops": cfg.drops, "output_object": base,
+        "collection": (playback == Playback::Keyed).then_some(&base),
+        "playback": playback, "steps": frames, "stride": 1,
+        "sequence_dir": root,
+        "manifest": root.as_ref().map(|dir| dir.join(RAIN_MANIFEST)),
+        "layers": layers, "streaks": layers["rain"]["streaks"],
+        "upload_ms": result.upload_ms, "decode_ms": result.decode_ms,
+        "publish_ms": result.upload_ms + result.decode_ms,
+        "avg_frame_ms": elapsed / f64::from(frames),
+        "mesh": mesh,
+    });
+    let baked = json!([{
+        "object": base, "objects": result.names, "kind": "FLUID",
+        "frame_start": first, "frame_end": last, "frame_count": frames,
+        "elapsed_ms": elapsed,
+    }]);
+    Ok(json!({
+        "count": 1, "baked": baked, "skipped": [], "errors": [],
+        "frame_start": first, "frame_end": last, "frame_step": 1,
+        "total_frames": frames, "types": ["fluid"],
+        "requested_objects": objects, "solver": "GPU",
+        "gpu_fluid": details, "elapsed_ms": elapsed,
+    }))
 }
 
 fn config_errors(errors: Vec<String>) -> CommandError {
@@ -1990,7 +2171,11 @@ fn run_gpu_fluid_bake(
     if let Some(map) = gpu_fluid.as_object()
         && rain_requested(map)
     {
-        return Err(rain_unavailable());
+        let first = u32::try_from(frame_start)
+            .map_err(|_| validation("Rain starts at frame 1", "Use frame_start >= 1."))?;
+        let last = u32::try_from(frame_end)
+            .map_err(|_| validation("Rain frame range overflow", "Use a smaller frame_end."))?;
+        return run_rain_bake(ctx, objects, first, last, map, overwrite);
     }
 
     let blend_file = ctx.engine.file_path();
@@ -4633,7 +4818,7 @@ mod tests {
     }
 
     #[test]
-    fn bob_feedback_plan_parsing_and_validation() {
+    fn heightfield_feedback_plan_parsing_and_validation() {
         // 1. Dry sloped bed (local_depth_m: 0) + localized pool (pool.depth_m: 0.05).
         let bed: Vec<f32> = (0..64).map(|i| -0.03 * (i % 8) as f32).collect();
         let p = plan(json!({
@@ -5023,6 +5208,321 @@ mod tests {
         assert_eq!(session.engine.exact_save(), before);
     }
 
+
+
+    #[test]
+    fn shallow_water_solve_and_seek_carry_all_point_attributes() {
+        if !testing::gpu() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = NativeEngine::init_default(true).unwrap();
+        let mut state = crate::SessionState::new("fluid-dev89");
+        let mut config = ba_protocol::BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let handlers = crate::HandlerRegistry::new();
+        let mut run = |code: &str| -> Result<Value, CommandError> {
+            handlers
+                .dispatch(
+                    "script.run",
+                    &json!({"root": root.path(), "code": code}),
+                    &mut engine,
+                    &mut state,
+                    &mut config,
+                    &specs,
+                )
+                .map(|reply| reply["result"].clone())
+        };
+        let result = run(r#"
+            await ba.fluid.solve({
+                frames: 2, output_object: "Water", sequence_dir: "water-cache",
+                playback: "none", layers: ["shallow_water"],
+                shallow_water: {
+                    resolution: [24, 24], origin_xy: [-0.12, -0.12],
+                    size_xy: [0.24, 0.24], surface_z: 0.01, base_depth_m: 0.01,
+                    capillary: {
+                        rain: { rate_mm_hr: 200.0, drop_radius_m: 0.002,
+                            seed: 3, start_frame: 1, end_frame: 2 },
+                        drops: [{
+                            frame: 1, center: [0.0, 0.0], radius_m: 0.03,
+                            impulse_m_s: -1.5, volume_ml: 0.05
+                        }]
+                    }
+                }
+            });
+            const seek = ba.fluid.load_sequence_frame({
+                sequence_dir: "water-cache", frame: 2, layer: "shallow_water",
+                object: "Seek"
+            });
+            const mesh = D.objects.get("Seek").data;
+            const attr = (name) => {
+                const a = mesh.attributes.get(name);
+                if (!a) throw Error("missing attribute " + name);
+                return a.data;
+            };
+            const scalar = (name) => Math.max(...Array.from(attr(name), v => v.value));
+            const vector = (name) => Math.max(...Array.from(attr(name), v =>
+                Math.hypot(v.vector[0], v.vector[1], v.vector[2])));
+            return {
+                seek,
+                thickness: scalar("thickness"),
+                wet_mask: scalar("wet_mask"),
+                height: scalar("height"),
+                foam: scalar("foam"),
+                velocity: vector("velocity"),
+                custom_normal: vector("custom_normal")
+            };
+        "#).unwrap();
+        assert!(result["seek"]["vertices"].as_u64().unwrap() > 0, "{result}");
+        assert!(result["seek"]["triangles"].as_u64().unwrap() > 0, "{result}");
+        for (name, value) in [
+            ("thickness", &result["thickness"]),
+            ("wet_mask", &result["wet_mask"]),
+            ("height", &result["height"]),
+            ("foam", &result["foam"]),
+            ("velocity", &result["velocity"]),
+            ("custom_normal", &result["custom_normal"]),
+        ] {
+            let value = value.as_f64().unwrap_or_else(|| panic!("{name}: {result}"));
+            assert!(value.is_finite() && value > 0.0, "{name}: {value} in {result}");
+        }
+        for frame in [1u32, 2, 1] {
+            let result = run(&format!(r#"
+                const seek = ba.fluid.load_sequence_frame({{
+                    sequence_dir: "water-cache", frame: {frame},
+                    layer: "shallow_water", object: "Seek"
+                }});
+                const mesh = D.objects.get("Seek").data;
+                const names = ["thickness", "wet_mask", "height", "foam", "velocity", "custom_normal"];
+                for (const name of names) {{
+                    const a = mesh.attributes.get(name);
+                    if (!a || a.data.length !== mesh.vertices.length)
+                        throw Error("wrong attribute " + name);
+                }}
+                return seek;
+            "#)).unwrap();
+            assert!(result["vertices"].as_u64().unwrap() > 0, "{result}");
+        }
+    }
+
+
+    #[test]
+    fn spray_frames_seek_as_3d_droplets_with_attributes() {
+        if !testing::gpu() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        session
+            .run(
+                "fluid.solve",
+                json!({
+                    "preset": "water", "resolution": [40, 40, 40], "fps": 60,
+                    "domain_min": [-0.5, -0.5, 0.0],
+                    "domain_max": [0.5, 0.5, 1.0],
+                    "max_particles": 20000,
+                    "emitters": [{
+                        "shape": {"type": "sphere", "center": [0, 0, 0.28], "radius": 0.08},
+                        "initial_velocity": [0, 0, -12], "start_frame": 1
+                    }],
+                    "whitewater": {"air_shear": {"rate": 160, "weber": 40, "eject": 0.2}},
+                    "frames": 4, "sequence_dir": "spray", "playback": "none"
+                }),
+            )
+            .unwrap();
+        let take = synthetic::read(&root.path().join("spray"));
+        let frame = take
+            .spray
+            .iter()
+            .find(|frame| !frame.triangles.is_empty())
+            .expect("a solved spray frame");
+        assert_eq!(frame.triangles.len() % 8, 0);
+        let result = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "spray", "layer": "spray",
+                    "frame": frame.frame, "object": "Drops"}),
+            )
+            .unwrap();
+        assert_eq!(result["vertices"], frame.positions.len());
+        assert_eq!(result["triangles"], frame.triangles.len());
+        assert!(frame.positions.len() >= 6);
+        let attributes = result["attributes"].as_array().unwrap();
+        for name in ["velocity", "radius", "age", "lifetime", "kind", "slot"] {
+            assert!(attributes.iter().any(|attr| attr == name), "{name}: {result}");
+        }
+        let handle = session.engine.find(Kind::Object, "Drops").unwrap();
+        let carried = session.engine.mesh_attributes(handle).unwrap();
+        for name in ["velocity", "radius", "age", "lifetime", "kind", "slot"] {
+            let attribute = carried
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .unwrap_or_else(|| panic!("missing {name}: {carried:?}"));
+            assert_eq!(attribute.len, frame.positions.len());
+            assert_eq!(attribute.domain, "POINT");
+        }
+        synthetic::assert_geometry(&session.engine, "Drops", frame);
+        let slot = session.engine.material_slots(handle).unwrap()[0]
+            .expect("droplet material");
+        let name = session.engine.value(slot).unwrap().id_name().to_owned();
+        assert!(name.starts_with("BA drops p1 · "), "{name}");
+        let distance = |a: [f32; 3], b: [f32; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        let along = distance(frame.positions[0], frame.positions[1]);
+        let across = distance(frame.positions[2], frame.positions[3]);
+        assert!(along >= across, "{along} < {across}");
+        assert!(along > 2.0 * 0.001, "spray droplets keep a 3D radius: {along}");
+        // Seeking a different frame changes the topology and attributes together.
+        let other = take
+            .spray
+            .iter()
+            .find(|other| other.positions.len() != frame.positions.len())
+            .unwrap_or(frame);
+        let result = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({"sequence_dir": "spray", "layer": "spray",
+                    "frame": other.frame, "object": "Drops"}),
+            )
+            .unwrap();
+        assert_eq!(result["vertices"], other.positions.len());
+        let carried = session.engine.mesh_attributes(handle).unwrap();
+        for name in ["radius", "age", "lifetime", "kind", "slot"] {
+            let attribute = carried
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .unwrap();
+            assert_eq!(attribute.len, other.positions.len());
+        }
+    }
+
+    #[test]
+    fn rain_solve_writes_a_rain_cache_and_publishes_its_layers() {
+        if !testing::gpu() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::rooted(testing::factory(), root.path());
+        let before = session.engine.exact_save().to_vec();
+        let mut request = json!({
+            "scenario": "rain", "frames": 2, "frame_start": 1,
+            "output_object": "Rain", "sequence_dir": "rain-cache",
+            "rain": {
+                "preset": "steady_rain", "drops": 128, "fps": 24,
+                "rate_mm_hr": 10.0, "min_mm": 1.0, "max_mm": 2.0,
+                "wind": [0.0, 1.0], "gust": 0.0, "shear": 0.0,
+                "domain_min": [-2.0, -2.0, 0.0], "domain_max": [2.0, 2.0, 3.0],
+                "puddle": {
+                    "resolution": 32, "center": [0.0, 0.0], "radius": [0.7, 0.6],
+                    "preroll_frames": 1, "depth_mm": 5.0, "shape_noise": 0.1,
+                    "wet_rim_m": 0.05
+                },
+                "surface_drops": {
+                    "preset": "glass_rain", "origin": [-0.5, 0.5, 0.4],
+                    "width_m": 0.8, "height_m": 0.6, "count": 64, "sliding": 8,
+                    "min_mm": 0.5, "max_mm": 2.0, "subdivisions": 8,
+                    "preroll_frames": 1
+                }
+            }
+        });
+        let result = session.run("fluid.solve", request.clone()).unwrap();
+        assert_eq!(result["solver"], "GPU");
+        assert_eq!(result["gpu_fluid"]["mode"], "rain");
+        assert_eq!(result["gpu_fluid"]["playback"], "keyed");
+        assert_eq!(result["gpu_fluid"]["layers"]["rain"]["frames"], 2);
+        assert_eq!(result["gpu_fluid"]["layers"]["shallow_water"]["frames"], 2);
+        let objects = result["baked"][0]["objects"].as_array().unwrap();
+        assert!(objects.contains(&json!("Rain.shallow_water.0001")), "{objects:?}");
+        assert!(objects.contains(&json!("Rain.shallow_water.0002")), "{objects:?}");
+        let dir = root.path().join("rain-cache");
+        assert!(dir.join(RAIN_MANIFEST).is_file());
+        assert!(dir.join("rain_0001.bin").is_file());
+        assert!(dir.join("rain_0002.bin").is_file());
+        let sequence = RainSequence::open(&dir).unwrap();
+        assert_eq!((sequence.first, sequence.last), (1, 2));
+        sequence.load(&dir, 1).unwrap();
+        sequence.load(&dir, 2).unwrap();
+
+        // Overwrite off keeps the same cache and reports it skipped.
+        request["overwrite"] = json!(false);
+        let skipped = session.run("fluid.solve", request).unwrap();
+        assert_eq!(skipped["count"], 0);
+        assert_eq!(skipped["skipped"][0]["reason"], "already_baked");
+        assert_eq!(skipped["gpu_fluid"]["mode"], "rain");
+
+        // A native seek of the puddle carries every receiver attribute.
+        let seek = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({
+                    "sequence_dir": "rain-cache", "frame": 2,
+                    "layer": "shallow_water", "object": "Puddle"
+                }),
+            )
+            .unwrap();
+        assert_eq!(seek["layer"], "shallow_water");
+        assert!(seek["vertices"].as_u64().unwrap() > 0);
+        assert!(seek["triangles"].as_u64().unwrap() > 0);
+        assert_eq!(
+            seek["attributes"],
+            json!([
+                "custom_normal", "velocity", "height", "foam", "thickness",
+                "wet_mask", "rain_rim"
+            ])
+        );
+        let handle = session.engine.find(Kind::Object, "Puddle").unwrap();
+        let carried: Vec<String> = session
+            .engine
+            .mesh_attributes(handle)
+            .unwrap()
+            .into_iter()
+            .map(|attribute| attribute.name)
+            .collect();
+        for name in ["thickness", "wet_mask", "height", "foam", "rain_rim"] {
+            assert!(carried.iter().any(|found| found == name), "{name}: {carried:?}");
+        }
+        let drops = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({
+                    "sequence_dir": "rain-cache", "frame": 1,
+                    "layer": "surface_drops", "object": "Glass"
+                }),
+            )
+            .unwrap();
+        assert_eq!(drops["layer"], "surface_drops");
+        assert!(drops["triangles"].as_u64().unwrap() > 0);
+        assert_eq!(
+            drops["attributes"],
+            json!(["custom_normal", "rain_clear", "rain_path_m", "material_index"])
+        );
+        let handle = session.engine.find(Kind::Object, "Glass").unwrap();
+        let carried: Vec<String> = session
+            .engine
+            .mesh_attributes(handle)
+            .unwrap()
+            .into_iter()
+            .map(|attribute| attribute.name)
+            .collect();
+        for name in ["rain_clear", "rain_path_m", "material_index"] {
+            assert!(carried.iter().any(|found| found == name), "{name}: {carried:?}");
+        }
+        let slots = session.engine.material_slots(handle).unwrap();
+        assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 4);
+        // The cache imports as a keyed take too.
+        let imported = session
+            .run(
+                "fluid.import_sequence",
+                json!({"sequence_dir": "rain-cache", "output_object": "Imported"}),
+            )
+            .unwrap();
+        assert_eq!(imported["frame_start"], 1);
+        assert_eq!(imported["frame_end"], 2);
+        assert!(imported["uploads"].as_u64().unwrap() >= 2);
+        let _ = before;
+    }
+
     #[test]
     fn playback_publishes_the_cache_exactly() {
         if !testing::gpu() {
@@ -5197,15 +5697,36 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut session = Session::rooted(testing::factory(), root.path());
         let before = session.engine.exact_save().to_vec();
-        for (params, needle) in [
-            (json!({"scenario": "rain", "frames": 2}), "GPU rain"),
-            (json!({"rain": {}, "frames": 2}), "GPU rain"),
+        for (params, code, needle) in [
+            (
+                json!({"scenario": "rain", "frame_start": 0, "frames": 2}),
+                ErrorCode::ValidationError,
+                "Rain starts at frame 1",
+            ),
+            (
+                json!({"scenario": "rain", "frames": 2, "wat": 1}),
+                ErrorCode::ValidationError,
+                "Invalid gpu_fluid.wat for rain",
+            ),
+            (
+                json!({"rain": {}, "typo": 1, "frames": 2}),
+                ErrorCode::ValidationError,
+                "Invalid gpu_fluid.typ",
+            ),
         ] {
             let error = session.run("fluid.solve", params.clone()).unwrap_err();
-            assert_eq!(error.code, ErrorCode::InvalidState, "{params}: {error:?}");
+            assert_eq!(error.code, code, "{params}: {error:?}");
             assert!(error.message.contains(needle), "{params}: {error:?}");
             assert!(error.fix_hint.is_some(), "{params}");
         }
+        let error = session
+            .run(
+                "fluid.solve",
+                json!({"scenario": "rain", "rain": {"drops": 0}, "frames": 2}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.message.contains("drops"), "{error:?}");
         let mut host = NoGpu(super::super::DirectHost::rooted(root.path()));
         let mut ctx = NativeContext {
             engine: &mut session.engine,

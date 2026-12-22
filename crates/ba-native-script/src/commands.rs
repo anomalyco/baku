@@ -63,12 +63,14 @@ pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)
         "rotation_euler",
         "scale",
         "material",
+        "calc_uvs",
     ];
     keys.extend_from_slice(match cmd {
         "mesh.primitive_cube_add" | "mesh.primitive_plane_add" => &["size"][..],
         "mesh.primitive_uv_sphere_add" => &["radius", "segments", "ring_count", "rings"],
         "mesh.primitive_cylinder_add" => &["radius", "depth", "vertices", "segments"],
         "mesh.primitive_torus_add" => &[
+            "generate_uvs",
             "major_radius",
             "minor_radius",
             "major_segments",
@@ -118,6 +120,89 @@ pub(crate) fn primitive(cmd: &str, p: &Value) -> Result<(&'static str, Geometry)
         ),
     };
     Ok((name, boolean::primitive(&spec)?))
+}
+
+fn primitive_uvs(cmd: &str, p: &Value, g: &Geometry) -> Option<Vec<[f32; 2]>> {
+    match cmd {
+        "mesh.primitive_plane_add" => Some(
+            g.indices
+                .iter()
+                .flatten()
+                .map(|&index| match index {
+                    0 => [0.0, 0.0],
+                    1 => [1.0, 0.0],
+                    2 => [1.0, 1.0],
+                    _ => [0.0, 1.0],
+                })
+                .collect(),
+        ),
+        "mesh.primitive_uv_sphere_add" => Some(
+            g.indices
+                .iter()
+                .flatten()
+                .map(|&index| {
+                    let point = g.positions[index as usize];
+                    let length =
+                        (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+                    if length <= 1e-12 {
+                        return [0.5, 0.5];
+                    }
+                    let u = (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
+                    let v = (0.5
+                        + (point[2] / length).clamp(-1.0, 1.0).asin() / std::f32::consts::PI)
+                        .clamp(0.0, 1.0);
+                    [u, v]
+                })
+                .collect(),
+        ),
+        "mesh.primitive_cylinder_add" => {
+            let min_z = g
+                .positions
+                .iter()
+                .map(|p| p[2])
+                .fold(f32::INFINITY, f32::min);
+            let max_z = g
+                .positions
+                .iter()
+                .map(|p| p[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let span = (max_z - min_z).max(1e-12);
+            Some(
+                g.indices
+                    .iter()
+                    .flatten()
+                    .map(|&index| {
+                        let point = g.positions[index as usize];
+                        let u =
+                            (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
+                        [u, ((point[2] - min_z) / span).clamp(0.0, 1.0)]
+                    })
+                    .collect(),
+            )
+        }
+        "mesh.primitive_torus_add" => {
+            let major = p
+                .get("major_radius")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32;
+            Some(
+                g.indices
+                    .iter()
+                    .flatten()
+                    .map(|&index| {
+                        let point = g.positions[index as usize];
+                        let u = (point[1].atan2(point[0]) / std::f32::consts::TAU + 0.5)
+                            .clamp(0.0, 1.0);
+                        let radial = (point[0] * point[0] + point[1] * point[1]).sqrt() - major;
+                        let v = (radial.atan2(point[2]) / std::f32::consts::TAU + 0.5)
+                            .clamp(0.0, 1.0);
+                        [u, v]
+                    })
+                    .collect(),
+            )
+        }
+        _ => crate::primitives::primitive_uvs(cmd, p, g),
+    }
 }
 
 impl Document {
@@ -478,7 +563,19 @@ impl Draft {
             }
             _ => {
                 let (name, g) = primitive(cmd, p)?;
-                self.add(name, p, g)
+                let calc_uvs = p.get("calc_uvs").and_then(Value::as_bool) != Some(false)
+                    && p.get("generate_uvs").and_then(Value::as_bool) != Some(false);
+                let uvs = if calc_uvs {
+                    primitive_uvs(cmd, p, &g)
+                } else {
+                    None
+                };
+                let mut result = self.add(name, p, g)?;
+                if let Some(uvs) = uvs {
+                    result["uv_name"] = json!("UVMap");
+                    result["uvs"] = json!(uvs);
+                }
+                Ok(result)
             }
         }
     }

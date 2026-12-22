@@ -5,18 +5,83 @@ mod material;
 mod optics;
 mod stats;
 
-pub use material::{MaterialNote, MaterialNotes};
+pub use material::{MaterialNote, MaterialNotes, TextureNote, TextureTransform};
 
 use anyhow::{Context, Result, ensure};
 use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
 use glam::{DMat3, DVec3, Vec3};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Seek, Write},
     path::Path,
 };
+
+/// A user mesh attribute expanded to the BSG1 triangle corners.
+#[derive(Clone, Debug, Default)]
+pub struct CustomAttributeNote {
+    /// glTF attribute semantic (e.g. `_WEIGHT`).
+    pub name: String,
+    pub width: usize,
+    /// One value per element per corner: `3 * triangles * width` floats.
+    pub values: Vec<f32>,
+}
+
+/// What the authored document adds to one evaluated mesh.
+#[derive(Clone, Debug, Default)]
+pub struct MeshNote {
+    /// UV layers in authored `mesh.uv_maps` order, per BSG1 triangle corner.
+    pub uv_layers: Vec<Vec<[f32; 2]>>,
+    /// Linear RGBA vertex color layers, per BSG1 triangle corner.
+    pub colors: Vec<Vec<[f32; 4]>>,
+    pub custom: Vec<CustomAttributeNote>,
+    pub extras: Option<Value>,
+}
+
+/// Per-entity metadata from the authored document.
+#[derive(Clone, Debug, Default)]
+pub struct EntityNote {
+    pub node_extras: Option<Value>,
+    pub mesh: Option<MeshNote>,
+    pub camera_extras: Option<Value>,
+    pub light_extras: Option<Value>,
+}
+
+pub type EntityNotes = BTreeMap<Id, EntityNote>;
+
+/// Options for the glTF writer beyond geometry and material notes.
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    /// Default true: +Y up. False writes Blender's +Z up unconverted.
+    pub y_up: bool,
+    pub cameras: bool,
+    pub lights: bool,
+    pub extras: bool,
+    pub texcoords: bool,
+    pub normals: bool,
+    pub tangents: bool,
+    pub materials: bool,
+    pub copyright: Option<String>,
+    pub scene_extras: Option<Value>,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            y_up: true,
+            cameras: true,
+            lights: true,
+            extras: false,
+            texcoords: true,
+            normals: true,
+            tangents: false,
+            materials: true,
+            copyright: None,
+            scene_extras: None,
+        }
+    }
+}
 
 struct Document {
     bin: BufWriter<File>,
@@ -30,6 +95,9 @@ struct Document {
     image_ids: BTreeMap<ba_scene_graph::H, usize>,
     assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
     notes: MaterialNotes,
+    entities: EntityNotes,
+    options: ExportOptions,
+    extensions_used: BTreeSet<String>,
 }
 
 fn exportable(entity: &Entity) -> bool {
@@ -45,6 +113,86 @@ fn name(scene: &Scene, entity: &Entity) -> Result<Option<String>> {
         .bytes(entity.name)
         .context("missing entity name")?;
     crate::scene::decode_string(bytes, "entity name").map(Some)
+}
+
+/// Per-vertex tangent frame from the triangle geometry and one UV set.
+fn compute_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let mut tangents = vec![Vec3::ZERO; positions.len()];
+    let mut bitangents = vec![Vec3::ZERO; positions.len()];
+    for tri in indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| i as usize);
+        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
+            continue;
+        }
+        let p = [
+            Vec3::from_array(positions[a]),
+            Vec3::from_array(positions[b]),
+            Vec3::from_array(positions[c]),
+        ];
+        let uv = [
+            Vec3::new(uvs[a][0], uvs[a][1], 0.),
+            Vec3::new(uvs[b][0], uvs[b][1], 0.),
+            Vec3::new(uvs[c][0], uvs[c][1], 0.),
+        ];
+        let e1 = p[1] - p[0];
+        let e2 = p[2] - p[0];
+        let d1 = uv[1] - uv[0];
+        let d2 = uv[2] - uv[0];
+        let det = d1.x * d2.y - d1.y * d2.x;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let t = (e1 * d2.y - e2 * d1.y) * r;
+        let bt = (e2 * d1.x - e1 * d2.x) * r;
+        if t.is_finite() && bt.is_finite() {
+            tangents[a] += t;
+            tangents[b] += t;
+            tangents[c] += t;
+            bitangents[a] += bt;
+            bitangents[b] += bt;
+            bitangents[c] += bt;
+        }
+    }
+    let fallback = |n: Vec3| -> Vec3 {
+        let axis = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        n.cross(axis).try_normalize().unwrap_or(Vec3::X)
+    };
+    (0..positions.len())
+        .map(|i| {
+            let n = Vec3::from_array(normals[i]);
+            let n = if n.is_finite() && n.length_squared() > 1e-12 {
+                n.normalize()
+            } else {
+                Vec3::Y
+            };
+            let mut t = tangents[i];
+            if t.is_finite() && t.length_squared() > 1e-12 {
+                t -= n * n.dot(t);
+            }
+            let t = if t.is_finite() && t.length_squared() > 1e-12 {
+                t.normalize()
+            } else {
+                fallback(n)
+            };
+            let sign = {
+                let bt = bitangents[i];
+                if bt.is_finite() && bt.length_squared() > 1e-12
+                    && n.cross(t).dot(bt) < 0.0
+                {
+                    -1.0
+                } else {
+                    1.0
+                }
+            };
+            [t.x, t.y, t.z, sign]
+        })
+        .collect()
 }
 
 impl Document {
@@ -84,6 +232,41 @@ impl Document {
         if bounds {
             accessor["min"] = json!(&min[..]);
             accessor["max"] = json!(&max[..]);
+        }
+        self.accessors.push(accessor);
+        Ok(self.accessors.len() - 1)
+    }
+
+    fn attribute_dynamic(&mut self, values: &[f32], width: usize, bounds: bool) -> Result<usize> {
+        ensure!((1..=4).contains(&width), "invalid GLB attribute width");
+        ensure!(
+            values.len().is_multiple_of(width),
+            "invalid GLB attribute length"
+        );
+        let count = values.len() / width;
+        let view = self.view(values.len() * 4, Some(34962))?;
+        let mut min = vec![f32::INFINITY; width];
+        let mut max = vec![f32::NEG_INFINITY; width];
+        for vertex in values.chunks_exact(width) {
+            for (i, &v) in vertex.iter().enumerate() {
+                ensure!(v.is_finite(), "non-finite GLB attribute");
+                if bounds {
+                    min[i] = min[i].min(v);
+                    max[i] = max[i].max(v);
+                }
+                self.bin.write_all(&v.to_le_bytes())?;
+            }
+        }
+        let kind = match width {
+            1 => "SCALAR",
+            2 => "VEC2",
+            3 => "VEC3",
+            _ => "VEC4",
+        };
+        let mut accessor = json!({"bufferView":view,"componentType":5126,"count":count,"type":kind});
+        if bounds {
+            accessor["min"] = json!(min);
+            accessor["max"] = json!(max);
         }
         self.accessors.push(accessor);
         Ok(self.accessors.len() - 1)
@@ -135,6 +318,70 @@ impl Document {
             mesh.tri_material.is_empty() || mesh.tri_material.len() == triangles,
             "invalid triangle material count"
         );
+        let mesh_note = self.entities.get(&entity.id).and_then(|note| note.mesh.clone());
+        let uv_layers: Vec<Vec<[f32; 2]>> = if self.options.texcoords {
+            if let Some(note) = &mesh_note
+                && !note.uv_layers.is_empty()
+            {
+                note.uv_layers
+                    .iter()
+                    .filter(|layer| layer.len() == corners)
+                    .cloned()
+                    .collect()
+            } else if !mesh.uv.is_empty() {
+                vec![mesh.uv.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let colors: Vec<Vec<[f32; 4]>> = mesh_note
+            .as_ref()
+            .map(|note| {
+                note.colors
+                    .iter()
+                    .filter(|layer| layer.len() == corners)
+                    .map(|layer| {
+                        layer
+                            .iter()
+                            .map(|color| {
+                                color.map(|v| {
+                                    if v.is_finite() {
+                                        v.clamp(0., 1.)
+                                    } else {
+                                        0.
+                                    }
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        struct CustomLayer {
+            name: String,
+            width: usize,
+            values: Vec<f32>,
+        }
+        let custom_layers: Vec<CustomLayer> = mesh_note
+            .as_ref()
+            .map(|note| {
+                note.custom
+                    .iter()
+                    .filter(|attr| {
+                        (1..=4).contains(&attr.width)
+                            && attr.values.len() == corners.saturating_mul(attr.width)
+                            && !attr.name.is_empty()
+                    })
+                    .map(|attr| CustomLayer {
+                        name: attr.name.clone(),
+                        width: attr.width,
+                        values: attr.values.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut groups = BTreeMap::<u32, Vec<usize>>::new();
         for f in 0..triangles {
             let slot = mesh.tri_material.get(f).copied().unwrap_or_default();
@@ -148,42 +395,91 @@ impl Document {
         // Blender Z-up -> glTF Y-up is a proper rotation. Only the original
         // instance determinant can change winding when baking world matrices.
         let t = entity.transform.map(f64::from);
-        let col = |i: usize| DVec3::new(t[i], t[i + 8], -t[i + 4]);
+        let y_up = self.options.y_up;
+        let col = |i: usize| {
+            DVec3::new(
+                t[i],
+                if y_up { t[i + 8] } else { t[i + 4] },
+                if y_up { -t[i + 4] } else { t[i + 8] },
+            )
+        };
         let linear = DMat3::from_cols(col(0), col(1), col(2));
         let det = linear.determinant();
         ensure!(det.is_finite() && det != 0., "invalid GLB transform");
         let normal_matrix = linear.inverse().transpose();
         let order = if det < 0. { [0, 2, 1] } else { [0, 1, 2] };
+        let push_normals = self.options.normals && !mesh.normals.is_empty();
         let mut primitives = Vec::with_capacity(groups.len());
         let mut weld = stats::Weld::default();
         for (slot, faces) in groups {
+            let material_id = slots.get(slot as usize).copied();
+            let material_note = material_id.and_then(|id| self.notes.get(&id));
+            let has_normal_texture = material_note
+                .and_then(|note| note.normal.as_ref())
+                .is_some_and(|texture| texture.bytes.is_some());
+            let tangent_uv = material_note
+                .and_then(|note| note.normal.as_ref())
+                .map(|texture| texture.tex_coord as usize)
+                .filter(|&index| index < uv_layers.len())
+                .unwrap_or(0);
             let mut positions = Vec::new();
             let mut normals = Vec::new();
-            let mut uvs = Vec::new();
+            let mut uvs_out: Vec<Vec<[f32; 2]>> = (0..uv_layers.len())
+                .map(|_| Vec::new())
+                .collect();
+            let mut colors_out: Vec<Vec<[f32; 4]>> = (0..colors.len())
+                .map(|_| Vec::new())
+                .collect();
+            let mut custom_out: Vec<Vec<f32>> = custom_layers
+                .iter()
+                .map(|_| Vec::new())
+                .collect();
             let mut indices = Vec::with_capacity(faces.len() * 3);
             // A glTF vertex has one index across all attributes. Split only
-            // on UV seams and normal discontinuities, never weld distinct IDs.
-            let mut seen = HashMap::new();
+            // on attribute seams, never weld distinct IDs.
+            let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();
+            let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
             for face in faces {
                 for i in order {
                     let v = mesh.indices[face][i] as usize;
                     let c = 3 * face + i;
                     let p = mesh.positions.get(v).context("invalid triangle index")?;
                     let n = mesh.normals.get(if mesh.corner_normals { c } else { v });
-                    let uv = mesh.uv.get(c);
-                    let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
-                    let key = (
-                        v,
-                        n.copied().unwrap_or_default().map(bits),
-                        uv.copied().unwrap_or_default().map(bits),
-                    );
+                    let mut key = Vec::new();
+                    key.push(v as u32);
+                    if push_normals
+                        && let Some(n) = n
+                    {
+                        for value in n {
+                            key.push(bits(*value));
+                        }
+                    }
+                    for layer in &uv_layers {
+                        let uv = layer.get(c).copied().unwrap_or_default();
+                        key.push(bits(uv[0]));
+                        key.push(bits(1. - uv[1]));
+                    }
+                    for layer in &colors {
+                        let color = layer.get(c).copied().unwrap_or_default();
+                        for value in color {
+                            key.push(bits(value));
+                        }
+                    }
+                    for (attr, layer) in custom_layers.iter().zip(&custom_out) {
+                        let _ = layer;
+                        let start = c * attr.width;
+                        for value in &attr.values[start..start + attr.width] {
+                            key.push(bits(*value));
+                        }
+                    }
                     let index = match seen.entry(key) {
                         Entry::Occupied(e) => *e.get(),
                         Entry::Vacant(e) => {
                             let index = u32::try_from(positions.len())?;
                             let world = linear * DVec3::from_array(p.map(f64::from)) + col(3);
                             positions.push(world.as_vec3().to_array());
-                            if let Some(n) = n {
+                            if push_normals {
+                                let n = n.copied().unwrap_or_default();
                                 let n = normal_matrix * DVec3::from_array(n.map(f64::from));
                                 ensure!(n.is_finite(), "invalid normal");
                                 normals.push(
@@ -192,8 +488,16 @@ impl Document {
                                         .to_array(),
                                 );
                             }
-                            if let Some([u, v]) = uv {
-                                uvs.push([*u, 1. - v]);
+                            for (layer, out) in uv_layers.iter().zip(&mut uvs_out) {
+                                let [u, v] = layer.get(c).copied().unwrap_or_default();
+                                out.push([u, 1. - v]);
+                            }
+                            for (layer, out) in colors.iter().zip(&mut colors_out) {
+                                out.push(layer.get(c).copied().unwrap_or_default());
+                            }
+                            for (attr, out) in custom_layers.iter().zip(&mut custom_out) {
+                                let start = c * attr.width;
+                                out.extend_from_slice(&attr.values[start..start + attr.width]);
                             }
                             e.insert(index);
                             index
@@ -207,22 +511,53 @@ impl Document {
                 stats.primitive(&mut weld, &positions, &indices);
             }
             let mut attributes = json!({"POSITION":self.attribute(&positions,true)?});
-            if !normals.is_empty() {
+            if push_normals && !normals.is_empty() {
                 attributes["NORMAL"] = json!(self.attribute(&normals, false)?);
             }
-            if !uvs.is_empty() {
-                attributes["TEXCOORD_0"] = json!(self.attribute(&uvs, false)?);
+            for (index, layer) in uvs_out.iter().enumerate() {
+                if !layer.is_empty() {
+                    attributes[format!("TEXCOORD_{index}")] =
+                        json!(self.attribute(layer, false)?);
+                }
+            }
+            for (index, layer) in colors_out.iter().enumerate() {
+                if !layer.is_empty() {
+                    attributes[format!("COLOR_{index}")] =
+                        json!(self.attribute(layer, false)?);
+                }
+            }
+            for (attr, out) in custom_layers.iter().zip(&custom_out) {
+                if !out.is_empty() {
+                    attributes[&attr.name] =
+                        json!(self.attribute_dynamic(out, attr.width, false)?);
+                }
+            }
+            if (self.options.tangents || has_normal_texture)
+                && push_normals
+                && !normals.is_empty()
+                && !uvs_out.is_empty()
+                && let Some(uvs) = uvs_out.get(tangent_uv)
+                && uvs.len() == positions.len()
+            {
+                let tangents = compute_tangents(&positions, &normals, uvs, &indices);
+                attributes["TANGENT"] = json!(self.attribute(&tangents, false)?);
             }
             let mut prim = json!({"attributes":attributes,"indices":self.indices(&indices)?});
-            if let Some(&id) = slots.get(slot as usize) {
-                prim["material"] = json!(self.material(scene, id, !uvs.is_empty())?);
+            if self.options.materials
+                && let Some(id) = material_id
+            {
+                prim["material"] = json!(self.material(scene, id, !uvs_out.is_empty())?);
             }
             primitives.push(prim);
         }
         if let Some(stats) = &mut self.stats {
             stats.node(weld);
         }
-        Ok(json!({"primitives":primitives}))
+        let mut value = json!({"primitives":primitives});
+        if let Some(extras) = mesh_note.as_ref().and_then(|note| note.extras.as_ref()) {
+            value["extras"] = extras.clone();
+        }
+        Ok(value)
     }
 
     fn finish(mut self, mut root: Value, mut out: impl Write) -> Result<()> {
@@ -235,6 +570,18 @@ impl Document {
                     .map(|i| json!({"source":i}))
                     .collect(),
             );
+        }
+        let mut used = self.extensions_used.clone();
+        if let Some(list) = root["extensionsUsed"].as_array() {
+            for value in list {
+                if let Some(name) = value.as_str() {
+                    used.insert(name.to_owned());
+                }
+            }
+        }
+        if !used.is_empty() {
+            root["extensionsUsed"] =
+                json!(used.into_iter().collect::<Vec<String>>());
         }
         for (key, list) in [
             ("bufferViews", self.views),
@@ -282,7 +629,16 @@ impl Document {
 /// Atomically publish the current evaluated frame. A failed export never
 /// truncates an existing destination. No authoring document is required.
 pub fn write(scene: &Scene, path: &Path) -> Result<()> {
-    publish(scene, path, true, None, MaterialNotes::new()).map(drop)
+    publish(
+        scene,
+        path,
+        true,
+        None,
+        MaterialNotes::new(),
+        EntityNotes::new(),
+        ExportOptions::default(),
+    )
+    .map(drop)
 }
 
 /// Export with geometric QA for the native export.glb command.
@@ -297,7 +653,34 @@ pub fn export_noted(
     overwrite: bool,
     notes: MaterialNotes,
 ) -> Result<Value> {
-    publish(scene, path, overwrite, Some(stats::Stats::default()), notes)
+    export_with(
+        scene,
+        path,
+        overwrite,
+        notes,
+        EntityNotes::new(),
+        ExportOptions::default(),
+    )
+}
+
+/// [`export_noted`] with per-entity attributes, extras and export options.
+pub fn export_with(
+    scene: &Scene,
+    path: &Path,
+    overwrite: bool,
+    notes: MaterialNotes,
+    entities: EntityNotes,
+    options: ExportOptions,
+) -> Result<Value> {
+    publish(
+        scene,
+        path,
+        overwrite,
+        Some(stats::Stats::default()),
+        notes,
+        entities,
+        options,
+    )
 }
 
 fn publish(
@@ -306,6 +689,8 @@ fn publish(
     overwrite: bool,
     stats: Option<stats::Stats>,
     notes: MaterialNotes,
+    entities: EntityNotes,
+    options: ExportOptions,
 ) -> Result<Value> {
     let dir = path
         .parent()
@@ -324,8 +709,23 @@ fn publish(
         image_ids: BTreeMap::new(),
         assets: None,
         notes,
+        entities,
+        options,
+        extensions_used: BTreeSet::new(),
     };
-    let mut root = json!({"asset":{"version":"2.0","generator":"ba-core"},"scene":0,"scenes":[{}]});
+    let mut asset = json!({"version":"2.0","generator":"ba-core"});
+    if let Some(copyright) = doc
+        .options
+        .copyright
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        asset["copyright"] = json!(copyright);
+    }
+    let mut root = json!({"asset":asset,"scene":0,"scenes":[{}]});
+    if let Some(extras) = doc.options.scene_extras.clone() {
+        root["scenes"][0]["extras"] = extras;
+    }
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
     for entity in scene.entities.values() {
@@ -343,23 +743,38 @@ fn publish(
         if let Some(name) = name(scene, entity)? {
             node["name"] = json!(name);
         }
+        if let Some(note) = doc.entities.get(&entity.id)
+            && let Some(extras) = &note.node_extras
+        {
+            node["extras"] = extras.clone();
+        }
         meshes.push(doc.mesh(scene, entity, mesh)?);
         nodes.push(node);
     }
     if !meshes.is_empty() {
         root["meshes"] = Value::Array(meshes);
     }
-    if doc
-        .materials
-        .iter()
-        .any(|m| m["extensions"]["KHR_materials_emissive_strength"].is_object())
-    {
-        root["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
-    }
-    optics::append(scene, &mut root, &mut nodes)?;
+    optics::append_with(
+        scene,
+        &mut root,
+        &mut nodes,
+        &doc.options,
+        &doc.entities,
+    )?;
     if !nodes.is_empty() {
         root["scenes"][0]["nodes"] = json!((0..nodes.len()).collect::<Vec<_>>());
         root["nodes"] = Value::Array(nodes);
+    }
+    let mut used = doc.extensions_used.clone();
+    if let Some(list) = root["extensionsUsed"].as_array() {
+        for value in list {
+            if let Some(name) = value.as_str() {
+                used.insert(name.to_owned());
+            }
+        }
+    }
+    if !used.is_empty() {
+        root["extensionsUsed"] = json!(used.into_iter().collect::<Vec<String>>());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let stats = doc.stats.take();
@@ -372,7 +787,6 @@ fn publish(
     }
     Ok(stats.map_or(Value::Null, |s| s.report(path, len)))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

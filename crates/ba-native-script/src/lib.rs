@@ -9,6 +9,7 @@ mod edit;
 mod export;
 mod extra;
 mod fixed;
+mod fs_api;
 mod graph;
 mod images;
 mod imports;

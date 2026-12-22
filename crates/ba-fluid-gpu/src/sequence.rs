@@ -270,9 +270,23 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Loose vertices become instanced droplets at publication. Keep all
-    /// secondary kinds and attributes in cache order, even on dry frames.
-    fn droplets(points: &[crate::GpuWhitewater]) -> FluidResult<Self> {
+    /// Tessellate each spray droplet into a six-vertex, eight-triangle
+    /// velocity-aligned octahedron. Fast spray stretches along its direction
+    /// of travel so it reads as a streak in 3D, and every particle attribute
+    /// is replicated across the droplet's vertices.
+    pub fn droplets(points: &[crate::GpuWhitewater], fps: f32) -> FluidResult<Self> {
+        const VERTICES: usize = 6;
+        const FACES: [[u32; 3]; 8] = [
+            [0, 2, 4],
+            [0, 4, 3],
+            [0, 3, 5],
+            [0, 5, 2],
+            [1, 4, 2],
+            [1, 3, 4],
+            [1, 5, 3],
+            [1, 2, 5],
+        ];
+        let fps = if fps.is_finite() && fps > 0.0 { fps } else { 24.0 };
         let mut mesh = FluidMesh::default();
         let mut scalars = vec![
             ("radius", vec![]),
@@ -281,21 +295,44 @@ impl Surface {
             ("kind", vec![]),
             ("slot", vec![]),
         ];
+        mesh.positions.reserve(points.len() * VERTICES);
+        mesh.normals.reserve(points.len() * VERTICES);
+        mesh.velocities.reserve(points.len() * VERTICES);
+        mesh.indices.reserve(points.len() * FACES.len() * 3);
         for w in points {
             if w.meta[0] <= 0.0 || w.pos_life[3] <= 0.0 || w.pos_life[3] > w.meta[1] + 1e-5 {
                 return Err(invalid("invalid spray radius or lifetime"));
             }
             let [x, y, z, life] = w.pos_life;
             let [vx, vy, vz, kind] = w.vel_kind;
-            mesh.positions.push([x, y, z]);
-            mesh.velocities.push([vx, vy, vz]);
-            mesh.normals.push([0.0, 0.0, 1.0]);
-            for ((_, column), v) in
-                scalars
-                    .iter_mut()
-                    .zip([w.meta[0], w.meta[1] - life, w.meta[1], kind, w.meta[3]])
-            {
-                column.push(v);
+            let radius = w.meta[0];
+            let velocity = glam::Vec3::new(vx, vy, vz);
+            let speed = velocity.length();
+            let direction = velocity.try_normalize().unwrap_or(glam::Vec3::Z);
+            let half_length = (radius + 0.5 * speed / fps).min(radius * 12.0);
+            let helper = if direction.z.abs() < 0.9 {
+                glam::Vec3::Z
+            } else {
+                glam::Vec3::X
+            };
+            let across = direction.cross(helper).normalize();
+            let side = direction.cross(across);
+            let center = glam::Vec3::new(x, y, z);
+            let axes = [direction, -direction, across, -across, side, -side];
+            let lengths = [half_length, half_length, radius, radius, radius, radius];
+            let base = mesh.positions.len() as u32;
+            for (axis, length) in axes.iter().zip(lengths) {
+                mesh.positions
+                    .push((center + *axis * length).to_array());
+                mesh.normals.push(axis.to_array());
+                mesh.velocities.push([vx, vy, vz]);
+            }
+            for face in FACES {
+                mesh.indices.extend(face.map(|corner| base + corner));
+            }
+            let values = [w.meta[0], w.meta[1] - life, w.meta[1], kind, w.meta[3]];
+            for ((_, column), value) in scalars.iter_mut().zip(values) {
+                column.extend([value; VERTICES]);
             }
         }
         Ok(Self { mesh, scalars })
@@ -348,7 +385,14 @@ impl Layer {
                 "receiver",
             ],
             Self::ThinFilm => &["custom_normal", "velocity", "thickness", "wet_mask"],
-            Self::ShallowWater => &["custom_normal", "velocity", "height", "foam"],
+            Self::ShallowWater => &[
+                "custom_normal",
+                "velocity",
+                "height",
+                "thickness",
+                "wet_mask",
+                "foam",
+            ],
             Self::Vdb => &[],
         }
     }
@@ -790,12 +834,20 @@ impl Sequence {
                 )
             }
             Layer::Spray => {
-                let (points, fields) = if self.drop_track(layer) {
+                let (points, mut fields) = if self.drop_track(layer) {
                     session.optical_drops()?
                 } else {
                     (session.read_whitewater()?, vec![])
                 };
-                let mut surface = Surface::droplets(&points)?;
+                let mut surface = Surface::droplets(&points, self.fps)?;
+                for (_, values) in &mut fields {
+                    if values.len() == points.len() {
+                        *values = values
+                            .iter()
+                            .flat_map(|&value| [value; 6])
+                            .collect::<Vec<_>>();
+                    }
+                }
                 surface.scalars.extend(fields);
                 let bytes = if dir.is_some() {
                     export::write_bfluid_bytes(&BfluidFrame {
@@ -983,11 +1035,62 @@ impl Sequence {
             Layer::ThinFilm => self.thin_film.as_ref().unwrap().surface(cells, 1e-6, 1.0),
             Layer::ShallowWater => {
                 let water = self.shallow_water.as_ref().unwrap();
-                if self.version < 9 && tag == u32::from_le_bytes(*b"SW01") {
+                let legacy = self.version < 9 && tag == u32::from_le_bytes(*b"SW01");
+                let staggered = tag == u32::from_le_bytes(*b"SC01");
+                let mut surface = if !legacy
+                    && water.capillary.is_none()
+                    && cells.iter().any(|s| s[0] <= 1e-7)
+                {
+                    // A dry, non-capillary shore needs cut-cell contouring and
+                    // the film's smooth thickness/wetness channels. Build that
+                    // same surface here so the auxiliary scalars it produces
+                    // are retained instead of truncating to height and foam.
+                    let patch = ThinFilmConfig {
+                        origin: [
+                            water.origin_xy[0],
+                            water.origin_xy[1],
+                            water.surface_z - water.base_depth_m,
+                        ],
+                        tangent_u: [1., 0., 0.],
+                        tangent_v: [0., 1., 0.],
+                        width_m: water.size_xy[0],
+                        height_m: water.size_xy[1],
+                        resolution: water.resolution,
+                        ..Default::default()
+                    };
+                    let mut expanded = cells.to_vec();
+                    expanded.extend(cells.iter().enumerate().map(|(i, _)| {
+                        [0., 0., 0., water.bed.get(i).copied().unwrap_or(0.)]
+                    }));
+                    let mut surface = crate::capillary::surface(
+                        &patch,
+                        &expanded,
+                        1e-7,
+                        1.,
+                        Some((water.base_depth_m, staggered)),
+                    );
+                    surface
+                        .scalars
+                        .retain(|(name, _)| !matches!(*name, "capillary" | "bed"));
+                    surface
+                } else if legacy {
                     water.regular_grid(cells)
                 } else {
-                    water.decode_surface(cells, tag == u32::from_le_bytes(*b"SC01"))
+                    water.decode_surface(cells, staggered)
+                };
+                if !surface.scalars.iter().any(|(name, _)| *name == "thickness")
+                    && surface.mesh.vertex_count() == cells.len()
+                {
+                    let thickness: Vec<f32> =
+                        cells.iter().map(|cell| cell[0].max(0.0)).collect();
+                    let wet: Vec<f32> = cells
+                        .iter()
+                        .map(|cell| (cell[0] * 3500.).clamp(0.0, 1.0))
+                        .collect();
+                    surface.scalars.push(("thickness", thickness));
+                    surface.scalars.push(("wet_mask", wet));
                 }
+                surface
             }
             _ => unreachable!(),
         };
@@ -1117,7 +1220,10 @@ impl Sequence {
             for sample in samples {
                 let data = Self::checked_bytes(root, layer, sample)?;
                 if let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)? {
-                    let n = if self.drop_track(layer) && self.output.no_mesh {
+                    let n = if self.drop_track(layer)
+                        && self.output.no_mesh
+                        && layer == Layer::Liquid
+                    {
                         export::read_bfluid_bytes(&data)?.whitewater.len()
                     } else {
                         sample.vertices
@@ -1176,15 +1282,25 @@ impl Sequence {
                 return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
             }
             if layer == Layer::Spray {
-                let mut drops = Surface::droplets(&cache.whitewater)?;
+                let mut drops = Surface::droplets(&cache.whitewater, self.fps)?;
                 if self.drop_track(source)
                     && let Some(data) = self.checked_scalar_bytes(dir, source, sample)?
                 {
-                    drops.scalars.extend(decode_scalars(
-                        &data,
-                        sample.frame,
-                        cache.whitewater.len(),
-                    )?);
+                    // An embedded v1 take stores one scalar row per
+                    // whitewater point; the explicit spray track stores one
+                    // row per tessellated droplet vertex.
+                    let count = if embedded {
+                        cache.whitewater.len()
+                    } else {
+                        drops.mesh.vertex_count()
+                    };
+                    let mut scalars = decode_scalars(&data, sample.frame, count)?;
+                    if embedded {
+                        for (_, values) in &mut scalars {
+                            *values = values.iter().flat_map(|&value| [value; 6]).collect();
+                        }
+                    }
+                    drops.scalars.extend(scalars);
                 }
                 drops
             } else if self.output.no_mesh {
@@ -1399,10 +1515,11 @@ pub fn write_test_take(dir: &Path) -> FluidResult<()> {
             }],
             ..Default::default()
         };
-        let mut drops = Surface::droplets(&spray.whitewater)?;
+        let mut drops = Surface::droplets(&spray.whitewater, seq.fps)?;
+        let spray_vertices = drops.mesh.vertex_count();
         drops
             .scalars
-            .extend(DROP_FIELDS.map(|name| (name, vec![0.02])));
+            .extend(DROP_FIELDS.map(|name| (name, vec![0.02; spray_vertices])));
         seq.record(
             dir,
             Layer::Spray,
