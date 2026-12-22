@@ -11,6 +11,18 @@ use std::{borrow::Cow, net::IpAddr, time::Duration};
 
 pub use crate::wire::ALPN;
 
+/// Per-stream QUIC receive window (6 MiB > `MAX_BULK_LEAF` + header), preventing
+/// mid-leaf `MAX_STREAM_DATA` flow-control stalls on 350-500 ms RTT links while
+/// bounding unconsumed single-stream writes below 8 MiB.
+pub const STREAM_RECEIVE_WINDOW_BYTES: u32 = 6 << 20;
+
+/// Per-connection QUIC send/receive BDP window (64 MiB), sustaining >160 MB/s
+/// across concurrent bulk streams even at 400 ms RTT.
+pub const CONNECTION_WINDOW_BYTES: u32 = 64 << 20;
+
+/// Maximum concurrent unidirectional bulk streams per QUIC connection.
+pub const MAX_UNI_STREAMS: u32 = 32;
+
 #[cfg(feature = "test-hooks")]
 static BLOCKED_LINKS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::BTreeSet<(iroh::EndpointId, iroh::EndpointId)>>,
@@ -127,10 +139,10 @@ impl Network {
                     // existing control, interactive and output budget and churn
                     // overlap. Per-class and per-peer admission stays unchanged.
                     .max_concurrent_bidi_streams((crate::channels::MAX_BIDI_STREAMS as u32).into())
-                    .max_concurrent_uni_streams(8u32.into())
-                    .stream_receive_window((2u32 << 20u32).into())
-                    .receive_window((16u32 << 20u32).into())
-                    .send_window(16 << 20)
+                    .max_concurrent_uni_streams(MAX_UNI_STREAMS.into())
+                    .stream_receive_window(STREAM_RECEIVE_WINDOW_BYTES.into())
+                    .receive_window(CONNECTION_WINDOW_BYTES.into())
+                    .send_window(u64::from(CONNECTION_WINDOW_BYTES))
                     .datagram_receive_buffer_size(None)
                     .build(),
             )
@@ -349,5 +361,18 @@ mod tests {
             ALPN
         );
         Ok(())
+    }
+    #[test]
+    fn quic_bdp_windows_cover_multi_chunk_high_rtt_links() {
+        const {
+            assert!(
+                STREAM_RECEIVE_WINDOW_BYTES
+                    >= crate::wire::MAX_BULK_LEAF + crate::wire::MAX_BULK_HEADER as u32
+            );
+            assert!(STREAM_RECEIVE_WINDOW_BYTES < (8 << 20));
+            assert!(CONNECTION_WINDOW_BYTES >= 4 * STREAM_RECEIVE_WINDOW_BYTES);
+            assert!(CONNECTION_WINDOW_BYTES >= 64 << 20);
+            assert!(MAX_UNI_STREAMS >= crate::transfer::INPUT_WINDOW as u32);
+        }
     }
 }

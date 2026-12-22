@@ -424,9 +424,17 @@ fn invite(
     Ok(Reply::Invitation { id, token })
 }
 
-fn permit(home: &Home, root: &Path, session: &str, invites: &[String]) -> Result<Reply> {
+fn permit(
+    home: &Home,
+    root: &Path,
+    session: &str,
+    invites: &[String],
+    skip_home: bool,
+) -> Result<Reply> {
     let document = farm::generation(root, session)?.context("missing document generation")?;
-    Ok(Reply::Permit(home.permit(session, document, invites)?))
+    Ok(Reply::Permit(home.permit_with_options(
+        session, document, invites, skip_home,
+    )?))
 }
 
 fn document_check(root: PathBuf) -> impl Fn(&str, ba_farm::Id) -> bool {
@@ -660,9 +668,11 @@ impl Broker {
                             Ok(Reply::Rejected)
                         }
                     }
-                    Admin::Permit { session, invites } => {
-                        permit(&home, &self.root, session, invites)
-                    }
+                    Admin::Permit {
+                        session,
+                        invites,
+                        skip_home,
+                    } => permit(&home, &self.root, session, invites, *skip_home),
                     Admin::Host { session, worker } => server
                         .address()
                         .and_then(|addr| host(&home, &self.root, addr, session, worker)),
@@ -1297,7 +1307,7 @@ fn pending_cloud_invites_end_on_document_rotation_revoke_or_restart() -> Result<
     };
     let first = issue()?;
     assert_eq!(home.invite_state(&first), "pending");
-    assert!(permit(&home, root, "shot", std::slice::from_ref(&first)).is_err());
+    assert!(permit(&home, root, "shot", std::slice::from_ref(&first), false).is_err());
     farm::rotate(root, "shot")?;
     let second = issue()?;
     home.expire_invites();

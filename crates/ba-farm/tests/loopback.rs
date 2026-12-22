@@ -1354,6 +1354,121 @@ async fn cold_stripes(n: usize, corrupt: bool, large: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_late_join_pod2_pulls_from_pod1_with_single_home_upload() -> Result<()> {
+    for post_stage in [true, false] {
+        let rig = Rig::new().await?;
+        let mut routers = Vec::new();
+        let mut clients = Vec::new();
+
+        let mut data = scene();
+        for i in 0u8..32 {
+            data.extend(std::iter::repeat_n(
+                i.wrapping_mul(7).wrapping_add(3),
+                32 << 10,
+            ));
+        }
+        let manifest = ba_farm::manifest::Manifest::from_bytes(&data, spec().recipe)?;
+        assert!(manifest.chunks.len() >= 8, "expected multi-chunk manifest");
+        let descriptor_len = manifest.encode()?.len() as u64;
+
+        let (w1, lane1, t1) = rig.prepare("async-pod-1", CPU).await?;
+        if post_stage {
+            lane1.hold.store(true, SeqCst);
+        } else {
+            w1.hold_next_input();
+        }
+        routers.push(w1.seed_router().spawn());
+        let s1 = w1.connect(Some(&t1.encode())).await?;
+        let p1 = w1.clone();
+        let task1 = tokio::spawn(async move { p1.serve(s1).await });
+        clients.push(Client {
+            worker: w1,
+            lane: lane1,
+            task: task1,
+        });
+        wait(|| {
+            rig.home.snapshot()["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] != "home" && p["state"] == "idle")
+        })
+        .await?;
+
+        let run = rig
+            .home
+            .start(spec(), GENERATION, data)?
+            .context("start run with pod 1")?;
+
+        if post_stage {
+            wait(|| clients[0].lane.active.load(SeqCst) == 1).await?;
+            assert_eq!(
+                clients[0].worker.snapshot()["workers"][0]["input_bytes_sent"],
+                manifest.len + descriptor_len,
+                "pod 1 must finish solo staging before pod 2 boots"
+            );
+        } else {
+            wait(|| clients[0].worker.snapshot()["workers"][0]["state"] == "staging").await?;
+        }
+
+        let (w2, lane2, t2) = rig.prepare("async-pod-2", CPU).await?;
+        routers.push(w2.seed_router().spawn());
+        let s2 = w2.connect(Some(&t2.encode())).await?;
+        let p2 = w2.clone();
+        let task2 = tokio::spawn(async move { p2.serve(s2).await });
+        clients.push(Client {
+            worker: w2,
+            lane: lane2,
+            task: task2,
+        });
+
+        timeout(WAIT, async {
+            while clients[1].worker.snapshot()["workers"][0]["peer_bytes_transferred"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0
+            {
+                ensure!(
+                    clients.iter().all(|c| !c.task.is_finished()),
+                    "worker disconnected during late-join P2P stage"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        clients[0].lane.hold.store(false, SeqCst);
+        finish(run).await?;
+
+        let job = &rig.home.snapshot()["jobs"][0];
+        let peer_bytes = job["peer_bytes_transferred"].as_u64().unwrap();
+        let home_bytes = job["home_bytes_sent"].as_u64().unwrap();
+        assert!(peer_bytes > 0, "expected positive P2P peer_bytes: {job}");
+        assert_eq!(
+            peer_bytes, manifest.len,
+            "post_stage={post_stage}: Pod 2 must pull 100% of scene chunks from Pod 1: {job}"
+        );
+        assert_eq!(
+            home_bytes,
+            manifest.len + 2 * descriptor_len,
+            "post_stage={post_stage}: Home must upload scene payload only 1x instead of 2x: {job}"
+        );
+        assert_eq!(job["retries"], 0);
+
+        for client in clients {
+            client.stop().await?;
+        }
+        for router in routers {
+            router.shutdown().await?;
+        }
+        rig.server.shutdown().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_telemetry_tracks_verified_fanout_and_frame_ownership() -> Result<()> {
     let rig = Rig::new().await?;

@@ -88,7 +88,7 @@ fn invite(g: &Globals, session: &str, lifetime: u64) -> Result<Invite> {
     Ok(ticket)
 }
 
-pub(super) fn permit(g: &Globals, ids: &str, manual: bool) -> Result<String> {
+pub(super) fn permit(g: &Globals, ids: &str, manual: bool, cloud_only: bool) -> Result<String> {
     ensure!(
         ids.len() <= ba_protocol::farm::MAX_PEERS * 33 && ids.split(',').all(hex_id),
         "expected public invite ID(s)"
@@ -98,7 +98,12 @@ pub(super) fn permit(g: &Globals, ids: &str, manual: bool) -> Result<String> {
         // gap between the last receipt and Ready the grant is still busy.
         await_ready(g, ids.split(','))?;
     }
-    let id = admin(g, &["permit", &g.session_name(), ids])?;
+    let session = g.session_name();
+    let id = if cloud_only {
+        admin(g, &["permit", &session, ids, "--cloud-only"])?
+    } else {
+        admin(g, &["permit", &session, ids])?
+    };
     ensure!(hex_id(&id), "invalid operation permit");
     Ok(id)
 }
@@ -196,22 +201,89 @@ fn preflight(s: &Selection, session: &str, c: &Config, store: &Store) -> Result<
     Ok((plan, count))
 }
 
-pub(super) fn preset_is_gpu(g: &Globals, s: &Selection) -> Result<bool> {
-    let (c, _store) = registry::open(g, &s.provider, false)?;
-    let preset = c
+fn configured_cloud_region() -> Option<String> {
+    if let Ok(env_region) = std::env::var("BAKU_CLOUD_REGION") {
+        let trimmed = env_region.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for path in [
+        ba_protocol::BaConfig::config_path(),
+        platform::config_dir().join("farm-policy.json"),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(region) = val
+                .pointer("/cloud/region")
+                .or_else(|| val.get("cloud_region"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(region.to_owned());
+        }
+    }
+    None
+}
+
+fn effective_preset(c: &Config, s: &Selection) -> Result<super::Preset> {
+    let mut preset = c
         .presets
         .get(&s.preset)
+        .cloned()
         .context("unknown provider preset")?;
+    if let Some(region) = s.region.clone().or_else(configured_cloud_region) {
+        if c.adapter.supports_region_override() {
+            preset.region = region;
+        } else if s.region.is_some() {
+            bail!("provider does not support --cloud-region placement overrides");
+        }
+    }
+    if let Some(id) = &s.volume_id {
+        preset.volume_id = id.clone();
+    }
+    if let Some(mount) = &s.volume_mount {
+        preset.volume_mount = mount.clone();
+    }
+    c.adapter.check_preset(&preset, &c.namespace)?;
+    Ok(preset)
+}
+
+pub(super) fn preset_is_gpu(g: &Globals, s: &Selection) -> Result<bool> {
+    let (c, _store) = registry::open(g, &s.provider, false)?;
+    let preset = effective_preset(&c, s)?;
     Ok(preset.vram_gb > 0)
+}
+
+pub(super) fn new_instance_plan(g: &Globals, s: &Selection) -> Result<(u32, bool)> {
+    let (c, store) = registry::open(g, &s.provider, false)?;
+    let preset = effective_preset(&c, s)?;
+    let (_plan, count) = preflight(s, &g.session_name(), &c, &store)?;
+    Ok((count, !preset.volume_id.is_empty()))
 }
 
 pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
     let (c, store) = registry::open(g, &s.provider, false)?;
+    let preset = effective_preset(&c, s)?;
     let (plan, count) = preflight(s, &g.session_name(), &c, &store)?;
-    Ok(
-        json!({"dry_run":true,"provider":s.provider,"preset":s.preset,"new":count,
-        "reusable_if_ready":s.count-count,"reservation":plan,"max_lifetime_s":c.limits.max_lifetime_s}),
-    )
+    let mut out = json!({
+        "dry_run": true,
+        "provider": s.provider,
+        "preset": s.preset,
+        "new": count,
+        "reusable_if_ready": s.count - count,
+        "reservation": plan,
+        "max_lifetime_s": c.limits.max_lifetime_s
+    });
+    if !preset.region.is_empty() {
+        out["region"] = json!(preset.region);
+    }
+    if !preset.volume_id.is_empty() {
+        out["volume_id"] = json!(preset.volume_id);
+        out["volume_mount"] = json!(preset.volume_mount);
+    }
+    Ok(out)
 }
 
 /// Reconfirm exact ownership even for an ID returned by a create. A 409 while starting
@@ -604,7 +676,8 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             // same transaction, before inviting or provisioning any worker.
         }
         let policy = c.policy()?;
-        let preset = c.presets.get(&s.preset).context("unknown preset")?;
+        let resolved_preset = effective_preset(&c, s)?;
+        let preset = &resolved_preset;
         start_watcher(g, &s.provider, &c)?;
         reconcile(g, &mut store, &c, false, true)?;
         let mut gone = Vec::new();
@@ -637,6 +710,11 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
         lease.keep = req.keep_warm_s;
         let plan = store.ledger.plan(policy, req)?;
         let api = api(&c)?;
+        let data_centers = if count > 0 {
+            api.resolve_data_centers(preset)?
+        } else {
+            Vec::new()
+        };
         let mut batch = Batch {
             globals: g,
             pending: Vec::new(),
@@ -683,6 +761,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
             let launch = Launch {
                 namespace: &c.namespace,
                 preset,
+                data_centers: data_centers.clone(),
                 image: &c.image,
                 tag: &tag,
                 token: &ticket.token,

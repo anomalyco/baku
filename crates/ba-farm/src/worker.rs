@@ -732,6 +732,18 @@ impl<R: Renderer> Worker<R> {
                 .unwrap_or_default();
             link.send(Message::Routes { route_hints }).await?;
         }
+        {
+            let upgrade_svc = self.swarm.clone();
+            let revoke_svc = self.swarm.clone();
+            link.set_swarm_hooks(
+                Arc::new(move |ctx, run, grant| {
+                    let _ = upgrade_svc.upgrade_from_link(ctx, run, &grant);
+                }),
+                Arc::new(move |run| {
+                    revoke_svc.clear_mesh_grant(run);
+                }),
+            );
+        }
         if !ephemeral {
             link.multiplex(&self.trust.lock().unwrap(), false);
         }
@@ -872,19 +884,6 @@ impl<R: Renderer> Worker<R> {
                 self.status.lock().unwrap().reason = Some("abi_mismatch");
                 bail!("abi_mismatch");
             }
-            let (grant, msg) = match msg {
-                Message::Swarm { run, grant }
-                    if matches!(
-                        link.conn.alpn(),
-                        crate::wire::SWARM_ALPN
-                            | crate::wire::METERED_ALPN
-                            | crate::wire::METERED_V2_ALPN
-                    ) =>
-                {
-                    (Some((run, grant)), link.recv().await?.1)
-                }
-                msg => (None, msg),
-            };
             let Message::Offer {
                 run,
                 offer,
@@ -897,13 +896,7 @@ impl<R: Renderer> Worker<R> {
             else {
                 bail!("expected offer")
             };
-            let grant = match grant {
-                Some((outer, data)) => {
-                    ensure!(outer == run, "mismatched swarm run");
-                    Some(data)
-                }
-                None => None,
-            };
+            let grant = link.take_offer_swarm(run)?;
             ensure!(
                 (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
                     && (1..=MAX_SCENE as u64).contains(&logical_bytes)
@@ -970,6 +963,7 @@ impl<R: Renderer> Worker<R> {
                     expect_release(link, offer).await?;
                 }
             }
+            link.prepare_for_offer();
             previous = None;
         }
     }
@@ -1077,6 +1071,17 @@ impl<R: Renderer> Worker<R> {
         let home_addr = self
             .pinned_home_addr()
             .unwrap_or_else(|| EndpointAddr::new(link.conn.remote_id()));
+        if matches!(
+            link.conn.alpn(),
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
+        ) {
+            self.swarm.begin_run_stage(
+                self.id(),
+                home_addr.clone(),
+                scope.run,
+                &manifest.chunks,
+            );
+        }
         let swarm = grant
             .as_ref()
             .and_then(|g| {
@@ -1124,7 +1129,10 @@ impl<R: Renderer> Worker<R> {
 
         let mut peer_bytes = 0u64;
         let mut hits = logical;
-        let window = if swarm.is_some() || self.cloud_home.lock().unwrap().is_some() {
+        let window = if crate::wire::metered(link.conn.alpn())
+            || swarm.is_some()
+            || self.cloud_home.lock().unwrap().is_some()
+        {
             crate::transfer::INPUT_WINDOW
         } else {
             1
@@ -1156,8 +1164,11 @@ impl<R: Renderer> Worker<R> {
                 let w = writer.clone();
                 let o = offsets.clone();
                 tokio::task::spawn_blocking(move || w.write_offsets(&o, &bytes)).await??;
-                if locally_seedable && let Some(session) = &swarm {
-                    session.publish(chunk);
+                if locally_seedable {
+                    self.swarm.publish_chunk(scope.run, chunk);
+                    if let Some(session) = &swarm {
+                        session.publish(chunk);
+                    }
                 }
             } else {
                 let offsets = Arc::new(offsets);
@@ -1223,6 +1234,8 @@ impl<R: Renderer> Worker<R> {
             let ep = self.endpoint.clone();
             let net = self.net;
             let cache = self.cache.clone();
+            let swarm_service = self.swarm.clone();
+            let stage_run = scope.run;
             let writer = writer.clone();
             let cancel = p2p_cancel.clone();
             Some(tokio::spawn(async move {
@@ -1245,6 +1258,7 @@ impl<R: Renderer> Worker<R> {
                     let session = session.clone();
                     let ep = ep.clone();
                     let cache = cache.clone();
+                    let swarm_service = swarm_service.clone();
                     let writer = writer.clone();
                     let tx = p2p_tx.clone();
                     let task_cancel = cancel.clone();
@@ -1260,6 +1274,7 @@ impl<R: Renderer> Worker<R> {
                                 if cache.put_staged(&chunk, &bytes).await.is_err() {
                                     P2pEvent::CacheFull
                                 } else {
+                                    swarm_service.publish_chunk(stage_run, chunk);
                                     session.publish(chunk);
                                     let w = writer.clone();
                                     let o = offsets.clone();
@@ -1426,12 +1441,15 @@ impl<R: Renderer> Worker<R> {
                         .await?;
                     hits -= u64::from(chunk.len);
                     let cache = self.cache.clone();
+                    let swarm_service = self.swarm.clone();
+                    let stage_run = scope.run;
                     let session = swarm.clone();
                     let w = writer.clone();
                     imports.spawn(async move {
                         if cache.put_staged(&chunk, &bytes).await.is_err() {
                             return Ok::<_, anyhow::Error>(false);
                         }
+                        swarm_service.publish_chunk(stage_run, chunk);
                         if let Some(session) = session {
                             session.publish(chunk);
                         }

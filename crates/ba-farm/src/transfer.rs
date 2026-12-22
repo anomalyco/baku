@@ -21,13 +21,16 @@ pub const MAX_SCENE: usize = crate::manifest::MAX_DATA as usize;
 /// Hard offer ceiling (including disk work and peer fallback). Independent
 /// progress deadlines below keep a trickle from pinning a window forever.
 pub(crate) fn staging_ms(bytes: u64) -> u32 {
-    120_000 + (bytes.div_ceil(1 << 20) * 1000) as u32
+    180_000u64
+        .saturating_add(bytes.div_ceil(1 << 20).saturating_mul(2500))
+        .min(u32::MAX as u64) as u32
 }
 const IDLE: Duration = Duration::from_secs(30);
 const BLOCK: usize = 64 << 10;
 
-/// At most four 4 MiB leaves per Need, including cache hits held for assembly.
-pub(crate) const INPUT_WINDOW: usize = 4;
+/// Up to sixteen leaves (up to 64 MiB) per Need control round-trip so high-RTT
+/// links keep the 4-stream bulk concurrency limit full without per-batch stalls.
+pub(crate) const INPUT_WINDOW: usize = 16;
 /// Application payload per run, shared by all relay lanes, offers and retries.
 /// Unknown paths are charged as relay. Control frames and QUIC overhead are
 /// not part of the bulk byte counter.

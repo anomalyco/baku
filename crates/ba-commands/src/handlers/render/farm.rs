@@ -753,7 +753,8 @@ impl SequenceFarm {
         report: &mut Report,
     ) -> Result<(), CommandError> {
         self.batch = None;
-        if self.worker.is_none() && missing.len() < 2 {
+        let skip_home = render_plan::skip_home();
+        if self.worker.is_none() && !skip_home && missing.len() < 2 {
             stay_local(&self.session, "single_frame", report);
             self.rendered_here = true;
             return Ok(());
@@ -891,9 +892,10 @@ pub(super) fn prepare_sequence(
         }
         None
     };
+    let skip_home = render_plan::skip_home();
     let recipe = (|| {
         let eng: &NativeEngine = ctx.engine;
-        if worker.is_none() && frames.len() < 2 {
+        if worker.is_none() && !skip_home && frames.len() < 2 {
             return Err("single_frame");
         }
         if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
@@ -917,7 +919,7 @@ pub(super) fn prepare_sequence(
         )
         .ok_or("settings")?;
         let [w, h] = recipe.dimensions().ok_or("settings")?;
-        if worker.is_none() && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        if worker.is_none() && !skip_home && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
             return Err("small");
         }
         Ok(recipe)
@@ -1196,11 +1198,12 @@ pub(super) fn preflight_sequence(
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
     require_gpu: bool,
+    cloud_only: bool,
     selected_device: Option<Device>,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<(Vec<String>, Device, [u32; 2], u32), CommandError> {
     let eng: &NativeEngine = ctx.engine;
-    let check_recipe = || -> Result<Recipe, &'static str> {
-        if frames.len() < 2 {
+    let check_recipe = || -> Result<(Recipe, Device, [u32; 2]), &'static str> {
+        if !cloud_only && frames.len() < 2 {
             return Err("single_frame");
         }
         if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
@@ -1213,16 +1216,21 @@ pub(super) fn preflight_sequence(
             rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
             rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
         )?;
-        let device = match selected_device {
+        let local_device = match selected_device {
             Some(device) => device,
             None => effective_device(eng).ok_or("unknown_device")?,
         };
-        if require_gpu && device == Device::Cpu {
+        if !cloud_only && require_gpu && local_device == Device::Cpu {
             return Err("cpu_only_device");
         }
+        let recipe_device = if cloud_only && require_gpu && local_device == Device::Cpu {
+            Device::Optix
+        } else {
+            local_device
+        };
         let recipe = render_plan::recipe(
             Product::Sequence,
-            device,
+            recipe_device,
             width,
             height,
             percentage,
@@ -1230,12 +1238,14 @@ pub(super) fn preflight_sequence(
         )
         .ok_or("settings")?;
         let [w, h] = recipe.dimensions().ok_or("settings")?;
-        if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        if !cloud_only && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
             return Err("small");
         }
-        Ok(recipe)
+        Ok((recipe, local_device, [w, h]))
     };
-    if let Err(reason) = check_recipe() {
+    let (recipe, local_device, dims) = match check_recipe() {
+        Ok(ok) => ok,
+        Err(reason) => {
         let message = if reason == "cpu_only_device" {
             "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".to_owned()
         } else {
@@ -1249,10 +1259,11 @@ pub(super) fn preflight_sequence(
         } else {
             "Fix the scene or render parameters before renting cloud workers."
         };
-        return Err(CommandError::new(ErrorCode::InvalidState, message)
-            .with_hint(hint)
-            .with_details(json!({"reason": reason})));
-    }
+            return Err(CommandError::new(ErrorCode::InvalidState, message)
+                .with_hint(hint)
+                .with_details(json!({"reason": reason})));
+        }
+    };
     crate::render_flush::prepare(ctx.engine)?;
     let warnings = crate::render_export::preflight_home(eng, frames).map_err(|err| {
         let local_detail = err.local_detail();
@@ -1269,7 +1280,7 @@ pub(super) fn preflight_sequence(
         .with_details(details)
     })?;
     prepare_export(ctx)?;
-    Ok(warnings)
+    Ok((warnings, local_device, dims, recipe.samples))
 }
 
 #[cfg(test)]

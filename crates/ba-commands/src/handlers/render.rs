@@ -5241,10 +5241,73 @@ pub fn preflight_farm_sequence(
     params: &Value,
     require_gpu: bool,
 ) -> Result<Value, CommandError> {
+    preflight_farm_sequence_with_mode(ctx, params, require_gpu, false)
+}
+
+#[cfg(feature = "farm")]
+pub fn preflight_farm_sequence_with_mode(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    require_gpu: bool,
+    cloud_only: bool,
+) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
-    let result = preflight_farm_sequence_inner(ctx, params, require_gpu);
+    let result = preflight_farm_sequence_inner(ctx, params, require_gpu, cloud_only);
     let _ = ctx.engine.restore(&checkpoint);
     result
+}
+
+#[cfg(feature = "farm")]
+fn estimate_scene_upload_bytes(eng: &NativeEngine) -> u64 {
+    let mut total = eng.document().as_bytes().len() as u64;
+    let open_path = eng.file_path();
+    if !open_path.is_empty()
+        && let Ok(meta) = std::fs::metadata(&open_path)
+    {
+        total = total.max(meta.len());
+    }
+    if let Ok(raw) = eng.external_paths_json()
+        && let Ok(paths) = serde_json::from_str::<Vec<std::path::PathBuf>>(&raw)
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        if !open_path.is_empty()
+            && let Ok(canon) = std::fs::canonicalize(&open_path)
+        {
+            seen.insert(canon);
+        }
+        for path in paths {
+            let key = std::fs::canonicalize(&path).unwrap_or(path);
+            if seen.insert(key.clone())
+                && let Ok(meta) = std::fs::metadata(&key)
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(feature = "farm")]
+pub fn estimate_local_render_seconds(
+    frame_count: usize,
+    dims: [u32; 2],
+    samples: u32,
+    device: ba_protocol::farm::Device,
+) -> f64 {
+    if frame_count == 0 {
+        return 0.0;
+    }
+    let pixels = f64::from(dims[0]) * f64::from(dims[1]);
+    let spp = f64::from(samples.max(1));
+    let (samples_per_sec, per_frame_floor_s, warmup_s) = if device == ba_protocol::farm::Device::Cpu
+    {
+        (25_000_000.0, 0.15, 0.5)
+    } else {
+        (350_000_000.0, 0.35, 1.5)
+    };
+    let per_frame_s = (pixels * spp / samples_per_sec) + per_frame_floor_s;
+    warmup_s + (frame_count as f64) * per_frame_s
 }
 
 #[cfg(feature = "farm")]
@@ -5252,6 +5315,7 @@ fn preflight_farm_sequence_inner(
     ctx: &mut CommandContext<'_>,
     params: &Value,
     require_gpu: bool,
+    cloud_only: bool,
 ) -> Result<Value, CommandError> {
     if rna_str(ctx.engine, "scene.camera.name")
         .unwrap_or_default()
@@ -5350,19 +5414,39 @@ fn preflight_farm_sequence_inner(
         "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
         _ => None,
     };
-    let warnings = farm::preflight_sequence(
+    let preflight = farm::preflight_sequence(
         ctx,
         &frames,
         resolution,
         effective_samples,
         require_gpu,
+        cloud_only,
         selected_device,
     );
     if let Some(g) = guard {
         g.restore(ctx.engine);
     }
-    let warnings = warnings?;
-    Ok(json!({"eligible": true, "warnings": warnings}))
+    let (warnings, local_device, dims, recipe_samples) = preflight?;
+    let overwrite = get_bool(params, "overwrite")?.unwrap_or(true);
+    let pending_frames = if overwrite || !out_dir.is_dir() {
+        frames.len()
+    } else {
+        frames
+            .iter()
+            .filter(|&&f| !frame_png_path(&out_dir, f).is_file())
+            .count()
+    };
+    let estimated_scene_bytes = estimate_scene_upload_bytes(ctx.engine);
+    let estimated_local_render_s =
+        estimate_local_render_seconds(pending_frames, dims, recipe_samples, local_device);
+    Ok(json!({
+        "eligible": true,
+        "warnings": warnings,
+        "estimated_scene_bytes": estimated_scene_bytes,
+        "frame_count": pending_frames,
+        "local_device": local_device.backend(),
+        "estimated_local_render_s": (estimated_local_render_s * 1000.0).round() / 1000.0,
+    }))
 }
 
 /// Resolve and validate the per-call Cycles device in an isolated renderer session.

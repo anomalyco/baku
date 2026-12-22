@@ -646,3 +646,98 @@ fn session_shutdown_returns_after_the_daemon_exited() {
         "daemon still running after the MCP call returned"
     );
 }
+
+#[test]
+fn status_answers_under_200ms_while_foreground_command_occupies_actor() {
+    let daemon = DaemonGuard::start("fgstatus");
+    daemon.write_session_record();
+    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let ba_bin = find_ba_cli(&daemon_bin);
+    if let Some(ref bin) = ba_bin {
+        // Warm dyld & cycles-worker-probe.json once before starting the foreground command.
+        let _ = ba_json(bin, &daemon, &["status"]);
+    }
+    let sock = daemon.socket().to_path_buf();
+    let tok = daemon.token().to_string();
+
+    let busy_sock = sock.clone();
+    let busy_tok = tok.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let marker_root = daemon.runtime_dir().to_path_buf();
+    let marker = marker_root.join("actor-busy.marker");
+    let fg = std::thread::spawn(move || {
+        let mut s = ba_protocol::transport::connect(&busy_sock).expect("connect fg");
+        let code = "fs.write('actor-busy.marker', '1');\nconst end = Date.now() + 1200;\nwhile (Date.now() < end) {}\nreturn 42;";
+        let req = Request {
+            id: Some("fg-work".into()),
+            cmd: "script.run".into(),
+            params: json!({ "code": code, "root": marker_root }),
+            token: Some(busy_tok),
+            protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
+        };
+        write_frame(&mut s, &req).expect("send fg");
+        let _ = entered_tx.send(());
+        let resp: Response = loop {
+            let raw: Value = read_frame(&mut s).expect("read fg").expect("fg frame");
+            if raw.get("keepalive") == Some(&Value::Bool(true))
+                || raw.get("ok").is_none()
+            {
+                continue;
+            }
+            break serde_json::from_value(raw).expect("response frame");
+        };
+        assert!(resp.ok, "{resp:?}");
+    });
+
+    entered_rx.recv().unwrap();
+    let wait_start = Instant::now();
+    while !marker.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "actor never entered script"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let t0 = Instant::now();
+    let mut probe = ba_protocol::transport::connect(&sock).expect("connect status");
+    write_frame(
+        &mut probe,
+        &Request {
+            id: Some("st-1".into()),
+            cmd: "session.status".into(),
+            params: json!({}),
+            token: Some(tok),
+            protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
+        },
+    )
+    .expect("write session.status");
+    let resp: Response = read_frame(&mut probe)
+        .expect("read status")
+        .expect("status frame");
+    let rpc_ms = t0.elapsed().as_millis();
+    assert!(resp.ok, "{resp:?}");
+    assert!(rpc_ms < 200, "session.status took {rpc_ms} ms (>= 200 ms)");
+    let body = resp.result.unwrap();
+    assert_eq!(body["session_id"], "lat-test");
+    assert_eq!(body["running"]["command"], "script.run");
+    assert_eq!(body["idle_seconds"], 0.0);
+
+    if let Some(ba_bin) = ba_bin {
+        let t1 = Instant::now();
+        let (code, cli_status) = ba_json(&ba_bin, &daemon, &["status"]);
+        let cli_ms = t1.elapsed().as_millis();
+        assert_eq!(code, 0, "{cli_status}");
+        assert!(
+            cli_ms < 200,
+            "ba --session lat-test status took {cli_ms} ms (>= 200 ms): {cli_status}"
+        );
+        assert_eq!(cli_status["session_id"], "lat-test");
+        assert_eq!(cli_status["engine"], "ba-daemon");
+        assert_eq!(cli_status["running"]["command"], "script.run");
+    }
+
+    fg.join().expect("foreground command finishes");
+}

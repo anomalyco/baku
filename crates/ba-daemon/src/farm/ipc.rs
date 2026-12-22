@@ -360,7 +360,11 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             &Reply::Refused(serde_json::json!({"reason":"strict_requires_home_comparison"})),
         );
     }
-    if !compatible(home, actor, spec.recipe.device) {
+    let skip_home = match &admission {
+        Admission::Cloud(p) => p.skip_home() || home.permit_skips_home(p.id()),
+        Admission::Lan(_) => false,
+    };
+    if !skip_home && !compatible(home, actor, spec.recipe.device) {
         return write(&mut s, &Reply::Local);
     }
     let ready = match &admission {
@@ -589,6 +593,10 @@ fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
 }
 
 impl FarmClient for Client {
+    fn skip_home(&self) -> bool {
+        CloudPermit::current().is_some_and(|p| p.skip_home())
+    }
+
     fn roster(&self) -> Result<Roster, &'static str> {
         if !matches!(
             super::names(&self.root).and_then(|n| n.lookup(&self.session)),

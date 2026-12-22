@@ -143,6 +143,7 @@ enum Publication {
 struct Access {
     lan: Option<Id>,
     cloud: Option<cloud::Members>,
+    skip_home: bool,
 }
 
 impl Access {
@@ -162,11 +163,16 @@ impl Access {
     }
 
     fn lanes(&self, s: &State) -> usize {
-        1 + s
+        let remote = s
             .peers
             .iter()
             .filter(|(id, p)| self.includes(**id, p.cloud))
-            .count()
+            .count();
+        if self.skip_home {
+            remote.max(1)
+        } else {
+            1 + remote
+        }
     }
 }
 
@@ -198,6 +204,7 @@ pub(crate) struct Run {
     journal: Arc<RunJournal>,
     receipts: VecDeque<(u32, u64)>,
     pub local_count: u32,
+    pub calibration_leader: Option<Hash>,
     probes: BTreeMap<Owner, Probe>,
     next_probe_slot: u32,
     mixed: Option<Device>,
@@ -214,6 +221,23 @@ pub(crate) struct Run {
 impl Run {
     pub(crate) fn lanes(&self, s: &State) -> usize {
         self.access.lanes(s)
+    }
+
+    pub(crate) fn skips_home(&self) -> bool {
+        self.access.skip_home
+    }
+
+    pub(crate) fn remote_peer_count(&self, s: &State) -> usize {
+        if let Some(cloud) = &self.access.cloud {
+            cloud.peer_count()
+        } else {
+            s.peers
+                .iter()
+                .filter(|(id, p)| {
+                    !self.declined.contains(&p.owner.peer) && self.access.includes(**id, p.cloud)
+                })
+                .count()
+        }
     }
 
     pub(crate) fn includes_peer(&self, peer: EndpointId, grant: Option<Id>) -> bool {
@@ -379,9 +403,23 @@ impl Run {
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
             "ineligibility":self.refusal, "last_committed_frame":self.last_committed,
-            "home_frames":self.local_count,"lanes":lanes,
-            "cycles":self.mixed.filter(|_|self.direct.is_some()).unwrap_or(self.spec.recipe.device).backend(),
-            "calibration":probes, "calibration_mode":self.direct.map(|_|"single_worker"),"farm_calibration":self.spec.calibration,
+            "home_frames":self.local_count,"skip_home":self.access.skip_home,"lanes":lanes,
+            "cycles":self.mixed.filter(|_|self.direct.is_some()||self.access.skip_home).unwrap_or(self.spec.recipe.device).backend(),
+            "calibration":probes,
+            "calibration_mode":if self.direct.is_some() {
+                Some("single_worker")
+            } else if self.access.skip_home {
+                Some(if self.spec.calibration == ba_protocol::farm::Calibration::Off {
+                    "off"
+                } else if !self.probes.is_empty() || self.calibration_leader.is_some() {
+                    "cloud_crosscheck"
+                } else {
+                    "cloud_single"
+                })
+            } else {
+                None
+            },
+            "farm_calibration":self.spec.calibration,
             "provenance":self.trace,
         })
     }
@@ -814,6 +852,33 @@ impl Home {
         })
     }
 
+    pub(crate) fn can_register_cohort(&self, peer: Cohort, is_cloud: bool) -> bool {
+        peer.valid()
+            && self.0.cohorts.iter().any(|ours| {
+                self.matches(peer, ours.device)
+                    || (is_cloud
+                        && self.0.mixed_gpu
+                        && peer.device != Device::Cpu
+                        && ours.abi == peer.abi)
+            })
+    }
+
+    pub(crate) fn matches_for_run(&self, peer: Cohort, requested: Device, skip_home: bool) -> bool {
+        self.matches(peer, requested)
+            || (skip_home
+                && self.0.mixed_gpu
+                && peer.valid()
+                && peer.device != Device::Cpu
+                && requested != Device::Cpu
+                && self.0.cohorts.iter().any(|home| home.abi == peer.abi))
+            || (skip_home
+                && self.0.mixed_cpu
+                && peer.valid()
+                && peer.device == Device::Cpu
+                && requested == Device::Cpu
+                && self.0.cohorts.iter().any(|home| home.abi == peer.abi))
+    }
+
     /// Install the supervisor's generation lookup before registering the endpoint.
     pub fn with_generation_check(
         mut self,
@@ -1141,7 +1206,11 @@ impl Home {
                 p.owner == owner
                     && p.native.as_ref().map(|caps| caps.ocio_hash)
                         == run.bundle.manifest.bsg1_ocio()
-                    && self.matches(p.cohort, run.spec.recipe.device)
+                    && self.matches_for_run(
+                        p.cohort,
+                        run.spec.recipe.device,
+                        run.access.skip_home,
+                    )
                     && (self.exact(p.cohort, run.spec.recipe.device)
                         || run.spec.recipe.product == crate::Product::Sequence)
                     && p.conn.open()
@@ -1238,6 +1307,7 @@ impl Home {
             Access {
                 lan: Some(generation),
                 cloud: None,
+                skip_home: false,
             },
             scene,
         )
@@ -1309,6 +1379,7 @@ impl Home {
             Access {
                 lan: Some(generation),
                 cloud: None,
+                skip_home: false,
             },
             crate::bsg::pack(descriptor, arena)?,
             Some(ocio_hash),
@@ -1375,7 +1446,7 @@ impl Home {
             || access
                 .cloud
                 .as_ref()
-                .is_some_and(|m| !m.ready(self, &s, &spec))
+                .is_some_and(|m| !m.ready(self, &s, &spec, access.skip_home))
         {
             return Ok(None);
         }
@@ -1401,6 +1472,8 @@ impl Home {
                 return Ok(None);
             }
             (Some(peer.owner), VecDeque::new())
+        } else if access.skip_home {
+            (None, VecDeque::new())
         } else {
             let first = scheduler
                 .pull(LOCAL, access.lanes(&s), self.now())
@@ -1443,6 +1516,7 @@ impl Home {
                 relay: Default::default(),
                 publication: None,
                 local_count: 0,
+                calibration_leader: None,
                 probes: Default::default(),
                 next_probe_slot: 0,
                 mixed: None,
@@ -2129,6 +2203,16 @@ impl Home {
                         "mae_milli":metrics.mae_milli,"max":metrics.max,
                         "p99_99":metrics.p99_99,"outliers_gt32":metrics.outliers_gt32}),
                         );
+                        if r.access.skip_home {
+                            // Cross-check failed between untrusted cloud peers with no Home
+                            // reference frame: fail closed rather than publishing uncorroborated pixels.
+                            r.cancel.cancel();
+                            r.swarm.revoke();
+                            r.scheduler.cancel();
+                            for probe in r.probes.values_mut() {
+                                probe.scheduler.cancel();
+                            }
+                        }
                     }
                 } else if committed {
                     if r.scheduler.complete() {
@@ -2254,7 +2338,7 @@ impl RunHandle {
     pub fn home_only(&self) -> Option<Value> {
         let state = self.home.lock();
         let run = state.runs.get(&self.id)?;
-        run.contributors.is_empty().then(|| {
+        (!run.access.skip_home && run.contributors.is_empty()).then(|| {
             run.refusal
                 .clone()
                 .unwrap_or_else(|| json!({"reason":"home_finished_before_delegation"}))
@@ -2354,6 +2438,25 @@ impl RunHandle {
                         "worker unavailable"
                     );
                 }
+                if r.access.skip_home && !r.scheduler.complete() {
+                    let any_viable = s.peers.iter().any(|(&id, p)| {
+                        let reconnecting_ok = p.state == "reconnecting"
+                            && !p.health_status.is_dead()
+                            && p.grace_deadline.is_some_and(|d| now < d)
+                            && r.access.includes(id, p.cloud)
+                            && !r.declined.contains(&p.owner.peer);
+                        let live_ok = !r.declined.contains(&p.owner.peer)
+                            && self.home.allowed(&s, id, p.owner, r)
+                            && !matches!(p.state, "yielded" | "unavailable");
+                        reconnecting_ok || live_ok
+                    });
+                    if !any_viable {
+                        let r = s.runs.get_mut(&self.id).context("run closed")?;
+                        r.refusal
+                            .get_or_insert_with(|| json!({"reason": "worker_unavailable"}));
+                        bail!("cloud workers unavailable");
+                    }
+                }
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
                 ensure!(!r.cancel.is_cancelled(), "cancelled");
                 ensure!(
@@ -2386,7 +2489,8 @@ impl RunHandle {
                     if r.scheduler.failed() {
                         bail!("attempt limit exceeded");
                     }
-                    if r.direct.is_none()
+                    if !r.access.skip_home
+                        && r.direct.is_none()
                         && self.local.is_empty()
                         && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
                     {
@@ -2605,6 +2709,7 @@ mod publication_tests {
             access: Access {
                 lan: Some(generation),
                 cloud: None,
+                skip_home: false,
             },
             identities: BTreeMap::new(),
             spec,
@@ -2636,6 +2741,7 @@ mod publication_tests {
             journal: Arc::new(RunJournal(Mutex::new(Some(journal)))),
             receipts: VecDeque::new(),
             local_count: 0,
+            calibration_leader: None,
             probes: BTreeMap::new(),
             next_probe_slot: 0,
             mixed: None,

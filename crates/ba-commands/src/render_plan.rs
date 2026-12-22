@@ -108,6 +108,11 @@ pub fn available(session: &str) -> bool {
     with_client(|client| client.available(session)).unwrap_or(false)
 }
 
+/// Whether the active invocation skips local Home frame rendering (`--cloud-only`).
+pub fn skip_home() -> bool {
+    with_client(|client| client.skip_home()).unwrap_or(false)
+}
+
 /// The activation bit is the first check, before even accessing the
 /// thread-local client, cloning the session name or preparing a scene.
 #[inline]

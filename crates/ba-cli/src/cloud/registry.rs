@@ -132,7 +132,7 @@ impl Config {
                         .all(|b| b.is_ascii_alphanumeric() || b" .-_".contains(&b))
                     && (1..=2048).contains(&p.vram_gb)
                     && p.disk_gb <= 16384
-                    && (p.region.is_empty() || label(&p.region))
+                    && (p.region.is_empty() || p.region.split(',').all(label))
                     && (p.cloud.is_empty() || label(&p.cloud)),
                 "invalid machine preset"
             );
@@ -347,11 +347,31 @@ fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
     if let Some(v) = f.take("--max-lifetime-s") {
         limits.max_lifetime_s = v.parse()?
     }
-    let volume_id = f.take("--volume-id");
-    let volume_mount = f.take("--volume-mount");
+    let region_a = f.take("--cloud-region");
+    let region_b = f.take("--region");
+    ensure!(
+        !(region_a.is_some() && region_b.is_some()),
+        "specify at most one of --cloud-region or --region"
+    );
+    let region = region_a.or(region_b);
+    let cloud_volume = f.take("--cloud-volume");
+    let mut volume_id = f.take("--volume-id");
+    let mut volume_mount = f.take("--volume-mount");
+    if let Some(spec) = cloud_volume {
+        ensure!(
+            volume_id.is_none() && volume_mount.is_none(),
+            "do not combine --cloud-volume with --volume-id/--volume-mount"
+        );
+        let (id, mount) = super::parse_cloud_volume(&spec)?;
+        volume_id = Some(id);
+        volume_mount = Some(mount);
+    }
     f.finish()?;
-    if volume_id.is_some() || volume_mount.is_some() {
+    if region.is_some() || volume_id.is_some() || volume_mount.is_some() {
         for preset in config.presets.values_mut() {
+            if let Some(r) = &region {
+                preset.region = r.clone();
+            }
             if let Some(id) = &volume_id {
                 preset.volume_id = id.clone();
             }
@@ -424,6 +444,20 @@ pub(super) fn manage(g: &Globals, args: &[String]) -> Result<Value> {
                 (existing, rest)
             };
             let (mut f, _) = Flags::split(flag_args, false)?;
+            let region_a = f.take("--cloud-region");
+            let region_b = f.take("--region");
+            ensure!(
+                !(region_a.is_some() && region_b.is_some()),
+                "specify at most one of --cloud-region or --region"
+            );
+            if let Some(r) = region_a.or(region_b) {
+                machine.region = r;
+            }
+            if let Some(spec) = f.take("--cloud-volume") {
+                let (id, mount) = super::parse_cloud_volume(&spec)?;
+                machine.volume_id = id;
+                machine.volume_mount = mount;
+            }
             if let Some(v) = f.take("--volume-id") {
                 machine.volume_id = v;
             }

@@ -19,6 +19,7 @@
         "image": "/image",
         "gpu": "/gpu/id",
         "cloud": "/cloud",
+        "data_centers": "/dataCenterIds",
         "disk_gb": "/disk",
         "volume_id": "/networkVolumeId",
         "volume_mount": "/volumeMountPath",

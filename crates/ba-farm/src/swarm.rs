@@ -5,7 +5,7 @@ use crate::{
     Hash, Id,
     endpoint::Network,
     leases::Owner,
-    link::{Link, Revoker},
+    link::{Fence, Link, LinkGrantSender, LinkSwarmCtx, Revoker},
     manifest::Chunk,
     store::Store,
     wire::SeedFailure,
@@ -24,7 +24,7 @@ use iroh_blobs::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -34,10 +34,17 @@ use tokio::{
 
 const ALPN: &[u8] = b"baku/seed/1";
 const DOMAIN: &[u8] = b"baku/swarm-grant/v1\0";
-const TTL: u64 = 180;
+pub(crate) const TTL: u64 = 600;
 const FETCH: Duration = Duration::from_secs(30);
-const PUNCH: Duration = Duration::from_secs(1);
+const PUNCH: Duration = Duration::from_secs(5);
 type Selection = (u32, u32, u32);
+
+fn punch_budget(conn: &Connection) -> Duration {
+    match crate::endpoint::path(conn).1 {
+        Some(rtt) => (rtt * 12).clamp(Duration::from_secs(1), PUNCH),
+        None => PUNCH,
+    }
+}
 
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -206,16 +213,23 @@ impl RelayScope {
     }
 }
 
-/// Assemble one cohort of actual concurrent offers, not the trust roster.
+/// Assemble one cohort of concurrent and late-joining offers, not the trust roster.
 #[derive(Default)]
 pub(crate) struct Plan {
     pub participants: BTreeMap<Owner, EndpointAddr>,
+    pub solo_stagers: BTreeSet<Owner>,
+    senders: BTreeMap<Owner, LinkGrantSender>,
+    member_order: Vec<Hash>,
+    has_scope_leaves: bool,
     pub succeeded: u64,
     pub failed: u64,
     pub reasons: BTreeMap<&'static str, u64>,
     pub scope: Arc<RelayScope>,
     signed: Option<Vec<u8>>,
-    signature: Option<[u8; 64]>,
+    issued_at: Option<u64>,
+    last_grant_payload: Option<Vec<u8>>,
+    signatures: Vec<[u8; 64]>,
+    needs_upgrade_push: bool,
     active: BTreeMap<Owner, Revoker>,
     grant_cancel: crate::CancellationToken,
     closed: bool,
@@ -226,12 +240,20 @@ impl Plan {
         *self.reasons.entry(reason).or_default() += 1;
     }
 
+    pub fn note_solo_stager(&mut self, owner: Owner) {
+        if self.participants.contains_key(&owner) {
+            self.solo_stagers.insert(owner);
+        }
+    }
+
     pub fn cancel_token(&self) -> crate::CancellationToken {
         self.grant_cancel.clone()
     }
 
     pub fn leave(&mut self, owner: Owner) {
-        if self.participants.remove(&owner).is_some() && self.signed.is_some() {
+        self.solo_stagers.remove(&owner);
+        self.senders.remove(&owner);
+        if self.participants.remove(&owner).is_some() && !self.signatures.is_empty() {
             self.revoke();
         }
     }
@@ -240,6 +262,10 @@ impl Plan {
         if old.peer != new.peer {
             return;
         }
+        self.senders.remove(&old);
+        if self.solo_stagers.remove(&old) {
+            self.solo_stagers.insert(new);
+        }
         if let Some(old_addr) = self.participants.remove(&old) {
             self.participants.insert(new, route.unwrap_or(old_addr));
         }
@@ -247,13 +273,18 @@ impl Plan {
 
     pub fn verify_mesh(&self, relay: EndpointId, source: EndpointId, sig: &[u8; 64]) -> bool {
         use subtle::ConstantTimeEq;
-        if self.closed || self.grant_cancel.is_cancelled() || relay == source {
+        if self.closed
+            || self.grant_cancel.is_cancelled()
+            || relay == source
+            || self.signatures.is_empty()
+        {
             return false;
         }
-        let Some(expected) = &self.signature else {
-            return false;
-        };
-        if !bool::from(sig.ct_eq(expected)) {
+        if !self
+            .signatures
+            .iter()
+            .any(|expected| bool::from(sig.ct_eq(expected)))
+        {
             return false;
         }
         let has_relay = self.participants.values().any(|a| a.id == relay);
@@ -264,18 +295,55 @@ impl Plan {
     pub fn revoke(&mut self) {
         self.closed = true;
         self.grant_cancel.cancel();
+        self.senders.clear();
         self.active.clear();
     }
 
     pub fn join(&mut self, owner: Owner, addr: EndpointAddr) {
-        // Extra LAN workers can still stage from Home. Never sign a
-        // roster larger than a worker can verify or meter.
-        if self.signed.is_none()
-            && !self.closed
-            && self.participants.len() < ba_protocol::farm::MAX_PEERS
-        {
-            self.participants.insert(owner, addr);
+        // Extra workers beyond MAX_PEERS still stage from Home. Never sign a
+        // roster larger than a worker can verify or meter. Late-joining cloud
+        // pods within MAX_PEERS invalidate the cached signature so the next
+        // issue() signs an upgraded SwarmGrant and pushes it to earlier peers.
+        if self.closed {
+            return;
         }
+        let already = self.participants.contains_key(&owner);
+        if !already && self.participants.len() >= ba_protocol::farm::MAX_PEERS {
+            return;
+        }
+        if !self.member_order.contains(&owner.peer) {
+            if self.member_order.len() >= ba_protocol::farm::MAX_PEERS {
+                return;
+            }
+            self.member_order.push(owner.peer);
+        }
+        let prev = self.participants.insert(owner, addr);
+        if prev.is_none() && self.signed.is_some() {
+            self.signed = None;
+            self.needs_upgrade_push = true;
+        }
+    }
+
+    /// Register a peer's control-stream grant sender strictly AFTER its
+    /// Message::Offer has been queued so dynamic Message::Swarm upgrades
+    /// never race ahead of Offer.
+    pub fn register_sender(
+        &mut self,
+        run: Id,
+        owner: Owner,
+        sender: LinkGrantSender,
+        relay: Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        if self.closed || !self.participants.contains_key(&owner) {
+            return;
+        }
+        if let Some(payload) = self.last_grant_payload.clone()
+            && !self.active.contains_key(&owner)
+            && let Ok(revoker) = sender.grant(run, payload, relay, self.scope.clone())
+        {
+            self.active.insert(owner, revoker);
+        }
+        self.senders.insert(owner, sender);
     }
 
     pub fn send(
@@ -290,10 +358,34 @@ impl Plan {
         let Some(grant) = self.issue(run, owner, manifest, key)? else {
             return Ok(false);
         };
+        // Clear any earlier solo-boot "no_sibling" skip once a sibling upgrades
+        // the run into an active P2P swarm.
+        self.reasons.remove("no_sibling");
+        self.last_grant_payload = Some(grant.clone());
+        if self.needs_upgrade_push || self.active.len() + 1 < self.participants.len() {
+            self.needs_upgrade_push = false;
+            let siblings: Vec<Owner> = self
+                .participants
+                .keys()
+                .copied()
+                .filter(|peer_owner| *peer_owner != owner)
+                .collect();
+            for sibling in siblings {
+                if let Some(revoker) = self.active.get_mut(&sibling) {
+                    let _ = revoker.upgrade(grant.clone(), relay.clone(), self.scope.clone());
+                } else if let Some(sender) = self.senders.get(&sibling)
+                    && let Ok(revoker) =
+                        sender.grant(run, grant.clone(), relay.clone(), self.scope.clone())
+                {
+                    self.active.insert(sibling, revoker);
+                }
+            }
+        }
         self.active
             .insert(owner, link.grant(run, grant, relay, self.scope.clone())?);
         Ok(true)
     }
+
     fn issue(
         &mut self,
         run: Id,
@@ -310,18 +402,34 @@ impl Plan {
         }
         let len = manifest.chunks.len() as u32;
         let selection = manifest.shared.unwrap_or((len, len, len));
-        if self.signed.is_none() {
+        let now_ts = now()?;
+        let stale_ttl = self
+            .issued_at
+            .is_some_and(|ts| now_ts.saturating_sub(ts) >= TTL / 2);
+        if self.signed.is_none() || stale_ttl {
             let leaves = allowed(manifest.chunks, selection)?;
             if leaves.is_empty() {
                 return Ok(None);
             }
+            let leaf_map = if self.has_scope_leaves {
+                self.scope.leaves.lock().unwrap().clone()
+            } else {
+                self.has_scope_leaves = true;
+                leaves.iter().map(|c| (c.blake3, (c.len, 0))).collect()
+            };
+            let mut members = self.member_order.clone();
+            for p in self.participants.keys() {
+                if !members.contains(&p.peer) {
+                    members.push(p.peer);
+                }
+            }
             self.scope = Arc::new(RelayScope {
-                members: self.participants.keys().map(|o| o.peer).collect(),
-                leaves: Mutex::new(leaves.iter().map(|c| (c.blake3, (c.len, 0))).collect()),
+                members,
+                leaves: Mutex::new(leaf_map),
             });
             let grant = SwarmGrant {
                 run,
-                issued: now()?,
+                issued: now_ts,
                 allowed_hashes: commitment(&leaves)?,
                 peers: self
                     .participants
@@ -332,8 +440,14 @@ impl Plan {
             };
             let signed = grant.sign(key)?;
             let sig: [u8; 64] = signed[signed.len() - 64..].try_into()?;
-            self.signature = Some(sig);
+            if !self.signatures.contains(&sig) {
+                self.signatures.push(sig);
+            }
+            self.issued_at = Some(now_ts);
             self.signed = Some(signed);
+            if stale_ttl {
+                self.needs_upgrade_push = true;
+            }
         }
         let mut grant = postcard::to_allocvec(&selection)?;
         grant.extend_from_slice(self.signed.as_ref().unwrap());
@@ -539,9 +653,19 @@ pub(crate) struct MeshGrantInfo {
 #[derive(Clone, Default)]
 pub(crate) struct Service(Arc<Registry>);
 
+struct RunStage {
+    run: Id,
+    local: EndpointId,
+    home_addr: EndpointAddr,
+    chunks: Vec<Chunk>,
+    ready: BTreeMap<Hash, Chunk>,
+}
+
 #[derive(Default)]
 struct Registry {
-    active: Mutex<Weak<Active>>,
+    actives: Mutex<Vec<Arc<Active>>>,
+    run_stage: Mutex<Option<RunStage>>,
+    pending_upgrade: Mutex<Option<(LinkSwarmCtx, Id, Vec<u8>)>>,
     mesh_relay: Mutex<Option<Arc<MeshRelayGrant>>>,
     mesh_grant: Mutex<Option<MeshGrantInfo>>,
     installed: Notify,
@@ -720,12 +844,13 @@ impl Handler {
     async fn admit(&self, id: EndpointId, signature: &[u8; 64]) -> Option<Arc<Active>> {
         let registry = &self.service.0;
         let current = || {
-            registry
-                .active
-                .lock()
-                .unwrap()
-                .upgrade()
-                .filter(|a| a.accepts(id, signature))
+            let mut actives = registry.actives.lock().unwrap();
+            actives.retain(|a| a.live());
+            actives
+                .iter()
+                .rev()
+                .find(|a| a.accepts(id, signature))
+                .cloned()
         };
         // A previous offer may still be live. Match the presented capability,
         // not merely the endpoint, before consuming any serving capacity.
@@ -763,7 +888,7 @@ impl ProtocolHandler for Handler {
         // per leaf. Keep relay-only transports usable after this deadline.
         if crate::endpoint::path(&conn).0 != "direct" {
             let _ = timeout(
-                PUNCH,
+                punch_budget(&conn),
                 conn.paths_stream()
                     .wait_any(|p| p.is_selected() && p.is_ip()),
             )
@@ -884,6 +1009,40 @@ impl Service {
 
     pub fn clear_mesh_grant(&self, run: Option<Id>) {
         {
+            let mut actives = self.0.actives.lock().unwrap();
+            match run {
+                None => {
+                    for a in actives.drain(..) {
+                        a.fence.cancel.cancel();
+                        a.fence.mesh_cancel.cancel();
+                    }
+                }
+                Some(target) => {
+                    actives.retain(|a| {
+                        if a.grant.run == target {
+                            a.fence.cancel.cancel();
+                            a.fence.mesh_cancel.cancel();
+                            false
+                        } else {
+                            a.live()
+                        }
+                    });
+                }
+            }
+        }
+        {
+            let mut stage = self.0.run_stage.lock().unwrap();
+            if run.is_none() || stage.as_ref().is_some_and(|s| Some(s.run) == run) {
+                *stage = None;
+            }
+        }
+        {
+            let mut pending = self.0.pending_upgrade.lock().unwrap();
+            if run.is_none() || pending.as_ref().is_some_and(|(_, r, _)| Some(*r) == run) {
+                *pending = None;
+            }
+        }
+        {
             let mut guard = self.0.mesh_grant.lock().unwrap();
             if run.is_none() || guard.as_ref().is_some_and(|g| Some(g.run) == run) {
                 *guard = None;
@@ -937,25 +1096,109 @@ impl Service {
             )
     }
 
-    pub fn install(
+    /// Record the current run's verified manifest chunks on this worker so any
+    /// dynamic Message::Swarm upgrade arriving mid-stage or during rendering
+    /// can verify the grant and immediately expose all already-cached leaves.
+    pub fn begin_run_stage(
         &self,
-        link: &Link,
+        local: EndpointId,
+        home_addr: EndpointAddr,
+        run: Id,
+        chunks: &[Chunk],
+    ) {
+        {
+            let mut stage = self.0.run_stage.lock().unwrap();
+            let same_run = stage.as_ref().is_some_and(|s| s.run == run);
+            if !same_run {
+                *stage = Some(RunStage {
+                    run,
+                    local,
+                    home_addr,
+                    chunks: chunks.to_vec(),
+                    ready: BTreeMap::new(),
+                });
+            }
+        }
+        let pending = {
+            let mut guard = self.0.pending_upgrade.lock().unwrap();
+            if guard.as_ref().is_some_and(|(_, r, _)| *r == run) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some((ctx, pending_run, grant)) = pending {
+            let _ = self.upgrade_from_link(ctx, pending_run, &grant);
+        }
+    }
+
+    /// Publish one verified, locally seedable chunk to the active run stage and
+    /// every installed Active swarm authority for run.
+    pub fn publish_chunk(&self, run: Id, chunk: Chunk) {
+        {
+            let mut stage = self.0.run_stage.lock().unwrap();
+            if let Some(s) = stage.as_mut().filter(|s| s.run == run) {
+                s.ready.insert(chunk.blake3, chunk);
+            }
+        }
+        let actives = self.0.actives.lock().unwrap();
+        for active in actives.iter() {
+            if active.grant.run == run && active.primary.contains_key(&chunk.blake3) {
+                active.ready.lock().unwrap().insert(chunk.blake3, chunk);
+                active.published.notify_waiters();
+            }
+        }
+    }
+
+    /// Handle a dynamic Message::Swarm upgrade pushed over the control stream
+    /// after Offer (either while staging or while rendering frames).
+    pub fn upgrade_from_link(&self, ctx: LinkSwarmCtx, run: Id, grant: &[u8]) -> Result<()> {
+        let stage_snapshot = {
+            let stage = self.0.run_stage.lock().unwrap();
+            stage
+                .as_ref()
+                .filter(|s| s.run == run)
+                .map(|s| (s.local, s.home_addr.clone(), s.chunks.clone(), s.ready.clone()))
+        };
+        let Some((local, home_addr, chunks, ready)) = stage_snapshot else {
+            // Manifest descriptor is still in flight; stash until begin_run_stage().
+            *self.0.pending_upgrade.lock().unwrap() = Some((ctx, run, grant.to_vec()));
+            return Ok(());
+        };
+        let _ = self.install_active(
+            &ctx.conn,
+            ctx.epoch,
+            ctx.fence,
+            local,
+            home_addr,
+            run,
+            grant,
+            &chunks,
+            ready,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_active(
+        &self,
+        conn: &Connection,
+        epoch: u64,
+        fence: Fence,
         local: EndpointId,
         home_addr: EndpointAddr,
         run: Id,
         grant: &[u8],
         chunks: &[Chunk],
-    ) -> Result<Session> {
+        initial_ready: BTreeMap<Hash, Chunk>,
+    ) -> Result<Arc<Active>> {
         let (selection, bytes) = postcard::take_from_bytes(grant)?;
         let leaves = allowed(chunks, selection)?;
-        let owner = Owner::new(*local.as_bytes(), link.epoch);
-        let (grant, signature) =
-            SwarmGrant::verify(bytes, link.conn.remote_id(), run, owner, &leaves)?;
+        let owner = Owner::new(*local.as_bytes(), epoch);
+        let (grant, signature) = SwarmGrant::verify(bytes, conn.remote_id(), run, owner, &leaves)?;
         let primary = grant.primaries(&leaves);
-        let fence = link.fence(run)?;
         fence.install(grant.remaining()?);
-        let bytes = chunks.iter().map(|c| u64::from(c.len)).sum();
-        let mesh_deadline = Instant::now() + Duration::from_secs(3600);
+        let mesh_deadline = Instant::now() + Duration::from_secs(86_400);
         let mesh_info = MeshGrantInfo {
             run,
             signature,
@@ -965,7 +1208,7 @@ impl Service {
                 .filter(|(a, _)| a.id != local)
                 .map(|(a, _)| a.clone())
                 .collect(),
-            home: link.conn.remote_id(),
+            home: conn.remote_id(),
             expires: mesh_deadline,
         };
         let relay_grant = Arc::new(MeshRelayGrant {
@@ -973,28 +1216,68 @@ impl Service {
             run,
             signature,
             peers: grant.peers.iter().map(|(a, _)| a.id).collect(),
-            home: link.conn.clone(),
+            home: conn.clone(),
             home_addr,
             fence: fence.clone(),
             deadline: mesh_deadline,
         });
+        let filtered_ready: BTreeMap<Hash, Chunk> = initial_ready
+            .into_iter()
+            .filter(|(hash, _)| primary.contains_key(hash))
+            .collect();
         let active = Arc::new(Active {
             local,
-            deadline: Instant::now()
-                + Duration::from_millis(crate::transfer::staging_ms(bytes).into()),
+            deadline: mesh_deadline,
             grant,
             signature,
-            home: link.conn.clone(),
+            home: conn.clone(),
             fence,
-            ready: Default::default(),
+            ready: Mutex::new(filtered_ready),
             published: Notify::new(),
             primary,
         });
         ensure!(active.live(), "revoked");
-        *self.0.active.lock().unwrap() = Arc::downgrade(&active);
+        {
+            let mut actives = self.0.actives.lock().unwrap();
+            actives.retain(|a| a.grant.run == run && a.live());
+            actives.push(active.clone());
+        }
         *self.0.mesh_relay.lock().unwrap() = Some(relay_grant);
         *self.0.mesh_grant.lock().unwrap() = Some(mesh_info);
         self.0.installed.notify_waiters();
+        Ok(active)
+    }
+
+    pub fn install(
+        &self,
+        link: &Link,
+        local: EndpointId,
+        home_addr: EndpointAddr,
+        run: Id,
+        grant: &[u8],
+        chunks: &[Chunk],
+    ) -> Result<Session> {
+        let initial_ready = self
+            .0
+            .run_stage
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.run == run)
+            .map(|s| s.ready.clone())
+            .unwrap_or_default();
+        let fence = link.fence(run)?;
+        let active = self.install_active(
+            &link.conn,
+            link.epoch,
+            fence,
+            local,
+            home_addr,
+            run,
+            grant,
+            chunks,
+            initial_ready,
+        )?;
         Ok(Session {
             active,
             links: Default::default(),
@@ -1034,7 +1317,8 @@ pub(crate) struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.active.fence.cancel.cancel();
+        // Run-scoped seeding remains live in Service across offer releases
+        // until RevokeSwarm, Cancel, or Home disconnect cancels fence.
     }
 }
 
@@ -1215,7 +1499,7 @@ impl Session {
             // and a full 4 MiB body. Still bounded by the shared wait budget.
             crate::link::HELLO + PUNCH + Duration::from_secs(4)
         } else {
-            Duration::from_secs(1)
+            PUNCH
         };
         let result = probe(self.active.stopped(), budget.min(wait_left), attempt).await?;
         match result {
@@ -1513,7 +1797,7 @@ mod tests {
                 published: Notify::new(),
                 primary: BTreeMap::new(),
             });
-            *registry.active.lock().unwrap() = Arc::downgrade(&active);
+            registry.actives.lock().unwrap().push(active.clone());
             registry.installed.notify_waiters();
             active
         };
@@ -1577,7 +1861,7 @@ mod tests {
             published: Notify::new(),
             primary: BTreeMap::from([(leaf.blake3, 1)]),
         });
-        *service.0.active.lock().unwrap() = Arc::downgrade(&active);
+        service.0.actives.lock().unwrap().push(active.clone());
         let serve = handler.accept(server);
         let fetch = async {
             let first = receive(&client, active.signature, leaf);
@@ -1638,5 +1922,13 @@ mod tests {
         let _held = _held?;
         assert!(err.unwrap_err().is::<fsm::DecodeError>());
         cache.close().await
+    }
+
+    #[test]
+    fn active_run_ttl_covers_slow_uplinks_and_high_rtt_punch_scales() {
+        const {
+            assert!(TTL >= 600);
+            assert!(PUNCH.as_secs() >= 5);
+        }
     }
 }

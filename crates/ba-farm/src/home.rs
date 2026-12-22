@@ -437,13 +437,7 @@ impl Home {
         native: Option<crate::bsg::Capabilities>,
     ) -> Result<bool> {
         ensure!(self.resume(s, peer)? == cloud, "revoked");
-        if !cohort.valid()
-            || !self
-                .0
-                .cohorts
-                .iter()
-                .any(|ours| self.matches(cohort, ours.device))
-        {
+        if !self.can_register_cohort(cohort, cloud.is_some()) {
             s.reason = Some("abi_mismatch");
             return Ok(false);
         }
@@ -603,7 +597,7 @@ impl Home {
                 + 3.0 * rtt.unwrap_or_default().as_secs_f64();
             let local = (r.scheduler.pending() + r.scheduler.in_flight()) as f64
                 * r.scheduler.frame_seconds(Some(Owner::HOME));
-            if r.direct.is_none() && first > local {
+            if !r.skips_home() && r.direct.is_none() && first > local {
                 let run = s.runs.get_mut(&id).expect("active run");
                 run.refusal.get_or_insert_with(|| serde_json::json!({
                     "reason":"transfer_slower_than_local", "worker":peer.to_string(),
@@ -611,12 +605,18 @@ impl Home {
                 }));
                 continue;
             }
+            let calibrate = if r.skips_home() {
+                r.spec.calibration != ba_protocol::farm::Calibration::Off
+                    && r.remote_peer_count(&s) >= 2
+            } else {
+                r.direct.is_none()
+                    && !self.exact(cohort, r.spec.recipe.device)
+                    && r.spec.calibration != ba_protocol::farm::Calibration::Off
+            };
             let mut offer = Offer {
                 reserved: None,
                 slices: r.slices.clone(),
-                calibrate: r.direct.is_none()
-                    && !self.exact(cohort, r.spec.recipe.device)
-                    && r.spec.calibration != ba_protocol::farm::Calibration::Off,
+                calibrate,
                 source: r.bundle.digest,
                 relay: r.relay.clone(),
                 scope: Scope {
@@ -646,6 +646,14 @@ impl Home {
             if offer.slices.is_some() {
                 let lanes = r.lanes(&s);
                 let run = s.runs.get_mut(&id).context("missing run")?;
+                if run.skips_home() && offer.calibrate {
+                    if run.calibration_leader.is_none() {
+                        run.calibration_leader = Some(owner.peer);
+                        offer.calibrate = false;
+                    } else if run.calibration_leader == Some(owner.peer) {
+                        offer.calibrate = false;
+                    }
+                }
                 let Some(lease) =
                     run.pull(owner, cohort.device, offer.calibrate, lanes, self.now())?
                 else {
@@ -1606,7 +1614,7 @@ impl Home {
                 let run = s.runs.get(&o.scope.run).context("run closed")?;
                 s.peers.iter().any(|(id, p)| {
                     p.route.is_some()
-                        && p.state == "idle"
+                        && matches!(p.state, "idle" | "warming")
                         && !run.declined.contains(&p.owner.peer)
                         && self.allowed(&s, *id, p.owner, run)
                 })
@@ -1633,15 +1641,28 @@ impl Home {
             None
         };
         if let Some(reason) = skip {
-            s.runs.get_mut(&o.scope.run).unwrap().swarm.skipped(reason);
+            let plan = &mut s.runs.get_mut(&o.scope.run).unwrap().swarm;
+            if reason == "no_sibling" {
+                plan.note_solo_stager(o.owner);
+            }
+            plan.skipped(reason);
             return Ok(false);
         }
         let producer = run
             .swarm
             .participants
             .values()
-            .find(|a| s.peers[&a.id].last_scene == Some(o.source))
-            .map(|a| a.id);
+            .find(|a| s.peers.get(&a.id).is_some_and(|p| p.last_scene == Some(o.source)))
+            .map(|a| a.id)
+            .or_else(|| {
+                run.swarm
+                    .solo_stagers
+                    .iter()
+                    .find(|stager| {
+                        **stager != o.owner && run.swarm.participants.contains_key(*stager)
+                    })
+                    .and_then(|stager| run.swarm.participants.get(stager).map(|a| a.id))
+            });
         let manifest = crate::swarm::SeedManifest {
             chunks: &o.bundle.manifest.chunks,
             shared: o.bundle.view.as_ref().map(|v| v.shared),
@@ -1661,30 +1682,42 @@ impl Home {
     async fn stage_and_lease(
         &self,
         link: &mut Link,
-        o: &Offer,
+        o: &mut Offer,
         mut reserved: Option<Lease>,
     ) -> Result<()> {
         let Scope { run, offer, .. } = o.scope;
-        let bundle = &o.bundle;
+        let (digest, descriptor_len, recipe_sha256, logical_bytes) = (
+            o.bundle.digest,
+            o.bundle.descriptor.len() as u64,
+            o.bundle.manifest.recipe_hash(),
+            o.bundle.manifest.len,
+        );
         self.authorize(&self.lock(), o)?;
         let swarm = self.grant(link, o).await?;
         link.send(Message::Offer {
             run,
             offer,
-            manifest_sha256: bundle.digest,
-            manifest_len: bundle.descriptor.len() as u64,
-            recipe_sha256: bundle.manifest.recipe_hash(),
-            logical_bytes: bundle.manifest.len,
-            expires_ms: crate::transfer::staging_ms(bundle.manifest.len),
+            manifest_sha256: digest,
+            manifest_len: descriptor_len,
+            recipe_sha256,
+            logical_bytes,
+            expires_ms: crate::transfer::staging_ms(logical_bytes),
         })
         .await?;
+        {
+            let mut s = self.lock();
+            if let Some(r) = s.runs.get_mut(&run) {
+                r.swarm
+                    .register_sender(run, o.owner, link.grant_sender(), o.relay.clone());
+            }
+        }
         let mut traffic = Traffic {
             relay_bytes: o.relay.clone(),
             #[cfg(feature = "test-hooks")]
             uplink: self.0.uplink.lock().unwrap().clone(),
             ..Default::default()
         };
-        let budget = Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into());
+        let budget = Duration::from_millis(crate::transfer::staging_ms(logical_bytes).into());
         let prepare = self.prepare(link, o, &mut traffic, swarm);
         let prepared = if let Some(lease) = &reserved {
             transfer_with_renewal(prepare, || self.renew(o, lease.attempt), budget).await?
@@ -1695,18 +1728,44 @@ impl Home {
             return Ok(());
         }
         if o.calibrate {
-            // The home always renders ordinal zero. Keep its immutable
-            // receipt as the reference for the candidate profile's first unit.
+            // In normal mode Home renders ordinal zero. In cloud-only mode with >= 2
+            // cloud workers, the first cloud worker to finish staging becomes the
+            // reference leader and renders ordinal zero while siblings cross-check it.
             let mut beat = tokio::time::interval(BEAT);
             loop {
                 let changed = self.0.changed.notified();
                 {
-                    let state = self.lock();
-                    let Some(r) = state.runs.get(&run) else {
+                    let mut state = self.lock();
+                    if !state.runs.contains_key(&run) {
                         return Ok(());
-                    };
+                    }
                     self.authorize(&state, o)?;
-                    if r.local_count > 0 {
+                    let skips_home = state.runs[&run].skips_home();
+                    if skips_home {
+                        let leader_alive = state.runs[&run].calibration_leader.is_some_and(|leader| {
+                            !state.runs[&run].declined.contains(&leader)
+                                && state.peers.values().any(|p| {
+                                    let peer_key = p.reconnecting_owner.unwrap_or(p.owner).peer;
+                                    peer_key == leader
+                                        && (p.conn.open()
+                                            || (p.state == "reconnecting"
+                                                && !p.health_status.is_dead()))
+                                })
+                        });
+                        let r = state.runs.get_mut(&run).unwrap();
+                        if r.scheduler.is_done(0) {
+                            break;
+                        }
+                        if r.calibration_leader.is_none() || !leader_alive {
+                            r.calibration_leader = Some(o.owner.peer);
+                            o.calibrate = false;
+                            break;
+                        }
+                        if r.calibration_leader == Some(o.owner.peer) {
+                            o.calibrate = false;
+                            break;
+                        }
+                    } else if state.runs[&run].local_count > 0 {
                         break;
                     }
                 }

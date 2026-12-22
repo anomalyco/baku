@@ -548,3 +548,179 @@ async fn active_pods_and_hourly_rates_drop_with_actual_loss() -> Result<()> {
     server.shutdown().await?;
     Ok(())
 }
+
+struct CloudGpuLane {
+    pixel_val: u8,
+    rendered: std::sync::atomic::AtomicUsize,
+}
+
+impl Renderer for CloudGpuLane {
+    fn busy(&self) -> bool {
+        false
+    }
+
+    async fn warmup(&self) -> Result<(), Reason> {
+        Ok(())
+    }
+
+    async fn render(
+        &self,
+        scene: Arc<tempfile::TempPath>,
+        _: Recipe,
+        _: Unit,
+        _: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        assert_eq!(std::fs::read(&*scene).unwrap(), SCENE);
+        self.rendered.fetch_add(1, Ordering::SeqCst);
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[self.pixel_val; 256])
+            .unwrap();
+        Ok(bytes)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_only_skips_home_rendering_and_crosschecks_cloud_pods() -> Result<()> {
+    const OPTIX_A: Cohort = Cohort {
+        abi: [1; 32],
+        profile: [10; 32],
+        device: Device::Optix,
+    };
+    const OPTIX_B: Cohort = Cohort {
+        abi: [1; 32],
+        profile: [11; 32],
+        device: Device::Optix,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let home = broker(tmp.path())?
+        .with_mixed_gpu_profiles(true)
+        .with_document_check(|name, id| name == "film" && id == DOC);
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+
+    let spawn_optix_pod = |name: &'static str, cohort: Cohort, pixel_val: u8, ticket: String| {
+        let root = tmp.path().to_path_buf();
+        async move {
+            let trust = Trust::open(&root.join(name), Role::Worker)?;
+            let lane = CloudGpuLane {
+                pixel_val,
+                rendered: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let w = Arc::new(
+                Worker::bind(trust, NET, root.join(format!("{name}-cas")), cohort, lane).await?,
+            );
+            let session = w.connect(Some(&ticket)).await?;
+            let peer = w.clone();
+            let task = tokio::spawn(async move { peer.serve(session).await });
+            Ok::<_, anyhow::Error>((w, task))
+        }
+    };
+
+    let (id1, tok1) = home.invite("film", DOC, addr.clone(), 600)?;
+    let (id2, tok2) = home.invite("film", DOC, addr.clone(), 600)?;
+    let (pod1, t1) = spawn_optix_pod("optix-1", OPTIX_A, 128, tok1).await?;
+    let (pod2, t2) = spawn_optix_pod("optix-2", OPTIX_B, 128, tok2).await?;
+    wait(|| home.invite_state(&id1) == "idle" && home.invite_state(&id2) == "idle").await?;
+
+    let strict_single =
+        home.permit_with_options("film", DOC, std::slice::from_ref(&id1), true)?;
+    let mut strict_spec = spec();
+    strict_spec.calibration = ba_protocol::farm::Calibration::Strict;
+    assert!(!home.can_start_cloud("film", &strict_single, &strict_spec));
+
+    let off_single = home.permit_with_options("film", DOC, std::slice::from_ref(&id1), true)?;
+    let mut off_spec = spec();
+    off_spec.frames = vec![1, 2];
+    off_spec.calibration = ba_protocol::farm::Calibration::Off;
+    assert!(home.can_start_cloud("film", &off_single, &off_spec));
+    let mut run_off = home
+        .start_cloud_bytes(off_spec, None, &off_single, SCENE)?
+        .context("start 1-pod cloud-only off")?;
+    let mut verified_off = 0;
+    loop {
+        match timeout(Duration::from_secs(10), run_off.next()).await?? {
+            Event::Render { .. } => panic!("Home must render 0 frames in --cloud-only mode"),
+            Event::Verified { .. } => verified_off += 1,
+            Event::Complete => break,
+        }
+    }
+    assert_eq!(verified_off, 2);
+    drop(run_off);
+    assert_eq!(home.snapshot()["jobs"][0]["home_frames"], 0);
+    assert_eq!(home.snapshot()["jobs"][0]["calibration_mode"], "off");
+    assert_eq!(home.snapshot()["jobs"][0]["cycles"], "OPTIX");
+
+    wait(|| home.invite_state(&id1) == "idle" && home.invite_state(&id2) == "idle").await?;
+
+    let two_pod_permit =
+        home.permit_with_options("film", DOC, &[id1.clone(), id2.clone()], true)?;
+    let mut cross_spec = spec();
+    cross_spec.calibration = ba_protocol::farm::Calibration::Strict;
+    assert!(home.can_start_cloud("film", &two_pod_permit, &cross_spec));
+    let mut run_cross = home
+        .start_cloud_bytes(cross_spec, None, &two_pod_permit, SCENE)?
+        .context("start 2-pod cloud-only crosscheck")?;
+    let mut verified_cross = 0;
+    loop {
+        match timeout(Duration::from_secs(10), run_cross.next()).await?? {
+            Event::Render { .. } => panic!("Home must render 0 frames in --cloud-only mode"),
+            Event::Verified { .. } => verified_cross += 1,
+            Event::Complete => break,
+        }
+    }
+    assert_eq!(verified_cross, 8);
+    drop(run_cross);
+    let job = &home.snapshot()["jobs"][0];
+    assert_eq!(job["home_frames"], 0);
+    assert_eq!(job["skip_home"], true);
+    assert_eq!(job["cycles"], "OPTIX");
+    assert_eq!(job["calibration_mode"], "cloud_crosscheck");
+    let probes = job["calibration"].as_array().unwrap();
+    assert_eq!(
+        probes.len(),
+        1,
+        "sibling cloud pod must cross-check ordinal 0: {job}"
+    );
+    assert_eq!(probes[0]["accepted"], true);
+
+    let (id3, tok3) = home.invite("film", DOC, addr, 600)?;
+    let (pod3, t3) = spawn_optix_pod("optix-bad", OPTIX_B, 12, tok3).await?;
+    wait(|| home.invite_state(&id1) == "idle" && home.invite_state(&id3) == "idle").await?;
+    let bad_permit = home.permit_with_options("film", DOC, &[id1.clone(), id3.clone()], true)?;
+    let mut bad_run = home
+        .start_cloud_bytes(spec(), None, &bad_permit, SCENE)?
+        .context("start divergent cloud-only run")?;
+    let failed = timeout(Duration::from_secs(10), async {
+        loop {
+            match bad_run.next().await {
+                Ok(Event::Render { .. }) => panic!("Home must not render in --cloud-only"),
+                Ok(Event::Verified { .. }) => {}
+                Ok(Event::Complete) => return false,
+                Err(_) => return true,
+            }
+        }
+    })
+    .await?;
+    assert!(failed, "divergent cloud cross-check must fail closed");
+    assert_eq!(bad_run.refusal().unwrap()["reason"], "calibration_failed");
+    drop(bad_run);
+
+    for id in [&id1, &id2, &id3] {
+        let _ = home.revoke(id);
+    }
+    for task in [t1, t2, t3] {
+        let _ = timeout(Duration::from_secs(5), task).await;
+    }
+    pod1.shutdown().await?;
+    pod2.shutdown().await?;
+    pod3.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}

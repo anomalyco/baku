@@ -398,17 +398,27 @@ fn daemon_command(
     let restarted =
         can_start && !recovered && command != "session.ping" && session::park_stale(&resolved);
     let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
-    let request = |session: &session::Session| Request {
+    let wire_cmd = if status { "session.status" } else { command };
+    let request_for = |session: &session::Session, cmd_name: &str| Request {
         id: Some("cli".to_string()),
-        cmd: command.to_string(),
+        cmd: cmd_name.to_string(),
         params: params.clone(),
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
         extensions: ext_dir.clone(),
     };
+    let request = |session: &session::Session| request_for(session, wire_cmd);
     // A clean upgrade and a concurrent idle park both hand off an
     // unexecuted command. Resume through the same logical session path.
-    let result = (!restarted).then(|| connection.exchange(&request(&resolved)));
+    let mut result = (!restarted).then(|| connection.exchange(&request(&resolved)));
+    if status
+        && matches!(
+            &result,
+            Some(Ok(resp)) if resp.error_code() == Some(ba_protocol::ErrorCode::UnknownCommand)
+        )
+    {
+        result = Some(connection.exchange(&request_for(&resolved, command)));
+    }
     if restarted
         || (can_start
             && matches!(&result, Some(Ok(response)) if response.error.as_ref().is_some_and(|e|

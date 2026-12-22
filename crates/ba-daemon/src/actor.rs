@@ -38,16 +38,36 @@ use std::time::{Duration, Instant};
 /// never a scene parameter, session setting, job property or public tool.
 #[cfg(feature = "farm")]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String")]
-pub(crate) struct CloudPermit(String);
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct CloudPermit {
+    id: String,
+    skip_home: bool,
+}
+
+impl From<CloudPermit> for String {
+    fn from(p: CloudPermit) -> Self {
+        if p.skip_home {
+            format!("cloud-only:{}", p.id)
+        } else {
+            p.id
+        }
+    }
+}
 
 #[cfg(feature = "farm")]
 impl TryFrom<String> for CloudPermit {
     type Error = &'static str;
 
-    fn try_from(id: String) -> Result<Self, Self::Error> {
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        let (skip_home, id) = match raw.strip_prefix("cloud-only:") {
+            Some(id) => (true, id),
+            None => (false, raw.as_str()),
+        };
         if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            Ok(Self(id))
+            Ok(Self {
+                id: id.to_owned(),
+                skip_home,
+            })
         } else {
             Err("invalid cloud operation ID")
         }
@@ -66,12 +86,23 @@ impl CloudPermit {
         {
             return None;
         }
-        let id = req.id.as_deref()?.strip_prefix("cloud:")?;
-        Self::try_from(id.to_owned()).ok()
+        let req_id = req.id.as_deref()?;
+        if let Some(id) = req_id.strip_prefix("cloud-only:") {
+            let mut p = Self::try_from(id.to_owned()).ok()?;
+            p.skip_home = true;
+            Some(p)
+        } else {
+            let id = req_id.strip_prefix("cloud:")?;
+            Self::try_from(id.to_owned()).ok()
+        }
     }
 
     pub(crate) fn id(&self) -> &str {
-        &self.0
+        &self.id
+    }
+
+    pub(crate) fn skip_home(&self) -> bool {
+        self.skip_home
     }
 }
 
@@ -91,6 +122,8 @@ struct Actor {
     config: BaConfig,
     /// The live config generation `config` reflects (handlers::config::live_config).
     config_generation: u64,
+    cached_entities: Option<(u64, u64)>,
+    registered_names: Vec<String>,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
 }
@@ -143,6 +176,22 @@ impl Actor {
         ));
         self.config = next;
         shared.publish_config(&self.config);
+    }
+
+    fn publish_status(&mut self, shared: &Shared) {
+        let generation = self.state.producer_generation();
+        let cached = self
+            .cached_entities
+            .and_then(|(g, count)| (g == generation).then_some(count));
+        let (snapshot, count) = handlers::session::capture_status_snapshot(
+            &self.engine,
+            &self.state,
+            &self.config,
+            &self.registered_names,
+            cached,
+        );
+        self.cached_entities = Some((generation, count));
+        shared.publish_status(snapshot);
     }
 
     fn idle_limit(&self) -> Duration {
@@ -380,6 +429,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
             scene_changed(shared);
         }
         shared.publish_config(&actor.config);
+        actor.publish_status(shared);
     }
 }
 
@@ -495,7 +545,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 }
             }
             #[cfg(feature = "farm")]
-            Work::FarmPreflight(admitted, require_gpu) => {
+            Work::FarmPreflight(admitted, require_gpu, cloud_only) => {
                 let started = Instant::now();
                 let names = actor.handlers.names();
                 let mut ctx = CommandContext {
@@ -505,10 +555,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                     registry: &actor.specs,
                     registered_commands: &names,
                 };
-                let res = handlers::render::preflight_farm_sequence(
+                let res = handlers::render::preflight_farm_sequence_with_mode(
                     &mut ctx,
                     admitted.params(),
                     *require_gpu,
+                    *cloud_only,
                 );
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 match res {
@@ -530,6 +581,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         }
     }
     shared.publish_config(&actor.config);
+    actor.publish_status(shared);
     let _ = reply.send(resp);
 }
 
@@ -573,15 +625,19 @@ pub(crate) fn run(
 ) -> Result<Option<ba_supervisor::FileLock>, String> {
     cmd_jobs::set_engine_ready(true);
 
+    let handlers = HandlerRegistry::new();
+    let registered_names = handlers.names();
     let mut actor = Actor {
         upgrade: None,
         playback: Default::default(),
         engine,
-        handlers: HandlerRegistry::new(),
+        handlers,
         specs: SpecRegistry::load_all(),
         state,
         config,
         config_generation: 0,
+        cached_entities: None,
+        registered_names,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
     };
@@ -593,6 +649,7 @@ pub(crate) fn run(
         status.path.display()
     ));
     shared.publish_config(&actor.config);
+    actor.publish_status(&shared);
 
     let mut handoff = None;
     let reason: &str = loop {

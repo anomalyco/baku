@@ -50,7 +50,7 @@ pub(crate) enum Work {
     Invoke(Admitted),
     SetFrame(i32),
     #[cfg(feature = "farm")]
-    FarmPreflight(Admitted, bool),
+    FarmPreflight(Admitted, bool, bool),
 }
 
 /// Messages the main-thread actor understands.
@@ -115,6 +115,9 @@ pub(crate) struct Shared {
     /// The actor's config, published for control-plane reads. `None` until the
     /// actor has loaded it; those reads then go through the actor.
     pub config: Mutex<Option<BaConfig>>,
+    /// Latest scene/session status snapshot published by the actor, enabling
+    /// out-of-band non-blocking `session.status` during foreground renders.
+    pub status_snapshot: Mutex<Option<Value>>,
     /// Held from a scene-replacing open/reset's busy check until it is queued on the actor, and
     /// by every job submission: no job can be ordered before such a command, so the command can
     /// never be delayed into wiping the scene that job built.
@@ -165,6 +168,7 @@ impl Shared {
             blender_version,
             gpu,
             config: Mutex::new(None),
+            status_snapshot: Mutex::new(None),
             job_gate: Mutex::new(()),
             gpu_downgrade: AtomicBool::new(parked_gpu == Some(true) && !gpu),
             awaiting_creator: AtomicBool::new(unclaimed_lease.is_some()),
@@ -197,6 +201,45 @@ impl Shared {
 
     pub fn publish_config(&self, config: &BaConfig) {
         *self.config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.clone());
+    }
+
+    pub fn publish_status(&self, snapshot: Value) {
+        *self
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+
+    pub fn status_view(&self) -> Option<Value> {
+        let mut info = self
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        info["uptime_s"] = json!((self.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+        info["idle_seconds"] = json!(handlers::session::idle_seconds());
+        info["gpu"] = handlers::gpu::state(self.gpu, false);
+        if let Some(cache) = handlers::session::cache_fallback() {
+            info["gpu"]["cache_fallback"] = cache.clone();
+        }
+        if let Some(fs) = handlers::session::runtime_fs() {
+            info["runtime_fs"] = json!(fs);
+        }
+        if let Some(path) = info["filepath"].as_str() {
+            match handlers::session::saved_file_state(path) {
+                Some(file) => info["file"] = file,
+                None => {
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.remove("file");
+                    }
+                }
+            }
+        }
+        let running = self.running_view();
+        if !running.is_null() {
+            info["running"] = running;
+        }
+        Some(info)
     }
 
     fn config_snapshot(&self) -> Option<BaConfig> {
@@ -916,6 +959,11 @@ fn connection_loop(
                 .and_then(|obj| obj.remove("_cloud_require_gpu"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let cloud_only = pf_params
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_cloud_only"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let check_req = Request {
                 id: req.id.clone(),
                 cmd: "render.sequence".to_owned(),
@@ -925,7 +973,7 @@ fn connection_loop(
                 extensions: req.extensions.clone(),
             };
             match admit(&check_req) {
-                Ok(admitted) => Work::FarmPreflight(admitted.queued(), require_gpu),
+                Ok(admitted) => Work::FarmPreflight(admitted.queued(), require_gpu, cloud_only),
                 Err(error) => {
                     let resp = Response::err(request_id, error.to_body(), ms(started));
                     let resp = with_deprecations(resp, &deprecations).with_build(build());
@@ -1142,6 +1190,11 @@ fn is_probe(shared: &Shared, req: &Request, options: &cmd_jobs::JobOptions) -> b
         "session.ping" => {
             request_params(req).get("init_gpu").and_then(Value::as_bool) != Some(true)
         }
+        "session.status" => shared
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some(),
         // Answering this must never wait for a checkpoint: the actor exits either way.
         "session.shutdown" => true,
         "config.get" => shared.config_snapshot().is_some(),
@@ -1216,6 +1269,10 @@ fn control_plane(
     req: &Request,
     started: Instant,
 ) -> Option<Response> {
+    if req.cmd == "session.status" {
+        let view = shared.status_view()?;
+        return Some(respond(req.id.clone(), Ok(view), started));
+    }
     if specs().get(&req.cmd)?.plane != CommandPlane::Control {
         return None;
     }

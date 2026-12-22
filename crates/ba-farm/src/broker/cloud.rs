@@ -81,14 +81,37 @@ impl Members {
         self.peers.get(&peer) == Some(&invite)
     }
 
-    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec) -> bool {
+    pub(super) fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub(super) fn effective_device(
+        &self,
+        s: &State,
+        requested: crate::Device,
+        skip_home: bool,
+    ) -> crate::Device {
+        if skip_home
+            && requested == crate::Device::Cpu
+            && let Some((&peer, _)) = self.peers.iter().next()
+            && let Some(p) = s.peers.get(&peer)
+            && p.cohort.device != crate::Device::Cpu
+        {
+            p.cohort.device
+        } else {
+            requested
+        }
+    }
+
+    pub(super) fn ready(&self, home: &Home, s: &State, spec: &RunSpec, skip_home: bool) -> bool {
+        let target_device = self.effective_device(s, spec.recipe.device, skip_home);
         self.peers.iter().all(|(&peer, &id)| {
             s.cloud.bound(home, peer, id)
                 && s.peers.get(&peer).is_some_and(|p| {
                     p.cloud == Some(id)
                         && p.conn.open()
                         && p.state == "idle"
-                        && home.matches(p.cohort, spec.recipe.device)
+                        && home.matches_for_run(p.cohort, target_device, skip_home)
                 })
         })
     }
@@ -98,6 +121,7 @@ struct Permit {
     window: Window,
     name: String,
     members: Members,
+    skip_home: bool,
 }
 
 impl Permit {
@@ -105,10 +129,13 @@ impl Permit {
         !(home.0.upgrading)()
             && self.name == spec.session
             && spec.recipe.product == Product::Sequence
-            && spec.calibration != ba_protocol::farm::Calibration::Off
+            && (self.skip_home || spec.calibration != ba_protocol::farm::Calibration::Off)
+            && !(self.skip_home
+                && spec.calibration == ba_protocol::farm::Calibration::Strict
+                && self.members.peers.len() < 2)
             && spec.worker.is_none()
             && self.window.live(home.now(), PERMIT_SECONDS)
-            && self.members.ready(home, s, spec)
+            && self.members.ready(home, s, spec, self.skip_home)
     }
 }
 
@@ -350,6 +377,16 @@ impl Home {
     }
 
     pub fn permit(&self, name: &str, document: Id, invites: &[String]) -> Result<String> {
+        self.permit_with_options(name, document, invites, false)
+    }
+
+    pub fn permit_with_options(
+        &self,
+        name: &str,
+        document: Id,
+        invites: &[String],
+        skip_home: bool,
+    ) -> Result<String> {
         let mut s = self.lock();
         ensure!(
             !(self.0.upgrading)()
@@ -380,6 +417,7 @@ impl Home {
             Permit {
                 name: name.to_owned(),
                 members: Members { document, peers },
+                skip_home,
                 window: Window {
                     issued: invite::now_unix(),
                     start: self.now(),
@@ -390,6 +428,13 @@ impl Home {
         Ok(hex::encode(id))
     }
 
+    pub fn permit_skips_home(&self, permit: &str) -> bool {
+        let s = self.lock();
+        identifier(permit)
+            .and_then(|id| s.cloud.permits.get(&id))
+            .is_some_and(|p| p.skip_home)
+    }
+
     pub fn can_start_cloud(&self, name: &str, permit: &str, spec: &RunSpec) -> bool {
         let s = self.lock();
         name == spec.session
@@ -398,17 +443,14 @@ impl Home {
                 .is_some_and(|p| p.valid(self, &s, spec))
     }
 
-    pub fn start_cloud_stream(
+    pub fn start_cloud_bytes(
         &self,
-        spec: RunSpec,
+        mut spec: RunSpec,
         generation: Option<Id>,
         permit: &str,
-        size: u64,
-        source: impl std::io::Read,
+        scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
-        // Consume before reading any bytes, including on an interrupted upload.
-        // An operation ID cannot be used to stage two competing scenes.
-        let members = {
+        let (members, skip_home) = {
             let mut s = self.lock();
             let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
                 return Ok(None);
@@ -416,11 +458,46 @@ impl Home {
             if !p.valid(self, &s, &spec) {
                 return Ok(None);
             }
-            p.members
+            spec.recipe.device = p
+                .members
+                .effective_device(&s, spec.recipe.device, p.skip_home);
+            (p.members, p.skip_home)
         };
         let access = Access {
             lan: generation,
             cloud: Some(members),
+            skip_home,
+        };
+        self.start_scoped(spec, access, scene)
+    }
+
+    pub fn start_cloud_stream(
+        &self,
+        mut spec: RunSpec,
+        generation: Option<Id>,
+        permit: &str,
+        size: u64,
+        source: impl std::io::Read,
+    ) -> Result<Option<RunHandle>> {
+        // Consume before reading any bytes, including on an interrupted upload.
+        // An operation ID cannot be used to stage two competing scenes.
+        let (members, skip_home) = {
+            let mut s = self.lock();
+            let Some(p) = identifier(permit).and_then(|id| s.cloud.permits.remove(&id)) else {
+                return Ok(None);
+            };
+            if !p.valid(self, &s, &spec) {
+                return Ok(None);
+            }
+            spec.recipe.device = p
+                .members
+                .effective_device(&s, spec.recipe.device, p.skip_home);
+            (p.members, p.skip_home)
+        };
+        let access = Access {
+            lan: generation,
+            cloud: Some(members),
+            skip_home,
         };
         self.start_scoped(spec, access, self.read_scene(size, source)?)
     }

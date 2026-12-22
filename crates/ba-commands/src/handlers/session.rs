@@ -1,6 +1,8 @@
 //! The session's idle clock and the facts the daemon records about itself for `session.info`.
 //! The session commands themselves are `crate::native_core_ops::session`.
 
+pub use crate::native_core_ops::session::{capture_status_snapshot, saved_file_state};
+
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};

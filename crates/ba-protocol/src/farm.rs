@@ -244,6 +244,11 @@ pub trait FarmClient {
         Err("broker_unavailable")
     }
 
+    /// True when the active invocation renders exclusively on remote/cloud workers.
+    fn skip_home(&self) -> bool {
+        false
+    }
+
     /// Cheap eligibility check before exporting a scene. Never starts a broker.
     fn available(&self, session: &str) -> bool;
     fn ineligible(&self, session: &str, _product: Product) -> Option<&'static str> {

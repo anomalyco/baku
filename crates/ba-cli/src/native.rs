@@ -65,25 +65,78 @@ fn worker() -> Result<Option<PathBuf>> {
     })
     .and_then(|p| fs::canonicalize(p).ok());
     if let Some(binary) = &candidate {
-        let probe = std::process::Command::new(binary)
-            .args(["--version", "--features"])
-            .output()
-            .with_context(|| format!("probing {}", binary.display()))?;
-        let stdout = String::from_utf8_lossy(&probe.stdout);
-        let features = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("features="))
-            .unwrap_or_default();
-        ensure!(
-            probe.status.success()
-                && ["aovs", "bake", "serve"]
-                    .iter()
-                    .all(|key| features.split(',').any(|v| v == *key)),
-            "incompatible ba-cycles-worker at {}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER",
-            binary.display()
-        );
+        probe_worker_binary(binary)?;
     }
     Ok(candidate)
+}
+
+fn probe_worker_binary(binary: &Path) -> Result<()> {
+    let stamp = fs::metadata(binary).ok().and_then(|meta| {
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((meta.len(), mtime.to_string()))
+    });
+    let cache_file = std::env::var_os("BAKU_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(ba_protocol::platform::runtime_dir)
+        .join("cycles-worker-probe.json");
+    let path_str = binary.to_string_lossy();
+    if let Some((size, ref mtime)) = stamp
+        && let Ok(raw) = fs::read(&cache_file)
+        && let Ok(cached) = serde_json::from_slice::<Value>(&raw)
+        && cached["path"].as_str() == Some(path_str.as_ref())
+        && cached["size"].as_u64() == Some(size)
+        && cached["mtime_ns"].as_str() == Some(mtime.as_str())
+    {
+        if cached["ok"] == true {
+            return Ok(());
+        }
+        if let Some(err) = cached["error"].as_str() {
+            anyhow::bail!("{err}");
+        }
+    }
+    let probe = std::process::Command::new(binary)
+        .args(["--version", "--features"])
+        .output()
+        .with_context(|| format!("probing {}", binary.display()));
+    let verdict: Result<(), String> = match probe {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let features = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("features="))
+                .unwrap_or_default();
+            if out.status.success()
+                && ["aovs", "bake", "serve"]
+                    .iter()
+                    .all(|key| features.split(',').any(|v| v == *key))
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "incompatible ba-cycles-worker at {}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER",
+                    binary.display()
+                ))
+            }
+        }
+        Err(e) => Err(format!("{e:#}")),
+    };
+    if let Some((size, mtime)) = stamp
+        && cache_file.parent().is_some_and(Path::is_dir)
+    {
+        let record = match &verdict {
+            Ok(()) => json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": true}),
+            Err(err) => json!({"path": path_str, "size": size, "mtime_ns": mtime, "ok": false, "error": err}),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            let _ = write_atomic(&cache_file, &bytes);
+        }
+    }
+    verdict.map_err(anyhow::Error::msg)
 }
 
 fn worker_status() -> Value {
@@ -283,6 +336,45 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn status_snapshot_path(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session");
+    dir.parent()
+        .unwrap_or(dir)
+        .join(format!(".{name}.status.json"))
+}
+
+struct ActiveStatusGuard(PathBuf);
+
+impl Drop for ActiveStatusGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn try_lock(dir: &Path) -> Result<Option<File>> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    let guard = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("routing.lock"))?;
+    match guard.try_lock() {
+        Ok(()) => Ok(Some(guard)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 fn lock(dir: &Path) -> Result<File> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -299,6 +391,59 @@ fn lock(dir: &Path) -> Result<File> {
         .open(dir.join("routing.lock"))?;
     guard.lock()?;
     Ok(guard)
+}
+
+fn write_active_core_status(
+    dir: &Path,
+    session_name: &str,
+    running_cmd: &str,
+) -> Option<ActiveStatusGuard> {
+    let mut info = execute(dir, "session.info", &json!({})).ok()?;
+    let _ = metadata_readonly(dir, &mut info);
+    info["session_id"] = json!(session_name);
+    info["idle_seconds"] = json!(0.0);
+    info["running"] = json!({ "command": running_cmd });
+    let snap = status_snapshot_path(dir);
+    let bytes = serde_json::to_vec(&info).ok()?;
+    write_atomic(&snap, &bytes).ok()?;
+    Some(ActiveStatusGuard(snap))
+}
+
+fn metadata_readonly(dir: &Path, value: &mut Value) -> Result<()> {
+    let counts = store::accounting(dir)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    let started = counts["started"].as_f64().unwrap_or(now);
+    let last = counts["last"].as_f64().unwrap_or(now);
+    let n = counts["count"].as_u64().unwrap_or_default();
+    value["uptime_s"] = json!((now - started).max(0.));
+    value["idle_seconds"] = json!((now - last).max(0.));
+    value["pid"] = json!(std::process::id());
+    value["blender_version"] = json!("");
+    value["gpu"] = json!({
+        "enabled": value["cycles_worker"]["available"] == true
+            && std::env::var("BAKU_GPU").as_deref() != Ok("0"),
+        "authoring_enabled": false,
+        "backend": "lazy",
+        "cycles_device": "CPU",
+        "worker_pid": null
+    });
+    let commands = ba_spec::SpecRegistry::load_all().names();
+    value["registered_commands"] = json!(commands.len());
+    value["commands"] = json!(commands);
+    value["command_count"] = json!(n);
+    value["snapshots"] = json!([]);
+    value["snapshots_count"] = json!(0);
+    value["current_snapshot"] = Value::Null;
+    value["build"] = json!({
+        "version": env!("BA_BUILD_VERSION"),
+        "commit": env!("BA_BUILD_COMMIT"),
+        "date": env!("BA_BUILD_DATE"),
+        "lib": "",
+        "lib_patch": null
+    });
+    Ok(())
 }
 
 fn reserved(g: &Globals) -> Result<bool> {
@@ -430,16 +575,20 @@ pub fn daemon_info(value: &mut Value) {
 }
 
 /// Called only for `ba status` (not every `session.info` RPC).
+/// When answered via the non-blocking `session.status` snapshot fast-path,
+/// `entities` is already included so no scene-plane `scene.inspect` RPC is sent.
 pub fn daemon_status(g: &Globals, value: &mut Value, resolved: &session::Session) -> Result<()> {
-    let mut request = Request::new("scene.inspect", json!({}));
-    request.token.clone_from(&resolved.token);
-    let scene = client::Client::connect(&resolved.socket_path)
-        .and_then(|mut c| c.call(&request))
-        .map_err(|e| anyhow::anyhow!(e.message))?
-        .result
-        .context("missing daemon scene counts")?;
+    if value.get("entities").is_none() {
+        let mut request = Request::new("scene.inspect", json!({}));
+        request.token.clone_from(&resolved.token);
+        let scene = client::Client::connect(&resolved.socket_path)
+            .and_then(|mut c| c.call(&request))
+            .map_err(|e| anyhow::anyhow!(e.message))?
+            .result
+            .context("missing daemon scene counts")?;
+        value["entities"] = scene["objects_total"].clone();
+    }
     crate::tasks_cmd::augment_status(g, value).map_err(|e| anyhow::anyhow!(e.message))?;
-    value["entities"] = scene["objects_total"].clone();
     value["engine"] = json!("ba-daemon");
     value["libbaku_loaded"] = json!(library_loaded(value));
     value["cycles_worker"] = worker_status();
@@ -566,16 +715,53 @@ fn route(
         output::print_json(&info, g.pretty);
         return Ok(0);
     }
-    let guard = match lock(&dir) {
-        Ok(guard) => guard,
-        Err(e) => {
-            let error = CliError::connection(format!(
-                "cannot lock the session store at {}: {e}",
-                dir.display()
-            ))
-            .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT);
-            output::print_error(&error, g.pretty);
-            return Ok(error.exit);
+    // Non-blocking fast-path for `ba --session <name> status` while another
+    // foreground command holds `routing.lock` (either an in-process `ba-core`
+    // render or a command transitioning to `ba-daemon`).
+    let guard = if status {
+        match try_lock(&dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                if reserved(g)? && store::owner(&dir)? != store::Owner::Core {
+                    return serve("the session is served by ba-daemon");
+                }
+                let snap_path = status_snapshot_path(&dir);
+                if let Ok(raw) = fs::read(&snap_path)
+                    && let Ok(mut info) = serde_json::from_slice::<Value>(&raw)
+                {
+                    info["session_id"] = json!(name);
+                    crate::tasks_cmd::augment_status(g, &mut info)
+                        .map_err(|e| anyhow::anyhow!(e.message))?;
+                    output::print_json(&info, g.pretty);
+                    return Ok(0);
+                }
+                if reserved(g)? {
+                    return serve("the session is served by ba-daemon");
+                }
+                lock(&dir)?
+            }
+            Err(e) => {
+                let error = CliError::connection(format!(
+                    "cannot lock the session store at {}: {e}",
+                    dir.display()
+                ))
+                .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT);
+                output::print_error(&error, g.pretty);
+                return Ok(error.exit);
+            }
+        }
+    } else {
+        match lock(&dir) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let error = CliError::connection(format!(
+                    "cannot lock the session store at {}: {e}",
+                    dir.display()
+                ))
+                .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT);
+                output::print_error(&error, g.pretty);
+                return Ok(error.exit);
+            }
         }
     };
     let owned = reserved(g)?;
@@ -645,6 +831,17 @@ fn route(
         output::print_error(&error, g.pretty);
         return Ok(error.exit);
     }
+    let _active_status = if native
+        && !g.daemon
+        && g.request_key.is_none()
+        && matches!(
+            cmd,
+            "render.sequence" | "render.frame" | "render.contact_sheet" | "bake"
+        ) {
+        write_active_core_status(&dir, &name, cmd)
+    } else {
+        None
+    };
     let result = if g.daemon {
         Err(fallback("ba-daemon explicitly selected"))
     } else if g.request_key.is_some() {
@@ -652,6 +849,7 @@ fn route(
     } else {
         execute(&dir, cmd, p)
     };
+    drop(_active_status);
     match result {
         Ok(mut value) => {
             if !status && cmd != "session.shutdown" {
@@ -692,6 +890,12 @@ fn route(
             if native {
                 move_to_daemon(g, &dir, &reason)
                     .context("could not move the session to ba-daemon")?;
+                if cmd != "session.shutdown" {
+                    // Release routing.lock once ba-daemon owns the session so
+                    // concurrent status/job probes never block on a long render.
+                    drop(guard);
+                    return serve(&reason);
+                }
             }
             let exit = serve(&reason)?;
             if cmd == "session.shutdown" && exit == 0 {

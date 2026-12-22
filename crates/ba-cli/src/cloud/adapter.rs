@@ -134,6 +134,8 @@ struct Body {
     gpu: String,
     cloud: Option<String>,
     region: Option<String>,
+    #[serde(default)]
+    data_centers: Option<String>,
     disk_gb: Option<String>,
     #[serde(default)]
     volume_id: Option<String>,
@@ -388,15 +390,26 @@ impl Adapter {
         Ok(())
     }
 
+    pub(super) fn supports_region_override(&self) -> bool {
+        self.create.body.region.is_some() || self.create.body.data_centers.is_some()
+    }
+
     pub(super) fn check_preset(&self, p: &Preset, namespace: &str) -> Result<()> {
         let body = &self.create.body;
         ensure!(
             self.resource.namespace.is_none() || !namespace.is_empty(),
             "provider requires --namespace"
         );
+        let region_ok = if body.region.is_some() {
+            !p.region.is_empty() && identifier(&p.region)
+        } else if body.data_centers.is_some() {
+            p.region.is_empty() || expand_region_preference(&p.region).is_ok()
+        } else {
+            p.region.is_empty()
+        };
         ensure!(
             body.cloud.is_some() != p.cloud.is_empty()
-                && body.region.is_some() != p.region.is_empty()
+                && region_ok
                 && body.disk_gb.is_some() == (p.disk_gb > 0)
                 && self
                     .quote
@@ -468,6 +481,7 @@ impl Body {
             [
                 self.cloud.as_deref(),
                 self.region.as_deref(),
+                self.data_centers.as_deref(),
                 self.disk_gb.as_deref(),
                 self.volume_id.as_deref(),
                 self.volume_mount.as_deref(),
@@ -600,6 +614,11 @@ impl Body {
         }
         if let Some(p) = &self.region {
             put(p, json!(preset.region));
+        }
+        if let Some(p) = &self.data_centers
+            && !launch.data_centers.is_empty()
+        {
+            put(p, json!(launch.data_centers));
         }
         if let Some(p) = &self.disk_gb {
             put(p, json!(preset.disk_gb));
@@ -952,7 +971,201 @@ impl Adapter {
     }
 }
 
+pub(super) fn detect_nearby_region_code() -> &'static str {
+    if let Ok(tz) = std::env::var("TZ")
+        && let Some(r) = region_from_tz_name(&tz)
+    {
+        return r;
+    }
+    #[cfg(unix)]
+    if let Ok(target) = std::fs::read_link("/etc/localtime")
+        && let Some(r) = region_from_tz_name(&target.to_string_lossy())
+    {
+        return r;
+    }
+    if let Some(hours) = local_utc_offset_hours() {
+        return match hours {
+            -11..=-2 => "US",
+            -1..=4 => "EU",
+            5..=9 => "AP",
+            10..=14 => "OC",
+            _ => "US",
+        };
+    }
+    "EU"
+}
+
+#[cfg(unix)]
+fn local_utc_offset_hours() -> Option<i32> {
+    let now = OffsetDateTime::now_utc().unix_timestamp() as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: localtime_r writes into our stack-owned tm struct without mutating global state.
+    let ptr = unsafe { libc::localtime_r(&now, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let gmtoff = unsafe { (*ptr).tm_gmtoff };
+    Some((gmtoff / 3600) as i32)
+}
+
+#[cfg(windows)]
+fn local_utc_offset_hours() -> Option<i32> {
+    #[repr(C)]
+    struct TimeZoneInfo {
+        bias: i32,
+        _rest: [u8; 168],
+    }
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(info: *mut TimeZoneInfo) -> u32;
+    }
+    let mut info = TimeZoneInfo {
+        bias: 0,
+        _rest: [0; 168],
+    };
+    // SAFETY: info has the exact 172-byte layout of Win32 TIME_ZONE_INFORMATION.
+    let rc = unsafe { GetTimeZoneInformation(&mut info) };
+    if rc == u32::MAX {
+        return None;
+    }
+    Some((-info.bias) / 60)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_utc_offset_hours() -> Option<i32> {
+    None
+}
+
+fn region_from_tz_name(tz: &str) -> Option<&'static str> {
+    let lower = tz.to_ascii_lowercase();
+    if lower.contains("europe/") || lower.contains("atlantic/reykjavik") {
+        Some("EU")
+    } else if lower.contains("america/") || lower.contains("us/") || lower.contains("canada/") {
+        Some("US")
+    } else if lower.contains("asia/") {
+        Some("AP")
+    } else if lower.contains("australia/") || lower.contains("pacific/auckland") {
+        Some("OC")
+    } else {
+        None
+    }
+}
+
+/// Expand a region shorthand (`auto`, `EU`, `US`, `CA`, `AP`, `OC`) or comma-separated
+/// explicit datacenter IDs (`EU-RO-1,EU-NL-1`) into an optional RunPod catalog
+/// continental filter and a fallback ordered datacenter ID list.
+pub(super) fn expand_region_preference(spec: &str) -> Result<(Option<&'static str>, Vec<String>)> {
+    let trimmed = spec.trim();
+    ensure!(!trimmed.is_empty() && trimmed.len() <= 256, "invalid cloud region");
+    let effective = if trimmed.eq_ignore_ascii_case("auto") {
+        detect_nearby_region_code()
+    } else {
+        trimmed
+    };
+    let upper = effective.to_ascii_uppercase();
+    match upper.as_str() {
+        "EU" | "EUR" | "EUROPE" => Ok((
+            Some("EUROPE"),
+            [
+                "EU-RO-1", "EU-NL-1", "EU-CZ-1", "EU-SE-1", "EU-FR-1", "EUR-IS-1", "EUR-IS-2",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        )),
+        "US" | "NA" | "NORTH_AMERICA" | "NORTH-AMERICA" => Ok((
+            Some("NORTH_AMERICA"),
+            [
+                "US-TX-3", "US-TX-4", "US-KS-2", "US-GA-2", "US-IL-1", "US-CA-2", "US-DE-1",
+                "US-NC-1", "US-WA-1",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        )),
+        "CA" | "CANADA" => Ok((
+            None,
+            ["CA-MTL-1", "CA-MTL-2", "CA-MTL-3"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )),
+        "AP" | "APAC" | "ASIA" => Ok((
+            Some("ASIA"),
+            ["AP-JP-1", "SEA-SG-1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )),
+        "OC" | "OCEANIA" | "AU" => Ok((
+            Some("OCEANIA"),
+            ["OC-AU-1"].into_iter().map(String::from).collect(),
+        )),
+        _ => {
+            let mut ids = Vec::new();
+            for part in trimmed.split(',') {
+                ensure!(
+                    !part.is_empty() && ids.len() < 16 && identifier(part) && !ids.iter().any(|x| x == part),
+                    "invalid datacenter or region preference"
+                );
+                ids.push(part.to_owned());
+            }
+            ensure!(!ids.is_empty(), "invalid datacenter or region preference");
+            Ok((None, ids))
+        }
+    }
+}
+
 impl Client<'_> {
+    pub(super) fn resolve_data_centers(&self, preset: &Preset) -> Result<Vec<String>> {
+        if self.adapter.create.body.data_centers.is_none() || preset.region.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (catalog_region, fallback) = expand_region_preference(&preset.region)?;
+        let Some(region_enum) = catalog_region else {
+            return Ok(fallback);
+        };
+        if self.adapter.origin == "https://api.runpod.io" {
+            let path = format!(
+                "/v2/catalog/datacenters?regions={region_enum}&include=GPU_AVAILABILITY"
+            );
+            if let Ok((200, response)) = self.send("GET", &path, None)
+                && let Some(rows) = response.get("dataCenters").and_then(Value::as_array)
+            {
+                let mut ranked: Vec<(u8, String)> = Vec::new();
+                for dc in rows {
+                    let Some(id) = dc.get("id").and_then(Value::as_str).filter(|s| identifier(s))
+                    else {
+                        continue;
+                    };
+                    let Some(gpus) = dc.get("gpuAvailability").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for g in gpus {
+                        if g.get("id").and_then(Value::as_str) == Some(preset.gpu.as_str()) {
+                            let rank = match g.get("availability").and_then(Value::as_str) {
+                                Some("HIGH") => Some(0),
+                                Some("MEDIUM") => Some(1),
+                                Some("LOW") => Some(2),
+                                _ => None,
+                            };
+                            if let Some(r) = rank
+                                && !ranked.iter().any(|(_, existing)| existing == id)
+                            {
+                                ranked.push((r, id.to_owned()));
+                            }
+                        }
+                    }
+                }
+                ranked.sort_by_key(|(r, _)| *r);
+                let live: Vec<String> = ranked.into_iter().take(16).map(|(_, id)| id).collect();
+                if !live.is_empty() {
+                    return Ok(live);
+                }
+            }
+        }
+        Ok(fallback)
+    }
+
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
         // A response can echo credentials. Never reuse one as an ID in a URL.
         ensure!(!path.contains(self.key), BAD_PATH);
@@ -1086,6 +1299,7 @@ mod tests {
         Launch {
             namespace: "studio",
             preset,
+            data_centers: Vec::new(),
             image: "registry/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             tag: TAG,
             token: "bkt1_synthetic",
@@ -1484,5 +1698,35 @@ mod tests {
         let mut bad_ptr = a.clone();
         bad_ptr.create.body.volume_id = Some("/cmd".into());
         assert!(bad_ptr.validate().is_err());
+    }
+
+    #[test]
+    fn runpod_region_preferences_render_datacenter_ids_and_omit_when_unset() {
+        let (a, mut p) = fixture(RUN);
+        let plain = a.create.body.render(&launch(&p), 1_800_000_000 - 600).unwrap();
+        assert!(plain.pointer("/dataCenterIds").is_none());
+
+        p.region = "EU".into();
+        a.check_preset(&p, "").unwrap();
+        let (cat, eu_dcs) = expand_region_preference(&p.region).unwrap();
+        assert_eq!(cat, Some("EUROPE"));
+        assert!(eu_dcs.iter().any(|d| d == "EU-RO-1"));
+
+        let mut l = launch(&p);
+        l.data_centers = eu_dcs.clone();
+        let eu_body = a.create.body.render(&l, l.expires_at - 600).unwrap();
+        assert_eq!(eu_body.pointer("/dataCenterIds"), Some(&json!(eu_dcs)));
+
+        for valid in ["US", "CA", "AP", "OC", "auto", "EU-RO-1", "EU-RO-1,EU-NL-1"] {
+            p.region = valid.into();
+            a.check_preset(&p, "").unwrap();
+            let (_, dcs) = expand_region_preference(valid).unwrap();
+            assert!(!dcs.is_empty());
+        }
+
+        for bad in ["EU-RO-1,EU-RO-1", "EU-RO-1,", ",EU-RO-1", "EU/RO", "EU;rm"] {
+            p.region = bad.into();
+            assert!(a.check_preset(&p, "").is_err(), "accepted {bad}");
+        }
     }
 }

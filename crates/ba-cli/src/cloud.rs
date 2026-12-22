@@ -15,15 +15,15 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 const HELP: &str = "\
-ba farm provider list | show NAME | rm NAME | preset NAME PRESET [FILE] [--volume-id ID --volume-mount PATH]
+ba farm provider list | show NAME | rm NAME | preset NAME PRESET [FILE] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
 ba farm provider add NAME (--builtin runpod|shadeform|huggingface | --file FILE --origin HTTPS_ORIGIN)
   --api-key-env BAKU_NAME_API_KEY --image REGISTRY/IMAGE@sha256:DIGEST
   --funding-project PROJECT --funding-cap-usd USD --sandbox-ready [--namespace NAME]
-  [--volume-id ID --volume-mount PATH]
+  [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--volume-id ID --volume-mount PATH]
   [--max-instances N --max-usd-per-hour USD --max-total-usd USD --idle-shutdown-s S --max-lifetime-s S]
-ba farm up --provider NAME --preset PRESET --count N [--keep-warm 10m] [--max-usd USD] [--dry-run]
+ba farm up --provider NAME --preset PRESET --count N [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run]
 ba farm status|reconcile|down --provider NAME
-ba render.sequence --provider NAME --preset PRESET --count N [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
+ba render.sequence --provider NAME --preset PRESET --count N [--cloud-only] [--force-cloud] [--cloud-region REGION] [--cloud-volume ID[:MOUNT]] [--keep-warm 10m] [--max-usd USD] [--dry-run] --out_dir DIR
 Use a dedicated capped project without automatic recharge. Set relay:true in farm-policy.json.
 --sandbox-ready confirms a compatible contained runtime; see docker/baku-worker/README.md.
 ";
@@ -110,12 +110,51 @@ struct Limits {
 struct Launch<'a> {
     namespace: &'a str,
     preset: &'a Preset,
+    data_centers: Vec<String>,
     image: &'a str,
     tag: &'a str,
     token: &'a str,
     expires_at: u64,
     lifetime_s: u64,
     budget_micro: u64,
+}
+
+fn parse_cloud_volume(spec: &str) -> Result<(String, String)> {
+    let (id, mount) = match spec.split_once(':') {
+        Some((id, mount)) => (id, mount),
+        None => (spec, "/runpod-volume"),
+    };
+    ensure!(!id.is_empty() && !mount.is_empty(), "expected --cloud-volume ID[:/mount/path]");
+    Ok((id.to_owned(), mount.to_owned()))
+}
+
+fn estimate_uplink_bps(runtime_root: &std::path::Path) -> u64 {
+    if let Ok(raw) = std::env::var("BAKU_CLOUD_UPLINK_MBPS")
+        && let Ok(mbps) = raw.trim().parse::<f64>()
+        && mbps.is_finite()
+        && mbps >= 0.1
+    {
+        return ((mbps * 125_000.0) as u64).max(50_000);
+    }
+    if let Some(snap) = ba_supervisor::farm::snapshot(runtime_root, true)
+        && let Some(workers) = snap["workers"].as_array()
+    {
+        let max_tx = workers
+            .iter()
+            .filter(|w| w["id"] != "home")
+            .filter_map(|w| w["tx_bps"].as_u64())
+            .max()
+            .unwrap_or(0);
+        if max_tx >= 128 << 10 {
+            return max_tx;
+        }
+    }
+    // Conservative residential uplink default: 4 MiB/s (~33.5 Mbps).
+    4 << 20
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 fn micro(s: &str) -> Result<u64> {
@@ -181,13 +220,23 @@ impl Flags {
                         | "--max-usd"
                         | "--dry-run"
                         | "--invite"
+                        | "--cloud-only"
+                        | "--force-cloud"
+                        | "--cloud-region"
+                        | "--region"
+                        | "--cloud-volume"
+                        | "--volume-id"
+                        | "--volume-mount"
                 )
             {
                 rest.push(arg.clone());
                 continue;
             }
             ensure!(name.starts_with("--"), "expected a farm flag");
-            let value = if matches!(name, "--dry-run" | "--sandbox-ready") {
+            let value = if matches!(
+                name,
+                "--dry-run" | "--sandbox-ready" | "--cloud-only" | "--force-cloud"
+            ) {
                 ensure!(inline.is_none(), "unexpected value on boolean flag");
                 "true"
             } else {
@@ -226,10 +275,32 @@ struct Selection {
     keep: Option<u64>,
     cap: Option<u64>,
     dry: bool,
+    region: Option<String>,
+    volume_id: Option<String>,
+    volume_mount: Option<String>,
 }
 
 impl Selection {
     fn parse(mut f: Flags) -> Result<Self> {
+        let region_a = f.take("--cloud-region");
+        let region_b = f.take("--region");
+        ensure!(
+            !(region_a.is_some() && region_b.is_some()),
+            "specify at most one of --cloud-region or --region"
+        );
+        let region = region_a.or(region_b);
+        let cloud_vol = f.take("--cloud-volume");
+        let mut volume_id = f.take("--volume-id");
+        let mut volume_mount = f.take("--volume-mount");
+        if let Some(spec) = cloud_vol {
+            ensure!(
+                volume_id.is_none() && volume_mount.is_none(),
+                "do not combine --cloud-volume with --volume-id/--volume-mount"
+            );
+            let (id, mount) = parse_cloud_volume(&spec)?;
+            volume_id = Some(id);
+            volume_mount = Some(mount);
+        }
         let result = Self {
             provider: f.need("--provider")?,
             preset: f.need("--preset")?,
@@ -237,6 +308,9 @@ impl Selection {
             keep: f.take("--keep-warm").as_deref().map(duration).transpose()?,
             cap: f.take("--max-usd").as_deref().map(micro).transpose()?,
             dry: f.take("--dry-run").is_some(),
+            region,
+            volume_id,
+            volume_mount,
         };
         f.finish()?;
         ensure!(
@@ -249,8 +323,19 @@ impl Selection {
 }
 
 pub(super) fn selected(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| matches!(a.split('=').next(), Some("--provider" | "--invite")))
+    args.iter().any(|a| {
+        matches!(
+            a.split('=').next(),
+            Some(
+                "--provider"
+                    | "--invite"
+                    | "--cloud-only"
+                    | "--force-cloud"
+                    | "--cloud-region"
+                    | "--cloud-volume"
+            )
+        )
+    })
 }
 
 fn local(g: &Globals) -> Result<()> {
@@ -330,6 +415,8 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     let (mut flags, tokens) = Flags::split(args, true)?;
+    let cloud_only = flags.take("--cloud-only").is_some();
+    let force_cloud = flags.take("--force-cloud").is_some();
     let manual = flags.take("--invite");
     let selection = if manual.is_some() {
         flags.finish()?;
@@ -352,9 +439,19 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     ensure!(
         params.get("worker").is_none()
             && !params["background"].as_bool().unwrap_or(false)
-            && params["farm_calibration"] != "off",
-        "cloud renders require automatic worker selection, calibration and foreground execution"
+            && (cloud_only || params["farm_calibration"] != "off"),
+        "cloud renders require automatic worker selection, calibration (unless --cloud-only) and foreground execution"
     );
+    if cloud_only && params["farm_calibration"] == "strict" {
+        let worker_count = selection
+            .as_ref()
+            .map(|s| s.count as usize)
+            .unwrap_or_else(|| manual.as_deref().map_or(0, |m| m.split(',').count()));
+        ensure!(
+            worker_count >= 2,
+            "strict calibration with --cloud-only requires at least 2 cloud workers for cross-checking"
+        );
+    }
     if let Some(s) = &selection
         && s.dry
     {
@@ -381,6 +478,9 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     // Fail-fast farm eligibility preflight on the active session BEFORE renting
     // any cloud pods or consuming a one-shot permit.
     let mut preflight_params = params.clone();
+    if cloud_only && let Some(obj) = preflight_params.as_object_mut() {
+        obj.insert("_cloud_only".to_owned(), Value::Bool(true));
+    }
     if let Some(s) = &selection {
         let mock_http =
             cfg!(feature = "test-hooks") && std::env::var_os("BAKU_FARM_MOCK_HTTP").is_some();
@@ -401,8 +501,10 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         protocol: ba_protocol::PROTOCOL_VERSION,
         extensions: ba_ext::env_extensions_project().map(|p| p.display().to_string()),
     };
-    match client::Client::connect(&session.socket_path).and_then(|mut c| c.call(&preflight_req)) {
-        Ok(r) if r.ok => {}
+    let preflight_info = match client::Client::connect(&session.socket_path)
+        .and_then(|mut c| c.call(&preflight_req))
+    {
+        Ok(r) if r.ok => r.result.unwrap_or(Value::Null),
         Ok(r) => {
             output::print_response_error(&r, &session.session_id, g.pretty);
             return Ok(ba_mcp::result::EXIT_FAILURE);
@@ -410,6 +512,50 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         Err(e) => {
             output::print_error(&e, g.pretty);
             return Ok(e.exit);
+        }
+    };
+    let mut eta_warning: Option<String> = None;
+    if let Some(s) = &selection
+        && !cloud_only
+        && let (Some(scene_bytes), Some(local_render_s)) = (
+            preflight_info["estimated_scene_bytes"].as_u64(),
+            preflight_info["estimated_local_render_s"].as_f64(),
+        )
+    {
+        let (new_pods, has_shared_volume) = pool::new_instance_plan(g, s)?;
+        if !has_shared_volume && local_render_s > 0.0 {
+            let uplink_bps = estimate_uplink_bps(&session::runtime_root(g));
+            let upload_s = scene_bytes as f64 / uplink_bps as f64;
+            if upload_s > local_render_s {
+                let frame_count = preflight_info["frame_count"].as_u64().unwrap_or(0);
+                let local_dev = preflight_info["local_device"].as_str().unwrap_or("LOCAL");
+                let msg = format!(
+                    "Cloud preflight guard (upload_slower_than_local): estimated scene upload (~{:.1}s for {:.1} MB) exceeds estimated local render (~{:.1}s for {} frame(s) on {}); paid cloud GPUs would likely render 0 frames.",
+                    upload_s,
+                    scene_bytes as f64 / 1_000_000.0,
+                    local_render_s,
+                    frame_count,
+                    local_dev,
+                );
+                if new_pods > 0 && !force_cloud {
+                    let err = CliError::new("INVALID_STATE", msg)
+                        .with_hint(
+                            "Omit --provider to render locally, pass --cloud-only to render 100% on cloud GPUs, or pass --force-cloud to provision cloud GPUs anyway.",
+                        )
+                        .with_details(json!({
+                            "reason": "upload_slower_than_local",
+                            "estimated_scene_bytes": scene_bytes,
+                            "estimated_upload_s": round3(upload_s),
+                            "estimated_local_render_s": round3(local_render_s),
+                            "frames": frame_count,
+                            "local_device": local_dev,
+                        }));
+                    output::print_error(&err, g.pretty);
+                    return Ok(ba_mcp::result::EXIT_FAILURE);
+                }
+                eprintln!("warning: {msg}");
+                eta_warning = Some(msg);
+            }
         }
     }
     let lease = selection
@@ -421,9 +567,14 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     } else {
         manual.context("missing invite")?
     };
-    let permit = pool::permit(g, &ids, lease.is_none())?;
+    let permit = pool::permit(g, &ids, lease.is_none(), cloud_only)?;
+    let req_id = if cloud_only {
+        format!("cloud-only:{permit}")
+    } else {
+        format!("cloud:{permit}")
+    };
     let req = ba_protocol::Request {
-        id: Some(format!("cloud:{permit}")),
+        id: Some(req_id),
         cmd: cmd.to_owned(),
         params,
         token: session.token.clone(),
@@ -436,6 +587,14 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
         Ok(r) if r.ok => {
             let mut value =
                 crate::attach_recovery(r.result.unwrap_or(Value::Null), session.recovery);
+            if let Some(warn) = eta_warning
+                && let Some(obj) = value.as_object_mut()
+            {
+                let list = obj.entry("warnings").or_insert_with(|| json!([]));
+                if let Some(arr) = list.as_array_mut() {
+                    arr.push(Value::String(warn));
+                }
+            }
             output::attach_daemon_stale(&mut value, r.build.as_deref(), &session.session_id);
             output::print_json(&value, g.pretty);
             if value["ok"] == false {
@@ -483,5 +642,42 @@ mod tests {
         let (f, t) = Flags::split(&args, true).unwrap();
         assert!(f.0.is_empty());
         assert_eq!(t, args);
+    }
+
+    #[test]
+    fn cloud_only_region_and_volume_flags_parse_cleanly() {
+        let args = [
+            "--provider",
+            "runpod",
+            "--preset",
+            "rtx4090",
+            "--count",
+            "2",
+            "--cloud-only",
+            "--force-cloud",
+            "--cloud-region",
+            "EU",
+            "--cloud-volume",
+            "vol_99",
+            "--out_dir",
+            "/tmp/out",
+        ]
+        .map(String::from);
+        assert!(selected(&args));
+        let (mut f, rest) = Flags::split(&args, true).unwrap();
+        assert_eq!(rest, ["--out_dir", "/tmp/out"]);
+        assert!(f.take("--cloud-only").is_some());
+        assert!(f.take("--force-cloud").is_some());
+        let sel = Selection::parse(f).unwrap();
+        assert_eq!(sel.provider, "runpod");
+        assert_eq!(sel.preset, "rtx4090");
+        assert_eq!(sel.count, 2);
+        assert_eq!(sel.region.as_deref(), Some("EU"));
+        assert_eq!(sel.volume_id.as_deref(), Some("vol_99"));
+        assert_eq!(sel.volume_mount.as_deref(), Some("/runpod-volume"));
+
+        let (id, custom_mount) = parse_cloud_volume("vol_99:/workspace/baku-cas").unwrap();
+        assert_eq!(id, "vol_99");
+        assert_eq!(custom_mount, "/workspace/baku-cas");
     }
 }

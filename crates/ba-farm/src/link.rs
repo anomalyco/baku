@@ -37,6 +37,42 @@ pub(crate) struct Hello {
 
 type Outbound = (Message, Option<oneshot::Sender<u64>>);
 
+pub(crate) struct LinkSwarmCtx {
+    pub conn: Connection,
+    pub epoch: u64,
+    pub fence: Fence,
+}
+
+pub(crate) type SwarmUpgradeHook = Arc<dyn Fn(LinkSwarmCtx, Id, Vec<u8>) + Send + Sync>;
+pub(crate) type SwarmRevokeHook = Arc<dyn Fn(Option<Id>) + Send + Sync>;
+
+struct SwarmInbox {
+    awaiting_offer: bool,
+    active_seeding_run: Option<Id>,
+    pre_offer: Option<(Id, Vec<u8>)>,
+    on_upgrade: Option<SwarmUpgradeHook>,
+    on_revoke: Option<SwarmRevokeHook>,
+}
+
+impl Default for SwarmInbox {
+    fn default() -> Self {
+        Self {
+            awaiting_offer: true,
+            active_seeding_run: None,
+            pre_offer: None,
+            on_upgrade: None,
+            on_revoke: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LinkGrantSender {
+    tx: mpsc::Sender<Outbound>,
+    conn: Connection,
+    seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
+}
+
 pub(crate) struct Link {
     pub peer_limiter: Arc<crate::channels::ChannelLimiter>,
     control: Option<Control>,
@@ -48,6 +84,7 @@ pub(crate) struct Link {
     // The reader can fence an in-flight peer transfer even while the
     // consumer is blocked on disk, a render or another QUIC stream.
     swarm: Arc<Mutex<Fence>>,
+    swarm_inbox: Arc<Mutex<SwarmInbox>>,
     seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
     protocol_error: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -121,7 +158,7 @@ impl Fence {
     }
 
     fn heartbeat(&self, active: &[Id]) {
-        if active != [self.run] || self.mesh_cancel.is_cancelled() {
+        if active != [self.run] || self.mesh_cancel.is_cancelled() || self.cancel.is_cancelled() {
             return;
         }
         let now = Instant::now();
@@ -129,7 +166,7 @@ impl Fence {
         if let Some(until) = expiry.as_mut()
             && now < *until
         {
-            *until = (*until).max(now + BEAT * 5);
+            *until = (*until).max(now + Duration::from_secs(crate::swarm::TTL));
         }
     }
 }
@@ -169,11 +206,17 @@ impl Hello {
         let (deliver, rx) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
         let swarm = Arc::new(Mutex::new(Fence::default()));
+        let swarm_inbox = Arc::new(Mutex::new(SwarmInbox::default()));
         let protocol_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seed_budget = Arc::new(Mutex::new(std::sync::Weak::<SeedBudget>::new()));
         let budget = seed_budget.clone();
         let v3 = conn.alpn() == crate::wire::METERED_ALPN;
+        let swarm_capable = matches!(
+            conn.alpn(),
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
+        );
         let fence = swarm.clone();
+        let inbox = swarm_inbox.clone();
         let proto_flag = protocol_error.clone();
         let replies = tx.clone();
         let closing = conn.clone();
@@ -229,31 +272,98 @@ impl Hello {
                         continue;
                     }
                     Message::Ping { active, .. } => fence.lock().unwrap().heartbeat(active),
-                    Message::Swarm { run, .. } => {
-                        let mut token = fence.lock().unwrap();
-                        token.cancel.cancel();
-                        token.mesh_cancel.cancel();
-                        *token = Fence {
-                            run: *run,
-                            credit_tx: (v3 && !metered_home).then(|| replies.clone()),
-                            ..Fence::default()
+                    Message::Swarm { run, grant } => {
+                        let intercepted = inbox.lock().unwrap().on_upgrade.is_some();
+                        if intercepted && (metered_home || !swarm_capable) {
+                            proto_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        let current_fence = {
+                            let mut token = fence.lock().unwrap();
+                            if intercepted
+                                && token.run == *run
+                                && !token.cancel.is_cancelled()
+                                && !token.mesh_cancel.is_cancelled()
+                            {
+                                token.clone()
+                            } else {
+                                token.cancel.cancel();
+                                token.mesh_cancel.cancel();
+                                *token = Fence {
+                                    run: *run,
+                                    credit_tx: (v3 && !metered_home).then(|| replies.clone()),
+                                    ..Fence::default()
+                                };
+                                token.clone()
+                            }
                         };
+                        if intercepted {
+                            let upgrade = {
+                                let mut guard = inbox.lock().unwrap();
+                                let same_seeding = guard.active_seeding_run == Some(*run);
+                                if guard.awaiting_offer {
+                                    guard.pre_offer = Some((*run, grant.clone()));
+                                    if same_seeding {
+                                        guard.on_upgrade.clone()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    guard.on_upgrade.clone()
+                                }
+                            };
+                            if let Some(hook) = upgrade {
+                                hook(
+                                    LinkSwarmCtx {
+                                        conn: closing.clone(),
+                                        epoch,
+                                        fence: current_fence,
+                                    },
+                                    *run,
+                                    grant.clone(),
+                                );
+                            }
+                            continue;
+                        }
                     }
                     Message::RevokeSwarm { run } => {
+                        let revoke_hook = {
+                            let mut guard = inbox.lock().unwrap();
+                            if guard.pre_offer.as_ref().is_some_and(|(r, _)| r == run) {
+                                guard.pre_offer = None;
+                            }
+                            if guard.active_seeding_run == Some(*run) {
+                                guard.active_seeding_run = None;
+                            }
+                            guard.on_revoke.clone()
+                        };
                         let token = fence.lock().unwrap();
                         if token.run == *run {
                             token.cancel.cancel();
                             token.mesh_cancel.cancel();
                         }
+                        drop(token);
+                        if let Some(hook) = revoke_hook {
+                            hook(Some(*run));
+                        }
                         continue;
                     }
-                    Message::Release { .. } => {
-                        fence.lock().unwrap().cancel.cancel();
-                    }
-                    Message::Cancel { .. } => {
+                    Message::Cancel { run, .. } => {
+                        let revoke_hook = {
+                            let mut guard = inbox.lock().unwrap();
+                            guard.pre_offer = None;
+                            if guard.active_seeding_run == Some(*run) {
+                                guard.active_seeding_run = None;
+                            }
+                            guard.on_revoke.clone()
+                        };
                         let token = fence.lock().unwrap();
                         token.cancel.cancel();
                         token.mesh_cancel.cancel();
+                        drop(token);
+                        if let Some(hook) = revoke_hook {
+                            hook(Some(*run));
+                        }
                     }
                     _ => {}
                 }
@@ -319,6 +429,7 @@ impl Hello {
             rx,
             _tasks: tasks,
             swarm,
+            swarm_inbox,
             seed_budget,
             protocol_error,
         }
@@ -329,7 +440,36 @@ impl Hello {
 pub(crate) struct Revoker {
     tx: mpsc::Sender<Outbound>,
     conn: Connection,
+    seed_budget: Arc<Mutex<std::sync::Weak<SeedBudget>>>,
     budget: Arc<SeedBudget>,
+}
+
+impl Revoker {
+    pub fn upgrade(
+        &mut self,
+        grant: Vec<u8>,
+        relay_bytes: Arc<std::sync::atomic::AtomicU64>,
+        scope: Arc<crate::swarm::RelayScope>,
+    ) -> Result<()> {
+        let run = self.budget.run;
+        let budget = Arc::new(SeedBudget {
+            run,
+            traffic: crate::transfer::Traffic {
+                relay_bytes,
+                ..Default::default()
+            },
+            scope,
+        });
+        *self.seed_budget.lock().unwrap() = Arc::downgrade(&budget);
+        self.budget = budget;
+        ensure!(
+            self.tx
+                .try_send((Message::Swarm { run, grant }, None))
+                .is_ok(),
+            "control backpressure"
+        );
+        Ok(())
+    }
 }
 
 impl Drop for Revoker {
@@ -349,16 +489,7 @@ impl Drop for Revoker {
     }
 }
 
-impl Link {
-    pub fn release_control(&mut self) {
-        self.control.take();
-    }
-
-    pub fn protocol_error(&self) -> bool {
-        self.protocol_error
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
+impl LinkGrantSender {
     pub fn grant(
         &self,
         run: Id,
@@ -384,8 +515,63 @@ impl Link {
         Ok(Revoker {
             tx: self.tx.clone(),
             conn: self.conn.clone(),
+            seed_budget: self.seed_budget.clone(),
             budget,
         })
+    }
+}
+
+impl Link {
+    pub fn release_control(&mut self) {
+        self.control.take();
+    }
+
+    pub fn protocol_error(&self) -> bool {
+        self.protocol_error
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn grant_sender(&self) -> LinkGrantSender {
+        LinkGrantSender {
+            tx: self.tx.clone(),
+            conn: self.conn.clone(),
+            seed_budget: self.seed_budget.clone(),
+        }
+    }
+
+    pub fn set_swarm_hooks(&self, on_upgrade: SwarmUpgradeHook, on_revoke: SwarmRevokeHook) {
+        let mut inbox = self.swarm_inbox.lock().unwrap();
+        inbox.on_upgrade = Some(on_upgrade);
+        inbox.on_revoke = Some(on_revoke);
+    }
+
+    pub fn prepare_for_offer(&self) {
+        let mut inbox = self.swarm_inbox.lock().unwrap();
+        inbox.awaiting_offer = true;
+        inbox.pre_offer = None;
+    }
+
+    pub fn take_offer_swarm(&self, expected_run: Id) -> Result<Option<Vec<u8>>> {
+        let mut inbox = self.swarm_inbox.lock().unwrap();
+        inbox.awaiting_offer = false;
+        let prev_seeding = inbox.active_seeding_run;
+        inbox.active_seeding_run = Some(expected_run);
+        match inbox.pre_offer.take() {
+            Some((outer, data)) if outer == expected_run => Ok(Some(data)),
+            Some((outer, _)) if prev_seeding == Some(outer) => Ok(None),
+            Some(_) => bail!("mismatched swarm run"),
+            None => Ok(None),
+        }
+    }
+
+    pub fn grant(
+        &self,
+        run: Id,
+        grant: Vec<u8>,
+        relay_bytes: Arc<std::sync::atomic::AtomicU64>,
+        scope: Arc<crate::swarm::RelayScope>,
+    ) -> Result<Revoker> {
+        self.grant_sender().grant(run, grant, relay_bytes, scope)
     }
 
     pub fn fence(&self, run: Id) -> Result<Fence> {

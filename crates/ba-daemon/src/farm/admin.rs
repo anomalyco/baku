@@ -49,6 +49,8 @@ pub(super) enum Admin {
     Permit {
         session: String,
         invites: Vec<String>,
+        #[serde(default)]
+        skip_home: bool,
     },
     Join {
         ticket: String,
@@ -411,7 +413,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 )?;
             }
         }
-        [action, session, ids] if action == "permit" => {
+        [action, session, ids, tail @ ..]
+            if action == "permit"
+                && (tail.is_empty() || (tail.len() == 1 && tail[0] == "--cloud-only")) =>
+        {
             ensure!(output_pipe(), "a render permit needs a private stdout pipe");
             ensure!(
                 ba_supervisor::paths::validate_session_id(session).is_ok(),
@@ -420,6 +425,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             let request = Admin::Permit {
                 session: session.clone(),
                 invites: permit_ids(ids)?,
+                skip_home: !tail.is_empty(),
             };
             let Reply::Permit(operation) = call(ipc::connect(&farm::admin_path(&root))?, request)?
             else {

@@ -114,7 +114,7 @@ fn build_info() -> Value {
 /// Size and modification time of the .blend the session has open, read with one stat and
 /// without touching the scene: a caller compares them with what it saw to tell whether anything
 /// saved over the file since. None when the session has no file or the path is gone.
-fn saved_file_state(path: &str) -> Option<Value> {
+pub fn saved_file_state(path: &str) -> Option<Value> {
     if path.is_empty() {
         return None;
     }
@@ -210,6 +210,59 @@ fn producer(
     // Readable, so a caller can tell why a recipe key changed: what `gpu` hashes.
     producer["renderer"] = gpu;
     Ok(producer)
+}
+
+/// Build a scene-consistent status snapshot on the actor thread so out-of-band
+/// `ba --session <name> status` queries can be served immediately from `Shared`
+/// while a long foreground render occupies the actor.
+pub fn capture_status_snapshot(
+    engine: &NativeEngine,
+    state: &crate::SessionState,
+    config: &BaConfig,
+    registered_commands: &[String],
+    cached_entities: Option<u64>,
+) -> (Value, u64) {
+    let entities = cached_entities.unwrap_or_else(|| {
+        engine
+            .scene_inspect_json()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v["objects_total"].as_u64())
+            .unwrap_or(0)
+    });
+    let filepath = engine.file_path();
+    let mut info = json!({
+        "session_id": state.session_id,
+        "pid": std::process::id(),
+        "blender_version": engine.version(),
+        "libbaku_loaded": false,
+        "uptime_s": round(state.started_at.elapsed().as_secs_f64(), 3),
+        "idle_seconds": crate::handlers::session::idle_seconds(),
+        "gpu": gpu_state(engine, config),
+        "command_count": state.command_count,
+        "registered_commands": registered_commands.len(),
+        "commands": registered_commands,
+        "dirty": state.dirty,
+        "filepath": filepath,
+        "current_snapshot": state.current_snapshot,
+        "snapshots_count": state.snapshots.len(),
+        "snapshots": super::snapshot::snapshot_rows(state),
+        "build": build_info(),
+        "entities": entities,
+    });
+    if let Some(cache) = crate::handlers::session::cache_fallback() {
+        info["gpu"]["cache_fallback"] = cache.clone();
+    }
+    if state.access.read_only {
+        info["read_only"] = json!(true);
+    }
+    if let Some(error) = state.inputs.inspection_error() {
+        info["gpu"]["input_error"] = json!(error);
+    }
+    if let Some(fs) = crate::handlers::session::runtime_fs() {
+        info["runtime_fs"] = json!(fs);
+    }
+    (info, entities)
 }
 
 fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
