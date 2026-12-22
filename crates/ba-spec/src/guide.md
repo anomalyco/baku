@@ -598,7 +598,7 @@ JS
   .mat(preset or spec) or ba.mat(preset,{color:[r,g,b],metallic,roughness,clearcoat,transmission,emission,bump}) linear RGB
   steel brushed_steel chrome aluminum gold brass copper glass tinted_glass water plastic rubber leather crimson_clearcoat
   ceramic wood walnut oak marble concrete terracotta fabric carbon neon
-  ba.studio("product"|"daylight"|"dramatic") adds ground + lights. ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
+  ba.studio("product"|"daylight"|"dramatic",{rulers:true}) adds ground + lights (or s.rulers(true): labeled X/Y/Z meter rulers on ortho views, 3/4 hero stays clean). ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
   Front is −Y, azimuth 0 faces front; fill 0..1. Use ba.session.reset({width,height}) to match the output aspect.
 
 MCP primer

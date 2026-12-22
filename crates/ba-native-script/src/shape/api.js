@@ -1188,11 +1188,42 @@ const __STUDIO_PRESETS = ["product", "daylight", "dramatic", "warm", "dark", "cl
 function __shapeStudio(preset = "product", opts = {}) {
     if (!__STUDIO_PRESETS.includes(preset))
         throw __shapeUnknown("BA102", "studio preset", preset, __STUDIO_PRESETS, h => `studio("${h}")`);
+    if (opts && opts.rulers !== undefined) {
+        __shapeRulers(opts.rulers);
+    }
     __shapeRig = { preset, opts };
 }
 
+function __shapeRulers(enabled = true) {
+    state.shapeRulers = !!enabled;
+    if (!enabled) {
+        for (const item of state.objects.filter(o => o.isRuler)) remove(item);
+    }
+    changed();
+}
+
+function __compileRulerMats() {
+    let axMat = state.materials.find(m => m.name === "__StudioRulerAxesMat")?.name;
+    if (!axMat) {
+        axMat = __shapeMat.graph(n =>
+            n.mixShader(n.transparent("#ffffff"), n.emission("#ffd166", 1.8), n.lightPath().isCameraRay),
+            { name: "__StudioRulerAxesMat" }
+        ).name;
+    }
+    let grMat = state.materials.find(m => m.name === "__StudioRulerGridMat")?.name;
+    if (!grMat) {
+        grMat = __shapeMat.graph(n =>
+            n.mixShader(n.transparent("#ffffff"), n.emission("#7dd3fc", 1.1), n.math("MULTIPLY", n.lightPath().isCameraRay, 0.30)),
+            { name: "__StudioRulerGridMat" }
+        ).name;
+    }
+    return { axMat, grMat };
+}
+
 const __VIEWS = {
-    hero: [32, 20], front: [0, 8], back: [180, 8], left: [-90, 8], right: [90, 8], top: [0, 88], iso: [45, 35],
+    hero: [32, 20], three_quarter: [32, 16], quarter: [32, 16],
+    front: [0, 8], back: [180, 8], left: [-90, 8], right: [90, 8],
+    profile: [90, 6], side: [90, 6], top: [0, 88], iso: [45, 35],
 };
 function __shapeFrame(target = "all", opts = {}) {
     const view = opts.view ? __VIEWS[opts.view] : null;
@@ -1242,7 +1273,7 @@ function __shapeCamera(opts = {}) {
     const rotation = __aimRot(at, lp);
     const lens = opts.lens ?? (18 / Math.tan(__numRange(opts.fov ?? 36, "fov", 5, 160, "BA205") * Math.PI / 360));
     const name = opts.name ?? "Studio Camera";
-    if (!opts.name) for (const item of state.objects.filter(o => o.studioView)) remove(item);
+    if (!opts.name) for (const item of state.objects.filter(o => o.studioView || o.isRuler)) remove(item);
     else { const ex = state.objects.find(o => o.name === name); if (ex) remove(ex); }
     const cam = addSpecial("CAMERA", { name, location: at, rotation, lens });
     if (opts.active !== false) state.scene.camera = cam.object;
@@ -1274,7 +1305,7 @@ function __shapeFinish() {
         const dark = preset === "dramatic" || preset === "dark";
         const warm = preset === "warm" || preset === "daylight";
         const fillRatio = opts.fillRatio ?? (dark ? 0.14 : 0.42);
-        for (const item of state.objects.filter(o => o.studioRig)) remove(item);
+        for (const item of state.objects.filter(o => o.studioRig && !o.isRuler)) remove(item);
         if (opts.floor !== false) {
             const floor = mesh.cube({ name: "Studio Ground", size: 1, scale: [size * 80, size * 80, size * 0.01], location: [mid[0], mid[1], all.min[2] - size * 0.00505] });
             const fRec = find(state.objects, floor.object);
@@ -1314,12 +1345,41 @@ function __shapeFinish() {
     }
     if (__shapeView) {
         const { box, azimuth, elevation, fov, fill, offset, dof, exclude } = __shapeView;
+        for (const item of state.objects.filter(o => o.isRuler)) remove(item);
         let b = box ?? all;
         if (!box && Array.isArray(exclude) && exclude.length) {
             const keep = state.objects
                 .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.linked !== false && !exclude.includes(o.name))
                 .map(o => o.name);
             if (keep.length) b = __doc.bounds(keep) ?? all;
+        }
+        if (state.shapeRulers) {
+            const azN = ((azimuth % 360) + 360) % 360;
+            let rView = null;
+            if (elevation >= 75) rView = "top";
+            else if (Math.abs(elevation) <= 18) {
+                if (azN <= 15 || azN >= 345) rView = "front";
+                else if (Math.abs(azN - 90) <= 15) rView = "side";
+                else if (Math.abs(azN - 180) <= 15) rView = "back";
+                else if (Math.abs(azN - 270) <= 15) rView = "left";
+            }
+            if (rView) {
+                const { axMat, grMat } = __compileRulerMats();
+                const built = __call("shape", { kind: "ortho_rulers", opts: { min: b.min, max: b.max, view: rView } });
+                const rAx = __call("shape", { kind: "commit", id: built.axes, name: "__StudioRulerAxes", replace: true });
+                let recAx = state.objects.find(o => o.name === "__StudioRulerAxes") || registerMesh(rAx.object);
+                recAx.studioRig = true; recAx.isRuler = true; recAx.smooth = false; recAx.material = axMat;
+                const rGr = __call("shape", { kind: "commit", id: built.grid, name: "__StudioRulerGrid", replace: true });
+                let recGr = state.objects.find(o => o.name === "__StudioRulerGrid") || registerMesh(rGr.object);
+                recGr.studioRig = true; recGr.isRuler = true; recGr.smooth = false; recGr.material = grMat;
+                const rb = __call("shape", { kind: "obj_bounds", name: "__StudioRulerAxes" });
+                if (rb) {
+                    b = {
+                        min: [Math.min(b.min[0], rb.min[0]), Math.min(b.min[1], rb.min[1]), Math.min(b.min[2], rb.min[2])],
+                        max: [Math.max(b.max[0], rb.max[0]), Math.max(b.max[1], rb.max[1]), Math.max(b.max[2], rb.max[2])],
+                    };
+                }
+            }
         }
         const c = [(b.min[0] + b.max[0]) / 2 + offset[0], (b.min[1] + b.max[1]) / 2 + offset[1], (b.min[2] + b.max[2]) / 2 + offset[2]];
         const yaw = azimuth * Math.PI / 180, pitch = elevation * Math.PI / 180;
@@ -1468,6 +1528,7 @@ function __key(target, frame, pose = {}, opts = {}) {
 function __turntable(frames = 24, opts = {}) {
     __shapeFinish();
     __shapeView = null;
+    for (const item of state.objects.filter(o => o.isRuler)) remove(item);
     __flush();
     const fps = opts.fps ?? 24, azimuth = opts.azimuth ?? 32, elevation = opts.elevation ?? 18;
     const fov = opts.fov ?? 36, fill = opts.fill ?? 0.82, turns = opts.turns ?? 1, loop = opts.loop !== false;
@@ -2109,7 +2170,7 @@ const __shapeApi = Object.freeze({
     sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
     V: __V, seq: __seq, lerp: __lerp, clamp: __clamp, smoothstep: __smoothstep,
     cm: __cm, mm: __mm, deg: __deg, rad: __rad, rgb: __rgb, linear: __linear,
-    mat: __shapeMat, studio: __shapeStudio, world: __shapeWorld, sky: __shapeSky, light: __shapeLight,
+    mat: __shapeMat, studio: __shapeStudio, rulers: __shapeRulers, world: __shapeWorld, sky: __shapeSky, light: __shapeLight,
     frame: __shapeFrame, camera: __shapeCamera,
     group: __shapeGroup, inst: __shapeInst, key: __key, turntable: __turntable,
     timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,

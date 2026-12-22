@@ -10,6 +10,7 @@ mod placement;
 mod qa;
 mod rig;
 mod round;
+mod rulers;
 mod sdf;
 mod solids;
 mod sweep;
@@ -431,6 +432,12 @@ impl Arena {
             "exact_overlaps" => {
                 let tol = p["tol"].as_f64().unwrap_or(0.0) as f32;
                 return Ok(qa::exact_overlaps(draft, tol));
+            }
+            "ortho_rulers" => {
+                let (axes, grid) = rulers::build_ortho_rulers(&p["opts"])?;
+                let axes_id = self.store(axes)?;
+                let grid_id = self.store(grid)?;
+                return Ok(json!({ "axes": axes_id, "grid": grid_id }));
             }
             _ => {}
         }

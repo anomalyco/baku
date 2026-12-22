@@ -47,6 +47,7 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 - **Decals:** `.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05 })` (path confined to `--root`, scalar `size` preserves PNG aspect ratio).
 - **Surgical live edits:** Pass `--session NAME` and use `doc.update(name, patch)`, `doc.replace`, `doc.cut`, `doc.add`, `doc.remove`, `group(..., { pivot })`, `key(...)`, and `turntable(frames)` without rebuilding unrelated parts.
 - **Self-teaching errors:** Single-line `error[BAxxx]` with `got`, `help`, and `fix`. Check `qa` for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, `warnings`.
+- **Ortho-ruler contact sheets:** `studio("product", { rulers: true })` (or `rulers(true)`) overlays camera-only labeled meter `(X, Z)`, `(Y, Z)`, and `(X, Y)` rulers/grids onto ortho views while keeping 3/4 hero renders and `qa` clean.
 
 ## Other capabilities
 
