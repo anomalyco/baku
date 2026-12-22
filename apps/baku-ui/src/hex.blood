@@ -12,23 +12,23 @@ fn flatten(doc: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     for name in ["revision", "viewport_mode", "shot_id", "take_id", "clip_id", "blend_path", "source_frame", "frame",
                  "timecode", "event", "requested_take", "selected_stem", "session", "host", "connection", "drawer", "director_status", "job_id", "shading_mode", "scene_version", "scene_aspect"] {
-        out.add("baku.$name", .Str { value: get(doc, name) })
+        out.push("baku.$name", .Str { value: get(doc, name) })
     }
-    for name in ["name", "lens_mm"] { out.add("baku.camera.$name", .Str { value: get(field(doc, "camera"), name) }) }
+    for name in ["name", "lens_mm"] { out.push("baku.camera.$name", .Str { value: get(field(doc, "camera"), name) }) }
     for name in ["selected_objects", "active_stems"] {
         let entries: Vec<str> = []
         for item in values(field(doc, name)) { entries.push(scalar(item, "")) }
-        out.add("baku.$name", .Str { value: std.text.join(entries, ", ") })
+        out.push("baku.$name", .Str { value: std.text.join(entries, ", ") })
     }
     for name in ["camera_pose","camera_gate","scene_bounds","scene_objects","lint_findings"] {
-        out.add("baku.$name", .Str { value: std.json.encode(field(doc,name)) })
+        out.push("baku.$name", .Str { value: std.json.encode(field(doc,name)) })
     }
     // Keep the display summary, plus lossless arrays for recording replay.
-    out.add("baku.active_stems_json", .Str { value: std.json.encode(field(doc, "active_stems")) })
-    out.add("baku.retake_flags", .Str { value: std.json.encode(field(doc, "retake_flags")) })
+    out.push("baku.active_stems_json", .Str { value: std.json.encode(field(doc, "active_stems")) })
+    out.push("baku.retake_flags", .Str { value: std.json.encode(field(doc, "retake_flags")) })
     let flags = values(field(doc, "retake_flags"))
     let last = if flags.len() == 0 { "" } else { get(flags[flags.len() - 1], "note") }
-    out.add("baku.note", .Str { value: last })
+    out.push("baku.note", .Str { value: last })
     out.finish()
 }
 

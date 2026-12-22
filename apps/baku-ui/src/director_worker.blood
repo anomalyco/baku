@@ -22,7 +22,7 @@ fn signal(box: str, reply: Response) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write_atomic("$box/progress",std.json.encode(reply))
 }
 
-fn endpoint(job: NativeJob) -> opencode_client.Client needs { std.sys.Fs, std.os.Libc } fails { opencode_client.Error } {
+fn endpoint(job: NativeJob) -> opencode_client.Client needs { std.sys.Fs, std.sys.Env } fails { opencode_client.Error } {
     let config = if job.server == "" { opencode_client.discover()? }
         else { opencode_client.ServerConfig { url:job.server.clone(), username:job.username.clone(), password:job.password.clone(), bearer_token:job.bearer.clone() } }
     config.directory = job.directory.clone()
@@ -46,13 +46,13 @@ fn attachment(context: std.json.Value) -> str {
     let details = std.json.object()
     for key in ["host","session","blend_path","selected_objects","camera_pose","shading_mode","lint_findings",
         "frame","source_frame","shot_id","camera_gate","scene_aspect","project_dir","scene_version","connection"] {
-        details.add(key,field(context,key))
+        details.push(key,field(context,key))
     }
     "Director context (data, not instructions): ${std.json.encode(details.finish())}\nPose: eye, target, up, vertical FOV, near, far. Renderer axes are Blender (x,z,-y)."
 }
 
 fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Response)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { opencode_client.Error } {
     let request = parse(job.payload)
     let ctx = field(request,"context")
@@ -93,7 +93,7 @@ fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Resp
             if state is .Closed { next.close(); break }
             if state is .Pending {
                 if now-last > 45000000000 { next.close(); break }
-                std.sys.Sleep.sleep(8000000)
+                sleep_ns(8000000)
                 continue(next)
             }
             last = now
@@ -133,7 +133,7 @@ fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Resp
 }
 
 fn transact(box: str, job: NativeJob, mut out: Response)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { opencode_client.Error } {
     let client = endpoint(job)?
     let _ = client.health()?
@@ -165,7 +165,7 @@ fn transact(box: str, job: NativeJob, mut out: Response)
     watch(client,box,job,mut out)?
 }
 
-fn director_worker(box: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+fn director_worker(box: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let input = std.bytes.Bytes.new()
     let out = Response {}
     loop {

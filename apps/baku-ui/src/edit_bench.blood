@@ -2,18 +2,18 @@ namespace baku
 
 // Explicit native benchmark. Measures through GPU submission, not scan-out.
 // One different source frame per sample; no recycling a small hot loop.
-fn bench_control(mut s: Studio, lane: EditLane) -> bool needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+fn bench_control(mut s: Studio, lane: EditLane) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let start = std.sys.Clock.now()
     while std.sys.Clock.now()-start < 20000000000 {
         let _ = control_tick(mut s,lane,std.sys.Clock.now())
         if s.remote.pending == 0 && !s.remote.busy() && s.remote.opening == "" { return true }
-        std.sys.Sleep.sleep(100000)
+        sleep_ns(100000)
     }
     std.sys.Stdio.eprintln("Edit timeout: ${s.status}")
     false
 }
 
-fn bench_mutations(mut s: Studio, lane: EditLane, disposable: str) -> bool needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+fn bench_mutations(mut s: Studio, lane: EditLane, disposable: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     if disposable == "" || disposable != s.project.title || !s.project.editable { return false }
     let rev = s.project.revision
     let b = side_b(s)
@@ -40,15 +40,15 @@ fn bench_mutations(mut s: Studio, lane: EditLane, disposable: str) -> bool needs
     queue_edit(mut s)
     if !bench_control(mut s,lane) { return false }
     while s.remote.job.state == 1 && std.sys.Clock.now()-start < 60000000000 {
-        std.sys.Sleep.sleep(50000000)
+        sleep_ns(50000000)
         if !bench_control(mut s,lane) { return false }
     }
     std.sys.Stdio.eprintln("build=${s.remote.job.state} ${s.remote.job.error} ${s.remote.job.hash}")
     s.remote.job.state == 2 && s.remote.job.revision == s.project.revision && s.remote.job.hash != ""
 }
 
-fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.WindowShell) -> bool
-    needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost } {
+fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Window) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost } {
     let start = std.sys.Clock.now()
     s.directory.scan = true
     loop {
@@ -56,7 +56,7 @@ fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Wi
         let _ = discover(mut s.directory,workers.discovery,now)
         if s.directory.waiting == 0 { break }
         if now-start > 8000000000 { return false }
-        std.sys.Sleep.sleep(100000)
+        sleep_ns(100000)
     }
     let opened = std.sys.Clock.now()
     if s.directory.cards.len() == 0 || !bench_control(mut s,workers.control) || s.remote.id == "" {
@@ -77,7 +77,7 @@ fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Wi
     let first_frame = s.frame
     let count = std.num.min(32u64,s.project.clips[ci].end-first_frame)
     if count < 8 { return false }
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+    let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
     w.prefer(.Instant)
     let plates = Plates {}
     defer plates.close(mut s,mut sh)
@@ -97,7 +97,7 @@ fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Wi
                 let next = began+period*i
                 while std.sys.Clock.now() < next {
                     let _ = picture_tick(mut cache,mut s,workers,mut plates,mut sh,std.sys.Clock.now())
-                    std.sys.Sleep.sleep(500000)
+                    sleep_ns(500000)
                 }
             }
             let before = std.sys.Clock.now()
@@ -107,7 +107,7 @@ fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Wi
                 let _ = picture_tick(mut cache,mut s,workers,mut plates,mut sh,now)
                 if cache.ready { break }
                 if now-before > 3000000000 { std.sys.Stdio.eprintln("Frame ${s.frame}: ${s.status}"); return false }
-                std.sys.Sleep.sleep(100000)
+                sleep_ns(100000)
             }
             w.invalidate()
             let update = w.step_host(s,mut sh)

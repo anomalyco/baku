@@ -107,7 +107,7 @@ fn predict(mut m: Director, a: Action) {
     }
 }
 
-fn oracle(m: Director, s: Studio, w: ui.slab.Window<Msg>) -> str {
+fn oracle(m: Director, s: Studio, w: ui.Scene<Msg>) -> str {
     if s.frame != m.frame { return "playhead" }
     if s.span != m.span || (origin(s) - m.start).abs() > 0.00001 { return "view" }
     if s.scene != m.scene || s.tab != m.tab || s.ab != m.ab || s.playing != m.playing { return "mode" }
@@ -138,10 +138,10 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
     seek(mut s, 0)
     if !decode_plate(shown_path(s)).is_some() { return "decode" }
     s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
-    let sh = ui.slab.FakeShell {}
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
     w.prefer(.Instant)
-    let text = ui.slab.OutlineText {}
+    let text = ui.OutlineText {}
     let _ = w.step(s, mut sh, text)
     let step = 0u64
     let export_args: Vec<str> = [dir.clone(), "--hex-start-ms", "1000", "--hex-end-ms", "1100"]
@@ -177,7 +177,7 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
                 s.kit.hot = w.eph.hover
             }
             5 | 6 | 7 | 8 | 9 | 15 => {
-                let key: ui.slab.KeyIn = match op { 5 => .Left, 6 => .Right, 7 => .Char { ch: 91 }, 8 => .Char { ch: 93 }, 9 => .Space, _ => .Char { ch: 96 } }
+                let key: ui.KeyIn = match op { 5 => .Left, 6 => .Right, 7 => .Char { ch: 91 }, 8 => .Char { ch: 93 }, 9 => .Space, _ => .Char { ch: 96 } }
                 send(mut w, mut s, mut sh, .Key { key })
             }
             10 => { if !press(mut w, mut s, if s.scene { "baku.mode.Edit" } else { "baku.mode.Scene" }) { return "mode AX" } }
@@ -189,19 +189,19 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
                 let i = arg % 4
                 let what = if op == 12 { "solo" } else if op == 13 { "mute" } else { "fold" }
                 if s.scene || (s.folded & (1u64 << i)) != 0 {
-                    let _ = ui.slab.App.on(mut s, if op == 12 { Msg.Solo { i } } else if op == 13 { Msg.Mute { i } } else { Msg.Fold { i } })
+                    app_on(mut s, if op == 12 { Msg.Solo { i } } else if op == 13 { Msg.Mute { i } } else { Msg.Fold { i } })
                 } else if !press(mut w, mut s, "baku.track.${ROLES[i]}.$what") { return "track AX" }
             }
             16 | 18 => {
                 if op == 16 {
-                    let _ = ui.slab.App.on(mut s, Msg.Pick { i: if take == "p" { 0u64 } else { 1u64 } })
+                    app_on(mut s, Msg.Pick { i: if take == "p" { 0u64 } else { 1u64 } })
                     if !ba_run(arguments(s, "$step")) { return "ba pick" }
                     s.pending = ""
                 } else if !apply_edit(dir, s.project.revision, pick_op(shot, take)) { return "agent" }
                 if !refresh(mut s) { return "refresh" }
             }
             17 => { if !press(mut w, mut s, "baku.action.flag_retake") { return "pin AX" } }
-            19 => { let _ = ui.slab.App.on(mut s, Msg.Reviewed) }
+            19 => { app_on(mut s, Msg.Reviewed) }
             20 => { if !click_cancel(mut w, mut s, mut sh) { return "cancel AX" } }
             21 => { let _ = expire(mut s, m.now * 1000000) }
             22 => {
@@ -276,8 +276,8 @@ fn shrink(path: str, steps: Vec<Action>, fault: u64, issue: str) -> Vec<Action> 
 }
 
 test "M-UI-1 100 seeded traces of 25 transitions on real ba stores" {
-    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess, std.sys.SystemStdio } {
-        let path = "target/tear-state-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let path = "target/tear-state-${std.sys.Clock.wall().ns}"
         for seed in 1..101u64 {
             let steps = trace(seed)
             assert steps.len() == 25
@@ -293,8 +293,8 @@ test "M-UI-1 100 seeded traces of 25 transitions on real ba stores" {
 }
 
 test "M-UI-1 both mutants shrink to a single causal action and pass without injection" {
-    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess, std.sys.SystemStdio } {
-        let path = "target/tear-mutant-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let path = "target/tear-mutant-${std.sys.Clock.wall().ns}"
         for fault in 1..3u64 {
             let steps = trace(42)
             let issue = trial(path, steps, fault, false)
@@ -307,23 +307,23 @@ test "M-UI-1 both mutants shrink to a single causal action and pass without inje
 }
 
 @budget(max_heap_allocs = 0)
-fn warm_frames(mut w: ui.slab.Window<Msg>, mut s: Studio, mut sh: ui.slab.FakeShell, at: ui.Rect) {
+fn warm_frames(mut w: ui.Scene<Msg>, mut s: Studio, mut sh: ui.FakeShell, at: ui.Rect) {
     for i in 0..32u64 {
         w.input(mut s, .Move { x: if i % 2 == 0 { at.x } else { 1.0 }, y: at.y })
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         w.input(mut s, .Tick { now_ns: i + 1 })
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let _ = w.step(s, mut sh, ui.OutlineText {})
     }
 }
 
 test "M-UI-1 warm FakeShell paint and idle use zero heap; rebuild stays reserved" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let sh = ui.slab.FakeShell {}
+        let sh = ui.FakeShell {}
         let budget = node_budget(s.project)
-        let w = ui.slab.Window.open<Msg>(budget, 1440.0, 900.0)
+        let w = ui.Scene.open<Msg>(budget, 1440.0, 900.0)
         w.prefer(.Instant)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         let at = centre(w, "baku.action.flag_retake")
         let paints = sh.presented
         let before = std.perf.heap_allocs()
@@ -333,7 +333,7 @@ test "M-UI-1 warm FakeShell paint and idle use zero heap; rebuild stays reserved
             s.tab = i % 4
             s.flags.push(pin(s))
             w.invalidate()
-            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            let _ = w.step(s, mut sh, ui.OutlineText {})
             assert w.slab.v.decl.len() < budget && sh.runs > 0
         }
     }

@@ -24,7 +24,7 @@ pub fn main() -> u8 {
 }
 
 // Presses the control Haunt knows as `id` in the frame on screen, as an assistive client would.
-fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
+fn press(mut w: ui.Scene<Msg>, mut s: Studio, id: str) -> bool {
     let bytes = w.a11y.curr.bytes.view_of()
     for n in w.a11y.curr.nodes {
         let value = std.text.from_utf8_slice(bytes[n.value_at.to_u64()..(n.value_at + n.value_len).to_u64()]) ?? ""
@@ -39,7 +39,7 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
 // Drive the same event handlers for offscreen Haunt captures. The interactive
 // loop never waits for a complete directory, snapshot, or presentation.
 fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Sleep } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let opening = s.remote.opening != ""
     let deadline = std.sys.Clock.now()+16000000000
     while std.sys.Clock.now() < deadline {
@@ -50,12 +50,12 @@ fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
         if s.remote.opening == "" && s.directory.waiting == 0 && s.desk.job == "" {
             return !opening || s.remote.id != "" && s.desk.error == ""
         }
-        std.sys.Sleep.sleep(200000)
+        sleep_ns(200000)
     }
     false
 }
 
-fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Sleep, PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -148,11 +148,11 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     // What changed since the director last acknowledged a revision; `--since` pins it for a capture.
     s.reviewed = std.num.parse_u64(option(args, "--since", "")) ?? last_reviewed(s.project, home)
     review_state(mut s)
-    s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
+    s.wall_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
     let retina = option(args, "--scale", "1") == "2"
     let mode: ui.SurfaceMode = if output == "" { .Standard { min_w_pt: 900.0, min_h_pt: 800.0 } }
         else if retina { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
-    let sh = ui.WindowShell.open(1440, 900, "Baku  /  Director Studio", .Dark, mode)
+    let sh = ui.Window.open(1440.0, 900.0, "Baku  /  Director Studio", .Dark, mode)
     if !sh.is_open() { return 3 }
     let dense = sh.pixel_size().w.to_f32() >= 1.5 * 1440.0 || retina
     s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: if dense { 0.5 } else { 1.0 } }
@@ -180,14 +180,15 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         return 5
     }
     let reserved = node_budget(s.project)
-    let w = ui.slab.Window.open<Msg>(reserved, 1440.0, 900.0)
+    let w = ui.Scene.open<Msg>(reserved, 1440.0, 900.0)
     w.prefer(.Instant)
     s.gallery = args.contains("--gallery")
-    let text = ui.slab.OutlineText {}
+    let text = ui.OutlineText {}
     let plates = Plates {}
     if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,.Normal) }
     if output != "" { while warm(mut s, 8) {} }
     if output == "" && s.scene { connect(mut s,mut link) }
+    else if pose == "" && s.scene && session != "" { s.vp.session = s.live.session.clone() }
     let kind = w.step_host(s, mut sh)
     // A capture can press controls first, by the identity Haunt uses, to show a state. The
     // press runs the real message; nothing is published and `ba` is never launched.
@@ -200,7 +201,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
                 if !capture_workspace(mut s,workers,home) { plates.close(mut s,mut sh); sh.close(); return 5 }
                 if node_budget(s.project) > reserved {
                     reserved = node_budget(s.project)
-                    w = ui.slab.Window.open<Msg>(reserved,1440.0,900.0)
+                    w = ui.Scene.open<Msg>(reserved,1440.0,900.0)
                     w.prefer(.Instant)
                 }
                 w.invalidate()
@@ -218,7 +219,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             while !pictures.ready && std.sys.Clock.now() < deadline {
                 let _ = picture_tick(mut pictures,mut s,workers,mut plates,mut sh,std.sys.Clock.now())
                 if pictures.a.error != "" && pictures.a.error != "Busy" || pictures.b.error != "" && pictures.b.error != "Busy" { break }
-                if !pictures.ready { std.sys.Sleep.sleep(200000) }
+                if !pictures.ready { sleep_ns(200000) }
             }
             if !pictures.ready { std.sys.Stdio.eprintln("Missing picture: ${s.status}"); plates.close(mut s,mut sh); sh.close(); return 5 }
             w.invalidate()
@@ -233,7 +234,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     }
     let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
     if std.os.macos() { OpenPanel.prepare() }
-    let ev = std.buf.filled<ui.HostEvent>(64, ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let ev = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let next_poll = 0u64
     let next_frame = 0u64
     let stop_after = std.num.parse_u64(option(args, "--frames", "0")) ?? 0
@@ -242,6 +243,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     let rolling = false
     let panning = false
     let last = std.sys.Clock.now()
+    s.allow_clipboard = true
+    s.allow_daemon_lasso = true
     s.animate = true
     s.event = "open"
     emit(mut s, home, sh)
@@ -251,21 +254,21 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             break
         }
         let n = {
-            let batch = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
+            let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             // Drain an active burst without a window sleep per socket buffer.
             // A paused peer returns to the normal idle cadence after one tick.
             let burst = (link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000) || link.pack.uploading ||
                 (link.transfer.rx.len() > 0 && std.sys.Clock.now()-link.transfer.last < 4000000)
             let wait = if s.remote.pending != 0 || s.directory.waiting > 0 ||
                 (s.remote.id != "" && !s.remote.offline && (s.remote.buffering || pictures.ahead || pictures.ahead_b || s.dragging)) { 1u64 }
-                else if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
+                else if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.lasso.dragging || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
                 else if s.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
         if expire(mut s, std.sys.Clock.now()) { w.invalidate() }
         for i in 0..n {
             let e = ev.get(i)
-            if e.input(w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
+            if sh.event_input(e, w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
                 // The benchmark owns its entire seek sequence. Ignore input
                 // delivered to the window during the initial scene load.
                 if playback_bench || local_bench { continue }
@@ -366,7 +369,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             s.live = live(runtime,farm,session)
             if s.desk.detached { s.live.session = ""; s.live.jobs.clear(); s.live.job = "" }
             let _ = expire(mut s, now)
-            s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
+            s.wall_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
             reload = refresh(mut s) || reload
             next_poll = now + 2000000000
             w.invalidate()
@@ -375,8 +378,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             // A revision that outgrew the window's reservation gets a new window state, not a trap.
             if node_budget(s.project) > reserved {
                 reserved = node_budget(s.project) * 2
-                let size = ui.slab.Size { w: w.slab.v.vw, h: w.slab.v.vh }
-                w = ui.slab.Window.open<Msg>(reserved, size.w, size.h)
+                let size = ui.Size { w: w.slab.v.vw, h: w.slab.v.vh }
+                w = ui.Scene.open<Msg>(reserved, size.w, size.h)
                 w.prefer(.Instant)
             }
         }
@@ -423,8 +426,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             let need = 1024+page.sections.len()*8+page.controls.len()*14+options*9+s.vp.ext.tabs.len()*9
             if need > reserved {
                 reserved = need+512
-                let size = ui.slab.Size { w:w.slab.v.vw,h:w.slab.v.vh }
-                w = ui.slab.Window.open<Msg>(reserved,size.w,size.h)
+                let size = ui.Size { w:w.slab.v.vw,h:w.slab.v.vh }
+                w = ui.Scene.open<Msg>(reserved,size.w,size.h)
                 w.prefer(.Instant)
             }
         }
@@ -483,7 +486,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
 
 // The slab normally activates a focused button on Enter or Space. A destructive
 // question must never be activated by that fallback, even in a batched event poll.
-fn interrupt_cancel(mut s: Studio, w: ui.slab.Window<Msg>, input: ui.slab.Input) -> bool {
+fn interrupt_cancel(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
     match input {
         .Key { key, .. } => {
             s.armed = 0

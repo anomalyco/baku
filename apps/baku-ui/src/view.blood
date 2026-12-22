@@ -32,16 +32,16 @@ fn beat_paint(b: Beat, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
 }
 
 // The agent's state: a pill whose dot is a canvas stroke, so it can breathe with no redraw.
-fn status(s: Studio, mut v: ui.slab.View<Msg>, wide: bool) {
+fn status(s: Studio, mut v: ui.View<Msg>, wide: bool) {
     let p = pulse(s)
     let plain = p.role == Role.Muted
-    let group = v.aligned("agent", .Hug, .Fixed(22.0), 6.0, .Center)
-    v.style(ui.slab.Style {
-        corners: .Capsule, pad: ui.slab.Insets { left: 8.0, top: 0.0, right: 10.0, bottom: 0.0 }
-        fill_color: .Some(rgb(if plain { mix(BASE, WHITE, 0.045) } else { mix(BASE, p.role.signal(), WASH) }))
-        border_w: s.kit.hair, border_color: .Some(rgb(if plain { mix(BASE, WHITE, 0.10) } else { mix(mix(BASE, p.role.signal(), RIM), WHITE, 0.12) }))
+    let group = open_aligned(mut v, "agent", .Hug, .Fixed(22.0), 6.0, .Center)
+    apply_style(mut v, ui.Style {
+        corners: .Capsule, pad: ui.Insets { left: 8.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        bg: .Some(rgb(if plain { mix(BASE, WHITE, 0.045) } else { mix(BASE, p.role.signal(), WASH) }))
+        border_w: s.kit.hair, border: .Some(rgb(if plain { mix(BASE, WHITE, 0.10) } else { mix(mix(BASE, p.role.signal(), RIM), WHITE, 0.12) }))
     })
-    v.canvas("beat", ui.slab.Size { w: 8.0, h: 8.0 }, Beat { ink: rgb(p.role.signal()), live: p.live }, beat_paint)
+    put_canvas(mut v, "beat", ui.Size { w: 8.0, h: 8.0 }, Beat { ink: rgb(p.role.signal()), live: p.live }, beat_paint)
     v.decorative()
     word(mut v, "state", short(p.text, 22), 11.0, MEDIUM, p.role.ink())
     if wide && s.live.session != "" { word(mut v, "session", short(s.live.session, 14), 10.5, MONO, MUTED) }
@@ -60,15 +60,15 @@ fn header_name(name: view str, limit: u64) -> str {
     "${short(name,limit-limit/3)}${name[end..name.len]}"
 }
 
-fn header(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+fn header(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let k = s.kit
     let job = s.live.job != "" && s.live.session != ""
     let armed = job && s.armed != 0
     let compact = width < 1120.0 || (job && width < 1320.0)
-    let bar = v.aligned("steer",.Fill,.Fixed(HEADER),if compact { 6.0 } else { 9.0 },.Center)
+    let bar = open_aligned(mut v, "steer",.Fill,.Fixed(HEADER),if compact { 6.0 } else { 9.0 },.Center)
     paint(mut v,BASE,0.0)
     // Reserve 80 pt for the macOS traffic lights in full-size content.
-    v.pad(ui.slab.Insets { left:if k.symbols { 80.0 } else { 16.0 },top:0.0,right:16.0,bottom:0.0 })
+    apply_pad(mut v, ui.Insets { left:if k.symbols { 80.0 } else { 16.0 },top:0.0,right:16.0,bottom:0.0 })
     let title = header_name(s.project.title,if compact { 18u64 } else if width < 1500.0 { 24u64 } else { 32u64 })
     button(mut v,k,Btn { key:"workspace",label:"Open projects and sessions",shown:"BAKU  /  $title",
         value:"Project ${s.project.title}  Session ${s.live.session}",tone:Tone.Ghost,symbol:"chevron.down",
@@ -136,10 +136,10 @@ pub const MAX_ROWS: u64 = 24
 const TREE_WINDOW: u64 = 128
 
 pub fn node_budget(p: Project) -> u64 {
-    3584 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + TREE_WINDOW * 12
+    3712 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + TREE_WINDOW * 12
 }
 
-pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
+pub fn workspace(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     let width = v.width()
     let height = v.height()
@@ -148,59 +148,63 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
         return
     }
     if s.gallery { gallery(s, mut v); return }
-    let root = v.col("baku", .Fill, .Fill, 0.0)
+    let root = open_col(mut v, "baku", .Fill, .Fill, 0.0)
     paint(mut v, BASE, 0.0)
     // While a note is being typed the letter keys belong to it, not to the transport.
-    v.key(.Char { ch:111 },ui.slab.Mods { cmd:true },.Drawer { panel:WORKSPACES })
-    v.key(.Char { ch:107 },ui.slab.Mods { cmd:true },.Drawer { panel:WORKSPACES })
-    v.key(.Char { ch:108 },ui.slab.Mods { cmd:true },.Drawer { panel:DIRECTOR })
-    if s.vp.menu { v.key(.Escape,ui.slab.Mods {},.View { action:"dismiss" }) }
-    else if s.desk.panel != 0 && s.armed == 0 { v.key(.Escape,ui.slab.Mods {},.Drawer { panel:0 }) }
+    v.key(.Char { ch:111 },ui.Mods { cmd:true },.Drawer { panel:WORKSPACES })
+    v.key(.Char { ch:107 },ui.Mods { cmd:true },.Drawer { panel:WORKSPACES })
+    v.key(.Char { ch:108 },ui.Mods { cmd:true },.Drawer { panel:DIRECTOR })
+    if s.vp.menu { v.key(.Escape,ui.Mods {},.View { action:"dismiss" }) }
+    else if s.desk.panel != 0 && s.armed == 0 { v.key(.Escape,ui.Mods {},.Drawer { panel:0 }) }
+    else if live_view(s) && s.armed == 0 && (s.vp.lasso.dragging || s.vp.lasso.active) {
+        v.key(.Escape,ui.Mods {},.View { action:"lasso_cancel" })
+    }
     if !s.typing {
         if live_view(s) {
-            v.key(.Space,ui.slab.Mods {},.Transport { action:"play" })
-            v.key(.Left,ui.slab.Mods {},.Transport { action:"back" })
-            v.key(.Right,ui.slab.Mods {},.Transport { action:"next" })
+            v.key(.Space,ui.Mods {},.Transport { action:"play" })
+            v.key(.Left,ui.Mods {},.Transport { action:"back" })
+            v.key(.Right,ui.Mods {},.Transport { action:"next" })
         } else {
-            v.key(.Space,ui.slab.Mods {},.Play)
-            v.key(.Left,ui.slab.Mods {},.Back)
-            v.key(.Right,ui.slab.Mods {},.Forward)
+            v.key(.Space,ui.Mods {},.Play)
+            v.key(.Left,ui.Mods {},.Back)
+            v.key(.Right,ui.Mods {},.Forward)
         }
-        v.key(.Char { ch: 91 }, ui.slab.Mods {}, .Previous)
-        v.key(.Char { ch: 93 }, ui.slab.Mods {}, .Next)
-        v.key(.Char { ch: 45 }, ui.slab.Mods {}, .Out)
-        v.key(.Char { ch: 61 }, ui.slab.Mods {}, .In)
-        v.key(.Char { ch: 43 }, ui.slab.Mods { shift: true }, .In)
+        v.key(.Char { ch: 91 }, ui.Mods {}, .Previous)
+        v.key(.Char { ch: 93 }, ui.Mods {}, .Next)
+        v.key(.Char { ch: 45 }, ui.Mods {}, .Out)
+        v.key(.Char { ch: 61 }, ui.Mods {}, .In)
+        v.key(.Char { ch: 43 }, ui.Mods { shift: true }, .In)
         if live_view(s) {
-            v.key(.Char { ch: 48 }, ui.slab.Mods {}, .View { action: "reset" })
-            v.key(.Char { ch: 97 }, ui.slab.Mods {}, .View { action: "all" })
-            v.key(.Char { ch: 102 }, ui.slab.Mods {}, .View { action: "frame" })
-            v.key(.Char { ch: 99 }, ui.slab.Mods {}, .View { action: "gate" })
-        } else { v.key(.Char { ch: 48 }, ui.slab.Mods {}, .Fit) }
+            v.key(.Char { ch: 48 }, ui.Mods {}, .View { action: "reset" })
+            v.key(.Char { ch: 97 }, ui.Mods {}, .View { action: "all" })
+            v.key(.Char { ch: 102 }, ui.Mods {}, .View { action: "frame" })
+            v.key(.Char { ch: 99 }, ui.Mods {}, .View { action: "gate" })
+            v.key(.Char { ch: 108 }, ui.Mods {}, .View { action: "lasso" })
+        } else { v.key(.Char { ch: 48 }, ui.Mods {}, .Fit) }
         if !s.scene {
-            v.key(.Char { ch:49 },ui.slab.Mods {},.CompareView { mode:.Single })
-            v.key(.Char { ch:50 },ui.slab.Mods {},.CompareView { mode:.Pair })
-            v.key(.Char { ch:51 },ui.slab.Mods {},.CompareView { mode:.Wipe })
-            v.key(.Char { ch:112 },ui.slab.Mods {},.PinB)
-            v.key(.Char { ch:120 },ui.slab.Mods {},.Swap)
+            v.key(.Char { ch:49 },ui.Mods {},.CompareView { mode:.Single })
+            v.key(.Char { ch:50 },ui.Mods {},.CompareView { mode:.Pair })
+            v.key(.Char { ch:51 },ui.Mods {},.CompareView { mode:.Wipe })
+            v.key(.Char { ch:112 },ui.Mods {},.PinB)
+            v.key(.Char { ch:120 },ui.Mods {},.Swap)
         }
-        v.key(.Char { ch: 96 }, ui.slab.Mods {}, .Compare)
+        v.key(.Char { ch: 96 }, ui.Mods {}, .Compare)
     }
     // Escape only ever relaxes an armed Cancel Job. It never stops anything.
     if s.armed != 0 {
-        v.key(.Escape, ui.slab.Mods {}, .Disarm)
-        v.key(.Enter, ui.slab.Mods {}, .Disarm)
+        v.key(.Escape, ui.Mods {}, .Disarm)
+        v.key(.Enter, ui.Mods {}, .Disarm)
     }
     header(s, mut v, width)
     rule(mut v, k, "edge", BASE)
-    let middle = v.row("stage", .Fill, .Fill, 0.0)
+    let middle = open_row(mut v, "stage", .Fill, .Fill, 0.0)
     // The two drawers trade the same reservation. The viewer keeps its
     // dimensions while the workspace rail sits under its left-hand trigger.
     if s.desk.panel == WORKSPACES {
         switcher(s,mut v)
         vrule(mut v,k,"left-edge",BASE)
     }
-    let main = v.col("viewer", .Fill, .Fill, 0.0)
+    let main = open_col(mut v, "viewer", .Fill, .Fill, 0.0)
     if live_view(s) {
         scene_canvas(s,mut v,width-SIDE-k.hair,height-HEADER-k.hair)
     } else if s.scene {

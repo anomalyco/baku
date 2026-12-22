@@ -120,7 +120,7 @@ fn EditStream.poll(mut stream: EditStream) -> Option<EditResult> needs { std.sys
 
 // Discovery multiplexes all paired peers. On the picture lanes a newer
 // request immediately closes the previous socket, even mid-response.
-fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Sleep } {
+fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let active: Vec<EditStream> = []
     while !pipe.requests.is_closed() {
         let incoming: Option<EditCall> = if active.len() == 0 { (try pipe.requests.recv()).ok() }
@@ -141,7 +141,7 @@ fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.
             let _ = try active.swap_remove(i)
             let _ = pipe.replies.send(move reply)
         }
-        if active.len() > 0 { std.sys.Sleep.sleep(50000) }
+        if active.len() > 0 { sleep_ns(50000) }
     }
     for i in 0..active.len() { active[i].close() }
 }

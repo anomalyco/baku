@@ -3,7 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Use individual signed native images on Darwin: some arm64 cohort
 # launches fail before the first test can start.
-if [[ $OSTYPE == darwin* && ${1:-} == test ]]; then export BLOOD_TEST_COHORT="${BLOOD_TEST_COHORT:-0}"; fi
+if [[ ${1:-} == test ]]; then
+  export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-180000}"
+  if [[ $OSTYPE == darwin* ]]; then export BLOOD_TEST_COHORT="${BLOOD_TEST_COHORT:-0}"; fi
+fi
 if [[ $OSTYPE == linux* ]]; then
   gpu="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
   sdk="$PWD/target/sdk/usr"
@@ -18,4 +21,69 @@ if [[ $OSTYPE == linux* ]]; then
   export LIBRARY_PATH="${LIBRARY_PATH:+$LIBRARY_PATH:}$gpu/lib"
   export LD_LIBRARY_PATH="$gpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-exec "${BLOOD_BIN:-blood}" "$@"
+blood_bin="${BLOOD_BIN:-$(command -v blood || echo "$HOME/.local/bin/blood")}"
+if [[ ${1:-} == test ]]; then
+  has_target=0
+  skip_next=0
+  for ((idx=2; idx<=$#; idx++)); do
+    arg="${!idx}"
+    if [[ $skip_next -eq 1 ]]; then
+      skip_next=0
+      continue
+    fi
+    case "$arg" in
+      -k|--tag|--skip-tag|--seed|--seeds|--fuzz|--search|--replay|--engine|--timeout|--slowest|--db|--branch|--color|--self-profile-trace)
+        skip_next=1
+        ;;
+      -*)
+        ;;
+      *)
+        has_target=1
+        ;;
+    esac
+  done
+  if [[ $has_target -eq 0 ]]; then
+    shift
+    targets=(src packages/opencode_client)
+    if [[ -f deps/engine/src/metal.blood ]]; then
+      targets+=(deps/engine/src/metal.blood deps/engine/src/motion.blood)
+    fi
+    exec "$blood_bin" test "${targets[@]}" "$@"
+  fi
+fi
+if [[ ${1:-} == build ]]; then
+  has_entry=0
+  has_out=0
+  skip_next=0
+  for ((idx=2; idx<=$#; idx++)); do
+    arg="${!idx}"
+    if [[ $skip_next -eq 1 ]]; then
+      skip_next=0
+      continue
+    fi
+    case "$arg" in
+      -o|--out)
+        has_out=1
+        skip_next=1
+        ;;
+      --target|--db|--branch|--color|--self-profile-trace)
+        skip_next=1
+        ;;
+      -*)
+        ;;
+      *)
+        has_entry=1
+        ;;
+    esac
+  done
+  if [[ $has_entry -eq 0 ]]; then
+    shift
+    mkdir -p target
+    if [[ $has_out -eq 0 ]]; then
+      exec "$blood_bin" build baku.main -o target/baku-ui "$@"
+    else
+      exec "$blood_bin" build baku.main "$@"
+    fi
+  fi
+fi
+exec "$blood_bin" "$@"

@@ -18,16 +18,16 @@ fn lum(r: f32, g: f32, b: f32) -> f32 { r * 0.2126 + g * 0.7152 + b * 0.0722 }
 
 // Resolve the actual encoded fills under the type, in paint order (linear, premultiplied).
 // Ignore borders and the two-point playhead stroke; neither is a text ground.
-fn ratio(fb: ui.FrameBuffers, run: ui.TextRun, rect: ui.Rect) -> f32 {
+fn ratio(fb: ui.engine.FrameBuffers, run: ui.engine.TextRun, rect: ui.Rect) -> f32 {
     let x = rect.x + rect.w / 2.0
     let y = rect.y + rect.h / 2.0
     let bg = 0.0f32
     for q in fb.quads {
         let r = box4(q.rect)
         if r.w <= 2.0 || x < r.x || x >= r.right() || y < r.y || y >= r.bottom() { continue }
-        if (q.flags & ui.QUAD_CLIP_INDEX) != 0u32 {
+        if (q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32 {
             let clip = box4(fb.clips[(q.flags >> 16u32).to_u64()].rect)
-            if !ui.slab.is_no_clip(clip) && (x < clip.x || x >= clip.right() || y < clip.y || y >= clip.bottom()) { continue }
+            if !ui.engine.is_no_clip(clip) && (x < clip.x || x >= clip.right() || y < clip.y || y >= clip.bottom()) { continue }
         }
         let c = std.simd.f16x4.to_array(q.fill)
         bg = lum(c[0].to_f32(), c[1].to_f32(), c[2].to_f32()) + bg * (1.0 - c[3].to_f32())
@@ -37,14 +37,14 @@ fn ratio(fb: ui.FrameBuffers, run: ui.TextRun, rect: ui.Rect) -> f32 {
     (std.num.max(bg, ink) + 0.05) / (std.num.min(bg, ink) + 0.05)
 }
 
-fn run_text(w: ui.slab.Window<Msg>, run: ui.TextRun) -> str {
+fn run_text(w: ui.Scene<Msg>, run: ui.engine.TextRun) -> str {
     let bytes = w.slab.v.decl.bytes.view_of()
     std.text.from_utf8_slice(bytes[run.byte_off.to_u64()..(run.byte_off + run.byte_len).to_u64()]) ?? ""
 }
 
 // A scroll pane also exposes logical children outside its viewport. Audit each full
 // logical box for identity/size and its visible intersection for hit collisions.
-fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
+fn check_frame(w: ui.Scene<Msg>, s: Studio, verbose: bool) -> str {
     let width = w.slab.v.vw
     let height = w.slab.v.vh
     let vp = ui.Rect.new(0.0, 0.0, width, height)
@@ -65,21 +65,21 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
         let r = w.slab.shown.presented[i]
         if r.w <= 0.0 || r.h <= 0.0 || r.w != n.bounds.w || r.h != n.bounds.h { return "AX size $name" }
         let clip = w.slab.shown.clip[i]
-        let rect = if ui.slab.is_no_clip(clip) { r } else { ui.slab.clip_to(clip, r) }
+        let rect = if ui.engine.is_no_clip(clip) { r } else { ui.engine.clip_to(clip, r) }
         if rect.w > 0.0 && rect.h > 0.0 { items.push(ui.AuditItem { ref_id: name.clone(), rect, selected: true, layer:if w.slab.shown.style[i].overlay { 1u8 } else { 0u8 } }) }
     }
     if s.project.total > 0 && !ids.contains(monitor) { return "missing monitor" }
     let cancellable = s.project.total > 0 && s.live.job != "" && s.live.session != ""
     if ids.contains("baku.action.cancel") != cancellable { return "cancel availability" }
-    let fb = ui.FrameBuffers.new()
-    ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
     let advances: Vec<f32> = []
     let ruler_boxes: Vec<ui.Rect> = []
     let top = height - FOOT + RULER_TOP
     let issue = ""
     for run in fb.runs {
-        let font = ui.slab.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
-        let ink = ui.slab.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
+        let font = ui.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
+        let ink = ui.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
         advances.push(ink.w)
         if verbose && ink.w > box4(run.rect).w + 1.5 { dbg("wide ${run_text(w,run)}") }
         let r = box4(run.rect)
@@ -97,7 +97,7 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
         }
     }
     let warnings: Vec<ui.AuditWarning> = []
-    ui.audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig { viewport: vp, check_all_text_runs: true }, mut warnings)
+    ui_audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig { viewport: vp, check_all_text_runs: true }, mut warnings)
     for warn in warnings {
         if verbose { dbg("${warn.kind.slug()} ${warn.ref_id} ${warn.rect.x},${warn.rect.y} ${warn.rect.w}x${warn.rect.h}") }
         issue = warn.kind.slug()
@@ -128,7 +128,7 @@ fn layout(seed: u64, shots: u64, cues: u64, pins: u64, width: f32, height: f32, 
         s.live.published_ms = 1000
         s.wall_ms = if seed % 3 == 1 { 130000 } else { 2000 }
         if seed % 2 == 0 {
-            let _ = ui.slab.App.on(mut s, Msg.Cancel)
+            app_on(mut s, Msg.Cancel)
             if seed % 4 == 0 { let _ = expire(mut s, 4000000000) }
         }
     } else { s.live.workers[0].state = "offline" }
@@ -148,12 +148,12 @@ fn layout(seed: u64, shots: u64, cues: u64, pins: u64, width: f32, height: f32, 
             s.flags.push(f)
         }
     }
-    let sh = ui.slab.FakeShell {}
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
     w.prefer(.Instant)
-    let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+    let _ = w.step(s, mut sh, ui.OutlineText {})
     w.input(mut s, .Resize { width, height })
-    let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+    let _ = w.step(s, mut sh, ui.OutlineText {})
     if w.slab.v.vw != width || w.slab.v.vh != height || sh.presented == 0 { return "resize" }
     check_frame(w, s, verbose)
 }
@@ -212,20 +212,20 @@ fn timeline_case(seed: u64, total: u64, width: f32, count: u64) -> str needs { s
         } else if op == 5 {
             wheel(mut s, x, width, draw(mut d, 201).to_f32() - 100.0, false)
         } else if op == 6 {
-            let _ = ui.slab.App.on(mut s, Msg.Fit)
+            app_on(mut s, Msg.Fit)
             if s.left != 0 || s.phase != 0.0 || s.span != total { return "fit" }
         } else if op == 7 { zoom(mut s, true) }
         else {
-            let _ = ui.slab.App.on(mut s, if op == 8 { Msg.Previous } else { Msg.Next })
+            app_on(mut s, if op == 8 { Msg.Previous } else { Msg.Next })
             if s.frame != (if op == 8 || total == 1 { 0u64 } else { (total + 1) / 2 }) { return "jump" }
         }
         if op < 8 && s.frame != frame { return "playhead" }
         if s.frame >= total || s.span < std.num.min(24u64, total) || origin(s) + s.span.to_f64() > total.to_f64() { return "bounds" }
         if tick_step(s, px).to_f32() * px / s.span.to_f32() < 112.0 { return "tick" }
     }
-    let sh = ui.slab.FakeShell {}
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project), width, 900.0)
-    let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(node_budget(s.project), width, 900.0)
+    let _ = w.step(s, mut sh, ui.OutlineText {})
     check_frame(w, s, true)
 }
 
@@ -251,12 +251,12 @@ test "P-UI-4 focus and Enter" {
         let s = sample()
         s.live.job = "job-7"
         s.live.session = "artist"
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         let c = centre(w, "baku.action.cancel")
-        let tape = ui.slab.Tape { steps: [.Down { x: c.x, y: c.y }, .Up { x: c.x, y: c.y }, .Key { key: .Enter }] }
-        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+        let tape = ui.Tape { steps: [.Down { x: c.x, y: c.y }, .Up { x: c.x, y: c.y }, .Key { key: .Enter }] }
+        let _ = tape.run(mut w, mut s, mut sh, ui.OutlineText {})
         assert s.event != "cancel"
     }
 }
@@ -330,12 +330,12 @@ fn history(dir: str, seed: u64, limit: u64) -> str needs { std.sys.Fs, std.sys.P
         let before = std.sys.Fs.read_text("$dir/project.json") ?? ""
         let take = s.project.clips[ci].take.clone()
         for side in 0..2u64 {
-            let _ = ui.slab.App.on(mut s, Msg.Compare)
+            app_on(mut s, Msg.Compare)
             if s.ab != (side == 0) || s.project.clips[ci].take != take || get(parse(context(s, 1)), "take_id") != take { return "compare pick" }
             if (std.sys.Fs.read_text("$dir/project.json") ?? "") != before { return "compare write" }
         }
         if step == 0 || draw(mut d, 3) == 1 {
-            let _ = ui.slab.App.on(mut s, Msg.Reviewed)
+            app_on(mut s, Msg.Reviewed)
             reviewed = step
             if s.reviewed != step || s.diff.any() || s.flags.len() != step + 1 { return "review" }
         }
@@ -361,8 +361,8 @@ fn history(dir: str, seed: u64, limit: u64) -> str needs { std.sys.Fs, std.sys.P
 }
 
 test "P-UI-3 real revision histories, undo, redo, drift and compare" {
-    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess } {
-        let path = "target/tear-history-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+        let path = "target/tear-history-${std.sys.Clock.wall().ns}"
         for seed in 1..301u64 {
             let issue = history(path, seed, 6)
             assert (try std.sys.Fs.remove_tree(path)).is_ok()
@@ -378,7 +378,7 @@ test "P-UI-3 real revision histories, undo, redo, drift and compare" {
     }
 }
 
-fn ax_id(w: ui.slab.Window<Msg>, name: str) -> ui.Id {
+fn ax_id(w: ui.Scene<Msg>, name: str) -> ui.Id {
     for n in w.a11y.curr.nodes {
         let p = fields(w, n)
         if p.len() == 3 && p[0] == name { return n.id }
@@ -386,21 +386,21 @@ fn ax_id(w: ui.slab.Window<Msg>, name: str) -> ui.Id {
     ui.Id.none()
 }
 
-fn send(mut w: ui.slab.Window<Msg>, mut s: Studio, mut sh: ui.slab.FakeShell, move input: ui.slab.Input) {
+fn send(mut w: ui.Scene<Msg>, mut s: Studio, mut sh: ui.FakeShell, move input: ui.Input) {
     let armed = s.armed
     let consumed = interrupt_cancel(mut s, w, input)
     if armed != s.armed { w.invalidate() }
     if !consumed {
-        let tape = ui.slab.Tape { steps: [input] }
-        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
-    } else { let _ = w.step(s, mut sh, ui.slab.OutlineText {}) }
+        let tape = ui.Tape { steps: [input] }
+        let _ = tape.run(mut w, mut s, mut sh, ui.OutlineText {})
+    } else { let _ = w.step(s, mut sh, ui.OutlineText {}) }
 }
 
-fn click_cancel(mut w: ui.slab.Window<Msg>, mut s: Studio, mut sh: ui.slab.FakeShell) -> bool {
+fn click_cancel(mut w: ui.Scene<Msg>, mut s: Studio, mut sh: ui.FakeShell) -> bool {
     let c = centre(w, "baku.action.cancel")
     if c.w <= 0.0 { return false }
-    let tape = ui.slab.Tape { steps: [.Down { x: c.x, y: c.y }, .Up { x: c.x, y: c.y }] }
-    let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+    let tape = ui.Tape { steps: [.Down { x: c.x, y: c.y }, .Up { x: c.x, y: c.y }] }
+    let _ = tape.run(mut w, mut s, mut sh, ui.OutlineText {})
     true
 }
 
@@ -409,14 +409,14 @@ fn cancel_stream(seed: u64, limit: u64) -> str needs { std.sys.Fs } {
     let s = sample()
     s.live.job = "job-41"
     s.live.session = "client"
-    let sh = ui.slab.FakeShell {}
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
     w.prefer(.Instant)
-    let text = ui.slab.OutlineText {}
+    let text = ui.OutlineText {}
     let _ = w.step(s, mut sh, text)
     let ms = 1u64
     let armed = 0u64
-    let keys: Vec<ui.slab.KeyIn> = [.Escape, .Space, .Backspace, .Delete, .Enter, .Tab, .Home, .Left, .Right, .PageDown, .End, .Up, .Down]
+    let keys: Vec<ui.KeyIn> = [.Escape, .Space, .Backspace, .Delete, .Enter, .Tab, .Home, .Left, .Right, .PageDown, .End, .Up, .Down]
     for i in 0..limit {
         let op = if i == 0 || i == 2 { 0u64 } else if i == 1 { seed % 8 } else { draw(mut d, 12) }
         let commit = false
@@ -445,7 +445,7 @@ fn cancel_stream(seed: u64, limit: u64) -> str needs { std.sys.Fs } {
                 send(mut w, mut s, mut sh, .Focus { id })
             } else if op == 8 { send(mut w, mut s, mut sh, .Cancel) }
             else {
-                let key = if op == 9 { keys[draw(mut d, keys.len())] } else { ui.slab.KeyIn.Char { ch: (32 + draw(mut d, 95)).to_u32() } }
+                let key = if op == 9 { keys[draw(mut d, keys.len())] } else { ui.KeyIn.Char { ch: (32 + draw(mut d, 95)).to_u32() } }
                 send(mut w, mut s, mut sh, .Key { key })
             }
         }
@@ -479,7 +479,7 @@ fn projected(fragment: std.json.Value, key: str) -> str {
     out
 }
 
-fn contract(s: Studio, w: ui.slab.Window<Msg>, doc: std.json.Value, fragment: std.json.Value) -> str {
+fn contract(s: Studio, w: ui.Scene<Msg>, doc: std.json.Value, fragment: std.json.Value) -> str {
     let c = s.project.clips[scene_index(s)]
     let active: Vec<str> = []
     for a in s.project.stems {
@@ -504,10 +504,10 @@ fn contract(s: Studio, w: ui.slab.Window<Msg>, doc: std.json.Value, fragment: st
 fn rapid(home: str, seed: u64, count: u64) -> str needs { std.sys.Fs } {
     let d = dice(seed)
     let s = sample()
-    let sh = ui.slab.FakeShell {}
-    let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
     w.prefer(.Instant)
-    let text = ui.slab.OutlineText {}
+    let text = ui.OutlineText {}
     let _ = w.step(s, mut sh, text)
     let log = ""
     let names: Vec<str> = []
@@ -516,18 +516,18 @@ fn rapid(home: str, seed: u64, count: u64) -> str needs { std.sys.Fs } {
         s.pending = ""
         match draw(mut d, 7) {
             0 => scrub(mut s, GUTTER + draw(mut d, 1244).to_f32(), 1440.0)
-            1 => { let _ = ui.slab.App.on(mut s, Msg.Tab { i: draw(mut d, 4) }) }
+            1 => { app_on(mut s, Msg.Tab { i: draw(mut d, 4) }) }
             2 => {
                 s.note.set("Rain, \"city\" 🌧 $i")
                 if !press(mut w, mut s, "baku.action.flag_retake") { return "flag AX" }
             }
-            3 => { let _ = ui.slab.App.on(mut s, Msg.ClipAt { i: draw(mut d, 2) }) }
+            3 => { app_on(mut s, Msg.ClipAt { i: draw(mut d, 2) }) }
             4 => {
-                let _ = ui.slab.App.on(mut s, Msg.Pick { i: draw(mut d, s.project.clips[scene_index(s)].takes.len()) })
+                app_on(mut s, Msg.Pick { i: draw(mut d, s.project.clips[scene_index(s)].takes.len()) })
                 if !arguments(s, "$i").contains("apply") { return "pick action" }
             }
-            5 => { let _ = ui.slab.App.on(mut s, Msg.StemAt { i: draw(mut d, 5) }) }
-            _ => { let _ = ui.slab.App.on(mut s, Msg.Mode { scene: !s.scene }) }
+            5 => { app_on(mut s, Msg.StemAt { i: draw(mut d, 5) }) }
+            _ => { app_on(mut s, Msg.Mode { scene: !s.scene }) }
         }
         w.invalidate()
         let _ = w.step(s, mut sh, text)
@@ -557,8 +557,8 @@ fn rapid(home: str, seed: u64, count: u64) -> str needs { std.sys.Fs } {
 }
 
 test "P-UI-5 AX identity, atomic rapid writes and lossless ScrawlBundle replay" {
-    provide { std.sys.SystemFs, std.sys.SystemTime } {
-        let home = "target/tear-rapid-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
+        let home = "target/tear-rapid-${std.sys.Clock.wall().ns}"
         for seed in 1..17u64 {
             let issue = rapid(home, seed, 16)
             assert (try std.sys.Fs.remove_tree(home)).is_ok()
@@ -575,8 +575,8 @@ test "P-UI-5 AX identity, atomic rapid writes and lossless ScrawlBundle replay" 
 }
 
 test "P-UI-5 corrupt, truncated, empty and missing media remain honest" {
-    provide { std.sys.SystemFs, std.sys.SystemTime } {
-        let dir = "target/tear-corrupt-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
+        let dir = "target/tear-corrupt-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all("$dir/farm")).is_ok()
         let json = "{\"schema\":\"baku.edit/1\",\"clips\":[{\"id\":\"a\",\"shot\":\"a\",\"at\":[0,5]}]}"
         let farm = "{\"snapshot\":{\"jobs\":[{\"job\":\"job\",\"stage\":\"render\",\"session\":\"s\"}]}}"
@@ -590,21 +590,21 @@ test "P-UI-5 corrupt, truncated, empty and missing media remain honest" {
             let s = Studio { project: load(dir) }
             seek(mut s, 20)
             assert s.project.total == 0 && frame_path(s.project, 0) == ""
-            let _ = ui.slab.App.on(mut s, Msg.Next)
-            let sh = ui.slab.FakeShell {}
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1024.0, 680.0)
-            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            app_on(mut s, Msg.Next)
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(node_budget(s.project), 1024.0, 680.0)
+            let _ = w.step(s, mut sh, ui.OutlineText {})
             assert sh.runs == 1 && check_frame(w, s, true) == ""
         }
         assert (try std.sys.Fs.write_atomic("$dir/project.json", json)).is_ok()
         let s = Studio { project: load(dir) }
         seek(mut s, 3)
         assert !decode_plate(shown_path(s)).is_some()
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1024.0, 680.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
-        let fb = ui.FrameBuffers.new()
-        ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1024.0, 680.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        let fb = ui.engine.FrameBuffers.new()
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
         let honest = false
         for run in fb.runs { if run_text(w, run) == "Frame unavailable" { honest = true } }
         assert honest && fb.images.len() == 0
@@ -631,20 +631,20 @@ test "Tear regressions: subframe anchor, narrow header, dense audio and muted ty
 }
 
 test "Tear regressions: pin after undo, stale displayed job and repeated pre-paint clicks" {
-    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess } {
-        let dir = "target/tear-drift-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+        let dir = "target/tear-drift-${std.sys.Clock.wall().ns}"
         assert history(dir, 1, 5) == ""
         assert (try std.sys.Fs.remove_tree(dir)).is_ok()
         let s = sample()
         s.live.session = "artist"
         s.live.job = "a"
         s.event = ""
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
         assert s.event == "" && s.armed != 0
         let msg = Msg.Confirm { deadline: s.armed }
         s.live.job = "b"
-        let _ = ui.slab.App.on(mut s, msg)
+        app_on(mut s, msg)
         assert s.event == "" && s.armed == 0
     }
 }
@@ -671,7 +671,7 @@ test "P-UI-6 live delta reconciles inventory, selection, lint and Hex state" {
             assert get(ctx,"viewport_mode") == "scene" && num(ctx,"scene_version") == i
             assert values(field(ctx,"selected_objects")).len() == s.findings.len()
             if keep {
-                let _ = ui.slab.App.on(mut s,Msg.Select { i: 1 })
+                app_on(mut s, Msg.Select { i: 1 })
                 assert s.object == "Stand" && s.finding == 0
             }
         }
@@ -693,19 +693,19 @@ test "P-UI-6 shading and Cycles transitions keep selection and pass the native l
             let labels = ["clay","shaded_wire","wireframe","lint"]
             for j in 0..12u64 {
                 let n = draw(mut d,4)
-                let _ = ui.slab.App.on(mut s,Msg.Shade { i: n })
+                app_on(mut s, Msg.Shade { i: n })
                 assert shading(s.vp) == labels[n] && s.vp.dirty && !s.vp.cycles
-                let _ = ui.slab.App.on(mut s,Msg.View { action: "cycles" })
+                app_on(mut s, Msg.View { action: "cycles" })
                 assert s.vp.cycles && s.vp.requested
                 s.vp.preview = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 3 }) }
                 assert shading(s.vp) == "cycles"
-                let _ = ui.slab.App.on(mut s,Msg.View { action: "cycles" })
+                app_on(mut s, Msg.View { action: "cycles" })
                 assert shading(s.vp) == labels[n] && s.object == "Hero"
             }
             lint_report(mut s,parse("[{\"severity\":\"error\",\"objects\":[\"Hero\",\"Stand\"],\"kind\":\"clipping\"}]"))
-            let sh = ui.slab.FakeShell {}
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0 + draw(mut d,840).to_f32(),800.0 + draw(mut d,320).to_f32())
-            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(node_budget(s.project),1180.0 + draw(mut d,840).to_f32(),800.0 + draw(mut d,320).to_f32())
+            let _ = w.step(s,mut sh,ui.OutlineText {})
             assert check_frame(w,s,true) == ""
         }
     }
@@ -732,9 +732,9 @@ test "P-UI-7 workspace, director, AX and narrow drawer layouts audit cleanly" {
             s.chat.reply = "The shirt is selected. I can see the current camera and the scene frame."
             s.chat.field.set("Keep the folds")
             let width = if seed < 4 { 1180.0f32 } else { 1180.0 + draw(mut d,870).to_f32() }
-            let sh = ui.slab.FakeShell {}
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project),width,800.0+draw(mut d,380).to_f32())
-            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(node_budget(s.project),width,800.0+draw(mut d,380).to_f32())
+            let _ = w.step(s,mut sh,ui.OutlineText {})
             let issue = check_frame(w,s,true)
             if issue != "" { dbg("P-UI-7 seed=$seed width=$width $issue"); assert false }
             assert ax_id(w,"baku.workspace") != ui.Id.none()
@@ -751,7 +751,7 @@ test "P-UI-7 model trace: remote failures, retries and switching never mix conte
         for i in 0..256u64 {
             let target = if draw(mut d,2) == 0 { "local-shot" } else { "render:remote-shot" }
             s.object = "from previous take"; s.live.job = "previous"
-            let _ = ui.slab.App.on(mut s,Msg.Destination { kind:"session",path:target.clone() })
+            app_on(mut s, Msg.Destination { kind:"session",path:target.clone() })
             assert s.scene && s.live.session == target && s.live.job == "" && s.object == ""
             s.vp = SceneView { session:target.clone(),version:serial }
             s.vp.offline = true
@@ -780,27 +780,27 @@ test "P-UI-7 keyboard focus isolates viewport keys and queues a frozen director 
         s.vp.version = 1
         s.vp.packet.pose = [0.0,0.0,8.0,0.0,0.0,0.0,0.0,1.0,0.0,0.7,0.01,100.0]
         s.object = "shirt"
-        let fake = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let fake = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
         w.prefer(.Instant)
-        let sh = ui.WindowShell.headless(.Dark)
-        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
-        w.input(mut s,.Key { key:.Char { ch:108 },mods:ui.slab.Mods { cmd:true } })
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step(s,mut fake,ui.OutlineText {})
+        w.input(mut s,.Key { key:.Char { ch:108 },mods:ui.Mods { cmd:true } })
         w.invalidate()
-        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        let _ = w.step(s,mut fake,ui.OutlineText {})
         focus_chat(mut s,mut w)
         assert s.desk.panel == DIRECTOR && w.eph.caret.is_some()
         let frame = s.frame
         for i in 0..12u64 {
             let text = "caf0 "
             for j in 0..text.len {
-                let e = ui.HostEvent { kind:ui.EV_TEXT,mods:0,a:0,b:text.byte(j).to_i32(),t_ns:i*1000+j }
+                let e = ui.engine.HostEvent { kind:ui.engine.EV_TEXT,mods:0,a:0,b:text.byte(j).to_i32(),t_ns:i*1000+j }
                 if e.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,e,sh) }
             }
         }
         assert !s.vp.rig.gate && s.vp.rig.distance == 8.0 && !s.playing && s.frame == frame
         assert s.chat.field.value.len == 60
-        let enter = ui.HostEvent { kind:ui.EV_KEY,mods:2,a:13,b:0,t_ns:12000 }
+        let enter = ui.engine.HostEvent { kind:ui.engine.EV_KEY,mods:2,a:13,b:0,t_ns:12000 }
         if enter.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,enter,sh) }
         assert draft(s.chat).ends_with("\n")
         s.chat.field.set("second line")
@@ -811,10 +811,10 @@ test "P-UI-7 keyboard focus isolates viewport keys and queues a frozen director 
         let ctx = field(parse(request),"context")
         assert index(field(ctx,"selected_objects"),0) == "shirt" && get(ctx,"host") == "render"
         assert get(parse(request),"prompt").ends_with("\nsecond line")
-        let escape = ui.HostEvent { kind:ui.EV_KEY,mods:0,a:27,b:0,t_ns:13000 }
+        let escape = ui.engine.HostEvent { kind:ui.engine.EV_KEY,mods:0,a:27,b:0,t_ns:13000 }
         if escape.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,escape,sh) }
         assert !s.typing && w.eph.caret.is_none()
-        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        let _ = w.step(s,mut fake,ui.OutlineText {})
         w.input(mut s,.Key { key:.Char { ch:99 } })
         assert s.vp.rig.gate && s.chat.queue == request
         sh.close()
@@ -831,10 +831,10 @@ test "P-UI-7 Director connection form routes the first turn and isolates in-flig
         assert set_connection(mut s.chat,url,"ses_review")
         change_connection(mut s,"edit")
         s.chat.secret.set("fixture-secret")
-        let fake = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,800.0)
+        let fake = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1180.0,800.0)
         w.prefer(.Instant)
-        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        let _ = w.step(s,mut fake,ui.OutlineText {})
         assert check_frame(w,s,true) == ""
         assert !(std.text.from_utf8_slice(w.slab.v.decl.bytes.view_of()) ?? "").contains("fixture-secret")
         assert press(mut w,mut s,"baku.director.apply")
@@ -861,10 +861,10 @@ test "P-UI-7 full-bleed Scene HUD targets stay separate from orbit and picking" 
         s.vp = SceneView { session:"scene", version:1 }
         s.live.session = "scene"
         s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }),aspect:1.25 }
-        let fake = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let fake = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
         w.prefer(.Instant)
-        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        let _ = w.step(s,mut fake,ui.OutlineText {})
         let canvas = centre(w,"baku.viewport.3d")
         assert canvas.h >= 900.0-HEADER-1.0 && canvas.w >= 1440.0-SIDE-1.0
         assert !over_hud(w,canvas.x,canvas.y)
@@ -895,22 +895,22 @@ test "P-UI-8 left sheet opens under its trigger, Director stays right" {
         s.live.session = "review"
         s.vp = SceneView { session:"review",version:1 }
         s.kit.symbols = true
-        let fake = ui.slab.FakeShell {}
+        let fake = ui.FakeShell {}
         for width in [900.0f32,1024.0,1180.0,1440.0,1920.0,2560.0] {
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project),width,900.0)
+            let w = ui.Scene.open<Msg>(node_budget(s.project),width,900.0)
             w.prefer(.Instant)
-            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let _ = w.step(s,mut fake,ui.OutlineText {})
             let trigger = centre(w,"baku.workspace")
             assert trigger.x >= 80.0 && trigger.x < width/2.0
             assert press(mut w,mut s,"baku.workspace")
-            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let _ = w.step(s,mut fake,ui.OutlineText {})
             let panel = centre(w,"baku.workspace.sheet")
             assert panel.w > 0.0 && panel.x+panel.w/2.0 <= width/2.0
             assert trigger.x >= panel.x-panel.w/2.0 && trigger.x < panel.x+panel.w/2.0
             assert std.f32.abs(panel.y-panel.h/2.0-HEADER) <= 1.0
             assert check_frame(w,s,true) == ""
             assert press(mut w,mut s,"baku.director")
-            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let _ = w.step(s,mut fake,ui.OutlineText {})
             assert centre(w,"baku.director.connection").x > width/2.0
             assert ax_id(w,"baku.workspace.sheet").is_none()
             assert press(mut w,mut s,"baku.drawer.close")
@@ -925,17 +925,17 @@ test "P-UI-8 header controls stay inside both insets at every desktop width" {
         s.project.title = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWW Film Workspace"
         s.live.session = "review:WWWWWWWWWWWWWWWWWW"
         s.kit.symbols = true
-        let fake = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,900.0)
+        let fake = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),900.0,900.0)
         w.prefer(.Instant)
         for n in 900..2561u64 {
             let width = n.to_f32()
             w.input(mut s,.Resize { width,height:900.0 })
             s.live.job = if n%3 == 0 { "" } else { "WWWWWWWWWWWWWWWWWWWWW" }
             s.armed = 0
-            if n%3 == 2 { let _ = ui.slab.App.on(mut s,Msg.Cancel) }
+            if n%3 == 2 { app_on(mut s, Msg.Cancel) }
             w.invalidate()
-            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let _ = w.step(s,mut fake,ui.OutlineText {})
             assert ax_id(w,"baku.action.cancel").is_none() == (s.live.job == "")
             for node in w.a11y.curr.nodes {
                 if !(node.role is .Button) { continue }
@@ -1039,10 +1039,10 @@ test "P-UI-10 Open sections and project disclosures never reclassify a hidden fi
             Destination { kind:"blend",title:"loose.blend",path:"/shows/room-old/loose.blend" }
         ]
         nest_scenes(mut s.desk.rows)
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,900.0)
-        let sh = ui.slab.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1180.0,900.0)
+        let sh = ui.FakeShell {}
         w.prefer(.Instant)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         let sessions = "baku.workspace.section.sessions"
         let projects = "baku.workspace.section.projects"
         let files = "baku.workspace.section.files"
@@ -1053,30 +1053,30 @@ test "P-UI-10 Open sections and project disclosures never reclassify a hidden fi
         assert verify_ax(w,files,"FILES","expanded=true count=1")
         assert ax_id(w,child).is_none() && !ax_id(w,"baku.workspace.blend.6").is_none()
         assert press(mut w,mut s,sessions)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,"baku.workspace.session.live").is_none()
         assert press(mut w,mut s,expand)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert s.desk.request == "" && verify_ax(w,child,"scenes/s1.blend","$scene selected=false")
         assert centre(w,child).x > centre(w,film).x && centre(w,child).y < centre(w,files).y
         assert ax_id(w,"baku.workspace.blend.5").is_none()
         assert check_frame(w,s,true) == ""
         assert press(mut w,mut s,files)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,"baku.workspace.blend.6").is_none() && !ax_id(w,child).is_none()
         assert press(mut w,mut s,projects)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,film).is_none() && ax_id(w,child).is_none()
         assert press(mut w,mut s,projects)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,child) && s.desk.path == scene && s.desk.request == "asset"
         assert press(mut w,mut s,expand)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,child).is_none()
         assert press(mut w,mut s,film) && s.desk.path == manifest
         let _ = try s.desk.rows.pop()
         w.invalidate()
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,files).is_none()
     }
 }
@@ -1092,34 +1092,34 @@ test "P-UI-10 Camera dropdown, single camera and Render gestures keep the orbit"
         assert instance_delta(mut d,SceneDelta { revision:1,has_camera:true,camera:.Some(test_camera("Wide",26.0,1.5,1.0,2.0,3.0)),
             has_cameras:true,cameras:[test_camera("Wide",26.0,1.5,1.0,2.0,3.0),test_camera("Detail",85.0,2.0,9.0,8.0,7.0)] })
         s.vp.packet = d.packet.clone()
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
+        let w = ui.Scene.open<Msg>(node_budget(s.project),900.0,800.0)
         w.prefer(.Instant)
-        let sh = ui.slab.FakeShell {}
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.viewport.gate")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         let pill = centre(w,"baku.viewport.gate")
         let free = centre(w,"baku.viewport.camera.0")
         assert free.y > pill.y && free.y < pill.y+64.0 && std.f32.abs(free.x-pill.x) < free.w/2.0
         assert verify_ax(w,"baku.viewport.camera.2","Detail · 85 mm","selected=false")
         assert check_frame(w,s,true) == ""
         assert press(mut w,mut s,"baku.viewport.camera.2")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert s.vp.rig.gate && !s.vp.menu && s.vp.rig.aspect(s.vp.packet) == 2.0
         let cam = s.vp.rig.current(s.vp.packet)
         assert cam.name == "Detail" && cam.pose[0] == 9.0 && cam.pose[1] == 7.0 && cam.pose[2] == -8.0
         assert s.vp.packet.camera == "Wide"
         assert press(mut w,mut s,"baku.viewport.gate")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.viewport.camera.0") && !s.vp.rig.gate
         active_only(mut s.vp.packet)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.viewport.gate") && s.vp.rig.gate && !s.vp.menu
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.viewport.gate") && !s.vp.rig.gate
         assert press(mut w,mut s,"baku.viewport.cycles")
         s.vp.preview = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:3 }),aspect:1.5 }
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert verify_ax(w,"baku.viewport.cycles","Render","selected=true camera=Wide")
         let gpu = engine.Monitor {}
         let _ = scene_input(mut s,gpu,w,.Down { x:300.0,y:350.0 },0,900.0,800.0)
@@ -1127,7 +1127,7 @@ test "P-UI-10 Camera dropdown, single camera and Render gestures keep the orbit"
         assert !s.vp.cycles && !s.vp.requested && s.vp.preview.image.is_none()
         for i in 0..4u64 {
             scene_action(mut s,"cycles")
-            let _ = ui.slab.App.on(mut s,Msg.Shade { i })
+            app_on(mut s, Msg.Shade { i })
             assert !s.vp.cycles && s.vp.shading == i
         }
     }
@@ -1164,10 +1164,10 @@ test "P-UI-12 Scene start, scrub, step and play are independent of the Edit time
         s.live.session = "layout"
         s.vp = SceneView { session:"layout", version:1 }
         s.vp.time.range(SceneDelta { start:.Some(-5),end:.Some(495),fps:.Some(25.0) })
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
+        let w = ui.Scene.open<Msg>(node_budget(s.project),900.0,800.0)
         w.prefer(.Instant)
-        let sh = ui.slab.FakeShell {}
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert check_frame(w,s,true) == ""
         assert press(mut w,mut s,"baku.scene.time.first") && s.vp.time.frame == -5
         w.input(mut s,.Key { key:.Right })
@@ -1223,10 +1223,10 @@ test "P-UI-12 Outliner filters the full hierarchy and realizes distant results" 
         s.vp.tree.search.set("PART1999")
         filter_tree(mut s.vp.tree,true)
         assert s.vp.tree.rows.len() == 2 && s.vp.tree.rows[1] == 1999
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
-        let sh = ui.slab.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let sh = ui.FakeShell {}
         w.prefer(.Instant)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert check_frame(w,s,true) == ""
         assert press(mut w,mut s,"baku.scene.object.actor_part1999") && s.object == "actor_part1999"
         s.vp.tree.search.set("")
@@ -1282,10 +1282,10 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         let meta = Rpc { tabs:[PanelTab { id:"one",title:"Editor",icon:"",actions:["set","apply"] }] }
         extension_reply(mut s.vp,list,mut meta,"")
         assert s.vp.ext.tabs.len() == 1
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,860.0)
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1180.0,860.0)
         w.prefer(.Instant)
-        let sh = ui.slab.FakeShell {}
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.inspector.ext.one")
         let id = extension_target(s)
         assert id == "one"
@@ -1299,24 +1299,24 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         assert read.cmd == "ext.panel" && read.selection == "B" && machine_of(s.live.session) == "paired"
         extension_reply(mut s.vp,read,mut reply,"")
         w.invalidate()
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         for name in ["amount","enabled","choice","color","run","state"] { assert !ax_id(w,"baku.panel.control.$name").is_none() }
         assert check_frame(w,s,true) == ""
         assert press(mut w,mut s,"baku.panel.section.tools")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert ax_id(w,"baku.panel.control.amount").is_none()
         assert press(mut w,mut s,"baku.panel.section.tools")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         let r = centre(w,"baku.panel.rail.0.0")
         assert parameter_input(mut s,w,.Down { x:r.x+0.15*r.w,y:r.y })
         assert parameter_input(mut s,w,.Up { x:r.x+0.24*r.w,y:r.y })
         assert s.vp.ext.queue.len() == 1
         assert press(mut w,mut s,"baku.panel.control.enabled")
         assert press(mut w,mut s,"baku.panel.control.choice")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.panel.option.choice.1")
         assert press(mut w,mut s,"baku.panel.control.color")
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert check_frame(w,s,true) == ""
         let green = centre(w,"baku.panel.rail.3.1")
         assert parameter_input(mut s,w,.Down { x:green.x,y:green.y })
@@ -1337,7 +1337,7 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         scene_transport(mut s,"next")
         assert !s.vp.time.pending && s.vp.ext.queue.len() == 0
         w.invalidate()
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert check_frame(w,s,true) == ""
     }
 }
@@ -1372,18 +1372,18 @@ test "P-UI-13 watch metadata replaces whole arrays, preserves partial updates an
 
 // Opt-in, disposable session only. Its first panel contains a reversible
 // mesh-changing slider; the fixture owns the session and extension install.
-fn receive_fixture(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Sleep } {
+fn receive_fixture(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock } {
     let until = std.sys.Clock.now()+60000000000
     while std.sys.Clock.now() < until {
         let status = r.poll()
         if status != 0 { return status == 1 }
-        std.sys.Sleep.sleep(2000000)
+        sleep_ns(2000000)
     }
     false
 }
 
 fn exercise_panel(target: str, root: str, inspect_only: bool)
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Fs } {
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let registration = live(root,"$root/farm/status.json",target).registration(target)
     let watch = Rpc {}
     let call = Rpc {}
@@ -1633,27 +1633,27 @@ test "P-UI-17 Compare a live take, a pin and a neighbor across scrubs and resize
             s.kit.hair = if seed % 2 == 0 { 0.5 } else { 1.0 }
             s.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:1 }),aspect:1.77778 }
             s.surface_b = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:4 }),aspect:1.5 }
-            let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Pair })
+            app_on(mut s, Msg.CompareView { mode:.Pair })
             scrub(mut s,GUTTER+(at.to_f32()+0.5)*rail_width(width)/240.0,width)
             assert s.frame == at && side_b(s).frame == at && side_b(s).take == "p2"
-            let _ = ui.slab.App.on(mut s,Msg.Forward)
+            app_on(mut s, Msg.Forward)
             assert side_b(s).frame == at+1 && side_b(s).frame == s.frame
             let index = draw(mut d,2)
-            let _ = ui.slab.App.on(mut s,Msg.CompareTake { i:index })
+            app_on(mut s, Msg.CompareTake { i:index })
             let expected = if index == 0 { "p1" } else { "p2" }
             assert side_b(s).take == expected && can_pick_b(s,side_b(s))
-            let _ = ui.slab.App.on(mut s,Msg.PinB)
-            let sh = ui.slab.FakeShell {}
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+            app_on(mut s, Msg.PinB)
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
             w.prefer(.Instant)
-            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let _ = w.step(s,mut sh,ui.OutlineText {})
             let frame = draw(mut d,120)
             scrub(mut s,GUTTER+(frame.to_f32()+0.5)*rail_width(width)/240.0,width)
             assert s.frame == frame && side_b(s).frame == at+1 && side_b(s).take == expected
             assert !can_pick_b(s,side_b(s))
-            if seed % 3 == 0 { let _ = ui.slab.App.on(mut s,Msg.Swap) }
+            if seed % 3 == 0 { app_on(mut s, Msg.Swap) }
             w.input(mut s,.Resize { width,height })
-            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let _ = w.step(s,mut sh,ui.OutlineText {})
             let a = centre(w,"baku.monitor.A")
             let b = centre(w,"baku.monitor.B")
             assert a.w > 0.0 && a.h > 0.0 && b.w == a.w && b.h == a.h && a.y == b.y
@@ -1661,9 +1661,9 @@ test "P-UI-17 Compare a live take, a pin and a neighbor across scrubs and resize
             assert std.num.min(a.x,b.x)+a.w < std.num.max(a.x,b.x) && (a.x > b.x) == s.compare.swapped
             let issue = check_frame(w,s,false)
             if issue != "" { dbg("P-UI-17 seed=$seed $issue"); let _ = check_frame(w,s,true); assert false }
-            let _ = ui.slab.App.on(mut s,Msg.PinB)
+            app_on(mut s, Msg.PinB)
             assert side_b(s).frame == frame+120 && side_b(s).take == "p3"
-            let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Wipe })
+            app_on(mut s, Msg.CompareView { mode:.Wipe })
             let gate = compare_gate(s,width-SIDE-s.kit.hair,height-HEADER-MONITOR_HEAD-TRANSPORT-FOOT-2.0*s.kit.hair)
             let left = gate.x+s.kit.hair
             assert wipe_input(mut s,.Down { x:left+gate.w*0.5,y:a.y },width,height)
@@ -1676,14 +1676,14 @@ test "P-UI-17 Compare a live take, a pin and a neighbor across scrubs and resize
 }
 
 test "P-UI-17 Compare Pick B applies exactly one revision through ba" {
-    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess } {
-        let path = "target/tear-compare-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+        let path = "target/tear-compare-${std.sys.Clock.wall().ns}"
         assert init_edit(path)
         let s = Studio { project:load(path) }
         seek(mut s,142)
-        let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Pair })
+        app_on(mut s, Msg.CompareView { mode:.Pair })
         assert side_b(s).take == "q" && s.project.clips[1].take == "p"
-        let _ = ui.slab.App.on(mut s,Msg.PickB)
+        app_on(mut s, Msg.PickB)
         assert s.event == "take_pick" && s.pending == "q"
         assert ba_run(arguments(s,"compare")) && refresh(mut s)
         assert s.project.revision == 1 && s.project.clips[1].take == "q" && s.project.clips[0].take == "p"

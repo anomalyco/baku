@@ -22,8 +22,8 @@ pub const ARMED_NS: u64 = 4000000000
 /// The transport's readout: `MM:SS.CC` on six wheels, one per digit so a leading zero stays
 /// on screen, and the frame on one right-aligned counter as wide as the film's last frame.
 pub struct Clock {
-    digits: Vec<ui_kit.Odometer> = []
-    frame: ui_kit.Odometer = ui_kit.Odometer.new(0, 1, 0.24)
+    digits: Vec<ui.kit.Odometer> = []
+    frame: ui.kit.Odometer = ui.kit.Odometer.new(0, 1, 0.24)
 }
 
 fn places(n: u64) -> u64 {
@@ -53,6 +53,7 @@ pub struct Studio {
     solo: u64 = 0, muted: u64 = 0, folded: u64 = 0
     armed_job: str = "", armed_session: str = ""
     now: u64 = 0, armed: u64 = 0, copied: u64 = 0, wall_ms: u64 = 0, gallery: bool = false
+    allow_clipboard: bool = false, allow_daemon_lasso: bool = false
 }
 
 pub fn scene_index(s: Studio) -> u64 { clip_at(s.project, s.frame) }
@@ -66,11 +67,11 @@ pub fn sync_clock(mut s: Studio) {
     let shown = [t / 60000 % 10, t / 6000 % 10, t / 1000 % 6, t / 100 % 10, t / 10 % 10, t % 10]
     if s.clock.digits.len() != 6 {
         s.clock.digits.clear()
-        for d in shown { s.clock.digits.push(ui_kit.Odometer.new(d, 1, 0.24)) }
+        for d in shown { s.clock.digits.push(ui.kit.Odometer.new(d, 1, 0.24)) }
     }
     for i in 0..6u64 { let _ = s.clock.digits[i].set(shown[i], snap) }
     let width = places(s.project.total)
-    if s.clock.frame.wheels.len() != width { s.clock.frame = ui_kit.Odometer.new(s.frame, width, 0.24) }
+    if s.clock.frame.wheels.len() != width { s.clock.frame = ui.kit.Odometer.new(s.frame, width, 0.24) }
     let _ = s.clock.frame.set(s.frame, snap)
 }
 
@@ -125,10 +126,10 @@ pub fn note_change(move change: ui.FieldChange) -> Msg { Msg.Note { change } }
 
 fn flip(bits: u64, i: u64) -> u64 { bits ^ (1u64 << i) }
 
-impl ui.slab.App<Msg> for Studio {
-    fn draw(s: Studio, mut v: ui.slab.View<Msg>) { workspace(s, mut v) }
-    fn on(mut s: Studio, msg: Msg) -> ui.Cmd<Msg> {
-        if s.project.clips.len() == 0 { return ui.Cmd.none<Msg>() }
+impl ui.App<Msg> for Studio {
+    fn draw(s: Studio, mut v: ui.View<Msg>) { workspace(s, mut v) }
+    fn on(mut s: Studio, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        if s.project.clips.len() == 0 { return }
         let ci = scene_index(s)
         // Anything but its own second press relaxes an armed Cancel Job.
         let armed = s.armed
@@ -289,7 +290,6 @@ impl ui.slab.App<Msg> for Studio {
             .Mute { i } => { s.muted = flip(s.muted, i) }
             .Fold { i } => { s.folded = flip(s.folded, i) }
         }
-        ui.Cmd.none<Msg>()
     }
 }
 

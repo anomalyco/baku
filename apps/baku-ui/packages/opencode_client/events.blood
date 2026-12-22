@@ -81,7 +81,7 @@ pub fn Events.backoff_ms(e: Events, attempt: u64) -> u64 {
     std.num.min(8000u64,e.retry_ms << std.num.min(5u64,attempt))
 }
 
-pub enum Stream { Plain { fd: std.os.Fd }, Secure { io: tlsio.Stream } }
+pub enum Stream { Plain { fd: std.os.Fd }, Secure { io: tls.io.Stream } }
 
 pub fn Stream.close(move stream: Stream) needs { std.sys.Net } {
     match move stream {
@@ -95,7 +95,7 @@ fn dial(u: http.Url, ms: u64) -> std.os.Fd needs { http.HostLookup, std.sys.Net 
     for address in addrs {
         if http.parse_ip(address) is .Some(.V4 { addr }) {
             let timeout = std.os.Timespec { sec:(ms/1000).to_i64(), nsec:((ms%1000)*1000000).to_i64() }
-            match (try std.sys.Net.connect(addr,u.port,.Some(timeout))) {
+            match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr },u.port),.Some(timeout))) {
                 .Ok(fd) => return move fd
                 .Err(err) => if err.kind is .Other { code } && code == std.os.ETIMEDOUT { fail Error.Timeout }
             }
@@ -105,16 +105,16 @@ fn dial(u: http.Url, ms: u64) -> std.os.Fd needs { http.HostLookup, std.sys.Net 
 }
 
 fn secure(move fd: std.os.Fd, config: tls.ClientConfig, seed: [u8;32], timeout: u64, request: str) -> Stream
-    needs { std.sys.Time, std.sys.Clock, std.sys.Sleep, std.sys.Net } fails { Error } {
+    needs { std.sys.Clock, std.sys.Net } fails { Error } {
     let start = std.sys.Clock.now()/1000000
-    let hs = tlsio.Handshake.client(config,move fd,seed,std.sys.Time.now(),start,timeout)
-    loop (current: tlsio.Handshake = hs) {
+    let hs = tls.io.Handshake.client(config,move fd,seed,std.sys.Clock.wall(),start,timeout)
+    loop (current: tls.io.Handshake = hs) {
         let result = try { current.drive(std.sys.Clock.now()/1000000)? } catch {
-            tlsio.HandshakeError.Timeout => fail Error.Timeout
+            tls.io.HandshakeError.Timeout => fail Error.Timeout
             _ => fail Error.ProtocolError
         }
         match move result {
-            .Waiting { hs: more } => { std.sys.Sleep.sleep(1000000); continue(more) }
+            .Waiting { hs: more } => { std.time.sleep(std.time.nanos(1000000)); continue(more) }
             .Open { stream } => {
                 let (io, flow) = stream.write(request)
                 if flow is .Moved { n } && n == request.len { return Stream.Secure { io:move io } }
@@ -128,7 +128,7 @@ fn secure(move fd: std.os.Fd, config: tls.ClientConfig, seed: [u8;32], timeout: 
 // A subscription owns one socket. Wait for Connected before sending a prompt.
 // On reconnect start a fresh Events decoder and carry forward the SSE cursor.
 pub fn Client.subscribe_events(c: Client, last_id: str) -> Stream
-    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     let u = http.parse_url("${c.config.url}/api/event") ?? fail Error.ProtocolError
     let headers = authorization(c.config)
@@ -192,9 +192,9 @@ pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) ne
 // Carry the last dispatched cursor across the new HTTP exchange, but not a
 // half-decoded record or the previous response's chunk boundaries.
 pub fn Client.reconnect(c: Client, mut events: Events, attempt: u64) -> Stream
-    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
-    std.sys.Sleep.sleep(events.backoff_ms(attempt)*1000000)
+    std.time.sleep(std.time.nanos(events.backoff_ms(attempt)*1000000))
     let next = c.subscribe_events(events.last_id)?
     let fresh = Events { session_id:events.session_id.clone(), last_id:events.last_id.clone(), retry_ms:events.retry_ms }
     events = move fresh

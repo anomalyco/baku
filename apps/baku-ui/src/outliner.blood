@@ -179,14 +179,14 @@ fn grouped_number(n: u64) -> str {
 
 fn search_edit(move change: ui.FieldChange) -> Msg { .Search { change:move change } }
 
-fn filter_bar(t: Outliner, mut v: ui.slab.View<Msg>, k: Kit) {
-    let row = v.row("types",.Fill,.Fixed(40.0),2.0)
+fn filter_bar(t: Outliner, mut v: ui.View<Msg>, k: Kit) {
+    let row = open_row(mut v, "types",.Fill,.Fixed(40.0),2.0)
     let labels = ["All","Mesh","Cam","Light","Rig","Other"]
     for i in 0..6u64 {
         let chosen = t.filter == i
-        let cell = v.stack("type$i",.Fill,.Fill)
+        let cell = open_stack(mut v, "type$i",.Fill,.Fill)
         hit(mut v,k,"scene.type.${labels[i]}",labels[i],"count=${t.counts[i]} selected=$chosen",chosen,BASE,R_SM,.Filter { kind:i })
-        let line = v.col("copy",.Fill,.Fill,0.0)
+        let line = open_col(mut v, "copy",.Fill,.Fill,0.0)
         v.decorative()
         label_at(mut v,"name",labels[i],0.0,20.0,11.5,MEDIUM,if chosen { TEXT } else { MUTED },.Center)
         label_at(mut v,"count",grouped_number(t.counts[i]),0.0,17.0,10.5,MONO,if chosen { TEXT } else { MUTED },.Center)
@@ -198,33 +198,33 @@ fn filter_bar(t: Outliner, mut v: ui.slab.View<Msg>, k: Kit) {
 
 const ENTITY_H: f32 = 29.0
 
-fn entity_row(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
+fn entity_row(s: Studio, mut v: ui.View<Msg>, i: u64) {
     let node = s.vp.tree.nodes[i]
     let group = node.kind == "GROUP"
     let branch = node.kids.len() > 0
     let open = branch && open_node(s.vp.tree,i)
     let selected = !group && node.name == s.object
-    let row = v.aligned("entity$i",.Fill,.Fixed(ENTITY_H),0.0,.Center)
+    let row = open_aligned(mut v, "entity$i",.Fill,.Fixed(ENTITY_H),0.0,.Center)
     let indent = std.num.min(node.depth,7u64)*13
     if indent > 0 { v.spacer("depth",.Fixed(indent.to_f32()),.Fill) }
     if !group {
         if branch {
-            let arrow = v.stack("disclosure",.Fixed(22.0),.Fill)
+            let arrow = open_stack(mut v, "disclosure",.Fixed(22.0),.Fill)
             hit(mut v,s.kit,"scene.expand.$i","Toggle ${node.name}","expanded=$open",false,BASE,R_SM,.Branch { i })
             label_at(mut v,"mark",disclosure(open),22.0,ENTITY_H,15.0,MEDIUM,MUTED,.Center)
             v.decorative()
             v.end(move arrow)
         } else { v.spacer("indent",.Fixed(22.0),.Fill) }
     }
-    let box = v.stack("cell",.Fill,.Fill)
+    let box = open_stack(mut v, "cell",.Fill,.Fill)
     if group {
         hit(mut v,s.kit,"scene.group.$i",node.name,"count=${node.matches} expanded=$open",false,BASE,R_SM,.Branch { i })
     } else {
         hit(mut v,s.kit,"scene.object.${node.name}",node.name,"selected=$selected",selected,BASE,R_SM,.Entity { i })
     }
-    let line = v.aligned("line",.Fill,.Fill,7.0,.Center)
+    let line = open_aligned(mut v, "line",.Fill,.Fill,7.0,.Center)
     v.decorative()
-    v.pad(ui.slab.Insets.xy(6.0,0.0))
+    apply_pad(mut v, ui.Insets.xy(6.0,0.0))
     if group { word(mut v,"chevron",disclosure(open),15.0,MEDIUM,MUTED) }
     let icon_kind = if group {
         match node.name { "Cameras" => "CAMERA", "Lights" => "LIGHT", "Armatures" => "ARMATURE", _ => "GROUP" }
@@ -241,13 +241,13 @@ fn entity_row(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
     v.end(move row)
 }
 
-fn live_outliner(s: Studio, mut v: ui.slab.View<Msg>) {
+fn live_outliner(s: Studio, mut v: ui.View<Msg>) {
     let t = s.vp.tree
     let n = grouped_number(t.nodes.len()-t.roots.len())
     note_field(mut v,s.kit,"search","baku.scene.search\tSearch $n objects…",t.search,BASE,search_edit)
     filter_bar(t,mut v,s.kit)
     rule(mut v,s.kit,"line",BASE)
-    let list = v.scroll("objects${t.epoch}",.Fill,.Fill,0.0)
+    let list = open_scroll(mut v, "objects${t.epoch}",.Fill,.Fill,0.0)
     if t.rows.len() == 0 {
         label(mut v,"none",if s.vp.version == 0 { "Connecting…" } else { "No matching objects" },0.0,30.0,12.0,MEDIUM,MUTED)
     }
@@ -258,7 +258,7 @@ fn live_outliner(s: Studio, mut v: ui.slab.View<Msg>) {
     if end < t.rows.len() { v.spacer("after",.Fill,.Fixed((t.rows.len()-end).to_f32()*ENTITY_H)) }
     v.end(move list)
     if s.vp.shading == 3 && s.linted {
-        let lint = v.scroll("lint",.Fill,.Fixed(198.0),0.0)
+        let lint = open_scroll(mut v, "lint",.Fill,.Fixed(198.0),0.0)
         findings(s,mut v,Clip { shot:s.project.clips[scene_index(s)].shot.clone(),source:s.vp.packet.frame,start:s.frame })
         v.end(move lint)
     }
@@ -266,7 +266,7 @@ fn live_outliner(s: Studio, mut v: ui.slab.View<Msg>) {
 
 // Only realize the current scroll neighborhood. The filter and hierarchy
 // always see the entire inventory, even when most rows are offscreen.
-fn scroll_tree(mut s: Studio, w: ui.slab.Window<Msg>) -> bool {
+fn scroll_tree(mut s: Studio, w: ui.Scene<Msg>) -> bool {
     if !live_view(s) || s.tab != 0 || s.desk.panel != 0 || s.vp.tree.rows.len() < TREE_WINDOW { return false }
     let .Some(range) = w.scroll_range(w.slab.v.vw-100.0,HEADER+240.0) else { return false }
     let y = w.eph.scroll_of(ui.Id { bits:range.key })
@@ -279,7 +279,7 @@ fn scroll_tree(mut s: Studio, w: ui.slab.Window<Msg>) -> bool {
 
 // Route a whole input burst against the current field selection. The host
 // can deliver several keystrokes before the next slab declaration is built.
-fn search_input(mut s: Studio, mut w: ui.slab.Window<Msg>, input: ui.slab.Input, e: ui.HostEvent, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+fn search_input(mut s: Studio, mut w: ui.Scene<Msg>, input: ui.Input, e: ui.engine.HostEvent, sh: ui.Window) -> bool needs { ui.WindowHost } {
     if !live_view(s) || s.tab != 0 || s.desk.panel != 0 { return false }
     let .Key { key,.. } = input else { return false }
     let .Some(caret) = w.eph.caret else { return false }

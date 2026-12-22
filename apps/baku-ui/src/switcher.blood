@@ -152,8 +152,8 @@ fn workspace_tick(mut s: Studio, home: str) -> bool needs { std.sys.Fs, std.sys.
     true
 }
 
-fn drawer_title(mut v: ui.slab.View<Msg>, k: Kit, name: str, shortcut: str) {
-    let top = v.aligned("title",.Fill,.Fixed(34.0),8.0,.Center)
+fn drawer_title(mut v: ui.View<Msg>, k: Kit, name: str, shortcut: str) {
+    let top = open_aligned(mut v, "title",.Fill,.Fixed(34.0),8.0,.Center)
     word(mut v,"title",name,16.0,ui.FACE_BOLD,TEXT)
     v.spacer("space",.Fill,.Fill)
     word(mut v,"shortcut",shortcut,11.0,MONO,MUTED)
@@ -163,14 +163,14 @@ fn drawer_title(mut v: ui.slab.View<Msg>, k: Kit, name: str, shortcut: str) {
 
 fn disclosure(open: bool) -> str { if open { "▾" } else { "▸" } }
 
-fn group_header(s: Studio, mut v: ui.slab.View<Msg>, key: str, title: str, count: u64) -> bool {
+fn group_header(s: Studio, mut v: ui.View<Msg>, key: str, title: str, count: u64) -> bool {
     let open = !s.desk.toggled.contains(key)
-    let box = v.stack("group.$key",.Fill,.Fixed(30.0))
+    let box = open_stack(mut v, "group.$key",.Fill,.Fixed(30.0))
     hit(mut v,s.kit,"workspace.section.$key",title,"expanded=$open count=$count",false,BASE,R_SM,
         .Disclosure { key:key.clone() })
-    let row = v.aligned("line",.Fill,.Fill,8.0,.Center)
+    let row = open_aligned(mut v, "line",.Fill,.Fill,8.0,.Center)
     v.decorative()
-    v.pad(ui.slab.Insets.xy(8.0,0.0))
+    apply_pad(mut v, ui.Insets.xy(8.0,0.0))
     label_at(mut v,"toggle",disclosure(open),14.0,20.0,15.0,MEDIUM,MUTED,.Center)
     word(mut v,"name",title,11.0,MEDIUM,MUTED)
     v.spacer("gap",.Fill,.Fill)
@@ -180,7 +180,7 @@ fn group_header(s: Studio, mut v: ui.slab.View<Msg>, key: str, title: str, count
     open
 }
 
-fn destination(s: Studio, mut v: ui.slab.View<Msg>, i: u64) -> bool {
+fn destination(s: Studio, mut v: ui.View<Msg>, i: u64) -> bool {
     let item = s.desk.rows[i]
     let session = item.kind == "session"
     let film = item.kind == "film"
@@ -189,24 +189,24 @@ fn destination(s: Studio, mut v: ui.slab.View<Msg>, i: u64) -> bool {
     let open = film && (selected != s.desk.toggled.contains(item.path))
     let display = if film { project_name(item.path,item.title) } else { item.title.clone() }
     let details = film && item.detail != ""
-    let row = v.aligned("entry$i",.Fill,.Fixed(if details { 56.0 } else if nested { 30.0 } else { 34.0 }),2.0,.Center)
+    let row = open_aligned(mut v, "entry$i",.Fill,.Fixed(if details { 56.0 } else if nested { 30.0 } else { 34.0 }),2.0,.Center)
     if film {
-        let toggle = v.stack("disclosure",.Fixed(30.0),.Fill)
+        let toggle = open_stack(mut v, "disclosure",.Fixed(30.0),.Fill)
         hit(mut v,s.kit,"workspace.expand.$i","Toggle $display","expanded=$open",false,BASE,R_SM,
             .Disclosure { key:item.path.clone() })
         label_at(mut v,"glyph",disclosure(open),30.0,34.0,16.0,MEDIUM,MUTED,.Center)
         v.decorative()
         v.end(move toggle)
     } else if nested { v.spacer("indent",.Fixed(38.0),.Fill) }
-    let cell = v.stack("target",.Fill,.Fill)
+    let cell = open_stack(mut v, "target",.Fill,.Fill)
     let id = if session { item.path.clone() } else { "$i" }
     hit(mut v,s.kit,"workspace.${item.kind}.$id",display,"${item.path} selected=$selected",selected,BASE,R_SM,
         .Destination { kind:if session { "session" } else { "asset" },path:item.path.clone() })
-    let body = v.col("body",.Fill,.Fill,0.0)
+    let body = open_col(mut v, "body",.Fill,.Fill,0.0)
     v.decorative()
-    let line = v.aligned("line",.Fill,.Fill,8.0,.Center)
+    let line = open_aligned(mut v, "line",.Fill,.Fill,8.0,.Center)
     v.decorative()
-    v.pad(ui.slab.Insets.xy(8.0,0.0))
+    apply_pad(mut v, ui.Insets.xy(8.0,0.0))
     icon(mut v,s.kit,"icon",if session { "circle.fill" } else if film { "film" } else { "cube" },
         16.0,if session { 7.0 } else { 13.0 },if session { Role.Ok.ink() } else { MUTED })
     let limit = if session { 22u64 } else if film { 20u64 } else { 31u64 }
@@ -222,7 +222,7 @@ fn destination(s: Studio, mut v: ui.slab.View<Msg>, i: u64) -> bool {
     open
 }
 
-fn destinations(s: Studio, mut v: ui.slab.View<Msg>, key: str, kind: str, title: str) {
+fn destinations(s: Studio, mut v: ui.View<Msg>, key: str, kind: str, title: str) {
     let count = 0u64
     for item in s.desk.rows { if item.kind == kind && item.owner == "" { count += 1 } }
     if count == 0 && kind == "blend" { return }
@@ -239,13 +239,13 @@ fn destinations(s: Studio, mut v: ui.slab.View<Msg>, key: str, kind: str, title:
     if count == 0 { label(mut v,"empty.$kind","None found",0.0,24.0,12.0,MEDIUM,MUTED) }
 }
 
-fn switcher(s: Studio, mut v: ui.slab.View<Msg>) {
-    let pane = v.col("switcher",.Fixed(SIDE),.Fill,9.0)
+fn switcher(s: Studio, mut v: ui.View<Msg>) {
+    let pane = open_col(mut v, "switcher",.Fixed(SIDE),.Fill,9.0)
     paint(mut v,BASE,0.0)
     ax(mut v,"workspace.sheet","Open","Open a file or choose a session")
-    v.pad(ui.slab.Insets.xy(16.0,14.0))
+    apply_pad(mut v, ui.Insets.xy(16.0,14.0))
     drawer_title(mut v,s.kit,"Open","⌘ O")
-    let row = v.row("actions",.Fill,.Fixed(30.0),8.0)
+    let row = open_row(mut v, "actions",.Fill,.Fixed(30.0),8.0)
     if s.kit.symbols {
         button(mut v,s.kit,Btn { key:"workspace.open",label:"Open file…",symbol:"folder",fill:true,height:30.0 },.Destination { kind:"browse",path:"" })
     }
@@ -255,7 +255,7 @@ fn switcher(s: Studio, mut v: ui.slab.View<Msg>) {
         let note = if s.desk.error != "" { short(s.desk.error,39) } else if s.remote.opening != "" { "Opening project…" } else if s.desk.request == "asset" { "Opening a dedicated session…" } else { "Finding sessions…" }
         label(mut v,"status",note,0.0,22.0,11.5,MEDIUM,if s.desk.error == "" { MUTED } else { Role.Warn.ink() })
     }
-    let list = v.scroll("catalog",.Fill,.Fill,2.0)
+    let list = open_scroll(mut v, "catalog",.Fill,.Fill,2.0)
     remote_cards(s,mut v)
     destinations(s,mut v,"sessions","session","LIVE SESSIONS")
     destinations(s,mut v,"projects","film","PROJECTS")
@@ -264,7 +264,7 @@ fn switcher(s: Studio, mut v: ui.slab.View<Msg>) {
     v.end(move pane)
 }
 
-fn remote_cards(s: Studio, mut v: ui.slab.View<Msg>) {
+fn remote_cards(s: Studio, mut v: ui.View<Msg>) {
     let d = s.directory
     if d.cards.len() == 0 && d.offline.len() == 0 && d.waiting == 0 { return }
     if !group_header(s,mut v,"paired","SHARED PROJECTS",d.cards.len()) { return }
@@ -273,19 +273,19 @@ fn remote_cards(s: Studio, mut v: ui.slab.View<Msg>) {
         let host = short(d.name(c.peer,c.host),12)
         let address = "${first(c.peer,"local")}:${c.id}"
         let ms = std.text.fmt_f64_fixed(c.ns.to_f64()/1e6,1)
-        let cell = v.stack("shared.$address",.Fill,.Fixed(76.0))
+        let cell = open_stack(mut v, "shared.$address",.Fill,.Fixed(76.0))
         hit(mut v,s.kit,"workspace.remote.$address",c.title,"$host · ${c.shots} shots · ${c.frames} frames · r${c.revision}",
             s.remote.id == c.id && s.remote.peer == c.peer,CARD,R_SM,.Destination { kind:"remote",path:address.clone() })
-        let body = v.col("body",.Fill,.Fill,5.0)
+        let body = open_col(mut v, "body",.Fill,.Fill,5.0)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(10.0,8.0))
-        let top = v.aligned("top",.Fill,.Fixed(24.0),6.0,.Center)
+        apply_pad(mut v, ui.Insets.xy(10.0,8.0))
+        let top = open_aligned(mut v, "top",.Fill,.Fixed(24.0),6.0,.Center)
         pill(mut v,s.kit,"host",host,Role.Ok,true,CARD)
         word(mut v,"title",header_name(c.title,17),13.5,BOLD,TEXT)
         v.spacer("gap",.Fill,.Fill)
         word(mut v,"ms","$ms ms",10.5,MONO,MUTED)
         v.end(move top)
-        let info = v.aligned("info",.Fill,.Fixed(24.0),7.0,.Center)
+        let info = open_aligned(mut v, "info",.Fill,.Fixed(24.0),7.0,.Center)
         word(mut v,"length","${c.shots} shots · ${c.frames} frames",11.5,MEDIUM,MUTED)
         v.spacer("push",.Fill,.Fill)
         chip(mut v,s.kit,"rev","r${c.revision}",Role.Muted,CARD)

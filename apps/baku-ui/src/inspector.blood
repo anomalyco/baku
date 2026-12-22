@@ -24,23 +24,23 @@ pub fn stem_lufs(a: Stem) -> str {
     first(get(field(d, "meter"), "lufs"), first(get(d, "integrated_lufs"), get(d, "lufs")))
 }
 
-fn section(mut v: ui.slab.View<Msg>, key: str, name: str, count: str) {
-    let r = v.aligned(key, .Fill, .Fixed(26.0), 6.0, .End)
-    v.pad(ui.slab.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 5.0 })
+fn section(mut v: ui.View<Msg>, key: str, name: str, count: str) {
+    let r = open_aligned(mut v, key, .Fill, .Fixed(26.0), 6.0, .End)
+    apply_pad(mut v, ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 5.0 })
     word(mut v, "name", name, 11.0, MEDIUM, FAINT)
     if count != "" { word(mut v, "count", count, 11.0, MONO, FAINT) }
     v.end(move r)
 }
 
-fn panel(mut v: ui.slab.View<Msg>, k: Kit, key: str) -> ui.slab.Group {
-    let c = v.col(key, .Fill, .Hug, 1.0)
+fn panel(mut v: ui.View<Msg>, k: Kit, key: str) -> ui.Group {
+    let c = open_col(mut v, key, .Fill, .Hug, 1.0)
     card(mut v, k)
-    v.pad(ui.slab.Insets.xy(12.0, 8.0))
+    apply_pad(mut v, ui.Insets.xy(12.0, 8.0))
     c
 }
 
-fn headline(mut v: ui.slab.View<Msg>, k: Kit, title: str, tag: str, role: Role, note: str) {
-    let r = v.aligned("id", .Fill, .Fixed(32.0), 10.0, .Center)
+fn headline(mut v: ui.View<Msg>, k: Kit, title: str, tag: str, role: Role, note: str) {
+    let r = open_aligned(mut v, "id", .Fill, .Fixed(32.0), 10.0, .Center)
     word(mut v, "title", title, 22.0, BOLD, TEXT)
     if tag != "" { pill(mut v, k, "tag", tag, role, false, BASE) }
     if note != "" {
@@ -55,14 +55,14 @@ fn decimal(value: str) -> str {
     std.text.fmt_f64_fixed(n, 1)
 }
 
-fn takes(s: Studio, mut v: ui.slab.View<Msg>, c: Clip, compare: bool) {
+fn takes(s: Studio, mut v: ui.View<Msg>, c: Clip, compare: bool) {
     let k = s.kit
     let b = side_b(s)
     let key = if compare { "compare.take" } else { "inspector.take" }
     section(mut v,key,if compare { "TAKE FOR B" } else { "TAKES" },if compare { "Preview only" } else { "${c.takes.len()}" })
     for i in 0..c.takes.len() {
         if i % 3 != 0 { continue }
-        let row = v.row("$key$i", .Fill, .Fixed(26.0), 6.0)
+        let row = open_row(mut v, "$key$i", .Fill, .Fixed(26.0), 6.0)
         for j in i..i + 3 {
             if j >= c.takes.len() { v.spacer("pad$j", .Fill, .Fill); continue }
             let take = c.takes[j]
@@ -78,7 +78,7 @@ fn takes(s: Studio, mut v: ui.slab.View<Msg>, c: Clip, compare: bool) {
     }
 }
 
-fn findings(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
+fn findings(s: Studio, mut v: ui.View<Msg>, c: Clip) {
     let k = s.kit
     if !lint_here(s) {
         section(mut v, "lint", "BA LINT", "")
@@ -92,7 +92,7 @@ fn findings(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
         v.spacer("air2", .Fill, .Fixed(4.0))
     } else { section(mut v, "lint", "BA LINT", "${s.findings.len()}") }
     if s.findings.len() == 0 {
-        let clear = v.aligned("clear", .Fill, .Fixed(24.0), 6.0, .Center)
+        let clear = open_aligned(mut v, "clear", .Fill, .Fixed(24.0), 6.0, .Center)
         icon(mut v, k, "ok", "checkmark.circle", 16.0, 12.0, Role.Ok.signal())
         word(mut v, "text", "No findings at this frame", 12.5, ui.FACE_REGULAR, Role.Ok.ink())
         v.end(move clear)
@@ -102,11 +102,11 @@ fn findings(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
         let parts = s.findings[i].split("  ·  ")
         let role = severity(s.findings[i])
         let open = s.finding == i
-        let cell = v.stack("finding$i", .Fill, .Fixed(28.0))
+        let cell = open_stack(mut v, "finding$i", .Fill, .Fixed(28.0))
         hit(mut v, k, "lint.finding.$i", s.findings[i], "selected=$open", open, BASE, R_SM, .Finding { i })
-        let content = v.aligned("content", .Fill, .Fill, 8.0, .Center)
+        let content = open_aligned(mut v, "content", .Fill, .Fill, 8.0, .Center)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(8.0, 0.0))
+        apply_pad(mut v, ui.Insets.xy(8.0, 0.0))
         icon(mut v, k, "mark", "exclamationmark.triangle.fill", 16.0, 11.5, role.signal())
         word(mut v, "what", short(if parts.len() > 1 { parts[1] } else { parts[0] }, 16), 12.5, MEDIUM, TEXT)
         word(mut v, "who", short(if parts.len() > 2 { parts[2] } else { "" }, 22), 12.5, ui.FACE_REGULAR, MUTED)
@@ -140,21 +140,21 @@ fn object_symbol(c: Clip, name: str) -> str {
     else { "cube" }
 }
 
-fn outliner(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
+fn outliner(s: Studio, mut v: ui.View<Msg>, c: Clip) {
     let k = s.kit
     section(mut v, "scene", "SCENE OBJECTS", "${c.objects.len()}")
     if c.objects.len() == 0 { label(mut v, "empty", "No scene inventory supplied for this take", 0.0, 22.0, 12.0, ui.FACE_REGULAR, FAINT) }
-    let rows = v.col("objects", .Fill, .Hug, 1.0)
+    let rows = open_col(mut v, "objects", .Fill, .Hug, 1.0)
     for i in 0..c.objects.len() {
         let name = c.objects[i]
         let chosen = name == s.object
         // An object a finding names carries the finding's mark, so the list reads as a to-do.
         let flagged = lint_here(s) && accused(s).contains(name)
-        let cell = v.stack("object$i", .Fill, .Fixed(26.0))
+        let cell = open_stack(mut v, "object$i", .Fill, .Fixed(26.0))
         hit(mut v, k, "scene.object.$name", short(name, 37), "selected=$chosen", chosen, BASE, R_SM, .Select { i })
-        let content = v.aligned("content", .Fill, .Fill, 8.0, .Center)
+        let content = open_aligned(mut v, "content", .Fill, .Fill, 8.0, .Center)
         v.decorative()
-        v.pad(ui.slab.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 })
+        apply_pad(mut v, ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 })
         block(mut v, "bar", .Fixed(2.0), .Fixed(14.0), if chosen { ACCENT } else { BASE }, 1.0)
         icon(mut v, k, "kind", object_symbol(c, name), 16.0, 11.5, if chosen { TEXT } else { FAINT })
         word(mut v, "name", short(name, 30), 12.5, if chosen { MEDIUM } else { ui.FACE_REGULAR }, if chosen { TEXT } else { 0xdbdbdb })
@@ -168,7 +168,7 @@ fn outliner(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
 }
 
 // What the agent did since the last revision the director acknowledged, and the way to acknowledge this one.
-fn changes(s: Studio, mut v: ui.slab.View<Msg>) {
+fn changes(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     if !s.diff.any() { return }
     section(mut v, "since", "SINCE R${s.diff.base}", "${s.diff.shots.len()} shots  ·  ${s.diff.stems.len()} cues")
@@ -193,7 +193,7 @@ fn changes(s: Studio, mut v: ui.slab.View<Msg>) {
     button(mut v, k, Btn { key: "review.ack", label: "Mark r${s.project.revision} reviewed", value: "since=r${s.diff.base}", symbol: "checkmark", fill: true, height: 26.0 }, .Reviewed)
 }
 
-fn shot_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+fn shot_panel(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     let c = s.project.clips[scene_index(s)]
     let changed = s.diff.shots.contains(c.shot)
@@ -213,7 +213,7 @@ fn shot_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     if s.scene { outliner(s, mut v, c) } else { changes(s, mut v) }
 }
 
-fn audio_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+fn audio_panel(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     if s.stem >= s.project.stems.len() { section(mut v, "empty", "NO STEMS", ""); return }
     let a = s.project.stems[s.stem]
@@ -234,7 +234,7 @@ fn audio_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     let effects = if a.fx == "" { [] } else { a.fx.split("  /  ") }
     let i = 0u64
     while i < effects.len() || i == 0 {
-        let row = v.aligned("fx$i", .Fill, .Fixed(22.0), 6.0, .Center)
+        let row = open_aligned(mut v, "fx$i", .Fill, .Fixed(22.0), 6.0, .Center)
         if effects.len() == 0 { pill(mut v, k, "bypass", "Bypass", Role.Muted, false, BASE) }
         for j in i..std.num.min(i + 3, effects.len()) { pill(mut v, k, "fx$j", effects[j], Role.Neutral, false, BASE) }
         v.end(move row)
@@ -267,7 +267,7 @@ fn standing(s: Studio, f: Flag) -> Standing {
     Standing { text: "Shot is no longer in the cut", role: Role.Danger }
 }
 
-fn flags_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+fn flags_panel(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     let c = s.project.clips[scene_index(s)]
     if s.remote.id != "" {
@@ -291,7 +291,7 @@ fn flags_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     section(mut v, "notes", "RETAKE NOTE", "")
     note_field(mut v, k, "note", "baku.retake.note\tDescribe the retake…", s.note, BASE, note_change)
     // The note lands on exactly this address: say it before the press, not after.
-    let target = v.aligned("target", .Fill, .Fixed(26.0), 5.0, .Center)
+    let target = open_aligned(mut v, "target", .Fill, .Fixed(26.0), 5.0, .Center)
     word(mut v, "to", "Pins to", 11.0, ui.FACE_REGULAR, FAINT)
     chip(mut v, k, "rev", "r${s.project.revision}", Role.Muted, BASE)
     chip(mut v, k, "shot", short(std.text.upper(c.shot), 8), Role.Neutral, BASE)
@@ -312,12 +312,12 @@ fn flags_panel(s: Studio, mut v: ui.slab.View<Msg>) {
         let i = s.flags.len() - 1 - j
         let f = s.flags[i]
         let st = standing(s, f)
-        let cell = v.stack("pin$i", .Fill, .Fixed(if st.text == "" { 58.0 } else { 78.0 }))
+        let cell = open_stack(mut v, "pin$i", .Fill, .Fixed(if st.text == "" { 58.0 } else { 78.0 }))
         hit(mut v, k, "retake.$i", "Retake ${f.timecode} f${f.frame} ${std.text.upper(f.shot)} ${f.take}", std.json.encode(f), false, CARD, R_MD, .Jump { i })
-        let content = v.col("content", .Fill, .Fill, 2.0)
+        let content = open_col(mut v, "content", .Fill, .Fill, 2.0)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(10.0, 8.0))
-        let top = v.aligned("where", .Fill, .Fixed(18.0), 5.0, .Center)
+        apply_pad(mut v, ui.Insets.xy(10.0, 8.0))
+        let top = open_aligned(mut v, "where", .Fill, .Fixed(18.0), 5.0, .Center)
         icon(mut v, k, "flag", "flag.fill", 14.0, 10.0, Role.Warn.signal())
         word(mut v, "time", f.timecode, 12.0, MONO, TEXT)
         word(mut v, "frame", "f${f.frame}", 11.0, MONO, MUTED)
@@ -334,10 +334,10 @@ fn flags_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     }
 }
 
-fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+fn farm_panel(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     let p = pulse(s)
-    let top = v.aligned("id", .Fill, .Fixed(32.0), 10.0, .Center)
+    let top = open_aligned(mut v, "id", .Fill, .Fixed(32.0), 10.0, .Center)
     word(mut v, "title", "Farm", 22.0, BOLD, TEXT)
     pill(mut v, k, "state", p.text, p.role, true, BASE)
     v.end(move top)
@@ -350,8 +350,8 @@ fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     fact(mut v, "ready", "Lanes", "$ready ready  ·  ${s.live.workers.len() - ready} offline")
     if s.live.total > 0 {
         fact(mut v, "frames", "Verified", "${s.live.done} / ${s.live.total} frames")
-        let bar = v.row("progress", .Fill, .Fixed(10.0), 0.0)
-        v.pad(ui.slab.Insets.xy(0.0, 3.0))
+        let bar = open_row(mut v, "progress", .Fill, .Fixed(10.0), 0.0)
+        apply_pad(mut v, ui.Insets.xy(0.0, 3.0))
         let done = std.num.clamp(s.live.done.to_f32() / s.live.total.to_f32(), 0.0f32, 1.0f32) * (INNER - 24.0)
         block(mut v, "done", .Fixed(std.num.max(2.0f32, done)), .Fill, ACCENT, 2.0)
         block(mut v, "rest", .Fill, .Fill, mix(CARD, WHITE, 0.10), 2.0)
@@ -364,12 +364,12 @@ fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
         let w = s.live.workers[i]
         let role = lane_role(w.state)
         let rtt = if w.rtt == "" { "—" } else { "${w.rtt} ms" }
-        let cell = v.stack("worker$i", .Fill, .Fixed(30.0))
+        let cell = open_stack(mut v, "worker$i", .Fill, .Fixed(30.0))
         hit(mut v, k, "farm.worker.${w.id}", "${short(w.name, 9)}    ${w.cycles}    ${w.state}    $rtt",
             "id=${w.id} cycles=${w.cycles} state=${w.state} rtt_ms=${w.rtt}", i == s.worker, BASE, R_SM, .WorkerAt { i })
-        let content = v.aligned("content", .Fill, .Fill, 8.0, .Center)
+        let content = open_aligned(mut v, "content", .Fill, .Fill, 8.0, .Center)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(8.0, 0.0))
+        apply_pad(mut v, ui.Insets.xy(8.0, 0.0))
         block(mut v, "dot", .Fixed(6.0), .Fixed(6.0), role.signal(), 3.0)
         word(mut v, "name", short(w.name, 12), 12.5, MEDIUM, if w.state == "offline" { MUTED } else { TEXT })
         if w.cycles != "" { chip(mut v, k, "gpu", w.cycles, Role.Muted, BASE) }
@@ -383,11 +383,11 @@ fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     for i in 0..std.num.min(MAX_ROWS, s.live.sessions.len()) {
         let session = s.live.sessions[i]
         let active = session == s.live.session
-        let cell = v.stack("session$i", .Fill, .Fixed(28.0))
+        let cell = open_stack(mut v, "session$i", .Fill, .Fixed(28.0))
         hit(mut v, k, "session.$session", short(session, 38), "active=$active", active, BASE, R_SM, .Session { i })
-        let content = v.aligned("content", .Fill, .Fill, 8.0, .Center)
+        let content = open_aligned(mut v, "content", .Fill, .Fill, 8.0, .Center)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(8.0, 0.0))
+        apply_pad(mut v, ui.Insets.xy(8.0, 0.0))
         block(mut v, "dot", .Fixed(6.0), .Fixed(6.0), if active { Role.Ok.signal() } else { GHOST }, 3.0)
         word(mut v, "name", short(session, 34), 11.5, MONO, if active { TEXT } else { MUTED })
         v.end(move content)
@@ -395,10 +395,10 @@ fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     }
 }
 
-pub fn inspector(s: Studio, mut v: ui.slab.View<Msg>) {
-    let pane = v.col("inspector", .Fixed(SIDE), .Fill, 10.0)
+pub fn inspector(s: Studio, mut v: ui.View<Msg>) {
+    let pane = open_col(mut v, "inspector", .Fixed(SIDE), .Fill, 10.0)
     paint(mut v, BASE, 0.0)
-    v.pad(ui.slab.Insets { left: 16.0, top: 11.0, right: 16.0, bottom: 0.0 })
+    apply_pad(mut v, ui.Insets { left: 16.0, top: 11.0, right: 16.0, bottom: 0.0 })
     inspector_tabs(s,mut v)
     if live_view(s) && s.tab >= FIRST_EXTENSION && s.tab-FIRST_EXTENSION < s.vp.ext.tabs.len() {
         extension_panel(s,mut v)
@@ -410,7 +410,7 @@ pub fn inspector(s: Studio, mut v: ui.slab.View<Msg>) {
         v.end(move pane)
         return
     }
-    let content = v.scroll("panel${s.tab}", .Fill, .Fill, 0.0)
+    let content = open_scroll(mut v, "panel${s.tab}", .Fill, .Fill, 0.0)
     match s.tab {
         1 => audio_panel(s, mut v)
         2 => flags_panel(s, mut v)

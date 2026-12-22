@@ -113,7 +113,7 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     true
 }
 
-fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.WindowShell) -> bool
+fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.Window) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     if !s.vp.cycles { link.preview.close(); return false }
     if s.vp.requested {

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo="${BLOOD_GPU_REPO:-$HOME/work/blood-gpu}"
+if [[ ! -d "$repo/engine" && -d "$HOME/work/blood-gpu-018-clean/engine" ]]; then
+  repo="$HOME/work/blood-gpu-018-clean"
+fi
 mkdir -p deps
 stage=$(mktemp -d "$PWD/deps/scene.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -27,6 +30,16 @@ else
   sed -E 's/ \([^()]*, MIT\)/ (MIT)/' "$stage/src/png.blood" >"$stage/png"
   mv "$stage/png" "$stage/src/png.blood"
   cp viewport/{metal,studio_shader,motion}.blood "$stage/src/"
+  python3 - "$stage/src" <<'PY'
+import glob, re, sys
+for p in glob.glob(sys.argv[1] + "/*.blood"):
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    s = re.sub(r"@derive\(([^)]+)\)\s*\n((?:@repr\([^)]+\)\s+)?(?:pub\s+|priv\s+)?)copy\s+(struct|enum)\b", r"@derive(\1, Copy)\n\2\3", s)
+    s = re.sub(r"(?m)^((?:@repr\([^)]+\)\s+)?(?:pub\s+|priv\s+)?)copy\s+(struct|enum)\b", r"@derive(Copy) \1\2", s)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+PY
 fi
 cp viewport/packet.blood "$stage/src/"
 rm -rf deps/engine

@@ -2,7 +2,7 @@ namespace baku
 
 // One short title sits alongside the standard four tabs. More or longer
 // titles share a second, scrollable strip without squeezing the native tabs.
-fn inspector_tabs(s: Studio, mut v: ui.slab.View<Msg>) {
+fn inspector_tabs(s: Studio, mut v: ui.View<Msg>) {
     let tabs = s.vp.ext.tabs
     let ids: Vec<str> = ["Shot","Audio","Retakes","Farm"]
     let labels: Vec<str> = [if s.scene { "Scene" } else { "Shot" },"Audio","Retakes","Farm"]
@@ -14,10 +14,10 @@ fn inspector_tabs(s: Studio, mut v: ui.slab.View<Msg>) {
     for i in 0..ids.len() { states.push("active=${s.tab == i}") }
     segments(mut v,s.kit,"inspector",ids.view_of(),states.view_of(),labels.view_of(),s.tab,INNER,BASE,pick_tab)
     if !live_view(s) || ids.len() == 5 || tabs.len() == 0 { return }
-    let strip = v.scroll("extension-tabs",.Fill,.Fixed(if tabs.len() > 2 { 62.0 } else { 30.0 }),2.0)
+    let strip = open_scroll(mut v, "extension-tabs",.Fill,.Fixed(if tabs.len() > 2 { 62.0 } else { 30.0 }),2.0)
     for i in 0..tabs.len() {
         if i%2 != 0 { continue }
-        let line = v.row("pair$i",.Fill,.Fixed(30.0),4.0)
+        let line = open_row(mut v, "pair$i",.Fill,.Fixed(30.0),4.0)
         for j in i..i+2 {
             if j >= tabs.len() { continue }
             let tab = tabs[j]
@@ -64,10 +64,10 @@ fn paint_parameter(r: RailInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     c
 }
 
-fn parameter_rail(mut v: ui.slab.View<Msg>, i: u64, channel: u64, fraction: f64, ink: u32, dim: bool) {
-    let box = v.stack("slider$channel",.Fill,.Fixed(24.0))
+fn parameter_rail(mut v: ui.View<Msg>, i: u64, channel: u64, fraction: f64, ink: u32, dim: bool) {
+    let box = open_stack(mut v, "slider$channel",.Fill,.Fixed(24.0))
     ax(mut v,"panel.rail.$i.$channel","Adjust value","$fraction")
-    v.canvas("bar",ui.slab.Size { w:INNER-20.0,h:24.0 },
+    put_canvas(mut v, "bar",ui.Size { w:INNER-20.0,h:24.0 },
         RailInk { fraction:std.num.clamp(fraction,0.0,1.0).to_f32(),color:ink,dim },paint_parameter)
     v.decorative()
     v.end(move box)
@@ -83,7 +83,7 @@ fn panel_number(amount: f64, step: f64) -> str {
     std.text.fmt_f64_fixed(amount,precision)
 }
 
-fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
+fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64) {
     let c = s.vp.ext.page.controls[i]
     let dim = s.vp.read_only || s.vp.offline
     let ink = if dim { MUTED } else { TEXT }
@@ -95,13 +95,13 @@ fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
             .Panel { action:"invoke",i,choice:0 })
         return
     }
-    let cell = v.stack("control$i",.Fill,.Fixed(29.0))
+    let cell = open_stack(mut v, "control$i",.Fill,.Fixed(29.0))
     let display = panel_text(c.value)
     if c.kind == "toggle" || c.kind == "select" || c.kind == "color" {
         hit(mut v,s.kit,key,c.label,"value=$display disabled=$dim",false,CARD,R_SM,
             .Panel { action:if c.kind == "toggle" { "toggle" } else { "menu" },i,choice:0 })
     } else { ax(mut v,key,c.label,display) }
-    let row = v.aligned("line",.Fill,.Fill,6.0,.Center)
+    let row = open_aligned(mut v, "line",.Fill,.Fill,6.0,.Center)
     v.decorative()
     word(mut v,"name",caption,12.5,MEDIUM,ink)
     v.spacer("push",.Fill,.Fill)
@@ -112,9 +112,9 @@ fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
         }
         "toggle" => {
             let on = display == "true"
-            let toggle = v.aligned("toggle",.Fixed(32.0),.Fixed(19.0),0.0,.Center)
-            v.style(ui.slab.Style { corners:.Capsule,fill_color:.Some(rgb(if on && !dim { ACCENT } else { 0x525259 })),
-                pad:ui.slab.Insets.xy(3.0,0.0) })
+            let toggle = open_aligned(mut v, "toggle",.Fixed(32.0),.Fixed(19.0),0.0,.Center)
+            apply_style(mut v, ui.Style { corners:.Capsule,bg:.Some(rgb(if on && !dim { ACCENT } else { 0x525259 })),
+                pad:ui.Insets.xy(3.0,0.0) })
             if on { v.spacer("left",.Fill,.Fill) }
             block(mut v,"knob",.Fixed(13.0),.Fixed(13.0),if on && !dim { BASE } else { ink },6.5)
             v.end(move toggle)
@@ -153,12 +153,12 @@ fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
     }
 }
 
-fn extension_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+fn extension_panel(s: Studio, mut v: ui.View<Msg>) {
     let e = s.vp.ext
     let index = s.tab-FIRST_EXTENSION
     if index >= e.tabs.len() { return }
     let tab = e.tabs[index]
-    let header = v.aligned("head",.Fill,.Fixed(30.0),7.0,.Center)
+    let header = open_aligned(mut v, "head",.Fill,.Fixed(30.0),7.0,.Center)
     if tab.icon != "" { icon(mut v,s.kit,"icon",if tab.icon == "sliders" { "slider.horizontal.3" } else { tab.icon.clone() },18.0,13.0,MUTED) }
     word(mut v,"title",header_name(tab.title,20),15.0,ui.FACE_BOLD,TEXT)
     v.spacer("gap",.Fill,.Fill)
@@ -171,18 +171,18 @@ fn extension_panel(s: Studio, mut v: ui.slab.View<Msg>) {
         label(mut v,"empty",if e.loading || e.reload || e.id != tab.id { "Loading controls…" } else { "No controls for this selection" },0.0,26.0,12.0,MEDIUM,MUTED)
         return
     }
-    let scroll = v.scroll("panel.${tab.id}",.Fill,.Fill,9.0)
+    let scroll = open_scroll(mut v, "panel.${tab.id}",.Fill,.Fill,9.0)
     for i in 0..e.page.sections.len() {
         let part = e.page.sections[i]
         let open = !part.collapsible || !e.folded.contains(part.id)
-        let box = v.col("section$i",.Fill,.Hug,2.0)
+        let box = open_col(mut v, "section$i",.Fill,.Hug,2.0)
         card(mut v,s.kit)
-        v.pad(ui.slab.Insets.xy(10.0,7.0))
-        let title = v.stack("heading",.Fill,.Fixed(28.0))
+        apply_pad(mut v, ui.Insets.xy(10.0,7.0))
+        let title = open_stack(mut v, "heading",.Fill,.Fixed(28.0))
         if part.collapsible {
             hit(mut v,s.kit,"panel.section.${part.id}",part.title,"expanded=$open",false,CARD,R_SM,.Panel { action:"fold",i,choice:0 })
         }
-        let line = v.aligned("title",.Fill,.Fill,7.0,.Center)
+        let line = open_aligned(mut v, "title",.Fill,.Fill,7.0,.Center)
         v.decorative()
         if part.collapsible { word(mut v,"arrow",disclosure(open),14.0,MEDIUM,MUTED) }
         word(mut v,"text",header_name(part.title,30),13.0,BOLD,TEXT)
@@ -190,7 +190,7 @@ fn extension_panel(s: Studio, mut v: ui.slab.View<Msg>) {
         v.end(move title)
         if open {
             for j in part.start..part.end {
-                let group = v.col("param$j",.Fill,.Hug,0.0)
+                let group = open_col(mut v, "param$j",.Fill,.Hug,0.0)
                 parameter(s,mut v,j)
                 v.end(move group)
             }
@@ -203,7 +203,7 @@ fn extension_panel(s: Studio, mut v: ui.slab.View<Msg>) {
 
 // Resolve the displayed track, including scroll displacement. A drag owns
 // the pointer through release, even when it leaves the inspector.
-fn parameter_input(mut s: Studio, w: ui.slab.Window<Msg>, input: ui.slab.Input) -> bool {
+fn parameter_input(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
     if s.tab < FIRST_EXTENSION || s.vp.read_only || s.vp.offline || s.desk.panel != 0 { return false }
     match input {
         .Down { x,y } => {

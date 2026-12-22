@@ -1,4 +1,4 @@
 Workspace {
-    members: ["pkg/abi", "pkg/ui_authority", "pkg/ui_doc", "pkg/ui_handoff", "pkg/ui_render_plan", "pkg/ui", "pkg/ui_kit", "pkg/image", "deps/engine", "pkg/diff", "pkg/verify", "pkg/schedule", "pkg/tls", "pkg/tlsio", "pkg/http", "packages/opencode_client", "src"]
+    members: ["pkg/abi", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/ui", "pkg/image", "deps/engine", "pkg/diff", "pkg/verify", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/http/tls", "packages/opencode_client", "src"]
     default: ["src"]
 }

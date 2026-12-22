@@ -129,7 +129,7 @@ fn PictureCache.prefetch(mut cache: PictureCache, s: Studio, lane: EditLane, slo
     }
 }
 
-fn show_picture(mut slot: EditSlot, picture: Picture, mut surface: ViewportSurface, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn show_picture(mut slot: EditSlot, picture: Picture, mut surface: ViewportSurface, mut sh: ui.Window) needs { ui.WindowHost } {
     if slot.shown == slot.generation && !surface.image.is_none() { return }
     let previous = surface.image
     let raw = if slot.wanted.slot == 0 { 1u32 } else { 4u32 }
@@ -140,7 +140,7 @@ fn show_picture(mut slot: EditSlot, picture: Picture, mut surface: ViewportSurfa
 }
 
 fn picture_tick(mut cache: PictureCache, mut s: Studio, workers: EditWorkers, mut plates: Plates,
-                mut sh: ui.WindowShell, now: u64) -> bool needs { ui.WindowHost } {
+                mut sh: ui.Window, now: u64) -> bool needs { ui.WindowHost } {
     let dirty = false
     if cache.epoch != s.remote.epoch {
         if cache.a.pending { let _ = workers.left.tx.try_send(EditCall { op:0 }) }

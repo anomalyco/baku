@@ -1,0 +1,1328 @@
+namespace baku
+
+pub const MAX_LASSO_PTS: u64 = 128
+pub const LASSO_OUTLINE_R: u8 = 96
+pub const LASSO_OUTLINE_G: u8 = 210
+pub const LASSO_OUTLINE_B: u8 = 255
+
+@derive(Copy, std.Json)
+pub struct LassoPt {
+    pub u: f32 = 0.0
+    pub v: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct LassoHitObject {
+    pub name: str = ""
+    pub coverage_pct: f32 = 0.0
+    pub hit_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct LassoBbox {
+    pub min: Vec<f32> = []
+    pub max: Vec<f32> = []
+}
+
+@derive(std.Json)
+pub struct LassoCamMeta {
+    pub camera_name: str = ""
+    pub projection: str = "PERSP"
+    pub camera_pos: Vec<f32> = []
+    pub forward: Vec<f32> = []
+    pub right: Vec<f32> = []
+    pub up: Vec<f32> = []
+    pub fov_y_rad: f32 = 0.0
+    pub ortho_scale: f32 = 0.0
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+    pub near: f32 = 0.01
+    pub far: f32 = 100.0
+    pub aspect: f32 = 1.5
+}
+
+@derive(std.Json)
+pub struct LassoArtifact {
+    pub version: u64 = 1
+    pub session: str = ""
+    pub frame: i64 = 1
+    pub polygon: Vec<Vec<f32>> = []
+    pub cam_meta: LassoCamMeta = LassoCamMeta {}
+    pub hit: bool = false
+    pub object: str = ""
+    pub hit_objects: Vec<LassoHitObject> = []
+    pub center: Vec<f32> = []
+    pub nearest: Vec<f32> = []
+    pub normal: Vec<f32> = []
+    pub bbox: LassoBbox = LassoBbox {}
+    pub radius: f32 = 0.0
+    pub coverage_pct: f32 = 0.0
+    pub hit_count: u64 = 0
+    pub crop_path: str = ""
+    pub agent_prompt: str = ""
+}
+
+pub struct LassoState {
+    pub active: bool = false
+    pub dragging: bool = false
+    pub points: Vec<LassoPt> = []
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub min_step_px: f32 = 3.0
+    pub has_result: bool = false
+    pub hit: bool = false
+    pub object: str = ""
+    pub hit_objects: Vec<LassoHitObject> = []
+    pub center: Vec<f32> = []
+    pub nearest: Vec<f32> = []
+    pub normal: Vec<f32> = []
+    pub bbox_min: Vec<f32> = []
+    pub bbox_max: Vec<f32> = []
+    pub radius: f32 = 0.0
+    pub coverage_pct: f32 = 0.0
+    pub hit_count: u64 = 0
+    pub badge: str = ""
+    pub prompt: str = ""
+    pub crop_path: str = ""
+    pub json_path: str = ""
+    pub clipboard: str = ""
+    pub cam_meta: LassoCamMeta = LassoCamMeta {}
+}
+
+@derive(Copy)
+struct LVec3 {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 0.0
+}
+
+fn lvec3(x: f32, y: f32, z: f32) -> LVec3 { LVec3 { x, y, z } }
+fn LVec3.add(a: LVec3, b: LVec3) -> LVec3 { LVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn LVec3.sub(a: LVec3, b: LVec3) -> LVec3 { LVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn LVec3.scale(a: LVec3, k: f32) -> LVec3 { LVec3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+fn LVec3.neg(a: LVec3) -> LVec3 { LVec3 { x: -a.x, y: -a.y, z: -a.z } }
+fn LVec3.dot(a: LVec3, b: LVec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn LVec3.cross(a: LVec3, b: LVec3) -> LVec3 {
+    LVec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+fn LVec3.length(a: LVec3) -> f32 { std.f32.sqrt(a.dot(a)) }
+fn LVec3.normalize(a: LVec3) -> LVec3 {
+    let len = a.length()
+    if len > 0.000001 { a.scale(1.0 / len) } else { a }
+}
+fn LVec3.to_vec(a: LVec3) -> Vec<f32> { [a.x, a.y, a.z] }
+
+@derive(Copy)
+struct LMat4 {
+    m: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn LMat4.identity() -> LMat4 { LMat4 {} }
+
+fn LMat4.mul(a: LMat4, b: LMat4) -> LMat4 {
+    let out = [0.0f32; 16]
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let sum = 0.0f32
+            for k in 0..4u64 { sum += a.m[k * 4 + r] * b.m[c * 4 + k] }
+            out[c * 4 + r] = sum
+        }
+    }
+    LMat4 { m: out }
+}
+
+fn LMat4.transform_point(a: LMat4, p: LVec3) -> LVec3 {
+    let m = a.m
+    let x = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]
+    let y = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]
+    let z = m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]
+    let w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    if w != 0.0 && w != 1.0 { lvec3(x / w, y / w, z / w) } else { lvec3(x, y, z) }
+}
+
+fn LMat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> LMat4 {
+    let f = 1.0 / std.f32.tan(fov_y * 0.5)
+    let nf = 1.0 / (near - far)
+    LMat4 {
+        m: [
+            f / aspect, 0.0, 0.0, 0.0,
+            0.0, f, 0.0, 0.0,
+            0.0, 0.0, far * nf, -1.0,
+            0.0, 0.0, far * near * nf, 0.0,
+        ]
+    }
+}
+
+fn LMat4.inverse(a: LMat4) -> LMat4 {
+    let m = a.m
+    let b00 = m[0] * m[5] - m[1] * m[4]
+    let b01 = m[0] * m[6] - m[2] * m[4]
+    let b02 = m[0] * m[7] - m[3] * m[4]
+    let b03 = m[1] * m[6] - m[2] * m[5]
+    let b04 = m[1] * m[7] - m[3] * m[5]
+    let b05 = m[2] * m[7] - m[3] * m[6]
+    let b06 = m[8] * m[13] - m[9] * m[12]
+    let b07 = m[8] * m[14] - m[10] * m[12]
+    let b08 = m[8] * m[15] - m[11] * m[12]
+    let b09 = m[9] * m[14] - m[10] * m[13]
+    let b10 = m[9] * m[15] - m[11] * m[13]
+    let b11 = m[10] * m[15] - m[11] * m[14]
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    if det == 0.0 { return LMat4.identity() }
+    let k = 1.0 / det
+    LMat4 {
+        m: [
+            (m[5] * b11 - m[6] * b10 + m[7] * b09) * k,
+            (m[2] * b10 - m[1] * b11 - m[3] * b09) * k,
+            (m[13] * b05 - m[14] * b04 + m[15] * b03) * k,
+            (m[10] * b04 - m[9] * b05 - m[11] * b03) * k,
+            (m[6] * b08 - m[4] * b11 - m[7] * b07) * k,
+            (m[0] * b11 - m[2] * b08 + m[3] * b07) * k,
+            (m[14] * b02 - m[12] * b05 - m[15] * b01) * k,
+            (m[8] * b05 - m[10] * b02 + m[11] * b01) * k,
+            (m[4] * b10 - m[5] * b08 + m[7] * b06) * k,
+            (m[1] * b08 - m[0] * b10 - m[3] * b06) * k,
+            (m[12] * b04 - m[13] * b02 + m[15] * b00) * k,
+            (m[9] * b02 - m[8] * b04 - m[11] * b00) * k,
+            (m[5] * b07 - m[4] * b09 - m[6] * b06) * k,
+            (m[0] * b09 - m[1] * b07 + m[2] * b06) * k,
+            (m[13] * b01 - m[12] * b03 - m[14] * b00) * k,
+            (m[8] * b03 - m[9] * b01 + m[10] * b00) * k,
+        ]
+    }
+}
+
+struct LassoCamera {
+    eye: LVec3
+    right: LVec3
+    up: LVec3
+    forward: LVec3
+    near: f32
+    far: f32
+    aspect: f32
+    ortho: f32
+    view_proj: LMat4
+    inv_vp: LMat4
+    meta: LassoCamMeta
+}
+
+fn lasso_look_at(eye: LVec3, target: LVec3, up_hint: LVec3) -> Option<(LVec3, LVec3, LVec3)> {
+    let d = target.sub(eye)
+    let len = d.length()
+    if !std.f32.is_finite(len) || !(len > 0.000001) { return .None }
+    let f = d.scale(1.0 / len)
+    let side = f.cross(up_hint)
+    let sl = side.length()
+    if !std.f32.is_finite(sl) || !(sl > 0.000001) { return .None }
+    let r = side.scale(1.0 / sl)
+    let u = r.cross(f)
+    .Some((r, u, f))
+}
+
+fn lasso_view_matrix(eye: LVec3, r: LVec3, u: LVec3, f: LVec3) -> LMat4 {
+    LMat4 {
+        m: [
+            r.x, u.x, -f.x, 0.0,
+            r.y, u.y, -f.y, 0.0,
+            r.z, u.z, -f.z, 0.0,
+            -r.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+        ]
+    }
+}
+
+fn lasso_resolve_camera(vp: SceneView) -> Option<LassoCamera> {
+    let p = vp.packet
+    let c = vp.rig
+    let in_cycles = vp.cycles && !vp.preview.image.is_none()
+    let raw_aspect = if in_cycles {
+        if vp.preview.aspect > 0.0 { vp.preview.aspect } else if p.aspect > 0.0 { p.aspect } else { 1.5f32 }
+    } else if c.canvas > 0.0 {
+        c.canvas
+    } else if c.aspect(p) > 0.0 {
+        c.aspect(p)
+    } else {
+        1.5f32
+    }
+    let pane = if std.f32.is_finite(raw_aspect) && raw_aspect > 0.01 { raw_aspect } else { 1.5f32 }
+    if c.gate || in_cycles {
+        let cam = if in_cycles { engine.Rig { gate: true }.current(p) } else { c.current(p) }
+        let a = cam.pose
+        if a.len() == 12 {
+            let eye = lvec3(a[0], a[1], a[2])
+            let target = lvec3(a[3], a[4], a[5])
+            let up_hint = lvec3(a[6], a[7], a[8])
+            let fov_y = a[9]
+            let near = a[10]
+            let far = a[11]
+            if fov_y > 0.0 && fov_y < std.f32.PI && near > 0.0 && far > near && std.f32.is_finite(far) {
+                if lasso_look_at(eye, target, up_hint) is .Some((r, u, f)) {
+                    let cam_aspect = if cam.aspect > 0.0 { cam.aspect } else { pane }
+                    let view = lasso_view_matrix(eye, r, u, f)
+                    let proj = LMat4.perspective(fov_y, cam_aspect, near, far)
+                    if cam.ortho > 0.0 {
+                        proj = LMat4.identity()
+                        proj.m[0] = 2.0 / (cam.ortho * cam_aspect)
+                        proj.m[5] = 2.0 / cam.ortho
+                        proj.m[10] = 1.0 / (near - far)
+                        proj.m[12] = -cam.shift_x
+                        proj.m[13] = -cam.shift_y
+                        proj.m[14] = near / (near - far)
+                    } else {
+                        proj.m[8] = cam.shift_x
+                        proj.m[9] = cam.shift_y
+                    }
+                    if !in_cycles {
+                        let sx = std.f32.min(1.0, cam_aspect / pane)
+                        let sy = std.f32.min(1.0, pane / cam_aspect)
+                        for i in 0..4u64 {
+                            proj.m[i * 4] = proj.m[i * 4] * sx
+                            proj.m[i * 4 + 1] = proj.m[i * 4 + 1] * sy
+                        }
+                    }
+                    let view_proj = proj.mul(view)
+                    let inv_vp = view_proj.inverse()
+                    let meta = LassoCamMeta {
+                        camera_name: first(cam.name, "Camera")
+                        projection: if cam.ortho > 0.0 { "ORTHO" } else { "PERSP" }
+                        camera_pos: eye.to_vec()
+                        forward: f.to_vec()
+                        right: r.to_vec()
+                        up: u.to_vec()
+                        fov_y_rad: fov_y
+                        ortho_scale: cam.ortho
+                        shift_x: cam.shift_x
+                        shift_y: cam.shift_y
+                        near
+                        far
+                        aspect: pane
+                    }
+                    return .Some(LassoCamera {
+                        eye, right: r, up: u, forward: f, near, far, aspect: pane, ortho: cam.ortho,
+                        view_proj, inv_vp, meta
+                    })
+                }
+            }
+        }
+    }
+    let cp = std.f32.cos(c.pitch)
+    let target = lvec3(c.x, c.y, c.z)
+    let dist = if c.distance > 0.0001 { c.distance } else { 8.0f32 }
+    let offset = lvec3(std.f32.sin(c.yaw) * cp, std.f32.sin(c.pitch), std.f32.cos(c.yaw) * cp)
+    let eye = target.add(offset.scale(dist))
+    let fov_y = if c.fov > 0.01 && c.fov < std.f32.PI { c.fov } else { 0.76f32 }
+    let near = c.near()
+    let far = std.f32.max(near + 1.0, c.far())
+    let .Some((r, u, f)) = lasso_look_at(eye, target, lvec3(0.0, 1.0, 0.0)) else { return .None }
+    let view = lasso_view_matrix(eye, r, u, f)
+    let proj = LMat4.perspective(fov_y, pane, near, far)
+    let view_proj = proj.mul(view)
+    let inv_vp = view_proj.inverse()
+    let meta = LassoCamMeta {
+        camera_name: "Free Orbit"
+        projection: "PERSP"
+        camera_pos: eye.to_vec()
+        forward: f.to_vec()
+        right: r.to_vec()
+        up: u.to_vec()
+        fov_y_rad: fov_y
+        ortho_scale: 0.0
+        shift_x: 0.0
+        shift_y: 0.0
+        near
+        far
+        aspect: pane
+    }
+    .Some(LassoCamera {
+        eye, right: r, up: u, forward: f, near, far, aspect: pane, ortho: 0.0,
+        view_proj, inv_vp, meta
+    })
+}
+
+struct LassoPartGeom {
+    name: str
+    color: LVec3
+    lo: LVec3
+    hi: LVec3
+    tris: Vec<LVec3>
+}
+
+fn lasso_part_matrix(part: engine.Part) -> LMat4 {
+    let mat = LMat4.identity()
+    if part.world.len() == 16 {
+        for i in 0..16u64 { mat.m[i] = part.world[i] }
+    }
+    mat
+}
+
+fn lasso_mirrored(mat: LMat4) -> bool {
+    let a = mat.m
+    lvec3(a[0], a[1], a[2]).cross(lvec3(a[4], a[5], a[6])).dot(lvec3(a[8], a[9], a[10])) < 0.0
+}
+
+fn lasso_push_tri(mut tris: Vec<LVec3>, mut lo: LVec3, mut hi: LVec3, a: LVec3, b: LVec3, c: LVec3) {
+    for p in [a, b, c] {
+        lo.x = std.f32.min(lo.x, p.x)
+        lo.y = std.f32.min(lo.y, p.y)
+        lo.z = std.f32.min(lo.z, p.z)
+        hi.x = std.f32.max(hi.x, p.x)
+        hi.y = std.f32.max(hi.y, p.y)
+        hi.z = std.f32.max(hi.z, p.z)
+    }
+    tris.push(a)
+    tris.push(b)
+    tris.push(c)
+}
+
+fn lasso_push_aabb_tris(mut tris: Vec<LVec3>, mut lo: LVec3, mut hi: LVec3, b: Vec<f32>) {
+    if b.len() != 6 { return }
+    let x0 = b[0]; let y0 = b[1]; let z0 = b[2]
+    let x1 = b[3]; let y1 = b[4]; let z1 = b[5]
+    let p000 = lvec3(x0, y0, z0); let p100 = lvec3(x1, y0, z0)
+    let p010 = lvec3(x0, y1, z0); let p110 = lvec3(x1, y1, z0)
+    let p001 = lvec3(x0, y0, z1); let p101 = lvec3(x1, y0, z1)
+    let p011 = lvec3(x0, y1, z1); let p111 = lvec3(x1, y1, z1)
+    // +Z
+    lasso_push_tri(mut tris, mut lo, mut hi, p001, p101, p111)
+    lasso_push_tri(mut tris, mut lo, mut hi, p001, p111, p011)
+    // -Z
+    lasso_push_tri(mut tris, mut lo, mut hi, p100, p000, p010)
+    lasso_push_tri(mut tris, mut lo, mut hi, p100, p010, p110)
+    // +X
+    lasso_push_tri(mut tris, mut lo, mut hi, p101, p100, p110)
+    lasso_push_tri(mut tris, mut lo, mut hi, p101, p110, p111)
+    // -X
+    lasso_push_tri(mut tris, mut lo, mut hi, p000, p001, p011)
+    lasso_push_tri(mut tris, mut lo, mut hi, p000, p011, p010)
+    // +Y
+    lasso_push_tri(mut tris, mut lo, mut hi, p011, p111, p110)
+    lasso_push_tri(mut tris, mut lo, mut hi, p011, p110, p010)
+    // -Y
+    lasso_push_tri(mut tris, mut lo, mut hi, p000, p100, p101)
+    lasso_push_tri(mut tris, mut lo, mut hi, p000, p101, p001)
+}
+
+fn lasso_build_scene(p: engine.Packet, gpu: engine.Monitor) -> Vec<LassoPartGeom> {
+    let out: Vec<LassoPartGeom> = []
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if !part.visible || part.name == "" { continue }
+        let mat = lasso_part_matrix(part)
+        let refl = lasso_mirrored(mat)
+        let tris: Vec<LVec3> = []
+        let lo = lvec3(1.0e30, 1.0e30, 1.0e30)
+        let hi = lvec3(-1.0e30, -1.0e30, -1.0e30)
+        let slot_n = gpu.slot_triangles(part.slot)
+        if slot_n > 0 {
+            for f in 0..slot_n {
+                let raw = gpu.slot_tri_verts(part.slot, f)
+                let a = mat.transform_point(lvec3(raw[0], raw[1], raw[2]))
+                let b = mat.transform_point(lvec3(raw[3], raw[4], raw[5]))
+                let c = mat.transform_point(lvec3(raw[6], raw[7], raw[8]))
+                if refl { lasso_push_tri(mut tris, mut lo, mut hi, a, c, b) }
+                else { lasso_push_tri(mut tris, mut lo, mut hi, a, b, c) }
+            }
+        } else if part.tris.len() >= 9 {
+            let n = part.tris.len() / 9
+            for f in 0..n {
+                let base = f * 9
+                let a = mat.transform_point(lvec3(part.tris[base], part.tris[base + 1], part.tris[base + 2]))
+                let b = mat.transform_point(lvec3(part.tris[base + 3], part.tris[base + 4], part.tris[base + 5]))
+                let c = mat.transform_point(lvec3(part.tris[base + 6], part.tris[base + 7], part.tris[base + 8]))
+                if refl { lasso_push_tri(mut tris, mut lo, mut hi, a, c, b) }
+                else { lasso_push_tri(mut tris, mut lo, mut hi, a, b, c) }
+            }
+        } else if part.bounds.len() == 6 {
+            lasso_push_aabb_tris(mut tris, mut lo, mut hi, part.bounds)
+        }
+        if tris.len() >= 3 {
+            let col = if part.color.len() >= 3 {
+                lvec3(part.color[0], part.color[1], part.color[2])
+            } else {
+                lvec3(0.56, 0.58, 0.62)
+            }
+            out.push(LassoPartGeom { name: part.name.clone(), color: col, lo, hi, tris })
+        }
+    }
+    out
+}
+
+fn lasso_ray_aabb(origin: LVec3, dir: LVec3, lo: LVec3, hi: LVec3, max_t: f32) -> bool {
+    let tmin = 0.0f32
+    let tmax = max_t
+    let pad = 0.0001f32
+    for axis in 0..3u64 {
+        let o = if axis == 0 { origin.x } else if axis == 1 { origin.y } else { origin.z }
+        let d = if axis == 0 { dir.x } else if axis == 1 { dir.y } else { dir.z }
+        let mn = (if axis == 0 { lo.x } else if axis == 1 { lo.y } else { lo.z }) - pad
+        let mx = (if axis == 0 { hi.x } else if axis == 1 { hi.y } else { hi.z }) + pad
+        if std.f32.abs(d) < 1.0e-8 {
+            if o < mn || o > mx { return false }
+        } else {
+            let inv = 1.0 / d
+            let t1 = (mn - o) * inv
+            let t2 = (mx - o) * inv
+            let near_a = std.f32.min(t1, t2)
+            let far_a = std.f32.max(t1, t2)
+            tmin = std.f32.max(tmin, near_a)
+            tmax = std.f32.min(tmax, far_a)
+            if tmax < tmin { return false }
+        }
+    }
+    true
+}
+
+fn lasso_ray_tri(origin: LVec3, dir: LVec3, a: LVec3, b: LVec3, c: LVec3) -> f32 {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if std.f32.abs(det) < 1.0e-8 { return -1.0 }
+    let inv = 1.0 / det
+    let s = origin.sub(a)
+    let u = s.dot(h) * inv
+    if u < 0.0 || u > 1.0 { return -1.0 }
+    let q = s.cross(e1)
+    let v = dir.dot(q) * inv
+    if v < 0.0 || u + v > 1.0 { return -1.0 }
+    let t = e2.dot(q) * inv
+    if t >= 0.0 { t } else { -1.0 }
+}
+
+@derive(Copy)
+struct LassoRayHit {
+    part_idx: u64
+    pos: LVec3
+    normal: LVec3
+    eye_dist: f32
+}
+
+fn lasso_cast_ray(cam: LassoCamera, parts: Vec<LassoPartGeom>, u: f32, v: f32) -> Option<LassoRayHit> {
+    let nx = u * 2.0 - 1.0
+    let ny = 1.0 - v * 2.0
+    let near_pt = cam.inv_vp.transform_point(lvec3(nx, ny, 0.0))
+    let far_pt = cam.inv_vp.transform_point(lvec3(nx, ny, 1.0))
+    let span = far_pt.sub(near_pt)
+    let max_t = span.length()
+    if !(max_t > 1.0e-6) { return .None }
+    let dir = span.scale(1.0 / max_t)
+    let best_t = max_t + 0.001
+    let best_part = NONE
+    let best_n = lvec3(0.0, 1.0, 0.0)
+    for i in 0..parts.len() {
+        let g = parts[i]
+        if !lasso_ray_aabb(near_pt, dir, g.lo, g.hi, best_t) { continue }
+        let tri_count = g.tris.len() / 3
+        for f in 0..tri_count {
+            let a = g.tris[f * 3]
+            let b = g.tris[f * 3 + 1]
+            let c = g.tris[f * 3 + 2]
+            let t = lasso_ray_tri(near_pt, dir, a, b, c)
+            if t >= 0.0 && t < best_t {
+                best_t = t
+                best_part = i
+                let n0 = b.sub(a).cross(c.sub(a)).normalize()
+                best_n = if n0.dot(dir) > 0.0 { n0.neg() } else { n0 }
+            }
+        }
+    }
+    if best_part == NONE { return .None }
+    let pos = near_pt.add(dir.scale(best_t))
+    let eye_dist = pos.sub(cam.eye).length()
+    .Some(LassoRayHit { part_idx: best_part, pos, normal: best_n, eye_dist })
+}
+
+fn lasso_point_in_poly(u: f32, v: f32, poly: Vec<LassoPt>) -> bool {
+    let n = poly.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let pi = poly[i]
+        let pj = poly[j]
+        if (pi.v > v) != (pj.v > v) {
+            let x_cross = (pj.u - pi.u) * (v - pi.v) / (pj.v - pi.v) + pi.u
+            if u < x_cross { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+fn lasso_effective_poly(pts: Vec<LassoPt>) -> Vec<LassoPt> {
+    if pts.len() == 0 { return [] }
+    let u0 = 1.0f32; let v0 = 1.0f32
+    let u1 = 0.0f32; let v1 = 0.0f32
+    for p in pts {
+        u0 = std.f32.min(u0, p.u); v0 = std.f32.min(v0, p.v)
+        u1 = std.f32.max(u1, p.u); v1 = std.f32.max(v1, p.v)
+    }
+    let du = u1 - u0
+    let dv = v1 - v0
+    if pts.len() >= 3 && std.f32.sqrt(du * du + dv * dv) >= 0.004 {
+        return pts.clone()
+    }
+    let cu = (u0 + u1) * 0.5
+    let cv = (v0 + v1) * 0.5
+    let r = 0.012f32
+    let a = std.num.clamp(cu - r, 0.0f32, 1.0f32)
+    let b = std.num.clamp(cu + r, 0.0f32, 1.0f32)
+    let c = std.num.clamp(cv - r, 0.0f32, 1.0f32)
+    let d = std.num.clamp(cv + r, 0.0f32, 1.0f32)
+    [
+        LassoPt { u: a, v: c },
+        LassoPt { u: b, v: c },
+        LassoPt { u: b, v: d },
+        LassoPt { u: a, v: d },
+    ]
+}
+
+fn lasso_fmt3(x: f32) -> str {
+    let clean = if std.f32.abs(x) < 0.0005 { 0.0f32 } else { x }
+    std.text.fmt_f64_fixed(clean.to_f64(), 3)
+}
+
+fn lasso_fmt1(x: f32) -> str {
+    std.text.fmt_f64_fixed(x.to_f64(), 1)
+}
+
+fn lasso_round3(x: f32) -> f32 {
+    let k = if x >= 0.0 { (x * 1000.0 + 0.5).floor() } else { (x * 1000.0 - 0.5).ceil() }
+    if k == 0.0 { 0.0 } else { k / 1000.0 }
+}
+
+fn lasso_round1(x: f32) -> f32 {
+    let k = (x * 10.0 + 0.5).floor()
+    k / 10.0
+}
+
+pub fn lasso_begin(mut l: LassoState, x: f32, y: f32, left: f32, top: f32, iw: f32, ih: f32) {
+    if iw <= 1.0 || ih <= 1.0 { return }
+    let u = std.num.clamp((x - left) / iw, 0.0f32, 1.0f32)
+    let v = std.num.clamp((y - top) / ih, 0.0f32, 1.0f32)
+    l.dragging = true
+    l.points.clear()
+    l.points.push(LassoPt { u, v })
+    l.last_x = x
+    l.last_y = y
+    l.min_step_px = 3.0
+}
+
+pub fn lasso_move(mut l: LassoState, x: f32, y: f32, left: f32, top: f32, iw: f32, ih: f32) -> bool {
+    if !l.dragging || iw <= 1.0 || ih <= 1.0 { return false }
+    let dx = x - l.last_x
+    let dy = y - l.last_y
+    if dx * dx + dy * dy < l.min_step_px * l.min_step_px { return false }
+    if l.points.len() >= MAX_LASSO_PTS {
+        let decimated: Vec<LassoPt> = []
+        for i in 0..l.points.len() {
+            if i == 0 || i % 2 == 1 || i + 1 == l.points.len() {
+                decimated.push(l.points[i])
+            }
+        }
+        while decimated.len() >= MAX_LASSO_PTS {
+            let _ = try decimated.pop()
+        }
+        l.points = move decimated
+        l.min_step_px = std.f32.min(24.0, l.min_step_px * 1.35)
+    }
+    let u = std.num.clamp((x - left) / iw, 0.0f32, 1.0f32)
+    let v = std.num.clamp((y - top) / ih, 0.0f32, 1.0f32)
+    l.points.push(LassoPt { u, v })
+    l.last_x = x
+    l.last_y = y
+    true
+}
+
+fn lasso_output_dir(s: Studio) -> str {
+    let dir = s.project.dir.trim()
+    if dir == "" { return "/tmp/baku-lasso/.baku" }
+    if dir == ".baku" || dir.ends_with("/.baku") { return dir.clone() }
+    "$dir/.baku"
+}
+
+fn lasso_put_px(mut pixels: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 || x.to_u64() >= w || y.to_u64() >= h { return }
+    let idx = (y.to_u64() * w + x.to_u64()) * 4
+    pixels[idx] = r
+    pixels[idx + 1] = g
+    pixels[idx + 2] = b
+    pixels[idx + 3] = 255
+}
+
+fn lasso_draw_line_px(mut pixels: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, radius: i64, r: u8, g: u8, b: u8) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let dy = -(if y1 >= y0 { y1 - y0 } else { y0 - y1 })
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let steps = 0u64
+    let max_steps = (w + h) * 4 + 16
+    while steps < max_steps {
+        for oy in -radius..radius + 1 {
+            for ox in -radius..radius + 1 {
+                if ox * ox + oy * oy <= radius * radius + 1 {
+                    lasso_put_px(mut pixels, w, h, cx + ox, cy + oy, r, g, b)
+                }
+            }
+        }
+        if cx == x1 && cy == y1 { break }
+        let e2 = 2 * err
+        if e2 >= dy { err += dy; cx += sx }
+        if e2 <= dx { err += dx; cy += sy }
+        steps += 1
+    }
+}
+
+fn lasso_project_px(vp: LMat4, p: LVec3, w: f32, h: f32) -> Option<(f32, f32, f32)> {
+    let m = vp.m
+    let clip_w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    if clip_w <= 0.00001 { return .None }
+    let c = vp.transform_point(p)
+    if !std.f32.is_finite(c.x) || !std.f32.is_finite(c.y) || !std.f32.is_finite(c.z) { return .None }
+    .Some(((c.x + 1.0) * 0.5 * w, (1.0 - c.y) * 0.5 * h, c.z))
+}
+
+fn lasso_render_plate(parts: Vec<LassoPartGeom>, cam: LassoCamera, shading_mode: u64, selected: str, w: u64, h: u64) -> Vec<u8> {
+    let bg_r: u8 = if shading_mode == 2 { 26 } else { 36 }
+    let bg_g: u8 = if shading_mode == 2 { 30 } else { 39 }
+    let bg_b: u8 = if shading_mode == 2 { 37 } else { 46 }
+    let pixels = Vec.filled(w * h * 4, 255u8)
+    for i in 0..w * h {
+        pixels[i * 4] = bg_r
+        pixels[i * 4 + 1] = bg_g
+        pixels[i * 4 + 2] = bg_b
+    }
+    let zbuf = Vec.filled(w * h, 1.0e30f32)
+    let light = lvec3(-0.55, 0.84, 0.60).normalize()
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    for p in parts {
+        let base = if p.name == selected {
+            lvec3(0.89, 0.62, 0.34)
+        } else if shading_mode == 1 {
+            p.color
+        } else {
+            lvec3(0.58, 0.60, 0.65)
+        }
+        let tri_count = p.tris.len() / 3
+        for f in 0..tri_count {
+            let va = p.tris[f * 3]
+            let vb = p.tris[f * 3 + 1]
+            let vc = p.tris[f * 3 + 2]
+            let .Some((ax, ay, az)) = lasso_project_px(cam.view_proj, va, fw, fh) else { continue }
+            let .Some((bx, by, bz)) = lasso_project_px(cam.view_proj, vb, fw, fh) else { continue }
+            let .Some((cx, cy, cz)) = lasso_project_px(cam.view_proj, vc, fw, fh) else { continue }
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            if std.f32.abs(area) < 0.01 { continue }
+            let n0 = vb.sub(va).cross(vc.sub(va)).normalize()
+            let view_dir = va.sub(cam.eye).normalize()
+            let n = if n0.dot(view_dir) > 0.0 { n0.neg() } else { n0 }
+            let ndotl = std.f32.max(0.0, n.dot(light))
+            let rim = std.f32.max(0.0, 1.0 - std.f32.abs(n.dot(view_dir)))
+            let lit = std.num.clamp(0.32 + 0.62 * ndotl + 0.12 * rim, 0.12f32, 1.0f32)
+            let cr = std.num.clamp(base.x * lit * 255.0 + 0.5, 0.0f32, 255.0f32).to_u8()
+            let cg = std.num.clamp(base.y * lit * 255.0 + 0.5, 0.0f32, 255.0f32).to_u8()
+            let cb = std.num.clamp(base.z * lit * 255.0 + 0.5, 0.0f32, 255.0f32).to_u8()
+            let x_min = std.num.max(0i64, std.f32.min(ax, std.f32.min(bx, cx)).floor().to_i64()).to_u64()
+            let x_max = std.num.min(w - 1, std.num.max(0i64, std.f32.max(ax, std.f32.max(bx, cx)).ceil().to_i64()).to_u64())
+            let y_min = std.num.max(0i64, std.f32.min(ay, std.f32.min(by, cy)).floor().to_i64()).to_u64()
+            let y_max = std.num.min(h - 1, std.num.max(0i64, std.f32.max(ay, std.f32.max(by, cy)).ceil().to_i64()).to_u64())
+            let inv_area = 1.0 / area
+            for py in y_min..y_max + 1 {
+                let fy = py.to_f32() + 0.5
+                for px in x_min..x_max + 1 {
+                    let fx = px.to_f32() + 0.5
+                    let w0 = ((cx - bx) * (fy - by) - (cy - by) * (fx - bx)) * inv_area
+                    let w1 = ((ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)) * inv_area
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= -0.0001 && w1 >= -0.0001 && w2 >= -0.0001 {
+                        let z = w0 * az + w1 * bz + w2 * cz
+                        let slot = py * w + px
+                        if z >= 0.0 && z < zbuf[slot] {
+                            zbuf[slot] = z
+                            pixels[slot * 4] = cr
+                            pixels[slot * 4 + 1] = cg
+                            pixels[slot * 4 + 2] = cb
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn lasso_write_crop_png(
+    s: Studio,
+    gpu: engine.Monitor,
+    parts: Vec<LassoPartGeom>,
+    cam: LassoCamera,
+    poly: Vec<LassoPt>,
+    crop_path: str,
+) -> bool needs { std.sys.Fs } {
+    let has_gpu_pixels = s.vp.pixel_w >= 16 && s.vp.pixel_h >= 16 && gpu.pixels.len() == s.vp.pixel_w * s.vp.pixel_h * 4
+    let plate_h = if has_gpu_pixels { s.vp.pixel_h } else { 320u64 }
+    let plate_w = if has_gpu_pixels {
+        s.vp.pixel_w
+    } else {
+        std.num.clamp((plate_h.to_f32() * cam.aspect + 0.5).to_u64(), 160u64, 640u64)
+    }
+    let plate = if has_gpu_pixels {
+        gpu.pixels.clone()
+    } else {
+        lasso_render_plate(parts, cam, s.vp.shading, s.object, plate_w, plate_h)
+    }
+    let u0 = 1.0f32; let v0 = 1.0f32
+    let u1 = 0.0f32; let v1 = 0.0f32
+    for pt in poly {
+        u0 = std.f32.min(u0, pt.u); v0 = std.f32.min(v0, pt.v)
+        u1 = std.f32.max(u1, pt.u); v1 = std.f32.max(v1, pt.v)
+    }
+    let fw = plate_w.to_f32()
+    let fh = plate_h.to_f32()
+    let raw_x0 = (u0 * fw).floor().to_i64()
+    let raw_y0 = (v0 * fh).floor().to_i64()
+    let raw_x1 = (u1 * fw).ceil().to_i64()
+    let raw_y1 = (v1 * fh).ceil().to_i64()
+    let span_x = std.num.max(16i64, raw_x1 - raw_x0)
+    let span_y = std.num.max(16i64, raw_y1 - raw_y0)
+    let pad_x = std.num.max(24i64, span_x / 3)
+    let pad_y = std.num.max(24i64, span_y / 3)
+    let x0 = std.num.clamp(raw_x0 - pad_x, 0i64, (plate_w - 1).to_i64()).to_u64()
+    let y0 = std.num.clamp(raw_y0 - pad_y, 0i64, (plate_h - 1).to_i64()).to_u64()
+    let x1 = std.num.clamp(raw_x1 + pad_x, (x0 + 1).to_i64(), plate_w.to_i64()).to_u64()
+    let y1 = std.num.clamp(raw_y1 + pad_y, (y0 + 1).to_i64(), plate_h.to_i64()).to_u64()
+    let cw = std.num.max(1u64, x1 - x0)
+    let ch = std.num.max(1u64, y1 - y0)
+    let crop = Vec.filled(cw * ch * 4, 255u8)
+    for cy in 0..ch {
+        let py = y0 + cy
+        let v = (py.to_f32() + 0.5) / fh
+        for cx in 0..cw {
+            let px = x0 + cx
+            let u = (px.to_f32() + 0.5) / fw
+            let src = (py * plate_w + px) * 4
+            let dst = (cy * cw + cx) * 4
+            let inside = lasso_point_in_poly(u, v, poly)
+            if inside {
+                crop[dst] = plate[src]
+                crop[dst + 1] = plate[src + 1]
+                crop[dst + 2] = plate[src + 2]
+            } else {
+                crop[dst] = ((plate[src].to_u32() * 175) / 255).to_u8()
+                crop[dst + 1] = ((plate[src + 1].to_u32() * 175) / 255).to_u8()
+                crop[dst + 2] = ((plate[src + 2].to_u32() * 180) / 255).to_u8()
+            }
+            crop[dst + 3] = 255
+        }
+    }
+    // Draw dark halo pass then crisp bright accent outline pass around the polygon.
+    let n = poly.len()
+    let sum_x = 0i64
+    let sum_y = 0i64
+    for pass in 0..2u64 {
+        for i in 0..n {
+            let a = poly[i]
+            let b = poly[(i + 1) % n]
+            let ax = std.num.clamp((a.u * fw).to_i64() - x0.to_i64(), 0i64, (cw - 1).to_i64())
+            let ay = std.num.clamp((a.v * fh).to_i64() - y0.to_i64(), 0i64, (ch - 1).to_i64())
+            let bx = std.num.clamp((b.u * fw).to_i64() - x0.to_i64(), 0i64, (cw - 1).to_i64())
+            let by = std.num.clamp((b.v * fh).to_i64() - y0.to_i64(), 0i64, (ch - 1).to_i64())
+            if pass == 0 {
+                sum_x += ax
+                sum_y += ay
+                lasso_draw_line_px(mut crop, cw, ch, ax, ay, bx, by, 2, 12, 14, 18)
+            } else {
+                lasso_draw_line_px(mut crop, cw, ch, ax, ay, bx, by, 1, LASSO_OUTLINE_R, LASSO_OUTLINE_G, LASSO_OUTLINE_B)
+            }
+        }
+    }
+    if n > 0 {
+        let rx = sum_x / n.to_i64()
+        let ry = sum_y / n.to_i64()
+        lasso_draw_line_px(mut crop, cw, ch, rx - 4, ry, rx + 4, ry, 0, LASSO_OUTLINE_R, LASSO_OUTLINE_G, LASSO_OUTLINE_B)
+        lasso_draw_line_px(mut crop, cw, ch, rx, ry - 4, rx, ry + 4, 0, LASSO_OUTLINE_R, LASSO_OUTLINE_G, LASSO_OUTLINE_B)
+    }
+    let img = image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move crop }
+    let .Ok(png_bytes) = try image.png_encode(img) else { return false }
+    (try std.sys.Fs.write(crop_path, png_bytes)).is_ok()
+}
+
+fn lasso_format_vec3(v: Vec<f32>) -> str {
+    if v.len() < 3 { return "[]" }
+    "[${lasso_fmt3(v[0])}, ${lasso_fmt3(v[1])}, ${lasso_fmt3(v[2])}]"
+}
+
+fn lasso_build_prompt(s: Studio, frame: i64) -> str {
+    let l = s.vp.lasso
+    let sess = first(s.live.session, "local")
+    let lines: Vec<str> = [
+        "[Baku 3D Lasso Selection]",
+        "session: $sess (frame $frame)",
+        "crop: ${l.crop_path}",
+        "json: ${l.json_path}",
+    ]
+    if l.hit {
+        let objs: Vec<str> = []
+        for item in l.hit_objects {
+            objs.push("${item.name} (${lasso_fmt1(item.coverage_pct)}%, ${item.hit_count} hits)")
+        }
+        lines.push("object: ${l.object}")
+        lines.push("center: ${lasso_format_vec3(l.center)}")
+        lines.push("nearest: ${lasso_format_vec3(l.nearest)}")
+        lines.push("normal: ${lasso_format_vec3(l.normal)}")
+        lines.push("bbox: min=${lasso_format_vec3(l.bbox_min)} max=${lasso_format_vec3(l.bbox_max)}")
+        lines.push("radius: ${lasso_fmt3(l.radius)}m")
+        lines.push("hit_objects: ${std.text.join(objs, ", ")}")
+    } else {
+        lines.push("hit: false (no surface hit)")
+        lines.push("camera_pos: ${lasso_format_vec3(l.cam_meta.camera_pos)}")
+        lines.push("forward: ${lasso_format_vec3(l.cam_meta.forward)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn lasso_build_artifact(s: Studio, poly: Vec<LassoPt>, frame: i64) -> LassoArtifact {
+    let l = s.vp.lasso
+    let poly_json: Vec<Vec<f32>> = []
+    for pt in poly {
+        poly_json.push([lasso_round3(pt.u), lasso_round3(pt.v)])
+    }
+    LassoArtifact {
+        version: 1
+        session: s.live.session.clone()
+        frame
+        polygon: poly_json
+        cam_meta: l.cam_meta.clone()
+        hit: l.hit
+        object: l.object.clone()
+        hit_objects: l.hit_objects.clone()
+        center: l.center.clone()
+        nearest: l.nearest.clone()
+        normal: l.normal.clone()
+        bbox: LassoBbox { min: l.bbox_min.clone(), max: l.bbox_max.clone() }
+        radius: l.radius
+        coverage_pct: l.coverage_pct
+        hit_count: l.hit_count
+        crop_path: l.crop_path.clone()
+        agent_prompt: l.prompt.clone()
+    }
+}
+
+pub fn finish_lasso(mut s: Studio, gpu: engine.Monitor) needs { std.sys.Fs } {
+    s.vp.lasso.dragging = false
+    let poly = lasso_effective_poly(s.vp.lasso.points)
+    if poly.len() < 3 { return }
+    s.vp.lasso.points = poly.clone()
+    let .Some(cam) = lasso_resolve_camera(s.vp) else { return }
+    let parts = lasso_build_scene(s.vp.packet, gpu)
+    let u0 = 1.0f32; let v0 = 1.0f32
+    let u1 = 0.0f32; let v1 = 0.0f32
+    let uc = 0.0f32; let vc = 0.0f32
+    for pt in poly {
+        u0 = std.f32.min(u0, pt.u); v0 = std.f32.min(v0, pt.v)
+        u1 = std.f32.max(u1, pt.u); v1 = std.f32.max(v1, pt.v)
+        uc += pt.u; vc += pt.v
+    }
+    uc /= poly.len().to_f32()
+    vc /= poly.len().to_f32()
+
+    let grid = 25u64
+    let sample_uvs: Vec<LassoPt> = []
+    for gy in 0..grid {
+        let fv = v0 + (v1 - v0) * (gy.to_f32() + 0.5) / grid.to_f32()
+        for gx in 0..grid {
+            let fu = u0 + (u1 - u0) * (gx.to_f32() + 0.5) / grid.to_f32()
+            if lasso_point_in_poly(fu, fv, poly) {
+                sample_uvs.push(LassoPt { u: fu, v: fv })
+            }
+        }
+    }
+    if lasso_point_in_poly(uc, vc, poly) {
+        sample_uvs.push(LassoPt { u: uc, v: vc })
+    }
+    if sample_uvs.len() == 0 {
+        sample_uvs.push(LassoPt { u: uc, v: vc })
+        for pt in poly { sample_uvs.push(pt) }
+    }
+
+    let total_samples = sample_uvs.len()
+    let hits: Vec<LassoRayHit> = []
+    let obj_names: Vec<str> = []
+    let obj_counts: Vec<u64> = []
+    let obj_nearest_d: Vec<f32> = []
+
+    for uv in sample_uvs {
+        if lasso_cast_ray(cam, parts, uv.u, uv.v) is .Some(hit) {
+            let name = parts[hit.part_idx].name.clone()
+            let bucket_idx = obj_names.len()
+            for k in 0..obj_names.len() {
+                if obj_names[k] == name { bucket_idx = k; break }
+            }
+            if bucket_idx == obj_names.len() {
+                obj_names.push(name)
+                obj_counts.push(0)
+                obj_nearest_d.push(1.0e30)
+            }
+            obj_counts[bucket_idx] = obj_counts[bucket_idx] + 1
+            obj_nearest_d[bucket_idx] = std.f32.min(obj_nearest_d[bucket_idx], hit.eye_dist)
+            hits.push(hit)
+        }
+    }
+
+    // Sort hit objects by hit_count descending, tie-broken by nearest depth.
+    let order: Vec<u64> = []
+    for i in 0..obj_names.len() { order.push(i) }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let a = order[i]
+            let b = order[j]
+            if obj_counts[b] > obj_counts[a] || (obj_counts[b] == obj_counts[a] && obj_nearest_d[b] < obj_nearest_d[a]) {
+                order[i] = b
+                order[j] = a
+            }
+        }
+    }
+
+    s.vp.lasso.cam_meta = cam.meta.clone()
+    s.vp.lasso.has_result = true
+    s.vp.lasso.hit_objects.clear()
+
+    if order.len() == 0 {
+        s.vp.lasso.hit = false
+        s.vp.lasso.object = ""
+        s.vp.lasso.center = []
+        s.vp.lasso.nearest = []
+        s.vp.lasso.normal = []
+        s.vp.lasso.bbox_min = []
+        s.vp.lasso.bbox_max = []
+        s.vp.lasso.radius = 0.0
+        s.vp.lasso.coverage_pct = 0.0
+        s.vp.lasso.hit_count = 0
+        s.vp.lasso.badge = "Lasso: no surface hit"
+    } else {
+        for idx in order {
+            let pct = lasso_round1(obj_counts[idx].to_f32() * 100.0 / total_samples.to_f32())
+            s.vp.lasso.hit_objects.push(LassoHitObject {
+                name: obj_names[idx].clone()
+                coverage_pct: pct
+                hit_count: obj_counts[idx]
+            })
+        }
+        let top_name = s.vp.lasso.hit_objects[0].name.clone()
+        let sum_pos = lvec3(0.0, 0.0, 0.0)
+        let sum_n = lvec3(0.0, 0.0, 0.0)
+        let bmin = lvec3(1.0e30, 1.0e30, 1.0e30)
+        let bmax = lvec3(-1.0e30, -1.0e30, -1.0e30)
+        let nearest_pos = lvec3(0.0, 0.0, 0.0)
+        let nearest_n = lvec3(0.0, 1.0, 0.0)
+        let nearest_d = 1.0e30f32
+        let top_hits: Vec<LVec3> = []
+
+        for h in hits {
+            if parts[h.part_idx].name != top_name { continue }
+            sum_pos = sum_pos.add(h.pos)
+            sum_n = sum_n.add(h.normal)
+            bmin.x = std.f32.min(bmin.x, h.pos.x)
+            bmin.y = std.f32.min(bmin.y, h.pos.y)
+            bmin.z = std.f32.min(bmin.z, h.pos.z)
+            bmax.x = std.f32.max(bmax.x, h.pos.x)
+            bmax.y = std.f32.max(bmax.y, h.pos.y)
+            bmax.z = std.f32.max(bmax.z, h.pos.z)
+            if h.eye_dist < nearest_d {
+                nearest_d = h.eye_dist
+                nearest_pos = h.pos
+                nearest_n = h.normal
+            }
+            top_hits.push(h.pos)
+        }
+        let cnt = std.num.max(1u64, top_hits.len()).to_f32()
+        let center = sum_pos.scale(1.0 / cnt)
+        let avg_n = if sum_n.length() > 0.0001 { sum_n.normalize() } else { nearest_n }
+        let radius = 0.0f32
+        for hp in top_hits {
+            radius = std.f32.max(radius, hp.sub(center).length())
+        }
+
+        s.vp.lasso.hit = true
+        s.vp.lasso.object = top_name.clone()
+        s.vp.lasso.center = [lasso_round3(center.x), lasso_round3(center.y), lasso_round3(center.z)]
+        s.vp.lasso.nearest = [lasso_round3(nearest_pos.x), lasso_round3(nearest_pos.y), lasso_round3(nearest_pos.z)]
+        s.vp.lasso.normal = [lasso_round3(avg_n.x), lasso_round3(avg_n.y), lasso_round3(avg_n.z)]
+        s.vp.lasso.bbox_min = [lasso_round3(bmin.x), lasso_round3(bmin.y), lasso_round3(bmin.z)]
+        s.vp.lasso.bbox_max = [lasso_round3(bmax.x), lasso_round3(bmax.y), lasso_round3(bmax.z)]
+        s.vp.lasso.radius = lasso_round3(radius)
+        s.vp.lasso.coverage_pct = s.vp.lasso.hit_objects[0].coverage_pct
+        s.vp.lasso.hit_count = s.vp.lasso.hit_objects[0].hit_count
+        s.vp.lasso.badge = "$top_name · [${lasso_fmt3(center.x)}, ${lasso_fmt3(center.y)}, ${lasso_fmt3(center.z)}] · r=${lasso_fmt3(radius)}m"
+        choose_object(mut s, top_name)
+    }
+
+    let out_dir = lasso_output_dir(s)
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    s.vp.lasso.crop_path = "$out_dir/lasso-crop.png"
+    s.vp.lasso.json_path = "$out_dir/lasso-latest.json"
+    let _ = lasso_write_crop_png(s, gpu, parts, cam, poly, s.vp.lasso.crop_path)
+
+    let frame = if live_view(s) { s.vp.packet.frame } else { s.frame.to_i64() }
+    s.vp.lasso.prompt = lasso_build_prompt(s, frame)
+    s.vp.lasso.clipboard = s.vp.lasso.prompt.clone()
+    let artifact = lasso_build_artifact(s, poly, frame)
+    let _ = try std.sys.Fs.write_atomic(s.vp.lasso.json_path, std.json.encode(artifact))
+    s.status = s.vp.lasso.badge.clone()
+    s.event = "viewport.lasso_select"
+}
+
+@derive(std.Json)
+struct DaemonCamPanel {
+    name: str
+    rect_px: Vec<u64>
+    projection: str
+    camera_pos: Vec<f32>
+    forward: Vec<f32>
+    right: Vec<f32>
+    up: Vec<f32>
+    fov_y_rad: f32
+    ortho_scale: f32
+    near: f32
+    far: f32
+}
+
+@derive(std.Json)
+struct DaemonLassoPayload {
+    image: str
+    polygon: Vec<Vec<f32>>
+    cam_meta: DaemonCamPanel
+    frame: i64
+}
+
+fn lasso_parse_f32_vec(j: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for item in values(j) {
+        if (try std.num.parse_f64(scalar(item, ""))) is .Ok(v) {
+            out.push(v.to_f32())
+        }
+    }
+    out
+}
+
+pub fn lasso_live_sync(mut s: Studio, sh: ui.Window) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if !s.vp.lasso.has_result { return }
+    let frame = if live_view(s) { s.vp.packet.frame } else { s.frame.to_i64() }
+    if s.allow_daemon_lasso && s.live.session != "" && machine_of(s.live.session) == "local" {
+        let poly_json: Vec<Vec<f32>> = []
+        for pt in s.vp.lasso.points {
+            poly_json.push([lasso_round3(pt.u), lasso_round3(pt.v)])
+        }
+        let cm = s.vp.lasso.cam_meta
+        let proj = if cm.projection == "ORTHO" || cm.projection == "ortho" { "ortho" } else { "perspective" }
+        let pw = std.num.max(1u64, s.vp.pixel_w)
+        let ph = std.num.max(1u64, s.vp.pixel_h)
+        let panel = DaemonCamPanel {
+            name: first(cm.camera_name, "Viewport")
+            rect_px: [0u64, 0u64, pw, ph]
+            projection: proj
+            camera_pos: cm.camera_pos.clone()
+            forward: cm.forward.clone()
+            right: cm.right.clone()
+            up: cm.up.clone()
+            fov_y_rad: cm.fov_y_rad
+            ortho_scale: cm.ortho_scale
+            near: cm.near
+            far: cm.far
+        }
+        let payload = DaemonLassoPayload {
+            image: s.vp.lasso.crop_path.clone()
+            polygon: poly_json
+            cam_meta: panel
+            frame
+        }
+        let cmd = std.sys.command("ba")
+        for arg in ["--no-start", "--session", session_of(s.live.session), "spatial.lasso", "--json", std.json.encode(payload)] {
+            std.sys.arg(mut cmd, arg)
+        }
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res is .Some(out) && out.status is .Code { code: 0 } {
+            let root = parse(out.stdout)
+            let ok_flag = field(root, "ok")
+            let rejected = ok_flag is .Bool { value: false }
+            if !rejected && !(root is .Null) {
+                let body = if field(root, "result") is .Object { .. } { field(root, "result") } else { root }
+                let center = lasso_parse_f32_vec(field(body, "center"))
+                if field(body, "hit") is .Bool { value: true } && center.len() == 3 {
+                    let hits_arr = values(field(body, "hit_objects"))
+                    let top_hit_name = if hits_arr.len() > 0 { get(hits_arr[0], "name") } else { "" }
+                    let top = first(top_hit_name, first(get(body, "object"), s.vp.lasso.object))
+                    s.vp.lasso.hit = true
+                    s.vp.lasso.object = top.clone()
+                    s.vp.lasso.center = center
+                    let near_v = lasso_parse_f32_vec(field(body, "nearest"))
+                    if near_v.len() == 3 { s.vp.lasso.nearest = near_v }
+                    let norm_v = lasso_parse_f32_vec(field(body, "normal"))
+                    if norm_v.len() == 3 { s.vp.lasso.normal = norm_v }
+                    let bobj = field(body, "bbox")
+                    let bmin = lasso_parse_f32_vec(field(bobj, "min"))
+                    let bmax = lasso_parse_f32_vec(field(bobj, "max"))
+                    if bmin.len() == 3 && bmax.len() == 3 {
+                        s.vp.lasso.bbox_min = bmin
+                        s.vp.lasso.bbox_max = bmax
+                    }
+                    if (try std.num.parse_f64(get(body, "radius"))) is .Ok(r) {
+                        s.vp.lasso.radius = lasso_round3(r.to_f32())
+                    }
+                    let c = s.vp.lasso.center
+                    s.vp.lasso.badge = "$top · [${lasso_fmt3(c[0])}, ${lasso_fmt3(c[1])}, ${lasso_fmt3(c[2])}] · r=${lasso_fmt3(s.vp.lasso.radius)}m"
+                    s.vp.lasso.prompt = lasso_build_prompt(s, frame)
+                    s.vp.lasso.clipboard = s.vp.lasso.prompt.clone()
+                    let artifact = lasso_build_artifact(s, s.vp.lasso.points, frame)
+                    let _ = try std.sys.Fs.write_atomic(s.vp.lasso.json_path, std.json.encode(artifact))
+                    choose_object(mut s, top)
+                    s.status = s.vp.lasso.badge.clone()
+                }
+            }
+        }
+    }
+    if s.allow_clipboard && s.vp.lasso.clipboard != "" {
+        let copied = false
+        if std.os.macos() {
+            let pb = std.sys.command("/usr/bin/pbcopy")
+            if (try std.sys.spawn_stdin(pb)) is .Ok(child) {
+                if (try child.write_all(s.vp.lasso.clipboard)).is_ok() {
+                    copied = (try child.close()).is_ok()
+                } else {
+                    child.abort()
+                }
+            }
+        }
+        if !copied {
+            let _ = sh.clipboard_write(s.vp.lasso.clipboard)
+        }
+    }
+}
+
+pub struct LassoCanvas {
+    pts: [f32; 256] = [0.0f32; 256]
+    count: u64 = 0
+    closed: bool = false
+    hit: bool = false
+}
+
+fn lasso_canvas_data(l: LassoState) -> LassoCanvas {
+    let data = LassoCanvas { closed: !l.dragging, hit: l.hit }
+    let n = std.num.min(MAX_LASSO_PTS, l.points.len())
+    data.count = n
+    for i in 0..n {
+        data.pts[i * 2] = l.points[i].u
+        data.pts[i * 2 + 1] = l.points[i].v
+    }
+    data
+}
+
+fn paint_lasso_fill(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    if d.count < 2 { return c }
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w <= 4.0 || h <= 4.0 { return c }
+    let cx = 0.0f32
+    let cy = 0.0f32
+    for i in 0..d.count {
+        cx += std.num.clamp(d.pts[i * 2] * w, 1.5f32, w - 1.5)
+        cy += std.num.clamp(d.pts[i * 2 + 1] * h, 1.5f32, h - 1.5)
+    }
+    cx /= d.count.to_f32()
+    cy /= d.count.to_f32()
+    let center = ui.canvas.Pt.new(cx, cy)
+    let fill_ink = if d.closed && !d.hit {
+        ui.Color.srgb(240, 180, 41, 0.10)
+    } else {
+        ui.Color.srgb(140, 184, 255, 0.14)
+    }
+    // Triangle fan from centroid capped at 120 triangles (CTX_TRIS = 128).
+    if d.count >= 3 {
+        let step = if d.count > 120 { 2u64 } else { 1u64 }
+        let i = 0u64
+        while i < d.count {
+            let j = if i + step < d.count { i + step } else { 0u64 }
+            let ax = std.num.clamp(d.pts[i * 2] * w, 1.5f32, w - 1.5)
+            let ay = std.num.clamp(d.pts[i * 2 + 1] * h, 1.5f32, h - 1.5)
+            let bx = std.num.clamp(d.pts[j * 2] * w, 1.5f32, w - 1.5)
+            let by = std.num.clamp(d.pts[j * 2 + 1] * h, 1.5f32, h - 1.5)
+            c.tri_solid(center, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), fill_ink, 0u32)
+            if j == 0 { break }
+            i += step
+        }
+    }
+    // Dark outer backing halo stroke (at most MAX_LASSO_PTS = 128 strokes <= 256).
+    let halo = ui.canvas.StrokeStyle { width: 3.4, ink: ui.Color.srgb(10, 12, 16, 0.80), caps: ui.CAP_ROUND }
+    let segs = if d.closed { d.count } else { d.count - 1 }
+    for i in 0..segs {
+        let j = (i + 1) % d.count
+        let a = ui.canvas.Pt.new(std.num.clamp(d.pts[i * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[i * 2 + 1] * h, 2.0f32, h - 2.0))
+        let b = ui.canvas.Pt.new(std.num.clamp(d.pts[j * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[j * 2 + 1] * h, 2.0f32, h - 2.0))
+        if a.dist(b) > 0.25 { c.line(a, b, halo) }
+    }
+    c
+}
+
+fn paint_lasso_stroke(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    if d.count < 2 { return c }
+    let w = c.bounds.w
+    let h = c.bounds.h
+    if w <= 4.0 || h <= 4.0 { return c }
+    let stroke_ink = if d.closed && !d.hit {
+        ui.Color.srgb(252, 190, 84, 0.94)
+    } else {
+        ui.Color.srgb(140, 200, 255, 0.96)
+    }
+    let core = ui.canvas.StrokeStyle { width: 1.8, ink: stroke_ink, caps: ui.CAP_ROUND }
+    let segs = if d.closed { d.count } else { d.count - 1 }
+    let cx = 0.0f32
+    let cy = 0.0f32
+    for i in 0..d.count {
+        cx += std.num.clamp(d.pts[i * 2] * w, 2.0f32, w - 2.0)
+        cy += std.num.clamp(d.pts[i * 2 + 1] * h, 2.0f32, h - 2.0)
+    }
+    cx /= d.count.to_f32()
+    cy /= d.count.to_f32()
+    for i in 0..segs {
+        let j = (i + 1) % d.count
+        let a = ui.canvas.Pt.new(std.num.clamp(d.pts[i * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[i * 2 + 1] * h, 2.0f32, h - 2.0))
+        let b = ui.canvas.Pt.new(std.num.clamp(d.pts[j * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[j * 2 + 1] * h, 2.0f32, h - 2.0))
+        if a.dist(b) > 0.25 { c.line(a, b, core) }
+    }
+    if !d.closed && d.count >= 3 {
+        let first_pt = ui.canvas.Pt.new(std.num.clamp(d.pts[0] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[1] * h, 2.0f32, h - 2.0))
+        let last_pt = ui.canvas.Pt.new(std.num.clamp(d.pts[(d.count - 1) * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[(d.count - 1) * 2 + 1] * h, 2.0f32, h - 2.0))
+        if last_pt.dist(first_pt) > 1.0 {
+            let chord = ui.canvas.StrokeStyle {
+                width: 1.4, ink: ui.Color.srgb(140, 200, 255, 0.58), dash_period: 7.0, dash_duty: 0.5, caps: ui.CAP_DASH
+            }
+            c.line(last_pt, first_pt, chord)
+        }
+        c.arc(first_pt, 3.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.6, ink: stroke_ink })
+    }
+    // Centroid reticle
+    let rx = std.num.clamp(cx, 6.0f32, w - 6.0)
+    let ry = std.num.clamp(cy, 6.0f32, h - 6.0)
+    let ret = ui.canvas.StrokeStyle { width: 1.4, ink: stroke_ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(rx - 4.5, ry), ui.canvas.Pt.new(rx + 4.5, ry), ret)
+    c.line(ui.canvas.Pt.new(rx, ry - 4.5), ui.canvas.Pt.new(rx, ry + 4.5), ret)
+    c
+}
+
+pub fn draw_lasso_overlay(s: Studio, mut v: ui.View<Msg>, frame: ui.Rect) {
+    let l = s.vp.lasso
+    if l.points.len() < 2 || (!l.dragging && !l.active) || frame.w <= 4.0 || frame.h <= 4.0 { return }
+    let data = lasso_canvas_data(l)
+    let layer = open_stack(mut v, "lasso-overlay", .Fill, .Fill)
+    v.decorative()
+    apply_pad(mut v, ui.Insets { left: frame.x, top: frame.y, right: 0.0, bottom: 0.0 })
+    let size = ui.Size { w: frame.w, h: frame.h }
+    put_canvas(mut v, "lasso-fill", size, data, paint_lasso_fill)
+    v.decorative()
+    put_canvas(mut v, "lasso-stroke", size, data, paint_lasso_stroke)
+    v.decorative()
+    v.end(move layer)
+}

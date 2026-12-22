@@ -21,7 +21,7 @@ pub fn monitor_value(s: Studio) -> str {
 
 // Preserve the native accessibility routing key. The host unpacks these three
 // strings into AXIdentifier, AXTitle/Label and AXValue (see scripts/haunt.diff).
-pub fn ax(mut v: ui.slab.View<Msg>, id: str, label: str, value: str) {
+pub fn ax(mut v: ui.View<Msg>, id: str, label: str, value: str) {
     v.describe(0, "baku.${id.replace("\t", " ")}\t${label.replace("\t", " ")}\t${value.replace("\t", " ")}")
 }
 

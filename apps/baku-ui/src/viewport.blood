@@ -12,6 +12,7 @@ pub struct SceneView {
     menu: bool = false, read_only: bool = false, ext: Extensions = Extensions {}
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
+    lasso: LassoState = LassoState {}
 }
 
 fn live_view(s: Studio) -> bool { s.scene && s.vp.session != "" && s.vp.session == s.live.session }
@@ -69,6 +70,28 @@ fn look_through(mut s: Studio, name: str) {
 fn scene_action(mut s: Studio, action: str) {
     if action == "findings" { s.vp.expanded = !s.vp.expanded; return }
     if action == "dismiss" { s.vp.menu = false; return }
+    if action == "lasso" {
+        s.vp.menu = false
+        s.vp.held = false
+        s.vp.lasso.active = !s.vp.lasso.active
+        s.vp.lasso.dragging = false
+        if !s.vp.lasso.active { s.vp.lasso.points.clear() }
+        s.event = "viewport.lasso"
+        return
+    }
+    if action == "lasso_cancel" {
+        if s.vp.lasso.dragging {
+            s.vp.lasso.dragging = false
+            s.vp.lasso.points.clear()
+            s.status = "Lasso cancelled"
+        } else {
+            s.vp.lasso.active = false
+            s.vp.lasso.points.clear()
+            s.status = ""
+        }
+        s.event = "viewport.lasso_cancel"
+        return
+    }
     if action == "picker" {
         if s.vp.packet.cameras.len() > 1 { s.vp.menu = !s.vp.menu; return }
     }
@@ -97,7 +120,7 @@ fn scene_action(mut s: Studio, action: str) {
 }
 
 // The HUD shares the viewport's bounds, but owns only its actual controls.
-fn over_hud(w: ui.slab.Window<Msg>, x: f32, y: f32) -> bool {
+fn over_hud(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
     for n in w.a11y.curr.nodes {
         if !(n.role is .Button) { continue }
         let .Some(ix) = w.slab.v.decl.find(n.id) else { continue }
@@ -132,19 +155,44 @@ fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
     ui.Rect.new(((w-iw)*0.5).floor(),((h-ih)*0.5).floor(),iw,ih)
 }
 
-fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
+fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.Scene<Msg>, input: ui.Input, mods: u32, width: f32, height: f32) -> bool needs { std.sys.Fs } {
     if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.version == 0 { return false }
     if scene_drag(mut s,input,width-SIDE-s.kit.hair,height) { return true }
-    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,false)
+    let preview = s.vp.cycles && !s.vp.preview.image.is_none()
+    let picture = if preview { s.vp.preview } else { s.vp.surface }
+    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,picture.aspect,preview)
     let iw = area.w
     let ih = area.h
     let left = area.x
     let top = HEADER+s.kit.hair+area.y
+    if s.vp.lasso.dragging {
+        match input {
+            .Move { x,y } => return lasso_move(mut s.vp.lasso, x, y, left, top, iw, ih)
+            .Up { x,y } => {
+                let _ = lasso_move(mut s.vp.lasso, x, y, left, top, iw, ih)
+                finish_lasso(mut s, gpu)
+                return true
+            }
+            .Cancel => {
+                s.vp.lasso.dragging = false
+                s.vp.lasso.points.clear()
+                return true
+            }
+            _ => ()
+        }
+    }
     match input {
         .Down { x,y } => {
             if s.vp.menu && !over_hud(window,x,y) { s.vp.menu = false; return true }
             if y >= height-14.0-SCENE_DECK { return false }
-            s.vp.held = !over_hud(window,x,y) && x >= left && x < left+iw && y >= top && y < top+ih
+            let in_view = !over_hud(window,x,y) && x >= left && x < left+iw && y >= top && y < top+ih
+            if s.vp.lasso.active && (mods & 2u32) == 0 {
+                if !in_view { return false }
+                s.vp.held = false
+                lasso_begin(mut s.vp.lasso, x, y, left, top, iw, ih)
+                return true
+            }
+            s.vp.held = in_view
             s.vp.pan = (mods & 2u32) != 0
             s.vp.moved = false
             s.vp.x = x; s.vp.y = y
@@ -192,27 +240,27 @@ fn lens_label(cam: engine.SceneCamera) -> str {
     "${std.text.fmt_f64_fixed(cam.lens.to_f64(),0)} mm"
 }
 
-fn camera_menu(s: Studio, mut v: ui.slab.View<Msg>) {
+fn camera_menu(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let n = s.vp.packet.cameras.len()
     let height = 10.0 + std.num.min(14u64,n+1).to_f32()*30.0
     v.spacer("drop",.Fill,.Fixed(6.0))
-    let row = v.row("picker",.Fill,.Fixed(height),0.0)
+    let row = open_row(mut v, "picker",.Fill,.Fixed(height),0.0)
     v.spacer("push",.Fill,.Fill)
-    let panel = v.col("panel",.Fixed(244.0),.Fill,0.0)
-    v.style(ui.slab.Style { fill_color:.Some(rgb(BASE)),radius:R_MD,border_color:.Some(rgb(mix(BASE,WHITE,0.18))),
-        border_w:s.kit.hair,pad:ui.slab.Insets.all(5.0) })
-    let scroll = v.scroll("cameras",.Fill,.Fill,0.0)
+    let panel = open_col(mut v, "panel",.Fixed(244.0),.Fill,0.0)
+    apply_style(mut v, ui.Style { bg:.Some(rgb(BASE)),radius:R_MD,border:.Some(rgb(mix(BASE,WHITE,0.18))),
+        border_w:s.kit.hair,pad:ui.Insets.all(5.0) })
+    let scroll = open_scroll(mut v, "cameras",.Fill,.Fill,0.0)
     let current = s.vp.rig.current(s.vp.packet)
     for i in 0..n+1 {
         let name = if i == 0 { "" } else { s.vp.packet.cameras[i-1].name.clone() }
         let selected = if i == 0 { !s.vp.rig.gate } else { s.vp.rig.gate && current.name == name }
         let lens = if i == 0 { "" } else { lens_label(s.vp.packet.cameras[i-1]) }
         let title = if i == 0 { "Free Orbit" } else { "$name · $lens" }
-        let box = v.stack("camera$i",.Fill,.Fixed(30.0))
+        let box = open_stack(mut v, "camera$i",.Fill,.Fixed(30.0))
         hit(mut v,s.kit,"viewport.camera.$i",title,"selected=$selected",selected,BASE,R_SM,.CameraView { name:name.clone() })
-        let line = v.aligned("line",.Fill,.Fill,6.0,.Center)
+        let line = open_aligned(mut v, "line",.Fill,.Fill,6.0,.Center)
         v.decorative()
-        v.pad(ui.slab.Insets.xy(8.0,0.0))
+        apply_pad(mut v, ui.Insets.xy(8.0,0.0))
         label_at(mut v,"check",if selected { "✓" } else { "" },14.0,18.0,12.0,MEDIUM,TEXT,.Center)
         word(mut v,"name",if i == 0 { "Free Orbit" } else { header_name(name,18) },12.0,MEDIUM,TEXT)
         v.spacer("gap",.Fill,.Fill)
@@ -222,22 +270,24 @@ fn camera_menu(s: Studio, mut v: ui.slab.View<Msg>) {
     }
     v.end(move scroll)
     v.end(move panel)
-    v.spacer("render",.Fixed(111.0),.Fill)
+    v.spacer("render",.Fixed(if width < 680.0 { 97.0 } else { 111.0 }),.Fill)
     v.end(move row)
 }
 
-fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
+fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     let k = s.kit
     let preview = s.vp.cycles && !s.vp.preview.image.is_none()
     let picture = if preview { s.vp.preview } else { s.vp.surface }
     let frame = canvas_rect(width,height,picture.aspect,preview)
-    let stack = v.stack("canvas",.Fill,.Fill)
+    let compact = width < 680.0
+    let btn_h: f32 = if compact { 26.0 } else { 28.0 }
+    let stack = open_stack(mut v, "canvas",.Fill,.Fill)
     paint(mut v,DEEP,0.0)
     ax(mut v,"viewport.3d","3D scene","3d session=${s.live.session} connection=${connection(s)} mode=${shading(s.vp)} selected=${s.object} objects=${s.vp.packet.objects.len()} revision=${s.vp.version} pixels=${s.vp.pixel_w}x${s.vp.pixel_h} pose=${std.json.encode(scene_pose(s.vp))} findings=${std.json.encode(s.findings)}")
-    let image = v.col("monitor",.Fill,.Fill,0.0)
+    let image = open_col(mut v, "monitor",.Fill,.Fill,0.0)
     if !picture.image.is_none() {
-        v.pad(ui.slab.Insets { left:frame.x,top:frame.y,right:0.0,bottom:0.0 })
-        v.image("picture",ui.slab.Size { w:frame.w,h:frame.h },picture.image)
+        apply_pad(mut v, ui.Insets { left:frame.x,top:frame.y,right:0.0,bottom:0.0 })
+        v.image("picture",ui.Size { w:frame.w,h:frame.h },picture.image)
         v.decorative()
     } else {
         v.spacer("above",.Fill,.Fill)
@@ -245,34 +295,49 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
         v.spacer("below",.Fill,.Fill)
     }
     v.end(move image)
+    draw_lasso_overlay(s, mut v, frame)
 
-    let hud = v.col("hud",.Fill,.Fill,0.0)
-    v.style(ui.slab.Style { overlay:true,pad:ui.slab.Insets.all(14.0) })
-    let row = v.aligned("tools",.Fill,.Fixed(30.0),7.0,.Center)
+    let hud = open_col(mut v, "hud",.Fill,.Fill,0.0)
+    apply_style(mut v, ui.Style { overlay:true,pad:ui.Insets.all(14.0) })
+    let row = open_aligned(mut v, "tools",.Fill,.Fixed(30.0),if compact { 5.0 } else { 7.0 },.Center)
     let values: Vec<str> = []
     for i in 0..4u64 { values.push("selected=${!s.vp.cycles && s.vp.shading == i}") }
-    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],if s.vp.cycles { NONE } else { s.vp.shading },if width < 620.0 { 244.0 } else { 292.0 },BASE,switch_shade)
+    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],if s.vp.cycles { NONE } else { s.vp.shading },if compact { 220.0 } else { 292.0 },BASE,switch_shade)
     v.spacer("space",.Fill,.Fill)
+    button(mut v,k,Btn { key:"viewport.lasso",label:"Lasso",value:"selected=${s.vp.lasso.active} shortcut=L",
+        selected:s.vp.lasso.active,symbol:"lasso",round:true,glass:true,height:btn_h },.View { action:"lasso" })
     let multiple = s.vp.packet.cameras.len() > 1
     let current = s.vp.rig.current(s.vp.packet)
     let full = if s.vp.cycles { s.vp.packet.camera.clone() }
         else if multiple && !s.vp.rig.gate { "Camera" }
         else if s.vp.packet.cameras.len() == 1 { s.vp.packet.cameras[0].name.clone() }
         else { first(current.name,"Camera") }
-    let name = header_name(full,if width < 620.0 { 9u64 } else { 20u64 })
+    let name = header_name(full,if compact { 7u64 } else if width < 760.0 { 12u64 } else { 20u64 })
     button(mut v,k,Btn { key:"viewport.gate", label:full.clone(), shown:if multiple { "$name  ▾" } else { name.clone() },
         symbol:"video", selected:s.vp.rig.gate || s.vp.menu, value:"gate=${s.vp.rig.gate} expanded=${s.vp.menu} cameras=${s.vp.packet.cameras.len()}",
-        round:true,glass:true },.View { action:"picker" })
+        round:true,glass:true,height:btn_h },.View { action:"picker" })
     button(mut v,k,Btn { key:"viewport.cycles",label:"Render",value:"selected=${s.vp.cycles} camera=${s.vp.packet.camera}",
-        selected:s.vp.cycles,symbol:"sparkles",round:true,glass:true,width:104.0 },.View { action:"cycles" })
+        selected:s.vp.cycles,symbol:"sparkles",round:true,glass:true,width:if compact { 92.0 } else { 104.0 },height:btn_h },.View { action:"cycles" })
     v.end(move row)
-    if s.vp.menu { camera_menu(s,mut v) }
+    if s.vp.menu { camera_menu(s,mut v,width) }
     v.spacer("clear",.Fill,.Fill)
-    if (s.vp.cycles && !preview) || s.status != "" {
-        let note = v.aligned("notice",.Hug,.Fixed(26.0),0.0,.Center)
-        v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.slab.Insets.xy(12.0,0.0) })
+    let show_lasso_badge = !(s.vp.cycles && !preview) && s.vp.lasso.has_result && s.vp.lasso.badge != "" &&
+        (s.status == "" || s.status == s.vp.lasso.badge)
+    if show_lasso_badge {
+        let badge = open_aligned(mut v, "lasso-badge",.Hug,.Fixed(26.0),7.0,.Center)
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.96)),corners:.Capsule,
+            border_w:k.hair,border:.Some(rgb(mix(BASE,WHITE,0.16))),pad:ui.Insets.xy(11.0,0.0) })
+        ax(mut v,"viewport.lasso_badge","Lasso selection",s.vp.lasso.badge)
+        block(mut v,"dot",.Fixed(6.0),.Fixed(6.0),if s.vp.lasso.hit { Role.Accent.signal() } else { Role.Warn.signal() },3.0)
+        word(mut v,"message",short(s.vp.lasso.badge,if width < 620.0 { 48u64 } else { 68u64 }),11.5,MONO,TEXT)
+        v.end(move badge)
+        v.spacer("badge-gap",.Fill,.Fixed(6.0))
+    } else if (s.vp.cycles && !preview) || s.status != "" {
+        let note = open_aligned(mut v, "notice",.Hug,.Fixed(26.0),0.0,.Center)
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
         word(mut v,"message",if s.vp.cycles && !preview { "Rendering preview…" } else { short(s.status,42) },11.5,MEDIUM,TEXT)
         v.end(move note)
+        v.spacer("notice-gap",.Fill,.Fixed(6.0))
     }
     scene_deck(s,mut v,width)
     v.end(move hud)
@@ -312,7 +377,7 @@ const SCENE_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 2 }
 
 // take_frame waits for Dawn's producer queue. Metal retains the surface on
 // success, including for in-flight draws. Always drop our owned reference.
-fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell, w: u64, h: u64) -> bool
+fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.Window, w: u64, h: u64) -> bool
     needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
     let flagged = accused(s)
     if !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,flagged,w,h) { return false }
@@ -320,7 +385,7 @@ fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell, w: 
     sh.upload_external(SCENE_SLOT,gpu.pixels.view_of(),w,h,.Rgba8)
 }
 
-fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
+fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
     needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
     let .Some(frame) = gpu.take_frame() else { return false }
     let bound = sh.bind_external(SCENE_SLOT,.Surface,frame.raw,false)
@@ -330,9 +395,8 @@ fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
 
 // Capture a local playback pose without seeking the shared session. Wait
 // for the matching tracks before binding a single completed surface.
-fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell, frame: i64) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.Stdio,
-        engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, frame: i64) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
     connect(mut s,mut link)
     defer link.close()
     if !live_view(s) { return false }
@@ -342,7 +406,7 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
         if link.state.revision == 0 {
             let _ = watch_scene(mut s,mut link,mut gpu)
             if s.vp.offline { return false }
-            if link.state.revision == 0 { std.sys.Sleep.sleep(200000); continue }
+            if link.state.revision == 0 { sleep_ns(200000); continue }
             if frame < s.vp.time.start || frame > s.vp.time.end { return false }
             s.vp.time.seek(frame)
         }
@@ -360,12 +424,12 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
             if link.trace { std.sys.Stdio.eprintln("Captured frame=$frame skins=${link.pack.skins.len()} shared=${gpu.shared} pixels=${w}x$h") }
             return true
         }
-        std.sys.Sleep.sleep(200000)
+        sleep_ns(200000)
     }
     false
 }
 
-fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
+fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }
     let changed = watch_scene(mut s,mut link,mut gpu)

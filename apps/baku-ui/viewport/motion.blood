@@ -2,17 +2,20 @@ namespace engine
 
 // Keep shared vertices and true indices for the shaded pass. The expanded
 // corner stream is reserved for original-edge wire drawing and picking.
-copy struct IndexedBody {
+@derive(Copy)
+struct IndexedBody {
     vertex: engine.gpu.Buffer, index: engine.gpu.Buffer
     vertices: u64, count: u32
 }
 
-copy struct MotionPass {
+@derive(Copy)
+struct MotionPass {
     pipe: engine.gpu.Pipeline = engine.gpu.Pipeline { raw:0 }
     bind: engine.gpu.BindGroup = engine.gpu.BindGroup { raw:0 }
 }
 
-copy struct DeformBody {
+@derive(Copy)
+struct DeformBody {
     slot: u64, vertex: engine.gpu.Buffer, inverse_bind: Mat4, bone_count: u64
 }
 

@@ -3,8 +3,8 @@ namespace opencode_client
 test "SSE survives single-byte network reads, UTF-8, comments and unrelated sessions" {
     let e = Events { session_id:"ses_one" }
     let body = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: beat\n\nid: 42\nretry: 350\ndata: {\"type\":\"session.text.delta\",\ndata: \"data\":{\"sessionID\":\"ses_one\",\"delta\":\"café ☃\"}}\n\ndata: {\"type\":\"session.idle\",\"data\":{\"sessionID\":\"ses_two\"}}\n\n"
-    let b = body.to_bytes()
-    for i in 0..b.len() { assert (try e.feed(b.view_of()[i..i+1])).is_ok() }
+    let b: [u8] = body
+    for i in 0..b.len { assert (try e.feed(b[i..i+1])).is_ok() }
     assert e.ready && e.pending.len() == 2
     assert e.pending[1].kind == .Delta && e.pending[1].text == "café ☃"
     assert e.last_id == "42" && e.backoff_ms(2) == 1400 && e.backoff_ms(20) == 8000
@@ -36,7 +36,7 @@ test "Discovery, HTTP methods, Basic and bearer, chunked SSE and typed failures"
         loop (cur: Stream = stream) {
             let (next,state) = cur.poll(mut events)
             if state is .Closed | .Failed { .. } || events.ended || std.sys.Clock.now() > end { next.close(); break }
-            if state is .Pending { std.sys.Sleep.sleep(2000000) }
+            if state is .Pending { std.time.sleep(std.time.nanos(2000000)) }
             continue(next)
         }
         assert events.last_id == "stream-1"
@@ -45,7 +45,7 @@ test "Discovery, HTTP methods, Basic and bearer, chunked SSE and typed failures"
         loop (cur: Stream = resumed) {
             let (next,state) = cur.poll(mut events)
             if state is .Closed | .Failed { .. } || events.ended || std.sys.Clock.now() > end { next.close(); break }
-            if state is .Pending { std.sys.Sleep.sleep(2000000) }
+            if state is .Pending { std.time.sleep(std.time.nanos(2000000)) }
             continue(next)
         }
         assert events.last_id == "stream-2"
@@ -83,7 +83,7 @@ test "Real service discovery, queued prompt and streamed response" {
             events.pending.clear()
             if state is .Failed { error } { dbg("stream $error") }
             if done || state is .Closed | .Failed { .. } || std.sys.Clock.now() > end { next.close(); break }
-            if state is .Pending { std.sys.Sleep.sleep(4000000) }
+            if state is .Pending { std.time.sleep(std.time.nanos(4000000)) }
             continue(next)
         }
         assert sent && done && text.contains("NATIVE_OK")

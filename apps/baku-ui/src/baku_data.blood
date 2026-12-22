@@ -289,7 +289,7 @@ pub fn load(dir: str) -> Project needs { std.sys.Fs } {
     let sources_by_id = field(sources, "shots")
     for key in keys_of(sources_by_id) {
         let shot = field(sources_by_id, key)
-        exported.add(get(shot, "shot"), field(shot, "pick"))
+        exported.push(get(shot, "shot"), field(shot, "pick"))
     }
     let mapping = exported.finish()
     let clips = if open_take { field(sources, "clips") } else { field(edit, "clips") }

@@ -36,7 +36,7 @@ pub fn discover_at(path: str) -> ServerConfig needs { std.sys.Fs } fails { Error
     config
 }
 
-pub fn discover() -> ServerConfig needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn discover() -> ServerConfig needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let state = std.os.env("XDG_STATE_HOME") ?? "${std.os.env("HOME") ?? "."}/.local/state"
     discover_at("$state/opencode/service.json")?
 }
@@ -45,9 +45,9 @@ fn authorization(c: ServerConfig) -> str {
     if c.bearer_token != "" { return "Authorization: Bearer ${c.bearer_token}\r\n" }
     if c.password == "" { return "" }
     let user = if c.username == "" { "opencode" } else { c.username.clone() }
-    let bytes = "$user:${c.password}".to_bytes()
+    let raw = "$user:${c.password}"
     let encoded = "Authorization: Basic "
-    std.enc.push_base64(mut encoded,bytes.view_of(),bytes.len(),.Standard)
+    std.enc.push_base64(mut encoded,raw,raw.len,.Standard)
     encoded.push("\r\n")
     encoded
 }
@@ -82,7 +82,7 @@ fn route(id: str) -> str fails { Error } {
 }
 
 fn request(c: Client, path: str, post: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let headers = authorization(c.config)
     if post != "" { headers.push("Content-Type: application/json\r\n") }
@@ -92,7 +92,9 @@ fn request(c: Client, path: str, post: str) -> std.json.Value
         timeout_ms:c.config.timeout_ms, max_redirects:0, allow_http:true, allow_private_ips:true
     }
     let trust = roots(c.config)?
-    let reply = try { http.fetch(req,trust)? } catch {
+    let pool = http.Pool.new(0, 0)
+    defer pool.close()
+    let reply = try { pool.send(req,trust)? } catch {
         http.FetchError.Timeout {} => fail Error.Timeout
         http.FetchError.Network { .. } | http.FetchError.NoAddress { .. } => fail Error.Unreachable
         _ => fail Error.ProtocolError
@@ -104,13 +106,13 @@ fn request(c: Client, path: str, post: str) -> std.json.Value
 }
 
 pub fn Client.health(c: Client) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     request(c,"/api/info","")?
 }
 
 pub fn Client.list_sessions(c: Client, directory: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let dir = if directory == "" { c.config.directory.clone() } else { directory.clone() }
     let filter = if dir == "" { "" } else { "&directory=${component(dir)}" }
@@ -118,45 +120,45 @@ pub fn Client.list_sessions(c: Client, directory: str) -> std.json.Value
 }
 
 pub fn Client.get_session(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     request(c,route(id)?,"")?
 }
 
 pub fn Client.create_session(c: Client, title: str, directory: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let body = std.json.object()
-    if title != "" { body.add("title",.Str { value:title.clone() }) }
+    if title != "" { body.push("title",.Str { value:title.clone() }) }
     let dir = if directory == "" { c.config.directory.clone() } else { directory.clone() }
     if dir != "" {
         let location = std.json.object()
-        location.add("directory",.Str { value:dir })
-        body.add("location",location.finish())
+        location.push("directory",.Str { value:dir })
+        body.push("location",location.finish())
     }
     request(c,"/api/session",std.json.encode(body.finish()))?
 }
 
 pub fn Client.list_messages(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     request(c,"$path/message?limit=50&order=desc","")?
 }
 
 pub fn Client.send_message(c: Client, id: str, text: str, context_parts: Vec<str>) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     let body = std.json.object()
     let content = text.clone()
     for part in context_parts { content.push("\n\n$part") }
-    body.add("text",.Str { value:content })
+    body.push("text",.Str { value:content })
     request(c,"$path/prompt",std.json.encode(body.finish()))?
 }
 
 pub fn Client.abort_session(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     request(c,"$path/interrupt","{}")?

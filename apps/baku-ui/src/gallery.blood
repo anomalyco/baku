@@ -4,10 +4,10 @@ namespace baku
 
 fn pick_none(i: u64) -> Msg { Msg.Tab { i } }
 
-fn swatch(mut v: ui.slab.View<Msg>, k: Kit, key: str, color: u32, name: str) {
-    let c = v.col(key, .Fixed(120.0), .Fixed(64.0), 0.0)
-    v.style(ui.slab.Style { fill_color: .Some(rgb(color)), radius: R_MD, border_w: k.hair, border_color: .Some(rgb(edge(color))) })
-    v.pad(ui.slab.Insets.all(8.0))
+fn swatch(mut v: ui.View<Msg>, k: Kit, key: str, color: u32, name: str) {
+    let c = open_col(mut v, key, .Fixed(120.0), .Fixed(64.0), 0.0)
+    apply_style(mut v, ui.Style { bg: .Some(rgb(color)), radius: R_MD, border_w: k.hair, border: .Some(rgb(edge(color))) })
+    apply_pad(mut v, ui.Insets.all(8.0))
     label(mut v, "name", name, 0.0, 16.0, 11.0, MEDIUM, MUTED)
     v.end(move c)
 }
@@ -30,13 +30,13 @@ fn demo_paint(d: Demo, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     c
 }
 
-pub fn gallery(s: Studio, mut v: ui.slab.View<Msg>) {
+pub fn gallery(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
-    let root = v.col("gallery", .Fill, .Fill, 18.0)
+    let root = open_col(mut v, "gallery", .Fill, .Fill, 18.0)
     paint(mut v, BASE, 0.0)
-    v.pad(ui.slab.Insets.all(28.0))
+    apply_pad(mut v, ui.Insets.all(28.0))
     label(mut v, "title", "Rune kit on Blood", 0.0, 28.0, 22.0, BOLD, TEXT)
-    let ladder = v.row("ladder", .Fill, .Fixed(64.0), 10.0)
+    let ladder = open_row(mut v, "ladder", .Fill, .Fixed(64.0), 10.0)
     swatch(mut v, k, "deep", DEEP, "DEEP 080808")
     swatch(mut v, k, "page", PAGE, "PAGE 121212")
     swatch(mut v, k, "base", BASE, "BASE 161616")
@@ -45,7 +45,7 @@ pub fn gallery(s: Studio, mut v: ui.slab.View<Msg>) {
     swatch(mut v, k, "l2", L2, "L2 2e2e2e")
     swatch(mut v, k, "l3", L3, "L3 3a3a3a")
     v.end(move ladder)
-    let buttons = v.aligned("buttons", .Fill, .Fixed(32.0), 10.0, .Center)
+    let buttons = open_aligned(mut v, "buttons", .Fill, .Fixed(32.0), 10.0, .Center)
     button(mut v, k, Btn { key: "g.primary", label: "Build", symbol: "hammer" , tone: Tone.Primary }, .Build)
     button(mut v, k, Btn { key: "g.neutral", label: "Flag Retake", symbol: "flag.fill" }, .Flag)
     button(mut v, k, Btn { key: "g.ghost", label: "Lint", symbol: "checkmark.circle", tone: Tone.Ghost }, .Lint)
@@ -58,7 +58,7 @@ pub fn gallery(s: Studio, mut v: ui.slab.View<Msg>) {
     button(mut v, k, Btn { key: "g.play", label: "Play", icon_only: true, symbol: "play.fill", tone: Tone.Primary, round: true, width: 32.0, height: 32.0 }, .Play)
     button(mut v, k, Btn { key: "g.step", label: "Step", icon_only: true, symbol: "forward.frame.fill", tone: Tone.Ghost, round: true, width: 32.0, height: 32.0 }, .Forward)
     v.end(move buttons)
-    let controls = v.aligned("controls", .Fill, .Fixed(34.0), 14.0, .Center)
+    let controls = open_aligned(mut v, "controls", .Fill, .Fixed(34.0), 14.0, .Center)
     segments(mut v, k, "g.seg", ["Shot", "Audio", "Retakes", "Farm"], ["a", "b", "c", "d"], ["Shot", "Audio", "Retakes", "Farm"], s.tab, 320.0, BASE, pick_none)
     chip(mut v, k, "c1", "r27", Role.Muted, BASE)
     chip(mut v, k, "c2", "S13", Role.Neutral, BASE)
@@ -70,32 +70,32 @@ pub fn gallery(s: Studio, mut v: ui.slab.View<Msg>) {
     pill(mut v, k, "p5", "r27", Role.Muted, false, BASE)
     pill(mut v, k, "p6", "p3", Role.Neutral, false, BASE)
     v.end(move controls)
-    let cards = v.row("cards", .Fill, .Fixed(150.0), 14.0)
-    let a = v.col("a", .Fixed(320.0), .Fill, 2.0)
+    let cards = open_row(mut v, "cards", .Fill, .Fixed(150.0), 14.0)
+    let a = open_col(mut v, "a", .Fixed(320.0), .Fill, 2.0)
     card(mut v, k)
-    v.pad(ui.slab.Insets.all(12.0))
+    apply_pad(mut v, ui.Insets.all(12.0))
     micro(mut v, "h", "SHOT")
     fact(mut v, "f1", "Timeline", "1572 – 1643  ·  72 f")
     fact(mut v, "f2", "Source frame", "29")
     fact(mut v, "f3", "Camera", "Cam  ·  30 mm")
     v.end(move a)
-    let b = v.col("b", .Fixed(320.0), .Fill, 8.0)
+    let b = open_col(mut v, "b", .Fixed(320.0), .Fill, 8.0)
     card(mut v, k)
-    v.pad(ui.slab.Insets.all(12.0))
+    apply_pad(mut v, ui.Insets.all(12.0))
     micro(mut v, "h", "FIELD AND CALLOUT")
     note_field(mut v, k, "note", "baku.retake.note\tDescribe the retake…", s.note, CARD, note_change)
     callout(mut v, k, "call", Role.Danger, "3 lint findings at source frame 29", "Choose a finding to select the object at fault.")
     v.end(move b)
-    let c = v.col("c", .Fixed(480.0), .Fill, 8.0)
+    let c = open_col(mut v, "c", .Fixed(480.0), .Fill, 8.0)
     card(mut v, k)
-    v.pad(ui.slab.Insets.all(12.0))
+    apply_pad(mut v, ui.Insets.all(12.0))
     micro(mut v, "h", "SF SYMBOLS, THEN THEIR LINE DRAWINGS")
-    let icons = v.aligned("icons", .Fill, .Fixed(24.0), 6.0, .Center)
+    let icons = open_aligned(mut v, "icons", .Fill, .Fixed(24.0), 6.0, .Center)
     for name in ["play.fill", "pause.fill", "backward.end.fill", "backward.frame.fill", "forward.frame.fill", "forward.end.fill", "flag.fill", "checkmark", "xmark", "exclamationmark.triangle", "plus", "minus", "cube", "video", "sun.max", "waveform", "stop.fill", "hammer", "doc.on.doc"] {
         icon(mut v, k, name, name, 16.0, 13.0, MUTED)
     }
     v.end(move icons)
-    let icons2 = v.aligned("icons2", .Fill, .Fixed(24.0), 6.0, .Center)
+    let icons2 = open_aligned(mut v, "icons2", .Fill, .Fixed(24.0), 6.0, .Center)
     let plain = Kit { symbols: false, ..k }
     for name in ["play.fill", "pause.fill", "backward.end.fill", "backward.frame.fill", "forward.frame.fill", "forward.end.fill", "flag.fill", "checkmark", "xmark", "exclamationmark.triangle", "plus", "minus", "cube", "video", "sun.max", "waveform", "stop.fill", "hammer", "doc.on.doc"] {
         icon(mut v, plain, name, name, 16.0, 13.0, MUTED)
@@ -103,6 +103,6 @@ pub fn gallery(s: Studio, mut v: ui.slab.View<Msg>) {
     v.end(move icons2)
     v.end(move c)
     v.end(move cards)
-    v.canvas("demo", ui.slab.Size { w: 700.0, h: 48.0 }, Demo { ink: rgb(FAINT), hue: rgb(ACCENT) }, demo_paint)
+    put_canvas(mut v, "demo", ui.Size { w: 700.0, h: 48.0 }, Demo { ink: rgb(FAINT), hue: rgb(ACCENT) }, demo_paint)
     v.end(move root)
 }

@@ -29,12 +29,12 @@ test "open take signed handles, rational clock and ordered plates" {
 }
 
 test "Hex context keeps selection, exact time, active samples and pins; atomic snapshot and two JSONL events" {
-    provide { std.sys.SystemFs, std.sys.SystemTime } {
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
         let s = sample()
         s.scene = true
         s.object = "Roof"
         s.event = "scrub"
-        let path = "target/test-${std.sys.Time.now().ns}"
+        let path = "target/test-${std.sys.Clock.wall().ns}"
         assert (try publish(path, context(s, 1))).is_ok()
         s.note.set("Review \"clouds\"")
         s.flags.push(pin(s))
@@ -71,16 +71,16 @@ test "take.pick is revision checked and quotes ids; job cancel is session scoped
     }
 }
 
-fn text_of(t: ui.slab.SemTree, at: u32, len: u32) -> str {
+fn text_of(t: ui.engine.SemTree, at: u32, len: u32) -> str {
     let bytes = t.bytes.view_of()
     std.text.from_utf8_slice(bytes[at.to_u64()..(at + len).to_u64()]) ?? ""
 }
 
-fn fields(w: ui.slab.Window<Msg>, n: ui.slab.Sem) -> Vec<str> {
+fn fields(w: ui.Scene<Msg>, n: ui.engine.Sem) -> Vec<str> {
     text_of(w.a11y.curr, n.value_at, n.value_len).split("\t")
 }
 
-fn verify_ax(w: ui.slab.Window<Msg>, id: str, label: str, value: str) -> bool {
+fn verify_ax(w: ui.Scene<Msg>, id: str, label: str, value: str) -> bool {
     for n in w.a11y.curr.nodes {
         let parts = fields(w, n)
         if parts.len() == 3 && parts[0] == id {
@@ -93,9 +93,9 @@ fn verify_ax(w: ui.slab.Window<Msg>, id: str, label: str, value: str) -> bool {
 test "Haunt AX identifiers, labels, values, and real control bounds" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         let val = "frame=142/240 tc=00:05.92 shot=S09b take=p3 blend=shots/s09b/scene.blend rev=7 active_stems=[\"voice\",\"music\",\"rain\"] retake_flags=[]"
         assert verify_ax(w, "baku.monitor", "Program monitor", val)
         assert verify_ax(w, "baku.playhead", "Scrub playhead", val)
@@ -107,9 +107,9 @@ test "Haunt AX identifiers, labels, values, and real control bounds" {
     }
 }
 
-fn audit(w: ui.slab.Window<Msg>) -> u64 {
-    let fb = ui.FrameBuffers.new()
-    ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+fn audit(w: ui.Scene<Msg>) -> u64 {
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
     let items: Vec<ui.AuditItem> = []
     for n in w.a11y.curr.nodes {
         let parts = fields(w, n)
@@ -124,11 +124,11 @@ fn audit(w: ui.slab.Window<Msg>) -> u64 {
     let warnings: Vec<ui.AuditWarning> = []
     let advances: Vec<f32> = []
     for run in fb.runs {
-        let font = ui.slab.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
-        let ink = ui.slab.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
+        let font = ui.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
+        let ink = ui.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
         advances.push(ink.w)
     }
-    ui.audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig {
+    ui_audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig {
         viewport: ui.Rect.new(0.0, 0.0, 1440.0, 900.0), check_all_text_runs: true
     }, mut warnings)
     for warning in warnings { dbg(warning.kind.slug()); dbg(warning.ref_id.clone()); dbg(warning.rect.x); dbg(warning.rect.y); dbg(warning.rect.w); dbg(warning.limit_rect.w) }
@@ -143,15 +143,15 @@ test "FakeShell encoded Edit, Scene, audio, retakes and farm have zero audit_fra
         for i in 0..5 {
             s.tab = i % 4
             s.scene = i == 4
-            let sh = ui.slab.FakeShell {}
-            let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+            let _ = w.step(s, mut sh, ui.OutlineText {})
             assert sh.presented > 0 && audit(w) == 0
         }
     }
 }
 
-fn centre(w: ui.slab.Window<Msg>, id: str) -> ui.Rect {
+fn centre(w: ui.Scene<Msg>, id: str) -> ui.Rect {
     for n in w.a11y.curr.nodes {
         let parts = fields(w, n)
         if parts.len() == 3 && parts[0] == id {
@@ -166,16 +166,16 @@ fn centre(w: ui.slab.Window<Msg>, id: str) -> ui.Rect {
 test "Tape replays transport, pointer retake and zoom, preserving frame context" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         let flag = centre(w, "baku.action.flag_retake")
         assert flag.w >= 28.0 && flag.h >= 24.0
-        let tape = ui.slab.Tape { steps: [
+        let tape = ui.Tape { steps: [
             .Tick { now_ns: 1 }, .Key { key: .Right }, .Key { key: .Char { ch: 61 } },
             .Down { x: flag.x, y: flag.y }, .Up { x: flag.x, y: flag.y }
         ] }
-        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+        let _ = tape.run(mut w, mut s, mut sh, ui.OutlineText {})
         assert s.frame == 143 && s.span == 120 && s.tab == 2
         assert s.flags.len() == 1 && s.flags[0].take == "p3"
         scrub(mut s, GUTTER, 1440.0)
@@ -186,9 +186,9 @@ test "Tape replays transport, pointer retake and zoom, preserving frame context"
 test "Haunt activation routes real clip, stem, worker and retake controls through the displayed tree" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let text = ui.slab.OutlineText {}
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let text = ui.OutlineText {}
         w.prefer(.Instant)
         for id in ["baku.timeline.stem.music", "baku.timeline.clip.S01", "baku.action.flag_retake", "baku.lane.m5", "baku.farm.worker.home"] {
             let _ = w.step(s, mut sh, text)
@@ -231,9 +231,9 @@ test "review copy: dense timeline and overlapping audio cues audit cleanly" {
         if s.project.total >= 1808 { s.left = 1280; s.span = 528 }
         seek(mut s, 1600)
         s.flags.push(pin(s))
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert audit(w) == 0
     }
 }
@@ -248,8 +248,8 @@ test "ba export maps shot keys to active picks and exact plate provenance" {
 }
 
 test "farm progress and job cancellation never cross sessions" {
-    provide { std.sys.SystemFs, std.sys.SystemTime } {
-        let path = "target/farm-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
+        let path = "target/farm-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all("$path/sessions")).is_ok()
         assert (try std.sys.Fs.write_atomic("$path/status.json", "{\"snapshot\":{\"jobs\":[{\"job\":\"job-3\",\"session\":\"edit\",\"stage\":\"render\",\"verified\":12,\"total\":99}]}}")).is_ok()
         let ours = live(path, "$path/status.json", "edit")
@@ -302,30 +302,30 @@ test "Cancel Job asks once in place: the first press arms, only a second inside 
         s.live.job = "job-7"
         s.live.session = "artist"
         s.now = 1000
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
         assert s.event == "" && s.armed == 1000 + ARMED_NS
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         // Armed, the same control with the same identity asks its question; Haunt still finds it.
         assert verify_ax(w, "baku.action.cancel", "Cancel Job", "job-7")
         // Anything else relaxes it, and so does the deadline.
-        let _ = ui.slab.App.on(mut s, Msg.Forward)
+        app_on(mut s, Msg.Forward)
         assert s.armed == 0
         s.event = ""
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
         s.now = s.armed + 1
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
         assert s.event == "" && s.armed == s.now + ARMED_NS
-        let _ = ui.slab.App.on(mut s, Msg.Disarm)
+        app_on(mut s, Msg.Disarm)
         assert s.armed == 0 && s.event == ""
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
-        let _ = ui.slab.App.on(mut s, Msg.Confirm { deadline: s.armed })
+        app_on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Confirm { deadline: s.armed })
         assert s.event == "cancel" && s.armed == 0
         // With nothing to cancel there is nothing to arm: the press reports that at once.
         s.live.job = ""
         s.event = ""
-        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        app_on(mut s, Msg.Cancel)
         assert s.event == "" && s.armed == 0 && s.status == "No active job"
     }
 }
@@ -351,7 +351,7 @@ test "zoom keeps the playhead's place on screen; panning never moves the playhea
         assert s.left == 0 && s.frame == 1100 && s.stem == stem
         pan(mut s, 9000)
         assert s.left == 3900 && s.frame == 1100
-        let _ = ui.slab.App.on(mut s, Msg.Fit)
+        app_on(mut s, Msg.Fit)
         assert s.left == 0 && s.span == 4000
     }
 }
@@ -384,7 +384,7 @@ test "the revision diff is two committed timelines compared, down to the shot an
         assert last_reviewed(s.project, "target/none") == 6
         s.reviewed = 6
         s.diff = d
-        let _ = ui.slab.App.on(mut s, Msg.Reviewed)
+        app_on(mut s, Msg.Reviewed)
         assert s.reviewed == 7 && !s.diff.any() && s.event == "reviewed"
     }
 }
@@ -395,17 +395,17 @@ test "A/B shows the rival take's frame without picking it, and leaves with the s
         let c = s.project.clips[1]
         assert rival(c) == "p2" && rival(s.project.clips[0]) == ""
         assert take_path(s.project, 142, "p2") == "testdata/film/shots/s09b/p2-25.png" && take_path(s.project, 142, "p1") == ""
-        let _ = ui.slab.App.on(mut s, Msg.Compare)
+        app_on(mut s, Msg.Compare)
         assert s.ab && s.event == "compare" && s.pending == "" && s.project.clips[1].take == "p3"
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert verify_ax(w, "baku.compare.B", "B  p2", "take=p2 picked=false")
         // The context still names the picked take: a look is not a pick.
         assert get(parse(context(s, 1)), "take_id") == "p3"
         seek(mut s, 0)
         assert !s.ab
-        let _ = ui.slab.App.on(mut s, Msg.Compare)
+        app_on(mut s, Msg.Compare)
         assert !s.ab
     }
 }
@@ -422,9 +422,9 @@ test "a pinned note says when the cut moved on under it" {
         assert standing(s, s.flags[2]).text == ""
         assert standing(s, s.flags[3]).role == Role.Danger
         s.tab = 2
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert sh.presented > 0 && audit(w) == 0
     }
 }
@@ -433,15 +433,15 @@ test "while a note is typed the keys are its own; solo, mute and fold are looks 
     provide { std.sys.SystemFs } {
         let s = sample()
         s.typing = true
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let tape = ui.slab.Tape { steps: [.Tick { now_ns: 1 }, .Key { key: .Space }, .Key { key: .Right }, .Key { key: .Char { ch: 61 } }] }
-        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let tape = ui.Tape { steps: [.Tick { now_ns: 1 }, .Key { key: .Space }, .Key { key: .Right }, .Key { key: .Char { ch: 61 } }] }
+        let _ = tape.run(mut w, mut s, mut sh, ui.OutlineText {})
         assert !s.playing && s.frame == 142 && s.span == 240
         s.typing = false
         s.event = ""
         for id in ["baku.track.sfx.solo", "baku.track.music.mute", "baku.track.dialogue.fold"] {
-            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            let _ = w.step(s, mut sh, ui.OutlineText {})
             let found = ui.Id.none()
             for n in w.a11y.curr.nodes {
                 let parts = fields(w, n)
@@ -451,7 +451,7 @@ test "while a note is typed the keys are its own; solo, mute and fold are looks 
             w.input(mut s, .Activate { id: found })
         }
         assert s.solo == 4 && s.muted == 2 && s.folded == 1 && s.event == ""
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert audit(w) == 0 && verify_ax(w, "baku.track.sfx.solo", "Solo sfx", "on")
         // A folded lane keeps its place but gives up its cues; the others keep theirs.
         assert !verify_ax(w, "baku.timeline.stem.voice", "voice  FX  -2.5 dB", "id=voice role=dialogue gain_db=-2.5 duck= fx=gate in=120.0 out=168.0")
@@ -465,14 +465,14 @@ test "a lint finding selects the object at fault, and the scene outliner carries
         s.scene = true
         lint_report(mut s, parse("{\"findings\":[{\"severity\":\"error\",\"kind\":\"clipping\",\"objects\":[\"Roof\",\"Cloud\"],\"frame\":25,\"intersecting_tris\":12}]}"))
         assert s.details[0] == "source f25  ·  12 tris" && worst(s) == Role.Danger
-        let _ = ui.slab.App.on(mut s, Msg.Finding { i: 0 })
+        app_on(mut s, Msg.Finding { i: 0 })
         assert s.finding == 0 && s.object == "Roof" && s.event == "select_finding"
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert verify_ax(w, "baku.scene.object.Roof", "Roof", "selected=true") && verify_ax(w, "baku.lint.finding.0", "error  ·  clipping  ·  Roof / Cloud", "selected=true")
         assert audit(w) == 0
-        let _ = ui.slab.App.on(mut s, Msg.Finding { i: 0 })
+        app_on(mut s, Msg.Finding { i: 0 })
         assert s.finding == NONE
     }
 }
@@ -495,8 +495,8 @@ fn wav(bits: u64, format: u64, samples: [i64]) -> Vec<u8> {
 }
 
 test "a cue's waveform is its WAV's own peaks at any word length, and nothing at all when unreadable" {
-    provide { std.sys.SystemFs, std.sys.SystemTime } {
-        let dir = "target/wav-${std.sys.Time.now().ns}"
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
+        let dir = "target/wav-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         // 1920 frames: silence, then a full-scale burst, then a quiet negative tail.
         let pcm: Vec<i64> = []
@@ -518,9 +518,9 @@ test "a cue's waveform is its WAV's own peaks at any word length, and nothing at
         assert warm(mut s, 1) && s.project.stems[0].peaks.len() == PEAKS
         while warm(mut s, 8) {}
         assert s.project.stems[1].peaked && s.project.stems[1].peaks.len() == 0 && !warm(mut s, 8)
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert audit(w) == 0
         assert (try std.sys.Fs.remove_tree(dir)).is_ok()
     }
@@ -541,9 +541,9 @@ test "the agent's state is a word and a colour, and a job without a heartbeat is
         s.wall_ms = 1000000 + 240000
         assert pulse(s).text == "Stalled  4 m" && pulse(s).role == Role.Warn && !pulse(s).live
         s.tab = 3
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         assert audit(w) == 0 && verify_ax(w, "baku.action.cancel", "Cancel Job", "job-7")
     }
 }
@@ -552,15 +552,15 @@ test "an idle console draws nothing; the kit page and narrow windows audit clean
     provide { std.sys.SystemFs } {
         let s = sample()
         s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
         let shown = sh.presented
-        let again = w.step(s, mut sh, ui.slab.OutlineText {})
+        let again = w.step(s, mut sh, ui.OutlineText {})
         assert again is .Idle && sh.presented == shown && !w.wants_frame()
         s.gallery = true
-        let g = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
-        let _ = g.step(s, mut sh, ui.slab.OutlineText {})
+        let g = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = g.step(s, mut sh, ui.OutlineText {})
         assert sh.presented > shown
     }
 }
@@ -570,19 +570,19 @@ test "the whole film with every envelope read fits the window's reservation on e
         let dir = if std.sys.Fs.exists("target/review/project.json") ?? false { "target/review" } else { "testdata/film" }
         let s = Studio { project: load(dir), live: live("testdata/film", "testdata/film/farm/status.json", "") }
         s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
-        let _ = ui.slab.App.on(mut s, Msg.Fit)
+        app_on(mut s, Msg.Fit)
         seek(mut s, s.project.total / 2)
         while warm(mut s, 16) {}
         for i in 0..60u64 { s.flags.push(pin(s)) }
         s.diff = review(s.project, std.num.max(3u64, s.project.revision) - 2)
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
         for i in 0..10u64 {
             s.tab = i % 4
             s.scene = i >= 8
             s.span = if i % 2 == 0 { s.project.total } else { std.num.min(s.project.total, 96u64) }
             s.left = std.num.min(s.project.total - s.span, s.frame)
-            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            let _ = w.step(s, mut sh, ui.OutlineText {})
             assert w.slab.v.decl.len() < node_budget(s.project) && audit(w) == 0
         }
     }
@@ -627,28 +627,28 @@ test "every ink reads on every ground it is set on: words 4.5:1, marks 3:1" {
 test "Compare controls preview a chosen take, flip, swap, and return to the program pick" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let sh = ui.slab.FakeShell {}
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
         w.prefer(.Instant)
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert s.compare.mode is .Single && !s.ab
         assert press(mut w,mut s,"baku.compare.open")
         assert s.compare.mode is .Pair && side_b(s).take == "p2" && side_b(s).frame == 142
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.compare.take.p1")
         assert side_b(s).take == "p1" && s.pending == "" && s.project.clips[1].take == "p3"
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.compare.swap") && s.compare.swapped
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert centre(w,"baku.monitor.B").x < centre(w,"baku.monitor.A").x
         assert press(mut w,mut s,"baku.compare.flip")
         assert s.ab && !paired(s) && side_b(s).take == "p1"
-        let _ = ui.slab.App.on(mut s,Msg.Compare)
+        app_on(mut s, Msg.Compare)
         assert !s.ab && side_b(s).take == "p1"
-        let _ = ui.slab.App.on(mut s,Msg.Compare)
+        app_on(mut s, Msg.Compare)
         assert s.ab && side_b(s).take == "p1"
-        let tape = ui.slab.Tape { steps:[.Key { key:.Char { ch:50 } },.Key { key:.Right }] }
-        let _ = tape.run(mut w,mut s,mut sh,ui.slab.OutlineText {})
+        let tape = ui.Tape { steps:[.Key { key:.Char { ch:50 } },.Key { key:.Right }] }
+        let _ = tape.run(mut w,mut s,mut sh,ui.OutlineText {})
         assert !s.ab && paired(s) && side_b(s).frame == 143 && s.frame == 143
         assert press(mut w,mut s,"baku.compare.single")
         assert !paired(s) && !s.ab && s.compare.take == "" && !s.compare.swapped
@@ -658,23 +658,450 @@ test "Compare controls preview a chosen take, flip, swap, and return to the prog
 test "Compare holds either program or rival through a cut and releases to the neighboring shot" {
     provide { std.sys.SystemFs } {
         let s = sample()
-        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        app_on(mut s, Msg.PinB)
         seek(mut s,8)
         assert side_b(s).frame == 142 && side_b(s).take == "p3" && !can_pick_b(s,side_b(s))
-        let _ = ui.slab.App.on(mut s,Msg.PickB)
+        app_on(mut s, Msg.PickB)
         assert s.pending == "" && s.event != "take_pick"
-        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        app_on(mut s, Msg.PinB)
         assert side_b(s).frame == 128 && side_b(s).take == "p3"
         seek(mut s,142)
-        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        app_on(mut s, Msg.PinB)
         seek(mut s,37)
         assert side_b(s).frame == 142 && side_b(s).take == "p2"
         assert target_path(s.project,side_b(s)) == "testdata/film/shots/s09b/p2-25.png"
-        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        app_on(mut s, Msg.PinB)
         s.project.clips[1].takes = ["p3"]
         s.project.clips[1].reels = [""]
         s.project.clips[0].end = 28
         seek(mut s,191)
         assert side_b(s).frame == 27 && side_b(s).take == "a2"
+    }
+}
+
+fn audit_viewport(w: ui.Scene<Msg>, vw: f32, vh: f32) -> u64 {
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    let items: Vec<ui.AuditItem> = []
+    for n in w.a11y.curr.nodes {
+        let parts = fields(w, n)
+        if !(n.role is .Button) && !(n.role is .TextField) { continue }
+        let .Some(i) = w.slab.v.decl.find(n.id) else { return 100 }
+        let idx = i.to_u64()
+        let r = w.slab.shown.presented[idx]
+        if r.w <= 0.0 || r.h <= 0.0 || r.w != n.bounds.w || r.h != n.bounds.h { return 101 }
+        let name = if n.role is .TextField { text_of(w.a11y.curr, n.label_at, n.label_len) } else { parts[0].clone() }
+        if !name.starts_with("baku.") { return 102 }
+        let clip = w.slab.shown.clip[idx]
+        let rect = if ui.engine.is_no_clip(clip) { r } else { ui.engine.clip_to(clip, r) }
+        if rect.w > 0.0 && rect.h > 0.0 {
+            items.push(ui.AuditItem { ref_id: name, rect, selected: true, layer: if w.slab.shown.style[idx].overlay { 1u8 } else { 0u8 } })
+        }
+    }
+    let warnings: Vec<ui.AuditWarning> = []
+    let advances: Vec<f32> = []
+    for run in fb.runs {
+        let font = ui.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
+        let ink = ui.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
+        advances.push(ink.w)
+    }
+    ui_audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig {
+        viewport: ui.Rect.new(0.0, 0.0, vw, vh), check_all_text_runs: true
+    }, mut warnings)
+    for warning in warnings {
+        dbg(warning.kind.slug()); dbg(warning.ref_id.clone()); dbg(warning.rect.x); dbg(warning.rect.y); dbg(warning.rect.w); dbg(warning.limit_rect.w)
+    }
+    warnings.len()
+}
+
+fn lasso_quad_blob(half: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(4)
+    b.push_u32_le(2)
+    let verts: [f32; 12] = [
+        -half, -half, 0.0,
+         half, -half, 0.0,
+         half,  half, 0.0,
+        -half,  half, 0.0,
+    ]
+    for f in verts { b.push_u32_le(std.f32.to_bits(f)) }
+    for _i in 0..4u64 {
+        b.push_u32_le(std.f32.to_bits(0.0))
+        b.push_u32_le(std.f32.to_bits(0.0))
+        b.push_u32_le(std.f32.to_bits(1.0))
+    }
+    for idx in [0u32, 1, 2, 0, 2, 3] { b.push_u32_le(idx) }
+    b.push_byte(7)
+    b.push_byte(7)
+    let out: Vec<u8> = []
+    for byte in b.view_of() { out.push(byte) }
+    out
+}
+
+test "3D viewport Lasso toggles via L key, toolbar pill and Escape, passing audit_frame at all window widths" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.live.session = "studio"
+        s.vp = SceneView { session: "studio", version: 1 }
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 2 }), aspect: 1.5 }
+        s.vp.packet.camera = "ShotCamera_Wide"
+        s.vp.packet.cameras = [
+            engine.SceneCamera { name: "ShotCamera_Wide", lens: 28.0, aspect: 1.5, pose: [0.0, 1.5, 6.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.7, 0.05, 200.0] },
+            engine.SceneCamera { name: "CloseUp_HeroHead", lens: 85.0, aspect: 1.5, pose: [0.0, 1.6, 2.5, 0.0, 1.6, 0.0, 0.0, 1.0, 0.0, 0.35, 0.05, 100.0] },
+        ]
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert !s.vp.lasso.active
+        assert verify_ax(w, "baku.viewport.lasso", "Lasso", "selected=false shortcut=L")
+
+        // Plain unmodified L toggles Lasso ON.
+        w.input(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods {} })
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert s.vp.lasso.active && s.desk.panel == 0
+        assert verify_ax(w, "baku.viewport.lasso", "Lasso", "selected=true shortcut=L")
+
+        // While typing is true, plain L belongs to the field and does not toggle Lasso.
+        s.typing = true
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        w.input(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods {} })
+        assert s.vp.lasso.active
+        s.typing = false
+
+        // Cmd+L opens Director drawer without toggling Lasso off; Escape closes the drawer first.
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        w.input(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods { cmd: true } })
+        assert s.desk.panel == DIRECTOR && s.vp.lasso.active
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        w.input(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert s.desk.panel == 0 && s.vp.lasso.active
+
+        // Pressing baku.viewport.lasso (same path as --press baku.viewport.lasso) toggles OFF then ON.
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert press(mut w, mut s, "baku.viewport.lasso") && !s.vp.lasso.active
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert press(mut w, mut s, "baku.viewport.lasso") && s.vp.lasso.active
+
+        // Escape mid-drag cancels the stroke first, and a second Escape exits Lasso mode.
+        s.vp.lasso.dragging = true
+        s.vp.lasso.points = [LassoPt { u: 0.3, v: 0.3 }, LassoPt { u: 0.6, v: 0.4 }, LassoPt { u: 0.5, v: 0.7 }]
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        w.input(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !s.vp.lasso.dragging && s.vp.lasso.active && s.vp.lasso.points.len() == 0
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        w.input(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !s.vp.lasso.active
+
+        // Audit every tested desktop width with active lasso loop, badge and symbols on/off.
+        s.vp.lasso.active = true
+        s.vp.lasso.has_result = true
+        s.vp.lasso.hit = true
+        s.vp.lasso.badge = "Head · [0.012, -0.145, 1.620] · r=0.024m"
+        s.status = s.vp.lasso.badge.clone()
+        for k in 0..48u64 {
+            let ang = k.to_f32() * 6.2831853 / 48.0
+            s.vp.lasso.points.push(LassoPt { u: 0.5 + 0.12 * std.f32.cos(ang), v: 0.48 + 0.14 * std.f32.sin(ang) })
+        }
+        for sym in [false, true] {
+            s.kit.symbols = sym
+            for vw in [900.0f32, 1024.0, 1180.0, 1440.0, 1920.0, 2560.0] {
+                for vh in [680.0f32, 800.0, 900.0] {
+                    w.input(mut s, .Resize { width: vw, height: vh })
+                    w.invalidate()
+                    let _ = w.step(s, mut sh, ui.OutlineText {})
+                    assert w.slab.v.decl.len() < node_budget(s.project)
+                    assert audit_viewport(w, vw, vh) == 0
+                    assert check_frame(w, s, true) == ""
+                }
+            }
+        }
+    }
+}
+
+test "3D viewport freehand lasso drag raycasts exact 3D mesh coordinates, updates HUD badge, and writes PNG crop and JSON artifacts" {
+    provide { std.sys.SystemFs, std.sys.SystemClock, engine.gpu.Dawn } {
+        let out_root = "target/lasso-hit-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
+        let s = sample()
+        s.project.dir = out_root.clone()
+        s.scene = true
+        s.live.session = "studio"
+        s.vp = SceneView { session: "studio", version: 1, pixel_w: 1087, pixel_h: 851 }
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 2 }), aspect: 1.5 }
+
+        let gpu = engine.Monitor { shared: false }
+        defer gpu.close()
+        let head_blob = lasso_quad_blob(0.45)
+        let wall_blob = lasso_quad_blob(4.0)
+        assert gpu.store(head_blob.view_of())
+        assert gpu.store(wall_blob.view_of())
+
+        // Head sits at exact world (0.250, -0.150, 1.620) facing +Z; Wall sits behind at z = -2.0.
+        let head_world: Vec<f32> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.250, -0.150, 1.620, 1.0,
+        ]
+        let wall_world: Vec<f32> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, -2.0, 1.0,
+        ]
+        s.vp.packet = engine.Packet {
+            frame: 17,
+            aspect: 1.5,
+            objects: ["Head", "Wall"],
+            bounds: [-4.0, -4.0, -2.0, 4.0, 4.0, 1.620],
+            parts: [
+                engine.Part { name: "Head", slot: 0, count: 6, color: [0.82, 0.64, 0.54], bounds: [-0.20, -0.60, 1.620, 0.70, 0.30, 1.620], world: head_world },
+                engine.Part { name: "Wall", slot: 1, count: 6, color: [0.35, 0.38, 0.44], bounds: [-4.0, -4.0, -2.0, 4.0, 4.0, -2.0], world: wall_world },
+            ],
+        }
+        // Camera looks along -Z straight at (0.250, -0.150, 1.620) from distance 4.0.
+        s.vp.rig = engine.Rig {
+            x: 0.250, y: -0.150, z: 1.620,
+            yaw: 0.0, pitch: 0.0, distance: 4.0, radius: 1.0, fov: 0.76, canvas: 1.5,
+        }
+
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert press(mut w, mut s, "baku.viewport.lasso") && s.vp.lasso.active
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+
+        // Viewport area in 1440x900: width = 1440 - 352 - 1 = 1087, height = 900 - 48 - 1 = 851, top = 49.
+        let vw = 1440.0f32
+        let vh = 900.0f32
+        let pane_w = vw - SIDE - s.kit.hair
+        let pane_h = vh - HEADER - s.kit.hair
+        let cx = pane_w * 0.5
+        let cy = HEADER + s.kit.hair + pane_h * 0.5
+        let rx = pane_w * 0.025
+        let ry = pane_h * 0.030
+
+        assert scene_input(mut s, gpu, w, .Down { x: cx + rx, y: cy }, 0, vw, vh)
+        assert s.vp.lasso.dragging && s.vp.lasso.points.len() == 1
+        for step in 1..21u64 {
+            let ang = step.to_f32() * 6.2831853 / 20.0
+            let px = cx + rx * std.f32.cos(ang)
+            let py = cy + ry * std.f32.sin(ang)
+            let _ = scene_input(mut s, gpu, w, .Move { x: px, y: py }, 0, vw, vh)
+        }
+        assert s.vp.lasso.points.len() >= 12 && s.vp.lasso.points.len() <= MAX_LASSO_PTS
+        assert scene_input(mut s, gpu, w, .Up { x: cx + rx, y: cy }, 0, vw, vh)
+
+        assert !s.vp.lasso.dragging && s.vp.lasso.has_result && s.vp.lasso.hit
+        assert s.vp.lasso.object == "Head" && s.object == "Head"
+        assert s.vp.lasso.hit_objects.len() == 1 && s.vp.lasso.hit_objects[0].name == "Head"
+        assert s.vp.lasso.hit_objects[0].coverage_pct > 99.0 && s.vp.lasso.hit_count > 100
+        assert s.vp.lasso.center.len() == 3
+        assert std.f32.abs(s.vp.lasso.center[0] - 0.250) < 0.001
+        assert std.f32.abs(s.vp.lasso.center[1] - (-0.150)) < 0.001
+        assert std.f32.abs(s.vp.lasso.center[2] - 1.620) < 0.001
+        assert std.f32.abs(s.vp.lasso.nearest[2] - 1.620) < 0.001
+        assert std.f32.abs(s.vp.lasso.normal[0]) < 0.001 && std.f32.abs(s.vp.lasso.normal[1]) < 0.001
+        assert std.f32.abs(s.vp.lasso.normal[2] - 1.0) < 0.001
+        assert s.vp.lasso.radius > 0.03 && s.vp.lasso.radius < 0.16
+        assert s.vp.lasso.badge.starts_with("Head · [0.250, -0.150, 1.620] · r=") && s.vp.lasso.badge.ends_with("m")
+        assert s.status == s.vp.lasso.badge
+
+        // Step UI and verify HUD badge AX node and clean audit_frame.
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert verify_ax(w, "baku.viewport.lasso_badge", "Lasso selection", s.vp.lasso.badge)
+        assert audit_viewport(w, vw, vh) == 0 && check_frame(w, s, true) == ""
+
+        // Verify .baku/lasso-latest.json schema and coordinates.
+        assert s.vp.lasso.json_path == "$out_root/.baku/lasso-latest.json"
+        assert s.vp.lasso.crop_path == "$out_root/.baku/lasso-crop.png"
+        let doc = read(s.vp.lasso.json_path)
+        assert num(doc, "version") == 1 && get(doc, "session") == "studio" && num(doc, "frame") == 17
+        assert (field(doc, "hit") is .Bool { value: true }) && get(doc, "object") == "Head"
+        assert values(field(doc, "polygon")).len() == s.vp.lasso.points.len()
+        assert get(field(doc, "cam_meta"), "projection") == "PERSP"
+        assert get(values(field(doc, "hit_objects"))[0], "name") == "Head"
+        let jc = lasso_parse_f32_vec(field(doc, "center"))
+        assert jc.len() == 3 && std.f32.abs(jc[0] - 0.250) < 0.001 && std.f32.abs(jc[1] + 0.150) < 0.001 && std.f32.abs(jc[2] - 1.620) < 0.001
+        assert lasso_parse_f32_vec(field(field(doc, "bbox"), "min")).len() == 3
+        assert lasso_parse_f32_vec(field(field(doc, "bbox"), "max")).len() == 3
+        assert get(doc, "crop_path") == s.vp.lasso.crop_path
+        assert get(doc, "agent_prompt") == s.vp.lasso.prompt
+
+        // Verify .baku/lasso-crop.png decodes cleanly and contains highlighted outline pixels.
+        let .Ok(png_raw) = try std.sys.Fs.read(s.vp.lasso.crop_path) else { assert false; return }
+        let .Ok(img) = try image.decode(png_raw.view_of(), image.Caps {}) else { assert false; return }
+        assert img.w >= 48 && img.h >= 48 && img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4
+        let outline_px = 0u64
+        let shaded_px = 0u64
+        for p in 0..(img.w.to_u64() * img.h.to_u64()) {
+            let r = img.pixels[p * 4]
+            let g = img.pixels[p * 4 + 1]
+            let b = img.pixels[p * 4 + 2]
+            if r == LASSO_OUTLINE_R && g == LASSO_OUTLINE_G && b == LASSO_OUTLINE_B {
+                outline_px += 1
+            } else if r > 60 && g > 50 && b > 45 {
+                shaded_px += 1
+            }
+        }
+        assert outline_px >= 24 && shaded_px >= 100
+
+        // Verify dry-run clipboard matches structured agent_prompt without host clipboard side effects.
+        assert !s.allow_clipboard && s.vp.lasso.clipboard == s.vp.lasso.prompt
+        assert s.vp.lasso.clipboard.contains(s.vp.lasso.crop_path)
+        assert s.vp.lasso.clipboard.contains("object: Head")
+        assert s.vp.lasso.clipboard.contains("center: [0.250, -0.150, 1.620]")
+        assert s.vp.lasso.clipboard.contains("normal: [0.000, 0.000, 1.000]")
+        assert s.vp.lasso.clipboard.contains("hit_objects: Head")
+
+        assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
+    }
+}
+
+test "3D viewport empty-sky lasso drag and long decimated freehand loops handle misses and MAX_LASSO_PTS cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemClock } {
+        let out_root = "target/lasso-miss-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
+        let s = sample()
+        s.project.dir = out_root.clone()
+        s.scene = true
+        s.live.session = "studio"
+        s.vp = SceneView { session: "studio", version: 1, pixel_w: 1087, pixel_h: 851 }
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 2 }), aspect: 1.5 }
+        s.vp.packet = engine.Packet {
+            frame: 5,
+            aspect: 1.5,
+            objects: ["Prop"],
+            bounds: [-0.2, -0.2, -0.2, 0.2, 0.2, 0.2],
+            parts: [engine.Part { name: "Prop", count: 12, color: [0.6, 0.6, 0.6], bounds: [-0.2, -0.2, -0.2, 0.2, 0.2, 0.2] }],
+        }
+        s.vp.rig = engine.Rig { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, distance: 8.0, fov: 0.76, canvas: 1.5 }
+        s.vp.lasso.active = true
+
+        let gpu = engine.Monitor { shared: false }
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+
+        // Drag a 260-step loop in the top-left empty sky corner (far from Prop at screen center).
+        let x0 = 90.0f32
+        let y0 = 130.0f32
+        assert scene_input(mut s, gpu, w, .Down { x: x0 + 36.0, y: y0 }, 0, 1440.0, 900.0)
+        for step in 1..261u64 {
+            let ang = step.to_f32() * 6.2831853 / 260.0
+            let r = 36.0 + (step % 5).to_f32() * 3.0
+            let _ = scene_input(mut s, gpu, w, .Move { x: x0 + r * std.f32.cos(ang), y: y0 + r * std.f32.sin(ang) }, 0, 1440.0, 900.0)
+            assert s.vp.lasso.points.len() <= MAX_LASSO_PTS
+        }
+        assert scene_input(mut s, gpu, w, .Up { x: x0 + 36.0, y: y0 }, 0, 1440.0, 900.0)
+
+        assert s.vp.lasso.has_result && !s.vp.lasso.hit
+        assert s.vp.lasso.object == "" && s.vp.lasso.hit_objects.len() == 0
+        assert s.vp.lasso.center.len() == 0 && s.vp.lasso.radius == 0.0
+        assert s.vp.lasso.badge == "Lasso: no surface hit" && s.status == "Lasso: no surface hit"
+        assert s.vp.lasso.points.len() <= MAX_LASSO_PTS
+
+        w.invalidate()
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+        assert verify_ax(w, "baku.viewport.lasso_badge", "Lasso selection", "Lasso: no surface hit")
+        assert audit_viewport(w, 1440.0, 900.0) == 0 && check_frame(w, s, true) == ""
+
+        let doc = read(s.vp.lasso.json_path)
+        assert (field(doc, "hit") is .Bool { value: false }) && values(field(doc, "hit_objects")).len() == 0
+        let .Ok(png_raw) = try std.sys.Fs.read(s.vp.lasso.crop_path) else { assert false; return }
+        assert (try image.decode(png_raw.view_of(), image.Caps {})).is_ok()
+        assert s.vp.lasso.clipboard.contains("hit: false (no surface hit)")
+
+        assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
+    }
+}
+
+test "3D viewport lasso ranks multi-object silhouettes and resolves authored perspective and orthographic cameras" {
+    provide { std.sys.SystemFs, std.sys.SystemClock, engine.gpu.Dawn } {
+        let out_root = "target/lasso-gate-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
+        let s = sample()
+        s.project.dir = out_root.clone()
+        s.scene = true
+        s.live.session = "studio"
+        s.vp = SceneView { session: "studio", version: 1, pixel_w: 1087, pixel_h: 851 }
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 2 }), aspect: 1.5 }
+
+        let gpu = engine.Monitor { shared: false }
+        defer gpu.close()
+        let fg_blob = lasso_quad_blob(0.5)
+        let bg_blob = lasso_quad_blob(5.0)
+        assert gpu.store(fg_blob.view_of())
+        assert gpu.store(bg_blob.view_of())
+
+        // Foreground Shield covers x <= 0.25 at z = 0.5; Backdrop sits behind at z = -1.5.
+        let fg_world: Vec<f32> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            -0.25, 0.0, 0.500, 1.0,
+        ]
+        let bg_world: Vec<f32> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, -1.500, 1.0,
+        ]
+        let ortho_cam = engine.SceneCamera {
+            name: "Blueprint_Ortho",
+            lens: 50.0,
+            aspect: 1.5,
+            ortho: 2.0,
+            pose: [0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.6, 0.05, 50.0],
+        }
+        s.vp.packet = engine.Packet {
+            frame: 9,
+            aspect: 1.5,
+            camera: "Blueprint_Ortho",
+            cameras: [ortho_cam],
+            objects: ["Shield", "Backdrop"],
+            bounds: [-5.0, -5.0, -1.5, 5.0, 5.0, 0.5],
+            parts: [
+                engine.Part { name: "Shield", slot: 0, count: 6, color: [0.7, 0.6, 0.5], bounds: [-0.75, -0.5, 0.5, 0.25, 0.5, 0.5], world: fg_world },
+                engine.Part { name: "Backdrop", slot: 1, count: 6, color: [0.3, 0.3, 0.35], bounds: [-5.0, -5.0, -1.5, 5.0, 5.0, -1.5], world: bg_world },
+            ],
+        }
+        s.vp.rig = engine.Rig { gate: true, choice: 1, canvas: 1.5 }
+        s.vp.lasso.active = true
+
+        // In ortho_scale=2.0, aspect=1.5: world x spans [-1.5..1.5], y spans [-1.0..1.0].
+        // Lasso from x in [-0.15..0.45] (67% on Shield x<=0.25, 33% on Backdrop x>0.25).
+        s.vp.lasso.points = [
+            LassoPt { u: 0.45, v: 0.45 },
+            LassoPt { u: 0.65, v: 0.45 },
+            LassoPt { u: 0.65, v: 0.55 },
+            LassoPt { u: 0.45, v: 0.55 },
+        ]
+        finish_lasso(mut s, gpu)
+
+        assert s.vp.lasso.hit && s.vp.lasso.object == "Shield" && s.object == "Shield"
+        assert s.vp.lasso.cam_meta.camera_name == "Blueprint_Ortho" && s.vp.lasso.cam_meta.projection == "ORTHO"
+        assert s.vp.lasso.hit_objects.len() == 2
+        assert s.vp.lasso.hit_objects[0].name == "Shield" && s.vp.lasso.hit_objects[1].name == "Backdrop"
+        assert s.vp.lasso.hit_objects[0].hit_count > s.vp.lasso.hit_objects[1].hit_count
+        assert std.f32.abs(s.vp.lasso.center[0] - 0.050) < 0.015
+        assert std.f32.abs(s.vp.lasso.center[1]) < 0.005
+        assert std.f32.abs(s.vp.lasso.center[2] - 0.500) < 0.001
+
+        assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
     }
 }

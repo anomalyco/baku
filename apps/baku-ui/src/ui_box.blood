@@ -1,0 +1,98 @@
+namespace baku
+
+fn sleep_ns(ns: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.nanos(ns))
+}
+
+fn app_on(mut s: Studio, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    ui.App.on(mut s, msg, mut cmds)
+}
+
+fn open_col(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, gap: f32) -> ui.Group {
+    v.open_col(key, ui.Box { w, h, gap })
+}
+
+fn open_row(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, gap: f32) -> ui.Group {
+    v.open_row(key, ui.Box { w, h, gap })
+}
+
+fn open_aligned(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, gap: f32, align: ui.Align) -> ui.Group {
+    v.open_row(key, ui.Box { w, h, gap, align })
+}
+
+fn open_stack(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) -> ui.Group {
+    v.open_stack(key, ui.Box { w, h })
+}
+
+fn open_scroll(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, gap: f32) -> ui.Group {
+    v.open_scroll(key, ui.Box { w, h, gap })
+}
+
+fn put_text_box(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: ui.Sizing, font: ui.Font) {
+    let st = v.style(ui.Style { font })
+    v.text_box(key, text, w, h, st)
+}
+
+fn put_button_box(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: ui.Sizing, font: ui.Font, move msg: Msg) {
+    let st = v.style(ui.Style { font })
+    v.button_box(key, label, w, h, st, move msg)
+}
+
+fn apply_style(mut v: ui.View<Msg>, s: ui.Style) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = (n - 1).to_u32()
+    let prev = v.decl.style_of(node.to_u64())
+    let pad = if s.pad.specified { s.pad } else { prev.pad }
+    let font = if s.font == ui.Font.body() { prev.font } else { s.font }
+    let clip_children = s.clip_children || prev.clip_children
+    let merged = ui.Style {
+        pad, font, clip_children
+        radius: ui.nonneg_f32(s.radius)
+        border_w: ui.nonneg_f32(s.border_w)
+        ..s
+    }
+    let slot = v.decl.intern_style(node, merged)
+    v.decl.style[node.to_u64()] = slot
+    v.decl.font[node.to_u64()] = font
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+}
+
+fn apply_pad(mut v: ui.View<Msg>, pad: ui.Insets) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = (n - 1).to_u32()
+    let prev = v.decl.style_of(node.to_u64())
+    let slot = v.decl.intern_style(node, ui.Style { pad, ..prev })
+    v.decl.style[node.to_u64()] = slot
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+}
+
+fn apply_clip(mut v: ui.View<Msg>) {
+    let n = v.decl.id.len()
+    if n == 0 { return }
+    let node = (n - 1).to_u32()
+    let prev = v.decl.style_of(node.to_u64())
+    let slot = v.decl.intern_style(node, ui.Style { clip_children: true, ..prev })
+    v.decl.style[node.to_u64()] = slot
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+}
+
+fn put_canvas<S>(mut v: ui.View<Msg>, key: str, size: ui.Size, state: S, paint: fn(S, mut ui.canvas.Ctx) -> ui.canvas.Ctx) {
+    let box = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.w, size.h), v.now_ns)
+    let c = paint(state, mut box)
+    let (node, from) = ui.canvas_begin(mut v, key, size)
+    ui.canvas_finish(mut v.decl, node, from, c)
+}
+
+fn ui_audit_frame(
+    fb: ui.engine.FrameBuffers,
+    extra_icons: [ui.engine.IconRun],
+    run_advances: [f32],
+    items: [ui.AuditItem],
+    cfg: ui.AuditConfig,
+    mut out: Vec<ui.AuditWarning>,
+) {
+    ui.audit_frame_panes(fb, extra_icons, run_advances, items, [], [], [], [], [], [], [], cfg, mut out)
+}

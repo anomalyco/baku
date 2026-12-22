@@ -5,7 +5,7 @@ struct Catalog {
     rows: Vec<Destination> = [], error: str = "", session: str = "", film: str = ""
 }
 
-fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Sleep } {
+fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let rpc = Rpc {}
     defer rpc.close()
     let address = if peer == "" { "" } else { "$peer:" }
@@ -29,7 +29,7 @@ fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std
             return
         }
         if status > 0 { break }
-        std.sys.Sleep.sleep(4000000)
+        sleep_ns(4000000)
         continue
     }
     for name in rpc.sessions {
@@ -145,7 +145,7 @@ fn open_asset(mut out: Catalog, req: WorkspaceRequest) needs { std.sys.Fs, std.s
     remember(req.home,path)
 }
 
-fn open_worker(box: str) -> u8 needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Sleep, std.sys.Fs } {
+fn open_worker(box: str) -> u8 needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let req = std.json.decode<WorkspaceRequest>(std.sys.Fs.read_text("$box/request") ?? "") ?? return 1
     let out = Catalog {}
     if req.kind == "catalog" {

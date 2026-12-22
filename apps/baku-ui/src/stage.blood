@@ -14,25 +14,25 @@ pub const MONITOR_HEAD: f32 = 40.0
 pub const TRANSPORT: f32 = 56.0
 const MATTE: f32 = 12.0
 
-pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, mut v: ui.slab.View<Msg>) {
-    let well = v.col("well", .Fill, .Fill, 0.0)
+pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, mut v: ui.View<Msg>) {
+    let well = open_col(mut v, "well", .Fill, .Fill, 0.0)
     paint(mut v, DEEP, 0.0)
     if !surface.image.is_none() {
         // Fit inside the matte and land on whole pixels, so a letterbox or a pillarbox is exact.
         let iw = std.num.min(w - 2.0 * MATTE, (h - 2.0 * MATTE) * surface.aspect).floor()
         let ih = (iw / surface.aspect).floor()
         // One neutral line around the picture, outside it, so a dark frame still has an edge.
-        v.pad(ui.slab.Insets { left: ((w - iw) / 2.0).floor() - k.hair, top: ((h - ih) / 2.0).floor() - k.hair, right: 0.0, bottom: 0.0 })
-        let frame = v.col("monitor", .Fixed(iw + 2.0 * k.hair), .Fixed(ih + 2.0 * k.hair), 0.0)
-        v.style(ui.slab.Style { fill_color: .Some(rgb(mix(DEEP, WHITE, 0.12))), pad: ui.slab.Insets.all(k.hair) })
+        apply_pad(mut v, ui.Insets { left: ((w - iw) / 2.0).floor() - k.hair, top: ((h - ih) / 2.0).floor() - k.hair, right: 0.0, bottom: 0.0 })
+        let frame = open_col(mut v, "monitor", .Fixed(iw + 2.0 * k.hair), .Fixed(ih + 2.0 * k.hair), 0.0)
+        apply_style(mut v, ui.Style { bg: .Some(rgb(mix(DEEP, WHITE, 0.12))), pad: ui.Insets.all(k.hair) })
         ax(mut v, if value.starts_with("3d ") { "viewport.3d" } else { "monitor" }, if value.starts_with("3d ") { "3D scene" } else { "Program monitor" }, value)
-        v.image("picture", ui.slab.Size { w: iw, h: ih }, surface.image)
+        v.image("picture", ui.Size { w: iw, h: ih }, surface.image)
         v.decorative()
         v.end(move frame)
     } else {
-        v.pad(ui.slab.Insets.all(MATTE))
-        let frame = v.col("monitor", .Fill, .Fill, 0.0)
-        v.style(ui.slab.Style { radius: R_SM, border_w: k.hair, border_color: .Some(rgb(mix(DEEP, WHITE, EDGE))) })
+        apply_pad(mut v, ui.Insets.all(MATTE))
+        let frame = open_col(mut v, "monitor", .Fill, .Fill, 0.0)
+        apply_style(mut v, ui.Style { radius: R_SM, border_w: k.hair, border: .Some(rgb(mix(DEEP, WHITE, EDGE))) })
         ax(mut v, if value.starts_with("3d ") { "viewport.3d" } else { "monitor" }, if value.starts_with("3d ") { "3D scene" } else { "Program monitor" }, value)
         v.spacer("above", .Fill, .Fill)
         if value.starts_with("streaming ") {
@@ -53,7 +53,7 @@ fn pick_layout(i: u64) -> Msg {
     Msg.CompareView { mode:match i { 1 => .Flip, 2 => .Pair, 3 => .Wipe, _ => .Single } }
 }
 
-fn pin_control(s: Studio, mut v: ui.slab.View<Msg>, wide: bool) {
+fn pin_control(s: Studio, mut v: ui.View<Msg>, wide: bool) {
     let pinned = s.compare.pinned != NONE
     button(mut v,s.kit,Btn {
         key:"compare.pin", label:if pinned { "Unpin B" } else { "Pin B" }, height:26.0
@@ -62,7 +62,7 @@ fn pin_control(s: Studio, mut v: ui.slab.View<Msg>, wide: bool) {
     },.PinB)
 }
 
-fn compare_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+fn compare_head(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let k = s.kit
     let b = side_b(s)
     let wide = width >= 700.0 && k.symbols
@@ -84,11 +84,11 @@ fn compare_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     }
 }
 
-pub fn monitor_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+pub fn monitor_head(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let k = s.kit
-    let head = v.aligned("hud", .Fill, .Fixed(MONITOR_HEAD), 8.0, .Center)
+    let head = open_aligned(mut v, "hud", .Fill, .Fixed(MONITOR_HEAD), 8.0, .Center)
     paint(mut v, BASE, 0.0)
-    v.pad(ui.slab.Insets.xy(14.0, 0.0))
+    apply_pad(mut v, ui.Insets.xy(14.0, 0.0))
     if paired(s) {
         compare_head(s,mut v,width)
         v.end(move head)
@@ -128,37 +128,37 @@ pub fn monitor_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
 }
 
 // The frame readout: time on three wheels and the frame on one, the same pair every surface shows.
-fn readout(s: Studio, mut v: ui.slab.View<Msg>) {
-    let time = ui_kit.NumberType { column: 10.5, height: 24.0, size: 17.0, color: rgb(TEXT) }
-    let group = v.aligned("time", .Fixed(250.0), .Fill, 0.0, .Center)
+fn readout(s: Studio, mut v: ui.View<Msg>) {
+    let time = ui.kit.NumberType { column: 10.5, height: 24.0, size: 17.0, color: rgb(TEXT) }
+    let group = open_aligned(mut v, "time", .Fixed(250.0), .Fill, 0.0, .Center)
     for i in 0..s.clock.digits.len() {
         if i == 2 { word(mut v, "colon", ":", 17.0, MONO, FAINT) }
         if i == 4 { word(mut v, "point", ".", 17.0, MONO, FAINT) }
-        ui_kit.rolling_number<Msg>(mut v, "digit$i", s.clock.digits[i], time)
+        ui.kit.rolling_number<Msg>(mut v, "digit$i", s.clock.digits[i], time)
     }
     v.spacer("gap", .Fixed(16.0), .Fill)
     word(mut v, "f", "f", 12.0, MONO, FAINT)
     v.spacer("gap2", .Fixed(4.0), .Fill)
-    ui_kit.rolling_number<Msg>(mut v, "frame", s.clock.frame, ui_kit.NumberType { column: 7.6, height: 20.0, size: 12.0, color: rgb(TEXT) })
+    ui.kit.rolling_number<Msg>(mut v, "frame", s.clock.frame, ui.kit.NumberType { column: 7.6, height: 20.0, size: 12.0, color: rgb(TEXT) })
     word(mut v, "of", " / ${s.project.total}", 12.0, MONO, FAINT)
     v.end(move group)
 }
 
-fn key(mut v: ui.slab.View<Msg>, k: Kit, key: str, name: str, hint: str, symbol: str, move msg: Msg) {
+fn key(mut v: ui.View<Msg>, k: Kit, key: str, name: str, hint: str, symbol: str, move msg: Msg) {
     button(mut v, k, Btn { key: key.clone(), label: name.clone(), value: hint.clone(), symbol: symbol.clone(), icon_only: true, tone: Tone.Quiet, ground: CARD, round: true, width: 34.0, height: 30.0 }, move msg)
 }
 
-pub fn transport(s: Studio, mut v: ui.slab.View<Msg>) {
+pub fn transport(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
-    let row = v.aligned("transport", .Fill, .Fixed(TRANSPORT), 0.0, .Center)
+    let row = open_aligned(mut v, "transport", .Fill, .Fixed(TRANSPORT), 0.0, .Center)
     paint(mut v, BASE, 0.0)
-    v.pad(ui.slab.Insets.xy(16.0, 0.0))
+    apply_pad(mut v, ui.Insets.xy(16.0, 0.0))
     readout(s, mut v)
     v.spacer("lead", .Fill, .Fill)
-    let deck = v.aligned("deck", .Hug, .Fixed(38.0), 2.0, .Center)
-    v.style(ui.slab.Style {
-        corners: .Capsule, fill_color: .Some(rgb(CARD)), pad: ui.slab.Insets.xy(4.0, 0.0)
-        border_color: .Some(rgb(mix(CARD, WHITE, 0.14))), glass_rim: lit(k)
+    let deck = open_aligned(mut v, "deck", .Hug, .Fixed(38.0), 2.0, .Center)
+    apply_style(mut v, ui.Style {
+        corners: .Capsule, bg: .Some(rgb(CARD)), pad: ui.Insets.xy(4.0, 0.0)
+        border: .Some(rgb(mix(CARD, WHITE, 0.14))), glass_rim: lit(k)
     })
     key(mut v, k, "transport.previous", "Previous shot", "[", "backward.end.fill", .Previous)
     key(mut v, k, "transport.back", "Step back", "Left", "backward.frame.fill", .Back)
@@ -188,16 +188,16 @@ fn decode_plate(path: str) -> Option<image.Image> needs { std.sys.Fs } {
     .Some(frame)
 }
 
-pub fn plate(path: str, mut sh: ui.WindowShell) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
+pub fn plate(path: str, mut sh: ui.Window) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
     plate_at(path,mut sh,1)
 }
 
-fn plate_at(path: str, mut sh: ui.WindowShell, raw: u32) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
+fn plate_at(path: str, mut sh: ui.Window, raw: u32) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
     let .Some(frame) = decode_plate(path) else { return ViewportSurface {} }
     upload_plate(frame,mut sh,raw)
 }
 
-fn upload_plate(frame: image.Image, mut sh: ui.WindowShell, raw: u32) -> ViewportSurface needs { ui.WindowHost } {
+fn upload_plate(frame: image.Image, mut sh: ui.Window, raw: u32) -> ViewportSurface needs { ui.WindowHost } {
     let slot = ui.ExternalSlot { raw }
     if sh.upload_external(slot, frame.pixels.view_of(), frame.w.to_u64(), frame.h.to_u64(), .Rgba8) {
         return ViewportSurface { image: ui.ImageId.external(slot), aspect: frame.w.to_f32() / frame.h.to_f32() }
@@ -219,40 +219,40 @@ fn compare_gate(s: Studio, w: f32, h: f32) -> ui.Rect {
     ui.Rect.new(((w-count*(iw+edge)-gap)/2.0).floor(),((h-ih-edge)/2.0).floor(),iw,ih)
 }
 
-fn compare_picture(s: Studio, mut v: ui.slab.View<Msg>, b: bool, gate: ui.Rect, visible: f32) {
+fn compare_picture(s: Studio, mut v: ui.View<Msg>, b: bool, gate: ui.Rect, visible: f32) {
     let side = if b { "B" } else { "A" }
     let t = if b { side_b(s) } else { program(s) }
     let c = s.project.clips[clip_at(s.project,t.frame)]
     let surface = if b { s.surface_b } else { s.surface }
-    let pane = v.col(side,.Fixed(visible),.Fixed(gate.h),0.0)
+    let pane = open_col(mut v, side,.Fixed(visible),.Fixed(gate.h),0.0)
     let front = s.compare.mode is .Wipe && b == s.compare.swapped
-    if front && (s.remote.buffering || surface.image.is_none()) { v.style(ui.slab.Style { overlay:true,fill_color:.Some(rgb(DEEP)) }) }
-    v.clip()
+    if front && (s.remote.buffering || surface.image.is_none()) { apply_style(mut v, ui.Style { overlay:true,bg:.Some(rgb(DEEP)) }) }
+    apply_clip(mut v)
     ax(mut v,"monitor.$side","Compare $side","shot=${c.shot} take=${t.take} frame=${t.frame} source=${source_frame(c,t.frame)}")
     if s.remote.buffering || surface.image.is_none() {
         let inset = if s.compare.mode is .Wipe && !front { (gate.w*s.compare.split).floor() } else { 0.0f32 }
         if visible-inset >= 130.0 {
-            v.pad(ui.slab.Insets { left:inset,top:0.0,right:0.0,bottom:0.0 })
+            apply_pad(mut v, ui.Insets { left:inset,top:0.0,right:0.0,bottom:0.0 })
             v.spacer("top",.Fill,.Fill)
             label_at(mut v,"empty",if s.remote.buffering { "Streaming…" } else { "Frame unavailable" },0.0,20.0,12.0,MEDIUM,MUTED,.Center)
             v.spacer("bottom",.Fill,.Fill)
         }
     } else {
         let fit = if front { ui.Rect.new(0.0,0.0,gate.w,gate.h) } else { canvas_rect(gate.w,gate.h,surface.aspect,true) }
-        v.pad(ui.slab.Insets { left:fit.x,top:fit.y,right:0.0,bottom:0.0 })
-        v.image("picture",ui.slab.Size { w:fit.w,h:fit.h },surface.image)
+        apply_pad(mut v, ui.Insets { left:fit.x,top:fit.y,right:0.0,bottom:0.0 })
+        v.image("picture",ui.Size { w:fit.w,h:fit.h },surface.image)
         v.decorative()
     }
     v.end(move pane)
 }
 
-fn compare_badge(s: Studio, mut v: ui.slab.View<Msg>, b: bool, width: f32) {
+fn compare_badge(s: Studio, mut v: ui.View<Msg>, b: bool, width: f32) {
     let t = if b { side_b(s) } else { program(s) }
     let c = s.project.clips[clip_at(s.project,t.frame)]
     let side = if b { "B" } else { "A" }
-    let badge = v.aligned("badge$side",.Hug,.Fixed(23.0),6.0,.Center)
-    v.style(ui.slab.Style { overlay:true,radius:R_SM,fill_color:.Some(ui.Color.srgb(16,16,18,0.96)),
-        pad:ui.slab.Insets.xy(8.0,0.0),border_w:s.kit.hair,border_color:.Some(rgb(L3)) })
+    let badge = open_aligned(mut v, "badge$side",.Hug,.Fixed(23.0),6.0,.Center)
+    apply_style(mut v, ui.Style { overlay:true,radius:R_SM,bg:.Some(ui.Color.srgb(16,16,18,0.96)),
+        pad:ui.Insets.xy(8.0,0.0),border_w:s.kit.hair,border:.Some(rgb(L3)) })
     word(mut v,"side",side,11.5,BOLD,if b { ACCENT } else { TEXT })
     if width >= 205.0 {
         let n = if width >= 320.0 { 12u64 } else { 7u64 }
@@ -262,26 +262,26 @@ fn compare_badge(s: Studio, mut v: ui.slab.View<Msg>, b: bool, width: f32) {
     v.end(move badge)
 }
 
-fn compare_panel(s: Studio, mut v: ui.slab.View<Msg>, gate: ui.Rect, b: bool) {
+fn compare_panel(s: Studio, mut v: ui.View<Msg>, gate: ui.Rect, b: bool) {
     let wipe = s.compare.mode is .Wipe
     let hair = s.kit.hair
-    let frame = v.stack(if b { "right" } else { "left" },.Fixed(gate.w+2.0*hair),.Fixed(gate.h+2.0*hair))
-    v.style(ui.slab.Style { fill_color:.Some(rgb(DEEP)),border_w:hair,border_color:.Some(rgb(L3)),pad:ui.slab.Insets.all(hair) })
+    let frame = open_stack(mut v, if b { "right" } else { "left" },.Fixed(gate.w+2.0*hair),.Fixed(gate.h+2.0*hair))
+    apply_style(mut v, ui.Style { bg:.Some(rgb(DEEP)),border_w:hair,border:.Some(rgb(L3)),pad:ui.Insets.all(hair) })
     let split = (gate.w*s.compare.split).floor()
     if wipe { compare_picture(s,mut v,!b,gate,gate.w) }
     compare_picture(s,mut v,b,gate,if wipe { split } else { gate.w })
     if wipe {
-        let line = v.row("divider",.Fill,.Fill,0.0)
+        let line = open_row(mut v, "divider",.Fill,.Fill,0.0)
         v.spacer("before",.Fixed(split-hair),.Fill)
-        let bar = v.row("bar",.Fixed(2.0*hair),.Fill,0.0)
-        v.style(ui.slab.Style { overlay:true })
+        let bar = open_row(mut v, "bar",.Fixed(2.0*hair),.Fill,0.0)
+        apply_style(mut v, ui.Style { overlay:true })
         block(mut v,"edge",.Fixed(hair),.Fill,BLACK,0.0)
         block(mut v,"rule",.Fixed(hair),.Fill,WHITE,0.0)
         v.end(move bar)
         v.end(move line)
     }
-    let labels = v.row("labels",.Fill,.Fill,0.0)
-    v.pad(ui.slab.Insets.all(9.0))
+    let labels = open_row(mut v, "labels",.Fill,.Fill,0.0)
+    apply_pad(mut v, ui.Insets.all(9.0))
     let room = if wipe { gate.w/2.0 } else { gate.w }
     compare_badge(s,mut v,b,room)
     if wipe {
@@ -292,19 +292,19 @@ fn compare_panel(s: Studio, mut v: ui.slab.View<Msg>, gate: ui.Rect, b: bool) {
     v.end(move frame)
 }
 
-fn compare_stage(s: Studio, mut v: ui.slab.View<Msg>, w: f32, h: f32) {
+fn compare_stage(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
     let gate = compare_gate(s,w,h)
     let wipe = s.compare.mode is .Wipe
-    let well = v.row("well",.Fill,.Fill,MATTE)
+    let well = open_row(mut v, "well",.Fill,.Fill,MATTE)
     paint(mut v,DEEP,0.0)
     ax(mut v,"monitor","Program monitor",monitor_value(s))
-    v.pad(ui.slab.Insets { left:gate.x,top:gate.y,right:0.0,bottom:0.0 })
+    apply_pad(mut v, ui.Insets { left:gate.x,top:gate.y,right:0.0,bottom:0.0 })
     compare_panel(s,mut v,gate,s.compare.swapped)
     if !wipe { compare_panel(s,mut v,gate,!s.compare.swapped) }
     v.end(move well)
 }
 
-fn wipe_input(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> bool {
+fn wipe_input(mut s: Studio, input: ui.Input, width: f32, height: f32) -> bool {
     if s.scene || !(s.compare.mode is .Wipe) { return false }
     let hair = s.kit.hair
     let gate = compare_gate(s,width-SIDE-hair,height-HEADER-MONITOR_HEAD-TRANSPORT-FOOT-2.0*hair)

@@ -160,6 +160,21 @@ fn part_matrix(part: Part) -> Mat4 {
     matrix
 }
 
+pub fn Monitor.slot_triangles(m: Monitor, slot: u64) -> u64 {
+    if slot >= m.bank.len() { 0 } else { m.bank[slot].triangle_count() }
+}
+
+pub fn Monitor.slot_tri_verts(m: Monitor, slot: u64, face: u64) -> [f32; 9] {
+    if slot >= m.bank.len() || face >= m.bank[slot].triangle_count() {
+        return [0.0f32; 9]
+    }
+    let mesh = m.bank[slot]
+    let a = mesh.position(face * 3)
+    let b = mesh.position(face * 3 + 1)
+    let c = mesh.position(face * 3 + 2)
+    [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z]
+}
+
 pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f32>) {
     if part.slot >= m.bank.len() || face >= m.bank[part.slot].triangle_count() { return }
     let matrix = part_matrix(part)
@@ -189,7 +204,8 @@ fn camera_points(cam: SceneCamera, depth: f32) -> Vec<Vec3> {
 // The focal length controls the aperture, never the nominal icon length.
 fn icon_depth(c: Rig) -> f32 { std.num.clamp(c.radius*0.28,0.02f32,1.05f32) }
 
-copy enum Guide { Body, Ray, Frame }
+@derive(Copy)
+enum Guide { Body, Ray, Frame }
 
 fn camera_line(mut o: Overlay, v: ResolvedView, start: Vec3, end: Vec3, active: bool, scale: f32, guide: Guide) {
     let da = start.sub(v.pose.eye).dot(v.pose.forward)

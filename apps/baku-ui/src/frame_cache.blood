@@ -148,7 +148,7 @@ struct Plates {
     a: PlateSlot = PlateSlot { raw:1 }, b: PlateSlot = PlateSlot { raw:4 }
 }
 
-fn PlateSlot.release(mut slot: PlateSlot, mut surface: ViewportSurface, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn PlateSlot.release(mut slot: PlateSlot, mut surface: ViewportSurface, mut sh: ui.Window) needs { ui.WindowHost } {
     if surface.image.is_external() { sh.clear_external(ui.ExternalSlot { raw:slot.raw }) }
     else if !surface.image.is_none() { sh.release_image(surface.image) }
     surface = ViewportSurface {}
@@ -168,7 +168,7 @@ fn PlateSlot.resolve(mut slot: PlateSlot, p: Project, move t: Target, force: boo
 }
 
 fn PlateSlot.present(slot: PlateSlot, mut surface: ViewportSurface, move pixels: Option<image.Image>,
-                     mut sh: ui.WindowShell) needs { ui.WindowHost } {
+                     mut sh: ui.Window) needs { ui.WindowHost } {
     let previous = surface.image
     surface = match move pixels {
         .Some(frame) => upload_plate(frame,mut sh,slot.raw)
@@ -205,7 +205,7 @@ fn decode_pair(a: str, b: str) -> (Option<image.Image>,Option<image.Image>) need
     (decode_plate(a),decode_plate(b))
 }
 
-fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell, refresh: PlateRefresh) -> bool needs { ui.WindowHost, std.sys.Fs, PlateDecoder } {
+fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.Window, refresh: PlateRefresh) -> bool needs { ui.WindowHost, std.sys.Fs, PlateDecoder } {
     let reload = refresh is .Reload
     let retry = refresh is .Retry
     let a = false
@@ -230,7 +230,7 @@ fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell, refres
     a || b
 }
 
-fn Plates.close(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+fn Plates.close(mut plates: Plates, mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
     plates.a.release(mut s.surface,mut sh)
     plates.b.release(mut s.surface_b,mut sh)
 }

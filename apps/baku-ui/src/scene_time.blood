@@ -147,7 +147,7 @@ fn scene_scrub(mut t: SceneTime, x: f32, width: f32) {
     t.seek(t.start+((t.end-t.start).to_f32()*f+0.5).to_i64())
 }
 
-fn scene_drag(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> bool {
+fn scene_drag(mut s: Studio, input: ui.Input, width: f32, height: f32) -> bool {
     if s.vp.offline || (s.vp.read_only && s.vp.time.ready.len() == 0) { return false }
     match input {
         .Down { x,y } => {
@@ -195,11 +195,11 @@ fn paint_scene_rail(r: SceneRail, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     c
 }
 
-fn scene_deck(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+fn scene_deck(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let t = s.vp.time
-    let row = v.aligned("scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
-    v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(23,23,26,0.96)),radius:12.0,
-        border_w:s.kit.hair,border_color:.Some(rgb(0x444448)),pad:ui.slab.Insets.xy(10.0,0.0) })
+    let row = open_aligned(mut v, "scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
+    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(23,23,26,0.96)),radius:12.0,
+        border_w:s.kit.hair,border:.Some(rgb(0x444448)),pad:ui.Insets.xy(10.0,0.0) })
     let live = (!s.vp.read_only || t.ready.len() > 0) && !s.vp.offline
     if live {
         let names = ["Start","Step back",if t.playing { "Pause" } else { "Play" },"Step forward","End"]
@@ -213,7 +213,7 @@ fn scene_deck(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     } else { label(mut v,"follow",if s.vp.offline { "Offline" } else { "Following host" },150.0,26.0,12.0,MEDIUM,MUTED) }
     v.spacer("gap",.Fixed(12.0),.Fill)
     let span = std.num.max(1i64,t.end-t.start).to_u64()
-    let rail = v.stack("scrub",.Fixed(rail_span(width)),.Fixed(32.0))
+    let rail = open_stack(mut v, "scrub",.Fixed(rail_span(width)),.Fixed(32.0))
     let r = SceneRail { t:(t.shown-t.start).to_f32()/span.to_f32(),span }
     let ready = 0u64
     for section in t.ready {
@@ -225,7 +225,7 @@ fn scene_deck(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
         }
     }
     ax(mut v,"scene.scrub","Scene timeline","start=${t.start} end=${t.end} frame=${t.shown} ready=$ready")
-    v.canvas("ticks",ui.slab.Size { w:rail_span(width),h:32.0 },r,paint_scene_rail)
+    put_canvas(mut v, "ticks",ui.Size { w:rail_span(width),h:32.0 },r,paint_scene_rail)
     v.decorative()
     v.end(move rail)
     v.spacer("gap2",.Fixed(10.0),.Fill)

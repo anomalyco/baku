@@ -1,6 +1,6 @@
 --- a/pkg/ui/mac/a11y_mac.m
 +++ b/pkg/ui/mac/a11y_mac.m
-@@ -504,6 +504,19 @@
+@@ -636,6 +636,19 @@
              }
              NSString *next_label = utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
              NSString *next_value = utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
@@ -22,22 +22,23 @@
                      el.roleRaw != n->role) {
 --- a/pkg/ui/view.blood
 +++ b/pkg/ui/view.blood
-@@ -292,7 +292,11 @@
-     v.decl.has_routes = true
-     let id = scope_id(v).child(key)
+@@ -1817,7 +1817,12 @@
      // An empty editable field displays its label as placeholder text; read-only empties stay blank.
--    let shown = if text.len == 0 && !read_only { label } else { text }
-+    let shown = if text.len == 0 && !read_only {
+     // Branch directly around `put_id_styled` so a >23-byte heap `str` is borrowed instead of copied into a local.
+     let node = if text.len == 0 && !read_only {
+-        put_id_styled(mut v, id, .Button, w, h, 0.0, .None, label, font, style_slot)
 +        if label.starts_with("baku.") && (try label.find("\t")) is .Ok(at) {
-+            label[at + 1..label.len].clone()
-+        } else { label.clone() }
-+    } else { text.clone() }
-     let node = put_id(mut v, id, .Button, w, h, 0.0, .None, shown, font)
-     let at = v.decl.bytes.len().to_u32()
-     std.buf.push_str(mut v.decl.bytes.items, label)
++            let shown: view str = label[at + 1..label.len]
++            put_id_styled(mut v, id, .Button, w, h, 0.0, .None, shown, font, style_slot)
++        } else {
++            put_id_styled(mut v, id, .Button, w, h, 0.0, .None, label, font, style_slot)
++        }
+     } else {
+         put_id_styled(mut v, id, .Button, w, h, 0.0, .None, text, font, style_slot)
+     }
 --- a/pkg/ui/mac/shell_mac.m
 +++ b/pkg/ui/mac/shell_mac.m
-@@ -1886 +1886,9 @@
+@@ -2776 +2776,9 @@
 -                    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
 +                    if (dst->metal_view &&
 +                        (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseDragged || t == NSEventTypeOtherMouseUp) && e.buttonNumber == 2) {

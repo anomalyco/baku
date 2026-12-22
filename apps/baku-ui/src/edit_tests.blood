@@ -190,10 +190,10 @@ test "P-UI-18 a shared project opens by peer and opaque ID from the native choos
         s.directory.offline.push("unavailable")
         s.desk.rows.push(Destination { kind:"film",title:"Local film",path:"/film/project.json",detail:"2 shots · 240 frames · r7 · Editable" })
         panel_toggle(mut s,WORKSPACES)
-        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let w = ui.Scene.open<Msg>(node_budget(s.project),1440.0,900.0)
         w.prefer(.Instant)
-        let sh = ui.slab.FakeShell {}
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let sh = ui.FakeShell {}
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         let issue = check_frame(w,s,false)
         if issue != "" { dbg(issue); let _ = check_frame(w,s,true); assert false }
         assert press(mut w,mut s,"baku.workspace.remote.workstation:$EDIT_TEST_ID")
@@ -210,7 +210,7 @@ test "P-UI-18 a shared project opens by peer and opaque ID from the native choos
         assert get(projected,"host") == "workstation" && get(projected,"connection") == "live"
         s.tab = 2
         w.invalidate()
-        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let _ = w.step(s,mut sh,ui.OutlineText {})
         assert press(mut w,mut s,"baku.retake.remote.0")
         assert s.frame == 0 && s.tab == 0
         edit_error(mut s,E_VIEW,"PermissionDenied")

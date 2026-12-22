@@ -104,13 +104,13 @@ fn connection_secret(c: Chat, url: str) -> str {
     ""
 }
 
-fn connection_row(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
+fn connection_row(c: Chat, k: Kit, mut v: ui.View<Msg>) {
     let host = server_label(c.server)
-    let row = v.stack("endpoint",.Fill,.Fixed(28.0))
+    let row = open_stack(mut v, "endpoint",.Fill,.Fixed(28.0))
     hit(mut v,k,"director.connection","OpenCode connection","$host ${c.thread}",c.editing,BASE,R_MD,.Connection { action:"edit" })
-    let content = v.aligned("target",.Fill,.Fill,8.0,.Center)
+    let content = open_aligned(mut v, "target",.Fill,.Fill,8.0,.Center)
     v.decorative()
-    v.pad(ui.slab.Insets.xy(8.0,0.0))
+    apply_pad(mut v, ui.Insets.xy(8.0,0.0))
     word(mut v,"server",short(host,16),12.0,MEDIUM,TEXT)
     v.spacer("gap",.Fill,.Fill)
     let limit = if host.len > 9 { 22u64 } else { 32u64 }
@@ -120,11 +120,11 @@ fn connection_row(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
     v.end(move row)
 }
 
-fn connection_form(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
+fn connection_form(c: Chat, k: Kit, mut v: ui.View<Msg>) {
     section(mut v,"url","OPENCODE SERVER","")
     note_field(mut v,k,"endpoint-url","baku.director.server\tLocal service or https://host:port",c.url,BASE,server_edit)
     if c.url.value != "" {
-        let options = v.aligned("auth",.Fill,.Fixed(28.0),10.0,.Center)
+        let options = open_aligned(mut v, "auth",.Fill,.Fixed(28.0),10.0,.Center)
         word(mut v,"kind",if c.token_mode { "Bearer token" } else { "Basic authentication" },12.0,MEDIUM,MUTED)
         v.spacer("gap",.Fill,.Fill)
         button(mut v,k,Btn { key:"director.auth",label:if c.token_mode { "Use Basic" } else { "Use Bearer" },height:26.0 },.Connection { action:"auth" })
@@ -138,17 +138,17 @@ fn connection_form(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
     section(mut v,"thread","SESSION","")
     note_field(mut v,k,"resume","baku.director.session\tses_… or leave blank to start fresh",c.resume,BASE,thread_edit)
     if c.invalid != "" { label(mut v,"invalid",c.invalid,0.0,21.0,11.5,MEDIUM,Role.Warn.ink()) }
-    let row = v.row("presets",.Fill,.Fixed(28.0),8.0)
+    let row = open_row(mut v, "presets",.Fill,.Fixed(28.0),8.0)
     button(mut v,k,Btn { key:"director.local",label:"Use Local",fill:true },.Connection { action:"local" })
     button(mut v,k,Btn { key:"director.new",label:"New session",fill:true },.Connection { action:"new" })
     v.end(move row)
-    let buttons = v.row("controls",.Fill,.Fixed(28.0),8.0)
+    let buttons = open_row(mut v, "controls",.Fill,.Fixed(28.0),8.0)
     button(mut v,k,Btn { key:"director.cancel",label:"Cancel",tone:Tone.Ghost,fill:true },.Connection { action:"cancel" })
     button(mut v,k,Btn { key:"director.apply",label:"Apply",tone:Tone.Primary,fill:true },.Connection { action:"apply" })
     v.end(move buttons)
     button(mut v,k,Btn { key:"director.list",label:"Browse sessions",symbol:"list.bullet",fill:true },.Connection { action:"list" })
     if c.listing.len() > 0 {
-        let list = v.col("sessions",.Fill,.Hug,4.0)
+        let list = open_col(mut v, "sessions",.Fill,.Hug,4.0)
         v.spacer("inset",.Fill,.Fixed(23.0))
         for item in c.listing {
             button(mut v,k,Btn { key:"director.attach.${item.id}",label:short(item.title,33),value:item.id.clone(),tone:Tone.Ghost,fill:true },.Attach { id:item.id.clone() })
@@ -296,7 +296,7 @@ fn chat_tick(mut s: Studio, home: str, move active: Option<std.sys.PipeChild>) -
     .None
 }
 
-fn chat_input(mut s: Studio, mut w: ui.slab.Window<Msg>, input: ui.slab.Input, e: ui.HostEvent, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+fn chat_input(mut s: Studio, mut w: ui.Scene<Msg>, input: ui.Input, e: ui.engine.HostEvent, sh: ui.Window) -> bool needs { ui.WindowHost } {
     let .Key { key,mods } = input else { return false }
     if s.desk.panel != DIRECTOR { return false }
     let .Some(caret) = w.eph.caret else { return false }
@@ -350,7 +350,7 @@ fn chat_input(mut s: Studio, mut w: ui.slab.Window<Msg>, input: ui.slab.Input, e
     true
 }
 
-fn focus_chat(mut s: Studio, mut w: ui.slab.Window<Msg>) {
+fn focus_chat(mut s: Studio, mut w: ui.Scene<Msg>) {
     if !s.chat.focus || s.desk.panel != DIRECTOR { return }
     for field in w.slab.v.fields {
         let id = field.id
@@ -361,8 +361,8 @@ fn focus_chat(mut s: Studio, mut w: ui.slab.Window<Msg>) {
     }
 }
 
-fn paragraph(mut v: ui.slab.View<Msg>, key: str, text: str, ink: u32) {
-    let group = v.col(key,.Fill,.Hug,0.0)
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, ink: u32) {
+    let group = open_col(mut v, key,.Fill,.Hug,0.0)
     let row = 0u64
     for line in text.lines() {
         let from = 0u64
@@ -383,16 +383,16 @@ fn paragraph(mut v: ui.slab.View<Msg>, key: str, text: str, ink: u32) {
     v.end(move group)
 }
 
-fn director_chat(s: Studio, mut v: ui.slab.View<Msg>) {
+fn director_chat(s: Studio, mut v: ui.View<Msg>) {
     let k = s.kit
     let c = s.chat
-    let pane = v.col("director",.Fixed(SIDE),.Fill,9.0)
+    let pane = open_col(mut v, "director",.Fixed(SIDE),.Fill,9.0)
     paint(mut v,BASE,0.0)
-    v.pad(ui.slab.Insets.xy(16.0,14.0))
+    apply_pad(mut v, ui.Insets.xy(16.0,14.0))
     drawer_title(mut v,k,"Director","⌘ L")
     connection_row(c,k,mut v)
     if c.editing {
-        let form = v.scroll("connection-form",.Fill,.Fill,7.0)
+        let form = open_scroll(mut v, "connection-form",.Fill,.Fill,7.0)
         v.spacer("start",.Fill,.Fixed(16.0))
         connection_form(c,k,mut v)
         v.end(move form)
@@ -400,7 +400,7 @@ fn director_chat(s: Studio, mut v: ui.slab.View<Msg>) {
         return
     }
     rule(mut v,k,"edge",BASE)
-    let list = v.scroll("transcript",.Fill,.Fill,9.0)
+    let list = open_scroll(mut v, "transcript",.Fill,.Fill,9.0)
     ax(mut v,"director.transcript","Director conversation","${c.prompt}\n${c.reply}\n${c.phase} ${c.error}")
     v.spacer("inset",.Fill,.Fixed(14.0))
     if c.scope != "" && c.scope != "${s.project.dir}\n${s.live.session}" {
@@ -426,7 +426,7 @@ fn director_chat(s: Studio, mut v: ui.slab.View<Msg>) {
     v.end(move list)
     rule(mut v,k,"line",BASE)
     if c.before.len() > 0 { label(mut v,"previous",short(c.before[c.before.len()-1],38),0.0,18.0,12.5,MEDIUM,TEXT) }
-    let send = v.aligned("send",.Fill,.Fixed(34.0),8.0,.Center)
+    let send = open_aligned(mut v, "send",.Fill,.Fixed(34.0),8.0,.Center)
     note_field(mut v,k,"prompt","baku.director.prompt\tDirect the scene…",c.field,BASE,chat_edit)
     if c.phase == "" {
         button(mut v,k,Btn { key:"director.send",label:"Send",value:"Enter",symbol:"arrow.up",tone:Tone.Primary,width:96.0,height:32.0 },.Send)

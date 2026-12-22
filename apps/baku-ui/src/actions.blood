@@ -24,7 +24,7 @@ pub fn arguments(s: Studio, nonce: str) -> Vec<str> {
         "lint" => if machine_of(session) != "local" { [] } else { ["--no-start", "--session", session, "lint", "--frames", "${source_frame(s.project.clips[scene_index(s)], s.frame)}"] }
         "analyze" => {
             let query = std.json.object()
-            query.add("wav", .Str { value: s.project.stems[s.stem].source.clone() })
+            query.push("wav", .Str { value: s.project.stems[s.stem].source.clone() })
             ["edit", "get", "--project", root, "--args", std.json.encode(query.finish())]
         }
         _ => []
@@ -57,12 +57,12 @@ pub fn lint_report(mut s: Studio, report: std.json.Value) {
 
 pub fn flags_path(s: Studio, home: str) -> str { "$home/ui-flags-${ui.key(s.project.dir).bits}.json" }
 
-pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+pub fn emit(mut s: Studio, home: str, sh: ui.Window) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     if s.event == "" { return }
     if s.remote.id != "" && (s.event == "take_pick" || s.event == "build" || s.event == "flag_retake") {
         queue_edit(mut s)
     }
-    let stamp = std.sys.Time.now().ns
+    let stamp = std.sys.Clock.wall().ns
     let json = context(s, stamp / 1000000)
     // Playback updates the exact current frame without treating every tick
     // as an operator scrub. Play, cut and pause are durable log boundaries.
@@ -70,6 +70,10 @@ pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, 
         if (try std.sys.Fs.write_atomic("$home/ui-context.json", json)).is_err() { s.status = "Context write failed" }
         s.event = ""
         return
+    }
+    if s.event == "viewport.lasso_select" {
+        lasso_live_sync(mut s, sh)
+        json = context(s, stamp / 1000000)
     }
     if (try publish(home, json)).is_err() { s.status = "Context write failed" }
     if s.event == "copy" {
