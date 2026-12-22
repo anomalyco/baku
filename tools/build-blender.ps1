@@ -10,8 +10,8 @@
 #   as well: the patch no longer ties WITH_KTX to WITH_PYTHON, so bf_intern_ktx_bridge builds
 #   without an interpreter (the glTF exporter needs it for KTX2 textures).
 # - WITH_HEADLESS=ON (no windowing system, no audio; GHOST's headless system gives the offscreen
-#   GPU context), WITH_CODEC_FFMPEG/AUDASPACE/SNDFILE=ON as stock, EEVEE on Vulkan, Cycles on CUDA
-#   and OptiX.
+#   GPU context), WITH_CODEC_FFMPEG/AUDASPACE/SNDFILE=ON as stock, EEVEE on Vulkan, Cycles on CUDA,
+#   OptiX and HIP.
 #
 # Blender's stock usd_ms.dll links python313.dll. When LIBDIR's USD does, this script runs
 # tools/build-usd-nopy.ps1 and links against its libdir-nopy-windows_x64 overlay instead. After the
@@ -338,7 +338,8 @@ $configure = @(
     '-DWITH_PYTHON=OFF', '-DWITH_PYTHON_INSTALL=OFF', '-DWITH_CYCLES=ON',
     '-DWITH_MOD_FLUID=ON', '-DWITH_FREESTYLE=ON', '-DWITH_USD=ON', '-DWITH_HYDRA=OFF',
     '-DWITH_DRACO=OFF', '-DWITH_MESHOPTIMIZER=OFF', '-DWITH_KTX=ON',
-    '-DWITH_CYCLES_DEVICE_HIP=OFF', '-DWITH_CYCLES_DEVICE_ONEAPI=OFF', '-DWITH_XR_OPENXR=OFF',
+    '-DWITH_CYCLES_DEVICE_HIP=ON', '-DWITH_CYCLES_HIP_BINARIES=OFF', '-DWITH_CYCLES_DEVICE_HIPRT=OFF',
+    '-DWITH_CYCLES_DEVICE_ONEAPI=OFF', '-DWITH_XR_OPENXR=OFF',
     '-DWITH_SDL=OFF', '-DWITH_BLENDER_THUMBNAILER=OFF', '-DWITH_CPU_CHECK=OFF',
     '-DWITH_VULKAN_BACKEND=ON', '-DWITH_OPENGL_BACKEND=OFF',
     '-DWITH_CYCLES_DEVICE_CUDA=ON', '-DWITH_CYCLES_DEVICE_OPTIX=ON', '-DWITH_CYCLES_CUDA_BINARIES=OFF',
@@ -381,15 +382,14 @@ if ($null -ne $mxItem -and ($mxItem.Attributes -band [System.IO.FileAttributes]:
     Move-Item -LiteralPath $mxTmp -Destination $mxLibs
 }
 
-# Blender installs every prebuilt OIDN backend. Match the Cycles devices enabled above: HIP and
-# oneAPI need driver runtimes which the Windows build does not use.
+# Blender installs every prebuilt OIDN backend. Only oneAPI is disabled on Windows.
 function Remove-Bundled($Dir, [string[]]$Names) {
     if (!(Test-Path -LiteralPath $Dir -PathType Container)) { return }
     Get-ChildItem -LiteralPath $Dir -Force | Where-Object {
         foreach ($pattern in $Names) { if ($_.Name -like $pattern) { return $true } }
     } | Remove-Item -Recurse -Force
 }
-Remove-Bundled $prefix @('OpenImageDenoise_device_hip.dll', 'OpenImageDenoise_device_sycl.dll')
+Remove-Bundled $prefix @('OpenImageDenoise_device_sycl.dll')
 
 # OpenUSD's schema-codegen templates are for usdGenSchema, a Python tool this package does not
 # ship: the plugin data the library needs does not include them. This is part of the install, not
@@ -398,8 +398,8 @@ foreach ($templates in @("$prefix\usd\usd\resources\codegenTemplates", "$prefix\
     if (Test-Path -LiteralPath $templates) { Remove-Item -LiteralPath $templates -Recurse -Force }
 }
 
-# Keep the verified stock build for parity tests; install only its CUDA and OptiX kernels.
-$patterns = 'kernel_sm_*.cubin.zst','kernel_compute_*.ptx.zst','kernel_optix*.ptx.zst'
+# Keep the verified stock build for parity tests; install only its CUDA, OptiX and HIP kernels.
+$patterns = 'kernel_sm_*.cubin.zst','kernel_compute_*.ptx.zst','kernel_optix*.ptx.zst','kernel_gfx*.fatbin.zst'
 $relative = '5.3/scripts/addons_core/cycles/lib'
 $portable = Location-Or $env:PORTABLE_BLENDER_DIR "$root\blender-portable"
 if (!$env:PORTABLE_BLENDER_DIR -and !(Test-Path "$portable/blender.exe")) {
