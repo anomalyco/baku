@@ -1063,7 +1063,8 @@ pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::Client
 }
 
 /// The keys of the short form and of [`describe_value`] (`full: true`) a script reads (the spec's other fields pass through), or
-/// `errors`, the error catalog `{"errors": true}` returns instead.
+/// `errors`, the error catalog `{"errors": true}` returns instead. `more` is a pointer to further help, or in an extension
+/// search whether matches were left out.
 pub fn describe_output_schema() -> Value {
     json!({
         "type": "object",
@@ -1073,7 +1074,7 @@ pub fn describe_output_schema() -> Value {
             "signature": {"type": "string"},
             "summary": {"type": "string"},
             "example": {"type": "object"},
-            "more": {"type": "string"},
+            "more": {"type": ["string", "boolean"]},
             "description": {"type": "string"},
             "params_schema": {"type": "object"},
             "result_schema": {"type": "object"},

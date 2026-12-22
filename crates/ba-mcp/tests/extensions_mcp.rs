@@ -9,9 +9,9 @@
 
 use ba_ext::{build_integrity_table, install_from_map, remove};
 use ba_mcp::client::{ClientError, RpcClient};
-use ba_mcp::tools::DESCRIBE_TOOL;
+use ba_mcp::tools::{DESCRIBE_TOOL, describe_output_schema};
 use ba_mcp::{McpServer, SessionClientOptions};
-use ba_spec::SpecRegistry;
+use ba_spec::{SpecRegistry, validate_params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -281,6 +281,9 @@ fn mcp_ba_describe_extensions_1_turn_search_static_help_and_deep_help() {
     let sc = &broad["result"]["structuredContent"];
     assert_eq!(sc["items"].as_array().unwrap().len(), 3);
     assert_eq!(sc["more"], true);
+    // Clients that validate structuredContent reject a reply its tool's outputSchema disallows.
+    let problems = validate_params(sc, &describe_output_schema());
+    assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(sc["unique"], false);
     assert!(serde_json::to_string(sc).unwrap().len() <= 2048);
     for card in sc["items"].as_array().unwrap() {
