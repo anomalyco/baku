@@ -301,6 +301,10 @@ pub(crate) enum Bku2ActorReq {
         selection: Vec<String>,
         reply: Sender<Result<(u64, Vec<u8>), String>>,
     },
+    NativeStudioPanel {
+        selection: Vec<String>,
+        reply: Sender<Result<(u64, Value), String>>,
+    },
     AnimKeysEdit {
         operation: String,
         params: Value,
@@ -1843,10 +1847,375 @@ impl ActorBku2Cache {
             self.live_ik = Some(init_live_ik_session(engine, None)?);
         }
         let ik = self.live_ik.as_ref().unwrap();
-        let selected = selection.first().map(String::as_str);
+        let selected = selection
+            .first()
+            .map(|s| s.strip_prefix("handle:").unwrap_or(s.as_str()));
         let bytes = build_studio_overlay_bytes(ik, selected, 1, &HashSet::new())
             .map_err(|e| e.to_string())?;
         Ok((rev, bytes))
+    }
+
+    pub(crate) fn native_studio_panel(
+        &self,
+        engine: &NativeEngine,
+        rev: u64,
+        selection: &[String],
+    ) -> Result<(u64, Value), String> {
+        let (rig_handle, _rig_name, actor_name, _) = resolve_target_rig(engine, None)?;
+        let raw_text = engine
+            .idprop_get(rig_handle, "baku_anim_studio_v1")
+            .map_err(|e| e.to_string())?;
+        let text = raw_text
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing baku_anim_studio_v1 state".to_owned())?;
+        let state: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+
+        let active_clip = self
+            .active_clip_override
+            .as_deref()
+            .or_else(|| state.get("activeClip").and_then(Value::as_str))
+            .unwrap_or("fight-stance");
+        let active_actor = state
+            .get("activeActor")
+            .and_then(Value::as_str)
+            .unwrap_or(actor_name.as_str());
+        let subtitle = state
+            .get("subtitle")
+            .and_then(Value::as_str)
+            .unwrap_or(if actor_name == "Shinobi" {
+                "Hero female shinobi"
+            } else {
+                actor_name.as_str()
+            });
+        let mode = state.get("mode").and_then(Value::as_str).unwrap_or("pull");
+        let balance = state.get("balance").and_then(Value::as_bool).unwrap_or(true);
+        let show_joints = state
+            .get("showJoints")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let cam_preset = state
+            .get("cameraPreset")
+            .and_then(Value::as_str)
+            .unwrap_or("three_quarter");
+        let drawer_tab = state.get("tab").and_then(Value::as_str).unwrap_or("clips");
+        let left_hand = state
+            .get("hands")
+            .and_then(|h| h.get("left"))
+            .and_then(Value::as_str)
+            .unwrap_or("relaxed");
+        let right_hand = state
+            .get("hands")
+            .and_then(|h| h.get("right"))
+            .and_then(Value::as_str)
+            .unwrap_or("relaxed");
+
+        const HANDLE_LABELS: &[(&str, &str, bool)] = &[
+            ("pelvis", "Pelvis", false),
+            ("spine", "Spine", false),
+            ("chest", "Chest", false),
+            ("neck", "Neck", false),
+            ("head", "Head", false),
+            ("l_shoulder", "Left shoulder", false),
+            ("l_elbow", "Left elbow", false),
+            ("l_wrist", "Left wrist", false),
+            ("l_hip", "Left hip", false),
+            ("l_knee", "Left knee", false),
+            ("l_ankle", "Left ankle", true),
+            ("l_toe", "Left ball of foot", true),
+            ("r_shoulder", "Right shoulder", false),
+            ("r_elbow", "Right elbow", false),
+            ("r_wrist", "Right wrist", false),
+            ("r_hip", "Right hip", false),
+            ("r_knee", "Right knee", false),
+            ("r_ankle", "Right ankle", true),
+            ("r_toe", "Right ball of foot", true),
+        ];
+
+        let selected_handle: Option<(&str, &str, bool)> = selection
+            .iter()
+            .rev()
+            .find_map(|s| {
+                let id = s.strip_prefix("handle:").unwrap_or(s.as_str());
+                HANDLE_LABELS.iter().copied().find(|(hid, _, _)| *hid == id)
+            })
+            .or_else(|| {
+                let id = state.get("selectedHandle").and_then(Value::as_str)?;
+                HANDLE_LABELS.iter().copied().find(|(hid, _, _)| *hid == id)
+            });
+
+        let mut toolbar = vec![
+            json!({"id":"tool-undo","label":"Undo","shortcut":null,"icon":null,"active":false,"tone":"neutral","group":0,"op":"undo","input":{}}),
+            json!({"id":"tool-redo","label":"Redo","shortcut":null,"icon":null,"active":false,"tone":"neutral","group":0,"op":"redo","input":{}}),
+            json!({"id":"tool-pull","label":"Pull","shortcut":"W","icon":null,"active":mode != "rotate","tone":if mode != "rotate" {"primary"} else {"neutral"},"group":1,"op":"set_mode","input":{"mode":"pull"}}),
+            json!({"id":"tool-rotate","label":"Rotate","shortcut":"E","icon":null,"active":mode == "rotate","tone":if mode == "rotate" {"primary"} else {"neutral"},"group":1,"op":"set_mode","input":{"mode":"rotate"}}),
+            json!({"id":"tool-balance","label":"Balance","shortcut":"B","icon":null,"active":balance,"tone":if balance {"accent"} else {"neutral"},"group":2,"op":"toggle_balance","input":{}}),
+            json!({"id":"tool-joints","label":"Joints","shortcut":"H","icon":null,"active":show_joints,"tone":if show_joints {"accent"} else {"neutral"},"group":2,"op":"toggle_joints","input":{}}),
+        ];
+        for (preset, label) in [
+            ("front", "Front"),
+            ("side", "Side"),
+            ("three_quarter", "3/4"),
+            ("back", "Back"),
+            ("top", "Top"),
+        ] {
+            toolbar.push(json!({
+                "id": format!("tool-cam-{preset}"),
+                "label": label,
+                "shortcut": null,
+                "icon": null,
+                "active": cam_preset == preset,
+                "tone": "neutral",
+                "group": 3,
+                "op": "camera_preset",
+                "input": {"preset": preset}
+            }));
+        }
+        toolbar.push(json!({"id":"tool-frame","label":"Frame","shortcut":"F","icon":null,"active":false,"tone":"primary","group":4,"op":"camera_preset","input":{"preset":"frame"}}));
+
+        let mut groups = Vec::new();
+        if let Some(lib_map) = state.get("library").and_then(Value::as_object) {
+            let mut order_actors = Vec::new();
+            for pref in ["Shinobi", "Manny", "Quinn"] {
+                if lib_map.contains_key(pref) {
+                    order_actors.push(pref.to_owned());
+                }
+            }
+            for k in lib_map.keys() {
+                if !order_actors.contains(k) {
+                    order_actors.push(k.clone());
+                }
+            }
+            for akey in order_actors {
+                let Some(alib) = lib_map.get(&akey) else {
+                    continue;
+                };
+                let title = alib
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(akey.as_str());
+                let clips_map = alib.get("clips").and_then(Value::as_object);
+                let clip_order: Vec<String> = alib
+                    .get("order")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        clips_map
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default()
+                    });
+                let mut controls = Vec::new();
+                for cname in clip_order {
+                    let Some(cmeta) = clips_map.and_then(|m| m.get(&cname)) else {
+                        continue;
+                    };
+                    let looping = cmeta
+                        .get("looping")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let tag = cmeta.get("tag").and_then(Value::as_str);
+                    controls.push(json!({
+                        "type": "clip_row",
+                        "id": format!("clip-row-{akey}-{cname}"),
+                        "label": cname,
+                        "selected": active_actor == akey && active_clip == cname,
+                        "looping": looping,
+                        "tag": tag,
+                        "select_op": "clip_select",
+                        "input": {"actor": akey, "clip": cname},
+                        "rename_op": "clip_rename",
+                        "duplicate_op": "clip_duplicate",
+                        "delete_op": "clip_delete"
+                    }));
+                }
+                groups.push(json!({
+                    "id": format!("grp-{akey}"),
+                    "title": title,
+                    "action_label": "+ New",
+                    "action_op": "clip_new",
+                    "action_input": {"actor": akey},
+                    "controls": controls
+                }));
+            }
+        }
+
+        let hand_controls = json!([
+            {
+                "type": "segmented",
+                "id": "insp-hand-left",
+                "label": "Left",
+                "op": "hand_preset",
+                "param": "pose",
+                "value": left_hand,
+                "input": {"side": "left"},
+                "options": [
+                    {"value":"relaxed","label":"Relaxed"},
+                    {"value":"fist","label":"Fist"},
+                    {"value":"open","label":"Open"},
+                    {"value":"point","label":"Point"}
+                ]
+            },
+            {
+                "type": "segmented",
+                "id": "insp-hand-right",
+                "label": "Right",
+                "op": "hand_preset",
+                "param": "pose",
+                "value": right_hand,
+                "input": {"side": "right"},
+                "options": [
+                    {"value":"relaxed","label":"Relaxed"},
+                    {"value":"fist","label":"Fist"},
+                    {"value":"open","label":"Open"},
+                    {"value":"point","label":"Point"}
+                ]
+            }
+        ]);
+
+        let inspector = if let Some((hid, hlabel, def_pinned)) = selected_handle {
+            let pinned = state
+                .get("pins")
+                .and_then(|p| p.get(hid))
+                .and_then(Value::as_bool)
+                .unwrap_or(def_pinned);
+            let pin_mode = state
+                .get("handleModes")
+                .and_then(|m| m.get(hid))
+                .and_then(Value::as_str)
+                .filter(|&m| m == "world")
+                .unwrap_or("floor");
+            json!({
+                "title": hlabel,
+                "subtitle": actor_name,
+                "badge": "Animator",
+                "badge_tone": "animator",
+                "sections": [
+                    {
+                        "id": "insp-joint",
+                        "title": "Joint",
+                        "collapsible": false,
+                        "controls": [
+                            {
+                                "type": "segmented",
+                                "id": "insp-pin",
+                                "label": "Pin",
+                                "op": "pin_joint",
+                                "param": "pinned",
+                                "value": if pinned {"on"} else {"off"},
+                                "input": {"id": hid},
+                                "options": [
+                                    {"value":"off","label":"Off"},
+                                    {"value":"on","label":"On","shortcut":"P"}
+                                ]
+                            },
+                            {
+                                "type": "segmented",
+                                "id": "insp-joint-mode",
+                                "label": "Mode",
+                                "op": "set_mode",
+                                "param": "mode",
+                                "value": pin_mode,
+                                "input": {"target":"joint","id":hid},
+                                "options": [
+                                    {"value":"floor","label":"Floor"},
+                                    {"value":"world","label":"World"}
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "insp-hands",
+                        "title": "Hands",
+                        "collapsible": false,
+                        "controls": hand_controls
+                    }
+                ]
+            })
+        } else {
+            let (rx, rz, facing) = engine
+                .value(rig_handle)
+                .ok()
+                .map(|v| {
+                    let loc = v.floats::<3>("loc");
+                    let rot = v.floats::<3>("rot");
+                    let mut deg = (rot[2].to_degrees()) % 360.0;
+                    if deg < 0.0 {
+                        deg += 360.0;
+                    }
+                    (loc[0].clamp(-5.0, 5.0), loc[2].clamp(-5.0, 5.0), deg.clamp(0.0, 360.0))
+                })
+                .unwrap_or((0.0, 0.0, 0.0));
+            json!({
+                "title": actor_name,
+                "subtitle": subtitle,
+                "badge": null,
+                "badge_tone": null,
+                "sections": [
+                    {
+                        "id": "insp-actor-transform",
+                        "title": "Transform",
+                        "collapsible": false,
+                        "controls": [
+                            {
+                                "type": "vec2",
+                                "id": "insp-position",
+                                "label": "Position X/Z",
+                                "op": "actor_transform",
+                                "param_x": "x",
+                                "param_y": "z",
+                                "axis_x": "X",
+                                "axis_y": "Z",
+                                "value": [rx, rz],
+                                "min": -5.0,
+                                "max": 5.0,
+                                "step": 0.05
+                            },
+                            {
+                                "type": "number",
+                                "id": "insp-facing",
+                                "label": "Facing",
+                                "op": "actor_transform",
+                                "param": "facing",
+                                "value": facing,
+                                "min": 0.0,
+                                "max": 360.0,
+                                "step": 1.0,
+                                "unit": "°"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "insp-hands",
+                        "title": "Hands",
+                        "collapsible": false,
+                        "controls": hand_controls
+                    }
+                ]
+            })
+        };
+
+        Ok((
+            rev,
+            json!({
+                "schema": "baku.panel/1",
+                "sections": [],
+                "toolbar": toolbar,
+                "drawer": {
+                    "tab": drawer_tab,
+                    "tab_op": "set_drawer_tab",
+                    "tabs": [
+                        {"value": "clips", "label": "Clips"},
+                        {"value": "sequences", "label": "Sequences"}
+                    ],
+                    "groups": groups
+                },
+                "inspector": inspector
+            }),
+        ))
     }
 }
 
@@ -2047,6 +2416,11 @@ pub(crate) fn handle_actor_req(
         Bku2ActorReq::NativeOverlay { selection, reply } => {
             let rev = cur_rev();
             let res = cache.native_overlay(engine, rev, &selection);
+            let _ = reply.send(res);
+        }
+        Bku2ActorReq::NativeStudioPanel { selection, reply } => {
+            let rev = cur_rev();
+            let res = cache.native_studio_panel(engine, rev, &selection);
             let _ = reply.send(res);
         }
         Bku2ActorReq::AnimKeysEdit {
@@ -3697,6 +4071,23 @@ fn execute_ext_panel(
     }
     op.validate_input(&input).map_err(|e| e.to_string())?;
 
+    if ext_id == "baku.humanoid" {
+        let (r_tx, r_rx) = mpsc::channel();
+        if tx
+            .send(ActorMsg::Bku2(Bku2ActorReq::NativeStudioPanel {
+                selection: selection.to_vec(),
+                reply: r_tx,
+            }))
+            .is_ok()
+            && let Ok(Ok((rev, result))) = r_rx.recv()
+            && ba_ext::validate_panel(&spec, &result).is_ok()
+            && let Ok(bytes) = binary::from_header(&result).and_then(|r| r.encode_body())
+        {
+            span.set_bytes(bytes.len() as u32);
+            return Ok((rev, bytes));
+        }
+    }
+
     let (result, rev) = dispatch_ext_script(project, &selector, input, true, shared, tx)?;
     ba_ext::validate_panel(&spec, &result).map_err(|e| e.to_string())?;
     let bytes = binary::from_header(&result)
@@ -3716,6 +4107,22 @@ fn execute_ext_overlay(
 ) -> Result<(u64, Vec<u8>), String> {
     let mut span = SpanGuard::start(kinds::DAEMON_EXT_OVERLAY, trace_id, seq);
     span.set_label(ext_id);
+
+    // Native humanoid rig overlay fast path (~0.08 ms vs 16s of JS RNA proxy calls).
+    if ext_id == "baku.humanoid" {
+        let (r_tx, r_rx) = mpsc::channel();
+        if tx
+            .send(ActorMsg::Bku2(Bku2ActorReq::NativeOverlay {
+                selection: selection.to_vec(),
+                reply: r_tx,
+            }))
+            .is_ok()
+            && let Ok(Ok((rev, bytes))) = r_rx.recv()
+        {
+            span.set_bytes(bytes.len() as u32);
+            return Ok((rev, bytes));
+        }
+    }
 
     let project = session_rpc::resolve_extensions_project(None);
     if let Ok(registry) = session_rpc::cached_registry(project.clone())
@@ -3742,7 +4149,6 @@ fn execute_ext_overlay(
         return Ok((rev, bytes));
     }
 
-    // Native humanoid rig overlay fast path when no JS extension package shadows `ext_id`.
     let (r_tx, r_rx) = mpsc::channel();
     tx.send(ActorMsg::Bku2(Bku2ActorReq::NativeOverlay {
         selection: selection.to_vec(),
