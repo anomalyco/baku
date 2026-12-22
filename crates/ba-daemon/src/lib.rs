@@ -73,7 +73,7 @@ use ba_protocol::transport;
 use ba_supervisor::boot::{self, Stage};
 use server::{ActorMsg, Shared};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -522,6 +522,30 @@ pub fn serve_with_gpu_mode(
     })
 }
 
+fn daemon_diag_path(runtime_root: &Path, session_id: &str) -> PathBuf {
+    ba_supervisor::logs_dir(runtime_root).join(format!("{session_id}.diag.json"))
+}
+
+fn write_daemon_diag(path: &Path, pid: u32, last_rss: u64, peak_rss: u64, clean_exit: bool) {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let record = serde_json::json!({
+        "pid": pid,
+        "last_rss_bytes": last_rss,
+        "peak_rss_bytes": peak_rss,
+        "clean_exit": clean_exit,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&record)
+        && let Err(error) = ba_supervisor::durable::write_atomic(path, &bytes)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("[baku] could not update {}: {error}", path.display());
+    }
+}
+
 fn serve_in_runtime(
     opts: ServerOptions,
     park_on_idle: bool,
@@ -547,6 +571,14 @@ fn serve_in_runtime(
         ba_supervisor::LifeLock::acquire(&lock_path)
             .map_err(|e| runtime_dir_error("lock", &lock_path, e))?,
     );
+    // Clean up scratch dirs of dead daemons in this runtime; the current process is skipped and
+    // remove_unowned_dir never races a live OwnedDir.
+    ba_supervisor::liveness::prune_stale_scratch_dirs(&opts.runtime_root);
+    let diag_path = daemon_diag_path(&opts.runtime_root, &opts.session_id);
+    let diag_pid = std::process::id();
+    let initial_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
+    write_daemon_diag(&diag_path, diag_pid, initial_rss, initial_rss, false);
+    let peak_rss = Arc::new(AtomicU64::new(initial_rss));
     let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
     if let Some(fs) = &runtime_fs {
         eprintln!(
@@ -716,6 +748,36 @@ fn serve_in_runtime(
     };
 
     let runtime_root = opts.runtime_root.clone();
+    // Lightweight RSS heartbeat for the CLI's actionable daemon socket-close diagnostics.
+    let diag_stop = Arc::new(AtomicBool::new(false));
+    let diag_heartbeat = {
+        let (path, stop, peak) = (
+            diag_path.clone(),
+            Arc::clone(&diag_stop),
+            Arc::clone(&peak_rss),
+        );
+        thread::Builder::new()
+            .name("ba-daemon-diag".into())
+            .spawn(move || {
+                let mut ticks = 0u32;
+                let mut last = ba_supervisor::residency::memory::rss().unwrap_or(0);
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                    ticks = ticks.wrapping_add(1);
+                    if !ticks.is_multiple_of(10) {
+                        continue;
+                    }
+                    last = ba_supervisor::residency::memory::rss().unwrap_or(last);
+                    let mut peak_now = peak.load(Ordering::Relaxed);
+                    if last > peak_now {
+                        peak_now = last;
+                        peak.store(peak_now, Ordering::Relaxed);
+                    }
+                    write_daemon_diag(&path, diag_pid, last, peak_now, false);
+                }
+            })
+            .ok()
+    };
     let result = actor::run(
         engine,
         opts,
@@ -725,6 +787,15 @@ fn serve_in_runtime(
         rx,
         park_on_idle,
     );
+    if let Some(handle) = diag_heartbeat {
+        diag_stop.store(true, Ordering::Relaxed);
+        if handle.join().is_err() {
+            eprintln!("[baku] diagnostics heartbeat thread panicked");
+        }
+    }
+    let final_rss = ba_supervisor::residency::memory::rss().unwrap_or(0);
+    let final_peak = peak_rss.load(Ordering::Relaxed).max(final_rss);
+    write_daemon_diag(&diag_path, diag_pid, final_rss, final_peak, result.is_ok());
 
     drop(permit);
     ba_commands::render_executor::install(None);
@@ -764,8 +835,8 @@ fn serve_in_runtime(
     result.map(drop)
 }
 
-/// The line a daemon logs once at startup for the `BLENDER_AGENT_*` variables among `names`:
-/// nothing reads them since blender-agent was renamed Baku, each is now `BAKU_*`. A report,
+/// The line a daemon logs once at startup for the legacy `BLENDER_AGENT_*` variables among
+/// `names`: nothing reads them since the rename to Baku, each is now `BAKU_*`. A report,
 /// not compatibility: None when there are none.
 pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<String> {
     const OLD: &str = "BLENDER_AGENT_";

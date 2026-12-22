@@ -800,6 +800,17 @@ impl SessionManager {
         if socket_path.exists() {
             discard_socket(socket_path);
         }
+        // Stale health/exit breadcrumbs from an earlier generation would misdescribe this one.
+        for suffix in ["diag.json", "exit.json"] {
+            let path = self.logs_dir.join(format!("{session_id}.{suffix}"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!("[baku] could not clear stale {}: {error}", path.display());
+                }
+            }
+        }
 
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -936,8 +947,15 @@ impl SessionManager {
             return Err(error);
         }
         // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its
-        // liveness is its lock, not this handle.
-        std::thread::spawn(move || child.wait());
+        // liveness is its lock, not this handle. Record how it ended for the CLI's actionable
+        // socket-close diagnostics.
+        let exit_logs = self.logs_dir.clone();
+        let exit_session = session_id.to_string();
+        let exit_pid = child.id();
+        std::thread::spawn(move || {
+            let status = child.wait();
+            write_daemon_exit_record(&exit_logs, &exit_session, exit_pid, status);
+        });
         Ok(())
     }
 
@@ -2058,6 +2076,45 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Persist how a daemon process ended, beside its log, for the CLI's socket-close diagnostics.
+fn write_daemon_exit_record(
+    logs_dir: &Path,
+    session_id: &str,
+    pid: u32,
+    status: std::io::Result<std::process::ExitStatus>,
+) {
+    let (code, signal) = match status {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                (status.code(), status.signal())
+            }
+            #[cfg(not(unix))]
+            {
+                (status.code(), None)
+            }
+        }
+        Err(_) => (None, None),
+    };
+    let record = json!({
+        "pid": pid,
+        "code": code,
+        "signal": signal,
+        "oom_hint": signal == Some(9),
+    });
+    if std::fs::create_dir_all(logs_dir).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&record)
+    {
+        let path = logs_dir.join(format!("{session_id}.exit.json"));
+        if let Err(error) = crate::durable::write_atomic(&path, &bytes)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("[baku] could not write {}: {error}", path.display());
+        }
+    }
 }
 
 fn now_unix() -> f64 {

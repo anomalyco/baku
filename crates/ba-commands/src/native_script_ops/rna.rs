@@ -589,6 +589,7 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
             Some(json!((engine.value(handle)?.int("actcol") - 1).max(0)))
         }
         (Kind::Socket, "identifier") => Some(json!(engine.value(handle)?.string("identifier"))),
+        (Kind::Socket, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
         (Kind::Library, "filepath") => {
             let library = engine.value(handle)?;
             Some(json!(if library.field("filepath").is_some() {
@@ -635,6 +636,14 @@ fn has(args: Vec<HostValue>) -> Host {
                     key.as_str(),
                     "cycles_curves.shape" | "cycles_curves.subdivisions"
                 ))
+        {
+            return Ok(HostValue::Bool(true));
+        }
+        if let RnaRef::Record(handle) = &reference
+            && run.engine.kind(*handle).ok() == Some(Kind::Material)
+            && key
+                .strip_prefix("cycles.")
+                .is_some_and(ba_core::dom::NativeEngine::is_material_cycles_property)
         {
             return Ok(HostValue::Bool(true));
         }
@@ -794,14 +803,7 @@ fn create(args: Vec<HostValue>) -> Host {
                 // bpy's objects.new makes an object in no collection: the program links it
                 // where it belongs.
                 let name = text(&args, 1)?;
-                run.engine.transaction(|engine| {
-                    let object = engine.create_object(&name, data)?;
-                    let scene = engine.active_scene()?;
-                    if let Some(master) = engine.ptr(scene, "master_collection")? {
-                        engine.unlink_object(master, object)?;
-                    }
-                    Ok(object)
-                })?
+                run.engine.create_unlinked_object(&name, data)?
             }
             RnaRef::Ids(Kind::Text) => run.engine.create_text(&text(&args, 1)?, "")?,
             RnaRef::Ids(Kind::Library) => {
@@ -986,6 +988,19 @@ fn create(args: Vec<HostValue>) -> Host {
                         engine.set_json(image, "colorspace_settings.name", json!("Non-Color"))?;
                     }
                     Ok(image)
+                })?
+            }
+            RnaRef::Ids(Kind::Camera) => {
+                let name = text(&args, 1)?;
+                run.engine.transaction(|engine| {
+                    let camera = engine.create(Kind::Camera, &name)?;
+                    engine.set_json(camera, "dof.use_dof", json!(false))?;
+                    engine.set_json(camera, "dof.focus_distance", json!(10.0))?;
+                    engine.set_json(camera, "dof.aperture_fstop", json!(2.8))?;
+                    engine.set_json(camera, "dof.aperture_blades", json!(0))?;
+                    engine.set_json(camera, "dof.aperture_rotation", json!(0.0))?;
+                    engine.set_json(camera, "dof.aperture_ratio", json!(1.0))?;
+                    Ok(camera)
                 })?
             }
             RnaRef::Ids(kind) => run.engine.create(*kind, &text(&args, 1)?)?,
@@ -1215,15 +1230,19 @@ fn link(args: Vec<HostValue>) -> Host {
         let item = record_of(run, args.get(1))?;
         run.touched = true;
         // bpy raises when the object is already in the collection; the result is the same.
-        if matches!(&reference, RnaRef::Children(_, key) if key == "objects" || key == "children")
-            && reference.items(run.engine)?.contains(&item)
-        {
-            return Err(ShimError::value(format!(
-                "'{}' is already in the collection",
-                run.engine.value(item)?.id_name()
-            )));
+        let duplicate = matches!(&reference, RnaRef::Children(_, key) if key == "objects" || key == "children");
+        if let Err(error) = reference.link(run.engine, item) {
+            if duplicate
+                && (error.message.contains("already linked")
+                    || error.message.contains("already a child of parent"))
+            {
+                return Err(ShimError::value(format!(
+                    "'{}' is already in the collection",
+                    run.engine.value(item)?.id_name()
+                )));
+            }
+            return Err(error);
         }
-        reference.link(run.engine, item)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -2791,6 +2810,12 @@ fn default_node_name(idname: &str) -> String {
         "GeometryNodeTransform" | "GeometryNodeTransformGeometry" => "Transform Geometry".into(),
         "ShaderNodeTexImage" => "Image Texture".into(),
         "ShaderNodeBsdfPrincipled" => "Principled BSDF".into(),
+        "ShaderNodeBsdfRefraction" => "Refraction BSDF".into(),
+        "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => "Glossy BSDF".into(),
+        "ShaderNodeBsdfTranslucent" => "Translucent BSDF".into(),
+        "ShaderNodeCameraData" => "Camera Data".into(),
+        "ShaderNodeNewGeometry" => "Geometry".into(),
+        "ShaderNodeMapRange" => "Map Range".into(),
         "ShaderNodeOutputMaterial" => "Material Output".into(),
         "ShaderNodeOutputWorld" => "World Output".into(),
         "ShaderNodeBackground" => "Background".into(),
@@ -2806,6 +2831,59 @@ fn default_node_name(idname: &str) -> String {
         "ShaderNodeValue" => "Value".into(),
         _ => idname.into(),
     }
+}
+
+fn input_float(
+    engine: &mut ba_core::dom::NativeEngine,
+    node: Handle,
+    idname: &str,
+    name: &str,
+    value: f32,
+    range: Option<(f32, f32)>,
+) -> Rna<()> {
+    let socket = engine.create_input_socket(node, idname, name, name)?;
+    engine.set_socket_float(socket, value)?;
+    let range = range.or_else(|| (idname == "NodeSocketFloatFactor").then_some((0.0, 1.0)));
+    if let Some((min, max)) = range {
+        engine.set_socket_float_range(socket, Some(min), Some(max))?;
+    }
+    Ok(())
+}
+
+fn input_color(
+    engine: &mut ba_core::dom::NativeEngine,
+    node: Handle,
+    name: &str,
+    value: [f32; 4],
+) -> Rna<()> {
+    let socket = engine.create_input_socket(node, "NodeSocketColor", name, name)?;
+    engine.set_socket_color(socket, value)?;
+    Ok(())
+}
+
+fn input_vector(
+    engine: &mut ba_core::dom::NativeEngine,
+    node: Handle,
+    identifier: &str,
+    name: &str,
+    value: [f32; 3],
+) -> Rna<()> {
+    let socket = engine.create_input_socket(node, "NodeSocketVector", identifier, name)?;
+    if value != [0.0, 0.0, 0.0] {
+        engine.set_socket_vector(socket, value)?;
+    }
+    Ok(())
+}
+
+fn input_bool(
+    engine: &mut ba_core::dom::NativeEngine,
+    node: Handle,
+    name: &str,
+    value: bool,
+) -> Rna<()> {
+    let socket = engine.create_input_socket(node, "NodeSocketBool", name, name)?;
+    engine.set_socket_bool(socket, value)?;
+    Ok(())
 }
 
 fn populate_default_node_sockets(
@@ -3193,53 +3271,308 @@ fn populate_default_node_sockets(
             engine.create_output_socket(node, "NodeSocketShader", "Volume", "Volume")?;
         }
         "ShaderNodeBsdfPrincipled" => {
-            let bc =
-                engine.create_input_socket(node, "NodeSocketColor", "Base Color", "Base Color")?;
-            engine.set_socket_color(bc, [0.8, 0.8, 0.8, 1.0])?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Metallic", "Metallic")?;
-            let r =
-                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
-            engine.set_socket_float(r, 0.5)?;
-            let ior = engine.create_input_socket(node, "NodeSocketFloat", "IOR", "IOR")?;
-            engine.set_socket_float(ior, 1.5)?;
-            let a = engine.create_input_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
-            engine.set_socket_float(a, 1.0)?;
-            engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
-            engine.create_input_socket(
+            input_color(engine, node, "Base Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(engine, node, "NodeSocketFloatFactor", "Metallic", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloatFactor", "Roughness", 0.5, None)?;
+            input_float(
+                engine,
                 node,
                 "NodeSocketFloat",
-                "Transmission Weight",
-                "Transmission Weight",
+                "IOR",
+                1.5,
+                Some((0.0, 1000.0)),
             )?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Coat Weight", "Coat Weight")?;
-            let ec = engine.create_input_socket(
+            input_float(engine, node, "NodeSocketFloatFactor", "Alpha", 1.0, None)?;
+            input_bool(engine, node, "Thin Wall", false)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            input_float(
+                engine,
                 node,
-                "NodeSocketColor",
-                "Emission Color",
-                "Emission Color",
+                "NodeSocketFloatFactor",
+                "Diffuse Roughness",
+                0.0,
+                None,
             )?;
-            engine.set_socket_color(ec, [1.0, 1.0, 1.0, 1.0])?;
-            engine.create_input_socket(
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Subsurface Weight",
+                0.0,
+                None,
+            )?;
+            input_vector(
+                engine,
+                node,
+                "Subsurface Radius",
+                "Subsurface Radius",
+                [1.0, 0.2, 0.1],
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatDistance",
+                "Subsurface Scale",
+                0.005,
+                Some((0.0, f32::MAX)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Subsurface IOR",
+                1.4,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Subsurface Anisotropy",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Specular IOR Level",
+                0.5,
+                None,
+            )?;
+            input_color(engine, node, "Specular Tint", [1.0, 1.0, 1.0, 1.0])?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Anisotropic",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Anisotropic Rotation",
+                0.0,
+                None,
+            )?;
+            input_vector(engine, node, "Tangent", "Tangent", [0.0, 0.0, 0.0])?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Transmission Weight",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Transmission Dispersion Scale",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
                 node,
                 "NodeSocketFloat",
-                "Emission Strength",
-                "Emission Strength",
+                "Transmission Dispersion Abbe Number",
+                20.0,
+                Some((0.0, f32::MAX)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Coat Weight",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Coat Roughness",
+                0.03,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "Coat IOR",
+                1.5,
+                Some((0.0, 1000.0)),
+            )?;
+            input_color(engine, node, "Coat Tint", [1.0, 1.0, 1.0, 1.0])?;
+            input_vector(engine, node, "Coat Normal", "Coat Normal", [0.0, 0.0, 0.0])?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Sheen Weight",
+                0.0,
+                None,
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Sheen Roughness",
+                0.5,
+                None,
+            )?;
+            input_color(engine, node, "Sheen Tint", [1.0, 1.0, 1.0, 1.0])?;
+            input_color(engine, node, "Emission Color", [1.0, 1.0, 1.0, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Emission Strength", 0.0, None)?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatWavelength",
+                "Thin Film Thickness",
+                0.0,
+                Some((0.0, f32::MAX)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "Thin Film IOR",
+                1.33,
+                Some((0.0, 1000.0)),
             )?;
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfRefraction" => {
+            input_color(engine, node, "Color", [1.0, 1.0, 1.0, 1.0])?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Roughness",
+                0.0,
+                Some((0.0, 1.0)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "IOR",
+                1.45,
+                Some((0.0, 1000.0)),
+            )?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Roughness",
+                0.5,
+                Some((0.0, 1.0)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "Anisotropy",
+                0.0,
+                Some((-0.99, 0.99)),
+            )?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloatFactor",
+                "Rotation",
+                0.0,
+                None,
+            )?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "Tangent", "Tangent", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfTranslucent" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeCameraData" => {
+            engine.create_output_socket(node, "NodeSocketVector", "View Vector", "View Vector")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "View Z Depth", "View Z Depth")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketFloat",
+                "View Distance",
+                "View Distance",
+            )?;
+        }
+        "ShaderNodeNewGeometry" => {
+            for out in [
+                "Position",
+                "Normal",
+                "Tangent",
+                "True Normal",
+                "Incoming",
+                "Parametric",
+            ] {
+                engine.create_output_socket(node, "NodeSocketVector", out, out)?;
+            }
+            for out in ["Backfacing", "Pointiness", "Random Per Island"] {
+                engine.create_output_socket(node, "NodeSocketFloat", out, out)?;
+            }
+        }
+        "ShaderNodeMapRange" => {
+            input_float(engine, node, "NodeSocketFloat", "Value", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "From Min", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "From Max", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "To Min", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "To Max", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Steps", 4.0, None)?;
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_vector(
+                engine,
+                node,
+                "From_Min_FLOAT3",
+                "From Min",
+                [0.0, 0.0, 0.0],
+            )?;
+            input_vector(
+                engine,
+                node,
+                "From_Max_FLOAT3",
+                "From Max",
+                [1.0, 1.0, 1.0],
+            )?;
+            input_vector(engine, node, "To_Min_FLOAT3", "To Min", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "To_Max_FLOAT3", "To Max", [1.0, 1.0, 1.0])?;
+            input_vector(engine, node, "Steps_FLOAT3", "Steps", [4.0, 4.0, 4.0])?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Result", "Result")?;
+            engine.create_output_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+            if engine.document().dna().find("NodeMapRange").is_some() {
+                engine.create_node_storage(
+                    node,
+                    "NodeMapRange",
+                    &[
+                        ba_core::dom::StorageField::Int("data_type", 10),
+                        ba_core::dom::StorageField::Int("interpolation_type", 0),
+                        ba_core::dom::StorageField::Int("clamp", 1),
+                    ],
+                )?;
+            }
         }
         "ShaderNodeBsdfDiffuse" => {
             let c = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.set_socket_color(c, [0.8, 0.8, 0.8, 1.0])?;
             engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
-            engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
-            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
-        }
-        "ShaderNodeBsdfGlossy" => {
-            let c = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
-            engine.set_socket_color(c, [0.8, 0.8, 0.8, 1.0])?;
-            let r =
-                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
-            engine.set_socket_float(r, 0.5)?;
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
         }

@@ -30,6 +30,28 @@ pub(super) fn lower_in_memory(
     Ok((Arc::new(loaded.sidecar), snapshot))
 }
 
+pub(super) fn lower_existing_sidecar(
+    sidecar: &BlendSidecar,
+    path: &Path,
+    cache: Option<&blend_bridge::EvalCache>,
+) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (snapshot, warnings) = blend_bridge::lower_existing_blend_cached(
+        sidecar.blend(),
+        dir,
+        sidecar.namespace(),
+        sidecar.document_id(),
+        cache,
+    )?;
+    Ok((
+        Arc::new(sidecar.with_original(Arc::clone(&snapshot), warnings)),
+        snapshot,
+    ))
+}
+
 fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {
     snapshot
         .bytes(name)
@@ -627,6 +649,9 @@ fn channel_field(
         ("Camera", "sensor_height") => scalar("sensor_y", [1., f32::MAX]),
         ("Camera", "dof.focus_distance") => scalar("dof.focus_distance", POSITIVE),
         ("Camera", "dof.aperture_fstop") => scalar("dof.aperture_fstop", [1e-4, f32::MAX]),
+        ("Camera", "dof.aperture_blades") => scalar("dof.aperture_blades", [0., 16.]),
+        ("Camera", "dof.aperture_rotation") => scalar("dof.aperture_rotation", [-PI, PI]),
+        ("Camera", "dof.aperture_ratio") => scalar("dof.aperture_ratio", [0.01, f32::MAX]),
         ("Lamp", "energy") => scalar(
             if id.field("energy_new").is_some() {
                 "energy_new"
@@ -802,6 +827,30 @@ fn visibility_patch(
 /// The byte that holds the lowest bits of an integer field of `len` bytes at `offset` in a
 /// record of `record` bytes. None for a pointer, for a field of no bytes, as a file's schema
 /// can declare one, and for a field that does not lie within the record.
+/// The address, byte and bit of a boolean field packed into an integer flag,
+/// when sampled `value` differs from what is stored.
+fn field_bit_patch(
+    id: ba_blend::Value<'_>,
+    path: &str,
+    bit: u8,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(u64, usize, u8, bool)> {
+    let field = id.field(path)?;
+    let low = low_byte(
+        field.offset(),
+        field.bytes().len(),
+        false,
+        id.bytes().len(),
+        endian,
+    )?;
+    let on = value.is_finite() && value as i32 != 0;
+    if (id.bytes()[low] & bit != 0) == on {
+        return None;
+    }
+    Some((id.old(), low, bit, on))
+}
+
 fn low_byte(
     offset: usize,
     len: usize,
@@ -898,6 +947,10 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
                             flags.extend(visibility_patch(id, bit, value, endian));
                             continue;
                         }
+                        if code == "CA" && path == "dof.use_dof" {
+                            flags.extend(field_bit_patch(id, "dof.flag", 1, value, endian));
+                            continue;
+                        }
                         if let Some(tree) = embedded_tree
                             && let Some(patch) =
                                 node_socket_patch(id.old(), tree, &path, index, value, endian)
@@ -911,8 +964,8 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
                         let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
                             continue;
                         };
+                        let [min, max] = field.2;
                         if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
-                            let [min, max] = field.2;
                             let bytes = float_bytes(value.clamp(min, max), endian);
                             if slot.bytes() != bytes.as_slice() {
                                 patches.push((
@@ -921,6 +974,23 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
                                     bytes.to_vec(),
                                 ));
                             }
+                        } else if value.is_finite()
+                            && matches!(
+                                slot.ty(),
+                                "int" | "short" | "ushort" | "char" | "uchar" | "bool"
+                            )
+                            && let Some(bytes) = int_bytes(
+                                value.clamp(min, max).round() as i32,
+                                slot.bytes().len(),
+                                endian,
+                            )
+                            && slot.bytes() != bytes.as_slice()
+                        {
+                            patches.push((
+                                super::Key::id(id.old()),
+                                slot.offset(),
+                                bytes,
+                            ));
                         }
                     }
                 }

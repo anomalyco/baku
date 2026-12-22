@@ -134,6 +134,10 @@ impl ConsoleReport {
     fn read(&mut self, text: &str, affected: Option<Affected>) {
         let first = self.degraded_warnings.len();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if super::render::is_metal_kernel_compile_status(line) {
+                super::render::note_metal_kernel_compile_text(line);
+                continue;
+            }
             let bucket = if OUT_OF_MEMORY_MARKERS.iter().any(|m| line.contains(m)) {
                 self.permanent_gpu_fault = true;
                 &mut self.out_of_memory

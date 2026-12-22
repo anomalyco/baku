@@ -4,7 +4,7 @@ use anyhow::{Context, ensure};
 use ba_scene_graph as bsg;
 use bsg::shader::{Link, Node, Value as ShaderValue};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const CAMERA_ID: u8 = 0x20;
 const LIGHT_ID: u8 = 0x30;
@@ -181,10 +181,10 @@ fn project_camera(
         .with_context(|| format!("camera object {name:?} has no data"))?;
     let data = find(&studio["cameras"], data_name)
         .with_context(|| format!("missing camera data {data_name:?}"))?;
-    let transform = transform(record)?;
+    let pose = transform(record)?;
     let id = crate::graph::stable_id(CAMERA_ID, index);
     let mut entity = bsg::Entity::new(id);
-    entity.transform = crate::graph::transform_affine(&transform);
+    entity.transform = crate::graph::transform_affine(&pose);
     entity_name(scene, &mut entity, name)?;
 
     let projection = match data["type"].as_str().unwrap_or("PERSP") {
@@ -212,13 +212,43 @@ fn project_camera(
     let shift_y = number(&data["shift_y"], 0.0, "camera shift_y")?;
     let dof = &data["dof"];
     let use_dof = dof["use_dof"].as_bool().unwrap_or(false);
-    let focus_m = number(&dof["focus_distance"], 10.0, "camera focus distance")?;
+    let mut focus_m = number(&dof["focus_distance"], 10.0, "camera focus distance")?;
     ensure!(focus_m >= 0.0, "camera focus distance must be non-negative");
     let aperture_fstop = number(&dof["aperture_fstop"], 2.8, "camera aperture fstop")?;
     ensure!(
         aperture_fstop >= 0.0,
         "camera aperture fstop must be non-negative"
     );
+    let aperture_ratio = number(&dof["aperture_ratio"], 1.0, "camera aperture ratio")?;
+    ensure!(
+        aperture_ratio > 0.0 && aperture_ratio.is_finite(),
+        "camera aperture ratio must be positive"
+    );
+    let blade_rotation = number(&dof["aperture_rotation"], 0.0, "camera aperture rotation")?;
+    let blades = i32_field(&dof["aperture_blades"], 0, "camera aperture blades")?;
+    ensure!(
+        (0..=16).contains(&blades),
+        "camera aperture blades must be between 0 and 16"
+    );
+    if use_dof
+        && let Some(target) = dof["focus_object"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+    {
+        let focus = studio["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|record| record["name"] == target)
+            .with_context(|| format!("missing camera focus object {target:?}"))?;
+        let target_transform = transform(focus)?;
+        let delta = [
+            target_transform.location[0] - pose.location[0],
+            target_transform.location[1] - pose.location[1],
+            target_transform.location[2] - pose.location[2],
+        ];
+        focus_m = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    }
     let fstop = if use_dof { aperture_fstop } else { 0.0 };
 
     scene.entities.insert(id, entity);
@@ -238,9 +268,9 @@ fn project_camera(
             far,
             focus_m,
             fstop,
-            aperture_ratio: 1.0,
-            blade_rotation: 0.0,
-            blades: 0,
+            aperture_ratio,
+            blade_rotation,
+            blades: blades as u32,
             options: bsg::NULL,
         },
     );
@@ -451,6 +481,123 @@ fn project_scene(
     Ok(())
 }
 
+fn slab_string(scene: &bsg::Scene, hash: bsg::H) -> Option<String> {
+    if hash == bsg::NULL {
+        return None;
+    }
+    let bytes = scene.resources.bytes(hash)?;
+    let len = usize::try_from(u32::from_le_bytes(bytes[4..8].try_into().ok()?)).ok()?;
+    std::str::from_utf8(bytes.get(8..8 + len)?)
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Collapse BSG1 geometry resources that authoring instances share through one
+/// mesh datablock. Material overrides stay per entity.
+fn share_meshes(studio: &Value, scene: &mut bsg::Scene) -> anyhow::Result<()> {
+    let mut data_of = HashMap::<String, String>::new();
+    if let Some(objects) = studio["objects"].as_array() {
+        for record in objects {
+            if !matches!(record["type"].as_str(), Some("MESH" | "FONT")) {
+                continue;
+            }
+            let (Some(name), Some(data)) = (record["name"].as_str(), record["data"].as_str()) else {
+                continue;
+            };
+            if !name.is_empty() && !data.is_empty() {
+                data_of.insert(name.to_owned(), data.to_owned());
+            }
+        }
+    }
+    if data_of.is_empty() {
+        return Ok(());
+    }
+    let mut ids_by_name = HashMap::<String, bsg::Id>::new();
+    for (id, entity) in &scene.entities {
+        if let Some(name) = slab_string(scene, entity.name) {
+            ids_by_name.insert(name, *id);
+        }
+    }
+    let mut groups = HashMap::<String, Vec<(String, bsg::Id)>>::new();
+    for record in studio["objects"].as_array().into_iter().flatten() {
+        let Some(name) = record["name"].as_str() else {
+            continue;
+        };
+        let Some(data) = data_of.get(name) else {
+            continue;
+        };
+        if let Some(&id) = ids_by_name.get(name) {
+            groups
+                .entry(data.clone())
+                .or_default()
+                .push((name.to_owned(), id));
+        }
+    }
+    let mut remaps = Vec::new();
+    for (data, entries) in groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        let canonical = entries
+            .iter()
+            .find(|(name, _)| name == &data)
+            .unwrap_or(&entries[0])
+            .1;
+        let canonical_geometry = scene
+            .entities
+            .get(&canonical)
+            .map(|entity| entity.geometry)
+            .unwrap_or([0; 16]);
+        if canonical_geometry == [0; 16] {
+            continue;
+        }
+        let canonical_slots = scene
+            .meshes
+            .get(&canonical_geometry)
+            .map(|mesh| mesh.slots.clone())
+            .unwrap_or_default();
+        for (_, entity_id) in entries {
+            if entity_id == canonical {
+                continue;
+            }
+            let Some(entity) = scene.entities.get(&entity_id) else {
+                continue;
+            };
+            if entity.geometry == canonical_geometry {
+                continue;
+            }
+            let geometry = entity.geometry;
+            let slots = scene
+                .meshes
+                .get(&geometry)
+                .map(|mesh| mesh.slots.clone())
+                .unwrap_or_default();
+            let override_slots = if slots != canonical_slots && !slots.is_empty() {
+                Some(scene.resources.raw(1, slots.into_iter().flatten().collect())?)
+            } else {
+                None
+            };
+            remaps.push((entity_id, canonical_geometry, override_slots));
+        }
+    }
+    for (entity_id, geometry, override_slots) in remaps {
+        if let Some(entity) = scene.entities.get_mut(&entity_id) {
+            entity.geometry = geometry;
+            if let Some(slots) = override_slots {
+                entity.override_slots = slots;
+            }
+        }
+    }
+    let used: HashSet<bsg::Id> = scene
+        .entities
+        .values()
+        .map(|entity| entity.geometry)
+        .filter(|geometry| *geometry != [0; 16])
+        .collect();
+    scene.meshes.retain(|id, _| used.contains(id));
+    Ok(())
+}
+
 pub(crate) fn project(studio: &Value, scene: &mut bsg::Scene) -> anyhow::Result<()> {
     let mut cameras = HashMap::new();
     if let Some(objects) = studio["objects"].as_array() {
@@ -489,7 +636,8 @@ pub(crate) fn project(studio: &Value, scene: &mut bsg::Scene) -> anyhow::Result<
     }
     let scene_value = &studio["scene"];
     project_world(studio, scene_value, scene)?;
-    project_scene(studio, scene_value, &cameras, scene)
+    project_scene(studio, scene_value, &cameras, scene)?;
+    share_meshes(studio, scene)
 }
 
 #[cfg(test)]
@@ -692,5 +840,55 @@ mod tests {
         });
         let error = project(&pano, &mut scene).unwrap_err();
         assert!(error.downcast_ref::<crate::FallbackRequired>().is_some());
+    }
+
+    #[test]
+    fn dof_fields_and_focus_object_project_to_camera() {
+        let mut scene = bsg::Scene::default();
+        let studio = json!({
+            "objects": [
+                {"type":"CAMERA","name":"Cam","data":"C","linked":true,
+                 "location":[0,0,0],"rotation":[0,0,0],"scale":[1,1,1]},
+                {"type":"MESH","name":"Target","data":"Target","linked":true,
+                 "location":[0,0,5],"rotation":[0,0,0],"scale":[1,1,1]}
+            ],
+            "cameras": [{"name":"C","lens":50,"dof":{
+                "use_dof":true,"focus_distance":2,"aperture_fstop":2.8,
+                "aperture_ratio":1.5,"aperture_rotation":0.25,
+                "aperture_blades":6,"focus_object":"Target"}}],
+            "meshes": [],
+            "lights": [],
+            "worlds": [],
+            "images": [],
+            "scene": {}
+        });
+        project(&studio, &mut scene).unwrap();
+        let camera = scene.cameras.values().next().unwrap();
+        assert_eq!(camera.fstop, 2.8);
+        assert_eq!(camera.focus_m, 5.0);
+        assert_eq!(camera.aperture_ratio, 1.5);
+        assert_eq!(camera.blade_rotation, 0.25);
+        assert_eq!(camera.blades, 6);
+    }
+
+    #[test]
+    fn instances_share_one_bsg1_geometry_resource() {
+        let mut draft = crate::Draft::default();
+        crate::vm::run(
+            &mut draft,
+            &json!({"code": r#"
+                ba.shape.box(1).put("Proto");
+                ba.shape.inst("Proto", [{at:[0,0,0]},{at:[2,0,0]}]);
+            "#}),
+        )
+        .unwrap();
+        let session = crate::graph::session(&draft.doc).unwrap();
+        let head = session.head();
+        let proto = head.entity(crate::graph::stable_id(0x10, 0)).unwrap();
+        let first = head.entity(crate::graph::stable_id(0x10, 1)).unwrap();
+        let second = head.entity(crate::graph::stable_id(0x10, 2)).unwrap();
+        assert_eq!(first.geometry, proto.geometry);
+        assert_eq!(second.geometry, proto.geometry);
+        assert_eq!(second.transform[3], 2.0);
     }
 }

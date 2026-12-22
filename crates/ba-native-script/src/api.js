@@ -263,26 +263,92 @@ function meshData(data,initialOwner) {
     };
     return closed("bpy.types.Mesh",fields);
 }
+const cameraDofDefaults=()=>({use_dof:false,focus_distance:10,aperture_fstop:2.8,
+    aperture_blades:0,aperture_rotation:0,aperture_ratio:1,focus_object:null});
 const cameraDefaults=()=>({type:"PERSP",lens_unit:"MILLIMETERS",lens:50,clip_start:0.1,clip_end:1000,
     sensor_width:36,sensor_height:24,shift_x:0,shift_y:0,ortho_scale:6,
-    dof:{use_dof:false,focus_distance:10,aperture_fstop:2.8}});
+    dof:cameraDofDefaults()});
 const lightDefaults=type=>({type,energy:type==="SUN"?1:10,color:[1,1,1],size:1,
     shape:"SQUARE",size_y:1,angle:0.00918043,shadow_soft_size:0.25});
-const materialDefaults=()=>({use_nodes:false,diffuse_color:[0.8,0.8,0.8,1],roughness:0.5,metallic:0,tree:{}});
+const emissionSamplingValues=["NONE","AUTO","FRONT","BACK","FRONT_BACK"];
+const materialDefaults=()=>({use_nodes:false,diffuse_color:[0.8,0.8,0.8,1],roughness:0.5,metallic:0,tree:{},
+    cycles:{emission_sampling:"AUTO"}});
 function material(r,world=false) {
     return wrap(r,raw=>{
-        let tree;
+        let tree,cycles;
         const getTree=()=>tree || (tree=nodeTree(raw.name,raw.tree,world));
-        return bag(world?"bpy.types.World":"bpy.types.Material",raw,{
+        const getCycles=()=>{
+            if(!cycles){
+                const fields={};
+                Object.defineProperty(fields,"emission_sampling",{
+                    enumerable:true,configurable:true,
+                    get:()=>{
+                        if(!raw.cycles || typeof raw.cycles!=="object") raw.cycles={emission_sampling:"AUTO"};
+                        if(!raw.cycles.emission_sampling) raw.cycles.emission_sampling="AUTO";
+                        return raw.cycles.emission_sampling;
+                    },
+                    set:v=>{
+                        const value=String(v).toUpperCase();
+                        if(!emissionSamplingValues.includes(value))throw new TypeError("Material.cycles.emission_sampling: expected one of "+emissionSamplingValues.join(", "));
+                        if(!raw.cycles || typeof raw.cycles!=="object") raw.cycles={emission_sampling:"AUTO"};
+                        raw.cycles.emission_sampling=value;changed();
+                    }
+                });
+                cycles=closed("bpy.types.Material.cycles",fields,
+                    key=>unsupported("Material.cycles."+key),
+                    key=>unsupported("Material.cycles."+key));
+            }
+            return cycles;
+        };
+        const props={
             get name(){return raw.name;},
             get use_nodes(){return raw.use_nodes;},
             set use_nodes(v){raw.use_nodes=v;if(v)getTree();changed();},
             get node_tree(){return raw.use_nodes?getTree():null;}
+        };
+        if(!world)Object.defineProperty(props,"cycles",{
+            enumerable:true,configurable:true,
+            get:()=>getCycles(),
+            set:v=>{raw.cycles={emission_sampling:"AUTO",...(v&&typeof v==="object"?v:{})};changed();}
         });
+        return bag(world?"bpy.types.World":"bpy.types.Material",raw,props);
     });
+}
+function cameraDof(r){
+    const ensure=()=>{
+        const defaults=cameraDofDefaults();
+        if(!r.dof || typeof r.dof!=="object" || Array.isArray(r.dof))r.dof=defaults;
+        for(const k of Object.keys(defaults))
+            if(r.dof[k]===undefined)r.dof[k]=defaults[k];
+        return r.dof;
+    };
+    const fields={};
+    for(const key of ["use_dof","focus_distance","aperture_fstop","aperture_blades","aperture_rotation","aperture_ratio"]){
+        Object.defineProperty(fields,key,{
+            enumerable:true,configurable:true,
+            get:()=>ensure()[key],
+            set:v=>{ensure()[key]=key==="use_dof"?!!v:Number(v);changed();}
+        });
+    }
+    Object.defineProperty(fields,"focus_object",{
+        enumerable:true,configurable:true,
+        get:()=>{const name=ensure().focus_object;return name?D.objects.get(name):null;},
+        set:v=>{
+            const name=v==null?null:(typeof v==="string"?v:(v.name??null));
+            if(name!==null && !state.objects.some(o=>o.name===name))throw new TypeError("Camera.dof.focus_object: unknown object '"+name+"'");
+            ensure().focus_object=name;changed();
+        }
+    });
+    let dofApi;
+    fields.keyframe_insert=(...args)=>keyframe("CAMERA",r.name,dofApi,args,"dof.");
+    dofApi=closed("bpy.types.CameraDOFSettings",fields,
+        key=>unsupported("Camera.dof."+key),
+        key=>unsupported("Camera.dof."+key));
+    return dofApi;
 }
 function device(raw,kind) {
     return wrap(raw,r=>{
+        const dof=kind==="CAMERA"?cameraDof(r):null;
         const props={
             get name(){return r.name;},
             keyframe_insert:(...args)=>keyframe(kind,r.name,api,args)
@@ -290,6 +356,11 @@ function device(raw,kind) {
         if(kind==="CAMERA")Object.defineProperty(props,"angle",{
             get:()=>2*Math.atan(r.sensor_width/(2*r.lens)),
             set:v=>{r.lens=r.sensor_width/(2*Math.tan(v/2));changed();}
+        });
+        if(kind==="CAMERA")Object.defineProperty(props,"dof",{
+            enumerable:true,configurable:true,
+            get:()=>dof,
+            set:v=>{r.dof={...cameraDofDefaults(),...(v&&typeof v==="object"?v:{})};changed();}
         });
         const api=bag("bpy.types."+kind,r,props);
         return api;
@@ -299,7 +370,7 @@ function dataFor(o) {
     switch(o.type){
         case "CAMERA": return D.cameras.get(o.data);
         case "LIGHT": return D.lights.get(o.data);
-        case "MESH": return meshData(find(state.meshes,o.data),o);
+        case "MESH": return D.meshes.get(o.data);
         case "FONT": return bag("bpy.types.TextCurve",find(state.fonts,o.data),{get materials(){return materialSlots(o);}});
         default:return null;
     }
@@ -679,10 +750,45 @@ const bpy=group("bpy",{context:C,data:D,ops:group("bpy.ops",{
         return save({path:opts.filepath});
     }})
 })});
+const bulk=Object.freeze((()=>{
+    const syncUpload=(opts,res)=>{
+        const name=String(res?.object ?? opts?.object ?? "");
+        if(!name)return;
+        let meshRec=find(state.meshes,name);
+        if(!meshRec){meshRec={name};state.meshes.push(meshRec);}
+        let rec=find(state.objects,name);
+        if(!rec){
+            rec=recordFor(name,"MESH",meshRec.name,{},true);
+            rec.collections=[state.collections?.[0]?.name ?? "Collection"];
+        }
+        rec.type="MESH";
+        rec.data=meshRec.name;
+        rec.linked=true;
+        if(!Array.isArray(rec.collections)||!rec.collections.length)
+            rec.collections=[state.collections?.[0]?.name ?? "Collection"];
+        rec.smooth=opts?.smooth===true;
+        rec.faces=null;rec.primitive=null;
+        delete rec.shape;delete rec.angle;
+        changed();
+    };
+    const read=opts=>{__flush();return __call("bulk.mesh_read",opts);};
+    return {
+        mesh_upload:opts=>{
+            __flush();
+            const res=__call("bulk.mesh_upload",opts);
+            syncUpload(opts,res);
+            return res;
+        },
+        mesh_read:read,
+        mesh_distance:opts=>{__flush();return __call("bulk.mesh_distance",opts);},
+        vertex_groups:opts=>{__flush();return __call("bulk.vertex_groups",opts);},
+        vertex_group_weights:opts=>{__flush();return __call("bulk.vertex_group_weights",opts);}
+    };
+})());
 const rawMaterial=m=>({...materialDefaults(),name:m.name,diffuse_color:m.base_color,
     metallic:m.metallic,roughness:m.roughness,noise_scale:m.noise_scale,bump_strength:m.bump_strength});
 const ba=group("ba",{
-    shape:__shapeApi,mat:shapeMat,studio:shapeStudio,
+    shape:__shapeApi,mat:shapeMat,studio:shapeStudio,bulk,
     mesh:group("ba.mesh",mesh),
     object:group("ba.object",{transform,remove:p=>{check("object.remove",p,["object"]);remove(byName(p.object));return {};}}),
     material:group("ba.material",{create:p=>{
@@ -714,8 +820,11 @@ __facets.set(ba.mesh,{shape:ba.shape,mat:ba.mat,studio:ba.studio});
 // Include objects created through the direct command API, and migrate BANS2
 // documents lazily on their first edit. A read alone never bumps revision.
 for(const item of snapshot.meshes) {
+    const meshName=item.data??item.name;
+    if(!find(state.meshes,meshName))state.meshes.push({name:meshName});
     let r=find(state.objects,item.name);
-    if(!r)r=registerMesh(item.name);
+    if(!r)r=recordFor(item.name,"MESH",meshName,item.transform);
+    else if(!r.data)r.data=meshName;
     Object.assign(r,item.transform);
     r.material=item.material;
 }
@@ -734,4 +843,4 @@ if(!snapshot.state) {
     for(const r of state.objects)r.selected=r.name===snapshot.active;
 }
 state.active=snapshot.active;
-return {ba,bpy,D,C,shape:__shapeApi,__flush:()=>{shapeFinish();__flush();}};
+return {ba,bpy,D,C,shape:__shapeApi,bulk,__flush:()=>{shapeFinish();__flush();}};

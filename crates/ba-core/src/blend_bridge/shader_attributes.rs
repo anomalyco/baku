@@ -322,47 +322,67 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     super::super::eval::nonmesh::prepare(file, &mut objects);
     let mut evaluated = BTreeMap::new();
     super::super::eval::nonmesh::collect(file, &objects, &mut evaluated);
+    const STAGE_PREFIX: &str = ".ba_stage.";
     for o in objects {
-        let Some(mesh) = evaluated
+        let Some(mut base_mesh) = evaluated
             .get(&o.data)
             .cloned()
             .or_else(|| file.mesh(o.data).ok())
         else {
             continue;
         };
+        if file
+            .get(base_mesh.old)
+            .is_some_and(|value| value.ptr("key") != 0)
+        {
+            let frame = scene.frame as f32 + scene.subframe;
+            if let Ok(positions) = super::super::shapes::positions(file, &base_mesh, frame)
+                && positions.len() == base_mesh.positions.len()
+            {
+                base_mesh.positions = positions;
+                base_mesh.normals.clear();
+                base_mesh.custom_normals = None;
+            }
+        }
         for name in &wanted {
             let label = name.as_str();
             let is_uv = label.starts_with(UV);
             let is_pointiness = label == POINTINESS;
             let is_generic = !is_uv && !is_pointiness;
-            let mut mesh = mesh.clone();
-            let mut generic_source = None;
+            let mut mesh = base_mesh.clone();
+            let mut generic_domain = None;
+            let mut staged_name = None;
             if is_generic {
                 let Some((domain, values)) = attribute_values(file, &mesh, label) else {
                     continue;
                 };
-                let expanded = match domain {
-                    MeshDomain::Corner | MeshDomain::Face => {
-                        super::super::geometry::expanded_faces(&mesh, &mesh.positions).ok()
-                    }
-                    _ => None,
+                let expected = match domain {
+                    MeshDomain::Point => mesh.positions.len(),
+                    MeshDomain::Corner => mesh.corner_verts.len(),
+                    MeshDomain::Face => mesh.face_count(),
+                    _ => continue,
                 };
-                generic_source = Some((domain, values, expanded));
+                if values.len() != expected
+                    || values.is_empty()
+                    || !values.iter().flatten().all(|value| value.is_finite())
+                {
+                    continue;
+                }
+                let internal = format!("{STAGE_PREFIX}{label}");
+                mesh.colors.retain(|color| color.name != internal);
+                mesh.colors.push(ba_blend::mesh::ColorAttribute {
+                    name: internal.clone(),
+                    domain,
+                    values,
+                });
+                generic_domain = Some(domain);
+                staged_name = Some(internal);
             }
             if let Some(name) = label.strip_prefix(UV) {
                 let Some(map) = mesh.uv_map(name) else {
                     continue;
                 };
                 mesh.uvs = map.values.clone();
-                if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-                    let frame = scene.frame as f32 + scene.subframe;
-                    let Ok(positions) = super::super::shapes::positions(file, &mesh, frame) else {
-                        continue;
-                    };
-                    mesh.positions = positions;
-                    mesh.normals.clear();
-                    mesh.custom_normals = None;
-                }
             } else if is_pointiness {
                 mesh.sharp_face.fill(false);
                 mesh.sharp_edge.fill(false);
@@ -371,9 +391,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             let slots = vec![[1; 16]; o.material_slots.len().max(1)];
             let mut cage = None;
             let has_stack = o.modifiers.iter().any(|m| m.show_render);
-            let lowered = if !is_pointiness && has_stack {
-                super::super::eval::lower(file, &mut mesh, &o, &slots, None, &mut budget)
-            } else if is_pointiness && has_stack {
+            let lowered = if is_generic || (is_pointiness && has_stack) {
                 super::super::eval::lower_with_cage(
                     file,
                     &mut mesh,
@@ -383,6 +401,8 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                     &mut budget,
                     Some(&mut cage),
                 )
+            } else if !is_pointiness && has_stack {
+                super::super::eval::lower(file, &mut mesh, &o, &slots, None, &mut budget)
             } else {
                 super::super::geometry::lower(&mesh, slots)
             };
@@ -408,31 +428,45 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 };
                 (false, values)
             } else {
-                let Some((domain, source, expanded)) = generic_source.take() else {
+                let (Some(domain), Some(internal)) = (generic_domain, staged_name) else {
+                    continue;
+                };
+                let Some(evaluated_mesh) = cage.as_ref() else {
+                    continue;
+                };
+                let Some(staged) = evaluated_mesh
+                    .colors
+                    .iter()
+                    .find(|color| color.name == internal)
+                else {
                     continue;
                 };
                 match domain {
                     MeshDomain::Point => {
-                        if source.len() != mesh.positions.len()
-                            || source.len() != lowered.positions.len()
+                        if staged.values.len() != evaluated_mesh.positions.len()
+                            || staged.values.len() != lowered.positions.len()
                         {
                             continue;
                         }
-                        (false, source)
+                        (false, staged.values.clone())
                     }
                     MeshDomain::Corner => {
-                        let Some((loops, _)) = expanded else {
+                        if staged.values.len() != evaluated_mesh.corner_verts.len() {
+                            continue;
+                        }
+                        let Ok((loops, _)) = super::super::geometry::expanded_faces(
+                            evaluated_mesh,
+                            &evaluated_mesh.positions,
+                        ) else {
                             continue;
                         };
-                        if source.len() != mesh.corner_verts.len()
-                            || loops.len() != lowered.indices.len() * 3
-                        {
+                        if loops.len() != lowered.indices.len() * 3 {
                             continue;
                         }
                         let mut values = Vec::with_capacity(loops.len());
                         let mut valid = true;
                         for &corner in &loops {
-                            if let Some(&value) = source.get(corner) {
+                            if let Some(&value) = staged.values.get(corner) {
                                 values.push(value);
                             } else {
                                 valid = false;
@@ -445,18 +479,22 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                         (true, values)
                     }
                     MeshDomain::Face => {
-                        let Some((_, face_ids)) = expanded else {
+                        if staged.values.len() != evaluated_mesh.face_count() {
+                            continue;
+                        }
+                        let Ok((_, face_ids)) = super::super::geometry::expanded_faces(
+                            evaluated_mesh,
+                            &evaluated_mesh.positions,
+                        ) else {
                             continue;
                         };
-                        if source.len() != mesh.face_count()
-                            || face_ids.len() != lowered.indices.len() * 3
-                        {
+                        if face_ids.len() != lowered.indices.len() * 3 {
                             continue;
                         }
                         let mut values = Vec::with_capacity(face_ids.len());
                         let mut valid = true;
                         for &face in &face_ids {
-                            if let Some(&value) = source.get(face) {
+                            if let Some(&value) = staged.values.get(face) {
                                 values.push(value);
                             } else {
                                 valid = false;
@@ -597,18 +635,17 @@ fn apply_shape_keys(
 ) -> bool {
     if file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
         && !skins.contains_key(&object.old)
+        && let Ok(positions) = super::super::shapes::positions(file, mesh, frame)
+        && positions.len() == mesh.positions.len()
     {
-        match super::super::shapes::positions(file, mesh, frame) {
-            Ok(positions) => {
-                mesh.positions = positions;
-                mesh.normals.clear();
-                mesh.custom_normals = None;
-            }
-            Err(_) => return false,
-        }
+        mesh.positions = positions;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
     }
     true
 }
+
+const STAGE_PREFIX: &str = ".ba_stage.";
 
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
@@ -617,6 +654,7 @@ fn evaluate_attribute_mesh(
     object: &ba_blend::scene::Object,
     source_id: u64,
     variant: &EvalVariant,
+    generic_names: &[String],
     clear_pointiness: bool,
     evaluated_meshes: &BTreeMap<u64, Mesh>,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
@@ -632,6 +670,32 @@ fn evaluate_attribute_mesh(
     }
     if !apply_shape_keys(file, object, &mut mesh, skins, frame) {
         return None;
+    }
+    if matches!(variant, EvalVariant::Base) {
+        for raw_name in generic_names {
+            let Some((domain, values)) = attribute_values(file, &mesh, raw_name) else {
+                continue;
+            };
+            let expected = match domain {
+                MeshDomain::Point => mesh.positions.len(),
+                MeshDomain::Corner => mesh.corner_verts.len(),
+                MeshDomain::Face => mesh.face_count(),
+                _ => continue,
+            };
+            if values.len() != expected
+                || values.is_empty()
+                || !values.iter().flatten().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let internal = format!("{STAGE_PREFIX}{raw_name}");
+            mesh.colors.retain(|color| color.name != internal);
+            mesh.colors.push(ba_blend::mesh::ColorAttribute {
+                name: internal,
+                domain,
+                values,
+            });
+        }
     }
     let _ = clear_pointiness;
     let slots = vec![[1; 16]; object.material_slots.len().max(1)];
@@ -800,10 +864,21 @@ pub(in crate::blend_bridge) fn stage_evaluated(
         return;
     }
     let mut pointiness_objects = HashSet::new();
+    let mut generic_by_object: HashMap<u64, BTreeSet<String>> = HashMap::new();
     for plan in &plans {
-        if plan.wanted.iter().any(|name| name == POINTINESS) {
-            for &idx in &plan.users {
-                pointiness_objects.insert(stage_objects[idx].old);
+        for name in &plan.wanted {
+            if name == POINTINESS {
+                for &idx in &plan.users {
+                    pointiness_objects.insert(stage_objects[idx].old);
+                }
+            } else if !name.starts_with(UV) {
+                let raw = raw_generic_name(name).to_owned();
+                for &idx in &plan.users {
+                    generic_by_object
+                        .entry(stage_objects[idx].old)
+                        .or_default()
+                        .insert(raw.clone());
+                }
             }
         }
     }
@@ -865,11 +940,16 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 };
                 let cache_key = (o.old, variant.clone());
                 if !eval_cache.contains_key(&cache_key) {
+                    let generic_names: Vec<String> = generic_by_object
+                        .get(&o.old)
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
                     let evaluated = evaluate_attribute_mesh(
                         file,
                         o,
                         source_id,
                         &variant,
+                        &generic_names,
                         clear_pointiness,
                         &evaluated_meshes,
                         skins,
@@ -901,75 +981,85 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                     pointiness(cage, &evaluated.lowered.normals)
                         .map(|values| (false, values))
                 } else {
-                    let Some((source_mesh, (domain, source_values))) = generic_source.take()
+                    let Some((_source_mesh, (domain, _source_values))) = generic_source.take()
                     else {
                         continue;
                     };
-                    let positions = if evaluated.lowered.positions.len()
-                        == source_mesh.positions.len()
-                    {
-                        evaluated.lowered.positions.as_slice()
-                    } else {
-                        source_mesh.positions.as_slice()
+                    let Some(evaluated_mesh) = evaluated.cage.as_ref() else {
+                        continue;
+                    };
+                    let internal = format!("{STAGE_PREFIX}{}", raw_generic_name(name));
+                    let Some(staged_attr) = evaluated_mesh
+                        .colors
+                        .iter()
+                        .find(|color| color.name == internal)
+                    else {
+                        continue;
                     };
                     match domain {
                         MeshDomain::Point => {
-                            if source_values.len() != source_mesh.positions.len()
-                                || source_values.len() != evaluated.lowered.positions.len()
+                            if staged_attr.values.len() != evaluated_mesh.positions.len()
+                                || staged_attr.values.len() != evaluated.lowered.positions.len()
                             {
                                 None
                             } else {
-                                Some((false, source_values))
+                                Some((false, staged_attr.values.clone()))
                             }
                         }
                         MeshDomain::Corner => {
-                            let Some((loops, _)) =
-                                super::super::geometry::expanded_faces(&source_mesh, positions)
-                                    .ok()
-                            else {
-                                continue;
-                            };
-                            if source_values.len() != source_mesh.corner_verts.len()
-                                || loops.len() != evaluated.lowered.indices.len() * 3
-                            {
+                            if staged_attr.values.len() != evaluated_mesh.corner_verts.len() {
                                 None
                             } else {
-                                let mut values = Vec::with_capacity(loops.len());
-                                let mut valid = true;
-                                for &corner in &loops {
-                                    if let Some(&value) = source_values.get(corner) {
-                                        values.push(value);
-                                    } else {
-                                        valid = false;
-                                        break;
+                                let Some((loops, _)) = super::super::geometry::expanded_faces(
+                                    evaluated_mesh,
+                                    &evaluated_mesh.positions,
+                                )
+                                .ok() else {
+                                    continue;
+                                };
+                                if loops.len() != evaluated.lowered.indices.len() * 3 {
+                                    None
+                                } else {
+                                    let mut values = Vec::with_capacity(loops.len());
+                                    let mut valid = true;
+                                    for &corner in &loops {
+                                        if let Some(&value) = staged_attr.values.get(corner) {
+                                            values.push(value);
+                                        } else {
+                                            valid = false;
+                                            break;
+                                        }
                                     }
+                                    valid.then_some((true, values))
                                 }
-                                valid.then_some((true, values))
                             }
                         }
                         MeshDomain::Face => {
-                            let Some((_, face_ids)) =
-                                super::super::geometry::expanded_faces(&source_mesh, positions)
-                                    .ok()
-                            else {
-                                continue;
-                            };
-                            if source_values.len() != source_mesh.face_count()
-                                || face_ids.len() != evaluated.lowered.indices.len() * 3
-                            {
+                            if staged_attr.values.len() != evaluated_mesh.face_count() {
                                 None
                             } else {
-                                let mut values = Vec::with_capacity(face_ids.len());
-                                let mut valid = true;
-                                for &face in &face_ids {
-                                    if let Some(&value) = source_values.get(face) {
-                                        values.push(value);
-                                    } else {
-                                        valid = false;
-                                        break;
+                                let Some((_, face_ids)) = super::super::geometry::expanded_faces(
+                                    evaluated_mesh,
+                                    &evaluated_mesh.positions,
+                                )
+                                .ok() else {
+                                    continue;
+                                };
+                                if face_ids.len() != evaluated.lowered.indices.len() * 3 {
+                                    None
+                                } else {
+                                    let mut values = Vec::with_capacity(face_ids.len());
+                                    let mut valid = true;
+                                    for &face in &face_ids {
+                                        if let Some(&value) = staged_attr.values.get(face) {
+                                            values.push(value);
+                                        } else {
+                                            valid = false;
+                                            break;
+                                        }
                                     }
+                                    valid.then_some((true, values))
                                 }
-                                valid.then_some((true, values))
                             }
                         }
                         _ => None,

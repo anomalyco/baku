@@ -12,7 +12,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Epochs {
-    retired: HashSet<Id>,
+    retired: Mutex<HashSet<Id>>,
     pub(super) readers: Vec<std::sync::Weak<Queue>>,
 }
 
@@ -42,8 +42,42 @@ impl Subscription {
     }
 }
 
+impl Epochs {
+    fn retired_contains(&self, id: &Id) -> bool {
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+    fn retire(&self, ids: impl IntoIterator<Item = Id>) {
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(ids);
+    }
+    fn clear_retired(&self) {
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 impl NativeEngine {
     pub fn subscribe(&mut self, name: &str) -> Subscription {
+        if self.doc.dirty
+            && let Ok(flushed) = self.doc.flush_document()
+        {
+            let graph = Arc::clone(&flushed.graph);
+            if graph.root() != self.store.head().root() {
+                if let Err(error) = self.publish((*flushed).clone(), (*graph).clone()) {
+                    debug_assert!(false, "deferred subscribe publish failed: {error}");
+                }
+            } else {
+                self.doc = (*flushed).clone();
+                self.doc.graph = self.store.head();
+            }
+        }
         let reader = self.store.subscribe(name);
         let cursor = reader.cursor();
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([reader])));
@@ -51,13 +85,40 @@ impl NativeEngine {
         self.epochs.readers.push(Arc::downgrade(&queue));
         Subscription { queue, cursor }
     }
+
+    /// Publish an evaluated graph observed through `&`-methods such as
+    /// `snapshot`. A tombstone resurrection needs a new editor and readers, so
+    /// it returns `false` and leaves publication to the next mutable flush.
+    pub(super) fn publish_deferred(&self, graph: &Snapshot) -> Result<bool> {
+        let before = self.store.head();
+        if graph.root() == before.root() {
+            return Ok(true);
+        }
+        let base = before.revision();
+        let mut graph = graph.clone();
+        if graph.revision() > base.saturating_add(1) {
+            graph = scene::rebuild(&graph)?.build().map_err(ShimError::value)?;
+        }
+        if scene::entities(&graph).any(|e| self.epochs.retired_contains(&e.id)) {
+            return Ok(false);
+        }
+        let removed: Vec<_> = scene::entities(&before)
+            .filter(|e| graph.entity(e.id).is_none())
+            .map(|e| e.id)
+            .collect();
+        self.store.publish(base, "dom", graph)?;
+        self.epochs.retire(removed);
+        Ok(true)
+    }
+
     pub(super) fn publish(&mut self, doc: Document, mut graph: Snapshot) -> Result<()> {
-        let before = self.snapshot();
+        let before = self.store.head();
         let base = before.revision();
         if graph.revision() > base.saturating_add(1) {
             graph = scene::rebuild(&graph)?.build().map_err(ShimError::value)?;
         }
-        let rotate = scene::entities(&graph).any(|e| self.epochs.retired.contains(&e.id));
+        let rotate = scene::entities(&graph)
+            .any(|e| self.epochs.retired_contains(&e.id));
         let removed: Vec<_> = scene::entities(&before)
             .filter(|e| graph.entity(e.id).is_none())
             .map(|e| e.id)
@@ -79,11 +140,13 @@ impl NativeEngine {
                 live.reattach(&store);
             }
             self.store = store;
-            self.epochs.retired.clear();
+            self.epochs.clear_retired();
         } else {
             self.store.publish(base, "dom", graph)?;
         }
-        self.epochs.retired.extend(removed);
+        self.epochs.retire(removed);
+        let mut doc = doc;
+        doc.graph = self.store.head();
         self.doc = doc;
         Ok(())
     }

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 mod action_blocks;
 mod boolean;
+mod bulk_api;
 mod commands;
 mod edit;
 mod export;

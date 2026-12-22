@@ -14,6 +14,60 @@ mod modifier_geometry;
 pub(super) use modifier_geometry::mirror_axis_matrix;
 use modifier_geometry::{bounds_size, fit_length_count, object_offset_matrix};
 
+#[derive(Clone, Debug)]
+pub(super) struct Wave {
+    pub flag: i64,
+    pub startx: f32,
+    pub starty: f32,
+    pub height: f32,
+    pub width: f32,
+    pub narrow: f32,
+    pub speed: f32,
+    pub damp: f32,
+    pub falloff: f32,
+    pub timeoffs: f32,
+    pub lifetime: f32,
+    pub defgrp_name: String,
+    pub objectcenter: u64,
+}
+
+pub(super) fn decode_wave(v: ba_blend::Value<'_>) -> Option<Wave> {
+    if v.ty() != "WaveModifierData" || v.ptr("texture") != 0 {
+        return None;
+    }
+    let flag = v.int("flag");
+    let values = [
+        v.float("startx"),
+        v.float("starty"),
+        v.float("height"),
+        v.float("width"),
+        v.float("narrow"),
+        v.float("speed"),
+        v.float("damp"),
+        v.float("falloff"),
+        v.float("timeoffs"),
+        v.float("lifetime"),
+    ];
+    if !values.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    Some(Wave {
+        flag,
+        startx: values[0],
+        starty: values[1],
+        height: values[2],
+        width: values[3],
+        narrow: values[4],
+        speed: values[5],
+        damp: values[6],
+        falloff: values[7],
+        timeoffs: values[8],
+        lifetime: values[9],
+        defgrp_name: v.string("defgrp_name").to_owned(),
+        objectcenter: v.ptr("objectcenter"),
+    })
+}
+
 #[allow(dead_code)]
 pub(super) fn decode(
     file: &Blend<'_>,

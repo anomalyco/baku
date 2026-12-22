@@ -27,7 +27,7 @@ return await (async (run, api) => {
     });
     const wrapped = group("ba", {
         mesh:api.mesh, object:api.object, material:api.material,
-        light:api.light, camera:api.camera, session,
+        light:api.light, camera:api.camera, session, bulk:api.bulk,
         export:group("ba.export",{glb:output("glb",api.export.glb)})
     });
     const result = await run(wrapped);

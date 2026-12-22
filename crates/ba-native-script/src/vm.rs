@@ -1,7 +1,7 @@
 //! Same confined VM as the daemon. Only caller-provided JS is admitted.
 use crate::{Draft, FallbackRequired, commands::only, fallback, fs_api};
 use anyhow::{Result, ensure};
-use psychoscript::{Failure, HostFunction, HostValue, Limits, Runtime};
+use psychoscript::{Failure, HostError, HostFunction, HostValue, Limits, Runtime};
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -31,13 +31,13 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
         "  const extra=Object.hasOwn(fields,'mesh') && __facets.get(fields.mesh);",
         "  return __hostItems(extra?Object.freeze({...extra,...fields}):fields,...hooks);",
         "}",
-        "const {ba,bpy,D,C,shape,__flush} = (() => {",
+        "const {ba,bpy,D,C,shape,bulk,__flush} = (() => {",
         include_str!("node_api.js"),
         include_str!("timeline.js"),
         include_str!("modifier_api.js"),
         include_str!("shape/api.js"),
         include_str!("api.js"),
-        "})(); const __builtin = {bpy,mathutils,shape};",
+        "})(); const __builtin = {bpy,mathutils,shape,bulk};",
     ].join("\n")
 });
 const START: &str = "\nconst __value = await (async () => {\n";
@@ -173,21 +173,46 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             return Err(Failure::new("FallbackRequired", reason.clone()).into());
         }
         let cmd = args.first().and_then(HostValue::as_str).unwrap_or("");
-        let options = args
-            .get(1)
-            .and_then(HostValue::to_json)
-            .unwrap_or(Value::Null);
-        let result = if cmd == "unsupported" {
+        let bulk = cmd.starts_with("bulk.");
+        let options = if bulk {
+            Value::Null
+        } else {
+            args.get(1)
+                .and_then(HostValue::to_json)
+                .unwrap_or(Value::Null)
+        };
+        let result: Result<HostValue> = if cmd == "unsupported" {
             Err(fallback(
                 options["path"].as_str().unwrap_or("unsupported API"),
             ))
         } else if cmd == "shape" {
             let (draft, _, shapes) = &mut *state;
-            shapes.call(draft, &options)
+            shapes
+                .call(draft, &options)
+                .map(|v| HostValue::from_json(&v))
+        } else if bulk {
+            match crate::bulk_api::call(&mut state.0, cmd, args.get(1)) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    return Err(HostValue::Error(Box::new(
+                        HostError::new(error.to_string())
+                            .with_field("code", "ValidationError")
+                            .with_field("command", cmd)
+                            .with_field("retryable", false)
+                            .with_field(
+                                "fix_hint",
+                                "Run ba describe bulk for its arguments and pass typed arrays.",
+                            ),
+                    )));
+                }
+            }
         } else {
-            state.0.call(cmd, &options)
+            state
+                .0
+                .call(cmd, &options)
+                .map(|v| HostValue::from_json(&v))
         };
-        result.map(|v| HostValue::from_json(&v)).map_err(|e| {
+        result.map_err(|e| {
             if let Some(f) = e.downcast_ref::<FallbackRequired>() {
                 state.1 = Some(f.reason.clone());
             }

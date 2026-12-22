@@ -1543,6 +1543,23 @@ impl<'a> Compiler<'a> {
         Ok(Binding::Const(Value::F3(value)))
     }
 
+    fn bind_vector(
+        &mut self,
+        node: &RawNode,
+        names: &[&str],
+        default: [f32; 3],
+        what: &str,
+    ) -> Result<Binding> {
+        if let Some(link) = self.socket_link(node.id, names) {
+            return self.lower_expect(&link, Kind::Vector, what);
+        }
+        let value = match node.input(names) {
+            Some(value) if !value.is_null() => json_vec3(value, what)?,
+            _ => default,
+        };
+        Ok(Binding::Const(Value::F3(value)))
+    }
+
     fn bind_vector_opt(
         &mut self,
         node: &RawNode,
@@ -1600,6 +1617,7 @@ impl<'a> Compiler<'a> {
             "Roughness",
             "IOR",
             "Alpha",
+            "Thin Wall",
             "Emission Color",
             "Emission",
             "Emission Strength",
@@ -1608,13 +1626,31 @@ impl<'a> Compiler<'a> {
             "Coat Weight",
             "Clearcoat",
             "Normal",
+            "Specular IOR Level",
+            "Specular Tint",
+            "Sheen Weight",
+            "Sheen Roughness",
+            "Sheen Tint",
+            "Subsurface Weight",
+            "Subsurface Radius",
+            "Subsurface Scale",
+            "Subsurface IOR",
+            "Subsurface Anisotropy",
+            "Diffuse Roughness",
+            "Anisotropic",
+            "Anisotropic Rotation",
+            "Tangent",
+            "Coat Roughness",
+            "Coat IOR",
+            "Coat Tint",
+            "Coat Normal",
+            "Transmission Dispersion",
+            "Transmission Dispersion Scale",
+            "Transmission Dispersion Abbe Number",
+            "Thin Film Thickness",
+            "Thin Film IOR",
         ];
         self.check_links(node, LINKABLE)?;
-        let subsurface = self.input_active(node, &["Subsurface Weight"])?;
-        let anisotropic = self.input_active(node, &["Anisotropic"])?;
-        let dispersion = self.input_active(node, &["Transmission Dispersion"])?;
-        let coat = self.input_active(node, &["Coat Weight", "Clearcoat"])?;
-        let sheen = self.input_active(node, &["Sheen Weight"])?;
         for (name, value) in &node.inputs {
             if value.is_null() || LINKABLE.contains(&name.as_str()) {
                 continue;
@@ -1628,78 +1664,9 @@ impl<'a> Compiler<'a> {
                         )));
                     }
                 }
-                "Diffuse Roughness" => {
-                    let v = json_f32(value, "Diffuse Roughness")?;
-                    if !near(v, 0.0) {
-                        return Err(fallback("Principled Diffuse Roughness"));
-                    }
-                }
-                "Subsurface Weight"
-                | "Subsurface Scale"
-                | "Anisotropic"
-                | "Anisotropic Rotation"
-                | "Coat Roughness"
-                | "Coat Tint"
-                | "Sheen Weight"
-                | "Sheen Tint"
-                | "Thin Film Thickness"
-                | "Thin Film IOR" => {}
-                "Subsurface Radius"
-                | "Subsurface IOR"
-                | "Subsurface Anisotropy"
-                | "Subsurface Color" => {
-                    if subsurface {
-                        return Err(fallback(format!("Principled {name}")));
-                    }
-                }
-                "Specular IOR Level" => {
-                    let v = json_f32(value, "Specular IOR Level")?;
-                    if !near(v, 0.5) {
-                        return Err(fallback("Principled Specular IOR Level"));
-                    }
-                }
-                "Specular Tint" => {
-                    let color = json_color(value, "Specular Tint")?;
-                    if !color.iter().all(|&channel| near(channel, 1.0)) {
-                        return Err(fallback("Principled Specular Tint"));
-                    }
-                }
-                "Tangent" => {
-                    if anisotropic {
-                        return Err(fallback(format!("Principled {name}")));
-                    }
-                }
-                "Transmission Dispersion" => {
-                    let v = json_f32(value, "Transmission Dispersion")?;
-                    if !near(v, 0.0) {
-                        return Err(fallback("Principled Transmission Dispersion"));
-                    }
-                }
-                "Transmission Dispersion Scale" | "Transmission Dispersion Abbe Number" => {
-                    if dispersion {
-                        return Err(fallback(format!("Principled {name}")));
-                    }
-                }
-                "Coat IOR" => {
-                    let v = json_f32(value, "Coat IOR")?;
-                    if coat && !near(v, 1.5) {
-                        return Err(fallback("Principled Coat IOR"));
-                    }
-                }
-                "Coat Normal" => {
-                    let normal = json_vec3(value, "Coat Normal")?;
-                    if coat && !normal.iter().all(|&channel| near(channel, 0.0)) {
-                        return Err(fallback("Principled Coat Normal"));
-                    }
-                }
-                "Sheen Roughness" => {
-                    if sheen {
-                        return Err(fallback(format!("Principled {name}")));
-                    }
-                }
-                "Thin Wall" => {
-                    if json_bool(value, "Thin Wall")? {
-                        return Err(fallback("Principled Thin Wall"));
+                "Subsurface Color" => {
+                    if self.input_active(node, &["Subsurface Weight"])? {
+                        return Err(fallback("Principled Subsurface Color"));
                     }
                 }
                 _ => {
@@ -1738,36 +1705,61 @@ impl<'a> Compiler<'a> {
         self.put_binding(dst, "transmission", transmission, &mut params);
         let coat = self.bind_f32(node, &["Coat Weight", "Clearcoat"], 0.0, "Coat Weight")?;
         self.put_binding(dst, "coat", coat, &mut params);
-        for (sock, key) in [
-            ("Subsurface Weight", "subsurface_weight"),
-            ("Subsurface Scale", "subsurface_scale"),
-            ("Anisotropic", "anisotropic"),
-            ("Anisotropic Rotation", "anisotropic_rotation"),
-            ("Coat Roughness", "coat_roughness"),
-            ("Sheen Weight", "sheen_weight"),
-            ("Thin Film Thickness", "thin_film_thickness"),
-            ("Thin Film IOR", "thin_film_ior"),
+        for (sock, key, default) in [
+            ("Diffuse Roughness", "diffuse_roughness", 0.0),
+            ("Subsurface Weight", "subsurface_weight", 0.0),
+            ("Subsurface Scale", "subsurface_scale", 0.005),
+            ("Subsurface IOR", "subsurface_ior", 1.4),
+            ("Subsurface Anisotropy", "subsurface_anisotropy", 0.0),
+            ("Specular IOR Level", "specular_ior_level", 0.5),
+            ("Anisotropic", "anisotropic", 0.0),
+            ("Anisotropic Rotation", "anisotropic_rotation", 0.0),
+            ("Transmission Dispersion Abbe Number", "transmission_dispersion_abbe_number", 20.0),
+            ("Coat Roughness", "coat_roughness", 0.03),
+            ("Coat IOR", "coat_ior", 1.5),
+            ("Sheen Weight", "sheen_weight", 0.0),
+            ("Sheen Roughness", "sheen_roughness", 0.5),
+            ("Thin Film Thickness", "thin_film_thickness", 0.0),
+            ("Thin Film IOR", "thin_film_ior", 1.33),
         ] {
-            if let Some(val) = node
-                .inputs
-                .iter()
-                .rev()
-                .find(|(n, v)| n == sock && !v.is_null())
-                .map(|(_, v)| v)
-            {
-                params.insert(key, Value::F32(json_f32(val, sock)?));
-            }
+            let binding = self.bind_f32(node, &[sock], default, sock)?;
+            self.put_binding(dst, key, binding, &mut params);
         }
-        for (sock, key) in [("Coat Tint", "coat_tint"), ("Sheen Tint", "sheen_tint")] {
-            if let Some(val) = node
-                .inputs
-                .iter()
-                .rev()
-                .find(|(n, v)| n == sock && !v.is_null())
-                .map(|(_, v)| v)
-            {
-                params.insert(key, Value::F3(json_color(val, sock)?));
-            }
+        let dispersion = self.bind_f32(
+            node,
+            &["Transmission Dispersion Scale", "Transmission Dispersion"],
+            0.0,
+            "Transmission Dispersion Scale",
+        )?;
+        self.put_binding(dst, "transmission_dispersion_scale", dispersion, &mut params);
+        for (sock, key, default) in [
+            ("Specular Tint", "specular_tint", [1.0; 3]),
+            ("Coat Tint", "coat_tint", [1.0; 3]),
+            ("Sheen Tint", "sheen_tint", [1.0; 3]),
+        ] {
+            let binding = self.bind_color(node, &[sock], default, sock)?;
+            self.put_binding(dst, key, binding, &mut params);
+        }
+        for (sock, key, default) in [
+            ("Subsurface Radius", "subsurface_radius", [1.0, 0.2, 0.1]),
+            ("Tangent", "tangent", [0.0; 3]),
+            ("Coat Normal", "coat_normal", [0.0; 3]),
+        ] {
+            let binding = self.bind_vector(node, &[sock], default, sock)?;
+            self.put_binding(dst, key, binding, &mut params);
+        }
+        if let Some(link) = self.socket_link(node.id, &["Thin Wall"]) {
+            let binding = self.lower_expect(&link, Kind::Float, "Thin Wall")?;
+            self.put_binding(dst, "thin_wall", binding, &mut params);
+        } else if let Some(val) = node
+            .inputs
+            .iter()
+            .rev()
+            .find(|(n, v)| n == "Thin Wall" && !v.is_null())
+            .map(|(_, v)| v)
+        {
+            let wall = json_bool(val, "Thin Wall")?;
+            params.insert("thin_wall", Value::I32(i32::from(wall)));
         }
         if let Some(normal) = self.bind_vector_opt(node, &["Normal"], "Normal")? {
             self.put_binding(dst, "normal", normal, &mut params);
@@ -1879,7 +1871,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn lower_noise(&mut self, dst: u32, node: &RawNode) -> Result<(&'static str, Params)> {
-        const LINKABLE: &[&str] = &["Scale", "Detail", "Roughness", "Vector"];
+        const LINKABLE: &[&str] = &[
+            "Scale",
+            "Detail",
+            "Roughness",
+            "Vector",
+            "Distortion",
+            "Lacunarity",
+            "Offset",
+            "Gain",
+            "W",
+        ];
         self.check_links(node, LINKABLE)?;
 
         let dimensions = match node
@@ -1889,6 +1891,7 @@ impl<'a> Compiler<'a> {
         {
             None => "3D",
             Some(Json::String(text)) => match text.to_ascii_uppercase().as_str() {
+                "1D" => "1D",
                 "2D" => "2D",
                 "3D" => "3D",
                 "4D" => "4D",
@@ -1898,6 +1901,7 @@ impl<'a> Compiler<'a> {
                 }
             },
             Some(Json::Number(number)) => match number.as_i64() {
+                Some(1) => "1D",
                 Some(2) => "2D",
                 Some(3) => "3D",
                 Some(4) => "4D",
@@ -1905,22 +1909,24 @@ impl<'a> Compiler<'a> {
             },
             Some(_) => return Err(fallback("noise dimension")),
         };
-        if let Some(value) = node.prop("normalize").filter(|value| !value.is_null())
-            && !json_bool(value, "noise normalize")?
-        {
-            return Err(fallback("unnormalized noise"));
-        }
-        if let Some(value) = node.prop("noise_type").filter(|value| !value.is_null()) {
-            match value {
-                Json::String(text) if text.eq_ignore_ascii_case("FBM") => {}
-                Json::String(text) => {
-                    let noise_type = text.as_str();
-                    return Err(fallback(format!("noise type {noise_type}")));
-                }
-                Json::Number(number) if number.as_i64() == Some(0) => {}
-                _ => return Err(fallback("noise type")),
-            }
-        }
+        let normalize = node
+            .prop("normalize")
+            .filter(|value| !value.is_null())
+            .map(|value| json_bool(value, "noise normalize"))
+            .transpose()?;
+        let noise_type = match node.prop("noise_type").filter(|value| !value.is_null()) {
+            None => None,
+            Some(Json::String(text)) => Some(match text.to_ascii_uppercase().as_str() {
+                "FBM" => "fBM",
+                "HETERO_TERRAIN" => "hetero_terrain",
+                "HYBRID_MULTIFRACTAL" => "hybrid_multifractal",
+                "MULTIFRACTAL" => "multifractal",
+                "RIDGED_MULTIFRACTAL" => "ridged_multifractal",
+                _ => return Err(fallback(format!("noise type {text}"))),
+            }),
+            Some(Json::Number(number)) if number.as_i64() == Some(0) => Some("fBM"),
+            Some(_) => return Err(fallback("noise type")),
+        };
         if let Some(value) = node.prop("noise_basis").filter(|value| !value.is_null()) {
             match value.as_str() {
                 Some("BLENDER_ORIGINAL") => {}
@@ -1935,52 +1941,34 @@ impl<'a> Compiler<'a> {
             if value.is_null() || LINKABLE.contains(&name.as_str()) {
                 continue;
             }
-            match name.as_str() {
-                "Lacunarity" => {
-                    let v = json_f32(value, "noise Lacunarity")?;
-                    if !near(v, 2.0) {
-                        return Err(fallback("noise Lacunarity"));
-                    }
-                }
-                "Distortion" => {
-                    let v = json_f32(value, "noise Distortion")?;
-                    if !near(v, 0.0) {
-                        return Err(fallback("noise Distortion"));
-                    }
-                }
-                "Offset" => {
-                    let v = json_f32(value, "noise Offset")?;
-                    if !near(v, 0.0) {
-                        return Err(fallback("noise Offset"));
-                    }
-                }
-                "Gain" => {
-                    let v = json_f32(value, "noise Gain")?;
-                    if !near(v, 1.0) {
-                        return Err(fallback("noise Gain"));
-                    }
-                }
-                "W" => {
-                    let v = json_f32(value, "noise W")?;
-                    if !near(v, 0.0) {
-                        return Err(fallback("noise W"));
-                    }
-                }
-                _ => {
-                    let ty = &node.ty;
-                    return Err(fallback(format!("{ty} input {name} is not representable")));
-                }
-            }
+            let ty = &node.ty;
+            return Err(fallback(format!("{ty} input {name} is not representable")));
         }
 
         let mut params = Params::new();
         params.insert("dimensions", Value::Enum(dimensions.to_owned()));
+        if let Some(normalize) = normalize {
+            params.insert("use_normalize", Value::Bool(normalize));
+        }
+        if let Some(noise_type) = noise_type {
+            params.insert("type", Value::Enum(noise_type.to_owned()));
+        }
         let scale = self.bind_f32(node, &["Scale"], 5.0, "noise Scale")?;
         self.put_binding(dst, "scale", scale, &mut params);
         let detail = self.bind_f32(node, &["Detail"], 2.0, "noise Detail")?;
         self.put_binding(dst, "detail", detail, &mut params);
         let roughness = self.bind_f32(node, &["Roughness"], 0.5, "noise Roughness")?;
         self.put_binding(dst, "roughness", roughness, &mut params);
+        for (sock, key, default) in [
+            ("Distortion", "distortion", 0.0),
+            ("Lacunarity", "lacunarity", 2.0),
+            ("Offset", "offset", 0.0),
+            ("Gain", "gain", 1.0),
+            ("W", "w", 0.0),
+        ] {
+            let binding = self.bind_f32(node, &[sock], default, sock)?;
+            self.put_binding(dst, key, binding, &mut params);
+        }
         if let Some(vector) = self.bind_vector_opt(node, &["Vector"], "noise Vector")? {
             self.put_binding(dst, "vector", vector, &mut params);
         }
@@ -2723,7 +2711,7 @@ mod tests {
                         json!({
                             "id": 1,
                             "type": "ShaderNodeBsdfPrincipled",
-                            "inputs": [{"name": "Diffuse Roughness", "value": 0.5}]
+                            "inputs": [{"name": "Weight", "value": 0.5}]
                         }),
                         json!({"id": 2, "type": "ShaderNodeOutputMaterial"}),
                     ],
@@ -2753,11 +2741,15 @@ mod tests {
                             "type": "ShaderNodeTexNoise",
                             "inputs": [{"name": "Distortion", "value": 0.25}]
                         }),
-                        json!({"id": 2, "type": "ShaderNodeOutputMaterial"}),
+                        json!({"id": 2, "type": "ShaderNodeBsdfPrincipled"}),
+                        json!({"id": 3, "type": "ShaderNodeOutputMaterial"}),
                     ],
-                    vec![json!({"from": 1, "out": "Color", "to": 2, "input": "Surface"})],
+                    vec![
+                        json!({"from": 1, "out": "Color", "to": 2, "input": "Base Color"}),
+                        json!({"from": 2, "out": "BSDF", "to": 3, "input": "Surface"}),
+                    ],
                 ),
-                true,
+                false,
             ),
             (
                 output_tree(
@@ -2805,6 +2797,94 @@ mod tests {
                 graph.encode().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn principled_and_noise_bind_all_cycles_sockets_and_links() {
+        let raw = output_tree(
+            vec![
+                json!({
+                    "id": 1,
+                    "type": "ShaderNodeBsdfPrincipled",
+                    "inputs": [
+                        {"name": "Specular IOR Level", "value": 0.8},
+                        {"name": "Specular Tint", "value": [0.9, 0.5, 0.2, 1.0]},
+                        {"name": "Subsurface Weight", "value": 0.4},
+                        {"name": "Subsurface Radius", "value": [1.0, 0.5, 0.25]},
+                        {"name": "Subsurface Scale", "value": 0.02},
+                        {"name": "Subsurface IOR", "value": 1.6},
+                        {"name": "Subsurface Anisotropy", "value": 0.3},
+                        {"name": "Diffuse Roughness", "value": 0.25},
+                        {"name": "Anisotropic", "value": 0.5},
+                        {"name": "Anisotropic Rotation", "value": 0.1},
+                        {"name": "Tangent", "value": [0.0, 1.0, 0.0]},
+                        {"name": "Coat Roughness", "value": 0.15},
+                        {"name": "Coat IOR", "value": 1.7},
+                        {"name": "Coat Tint", "value": [0.2, 0.3, 0.4, 1.0]},
+                        {"name": "Coat Normal", "value": [0.0, 0.0, 1.0]},
+                        {"name": "Sheen Weight", "value": 0.5},
+                        {"name": "Sheen Roughness", "value": 0.7},
+                        {"name": "Sheen Tint", "value": [0.8, 0.6, 0.4, 1.0]},
+                        {"name": "Transmission Dispersion Scale", "value": 0.6},
+                        {"name": "Transmission Dispersion Abbe Number", "value": 12.0},
+                        {"name": "Thin Film Thickness", "value": 400.0},
+                        {"name": "Thin Film IOR", "value": 1.8},
+                        {"name": "Thin Wall", "value": true}
+                    ]
+                }),
+                json!({
+                    "id": 2,
+                    "type": "ShaderNodeTexNoise",
+                    "props": {"noise_dimensions": "4D", "normalize": false, "noise_type": "MULTIFRACTAL"},
+                    "inputs": [
+                        {"name": "Scale", "value": 6.0},
+                        {"name": "Distortion", "value": 1.5},
+                        {"name": "Lacunarity", "value": 2.5},
+                        {"name": "Offset", "value": 0.25},
+                        {"name": "Gain", "value": 1.25},
+                        {"name": "W", "value": 0.75}
+                    ]
+                }),
+                json!({"id": 3, "type": "ShaderNodeOutputMaterial"}),
+            ],
+            vec![
+                json!({"from": 2, "out": "Fac", "to": 1, "input": "Sheen Weight"}),
+                json!({"from": 1, "out": "BSDF", "to": 3, "input": "Surface"}),
+            ],
+        );
+        let mut scene = bsg::Scene::default();
+        let graph = compile(&raw, &json!([]), &mut scene).unwrap();
+        let principled = graph.nodes.get(&1).unwrap();
+        assert_eq!(principled.params["specular_ior_level"], Value::F32(0.8));
+        assert_eq!(principled.params["specular_tint"], Value::F3([0.9, 0.5, 0.2]));
+        assert_eq!(principled.params["subsurface_weight"], Value::F32(0.4));
+        assert_eq!(principled.params["subsurface_radius"], Value::F3([1.0, 0.5, 0.25]));
+        assert_eq!(principled.params["subsurface_scale"], Value::F32(0.02));
+        assert_eq!(principled.params["subsurface_ior"], Value::F32(1.6));
+        assert_eq!(principled.params["subsurface_anisotropy"], Value::F32(0.3));
+        assert_eq!(principled.params["diffuse_roughness"], Value::F32(0.25));
+        assert_eq!(principled.params["anisotropic"], Value::F32(0.5));
+        assert_eq!(principled.params["coat_roughness"], Value::F32(0.15));
+        assert_eq!(principled.params["coat_ior"], Value::F32(1.7));
+        assert_eq!(principled.params["sheen_roughness"], Value::F32(0.7));
+        assert_eq!(principled.params["transmission_dispersion_scale"], Value::F32(0.6));
+        assert_eq!(principled.params["transmission_dispersion_abbe_number"], Value::F32(12.0));
+        assert_eq!(principled.params["thin_film_thickness"], Value::F32(400.0));
+        assert_eq!(principled.params["thin_film_ior"], Value::F32(1.8));
+        assert_eq!(principled.params["thin_wall"], Value::I32(1));
+        assert!(graph.links.iter().any(|link| {
+            link.src == 2 && link.out == "fac" && link.dst == 1 && link.inlet == "sheen_weight"
+        }));
+        let noise = graph.nodes.get(&2).unwrap();
+        assert_eq!(noise.params["dimensions"], Value::Enum("4D".into()));
+        assert_eq!(noise.params["use_normalize"], Value::Bool(false));
+        assert_eq!(noise.params["type"], Value::Enum("multifractal".into()));
+        assert_eq!(noise.params["distortion"], Value::F32(1.5));
+        assert_eq!(noise.params["lacunarity"], Value::F32(2.5));
+        assert_eq!(noise.params["offset"], Value::F32(0.25));
+        assert_eq!(noise.params["gain"], Value::F32(1.25));
+        assert_eq!(noise.params["w"], Value::F32(0.75));
+        graph.encode().unwrap();
     }
 
     #[test]

@@ -464,6 +464,10 @@ fn render(g: &Globals, args: &[String]) -> Result<i32> {
     ba_ext::Policy::forward(cmd, &mut params);
     let resolved = (|| {
         session::logical_dispatch(g, "session.info", &json!({}))?;
+        crate::native::handoff_to_daemon_if_native(
+            g,
+            &format!("{cmd} on cloud farm requires ba-daemon"),
+        )?;
         let s = session::resolve_for_call(g, session::Start::for_command(cmd, g.no_start))?;
         session::check_protocol(g, &s)?;
         Ok::<_, CliError>(s)

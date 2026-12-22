@@ -131,7 +131,7 @@ function __out(h, key, r) {
 }
 
 /* ---- records: a data-block, or a record it owns ---- */
-const __SUBS = { Scene: ["render", "eevee", "view_settings", "cycles", "cycles_curves", "display_settings", "unit_settings"], Image: ["colorspace_settings"], Node: ["texture_mapping"] };
+const __SUBS = { Scene: ["render", "eevee", "view_settings", "cycles", "cycles_curves", "display_settings", "unit_settings"], Image: ["colorspace_settings"], Node: ["texture_mapping"], Material: ["cycles"], Camera: ["dof"] };
 const __SC = new Map();
 function __sub(h, prefix, type) {
   const id = h + ":" + prefix; let o = __SC.get(id); if (o !== undefined) return o;
@@ -139,6 +139,22 @@ function __sub(h, prefix, type) {
   __method(sub_proto, "is_property_set", function (k) {
     return prefix === "cycles" ? __host.cycset(h, String(k)) : __host.has(h, prefix + "." + String(k));
   });
+  if (prefix === "dof") {
+    const dof_path = (p) => { p = String(p); return p === "dof" || p.startsWith("dof.") ? p : "dof." + p; };
+    __method(sub_proto, "keyframe_insert", function (data_path, index, frame) {
+      if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; index = o.index; frame = o.frame; }
+      if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; }
+      return __host.kf(h, dof_path(data_path), index === undefined || index === null ? -1 : index, frame === undefined ? null : frame);
+    });
+    __method(sub_proto, "keyframe_delete", function (data_path, opts, frame) {
+      if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; opts = o; }
+      let index = -1;
+      if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; }
+      return __host.kfd(h, dof_path(data_path), index, frame === undefined ? null : frame);
+    });
+    __method(sub_proto, "driver_add", function (data_path, index) { const r = __host.drvadd(h, dof_path(data_path), index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
+    __method(sub_proto, "driver_remove", function (data_path, index) { return __host.drvrem(h, dof_path(data_path), index === undefined ? -1 : index); });
+  }
   o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
@@ -177,8 +193,8 @@ __method(__SB, "keys", function () { return __host.pk(this.__h); });
 __method(__SB, "values", function () { return this.keys().map((k) => __host.pg(this.__h, k)); });
 __method(__SB, "items", function () { return this.keys().map((k) => [k, __host.pg(this.__h, k)]); });
 __method(__SB, "pop", function (k, d) { const v = __host.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { throw __err(Error, "KeyError: '" + k + "'", "RNA_TYPE"); } return d; } __host.pdel(this.__h, String(k)); return v; });
-__method(__SB, "keyframe_insert", function (data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } return __host.kf(this.__h, data_path, index === undefined || index === null ? -1 : index, frame === undefined ? null : frame); });
-__method(__SB, "keyframe_delete", function (data_path, opts, frame) { let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __host.kfd(this.__h, data_path, index, frame === undefined ? null : frame); });
+__method(__SB, "keyframe_insert", function (data_path, index, frame) { if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; index = o.index; frame = o.frame; } if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } return __host.kf(this.__h, data_path, index === undefined || index === null ? -1 : index, frame === undefined ? null : frame); });
+__method(__SB, "keyframe_delete", function (data_path, opts, frame) { if (data_path !== null && typeof data_path === "object") { const o = data_path; data_path = o.data_path; opts = o; } let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __host.kfd(this.__h, data_path, index, frame === undefined ? null : frame); });
 __method(__SB, "driver_add", function (data_path, index) { const r = __host.drvadd(this.__h, data_path, index === undefined ? -1 : index).map(__wrap); return index === undefined || index < 0 ? (r.length === 1 ? r[0] : r) : r[0]; });
 __method(__SB, "driver_remove", function (data_path, index) { return __host.drvrem(this.__h, data_path, index === undefined ? -1 : index); });
 __method(__SB, "animation_data_create", function () { return __wrap(__host.adtmake(this.__h)); });

@@ -835,16 +835,19 @@ fn camera_data_json(cam: &Camera) -> Map<String, Json> {
     out.insert("clip_end".into(), jf(cam.clip_end));
     if cam.use_dof {
         let mut dof = Map::new();
-        if let Some(name) = &cam.focus_object_name {
-            if !name.is_empty() {
-                dof.insert("focus_object".into(), Json::String(name.clone()));
-            } else {
-                dof.insert("focus_distance".into(), jf(cam.focus_distance));
-            }
+        dof.insert("use_dof".into(), Json::Bool(true));
+        if let Some(name) = &cam.focus_object_name
+            && !name.is_empty()
+        {
+            dof.insert("focus_object".into(), Json::String(name.clone()));
         } else {
-            dof.insert("focus_distance".into(), jf(cam.focus_distance));
+            dof.insert("focus_object".into(), Json::Null);
         }
+        dof.insert("focus_distance".into(), jf(cam.focus_distance));
         dof.insert("aperture_fstop".into(), jf(cam.aperture_fstop));
+        dof.insert("aperture_blades".into(), json!(i64::from(cam.aperture_blades)));
+        dof.insert("aperture_rotation".into(), jf(cam.aperture_rotation));
+        dof.insert("aperture_ratio".into(), jf(cam.aperture_ratio));
         out.insert("dof".into(), Json::Object(dof));
     }
     out
@@ -879,14 +882,15 @@ fn light_data_json(light: &Light) -> Map<String, Json> {
     out
 }
 
-fn object_data_json(file: &Blend<'_>, object: &Object) -> Option<Json> {
+fn object_data_json(file: &Blend<'_>, eval_file: &Blend<'_>, object: &Object) -> Option<Json> {
     if object.data == 0 {
         return None;
     }
     match object.kind.as_str() {
-        "CAMERA" => file
+        "CAMERA" => eval_file
             .cameras()
             .find(|cam| cam.old == object.data)
+            .or_else(|| file.cameras().find(|cam| cam.old == object.data))
             .map(|cam| Json::Object(camera_data_json(&cam))),
         "LIGHT" => file
             .lights()
@@ -1017,6 +1021,7 @@ fn basic_scene_rows(file: &Blend<'_>, _scene: Value<'_>) -> Json {
 
 fn full_object_row(
     file: &Blend<'_>,
+    eval_file: &Blend<'_>,
     snapshot: &Snapshot,
     snap_map: &HashMap<u64, ba_scene_graph::Entity>,
     object: &Object,
@@ -1070,7 +1075,7 @@ fn full_object_row(
         Json::Object(object_custom_props(raw)),
     );
     if (object.kind == "CAMERA" || object.kind == "LIGHT")
-        && let Some(data) = object_data_json(file, object)
+        && let Some(data) = object_data_json(file, eval_file, object)
     {
         row.insert("data".into(), data);
     }
@@ -1091,10 +1096,17 @@ fn full_object_row(
     Json::Object(row)
 }
 
-fn full_object_rows(file: &Blend<'_>, snapshot: &Snapshot, include_bounds: bool) -> Vec<Json> {
+fn full_object_rows(
+    file: &Blend<'_>,
+    eval_file: &Blend<'_>,
+    snapshot: &Snapshot,
+    include_bounds: bool,
+) -> Vec<Json> {
     let snap_map = snapshot_entities_map(file, super::scene(file), snapshot);
     file.objects()
-        .map(|object| full_object_row(file, snapshot, &snap_map, &object, include_bounds))
+        .map(|object| {
+            full_object_row(file, eval_file, snapshot, &snap_map, &object, include_bounds)
+        })
         .collect()
 }
 
@@ -1215,7 +1227,8 @@ fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json>
     let scene = scene_value(engine)?;
     let file = engine.document();
     let snapshot = engine.snapshot();
-    let rows = full_object_rows(file, &snapshot, include_bounds);
+    let eval_file = engine.doc.evaluated().blend();
+    let rows = full_object_rows(file, eval_file, &snapshot, include_bounds);
     let materials: Vec<Json> = file.materials().map(|m| Json::String(m.name)).collect();
     let camera = name_of_old(file, scene.ptr("camera"))
         .map(Json::String)
@@ -1388,11 +1401,13 @@ fn object_detail_value(
         None => engine.snapshot(),
     };
     let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
-    let mut transform = if evaluate {
-        let eval_file = transient.as_ref().map_or_else(
+    let eval_file = evaluate.then(|| {
+        transient.as_ref().map_or_else(
             || engine.doc.evaluated().blend(),
             |doc| doc.evaluated().blend(),
-        );
+        )
+    });
+    let mut transform = if let Some(eval_file) = eval_file {
         let mut evaluated = eval_file
             .object(object.old)
             .unwrap_or_else(|| object.clone());
@@ -1447,6 +1462,16 @@ fn object_detail_value(
         .map(Json::String)
         .collect();
     out.insert("collections".into(), Json::Array(collections));
+    if object.kind == "CAMERA" {
+        let camera_file = eval_file.unwrap_or(file);
+        if let Some(cam) = camera_file
+            .cameras()
+            .find(|cam| cam.old == object.data)
+            .or_else(|| file.cameras().find(|cam| cam.old == object.data))
+        {
+            out.insert("data".into(), Json::Object(camera_data_json(&cam)));
+        }
+    }
     let mesh = mesh_detail_json(file, &object);
     if let Some(mesh_ref) = &mesh {
         for key in ["vertices", "edges", "polygons", "smooth"] {
@@ -1895,7 +1920,9 @@ fn overview_value(engine: &NativeEngine) -> Result<Json> {
         out.insert("actions".into(), Json::Array(actions));
     }
 
-    let cameras: HashMap<u64, Camera> = file.cameras().map(|c| (c.old, c)).collect();
+    let eval_file = engine.doc.evaluated().blend();
+    let cameras: HashMap<u64, Camera> =
+        eval_file.cameras().map(|c| (c.old, c)).collect();
     let lights: HashMap<u64, Light> = file.lights().map(|l| (l.old, l)).collect();
     let mut camera_rows = Vec::new();
     let mut light_rows = Vec::new();
@@ -2076,8 +2103,9 @@ impl NativeEngine {
 
     pub fn inspect_objects(&self, include_bounds: bool) -> Result<Vec<Json>> {
         let file = self.document();
+        let eval_file = self.doc.evaluated().blend();
         let snapshot = self.snapshot();
-        Ok(full_object_rows(file, &snapshot, include_bounds))
+        Ok(full_object_rows(file, eval_file, &snapshot, include_bounds))
     }
 
     pub fn object_inspect(&self, name: &str) -> Result<Json> {

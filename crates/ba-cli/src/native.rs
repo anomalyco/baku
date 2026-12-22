@@ -1302,6 +1302,64 @@ fn route(
     }
 }
 
+/// Move an in-process native document to ba-daemon before a code path that bypasses
+/// `dispatch` (the cloud render flow). Mirrors `route`'s ownership normalization under
+/// `routing.lock` and drops the lock before returning so status probes never block on a
+/// long daemon operation. With `--no-start`, a Core document is left alone so the caller's
+/// `Start::for_command` reports the usual `--no-start` connection error.
+pub(crate) fn handoff_to_daemon_if_native(g: &Globals, reason: &str) -> Result<(), CliError> {
+    if g.no_start {
+        return Ok(());
+    }
+    let dir = directory(g);
+    let guard = lock(&dir).map_err(|e| {
+        CliError::connection(format!(
+            "cannot lock the session store at {}: {e}",
+            dir.display()
+        ))
+        .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT)
+    })?;
+    let result = (|| -> Result<()> {
+        let owned = reserved(g)?;
+        match store::owner(&dir)? {
+            store::Owner::Daemon(mut daemon) => {
+                retire(&dir)?;
+                if !owned {
+                    store::release(&dir)?;
+                } else if let Some(id) = generation(g)
+                    && Some(id) != daemon.generation
+                {
+                    daemon.generation = Some(id);
+                    store::assign(&dir, &daemon)?;
+                }
+            }
+            store::Owner::Core => {
+                if owned {
+                    anyhow::bail!(
+                        "both an in-process document and a daemon own {}; use a fixed socket for the daemon or close it before editing",
+                        g.session_name()
+                    );
+                }
+                move_to_daemon(g, &dir, reason)?;
+            }
+            store::Owner::None => {}
+        }
+        Ok(())
+    })();
+    drop(guard);
+    result.map_err(|error| match error.downcast::<ba_supervisor::SupervisorError>() {
+        Ok(error) => session::map_sup_err(error),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if message.contains("both an in-process document and a daemon own") {
+                CliError::new("INVALID_STATE", message)
+            } else {
+                CliError::validation(message)
+            }
+        }
+    })
+}
+
 // Every reason names what the in-process host does not serve. Say who does.
 fn needs_daemon(reason: &str) -> String {
     if reason.contains("ba-daemon") {

@@ -1746,6 +1746,350 @@ pub(crate) fn build(
     Ok((pass, out_mesh))
 }
 
+#[allow(dead_code)]
+impl Pass {
+    /// Apply the subdivision point stencil table to arbitrary point values.
+    pub fn interpolate_points<const N: usize>(
+        &self,
+        points: &[[f32; N]],
+    ) -> Result<Vec<[f32; N]>> {
+        let data = &self.data;
+        if data.len() < 4 {
+            bail!("subdiv: truncated packed stencil table");
+        }
+        let offsets_base = data[0] as usize;
+        let entries_base = data[1] as usize;
+        let count = data[2] as usize;
+        let terms = data[3] as usize;
+        if offsets_base != 4 || count != self.count {
+            bail!("subdiv: invalid packed stencil header");
+        }
+        let offsets_end = offsets_base
+            .checked_add(count + 1)
+            .ok_or_else(|| anyhow::anyhow!("subdiv: stencil offset overflow"))?;
+        let entries_end = entries_base
+            .checked_add(terms.checked_mul(2).ok_or_else(|| anyhow::anyhow!("subdiv: term overflow"))?)
+            .ok_or_else(|| anyhow::anyhow!("subdiv: term overflow"))?;
+        if offsets_end > data.len() || entries_base > data.len() || entries_end != data.len() {
+            bail!("subdiv: packed stencil table size mismatch");
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let begin = *data
+                .get(offsets_base + i)
+                .ok_or_else(|| anyhow::anyhow!("subdiv: missing offset"))?
+                as usize;
+            let end = *data
+                .get(offsets_base + i + 1)
+                .ok_or_else(|| anyhow::anyhow!("subdiv: missing offset"))?
+                as usize;
+            if begin > end || end > terms {
+                bail!("subdiv: invalid stencil range");
+            }
+            let mut acc = [0.0f32; N];
+            for k in begin..end {
+                let at = entries_base + 2 * k;
+                let vi = *data
+                    .get(at)
+                    .ok_or_else(|| anyhow::anyhow!("subdiv: missing stencil id"))?
+                    as usize;
+                let bits = *data
+                    .get(at + 1)
+                    .ok_or_else(|| anyhow::anyhow!("subdiv: missing stencil weight"))?;
+                let weight = f32::from_bits(bits);
+                let value = points
+                    .get(vi)
+                    .ok_or_else(|| anyhow::anyhow!("subdiv: stencil point out of range"))?;
+                for (slot, component) in acc.iter_mut().zip(value) {
+                    *slot += component * weight;
+                }
+            }
+            out.push(acc);
+        }
+        Ok(out)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct CornerSample {
+    patch: u32,
+    u: f32,
+    v: f32,
+}
+
+/// Bilinear face-varying attribute interpolation and face ownership for a
+/// Catmull-Clark subdivision output layout.
+#[allow(dead_code)]
+pub(crate) struct SubdivAttributes {
+    face_owner: Vec<u32>,
+    base_offsets: Vec<usize>,
+    base_len: Vec<usize>,
+    samples: Vec<Vec<CornerSample>>,
+}
+
+#[allow(dead_code)]
+fn layout_corner_sample(
+    mesh: &Mesh,
+    layout: &Layout,
+    face_edges: &[Vec<u32>],
+    resolution: usize,
+    face_index: usize,
+    vertex: u32,
+) -> Result<CornerSample> {
+    let face = &mesh.faces[face_index];
+    let n = face.len();
+    let g = resolution - 1;
+    let nv = resolution - 2;
+    let edge_start = layout.edge_verts_start as u32;
+    let inner_global = layout.inner_verts_start;
+    let inner_start = inner_global + layout.inner_vert_offsets[face_index];
+    let inner_end = inner_global + layout.inner_vert_offsets[face_index + 1];
+    let v = vertex as usize;
+    if v < mesh.positions.len() {
+        let corner = face
+            .iter()
+            .position(|&vert| vert == vertex)
+            .ok_or_else(|| anyhow::anyhow!("subdiv: base vertex outside face"))?;
+        if n == 4 {
+            let (gx, gy) = match corner {
+                0 => (0.0, 0.0),
+                1 => (g as f32, 0.0),
+                2 => (g as f32, g as f32),
+                _ => (0.0, g as f32),
+            };
+            return Ok(CornerSample {
+                patch: u32::MAX,
+                u: gx / g as f32,
+                v: gy / g as f32,
+            });
+        }
+        return Ok(CornerSample {
+            patch: corner as u32,
+            u: 0.0,
+            v: 0.0,
+        });
+    }
+    if (v as u32) >= edge_start && v < inner_global {
+        let local = v - edge_start as usize;
+        let edge = local / nv;
+        let k = local % nv;
+        let corner = face_edges[face_index]
+            .iter()
+            .position(|&e| e as usize == edge)
+            .ok_or_else(|| anyhow::anyhow!("subdiv: edge outside face"))?;
+        let corner_vert = face[corner];
+        let edge_pair = mesh.edges[edge];
+        if edge_pair[0] != corner_vert && edge_pair[1] != corner_vert {
+            bail!("subdiv: inconsistent edge orientation");
+        }
+        let from_corner = if edge_pair[0] == corner_vert {
+            (k + 1) as f32 / (nv + 1) as f32
+        } else {
+            (nv - k) as f32 / (nv + 1) as f32
+        };
+        if n == 4 {
+            let s = from_corner * g as f32;
+            let (gx, gy) = match corner {
+                0 => (s, 0.0),
+                1 => (g as f32, s),
+                2 => (g as f32 - s, g as f32),
+                _ => (0.0, g as f32 - s),
+            };
+            return Ok(CornerSample {
+                patch: u32::MAX,
+                u: gx / g as f32,
+                v: gy / g as f32,
+            });
+        }
+        if from_corner <= 0.5 {
+            return Ok(CornerSample {
+                patch: corner as u32,
+                u: from_corner * 2.0,
+                v: 0.0,
+            });
+        }
+        return Ok(CornerSample {
+            patch: ((corner + 1) % n) as u32,
+            u: 0.0,
+            v: 2.0 * (1.0 - from_corner),
+        });
+    }
+    if v >= inner_start && v < inner_end {
+        let local = v - inner_start;
+        if n == 4 {
+            let row = local / nv;
+            let col = local % nv;
+            return Ok(CornerSample {
+                patch: u32::MAX,
+                u: (col + 1) as f32 / g as f32,
+                v: (row + 1) as f32 / g as f32,
+            });
+        }
+        if local == 0 {
+            return Ok(CornerSample {
+                patch: 0,
+                u: 1.0,
+                v: 1.0,
+            });
+        }
+        let ptex_res = (resolution >> 1) + 1;
+        let cols = ptex_res - 1;
+        let per_patch = (ptex_res - 2) * cols;
+        if per_patch == 0 {
+            bail!("subdiv: invalid n-gon inner layout");
+        }
+        let local = local - 1;
+        let patch = local / per_patch;
+        let rem = local % per_patch;
+        let x = (rem % cols) + 1;
+        let y = (rem / cols) + 1;
+        return Ok(CornerSample {
+            patch: patch as u32,
+            u: x as f32 / cols as f32,
+            v: y as f32 / cols as f32,
+        });
+    }
+    bail!("subdiv: output loop vertex has no ptex coordinate")
+}
+
+#[allow(dead_code)]
+impl SubdivAttributes {
+    pub fn from_mesh(mesh: &Mesh, levels: u32) -> Result<Self> {
+        if !(1..=3).contains(&levels) {
+            bail!("subdiv: levels must be 1..=3, got {levels}");
+        }
+        let repeated = mesh.faces.iter().any(|face| {
+            let mut seen = HashSet::with_capacity(face.len());
+            face.iter().any(|&vertex| !seen.insert(vertex))
+        });
+        if repeated {
+            bail!("subdiv: repeated vertex face");
+        }
+        let base = analyze_base(mesh)?;
+        let resolution = (1usize << levels) + 1;
+        let layout = build_layout(mesh, resolution)?;
+        let out_faces = build_output_faces(&layout, mesh, &base)?;
+        let mut face_owner = Vec::with_capacity(layout.faces_num);
+        for (fi, _) in mesh.faces.iter().enumerate() {
+            let count = layout.face_offsets[fi + 1] - layout.face_offsets[fi];
+            face_owner.extend(std::iter::repeat_n(fi as u32, count));
+        }
+        if face_owner.len() != out_faces.len() {
+            bail!("subdiv: face owner layout mismatch");
+        }
+        let mut base_offsets = Vec::with_capacity(mesh.faces.len() + 1);
+        let mut cursor = 0usize;
+        for face in &mesh.faces {
+            base_offsets.push(cursor);
+            cursor += face.len();
+        }
+        base_offsets.push(cursor);
+        let base_len = mesh.faces.iter().map(Vec::len).collect();
+        let mut samples = Vec::with_capacity(out_faces.len());
+        for (fi, face) in out_faces.iter().enumerate() {
+            let owner = face_owner[fi] as usize;
+            let mut corners = Vec::with_capacity(face.len());
+            for &vertex in face {
+                corners.push(layout_corner_sample(
+                    mesh,
+                    &layout,
+                    &base.face_corner_edges,
+                    resolution,
+                    owner,
+                    vertex,
+                )?);
+            }
+            samples.push(corners);
+        }
+        Ok(Self {
+            face_owner,
+            base_offsets,
+            base_len,
+            samples,
+        })
+    }
+
+    pub fn face_owner(&self) -> &[u32] {
+        &self.face_owner
+    }
+
+    pub fn interpolate_faces<const N: usize>(
+        &self,
+        values: &[[f32; N]],
+    ) -> Result<Vec<[f32; N]>> {
+        let mut out = Vec::with_capacity(self.face_owner.len());
+        for &owner in &self.face_owner {
+            out.push(
+                *values
+                    .get(owner as usize)
+                    .ok_or_else(|| anyhow::anyhow!("subdiv: missing source face"))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn interpolate_corners<const N: usize>(
+        &self,
+        values: &[[f32; N]],
+    ) -> Result<Vec<[f32; N]>> {
+        if values.len() != *self.base_offsets.last().unwrap_or(&0) {
+            bail!("subdiv: corner value count mismatch");
+        }
+        let blend = |a: [f32; N], b: [f32; N], c: [f32; N], d: [f32; N], u: f32, v: f32| {
+            let w0 = (1.0 - u) * (1.0 - v);
+            let w1 = u * (1.0 - v);
+            let w2 = u * v;
+            let w3 = (1.0 - u) * v;
+            std::array::from_fn(|k| {
+                a[k] * w0 + b[k] * w1 + c[k] * w2 + d[k] * w3
+            })
+        };
+        let mut out = Vec::new();
+        for (fi, corners) in self.samples.iter().enumerate() {
+            let owner = self.face_owner[fi] as usize;
+            let start = self.base_offsets[owner];
+            let len = self.base_len[owner];
+            let slice = &values[start..start + len];
+            for sample in corners {
+                let value = if len == 4 {
+                    blend(
+                        slice[0],
+                        slice[1],
+                        slice[2],
+                        slice[3],
+                        sample.u,
+                        sample.v,
+                    )
+                } else {
+                    let c = sample.patch as usize % len;
+                    let next = (c + 1) % len;
+                    let prev = (c + len - 1) % len;
+                    let mut center = [0.0f32; N];
+                    for corner in slice {
+                        for (slot, value) in center.iter_mut().zip(corner) {
+                            *slot += value / len as f32;
+                        }
+                    }
+                    let mid = |a: [f32; N], b: [f32; N]| {
+                        std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
+                    };
+                    blend(
+                        slice[c],
+                        mid(slice[c], slice[next]),
+                        center,
+                        mid(slice[c], slice[prev]),
+                        sample.u,
+                        sample.v,
+                    )
+                };
+                out.push(value);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1876,6 +2220,84 @@ mod tests {
             positions,
             faces,
             edges,
+        }
+    }
+
+    #[test]
+    fn packed_point_stencil_interpolates_levels_one_and_two() {
+        let mesh = quad();
+        for levels in [1u32, 2] {
+            let (pass, _) = build(&mesh, levels, false, true).unwrap();
+            let values = [[0.0f32], [1.0], [1.0], [0.0]];
+            let got = pass.interpolate_points(&values).unwrap();
+            assert_eq!(got.len(), pass.count);
+            for (i, value) in got.iter().enumerate() {
+                let expected = eval(&pass, &mesh, i)[0];
+                assert!((value[0] - expected).abs() < 2e-5, "{levels}: {i}");
+            }
+            let constant = pass.interpolate_points(&[[2.5f32]; 4]).unwrap();
+            assert!(constant.iter().all(|value| (value[0] - 2.5).abs() < 1e-6));
+            assert!(pass.interpolate_points(&[[0.0f32]; 3]).is_err());
+        }
+    }
+
+    #[test]
+    fn face_and_corner_attributes_match_ptex_bilinear_rules() {
+        for (mesh, face_values) in [
+            (quad(), vec![[0.0f32], [1.0], [2.0], [3.0]]),
+            (pent(), vec![[0.0f32], [1.0], [2.0], [3.0], [4.0]]),
+        ] {
+            let face = mesh.faces[0].clone();
+            let corners: Vec<[f32; 1]> = (0..face.len()).map(|i| [i as f32]).collect();
+            let constant: Vec<[f32; 1]> = vec![[3.25]; face.len()];
+            let attrs = SubdivAttributes::from_mesh(&mesh, 1).unwrap();
+            let owner = attrs.face_owner();
+            assert_eq!(owner.len(), face.len());
+            assert!(owner.iter().all(|&f| f == 0));
+            let mapped = attrs.interpolate_faces(&[[7.5f32]]).unwrap();
+            assert!(mapped.iter().all(|v| v == &[7.5]));
+            assert_eq!(mapped.len(), owner.len());
+
+            let (_, out) = build(&mesh, 1, false, false).unwrap();
+            let mut expected = vec![[0.0f32; 1]; out.positions.len()];
+            let edge_start = mesh.positions.len();
+            let nv = 1usize;
+            for (c, &v) in face.iter().enumerate() {
+                expected[v as usize] = corners[c];
+            }
+            for (e, &[a, b]) in mesh.edges.iter().enumerate() {
+                let ca = face.iter().position(|&v| v == a).unwrap();
+                let cb = face.iter().position(|&v| v == b).unwrap();
+                assert!((ca + 1) % face.len() == cb || (cb + 1) % face.len() == ca);
+                expected[edge_start + e * nv] =
+                    std::array::from_fn(|k| 0.5 * (corners[ca][k] + corners[cb][k]));
+            }
+            let center = out.positions.len() - 1;
+            expected[center] = std::array::from_fn(|k| {
+                corners.iter().map(|v| v[k]).sum::<f32>() / corners.len() as f32
+            });
+            let got = attrs.interpolate_corners(&corners).unwrap();
+            let mut cursor = 0;
+            for out_face in &out.faces {
+                for &vertex in out_face {
+                    assert_eq!(got[cursor], expected[vertex as usize]);
+                    cursor += 1;
+                }
+            }
+            assert_eq!(cursor, got.len());
+            let got_constant = attrs.interpolate_corners(&constant).unwrap();
+            assert!(got_constant.iter().all(|v| (v[0] - 3.25).abs() < 1e-6));
+
+            let attrs2 = SubdivAttributes::from_mesh(&mesh, 2).unwrap();
+            let out2 = attrs2.interpolate_corners(&corners).unwrap();
+            assert_eq!(out2.len(), out2.len());
+            assert!(out2.iter().all(|v| v[0].is_finite()));
+            let max = (face.len() - 1) as f32;
+            assert!(out2.iter().all(|v| v[0] >= -1e-5 && v[0] <= max + 1e-5));
+            let constant2 = attrs2.interpolate_corners(&constant).unwrap();
+            assert!(constant2.iter().all(|v| (v[0] - 3.25).abs() < 1e-6));
+            let mapped2 = attrs2.interpolate_faces(&face_values).unwrap();
+            assert_eq!(mapped2.len(), attrs2.face_owner().len());
         }
     }
 

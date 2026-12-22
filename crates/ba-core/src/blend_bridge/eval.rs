@@ -285,6 +285,7 @@ impl ExtraLayers {
                     l.values.len() == corners && !mesh.uv_maps.iter().any(|u| u.name == l.name)
                 }
                 ba_blend::mesh::MeshDomain::Point => l.values.len() == nverts,
+                ba_blend::mesh::MeshDomain::Face => l.values.len() == mesh.face_count(),
                 _ => false,
             })
             .map(|l| (l.name.clone(), l.domain, l.values.to_vec()))
@@ -295,6 +296,7 @@ impl ExtraLayers {
             .filter(|c| match c.domain {
                 ba_blend::mesh::MeshDomain::Corner => c.values.len() == corners,
                 ba_blend::mesh::MeshDomain::Point => c.values.len() == nverts,
+                ba_blend::mesh::MeshDomain::Face => c.values.len() == mesh.face_count(),
                 _ => false,
             })
             .cloned()
@@ -338,11 +340,28 @@ impl ExtraLayers {
         }
     }
 
+    fn gather_faces(&mut self, owners: &[u32]) {
+        for (_, domain, vals) in &mut self.float2_attrs {
+            if *domain == ba_blend::mesh::MeshDomain::Face {
+                *vals = owners.iter().map(|&face| vals[face as usize]).collect();
+            }
+        }
+        for c in &mut self.colors {
+            if c.domain == ba_blend::mesh::MeshDomain::Face {
+                c.values = owners
+                    .iter()
+                    .map(|&face| c.values[face as usize])
+                    .collect();
+            }
+        }
+    }
+
     fn extend_mirrored(
         &mut self,
         mirrored_corners: &[usize],
         new_point_sources: &[usize],
         compact_order: Option<&[usize]>,
+        mirrored_faces: &[usize],
     ) {
         for (_, active, vals) in &mut self.uv_maps {
             if !*active {
@@ -363,6 +382,10 @@ impl ExtraLayers {
                         *vals = ord.iter().map(|&i| vals[i]).collect();
                     }
                 }
+                ba_blend::mesh::MeshDomain::Face => {
+                    let extra: Vec<_> = mirrored_faces.iter().map(|&f| vals[f]).collect();
+                    vals.extend(extra);
+                }
                 _ => {}
             }
         }
@@ -378,6 +401,10 @@ impl ExtraLayers {
                     if let Some(ord) = compact_order {
                         c.values = ord.iter().map(|&i| c.values[i]).collect();
                     }
+                }
+                ba_blend::mesh::MeshDomain::Face => {
+                    let extra: Vec<_> = mirrored_faces.iter().map(|&f| c.values[f]).collect();
+                    c.values.extend(extra);
                 }
                 _ => {}
             }
@@ -422,6 +449,9 @@ impl ExtraLayers {
                 ba_blend::mesh::MeshDomain::Point => {
                     corner_uv::remap_points(op, before, after, vals)
                 }
+                ba_blend::mesh::MeshDomain::Face => {
+                    corner_uv::remap_faces(op, before, after, vals)
+                }
                 _ => return false,
             };
             match res {
@@ -444,6 +474,9 @@ impl ExtraLayers {
                 }
                 ba_blend::mesh::MeshDomain::Point => {
                     corner_uv::remap_points(op, before, after, &c.values)
+                }
+                ba_blend::mesh::MeshDomain::Face => {
+                    corner_uv::remap_faces(op, before, after, &c.values)
                 }
                 _ => return false,
             };
@@ -492,10 +525,11 @@ impl ExtraLayers {
                 });
         }
         for (name, domain, vals) in self.float2_attrs {
-            let expected = if domain == ba_blend::mesh::MeshDomain::Corner {
-                corners
-            } else {
-                nverts
+            let expected = match domain {
+                ba_blend::mesh::MeshDomain::Corner => corners,
+                ba_blend::mesh::MeshDomain::Point => nverts,
+                ba_blend::mesh::MeshDomain::Face => result.face_count(),
+                _ => continue,
             };
             if vals.len() == expected {
                 result
@@ -587,6 +621,7 @@ fn triangulate(
     }
     *uv = loop_uv;
     extra.gather_corners(&gather);
+    extra.gather_faces(&owners);
     Cage::from_parts(
         engine,
         cage.positions.clone(),
@@ -635,6 +670,7 @@ fn reflect(
     let mut mirrored = Vec::new();
     let mut mirrored_corners = Vec::new();
     let mut owners: Vec<u32> = (0..cage.topology.face_count() as u32).collect();
+    let mut mirrored_faces = Vec::new();
     for (f, face) in cage.topology.faces().enumerate() {
         // A polygon wholly on the seam becomes a duplicate after the
         // pairwise merge. Keep its original UVs and material only once.
@@ -642,6 +678,7 @@ fn reflect(
             continue;
         }
         owners.push(f as u32);
+        mirrored_faces.push(f);
         let offset = cage.topology.face_offsets[f] as usize;
         mirrored.clear();
         for i in std::iter::once(0).chain((1..face.len()).rev()) {
@@ -697,6 +734,7 @@ fn reflect(
         &mirrored_corners,
         &new_point_sources,
         compact_src.as_deref(),
+        &mirrored_faces,
     );
     Cage::from_parts(
         engine,
@@ -1403,6 +1441,7 @@ pub(in crate::blend_bridge) fn hair_emitter_pair(
                 | "CAST"
                 | "SMOOTH"
                 | "SIMPLE_DEFORM"
+                | "WAVE"
                 | "CURVE"
                 | "CORRECTIVE_SMOOTH"
                 | "SHRINKWRAP"
@@ -1859,6 +1898,7 @@ fn run_stack<'a>(
             m.kind.as_str(),
             "EDGE_SPLIT"
                 | "SIMPLE_DEFORM"
+                | "WAVE"
                 | "CORRECTIVE_SMOOTH"
                 | "CURVE"
                 | "SMOOTH"
@@ -2003,6 +2043,7 @@ fn run_stack<'a>(
                         )
                         .map(|()| output)
                     }
+                    "WAVE" => deform::apply_wave(file, m.old, mesh, object.old, nodes),
                     _ => deform::apply(file, m.old, mesh),
                 }
                 .context("unsupported deformation")?,

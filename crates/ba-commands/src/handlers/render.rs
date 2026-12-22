@@ -418,6 +418,142 @@ pub fn cycles_device_reason() -> Option<String> {
 
 static KERNELS_READY: AtomicBool = AtomicBool::new(false);
 
+/// One stderr notice for a cold Cycles Metal kernel compile on this device.
+pub const METAL_KERNEL_COMPILE_NOTICE: &str =
+    "[baku] Compiling Cycles Metal kernels (first render on this device; cached afterwards)...";
+
+/// Whether a console line is Cycles' first-load kernel compilation status.
+pub fn is_metal_kernel_compile_status(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("render kernels loaded") && lower.contains("may take a few minutes")
+}
+
+/// Process-local gate so the cold-compile notice is printed once across proactive checks and
+/// reactive console/worker-log scans.
+#[derive(Debug, Default)]
+pub struct MetalKernelNotice {
+    emitted: AtomicBool,
+}
+
+impl MetalKernelNotice {
+    pub const fn new() -> Self {
+        Self {
+            emitted: AtomicBool::new(false),
+        }
+    }
+
+    /// Return the notice text only for the first observed compile status line.
+    pub fn observe(&self, text: &str) -> Option<&'static str> {
+        if !is_metal_kernel_compile_status(text) {
+            return None;
+        }
+        if self.emitted.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(METAL_KERNEL_COMPILE_NOTICE)
+        }
+    }
+
+    /// Return the notice text only when the first cold-kernel condition triggers it.
+    pub fn trigger(&self) -> Option<&'static str> {
+        if self.emitted.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(METAL_KERNEL_COMPILE_NOTICE)
+        }
+    }
+
+    pub fn is_emitted(&self) -> bool {
+        self.emitted.load(Ordering::Acquire)
+    }
+}
+
+static METAL_KERNEL_NOTICE: MetalKernelNotice = MetalKernelNotice::new();
+
+/// Print the cold-compile notice once for a matching Cycles status line.
+pub fn note_metal_kernel_compile_text(text: &str) -> bool {
+    match METAL_KERNEL_NOTICE.observe(text) {
+        Some(notice) => {
+            eprintln!("{notice}");
+            true
+        }
+        None => false,
+    }
+}
+
+/// Print the cold-compile notice once for a proactively detected cold Metal cache.
+pub fn trigger_metal_kernel_compile_notice() -> bool {
+    match METAL_KERNEL_NOTICE.trigger() {
+        Some(notice) => {
+            eprintln!("{notice}");
+            true
+        }
+        None => false,
+    }
+}
+
+/// The cache home Cycles uses for its kernel archives (XDG_CACHE_HOME, else Baku's configured
+/// cache dir, else ~/.cache).
+pub fn cycles_metal_cache_home() -> PathBuf {
+    if let Some(value) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(value);
+    }
+    if let Some(value) = std::env::var_os("BAKU_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return ba_protocol::platform::expand_home(&value.to_string_lossy());
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(".cache");
+    }
+    ba_protocol::platform::runtime_dir().join("shader-cache")
+}
+
+/// Whether `cache_home` (XDG_CACHE_HOME) already contains a compiled Metal `PSO_GENERIC`
+/// kernel archive under `cycles/kernels`.
+pub fn metal_kernels_compiled_in(cache_home: &Path) -> bool {
+    let kernels = cache_home.join("cycles").join("kernels");
+    let mut stack = vec![kernels];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_name() == "PSO_GENERIC" {
+                if let Ok(inner) = std::fs::read_dir(&path)
+                    && inner.flatten().any(|file| {
+                        file.file_type().is_ok_and(|kind| kind.is_file())
+                    })
+                {
+                    return true;
+                }
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    false
+}
+
+fn maybe_note_cold_metal_kernels(eng: &NativeEngine, engine: Option<&str>) {
+    if !cfg!(target_os = "macos")
+        || KERNELS_READY.load(Ordering::Acquire)
+        || !local_metal(eng, engine)
+        || metal_kernels_compiled_in(&cycles_metal_cache_home())
+    {
+        return;
+    }
+    trigger_metal_kernel_compile_notice();
+}
+
 /// The render worker's kernel warm-up state: "none", "compiling", "ready" or "failed".
 pub fn cycles_kernels_state() -> &'static str {
     if KERNELS_READY.load(Ordering::Acquire) {
@@ -1294,6 +1430,7 @@ fn native_render_one_with(
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_else(|| "CYCLES".into());
+    maybe_note_cold_metal_kernels(eng, engine);
     let (w, h) = scale_dims(eng, width, height, percentage);
     let crop_rect = if rna_bool(eng, "scene.render.use_crop_to_border") == Some(true)
         && let Some(bounds) = window::border(eng)

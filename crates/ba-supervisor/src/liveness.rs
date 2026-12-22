@@ -58,6 +58,126 @@ pub fn logs_dir(runtime_root: &Path) -> PathBuf {
     runtime_root.join("logs")
 }
 
+/// Whether `pid` names a live process. On Linux a zombie (`Z`) is not alive.
+#[cfg(unix)]
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) only checks permission and existence; no signal is sent.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EPERM) {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                // `pid (comm) state ...`; comm may contain spaces or parentheses, so split at
+                // the last ')'. A zombie has exited and only its parent's wait keeps the pid.
+                if let Some((_, rest)) = stat.rsplit_once(')')
+                    && rest.trim_start().starts_with('Z')
+                {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Gone, unless this host has no procfs mounted at all.
+                if Path::new("/proc/self/stat").exists() {
+                    return false;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    true
+}
+
+/// Whether `pid` names a live process.
+#[cfg(windows)]
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess opens a query handle to the pid and returns null on failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: GetLastError reads this thread's last error.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut code: u32 = 0;
+    // SAFETY: handle is valid and code is a writable u32 for the call.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+    // SAFETY: handle was opened above and is closed once here.
+    unsafe { CloseHandle(handle) };
+    ok && code == STILL_ACTIVE as u32
+}
+
+/// Remove `<session>-<pid>` scratch directories left behind by dead processes.
+///
+/// Never touches this process's own scratch, a directory whose pid is alive, a session whose
+/// life lock is held by a different pid, or a directory still owned by a live process
+/// ([remove_unowned_dir] takes the owner lock before deleting).
+pub fn prune_stale_scratch_dirs(runtime_root: &Path) {
+    let scratch = ba_protocol::platform::scratch_dir_in(runtime_root);
+    let Ok(entries) = std::fs::read_dir(&scratch) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((session, pid_text)) = name.rsplit_once('-') else {
+            continue;
+        };
+        if session.is_empty()
+            || pid_text.is_empty()
+            || !pid_text.bytes().all(|b| b.is_ascii_digit())
+            || crate::paths::validate_session_id(session).is_err()
+        {
+            continue;
+        }
+        let Ok(pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == me || pid_is_alive(pid) {
+            continue;
+        }
+        if let Liveness::Alive(Some(holder)) = probe(&life_lock_path(runtime_root, session))
+            && holder.pid != pid
+        {
+            continue;
+        }
+        // A crashed daemon's record stays until its supervisor recovers the session from the
+        // newest snapshot in this directory. Leave that directory for cleanup_files.
+        if runtime_root
+            .join("sessions")
+            .join(format!("{session}.json"))
+            .is_file()
+        {
+            continue;
+        }
+        remove_unowned_dir(&entry.path());
+    }
+}
+
 pub fn life_lock_path(runtime_root: &Path, session_id: &str) -> PathBuf {
     runtime_root
         .join("sessions")

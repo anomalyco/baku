@@ -1,4 +1,4 @@
-use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
+use super::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError, edit::CacheOp};
 use std::collections::HashSet;
 
 mod unlink;
@@ -134,34 +134,23 @@ fn all_collection_keys(e: &Edit<'_>) -> Result<Vec<Key>> {
 }
 
 fn collection_child_links(e: &Edit<'_>, parent: Key, child: u64) -> Result<Vec<Key>> {
-    let value = e.value(parent)?;
+    let data = e.collection_data(parent)?;
     let mut out = Vec::new();
-    for link in value.list("children") {
-        if link.ptr("collection") == child {
-            out.push(Key::data(parent.owner, link.old()));
+    for &(link, target) in &data.children {
+        if target == child {
+            out.push(Key::data(parent.owner, link));
         }
     }
     Ok(out)
 }
 
 fn collection_object_links(e: &Edit<'_>, collection: Key, object: u64) -> Result<Vec<Key>> {
-    let value = e.value(collection)?;
-    let mut out = Vec::new();
-    for link in value.list("gobject") {
-        if link.ptr("ob") == object {
-            out.push(Key::data(collection.owner, link.old()));
-        }
-    }
-    Ok(out)
-}
-
-fn view_layer_bases(e: &Edit<'_>, view_layer: Key) -> Result<Vec<(Key, u64)>> {
-    let value = e.value(view_layer)?;
-    let mut out = Vec::new();
-    for base in value.list("object_bases") {
-        out.push((Key::data(view_layer.owner, base.old()), base.ptr("object")));
-    }
-    Ok(out)
+    let data = e.collection_data(collection)?;
+    Ok(data
+        .object_links(object)
+        .iter()
+        .map(|&link| Key::data(collection.owner, link))
+        .collect())
 }
 
 #[derive(Clone)]
@@ -277,6 +266,35 @@ fn clear_removed_active_collections(
     Ok(())
 }
 
+fn scene_collections(
+    e: &Edit<'_>,
+    master: Key,
+    removed_collections: &HashSet<u64>,
+) -> Result<HashSet<u64>> {
+    let mut collections = HashSet::new();
+    let mut stack = vec![master];
+    let mut seen = HashSet::new();
+    while let Some(key) = stack.pop() {
+        if !seen.insert(key) || removed_collections.contains(&key.old) {
+            continue;
+        }
+        let Ok(value) = e.value(key) else {
+            continue;
+        };
+        if value.ty() != "Collection" {
+            continue;
+        }
+        collections.insert(key.old);
+        let data = e.collection_data(key)?;
+        for &(_, child) in &data.children {
+            if child != 0 && !removed_collections.contains(&child) {
+                stack.push(Key::id(child));
+            }
+        }
+    }
+    Ok(collections)
+}
+
 fn scene_reachable(
     e: &Edit<'_>,
     master: Key,
@@ -298,22 +316,21 @@ fn scene_reachable(
             continue;
         }
         collections.insert(key.old);
-        for link in value.list("gobject") {
-            let link_key = Key::data(key.owner, link.old());
+        let data = e.collection_data(key)?;
+        for &(link, object) in &data.links {
+            let link_key = Key::data(key.owner, link);
             if skip_links.contains(&link_key) {
                 continue;
             }
-            let object = link.ptr("ob");
             if object != 0 {
                 objects.insert(object);
             }
         }
-        for link in value.list("children") {
-            let link_key = Key::data(key.owner, link.old());
+        for &(link, child) in &data.children {
+            let link_key = Key::data(key.owner, link);
             if skip_links.contains(&link_key) {
                 continue;
             }
-            let child = link.ptr("collection");
             if child != 0 && !removed_collections.contains(&child) {
                 stack.push(Key::id(child));
             }
@@ -412,14 +429,11 @@ fn add_bases_to_views(
     objects: &HashSet<u64>,
 ) -> Result<()> {
     for &view_layer in view_layers {
-        let existing: HashSet<u64> = view_layer_bases(e, view_layer)?
-            .into_iter()
-            .map(|(_, object)| object)
-            .collect();
+        let existing = e.view_data(view_layer)?;
         let mut ordered: Vec<u64> = objects.iter().copied().collect();
         ordered.sort_unstable();
         for object in ordered {
-            if existing.contains(&object) {
+            if existing.contains_object(object) {
                 continue;
             }
             let base = e.add(scene_owner, "Base", 1)?;
@@ -427,6 +441,7 @@ fn add_bases_to_views(
             e.int(base, "flag", BASE_FLAG)?;
             e.int(base, "flag_from_collection", BASE_FLAG_FROM_COLLECTION)?;
             e.push(view_layer, "object_bases", base)?;
+            e.note_view_base_added(view_layer, base.old(), object);
         }
     }
     Ok(())
@@ -440,20 +455,27 @@ fn remove_bases_from_scene(
     let mut removed = Vec::new();
     let mut removed_olds = HashSet::new();
     for &view_layer in &scene.view_layers {
-        let bases = view_layer_bases(e, view_layer)?;
+        let view = e.view_data(view_layer)?;
+        let mut bases = Vec::new();
+        for &object in objects {
+            for &base_old in view.bases_for(object) {
+                bases.push((base_old, object));
+            }
+        }
+        bases.sort_unstable();
+        bases.dedup();
         let active = e.value(view_layer)?.ptr("basact");
         let mut clear_active = false;
-        for (base_key, object) in bases {
-            if !objects.contains(&object) {
-                continue;
-            }
-            if active == base_key.old {
+        for (base_old, object) in bases {
+            let base_key = Key::data(view_layer.owner, base_old);
+            if active == base_old {
                 clear_active = true;
             }
             e.unlink(view_layer, "object_bases", base_key)?;
             e.delete(base_key)?;
+            e.note_view_base_removed(view_layer, base_old, object);
             removed.push(base_key);
-            removed_olds.insert(base_key.old);
+            removed_olds.insert(base_old);
         }
         if clear_active {
             e.ptr(view_layer, "basact", 0)?;
@@ -899,6 +921,32 @@ impl NativeEngine {
         self.handle(key)
     }
 
+    pub fn create_unlinked_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
+        let scene = self.active_scene()?;
+        self.writable(scene)?;
+        let (object_type, data_old) = if let Some(data) = data {
+            let value = self.value(data)?;
+            let ty = value.ty();
+            let object_type = object_type_for_ty(ty)
+                .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
+            (object_type, data.old())
+        } else {
+            (0, 0)
+        };
+        let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
+            let unique = super::unique_name(e.file, Kind::Object, name)?;
+            let object = e.add_id(Kind::Object, &unique)?;
+            e.note_object_created(object.old());
+            set_object_defaults(e, object)?;
+            e.int(object, "type", object_type)?;
+            if data_old != 0 {
+                e.ptr(object, "data", data_old)?;
+            }
+            Ok(object)
+        })?;
+        self.handle(key)
+    }
+
     pub fn create_object(&mut self, name: &str, data: Option<Handle>) -> Result<Handle> {
         let scene = self.active_scene()?;
         let master = self
@@ -917,29 +965,176 @@ impl NativeEngine {
         };
         let master_key = master.key;
         let scene_key = scene.key;
+        let deferred = self.in_transaction && self.transaction_base.is_some();
         let key = self.edit(move |e: &mut Edit<'_>| -> Result<Key> {
-            let view_layers = scene_view_layers(e, scene_key)?;
             let unique = super::unique_name(e.file, Kind::Object, name)?;
             let object = e.add_id(Kind::Object, &unique)?;
+            e.note_object_created(object.old());
             set_object_defaults(e, object)?;
             e.int(object, "type", object_type)?;
             if data_old != 0 {
                 e.ptr(object, "data", data_old)?;
             }
-            let link = e.add(master_key.owner, "CollectionObject", 1)?;
-            e.ptr(link, "ob", object.old())?;
-            int_if(e, link, "CollectionObject", "sort_index", -1)?;
-            int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
-            e.push(master_key, "gobject", link)?;
-            add_bases_to_views(
-                e,
-                scene_key.owner,
-                &view_layers,
-                &HashSet::from([object.old()]),
-            )?;
+            if !deferred {
+                let view_layers = scene_view_layers(e, scene_key)?;
+                let link = e.add(master_key.owner, "CollectionObject", 1)?;
+                e.ptr(link, "ob", object.old())?;
+                int_if(e, link, "CollectionObject", "sort_index", -1)?;
+                int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
+                e.push(master_key, "gobject", link)?;
+                e.note_collection_link_added(master_key, link.old(), object.old());
+                add_bases_to_views(
+                    e,
+                    scene_key.owner,
+                    &view_layers,
+                    &HashSet::from([object.old()]),
+                )?;
+            }
             Ok(object)
         })?;
+        if deferred {
+            self.transaction_pending_link = Some(super::PendingLink {
+                collection: master_key,
+                scene: scene_key,
+                object: key.old(),
+            });
+        } else if self.in_transaction {
+            self.transaction_created = Some(key.old());
+        }
         self.handle(key)
+    }
+
+    pub(super) fn materialize_pending_link(&mut self) -> Result<()> {
+        let Some(pending) = self.transaction_pending_link.take() else {
+            return Ok(());
+        };
+        let super::PendingLink {
+            collection,
+            scene,
+            object,
+        } = pending;
+        let result = self.edit(move |e: &mut Edit<'_>| -> Result<()> {
+            let view_layers = scene_view_layers(e, scene)?;
+            let link = e.add(collection.owner, "CollectionObject", 1)?;
+            e.ptr(link, "ob", object)?;
+            int_if(e, link, "CollectionObject", "sort_index", -1)?;
+            int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
+            e.push(collection, "gobject", link)?;
+            e.note_collection_link_added(collection, link.old(), object);
+            add_bases_to_views(
+                e,
+                scene.owner,
+                &view_layers,
+                &HashSet::from([object]),
+            )?;
+            Ok(())
+        });
+        if result.is_err() {
+            self.transaction_pending_link = Some(pending);
+        }
+        result
+    }
+
+    fn try_unlink_created_in_transaction(
+        &mut self,
+        collection_key: Key,
+        object_old: u64,
+    ) -> Result<bool> {
+        if !self.in_transaction
+            || self.transaction_edits != 1
+            || self.transaction_created != Some(object_old)
+        {
+            return Ok(false);
+        }
+        let Some(base_doc) = self.transaction_base.clone() else {
+            return Ok(false);
+        };
+        if base_doc.next_addr != object_old {
+            return Ok(false);
+        }
+        let block = match self.document().block(object_old) {
+            Some(block) if block.code == *b"OB\0\0" && block.old == object_old => *block,
+            _ => return Ok(false),
+        };
+        let data = {
+            let file = self.document();
+            let Ok(value) = collection_key.value(file) else {
+                return Ok(false);
+            };
+            super::collection_data(Some(&self.doc.cache), collection_key, value)
+        };
+        let links = data.object_links(object_old);
+        if links.len() != 1 {
+            return Ok(false);
+        }
+        let link_old = links[0];
+        let scenes: Vec<(Key, Option<Key>, Vec<Key>)> = self
+            .document()
+            .ids("SC")
+            .map(|value| {
+                let scene = Key::id(value.old());
+                let master_old = value.ptr("master_collection");
+                let master = (master_old != 0).then(|| Key::data(scene.owner, master_old));
+                let layers = value
+                    .list("view_layers")
+                    .map(|layer| Key::data(scene.owner, layer.old()))
+                    .collect();
+                (scene, master, layers)
+            })
+            .collect();
+        if !scenes.iter().any(|(_, master, _)| *master == Some(collection_key)) {
+            return Ok(false);
+        }
+        let mut ops = vec![CacheOp::CollectionLinkRemoved {
+            collection: collection_key,
+            link: link_old,
+            object: object_old,
+        }];
+        for (_, _, layers) in &scenes {
+            for &view_layer in layers {
+                let view = {
+                    let file = self.document();
+                    let Ok(value) = view_layer.value(file) else {
+                        continue;
+                    };
+                    super::view_data(Some(&self.doc.cache), view_layer, value)
+                };
+                for &base_old in view.bases_for(object_old) {
+                    ops.push(CacheOp::ViewBaseRemoved {
+                        view_layer,
+                        base: base_old,
+                        object: object_old,
+                    });
+                }
+            }
+        }
+        let generation = self.doc.lifetimes.get(&Key::id(object_old)).copied();
+        let payload = self.document().payload(&block).to_vec();
+        let mut editor = Edit::with_cache(
+            base_doc.file.blend(),
+            std::sync::Arc::clone(&base_doc.cache),
+            base_doc.next_addr,
+        );
+        let key = editor.add_raw_id(block.code, block.sdna, block.count, block.len, &payload)?;
+        if key.old() != object_old {
+            return Ok(false);
+        }
+        let finished = editor.finish_meta()?;
+        let old_file = self.document();
+        base_doc
+            .cache
+            .apply_edit(&ops, &[], &[], old_file, old_file);
+        let mut doc = super::Document::parse_edit(finished, &base_doc)?;
+        if let Some(generation) = generation {
+            let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
+            let map = std::sync::Arc::make_mut(&mut lifetimes);
+            map.insert(Key::id(object_old), generation);
+            doc.lifetimes = lifetimes;
+        }
+        self.doc = doc;
+        self.transaction_edits = self.transaction_edits.saturating_add(1);
+        self.transaction_created = None;
+        Ok(true)
     }
 
     pub fn link_object(&mut self, collection: Handle, object: Handle) -> Result<()> {
@@ -956,15 +1151,15 @@ impl NativeEngine {
             int_if(e, link, "CollectionObject", "sort_index", -1)?;
             int_if(e, link, "CollectionObject", "parented_sort_index", -1)?;
             e.push(collection_key, "gobject", link)?;
+            e.note_collection_link_added(collection_key, link.old(), object_old);
 
-            let empty_links: HashSet<Key> = HashSet::new();
             let empty_removed: HashSet<u64> = HashSet::new();
             let objects = HashSet::from([object_old]);
             for scene in scene_infos(e)? {
                 let Some(master) = scene.master else {
                     continue;
                 };
-                let (collections, _) = scene_reachable(e, master, &empty_links, &empty_removed)?;
+                let collections = scene_collections(e, master, &empty_removed)?;
                 if collections.contains(&collection_key.old) {
                     add_bases_to_views(e, scene.scene.owner, &scene.view_layers, &objects)?;
                 }
@@ -978,15 +1173,26 @@ impl NativeEngine {
         self.writable(collection)?;
         let object_old = object_target(self, object)?;
         let collection_key = collection.key;
+        if let Some(pending) = self.transaction_pending_link
+            && pending.object == object_old
+            && pending.collection == collection_key
+        {
+            self.transaction_pending_link = None;
+            return Ok(());
+        }
+        if self.try_unlink_created_in_transaction(collection_key, object_old)? {
+            return Ok(());
+        }
         self.edit(move |e: &mut Edit<'_>| -> Result<()> {
             let links = collection_object_links(e, collection_key, object_old)?;
             if links.is_empty() {
                 return Err(fail("object is not linked to the collection"));
             }
             let skip_links: HashSet<Key> = links.iter().copied().collect();
-            for link in links {
-                e.unlink(collection_key, "gobject", link)?;
-                e.delete(link)?;
+            for link in &links {
+                e.unlink(collection_key, "gobject", *link)?;
+                e.delete(*link)?;
+                e.note_collection_link_removed(collection_key, link.old(), object_old);
             }
             let empty_removed: HashSet<u64> = HashSet::new();
             let objects = HashSet::from([object_old]);
@@ -994,8 +1200,28 @@ impl NativeEngine {
                 let Some(master) = scene.master else {
                     continue;
                 };
-                let (_, reachable) = scene_reachable(e, master, &skip_links, &empty_removed)?;
-                if !reachable.contains(&object_old) {
+                let still_reachable = match e.object_collections(object_old) {
+                    Some(collections) => {
+                        if collections
+                            .iter()
+                            .all(|collection| *collection == collection_key.old)
+                        {
+                            false
+                        } else {
+                            let reachable = scene_collections(e, master, &empty_removed)?;
+                            collections.iter().any(|collection| {
+                                *collection != collection_key.old
+                                    && reachable.contains(collection)
+                            })
+                        }
+                    }
+                    None => {
+                        let (_, reachable) =
+                            scene_reachable(e, master, &skip_links, &empty_removed)?;
+                        reachable.contains(&object_old)
+                    }
+                };
+                if !still_reachable {
                     let _ = remove_bases_from_scene(e, &scene, &objects)?;
                 }
             }
@@ -1027,18 +1253,18 @@ impl NativeEngine {
             let link = e.add(parent_key.owner, "CollectionChild", 1)?;
             e.ptr(link, "collection", child.old())?;
             e.push(parent_key, "children", link)?;
+            e.note_collection_child_added(parent_key, link.old(), child.old());
 
             let child_info = collect_coll_info(e, child_key, &mut Vec::new())?;
             let mut child_objects = HashSet::new();
             coll_info_objects(&child_info, &mut child_objects);
 
-            let empty_links: HashSet<Key> = HashSet::new();
             let empty_removed: HashSet<u64> = HashSet::new();
             for scene in scene_infos(e)? {
                 let Some(master) = scene.master else {
                     continue;
                 };
-                let (collections, _) = scene_reachable(e, master, &empty_links, &empty_removed)?;
+                let collections = scene_collections(e, master, &empty_removed)?;
                 if !collections.contains(&parent_key.old) {
                     continue;
                 }
@@ -1115,6 +1341,7 @@ impl NativeEngine {
             for link in links {
                 e.unlink(parent_key, "children", link)?;
                 e.delete(link)?;
+                e.note_collection_child_removed(parent_key, link.old(), child.old());
             }
             Ok(())
         })
@@ -1190,6 +1417,7 @@ impl NativeEngine {
                     for (collection, link) in links {
                         e.unlink(collection, "gobject", link)?;
                         e.delete(link)?;
+                        e.note_collection_link_removed(collection, link.old(), old);
                         skip_entries.insert((link.owner, link.old));
                     }
                     let objects = HashSet::from([old]);
@@ -1198,6 +1426,7 @@ impl NativeEngine {
                             skip_entries.insert((base.owner, base.old));
                         }
                     }
+                    e.note_object_deleted(old);
                 }
                 Kind::Collection => {
                     let collections = all_collection_keys(e)?;
@@ -1246,6 +1475,7 @@ impl NativeEngine {
                     for (parent, link) in parent_links {
                         e.unlink(parent, "children", link)?;
                         e.delete(link)?;
+                        e.note_collection_child_removed(parent, link.old(), old);
                         skip_entries.insert((link.owner, link.old));
                     }
                     let mut removed_lcs = HashSet::new();
@@ -1271,6 +1501,9 @@ impl NativeEngine {
                     "cannot remove {}: still referenced by {reference}",
                     kind.sdna()
                 )));
+            }
+            if matches!(kind, Kind::Collection) {
+                e.note_collection_deleted(key);
             }
             e.delete(key)?;
             Ok(())

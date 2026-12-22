@@ -12,6 +12,15 @@ pub(crate) fn named<'a>(records: &'a Value, name: &str) -> Option<&'a Value> {
     records.as_array()?.iter().find(|r| r["name"] == name)
 }
 
+/// The mesh datablock name an object references, defaulting to its own name.
+pub(crate) fn mesh_data_name(doc: &Document, object: &crate::Object) -> String {
+    named(&doc.studio["objects"], &object.name)
+        .and_then(|record| record["data"].as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&object.name)
+        .to_owned()
+}
+
 pub(crate) fn device_count(doc: &Document) -> usize {
     doc.studio["objects"].as_array().map_or_else(
         || usize::from(doc.camera.is_some()) + usize::from(doc.light.is_some()),
@@ -39,7 +48,7 @@ fn transform(record: &Value) -> Result<Transform> {
     Ok(t)
 }
 
-fn apply_state(doc: &mut Document, state: Value) -> Result<()> {
+fn apply_state(doc: &mut Document, mut state: Value) -> Result<()> {
     for key in [
         "meshes",
         "fonts",
@@ -97,13 +106,28 @@ fn apply_state(doc: &mut Document, state: Value) -> Result<()> {
         let t = transform(o)?;
         match string(o, "type")? {
             "MESH" | "FONT" => {
-                let mesh = doc
-                    .meshes
-                    .iter_mut()
-                    .find(|m| m.name == name)
-                    .context("missing mesh")?;
-                mesh.transform = t;
-                mesh.material = serde_json::from_value(o["material"].clone())?;
+                let material = serde_json::from_value(o["material"].clone())?;
+                let data = o["data"]
+                    .as_str()
+                    .filter(|data| !data.is_empty())
+                    .unwrap_or(name);
+                if let Some(mesh) = doc.meshes.iter_mut().find(|m| m.name == name) {
+                    mesh.transform = t;
+                    mesh.material = material;
+                } else {
+                    let geometry = doc
+                        .meshes
+                        .iter()
+                        .find(|m| m.name == data)
+                        .map(|m| m.geometry.clone())
+                        .context("missing mesh")?;
+                    doc.meshes.push(crate::Object {
+                        name: name.to_owned(),
+                        transform: t,
+                        geometry,
+                        material,
+                    });
+                }
             }
             "EMPTY" => {}
             "CAMERA"
@@ -184,10 +208,40 @@ fn apply_state(doc: &mut Document, state: Value) -> Result<()> {
         }
         materials.push(mat);
     }
+    // Instances share their prototype's mesh datablock geometry.
+    for o in objects {
+        if !matches!(string(o, "type")?, "MESH" | "FONT") {
+            continue;
+        }
+        let name = string(o, "name")?;
+        let data = o["data"]
+            .as_str()
+            .filter(|data| !data.is_empty())
+            .unwrap_or(name);
+        if data != name
+            && let Some(geometry) = doc
+                .meshes
+                .iter()
+                .find(|m| m.name == data)
+                .map(|m| m.geometry.clone())
+            && let Some(mesh) = doc.meshes.iter_mut().find(|m| m.name == name)
+        {
+            mesh.geometry = geometry;
+        }
+    }
     doc.materials = materials;
     doc.camera = camera;
     doc.light = light;
     doc.active = serde_json::from_value(state["active"].clone())?;
+    if let Some(fields) = state.as_object_mut() {
+        for key in ["__bulk", "__bulk_groups"] {
+            if fields.get(key).is_none()
+                && let Some(value) = doc.studio.get(key)
+            {
+                fields.insert(key.into(), value.clone());
+            }
+        }
+    }
     doc.studio = state;
     Ok(())
 }
@@ -254,7 +308,14 @@ impl Draft {
                     .doc
                     .meshes
                     .iter()
-                    .map(|m| json!({"name":m.name,"material":m.material,"transform":m.transform}))
+                    .map(|m| {
+                        json!({
+                            "name": m.name,
+                            "data": mesh_data_name(&self.doc, m),
+                            "material": m.material,
+                            "transform": m.transform,
+                        })
+                    })
                     .collect();
                 return Ok(
                     json!({"state":self.doc.studio,"meshes":meshes,"materials":self.doc.materials,"active":self.doc.active,"camera":self.doc.camera,"light":self.doc.light}),

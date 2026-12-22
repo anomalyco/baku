@@ -380,6 +380,11 @@ impl Session {
         let mut timeline = self.timeline.lock().unwrap();
         let receipt = self.store.touch("ui.frame").map_err(crate::ipc::invalid)?;
         timeline.push((receipt.revision, frame));
+        let floor = self.store.oldest_retained_revision();
+        let keep_from = timeline.partition_point(|(revision, _)| *revision < floor);
+        if keep_from > 1 {
+            timeline.drain(..keep_from - 1);
+        }
         drop(timeline);
         Ok(receipt.revision)
     }

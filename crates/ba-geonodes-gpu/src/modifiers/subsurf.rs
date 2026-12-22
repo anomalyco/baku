@@ -648,4 +648,142 @@ impl Subsurf {
         let out_smooth = gather(e, &m.smooth, &plan.face_owner)?;
         Mesh::from_parts(e, out_pos, out_uv, plan.topology, out_materials, out_smooth)
     }
+
+    /// Source face index of every face produced by this subdivision.
+    pub fn face_owner(&self, m: &Mesh) -> Result<Vec<u32>> {
+        m.validate()?;
+        let faces = m.topology.face_count();
+        if self.levels == 0 || m.vertex_count() == 0 || faces == 0 {
+            return Ok((0..faces as u32).collect());
+        }
+        let plan = build_plan(m, self.levels, self.simple)?;
+        Ok(plan.face_owner)
+    }
+
+    /// Apply the subdivision vertex stencil to arbitrary per-point values.
+    pub fn interpolate_points<const N: usize>(
+        &self,
+        m: &Mesh,
+        values: &[[f32; N]],
+    ) -> Result<Vec<[f32; N]>> {
+        m.validate()?;
+        ensure!(
+            values.len() == m.vertex_count(),
+            "subsurf: point value count does not match vertex count"
+        );
+        if self.levels == 0 || values.is_empty() || m.topology.face_count() == 0 {
+            return Ok(values.to_vec());
+        }
+        let plan = build_plan(m, self.levels, self.simple)?;
+        let mut out = Vec::with_capacity(plan.vertex_count);
+        for i in 0..plan.vertex_count {
+            let start = plan
+                .offsets
+                .get(i)
+                .copied()
+                .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
+                as usize;
+            let end = plan
+                .offsets
+                .get(i + 1)
+                .copied()
+                .ok_or_else(|| anyhow!("subsurf: missing stencil offset"))?
+                as usize;
+            let mut acc = [0.0f32; N];
+            for k in start..end {
+                let id = *plan
+                    .ids
+                    .get(k)
+                    .ok_or_else(|| anyhow!("subsurf: missing stencil id"))?
+                    as usize;
+                let weight = *plan
+                    .weights
+                    .get(k)
+                    .ok_or_else(|| anyhow!("subsurf: missing stencil weight"))?;
+                let value = values
+                    .get(id)
+                    .ok_or_else(|| anyhow!("subsurf: stencil vertex out of range"))?;
+                for (slot, component) in acc.iter_mut().zip(value) {
+                    *slot += component * weight;
+                }
+            }
+            ensure!(
+                acc.iter().all(|value| value.is_finite()),
+                "subsurf: non-finite interpolated point"
+            );
+            out.push(acc);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::Vec3;
+
+    fn quad() -> (Engine, Mesh) {
+        let engine = Engine::cpu();
+        let mut topology = Topology::default();
+        topology.push(&[0, 1, 2, 3]);
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let mesh = Mesh::new(&engine, &positions, topology, &[]).unwrap();
+        (engine, mesh)
+    }
+
+    #[test]
+    fn point_stencils_and_face_owners_match_refinement() -> Result<()> {
+        let (engine, mesh) = quad();
+        let op = Subsurf {
+            levels: 1,
+            simple: false,
+        };
+        let out = op.apply(&engine, &mesh)?;
+        let scalar = [[0.0f32], [1.0], [1.0], [0.0]];
+        let values = op.interpolate_points(&mesh, &scalar)?;
+        assert_eq!(values.len(), out.vertex_count());
+        let positions: Vec<_> = out
+            .positions
+            .cpu()?
+            .iter()
+            .map(|p| p.x)
+            .collect();
+        for (value, x) in values.iter().zip(positions) {
+            assert!((value[0] - x).abs() < 1e-6);
+        }
+        let owners = op.face_owner(&mesh)?;
+        assert_eq!(owners, vec![0; 4]);
+
+        let op2 = Subsurf {
+            levels: 2,
+            simple: false,
+        };
+        let out2 = op2.apply(&engine, &mesh)?;
+        let values2 = op2.interpolate_points(&mesh, &scalar)?;
+        assert_eq!(values2.len(), out2.vertex_count());
+        let owners2 = op2.face_owner(&mesh)?;
+        assert_eq!(owners2.len(), out2.topology.face_count());
+        assert!(owners2.iter().all(|&owner| owner == 0));
+
+        let simple = Subsurf {
+            levels: 2,
+            simple: true,
+        };
+        let simple_values = simple.interpolate_points(&mesh, &scalar)?;
+        let simple_out = simple.apply(&engine, &mesh)?;
+        assert_eq!(simple_values.len(), simple_out.vertex_count());
+        assert!(simple_values.iter().all(|value| value[0].is_finite()));
+        assert_eq!(simple_values[0], [0.0]);
+        assert_eq!(simple_values[1], [1.0]);
+        let simple_owners = simple.face_owner(&mesh)?;
+        assert_eq!(simple_owners.len(), simple_out.topology.face_count());
+        assert!(simple_owners.iter().all(|&owner| owner == 0));
+        Ok(())
+    }
 }

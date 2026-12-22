@@ -116,7 +116,6 @@ pub(super) fn unique_name(file: &Blend<'_>, kind: Kind, name: &str) -> Result<St
     if name.is_empty() || name.contains('\0') || kind.code().is_empty() {
         return Err(ShimError::value("expected a named ID"));
     }
-    let used: std::collections::HashSet<_> = file.ids(kind.code()).map(|v| v.id_name()).collect();
     let max = file
         .dna()
         .find("ID")
@@ -125,20 +124,6 @@ pub(super) fn unique_name(file: &Blend<'_>, kind: Kind, name: &str) -> Result<St
     if name.len() > max {
         return Err(ShimError::range("datablock name too long"));
     }
-    if !used.contains(name) {
-        return Ok(name.into());
-    }
-    let stem = name
-        .rsplit_once('.')
-        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(name, |(s, _)| s);
-    for i in 1..=used.len() + 1 {
-        let suffix = format!(".{i:03}");
-        let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
-        let candidate = format!("{}{suffix}", &stem[..end]);
-        if !used.contains(candidate.as_str()) {
-            return Ok(candidate);
-        }
-    }
-    Err(ShimError::range("no free datablock name"))
+    file.unique_name(kind.code(), name, max)
+        .ok_or_else(|| ShimError::range("no free datablock name"))
 }

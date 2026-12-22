@@ -1923,23 +1923,28 @@ impl NativeEngine {
 
     fn paths_collection_objects(&self, h: Handle) -> Result<Vec<Handle>> {
         let value = self.value(h)?;
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for link in value.list("gobject") {
-            let object = link.ptr("ob");
-            if object != 0 && seen.insert(object) {
+        let data = self.doc.collection_data(h.key, value);
+        let mut out = Vec::with_capacity(data.objects.len());
+        for &object in &data.objects {
+            if object != 0 {
                 out.push(self.handle(Key::id(object))?);
             }
+        }
+        if let Some(pending) = self.transaction_pending_link
+            && pending.collection.old == h.old()
+            && !data.objects.contains(&pending.object)
+        {
+            out.push(self.handle(Key::id(pending.object))?);
         }
         Ok(out)
     }
 
     fn paths_collection_children(&self, h: Handle) -> Result<Vec<Handle>> {
         let value = self.value(h)?;
+        let data = self.doc.collection_data(h.key, value);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for link in value.list("children") {
-            let child = link.ptr("collection");
+        for &(_, child) in &data.children {
             if child != 0 && seen.insert(child) {
                 out.push(self.handle(Key::id(child))?);
             }

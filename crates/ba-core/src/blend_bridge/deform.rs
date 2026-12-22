@@ -22,6 +22,160 @@ const BEND: i64 = 2;
 const TAPER: i64 = 3;
 const STRETCH: i64 = 4;
 
+const WAVE_INVERT: i64 = 1;
+const WAVE_X: i64 = 1 << 1;
+const WAVE_Y: i64 = 1 << 2;
+const WAVE_XY: i64 = WAVE_X | WAVE_Y;
+const WAVE_CYCL: i64 = 1 << 3;
+const WAVE_NORM: i64 = 1 << 4;
+const WAVE_NORM_X: i64 = 1 << 5;
+const WAVE_NORM_Y: i64 = 1 << 6;
+const WAVE_NORM_Z: i64 = 1 << 7;
+
+/// Evaluate a Wave modifier as a pure vertex-position deformation.
+pub(super) fn apply_wave(
+    file: &Blend<'_>,
+    modifier: u64,
+    mesh: &Mesh,
+    owner_old: u64,
+    nodes: &super::nodes_mesh::NodesContext,
+) -> Option<Mesh> {
+    let raw = file.get(modifier)?;
+    let wave = super::super::modifiers::decode_wave(raw)?;
+    if mesh
+        .positions
+        .iter()
+        .any(|position| position.iter().any(|value| !value.is_finite()))
+    {
+        return None;
+    }
+    if mesh.positions.is_empty() {
+        return Some(mesh.clone());
+    }
+    let ctime = super::nodes_mesh::saved_frame(file).ok()?;
+    let minfac = 1.0 / (wave.width * wave.narrow * wave.width * wave.narrow).exp();
+    let mut lifefac = wave.height;
+    let axis = wave.flag & (WAVE_X | WAVE_Y);
+    let falloff = wave.falloff;
+    let invert = wave.flag & WAVE_INVERT != 0;
+    let mut startx = wave.startx;
+    let mut starty = wave.starty;
+    if wave.objectcenter != 0 {
+        let world = |old| {
+            nodes
+                .worlds
+                .get(&old)
+                .copied()
+                .or_else(|| file.object_world(old).map(|m| glam::Mat4::from_cols_array_2d(&m)))
+        };
+        let owner = world(owner_old)?;
+        let center = world(wave.objectcenter)?;
+        let local = owner.inverse() * center;
+        startx = local.w_axis.x;
+        starty = local.w_axis.y;
+    }
+    let group = if wave.defgrp_name.is_empty() {
+        None
+    } else {
+        mesh.vertex_groups
+            .iter()
+            .position(|name| *name == wave.defgrp_name)
+            .and_then(|index| u32::try_from(index).ok())
+    };
+    let use_dvert = group.is_some() && !mesh.weights.is_empty();
+    let damp = if wave.damp == 0.0 { 10.0 } else { wave.damp };
+    if wave.lifetime != 0.0 {
+        let x = ctime - wave.timeoffs;
+        if x > wave.lifetime {
+            let life = x - wave.lifetime;
+            lifefac = if life > damp {
+                0.0
+            } else {
+                wave.height * (1.0 - (life / damp).sqrt())
+            };
+        }
+    }
+    let normals = if wave.flag & WAVE_NORM != 0 {
+        Some(vertex_normals(
+            &mesh.positions,
+            &mesh.corner_verts,
+            &mesh.face_offsets,
+        )?)
+    } else {
+        None
+    };
+    let mut out = mesh.clone();
+    out.custom_normals = None;
+    if lifefac != 0.0 {
+        let falloff_inv = if falloff != 0.0 { 1.0 / falloff } else { 1.0 };
+        for (index, position) in out.positions.iter_mut().enumerate() {
+            let x = position[0] - startx;
+            let y = position[1] - starty;
+            let mut weight = 1.0f32;
+            if use_dvert && let Some(group) = group {
+                let raw_weight = mesh
+                    .weights
+                    .get(index)
+                    .and_then(|list| list.iter().find(|&&(g, _)| g == group).map(|&(_, w)| w))
+                    .unwrap_or(0.0);
+                weight = if invert { 1.0 - raw_weight } else { raw_weight };
+                if weight == 0.0 {
+                    continue;
+                }
+            }
+            let mut amplit = match axis {
+                WAVE_XY => (x * x + y * y).sqrt(),
+                WAVE_X => x,
+                WAVE_Y => y,
+                _ => 0.0,
+            };
+            amplit -= (ctime - wave.timeoffs) * wave.speed;
+            if wave.flag & WAVE_CYCL != 0 {
+                amplit = (amplit - wave.width) % (2.0 * wave.width) + wave.width;
+            }
+            let mut falloff_fac = 1.0f32;
+            if falloff != 0.0 {
+                let dist = match axis {
+                    WAVE_XY => (x * x + y * y).sqrt(),
+                    WAVE_X => x.abs(),
+                    WAVE_Y => y.abs(),
+                    _ => 0.0,
+                };
+                falloff_fac = (1.0 - dist * falloff_inv).clamp(0.0, 1.0);
+            }
+            if falloff_fac != 0.0 && amplit > -wave.width && amplit < wave.width {
+                let scaled = amplit * wave.narrow;
+                let mut value = 1.0 / (scaled * scaled).exp() - minfac;
+                value *= weight * falloff_fac;
+                let delta = lifefac * value;
+                if let Some(normals) = normals.as_ref() {
+                    let normal = normals.get(index)?;
+                    if wave.flag & WAVE_NORM_X != 0 {
+                        position[0] += delta * normal[0];
+                    }
+                    if wave.flag & WAVE_NORM_Y != 0 {
+                        position[1] += delta * normal[1];
+                    }
+                    if wave.flag & WAVE_NORM_Z != 0 {
+                        position[2] += delta * normal[2];
+                    }
+                } else {
+                    position[2] += delta;
+                }
+            }
+        }
+    }
+    if out
+        .positions
+        .iter()
+        .any(|position| position.iter().any(|value| !value.is_finite()))
+    {
+        return None;
+    }
+    out.normals = vertex_normals(&out.positions, &out.corner_verts, &out.face_offsets)?;
+    Some(out)
+}
+
 /// Apply a supported first modifier to an authored mesh.
 ///
 /// Supported modifiers are Edge Split (angle and/or sharp edges) and Simple

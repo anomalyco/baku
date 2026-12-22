@@ -73,6 +73,17 @@ impl Default for Scene {
 
 impl Scene {
     pub fn encode(&self, mode: Compression) -> Result<Vec<u8>> {
+        self.encode_shared(mode, &[])
+    }
+
+    /// Encode the scene, optionally naming the shared mesh datablock of each
+    /// mesh object. Objects with the same name share one `ME` datablock and
+    /// its `id.us` user count; an absent name means the object owns its mesh.
+    pub fn encode_shared(
+        &self,
+        mode: Compression,
+        data_names: &[Option<String>],
+    ) -> Result<Vec<u8>> {
         if self.materials.len() > i16::MAX as usize || self.lens <= 0. || self.energy < 0. {
             return Err(Error::Invalid("invalid scene parameters"));
         }
@@ -88,9 +99,29 @@ impl Scene {
                 return Err(Error::Invalid("duplicate material name"));
             }
         }
+        // Unique mesh datablocks in first-use order: (name, canonical mesh, users).
+        let mut groups: Vec<(String, usize, usize)> = Vec::new();
+        let mut group_of = Vec::with_capacity(self.meshes.len());
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        for (i, mesh) in self.meshes.iter().enumerate() {
+            let key = data_names
+                .get(i)
+                .and_then(|name| name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| mesh.name.clone());
+            if let Some(&group) = by_key.get(&key) {
+                groups[group].2 += 1;
+                group_of.push(group);
+            } else {
+                let group = groups.len();
+                by_key.insert(key.clone(), group);
+                groups.push((key, i, 1));
+                group_of.push(group);
+            }
+        }
         let mut w = Writer::new()?;
         let objects = w.ids(2 + self.meshes.len());
-        let data = w.ids(objects.len());
+        let data = w.ids(2 + groups.len());
         let materials = w.ids(self.materials.len());
         let world = w.alloc();
         w.scene(&objects, world)?;
@@ -99,7 +130,7 @@ impl Scene {
         for (i, m) in self.meshes.iter().enumerate() {
             w.object(
                 objects[i + 2],
-                data[i + 2],
+                data[2 + group_of[i]],
                 &m.name,
                 1,
                 &m.transform,
@@ -118,8 +149,17 @@ impl Scene {
             lamp.floats(field, &[c])?
         }
         w.emit("LA", data[1], lamp);
-        for (mesh, &id) in self.meshes.iter().zip(&data[2..]) {
-            write_mesh::emit(&mut w, id, &mesh.name, &mesh.geometry, &materials)?;
+        for (group, (name, canonical, users)) in groups.iter().enumerate() {
+            let id = data[2 + group];
+            write_mesh::emit(
+                &mut w,
+                id,
+                name,
+                &self.meshes[*canonical].geometry,
+                &materials,
+            )?;
+            let users = i32::try_from(*users).map_err(|_| Error::Invalid("too many mesh users"))?;
+            w.patch_int(id, "id.us", users)?;
         }
         write_shader::world(&mut w, world, self.world_color)?;
         for (shader, id) in self.materials.iter().zip(materials) {
@@ -502,6 +542,42 @@ impl Writer {
         self.fill(slot, ob);
         Ok(())
     }
+    /// Replace one integer field of an already emitted record.
+    fn patch_int(&mut self, old: u64, path: &str, value: i32) -> Result<()> {
+        let dna = self.dna.clone();
+        let (block, bytes) = self
+            .blocks
+            .iter_mut()
+            .find(|(block, _)| block.old == old)
+            .ok_or(Error::Invalid("missing emitted record"))?;
+        let mut index = block.sdna;
+        let mut base = 0usize;
+        let segments = path.split('.').collect::<Vec<_>>();
+        for (position, key) in segments.iter().enumerate() {
+            let f = dna.field(index, key).ok_or(Error::Invalid("unknown writer field"))?;
+            base += f.offset;
+            if position + 1 == segments.len() {
+                let dst = bytes
+                    .get_mut(base..base + f.size)
+                    .ok_or(Error::Invalid("field outside record"))?;
+                let fits = match dst.len() {
+                    1 => i8::try_from(value).is_ok(),
+                    2 => i16::try_from(value).is_ok(),
+                    4 | 8 => true,
+                    _ => false,
+                };
+                if !fits {
+                    return Err(Error::Invalid("wrong integer width"));
+                }
+                dst.copy_from_slice(&i64::from(value).to_le_bytes()[..dst.len()]);
+                return Ok(());
+            }
+            index = dna
+                .find(dna.type_name(f.ty))
+                .ok_or(Error::Invalid("not a struct"))?;
+        }
+        Err(Error::Invalid("unknown writer field"))
+    }
     fn finish(mut self, mode: Compression) -> Result<Vec<u8>> {
         let id = self.alloc();
         self.push("DNA1", id, 0, 1, self.dna.encode()?);
@@ -515,5 +591,53 @@ impl Writer {
             Compression::Raw => Ok(out),
             Compression::Zstd => compression::encode(&out, mode),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Blend;
+
+    #[test]
+    fn shared_mesh_objects_emit_one_mesh_with_user_count() {
+        let mesh = |name: &str, x: f32| MeshObject {
+            name: name.into(),
+            transform: Transform {
+                location: [x, 0., 0.],
+                ..Default::default()
+            },
+            geometry: Geometry {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                corner_verts: vec![0, 1, 2],
+                face_offsets: vec![0, 3],
+                ..Default::default()
+            },
+        };
+        let scene = Scene {
+            meshes: vec![mesh("Proto", 0.), mesh("Inst_0", 2.), mesh("Inst_1", 4.)],
+            ..Default::default()
+        };
+        let names = vec![
+            Some("Proto".into()),
+            Some("Proto".into()),
+            Some("Proto".into()),
+        ];
+        let bytes = scene.encode_shared(Compression::Raw, &names).unwrap();
+        let file = Blend::parse(&bytes).unwrap();
+        let meshes: Vec<_> = file.ids("ME").collect();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].int("id.us"), 3);
+        let objects: Vec<_> = file.objects().collect();
+        let mesh_objects: Vec<_> = objects
+            .iter()
+            .filter(|object| object.kind == "MESH")
+            .collect();
+        assert_eq!(mesh_objects.len(), 3);
+        assert_eq!(mesh_objects[0].data, meshes[0].old());
+        assert_eq!(mesh_objects[1].data, meshes[0].old());
+        assert_eq!(mesh_objects[2].data, meshes[0].old());
+        assert_eq!(mesh_objects[1].loc, [2., 0., 0.]);
+        assert_eq!(mesh_objects[2].loc, [4., 0., 0.]);
     }
 }

@@ -58,8 +58,8 @@ pub(super) fn remap_corners_uv<const N: usize>(
             // corner mapping only if a collapsed face actually lost loops.
             if src.indices.len().checked_mul(copies) != Some(dst.indices.len()) {
                 let values = match op {
-                    Modifier::Array(a) => welded_array(a, before, uv)?,
-                    Modifier::Mirror(m) if !m.bisect => welded_mirror(m, before, uv)?,
+                    Modifier::Array(a) => welded_array(a, before, uv)?.0,
+                    Modifier::Mirror(m) if !m.bisect => welded_mirror(m, before, uv)?.0,
                     _ => bail!("bisected UV domain"),
                 };
                 ensure!(
@@ -569,11 +569,7 @@ fn uf_union(parent: &mut [u32], rank: &mut [u8], a: u32, b: u32) {
     }
 }
 
-fn welded_array<const N: usize>(
-    a: &Array,
-    before: &Mesh,
-    uv: &[[f32; N]],
-) -> Result<Vec<[f32; N]>> {
+fn welded_array_roots(a: &Array, before: &Mesh) -> Result<(usize, usize, Vec<u32>)> {
     let threshold = a.merge.context("missing array merge")?;
     ensure!(
         threshold.is_finite() && threshold > 0.0,
@@ -581,7 +577,7 @@ fn welded_array<const N: usize>(
     );
     let n = before.vertex_count();
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((0, a.count as usize, Vec::new()));
     }
     let count = a.count as usize;
     let pos = before.positions.cpu()?;
@@ -652,9 +648,22 @@ fn welded_array<const N: usize>(
     for (old, slot) in remap.iter_mut().enumerate() {
         *slot = uf_find(&mut parent, old as u32);
     }
+    Ok((n, count, remap))
+}
+
+fn welded_array<const N: usize>(
+    a: &Array,
+    before: &Mesh,
+    uv: &[[f32; N]],
+) -> Result<(Vec<[f32; N]>, Vec<u32>)> {
+    let (n, count, remap) = welded_array_roots(a, before)?;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let src_corners: Vec<&[[f32; N]]> = src_corners(before, uv);
     let flip = a.object.determinant() < 0.0;
     let mut out = Vec::with_capacity(uv.len() * count);
+    let mut sources = Vec::new();
     for copy in 0..count {
         let v_off = (copy * n) as u32;
         let reversed = copy % 2 == 1 && flip;
@@ -672,17 +681,14 @@ fn welded_array<const N: usize>(
             }
             if kept.len() >= 3 {
                 out.extend(kept);
+                sources.push(fi as u32);
             }
         }
     }
-    Ok(out)
+    Ok((out, sources))
 }
 
-fn welded_mirror<const N: usize>(
-    m: &Mirror,
-    before: &Mesh,
-    uv: &[[f32; N]],
-) -> Result<Vec<[f32; N]>> {
+fn welded_mirror_state(m: &Mirror, before: &Mesh) -> Result<(usize, Vec<u32>)> {
     let threshold = m.merge.context("missing mirror merge")?;
     ensure!(
         threshold.is_finite() && threshold >= 0.0,
@@ -695,12 +701,11 @@ fn welded_mirror<const N: usize>(
         .filter_map(|(i, &on)| on.then_some(i))
         .collect();
     let n = before.vertex_count();
-    if active.is_empty() || n == 0 {
-        return Ok(if active.is_empty() {
-            uv.to_vec()
-        } else {
-            Vec::new()
-        });
+    if active.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if n == 0 {
+        return Ok((1, Vec::new()));
     }
     let copies = 1usize << active.len();
     let pos = before.positions.cpu()?;
@@ -761,8 +766,39 @@ fn welded_mirror<const N: usize>(
             }
         }
     }
+    Ok((copies, remap))
+}
+
+fn welded_mirror<const N: usize>(
+    m: &Mirror,
+    before: &Mesh,
+    uv: &[[f32; N]],
+) -> Result<(Vec<[f32; N]>, Vec<u32>)> {
+    let active: Vec<usize> = m
+        .axes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i))
+        .collect();
+    let n = before.vertex_count();
+    if active.is_empty() || n == 0 {
+        return Ok((
+            if active.is_empty() {
+                uv.to_vec()
+            } else {
+                Vec::new()
+            },
+            if active.is_empty() {
+                (0..before.topology.face_count() as u32).collect()
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    let (copies, remap) = welded_mirror_state(m, before)?;
     let src_corners = src_corners(before, uv);
     let mut out = Vec::new();
+    let mut sources = Vec::new();
     for copy in 0..copies {
         let base = (copy * n) as u32;
         let odd = copy.count_ones() % 2 == 1;
@@ -785,10 +821,11 @@ fn welded_mirror<const N: usize>(
             }
             if roots.len() >= 3 {
                 out.extend(kept);
+                sources.push(fi as u32);
             }
         }
     }
-    Ok(out)
+    Ok((out, sources))
 }
 
 fn src_corners<'a, const N: usize>(before: &'a Mesh, uv: &'a [[f32; N]]) -> Vec<&'a [[f32; N]]> {
@@ -905,6 +942,167 @@ pub(super) fn remap_points<const N: usize>(
     ensure!(
         out.len() == after.vertex_count() && out.iter().flatten().all(|v| v.is_finite()),
         "invalid evaluated point domain"
+    );
+    Ok(out)
+}
+
+fn solidify_face_sources(before: &Mesh) -> Vec<u32> {
+    let faces = before.topology.face_count();
+    let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+    for face in before.topology.faces() {
+        let n = face.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let a = face[i];
+            let b = face[(i + 1) % n];
+            if a != b {
+                *counts.entry(edge_key(a, b)).or_default() += 1;
+            }
+        }
+    }
+    let mut sources = Vec::with_capacity(faces * 2);
+    for f in 0..faces as u32 {
+        sources.push(f);
+    }
+    for f in 0..faces as u32 {
+        sources.push(f);
+    }
+    for (f, face) in before.topology.faces().enumerate() {
+        let n = face.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let a = face[i];
+            let b = face[(i + 1) % n];
+            if a != b && counts.get(&edge_key(a, b)) == Some(&1) {
+                sources.push(f as u32);
+            }
+        }
+    }
+    sources
+}
+
+fn welded_array_face_sources(a: &Array, before: &Mesh) -> Result<Vec<u32>> {
+    let (n, count, remap) = welded_array_roots(a, before)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let flip = a.object.determinant() < 0.0;
+    let mut sources = Vec::new();
+    for copy in 0..count {
+        let v_off = (copy * n) as u32;
+        let reversed = copy % 2 == 1 && flip;
+        for (fi, face) in before.topology.faces().enumerate() {
+            let len = face.len();
+            let mut seen = HashSet::new();
+            let mut kept = 0usize;
+            for k in 0..len {
+                let j = if reversed { len - 1 - k } else { k };
+                let root = remap[(v_off + face[j]) as usize];
+                if seen.insert(root) {
+                    kept += 1;
+                }
+            }
+            if kept >= 3 {
+                sources.push(fi as u32);
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn welded_mirror_face_sources(m: &Mirror, before: &Mesh) -> Result<Vec<u32>> {
+    let active: Vec<usize> = m
+        .axes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i))
+        .collect();
+    let n = before.vertex_count();
+    if active.is_empty() {
+        return Ok((0..before.topology.face_count() as u32).collect());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let (copies, remap) = welded_mirror_state(m, before)?;
+    let mut sources = Vec::new();
+    for copy in 0..copies {
+        let base = (copy * n) as u32;
+        let odd = copy.count_ones() % 2 == 1;
+        for (fi, face) in before.topology.faces().enumerate() {
+            let len = face.len();
+            let mut roots = Vec::new();
+            for k in 0..len {
+                let j = if odd { len - 1 - k } else { k };
+                let r = remap[(base + face[j]) as usize];
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+            if roots.len() > 1 && roots.first() == roots.last() {
+                roots.pop();
+            }
+            if roots.len() >= 3 {
+                sources.push(fi as u32);
+            }
+        }
+    }
+    Ok(sources)
+}
+
+pub(super) fn remap_faces<const N: usize>(
+    op: &Modifier,
+    before: &Mesh,
+    after: &Mesh,
+    faces: &[[f32; N]],
+) -> Result<Vec<[f32; N]>> {
+    ensure!(
+        faces.len() == before.topology.face_count(),
+        "invalid face domain"
+    );
+    let sources: Vec<u32> = match op {
+        Modifier::Displace(_) => (0..faces.len() as u32).collect(),
+        Modifier::Solidify(_) => solidify_face_sources(before),
+        Modifier::Subsurf(s) => s.face_owner(before)?,
+        Modifier::Array(a) => {
+            if a.merge.is_none() {
+                let mut sources = Vec::with_capacity(faces.len() * a.count as usize);
+                for _ in 0..a.count {
+                    sources.extend(0..faces.len() as u32);
+                }
+                sources
+            } else {
+                welded_array_face_sources(a, before)?
+            }
+        }
+        Modifier::Mirror(m) if !m.bisect => {
+            if m.merge.is_some() {
+                welded_mirror_face_sources(m, before)?
+            } else {
+                let copies = 1usize << m.axes.iter().filter(|&&axis| axis).count();
+                let mut sources = Vec::with_capacity(faces.len() * copies);
+                for _ in 0..copies {
+                    sources.extend(0..faces.len() as u32);
+                }
+                sources
+            }
+        }
+        _ => bail!("unsupported face transfer"),
+    };
+    let mut out = Vec::with_capacity(sources.len());
+    for source in sources {
+        let value = *faces
+            .get(source as usize)
+            .context("missing face source")?;
+        out.push(value);
+    }
+    ensure!(
+        out.len() == after.topology.face_count() && out.iter().flatten().all(|v| v.is_finite()),
+        "invalid evaluated face domain"
     );
     Ok(out)
 }
@@ -1112,6 +1310,67 @@ mod tests {
         assert_eq!(out.len(), 64);
         assert_eq!(out[0], uv[0]);
         assert!(out.iter().all(|u| u[0].is_finite() && u[1].is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn subsurf_face_owner_and_point_bilinear_transfer() -> Result<()> {
+        let engine = Engine::cpu();
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let before = make_mesh(&[&[0, 1, 2, 3]], &positions);
+        let points = [[0.0f32], [1.0], [1.0], [0.0]];
+        for levels in [1u32, 2] {
+            let op = Modifier::Subsurf(Subsurf {
+                levels,
+                simple: false,
+            });
+            let after = op.apply(&engine, &before)?;
+            let faces = remap_faces(&op, &before, &after, &[[7.0f32]])?;
+            assert_eq!(faces.len(), after.topology.face_count());
+            assert!(faces.iter().all(|value| value[0] == 7.0));
+            let values = remap_points(&op, &before, &after, &points)?;
+            assert_eq!(values.len(), after.vertex_count());
+            assert!(values.iter().all(|value| value[0].is_finite()));
+            assert_eq!(&values[..4], &points);
+            if levels == 1 {
+                assert!((values[8][0] - 0.5).abs() < 1e-6);
+            }
+        }
+        let array = Modifier::Array(Array {
+            count: 3,
+            constant: Vec3::ZERO,
+            relative: Vec3::ZERO,
+            object: Mat4::IDENTITY,
+            merge: None,
+        });
+        let after = array.apply(&engine, &before)?;
+        let faces = remap_faces(&array, &before, &after, &[[2.0f32]])?;
+        assert_eq!(faces, vec![[2.0], [2.0], [2.0]]);
+        let solid = Modifier::Solidify(Solidify {
+            thickness: 0.1,
+            offset: 0.5,
+            rim: true,
+        });
+        let after = solid.apply(&engine, &before)?;
+        let faces = remap_faces(&solid, &before, &after, &[[4.0f32]])?;
+        assert_eq!(faces.len(), after.topology.face_count());
+        assert!(faces.iter().all(|value| value[0] == 4.0));
+        let displace = Modifier::Displace(Displace {
+            texture: Texture::Voronoi { scale: 1.0 },
+            direction: Direction::X,
+            strength: 0.1,
+            midlevel: 0.5,
+        });
+        let after = displace.apply(&engine, &before)?;
+        assert_eq!(
+            remap_faces(&displace, &before, &after, &[[8.0f32]])?,
+            vec![[8.0]]
+        );
         Ok(())
     }
 

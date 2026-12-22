@@ -82,6 +82,9 @@ fn dispatch(argv: &[String]) -> i32 {
     };
     let globals = parsed.globals;
     globals.extensions.clone().set_process();
+    // Remove scratch dirs left by dead daemons in this runtime; live owners and the current
+    // process are never touched.
+    ba_supervisor::liveness::prune_stale_scratch_dirs(&session::runtime_root(&globals));
     // Physics solved in this process queues for the machine's GPU like a daemon render.
     let gate = globals.clone();
     ba_core::dom::gpu_gate::install(move |workload| {
@@ -500,10 +503,11 @@ fn daemon_command(
         Ok(response) => response.error_code() == Some(ba_protocol::ErrorCode::SessionStopping),
         Err(client::CallError::Failed(_)) => false,
     };
+    let retry_attempted = retry && can_start && !recovered;
     // Done with this connection: recovery, or the wait for a shut-down daemon's exit, may need
     // the daemon to answer on a connection of its own.
     drop(connection);
-    if retry && can_start && !recovered {
+    if retry_attempted {
         match recover_session(globals) {
             Ok((fresh, mut connection)) => {
                 resolved = fresh;
@@ -562,12 +566,31 @@ fn daemon_command(
                 .with_hint(
                     "The daemon dropped the connection after receiving this mutating command, so it may or may not have run; it was not retried. The next ba command restarts the session and restores the last snapshot: check the scene (scene.inspect, session.info) before repeating it.",
                 )
-                .with_details(serde_json::json!({
+                .with_retryable(false);
+            let error = enrich_no_reply(
+                error,
+                globals,
+                &resolved,
+                serde_json::json!({
                     "session": resolved.session_id,
                     "command": command,
                     "retried": false,
-                }))
-                .with_retryable(false);
+                }),
+            );
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
+        Err(client::CallError::NoReply(error)) => {
+            let error = enrich_no_reply(
+                error,
+                globals,
+                &resolved,
+                serde_json::json!({
+                    "session": resolved.session_id,
+                    "command": command,
+                    "retried": retry_attempted,
+                }),
+            );
             out::print_error(&error, globals.pretty);
             error.exit
         }
@@ -593,6 +616,134 @@ fn daemon_command(
             out::print_error(&error, globals.pretty);
             error.exit
         }
+    }
+}
+
+/// Append actionable daemon health/exit breadcrumbs to a socket-close error while keeping the
+/// original message, and expose the structured fields in `details`.
+fn enrich_no_reply(
+    mut error: CliError,
+    globals: &Globals,
+    session: &session::Session,
+    extra: Value,
+) -> CliError {
+    let root = session::runtime_root(globals);
+    let logs = ba_supervisor::logs_dir(&root);
+    let diag_path = logs.join(format!("{}.diag.json", session.session_id));
+    let exit_path = logs.join(format!("{}.exit.json", session.session_id));
+    let log_path = logs.join(format!("{}.log", session.session_id));
+    let diag = read_json_best_effort(&diag_path).unwrap_or(Value::Null);
+    let exit = read_json_best_effort(&exit_path).unwrap_or(Value::Null);
+    let pid = exit["pid"]
+        .as_u64()
+        .or_else(|| diag["pid"].as_u64())
+        .or_else(|| session.pid.map(u64::from));
+    let last_rss = diag["last_rss_bytes"].as_u64();
+    let peak_rss = diag["peak_rss_bytes"].as_u64();
+    let exit_code = exit["code"].as_i64();
+    let signal = exit["signal"].as_i64();
+    let oom_suspected = exit["oom_hint"].as_bool() == Some(true) || signal == Some(9);
+    let log_tail = tail_log(&log_path, 2048);
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(pid) = pid {
+        if signal == Some(9) {
+            parts.push(format!(
+                "daemon pid {pid} killed by SIGKILL / signal 9 — likely OOM"
+            ));
+        } else if let Some(signal) = signal {
+            parts.push(format!("daemon pid {pid} killed by signal {signal}"));
+        } else if let Some(code) = exit_code {
+            parts.push(format!("daemon pid {pid} exited with code {code}"));
+        } else if diag["clean_exit"].as_bool() == Some(true) {
+            parts.push(format!("daemon pid {pid} exited cleanly"));
+        } else {
+            parts.push(format!("daemon pid {pid} exited before replying"));
+        }
+    } else {
+        parts.push("daemon exited before replying".to_string());
+    }
+    if let Some(bytes) = last_rss {
+        parts.push(format!("last RSS {}", format_bytes(bytes)));
+    }
+    if let Some(bytes) = peak_rss
+        && Some(bytes) != last_rss
+    {
+        parts.push(format!("peak RSS {}", format_bytes(bytes)));
+    }
+    parts.push(format!("see {}", log_path.display()));
+    error.message = format!("{} ({})", error.message, parts.join("; "));
+
+    let mut details = match error.details.take() {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if let Value::Object(map) = extra {
+        for (key, value) in map {
+            details.insert(key, value);
+        }
+    }
+    for (key, value) in [
+        ("pid", pid.map(Value::from).unwrap_or(Value::Null)),
+        (
+            "last_rss_bytes",
+            last_rss.map(Value::from).unwrap_or(Value::Null),
+        ),
+        (
+            "peak_rss_bytes",
+            peak_rss.map(Value::from).unwrap_or(Value::Null),
+        ),
+        (
+            "exit_code",
+            exit_code.map(Value::from).unwrap_or(Value::Null),
+        ),
+        ("signal", signal.map(Value::from).unwrap_or(Value::Null)),
+        ("oom_suspected", Value::Bool(oom_suspected)),
+        (
+            "log_tail",
+            log_tail.map(Value::String).unwrap_or(Value::Null),
+        ),
+        (
+            "log_path",
+            Value::String(log_path.display().to_string()),
+        ),
+    ] {
+        details.insert(key.to_string(), value);
+    }
+    error.details = Some(Value::Object(details));
+    error
+}
+
+fn read_json_best_effort(path: &std::path::Path) -> Option<Value> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn tail_log(path: &std::path::Path, limit: usize) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let start = bytes.len().saturating_sub(limit);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

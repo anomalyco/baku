@@ -935,6 +935,7 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
     let valid_domain = |d: ba_blend::mesh::MeshDomain, len: usize| match d {
         ba_blend::mesh::MeshDomain::Corner => len == corners,
         ba_blend::mesh::MeshDomain::Point => len == nverts,
+        ba_blend::mesh::MeshDomain::Face => len == quads.len(),
         _ => false,
     };
     if !tail.is_empty()
@@ -1006,17 +1007,29 @@ fn reorder_loops(base: &BaseCage, levels: u32, output: &mut Mesh) -> Option<()> 
         }
     }
     for attr in &mut output.float2_attributes {
-        if attr.domain == ba_blend::mesh::MeshDomain::Corner {
-            if let Some(m) = output.uv_maps.iter().find(|l| l.name == attr.name) {
-                attr.values = m.values.clone();
-            } else {
-                attr.values = order.iter().map(|&c| attr.values[c]).collect();
+        match attr.domain {
+            ba_blend::mesh::MeshDomain::Corner => {
+                if let Some(m) = output.uv_maps.iter().find(|l| l.name == attr.name) {
+                    attr.values = m.values.clone();
+                } else {
+                    attr.values = order.iter().map(|&c| attr.values[c]).collect();
+                }
             }
+            ba_blend::mesh::MeshDomain::Face => {
+                attr.values = faces.iter().map(|&f| attr.values[f]).collect();
+            }
+            _ => {}
         }
     }
     for color in &mut output.colors {
-        if color.domain == ba_blend::mesh::MeshDomain::Corner {
-            color.values = order.iter().map(|&c| color.values[c]).collect();
+        match color.domain {
+            ba_blend::mesh::MeshDomain::Corner => {
+                color.values = order.iter().map(|&c| color.values[c]).collect();
+            }
+            ba_blend::mesh::MeshDomain::Face => {
+                color.values = faces.iter().map(|&f| color.values[f]).collect();
+            }
+            _ => {}
         }
     }
     if !output.corner_edges.is_empty() {

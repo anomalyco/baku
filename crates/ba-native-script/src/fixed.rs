@@ -1,7 +1,8 @@
 //! Edit only fixed-width fields on the writer's generated 5.3 records.
 use anyhow::{Context, Result, ensure};
 use ba_blend::{Blend, Endian};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::HashMap;
 
 fn field<'a>(file: &'a mut Blend<'_>, old: u64, key: &str) -> Result<&'a mut [u8]> {
     let f = file
@@ -35,6 +36,12 @@ fn float(file: &mut Blend<'_>, old: u64, key: &str, v: &Value) -> Result<()> {
     let dst = field(file, old, key)?;
     ensure!(dst.len() == 4, "invalid device float");
     dst.copy_from_slice(&x.to_le_bytes());
+    Ok(())
+}
+fn pointer(file: &mut Blend<'_>, old: u64, key: &str, value: u64) -> Result<()> {
+    let dst = field(file, old, key)?;
+    ensure!(dst.len() == 8, "invalid pointer field {key}");
+    dst.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 fn rename(file: &mut Blend<'_>, old: u64, name: &str) -> Result<()> {
@@ -83,6 +90,10 @@ pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
     if !scene["render"]["fps_base"].is_null() {
         float(file, id, "r.frs_sec_base", &scene["render"]["fps_base"])?;
     }
+    let mut object_addresses: HashMap<String, u64> = file
+        .ids("OB")
+        .map(|object| (object.id_name().to_owned(), object.old()))
+        .collect();
     for (ty, kind) in [("CAMERA", "cameras"), ("LIGHT", "lights")] {
         let mut records = studio["objects"]
             .as_array()
@@ -102,19 +113,41 @@ pub(crate) fn write(file: &mut Blend<'_>, studio: &Value) -> Result<()> {
         for (r, (ob, id)) in records.into_iter().zip(ids) {
             let name = r["data"].as_str().context("missing device name")?;
             let data = crate::studio::named(&studio[kind], name).context("missing device data")?;
-            rename(file, ob, r["name"].as_str().context("object name")?)?;
+            let object_name = r["name"].as_str().context("object name")?;
+            rename(file, ob, object_name)?;
             rename(file, id, name)?;
+            object_addresses.insert(object_name.to_owned(), ob);
             if ty == "CAMERA" {
                 let dof = &data["dof"];
-                if dof["use_dof"] == true {
-                    set(file, id, "dof.flag", 1)?;
-                }
-                for (src, key) in [
-                    ("focus_distance", "dof.focus_distance"),
-                    ("aperture_fstop", "dof.aperture_fstop"),
+                set(file, id, "dof.flag", i64::from(dof["use_dof"] == true))?;
+                for (src, key, default) in [
+                    ("focus_distance", "dof.focus_distance", 10.0),
+                    ("aperture_fstop", "dof.aperture_fstop", 2.8),
+                    ("aperture_rotation", "dof.aperture_rotation", 0.0),
+                    ("aperture_ratio", "dof.aperture_ratio", 1.0),
                 ] {
-                    float(file, id, key, &dof[src])?;
+                    let value = if dof[src].is_null() {
+                        json!(default)
+                    } else {
+                        dof[src].clone()
+                    };
+                    float(file, id, key, &value)?;
                 }
+                let blades = if dof["aperture_blades"].is_null() {
+                    0
+                } else {
+                    dof["aperture_blades"]
+                        .as_f64()
+                        .context("invalid aperture_blades")?
+                        .round() as i64
+                };
+                set(file, id, "dof.aperture_blades", blades)?;
+                let focus = dof["focus_object"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| object_addresses.get(name).copied())
+                    .unwrap_or(0);
+                pointer(file, id, "dof.focus_object", focus)?;
                 for (src, key) in [
                     ("clip_start", "clipsta"),
                     ("clip_end", "clipend"),

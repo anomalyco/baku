@@ -74,7 +74,9 @@ impl Client {
                         | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                Err(CallError::NoReply(io_error(error)))
+                Err(CallError::NoReply(CliError::connection(format!(
+                    "daemon closed the socket before responding ({error})"
+                ))))
             }
             Err(error)
                 if matches!(

@@ -489,6 +489,16 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             "sensor_fit",
             &[("AUTO", 0), ("HORIZONTAL", 1), ("VERTICAL", 2)],
         ),
+        ("Camera", "dof.use_dof") => Bit("dof.flag", 1),
+        ("Camera", "dof.focus_distance") => Number("dof.focus_distance", 0., MAX),
+        ("Camera", "dof.aperture_fstop") => Number("dof.aperture_fstop", 0., MAX),
+        ("Camera", "dof.aperture_blades") => Int("dof.aperture_blades", 0, 16),
+        ("Camera", "dof.aperture_rotation") => Number(
+            "dof.aperture_rotation",
+            -std::f64::consts::PI,
+            std::f64::consts::PI,
+        ),
+        ("Camera", "dof.aperture_ratio") => Number("dof.aperture_ratio", 0.01, MAX),
         ("Lamp", "type") => Enum(
             "type",
             &[("POINT", 0), ("SUN", 1), ("SPOT", 2), ("AREA", 4)],
@@ -1185,6 +1195,26 @@ const CYCLES_FAST_GI_METHOD: &[(&str, i64)] = &[("REPLACE", 0), ("ADD", 1)];
 const CYCLES_CURVE_SHAPE: &[(&str, i64)] =
     &[("RIBBONS", 0), ("THICK", 1), ("THICK_LINEAR", 2)];
 
+const MATERIAL_CYCLES_EMISSION_SAMPLING: &[(&str, i64)] = &[
+    ("NONE", 0),
+    ("AUTO", 1),
+    ("FRONT", 2),
+    ("BACK", 3),
+    ("FRONT_BACK", 4),
+];
+
+const MATERIAL_CYCLES_DISPLACEMENT: &[(&str, i64)] =
+    &[("BUMP", 0), ("DISPLACEMENT", 1), ("BOTH", 2)];
+
+const MATERIAL_CYCLES_VOLUME_SAMPLING: &[(&str, i64)] = &[
+    ("DISTANCE", 0),
+    ("EQUIANGULAR", 1),
+    ("MULTIPLE_IMPORTANCE", 2),
+];
+
+const MATERIAL_CYCLES_VOLUME_INTERPOLATION: &[(&str, i64)] =
+    &[("LINEAR", 0), ("CUBIC", 1)];
+
 fn cycles_enum_spec(key: &str) -> Option<(&'static [(&'static str, i64)], &'static str)> {
     Some(match key {
         "device" => (CYCLES_DEVICE, "CPU"),
@@ -1574,6 +1604,21 @@ impl NativeEngine {
         let kind = Kind::from_type(v.ty());
         match (kind, path) {
             (Kind::Socket, "default_value") => return socket_default(v),
+            (Kind::Socket, "min_value" | "max_value") => {
+                let field = if path == "min_value" { "min" } else { "max" };
+                let data = v
+                    .follow("default_value")
+                    .ok_or_else(|| ShimError::missing("socket default value"))?;
+                let bound = data
+                    .field(field)
+                    .ok_or_else(|| ShimError::missing(path))?;
+                return Ok(match data.ty() {
+                    "bNodeSocketValueFloat" => json!(bound.float("")),
+                    "bNodeSocketValueInt" => json!(bound.int("")),
+                    "bNodeSocketValueVector" => json!(bound.floats::<3>("")),
+                    _ => return Err(ShimError::unsupported("unsupported socket bound")),
+                });
+            }
             (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
             (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
             (_, "name") => return Ok(json!(v.string(name_path(v)))),
@@ -1738,6 +1783,11 @@ impl NativeEngine {
         {
             return self.get_scene_cycles_curves(h, key);
         }
+        if kind == Kind::Material
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.get_material_cycles(h, key);
+        }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_get(h, &serde_json::from_str::<[String; 1]>(path)?[0]);
         }
@@ -1836,6 +1886,11 @@ impl NativeEngine {
             && let Some(key) = path.strip_prefix("cycles_curves.")
         {
             return self.set_scene_cycles_curves(h, key, value);
+        }
+        if kind == Kind::Material
+            && let Some(key) = path.strip_prefix("cycles.")
+        {
+            return self.set_material_cycles(h, key, value);
         }
         if path.starts_with("[\"") && path.ends_with("\"]") {
             return self.idprop_set(h, &serde_json::from_str::<[String; 1]>(path)?[0], value);
@@ -2408,40 +2463,147 @@ impl NativeEngine {
         } else {
             value
         };
-        self.set_scene_group_value(scene, "cycles", key, stored)
+        self.set_group_value(scene, "cycles", key, stored)
     }
 
-    /// Writes one member of a render settings property group that the scene holds in its
-    /// system properties, or among its custom properties when it has no such system group.
-    fn set_scene_group_value(
+    /// What a Cycles material setting `key` is stored as, in the material's system
+    /// properties when it has the add-on's group, else among its custom properties.
+    pub fn material_cycles_setting(&self, material: Handle, key: &str) -> Result<Option<Value>> {
+        let id = self.value(material)?;
+        if let Some(group) = system_group(id, "cycles") {
+            return Ok(group_member(group, key).and_then(member_json));
+        }
+        Ok(self
+            .idprop_get(material, "cycles")
+            .ok()
+            .and_then(|group| group.get(key).cloned()))
+    }
+
+    /// Whether `key` is a non-pointer scalar or enum property of Cycles'
+    /// `CyclesMaterialSettings`.
+    pub fn is_material_cycles_property(key: &str) -> bool {
+        matches!(
+            key,
+            "name"
+                | "emission_sampling"
+                | "use_bump_map_correction"
+                | "displacement_method"
+                | "volume_sampling"
+                | "volume_interpolation"
+                | "volume_step_rate"
+        )
+    }
+
+    fn get_material_cycles(&self, material: Handle, key: &str) -> Result<Value> {
+        let raw = self.material_cycles_setting(material, key)?;
+        let raw = raw.as_ref();
+        Ok(match key {
+            "name" => json!(raw.and_then(Value::as_str).unwrap_or("")),
+            "emission_sampling" => json!(cycles_enum_get(
+                raw,
+                MATERIAL_CYCLES_EMISSION_SAMPLING,
+                "AUTO"
+            )),
+            "use_bump_map_correction" => json!(cycles_bool(raw, true)),
+            "displacement_method" => {
+                json!(cycles_enum_get(raw, MATERIAL_CYCLES_DISPLACEMENT, "BUMP"))
+            }
+            "volume_sampling" => json!(cycles_enum_get(
+                raw,
+                MATERIAL_CYCLES_VOLUME_SAMPLING,
+                "MULTIPLE_IMPORTANCE"
+            )),
+            "volume_interpolation" => json!(cycles_enum_get(
+                raw,
+                MATERIAL_CYCLES_VOLUME_INTERPOLATION,
+                "LINEAR"
+            )),
+            "volume_step_rate" => json!(cycles_float(raw).unwrap_or(1.0)),
+            other => return Err(ShimError::missing(format!("Material.cycles.{other}"))),
+        })
+    }
+
+    fn set_material_cycles(&mut self, material: Handle, key: &str, value: Value) -> Result<()> {
+        let stored = match key {
+            "name" => {
+                let text = value
+                    .as_str()
+                    .filter(|text| !text.contains(' '))
+                    .ok_or_else(|| ShimError::value("cycles.name expects string"))?;
+                json!(text)
+            }
+            "emission_sampling" => cycles_enum_store(
+                "emission_sampling",
+                &value,
+                MATERIAL_CYCLES_EMISSION_SAMPLING,
+            )?,
+            "use_bump_map_correction" => {
+                let flag = value.as_bool().ok_or_else(|| {
+                    ShimError::value("cycles.use_bump_map_correction expects boolean")
+                })?;
+                json!(i64::from(flag))
+            }
+            "displacement_method" => cycles_enum_store(
+                "displacement_method",
+                &value,
+                MATERIAL_CYCLES_DISPLACEMENT,
+            )?,
+            "volume_sampling" => cycles_enum_store(
+                "volume_sampling",
+                &value,
+                MATERIAL_CYCLES_VOLUME_SAMPLING,
+            )?,
+            "volume_interpolation" => cycles_enum_store(
+                "volume_interpolation",
+                &value,
+                MATERIAL_CYCLES_VOLUME_INTERPOLATION,
+            )?,
+            "volume_step_rate" => {
+                let rate = value
+                    .as_f64()
+                    .filter(|rate| rate.is_finite())
+                    .ok_or_else(|| ShimError::value("cycles.volume_step_rate expects number"))?;
+                if !(0.001..=1000.0).contains(&rate) {
+                    return Err(ShimError::range("cycles.volume_step_rate"));
+                }
+                json!(rate)
+            }
+            other => return Err(ShimError::read_only(format!("Material.cycles.{other}"))),
+        };
+        self.set_group_value(material, "cycles", key, stored)
+    }
+
+    /// Writes one member of a settings property group that an ID holds in its system
+    /// properties, or among its custom properties when it has no such system group.
+    fn set_group_value(
         &mut self,
-        scene: Handle,
+        id: Handle,
         group_name: &str,
         key: &str,
         stored: Value,
     ) -> Result<()> {
-        if system_group(self.value(scene)?, group_name).is_none() {
+        if system_group(self.value(id)?, group_name).is_none() {
             let mut group = self
-                .idprop_get(scene, group_name)
+                .idprop_get(id, group_name)
                 .ok()
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
             group.insert(key.to_owned(), stored);
-            return self.idprop_set(scene, group_name, Value::Object(group));
+            return self.idprop_set(id, group_name, Value::Object(group));
         }
         // A copy of the group among the custom properties, from before the settings moved,
         // is kept in step: nothing reads two answers for one setting.
         let copy = self
-            .idprop_get(scene, group_name)
+            .idprop_get(id, group_name)
             .ok()
             .and_then(|v| v.as_object().cloned());
         let Some(mut copy) = copy else {
-            return self.set_system_property(scene, group_name, key, &stored);
+            return self.set_system_property(id, group_name, key, &stored);
         };
         copy.insert(key.to_owned(), stored.clone());
         self.transaction(|staged| {
-            staged.set_system_property(scene, group_name, key, &stored)?;
-            staged.idprop_set(scene, group_name, Value::Object(copy))
+            staged.set_system_property(id, group_name, key, &stored)?;
+            staged.idprop_set(id, group_name, Value::Object(copy))
         })
     }
 
@@ -2449,20 +2611,20 @@ impl NativeEngine {
     /// the member exists.
     fn set_system_property(
         &mut self,
-        scene: Handle,
+        id: Handle,
         group_name: &str,
         key: &str,
         value: &Value,
     ) -> Result<()> {
-        self.writable(scene)?;
+        self.writable(id)?;
         let what = format!("{group_name}.{key}");
         if key.is_empty() || key.contains('\0') {
             return Err(ShimError::value(format!("invalid setting name '{key}'")));
         }
-        let owner = scene.owner();
+        let owner = id.owner();
         let (group, member, text) = {
-            let group = system_group(self.value(scene)?, group_name)
-                .ok_or_else(|| ShimError::missing(format!("Scene.{group_name}")))?;
+            let group = system_group(self.value(id)?, group_name)
+                .ok_or_else(|| ShimError::missing(format!("ID.{group_name}")))?;
             let member = group_member(group, key);
             if let Some(member) = member
                 && !matches!(
@@ -2612,7 +2774,7 @@ impl NativeEngine {
             }
             _ => return Err(ShimError::read_only(format!("cycles_curves.{key}"))),
         };
-        self.set_scene_group_value(scene, "cycles_curves", key, stored)
+        self.set_group_value(scene, "cycles_curves", key, stored)
     }
 
     fn get_node_extra(&self, h: Handle, path: &str) -> Result<Option<Value>> {
@@ -2723,6 +2885,59 @@ impl NativeEngine {
             ("CompositorNodeGlare", "mix") => Ok(Some(json!(
                 v.follow("storage").map_or(0.0, |s| s.float("mix"))
             ))),
+            ("ShaderNodeBsdfPrincipled", "distribution") => Ok(Some(json!(match v.int("custom1") {
+                2 => "GGX",
+                _ => "MULTI_GGX",
+            }))),
+            ("ShaderNodeBsdfPrincipled", "subsurface_method") => {
+                Ok(Some(json!(match v.int("custom2") {
+                    3 => "BURLEY",
+                    4 => "RANDOM_WALK_LEGACY",
+                    5 => "RANDOM_WALK_SKIN",
+                    _ => "RANDOM_WALK",
+                })))
+            }
+            ("ShaderNodeBsdfRefraction", "distribution") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    2 => "GGX",
+                    _ => "BECKMANN",
+                })))
+            }
+            ("ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy", "distribution") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    0 => "BECKMANN",
+                    2 => "GGX",
+                    3 => "ASHIKHMIN_SHIRLEY",
+                    _ => "MULTI_GGX",
+                })))
+            }
+            ("ShaderNodeBsdfGlass", "distribution") => {
+                Ok(Some(json!(match v.int("custom1") {
+                    0 => "BECKMANN",
+                    2 => "GGX",
+                    _ => "MULTI_GGX",
+                })))
+            }
+            ("ShaderNodeMapRange", "clamp") => Ok(Some(json!(
+                v.follow("storage").is_none_or(|s| s.int("clamp") != 0)
+            ))),
+            ("ShaderNodeMapRange", "interpolation_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("interpolation_type"));
+                Ok(Some(json!(match code {
+                    1 => "STEPPED",
+                    2 => "SMOOTHSTEP",
+                    3 => "SMOOTHERSTEP",
+                    _ => "LINEAR",
+                })))
+            }
+            ("ShaderNodeMapRange", "data_type") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("data_type"));
+                Ok(Some(json!(if code == 48 {
+                    "FLOAT_VECTOR"
+                } else {
+                    "FLOAT"
+                })))
+            }
             _ => Ok(None),
         }
     }
@@ -2938,6 +3153,136 @@ impl NativeEngine {
                     }
                     _ => {}
                 }
+                Ok(true)
+            }
+            ("ShaderNodeBsdfPrincipled", "distribution") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "GGX" => 2,
+                    "MULTI_GGX" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfPrincipled", "subsurface_method") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "BURLEY" => 3,
+                    "RANDOM_WALK" => 6,
+                    "RANDOM_WALK_SKIN" => 5,
+                    "RANDOM_WALK_LEGACY" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom2", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfRefraction", "distribution") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "BECKMANN" => 0,
+                    "GGX" => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy", "distribution") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "BECKMANN" => 0,
+                    "GGX" => 2,
+                    "ASHIKHMIN_SHIRLEY" => 3,
+                    "MULTI_GGX" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfGlass", "distribution") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "BECKMANN" => 0,
+                    "GGX" => 2,
+                    "MULTI_GGX" => 4,
+                    _ => return Err(ShimError::value(path)),
+                };
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMapRange", "clamp") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeMapRange").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(
+                        h,
+                        "NodeMapRange",
+                        &[
+                            super::StorageField::Int("data_type", 10),
+                            super::StorageField::Int("interpolation_type", 0),
+                            super::StorageField::Int("clamp", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "clamp", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeMapRange", "interpolation_type") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "LINEAR" => 0,
+                    "STEPPED" => 1,
+                    "SMOOTHSTEP" => 2,
+                    "SMOOTHERSTEP" => 3,
+                    _ => return Err(ShimError::value(path)),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeMapRange").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(
+                        h,
+                        "NodeMapRange",
+                        &[
+                            super::StorageField::Int("data_type", 10),
+                            super::StorageField::Int("interpolation_type", 0),
+                            super::StorageField::Int("clamp", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "interpolation_type", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMapRange", "data_type") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match s {
+                    "FLOAT" => 10,
+                    "FLOAT_VECTOR" => 48,
+                    _ => return Err(ShimError::value(path)),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeMapRange").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(
+                        h,
+                        "NodeMapRange",
+                        &[
+                            super::StorageField::Int("data_type", 10),
+                            super::StorageField::Int("interpolation_type", 0),
+                            super::StorageField::Int("clamp", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, "data_type", code))?;
                 Ok(true)
             }
             _ => Ok(false),

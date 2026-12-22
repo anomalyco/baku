@@ -27,9 +27,13 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
         let stacks = ba_anim::fmodifier::stacks(blend, &actions);
         let mut values =
             action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)?;
-        if key.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0) {
-            let drivers = ba_anim::driver::Drivers::read(key)?;
-            drivers.evaluate(frame, &mut values)?;
+        if key.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0)
+            && let Ok(drivers) = ba_anim::driver::Drivers::read_at(key, frame)
+        {
+            let mut driven = values.clone();
+            if drivers.evaluate(frame, &mut driven).is_ok() {
+                values = driven;
+            }
         }
         binding::apply_shapes(&values, &keys, &mut weights, &mut time)?;
     }

@@ -132,6 +132,9 @@ fn write(
     }
     let mut size = 0u64;
     let mut emit = |bytes: &[u8], file: &mut Option<File>| {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            ba_commands::handlers::render::note_metal_kernel_compile_text(line);
+        }
         if !logged {
             for line in String::from_utf8_lossy(bytes).lines() {
                 crate::actor::log(&format!("renderer {pid}: {line}"));

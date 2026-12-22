@@ -778,11 +778,14 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeBsdfDiffuse" => 128,
         "ShaderNodeAttribute" => 129,
         "ShaderNodeBackground" => 130,
-        "ShaderNodeBsdfGlossy" => 131,
+        "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => 131,
         "ShaderNodeBsdfGlass" => 132,
         "ShaderNodeEmission" => 133,
+        "ShaderNodeBsdfTranslucent" => 137,
         "ShaderNodeBsdfTransparent" => 138,
         "ShaderNodeAmbientOcclusion" => 140,
+        "ShaderNodeNewGeometry" => 141,
+        "ShaderNodeCameraData" => 114,
         "ShaderNodeTexImage" => 143,
         "ShaderNodeTexEnvironment" => 144,
         "ShaderNodeTexSky" => 145,
@@ -807,6 +810,8 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeVolumePrincipled" => 197,
         "ShaderNodeDisplacement" => 198,
         "ShaderNodeVectorDisplacement" => 199,
+        "ShaderNodeBsdfRefraction" => 173,
+        "ShaderNodeMapRange" => 702,
         "ShaderNodeVertexColor" => 706,
         "ShaderNodeMix" => 712,
         "CompositorNodeViewer" => 201,
@@ -1742,7 +1747,7 @@ impl NativeEngine {
                 "ShaderNodeBsdfGlass" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
                     (4, 0)
                 }
-                "ShaderNodeBsdfRefraction" => (2, 0),
+                "ShaderNodeBsdfRefraction" => (0, 0),
                 _ => (0, 0),
             };
             e.int(node, "custom1", c1)?;
@@ -1798,7 +1803,7 @@ impl NativeEngine {
         let key = self.edit(move |e| {
             let view = e.value(node_key)?;
             let mut existing = Vec::new();
-            for item in view.list("inputs").chain(view.list("outputs")) {
+            for item in view.list(list) {
                 existing.push(item.string("identifier").to_owned());
             }
             let unique_id = unique_child_name(&identifier, MAX_TEXT, &existing);
@@ -1888,6 +1893,39 @@ impl NativeEngine {
 
     pub fn set_socket_float(&mut self, socket: Handle, value: f32) -> Result<()> {
         self.set_socket_float_indexed(socket, value, None)
+    }
+
+    /// Set the hard bounds of a float socket's default value, where the
+    /// document's `bNodeSocketValueFloat` carries them.
+    pub fn set_socket_float_range(
+        &mut self,
+        socket: Handle,
+        min: Option<f32>,
+        max: Option<f32>,
+    ) -> Result<()> {
+        if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
+            return Err(ShimError::value("non-finite float socket range"));
+        }
+        let value = self.value(socket)?;
+        let old = value.ptr("default_value");
+        if old == 0 {
+            return Err(ShimError::missing("socket has no default value"));
+        }
+        let key = Key::data(socket.key.owner, old);
+        let target = self.value(self.handle(key)?)?;
+        if target.ty() != "bNodeSocketValueFloat" {
+            return Err(ShimError::invalid("float socket has no float default value"));
+        }
+        self.writable(socket)?;
+        self.edit(move |e| {
+            if let Some(min) = min {
+                e.floats(key, "min", &[min])?;
+            }
+            if let Some(max) = max {
+                e.floats(key, "max", &[max])?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn set_socket_float_indexed(

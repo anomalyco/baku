@@ -635,6 +635,7 @@ function __faceBasis(side) {
 
 // Tracked world-space metadata for parts & groups
 let __shapeRig = null, __shapeView = null, __shapeWorldSet = false, __shapeTargetRes = null;
+const __shapeCommitted = new WeakMap();
 function __shapeReset() { __shapeRig = null; __shapeView = null; __shapeWorldSet = false; }
 
 function __shapeCall(kind, args, opts = {}, id = null, target = null) {
@@ -869,6 +870,7 @@ class __Shape {
                 changed();
             }
         }
+        __shapeCommitted.set(this, name);
         return __makePart(name);
     }
     set(name, opts = {}) { return this.put(name, { ...opts, replace: true }); }
@@ -1252,7 +1254,8 @@ function __shapeFrame(target = "all", opts = {}) {
 
 function __applyDof(camData, dof, at, defaultDist) {
     if (!dof) return;
-    if (dof === false) { camData.dof = { use_dof: false, focus_distance: 10, aperture_fstop: 2.8 }; return; }
+    const defaults = { use_dof: false, focus_distance: 10, aperture_fstop: 2.8, aperture_blades: 0, aperture_rotation: 0, aperture_ratio: 1, focus_object: null };
+    if (dof === false) { camData.dof = { ...defaults }; return; }
     const d = typeof dof === "number" ? { fstop: dof, focus: "auto" } : dof;
     const fstop = __numRange(d.fstop ?? d.aperture_fstop ?? 2.8, "dof.fstop", 0.1, 64, "BA205");
     let focus = defaultDist;
@@ -1262,7 +1265,7 @@ function __applyDof(camData, dof, at, defaultDist) {
         const tp = (d.focus instanceof __Shape || d.focus?.__shapePart) ? d.focus.center : (typeof d.focus === "string" ? __targetBbox(d.focus).center : __toPt(d.focus));
         focus = Math.hypot(tp[0] - at[0], tp[1] - at[1], tp[2] - at[2]);
     }
-    camData.dof = { use_dof: true, focus_distance: Math.max(0.001, focus), aperture_fstop: fstop };
+    camData.dof = { ...defaults, use_dof: true, focus_distance: Math.max(0.001, focus), aperture_fstop: fstop };
 }
 
 function __shapeCamera(opts = {}) {
@@ -1446,22 +1449,81 @@ function __applyGroupDelta(name, at, rot) {
 }
 
 function __shapeInst(shapeOrName, transforms, opts = {}) {
-    const base = shapeOrName instanceof __Shape ? shapeOrName : __doc.toShape(typeof shapeOrName === "string" ? shapeOrName : shapeOrName.name);
     const prefix = opts.prefix ?? "Inst";
+    let protoName;
+    if (shapeOrName instanceof __Shape) {
+        const known = __shapeCommitted.get(shapeOrName);
+        if (known && state.objects.some(o => o.name === known && o.type === "MESH")) {
+            protoName = known;
+        } else {
+            const desired = opts.mesh ?? opts.prototype ?? `${prefix}_Proto`;
+            const candidate = state.objects.some(o => o.name === desired) ? unique(state.objects, desired) : desired;
+            shapeOrName.put(candidate, { replace: false });
+            __shapeCommitted.set(shapeOrName, candidate);
+            protoName = candidate;
+        }
+    } else {
+        protoName = typeof shapeOrName === "string" ? shapeOrName : shapeOrName?.name;
+        if (!protoName) throw __shapeErr("BA202", "inst() requires a Shape or a committed part name", String(shapeOrName));
+    }
+    const protoRec = state.objects.find(o => o.name === protoName && o.type === "MESH");
+    if (!protoRec) throw __shapeUnknown("BA202", "part", protoName, state.objects.filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal).map(o => o.name));
+    const protoData = protoRec.data || protoName;
+    if (!state.meshes.some(m => m.name === protoData)) state.meshes.push({ name: protoData });
+    const activeCollection = state.collections?.[0]?.name ?? "Collection";
     const out = [];
     for (let i = 0; i < transforms.length; i++) {
-        const tr = transforms[i];
-        let cur = base;
-        if (Array.isArray(tr)) cur = cur.move(tr[0], tr[1], tr[2]);
-        else {
-            if (tr.scale !== undefined) cur = Array.isArray(tr.scale) ? cur.scale(...tr.scale) : cur.scale(tr.scale);
-            if (tr.rot) cur = cur.rot(...tr.rot);
-            if (tr.at) { const p = __toPt(tr.at); cur = cur.move(p[0], p[1], p[2]); }
-            if (tr.mat) cur = cur.mat(tr.mat);
+        const tr = transforms[i] ?? {};
+        let location = [0, 0, 0], rotation = [0, 0, 0], scale = [1, 1, 1];
+        if (Array.isArray(tr)) {
+            location = __toPt(tr);
+        } else {
+            if (tr.scale !== undefined) {
+                if (Array.isArray(tr.scale)) scale = [tr.scale[0], tr.scale[1] ?? tr.scale[0], tr.scale[2] ?? tr.scale[1] ?? tr.scale[0]];
+                else scale = [tr.scale, tr.scale, tr.scale];
+            }
+            if (tr.rot) {
+                const r = typeof tr.rot === "number" ? [0, 0, tr.rot] : tr.rot;
+                rotation = [r[0] * Math.PI / 180, r[1] * Math.PI / 180, r[2] * Math.PI / 180];
+            }
+            if (tr.at) location = __toPt(tr.at);
         }
-        if (opts.mat && !tr.mat) cur = cur.mat(opts.mat);
-        out.push(cur.set(`${prefix}_${i}`));
+        const chosenMat = (Array.isArray(tr) ? undefined : tr.mat) ?? opts.mat;
+        const material = chosenMat !== undefined && chosenMat !== null
+            ? __shapeCompileMat(__shapeMat(chosenMat))
+            : (protoRec.material ?? null);
+        const instName = `${prefix}_${i}`;
+        let rec = state.objects.find(o => o.name === instName);
+        if (rec) {
+            if (rec.type !== "MESH") throw __shapeErr("BA201", `object '${instName}' is not a mesh`, rec.type, "choose another prefix");
+            rec.data = protoData;
+            rec.location = location; rec.rotation = rotation; delete rec.rotation_euler; rec.scale = scale;
+            rec.material = material;
+            rec.linked = true;
+            if (!Array.isArray(rec.collections) || !rec.collections.length) rec.collections = [activeCollection];
+            rec.smooth = protoRec.smooth === true;
+            if (protoRec.angle !== undefined) rec.angle = protoRec.angle;
+            else delete rec.angle;
+            if (protoRec.shape === true) rec.shape = true;
+            else delete rec.shape;
+            rec.shapeAnchors = protoRec.shapeAnchors ?? {};
+        } else {
+            rec = {
+                name: instName, type: "MESH", data: protoData, linked: true, selected: false,
+                material, modifiers: [], collections: [activeCollection],
+                smooth: protoRec.smooth === true,
+                location, rotation, scale,
+                ...(protoRec.angle !== undefined ? { angle: protoRec.angle } : {}),
+                ...(protoRec.shape === true ? { shape: true } : {}),
+                shapeAnchors: protoRec.shapeAnchors ?? {},
+            };
+            state.objects.push(rec);
+        }
+        if (opts.parent) rec.shapeParent = opts.parent;
+        out.push(__makePart(instName));
     }
+    changed();
+    if (out.length) __flush();
     return out;
 }
 
@@ -1792,7 +1854,10 @@ function __toGraphVal(v, isColor = false) {
         const c = __parseColor(v, "color");
         return [c[0], c[1], c[2], 1];
     }
-    if (v && typeof v === "object" && v.__linear) return [v.r, v.g, v.b, 1];
+    if (v && typeof v === "object" && v.__linear) {
+        const c = v.rgb ?? [v.r, v.g, v.b];
+        return [c[0], c[1], c[2], v.a ?? 1];
+    }
     if (Array.isArray(v) && isColor && v.length === 3) return [v[0], v[1], v[2], 1];
     return v;
 }
@@ -1833,7 +1898,7 @@ function __makeGraphBuilder(tree) {
     };
     const isColorSock = name => /color|mortar|tint/i.test(name);
     const applyOpts = (dst, opts, aliases = {}, propKeys = []) => {
-        if (!opts || typeof opts !== "object" || __isSocket(opts) || opts.__node) return;
+        if (!opts || typeof opts !== "object" || __isSocket(opts) || opts.__node || opts.__linear) return;
         const validInputs = dst.inputs.map(i => i.name).concat(Object.keys(aliases)).concat(propKeys);
         for (const [k, v] of Object.entries(opts)) {
             if (v === undefined) continue;
@@ -1875,13 +1940,13 @@ function __makeGraphBuilder(tree) {
         glossy: simple("BsdfGlossy", {}, ["distribution"]),
         glass: simple("BsdfGlass", { ior: "IOR", thinFilm: "Thin Film Thickness", thinFilmIor: "Thin Film IOR" }, ["distribution"]),
         refraction: simple("BsdfRefraction", { ior: "IOR" }, ["distribution"]),
-        transparent: (optsOrCol = {}) => { const nd = add("BsdfTransparent"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node) setAt(nd, 0, optsOrCol, true); else applyOpts(nd, optsOrCol); return wrap(nd); },
+        transparent: (optsOrCol = {}) => { const nd = add("BsdfTransparent"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node || optsOrCol?.__linear) setAt(nd, 0, optsOrCol, true); else applyOpts(nd, optsOrCol); return wrap(nd); },
         translucent: simple("BsdfTranslucent"),
         anisotropic: simple("BsdfAnisotropic", { aniso: "Anisotropy" }, ["distribution"]),
         toon: simple("BsdfToon", {}, ["component"]),
         hair: simple("BsdfHair", {}, ["component"]),
         holdout: () => wrap(add("Holdout")),
-        emission: (optsOrCol = {}, strength) => { const nd = add("Emission"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node) { setAt(nd, 0, optsOrCol, true); if (strength !== undefined) setAt(nd, 1, strength); } else applyOpts(nd, optsOrCol); return wrap(nd); },
+        emission: (optsOrCol = {}, strength) => { const nd = add("Emission"); if (typeof optsOrCol === "string" || Array.isArray(optsOrCol) || __isSocket(optsOrCol) || optsOrCol?.__node || optsOrCol?.__linear) { setAt(nd, 0, optsOrCol, true); if (strength !== undefined) setAt(nd, 1, strength); } else applyOpts(nd, optsOrCol); return wrap(nd); },
         mixShader: (a, b, fac = 0.5) => { const nd = add("MixShader"); if (a && !__isSocket(a) && !a.__node && typeof a === "object") { setAt(nd, 0, a.fac ?? 0.5); setAt(nd, 1, a.a ?? a.shader1); setAt(nd, 2, a.b ?? a.shader2); } else { setAt(nd, 0, fac); setAt(nd, 1, a); setAt(nd, 2, b); } return wrap(nd); },
         addShader: (a, b) => { const nd = add("AddShader"); setAt(nd, 0, a); setAt(nd, 1, b); return wrap(nd); },
         volumePrincipled: simple("VolumePrincipled", { color: "Color", density: "Density", anisotropy: "Anisotropy", absorption: "Absorption Color", emission: "Emission Color", emissionStrength: "Emission Strength" }),
@@ -1892,11 +1957,11 @@ function __makeGraphBuilder(tree) {
         geometry: () => wrap(add("NewGeometry")),
         objectInfo: () => wrap(add("ObjectInfo")),
         lightPath: () => wrap(add("LightPath")),
-        layerWeight: (blend = 0.5) => { const nd = add("LayerWeight"); if (typeof blend === "object" && !__isSocket(blend) && !blend.__node) applyOpts(nd, blend); else setAt(nd, 0, blend); return wrap(nd, 1); },
-        fresnel: (ior = 1.45) => { const nd = add("Fresnel"); if (typeof ior === "object" && !__isSocket(ior) && !ior.__node) applyOpts(nd, ior); else setAt(nd, 0, ior); return wrap(nd); },
+        layerWeight: (blend = 0.5) => { const nd = add("LayerWeight"); if (typeof blend === "object" && !__isSocket(blend) && !blend.__node && !blend.__linear) applyOpts(nd, blend); else setAt(nd, 0, blend); return wrap(nd, 1); },
+        fresnel: (ior = 1.45) => { const nd = add("Fresnel"); if (typeof ior === "object" && !__isSocket(ior) && !ior.__node && !ior.__linear) applyOpts(nd, ior); else setAt(nd, 0, ior); return wrap(nd); },
         ambientOcclusion: simple("AmbientOcclusion", { dist: "Distance", onlyLocal: "only_local" }, ["samples", "inside", "only_local"], 1),
         ao: simple("AmbientOcclusion", { dist: "Distance", onlyLocal: "only_local" }, ["samples", "inside", "only_local"], 1),
-        bevel: (optsOrR = {}) => { const nd = add("Bevel"); if (typeof optsOrR === "number" || __isSocket(optsOrR) || optsOrR?.__node) setAt(nd, 0, optsOrR); else applyOpts(nd, optsOrR, {}, ["samples"]); return wrap(nd); },
+        bevel: (optsOrR = {}) => { const nd = add("Bevel"); if (typeof optsOrR === "number" || __isSocket(optsOrR) || optsOrR?.__node || optsOrR?.__linear) setAt(nd, 0, optsOrR); else applyOpts(nd, optsOrR, {}, ["samples"]); return wrap(nd); },
         cameraData: () => wrap(add("CameraData")),
         attribute: (name) => wrap(add("Attribute", { attribute_name: String(typeof name === "object" ? name.name : name) })),
         uvMap: (name = "UVMap") => wrap(add("UVMap", { uv_map: String(typeof name === "object" ? name.name : name) })),
@@ -1936,7 +2001,7 @@ function __makeGraphBuilder(tree) {
         },
         mix: (a, b, fac = 0.5, opts = {}) => {
             const nd = add("MixRGB", { blend_type: String(opts.blend ?? opts.mode ?? "MIX").toUpperCase(), use_clamp: !!opts.clamp });
-            if (a && !__isSocket(a) && !a.__node && !Array.isArray(a) && typeof a === "object") {
+            if (a && !__isSocket(a) && !a.__node && !a.__linear && !Array.isArray(a) && typeof a === "object") {
                 if (a.blend || a.mode) nd.props.blend_type = String(a.blend ?? a.mode).toUpperCase();
                 if (a.clamp) nd.props.use_clamp = true;
                 setAt(nd, 0, a.fac ?? 0.5); setAt(nd, 1, a.a ?? a.color1, true); setAt(nd, 2, a.b ?? a.color2, true);
@@ -1968,9 +2033,9 @@ function __makeGraphBuilder(tree) {
         gamma: (color, g = 1) => { const nd = add("Gamma"); setAt(nd, 0, color, true); setAt(nd, 1, g); return wrap(nd); },
         invert: (color, fac = 1) => { const nd = add("Invert"); setAt(nd, 0, fac); setAt(nd, 1, color, true); return wrap(nd); },
         blackbody: (temp = 2700) => { const nd = add("Blackbody"); setAt(nd, 0, temp); return wrap(nd); },
-        bump: (height, opts = {}) => { const nd = add("Bump"); if (height && !__isSocket(height) && !height.__node && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 3, height); applyOpts(nd, opts); } return wrap(nd); },
+        bump: (height, opts = {}) => { const nd = add("Bump"); if (height && !__isSocket(height) && !height.__node && !height.__linear && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 3, height); applyOpts(nd, opts); } return wrap(nd); },
         normalMap: (color, opts = {}) => { const nd = add("NormalMap"); setAt(nd, 1, color, true); applyOpts(nd, opts, {}, ["space", "uv_map"]); return wrap(nd); },
-        displacement: (height, opts = {}) => { const nd = add("Displacement"); if (height && !__isSocket(height) && !height.__node && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 0, height); applyOpts(nd, opts, {}, ["space"]); } return wrap(nd); },
+        displacement: (height, opts = {}) => { const nd = add("Displacement"); if (height && !__isSocket(height) && !height.__node && !height.__linear && typeof height === "object") applyOpts(nd, height); else { setAt(nd, 0, height); applyOpts(nd, opts, {}, ["space"]); } return wrap(nd); },
         rgb: (col) => wrap(add("RGB", { default_value: __toGraphVal(col, true) })),
         value: (v) => wrap(add("Value", { default_value: Number(v) })),
         background: (col, strength = 1) => { const nd = add("Background"); setAt(nd, 0, col, true); setAt(nd, 1, strength); return wrap(nd); },

@@ -56,7 +56,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -66,6 +66,320 @@ pub use types::{Handle, HandleTable, Kind};
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 fn generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn empty_snapshot() -> Arc<Snapshot> {
+    static EMPTY: OnceLock<Arc<Snapshot>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| {
+        Arc::new(
+            ba_scene_graph::Scene::default()
+                .build()
+                .expect("empty BSG1 snapshot"),
+        )
+    }))
+}
+
+/// Cached direct members of one collection: (link address, object address)
+/// and (link address, child collection address) in list order, plus O(1)
+/// indexes by object and link for edits and membership queries.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CollectionData {
+    pub links: Vec<(u64, u64)>,
+    pub children: Vec<(u64, u64)>,
+    pub objects: Vec<u64>,
+    object_set: HashSet<u64>,
+    by_object: HashMap<u64, Vec<u64>>,
+    link_pos: HashMap<u64, usize>,
+}
+
+impl CollectionData {
+    pub(super) fn object_links(&self, object: u64) -> &[u64] {
+        self.by_object
+            .get(&object)
+            .map_or(&[], |links| links.as_slice())
+    }
+    fn add_link(&mut self, link: u64, object: u64) {
+        self.link_pos.insert(link, self.links.len());
+        self.links.push((link, object));
+        self.by_object.entry(object).or_default().push(link);
+        if self.object_set.insert(object) {
+            self.objects.push(object);
+        }
+    }
+    fn remove_link(&mut self, link: u64, object: u64) {
+        if let Some(pos) = self.link_pos.remove(&link) {
+            self.links.swap_remove(pos);
+            if let Some((moved_link, _)) = self.links.get(pos).copied() {
+                self.link_pos.insert(moved_link, pos);
+            }
+        }
+        let mut empty = false;
+        if let Some(links) = self.by_object.get_mut(&object) {
+            links.retain(|old| *old != link);
+            empty = links.is_empty();
+        }
+        if empty {
+            self.by_object.remove(&object);
+            if self.object_set.remove(&object) {
+                if self.objects.last() == Some(&object) {
+                    self.objects.pop();
+                } else if let Some(pos) = self.objects.iter().position(|o| *o == object) {
+                    self.objects.remove(pos);
+                }
+            }
+        }
+    }
+}
+
+/// Cached object bases of one view layer: object address -> base addresses.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ViewData {
+    bases: HashMap<u64, Vec<u64>>,
+}
+
+impl ViewData {
+    pub(super) fn contains_object(&self, object: u64) -> bool {
+        self.bases.contains_key(&object)
+    }
+    pub(super) fn bases_for(&self, object: u64) -> &[u64] {
+        self.bases.get(&object).map_or(&[], |bases| bases.as_slice())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DomCache {
+    inner: Mutex<CacheInner>,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    collections: HashMap<Key, Arc<CollectionData>>,
+    views: HashMap<Key, Arc<ViewData>>,
+    // Object address -> direct collection addresses containing it. Absent means
+    // unknown and callers fall back to walking the document.
+    object_collections: HashMap<u64, Arc<Vec<u64>>>,
+}
+
+fn scan_collection(value: Value<'_>) -> CollectionData {
+    let mut data = CollectionData::default();
+    for link in value.list("gobject") {
+        let old = link.old();
+        let object = link.ptr("ob");
+        if object != 0 {
+            data.add_link(old, object);
+        } else {
+            data.link_pos.insert(old, data.links.len());
+            data.links.push((old, 0));
+        }
+    }
+    data.children = value
+        .list("children")
+        .map(|link| (link.old(), link.ptr("collection")))
+        .collect();
+    data
+}
+
+fn scan_view(value: Value<'_>) -> ViewData {
+    let mut data = ViewData::default();
+    for base in value.list("object_bases") {
+        let object = base.ptr("object");
+        if object != 0 {
+            data.bases.entry(object).or_default().push(base.old());
+        }
+    }
+    data
+}
+
+fn collection_data(
+    cache: Option<&DomCache>,
+    key: Key,
+    value: Value<'_>,
+) -> Arc<CollectionData> {
+    let Some(cache) = cache else {
+        return Arc::new(scan_collection(value));
+    };
+    let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(data) = inner.collections.get(&key) {
+        return Arc::clone(data);
+    }
+    let data = Arc::new(scan_collection(value));
+    inner.collections.insert(key, Arc::clone(&data));
+    data
+}
+
+fn view_data(
+    cache: Option<&DomCache>,
+    key: Key,
+    value: Value<'_>,
+) -> Arc<ViewData> {
+    let Some(cache) = cache else {
+        return Arc::new(scan_view(value));
+    };
+    let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(data) = inner.views.get(&key) {
+        return Arc::clone(data);
+    }
+    let data = Arc::new(scan_view(value));
+    inner.views.insert(key, Arc::clone(&data));
+    data
+}
+
+fn key_has_type(file: &Blend<'_>, key: Key, ty: &str) -> bool {
+    key.value(file).ok().is_some_and(|value| value.ty() == ty)
+}
+
+impl DomCache {
+    fn reset(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.collections.clear();
+        inner.views.clear();
+        inner.object_collections.clear();
+    }
+
+    fn object_collections(&self, old: u64) -> Option<Arc<Vec<u64>>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .object_collections
+            .get(&old)
+            .cloned()
+    }
+
+    fn apply_edit(
+        &self,
+        ops: &[edit::CacheOp],
+        changed: &[Key],
+        deleted: &[Key],
+        old_file: &Blend<'_>,
+        _new_file: &Blend<'_>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handled: HashSet<Key> = HashSet::new();
+        for op in ops {
+            match op {
+                edit::CacheOp::ObjectCreated { old } => {
+                    inner
+                        .object_collections
+                        .insert(*old, Arc::new(Vec::new()));
+                }
+                edit::CacheOp::ObjectDeleted { old } => {
+                    inner.object_collections.remove(old);
+                }
+                edit::CacheOp::CollectionLinkAdded {
+                    collection,
+                    link,
+                    object,
+                } => {
+                    handled.insert(*collection);
+                    if let Some(entry) = inner.collections.get_mut(collection) {
+                        Arc::make_mut(entry).add_link(*link, *object);
+                    }
+                    if let Some(entry) = inner.object_collections.get_mut(object) {
+                        Arc::make_mut(entry).push(collection.old);
+                    }
+                }
+                edit::CacheOp::CollectionLinkRemoved {
+                    collection,
+                    link,
+                    object,
+                } => {
+                    handled.insert(*collection);
+                    if let Some(entry) = inner.collections.get_mut(collection) {
+                        Arc::make_mut(entry).remove_link(*link, *object);
+                    }
+                    if let Some(entry) = inner.object_collections.get_mut(object) {
+                        let list = Arc::make_mut(entry);
+                        if let Some(index) = list.iter().position(|c| *c == collection.old) {
+                            list.remove(index);
+                        }
+                    }
+                }
+                edit::CacheOp::CollectionChildAdded {
+                    collection,
+                    link,
+                    child,
+                } => {
+                    handled.insert(*collection);
+                    if let Some(entry) = inner.collections.get_mut(collection) {
+                        Arc::make_mut(entry).children.push((*link, *child));
+                    }
+                }
+                edit::CacheOp::CollectionChildRemoved {
+                    collection,
+                    link,
+                    child,
+                } => {
+                    handled.insert(*collection);
+                    if let Some(entry) = inner.collections.get_mut(collection) {
+                        Arc::make_mut(entry).children.retain(|pair| pair != &(*link, *child));
+                    }
+                }
+                edit::CacheOp::ViewBaseAdded {
+                    view_layer,
+                    base,
+                    object,
+                } => {
+                    handled.insert(*view_layer);
+                    if let Some(entry) = inner.views.get_mut(view_layer) {
+                        Arc::make_mut(entry)
+                            .bases
+                            .entry(*object)
+                            .or_default()
+                            .push(*base);
+                    }
+                }
+                edit::CacheOp::ViewBaseRemoved {
+                    view_layer,
+                    base,
+                    object,
+                } => {
+                    handled.insert(*view_layer);
+                    if let Some(entry) = inner.views.get_mut(view_layer) {
+                        let bases = Arc::make_mut(entry);
+                        if let Some(list) = bases.bases.get_mut(object) {
+                            list.retain(|old| old != base);
+                            if list.is_empty() {
+                                bases.bases.remove(object);
+                            }
+                        }
+                    }
+                }
+                edit::CacheOp::CollectionDeleted { key } => {
+                    inner.collections.remove(key);
+                    inner.object_collections.clear();
+                }
+            }
+        }
+        for &key in changed {
+            if handled.contains(&key) {
+                continue;
+            }
+            let old_coll = key_has_type(old_file, key, "Collection");
+            let old_view = key_has_type(old_file, key, "ViewLayer");
+            if old_coll {
+                inner.collections.remove(&key);
+                inner.object_collections.clear();
+            } else if old_view {
+                inner.views.remove(&key);
+            }
+        }
+        for &key in deleted {
+            if key_has_type(old_file, key, "Collection") {
+                inner.collections.remove(&key);
+                inner.object_collections.clear();
+            } else if key_has_type(old_file, key, "ViewLayer") {
+                inner.views.remove(&key);
+            } else if key_has_type(old_file, key, "Object") {
+                inner.object_collections.remove(&key.old);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LazyDoc {
+    flushed: OnceLock<Arc<Document>>,
+    published: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -85,6 +399,10 @@ struct Document {
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
+    cache: Arc<DomCache>,
+    next_addr: u64,
+    dirty: bool,
+    lazy: Arc<LazyDoc>,
 }
 
 fn keys<'a>(file: &'a Blend<'_>) -> impl Iterator<Item = Key> + 'a {
@@ -109,6 +427,12 @@ fn scene<'a>(file: &'a Blend<'_>) -> Option<Value<'a>> {
         .or_else(|| file.ids("SC").next())
 }
 
+fn next_address(file: &Blend<'_>) -> u64 {
+    let max = file.blocks().iter().map(|b| b.old).max().unwrap_or(0);
+    let next = max.saturating_add(0x1000).saturating_add(7) & !7;
+    next.max(max.saturating_add(8))
+}
+
 impl Document {
     fn parse(bytes: &[u8], path: PathBuf, previous: Option<&Self>) -> Result<Self> {
         Self::parse_from(bytes, path, previous, previous.is_none())
@@ -129,6 +453,21 @@ impl Document {
             previous.map(|doc| doc.file.namespace()),
             previous.map(|doc| doc.file.document_id()),
         )
+    }
+    /// A cached initial sidecar is shared by every engine built from the same
+    /// reset bytes; its authored blend carries mutable name/ID indexes, so each
+    /// document owns a freshly parsed blend with the cached schema and snapshot.
+    fn decouple_sidecar(
+        cached: &Arc<crate::blend_bridge::BlendSidecar>,
+    ) -> Result<Arc<crate::blend_bridge::BlendSidecar>> {
+        let source = cached.blend();
+        let blend = Blend::from_bytes_with_dna(source.as_bytes().to_vec(), source.dna_arc())?;
+        Ok(Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
+            blend,
+            cached.namespace(),
+            cached.document_id(),
+            Arc::clone(cached.original()),
+        )))
     }
     fn parse_with_identity(
         bytes: &[u8],
@@ -189,7 +528,7 @@ impl Document {
                 ));
                 (file, Some(sampled), graph, None)
             } else {
-                (cached_file, None, cached_graph, None)
+                (Self::decouple_sidecar(&cached_file)?, None, cached_graph, None)
             }
         } else {
             let authored = Blend::from_reader(bytes, usize::MAX)?;
@@ -230,7 +569,7 @@ impl Document {
                                 .map(|digest| (digest, Arc::clone(&sidecar), Arc::clone(&graph)))
                         })
                         .flatten();
-                    (sidecar, None, graph, cache_entry)
+                    (Self::decouple_sidecar(&sidecar)?, None, graph, cache_entry)
                 }
             }
         };
@@ -254,6 +593,7 @@ impl Document {
                 .unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
         }
+        let next_addr = next_address(file.blend());
         let mut doc = Self {
             evaluated,
             pending_writes: previous
@@ -274,6 +614,10 @@ impl Document {
                 .map(|d| Arc::clone(&d.ephemeral_packed))
                 .unwrap_or_default(),
             eval_cache,
+            next_addr,
+            cache: Arc::new(DomCache::default()),
+            dirty: false,
+            lazy: Arc::new(LazyDoc::default()),
         };
         doc.apply_stacks_only()?;
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
@@ -307,6 +651,199 @@ impl Document {
         });
         map.get(name).copied()
     }
+
+    fn clear_caches(&self) {
+        self.cache.reset();
+        self.file.blend().reset_indexes();
+    }
+    pub(super) fn collection_data(&self, key: Key, value: Value<'_>) -> Arc<CollectionData> {
+        collection_data(Some(&self.cache), key, value)
+    }
+    fn parse_edit(finished: edit::EditFinish, previous: &Document) -> Result<Document> {
+        let original = (!finished.bytes.starts_with(b"BLENDER"))
+            .then(|| Arc::<[u8]>::from(finished.bytes.as_slice()));
+        let prev_blend = previous.file.blend();
+        let new_blend = Blend::from_edit_parts(
+            prev_blend,
+            finished.bytes,
+            finished.blocks,
+            finished.owners,
+            finished.old_to_new,
+            finished.added_positions,
+        )?;
+        let added: HashSet<Key> = finished.added.iter().copied().collect();
+        for &key in &finished.added {
+            if key.is_data() {
+                continue;
+            }
+            let Some(block) = new_blend.block(key.old) else {
+                continue;
+            };
+            if let Some(value) = new_blend.get(key.old) {
+                new_blend.note_id_added(block.code, key.old, value.id_name());
+            }
+        }
+        for &key in &finished.deleted {
+            if key.is_data() {
+                continue;
+            }
+            let Some(block) = prev_blend.block(key.old) else {
+                continue;
+            };
+            if let Some(value) = prev_blend.get(key.old) {
+                new_blend.note_id_removed(block.code, key.old, value.id_name());
+            }
+        }
+        for &key in &finished.changed_keys {
+            if key.is_data() || added.contains(&key) {
+                continue;
+            }
+            let (Some(old_block), Some(new_block)) =
+                (prev_blend.block(key.old), new_blend.block(key.old))
+            else {
+                continue;
+            };
+            if old_block.code != new_block.code
+                || matches!(&old_block.code, b"REND" | b"TEST" | b"DNA1" | b"ENDB")
+            {
+                continue;
+            }
+            if let (Some(old_value), Some(new_value)) =
+                (prev_blend.get(key.old), new_blend.get(key.old))
+            {
+                let old_name = old_value.id_name();
+                let new_name = new_value.id_name();
+                if old_name != new_name {
+                    new_blend.note_id_renamed(old_block.code, old_name, new_name);
+                }
+            }
+        }
+        previous.cache.apply_edit(
+            &finished.ops,
+            &finished.changed_keys,
+            &finished.deleted,
+            prev_blend,
+            &new_blend,
+        );
+        let empty_graph = empty_snapshot();
+        let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
+            new_blend,
+            previous.file.namespace(),
+            previous.file.document_id(),
+            Arc::clone(&empty_graph),
+        ));
+        let mut lifetimes = Arc::clone(&previous.lifetimes);
+        {
+            let map = Arc::make_mut(&mut lifetimes);
+            for &key in &finished.deleted {
+                if key.is_data() {
+                    map.remove(&key);
+                } else {
+                    map.retain(|existing, _| existing.owner != key.old);
+                }
+            }
+            let fresh = generation();
+            for &key in &finished.added {
+                map.insert(key, fresh);
+            }
+        }
+        Ok(Self {
+            evaluated: None,
+            pending_writes: previous.pending_writes.clone(),
+            stacks: previous.stacks.clone(),
+            file: sidecar,
+            graph: empty_graph,
+            original,
+            path: previous.path.clone(),
+            generation: previous.generation,
+            lifetimes,
+            object_ids: Arc::new(OnceLock::new()),
+            dirty_images: Arc::clone(&previous.dirty_images),
+            ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
+            eval_cache: Arc::clone(&previous.eval_cache),
+            cache: Arc::clone(&previous.cache),
+            next_addr: finished.next_addr,
+            dirty: true,
+            lazy: Arc::new(LazyDoc::default()),
+        })
+    }
+    fn parse_arbitrary(bytes: Vec<u8>, previous: &Document) -> Result<Document> {
+        let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::<[u8]>::from(bytes.as_slice()));
+        let dna = previous.file.blend().dna_arc();
+        let blend = Blend::from_bytes_with_dna(bytes, dna)?;
+        let fresh = generation();
+        let mut lifetimes = HashMap::with_capacity(blend.blocks().len());
+        for key in keys(&blend) {
+            let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
+            lifetimes.insert(key, lifetime);
+        }
+        let next_addr = next_address(&blend);
+        let empty_graph = empty_snapshot();
+        let sidecar = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
+            blend,
+            previous.file.namespace(),
+            previous.file.document_id(),
+            Arc::clone(&empty_graph),
+        ));
+        Ok(Self {
+            evaluated: None,
+            pending_writes: previous.pending_writes.clone(),
+            stacks: previous.stacks.clone(),
+            file: sidecar,
+            graph: empty_graph,
+            original,
+            path: previous.path.clone(),
+            generation: previous.generation,
+            lifetimes: Arc::new(lifetimes),
+            object_ids: Arc::new(OnceLock::new()),
+            dirty_images: Arc::clone(&previous.dirty_images),
+            ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
+            eval_cache: Arc::clone(&previous.eval_cache),
+            cache: Arc::new(DomCache::default()),
+            next_addr,
+            dirty: true,
+            lazy: Arc::new(LazyDoc::default()),
+        })
+    }
+    fn flush_document(&self) -> Result<Arc<Document>> {
+        if let Some(doc) = self.lazy.flushed.get() {
+            return Ok(Arc::clone(doc));
+        }
+        let mut doc = self.clone();
+        doc.lazy = Arc::new(LazyDoc::default());
+        doc.dirty = false;
+        doc.evaluated = None;
+        doc.object_ids = Arc::new(OnceLock::new());
+        if let Some(patched) = eval::compute_channel_patches(self.file.blend())? {
+            let (sampled, graph) = eval::lower_in_memory(
+                &patched,
+                &self.path,
+                Some(self.file.namespace()),
+                Some(self.file.document_id()),
+                Some(&self.eval_cache),
+            )?;
+            doc.file = Arc::new(self.file.with_original(
+                Arc::clone(&graph),
+                sampled.warnings().to_vec(),
+            ));
+            doc.evaluated = Some(sampled);
+            doc.graph = graph;
+        } else {
+            let (sidecar, graph) = eval::lower_existing_sidecar(
+                &self.file,
+                &self.path,
+                Some(&self.eval_cache),
+            )?;
+            doc.file = sidecar;
+            doc.graph = graph;
+        }
+        doc.apply_stacks_only()?;
+        let doc = Arc::new(doc);
+        if self.lazy.flushed.set(Arc::clone(&doc)).is_err() {
+            return Ok(Arc::clone(self.lazy.flushed.get().unwrap()));
+        }
+        Ok(doc)
+    }
     fn bytes(&self) -> &[u8] {
         self.original
             .as_deref()
@@ -317,7 +854,8 @@ impl Document {
 #[derive(Clone)]
 pub struct Checkpoint {
     document: Document,
-    snapshot: Arc<Snapshot>,
+    store_head: Arc<Snapshot>,
+    evaluated: Arc<OnceLock<Arc<Snapshot>>>,
 }
 
 impl Checkpoint {
@@ -327,8 +865,18 @@ impl Checkpoint {
     pub fn document(&self) -> &Blend<'static> {
         self.document.file.blend()
     }
+    fn snapshot_arc(&self) -> &Arc<Snapshot> {
+        self.evaluated.get_or_init(|| {
+            if self.document.dirty
+                && let Ok(flushed) = self.document.flush_document()
+            {
+                return Arc::clone(&flushed.graph);
+            }
+            Arc::clone(&self.store_head)
+        })
+    }
     pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+        self.snapshot_arc()
     }
 }
 
@@ -339,6 +887,13 @@ pub struct Diff {
     pub removed_slabs: Vec<H>,
 }
 
+#[derive(Clone, Copy)]
+struct PendingLink {
+    collection: Key,
+    scene: Key,
+    object: u64,
+}
+
 pub struct NativeEngine {
     doc: Document,
     store: SceneStore,
@@ -347,6 +902,24 @@ pub struct NativeEngine {
     cancel: RenderCancel,
     gpu: bool,
     temp: std::sync::OnceLock<tempfile::TempDir>,
+    in_transaction: bool,
+    transaction_base: Option<Document>,
+    transaction_edits: usize,
+    transaction_created: Option<u64>,
+    transaction_pending_link: Option<PendingLink>,
+}
+
+struct CacheGuard {
+    doc: Document,
+    active: bool,
+}
+
+impl Drop for CacheGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.doc.clear_caches();
+        }
+    }
 }
 
 fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
@@ -422,7 +995,19 @@ impl NativeEngine {
             epochs: epochs::Epochs::default(),
             gpu: false,
             temp: std::sync::OnceLock::new(),
+            in_transaction: false,
+            transaction_base: None,
+            transaction_edits: 0,
+            transaction_created: None,
+            transaction_pending_link: None,
         })
+    }
+    fn has_live_observers(&self) -> bool {
+        !(self
+            .renderer
+            .as_ref()
+            .is_none_or(LiveRenderer::is_explicit_only)
+            && self.epochs.readers.iter().all(|r| r.strong_count() == 0))
     }
     pub fn document(&self) -> &Blend<'static> {
         self.doc.file.blend()
@@ -431,6 +1016,26 @@ impl NativeEngine {
         self.doc.bytes()
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
+        if self.doc.dirty {
+            match self.doc.flush_document() {
+                Ok(doc) => {
+                    let published = if !self.in_transaction
+                        && self.doc.lazy.published.load(Ordering::Relaxed) == 0
+                        && matches!(self.publish_deferred(&doc.graph), Ok(true))
+                    {
+                        self.doc.lazy.published.store(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        self.store.head().root() == doc.graph.root()
+                    };
+                    if published {
+                        return self.store.head();
+                    }
+                    return Arc::clone(&doc.graph);
+                }
+                Err(_) => return self.store.head(),
+            }
+        }
         self.store.head()
     }
     pub fn eval_cache_stats(&self) -> (u64, u64) {
@@ -442,30 +1047,46 @@ impl NativeEngine {
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.
     pub fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
+        if self.doc.dirty
+            && let Ok(doc) = self.doc.flush_document()
+        {
+            return doc.object_entity_id(name);
+        }
         self.doc.object_entity_id(name)
     }
     pub fn checkpoint(&self) -> Checkpoint {
+        let store_head = self.store.head();
+        let evaluated = Arc::new(OnceLock::new());
+        if !self.doc.dirty {
+            let _ = evaluated.set(Arc::clone(&store_head));
+        } else if let Some(flushed) = self.doc.lazy.flushed.get() {
+            let _ = evaluated.set(Arc::clone(&flushed.graph));
+        }
         Checkpoint {
             document: self.doc.clone(),
-            snapshot: self.snapshot(),
+            store_head,
+            evaluated,
         }
     }
     pub fn diff(&self, checkpoint: &Checkpoint) -> Diff {
         let now = self.snapshot();
+        let before = checkpoint.snapshot_arc();
         Diff {
             authored_changed: self.exact_save() != checkpoint.exact_save(),
-            added_slabs: now.diff(&checkpoint.snapshot).collect(),
-            removed_slabs: checkpoint.snapshot.diff(&now).collect(),
+            added_slabs: now.diff(before).collect(),
+            removed_slabs: before.diff(&now).collect(),
         }
     }
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        if self
-            .renderer
-            .as_ref()
-            .is_none_or(LiveRenderer::is_explicit_only)
-            && self.epochs.readers.iter().all(|r| r.strong_count() == 0)
-        {
-            self.store = SceneStore::new((*checkpoint.snapshot).clone());
+        self.doc.clear_caches();
+        checkpoint.document.clear_caches();
+        if !self.has_live_observers() {
+            let head = if checkpoint.document.dirty {
+                &checkpoint.store_head
+            } else {
+                checkpoint.snapshot_arc()
+            };
+            self.store = SceneStore::new((**head).clone());
             if let Some(live) = &self.renderer {
                 live.reattach(&self.store);
             }
@@ -473,11 +1094,82 @@ impl NativeEngine {
             self.epochs = epochs::Epochs::default();
             return Ok(());
         }
-        self.publish(checkpoint.document.clone(), (*checkpoint.snapshot).clone())
+        let doc = if checkpoint.document.dirty {
+            (*checkpoint.document.flush_document()?).clone()
+        } else {
+            checkpoint.document.clone()
+        };
+        let snap = checkpoint.snapshot_arc();
+        self.publish(doc, (**snap).clone())
     }
     /// Keep intermediate states private, even from live render subscribers.
     /// Dropping the candidate rolls back both `Err` and unwinding closures.
     pub fn transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if !self.has_live_observers() {
+            let backup = self.doc.clone();
+            let mut guard = CacheGuard {
+                doc: backup.clone(),
+                active: true,
+            };
+            let outer_transaction = self.in_transaction;
+            let outer_base = self.transaction_base.take();
+            let outer_edits = std::mem::replace(&mut self.transaction_edits, 0);
+            let outer_created = self.transaction_created.take();
+            let outer_pending = self.transaction_pending_link.take();
+            self.in_transaction = true;
+            self.transaction_base = Some(backup.clone());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+            self.in_transaction = outer_transaction;
+            self.transaction_base = outer_base;
+            self.transaction_edits = outer_edits;
+            self.transaction_created = outer_created;
+            return match outcome {
+                Ok(Ok(value)) => {
+                    if let Err(error) = self.materialize_pending_link() {
+                        self.transaction_pending_link = None;
+                        self.transaction_pending_link = outer_pending;
+                        self.doc = backup;
+                        guard.active = false;
+                        guard.doc.clear_caches();
+                        return Err(error);
+                    }
+                    self.transaction_pending_link = outer_pending;
+                    if !self.doc.dirty && self.doc.graph.root() != self.store.head().root() {
+                        let doc = self.doc.clone();
+                        let graph = doc.graph.clone();
+                        if let Err(error) = self.publish(doc, (*graph).clone()) {
+                            self.doc = backup;
+                            guard.active = false;
+                            guard.doc.clear_caches();
+                            return Err(error);
+                        }
+                    } else if !self.doc.dirty {
+                        self.doc.graph = self.store.head();
+                    }
+                    guard.active = false;
+                    Ok(value)
+                }
+                Ok(Err(error)) => {
+                    self.transaction_pending_link = outer_pending;
+                    self.doc = backup;
+                    guard.active = false;
+                    guard.doc.clear_caches();
+                    Err(error)
+                }
+                Err(payload) => {
+                    self.transaction_pending_link = outer_pending;
+                    self.doc = backup;
+                    guard.active = false;
+                    guard.doc.clear_caches();
+                    std::panic::resume_unwind(payload)
+                }
+            };
+        }
+        let backup = self.doc.clone();
+        let mut guard = CacheGuard {
+            doc: backup,
+            active: true,
+        };
         let mut staged = Self {
             doc: self.doc.clone(),
             store: SceneStore::new((*self.snapshot()).clone()),
@@ -486,29 +1178,93 @@ impl NativeEngine {
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,
             temp: std::sync::OnceLock::new(),
+            in_transaction: true,
+            transaction_base: None,
+            transaction_edits: 0,
+            transaction_created: None,
+            transaction_pending_link: None,
         };
         let result = run(&mut staged)?;
-        let graph = staged.snapshot();
-        if graph.revision() != self.snapshot().revision() {
-            self.publish(staged.doc, (*graph).clone())?;
+        let changed = staged.document().as_bytes() != self.document().as_bytes();
+        if changed {
+            let doc = if staged.doc.dirty {
+                let flushed = staged.doc.flush_document()?;
+                (*flushed).clone()
+            } else {
+                staged.doc.clone()
+            };
+            let graph = doc.graph.clone();
+            self.publish(doc, (*graph).clone())?;
         } else {
             self.doc = staged.doc;
         }
+        guard.active = false;
         Ok(result)
     }
     fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         if bytes == self.document().as_bytes() {
             return Ok(());
         }
-        let doc = Document::parse(&bytes, self.doc.path.clone(), Some(&self.doc))?;
-        let graph = (*doc.graph).clone();
-        self.publish(doc, graph)
+        let lazy = self.in_transaction || !self.has_live_observers();
+        let doc = Document::parse_arbitrary(bytes, &self.doc)?;
+        if lazy {
+            self.doc = doc;
+            return Ok(());
+        }
+        let flushed = doc.flush_document()?;
+        let graph = flushed.graph.clone();
+        self.publish((*flushed).clone(), (*graph).clone())
     }
     fn edit<T>(&mut self, stage: impl FnOnce(&mut Edit<'_>) -> Result<T>) -> Result<T> {
-        let mut editor = Edit::new(self.document());
-        let result = stage(&mut editor)?;
-        let bytes = editor.finish()?;
-        self.replace_bytes(bytes)?;
+        if self.transaction_pending_link.is_some() {
+            self.materialize_pending_link()?;
+        }
+        let mut editor = Edit::with_cache(
+            self.document(),
+            Arc::clone(&self.doc.cache),
+            self.doc.next_addr,
+        );
+        let result = match stage(&mut editor) {
+            Ok(result) => result,
+            Err(error) => {
+                self.doc.file.blend().reset_indexes();
+                return Err(error);
+            }
+        };
+        let finished = match editor.finish_meta() {
+            Ok(finished) => finished,
+            Err(error) => {
+                self.doc.file.blend().reset_indexes();
+                return Err(error);
+            }
+        };
+        if finished.bytes == self.document().as_bytes() {
+            return Ok(result);
+        }
+        let in_transaction = self.in_transaction;
+        let live = self.has_live_observers();
+        let lazy_safe = finished.lazy_safe;
+        if in_transaction {
+            self.transaction_edits = self.transaction_edits.saturating_add(1);
+        }
+        let doc = match Document::parse_edit(finished, &self.doc) {
+            Ok(doc) => doc,
+            Err(error) => {
+                self.doc.file.blend().reset_indexes();
+                return Err(error);
+            }
+        };
+        if (in_transaction || !live) && lazy_safe {
+            self.doc = doc;
+        } else {
+            let flushed = doc.flush_document()?;
+            if in_transaction {
+                self.doc = (*flushed).clone();
+            } else {
+                let graph = flushed.graph.clone();
+                self.publish((*flushed).clone(), (*graph).clone())?;
+            }
+        }
         Ok(result)
     }
     pub fn frame(&self) -> i32 {
@@ -541,6 +1297,16 @@ impl NativeEngine {
         self.frame_set(frame)
     }
     pub fn depsgraph_update(&mut self) -> Result<()> {
+        if self.doc.dirty {
+            let flushed = self.doc.flush_document()?;
+            let graph = flushed.graph.clone();
+            if graph.root() != self.store.head().root() {
+                self.publish((*flushed).clone(), (*graph).clone())?;
+            } else {
+                self.doc = (*flushed).clone();
+            }
+            return Ok(());
+        }
         let doc = self.doc.reevaluated()?;
         if doc.graph.root() != self.snapshot().root() {
             let graph = (*doc.graph).clone();

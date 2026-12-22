@@ -10,8 +10,8 @@ use ba_scene_graph::{
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -43,13 +43,61 @@ impl Log {
     }
 }
 
-type Listener = std::sync::Weak<Mutex<Option<std::task::Waker>>>;
+type Listener = Weak<Mutex<Option<std::task::Waker>>>;
 
 struct Inner {
     history: RwLock<History>,
     wake: Condvar,
     sleep: Mutex<()>,
     listeners: Mutex<Vec<Listener>>,
+    cursors: Mutex<Vec<Weak<AtomicU64>>>,
+}
+
+impl Inner {
+    fn register_cursor(&self, cursor: &Arc<AtomicU64>) {
+        let mut cursors = self.cursors.lock().unwrap();
+        cursors.retain(|weak| weak.strong_count() > 0);
+        cursors.push(Arc::downgrade(cursor));
+    }
+
+    fn min_live_cursor(&self) -> Option<u64> {
+        let mut cursors = self.cursors.lock().unwrap();
+        let mut min = None;
+        cursors.retain(|weak| {
+            let Some(cursor) = weak.upgrade() else {
+                return false;
+            };
+            let value = cursor.load(Ordering::Acquire);
+            if value != u64::MAX {
+                min = Some(min.map_or(value, |current: u64| current.min(value)));
+            }
+            true
+        });
+        min
+    }
+
+    fn prune_superseded_epochs(&self, state: &mut History) {
+        let keep_from = self
+            .min_live_cursor()
+            .map_or(state.start, |cursor| cursor.saturating_sub(1).min(state.start));
+        state.previous.retain(|&revision, _| revision >= keep_from);
+        {
+            let log = state
+                .log
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner());
+            let delta_floor = self.min_live_cursor().unwrap_or(state.start);
+            log.entries.retain(|&revision, _| revision > delta_floor);
+        }
+        let timing_floor = state
+            .timing
+            .range(..=keep_from)
+            .next_back()
+            .map(|(&revision, _)| revision);
+        state
+            .timing
+            .retain(|&revision, _| revision > keep_from || Some(revision) == timing_floor);
+    }
 }
 
 #[derive(Clone)]
@@ -76,6 +124,7 @@ impl SceneStore {
             wake: Condvar::new(),
             sleep: Mutex::new(()),
             listeners: Mutex::default(),
+            cursors: Mutex::default(),
         }))
     }
 
@@ -92,7 +141,26 @@ impl SceneStore {
         }
     }
 
+    pub(crate) fn hold_cursor(&self, initial: u64) -> Arc<AtomicU64> {
+        let cursor = Arc::new(AtomicU64::new(initial));
+        self.0.register_cursor(&cursor);
+        cursor
+    }
+
+    pub(crate) fn oldest_retained_revision(&self) -> u64 {
+        let state = self.0.history.read().unwrap();
+        state
+            .previous
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(state.start)
+            .min(state.start)
+    }
+
     pub(crate) fn since(&self, cursor: u64) -> Subscription {
+        let _state = self.0.history.read().unwrap();
+        let cursor = self.hold_cursor(cursor);
         Subscription {
             store: self.clone(),
             cursor,
@@ -100,9 +168,12 @@ impl SceneStore {
     }
 
     pub fn subscribe(&self, _name: &str) -> Subscription {
+        let state = self.0.history.read().unwrap();
+        let cursor = self.hold_cursor(state.editor.head().revision());
+        drop(state);
         Subscription {
             store: self.clone(),
-            cursor: self.head().revision(),
+            cursor,
         }
     }
 
@@ -247,8 +318,8 @@ impl SceneStore {
             "deleted entity ID reuse"
         );
         deleted.extend(&delta.removed_entities);
-        for revision in *start..=base {
-            previous.insert(revision, old.pin(revision).unwrap());
+        for rev in *start..=base {
+            previous.insert(rev, old.pin(rev).unwrap());
         }
         log.entries.insert(revision, Arc::new(delta));
         log.source = editor.subscribe("core");
@@ -261,6 +332,7 @@ impl SceneStore {
         }
         *old = editor;
         *start = revision;
+        self.0.prune_superseded_epochs(&mut state);
         drop(state);
         self.notify();
         Ok(receipt)
@@ -308,12 +380,12 @@ pub(crate) fn retag(snapshot: Snapshot, revision: u64) -> Result<Snapshot> {
 
 pub struct Subscription {
     store: SceneStore,
-    cursor: u64,
+    cursor: Arc<AtomicU64>,
 }
 
 impl Subscription {
     pub fn cursor(&self) -> u64 {
-        self.cursor
+        self.cursor.load(Ordering::Acquire)
     }
     /// Single outstanding waiter per cursor. Register before the final check
     /// to avoid missing a publication; dropping the future releases its waker.
@@ -339,12 +411,12 @@ impl Subscription {
     }
 
     pub fn try_recv(&mut self) -> Option<Arc<RevisionDelta>> {
-        let next = self.cursor.checked_add(1)?;
+        let next = self.cursor().checked_add(1)?;
         let state = self.store.0.history.read().unwrap();
         let mut log = state.log.lock().unwrap();
         log.advance(next);
         let change = log.entries.get(&next)?.clone();
-        self.cursor = next;
+        self.cursor.store(next, Ordering::Release);
         Some(change)
     }
 }

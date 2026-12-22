@@ -266,28 +266,53 @@ pub fn apply_shapes(
         if !path.starts_with("key_blocks[") {
             continue;
         }
-        let (name, rest) = parse_named(path, "key_blocks")?
-            .ok_or_else(|| anyhow::anyhow!("invalid shape key RNA path {path:?}"))?;
-        if rest != ".value" {
-            continue;
+        let block = if let Some((name, rest)) = parse_named(path, "key_blocks")? {
+            if rest != ".value" {
+                continue;
+            }
+            ensure!(
+                *index == 0 || *index == -1,
+                "invalid shape key value component {index}"
+            );
+            ensure!(
+                value.is_finite(),
+                "non-finite shape key {name:?} animation value"
+            );
+            // An orphaned F-Curve targeting a deleted/renamed KeyBlock has no
+            // effect in Blender's animsys and must not abort live shape keys.
+            let Some(block) = keys.blocks.iter().position(|block| block.name == name) else {
+                continue;
+            };
+            block
+        } else if let Some(inner) = path.strip_prefix("key_blocks[")
+            && let Some((digits, rest)) = inner.split_once(']')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            if rest != ".value" {
+                continue;
+            }
+            ensure!(
+                *index == 0 || *index == -1,
+                "invalid shape key value component {index}"
+            );
+            ensure!(
+                value.is_finite(),
+                "non-finite shape key [{digits}] animation value"
+            );
+            let Ok(idx) = digits.parse::<usize>() else {
+                continue;
+            };
+            if idx >= keys.blocks.len() {
+                continue;
+            }
+            idx
+        } else {
+            anyhow::bail!("invalid shape key RNA path {path:?}");
+        };
+        if let Some(weight) = weights.get_mut(block) {
+            *weight = value;
         }
-        ensure!(
-            *index == 0 || *index == -1,
-            "invalid shape key value component {index}"
-        );
-        ensure!(
-            value.is_finite(),
-            "non-finite shape key {name:?} animation value"
-        );
-        let block = keys
-            .blocks
-            .iter()
-            .position(|block| block.name == name)
-            .ok_or_else(|| anyhow::anyhow!("missing shape key block {name:?}"))?;
-        let weight = weights.get_mut(block).ok_or_else(|| {
-            anyhow::anyhow!("shape key weight index {block} out of range for {name:?}")
-        })?;
-        *weight = value;
     }
     Ok(())
 }

@@ -1152,6 +1152,20 @@ impl NativeEngine {
                     &action_path,
                 );
             }
+        } else if ty == "KeyBlock" {
+            let key = file
+                .get(h.key.owner)
+                .filter(|owner| owner.ty() == "Key")
+                .ok_or_else(|| ShimError::missing("no shape key container owning this key block"))?;
+            target = key;
+            namespace_owner = key.old();
+            if !action_path.starts_with("key_blocks") {
+                let name = value.string("name");
+                action_path = join_rna_path(
+                    &format!("key_blocks[\"{}\"]", escape_rna_name(name)),
+                    &action_path,
+                );
+            }
         } else if !matches!(ty, "bNodeTree") && target.field("adt").is_none() {
             // Animating a shader node or socket targets the containing node
             // tree (the embedded tree lives in its owner's DATA namespace).
@@ -2244,6 +2258,21 @@ fn simple_property_values(file: &Blend<'_>, value: Value<'_>, path: &str) -> Opt
         };
         if let Some(field) = field {
             return read_field_floats(file, value, field);
+        }
+        match path {
+            "dof.focus_distance"
+            | "dof.aperture_fstop"
+            | "dof.aperture_blades"
+            | "dof.aperture_rotation"
+            | "dof.aperture_ratio" => return read_field_floats(file, value, path),
+            "dof.use_dof" => {
+                return Some(vec![if value.int("dof.flag") & 1 != 0 {
+                    1.0
+                } else {
+                    0.0
+                }]);
+            }
+            _ => {}
         }
     }
     if (ty == "Lamp" || ty == "Light") && path == "energy" {

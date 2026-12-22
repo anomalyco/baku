@@ -872,7 +872,7 @@ impl Replica {
             self.revision = None;
             crate::actor::log("render settings changed during rendering; requiring a fresh base");
         }
-        match result {
+        let reply = match result {
             Ok(value) => Ok(Message::Done(value, self.status())),
             Err(e) if e.code == ErrorCode::ValidationError => {
                 Ok(Message::Rejected(e.to_body(), self.status()))
@@ -881,7 +881,9 @@ impl Replica {
                 self.revision = None;
                 Err(e)
             }
-        }
+        };
+        crate::actor::trim_heap();
+        reply
     }
 }
 

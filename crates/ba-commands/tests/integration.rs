@@ -525,3 +525,19 @@ mod gltf_dev89;
 #[cfg(feature = "script")]
 #[path = "fluid_dev89.rs"]
 mod fluid_dev89;
+
+#[cfg(feature = "script")]
+#[path = "mm_r2_custom_attributes.rs"]
+mod mm_r2_custom_attributes;
+
+#[cfg(feature = "script")]
+#[path = "mm_r2_many_objects_scale.rs"]
+mod mm_r2_many_objects_scale;
+
+#[cfg(feature = "script")]
+#[path = "mm_r2_bulk_upload_rss.rs"]
+mod mm_r2_bulk_upload_rss;
+
+#[cfg(feature = "script")]
+#[path = "mm_r2_nodes_dof_cycles.rs"]
+mod mm_r2_nodes_dof_cycles;

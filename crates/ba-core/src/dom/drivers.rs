@@ -573,8 +573,15 @@ fn untyped_channel(ty: &str, leaf: &str) -> bool {
         (
             "Object",
             "rotation_axis_angle" | "delta_rotation_quaternion"
-        ) | ("Camera", "dof.focus_distance" | "dof.aperture_fstop")
-            | ("KeyBlock", "value")
+        ) | (
+            "Camera",
+            "dof.focus_distance"
+            | "dof.aperture_fstop"
+            | "dof.aperture_blades"
+            | "dof.aperture_rotation"
+            | "dof.aperture_ratio"
+            | "dof.use_dof"
+        ) | ("KeyBlock", "value")
     )
 }
 

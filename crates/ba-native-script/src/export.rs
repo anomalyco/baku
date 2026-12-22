@@ -65,6 +65,8 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
         .map(|(index, material)| (material.name.as_str(), index))
         .collect();
     let mut meshes = Vec::with_capacity(doc.meshes.len());
+    let mut mesh_data = Vec::with_capacity(doc.meshes.len());
+    let mut shared_slots: HashMap<String, Option<usize>> = HashMap::new();
     for object in &doc.meshes {
         let slot = match object.material.as_deref() {
             Some(name) => match slots.get(name) {
@@ -75,6 +77,16 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
             },
             None => None,
         };
+        let data_name = crate::studio::mesh_data_name(doc, object);
+        let key = match shared_slots.get(&data_name) {
+            Some(&canonical) if canonical == slot => data_name.clone(),
+            Some(_) => object.name.clone(),
+            None => {
+                shared_slots.insert(data_name.clone(), slot);
+                data_name
+            }
+        };
+        mesh_data.push(Some(key));
         let mut geometry = blend_geometry(object, slot)?;
         geometry.uvs = crate::studio::uv(&doc.studio, object);
         if let Some(faces) = crate::polygons::faces(doc, &object.name)? {
@@ -121,10 +133,43 @@ pub(crate) fn blend(doc: &Document) -> Result<Vec<u8>> {
         light_color,
         world_color: defaults.world_color,
     };
-    let raw = crate::extra::expand(scene.encode(Compression::Raw)?, &extras)?;
+    let raw = crate::extra::expand(scene.encode_shared(Compression::Raw, &mesh_data)?, &extras)?;
 
     drop(scene);
-    let raw = crate::shape_blend::write(raw, doc)?;
+    // shape_blend pairs document meshes with emitted ME records by index.
+    // When material variants split a shared mesh into later ME blocks, hide
+    // the records whose names cannot align so only matching shapes are written.
+    let mut unique_names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for key in mesh_data.iter().flatten() {
+        if seen.insert(key.clone()) {
+            unique_names.push(key.clone());
+        }
+    }
+    let mut shape_doc = None;
+    if unique_names
+        .iter()
+        .enumerate()
+        .any(|(i, name)| doc.meshes.get(i).is_some_and(|object| &object.name != name))
+    {
+        let mut adjusted = doc.clone();
+        for (i, name) in unique_names.iter().enumerate() {
+            if let Some(object) = adjusted.meshes.get(i)
+                && &object.name != name
+                && let Some(record) = adjusted
+                    .studio
+                    .get_mut("objects")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|objects| {
+                        objects.iter_mut().find(|record| record["name"] == object.name)
+                    })
+            {
+                record["shape"] = Value::Bool(false);
+            }
+        }
+        shape_doc = Some(adjusted);
+    }
+    let raw = crate::shape_blend::write(raw, shape_doc.as_ref().unwrap_or(doc))?;
     let mut file = Blend::from_reader(raw.as_slice(), raw.len())?;
     drop(raw);
     if let Some(light) = &doc.light {
@@ -872,5 +917,41 @@ mod tests {
 
         let err = glb(&sample("AREA")).expect_err("area light fallback");
         assert!(err.downcast_ref::<crate::FallbackRequired>().is_some());
+    }
+
+    #[test]
+    fn blend_exports_all_camera_dof_fields_and_focus_target() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::execute(
+            dir.path(),
+            "script.run",
+            &json!({"root": dir.path(), "code": r#"
+                ba.shape.box(0.5, {at:[0,0,3]}).put("FocusTarget");
+                const data = D.cameras.new("CamData");
+                const cam = D.objects.new("Cam", data);
+                C.scene.collection.objects.link(cam);
+                C.scene.camera = cam;
+                data.dof.use_dof = true;
+                data.dof.focus_distance = 2.5;
+                data.dof.aperture_fstop = 4.0;
+                data.dof.aperture_blades = 6;
+                data.dof.aperture_rotation = 0.25;
+                data.dof.aperture_ratio = 1.5;
+                data.dof.focus_object = D.objects.get("FocusTarget");
+                ba.session.save({path: "dof.blend"});
+            "#}),
+        )
+        .unwrap();
+        let bytes = std::fs::read(dir.path().join("dof.blend")).unwrap();
+        let file = Blend::parse(&bytes).unwrap();
+        let camera = file.cameras().next().expect("camera");
+        assert!(camera.use_dof);
+        assert!((camera.focus_distance - 2.5).abs() < 1e-6);
+        assert!((camera.aperture_fstop - 4.0).abs() < 1e-6);
+        assert_eq!(camera.aperture_blades, 6);
+        assert!((camera.aperture_rotation - 0.25).abs() < 1e-6);
+        assert!((camera.aperture_ratio - 1.5).abs() < 1e-6);
+        assert_eq!(camera.focus_object_name.as_deref(), Some("FocusTarget"));
+        assert!(camera.focus_object.is_some());
     }
 }
