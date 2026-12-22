@@ -305,6 +305,10 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
     match (ty, key) {
         ("Scene", "collection") => push_candidate(&mut out, "master_collection"),
         ("Scene", "node_tree") => push_candidate(&mut out, "nodetree"),
+        ("Scene", "tool_settings") => push_candidate(&mut out, "toolsettings"),
+        ("Object", "soft_body") => push_candidate(&mut out, "soft"),
+        ("Key", "reference_key") => push_candidate(&mut out, "refkey"),
+        ("Key", "user") => push_candidate(&mut out, "from"),
         ("Material", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("Lamp", "node_tree") => push_candidate(&mut out, "nodetree"),
         ("World", "node_tree") => push_candidate(&mut out, "nodetree"),
@@ -464,6 +468,14 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         },
         "LightLinking" => match key {
             "receiver_collection" | "blocker_collection" => kinds(COLLECTION_KINDS),
+            _ => None,
+        },
+        "TimeMarker" => match key {
+            "camera" => kinds(OBJECT_KINDS),
+            _ => None,
+        },
+        "SoftBody" => match key {
+            "collision_collection" | "collision_group" => kinds(COLLECTION_KINDS),
             _ => None,
         },
         _ => None,
@@ -1738,13 +1750,27 @@ impl NativeEngine {
             ("Object" | "bPoseChannel", "constraints") => {
                 Some(self.paths_list_handles(h, "constraints")?)
             }
-            ("Object", "vertex_groups") => Some(self.paths_list_handles(h, "defbase")?),
+            ("Object", "vertex_groups") => {
+                let defbase = self.paths_list_handles(h, "defbase")?;
+                if !defbase.is_empty() {
+                    Some(defbase)
+                } else if let Some(data) = self
+                    .value(h)?
+                    .follow("data")
+                    .filter(|d| d.ty() == "Mesh" && d.field("vertex_group_names").is_some())
+                {
+                    let mesh_h = self.handle(Key::id(data.old()))?;
+                    Some(self.paths_list_handles(mesh_h, "vertex_group_names")?)
+                } else {
+                    Some(defbase)
+                }
+            }
             ("Object", "particles_systems" | "particlesystem") => {
                 Some(self.paths_list_handles(h, "particlesystem")?)
             }
             ("Object", "hooks") => Some(self.paths_list_handles(h, "hooks")?),
             ("Object", "children") => Some(self.paths_object_children(h)?),
-            ("Object", "material_slots") | ("Mesh", "materials") => {
+            ("Object", "material_slots") | ("Mesh" | "Curves" | "Volume", "materials") => {
                 Some(self.paths_material_slot_handles(h)?)
             }
             ("Mesh", "vertex_group_names") => {

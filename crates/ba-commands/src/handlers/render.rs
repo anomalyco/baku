@@ -5009,12 +5009,14 @@ fn encode_mp4(
     audio: Option<&Path>,
     video: &Path,
 ) -> Result<(), CommandError> {
-    if audio.is_some() {
+    if let Some(audio_path) = audio
+        && !audio_path.is_file()
+    {
         return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "encode_mp4 with an external audio file is not yet wired on the native engine",
+            ErrorCode::NotFound,
+            format!("Audio file not found: {}", audio_path.display()),
         )
-        .with_hint("Omit audio or mux the audio track afterward with `ba edit`."));
+        .with_hint("Pass an existing audio file path."));
     }
     ensure_parent(video)?;
     let movie_err = |e: anyhow::Error| {
@@ -5058,8 +5060,13 @@ fn encode_mp4(
         segments.push(packets);
     }
     let samples = video_rate.sample(frames.len() as i64).map_err(movie_err)?;
-    let silence = vec![0.0f32; (samples.max(1) as usize) * 2];
-    let audio_packets = ba_edit::codec::audio(&silence).map_err(movie_err)?;
+    let target_len = (samples.max(1) as usize) * 2;
+    let mut pcm = match audio {
+        Some(audio_path) => ba_edit::decode_audio_48k_stereo(audio_path).map_err(movie_err)?,
+        None => Vec::new(),
+    };
+    pcm.resize(target_len, 0.0);
+    let audio_packets = ba_edit::codec::audio(&pcm).map_err(movie_err)?;
     let abs_video = std::path::absolute(video).map_err(|e| movie_err(e.into()))?;
     ba_edit::codec::mux(&abs_video, spec, &segments, &audio_packets, samples)
         .map_err(movie_err)?;

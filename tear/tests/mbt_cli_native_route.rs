@@ -6,11 +6,26 @@ use std::{
     process::{Command, Output},
 };
 
+fn ba_exe() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("BA_NATIVE_CLI") {
+        return p.into();
+    }
+    if let Some(p) = option_env!("CARGO_BIN_EXE_ba") {
+        return p.into();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let exe = format!("ba{}", std::env::consts::EXE_SUFFIX);
+    for sub in ["target/debug", "target/release"] {
+        let cand = root.join(sub).join(&exe);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    exe.into()
+}
+
 fn cli(dir: &Path) -> Command {
-    let mut c = Command::new(
-        std::env::var_os("BA_NATIVE_CLI")
-            .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into()),
-    );
+    let mut c = Command::new(ba_exe());
     c.arg("--runtime-dir")
         .arg(dir)
         .args(["--session", "native-test"])

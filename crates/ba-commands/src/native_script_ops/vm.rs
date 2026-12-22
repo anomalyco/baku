@@ -958,6 +958,66 @@ fn execute(
     })
 }
 
+fn fmt_clobber_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1.0e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{:.6}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+struct ClobberGroup {
+    id: String,
+    path: String,
+    idx: i32,
+    rows: Vec<(f64, f64, f64)>,
+}
+
+fn clobber_warnings(events: &[(String, String, i32, f64, f64, f64)]) -> Vec<String> {
+    let mut groups: Vec<ClobberGroup> = Vec::new();
+    for (id, path, idx, frame, set_v, keyed_v) in events {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.id == *id && g.path == *path && g.idx == *idx)
+        {
+            g.rows.push((*frame, *set_v, *keyed_v));
+        } else {
+            groups.push(ClobberGroup {
+                id: id.clone(),
+                path: path.clone(),
+                idx: *idx,
+                rows: vec![(*frame, *set_v, *keyed_v)],
+            });
+        }
+    }
+    groups
+        .into_iter()
+        .map(|ClobberGroup { id, path, idx, rows }| {
+            let prop = if idx >= 0 {
+                format!("{path}[{idx}]")
+            } else {
+                path
+            };
+            let frames_word = if rows.len() == 1 { "frame" } else { "frames" };
+            let frame_list = rows
+                .iter()
+                .map(|(f, _, _)| fmt_clobber_num(*f))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (f0, s0, k0) = rows[0];
+            format!(
+                "{id} {prop}: keyframe_insert() at {frames_word} {frame_list} stored the F-curve's old value (frame {}: set {}, keyed {}). Set the value after frame_set(), or insert the key before changing frames.",
+                fmt_clobber_num(f0),
+                fmt_clobber_num(s0),
+                fmt_clobber_num(k0),
+            )
+        })
+        .collect()
+}
+
 /// One warning per property the program left overwritten that an F-curve still animates.
 fn animated_write_warnings(entries: &[Value]) -> Vec<String> {
     let mut props: Vec<(&str, &str, &str, Vec<i64>)> = Vec::new();
@@ -1139,11 +1199,18 @@ fn finish(outcome: Outcome, done: Finished<'_>, shape: &Shape) -> Result<Value, 
             };
             let mut details = json!({"kind": diagnostic.kind.name()});
             if let Some(command) = from_command.and_then(|e| e.details.as_ref()) {
-                for key in ["code", "capability", "origin"] {
+                for key in ["code", "capability", "origin", "ext_code"] {
                     if let Some(value) = command.get(key) {
                         details[key] = value.clone();
                     }
                 }
+            }
+            if details.get("ext_code").is_none()
+                && let Some((prefix, _)) = raw.split_once(':')
+                && prefix.starts_with("EXT_")
+                && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            {
+                details["ext_code"] = json!(prefix);
             }
             if let Some((file, line, column)) = &site {
                 details["file"] = json!(file);
@@ -1559,6 +1626,9 @@ pub(super) fn run(
         flushed: Default::default(),
         clean: checkpoint.clone(),
         modes: Default::default(),
+        held_values: Default::default(),
+        clobbered: Default::default(),
+        clobber_events: Default::default(),
     };
     let cancel = run.cancel.clone();
     let active_jail = Arc::clone(&run.jail);
@@ -1582,6 +1652,7 @@ pub(super) fn run(
     });
     let mut animated = run.engine.take_animated_writes();
     animated.retain(|entry| !run.flushed.values().flatten().any(|own| own == entry));
+    run.warnings.extend(clobber_warnings(&run.clobber_events));
     run.warnings.extend(animated_write_warnings(&animated));
     let stats = std::mem::take(&mut run.stats);
     let (calls, errors) = (

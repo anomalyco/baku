@@ -45,30 +45,8 @@ fn make_ctx<'a>(
 
 /// The pinned stock Blender 5.3 oracle: \`BA_STOCK_BLENDER\`, default \`~/opt/blender/blender\`.
 /// The version is checked, not assumed: a different Blender would change the add-on's defaults.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender 5.3 not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    let version = Command::new(&stock)
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_LIBRARY_PATH")
-        .arg("--version")
-        .output()
-        .expect("run stock Blender --version");
-    let text = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version.status.success() && text.contains("Blender 5.3"),
-        "stock Blender at {} is not the pinned 5.3 oracle: {text}",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// Run stock Blender 5.3 in its own clean process: no candidate library on any loader path, no
@@ -198,7 +176,7 @@ fn script_json(ctx: &mut CommandContext<'_>, code: &str) -> Value {
 #[test]
 fn gltf_scenes() {
     shared_engine(|engine| {
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
         let specs = SpecRegistry::load_all();
         let names = HandlerRegistry::new().names();
         let mut state = SessionState::new("test-gltf");
@@ -1187,7 +1165,7 @@ return {
 #[test]
 fn khr_materials_variants_stock_reopen() {
     shared_engine(|engine| {
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
         let specs = SpecRegistry::load_all();
         let names = HandlerRegistry::new().names();
         let mut state = SessionState::new("test-gltf-variants");

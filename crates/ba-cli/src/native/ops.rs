@@ -222,7 +222,10 @@ pub(super) fn dispatch(dir: &Path, cmd: &str, p: &Value) -> Result<Value> {
             )
         }
         "snapshot.save" => {
-            let name = validate_snap_name(p["name"].as_str().context("snapshot.save requires 'name'")?)?;
+            let Some(raw_name) = p["name"].as_str() else {
+                return Err(super::fallback("unnamed snapshot.save requires ba-daemon"));
+            };
+            let name = validate_snap_name(raw_name)?;
             let snap_dir = dir.join("snapshots");
             fs::create_dir_all(&snap_dir)?;
             let bin = dir.join("scene.bin");

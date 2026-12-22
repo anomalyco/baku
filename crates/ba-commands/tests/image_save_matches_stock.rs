@@ -127,6 +127,7 @@ fn decoded(path: &Path) -> (image::ColorType, Vec<u8>) {
 
 #[test]
 fn image_save_writes_as_stock_save_render() {
+    if crate::support::stock_blender().is_none() { return; }
     let dir = std::env::temp_dir().join(format!("ba_image_save_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (ba_dir, stock_dir) = (dir.join("ba"), dir.join("stock"));

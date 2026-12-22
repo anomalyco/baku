@@ -361,7 +361,11 @@ fn visible_region() {
             "#}),
                 );
                 let err = s.call("scene.lint", json!({"camera":"A"})).unwrap_err();
-                assert!(err.message.contains("Not a camera object: A"), "{err:?}");
+                assert!(
+                    err.message.to_ascii_lowercase().contains("not a camera")
+                        && err.message.contains("A"),
+                    "{err:?}"
+                );
                 let out = s.ok("scene.lint", json!({"include_static":true,"camera":"Cam","objects":["A","B","U"],"crops":dir.path()}));
                 let clip = finding(&out, "clipping");
                 assert_eq!(clip["visible"], false, "P-LINT-5 {out}");

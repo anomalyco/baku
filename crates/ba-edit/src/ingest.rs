@@ -54,9 +54,11 @@ pub(crate) fn length(p: &Project, file: &Path, hash: &str) -> Result<u64> {
     Ok((pinned(p, file, hash)?.len() / 2) as u64)
 }
 
-fn charge(p: &Project, frames: usize) -> Result<()> {
+fn charge(p: Option<&Project>, frames: usize) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    if let Some(budget) = &p.meter_budget {
+    if let Some(p) = p
+        && let Some(budget) = &p.meter_budget
+    {
         ensure!(
             budget
                 .try_update(Relaxed, Relaxed, |n| n.checked_sub(frames))
@@ -67,9 +69,14 @@ fn charge(p: &Project, frames: usize) -> Result<()> {
     Ok(())
 }
 
+pub fn decode_audio_48k_stereo(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok(decode(None, &bytes)?.pcm)
+}
+
 pub(crate) fn inspect(p: &Project, file: &Path) -> Result<Wave> {
     if p.meter_budget.is_some() {
-        return decode(p, &p.read_local(file, usize::MAX)?);
+        return decode(Some(p), &p.read_local(file, usize::MAX)?);
     }
     let mut input = BufReader::new(File::open(file)?);
     if let Some(wav) = native(&mut input)? {
@@ -85,7 +92,7 @@ pub(crate) fn pinned(p: &Project, file: &Path, hash: &str) -> Result<Vec<f32>> {
     let bytes = p.read_local(file, usize::MAX)?;
     ensure!(sha256(&bytes) == hash, "changed audio: {}", file.display());
     if p.meter_budget.is_some() {
-        return Ok(decode(p, &bytes)?.pcm);
+        return Ok(decode(Some(p), &bytes)?.pcm);
     }
     if let Some(wav) = native(&mut Cursor::new(&bytes))? {
         return Ok(sound::decode_with_channels(wav)?.pcm);
@@ -132,10 +139,10 @@ impl Payload for Wave {
 fn normalized(p: &Project, bytes: &[u8], hash: &str) -> Result<Wave> {
     let id = key("audio:stereo48:v1", &hash)?;
     p.local(p.state.join("objects").join(&id))?;
-    Ok(cache::cached(&p.state, &id, || decode(p, bytes))?.value)
+    Ok(cache::cached(&p.state, &id, || decode(Some(p), bytes))?.value)
 }
 
-fn decode(p: &Project, bytes: &[u8]) -> Result<Wave> {
+fn decode(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
     let mut wave = if bytes.starts_with(b"RIFF") {
         let wav = WavReader::new(Cursor::new(bytes))?;
         charge(p, wav.duration() as usize)?;
@@ -183,7 +190,7 @@ fn check_ogg(mut bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn compressed(p: &Project, bytes: &[u8]) -> Result<Wave> {
+fn compressed(p: Option<&Project>, bytes: &[u8]) -> Result<Wave> {
     if bytes.starts_with(b"OggS") {
         check_ogg(bytes)?;
     }

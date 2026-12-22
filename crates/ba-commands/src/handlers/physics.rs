@@ -25,7 +25,7 @@ struct SessionHost<'a> {
 impl Host for SessionHost<'_> {
     fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
         let confined = if write {
-            assets::confined_destination(path)
+            assets::program_roots().map(|jail| assets::output_in(&jail, path))
         } else {
             assets::confined_source(path)
         };

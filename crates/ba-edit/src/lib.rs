@@ -58,5 +58,6 @@ pub use project::{Delta, Op, PROJECT_SCHEMA, Project, Revision, SnapshotDiff, Su
 pub use reel::PinnedFrame;
 pub use request::{ACTIONS, request};
 pub const MIX_HELP: &str = include_str!("mix-help.txt");
+pub use ingest::decode_audio_48k_stereo;
 pub use sound::{AudioSource, SoundProof};
 pub use window::{Item, Window};

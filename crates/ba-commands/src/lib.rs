@@ -323,7 +323,9 @@ impl HandlerRegistry {
                         ctx.state.inputs.rebase(ctx.engine)
                     }
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "session.save" if render_executor::enabled() => {
+                    "session.save" | "script.run" | "bake.physics" | "bake.maps"
+                        if render_executor::enabled() =>
+                    {
                         ctx.state.inputs.refresh(ctx.engine)
                     }
                     _ => Ok(()),

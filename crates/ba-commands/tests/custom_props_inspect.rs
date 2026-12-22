@@ -20,18 +20,33 @@ fn main_test(eng: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-custom-props-inspect");
     let mut cfg = BaConfig::default();
-    let mut call = |cmd: &str, params: Value| {
+    let mut call = |eng: &mut NativeEngine, cmd: &str, params: Value| {
         handlers
             .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
-    call("session.reset", json!({}));
+    call(eng, "session.reset", json!({}));
     call(
+        eng,
         "script.run",
-        json!({"code": "const ob = D.objects.new('Holder', null);\nC.scene.collection.objects.link(ob);\nob['empty'] = null;\nob['ptr'] = D.objects.new('Target', null);\nob['n'] = 2;"}),
+        json!({"code": "const ob = D.objects.new('Holder', null);\nC.scene.collection.objects.link(ob);\nD.objects.new('Target', null);\nob['empty'] = null;\nob['ptr'] = null;\nob['n'] = 2;"}),
     );
+    // Point Holder['ptr'] (IDP_ID) at Target in SDNA so scene.inspect / object_inspect read a live IDP_ID pointer.
+    {
+        let doc = eng.document();
+        let holder = doc.ids("OB").find(|v| v.id_name() == "Holder").unwrap();
+        let target_old = doc.ids("OB").find(|v| v.id_name() == "Target").unwrap().old();
+        let props = holder.follow("id.properties").unwrap();
+        let ptr_prop = props.list("data.group").find(|p| p.string("name") == "ptr").unwrap();
+        let field = ptr_prop.field("data.pointer").unwrap();
+        let off = field.bytes().as_ptr() as usize - doc.as_bytes().as_ptr() as usize;
+        let ptr_sz = doc.header().pointer_size;
+        let mut raw = doc.as_bytes().to_vec();
+        raw[off..off + ptr_sz].copy_from_slice(&target_old.to_le_bytes()[..ptr_sz]);
+        *eng = NativeEngine::from_bytes(&raw).unwrap();
+    }
 
-    let one = call("scene.object_inspect", json!({"name": "Holder"}));
+    let one = call(eng, "scene.object_inspect", json!({"name": "Holder"}));
     let props = &one["custom_props"];
     let value = |p: &Value| {
         if p.is_object() {
@@ -49,6 +64,7 @@ fn main_test(eng: &mut NativeEngine) {
     assert_eq!(value(&props["n"]), json!(2), "{one}");
 
     let rows = call(
+        eng,
         "scene.inspect",
         json!({"detail": true, "name_prefix": "Holder"}),
     );

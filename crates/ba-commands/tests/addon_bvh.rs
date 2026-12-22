@@ -545,6 +545,7 @@ fn options_sets(name: &str) -> Vec<Value> {
 
 #[test]
 fn import_matches_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     crate::support::shared_engine(import_matches_stock_run);
 }
 
@@ -618,6 +619,7 @@ fn import_matches_stock_run(engine: &mut NativeEngine) {
 
 #[test]
 fn export_matches_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     crate::support::shared_engine(export_matches_stock_run);
 }
 
@@ -697,6 +699,7 @@ fn export_matches_stock_run(engine: &mut NativeEngine) {
 
 #[test]
 fn poll_matches_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     crate::support::shared_engine(poll_matches_stock_run);
 }
 
@@ -771,6 +774,7 @@ fn poll_matches_stock_run(engine: &mut NativeEngine) {
 
 #[test]
 fn schema_matches_stock_rna() {
+    if crate::support::stock_blender().is_none() { return; }
     crate::support::shared_engine(schema_matches_stock_run);
 }
 
@@ -868,6 +872,7 @@ fn schema_matches_stock_run(engine: &mut NativeEngine) {
 
 #[test]
 fn round_trip_matches_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     crate::support::shared_engine(round_trip_matches_stock_run);
 }
 
@@ -984,6 +989,7 @@ fn perf_fixture() -> String {
 
 #[test]
 fn performance_against_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     // Stock's side is optimized C and CPython, so the comparison is meaningful only for an
     // optimized build of this crate: run `cargo test --release ...` for the benchmark, or set
     // BA_BVH_PERF=1 to force it in a debug build.

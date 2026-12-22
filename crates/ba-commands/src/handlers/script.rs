@@ -92,6 +92,9 @@ impl SessionCommands<'_> {
         if engine.diff(&before).authored_changed {
             self.state.dirty = true;
             self.state.producer_generation = self.state.producer_generation.wrapping_add(1);
+            if result.is_ok() {
+                let _ = self.state.inputs.imported(engine);
+            }
         }
         result
     }
@@ -197,6 +200,20 @@ impl CommandHost for SessionCommands<'_> {
 
     fn is_dirty(&self, engine: &NativeEngine) -> Option<bool> {
         Some(self.state.dirty || engine.diff(&self.clean).authored_changed)
+    }
+
+    fn media_imported(&mut self, engine: &NativeEngine, path: Option<&Path>) {
+        if let Some(p) = path {
+            self.state.inputs.loaded(p);
+        }
+        let _ = self.state.inputs.imported(engine);
+    }
+
+    fn media_reloaded(&mut self, engine: &NativeEngine, path: Option<&Path>) {
+        if let Some(p) = path {
+            self.state.inputs.loaded(p);
+        }
+        let _ = self.state.inputs.rebase(engine);
     }
 }
 
@@ -393,12 +410,17 @@ fn with_session<T>(
 /// script.run. The registry leaves the dirty flag to this handler: a program that only reads
 /// leaves it as it found it.
 pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let was_dirty = ctx.state.dirty;
+    let rollback_requested = params.get("rollback").and_then(Value::as_bool) == Some(true);
     let (result, wrote) = with_session(ctx, |session| {
         native_script_ops::handle_run(session, params)
     });
     match &result {
         Ok(value) => {
-            if wrote {
+            if rollback_requested {
+                ctx.state.dirty = was_dirty;
+                crate::set_dirty_override(Some(was_dirty));
+            } else if wrote {
                 ctx.state.dirty = true;
             }
             if wrote || value.get("changed").is_some() {

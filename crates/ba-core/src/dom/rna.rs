@@ -82,6 +82,8 @@ impl RnaRef {
                     "texts" => Kind::Text,
                     "fonts" => Kind::Font,
                     "volumes" => Kind::Volume,
+                    "hair_curves" => Kind::Curves,
+                    "shape_keys" => Kind::ShapeKey,
                     "libraries" => Kind::Library,
                     _ => return Err(ShimError::missing(key)),
                 };
@@ -90,6 +92,7 @@ impl RnaRef {
             Self::Context => match key {
                 "scene" => Ok(ptr(Some(engine.active_scene()?))),
                 "view_layer" => Ok(ptr(Some(engine.view_layer()?))),
+                "tool_settings" => Ok(ptr(engine.ptr(engine.active_scene()?, "tool_settings")?)),
                 "object" | "active_object" => Ok(ptr(engine.active_object())),
                 "selected_objects" => Ok(Ref(Self::Selected)),
                 "collection" => Ok(ptr(engine.ptr(engine.active_scene()?, "master_collection")?)),

@@ -60,11 +60,6 @@ pub(super) fn confined_source(path: &Path) -> Option<Result<PathBuf, CommandErro
     program_roots().map(|jail| source_in(&jail, path))
 }
 
-/// The file a command may replace under the running program's roots, or None outside one.
-pub(super) fn confined_destination(path: &Path) -> Option<Result<PathBuf, CommandError>> {
-    program_roots().map(|jail| destination_in(&jail, path))
-}
-
 /// Where the files a command replaces are kept for a rollback.
 pub(super) enum Journal<'a> {
     /// The session's journal, keeping at most this many bytes
@@ -160,8 +155,10 @@ impl FileHost for SessionFiles<'_> {
             Some(jail) => self.direct.destination(&destination_in(jail, path)?)?,
             None => self.direct.destination(path)?,
         };
-        // Writing a file with a second name in place would change that one too.
-        if crate::file_rollback::file_identity(&destination).is_some_and(|(_, _, names)| names > 1)
+        // Under a confined script root, a second hard-link name could lie outside the root.
+        if self.roots.is_some()
+            && crate::file_rollback::file_identity(&destination)
+                .is_some_and(|(_, _, names)| names > 1)
         {
             return Err(refused(format!(
                 "'{}' has more than one name (a hard link)",
@@ -173,6 +170,15 @@ impl FileHost for SessionFiles<'_> {
 
     fn publish(&mut self, outputs: Vec<Output>) -> Result<(), CommandError> {
         let position = self.journal.position();
+        let temp_batch = if outputs.len() > 1
+            && let Journal::Session(state, _) = &mut self.journal
+            && state.file_run.is_none()
+        {
+            state.file_run = Some(position);
+            true
+        } else {
+            false
+        };
         let mut tracked = Vec::new();
         let mut kept = Ok(());
         for output in &outputs {
@@ -193,6 +199,15 @@ impl FileHost for SessionFiles<'_> {
                 }
             }
             Err(_) => self.journal.abandon_since(position),
+        }
+        if temp_batch
+            && let Journal::Session(state, _) = &mut self.journal
+        {
+            state.file_run = None;
+            if result.is_ok() && state.latest_file_point().is_none() {
+                let store = state.file_store();
+                state.files.abandon_since(&store, position);
+            }
         }
         result
     }

@@ -162,6 +162,7 @@ fn assert_same(at: &str, ba: &Value, stock: &Value) {
 
 #[test]
 fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
+    if crate::support::stock_blender().is_none() { return; }
     if !crate::support::in_fresh_process() {
         return;
     }

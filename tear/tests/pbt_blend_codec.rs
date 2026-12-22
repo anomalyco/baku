@@ -33,9 +33,31 @@ fn run(case: &str, seed: u32) -> bool {
             })
             .expect("ba-blend properties executable")
     });
+    static BA: OnceLock<PathBuf> = OnceLock::new();
+    let ba = BA.get_or_init(|| {
+        if let Some(p) = std::env::var_os("BA_BLEND_ORACLE") {
+            return PathBuf::from(p);
+        }
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let suffix = std::env::consts::EXE_SUFFIX;
+        for sub in ["target/release", "target/debug"] {
+            let cand = root.join(sub).join(format!("ba{suffix}"));
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        let status = Command::new(env!("CARGO"))
+            .current_dir(&root)
+            .args(["build", "--locked", "-p", "ba-cli"])
+            .status()
+            .expect("build ba-cli for blend oracle");
+        assert!(status.success());
+        root.join("target/debug").join(format!("ba{suffix}"))
+    });
     let out = Command::new(exe)
         .args(["--exact", case, "--include-ignored"])
         .env("BLEND_CASE", seed.to_string())
+        .env("BA_BLEND_ORACLE", ba)
         .output()
         .expect("run codec property");
     if !out.status.success() {

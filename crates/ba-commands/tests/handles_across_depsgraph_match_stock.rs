@@ -239,6 +239,7 @@ fn run_ba() -> Value {
 
 #[test]
 fn handles_across_depsgraph_calls_match_stock_and_freed_evaluated_data_says_what_freed_it() {
+    if crate::support::stock_blender().is_none() { return; }
     if !crate::support::in_fresh_process() {
         return;
     }

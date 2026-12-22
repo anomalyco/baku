@@ -2,7 +2,8 @@
 //! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
 //! The child materializes one requested sample at a time under its private scratch.
 use super::policy::{self, ExportError};
-use super::{ASSET_OUTSIDE_ROOT, CACHE, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+
 use anyhow::{Context, Result, ensure};
 use ba_blend::scene::ObjectType;
 use ba_core::dom::{
@@ -539,11 +540,6 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
-        if let Some(first) = volumes.first() {
-            return Err(ExportError::reason(CACHE).with_detail(format!(
-                "external VDB volume '{first}' cannot be bound on farm workers yet"
-            )));
-        }
         let plan = super::linked::Plan::capture(engine, &volumes)?;
         if !inputs.is_empty() {
             let file = PathBuf::from(engine.file_path());
@@ -626,11 +622,6 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
-        if farm && let Some(first) = volumes.first() {
-            return Err(ExportError::reason(CACHE).with_detail(format!(
-                "external VDB volume '{first}' cannot be bound on farm workers yet"
-            )));
-        }
         let plan = if farm {
             let plan = super::linked::Plan::capture(engine, &volumes)?;
             warnings.extend_from_slice(plan.warnings());
@@ -822,11 +813,24 @@ impl Bundle {
                     let Some(span) = &sample.data else { continue };
                     let path = dir.join("sample.vdb");
                     fs::write(&path, &self.bytes[span.clone()])?;
+                    let vol = engine
+                        .find(Kind::Volume, &track.name)
+                        .or_else(|_| {
+                            let ob = engine.find(Kind::Object, &track.name)?;
+                            engine
+                                .ptr(ob, "data")?
+                                .ok_or_else(|| ba_core::dom::ShimError::missing("missing volume data"))
+                        })
+                        .map_err(anyhow::Error::msg)
+                        .context("missing VDB volume")?;
+                    engine
+                        .set_bool(vol, "is_sequence", false)
+                        .map_err(anyhow::Error::msg)?;
+                    engine
+                        .set_volume_filepath(vol, &path.to_string_lossy())
+                        .map_err(anyhow::Error::msg)?;
                     guard.temp_dirs.push(tmp);
-                    anyhow::bail!(
-                        "binding external VDB volume '{}' is not yet wired on the native engine",
-                        track.name
-                    );
+                    continue;
                 }
                 if sample.number == 0 && sample.data.is_none() && track.index.is_some() {
                     let ob = engine
@@ -1534,7 +1538,7 @@ fn bind_restores_checkpoint_when_later_track_fails() {
 }
 
 #[test]
-fn external_vdb_volume_uses_vo_code_and_refuses_with_cache_reason() {
+fn external_vdb_volume_uses_vo_code_and_preflights_vdb_track() {
     use ba_blend::{Blend, Block};
     let mut engine = NativeEngine::from_bytes(
         &ba_core::dom::ResetSpec {
@@ -1591,5 +1595,5 @@ fn external_vdb_volume_uses_vo_code_and_refuses_with_cache_reason() {
     assert_eq!(found[0].layer, Layer::Vdb);
     assert_eq!(found[0].name, "Smoke");
     let err = Bundle::preflight(&patched, &[1]).unwrap_err();
-    assert_eq!(err.reason, CACHE, "expected CACHE, got {err:?}");
+    assert_eq!(err.reason, MISSING_DATA, "expected MISSING_DATA, got {err:?}");
 }

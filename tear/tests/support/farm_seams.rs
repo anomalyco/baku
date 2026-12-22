@@ -301,6 +301,7 @@ pub struct Lane {
     pub worker: Participant,
     pub device: Device,
     receipts: PathBuf,
+    seen: std::cell::RefCell<std::collections::BTreeSet<i32>>,
 }
 
 impl Lane {
@@ -323,6 +324,7 @@ impl Lane {
             worker: peer(1, cohort),
             device,
             receipts,
+            seen: std::cell::RefCell::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -348,8 +350,45 @@ impl Lane {
             .unwrap()
     }
 
+    #[allow(dead_code)]
+    pub async fn drain_one_local(&self, run: &mut RunHandle) {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), run.next())
+                .await
+                .expect("stuck draining Home-reserved retry")
+                .unwrap()
+            {
+                Event::Render { attempt, unit } => {
+                    run.rendered(attempt, unit, png(1, unit.frame as u8), 1000)
+                        .await
+                        .unwrap();
+                }
+                Event::Verified { unit, .. } => {
+                    assert!(self.seen.borrow_mut().insert(unit.frame));
+                    break;
+                }
+                Event::Complete => panic!("run completed before remote claim"),
+            }
+        }
+    }
+
     pub fn claim(&self) -> (Envelope, Lease) {
         let offer = self.driver.offer(self.worker).unwrap().unwrap();
+        assert_eq!(self.driver.fetch(&offer).unwrap(), b"sealed scene");
+        let lease = self.driver.take(&offer).unwrap().unwrap();
+        assert_eq!(lease.units.len(), 1);
+        self.held(&offer, &lease);
+        (offer, lease)
+    }
+
+    #[allow(dead_code)]
+    pub fn claim_with(&self, rt: &tokio::runtime::Runtime, run: &mut RunHandle) -> (Envelope, Lease) {
+        let offer = loop {
+            if let Some(offer) = self.driver.offer(self.worker).unwrap() {
+                break offer;
+            }
+            rt.block_on(self.drain_one_local(run));
+        };
         assert_eq!(self.driver.fetch(&offer).unwrap(), b"sealed scene");
         let lease = self.driver.take(&offer).unwrap().unwrap();
         assert_eq!(lease.units.len(), 1);
@@ -405,7 +444,7 @@ impl Lane {
             .deliver(&offer, lease.attempt, remote, png(1, remote.frame as u8))
             .await
             .unwrap();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = self.seen.borrow().clone();
         for _ in 0..16 {
             match tokio::time::timeout(std::time::Duration::from_secs(10), run.next())
                 .await

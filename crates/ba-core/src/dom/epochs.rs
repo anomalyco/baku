@@ -13,7 +13,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Epochs {
     retired: HashSet<Id>,
-    readers: Vec<std::sync::Weak<Queue>>,
+    pub(super) readers: Vec<std::sync::Weak<Queue>>,
 }
 
 type Queue = Mutex<std::collections::VecDeque<crate::Subscription>>;

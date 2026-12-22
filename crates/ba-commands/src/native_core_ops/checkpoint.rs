@@ -123,6 +123,9 @@ fn save_into(
             scene_file.display()
         ));
     }
+    if engine.has_dirty_images() {
+        return Err("checkpoint: unsaved painted image cannot be parked".to_string());
+    }
     if let Some(why) = super::snapshot::undigestible(engine.document()) {
         return Err(format!("checkpoint: {why}"));
     }

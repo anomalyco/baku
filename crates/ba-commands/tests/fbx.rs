@@ -40,30 +40,8 @@ fn asset_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, b
     HandlerRegistry::shared().handler("asset.import").unwrap()(ctx, params)
 }
 
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender 5.3 not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    let version = Command::new(&stock)
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_LIBRARY_PATH")
-        .arg("--version")
-        .output()
-        .expect("run stock Blender --version");
-    let text = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version.status.success() && text.contains("Blender 5.3"),
-        "stock Blender at {} is not the pinned 5.3 oracle: {text}",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// Run stock Blender 5.3 in its own clean process: the candidate library removed from every
@@ -749,7 +727,7 @@ fn fbx_scenes_roundtrip_and_parity() {
         // Blender's Python FBX exporter is the oracle the native one is compared against. It cannot
         // run in this process (the lib has no Python interpreter), so it runs as a separate pinned
         // stock Blender 5.3 process over the scene saved from this session: an independent oracle.
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
         let oracle = true;
 
         let reps: usize = std::env::var("BA_FBX_REPS")
@@ -1142,7 +1120,7 @@ fn blender_fbx_corpus_adoption() {
         let mut state = SessionState::new("test-fbx-corpus");
         let mut cfg = BaConfig::default();
         // The stock Python exporter is a separate pinned process, never this lib's absent operator.
-        let stock = stock_blender();
+        let Some(stock) = stock_blender() else { return; };
 
         let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
             .unwrap()

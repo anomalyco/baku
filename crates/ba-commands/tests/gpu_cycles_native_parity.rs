@@ -12,14 +12,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn stock_blender() -> PathBuf {
-    let p = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(p.is_file(), "stock Blender not found at {}", p.display());
-    p
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 fn read_rgba(path: &Path) -> (u32, u32, Vec<u8>) {
@@ -45,7 +39,7 @@ fn gpu_cycles_render_and_bake_match_stock() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

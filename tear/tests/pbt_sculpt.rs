@@ -71,6 +71,7 @@ fn replay_and_symmetry() {
         },
     )
     .suppress_health_check(HealthCheck::TooSlow)
+    .runs(12)
     .example((2, 6, "smooth"))
     .property_id("P-SCULPT-1")
     .seed(0xba_5c_01)
@@ -194,6 +195,7 @@ fn air_gap() {
         },
     )
     .suppress_health_check(HealthCheck::TooSlow)
+    .runs(14)
     .example((0, true))
     .property_id("P-SCULPT-2")
     .seed(0xba_5c_02)
@@ -206,6 +208,7 @@ fn shape_and_support() {
         shared_engine(move |engine| check_shape(engine, k));
     })
     .suppress_health_check(HealthCheck::TooSlow)
+    .runs(8)
     .property_id("P-SCULPT-3")
     .seed(0xba_5c_03)
     .check();

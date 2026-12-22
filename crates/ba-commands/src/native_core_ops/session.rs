@@ -180,10 +180,18 @@ fn producer(
             format!("Cannot enumerate dependencies: {e}"),
         )
     })?;
-    let gpu = if ctx.engine.gpu_enabled() {
-        json!("gpu session, nothing rendered on a GPU yet")
-    } else {
-        json!("cpu session")
+    let gpu = match crate::render_executor::identity() {
+        Some(Some(v)) => {
+            if let Some(err) = v.get("error").and_then(Value::as_str) {
+                return Err(invalid_state(format!(
+                    "Cannot identify renderer for recipe: {err}"
+                )));
+            }
+            v
+        }
+        Some(None) => json!("gpu session, nothing rendered on a GPU yet"),
+        None if ctx.engine.gpu_enabled() => json!("gpu session, nothing rendered on a GPU yet"),
+        None => json!("cpu session"),
     };
     let context = json!([
         digest,

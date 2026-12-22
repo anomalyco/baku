@@ -191,6 +191,12 @@ pub trait CommandHost {
     fn is_dirty(&self, _engine: &NativeEngine) -> Option<bool> {
         None
     }
+
+    /// Stamp newly imported external media files at load time before later script writes.
+    fn media_imported(&mut self, _engine: &NativeEngine, _path: Option<&Path>) {}
+
+    /// Re-stamp reloaded external media (e.g. `Image.reload()`).
+    fn media_reloaded(&mut self, _engine: &NativeEngine, _path: Option<&Path>) {}
 }
 
 /// A session that serves no command: `D`, `C`, `bulk` and `fs` alone.

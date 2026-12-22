@@ -67,7 +67,7 @@ impl Session {
         }
     }
 
-    /// The real path of this session's private directory, as a program's root.
+    #[cfg(feature = "script")]
     fn root(&self) -> std::path::PathBuf {
         self.dir.path().canonicalize().expect("temp dir")
     }

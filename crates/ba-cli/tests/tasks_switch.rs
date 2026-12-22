@@ -162,7 +162,13 @@ const TOOLS: [&str; 4] = ["task", "put", "wait", "status"];
 #[test]
 fn switched_off_nothing_exists_and_nothing_is_written() {
     let on = Runtime::new("listed", None);
-    let on_tools = Mcp::start(&on).tools();
+    let mut on_mcp = Mcp::start(&on);
+    let on_tools = on_mcp.tools();
+    on_mcp.send(json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+        "params": {"name": "status", "arguments": {}}}));
+    let (on_status, _) = on_mcp.until(99);
+    assert!(on_status["error"].is_null(), "on by default: {on_status}");
+    drop(on_mcp);
     for (tag, how) in [("file", "config"), ("env", "env")] {
         let off = Runtime::new(tag, Some(how == "env"));
         let run = |args: &[&str]| {
@@ -231,9 +237,7 @@ fn switched_off_nothing_exists_and_nothing_is_written() {
         );
     }
     let names: Vec<&str> = on_tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    for tool in TOOLS {
-        assert!(names.contains(&tool), "on by default: {tool} in {names:?}");
-    }
+    assert_eq!(names, ["ba_run", "ba_call", "ba_guide", "ba_status"]);
 }
 
 #[test]

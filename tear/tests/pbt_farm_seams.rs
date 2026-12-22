@@ -251,13 +251,13 @@ fn p_farm_14_local_priority() {
             cx.collect(lane.device.backend());
             rt.block_on(probe::check(root.path(), lane.device)).unwrap();
             lane.join(&lane.invite());
-            let run = lane.start().unwrap();
+            let mut run = lane.start().unwrap();
             for _ in 0..rounds {
-                let (offer, lease) = lane.claim();
+                let (offer, lease) = lane.claim_with(&rt, &mut run);
                 lane.pressure(&offer, &lease);
                 lane.idle();
             }
-            let (offer, lease) = lane.claim();
+            let (offer, lease) = lane.claim_with(&rt, &mut run);
             rt.block_on(lane.finish(run, offer, lease));
         },
     )

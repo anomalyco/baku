@@ -2188,16 +2188,13 @@ fn run_gpu_fluid_bake(
     let volume = vdb_dir
         .as_deref()
         .filter(|_| layers.contains(&Layer::Vdb) && playback != Some(Playback::None));
-    // The scene engine has no Volume datablock to bind the track to, so a gas track is
-    // written as a cache only.
-    if volume.is_some() {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            "GPU fluid cannot publish the vdb layer as a Volume object on the native scene engine",
-        )
-        .with_hint("Pass playback: \"none\" to write the .vdb cache without a scene object, or leave vdb out of layers."));
-    }
-    let volume_object: Option<String> = None;
+    let volume_object: Option<String> = volume.map(|_| {
+        if has_mesh {
+            format!("{output_object}.gas")
+        } else {
+            output_object.clone()
+        }
+    });
     let playback = if !has_mesh {
         Playback::None
     } else if let Some(playback) = playback {
@@ -2520,7 +2517,7 @@ fn run_gpu_fluid_bake(
     let bake_uv_files = std::mem::take(&mut map_batch.bake_uv_files);
     let (published, publish_start) = map_batch.publish(ctx, overwrite, |ctx| {
         let publish_start = Instant::now();
-        let published = match playback {
+        let mut published = match playback {
             Playback::Keyed => playback::keyed(
                 ctx,
                 mesh_dir.expect("keyed bake stages its frames"),
@@ -2533,6 +2530,42 @@ fn run_gpu_fluid_bake(
             }
             _ => vec![],
         };
+        if let (Some(vol_name), Some(vdb_out)) = (&volume_object, vdb_dir.as_deref()) {
+            let first_vdb = vdb_out.join(format!("frame_{first_frame:04}.vdb"));
+            let vol_err = |e: ba_core::dom::ShimError| {
+                CommandError::new(ErrorCode::BlenderError, e.message)
+            };
+            if let Ok(old_ob) = ctx.engine.find(ba_core::dom::Kind::Object, vol_name) {
+                let _ = ctx.engine.remove_object_unlinking(old_ob);
+            }
+            if let Ok(old_vol) = ctx.engine.find(ba_core::dom::Kind::Volume, vol_name) {
+                let _ = ctx.engine.remove(old_vol);
+            }
+            let vol_h = ctx
+                .engine
+                .create(ba_core::dom::Kind::Volume, vol_name)
+                .map_err(vol_err)?;
+            ctx.engine
+                .set_volume_filepath(vol_h, &first_vdb.to_string_lossy())
+                .map_err(vol_err)?;
+            ctx.engine
+                .set_bool(vol_h, "is_sequence", frame_count > 1)
+                .map_err(vol_err)?;
+            ctx.engine
+                .set_i32(vol_h, "frame_start", first_frame as i32)
+                .map_err(vol_err)?;
+            ctx.engine
+                .set_i32(vol_h, "frame_duration", frame_count as i32)
+                .map_err(vol_err)?;
+            ctx.engine
+                .set_i32(vol_h, "frame_offset", first_frame as i32 - 1)
+                .map_err(vol_err)?;
+            let _ob_h = ctx
+                .engine
+                .create_object(vol_name, Some(vol_h))
+                .map_err(vol_err)?;
+            published.push(vol_name.clone());
+        }
         Ok((published, publish_start))
     })?;
     staging_dirs.commit();
@@ -5167,14 +5200,6 @@ mod tests {
         for (params, needle) in [
             (json!({"scenario": "rain", "frames": 2}), "GPU rain"),
             (json!({"rain": {}, "frames": 2}), "GPU rain"),
-            (
-                json!({"mode": "gas", "preset": "smoke", "vdb_dir": "vdb", "frames": 2}),
-                "vdb layer as a Volume object",
-            ),
-            (
-                json!({"scenario": "fireball", "sequence_dir": "fire", "frames": 2}),
-                "vdb layer as a Volume object",
-            ),
         ] {
             let error = session.run("fluid.solve", params.clone()).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidState, "{params}: {error:?}");

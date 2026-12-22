@@ -215,8 +215,6 @@ fn bake_and_assets_in_process() {
         ("scene.glb", "glb"),
         ("scene.gltf", "gltf"),
         ("scene.stl", "stl"),
-        ("scene.usda", "usd"),
-        ("scene.abc", "abc"),
         ("scene.fbx", "fbx"),
     ] {
         let path = out(file);

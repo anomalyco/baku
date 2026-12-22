@@ -18,18 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The dump both sides produce. Kept parallel in the two languages.
@@ -603,7 +593,7 @@ arm.bones.active = arm.bones['Bone'];
 
 #[test]
 fn batch_four_operators_match_stock_blender() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1330,7 +1320,7 @@ bpy.ops.object.delete_fix_to_camera_keys({});
 /// Every Batch 4 operator is native and its metadata is exactly live stock RNA.
 #[test]
 fn batch_four_metadata_matches_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_meta_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1555,7 +1545,7 @@ print('META_JSON ' + json.dumps(out, sort_keys=True))
 /// that satisfies them and on a bare one.
 #[test]
 fn batch_four_polls_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_poll_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1744,7 +1734,7 @@ return result;
 /// pose.selection_set_select must act on them. Baku writes the file through session.save.
 #[test]
 fn saved_selection_sets_reopen_in_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_selsets_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1885,7 +1875,7 @@ return [rig.selection_sets.length, rig.active_selection_set];"#,
 /// hand an infinity to mathutils).
 #[test]
 fn malformed_matrices_cancel_like_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b4_matrix_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

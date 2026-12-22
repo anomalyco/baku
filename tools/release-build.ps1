@@ -246,11 +246,9 @@ function Get-CyclesFindings([string] $Dir, [System.Collections.Generic.List[stri
     $kernels = [IO.Path]::Combine($Dir, 'lib')
     $hasKernelsDir = Test-Path -LiteralPath $kernels -PathType Container
     foreach ($pattern in @('kernel_sm_*.cubin.zst', 'kernel_compute_*.ptx.zst', 'kernel_optix*.ptx.zst')) {
-        $found = if ($hasKernelsDir) {
-            @(Get-ChildItem -LiteralPath $kernels -Filter $pattern -File -ErrorAction SilentlyContinue)
-        } else {
-            @()
-        }
+        $found = @(if ($hasKernelsDir) {
+                Get-ChildItem -LiteralPath $kernels -Filter $pattern -File -ErrorAction SilentlyContinue
+            })
         if ($found.Count -eq 0) {
             $Findings.Add("no Cycles kernels $pattern in lib\cycles\lib")
         }
@@ -347,7 +345,10 @@ function Test-Package([string] $Package, [string] $Version) {
     $cycles = [IO.Path]::Combine($Package, 'lib', 'cycles')
     $worker = [IO.Path]::Combine($cycles, 'ba-cycles-worker.exe')
     Get-CyclesFindings $cycles $bad
-    $kernelCount = @(Get-ChildItem -LiteralPath ([IO.Path]::Combine($cycles, 'lib')) -Filter 'kernel_*' -File -ErrorAction SilentlyContinue).Count
+    $cyclesLib = [IO.Path]::Combine($cycles, 'lib')
+    $kernelCount = @(if (Test-Path -LiteralPath $cyclesLib -PathType Container) {
+            Get-ChildItem -LiteralPath $cyclesLib -Filter 'kernel_*' -File -ErrorAction SilentlyContinue
+        }).Count
 
     # The Python-free gate: every PE file in the package and the whole tree.
     $peChecked = Get-BinaryFindings $Package $bad

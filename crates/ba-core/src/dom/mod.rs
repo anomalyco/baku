@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod actions;
 pub use actions::BoundAction;
+mod authoring;
 mod animation;
 mod bulk;
 pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
@@ -81,6 +82,8 @@ struct Document {
     generation: u64,
     lifetimes: Arc<HashMap<Key, u64>>,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
+    dirty_images: Arc<HashSet<u64>>,
+    ephemeral_packed: Arc<HashSet<u64>>,
 }
 
 fn keys<'a>(file: &'a Blend<'_>) -> impl Iterator<Item = Key> + 'a {
@@ -181,6 +184,12 @@ impl Document {
             generation: previous.map_or(fresh, |d| d.generation),
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(std::sync::OnceLock::new()),
+            dirty_images: previous
+                .map(|d| Arc::clone(&d.dirty_images))
+                .unwrap_or_default(),
+            ephemeral_packed: previous
+                .map(|d| Arc::clone(&d.ephemeral_packed))
+                .unwrap_or_default(),
         };
         doc.apply_stacks()?;
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
@@ -347,6 +356,14 @@ impl NativeEngine {
         }
     }
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        if self.renderer.is_none() && self.epochs.readers.iter().all(|r| r.strong_count() == 0) {
+            self.store = SceneStore::new((*checkpoint.snapshot).clone());
+            self.doc = checkpoint.document.clone();
+            self.delivered = None;
+            self.render_object_set = None;
+            self.epochs = epochs::Epochs::default();
+            return Ok(());
+        }
         self.publish(checkpoint.document.clone(), (*checkpoint.snapshot).clone())
     }
     /// Keep intermediate states private, even from live render subscribers.

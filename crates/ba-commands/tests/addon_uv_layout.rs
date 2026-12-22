@@ -853,6 +853,7 @@ fn compare_png(name: &str, exact: bool, native: &Image, stock: &Image) {
 
 #[test]
 fn svg_eps_png_parity() {
+    if crate::support::stock_blender().is_none() { return; }
     with_engine(parity);
 }
 
@@ -953,6 +954,7 @@ fn parity(engine: &mut NativeEngine) {
 /// table must report the same properties, defaults, ranges, enum items and flags.
 #[test]
 fn schema_exposes_the_operator() {
+    if crate::support::stock_blender().is_none() { return; }
     with_engine(schema);
 }
 
@@ -1373,6 +1375,7 @@ return data[0].uv.toArray();"#}),
 }
 #[test]
 fn perf_against_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     with_engine(perf);
 }
 

@@ -312,7 +312,20 @@ fn publish_all(outputs: Vec<Output>, created: &mut Vec<PathBuf>) -> Result<(), C
             } else {
                 None
             };
-            ba_protocol::platform::replace_file(&file, &path)?;
+            #[cfg(unix)]
+            let hard_linked = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+            };
+            #[cfg(not(unix))]
+            let hard_linked = false;
+            if hard_linked {
+                let bytes = std::fs::read(&file)?;
+                std::fs::write(&path, bytes)?;
+                let _ = std::fs::remove_file(&file);
+            } else {
+                ba_protocol::platform::replace_file(&file, &path)?;
+            }
             Ok(previous)
         })();
         match step {

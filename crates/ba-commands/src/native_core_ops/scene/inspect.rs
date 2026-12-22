@@ -986,18 +986,29 @@ mod tests {
     }
 
     #[test]
-    fn bones_on_an_armature_are_refused_by_name() {
+    fn bones_on_an_armature_are_evaluated_in_world_space() {
         let mut h = Harness::factory();
         let armature = h.engine.create(Kind::Armature, "Rig").expect("armature");
         h.engine
+            .create_bone(armature, "Root", [0.0, 0.0, 0.0], [0.0, 0.0, 2.0], None)
+            .expect("bone");
+        let rig = h
+            .engine
             .create_object("Rig", Some(armature))
             .expect("object");
-        let err = h.err("scene.object_inspect", json!({"bones": true}));
-        assert_eq!(err.code, ErrorCode::InvalidState);
-        assert!(err.message.contains("'bones'"), "{}", err.message);
-        // Without bones the rig is a row like any other.
-        let rows = h.ok("scene.object_inspect", json!({"objects": ["Rig"]}));
-        assert_eq!(rows["frames"][0]["objects"][0]["type"], "ARMATURE");
+        let _ = h.engine.ensure_object_pose(rig).expect("pose");
+        let rows = h.ok(
+            "scene.object_inspect",
+            json!({"objects": ["Rig"], "bones": true}),
+        );
+        let obj = &rows["frames"][0]["objects"][0];
+        assert_eq!(obj["type"], "ARMATURE");
+        assert_eq!(obj["bones"][0]["name"], "Root");
+        assert_eq!(obj["bones"][0]["head"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(obj["bones"][0]["tail"], json!([0.0, 0.0, 2.0]));
+        // Without bones the rig omits the bones array.
+        let plain = h.ok("scene.object_inspect", json!({"objects": ["Rig"]}));
+        assert!(plain["frames"][0]["objects"][0].get("bones").is_none());
     }
 
     #[test]

@@ -102,6 +102,7 @@ fn assert_same(at: &str, ba: &Value, stock: &Value) {
 
 #[test]
 fn matrix_normalize_matches_stock() {
+    if crate::support::stock_blender().is_none() { return; }
     if !crate::support::in_fresh_process() {
         return;
     }

@@ -19,18 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The dump both sides produce. Kept parallel in the two languages.
@@ -548,7 +538,7 @@ fn parity(
 
 #[test]
 fn batch_one_operators_match_stock_blender() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b1_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -767,7 +757,7 @@ const SELECT_READ: &str = r#"const read = () => ({
 /// stock's bmesh state changed: FINISHED exactly when it did.
 #[test]
 fn mesh_select_pair_matches_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b1_select_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -980,7 +970,7 @@ return {{status: status, state: read()}};"#
 /// byte, leave the valid strings alone, and report zero changes on a second pass.
 #[test]
 fn blend_strings_utf8_validate_repairs_real_bytes() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b1_utf8_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1117,7 +1107,7 @@ return out;"#;
 /// and poll() answers as stock's does on the same scene.
 #[test]
 fn batch_one_contracts_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b1_contracts_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

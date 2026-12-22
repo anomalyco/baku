@@ -2279,7 +2279,7 @@ fn a_rollback_says_what_it_did_not_undo() {
 fn records_describe_themselves() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'CompositorNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'TextureNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
         json!(["SUBSURF", "location", 6, true, "RNA_VALUE", ["Light"], "RNA_ERROR", "RNA_VALUE", 0])
     );
     assert_eq!(
@@ -2548,8 +2548,7 @@ fn script_operators_do_what_blender_s_do() {
         out,
         json!({
             "to_deltas": [["FINISHED"], [0, 0, 0], [1, 2, 3], [0.1, 0.2, 0.3], [1, 1, 1], [2, 2, 2]],
-            // Not served yet, and said so: the curves are reached through the action's slot.
-            "anim_to_deltas": "RNA_ERROR",
+            "anim_to_deltas": ["FINISHED"],
             "swap": [["FINISHED"], 1080, 1920],
             "select_camera": [["FINISHED"], ["Camera"], "Camera"],
             "pattern": [["FINISHED"], ["Light"], ["FINISHED"], ["Camera", "Cube", "Light"]],

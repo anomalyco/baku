@@ -762,17 +762,64 @@ fn finite3(values: [f32; 3], what: &str) -> Result<()> {
 
 fn legacy_node_type(idname: &str) -> i16 {
     match idname {
+        "ShaderNodeRGB" => 101,
+        "ShaderNodeValue" => 102,
+        "ShaderNodeMixRGB" => 103,
         "ShaderNodeValToRGB" => 104,
+        "ShaderNodeMath" => 115,
+        "ShaderNodeVectorMath" => 116,
+        "ShaderNodeGamma" => 120,
+        "ShaderNodeHueSaturation" => 121,
+        "ShaderNodeInvert" => 122,
         "ShaderNodeOutputMaterial" => 124,
         "ShaderNodeOutputWorld" => 125,
+        "ShaderNodeMixShader" => 126,
+        "ShaderNodeAddShader" => 127,
+        "ShaderNodeBsdfDiffuse" => 128,
+        "ShaderNodeAttribute" => 129,
         "ShaderNodeBackground" => 130,
+        "ShaderNodeBsdfGlossy" => 131,
         "ShaderNodeBsdfGlass" => 132,
         "ShaderNodeEmission" => 133,
+        "ShaderNodeBsdfTransparent" => 138,
+        "ShaderNodeAmbientOcclusion" => 140,
         "ShaderNodeTexImage" => 143,
+        "ShaderNodeTexEnvironment" => 144,
+        "ShaderNodeTexSky" => 145,
+        "ShaderNodeTexGradient" => 146,
+        "ShaderNodeTexVoronoi" => 147,
+        "ShaderNodeTexWave" => 149,
         "ShaderNodeTexNoise" => 150,
+        "ShaderNodeTexChecker" => 152,
         "ShaderNodeTexCoord" => 155,
+        "ShaderNodeMapping" => 165,
+        "ShaderNodeNormalMap" => 166,
         "ShaderNodeBump" => 170,
+        "ShaderNodeBrightContrast" => 171,
+        "ShaderNodeLightPath" => 172,
+        "ShaderNodeFresnel" => 173,
+        "ShaderNodeLayerWeight" => 174,
+        "ShaderNodeObjectInfo" => 175,
+        "ShaderNodeVolumeScatter" => 181,
+        "ShaderNodeVolumeAbsorption" => 182,
+        "ShaderNodeUVMap" => 187,
         "ShaderNodeBsdfPrincipled" => 193,
+        "ShaderNodeVolumePrincipled" => 197,
+        "ShaderNodeDisplacement" => 198,
+        "ShaderNodeVectorDisplacement" => 199,
+        "ShaderNodeVertexColor" => 706,
+        "ShaderNodeMix" => 712,
+        "CompositorNodeViewer" => 201,
+        "CompositorNodeRGB" => 202,
+        "CompositorNodeValue" => 203,
+        "CompositorNodeMixRGB" => 204,
+        "CompositorNodeAlphaOver" => 214,
+        "CompositorNodeBlur" => 218,
+        "CompositorNodeRLayers" => 221,
+        "CompositorNodeComposite" => 222,
+        "CompositorNodeGlare" => 301,
+        "CompositorNodeDenoise" => 332,
+        "CompositorNodeExposure" => 335,
         _ => 0,
     }
 }
@@ -951,18 +998,44 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
             floats_if(e, key, ty, "length", &[1.0_f32])?;
             floats_if(e, key, ty, "merge_dist", &[0.01_f32])?;
         }
+
         24 => {
             e.floats(key, "value", &[0.1_f32])?;
             e.int(key, "res", 1)?;
             int_if(e, key, ty, "mat", -1)?;
             int_if(e, key, ty, "affect_type", 1)?;
+            int_if(e, key, ty, "lim_flags", 8)?;
             floats_if(e, key, ty, "profile", &[0.5_f32])?;
             floats_if(e, key, ty, "bevel_angle", &[std::f32::consts::FRAC_PI_6])?;
+        }
+        28 => {
+            int_if(e, key, ty, "mode", 1)?;
+            floats_if(e, key, ty, "factor", &[std::f32::consts::FRAC_PI_4])?;
+            floats_if(e, key, ty, "limit", &[0.0_f32, 1.0])?;
         }
         33 => {
             floats_if(e, key, ty, "offset", &[0.01_f32])?;
             floats_if(e, key, ty, "offset_fac", &[-1.0_f32])?;
             int_if(e, key, ty, "flag", 1)?;
+        }
+        39 => {
+            int_if(e, key, ty, "resolution", 7)?;
+            int_if(e, key, ty, "viewport_resolution", 7)?;
+            int_if(e, key, ty, "spatial_size", 50)?;
+            floats_if(e, key, ty, "wind_velocity", &[30.0_f32])?;
+            floats_if(e, key, ty, "damp", &[0.5_f32])?;
+            floats_if(e, key, ty, "smallest_wave", &[0.01_f32])?;
+            floats_if(e, key, ty, "depth", &[200.0_f32])?;
+            floats_if(e, key, ty, "wave_scale", &[1.0_f32])?;
+            floats_if(e, key, ty, "chop_amount", &[1.0_f32])?;
+            floats_if(e, key, ty, "time", &[1.0_f32])?;
+            floats_if(e, key, ty, "fetch_jonswap", &[120.0_f32])?;
+            int_if(e, key, ty, "bakestart", 1)?;
+            int_if(e, key, ty, "bakeend", 250)?;
+            int_if(e, key, ty, "repeat_x", 1)?;
+            int_if(e, key, ty, "repeat_y", 1)?;
+            floats_if(e, key, ty, "size", &[1.0_f32])?;
+            floats_if(e, key, ty, "foam_fade", &[0.98_f32])?;
         }
         _ => {}
     }
@@ -994,6 +1067,19 @@ fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<
             e.int(key, "flag", 7)?;
             if kind_id == 10 {
                 floats_if(e, key, ty, "power", &[1.0_f32])?;
+            }
+        }
+        19 => {
+            if e.value(key)?.field("map").is_some() {
+                let dst = e.field(key, "map")?;
+                if dst.len() >= 3 {
+                    dst[0] = 0;
+                    dst[1] = 1;
+                    dst[2] = 2;
+                }
+            }
+            for f in ["from_min_scale", "from_max_scale", "to_min_scale", "to_max_scale"] {
+                floats_if(e, key, ty, f, &[1.0, 1.0, 1.0])?;
             }
         }
         21 => {
@@ -1382,11 +1468,76 @@ impl NativeEngine {
         })
     }
 
+    /// Ensure an Object has an allocated `SoftBody` (`Object.soft`) with Blender defaults.
+    pub fn ensure_object_softbody(&mut self, object: Handle) -> Result<Handle> {
+        if self.value(object)?.ty() != "Object" {
+            return Err(ShimError::invalid("expected an Object"));
+        }
+        self.writable(object)?;
+        if let Some(existing) = self.ptr(object, "soft_body")? {
+            return Ok(existing);
+        }
+        let ob_key = object.key;
+        let owner_old = ob_key.owner;
+        let sb_key = self.edit(move |e| {
+            let sb = e.add(owner_old, "SoftBody", 1)?;
+            floats_if(e, sb, "SoftBody", "nodemass", &[1.0])?;
+            floats_if(e, sb, "SoftBody", "grav", &[9.8])?;
+            floats_if(e, sb, "SoftBody", "mediafrict", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "rklimit", &[0.1])?;
+            floats_if(e, sb, "SoftBody", "physics_speed", &[1.0])?;
+            floats_if(e, sb, "SoftBody", "goalspring", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "goalfrict", &[0.0])?;
+            floats_if(e, sb, "SoftBody", "mingoal", &[0.0])?;
+            floats_if(e, sb, "SoftBody", "maxgoal", &[1.0])?;
+            floats_if(e, sb, "SoftBody", "defgoal", &[0.7])?;
+            int_if(e, sb, "SoftBody", "fuzzyness", 1)?;
+            floats_if(e, sb, "SoftBody", "inspring", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "infrict", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "inpush", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "shearstiff", &[1.0])?;
+            int_if(e, sb, "SoftBody", "solverflags", 2)?;
+            floats_if(e, sb, "SoftBody", "colball", &[0.49])?;
+            floats_if(e, sb, "SoftBody", "balldamp", &[0.5])?;
+            floats_if(e, sb, "SoftBody", "ballstiff", &[1.0])?;
+            int_if(e, sb, "SoftBody", "sbc_mode", 1)?;
+            int_if(e, sb, "SoftBody", "minloops", 10)?;
+            int_if(e, sb, "SoftBody", "maxloops", 300)?;
+            int_if(e, sb, "SoftBody", "choke", 3)?;
+            int_if(e, sb, "SoftBody", "last_frame", 1)?;
+            if e.file.dna().find("PointCache").is_some() {
+                let pt = e.add(owner_old, "PointCache", 1)?;
+                int_if(e, pt, "PointCache", "step", 1)?;
+                int_if(e, pt, "PointCache", "simframe", 1)?;
+                int_if(e, pt, "PointCache", "startframe", 1)?;
+                int_if(e, pt, "PointCache", "endframe", 250)?;
+                int_if(e, pt, "PointCache", "index", -1)?;
+                ptr_if(e, sb, "SoftBody", "pointcache", pt.old)?;
+                if e.file.dna().find("SoftBody_Shared").is_some() {
+                    let sh = e.add(owner_old, "SoftBody_Shared", 1)?;
+                    ptr_if(e, sh, "SoftBody_Shared", "pointcache", pt.old)?;
+                    e.push(sh, "ptcaches", pt)?;
+                    ptr_if(e, sb, "SoftBody", "shared", sh.old)?;
+                }
+            }
+            if e.file.dna().find("EffectorWeights").is_some() {
+                let ew = e.add(owner_old, "EffectorWeights", 1)?;
+                floats_if(e, ew, "EffectorWeights", "weight", &[1.0; 14])?;
+                floats_if(e, ew, "EffectorWeights", "global_gravity", &[1.0])?;
+                ptr_if(e, sb, "SoftBody", "effector_weights", ew.old)?;
+            }
+            e.ptr(ob_key, "soft", sb.old)?;
+            int_if(e, ob_key, "Object", "softflag", 6)?;
+            Ok(sb)
+        })?;
+        self.handle(sb_key)
+    }
+
     /// Return the embedded shader node tree of a Material or World, if present.
     pub fn node_tree(&self, owner: Handle) -> Result<Option<Handle>> {
         let ty = self.value(owner)?.ty();
-        if !matches!(ty, "Material" | "World") {
-            return Err(ShimError::invalid("expected a Material or World"));
+        if !matches!(ty, "Material" | "World" | "Scene") {
+            return Err(ShimError::invalid("expected a Material, World or Scene"));
         }
         self.ptr(owner, "nodetree")
     }
@@ -1396,9 +1547,10 @@ impl NativeEngine {
     pub fn create_node_tree(&mut self, owner: Handle, name: &str) -> Result<Handle> {
         text_arg(name, 255, "node tree name")?;
         let owner_ty = self.value(owner)?.ty();
-        if !matches!(owner_ty, "Material" | "World") {
-            return Err(ShimError::invalid("expected a Material or World"));
+        if !matches!(owner_ty, "Material" | "World" | "Scene") {
+            return Err(ShimError::invalid("expected a Material, World or Scene"));
         }
+        let is_scene = owner_ty == "Scene";
         self.writable(owner)?;
         if self.value(owner)?.ptr("nodetree") != 0 {
             return Err(ShimError::value("owner already has a node tree"));
@@ -1407,12 +1559,17 @@ impl NativeEngine {
         let owner_key = owner.key;
         let owner_old = owner.key.old;
         let full_name = format!("NT{name}");
+        let (tree_idname, tree_type) = if is_scene {
+            ("CompositorNodeTree", 1)
+        } else {
+            ("ShaderNodeTree", 0)
+        };
         let key = self.edit(move |e| {
             let tree = e.add(id_owner, "bNodeTree", 1)?;
             e.string(tree, "id.name", &full_name)?;
             e.int(tree, "id.us", 1)?;
-            e.string(tree, "idname", "ShaderNodeTree")?;
-            e.int(tree, "type", 0)?;
+            e.string(tree, "idname", tree_idname)?;
+            e.int(tree, "type", tree_type)?;
             int_if(e, tree, "bNodeTree", "next_node_identifier_seed", 1)?;
             int_if(e, tree, "bNodeTree", "default_group_node_width", 140)?;
             ptr_if(e, tree, "bNodeTree", "owner_id", owner_old)?;
@@ -1431,10 +1588,11 @@ impl NativeEngine {
         self.create_node_tree(owner, name)
     }
 
-    /// Create a top-level `bNodeTree` node group (`"ShaderNodeTree"` or `"GeometryNodeTree"`).
+    /// Create a top-level `bNodeTree` node group (`"ShaderNodeTree"`, `"CompositorNodeTree"`, or `"GeometryNodeTree"`).
     pub fn create_node_group(&mut self, name: &str, tree_idname: &str) -> Result<Handle> {
         let tree_type = match tree_idname {
             "ShaderNodeTree" => 0,
+            "CompositorNodeTree" => 1,
             "GeometryNodeTree" => 3,
             _ => {
                 return Err(ShimError::unsupported(format!(

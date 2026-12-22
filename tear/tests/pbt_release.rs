@@ -84,8 +84,11 @@ fn tag_failure() {
 }
 
 #[test]
-fn signed_cache() {
-    let out = bash().arg("tools/test-lib-cache.sh").output().unwrap();
+fn verify_gates() {
+    let out = bash()
+        .args(["tools/release-build.sh", "--verify-gates"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
 }
 

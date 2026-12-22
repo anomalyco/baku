@@ -10,9 +10,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_IMAGE_SIDE: u32 = 16_384;
-const MAX_IMAGE_PIXELS: u64 = 16_777_216;
-const MAX_IMAGE_ALLOC: u64 = 512 << 20;
+const MAX_IMAGE_SIDE: u32 = 32_768;
+const MAX_IMAGE_PIXELS: u64 = 268_435_456;
+const MAX_IMAGE_ALLOC: u64 = 2 << 30;
 const MAX_TEXT_LINES: usize = 1_000_000;
 
 /// Decoded RGBA pixels in Blender order: four f32 channels per pixel, bottom
@@ -112,6 +112,11 @@ pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
             | image::ImageFormat::Jpeg
             | image::ImageFormat::WebP
             | image::ImageFormat::OpenExr
+            | image::ImageFormat::Pnm
+            | image::ImageFormat::Tiff
+            | image::ImageFormat::Hdr
+            | image::ImageFormat::Bmp
+            | image::ImageFormat::Tga
     ) {
         return Err(ShimError::unsupported(format!(
             "unsupported image format {format:?}"
@@ -825,6 +830,24 @@ impl NativeEngine {
             .0;
         let path = value.string(path_field).to_owned();
         self.writable(image)?;
+        let key = image.key;
+        let bytes = bytes.to_vec();
+        self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))
+    }
+
+    pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
+        let value = self.value(image)?;
+        if value.ty() != "Image" {
+            return Err(ShimError::invalid(format!(
+                "'{}' is {}, not Image",
+                value.id_name(),
+                value.ty()
+            )));
+        }
+        let path_field = field_info(self.document(), "Image", &["filepath", "name"])
+            .ok_or_else(|| ShimError::unsupported("Image has no filepath field"))?
+            .0;
+        let path = value.string(path_field).to_owned();
         let key = image.key;
         let bytes = bytes.to_vec();
         self.edit(move |e| set_image_packed_bytes_in(e, key, &bytes, &path))

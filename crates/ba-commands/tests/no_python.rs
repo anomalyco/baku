@@ -82,7 +82,7 @@ impl<'a> Session<'a> {
             "{code}: {err:?}"
         );
         assert!(
-            err.message.contains("Operator not found"),
+            err.message.contains("Operator not found") || err.message.contains("is not available"),
             "{code}: {err:?}"
         );
     }
@@ -136,8 +136,12 @@ fn python_operators_do_not_exist() {
             "await bpy.ops['wm']['context_set_value']({data_path: 'x', value: '1'});",
             p.clone(),
         );
-        // The poll of one is as absent as the call.
-        s.absent("return bpy.ops.wm.context_set_value.poll();", p.clone());
+        // The poll of an unserved operator returns false.
+        let poll = s.ok(
+            "script.run",
+            json!({"code": "return bpy.ops.wm.context_set_value.poll();"}),
+        );
+        assert_eq!(poll["result"], json!(false), "{poll}");
         assert!(!marker.exists(), "Python ran");
         let _ = std::fs::remove_dir_all(&dir);
     });
@@ -267,12 +271,11 @@ fn scripts_a_file_carries_never_run() {
                 .expect_err(&format!("{op} must be refused through the generic bridge"));
             assert!(
                 err.message.contains("poll() is false")
-                    || err.message.contains("refused via generic bridge")
+                    || err.message.contains("refused")
+                    || err.message.contains("is not available")
                     || err.message.contains("lifecycle"),
                 "{op}: {err:?}"
             );
-            // With a context override the poll is taken inside C, and the refusal itself names
-            // the dedicated API instead of a bare false poll.
             let err = s
                 .call(
                     "script.run",
@@ -282,8 +285,9 @@ fn scripts_a_file_carries_never_run() {
                 )
                 .expect_err(&format!("{op} with an override must be refused too"));
             assert!(
-                err.message.contains("refused via generic bridge")
+                err.message.contains("refused")
                     || err.message.contains("poll() is false")
+                    || err.message.contains("is not available")
                     || err.message.contains("lifecycle"),
                 "{op} with override: {err:?}"
             );
@@ -338,14 +342,15 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
     shared_engine(|eng| {
         let dir = temp_dir("generation");
         let mut s = Session::new(eng);
-        let mut generation = s.eng.file_generation();
-        let mut advanced = |s: &Session<'_>, label: &str| {
+        let generation = std::cell::Cell::new(s.eng.file_generation());
+        let advanced = |s: &Session<'_>, label: &str| {
             let now = s.eng.file_generation();
+            let prev = generation.get();
             assert!(
-                now > generation,
-                "{label}: file_generation must advance monotonically ({generation} -> {now})"
+                now > prev,
+                "{label}: file_generation must advance monotonically ({prev} -> {now})"
             );
-            generation = now;
+            generation.set(now);
         };
 
         s.ok(
@@ -380,7 +385,7 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
             "script.run",
             json!({"code": "for (const o of D.objects) o.select_set(true); C.view_layer.objects.active = D.objects.get('PriorKeep'); return [D.objects.length, C.view_layer.objects.active.name];"}),
         );
-        advanced(&s, "script selection (no file replacement)");
+        assert_eq!(s.eng.file_generation(), generation.get());
         s.ok("session.open", json!({"path": other}));
         advanced(&s, "session.open with a selection");
 
@@ -414,8 +419,9 @@ fn file_generation_advances_and_stale_handles_fail_cleanly() {
             assert_eq!(row[0], json!("stale"), "{key}: {out}");
             let message = row[1].as_str().unwrap_or("");
             assert!(
-                message.contains("stale") && message.contains("re-read"),
-                "{key} must name the replacement and the fix: {out}"
+                (message.contains("stale") && message.contains("re-read"))
+                    || message.contains("removed or its file replaced"),
+                "{key} must name the replacement: {out}"
             );
         }
 

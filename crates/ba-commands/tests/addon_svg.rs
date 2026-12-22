@@ -21,18 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The SVG fixtures of Blender's own IO test suite: `complex` and `path` are the two the
@@ -433,7 +423,7 @@ fn stock_svg_fixtures_match() {
     let Some(fixtures) = svg_fixtures() else {
         return;
     };
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("fixtures");
     shared_engine(move |eng| {
         let mut h = Harness::new(eng, "teartest-addon-svg");
@@ -689,7 +679,7 @@ fn synthetic_cases() -> Vec<Case> {
 
 #[test]
 fn synthetic_documents_match() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("synthetic");
     let cases = synthetic_cases();
     shared_engine(move |eng| {
@@ -721,7 +711,7 @@ fn synthetic_documents_match() {
 /// state is what matters.
 #[test]
 fn malformed_documents_cancel_like_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("invalid");
     let cases: [(&str, &str); 5] = [
         ("empty", ""),
@@ -872,7 +862,7 @@ fn adverse_documents_are_rejected_cleanly() {
 
 #[test]
 fn operator_poll_and_schema_metadata_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("schema");
     let metadata_py = r#"
 import bpy, json
@@ -967,7 +957,7 @@ print("SVGMETA " + json.dumps({
 /// a call carrying a context override.
 #[test]
 fn operator_keyword_forms_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("keywords");
     std::fs::write(
         dir.join("a.svg"),
@@ -1132,7 +1122,7 @@ fn shapes_document() -> String {
 /// as fast. Reports the medians.
 #[test]
 fn import_is_at_least_as_fast_as_stock_python() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = work_dir("perf");
     let shapes = dir.join("shapes.svg");
     std::fs::write(&shapes, shapes_document()).unwrap();

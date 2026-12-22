@@ -305,6 +305,158 @@ fn material_notes(engine: &NativeEngine, warnings: &mut Vec<String>) -> Material
     notes
 }
 
+fn apply_linked_staging(scene: &mut ba_scene_graph::Scene) {
+    use std::collections::HashMap;
+    let mut link_bindings: HashMap<String, Vec<(usize, ba_scene_graph::Id)>> = HashMap::new();
+    let mut uv_bindings: HashMap<String, ([u8; 32], Vec<[f32; 2]>)> = HashMap::new();
+    let mut neutral_hash: Option<ba_scene_graph::H> = None;
+
+    for blob in scene.assets.0.values() {
+        if blob.starts_with(b"BALINK01") && blob.len() >= 40 {
+            if let Ok(nh) = blob[8..40].try_into() {
+                neutral_hash = Some(nh);
+            }
+            let mut pos = 40usize;
+            while pos + 4 <= blob.len() {
+                let nlen = u32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + nlen + 20 > blob.len() {
+                    break;
+                }
+                if let Ok(nm) = std::str::from_utf8(&blob[pos..pos + nlen]) {
+                    let sidx = u32::from_le_bytes(
+                        blob[pos + nlen..pos + nlen + 4].try_into().unwrap(),
+                    ) as usize;
+                    let mid: ba_scene_graph::Id =
+                        blob[pos + nlen + 4..pos + nlen + 20].try_into().unwrap();
+                    link_bindings
+                        .entry(nm.to_owned())
+                        .or_default()
+                        .push((sidx, mid));
+                }
+                pos += nlen + 20;
+            }
+        } else if blob.starts_with(b"BALUV001") && blob.len() >= 44 {
+            let topo: [u8; 32] = blob[8..40].try_into().unwrap();
+            let nlen = u32::from_le_bytes(blob[40..44].try_into().unwrap()) as usize;
+            if 44 + nlen <= blob.len()
+                && let Ok(nm) = std::str::from_utf8(&blob[44..44 + nlen])
+            {
+                let raw = &blob[44 + nlen..];
+                if raw.len().is_multiple_of(8) {
+                    let mut uvs = Vec::with_capacity(raw.len() / 8);
+                    for chunk in raw.as_chunks::<8>().0 {
+                        let u = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                        let v = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                        uvs.push([u, v]);
+                    }
+                    uv_bindings.insert(nm.to_owned(), (topo, uvs));
+                }
+            }
+        }
+    }
+
+    if link_bindings.is_empty() && uv_bindings.is_empty() {
+        return;
+    }
+
+    let entity_ids: Vec<ba_scene_graph::Id> = scene.entities.keys().copied().collect();
+    for eid in entity_ids {
+        let (ename, geom_id, cur_override) = {
+            let ent = &scene.entities[&eid];
+            if ent.geometry == [0; 16] || ent.name == ba_scene_graph::NULL {
+                continue;
+            }
+            let Some(nb) = scene.resources.bytes(ent.name) else {
+                continue;
+            };
+            let Some(nm) = scene::resource_name(Some(nb)) else {
+                continue;
+            };
+            (nm, ent.geometry, ent.override_slots)
+        };
+
+        if let Some((topo, uvs)) = uv_bindings.get(&ename)
+            && let Some(mesh) = scene.meshes.get(&geom_id)
+            && mesh.uv.is_empty()
+            && uvs.len() == mesh.indices.len() * 3
+        {
+            let idx_bytes: Vec<u8> = mesh
+                .indices
+                .iter()
+                .flatten()
+                .copied()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let actual = ba_scene_graph::wire::slab_hash(
+                13,
+                9,
+                12,
+                mesh.indices.len() as u64,
+                &idx_bytes,
+            );
+            if &actual == topo {
+                let mut cloned = mesh.clone();
+                cloned.uv = uvs.clone();
+                let mut new_gid = eid;
+                new_gid[0] ^= 0xA5;
+                new_gid[15] ^= 0x5A;
+                scene.meshes.insert(new_gid, cloned);
+                if let Some(ent) = scene.entities.get_mut(&eid) {
+                    ent.geometry = new_gid;
+                }
+            }
+        }
+
+        let geom_id = scene.entities[&eid].geometry;
+        if let Some(binds) = link_bindings.get(&ename)
+            && let Some(mesh) = scene.meshes.get(&geom_id)
+        {
+            let max_slot = binds.iter().map(|(i, _)| *i).max().unwrap_or(0);
+            let mut slots: Vec<ba_scene_graph::Id> = if cur_override != ba_scene_graph::NULL
+                && let Some(bytes) = scene.resources.bytes(cur_override)
+            {
+                bytes.as_chunks::<16>().0.to_vec()
+            } else {
+                mesh.slots.clone()
+            };
+            if slots.len() <= max_slot {
+                slots.resize(max_slot + 1, [0; 16]);
+                let mut cloned = mesh.clone();
+                cloned.slots.resize(max_slot + 1, [0; 16]);
+                let mut new_gid = geom_id;
+                new_gid[1] ^= 0x3C;
+                scene.meshes.insert(new_gid, cloned);
+                if let Some(ent) = scene.entities.get_mut(&eid) {
+                    ent.geometry = new_gid;
+                }
+            }
+            for &(sidx, mid) in binds {
+                let cur = slots[sidx];
+                let is_neutral = cur == [0; 16]
+                    || scene.materials.get(&cur).is_some_and(|g| {
+                        if let Some(nh) = neutral_hash
+                            && let Ok(gh) = scene.resources.material(g)
+                        {
+                            gh == nh
+                        } else {
+                            g.links.is_empty() && g.nodes.len() <= 2
+                        }
+                    });
+                if is_neutral {
+                    slots[sidx] = mid;
+                }
+            }
+            let flat: Vec<u8> = slots.into_iter().flatten().collect();
+            if let Ok(ov_h) = scene.resources.raw(1, flat)
+                && let Some(ent) = scene.entities.get_mut(&eid)
+            {
+                ent.override_slots = ov_h;
+            }
+        }
+    }
+}
+
 /// Write the evaluated frame as a GLB beside `destination`; returns the staged
 /// file, `ba_core::glb`'s measurements and the names of the entities written.
 fn stage_glb(
@@ -322,6 +474,7 @@ fn stage_glb(
             .unwrap_or_default()
     };
     let mut scene = ba_core::scene::rebuild(&snapshot).map_err(error)?;
+    apply_linked_staging(&mut scene);
     if let Some(wanted) = wanted {
         scene
             .entities
@@ -348,6 +501,17 @@ fn stage_glb(
         if (entity.visibility != 0 || entity.flags & 1 != 0) && (drawn || optic) && !name.is_empty()
         {
             written.push(name);
+        }
+    }
+    for light in scene.lights.values() {
+        if light.kind == 4
+            && let Some(ent) = scene.entities.get(&light.entity)
+            && (ent.visibility != 0 || ent.flags & 1 != 0)
+        {
+            let lname = name_of(ent.name);
+            warnings.push(format!(
+                "light '{lname}': AREA lights have no KHR_lights_punctual equivalent; exported transform node only"
+            ));
         }
     }
     let staged = stage_beside(destination)?;
@@ -580,8 +744,98 @@ fn export(ctx: &mut NativeContext<'_>, params: &Value, qa: bool) -> Result<Value
                 ));
             }
         }
-        let (staged, report, written) =
-            stage_glb(ctx.engine, wanted.as_ref(), &path, &mut warnings)?;
+        // Confine external Image paths on exported materials through ctx.files, and materialize
+        // EXR / external textures as temporary PNG bytes on a private checkpoint so ba_core::glb
+        // embeds them and max_texture_edge resizes them without mutating the live document.
+        let mut temp_tex_cp = None;
+        let doc_path = ctx.engine.file_path();
+        for mat_h in ctx.engine.items(Kind::Material) {
+            let Some(tree_h) = ctx.engine.ptr(mat_h, "node_tree").ok().flatten() else {
+                continue;
+            };
+            let Ok(nodes) = ctx.engine.nodes(tree_h) else {
+                continue;
+            };
+            for node_h in nodes {
+                let Some(img_h) = ctx.engine.ptr(node_h, "image").ok().flatten() else {
+                    continue;
+                };
+                let packed = ctx.engine.image_packed_bytes(img_h).ok().flatten();
+                let is_ephemeral = ctx.engine.image_is_ephemeral_packed(img_h);
+                if let Some(bytes) = packed
+                    && !is_ephemeral
+                {
+                    if bytes.starts_with(b"v/1\x01")
+                        && let Ok(px) = ctx.engine.image_pixels(img_h)
+                        && let Ok(png) = px.encoded("PNG")
+                    {
+                        if temp_tex_cp.is_none() {
+                            temp_tex_cp = Some(ctx.engine.checkpoint());
+                        }
+                        let _ = ctx.engine.set_image_packed_bytes(img_h, &png);
+                    }
+                    continue;
+                }
+                if is_ephemeral
+                    && let Ok(px) = ctx.engine.image_pixels(img_h)
+                    && let Ok(png) = px.encoded("PNG")
+                {
+                    if temp_tex_cp.is_none() {
+                        temp_tex_cp = Some(ctx.engine.checkpoint());
+                    }
+                    let _ = ctx.engine.set_image_packed_bytes(img_h, &png);
+                    continue;
+                }
+                let raw_fp = ctx.engine.image_filepath(img_h).unwrap_or_default();
+                if !raw_fp.is_empty() {
+                    let lib_path = ctx
+                        .engine
+                        .value(img_h)
+                        .ok()
+                        .and_then(|v| v.follow("id.lib"))
+                        .map(|lib| {
+                            let fp = if lib.field("filepath").is_some()
+                                && !lib.string("filepath").is_empty()
+                            {
+                                lib.string("filepath")
+                            } else {
+                                lib.string("name")
+                            };
+                            fp.to_owned()
+                        });
+                    let base_blend = if let Some(ref lfp) = lib_path {
+                        let lexp = crate::expand_path(lfp, &doc_path).map_err(|e| {
+                            failed(format!("glTF export library '{lfp}': {}", e.message))
+                        })?;
+                        let lres = ctx.files.source(Path::new(&lexp)).map_err(|e| {
+                            failed(format!("glTF export library '{lfp}': {}", e.message))
+                        })?;
+                        lres.to_string_lossy().into_owned()
+                    } else {
+                        doc_path.clone()
+                    };
+                    let expanded = crate::expand_path(&raw_fp, &base_blend)
+                        .map_err(|e| failed(format!("glTF export texture '{raw_fp}': {}", e.message)))?;
+                    let resolved = ctx.files.source(Path::new(&expanded)).map_err(|e| {
+                        failed(format!("glTF export texture '{raw_fp}': {}", e.message))
+                    })?;
+                    let bytes = ctx.files.read(&resolved).map_err(|e| {
+                        failed(format!("glTF export texture '{raw_fp}': {}", e.message))
+                    })?;
+                    if let Some(embed) = embeddable(&bytes) {
+                        if temp_tex_cp.is_none() {
+                            temp_tex_cp = Some(ctx.engine.checkpoint());
+                        }
+                        let _ = ctx.engine.set_image_packed_bytes_for_export(img_h, &embed);
+                    }
+                }
+            }
+        }
+        let stage_res = stage_glb(ctx.engine, wanted.as_ref(), &path, &mut warnings);
+        if let Some(cp) = temp_tex_cp {
+            let _ = ctx.engine.restore(&cp);
+        }
+        let (staged, report, written) = stage_res?;
         objects = written;
         if qa {
             if report["triangles"].as_u64() == Some(0) {

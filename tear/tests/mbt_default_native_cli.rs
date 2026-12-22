@@ -6,11 +6,26 @@ use std::{
     process::{Command, Output},
 };
 
+fn ba_exe() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("BA_NATIVE_CLI") {
+        return p.into();
+    }
+    if let Some(p) = option_env!("CARGO_BIN_EXE_ba") {
+        return p.into();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let exe = format!("ba{}", std::env::consts::EXE_SUFFIX);
+    for sub in ["target/debug", "target/release"] {
+        let cand = root.join(sub).join(&exe);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    exe.into()
+}
+
 fn ba(dir: &Path) -> Command {
-    let mut c = Command::new(
-        std::env::var_os("BA_NATIVE_CLI")
-            .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into()),
-    );
+    let mut c = Command::new(ba_exe());
     c.env_remove("BA_NATIVE")
         .env_remove("BA_DAEMON")
         .env_remove("BA_LEGACY_BLENDER")
@@ -956,32 +971,40 @@ fn installed_package_worker_is_found_beside_the_bin_directory() {
     let cycles = dir.join("pkg/lib/cycles");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&cycles).unwrap();
-    let built = std::path::PathBuf::from(
-        std::env::var_os("BA_NATIVE_CLI")
-            .unwrap_or_else(|| option_env!("CARGO_BIN_EXE_ba").unwrap_or("ba").into()),
-    );
+    let built = ba_exe();
     let cli = bin.join("ba");
     if std::fs::hard_link(&built, &cli).is_err() {
-        std::fs::copy(&built, &cli).unwrap();
+        let staged = bin.join(".ba.tmp");
+        std::fs::copy(&built, &staged).unwrap();
+        std::fs::rename(&staged, &cli).unwrap();
     }
     let worker = cycles.join("ba-cycles-worker");
+    let worker_tmp = cycles.join(".worker.tmp");
     std::fs::write(
-        &worker,
+        &worker_tmp,
         "#!/bin/sh\necho 'ba-cycles-worker 0.0.0'\necho 'features=aovs,bake,serve'\n",
     )
     .unwrap();
-    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(&cli)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &dir)
-        .env("BAKU_RUNTIME_DIR", dir.join("rt"))
-        .env("BAKU_STATE_DIR", dir.join("state"))
-        .env("BAKU_SESSION", "proof")
-        .env("BAKU_DAEMON_BIN", dir.join("no-daemon"))
-        .arg("status")
-        .output()
-        .unwrap();
+    std::fs::set_permissions(&worker_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&worker_tmp, &worker).unwrap();
+    let out = loop {
+        match Command::new(&cli)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("BAKU_RUNTIME_DIR", dir.join("rt"))
+            .env("BAKU_STATE_DIR", dir.join("state"))
+            .env("BAKU_SESSION", "proof")
+            .env("BAKU_DAEMON_BIN", dir.join("no-daemon"))
+            .arg("status")
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            res => break res.unwrap(),
+        }
+    };
     let status = ok(out);
     assert_eq!(status["cycles_worker"]["available"], true, "{status}");
     assert_eq!(status["cycles_worker"]["path"], json!(worker), "{status}");

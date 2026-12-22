@@ -4,7 +4,7 @@ use super::{MAX_FRAME, as_vec3, current_frame, matrix_rows, on_scratch, props, r
 use crate::native_core_ops::geom::capture::{self, ObjectInfo};
 use crate::native_core_ops::geom::math::M4;
 use crate::native_core_ops::support::{
-    bool_param, invalid_state, not_found, shim, str_param, validation,
+    bool_param, not_found, shim, str_param, validation,
 };
 use ba_blend::Value as Record;
 use ba_core::dom::NativeEngine;
@@ -96,10 +96,11 @@ fn row(
     engine: &NativeEngine,
     record: Record<'_>,
     info: &ObjectInfo,
+    include_bones: bool,
 ) -> Result<Value, CommandError> {
     let (location, rotation, scale) = decompose(&info.matrix_world);
     let [local_location, local_rotation, local_scale] = local_transform(engine, record, info)?;
-    Ok(json!({
+    let mut out = json!({
         "name": info.name,
         "type": info.kind,
         "location": numbers(location),
@@ -111,7 +112,48 @@ fn row(
         "matrix_world": matrix_rows(&info.matrix_world),
         "world_bbox": world_bbox(info),
         "custom_props": props::values(record),
-    }))
+    });
+    if include_bones
+        && info.kind == "ARMATURE"
+        && let Ok(ob_handle) = engine.find(ba_core::dom::Kind::Object, &info.name)
+        && let Ok(pose) = engine.evaluated_bone_matrices(ob_handle)
+    {
+        let mut bone_lengths = std::collections::HashMap::new();
+        if let Some(arm_rec) = record.follow("data") {
+            fn walk_bones<'a>(
+                list: impl Iterator<Item = Record<'a>>,
+                out: &mut std::collections::HashMap<String, f32>,
+            ) {
+                for b in list {
+                    out.insert(b.string("name").to_owned(), b.float("length"));
+                    walk_bones(b.list("childbase"), out);
+                }
+            }
+            walk_bones(arm_rec.list("bonebase"), &mut bone_lengths);
+        }
+        let mut bones_json = Vec::with_capacity(pose.bones.len());
+        for b in &pose.bones {
+            let wm = pose.world * b.matrix;
+            let len = bone_lengths.get(&b.name).copied().unwrap_or(0.0);
+            let head = wm.w_axis.truncate();
+            let tail = head + wm.y_axis.truncate() * len;
+            let cols = wm.to_cols_array_2d();
+            let rows_m = [
+                [f64::from(cols[0][0]), f64::from(cols[1][0]), f64::from(cols[2][0]), f64::from(cols[3][0])],
+                [f64::from(cols[0][1]), f64::from(cols[1][1]), f64::from(cols[2][1]), f64::from(cols[3][1])],
+                [f64::from(cols[0][2]), f64::from(cols[1][2]), f64::from(cols[2][2]), f64::from(cols[3][2])],
+                [f64::from(cols[0][3]), f64::from(cols[1][3]), f64::from(cols[2][3]), f64::from(cols[3][3])],
+            ];
+            bones_json.push(json!({
+                "name": b.name,
+                "head": numbers([f64::from(head.x), f64::from(head.y), f64::from(head.z)]),
+                "tail": numbers([f64::from(tail.x), f64::from(tail.y), f64::from(tail.z)]),
+                "matrix_world": matrix_rows(&rows_m),
+            }));
+        }
+        out["bones"] = json!(bones_json);
+    }
+    Ok(out)
 }
 
 /// Whole frames read as integers, like every other frame in results.
@@ -128,6 +170,7 @@ fn frame_rows(
     engine: &NativeEngine,
     frame: f64,
     names: Option<&BTreeSet<String>>,
+    include_bones: bool,
 ) -> Result<Value, CommandError> {
     let file = engine.document();
     // Objects and their records are both in the document's order. Of two objects with one
@@ -147,7 +190,7 @@ fn frame_rows(
     }
     let objects = chosen
         .values()
-        .map(|(record, info)| row(engine, *record, info))
+        .map(|(record, info)| row(engine, *record, info, include_bones))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"frame": frame_json(frame), "objects": objects}))
 }
@@ -206,20 +249,7 @@ pub(super) fn evaluated(engine: &mut NativeEngine, params: &Value) -> Result<Val
         return Err(not_found(format!("Object not found: {missing}"))
             .with_hint("Check object names with scene.inspect."));
     }
-    // Pose bones in world space need a pose solve the engine does not expose.
-    if bool_param(params, "bones", false)
-        && let Some(rig) = file.objects().find(|object| {
-            object.kind == "ARMATURE" && names.as_ref().is_none_or(|n| n.contains(&object.name))
-        })
-    {
-        return Err(invalid_state(format!(
-            "'bones' is not available on this engine: '{}' is an armature and its pose bones \
-             cannot be evaluated in world space yet",
-            rig.name
-        ))
-        .with_hint("Call again without 'bones', or leave armatures out of 'objects'."));
-    }
-
+    let include_bones = bool_param(params, "bones", false);
     let current = current_frame(engine)?;
     let frames = if frames.is_empty() {
         vec![current]
@@ -229,7 +259,7 @@ pub(super) fn evaluated(engine: &mut NativeEngine, params: &Value) -> Result<Val
     let rows = if frames.iter().all(|frame| *frame == current) {
         frames
             .iter()
-            .map(|frame| frame_rows(engine, *frame, names.as_ref()))
+            .map(|frame| frame_rows(engine, *frame, names.as_ref(), include_bones))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         on_scratch(engine, |scratch| {
@@ -240,7 +270,7 @@ pub(super) fn evaluated(engine: &mut NativeEngine, params: &Value) -> Result<Val
                     scratch
                         .frame_set_subframe(whole as i32, (frame - whole) as f32)
                         .map_err(shim)?;
-                    frame_rows(scratch, *frame, names.as_ref())
+                    frame_rows(scratch, *frame, names.as_ref(), include_bones)
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?

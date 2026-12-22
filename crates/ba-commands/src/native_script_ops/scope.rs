@@ -147,6 +147,10 @@ pub(super) struct Run<'a> {
     pub(super) clean: ba_core::dom::Checkpoint,
     /// Per-object mode set via `bpy.ops.object.mode_set` during this run (default `"OBJECT"`).
     pub(super) modes: HashMap<u64, String>,
+    /// Written scalar values since the last frame_set/update, and values overwritten by evaluation.
+    pub(super) held_values: HashMap<(Handle, String, i32), f64>,
+    pub(super) clobbered: HashMap<(Handle, String, i32), f64>,
+    pub(super) clobber_events: Vec<(String, String, i32, f64, f64, f64)>,
 }
 
 impl Run<'_> {
@@ -162,9 +166,19 @@ impl Run<'_> {
     }
 
     pub(super) fn object_mode(&self, handle: Handle) -> &str {
-        self.modes
-            .get(&handle.old())
-            .map_or("OBJECT", String::as_str)
+        if let Some(mode) = self.modes.get(&handle.old()) {
+            return mode.as_str();
+        }
+        match self.engine.value(handle).map(|v| v.int("mode")).unwrap_or(0) {
+            1 => "EDIT",
+            2 => "SCULPT",
+            4 => "VERTEX_PAINT",
+            8 => "WEIGHT_PAINT",
+            16 => "TEXTURE_PAINT",
+            32 => "PARTICLE_EDIT",
+            64 => "POSE",
+            _ => "OBJECT",
+        }
     }
 }
 

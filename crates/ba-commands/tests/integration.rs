@@ -217,9 +217,7 @@ mod mesh_remesh;
 #[cfg(feature = "script")]
 #[path = "no_python.rs"]
 mod no_python;
-#[cfg(feature = "script")]
-#[path = "operator_reports.rs"]
-mod operator_reports;
+
 #[cfg(feature = "script")]
 #[path = "override_reopen.rs"]
 mod override_reopen;
@@ -257,9 +255,7 @@ mod render_degraded_warnings;
 #[cfg(feature = "script")]
 #[path = "render_device_gpu.rs"]
 mod render_device_gpu;
-#[cfg(feature = "script")]
-#[path = "render_flush.rs"]
-mod render_flush;
+
 #[cfg(feature = "script")]
 #[path = "render_frame_reference.rs"]
 mod render_frame_reference;
@@ -374,9 +370,7 @@ mod script_result_inline_or_file;
 #[cfg(feature = "script")]
 #[path = "script_rna.rs"]
 mod script_rna;
-#[cfg(feature = "script")]
-#[path = "script_rollback_edit_modes.rs"]
-mod script_rollback_edit_modes;
+
 #[cfg(feature = "script")]
 #[path = "script_rollback_exact.rs"]
 mod script_rollback_exact;

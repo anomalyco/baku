@@ -242,7 +242,7 @@ pub fn lookup(name: &str) -> Option<String> {
         "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
         "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
-        "scene" | "anim" | "doc" | "edit" | "groups" => Some(SCENE.to_owned()),
+        "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
         "run" => Some(CLI.to_owned()),
         "all" => Some(format!("{CORE}\n{MATERIALS}\n{SHADERS}\n{RIG}\n{SCENE}\n{QA}\n{CLI}")),

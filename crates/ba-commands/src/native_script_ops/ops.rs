@@ -57,13 +57,20 @@ const NATIVE: &[(&str, &[&str])] = &[
     ),
     ("mesh.primitive_monkey_add", &["size"]),
     ("object.empty_add", &["type", "radius"]),
+    ("object.armature_add", &["radius"]),
     ("object.camera_add", &[]),
     ("object.light_add", &["type", "radius"]),
+    ("object.volume_import", &["filepath", "relative_path", "use_sequence_detection"]),
     ("object.mode_set", &["mode", "toggle"]),
     ("object.select_all", &["action"]),
     ("object.delete", &["use_global", "confirm"]),
     ("object.shade_smooth", &["keep_sharp_edges"]),
     ("object.shade_flat", &["keep_sharp_edges"]),
+    ("image.new", &["name", "width", "height", "color", "alpha", "generated_type", "float", "use_stereo_3d", "tiled"]),
+    ("file.make_paths_relative", &[]),
+    ("file.make_paths_absolute", &[]),
+    ("file.pack_all", &[]),
+    ("outliner.orphans_purge", &["num_deleted", "do_local_ids", "do_linked_ids", "do_recursive"]),
 ];
 
 /// The keywords every operator that adds an object takes.
@@ -886,10 +893,191 @@ fn execute(
             let object = add_object(engine, "Empty", None, &placement)?;
             engine.set_json(object, "empty_display_size", json!(size))?;
         }
+        "object.armature_add" => {
+            let placement = Placement::of(kwargs)?;
+            let _radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
+            let arm = engine.create(Kind::Armature, "Armature")?;
+            engine.create_bone(arm, "Bone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)?;
+            let ob = add_object(engine, "Armature", Some(arm), &placement)?;
+            let _ = engine.ensure_object_pose(ob)?;
+            if kwargs.get("enter_editmode") == Some(&Value::Bool(true)) {
+                // Caller mode map will also track if mode_set is used; single bone is ready.
+            }
+        }
         "object.camera_add" => {
             let placement = Placement::of(kwargs)?;
             let camera = engine.create(Kind::Camera, "Camera")?;
             add_object(engine, "Camera", Some(camera), &placement)?;
+        }
+        "object.volume_import" => {
+            let placement = Placement::of(kwargs)?;
+            let raw = kwargs
+                .get("filepath")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ShimError::value("filepath expects a string"))?;
+            if raw.is_empty() {
+                return Err(ShimError::value("filepath cannot be empty"));
+            }
+            let resolved = super::rna::resolve_operator_media_path(engine, raw, "object.volume_import")?;
+            let stem = resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Volume");
+            let vol = engine.create(Kind::Volume, stem)?;
+            let stored = if kwargs.get("relative_path") == Some(&Value::Bool(true))
+                && !engine.file_path().is_empty()
+            {
+                raw.to_owned()
+            } else {
+                resolved.to_string_lossy().into_owned()
+            };
+            engine.set_volume_filepath(vol, &stored)?;
+            add_object(engine, stem, Some(vol), &placement)?;
+        }
+        "image.new" => {
+            let name = kwargs
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled");
+            let w = count(kwargs, "width", 1024, 1, 32768)? as u32;
+            let h = count(kwargs, "height", 1024, 1, 32768)? as u32;
+            let alpha = kwargs.get("alpha").and_then(Value::as_bool).unwrap_or(true);
+            let float_buf = kwargs.get("float").and_then(Value::as_bool).unwrap_or(false);
+            let tiled = kwargs.get("tiled").and_then(Value::as_bool).unwrap_or(false);
+            let mut color = [0.0_f32, 0.0, 0.0, 1.0];
+            if let Some(arr) = kwargs.get("color").and_then(Value::as_array) {
+                if arr.len() != 3 && arr.len() != 4 {
+                    return Err(ShimError::value("color expects 3 or 4 numbers"));
+                }
+                for (i, item) in arr.iter().enumerate() {
+                    color[i] = item
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| ShimError::value("color expects finite numbers"))?
+                        as f32;
+                }
+            }
+            let img = engine.create(Kind::Image, name)?;
+            engine.set_image_generated_meta(img, w, h, color, float_buf, alpha)?;
+            if tiled {
+                engine.set_str(img, "source", "TILED")?;
+            }
+        }
+        "file.make_paths_relative" => {
+            let blend_path = engine.file_path();
+            if !blend_path.is_empty()
+                && let Some(base) = std::path::Path::new(&blend_path).parent()
+                && let Ok(canon_base) = std::fs::canonicalize(base)
+            {
+                let to_rel = |raw: &str| -> Option<String> {
+                    if raw.is_empty() || raw.starts_with("//") {
+                        return None;
+                    }
+                    let p = std::path::Path::new(raw);
+                    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| {
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            canon_base.join(p)
+                        }
+                    });
+                    let base_comps: Vec<_> = canon_base.components().collect();
+                    let tgt_comps: Vec<_> = canon.components().collect();
+                    if base_comps.first() != tgt_comps.first() {
+                        return None;
+                    }
+                    let mut common = 0;
+                    while common < base_comps.len()
+                        && common < tgt_comps.len()
+                        && base_comps[common] == tgt_comps[common]
+                    {
+                        common += 1;
+                    }
+                    let mut rel = String::from("//");
+                    let mut first = true;
+                    for _ in common..base_comps.len() {
+                        if !first {
+                            rel.push('/');
+                        }
+                        rel.push_str("..");
+                        first = false;
+                    }
+                    for comp in &tgt_comps[common..] {
+                        if !first {
+                            rel.push('/');
+                        }
+                        rel.push_str(&comp.as_os_str().to_string_lossy());
+                        first = false;
+                    }
+                    Some(rel)
+                };
+                for img in engine.items(Kind::Image) {
+                    if engine.value(img).is_ok_and(|v| v.ptr("id.lib") == 0)
+                        && let Ok(fp) = engine.image_filepath(img)
+                        && let Some(rel) = to_rel(&fp)
+                    {
+                        let _ = engine.set_image_filepath(img, &rel);
+                    }
+                }
+                for vol in engine.items(Kind::Volume) {
+                    if engine.value(vol).is_ok_and(|v| v.ptr("id.lib") == 0)
+                        && let Ok(fp) = engine.volume_filepath(vol)
+                        && let Some(rel) = to_rel(&fp)
+                    {
+                        let _ = engine.set_volume_filepath(vol, &rel);
+                    }
+                }
+            }
+        }
+        "file.make_paths_absolute" => {
+            let blend_path = engine.file_path();
+            if !blend_path.is_empty() {
+                for img in engine.items(Kind::Image) {
+                    if engine.value(img).is_ok_and(|v| v.ptr("id.lib") == 0)
+                        && let Ok(fp) = engine.image_filepath(img)
+                        && fp.starts_with("//")
+                        && let Ok(exp) = crate::expand_path(&fp, &blend_path)
+                    {
+                        let _ = engine.set_image_filepath(img, &exp);
+                    }
+                }
+                for vol in engine.items(Kind::Volume) {
+                    if engine.value(vol).is_ok_and(|v| v.ptr("id.lib") == 0)
+                        && let Ok(fp) = engine.volume_filepath(vol)
+                        && fp.starts_with("//")
+                        && let Ok(exp) = crate::expand_path(&fp, &blend_path)
+                    {
+                        let _ = engine.set_volume_filepath(vol, &exp);
+                    }
+                }
+            }
+        }
+        "file.pack_all" => {
+            for img in engine.items(Kind::Image) {
+                if engine.value(img).is_ok_and(|v| v.ptr("id.lib") == 0)
+                    && engine.image_packed_bytes(img).ok().flatten().is_none()
+                {
+                    if let Ok(px) = engine.image_pixels(img) {
+                        let is_float = engine.value(img).is_ok_and(|v| v.int("gen_flag") & 1 != 0);
+                        let _ = engine.set_image_pixels_as(img, &px, if is_float { "OPEN_EXR" } else { "PNG" });
+                        engine.image_clear_dirty(img, true);
+                    } else if let Ok(raw) = engine.image_filepath(img)
+                        && !raw.is_empty()
+                        && let Ok(resolved) = super::rna::resolve_operator_media_path(engine, &raw, "file.pack_all")
+                        && let Ok(bytes) = std::fs::read(&resolved)
+                    {
+                        let _ = engine.set_image_packed_bytes(img, &bytes);
+                        engine.image_clear_dirty(img, true);
+                    }
+                }
+            }
+        }
+        "outliner.orphans_purge" => {
+            let do_local = kwargs.get("do_local_ids").and_then(Value::as_bool).unwrap_or(true);
+            let do_linked = kwargs.get("do_linked_ids").and_then(Value::as_bool).unwrap_or(true);
+            let do_rec = kwargs.get("do_recursive").and_then(Value::as_bool).unwrap_or(false);
+            engine.orphans_purge(do_local, do_linked, do_rec)?;
         }
         "object.light_add" => {
             let placement = Placement::of(kwargs)?;
@@ -1107,10 +1295,41 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 if ob_type == 25 && run.engine.value(target)?.ptr("id.lib") == 0 {
                     let _ = run.engine.ensure_object_pose(target)?;
                 }
-                if next == "OBJECT" {
-                    run.modes.remove(&target.old());
-                } else {
-                    run.modes.insert(target.old(), next.to_owned());
+                let mode_bits: i32 = match next {
+                    "OBJECT" => 0,
+                    "EDIT" => 1,
+                    "SCULPT" => 2,
+                    "VERTEX_PAINT" => 4,
+                    "WEIGHT_PAINT" => 8,
+                    "TEXTURE_PAINT" => 16,
+                    "POSE" => 64,
+                    _ => 0,
+                };
+                let mut affected = vec![target];
+                if next == "EDIT" {
+                    for sel in targets.selected(run.engine).unwrap_or_default() {
+                        if sel != target
+                            && run.engine.value(sel).is_ok_and(|v| v.int("type") == ob_type)
+                        {
+                            affected.push(sel);
+                        }
+                    }
+                } else if next == "OBJECT" {
+                    for sel in run.engine.items(Kind::Object) {
+                        if sel != target && run.object_mode(sel) == "EDIT" {
+                            affected.push(sel);
+                        }
+                    }
+                }
+                for ob in affected {
+                    if run.engine.value(ob).is_ok_and(|v| v.ptr("id.lib") == 0) {
+                        let _ = run.engine.set_i32(ob, "mode", mode_bits);
+                    }
+                    if next == "OBJECT" {
+                        run.modes.remove(&ob.old());
+                    } else {
+                        run.modes.insert(ob.old(), next.to_owned());
+                    }
                 }
                 Ok("FINISHED")
             })()

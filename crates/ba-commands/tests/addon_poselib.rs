@@ -34,18 +34,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The dump both sides produce, kept parallel in the two languages: the armature and pose the
@@ -622,7 +612,7 @@ fn case_dir(name: &str) -> PathBuf {
 /// empty factory file, so the operators see the same starting state.
 #[test]
 fn pose_library_operators_match_stock_blender() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_cases");
     let keep = dir.clone();
     shared_engine(move |eng| {
@@ -1004,7 +994,7 @@ fn run_program(
 /// reads.
 #[test]
 fn pose_library_file_assets_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_file");
     let fixture = build_pose_fixture(&stock, &dir);
     let path = json!(fixture.to_string_lossy());
@@ -1206,7 +1196,7 @@ fn numbers_match(ba: &Value, stock: &Value, what: &str) {
 /// Blender 5.3.0 with the add-on enabled.
 #[test]
 fn pose_library_metadata_is_the_live_stock_rna() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_meta");
     let meta = stock_operator_metadata(&stock, &dir);
     let ids = [
@@ -1341,7 +1331,7 @@ fn stock_bl_pose_assets_suite_holds_in_both_engines() {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("src/blender"));
     let suite = src.join("tests/python/bl_pose_assets.py");
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_suite");
     if !suite.is_file() {
         eprintln!("skipping: {} not found", suite.display());
@@ -1742,7 +1732,7 @@ return cycle();
 /// meshes, images and texts, exactly the one asset-marked Action with its keyframes.
 #[test]
 fn copy_as_asset_file_is_isolated_and_reopens_in_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_isolated");
     let keep = dir.clone();
     // A 1x1 PNG for the packed image the scene must not leak.
@@ -1906,7 +1896,7 @@ fn assert_eq_ends_with(path: &Path, suffix: &str) {
 /// that appended action, leaving the pre-existing one and no stray suffixed action.
 #[test]
 fn pose_asset_collision_leaves_no_stray_action() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_collision");
     let fixture = build_pose_fixture(&stock, &dir);
     let path = json!(fixture.to_string_lossy());
@@ -2002,7 +1992,7 @@ return {{names: names, marker: marker,
 fn pose_library_perf_vs_stock() {
     const ROUNDS: usize = 5;
     const REPEATS: usize = 20;
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = case_dir("poselib_perf");
 
     /// The workflow both sides repeat: the operators over one pose, then the scene is emptied

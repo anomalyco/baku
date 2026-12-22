@@ -16,7 +16,7 @@ const MIN_FPS: i32 = 1;
 const MAX_FPS: i32 = 32_767;
 
 /// Parameters of a fresh authoring document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResetSpec {
     pub width: i32,
     pub height: i32,
@@ -41,7 +41,23 @@ impl Default for ResetSpec {
 impl ResetSpec {
     /// Encode a complete uncompressed Blender 5.3 document.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<ResetSpec, Vec<u8>>>> = OnceLock::new();
         self.validate()?;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(bytes) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(self) {
+            return Ok(bytes.clone());
+        }
+        let encoded = self.encode_uncached()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < 32 {
+            guard.insert(*self, encoded.clone());
+        }
+        Ok(encoded)
+    }
+
+    fn encode_uncached(&self) -> Result<Vec<u8>> {
         let mut scene = writer::Scene::default();
         if self.factory {
             scene.meshes.push(writer::MeshObject {

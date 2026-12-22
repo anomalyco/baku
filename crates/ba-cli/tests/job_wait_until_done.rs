@@ -227,14 +227,9 @@ fn pooled_sessions_survive_reconnect_and_route_jobs_by_handle() {
     let (catalog, _) = mcp.until(0);
     let tools = catalog["result"]["tools"].as_array().unwrap();
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-    assert!(
-        tool("script_run")["inputSchema"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("session"))
-    );
-    assert!(tool("session_reset")["inputSchema"]["properties"]["session"].is_object());
-    assert!(tool("session_list")["inputSchema"]["properties"]["session"].is_null());
+    assert!(tool("ba_run")["inputSchema"]["properties"]["session"].is_object());
+    assert!(tool("ba_call")["inputSchema"]["properties"]["session"].is_object());
+    assert!(tool("ba_status")["inputSchema"]["properties"]["action"].is_object());
     let (a, _) = mcp.call(1, "session_reset", json!({"width":320}), meta.clone());
     let (b, _) = mcp.call(2, "session_reset", json!({"width":640}), meta.clone());
     let a = a["session"].as_str().unwrap();

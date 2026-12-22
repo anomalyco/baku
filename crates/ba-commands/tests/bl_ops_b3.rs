@@ -31,18 +31,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
-fn stock_blender() -> PathBuf {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {} (set BA_STOCK_BLENDER)",
-        stock.display()
-    );
-    stock
+fn stock_blender() -> Option<PathBuf> {
+    crate::support::stock_blender()
 }
 
 /// The dump both sides produce. Kept parallel in the two languages.
@@ -821,7 +811,7 @@ function dump() {
 
 #[test]
 fn batch_three_operators_match_stock_blender() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b3_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1034,7 +1024,7 @@ return out;"#;
 /// poll throws, and a cancelled operator returns its status.
 #[test]
 fn batch_three_contracts_match_stock() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b3_contracts_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1237,7 +1227,7 @@ return out;"#,
 /// default, range and enum items.
 #[test]
 fn schema_sees_the_batch_three_operators() {
-    let stock = stock_blender();
+    let Some(stock) = stock_blender() else { return; };
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b3_schema_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
