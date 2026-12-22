@@ -27,6 +27,7 @@ function Test-Native([string]$Bundle) {
             if ($line -notmatch '^\s+(\S+\.dll)\s*$') { continue }
             $dep = $Matches[1]
             if ($dep -match '^(lib)?(baku|bf_|python|blender|usd_)|[/\\]') { throw "Forbidden $dep in $item" }
+            if ($item.Name -match 'OpenImageDenoise_device_(cuda|hip|sycl)' -and $dep -match '^(nvcuda|amdhip64.*|ze_loader)\.dll$') { continue }
             if ($dep -match '^(api|ext)-ms-' -or (Test-Path -LiteralPath "$($item.DirectoryName)\$dep")) { continue }
             if ($dep -match '^(msvcp|vcruntime|concrt)' -or !(Test-Path -LiteralPath "$env:SystemRoot\System32\$dep")) {
                 throw "Missing $dep for $item"

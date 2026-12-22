@@ -262,6 +262,11 @@ check_cycles_bundle() {
         "" | ld-linux-x86-64.so.2 | libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0 | librt.so.1 | \
         libgcc_s.so.1 | libstdc++.so.6) continue ;;
       esac
+      case "$(basename "$file"):$dep" in
+        *OpenImageDenoise_device_cuda*:libcuda.so.1 | \
+        *OpenImageDenoise_device_hip*:libamdhip64.so | *OpenImageDenoise_device_hip*:libamdhip64.so.* | \
+        *OpenImageDenoise_device_sycl*:libze_loader.so | *OpenImageDenoise_device_sycl*:libze_loader.so.*) continue ;;
+      esac
       # A plain name on Linux, one name below the loader's own directory on macOS.
       dep=${dep#@rpath/}
       dep=${dep#@loader_path/}

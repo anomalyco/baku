@@ -69,6 +69,8 @@ function Test-Cycles([string] $Dir) {
             $import = $Matches[1]
             if ($import -match '^(lib)?(baku|bf_|blender|python|usd_)|[\\/:]') {
                 $bad.Add("$relative imports $import")
+            } elseif ($item.Name -match 'OpenImageDenoise_device_(cuda|hip|sycl)' -and $import -match '^(nvcuda|amdhip64.*|ze_loader)\.dll$') {
+                continue
             } elseif ($import -notmatch '^(api|ext)-ms-' -and
                 !(Test-Path -LiteralPath (Join-Path $item.DirectoryName $import) -PathType Leaf) -and
                 ($import -match '^(msvcp|vcruntime|concrt|vccorlib|vcomp)' -or

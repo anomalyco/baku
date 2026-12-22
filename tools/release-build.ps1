@@ -277,6 +277,8 @@ function Get-CyclesFindings([string] $Dir, [System.Collections.Generic.List[stri
             $import = $Matches[1]
             if ($import -match '^(lib)?(baku|bf_|blender|python|usd_)|[\\/:]') {
                 $Findings.Add("$relative imports $import")
+            } elseif ($item.Name -match 'OpenImageDenoise_device_(cuda|hip|sycl)' -and $import -match '^(nvcuda|amdhip64.*|ze_loader)\.dll$') {
+                continue
             } elseif (-not (Test-Path -LiteralPath ([IO.Path]::Combine($item.DirectoryName, $import)) -PathType Leaf) -and
                     ($import -match '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d' -or -not (Test-SystemDll $import))) {
                 $Findings.Add("$relative needs $import beside it")
