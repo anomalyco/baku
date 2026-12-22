@@ -5,35 +5,32 @@ edition.workspace = true
 license.workspace = true
 autotests = false
 
-# Written against the retired engine handle; ported by a follow-up change.
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-required-features = ["legacy-suite"]
 
 [[example]]
 name = "cycles_stream"
-required-features = ["legacy-suite"]
+required-features = ["script"]
 
 [[example]]
 name = "gltf_upstream"
-required-features = ["legacy-suite"]
 
 [[example]]
 name = "mesh_buffers"
-required-features = ["legacy-suite"]
+required-features = ["script"]
 
 [[example]]
 name = "mesh_eval"
-required-features = ["legacy-suite"]
+required-features = ["script"]
 
 [[example]]
 name = "script_perf"
-required-features = ["legacy-suite"]
+required-features = ["script"]
 
 [[example]]
 name = "sequence_1080p"
-required-features = ["legacy-suite"]
+required-features = ["script"]
 
 [[test]]
 name = "pbt_oblit_pr5a"
@@ -108,8 +105,6 @@ farm = ["ba-protocol/farm", "ba-supervisor/farm"]
 script = ["dep:psychoscript", "dep:psychoscript-std"]
 # Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
 test-hooks = []
-# Gates the integration suite and the examples that still name the retired engine handle.
-legacy-suite = []
 
 [target.'cfg(windows)'.dependencies]
 # GetFileInformationByHandle: a file's identity and link count (crate::file_rollback).

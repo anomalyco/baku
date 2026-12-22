@@ -1,15 +1,15 @@
 //! script.run: a JavaScript program calls ba commands in-process (cargo feature "script"),
 //! with the socket's validation and errors, counted calls, logs and limits. GPU-free. Tests run
-//! on parallel harness threads against the process's one engine (blender_sys::shared_engine).
+//! on parallel harness threads against the process's one engine (crate::support::shared_engine).
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -17,7 +17,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -146,7 +146,7 @@ fn fluid_sequence_calls_resolve_the_effective_script_root_before_solving_or_load
     });
 }
 
-fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
+fn calls_commands_reports_calls_and_errors(eng: &mut NativeEngine) {
     let mut s = Session::new(eng);
 
     // Loop over caller data, read back, log; every call is counted per command.

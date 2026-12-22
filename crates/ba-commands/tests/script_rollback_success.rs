@@ -3,12 +3,12 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
 
 struct Session<'a> {
-    engine: &'a BlenderEngine,
+    engine: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -16,7 +16,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(engine: &'a BlenderEngine) -> Self {
+    fn new(engine: &'a mut NativeEngine) -> Self {
         let mut s = Self {
             engine,
             handlers: HandlerRegistry::new(),

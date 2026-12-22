@@ -19,7 +19,7 @@ fn larger_script_limits_do_not_reserve_the_budget() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
+    let mut engine = crate::support::NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut cfg = BaConfig::default();
@@ -28,7 +28,7 @@ fn larger_script_limits_do_not_reserve_the_budget() {
     let mut run = |params| {
         for _ in 0..5 {
             let out = handlers
-                .dispatch("script.run", &params, &engine, &mut state, &mut cfg, &specs)
+                .dispatch("script.run", &params, &mut engine, &mut state, &mut cfg, &specs)
                 .unwrap();
             assert_eq!(out["result"], "rig");
         }

@@ -8,7 +8,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 /// Three emissive planes far apart (red, green, blue), a camera above each, black world.
@@ -54,7 +54,7 @@ fn preview_camera_override_is_per_call() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-preview-camera");
@@ -68,7 +68,7 @@ fn preview_camera_override_is_per_call() {
         .into_owned();
     let mut ok = |cmd: &str, params: serde_json::Value| {
         let res = handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"));
         let errors = ba_spec::validate_params(&res, &specs.get(cmd).unwrap().result_schema);
         assert!(

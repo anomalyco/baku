@@ -4,12 +4,12 @@
 use ba_commands::{HandlerRegistry, SessionState, blend_digest, render_flush};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, rna, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -17,7 +17,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -62,7 +62,7 @@ impl<'a> Session<'a> {
 
 /// The exact copy the executor stages at `path`, and the global digest the renderer checks
 /// after it loads that copy.
-fn export(eng: &BlenderEngine, path: &Path) -> u64 {
+fn export(eng: &NativeEngine, path: &Path) -> u64 {
     let bytes = eng
         .file_save_exact_bytes(path)
         .expect("the in-memory exact save");
@@ -73,7 +73,7 @@ fn export(eng: &BlenderEngine, path: &Path) -> u64 {
 }
 
 /// What the renderer's own check computes: the digest of a fresh exact save of the loaded copy.
-fn reloaded(eng: &BlenderEngine, path: &Path) -> u64 {
+fn reloaded(eng: &NativeEngine, path: &Path) -> u64 {
     let bytes = eng
         .file_save_exact_bytes(path)
         .expect("the renderer's exact save of the loaded copy");
@@ -109,9 +109,9 @@ fn an_edit_mode_mesh_is_flushed_before_the_exact_copy() {
             "the edit lives in the BMesh; the mesh data-block still holds the cube"
         );
 
-        let native = export(eng, &dir.join("before.blend"));
-        render_flush::prepare(eng).expect("flush the edit data");
-        let flushed = export(eng, &dir.join("after.blend"));
+        let native = export(s.eng, &dir.join("before.blend"));
+        render_flush::prepare(s.eng).expect("flush the edit data");
+        let flushed = export(s.eng, &dir.join("after.blend"));
         assert_eq!(
             native, flushed,
             "the exact-save shim already flushes the BMesh"
@@ -121,29 +121,29 @@ fn an_edit_mode_mesh_is_flushed_before_the_exact_copy() {
             json!(["EDIT", 26]),
             "the author stays in Edit mode, on the flushed geometry"
         );
-        render_flush::prepare(eng).expect("a second prepare");
+        render_flush::prepare(s.eng).expect("a second prepare");
         assert_eq!(
-            export(eng, &dir.join("again.blend")),
+            export(s.eng, &dir.join("again.blend")),
             flushed,
             "prepare is idempotent"
         );
 
-        eng.file_open_copy(dir.join("before.blend"))
+        s.eng.file_open_copy(dir.join("before.blend"))
             .expect("open the native exact copy");
         assert_eq!(
             s.script("return D.objects[0].data.vertices.length;"),
             json!(26)
         );
-        assert_eq!(reloaded(eng, &dir.join("before.blend")), native);
+        assert_eq!(reloaded(s.eng, &dir.join("before.blend")), native);
 
         // The copy prepare wrote holds the edit, and the renderer's load of it keeps the digest.
-        eng.file_open_copy(dir.join("after.blend"))
+        s.eng.file_open_copy(dir.join("after.blend"))
             .expect("open the flushed copy");
         assert_eq!(
             s.script("return D.objects[0].data.vertices.length;"),
             json!(26)
         );
-        assert_eq!(reloaded(eng, &dir.join("after.blend")), flushed);
+        assert_eq!(reloaded(s.eng, &dir.join("after.blend")), flushed);
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
@@ -168,21 +168,21 @@ fn a_multi_object_edit_is_flushed_for_every_object() {
              return [a.mode, b.mode];",
         );
         assert_eq!(editing, json!(["EDIT", "EDIT"]));
-        render_flush::prepare(eng).expect("prepare both objects");
+        render_flush::prepare(s.eng).expect("prepare both objects");
         let path = dir.join("multi.blend");
-        let digest = export(eng, &path);
+        let digest = export(s.eng, &path);
         assert_eq!(
             s.script(
                 "return Array.from(D.objects).map((o) => [o.name, o.mode, o.data.vertices.length]);"
             ),
             json!([["Cube", "EDIT", 26], ["Cube.001", "EDIT", 26]])
         );
-        eng.file_open_copy(&path).expect("open the copy");
+        s.eng.file_open_copy(&path).expect("open the copy");
         assert_eq!(
             s.script("return Object.fromEntries(Array.from(D.objects).map((o) => [o.name, o.data.vertices.length]));"),
             json!({"Cube": 26, "Cube.001": 26})
         );
-        assert_eq!(reloaded(eng, &path), digest);
+        assert_eq!(reloaded(s.eng, &path), digest);
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
@@ -201,7 +201,7 @@ fn a_mode_an_exact_copy_cannot_hold_is_refused() {
             ),
             json!(["SCULPT", 8])
         );
-        let error = render_flush::prepare(eng).expect_err("sculpt data cannot be copied");
+        let error = render_flush::prepare(s.eng).expect_err("sculpt data cannot be copied");
         assert_eq!(error.code, ErrorCode::InvalidState, "{error:?}");
         assert!(
             error.message.contains("'Cube'") && error.message.contains("SCULPT"),
@@ -227,71 +227,37 @@ fn a_mode_an_exact_copy_cannot_hold_is_refused() {
             "the refusal leaves the scene and its mode alone"
         );
         s.script("await bpy.ops.object.mode_set({mode: 'OBJECT'}); return 1;");
-        render_flush::prepare(eng).expect("Object mode needs no flush");
+        render_flush::prepare(s.eng).expect("Object mode needs no flush");
     });
 }
 
 /// The override rules (`override_library.properties[*].rna_path`) of a local override named
 /// `name` in `kind` (`objects`, `materials`), read straight through RNA: no command runs, and
 /// a command's start flushes the depsgraph, which records an edited override's operations.
-fn override_rules(kind: &str, name: &str) -> Vec<String> {
-    let property = |handle: f64, property: &str| -> Option<u32> {
-        let raw = rna::type_json((handle as u64 % 65536) as u32).ok()?;
-        let ty: Value = serde_json::from_str(&raw).ok()?;
-        ty["props"]
-            .as_array()?
-            .iter()
-            .position(|entry| entry[0] == property)
-            .map(|at| at as u32)
-    };
-    let pointer = |handle: f64, property_name: &str| -> Option<f64> {
-        let value = rna::get(handle, property(handle, property_name)?).ok()?;
-        (value.tag == rna::HANDLE).then_some(value.num)
+fn override_rules(eng: &NativeEngine, kind: &str, name: &str) -> Vec<String> {
+    let code = match kind {
+        "objects" => "OB",
+        "materials" => "MA",
+        _ => return Vec::new(),
     };
     let mut rules = Vec::new();
-    if rna::begin().is_err() {
-        return rules;
-    }
-    if let Ok(data) = rna::root(0)
-        && let Some(at) = property(data, kind)
-        && let Ok(items) = rna::get(data, at)
-        && items.tag == rna::HANDLE
-        && let Ok(handles) = rna::coll_items(items.num, |items| items.to_vec())
-    {
-        for handle in handles {
-            let Some(override_library) = pointer(handle, "override_library") else {
-                continue;
-            };
-            let Some(at) = property(handle, "name") else {
-                continue;
-            };
-            let Ok(item) = rna::get(handle, at) else {
-                continue;
-            };
-            if item.text() != name {
-                continue;
-            }
-            let Some(at) = property(override_library, "properties") else {
-                continue;
-            };
-            let Ok(list) = rna::get(override_library, at) else {
-                continue;
-            };
-            let Ok(properties) = rna::coll_items(list.num, |items| items.to_vec()) else {
-                continue;
-            };
-            for rule in properties {
-                let Some(at) = property(rule, "rna_path") else {
-                    continue;
-                };
-                let Ok(path) = rna::get(rule, at) else {
-                    continue;
-                };
-                rules.push(path.text().into_owned());
+    for id in eng.document().ids(code) {
+        if id.id_name() != name {
+            continue;
+        }
+        let Some(ov) = id
+            .follow("id.override_library")
+            .or_else(|| id.follow("override_library"))
+        else {
+            continue;
+        };
+        for prop in ov.list("properties") {
+            let path = prop.string("rna_path");
+            if !path.is_empty() {
+                rules.push(path.to_owned());
             }
         }
     }
-    rna::end();
     rules.sort();
     rules
 }
@@ -361,30 +327,30 @@ fn library_override_edits_are_recorded_and_survive_the_exact_copy() {
             "the scene holds the edits: {edit}"
         );
 
-        render_flush::prepare(eng).expect("record the override edits");
-        let object_rules = override_rules("objects", "Fig");
+        render_flush::prepare(s.eng).expect("record the override edits");
+        let object_rules = override_rules(s.eng, "objects", "Fig");
         for path in ["location", "pass_index"] {
             assert!(
                 object_rules.iter().any(|rule| rule == path),
                 "prepare records '{path}' as the save does: {object_rules:?}"
             );
         }
-        let material_rules = override_rules("materials", "Skin");
+        let material_rules = override_rules(s.eng, "materials", "Skin");
         assert!(
             material_rules.iter().any(|rule| rule == "roughness"),
             "prepare records the material's edit too: {material_rules:?}"
         );
 
         let path = dir.join("override.blend");
-        let digest = export(eng, &path);
-        render_flush::prepare(eng).expect("a second override pass");
+        let digest = export(s.eng, &path);
+        render_flush::prepare(s.eng).expect("a second override pass");
         assert_eq!(
-            export(eng, &dir.join("override-again.blend")),
+            export(s.eng, &dir.join("override-again.blend")),
             digest,
             "the override pass is idempotent"
         );
 
-        eng.file_open_copy(&path)
+        s.eng.file_open_copy(&path)
             .expect("open the copy the renderer would");
         let loaded = s.script(
             "const ob = D.objects.find((o) => o.name === 'Fig' && !o.library);
@@ -407,7 +373,7 @@ fn library_override_edits_are_recorded_and_survive_the_exact_copy() {
             "the reloaded copy is still the override, not the library's: {loaded}"
         );
         assert_eq!(
-            reloaded(eng, &path),
+            reloaded(s.eng, &path),
             digest,
             "the reloaded copy keeps the author's digest"
         );
@@ -475,10 +441,10 @@ fn a_saved_session_with_a_relative_library_override_keeps_its_digest() {
              ob.pass_index = 5;
              return 0;",
         );
-        render_flush::prepare(eng).expect("prepare the override");
+        render_flush::prepare(s.eng).expect("prepare the override");
         let path = dir.join("relative.blend");
-        let digest = export(eng, &path);
-        eng.file_open_copy(&path)
+        let digest = export(s.eng, &path);
+        s.eng.file_open_copy(&path)
             .expect("open the copy the renderer would");
         let loaded = s.script(
             "const ob = D.objects.find((o) => o.name === 'Fig' && !o.library);
@@ -490,7 +456,7 @@ fn a_saved_session_with_a_relative_library_override_keeps_its_digest() {
             "the reloaded copy holds the edit and the relative link: {loaded}"
         );
         assert_eq!(
-            reloaded(eng, &path),
+            reloaded(s.eng, &path),
             digest,
             "the reloaded copy keeps the author's digest"
         );

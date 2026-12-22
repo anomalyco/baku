@@ -8,7 +8,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn close(a: &Value, b: f64, what: &str) {
@@ -45,7 +45,7 @@ fn hidden_objects_report_current_world_state() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-shim-linked-hidden");
@@ -56,7 +56,7 @@ fn hidden_objects_report_current_world_state() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     ok("session.reset", json!({}));

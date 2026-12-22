@@ -8,7 +8,7 @@ use ba_commands::handlers::render::handle_contact_sheet;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 /// Two flat-coloured planes far apart, one camera above each, and markers that switch
@@ -51,7 +51,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(GPU) failed");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
 
     let out_dir = std::env::temp_dir().join("opencode/contact-sheet-markers");
@@ -64,7 +64,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         .dispatch(
             "script.run",
             &json!({"code": SCENE}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -72,7 +72,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         .expect("scene setup");
     let names = handlers.names();
     let mut ctx = CommandContext {
-        engine: &eng,
+        engine: &mut eng,
         state: &mut state,
         config: &mut cfg,
         registry: &specs,

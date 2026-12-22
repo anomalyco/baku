@@ -1,4 +1,4 @@
-//! Lazy depsgraph evaluation (ba_commands::eval): scene changes leave their evaluation to the
+//! Lazy depsgraph evaluation (NativeEngine): scene changes leave their evaluation to the
 //! next command that needs it. Each sequence runs twice in a fresh scene, lazily and with a
 //! read after every command (which evaluates at once, as before), and every command result
 //! and the final state of every object must match. Covers parenting (matrix_world), hidden
@@ -9,11 +9,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 struct Harness {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -25,7 +25,7 @@ impl Harness {
         match self.handlers.dispatch(
             cmd,
             params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -60,7 +60,7 @@ impl Harness {
 
 fn harness() -> Harness {
     Harness {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-lazy-eval"),

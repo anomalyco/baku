@@ -6,14 +6,23 @@
 //! GPU-free: `shared_engine(..)` and Cycles CPU renders at 8x8, one sample. Every file
 //! goes into a short-lived probe directory under the home directory that the RAII guard deletes.
 
+#[cfg(feature = "script")]
+use crate::support::shared_engine;
+use ba_commands::PATH_PARAMS;
+#[cfg(feature = "script")]
 use ba_commands::handlers::config::{control, set_config_path_override};
-use ba_commands::{CommandContext, HandlerRegistry, PATH_PARAMS, SessionState};
+#[cfg(feature = "script")]
+use ba_commands::{CommandContext, HandlerRegistry, SessionState};
+#[cfg(feature = "script")]
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "script")]
+use serde_json::json;
 use std::collections::BTreeSet;
+#[cfg(feature = "script")]
 use std::fs;
+#[cfg(feature = "script")]
 use std::path::PathBuf;
 
 /// Strings that are not filesystem paths even though their name or description mentions one.
@@ -133,7 +142,7 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 55, "the 55-command registry");
+    assert_eq!(specs.all().len(), 56, "the 56-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {
@@ -171,16 +180,19 @@ fn every_spec_path_parameter_is_in_the_single_expansion_list() {
 
 /// The home directory `~` expands against (HOME, or USERPROFILE on Windows), read the way
 /// `ba_protocol::platform::expand_home` reads it.
+#[cfg(feature = "script")]
 fn home() -> PathBuf {
     ba_protocol::platform::home_dir().expect("a home directory")
 }
 
 /// A probe directory under `$HOME` for real files, deleted when dropped (also on panic);
 /// it also owns the test config path so a config.set can never reach the user's config.
+#[cfg(feature = "script")]
 struct Probe {
     dir: PathBuf,
 }
 
+#[cfg(feature = "script")]
 impl Probe {
     fn new() -> Self {
         let nanos = std::time::SystemTime::now()
@@ -222,6 +234,7 @@ impl Probe {
     }
 }
 
+#[cfg(feature = "script")]
 impl Drop for Probe {
     fn drop(&mut self) {
         set_config_path_override(None);
@@ -231,11 +244,13 @@ impl Drop for Probe {
 
 /// The error alone (not the params, which keep the caller's raw tilde): what a handler
 /// reported.
+#[cfg(feature = "script")]
 fn shown(cmd: &str, _params: &Value, error: &CommandError) -> String {
     format!("{cmd}: {}", error.message)
 }
 
 /// `text` holds the expanded path and no raw `~/` is left.
+#[cfg(feature = "script")]
 fn assert_expanded(text: &str, expected: &str) {
     assert!(
         text.contains(expected),
@@ -244,6 +259,7 @@ fn assert_expanded(text: &str, expected: &str) {
     assert!(!text.contains("~/"), "a raw ~/ was left in: {text}");
 }
 
+#[cfg(feature = "script")]
 #[test]
 fn dispatch_expands_home_for_every_path_parameter() {
     let specs = SpecRegistry::load_all();
@@ -561,6 +577,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
 /// A leading `//` is the open .blend's directory, as Blender reads it: the same one
 /// expansion point as `~`, so render.frame, asset.library and D.libraries.load all agree.
 /// With no .blend open or saved there is nothing to resolve against, and the error says so.
+#[cfg(feature = "script")]
 #[test]
 fn dispatch_resolves_blender_relative_paths_against_the_saved_file() {
     let specs = SpecRegistry::load_all();

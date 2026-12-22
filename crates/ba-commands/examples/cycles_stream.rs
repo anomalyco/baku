@@ -42,24 +42,50 @@ fn main() {
 }
 
 #[cfg(all(feature = "script", any(target_os = "macos", target_os = "linux")))]
+#[allow(clippy::too_many_arguments)]
+fn render_png(
+    handlers: &ba_commands::HandlerRegistry,
+    specs: &ba_spec::SpecRegistry,
+    engine: &mut ba_commands::NativeEngine,
+    state: &mut ba_commands::SessionState,
+    cfg: &mut ba_protocol::BaConfig,
+    path: std::path::PathBuf,
+    width: i32,
+    height: i32,
+    samples: i32,
+) -> Result<f64, ba_core::dom::ShimError> {
+    let out = handlers
+        .dispatch(
+            "render.frame",
+            &serde_json::json!({
+                "path": path,
+                "engine": "CYCLES",
+                "frame": 1,
+                "width": width,
+                "height": height,
+                "samples": samples,
+                "detail": true,
+            }),
+            engine,
+            state,
+            cfg,
+            specs,
+        )
+        .map_err(|e| ba_core::dom::ShimError::invalid(e.message))?;
+    Ok(out["elapsed_ms"].as_f64().unwrap_or(0.0))
+}
+
+#[cfg(all(feature = "script", any(target_os = "macos", target_os = "linux")))]
 fn measure(mode: &str, dir: &std::path::Path, backend: &str, mut cfg: ba_protocol::BaConfig) {
-    use ba_commands::{HandlerRegistry, SessionState, handlers::render};
+    use ba_commands::{HandlerRegistry, NativeEngine, SessionState, handlers::render};
     use ba_spec::SpecRegistry;
-    use blender_sys::BlenderEngine;
     use serde_json::json;
     use std::time::Instant;
-    let engine = BlenderEngine::init_default(true).unwrap();
-    if std::env::var_os("BAKU_INTEROP_PROFILE").is_some() {
-        unsafe extern "C" {
-            fn ba_ccl_enable_print_stats();
-        }
-        // SAFETY: initialized Cycles on the main thread, before rendering.
-        unsafe {
-            ba_ccl_enable_print_stats();
-        }
-    }
+    let mut engine = NativeEngine::init_default(true).unwrap();
     assert_eq!(
-        render::activate_cycles_device(&engine, backend).unwrap().0,
+        render::activate_cycles_device(&mut engine, backend)
+            .unwrap()
+            .0,
         backend
     );
     let mut state = SessionState::new("m2-grid");
@@ -87,29 +113,18 @@ return true;
         .dispatch(
             "script.run",
             &json!({"code":code}),
-            &engine,
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,
         )
         .unwrap();
     if mode == "atlas" {
-        return atlases(&engine, dir, &mut cfg);
+        return atlases(&mut engine, dir, &mut cfg);
     }
     if mode == "rain" {
-        return droplets(&engine, dir, &mut cfg);
+        return droplets(&mut engine, dir, &mut cfg);
     }
-    let draw = |name: &str| {
-        engine.render_frame(
-            dir.join(name).to_str().unwrap(),
-            Some("CYCLES"),
-            Some(1),
-            160,
-            120,
-            4,
-            -1,
-        )
-    };
     engine
         .mesh_upload(
             "Surface",
@@ -119,7 +134,18 @@ return true;
             true,
         )
         .unwrap();
-    draw("proxy.png").unwrap();
+    render_png(
+        &handlers,
+        &specs,
+        &mut engine,
+        &mut state,
+        &mut cfg,
+        dir.join("proxy.png"),
+        160,
+        120,
+        4,
+    )
+    .unwrap();
     if std::env::var_os("BAKU_INTEROP_COLD").is_some() {
         engine.gpu_release().unwrap();
     }
@@ -141,7 +167,19 @@ return true;
             .mesh_upload("Surface", &xyz, &faces, &sizes, true)
             .unwrap();
         let bridge = start.elapsed();
-        (bridge, draw("rna.png").unwrap().render_ms, start.elapsed())
+        let render_ms = render_png(
+            &handlers,
+            &specs,
+            &mut engine,
+            &mut state,
+            &mut cfg,
+            dir.join("rna.png"),
+            160,
+            120,
+            4,
+        )
+        .unwrap();
+        (bridge, render_ms, start.elapsed())
     } else {
         use ba_commands::external::{Surface, with_surface};
         use ba_fluid_gpu::{gpu_context::GpuContext, interop::Export};
@@ -188,16 +226,38 @@ return true;
         // SAFETY: single-user proxy at identity, diffuse, no modifiers or
         // motion blur. grid.wgsl constructs valid indices by construction.
         let (bridge, cycles) = unsafe {
-            with_surface(&engine, surface, buffer, || {
+            with_surface(&mut engine, surface, buffer, |eng| {
                 let bridge = start.elapsed();
-                Ok((bridge, draw("gpu.png")?.render_ms))
+                let ms = render_png(
+                    &handlers,
+                    &specs,
+                    eng,
+                    &mut state,
+                    &mut cfg,
+                    dir.join("gpu.png"),
+                    160,
+                    120,
+                    4,
+                )?;
+                Ok((bridge, ms))
             })
         }
         .unwrap()
         .expect("Cycles did not consume external geometry");
         let elapsed = start.elapsed();
         if std::env::var_os("BAKU_INTEROP_PROFILE").is_some() {
-            draw("restored.png").unwrap();
+            render_png(
+                &handlers,
+                &specs,
+                &mut engine,
+                &mut state,
+                &mut cfg,
+                dir.join("restored.png"),
+                160,
+                120,
+                4,
+            )
+            .unwrap();
             let rgba = |name: &str| image::open(dir.join(name)).unwrap().to_rgba8().into_raw();
             assert!(
                 rgba("proxy.png") == rgba("restored.png"),
@@ -237,7 +297,7 @@ return true;
 
 #[cfg(all(feature = "script", any(target_os = "macos", target_os = "linux")))]
 fn droplets(
-    engine: &blender_sys::BlenderEngine,
+    engine: &mut ba_commands::NativeEngine,
     dir: &std::path::Path,
     config: &mut ba_protocol::BaConfig,
 ) {
@@ -260,40 +320,23 @@ fn droplets(
     let mut state = SessionState::new("m2-rain");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
-    let mut run = |code: &str, params| {
-        handlers
-            .dispatch(
-                "script.run",
-                &json!({"code":code,"params":params}),
-                engine,
-                &mut state,
-                config,
-                &specs,
-            )
-            .unwrap();
-    };
-    run(
-        r#"
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": r#"
 const sc=C.scene;
 sc.camera.location=[0,0,2.3];
 const cloud=D.pointclouds.new("Rain");
 cloud.resize(1);
 sc.collection.objects.link(D.objects.new("Rain",cloud));
 return true;
-"#,
-        json!({}),
-    );
-    let draw = |name: &str| {
-        engine.render_frame(
-            dir.join(name).to_str().unwrap(),
-            Some("CYCLES"),
-            Some(1),
-            160,
-            160,
-            4,
-            -1,
+"#}),
+            engine,
+            &mut state,
+            config,
+            &specs,
         )
-    };
+        .unwrap();
     let surface = Surface {
         object: "Rain",
         count,
@@ -302,9 +345,23 @@ return true;
     };
     // SAFETY: a new local point cloud at identity, no modifiers or motion;
     // the analytic field is bounded by the test domain, blades are disabled.
-    unsafe { with_surface(engine, surface, export, || draw("drops.png")) }
-        .unwrap()
-        .expect("external points");
+    unsafe {
+        with_surface(engine, surface, export, |eng| {
+            render_png(
+                &handlers,
+                &specs,
+                eng,
+                &mut state,
+                config,
+                dir.join("drops.png"),
+                160,
+                160,
+                4,
+            )
+        })
+    }
+    .unwrap()
+    .expect("external points");
     let source = field.frame(3).unwrap();
     assert_eq!(source.streaks.len(), count as usize);
     let mut xyz = vec![];
@@ -313,8 +370,11 @@ return true;
         xyz.extend_from_slice(&s.head[..3]);
         radius.push(0.5 * s.head[3]);
     }
-    run(
-        r#"
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({
+                "code": r#"
 const cloud=D.objects["Rain"].data;
 cloud.resize(params.radius.length);
 const a=cloud.attributes;
@@ -323,9 +383,26 @@ a.get("position").data.foreach_set("vector",new Float32Array(params.xyz));
 r.data.foreach_set("value",new Float32Array(params.radius));
 return true;
 "#,
-        json!({"xyz":xyz,"radius":radius}),
-    );
-    draw("drops-reference.png").unwrap();
+                "params": {"xyz": xyz, "radius": radius},
+            }),
+            engine,
+            &mut state,
+            config,
+            &specs,
+        )
+        .unwrap();
+    render_png(
+        &handlers,
+        &specs,
+        engine,
+        &mut state,
+        config,
+        dir.join("drops-reference.png"),
+        160,
+        160,
+        4,
+    )
+    .unwrap();
     let load = |name: &str| image::open(dir.join(name)).unwrap().to_rgba8().into_raw();
     let actual = load("drops.png");
     let reference = load("drops-reference.png");
@@ -341,7 +418,7 @@ return true;
 
 #[cfg(all(feature = "script", any(target_os = "macos", target_os = "linux")))]
 fn atlases(
-    engine: &blender_sys::BlenderEngine,
+    engine: &mut ba_commands::NativeEngine,
     dir: &std::path::Path,
     config: &mut ba_protocol::BaConfig,
 ) {
@@ -356,63 +433,97 @@ fn atlases(
     let mut state = SessionState::new("m2-atlas");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
-    let mut run = |code: &str, params| {
-        handlers
-            .dispatch(
-                "script.run",
-                &json!({"code":code,"params":params,"atomic":false}),
-                engine,
-                &mut state,
-                config,
-                &specs,
-            )
-            .unwrap();
-    };
-    run(
-        r#"
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({
+                "code": r#"
 await bpy.ops.mesh.primitive_plane_add({size:5});
 const m=D.materials.new("Surface");
 m.use_nodes=true;
 C.active_object.data.materials.append(m);
 const n=m.node_tree.nodes,l=m.node_tree.links;
 n.clear();
-const image=D.images.new("Wetness",128,128,{float_buffer:true,alpha:true});
+const image=D.images.new("Wetness",128,128);
 image.colorspace_settings.name="Non-Color";
-image.use_half_precision=false;
 const tex=n.new("ShaderNodeTexImage"); tex.image=image;
 const emit=n.new("ShaderNodeEmission");
 l.new(tex.outputs["Color"],emit.inputs["Color"]);
 l.new(emit.outputs["Emission"],n.new("ShaderNodeOutputMaterial").inputs["Surface"]);
 return true;
 "#,
-        json!({}),
-    );
-    let draw = |name: &str| {
-        engine.render_frame(
-            dir.join(name).to_str().unwrap(),
-            Some("CYCLES"),
-            Some(1),
+                "atomic": false,
+            }),
+            engine,
+            &mut state,
+            config,
+            &specs,
+        )
+        .unwrap();
+    let load = |name: &str| image::open(dir.join(name)).unwrap().to_rgba8().into_raw();
+    let check = |engine: &mut ba_commands::NativeEngine,
+                     state: &mut SessionState,
+                     config: &mut ba_protocol::BaConfig,
+                     label: &str,
+                     atlas,
+                     mask: Vec<f32>| {
+        let gpu = format!("{label}-gpu.png");
+        let cpu = format!("{label}-cpu.png");
+        render_png(
+            &handlers,
+            &specs,
+            engine,
+            state,
+            config,
+            dir.join("placeholder.png"),
             128,
             128,
             2,
-            -1,
         )
-    };
-    let load = |name: &str| image::open(dir.join(name)).unwrap().to_rgba8().into_raw();
-    let mut check = |label: &str, atlas, mask: Vec<f32>| {
-        let gpu = format!("{label}-gpu.png");
-        let cpu = format!("{label}-cpu.png");
-        draw("placeholder.png").unwrap();
-        with_image(engine, "Wetness", atlas, || draw(&gpu))
-            .unwrap()
-            .expect("image import");
+        .unwrap();
+        with_image(engine, "Wetness", atlas, |eng| {
+            render_png(
+                &handlers,
+                &specs,
+                eng,
+                state,
+                config,
+                dir.join(&gpu),
+                128,
+                128,
+                2,
+            )
+        })
+        .unwrap()
+        .expect("image import");
         let reference: Vec<_> = mask.into_iter().flat_map(|a| [a, a, a, 1.]).collect();
-        run(
-            r#"const im=D.images["Wetness"];im.pixels=new Float32Array(params.rgba);im.update();return true;"#,
-            json!({"rgba":reference}),
-        );
+        handlers
+            .dispatch(
+                "script.run",
+                &json!({
+                    "code": r#"const im=D.images["Wetness"];im.pixels=new Float32Array(params.rgba);im.update();return true;"#,
+                    "params": {"rgba": reference},
+                    "atomic": false,
+                }),
+                engine,
+                state,
+                config,
+                &specs,
+            )
+            .unwrap();
         engine.gpu_release().unwrap();
-        draw(&cpu).unwrap();
+        render_png(
+            &handlers,
+            &specs,
+            engine,
+            state,
+            config,
+            dir.join(&cpu),
+            128,
+            128,
+            2,
+        )
+        .unwrap();
         let a = load(&gpu);
         let b = load(&cpu);
         assert!(
@@ -446,6 +557,9 @@ return true;
     film.step_frame(1. / 60., None).unwrap();
     let wet = film.wetness_atlas().unwrap();
     check(
+        engine,
+        &mut state,
+        config,
         "wetness",
         wet,
         film.read_state().unwrap().iter().map(|p| p[3]).collect(),
@@ -464,7 +578,7 @@ return true;
         .map(|p| p[3])
         .collect::<Vec<_>>();
     assert!(mask.iter().any(|&x| x > 0.), "no rain reached the film");
-    check("rain", rain_mask, mask);
+    check(engine, &mut state, config, "rain", rain_mask, mask);
     let drops = SurfaceDrops {
         count: 64,
         sliding: 0,
@@ -482,6 +596,9 @@ return true;
     };
     let (mesh, mask) = mesher.mesh_with_atlas(&[bead]).unwrap();
     check(
+        engine,
+        &mut state,
+        config,
         "condensation",
         mask.unwrap(),
         mesh.clear[mesh.clear.len() - 128 * 128..].to_vec(),

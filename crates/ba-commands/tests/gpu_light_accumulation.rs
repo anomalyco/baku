@@ -12,7 +12,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use image::RgbImage;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ fn light_accumulation_materials_lit_on_every_render() {
     }
     let root = std::env::temp_dir().join(format!("ba_gpu_light_acc_{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true)");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -131,7 +131,7 @@ fn light_accumulation_materials_lit_on_every_render() {
     };
     let mut run = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let out = |name: &str| -> PathBuf { root.join(name) };

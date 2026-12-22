@@ -1,15 +1,15 @@
 //! asset.export takes its format from the path's extension, and an explicit format must match
 //! it: format GLTF with a .glb path used to write .gltf + .bin beside it instead of a binary
-//! .glb. GPU-free; the tests share the process's one engine (blender_sys::shared_engine).
+//! .glb. GPU-free; the tests share the process's one engine (crate::support::shared_engine).
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn export(eng: &blender_sys::BlenderEngine, params: Value) -> Result<Value, CommandError> {
+fn export(eng: &mut crate::support::NativeEngine, params: Value) -> Result<Value, CommandError> {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-export-format");
@@ -24,16 +24,15 @@ fn export(eng: &blender_sys::BlenderEngine, params: Value) -> Result<Value, Comm
             &specs,
         )
         .unwrap();
-    handlers
-        .dispatch(
-            "script.run",
-            &json!({"code": "await bpy.ops.mesh.primitive_cube_add({size: 1});"}),
-            eng,
-            &mut state,
-            &mut cfg,
-            &specs,
-        )
-        .unwrap();
+    let verts: [f32; 24] = [
+        -0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+        -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
+    ];
+    let faces: [i32; 24] = [
+        0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+        1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+    ];
+    eng.mesh_upload("Cube", &verts, &faces, &[4; 6], false).unwrap();
     handlers.dispatch("asset.export", &params, eng, &mut state, &mut cfg, &specs)
 }
 

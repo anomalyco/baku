@@ -6,7 +6,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn current_rss_kib() -> Option<u64> {
@@ -29,7 +29,7 @@ fn native_cycles_soak_sessions_renders_rollbacks() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(25);
 
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("cycles-native-soak");
@@ -46,20 +46,26 @@ fn native_cycles_soak_sessions_renders_rollbacks() {
     let mut rss_after_warmup: Option<u64> = None;
 
     for i in 0..iterations {
-        let dispatch =
-            |cmd: &str, params: Value, state: &mut SessionState, cfg: &mut BaConfig| -> Value {
-                handlers
-                    .dispatch(cmd, &params, &eng, state, cfg, &specs)
-                    .unwrap_or_else(|e| panic!("iter {i}: {cmd} failed: {e:?}"))
-            };
+        let dispatch = |eng: &mut NativeEngine,
+                        cmd: &str,
+                        params: Value,
+                        state: &mut SessionState,
+                        cfg: &mut BaConfig|
+         -> Value {
+            handlers
+                .dispatch(cmd, &params, eng, state, cfg, &specs)
+                .unwrap_or_else(|e| panic!("iter {i}: {cmd} failed: {e:?}"))
+        };
 
         dispatch(
+            &mut eng,
             "session.reset",
             json!({"width": 32, "height": 24}),
             &mut state,
             &mut cfg,
         );
         dispatch(
+            &mut eng,
             "script.run",
             json!({
                 "code": format!(r#"
@@ -90,12 +96,14 @@ return true;
 
         // Render twice (exercises persistent session reuse when enabled, and fresh create/free when disabled)
         dispatch(
+            &mut eng,
             "render.frame",
             json!({"path": png.to_str().unwrap(), "engine": "CYCLES", "device": "CPU", "file_format": "PNG"}),
             &mut state,
             &mut cfg,
         );
         dispatch(
+            &mut eng,
             "render.frame",
             json!({"path": png.to_str().unwrap(), "engine": "CYCLES", "device": "CPU", "file_format": "PNG"}),
             &mut state,
@@ -106,13 +114,14 @@ return true;
         let err = handlers.dispatch(
             "script.run",
             &json!({"code": "C.scene.cycles.samples = 999; throw new Error('soak-rollback');"}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
         );
         assert!(err.is_err(), "iter {i}: expected script error");
         let after_rb = dispatch(
+            &mut eng,
             "script.run",
             json!({"code": "return C.scene.cycles.samples;"}),
             &mut state,
@@ -125,18 +134,21 @@ return true;
 
         // Save, reopen, and re-render
         dispatch(
+            &mut eng,
             "session.save",
             json!({"path": blend.to_str().unwrap()}),
             &mut state,
             &mut cfg,
         );
         dispatch(
+            &mut eng,
             "session.open",
             json!({"path": blend.to_str().unwrap()}),
             &mut state,
             &mut cfg,
         );
         dispatch(
+            &mut eng,
             "render.frame",
             json!({"path": png.to_str().unwrap(), "engine": "CYCLES", "device": "CPU", "file_format": "PNG"}),
             &mut state,

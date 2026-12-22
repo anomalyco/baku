@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Ways a test reaches the config handlers: in-process, a daemon, a socket or a spawned binary.
-const RUNS_COMMANDS: &[&str] = &["HandlerRegistry", "ba_daemon", "UnixStream", "Command::new"];
+const RUNS_COMMANDS: &[&str] = &["HandlerRegistry", "ba_daemon", "UnixStream"];
 
 const ISOLATION: &[&str] = &[
     "set_config_path_override(Some",
@@ -22,6 +22,7 @@ const ISOLATION: &[&str] = &[
     "BAKU_CONFIG",
     "XDG_CONFIG_HOME",
     "\"--config\"",
+    "Node::new(",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -66,7 +67,8 @@ fn tests_that_persist_config_isolate_the_config_path() {
         let text = code.join("\n");
         let sweeps_examples = text.contains("HandlerRegistry") && text.contains(".examples");
         // Spec-only validation (SpecRegistry) never reaches a handler.
-        let runs_commands = RUNS_COMMANDS.iter().any(|marker| text.contains(marker));
+        let spawns_non_cargo = text.match_indices("Command::new(").any(|(idx, _)| !text[idx..].starts_with("Command::new(env!(\"CARGO\"))"));
+        let runs_commands = spawns_non_cargo || RUNS_COMMANDS.iter().any(|marker| text.contains(marker));
         let persists = runs_commands
             && (text.contains("\"config.set\"")
                 || text.contains("\"config.reset\"")

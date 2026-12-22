@@ -12,13 +12,13 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
 struct Harness {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -30,7 +30,7 @@ impl Harness {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -128,7 +128,7 @@ fn rs10_snapshots_and_datablock_diff() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).expect("ba_init failed");
+    let engine = NativeEngine::init_default(false).expect("ba_init failed");
     let mut h = Harness {
         eng: engine,
         handlers: HandlerRegistry::new(),

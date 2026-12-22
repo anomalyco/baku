@@ -9,7 +9,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -137,7 +137,7 @@ fn encode_mp4_matches_stock_blenders_movie() {
         eprintln!("skipping: stock Blender not found");
         return;
     };
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-encode-stock");
@@ -148,7 +148,7 @@ fn encode_mp4_matches_stock_blenders_movie() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_encode_stock_{}", std::process::id()));

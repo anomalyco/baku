@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, Response};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn f(value: &Value) -> f64 {
@@ -22,7 +22,7 @@ fn close(value: &Value, want: f64, tol: f64, what: &str) {
 }
 
 struct T {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -34,7 +34,7 @@ impl T {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -130,7 +130,7 @@ fn ortho_fit_centres_blank_images_and_compositor_warning() {
         return;
     }
     let mut t = T {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-audit-fit-blank-build"),

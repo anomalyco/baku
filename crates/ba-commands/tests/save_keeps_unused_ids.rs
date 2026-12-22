@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 /// A cube and a material nothing uses, built through the bpy binding (object.create and
@@ -18,7 +18,7 @@ D.materials.new('Orphan');
 return D.objects.length;"#;
 
 struct Harness {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -31,7 +31,7 @@ impl Harness {
             .dispatch(
                 cmd,
                 &params,
-                &self.eng,
+                &mut self.eng,
                 &mut self.state,
                 &mut self.cfg,
                 &self.specs,
@@ -67,7 +67,7 @@ fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
         return;
     }
     let mut h = Harness {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-fix-shim-digest-render-orphans"),

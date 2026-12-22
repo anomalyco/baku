@@ -10,12 +10,12 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::fs;
 
 struct Harness {
-    engine: BlenderEngine,
+    engine: NativeEngine,
     state: SessionState,
     cfg: BaConfig,
     handlers: HandlerRegistry,
@@ -28,7 +28,7 @@ impl Harness {
             .dispatch(
                 cmd,
                 &params,
-                &self.engine,
+                &mut self.engine,
                 &mut self.state,
                 &mut self.cfg,
                 &self.specs,
@@ -66,7 +66,7 @@ impl Harness {
         match self.handlers.dispatch(
             cmd,
             &params,
-            &self.engine,
+            &mut self.engine,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -92,7 +92,7 @@ fn side_effecting_results_match_their_result_schema() {
     ));
     fs::create_dir_all(&dir).unwrap();
 
-    let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
+    let mut engine = NativeEngine::init_default(false).expect("ba_init(gpu=false)");
     engine.file_reset(320, 180, 1, 24).expect("file_reset");
     let mut h = Harness {
         engine,

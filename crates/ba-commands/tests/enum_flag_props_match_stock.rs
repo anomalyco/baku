@@ -9,7 +9,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
@@ -191,7 +191,7 @@ fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
         .map(|line| serde_json::from_str(line).unwrap())
         .unwrap_or_else(|| panic!("no result from stock Blender: {text}"));
 
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-enum-flag");
@@ -205,7 +205,7 @@ fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
         .dispatch(
             "script.run",
             &json!({"code": code}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,

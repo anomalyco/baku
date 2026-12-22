@@ -5,7 +5,7 @@ use ba_commands::{
 };
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -62,6 +62,10 @@ fn still_path_has_no_sequence_work() {
 // Supply the cache directory only to an isolated process. Never set a process
 // environment variable in the multithreaded test harness.
 fn run(gpu: bool) {
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping verified_sequence: ba-cycles-worker not configured");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -121,7 +125,7 @@ fn sequence_child() {
     ba_commands::BUILD
         .set(("test", "verified-sequence", "2026-12-14"))
         .unwrap();
-    let eng = BlenderEngine::init_default(gpu).unwrap();
+    let mut eng = NativeEngine::init_default(gpu).unwrap();
     let mut cfg = BaConfig {
         gpu: if gpu { GpuMode::On } else { GpuMode::Off },
         cycles_device: if gpu { "AUTO" } else { "CPU" }.into(),
@@ -129,40 +133,44 @@ fn sequence_child() {
     };
     assert_eq!(eng.gpu_enabled(), gpu);
     if gpu {
-        render::init_cycles_device(&eng, &cfg);
+        render::init_cycles_device(&mut eng, &cfg);
     }
     let reg = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("sequence-proof");
     eng.file_reset(64, 40, 1, 24).unwrap();
-    eng.op_call_json("MESH_OT_primitive_cube_add", "{}", None)
+    let cube_verts: [f32; 24] = [
+        -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+        -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+    ];
+    let cube_faces: [i32; 24] = [
+        0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+        1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+    ];
+    eng.mesh_upload("Cube", &cube_verts, &cube_faces, &[4; 6], false)
         .unwrap();
-    eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
-        .unwrap();
-    eng.rna_set_any_json("scene.camera", r#""Camera""#).unwrap();
+    let cam_data = eng.create(ba_core::dom::Kind::Camera, "Camera").unwrap();
+    let cam_obj = eng.create_object("Camera", Some(cam_data)).unwrap();
+    let scene = eng.active_scene().unwrap();
+    eng.set_vec(cam_obj, "location", &[0.0, 0.0, 6.0]).unwrap();
+    eng.set_ptr(scene, "camera", Some(cam_obj)).unwrap();
     eng.rna_set_any_json("scene.render.engine", r#""CYCLES""#)
         .unwrap();
     eng.rna_set_any_json("scene.cycles.use_denoising", "false")
         .unwrap();
     eng.rna_set_any_json("scene.render.film_transparent", "true")
         .unwrap();
-    blender_sys::rna::begin().unwrap();
-    let cube = blender_sys::rna::path_resolve(
-        blender_sys::rna::root(0).unwrap(),
-        r#"objects["Cube"]"#,
-        true,
-    )
-    .unwrap();
-    for (f, x) in [(1., -1.25), (7., 1.25)] {
+    let cube = eng.find(ba_core::dom::Kind::Object, "Cube").unwrap();
+    for (f, x) in [(1., -1.25_f32), (7., 1.25_f32)] {
         eng.rna_set_f32_array(r#"objects["Cube"].location"#, &[x, 0., 0.])
             .unwrap();
-        blender_sys::rna::keyframe_insert(cube.num, "location", 0, Some(f)).unwrap();
+        eng.keyframe_insert(cube, "location", 0, Some(f)).unwrap();
     }
-    blender_sys::rna::end();
     eng.scene_set_frame(1).unwrap();
     eng.depsgraph_update().unwrap();
+    let saved_cube_bytes = eng.file_save_exact_bytes("cube.blend").unwrap();
     let mut call =
-        |cmd: &str, params: &Value| reg.dispatch(cmd, params, &eng, &mut state, &mut cfg, &specs);
+        |cmd: &str, params: &Value| reg.dispatch(cmd, params, &mut eng, &mut state, &mut cfg, &specs);
     if let Some(out) = std::env::var_os("BA_STILL_OUTPUT") {
         let root = std::path::PathBuf::from(out);
         let args = json!({"device":"CPU","width":16,"height":16,"samples":1,"path":root.join("still.png")});
@@ -273,7 +281,7 @@ fn sequence_child() {
     if native {
         let edit = ba_edit::Project::open(root).unwrap();
         let blend = root.join("cube.blend");
-        let bytes = eng.file_save_exact_bytes(&blend).unwrap();
+        let bytes = saved_cube_bytes;
         fs::write(&blend, &bytes).unwrap();
         edit.init(ba_edit::Timeline {
             canvas: [64, 40],

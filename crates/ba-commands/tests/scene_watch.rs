@@ -2,14 +2,27 @@
 use ba_commands::{
     HandlerRegistry, SessionState,
     handlers::{render, watch},
-    mirror::RenderState,
 };
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::json;
 
-fn setup(eng: &BlenderEngine, code: &str) {
+fn capture_render_state(eng: &NativeEngine) -> Vec<Option<String>> {
+    [
+        "scene.frame_current",
+        "scene.frame_subframe",
+        "scene.render.engine",
+        "scene.display.render_aa",
+        "scene.render.resolution_x",
+        "scene.render.resolution_y",
+    ]
+    .into_iter()
+    .map(|p| eng.rna_get_json(p).ok())
+    .collect()
+}
+
+fn setup(eng: &mut NativeEngine, code: &str) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-watch");
@@ -31,7 +44,7 @@ fn camera_slot_may_contain_a_mesh() {
             eng,
             "bpy.ops.mesh.primitive_cube_add({}); C.scene.camera=C.object;",
         );
-        let snapshot = watch::capture().unwrap();
+        let snapshot = watch::capture(eng).unwrap();
         assert!(snapshot.scene["camera"].is_null());
         assert_eq!(snapshot.objects["Cube"]["poly_count"], 6);
     });
@@ -45,7 +58,7 @@ fn edit_mode_reads_live_geometry_and_preserves_mode() {
             r#"bpy.ops.mesh.primitive_cube_add({}); bpy.ops.object.mode_set({mode:"EDIT"}); bpy.ops.mesh.select_all({action:"SELECT"}); bpy.ops.mesh.subdivide({});"#,
         );
         for _ in 0..2 {
-            let snapshot = watch::capture().unwrap();
+            let snapshot = watch::capture(eng).unwrap();
             let data = snapshot.meshes.values().next().unwrap();
             assert_eq!(&data[..8], &[26, 0, 0, 0, 48, 0, 0, 0]);
             assert_eq!(snapshot.objects["Cube"]["poly_count"], 24);
@@ -76,7 +89,7 @@ fn linked_and_local_names_are_distinct() {
         "#
             ),
         );
-        let snapshot = watch::capture().unwrap();
+        let snapshot = watch::capture(eng).unwrap();
         assert_eq!(snapshot.objects.len(), 2, "{:?}", snapshot.objects);
         assert_eq!(snapshot.objects["Cube"]["poly_count"], 1);
         let linked = snapshot
@@ -88,10 +101,10 @@ fn linked_and_local_names_are_distinct() {
     });
 }
 
-fn preview_scene() -> (BlenderEngine, BaConfig) {
-    let eng = BlenderEngine::init_default(true).unwrap();
+fn preview_scene() -> (NativeEngine, BaConfig) {
+    let mut eng = NativeEngine::init_default(true).unwrap();
     setup(
-        &eng,
+        &mut eng,
         r#"
         bpy.ops.mesh.primitive_cube_add({rotation:[0.2,0.1,0.4]});
         bpy.ops.object.camera_add({location:[0,0,8]});
@@ -115,12 +128,12 @@ fn preview_restores_fractional_frame() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let (eng, cfg) = preview_scene();
+    let (mut eng, cfg) = preview_scene();
     eng.rna_set_f64("scene.frame_subframe", 0.25).unwrap();
     eng.depsgraph_update().unwrap();
-    let before = RenderState::capture(&eng);
-    render::watch_preview(&eng, &cfg, 4).unwrap();
-    assert_eq!(before, RenderState::capture(&eng));
+    let before = capture_render_state(&eng);
+    render::watch_preview(&mut eng, &cfg, 4).unwrap();
+    assert_eq!(before, capture_render_state(&eng));
 }
 
 #[test]
@@ -129,9 +142,9 @@ fn preview_samples_control_workbench_and_restore_aa() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let (eng, cfg) = preview_scene();
-    let single = render::watch_preview(&eng, &cfg, 1).unwrap();
-    let multi = render::watch_preview(&eng, &cfg, 16).unwrap();
+    let (mut eng, cfg) = preview_scene();
+    let single = render::watch_preview(&mut eng, &cfg, 1).unwrap();
+    let multi = render::watch_preview(&mut eng, &cfg, 16).unwrap();
     assert!(single != multi, "Workbench ignored sample count");
     assert_eq!(
         eng.rna_get_json("scene.display.render_aa").unwrap(),
@@ -143,9 +156,9 @@ fn preview_samples_control_workbench_and_restore_aa() {
 fn replica_guard_detects_workbench_aa_drift() {
     shared_engine(|eng| {
         setup(eng, r#"C.scene.display.render_aa="8";"#);
-        let before = RenderState::capture(eng);
+        let before = capture_render_state(eng);
         eng.rna_set_str("scene.display.render_aa", "OFF").unwrap();
-        let drift = RenderState::capture(eng);
+        let drift = capture_render_state(eng);
         eng.rna_set_str("scene.display.render_aa", "8").unwrap();
         assert_ne!(before, drift);
     });
@@ -157,21 +170,21 @@ fn preview_uses_scene_engine_and_sample_count() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let (eng, cfg) = preview_scene();
+    let (mut eng, cfg) = preview_scene();
     eng.rna_set_bool("scene.render.film_transparent", true)
         .unwrap();
-    let workbench = render::watch_preview(&eng, &cfg, 1).unwrap();
+    let workbench = render::watch_preview(&mut eng, &cfg, 1).unwrap();
     for engine in ["BLENDER_EEVEE", "CYCLES"] {
         eng.rna_set_str("scene.render.engine", engine).unwrap();
-        let before = RenderState::capture(&eng);
-        let one = render::watch_preview(&eng, &cfg, 1).unwrap();
-        let four = render::watch_preview(&eng, &cfg, 4).unwrap();
+        let before = capture_render_state(&eng);
+        let one = render::watch_preview(&mut eng, &cfg, 1).unwrap();
+        let four = render::watch_preview(&mut eng, &cfg, 4).unwrap();
         assert!(
             one != workbench,
             "{engine} incorrectly rendered with Workbench"
         );
         assert!(one != four, "{engine} ignored the sample count");
-        assert_eq!(before, RenderState::capture(&eng));
+        assert_eq!(before, capture_render_state(&eng));
     }
 }
 
@@ -182,7 +195,7 @@ fn linked_duplicate_reads_the_shared_edit_mesh() {
             C.scene.collection.objects.link(D.objects.new("Linked", C.object.data));
             bpy.ops.object.mode_set({mode:"EDIT"}); bpy.ops.mesh.subdivide({});"#;
         setup(eng, code);
-        let objects = watch::capture().unwrap().objects;
+        let objects = watch::capture(eng).unwrap().objects;
         assert_eq!(objects["Linked"]["poly_count"], 24);
         assert_eq!(objects["Linked"]["mesh_hash"], objects["Cube"]["mesh_hash"]);
     });
@@ -211,12 +224,12 @@ fn playback_reuses_505_rigid_meshes_and_only_patches_five_transforms() {
         );
         let mut playback = watch::Playback::default();
         let mut cursor = watch::Cursor::default();
-        let first = playback.sample().unwrap();
+        let first = playback.sample(eng).unwrap();
         assert_eq!(first.meshes.len(), 505);
         cursor.advance(first.clone()).unwrap();
         eng.scene_set_frame(2).unwrap();
         playback.frame_changed();
-        let second = playback.sample().unwrap();
+        let second = playback.sample(eng).unwrap();
         // A deterministic work budget, independent of runner clock speed.
         assert_eq!(second.rigid.len(), 505);
         assert!(Arc::ptr_eq(&first.outliner, &second.outliner));
@@ -235,7 +248,7 @@ fn playback_reuses_505_rigid_meshes_and_only_patches_five_transforms() {
             assert_eq!(ob.as_object().unwrap().len(), 2);
             assert_eq!(ob["matrix_world"][12], 7.);
         }
-        let cold = watch::capture().unwrap();
+        let cold = watch::capture(eng).unwrap();
         assert_eq!(second.objects, cold.objects);
         assert_eq!(second.meshes, cold.meshes);
         let late = watch::Cursor::default().advance(second).unwrap().unwrap();
@@ -279,14 +292,14 @@ fn playback_deformers_match_cold_geometry_on_every_step() {
         "#,
         );
         let mut playback = watch::Playback::default();
-        let first = playback.sample().unwrap();
+        let first = playback.sample(eng).unwrap();
         assert_eq!(first.objects.len(), 5);
         let mut previous = first.clone();
         for frame in [2, 3, 1] {
             eng.scene_set_frame(frame).unwrap();
             playback.frame_changed();
-            let incremental = playback.sample().unwrap();
-            let cold = watch::capture().unwrap();
+            let incremental = playback.sample(eng).unwrap();
+            let cold = watch::capture(eng).unwrap();
             assert!(std::sync::Arc::ptr_eq(
                 &previous.outliner,
                 &incremental.outliner
@@ -328,13 +341,13 @@ fn playback_detects_foreign_curve_paths_and_unbound_proxies() {
         "#,
         );
         let mut playback = watch::Playback::default();
-        let before = playback.sample().unwrap();
+        let before = playback.sample(eng).unwrap();
         assert!(!before.local_animation);
         assert!(before.rigid.is_empty());
         eng.scene_set_frame(2).unwrap();
         playback.frame_changed();
-        let next = playback.sample().unwrap();
-        assert_eq!(next.meshes, watch::capture().unwrap().meshes);
+        let next = playback.sample(eng).unwrap();
+        assert_eq!(next.meshes, watch::capture(eng).unwrap().meshes);
         assert_ne!(
             before.objects["Cube"]["mesh_hash"],
             next.objects["Cube"]["mesh_hash"]
@@ -347,7 +360,7 @@ fn playback_detects_foreign_curve_paths_and_unbound_proxies() {
             C.object.display_type="WIRE";
         "#,
         );
-        assert!(watch::capture().is_err_and(|e| e.contains("fluid proxy")));
+        assert!(watch::capture(eng).is_err_and(|e| e.contains("fluid proxy")));
         setup(
             eng,
             r#"
@@ -361,7 +374,7 @@ fn playback_detects_foreign_curve_paths_and_unbound_proxies() {
             C.scene.collection.objects.link(instance);
         "#,
         );
-        assert!(watch::capture().is_err_and(|e| e.contains("fluid proxy")));
+        assert!(watch::capture(eng).is_err_and(|e| e.contains("fluid proxy")));
         setup(
             eng,
             r#"
@@ -371,7 +384,7 @@ fn playback_detects_foreign_curve_paths_and_unbound_proxies() {
             C.object.modifiers.new("Cut","BOOLEAN").object=proxy;
         "#,
         );
-        assert!(watch::capture().is_err_and(|e| e.contains("fluid proxy")));
+        assert!(watch::capture(eng).is_err_and(|e| e.contains("fluid proxy")));
     });
 }
 
@@ -455,7 +468,7 @@ fn playback_pack_matches_evaluated_skin_and_bone_parent() {
         );
         eng.rna_set_f64("scene.frame_subframe", 0.25).unwrap();
         eng.depsgraph_update().unwrap();
-        let state = || {
+        let state = |eng: &NativeEngine| {
             [
                 "scene.frame_current",
                 "scene.frame_subframe",
@@ -465,10 +478,10 @@ fn playback_pack_matches_evaluated_skin_and_bone_parent() {
             ]
             .map(|p| eng.rna_get_json(p).unwrap())
         };
-        let original = state();
-        let before = watch::capture().unwrap();
+        let original = state(eng);
+        let before = watch::capture(eng).unwrap();
         let (h, b) = playback::capture(eng, Range::default(), 42).unwrap();
-        assert_eq!(original, state());
+        assert_eq!(original, state(eng));
         assert_eq!(h["scene_revision"], 42);
         assert_eq!(h["frame_count"], 20);
         let layout = Layout::from_header(&h).unwrap();
@@ -477,7 +490,7 @@ fn playback_pack_matches_evaluated_skin_and_bone_parent() {
         let skin = &h["skinned_meshes"][0];
         assert_eq!(skin["mesh_hash"], before.objects["Skin"]["mesh_hash"]);
         assert_eq!(skin["vertex_count"], 8);
-        assert_eq!(before.meshes, watch::capture().unwrap().meshes);
+        assert_eq!(before.meshes, watch::capture(eng).unwrap().meshes);
         for (start, end) in [(1, 10), (11, 20)] {
             let (ch, cb) = playback::capture(
                 eng,
@@ -522,13 +535,13 @@ fn playback_pack_matches_evaluated_skin_and_bone_parent() {
         })
         .unwrap_err();
         assert!(err.contains("cancelled"));
-        assert_eq!(original, state());
+        assert_eq!(original, state(eng));
         let objects = h["animated_objects"].as_array().unwrap();
         let prop = objects.iter().position(|o| o["name"] == "Prop").unwrap();
         let mut max_error = 0f32;
         for frame in [1, 10, 20] {
             eng.scene_set_frame(frame).unwrap();
-            let evaluated = watch::capture().unwrap();
+            let evaluated = watch::capture(eng).unwrap();
             let f = (frame - 1) as usize;
             let matrix = |name: &str| {
                 Mat4::from_cols_array(

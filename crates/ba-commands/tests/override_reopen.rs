@@ -10,7 +10,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -45,7 +45,7 @@ const drop = (id, path) => { const props = id.override_library.properties; props
 "#;
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -53,7 +53,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -148,7 +148,7 @@ fn reopened(s: &mut Session<'_>, fx: &Fixture, probe: &str) -> Value {
     s.script(&code, json!({"out": fx.out}))
 }
 
-fn main_test(eng: &BlenderEngine) {
+fn main_test(eng: &mut NativeEngine) {
     let dir = std::env::temp_dir().join(format!("ba-override-reopen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");

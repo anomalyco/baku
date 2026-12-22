@@ -8,7 +8,7 @@ use ba_imaging::MODEL_IMAGE_MAX_EDGE;
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
 use base64::Engine as _;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use image::GenericImageView;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -59,7 +59,7 @@ fn render_previews_are_model_sized_and_the_written_files_stay_full_size() {
     shared_engine(previews_are_model_sized);
 }
 
-fn previews_are_model_sized(eng: &BlenderEngine) {
+fn previews_are_model_sized(eng: &mut NativeEngine) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-previews");
@@ -336,7 +336,7 @@ fn exr_previews_are_colour_managed_as_blender_saves_a_png() {
     shared_engine(exr_previews_are_colour_managed);
 }
 
-fn exr_previews_are_colour_managed(eng: &BlenderEngine) {
+fn exr_previews_are_colour_managed(eng: &mut NativeEngine) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-exr-previews");

@@ -13,7 +13,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,7 +126,7 @@ fn a_render_holds_its_slot_only_while_it_renders() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-slot-hold");
@@ -142,7 +142,7 @@ fn a_render_holds_its_slot_only_while_it_renders() {
         ..BaConfig::default()
     };
     let mut call = |cmd: &str, params: Value| {
-        handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+        handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
     };
     macro_rules! ok {
         ($cmd:expr, $params:expr) => {

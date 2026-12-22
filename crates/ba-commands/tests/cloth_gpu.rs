@@ -1,22 +1,26 @@
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,
-    handlers::{bake, script},
+    handlers::script,
 };
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
+fn bake_physics(ctx: &mut CommandContext<'_>, params: &serde_json::Value) -> Result<serde_json::Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("bake.physics").unwrap()(ctx, params)
+}
+
 use serde_json::json;
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn layered_keys_survive_reopen() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("cloth-keys"),
         registry: &SpecRegistry::load_all(),
@@ -42,7 +46,7 @@ fn layered_keys_survive_reopen() {
     ba_commands::handlers::gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
     ctx.config.gpu = ba_protocol::GpuMode::Off;
     let automatic = json!({"kind":"CLOTH","objects":["Inner"],"frame_end":3});
-    let off = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let off = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(off["solver_used"], "BLENDER");
     assert!(
         off["fallback_reason"]
@@ -50,13 +54,13 @@ fn layered_keys_survive_reopen() {
             .unwrap()
             .contains("disabled")
     );
-    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
+    assert!(bake_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
     ctx.config.gpu = ba_protocol::GpuMode::On;
     js(
         &mut ctx,
         "D.objects.Inner.modifiers.Hold.settings.use_pressure=true;",
     );
-    let native = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let native = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(native["solver_used"], "BLENDER");
     assert!(
         native["fallback_reason"]
@@ -64,17 +68,17 @@ fn layered_keys_survive_reopen() {
             .unwrap()
             .contains("pressure")
     );
-    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
+    assert!(bake_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
     js(
         &mut ctx,
         "D.objects.Inner.modifiers.Hold.settings.use_pressure=false;",
     );
-    let automatic_result = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let automatic_result = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(automatic_result["solver_used"], "GPU");
-    engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
     assert_eq!(js(&mut ctx, setup), 7);
     let params = json!({"kind":"CLOTH","solver":"GPU","objects":["Inner","Outer"],"gpu_cloth":{"budget_mb":0}});
-    assert!(bake::handle_physics(&mut ctx, &params).is_err());
+    assert!(bake_physics(&mut ctx, &params).is_err());
     assert_eq!(
         js(
             &mut ctx,
@@ -93,22 +97,22 @@ fn layered_keys_survive_reopen() {
     assert_ne!(before[0], before[1]);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cloth.blend");
-    engine.file_save(&path, false, false).unwrap();
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    engine.file_open(&path).unwrap();
+    ctx.engine.file_save(&path, false, false).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_open(&path).unwrap();
     assert_eq!(js(&mut ctx, probe), before);
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn animated_palette_and_mixed_collider_stacks() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("cloth-animated-palette"),
         registry: &SpecRegistry::load_all(),
@@ -148,7 +152,7 @@ const deform=sheet("Driver",-2);deform.modifiers.new("Smooth","SMOOTH");deform.m
 s.frame_set(3);
 "#,
     );
-    let receipt = bake::handle_physics(
+    let receipt = bake_physics(
         &mut ctx,
         &json!({"kind":"CLOTH","gpu_cloth":{"preset":"linen"}}),
     )
@@ -181,17 +185,17 @@ s.frame_set(3);
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn shot_keys_survive_linked_and_driven_garment_reopen() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let master = tmp.path().join("garments.blend");
     let shot = tmp.path().join("shot.blend");
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("cloth-override"),
         registry: &SpecRegistry::load_all(),
@@ -207,7 +211,7 @@ fn shot_keys_survive_linked_and_driven_garment_reopen() {
         .unwrap()["result"]
             .clone()
     };
-    engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
     js(
         &mut ctx,
         r#"
@@ -225,10 +229,10 @@ fn shot_keys_survive_linked_and_driven_garment_reopen() {
             }
         }"#,
     );
-    engine.file_save(&master, false, false).unwrap();
+    ctx.engine.file_save(&master, false, false).unwrap();
     let original = std::fs::read(&master).unwrap();
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    engine.file_save(&shot, false, false).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_save(&shot, false, false).unwrap();
     let before = js(
         &mut ctx,
         r#"
@@ -244,8 +248,8 @@ fn shot_keys_survive_linked_and_driven_garment_reopen() {
         r#"return ba.cloth.solve({objects:["Coat","Cape"],frames:3,preset:"linen"})"#,
     );
     assert_eq!(receipt["total_frames"], 6);
-    engine.file_save(&shot, false, false).unwrap();
-    engine.file_open(&shot).unwrap();
+    ctx.engine.file_save(&shot, false, false).unwrap();
+    ctx.engine.file_open(&shot).unwrap();
     let after = js(
         &mut ctx,
         r#"

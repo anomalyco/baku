@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -88,7 +88,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-fable-gaps");
@@ -103,7 +103,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
             params["detail"] = json!(true);
         }
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_fable_gaps_{}", std::process::id()));

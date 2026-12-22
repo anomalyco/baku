@@ -16,7 +16,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -593,7 +593,7 @@ fn assert_same(path: &str, ba: &Value, stock: &Value) {
 }
 
 fn ours(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     fixture: Option<&Path>,
@@ -686,7 +686,7 @@ fn theirs(stock: &Path, dir: &Path, name: &str, fixture: Option<&Path>, py: &str
 /// Run one case against both, compare the dumps, return ours for the case's own assertions.
 #[allow(clippy::too_many_arguments)]
 fn parity(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     dir: &Path,

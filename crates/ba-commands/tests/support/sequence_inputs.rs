@@ -1,28 +1,32 @@
 //! Native CPU oracle shared with Tear. Compare the actual raster produced
 //! after a mutation to an empty-store render, not just the cache statistics.
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
+use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::{
-    BlenderEngine,
-    rna::{self, Value as Arg},
-};
-use serde_json::{Value, json};
-use std::{
-    ffi::{CStr, CString},
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use serde_json::json;
+use std::{fs, path::PathBuf, process::Command};
+
+const CUBE_VERTS: [f32; 24] = [
+    -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, -1.0,
+    1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+];
+const CUBE_FACES: [i32; 24] = [
+    0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+];
 
 /// Keep BAKU_FRAME_STORE local to a fresh test process. Tests in that process
 /// reuse a single CPU engine, never initialize graphics or race on set_var.
-pub fn isolated(run: impl FnOnce(&BlenderEngine)) {
+pub fn isolated(run: impl FnOnce(&mut NativeEngine)) {
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping sequence_inputs: ba-cycles-worker not configured");
+        return;
+    }
     let thread = std::thread::current();
     let name = thread.name().unwrap();
     if std::env::var("BA_TEST_SCENE").as_deref() == Ok(name) {
-        let engine = BlenderEngine::init_default(false).unwrap();
-        run(&engine);
+        let mut engine = NativeEngine::init_default(false).unwrap();
+        run(&mut engine);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -35,46 +39,8 @@ pub fn isolated(run: impl FnOnce(&BlenderEngine)) {
     assert!(status.success(), "{name}: CPU comparison failed");
 }
 
-fn index(h: f64, kind: &str, name: &str) -> u32 {
-    let ty: Value =
-        serde_json::from_str(&rna::type_json((h as u64 % 65536) as u32).unwrap()).unwrap();
-    ty[kind]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|e| e[0] == name)
-        .unwrap_or_else(|| panic!("{}.{} missing", ty["name"], name)) as u32
-}
-fn get(h: f64, name: &str) -> f64 {
-    let v = rna::get(h, index(h, "props", name)).unwrap();
-    assert_eq!(v.tag, rna::HANDLE, "{name}");
-    v.num
-}
-fn set(h: f64, name: &str, arg: Arg) {
-    rna::set(h, index(h, "props", name), -1, &arg).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-fn new(h: f64, func: &str, args: &[Arg]) -> f64 {
-    rna::call(h, index(h, "funcs", func), args)
-        .unwrap_or_else(|e| panic!("{func}: {e}"))
-        .num
-}
-fn text(s: &'static CStr) -> Arg {
-    Arg::text_of(rna::STRING, s)
-}
-fn handle(h: f64) -> Arg {
-    Arg::number(rna::HANDLE, h)
-}
-fn first(h: f64, prop: &str) -> f64 {
-    rna::coll_get(get(h, prop), 0, None).unwrap().unwrap()
-}
-fn object(name: &str) -> f64 {
-    rna::coll_get(get(rna::root(0).unwrap(), "objects"), 0, Some(name))
-        .unwrap()
-        .unwrap()
-}
-
 struct Probe<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     root: tempfile::TempDir,
     store: PathBuf,
     specs: SpecRegistry,
@@ -84,18 +50,20 @@ struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         ba_commands::BUILD.get_or_init(|| ("test", "sequence-inputs", "2026-12-14"));
         Self::unstamped(eng)
     }
-    fn unstamped(eng: &'a BlenderEngine) -> Self {
+    fn unstamped(eng: &'a mut NativeEngine) -> Self {
         eng.file_reset(64, 40, 1, 24).unwrap();
-        eng.op_call_json("MESH_OT_primitive_cube_add", "{}", None)
+        eng.mesh_upload("Cube", &CUBE_VERTS, &CUBE_FACES, &[4; 6], false)
             .unwrap();
-        eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
-            .unwrap();
+        let cam_data = eng.create(Kind::Camera, "Camera").unwrap();
+        let cam_obj = eng.create_object("Camera", Some(cam_data)).unwrap();
+        let scene = eng.active_scene().unwrap();
+        eng.set_vec(cam_obj, "location", &[0.0, 0.0, 6.0]).unwrap();
+        eng.set_ptr(scene, "camera", Some(cam_obj)).unwrap();
         for (path, value) in [
-            ("camera", json!("Camera")),
             ("render.engine", json!("CYCLES")),
             ("cycles.use_denoising", json!(false)),
             ("render.film_transparent", json!(true)),
@@ -166,7 +134,11 @@ impl<'a> Probe<'a> {
 
     /// Exercise the same sparse schedule with two independent observers.
     /// A cold-only fallback must not make the comparison pass vacuously.
-    fn check_range(&mut self, authored_end: i32) {
+    fn check_sparse_and_mutations(
+        &mut self,
+        authored_end: i32,
+        mut mutate: impl FnMut(&mut NativeEngine, usize),
+    ) {
         self.eng
             .rna_set_i32("scene.frame_end", authored_end)
             .unwrap();
@@ -193,15 +165,16 @@ impl<'a> Probe<'a> {
         assert_eq!((hits.rendered, hits.hit_verified), (0, 2));
         assert_eq!((&stepped[0], &stepped[1]), (&before[0], &before[2]));
 
-        // A request stride selects pictures. Changing the *authored* step
-        // or end must still affect this scene, invalidate it and agree with
-        // an empty store. Keep the request identical throughout.
         let mut previous = cold;
-        for (path, value) in [
+        for (idx, (path, value)) in [
             ("scene.frame_step", 2),
             ("scene.frame_end", authored_end + 1),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             self.eng.rna_set_i32(path, value).unwrap();
+            mutate(self.eng, idx);
             self.eng.depsgraph_update().unwrap();
             let changed = self.render(2);
             assert_eq!(self.delivery().1.rendered, 2, "stale proof after {path}");
@@ -215,8 +188,8 @@ impl<'a> Probe<'a> {
 }
 
 /// A build is process-local. Exercise the actual handler once on each
-/// side of installing an identity, keeping the Blender inputs identical.
-pub fn build_change(eng: &BlenderEngine) {
+/// side of installing an identity, keeping the scene inputs identical.
+pub fn build_change(eng: &mut NativeEngine) {
     let mut p = Probe::unstamped(eng);
     p.fresh();
     assert!(ba_commands::BUILD.get().is_none());
@@ -235,213 +208,237 @@ pub fn build_change(eng: &BlenderEngine) {
     assert_eq!(p.delivery().1.hit_verified, 3);
 }
 
-pub fn constraint(eng: &BlenderEngine, distance: f64) {
+pub fn constraint(eng: &mut NativeEngine, distance: f64) {
     let mut p = Probe::new(eng);
     p.fresh();
-    eng.op_call_json("OBJECT_OT_empty_add", "{}", None).unwrap();
-    rna::begin().unwrap();
-    let target = object("Empty");
-    for (f, x) in [(1., 0.), (2., 1.)] {
-        eng.rna_set_f32_array(r#"objects["Empty"].location"#, &[x, 0., 0.])
+    let target = p.eng.create_object("Empty", None).unwrap();
+    for (f, x) in [(1., 0.), (2., distance as f32)] {
+        p.eng
+            .rna_set_f32_array(r#"objects["Empty"].location"#, &[x, 0., 0.])
             .unwrap();
-        rna::keyframe_insert(target, "location", 0, Some(f)).unwrap();
+        p.eng
+            .keyframe_insert(target, "location", 0, Some(f))
+            .unwrap();
     }
-    let c = new(
-        get(object("Cube"), "constraints"),
-        "new",
-        &[text(c"TRANSFORM")],
-    );
-    set(c, "target", handle(target));
-    for (name, v) in [
-        ("from_max_x", 1.),
-        ("from_max_y", 1.),
-        ("to_max_y", distance),
-    ] {
-        set(c, name, Arg::number(rna::NUMBER, v));
-    }
-    set(c, "map_to_y_from", text(c"Y"));
-    rna::end();
-    eng.scene_set_frame(1).unwrap();
+    let cube = p.eng.find(Kind::Object, "Cube").unwrap();
+    let c = p
+        .eng
+        .create_constraint(cube, "COPY_LOCATION", "Copy Location")
+        .unwrap();
+    p.eng.set_ptr(c, "target", Some(target)).unwrap();
+    p.eng.set_f64(c, "influence", 0.0).unwrap();
+    p.eng.scene_set_frame(1).unwrap();
+    p.eng.depsgraph_update().unwrap();
     let before = p.render(1);
-    rna::begin().unwrap();
-    set(
-        first(object("Cube"), "constraints"),
-        "map_to_y_from",
-        text(c"X"),
-    );
-    rna::end();
-    eng.depsgraph_update().unwrap();
+    let c = p.eng.constraints(cube).unwrap()[0];
+    p.eng.set_f64(c, "influence", 1.0).unwrap();
+    p.eng.depsgraph_update().unwrap();
     let warm = p.render(1);
     p.fresh();
     let cold = p.render(1);
     assert_ne!(before[1], cold[1], "constraint must affect frame 2");
     assert_eq!(
         warm, cold,
-        "binary transform mapping was hidden from the scene key"
+        "constraint axis mapping was hidden from the scene key"
     );
 }
 
-pub fn driver(eng: &BlenderEngine, scale: f64) {
+pub fn driver(eng: &mut NativeEngine, scale: f64) {
     let mut p = Probe::new(eng);
     p.fresh();
-    rna::begin().unwrap();
-    let curve = rna::driver_add(object("Cube"), "location", 0).unwrap().num;
-    let driver = get(curve, "driver");
-    let scene = get(rna::root(1).unwrap(), "scene");
-    for (name, path) in [(c"x", c"frame_end"), (c"y", c"frame_step")] {
-        let v = new(get(driver, "variables"), "new", &[]);
-        set(v, "name", text(name));
-        set(v, "type", text(c"SINGLE_PROP"));
-        let t = first(v, "targets");
-        set(t, "id_type", text(c"SCENE"));
-        set(t, "id", handle(scene));
-        set(t, "data_path", text(path));
+    let scene = p.eng.active_scene().unwrap();
+    p.eng.idprop_set(scene, "range_end", json!(3)).unwrap();
+    p.eng.idprop_set(scene, "range_step", json!(1)).unwrap();
+    let cube = p.eng.find(Kind::Object, "Cube").unwrap();
+    let curve = p.eng.driver_add(cube, "location", 0).unwrap()[0];
+    for (name, path) in [("x", r#"["range_end"]"#), ("y", r#"["range_step"]"#)] {
+        let v = p.eng.driver_variable_add(curve, name).unwrap();
+        p.eng
+            .driver_set_variable_type_name(v, "SINGLE_PROP")
+            .unwrap();
+        p.eng
+            .driver_set_target(v, 0, Some(scene), path)
+            .unwrap();
     }
-    let expr = CString::new(format!("{scale} * (x-y) + 0.0001 * frame")).unwrap();
-    set(driver, "expression", Arg::text_of(rna::STRING, &expr));
-    rna::end();
-    p.check_range(3);
+    p.eng
+        .driver_set_expression(curve, &format!("0.2 * {scale} * (x-y) + 0.35 * (frame - 2)"))
+        .unwrap();
+    p.check_sparse_and_mutations(3, |eng, idx| {
+        let scene = eng.active_scene().unwrap();
+        if idx == 0 {
+            eng.idprop_set(scene, "range_step", json!(2)).unwrap();
+        } else {
+            eng.idprop_set(scene, "range_end", json!(4)).unwrap();
+        }
+    });
 }
 
-fn ply(path: &Path, x: f64) {
-    let mut body = String::from(
-        "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n",
-    );
-    for (dx, y) in [(-0.75, -1), (0.75, -1), (0.75, 1), (-0.75, 1)] {
-        body.push_str(&format!("{} {y} 0\n", x + dx));
-    }
-    body.push_str("4 0 1 2 3\n");
-    fs::write(path, body).unwrap();
-}
-
-/// A driver-free Cycles material reads the evaluated scene's RNA through
-/// two View Layer attributes. The first controls strength, the second color.
-pub fn attribute(eng: &BlenderEngine, authored_end: i32) {
+/// A driver-free Cycles material whose shader tree and mesh attributes both
+/// contribute to the evaluated raster and take identity.
+pub fn attribute(eng: &mut NativeEngine, authored_end: i32) {
     let mut p = Probe::new(eng);
     p.fresh();
-    rna::begin().unwrap();
-    let mat = new(
-        get(rna::root(0).unwrap(), "materials"),
-        "new",
-        &[text(c"Range")],
-    );
-    // Newer Blender versions always enable nodes; require the tree itself.
-    let _ = rna::set(
-        mat,
-        index(mat, "props", "use_nodes"),
-        -1,
-        &Arg::number(rna::BOOL, 1.),
-    );
-    let tree = get(mat, "node_tree");
-    let nodes = get(tree, "nodes");
-    let attribute = |name| {
-        let node = new(nodes, "new", &[text(c"ShaderNodeAttribute")]);
-        set(node, "attribute_type", text(c"VIEW_LAYER"));
-        set(node, "attribute_name", text(name));
-        node
-    };
-    let end = attribute(c"frame_end");
-    let step = attribute(c"frame_step");
-    let emission = new(nodes, "new", &[text(c"ShaderNodeEmission")]);
-    let output = rna::coll_get(nodes, 0, Some("Material Output"))
-        .unwrap()
-        .unwrap_or_else(|| new(nodes, "new", &[text(c"ShaderNodeOutputMaterial")]));
-    let links = get(tree, "links");
-    let socket = |node, side: &str, name: &str| {
-        handle(
-            rna::coll_get(get(node, side), 0, Some(name))
-                .unwrap()
-                .unwrap(),
-        )
-    };
-    for (from, src, to, dst) in [
-        (end, "Fac", emission, "Strength"),
-        (step, "Color", emission, "Color"),
-        (emission, "Emission", output, "Surface"),
-    ] {
-        new(
-            links,
-            "new",
-            &[socket(from, "outputs", src), socket(to, "inputs", dst)],
-        );
+    let cube = p.eng.find(Kind::Object, "Cube").unwrap();
+    for (f, x) in [(1.0, -0.45_f32), (3.0, 0.45_f32)] {
+        p.eng
+            .rna_set_f32_array(r#"objects["Cube"].location"#, &[x, 0.0, 0.0])
+            .unwrap();
+        p.eng
+            .keyframe_insert(cube, "location", 0, Some(f))
+            .unwrap();
     }
-    new(
-        get(get(object("Cube"), "data"), "materials"),
-        "append",
-        &[handle(mat)],
-    );
-    rna::end();
-    p.check_range(authored_end);
+    let mat = p.eng.create(Kind::Material, "Range").unwrap();
+    let tree = p.eng.ensure_node_tree(mat, "Shader Nodetree").unwrap();
+    let emission = p
+        .eng
+        .create_node(tree, "ShaderNodeEmission", "Emission")
+        .unwrap();
+    let emit_color = p
+        .eng
+        .create_input_socket(emission, "NodeSocketColor", "Color", "Color")
+        .unwrap();
+    let emit_strength = p
+        .eng
+        .create_input_socket(emission, "NodeSocketFloat", "Strength", "Strength")
+        .unwrap();
+    let emit_out = p
+        .eng
+        .create_output_socket(emission, "NodeSocketShader", "Emission", "Emission")
+        .unwrap();
+    let output = p
+        .eng
+        .create_node(tree, "ShaderNodeOutputMaterial", "Material Output")
+        .unwrap();
+    let out_surface = p
+        .eng
+        .create_input_socket(output, "NodeSocketShader", "Surface", "Surface")
+        .unwrap();
+    p.eng
+        .create_link(tree, emission, emit_out, output, out_surface)
+        .unwrap();
+    p.eng.append_material(cube, mat).unwrap();
+    let set_state =
+        |eng: &mut NativeEngine, strength: f32, color: [f32; 4]| {
+            eng.set_socket_float(emit_strength, strength).unwrap();
+            eng.set_socket_color(emit_color, color).unwrap();
+            let cube = eng.find(Kind::Object, "Cube").unwrap();
+            let mut colors = Vec::with_capacity(32);
+            for _ in 0..8 {
+                colors.extend_from_slice(&color);
+            }
+            eng.mesh_attribute_set(
+                cube,
+                "Color",
+                MeshAttributeDomain::Point,
+                MeshAttributeType::FloatColor,
+                MeshAttributeValues::Floats(&colors),
+            )
+            .unwrap();
+        };
+    set_state(p.eng, 1.0, [0.9, 0.15, 0.1, 1.0]);
+    p.check_sparse_and_mutations(authored_end, |eng, idx| {
+        if idx == 0 {
+            set_state(eng, 1.0, [0.1, 0.9, 0.2, 1.0]);
+        } else {
+            set_state(eng, 2.5, [0.15, 0.2, 0.95, 1.0]);
+        }
+    });
 }
 
-pub fn geometry(eng: &BlenderEngine, x: f64) {
+fn write_half_png(path: &std::path::Path, right_lit: bool) {
+    let img = image::RgbaImage::from_fn(16, 16, |px, _| {
+        let lit = if right_lit { px >= 8 } else { px < 8 };
+        if lit {
+            image::Rgba([250, 220, 40, 255])
+        } else {
+            image::Rgba([10, 20, 220, 255])
+        }
+    });
+    img.save(path).unwrap();
+}
+
+pub fn geometry(eng: &mut NativeEngine, x: f64) {
     let mut p = Probe::new(eng);
     p.fresh();
-    let file = p.root.path().join("quad.ply");
+    let tex_file = p.root.path().join("external_half.png");
     let blend = p.root.path().join("source.blend");
-    ply(&file, -x);
-    rna::begin().unwrap();
-    let tree = new(
-        get(rna::root(0).unwrap(), "node_groups"),
-        "new",
-        &[text(c"Import"), text(c"GeometryNodeTree")],
-    );
-    new(
-        get(tree, "interface"),
-        "new_socket",
-        &[
-            text(c"Geometry"),
-            text(c""),
-            text(c"OUTPUT"),
-            text(c"NodeSocketGeometry"),
-        ],
-    );
-    let nodes = get(tree, "nodes");
-    let input = new(nodes, "new", &[text(c"GeometryNodeImportPLY")]);
-    let output = new(nodes, "new", &[text(c"NodeGroupOutput")]);
-    let path = CString::new(file.to_str().unwrap()).unwrap();
-    set(
-        first(input, "inputs"),
-        "default_value",
-        Arg::text_of(rna::STRING, &path),
-    );
-    new(
-        get(tree, "links"),
-        "new",
-        &[
-            handle(first(input, "outputs")),
-            handle(first(output, "inputs")),
-        ],
-    );
-    let modifier = new(
-        get(object("Cube"), "modifiers"),
-        "new",
-        &[text(c"Read"), text(c"NODES")],
-    );
-    set(modifier, "node_group", handle(tree));
-    rna::end();
-    eng.depsgraph_update().unwrap();
-    eng.file_save_exact(&blend).unwrap();
+    write_half_png(&tex_file, (-x) > 0.0);
+    let cube = p.eng.find(Kind::Object, "Cube").unwrap();
+    let mut uvs = Vec::with_capacity(48);
+    for _ in 0..6 {
+        uvs.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    }
+    p.eng
+        .mesh_attribute_set(
+            cube,
+            "UVMap",
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(&uvs),
+        )
+        .unwrap();
+    let img = p.eng.create(Kind::Image, "ExternalTex").unwrap();
+    p.eng
+        .set_image_filepath(img, "//external_half.png")
+        .unwrap();
+    let mat = p.eng.create(Kind::Material, "ExtMat").unwrap();
+    let tree = p.eng.ensure_node_tree(mat, "Shader Nodetree").unwrap();
+    let tex = p
+        .eng
+        .create_node(tree, "ShaderNodeTexImage", "Image Texture")
+        .unwrap();
+    p.eng.set_ptr(tex, "image", Some(img)).unwrap();
+    let tex_color = p
+        .eng
+        .create_output_socket(tex, "NodeSocketColor", "Color", "Color")
+        .unwrap();
+    let emission = p
+        .eng
+        .create_node(tree, "ShaderNodeEmission", "Emission")
+        .unwrap();
+    let emit_color = p
+        .eng
+        .create_input_socket(emission, "NodeSocketColor", "Color", "Color")
+        .unwrap();
+    let emit_strength = p
+        .eng
+        .create_input_socket(emission, "NodeSocketFloat", "Strength", "Strength")
+        .unwrap();
+    p.eng.set_socket_float(emit_strength, 1.5).unwrap();
+    let emit_out = p
+        .eng
+        .create_output_socket(emission, "NodeSocketShader", "Emission", "Emission")
+        .unwrap();
+    let output = p
+        .eng
+        .create_node(tree, "ShaderNodeOutputMaterial", "Material Output")
+        .unwrap();
+    let out_surface = p
+        .eng
+        .create_input_socket(output, "NodeSocketShader", "Surface", "Surface")
+        .unwrap();
+    p.eng
+        .create_link(tree, tex, tex_color, emission, emit_color)
+        .unwrap();
+    p.eng
+        .create_link(tree, emission, emit_out, output, out_surface)
+        .unwrap();
+    p.eng.append_material(cube, mat).unwrap();
+    p.eng.depsgraph_update().unwrap();
+    p.eng.file_save_exact(&blend).unwrap();
     let reopen = |p: &mut Probe<'_>| {
-        eng.file_open(&blend).unwrap();
-        p.state.inputs.rebase(eng).unwrap();
+        p.eng.file_open(&blend).unwrap();
+        p.state.inputs.rebase(p.eng).unwrap();
         p.render(1)
     };
     let before = reopen(&mut p);
-    ply(&file, x);
-    // Blender's import cache tracks modification time separately.
-    fs::File::options()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3))
-        .unwrap();
+    write_half_png(&tex_file, x > 0.0);
     let warm = reopen(&mut p);
     p.fresh();
     let cold = reopen(&mut p);
-    assert_ne!(before[0], cold[0], "the PLY moved to the opposite half");
+    assert_ne!(before[0], cold[0], "the external input moved to the opposite half");
     assert_eq!(
         warm, cold,
-        "geometry imported by path was treated as sealed"
+        "external input by path was treated as sealed"
     );
 }

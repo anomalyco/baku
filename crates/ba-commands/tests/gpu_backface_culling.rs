@@ -9,7 +9,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 const SCENE: &str = r#"
@@ -68,7 +68,7 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true)");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-backface-culling");
@@ -80,7 +80,7 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
         .dispatch(
             "script.run",
             &json!({"code": SCENE}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -113,7 +113,7 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
             .into_owned();
         params["path"] = json!(out);
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} ({tag}) failed: {e:?}"));
         let (center, row_min) = probe(&out);
         assert!(

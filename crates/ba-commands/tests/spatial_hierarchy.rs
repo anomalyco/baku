@@ -6,7 +6,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn close(a: &Value, b: f64, tol: f64, what: &str) {
@@ -57,7 +57,7 @@ vl.update();
 "#;
 
 struct T {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -69,7 +69,7 @@ impl T {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -111,7 +111,7 @@ fn hierarchy_options_on_a_rigged_figure() {
         return;
     }
     let mut t = T {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-r2-spatial-hierarchy"),
@@ -256,7 +256,7 @@ fn rig_lint_tracks_the_evaluated_cage_and_only_new_crossings() {
         return;
     }
     let mut t = T {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("rig-lint"),

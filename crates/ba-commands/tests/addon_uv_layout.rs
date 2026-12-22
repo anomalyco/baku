@@ -12,11 +12,10 @@
 //! built from the same 5.3.0 sources the port was read from. The PNG pass needs a GPU context,
 //! so the oracle's script renders an 8x8 workbench frame first, as any headless caller must.
 
-use ba_commands::handlers::asset;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -258,25 +257,17 @@ status = bpy.ops.uv.export_layout(**ARGS["kwargs"])
 print("STATUS", sorted(status))
 "#;
 
-struct Env {
+struct Env<'a> {
     dir: PathBuf,
-    engine: &'static BlenderEngine,
+    engine: &'a mut NativeEngine,
 }
 
-/// Blender runs once per process, so every test shares the one engine (serialised through
-/// blender_sys::shared_engine's own thread).
-fn with_engine<R: Send + 'static>(
-    f: impl FnOnce(&'static BlenderEngine) -> R + Send + 'static,
-) -> R {
-    blender_sys::shared_engine(move |engine| {
-        // SAFETY: shared_engine keeps its engine alive for the rest of the process.
-        let engine: &'static BlenderEngine = unsafe { std::mem::transmute(engine) };
-        f(engine)
-    })
+fn with_engine<R>(f: impl FnOnce(&mut NativeEngine) -> R) -> R {
+    crate::support::shared_engine(f)
 }
 
-impl Env {
-    fn new(tag: &str, engine: &'static BlenderEngine) -> Self {
+impl<'a> Env<'a> {
+    fn new(tag: &str, engine: &'a mut NativeEngine) -> Self {
         let dir = std::env::temp_dir().join(format!("ba-uv-layout-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -370,19 +361,72 @@ impl Env {
         stdout
     }
 
+    fn export_uv(&mut self, kwargs: &Value, context_override: &Value) -> Result<Value, String> {
+        let mode = kwargs["mode"].as_str().unwrap_or("PNG").to_string();
+        let filepath = PathBuf::from(kwargs["filepath"].as_str().unwrap_or_default());
+        self.ctx(|ctx| {
+            ba_commands::handlers::script::handle_run(
+                ctx,
+                &json!({
+                    "code": r#"
+                        const ov = params.ov;
+                        if (ov && typeof ov === "object") {
+                            const ctx = {};
+                            if (ov.object) {
+                                const ob = C.scene.objects.get(ov.object) ?? D.objects.get(ov.object);
+                                ctx.object = ob;
+                                ctx.active_object = ob;
+                                if (!ov.selected_objects) ctx.selected_objects = ob ? [ob] : [];
+                            }
+                            if (ov.selected_objects) {
+                                ctx.selected_objects = ov.selected_objects
+                                    .map((n) => C.scene.objects.get(n) ?? D.objects.get(n))
+                                    .filter(Boolean);
+                            }
+                            await bpy.ops.uv.export_layout(params.kwargs, ctx);
+                        } else {
+                            await bpy.ops.uv.export_layout(params.kwargs);
+                        }
+                        return true;
+                    "#,
+                    "params": {"kwargs": kwargs, "ov": context_override},
+                }),
+            )
+        })
+        .map_err(|e| format!("{} {:?}", e.message, e.details))?;
+        let ext = mode.to_ascii_lowercase();
+        let mut files = Vec::new();
+        if let (Some(parent), Some(stem)) = (filepath.parent(), filepath.file_name()) {
+            let prefix = stem.to_string_lossy().into_owned();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    if p.extension().is_some_and(|e| e == ext.as_str())
+                        && name.starts_with(&prefix)
+                    {
+                        files.push(Value::String(p.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        Ok(json!({"mode": mode, "files": files}))
+    }
+
     /// The native exporter writes the same case into native_out.
-    fn native_export(&self, fixture: &str, mode: &str, kwargs: &Value, native_out: &Path) -> Value {
+    fn native_export(&mut self, fixture: &str, mode: &str, kwargs: &Value, native_out: &Path) -> Value {
         self.engine
             .file_open(self.fixture(fixture))
             .expect("fixture opens");
         let mut kwargs = kwargs.clone();
         kwargs["filepath"] = json!(native_out.to_string_lossy());
         kwargs["mode"] = json!(mode);
-        asset::export_uv_layout(self.engine, &kwargs, &Value::Null)
+        self.export_uv(&kwargs, &Value::Null)
             .unwrap_or_else(|error| panic!("{fixture}: {error}"))
     }
 
-    fn ctx<F, T>(&self, f: F) -> T
+    fn ctx<F, T>(&mut self, f: F) -> T
     where
         F: FnOnce(&mut CommandContext<'_>) -> T,
     {
@@ -812,8 +856,8 @@ fn svg_eps_png_parity() {
     with_engine(parity);
 }
 
-fn parity(engine: &'static BlenderEngine) {
-    let env = Env::new("parity", engine);
+fn parity(engine: &mut NativeEngine) {
+    let mut env = Env::new("parity", engine);
     env.build_fixtures();
     // Retain the rasteriser metadata the bounds are chosen for, so a pass is attributable to a
     // renderer instead of assumed: the OS, the presence of the NVIDIA device node the classifier
@@ -943,10 +987,10 @@ for prop in bpy.ops.uv.export_layout.get_rna_type().properties:
 print("PROPS", json.dumps(props))
 "#;
 
-fn schema(engine: &'static BlenderEngine) {
-    let env = Env::new("schema", engine);
+fn schema(engine: &mut NativeEngine) {
+    let mut env = Env::new("schema", engine);
     let found = env.ctx(|ctx| {
-        ba_commands::handlers::schema::handle_search(
+        HandlerRegistry::shared().handler("schema.search").unwrap()(
             ctx,
             &json!({"query": "export_layout", "category": "operator"}),
         )
@@ -962,7 +1006,7 @@ fn schema(engine: &'static BlenderEngine) {
         "schema.search did not list uv.export_layout: {found}"
     );
     let described = env.ctx(|ctx| {
-        ba_commands::handlers::schema::handle_describe(ctx, &json!({"id": "uv.export_layout"}))
+        HandlerRegistry::shared().handler("schema.describe").unwrap()(ctx, &json!({"id": "uv.export_layout"}))
             .expect("schema.describe")
     });
     assert_eq!(described["kind"], "operator");
@@ -1075,8 +1119,8 @@ fn poll_and_bpy_ops() {
     with_engine(poll_ops);
 }
 
-fn poll_ops(engine: &'static BlenderEngine) {
-    let env = Env::new("poll", engine);
+fn poll_ops(engine: &mut NativeEngine) {
+    let mut env = Env::new("poll", engine);
     env.build_fixtures();
     let out = env.dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
@@ -1192,7 +1236,7 @@ fn poll_ops(engine: &'static BlenderEngine) {
 #[test]
 fn non_ascii_extensionless_name_exports() {
     with_engine(|engine| {
-        let env = Env::new("unicode", engine);
+        let mut env = Env::new("unicode", engine);
         env.build_fixtures();
         // "éabc" is five bytes in UTF-8 and has no extension: a fixed len - 4 offset starts in
         // the middle of the two-byte 'é' and used to panic.
@@ -1224,7 +1268,7 @@ fn non_ascii_extensionless_name_exports() {
 #[test]
 fn active_override_exports_only_the_overridden_object() {
     with_engine(|engine| {
-        let env = Env::new("active", engine);
+        let mut env = Env::new("active", engine);
         env.build_fixtures();
         // The fixture has Alpha and Beta selected with Alpha active; without an override both
         // are exported.
@@ -1239,18 +1283,18 @@ fn active_override_exports_only_the_overridden_object() {
         let only = env.dir.join("only.svg");
         kwargs["filepath"] = json!(only.to_string_lossy());
         kwargs["mode"] = json!("SVG");
-        engine
+        env.engine
             .file_open(env.fixture("multi"))
             .expect("fixture opens");
-        let result = asset::export_uv_layout(engine, &kwargs, &json!({"object": "Beta"}))
+        let result = env
+            .export_uv(&kwargs, &json!({"object": "Beta"}))
             .expect("active override export");
         assert_eq!(result["files"], json!([only.to_string_lossy()]), "{result}");
         // The same file as selecting Beta explicitly: the override's active object is the only
         // object the operator sees, not the view layer's selection.
         let selected = env.dir.join("selected.svg");
         kwargs["filepath"] = json!(selected.to_string_lossy());
-        asset::export_uv_layout(
-            engine,
+        env.export_uv(
             &kwargs,
             &json!({"selected_objects": ["Beta"], "object": "Beta"}),
         )
@@ -1271,9 +1315,9 @@ fn active_override_exports_only_the_overridden_object() {
 #[test]
 fn udim_column_ten_is_rejected() {
     with_engine(|engine| {
-        let env = Env::new("udim10", engine);
+        let mut env = Env::new("udim10", engine);
         env.build_fixtures();
-        engine
+        env.engine
             .file_open(env.fixture("shapes"))
             .expect("fixture opens");
         // u = 10.5 is tile column 11: UDIM numbers only go to 10, and 11 would name the first
@@ -1292,8 +1336,7 @@ return data[0].uv.toArray();"#}),
             .unwrap_or_else(|error| panic!("uv update failed: {error:?}"));
         assert_eq!(updated["result"], json!([10.5, 0.5]), "{updated}");
         let out = env.dir.join("udim10.png");
-        let error = asset::export_uv_layout(
-            engine,
+        let error = env.export_uv(
             &json!({
                 "filepath": out.to_string_lossy(),
                 "mode": "PNG",
@@ -1315,8 +1358,7 @@ return data[0].uv.toArray();"#}),
         );
         // The identical UVs are fine in the single-tile layout: only UDIM numbering aliases.
         let single = env.dir.join("udim10-single.png");
-        asset::export_uv_layout(
-            engine,
+        env.export_uv(
             &json!({
                 "filepath": single.to_string_lossy(),
                 "mode": "PNG",
@@ -1334,8 +1376,8 @@ fn perf_against_stock() {
     with_engine(perf);
 }
 
-fn perf(engine: &'static BlenderEngine) {
-    let env = Env::new("perf", engine);
+fn perf(engine: &mut NativeEngine) {
+    let mut env = Env::new("perf", engine);
     env.build_fixtures();
     let fixture = env.fixture("subsurf");
     let repeats: usize = std::env::var("BA_UV_LAYOUT_REPS")
@@ -1416,8 +1458,7 @@ for mode in ("PNG", "SVG", "EPS"):
         for index in 0..repeats {
             let path = out.join(format!("native_{mode}_{index}"));
             let started = Instant::now();
-            asset::export_uv_layout(
-                env.engine,
+            env.export_uv(
                 &json!({
                     "filepath": path.to_string_lossy(),
                     "mode": mode,
@@ -1465,8 +1506,8 @@ fn soak_exports_are_deterministic() {
     with_engine(soak);
 }
 
-fn soak(engine: &'static BlenderEngine) {
-    let env = Env::new("soak", engine);
+fn soak(engine: &mut NativeEngine) {
+    let mut env = Env::new("soak", engine);
     env.build_fixtures();
     let out = env.dir.join("soak");
     std::fs::create_dir_all(&out).unwrap();

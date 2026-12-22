@@ -1,10 +1,9 @@
 //! `cargo run --release -p ba-commands --features script --example mesh_buffers`.
 //! One warmup and seven measured samples. Exclude fixture generation, parsing
 //! the script, scene reset and writing the OBJ. Include heatmap encoding and I/O.
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::{io::Write, time::Instant};
 
@@ -75,14 +74,14 @@ fn main() {
     let path = dir.path().join("mesh.obj");
     obj(&path);
     let heat = dir.path().join("heat.png");
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("mesh-bench");
     let mut config = BaConfig::default();
     let mut call = |cmd: &str, p: Value| {
         handlers
-            .dispatch(cmd, &p, &engine, &mut state, &mut config, &specs)
+            .dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs)
             .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
     };
     let mut times = [vec![], vec![], vec![]];
@@ -95,16 +94,12 @@ fn main() {
         assert_eq!(a["vertices"], 100000);
         assert_eq!(a["triangles"], 200000);
         call("session.reset", reset.clone());
-        let args = json!({"filepath":path}).to_string();
         let start = Instant::now();
-        let raw = engine
-            .op_call_json("WM_OT_obj_import", &args, None)
-            .unwrap();
+        let imported = call("asset.import", json!({"path": path}));
         let obj_ms = start.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(
-            serde_json::from_str::<Value>(&raw).unwrap()["ok"],
-            true,
-            "{raw}"
+        assert!(
+            imported["loaded_count"].as_u64().unwrap_or(0) > 0,
+            "{imported}"
         );
         assert_eq!(
             call(

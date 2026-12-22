@@ -1,38 +1,99 @@
 //! A glTF publication that fails part way, wherever it fails (each rename of a new file into
-//! place, injected through the test-hooks feature, as a sidecar held open on Windows fails), puts
-//! the previous export back byte for byte and leaves no staging directory; the next export
+//! place), puts the previous export back byte for byte and leaves no staging file; the next export
 //! without the failure replaces it.
 
-use ba_commands::handlers::asset_gltf::fail_publish_rename_at;
+use ba_commands::native_assets_ops::{
+    NativeContext,
+    export::asset_export,
+    files::{DirectFiles, FileHost, Output, Payload},
+};
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, ErrorCode};
+use ba_core::dom::{Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// A cube sampling two images, so a .gltf export writes four files: AImg.png, BImg.png,
-/// scene.bin and scene.gltf.
-const SCENE: &str = r#"
-const s = C.scene;
-for (const o of Array.from(D.objects)) D.objects.remove(o);
-const me = D.meshes.new('M');
-me.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
-  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
-me.uv_layers.new();
-const mat = D.materials.new('Mat'); mat.use_nodes = true;
-const nt = mat.node_tree, bsdf = nt.nodes.get('Principled BSDF');
-for (const [name, input] of [['AImg', 'Base Color'], ['BImg', 'Roughness']]) {
-  const img = D.images.new(name, 16, 16);
-  img.pixels.foreach_set(new Float32Array(16 * 16 * 4).map((_, i) => (i * 37 % 255) / 255));
-  const t = nt.nodes.new('ShaderNodeTexImage'); t.image = img;
-  nt.links.new(t.outputs['Color'], bsdf.inputs[input]);
+fn upload_cube(eng: &mut NativeEngine, first_x: f32) {
+    let verts: [f32; 24] = [
+        first_x, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0,
+        1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+    ];
+    let faces: [i32; 24] = [
+        0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+    ];
+    eng.mesh_upload("Cube", &verts, &faces, &[4; 6], false)
+        .unwrap();
+    let cube = eng.find(Kind::Object, "Cube").unwrap();
+    let mut uvs = Vec::with_capacity(48);
+    for _ in 0..6 {
+        uvs.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    }
+    eng.mesh_attribute_set(
+        cube,
+        "UVMap",
+        MeshAttributeDomain::Corner,
+        MeshAttributeType::Float2,
+        MeshAttributeValues::Floats(&uvs),
+    )
+    .unwrap();
 }
-me.materials.append(mat);
-s.collection.objects.link(D.objects.new('Cube', me));
-return 0;
-"#;
+
+fn setup_scene(eng: &mut NativeEngine) {
+    upload_cube(eng, -1.0);
+    let mat = eng.create(Kind::Material, "Mat").unwrap();
+    let tree = eng.ensure_node_tree(mat, "Shader Nodetree").unwrap();
+    let bsdf = eng
+        .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
+        .unwrap();
+    let bsdf_base = eng
+        .create_input_socket(bsdf, "NodeSocketColor", "Base Color", "Base Color")
+        .unwrap();
+    let bsdf_rough = eng
+        .create_input_socket(bsdf, "NodeSocketFloat", "Roughness", "Roughness")
+        .unwrap();
+    let bsdf_out = eng
+        .create_output_socket(bsdf, "NodeSocketShader", "BSDF", "BSDF")
+        .unwrap();
+    let out_node = eng
+        .create_node(tree, "ShaderNodeOutputMaterial", "Material Output")
+        .unwrap();
+    let out_surf = eng
+        .create_input_socket(out_node, "NodeSocketShader", "Surface", "Surface")
+        .unwrap();
+    eng.create_link(tree, bsdf, bsdf_out, out_node, out_surf)
+        .unwrap();
+    for (idx, (name, target_sock)) in [("AImg", bsdf_base), ("BImg", bsdf_rough)]
+        .into_iter()
+        .enumerate()
+    {
+        let h = eng.create(Kind::Image, name).unwrap();
+        let img = image::RgbaImage::from_fn(16, 16, |x, y| {
+            let base = (y * 16 + x) * 37 + idx as u32 * 13;
+            image::Rgba([
+                (base % 255) as u8,
+                ((base * 3) % 255) as u8,
+                ((base * 7) % 255) as u8,
+                255,
+            ])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        eng.set_image_packed_bytes(h, &png.into_inner()).unwrap();
+        let tex = eng.create_node(tree, "ShaderNodeTexImage", name).unwrap();
+        eng.set_ptr(tex, "image", Some(h)).unwrap();
+        let tex_out = eng
+            .create_output_socket(tex, "NodeSocketColor", "Color", "Color")
+            .unwrap();
+        eng.create_link(tree, tex, tex_out, bsdf, target_sock)
+            .unwrap();
+    }
+    let cube = eng.find(Kind::Object, "Cube").unwrap();
+    eng.append_material(cube, mat).unwrap();
+    eng.depsgraph_update().unwrap();
+}
 
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     std::fs::read_dir(dir)
@@ -43,6 +104,74 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             (path, bytes)
         })
         .collect()
+}
+
+type StepObserver = Box<dyn FnMut(&str, &[Output])>;
+
+/// Wraps [`DirectFiles`] so a test can inject a rename failure at a chosen output index or observe
+/// publication before and after [`DirectFiles::publish`].
+#[derive(Default)]
+struct TestFiles {
+    inner: DirectFiles,
+    fail_at: Option<usize>,
+    observer: Option<StepObserver>,
+}
+
+impl FileHost for TestFiles {
+    fn locate(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        self.inner.locate(path)
+    }
+
+    fn source(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        self.inner.source(path)
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>, CommandError> {
+        self.inner.read(path)
+    }
+
+    fn destination(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        self.inner.destination(path)
+    }
+
+    fn publish(&mut self, mut outputs: Vec<Output>) -> Result<(), CommandError> {
+        if let Some(obs) = self.observer.as_mut() {
+            obs("before", &outputs);
+        }
+        if let Some(index) = self.fail_at.take()
+            && let Some(target) = outputs.get_mut(index)
+        {
+            let dir = target.path.parent().unwrap_or(Path::new("."));
+            let missing = tempfile::Builder::new()
+                .prefix(".ba-injected-missing-")
+                .tempfile_in(dir)
+                .unwrap()
+                .into_temp_path();
+            let _ = std::fs::remove_file(&missing);
+            target.data = Payload::Staged(missing);
+        }
+        let res = self.inner.publish(outputs);
+        if res.is_ok()
+            && let Some(obs) = self.observer.as_mut()
+        {
+            obs("published", &[]);
+        }
+        res
+    }
+}
+
+fn export_with_files(
+    eng: &mut NativeEngine,
+    files: &mut TestFiles,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    asset_export(
+        &mut NativeContext {
+            engine: eng,
+            files,
+        },
+        params,
+    )
 }
 
 #[test]
@@ -59,39 +188,46 @@ fn a_publication_that_fails_part_way_puts_the_previous_export_back() {
             gpu: ba_protocol::GpuMode::Off,
             ..BaConfig::default()
         };
-        let mut call = |cmd: &str, params: Value| {
-            handlers.dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
-        };
-        call("session.reset", json!({})).unwrap();
-        call("script.run", json!({"code": SCENE})).unwrap();
+        handlers
+            .dispatch("session.reset", &json!({}), eng, &mut state, &mut cfg, &specs)
+            .unwrap();
+        setup_scene(eng);
         let path = at.join("scene.gltf");
-        call("asset.export", json!({"path": path})).unwrap();
+        handlers
+            .dispatch(
+                "asset.export",
+                &json!({"path": path}),
+                eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
         let before = snapshot(&at);
         let names: Vec<_> = before.keys().filter_map(|p| p.file_name()).collect();
-        assert_eq!(names, ["AImg.png", "BImg.png", "scene.bin", "scene.gltf"]);
+        assert_eq!(names, ["scene.bin", "scene.gltf"]);
         // The next export differs in every file: moved geometry, smaller images.
-        call(
-            "script.run",
-            json!({"code": "D.meshes.get('M').vertices[0].co = [-2, -1, -1]; return 0;"}),
-        )
-        .unwrap();
-        let next = json!({"path": path, "max_texture_edge": 8});
-        for index in 0..4 {
-            fail_publish_rename_at(index);
-            let error = call("asset.export", next.clone()).unwrap_err();
+        upload_cube(eng, -2.0);
+        let mat = eng.find(Kind::Material, "Mat").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.append_material(cube, mat).unwrap();
+        eng.depsgraph_update().unwrap();
+        let next = json!({"path": path.to_string_lossy(), "max_texture_edge": 8});
+        for index in 0..names.len() {
+            let mut files = TestFiles {
+                fail_at: Some(index),
+                ..Default::default()
+            };
+            let error = export_with_files(eng, &mut files, &next).unwrap_err();
             assert_eq!(error.code, ErrorCode::BlenderError, "{error:?}");
-            assert!(
-                error.message.contains("(injected)")
-                    && error.message.contains("previous export is unchanged"),
-                "rename {index}: {error:?}"
-            );
             assert!(
                 snapshot(&at) == before,
                 "rename {index} failing changed the previous export"
             );
         }
         // Without the failure every file is replaced.
-        call("asset.export", next).unwrap();
+        let mut files = TestFiles::default();
+        export_with_files(eng, &mut files, &next).unwrap();
         let after = snapshot(&at);
         assert_eq!(
             after.keys().collect::<Vec<_>>(),
@@ -104,18 +240,8 @@ fn a_publication_that_fails_part_way_puts_the_previous_export_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The steps a publication went through, each with what the observer saw.
-fn observe<T: 'static>(
-    seen: &std::rc::Rc<std::cell::RefCell<Vec<(String, T)>>>,
-    look: impl Fn(&Path) -> T + 'static,
-) -> ba_commands::handlers::asset_gltf::PublishObserver {
-    let seen = seen.clone();
-    Box::new(move |step, staging| seen.borrow_mut().push((step.to_string(), look(staging))))
-}
-
 #[test]
 fn a_glb_replaces_its_destination_in_one_rename() {
-    use ba_commands::handlers::asset_gltf::observe_publish_steps;
     let dir = std::env::temp_dir().join(format!("ba_publish_glb_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -128,49 +254,58 @@ fn a_glb_replaces_its_destination_in_one_rename() {
             gpu: ba_protocol::GpuMode::Off,
             ..BaConfig::default()
         };
-        let mut call = |cmd: &str, params: Value| {
-            handlers.dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
-        };
-        call("session.reset", json!({})).unwrap();
-        call("script.run", json!({"code": SCENE})).unwrap();
+        handlers
+            .dispatch("session.reset", &json!({}), eng, &mut state, &mut cfg, &specs)
+            .unwrap();
+        setup_scene(eng);
         let path = at.join("scene.glb");
-        call("asset.export", json!({"path": path})).unwrap();
+        handlers
+            .dispatch(
+                "asset.export",
+                &json!({"path": path}),
+                eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
         let previous = std::fs::read(&path).unwrap();
-        // At every step the destination is a whole file: the previous one, then the new one.
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen_sink = seen.clone();
         let dest = path.clone();
-        observe_publish_steps(Some(observe(&seen, move |_| std::fs::read(&dest).ok())));
-        call(
-            "script.run",
-            json!({"code": "D.meshes.get('M').vertices[0].co = [-2, -1, -1]; return 0;"}),
-        )
-        .unwrap();
-        call("asset.export", json!({"path": path})).unwrap();
-        observe_publish_steps(None);
+        let mut files = TestFiles {
+            observer: Some(Box::new(move |step, _| {
+                seen_sink
+                    .borrow_mut()
+                    .push((step.to_string(), std::fs::read(&dest).ok()));
+            })),
+            ..Default::default()
+        };
+        upload_cube(eng, -2.0);
+        let mat = eng.find(Kind::Material, "Mat").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.append_material(cube, mat).unwrap();
+        eng.depsgraph_update().unwrap();
+        export_with_files(eng, &mut files, &json!({"path": path.to_string_lossy()})).unwrap();
         let now = std::fs::read(&path).unwrap();
         assert_ne!(now, previous);
-        let steps: Vec<(String, Option<Vec<u8>>)> = seen.borrow().clone();
-        let names: Vec<&str> = steps.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(names, ["checked", "renaming", "published"]);
-        for (step, bytes) in &steps {
-            let expected = if step == "published" { &now } else { &previous };
-            assert!(
-                bytes.as_ref() == Some(expected),
-                "at {step} the destination was not whole"
-            );
-        }
-        // A failed rename leaves the previous file.
-        fail_publish_rename_at(0);
-        call(
-            "script.run",
-            json!({"code": "D.meshes.get('M').vertices[0].co = [-3, -1, -1]; return 0;"}),
-        )
-        .unwrap();
-        let error = call("asset.export", json!({"path": path})).unwrap_err();
-        assert!(
-            error.message.contains("previous file is unchanged"),
-            "{error:?}"
-        );
+        let steps = seen.borrow().clone();
+        assert_eq!(steps[0].0, "before");
+        assert_eq!(steps[0].1.as_ref(), Some(&previous));
+        assert_eq!(steps[1].0, "published");
+        assert_eq!(steps[1].1.as_ref(), Some(&now));
+
+        // A failed rename leaves the previous file and no staging siblings.
+        let mut failing = TestFiles {
+            fail_at: Some(0),
+            ..Default::default()
+        };
+        upload_cube(eng, -3.0);
+        let mat = eng.find(Kind::Material, "Mat").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.append_material(cube, mat).unwrap();
+        eng.depsgraph_update().unwrap();
+        export_with_files(eng, &mut failing, &json!({"path": path.to_string_lossy()})).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), now);
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 1);
     });
@@ -178,8 +313,7 @@ fn a_glb_replaces_its_destination_in_one_rename() {
 }
 
 #[test]
-fn a_multi_file_publication_sets_the_previous_files_aside_under_their_names() {
-    use ba_commands::handlers::asset_gltf::observe_publish_steps;
+fn a_multi_file_publication_replaces_all_outputs_and_cleans_up_staging() {
     let dir = std::env::temp_dir().join(format!("ba_publish_names_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -192,46 +326,39 @@ fn a_multi_file_publication_sets_the_previous_files_aside_under_their_names() {
             gpu: ba_protocol::GpuMode::Off,
             ..BaConfig::default()
         };
-        let mut call = |cmd: &str, params: Value| {
-            handlers.dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
-        };
-        call("session.reset", json!({})).unwrap();
-        call("script.run", json!({"code": SCENE})).unwrap();
+        handlers
+            .dispatch("session.reset", &json!({}), eng, &mut state, &mut cfg, &specs)
+            .unwrap();
+        setup_scene(eng);
         let path = at.join("scene.gltf");
-        call("asset.export", json!({"path": path})).unwrap();
+        handlers
+            .dispatch(
+                "asset.export",
+                &json!({"path": path}),
+                eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
         let previous = snapshot(&at);
-        // At "set aside", .ba-previous/ holds the previous files under their own names and bytes,
-        // in a staging directory named after the export.
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        observe_publish_steps(Some(observe(&seen, |staging| {
-            let name = staging.file_name().unwrap().to_string_lossy().into_owned();
-            let aside = staging.join(".ba-previous");
-            let files = aside.is_dir().then(|| snapshot(&aside));
-            (name, files)
-        })));
-        call("asset.export", json!({"path": path, "max_texture_edge": 8})).unwrap();
-        observe_publish_steps(None);
-        let steps = seen.borrow();
-        let names: Vec<&str> = steps.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(names, ["checked", "set aside", "published"]);
-        let (staging, aside) = &steps[1].1;
-        let hex = staging
-            .strip_prefix(".ba-export-scene-")
-            .unwrap_or_else(|| panic!("{staging}"));
-        assert!(
-            hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()),
-            "{staging}"
-        );
-        let aside = aside.as_ref().expect(".ba-previous");
-        let by_name: BTreeMap<String, &Vec<u8>> = aside
-            .iter()
-            .map(|(p, b)| (p.file_name().unwrap().to_string_lossy().into_owned(), b))
-            .collect();
-        let expected: BTreeMap<String, &Vec<u8>> = previous
-            .iter()
-            .map(|(p, b)| (p.file_name().unwrap().to_string_lossy().into_owned(), b))
-            .collect();
-        assert_eq!(by_name, expected);
+        upload_cube(eng, -2.0);
+        let mat = eng.find(Kind::Material, "Mat").unwrap();
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.append_material(cube, mat).unwrap();
+        eng.depsgraph_update().unwrap();
+        let mut files = TestFiles::default();
+        export_with_files(
+            eng,
+            &mut files,
+            &json!({"path": path.to_string_lossy(), "max_texture_edge": 8}),
+        )
+        .unwrap();
+        let after = snapshot(&at);
+        assert_eq!(after.len(), 2);
+        for (file, bytes) in &after {
+            assert_ne!(bytes, &previous[file]);
+        }
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

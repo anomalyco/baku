@@ -2,7 +2,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn cells(out: &Value) -> Value {
@@ -21,7 +21,7 @@ fn isolate_replay_and_lint() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("qa-isolation");
@@ -31,7 +31,7 @@ fn isolate_replay_and_lint() {
         ..Default::default()
     };
     let mut call =
-        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &engine, &mut state, &mut config, &specs);
+        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs);
     macro_rules! ok {
         ($cmd:expr,$p:expr) => {
             call($cmd, $p).unwrap_or_else(|e| panic!("{}: {e:?}", $cmd))
@@ -284,7 +284,7 @@ fn lint_proximity_gaps_default_and_policies() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("lint-proximity");
@@ -294,7 +294,7 @@ fn lint_proximity_gaps_default_and_policies() {
         ..Default::default()
     };
     let mut call =
-        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &engine, &mut state, &mut config, &specs);
+        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs);
     macro_rules! ok {
         ($cmd:expr, $p:expr) => {
             call($cmd, $p).unwrap_or_else(|e| panic!("{}: {e:?}", $cmd))

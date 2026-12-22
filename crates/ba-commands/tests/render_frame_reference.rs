@@ -6,7 +6,7 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
 use base64::Engine as _;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 const SCENE: &str = r#"
@@ -172,7 +172,7 @@ fn render_never_overwrites_its_reference_even_through_an_alias() {
     });
 }
 
-fn compares_with_a_reference(eng: &BlenderEngine) {
+fn compares_with_a_reference(eng: &mut NativeEngine) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-frame-reference");

@@ -5,12 +5,12 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
 struct Harness {
-    engine: BlenderEngine,
+    engine: NativeEngine,
     handlers: HandlerRegistry,
     state: SessionState,
     config: BaConfig,
@@ -22,7 +22,7 @@ impl Harness {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.engine,
+            &mut self.engine,
             &mut self.state,
             &mut self.config,
             &self.specs,
@@ -40,7 +40,7 @@ fn rs13_schema_oracle() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).expect("ba_init (no GPU) failed");
+    let mut engine = NativeEngine::init_default(false).expect("ba_init (no GPU) failed");
     engine
         .file_reset(320, 180, 4, 24)
         .expect("file_reset failed");

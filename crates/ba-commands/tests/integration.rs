@@ -1,8 +1,7 @@
 //! Consolidated integration test binary for `ba-commands`.
 //!
 //! Combining all integration test modules into a single test crate avoids linking ~170
-//! separate ~122 MiB executables (~19 GiB per worktree). Tests that initialise a standalone
-//! `BlenderEngine` or mutate process-wide env/cwd isolate themselves via
+//! separate ~122 MiB executables (~19 GiB per worktree). Tests that mutate process-wide env/cwd or once-per-process globals isolate themselves via
 //! `support::in_fresh_process` under `cargo test` (and run inline under `cargo nextest`).
 
 mod support;
@@ -55,9 +54,6 @@ mod blend_text_scripts;
 #[cfg(feature = "script")]
 #[path = "blood_motion.rs"]
 mod blood_motion;
-#[cfg(all(unix, feature = "script"))]
-#[path = "bundled_python.rs"]
-mod bundled_python;
 #[cfg(feature = "script")]
 #[path = "camera_fit_solve.rs"]
 mod camera_fit_solve;
@@ -105,9 +101,6 @@ mod cycles_blender_regression;
 #[cfg(feature = "script")]
 #[path = "cycles_device_stock.rs"]
 mod cycles_device_stock;
-#[cfg(feature = "script")]
-#[path = "cycles_native_parity.rs"]
-mod cycles_native_parity;
 #[cfg(feature = "script")]
 #[path = "cycles_persistent_material.rs"]
 mod cycles_persistent_material;
@@ -206,8 +199,6 @@ mod keyframe_clobber_warning;
 #[cfg(feature = "script")]
 #[path = "lazy_eval.rs"]
 mod lazy_eval;
-#[path = "lib_patch_reported.rs"]
-mod lib_patch_reported;
 #[cfg(feature = "script")]
 #[path = "library_paths.rs"]
 mod library_paths;
@@ -224,20 +215,8 @@ mod mesh_evaluate;
 #[path = "mesh_remesh.rs"]
 mod mesh_remesh;
 #[cfg(feature = "script")]
-#[path = "mirror_fences.rs"]
-mod mirror_fences;
-#[cfg(feature = "script")]
-#[path = "movie_files.rs"]
-mod movie_files;
-#[cfg(feature = "script")]
-#[path = "movie_parallel_frames.rs"]
-mod movie_parallel_frames;
-#[cfg(feature = "script")]
 #[path = "no_python.rs"]
 mod no_python;
-#[cfg(feature = "script")]
-#[path = "no_python_foreign.rs"]
-mod no_python_foreign;
 #[cfg(feature = "script")]
 #[path = "operator_reports.rs"]
 mod operator_reports;
@@ -297,9 +276,6 @@ mod render_keyed_settings_match_stock;
 #[path = "render_matches_stock.rs"]
 mod render_matches_stock;
 #[cfg(feature = "script")]
-#[path = "render_mirror.rs"]
-mod render_mirror;
-#[cfg(feature = "script")]
 #[path = "render_overrides.rs"]
 mod render_overrides;
 #[cfg(feature = "script")]
@@ -342,9 +318,6 @@ mod rs11_render_fast;
 mod rs12_bake_assets;
 #[path = "rs13_oracle_python.rs"]
 mod rs13_oracle_python;
-#[cfg(feature = "script")]
-#[path = "save_keeps_mirror.rs"]
-mod save_keeps_mirror;
 #[cfg(feature = "script")]
 #[path = "save_keeps_unused_ids.rs"]
 mod save_keeps_unused_ids;
@@ -474,6 +447,7 @@ mod spec_result_schema;
 #[cfg(feature = "script")]
 #[path = "spec_result_schema_effects.rs"]
 mod spec_result_schema_effects;
+#[cfg(feature = "script")]
 #[path = "step1_compact_inspect.rs"]
 mod step1_compact_inspect;
 #[cfg(feature = "script")]
@@ -511,7 +485,8 @@ fn all_test_files_are_registered_in_integration_rs() {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name == "integration.rs" {
+        // tier1_pbt.rs depends on tear_pbt and runs in the tear workspace.
+        if matches!(name, "integration.rs" | "tier1_pbt.rs") {
             continue;
         }
         let needle = format!("#[path = \"{name}\"]");
@@ -525,7 +500,7 @@ fn all_test_files_are_registered_in_integration_rs() {
         "Unregistered integration test file(s) in crates/ba-commands/tests/: {:?}. \
          autotests = false is enabled to keep a single test binary (~130 MiB instead of ~19 GiB); \
          register each new file in crates/ba-commands/tests/integration.rs via `#[path = \"<file>.rs\"] mod <name>;` \
-         (and guard standalone BlenderEngine::init* tests with `if !crate::support::in_fresh_process() {{ return; }}`).",
+         (and guard process-global mutating tests with `if !crate::support::in_fresh_process() {{ return; }}`).",
         unregistered
     );
 }

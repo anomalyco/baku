@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -80,7 +80,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-shots");
@@ -94,7 +94,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
         if cmd == "render.contact_sheet" && params.get("detail").is_none() {
             params["detail"] = json!(true);
         }
-        let out = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)?;
+        let out = handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)?;
         let errors = ba_spec::validate_params(&out, &specs.get(cmd).unwrap().result_schema);
         assert!(
             errors.is_empty(),

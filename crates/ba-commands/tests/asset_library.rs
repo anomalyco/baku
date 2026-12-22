@@ -9,7 +9,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 /// Builds the library: a rigged character collection (armature with an action, a mesh with an
@@ -96,7 +96,7 @@ return out;"#;
 const PROBE_RIG: &str = "const hero = D.objects.get('Hero');\nconst body = D.objects.get('HeroBody');\nreturn {\n  bones: hero.pose.bones.keys(),\n  action: hero.animation_data.action.name,\n  props: {lift: hero['lift'], rig_version: hero['rig_version'], limits: hero['limits']},\n  modifier: {type: body.modifiers[0].type, target: body.modifiers[0].object.name},\n  constraint: {name: body.constraints[0].name, type: body.constraints[0].type, target: body.constraints[0].target.name},\n  vertex_groups: body.vertex_groups.keys(),\n  material: body.material_slots[0].material.name,\n  parent: body.parent.name,\n  drivers: body.animation_data.drivers.map((d) => ({path: d.data_path, expr: d.driver.expression, valid: d.driver.is_valid, target: d.driver.variables[0].targets[0].id.name})),\n  description: hero.asset_data === null ? null : hero.asset_data.description,\n};";
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -104,7 +104,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -157,7 +157,7 @@ impl<'a> Session<'a> {
     }
 }
 
-fn main_test(eng: &BlenderEngine) {
+fn main_test(eng: &mut NativeEngine) {
     let dir = std::env::temp_dir().join(format!("ba-asset-library-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");

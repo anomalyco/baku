@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 #[test]
@@ -15,7 +15,7 @@ fn pointer_and_none_properties_are_inspected() {
     shared_engine(main_test);
 }
 
-fn main_test(eng: &BlenderEngine) {
+fn main_test(eng: &mut NativeEngine) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-custom-props-inspect");

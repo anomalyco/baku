@@ -1,23 +1,27 @@
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,
-    handlers::{bake, script},
+    handlers::script,
 };
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
+fn bake_physics(ctx: &mut CommandContext<'_>, params: &serde_json::Value) -> Result<serde_json::Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("bake.physics").unwrap()(ctx, params)
+}
+
 use serde_json::json;
 use std::time::Instant;
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn layered_softbody_keys_survive_reopen() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("softbody-keys"),
         registry: &SpecRegistry::load_all(),
@@ -63,7 +67,7 @@ fn layered_softbody_keys_survive_reopen() {
         "frame_end":3,
         "gpu_softbody":{"resolution":4}
     });
-    let off = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let off = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(off["solver_used"], "BLENDER");
     assert!(
         off["fallback_reason"]
@@ -71,13 +75,13 @@ fn layered_softbody_keys_survive_reopen() {
             .unwrap()
             .contains("disabled")
     );
-    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"SOFT_BODY","solver":"GPU"})).is_err());
+    assert!(bake_physics(&mut ctx, &json!({"kind":"SOFT_BODY","solver":"GPU"})).is_err());
     ctx.config.gpu = ba_protocol::GpuMode::On;
     js(
         &mut ctx,
         "D.objects.Inner.modifiers.Soft.settings.use_self_collision=true;",
     );
-    let native = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let native = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(native["solver_used"], "BLENDER");
     assert!(
         native["fallback_reason"]
@@ -85,7 +89,7 @@ fn layered_softbody_keys_survive_reopen() {
             .unwrap()
             .contains("self_collision")
     );
-    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"SOFT_BODY","solver":"GPU"})).is_err());
+    assert!(bake_physics(&mut ctx, &json!({"kind":"SOFT_BODY","solver":"GPU"})).is_err());
     js(
         &mut ctx,
         "D.objects.Inner.modifiers.Soft.settings.use_self_collision=false;",
@@ -101,7 +105,7 @@ fn layered_softbody_keys_survive_reopen() {
         o.modifiers.new("Soft","SOFT_BODY").settings.use_goal=false;
     "#,
     );
-    let rope = bake::handle_physics(
+    let rope = bake_physics(
         &mut ctx,
         &json!({"kind":"SOFT_BODY","objects":["Rope"],"frame_end":3}),
     )
@@ -117,9 +121,9 @@ fn layered_softbody_keys_survive_reopen() {
         &mut ctx,
         "D.objects.Inner.modifiers.Soft.settings.friction=40;",
     );
-    let automatic_result = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    let automatic_result = bake_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(automatic_result["solver_used"], "GPU");
-    engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
     assert_eq!(js(&mut ctx, setup).as_array().unwrap().len(), 6);
     let params = json!({
         "kind":"SOFT_BODY",
@@ -127,7 +131,7 @@ fn layered_softbody_keys_survive_reopen() {
         "objects":["Inner","Outer"],
         "gpu_softbody":{"resolution":4,"budget_mb":0}
     });
-    assert!(bake::handle_physics(&mut ctx, &params).is_err());
+    assert!(bake_physics(&mut ctx, &params).is_err());
     assert_eq!(
         js(
             &mut ctx,
@@ -147,19 +151,19 @@ fn layered_softbody_keys_survive_reopen() {
     assert_ne!(before[0], before[1]);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("softbody.blend");
-    engine.file_save(&path, false, false).unwrap();
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    engine.file_open(&path).unwrap();
+    ctx.engine.file_save(&path, false, false).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_open(&path).unwrap();
     assert_eq!(js(&mut ctx, probe), before);
 
     // A modifier inherited from a library is not a removable playback
     // target. Refuse it before touching its flags, even on an override.
-    engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
     js(&mut ctx, setup);
     let master = tmp.path().join("source.blend");
-    engine.file_save(&master, false, false).unwrap();
+    ctx.engine.file_save(&master, false, false).unwrap();
     for make_override in [false, true] {
-        engine.file_reset(320, 180, 4, 24).unwrap();
+        ctx.engine.file_reset(320, 180, 4, 24).unwrap();
         js(
             &mut ctx,
             &format!(
@@ -172,7 +176,7 @@ fn layered_softbody_keys_survive_reopen() {
         );
         let mut request = automatic.clone();
         request["solver"] = json!("GPU");
-        let err = bake::handle_physics(&mut ctx, &request).unwrap_err();
+        let err = bake_physics(&mut ctx, &request).unwrap_err();
         assert!(err.message.contains("shot SOFT_BODY"), "{err:?}");
         assert_eq!(
             js(
@@ -185,15 +189,15 @@ fn layered_softbody_keys_survive_reopen() {
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn animated_goals_follow_skin_targets() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("softbody-animated-goals"),
         registry: &SpecRegistry::load_all(),
@@ -244,7 +248,7 @@ C.view_layer.update();fl.collision.thickness_outer=.003;
 s.frame_set(3);
 "#,
     );
-    let receipt = bake::handle_physics(
+    let receipt = bake_physics(
         &mut ctx,
         &json!({
             "kind":"SOFT_BODY",
@@ -281,10 +285,10 @@ fn benchmark_subdivided_cube_cpu_and_gpu() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("softbody-bench"),
         registry: &SpecRegistry::load_all(),
@@ -335,7 +339,7 @@ s.frame_set(1);
 return true;"#;
     assert!(js(&mut ctx, setup).as_bool().unwrap());
     let cpu_start = Instant::now();
-    let cpu_receipt = bake::handle_physics(
+    let cpu_receipt = bake_physics(
         &mut ctx,
         &json!({
             "kind":"SOFT_BODY",
@@ -349,11 +353,11 @@ return true;"#;
     let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.;
     assert_eq!(cpu_receipt["solver_used"], "BLENDER");
     println!("SOFTBODY_BENCH_CPU wall_elapsed_ms={cpu_ms:.2} receipt={cpu_receipt}");
-    engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
     ba_commands::handlers::gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
     assert!(js(&mut ctx, setup).as_bool().unwrap());
     let gpu_start = Instant::now();
-    let gpu_receipt = bake::handle_physics(
+    let gpu_receipt = bake_physics(
         &mut ctx,
         &json!({
             "kind":"SOFT_BODY",

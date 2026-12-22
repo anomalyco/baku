@@ -19,7 +19,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -561,9 +561,11 @@ fn qa_counts_instances_joins_seams_and_publishes_once() {
         // No triangle mesh: fail only after reading back the staged export.
         s.err("export.glb", json!({"path":path,"objects":["Wire"]}));
         assert_eq!(snapshot(dir), before);
-        ba_commands::handlers::asset_gltf::fail_publish_rename_at(0);
+        let hard = dir.join("review-hardlink.glb");
+        std::fs::hard_link(&path, &hard).unwrap();
         let error = s.err("export.glb", json!({"path":path,"objects":["BoxA"]}));
-        assert!(error.message.contains("injected"), "{error:?}");
+        std::fs::remove_file(&hard).unwrap();
+        assert!(error.message.contains("hard link"), "{error:?}");
         assert_eq!(snapshot(dir), before);
     });
 }

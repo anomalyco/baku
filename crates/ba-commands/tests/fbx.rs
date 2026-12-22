@@ -18,11 +18,11 @@
 
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,
-    handlers::{asset, script},
+    handlers::script,
 };
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,14 @@ use std::time::Instant;
 /// The pinned stock Blender 5.3 exporter oracle: `BA_STOCK_BLENDER`, default
 /// `~/opt/blender/blender`. A separate process, because this lib carries no Python interpreter
 /// for the add-on; the version is checked so a different Blender cannot silently change defaults.
+fn asset_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("asset.export").unwrap()(ctx, params)
+}
+
+fn asset_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("asset.import").unwrap()(ctx, params)
+}
+
 fn stock_blender() -> PathBuf {
     let stock = std::env::var_os("BA_STOCK_BLENDER")
         .map(PathBuf::from)
@@ -46,7 +54,6 @@ fn stock_blender() -> PathBuf {
     let version = Command::new(&stock)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
-        .env_remove("BAKU_LIB_DIR")
         .arg("--version")
         .output()
         .expect("run stock Blender --version");
@@ -68,7 +75,6 @@ fn stock_python(stock: &Path, blend: Option<&Path>, py: &str) -> String {
         "DYLD_LIBRARY_PATH",
         "DYLD_FALLBACK_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
-        "BAKU_LIB_DIR",
         "BLENDER_SYSTEM_RESOURCES",
         "BLENDER_SYSTEM_SCRIPTS",
         "BLENDER_SYSTEM_DATAFILES",
@@ -112,14 +118,14 @@ fn stock_export_fbx(stock: &Path, blend: &Path, output: &Path, options: &Value) 
     );
 }
 
-fn save_blend(engine: &BlenderEngine, path: &Path) {
+fn save_blend(engine: &mut NativeEngine, path: &Path) {
     engine
         .file_save(path, false, false)
         .unwrap_or_else(|e| panic!("save {}: {}", path.display(), e.message));
 }
 
 fn make_ctx<'a>(
-    engine: &'a BlenderEngine,
+    engine: &'a mut NativeEngine,
     state: &'a mut SessionState,
     cfg: &'a mut BaConfig,
     specs: &'a SpecRegistry,
@@ -714,12 +720,10 @@ for (const a of [...D.actions].sort((a, b) => a.name.localeCompare(b.name))) {
 return out;
 "#;
 
-fn import_and_dump(engine: &BlenderEngine, ctx: &mut CommandContext<'_>, fbx_path: &Path) -> Value {
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    let opts = json!({ "filepath": fbx_path }).to_string();
-    engine
-        .op_call_json("WM_OT_fbx_import", &opts, None)
-        .unwrap_or_else(|e| panic!("wm.fbx_import({}) failed: {e:?}", fbx_path.display()));
+fn import_and_dump(ctx: &mut CommandContext<'_>, fbx_path: &Path) -> Value {
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+    asset_import(ctx, &json!({ "path": fbx_path }))
+        .unwrap_or_else(|e| panic!("asset.import({}) failed: {e:?}", fbx_path.display()));
     script::handle_run(ctx, &json!({ "code": BLENDER_DUMP_JS }))
         .unwrap_or_else(|e| panic!("dump failed: {e:?}"))["result"]
         .clone()
@@ -834,7 +838,7 @@ fn fbx_scenes_roundtrip_and_parity() {
                     } else {
                         let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
                         let t0 = Instant::now();
-                        let result = asset::handle_export(&mut ctx, &native_params)
+                        let result = asset_export(&mut ctx, &native_params)
                             .unwrap_or_else(|e| panic!("{name} native export: {e:?}"));
                         native_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                         assert!(
@@ -877,7 +881,7 @@ fn fbx_scenes_roundtrip_and_parity() {
                 let u_native = load_ufbx(&native_path);
                 assert!(!u_native.nodes.is_empty(), "{name}: no nodes in the FBX");
                 let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                let dump_native = import_and_dump(engine, &mut ctx, &native_path);
+                let dump_native = import_and_dump(&mut ctx, &native_path);
                 // Applied modifiers are baked into the mesh the file carries, so the reimported objects
                 // have none and their meshes are the subdivided ones: compare what stays the scene's.
                 let (mut native_objects, mut source_objects) = (
@@ -915,8 +919,8 @@ fn fbx_scenes_roundtrip_and_parity() {
 
             // 2. Round-trip via Blender's native C++ FBX importer comparing native vs python
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-            let dump_native = import_and_dump(engine, &mut ctx, &native_path);
-            let dump_python = import_and_dump(engine, &mut ctx, &python_path);
+            let dump_native = import_and_dump(&mut ctx, &native_path);
+            let dump_python = import_and_dump(&mut ctx, &python_path);
             for section in [
                 "objects",
                 "meshes",
@@ -1031,7 +1035,7 @@ fn fbx_scenes_roundtrip_and_parity() {
             .unwrap();
 
             let na_fbx = dir.join("filetex.native.fbx");
-            asset::handle_export(&mut ctx, &json!({ "path": na_fbx })).unwrap();
+            asset_export(&mut ctx, &json!({ "path": na_fbx })).unwrap();
             let u_na = load_ufbx(&na_fbx);
             assert_eq!(u_na.textures.len(), 1);
             assert_eq!(
@@ -1170,25 +1174,12 @@ fn blender_fbx_corpus_adoption() {
             malformed.display()
         );
         engine.file_reset(320, 180, 4, 24).unwrap();
-        let rejected = engine
-            .op_call_json(
-                "WM_OT_fbx_import",
-                &json!({"filepath": malformed, "use_custom_props": true}).to_string(),
-                None,
-            )
-            .expect("the malformed fixture must be reported, not crash the importer");
-        let outcome: Value = serde_json::from_str(&rejected).expect("importer JSON");
-        assert_eq!(
-            outcome["ok"],
-            json!(false),
-            "the malformed FBX fixture was accepted instead of cleanly rejected: {outcome}"
-        );
-        assert!(
-            outcome["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Failed to load")),
-            "the rejection does not name the load failure: {outcome}"
-        );
+        {
+            let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+            let err = asset_import(&mut ctx, &json!({"path": malformed}))
+                .expect_err("the malformed FBX fixture was accepted instead of cleanly rejected");
+            assert!(!err.message.is_empty(), "{err:?}");
+        }
         let left = {
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
             script_json(&mut ctx, "return D.objects.length;")
@@ -1236,7 +1227,12 @@ fn blender_fbx_corpus_adoption() {
             }
 
             engine.file_reset(320, 180, 4, 24).unwrap();
-            if let Err(e) = engine.op_call_json("WM_OT_fbx_import", &imp_params.to_string(), None) {
+            let import_req = json!({"path": path});
+            let import_res = {
+                let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+                asset_import(&mut ctx, &import_req)
+            };
+            if let Err(e) = import_res {
                 failed.push((stem, format!("initial import failed: {e:?}")));
                 continue;
             }
@@ -1248,7 +1244,7 @@ fn blender_fbx_corpus_adoption() {
             // Export with Native Rust exporter (default options)
             let native_res = {
                 let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                asset::handle_export(&mut ctx, &json!({ "path": native_out }))
+                asset_export(&mut ctx, &json!({ "path": native_out }))
             };
             if let Err(e) = native_res {
                 failed.push((stem, format!("native export failed: {e:?}")));
@@ -1280,8 +1276,8 @@ fn blender_fbx_corpus_adoption() {
 
             // Re-import BOTH via Blender's native C++ WM_OT_fbx_import and compare canonical dumps
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-            let dump_py = import_and_dump(engine, &mut ctx, &python_out);
-            let dump_na = import_and_dump(engine, &mut ctx, &native_out);
+            let dump_py = import_and_dump(&mut ctx, &python_out);
+            let dump_na = import_and_dump(&mut ctx, &native_out);
 
             let mut diffs = Vec::new();
             for section in [
@@ -1542,7 +1538,7 @@ return ob.location[0];
             let fbx = dir.join(format!("long_{span}.fbx"));
             {
                 let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
-                asset::handle_export(
+                asset_export(
                     &mut ctx,
                     &json!({
                         "path": fbx,

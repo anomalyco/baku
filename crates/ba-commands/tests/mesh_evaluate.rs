@@ -3,7 +3,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 const SETUP: &str = r#"
@@ -124,13 +124,13 @@ fn mesh_evaluate_parity() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("eval-check");
     let mut config = BaConfig::default();
     let mut call =
-        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &engine, &mut state, &mut config, &specs);
+        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs);
     call("session.reset", json!({"width":32,"height":32,"samples":1})).unwrap();
     let names = call("script.run", json!({"code":SETUP,"atomic":false})).unwrap();
     for name in names["result"].as_array().unwrap() {
@@ -308,14 +308,14 @@ fn clearance_pose_batch_matches_blender() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("pose-clearance");
     let mut config = BaConfig::default();
     let mut call = |cmd: &str, p: Value| {
         handlers
-            .dispatch(cmd, &p, &engine, &mut state, &mut config, &specs)
+            .dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs)
             .unwrap()
     };
     call("session.reset", json!({"width":32,"height":32,"samples":1}));

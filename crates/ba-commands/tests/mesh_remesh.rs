@@ -2,7 +2,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 #[test]
@@ -11,7 +11,7 @@ fn world_space_mesh_edits() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(true).unwrap();
+    let mut engine = NativeEngine::init_default(true).unwrap();
     let registry = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("mesh-remesh");
@@ -24,7 +24,7 @@ fn world_space_mesh_edits() {
     };
     let mut call = |name: &str, p: Value| {
         let result = registry
-            .dispatch(name, &p, &engine, &mut state, &mut cfg, &specs)
+            .dispatch(name, &p, &mut engine, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if name.starts_with("mesh.") {
             assert!(
@@ -123,13 +123,13 @@ fn manifold_batches_publish_one_evaluated_solid() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let registry = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("mesh-native");
     let mut cfg = BaConfig::default();
     let mut call =
-        |name, p: Value| registry.dispatch(name, &p, &engine, &mut state, &mut cfg, &specs);
+        |name, p: Value| registry.dispatch(name, &p, &mut engine, &mut state, &mut cfg, &specs);
     call("session.reset", json!({})).unwrap();
     let probe = call(
         "script.run",

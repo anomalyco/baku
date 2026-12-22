@@ -9,11 +9,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -21,7 +21,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -181,7 +181,7 @@ fn library_paths_follow_the_session_file() {
     shared_engine(main_test);
 }
 
-fn main_test(eng: &BlenderEngine) {
+fn main_test(eng: &mut NativeEngine) {
     let dir = std::env::temp_dir().join(format!("ba-library-paths-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -243,10 +243,10 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
         );
         assert!(saved.get("source_warnings").is_none(), "{saved}");
         s.script("C.scene.objects.get('Rig').location=[3,0,0]; return true;");
-        ba_commands::render_flush::prepare(eng).unwrap();
+        ba_commands::render_flush::prepare(s.eng).unwrap();
         let copy = root.join(".render.blend");
-        eng.file_save_exact(&copy).unwrap();
-        eng.file_open_copy(&copy).unwrap();
+        s.eng.file_save_exact(&copy).unwrap();
+        s.eng.file_open_copy(&copy).unwrap();
         assert_eq!(
             s.script("return C.scene.objects.get('Rig').location[0];"),
             3

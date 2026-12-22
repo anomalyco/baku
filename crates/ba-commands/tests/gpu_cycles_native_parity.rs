@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,7 +46,7 @@ fn gpu_cycles_render_and_bake_match_stock() {
         return;
     }
     let stock = stock_blender();
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-cycles-native-parity");
@@ -70,7 +70,7 @@ fn gpu_cycles_render_and_bake_match_stock() {
     let backends: &[&str] = &["CUDA", "OPTIX"];
 
     for &backend in backends {
-        if ba_commands::handlers::render::activate_cycles_device(&eng, backend).is_err() {
+        if ba_commands::handlers::render::activate_cycles_device(&mut eng, backend).is_err() {
             eprintln!("skipping unavailable backend {backend}");
             continue;
         }
@@ -78,7 +78,7 @@ fn gpu_cycles_render_and_bake_match_stock() {
 
         let mut ok = |cmd: &str, params: Value| -> Value {
             handlers
-                .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+                .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
                 .unwrap_or_else(|e| panic!("[{backend}] {cmd} failed: {e:?}"))
         };
 

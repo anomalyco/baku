@@ -8,7 +8,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -79,7 +79,7 @@ fn warns_cpu(result: &Value) -> bool {
 /// The session as a daemon starts it (its Cycles compute device resolved), then the stock
 /// steps, rendering before each save. Returns the devices seen and, per render, whether it
 /// warned and the device it reports.
-fn run_session(eng: &BlenderEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
+fn run_session(eng: &mut NativeEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
     {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
@@ -135,7 +135,7 @@ fn a_gpu_free_session_keeps_the_scenes_cycles_device_as_stock_does() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir_in = dir.clone();
-    let (seen, renders) = blender_sys::shared_engine(move |eng| run_session(eng, false, &dir_in));
+    let (seen, renders) = crate::support::shared_engine(move |eng| run_session(eng, false, &dir_in));
     assert_eq!(seen, json!(["CPU", "CPU", "GPU", "CPU"]));
     for (warned, device) in &renders {
         assert!(!warned, "a GPU-free render does not warn: {renders:?}");

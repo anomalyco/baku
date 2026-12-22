@@ -25,7 +25,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -395,7 +395,7 @@ fn assert_same(path: &str, ba: &Value, stock: &Value) {
     }
 }
 
-fn ours(eng: &BlenderEngine, state: &mut SessionState, cfg: &mut BaConfig, js: &str) -> Value {
+fn ours(eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig, js: &str) -> Value {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     handlers
@@ -464,7 +464,7 @@ fn theirs(stock: &Path, dir: &Path, name: &str, py: &str) -> Value {
 /// Run one case against both, compare the dumps, return ours for the case's own assertions.
 #[allow(clippy::too_many_arguments)]
 fn parity(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     dir: &Path,
@@ -480,29 +480,29 @@ fn parity(
 }
 
 /// A background session has no UI, so a port that needs the system datafiles gets them from
-/// where a baku install keeps them: the lib directory's <major.minor>/datafiles, named by
-/// BAKU_LIB_DIR (the default install is ~/opt/baku/lib), BLENDER_SYSTEM_DATAFILES or
-/// BLENDER_SYSTEM_RESOURCES. The bl_ops runtime reads those and falls back to the program's own
-/// <program>/../lib, so the test never links anything into the target tree (a gate binds it
-/// read-only).
+/// BLENDER_SYSTEM_DATAFILES or BLENDER_SYSTEM_RESOURCES (falling back to stock Blender's
+/// ~/opt/blender/5.3/datafiles or ~/opt/baku/lib/5.3/datafiles).
 fn shipped_datafiles() -> PathBuf {
-    let lib_dir = std::env::var_os("BAKU_LIB_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("opt").join("baku").join("lib"))
-        });
+    let fallback = std::env::var_os("HOME").and_then(|home| {
+        let home = PathBuf::from(home);
+        [
+            home.join("opt/blender/5.3/datafiles"),
+            home.join("opt/baku/lib/5.3/datafiles"),
+        ]
+        .into_iter()
+        .find(|cand| cand.is_dir())
+    });
     let datafiles = match (
         std::env::var_os("BLENDER_SYSTEM_DATAFILES").map(PathBuf::from),
         std::env::var_os("BLENDER_SYSTEM_RESOURCES").map(PathBuf::from),
     ) {
         (Some(dir), _) => dir,
         (None, Some(dir)) => dir.join("datafiles"),
-        (None, None) => lib_dir.unwrap_or_default().join("5.3").join("datafiles"),
+        (None, None) => fallback.unwrap_or_else(|| PathBuf::from("5.3/datafiles")),
     };
     assert!(
         datafiles.is_dir(),
-        "the distribution's datafiles are not at {} (set BAKU_LIB_DIR or BLENDER_SYSTEM_RESOURCES)",
+        "the distribution's datafiles are not at {} (set BLENDER_SYSTEM_DATAFILES or BLENDER_SYSTEM_RESOURCES)",
         datafiles.display()
     );
     datafiles

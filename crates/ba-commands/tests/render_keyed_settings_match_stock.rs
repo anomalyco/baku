@@ -12,7 +12,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -89,7 +89,7 @@ fn keyed_render_settings_match_stock_blender() {
         eprintln!("skipping: stock Blender not found (set BA_STOCK_BLENDER)");
         return;
     };
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-keyed-render-settings");
@@ -100,7 +100,7 @@ fn keyed_render_settings_match_stock_blender() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_keyed_settings_{}", std::process::id()));

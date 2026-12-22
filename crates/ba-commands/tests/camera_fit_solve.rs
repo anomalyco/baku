@@ -8,11 +8,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -20,7 +20,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut s = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -247,7 +247,7 @@ cam.location = [5.0, -5.5, 2.8]; cam.rotation_euler = [1.2, 0.0, 0.75];
 C.view_layer.update();
 return { location: cam.location.toArray(), rotation: cam.rotation_euler.toArray() };"#;
 
-fn cpu_session<'a>(eng: &'a BlenderEngine, name: &str) -> Session<'a> {
+fn cpu_session<'a>(eng: &'a mut NativeEngine, name: &str) -> Session<'a> {
     let mut s = Session::new(eng, name);
     s.cfg.cycles_device = "CPU".into();
     s

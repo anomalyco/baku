@@ -1,7 +1,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 /// Optional external .blend (`BA_TEST_SCENE`) for checks on a larger scene of your own.
@@ -15,7 +15,7 @@ fn in_process_skeleton_smoke_gpu_free() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
     let mut state = SessionState::new("test-skeleton");
@@ -27,7 +27,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .dispatch(
             "session.ping",
             &json!({}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -40,7 +40,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .dispatch(
             "session.info",
             &json!({}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -55,7 +55,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .dispatch(
             "session.reset",
             &json!({"width": 320, "height": 180, "samples": 4}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -70,7 +70,7 @@ fn in_process_skeleton_smoke_gpu_free() {
             .dispatch(
                 "script.run",
                 &json!({"code": "const o = D.objects.get('Tri'); o['jaw_open'] = 0.75; return o['jaw_open'];"}),
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut cfg,
                 &specs,
@@ -84,7 +84,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .dispatch(
             "session.save",
             &json!({"path": tmp.to_str().unwrap(), "copy": true}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -95,7 +95,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .dispatch(
             "session.open",
             &json!({"path": tmp.to_str().unwrap()}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -120,42 +120,55 @@ fn workbench_anim_progress_gpu() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    use std::sync::atomic::{AtomicI32, Ordering};
-    let eng = BlenderEngine::init_default(true).expect("ba_init failed");
-    // The factory startup scene, or BA_TEST_SCENE when set.
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicBool, Ordering},
+    };
+    let mut eng = NativeEngine::init_default(true).expect("ba_init failed");
     if let Some(scene) = test_scene() {
         eng.file_open(&scene).unwrap();
     }
-    unsafe extern "C" fn on_prog(
-        _frame: i32,
-        _done: i32,
-        _total: i32,
-        _pct: f32,
-        ud: *mut libc::c_void,
-    ) {
-        let c = unsafe { &*(ud as *const AtomicI32) };
-        c.fetch_add(1, Ordering::Relaxed);
-    }
-    let ticks = AtomicI32::new(0);
+    let specs = SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+    let mut state = SessionState::new("test-skeleton-prog");
+    let mut cfg = BaConfig {
+        gpu: ba_protocol::GpuMode::On,
+        ..BaConfig::default()
+    };
+    let ticks = Arc::new(AtomicI32::new(0));
+    let ticks_sink = Arc::clone(&ticks);
+    let scope = ba_commands::handlers::jobs::JobScope::new(
+        "prog-test",
+        Arc::new(AtomicBool::new(false)),
+        move |ev| {
+            if ev.stage == "render" {
+                ticks_sink.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    );
     let out_dir = std::env::temp_dir().join("ba_rs_prog_test");
     let _ = std::fs::create_dir_all(&out_dir);
-    let anim = unsafe {
-        eng.render_anim(
-            out_dir.join("f_####").to_str().unwrap(),
-            Some("BLENDER_WORKBENCH"),
-            1,
-            7,
-            2,
-            160,
-            90,
-            2,
-            0,
-            Some(on_prog),
-            (&ticks as *const AtomicI32) as *mut libc::c_void,
+    let anim = ba_commands::handlers::jobs::with_job_scope(Arc::new(scope), || {
+        handlers.dispatch(
+            "render.sequence",
+            &json!({
+                "out_dir": out_dir,
+                "engine": "BLENDER_WORKBENCH",
+                "frame_start": 1,
+                "frame_end": 7,
+                "frame_step": 2,
+                "width": 160,
+                "height": 90,
+                "samples": 2,
+            }),
+            &mut eng,
+            &mut state,
+            &mut cfg,
+            &specs,
         )
-    }
+    })
     .unwrap();
-    assert_eq!(anim.frames_rendered, 4);
+    assert_eq!(anim["frames_rendered"], 4);
     assert_eq!(ticks.load(Ordering::Relaxed), 4);
     let _ = std::fs::remove_dir_all(&out_dir);
 }

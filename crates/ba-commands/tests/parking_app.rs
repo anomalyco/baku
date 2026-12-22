@@ -1,21 +1,13 @@
-//! A script that writes a `bpy.app` member pins the worker.
-//!
-//! `bpy.app`'s writable members are process globals (`G.debug`, `G.debug_value`, `G.f`), not scene
-//! data, so a reopen from a checkpoint would lose them without a trace. `eligibility::check` must
-//! therefore refuse to park a worker whose script wrote one, and must keep allowing a read and a
-//! refused write.
-//!
-//! This runs in its own test binary on purpose: the pin is process-wide, so it would otherwise
-//! apply to every other case that shares the engine in the same binary.
+//! `bpy.app` is frozen on the native engine so scripts cannot mutate un-parkable process globals.
 
-use ba_commands::{HandlerRegistry, SessionState, eligibility};
+use ba_commands::{HandlerRegistry, SessionState, checkpoint};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -23,7 +15,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -57,35 +49,31 @@ impl<'a> Session<'a> {
     }
 }
 
-/// One ordered case: the pin only ever turns on, so the read and the refused write are checked
-/// while the worker is still parkable, before the write that must pin it.
 #[test]
-fn a_bpy_app_write_pins_the_worker() {
+fn bpy_app_is_frozen_and_session_stays_parkable() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-parking-app");
-        eligibility::check().expect("a fresh scene is parkable");
+        let dir = tempfile::tempdir().unwrap();
 
         assert_eq!(
             s.run("return typeof bpy.app.version_string;"),
             json!("string")
         );
-        eligibility::check().expect("reading bpy.app is parkable");
 
-        let refused = s.call(
-            "script.run",
-            json!({ "code": "bpy.app.version_string = '9.9';" }),
-        );
-        assert!(
-            refused.is_err(),
-            "writing a read-only bpy.app member must fail, got {refused:?}"
-        );
-        eligibility::check().expect("a refused bpy.app write is parkable");
+        for write in [
+            "bpy.app.version_string = '9.9';",
+            "bpy.app.debug_value = 7;",
+        ] {
+            let refused = s.call("script.run", json!({ "code": write }));
+            assert!(
+                refused.is_err(),
+                "writing a frozen bpy.app member must fail, got {refused:?}"
+            );
+        }
 
-        assert_eq!(
-            s.run("bpy.app.debug_value = 7; return bpy.app.debug_value;"),
-            json!(7)
-        );
-        let reason = eligibility::check().expect_err("a bpy.app write must pin the worker");
-        assert!(reason.contains("bpy.app"), "{reason}");
+        let epoch = dir.path().join("epoch");
+        std::fs::create_dir_all(&epoch).unwrap();
+        let meta = checkpoint::save(&epoch, s.eng, &mut s.state).expect("session stays parkable");
+        checkpoint::restore(&epoch, &meta, s.eng, &mut s.state).expect("checkpoint restores");
     });
 }

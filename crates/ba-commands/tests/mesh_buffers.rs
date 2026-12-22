@@ -1,7 +1,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 #[test]
@@ -9,13 +9,13 @@ fn mesh_buffers_compare() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("mesh-check");
     let mut config = BaConfig::default();
     let mut call =
-        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &engine, &mut state, &mut config, &specs);
+        |cmd: &str, p: Value| handlers.dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs);
     macro_rules! ok {
         ($cmd:expr,$p:expr) => {
             call($cmd, $p).unwrap_or_else(|e| panic!("{}: {e:?}", $cmd))

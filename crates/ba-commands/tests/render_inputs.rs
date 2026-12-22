@@ -6,12 +6,12 @@ use ba_commands::render_inputs::Inputs;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -19,7 +19,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, id: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, id: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -119,7 +119,7 @@ fn font_file() -> Option<PathBuf> {
 
 /// A relative scene image, a relative library and the library's relative image are all stamped;
 /// changing or deleting any of them refuses the render until the session rebases.
-fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
+fn relative_linked_and_own_images_are_verified(eng: &mut NativeEngine) {
     let dir = fresh_dir("linked");
     // A user library with the same basename as an Essentials brush must
     // still be stamped and reject a change on disk.
@@ -198,7 +198,7 @@ fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
 
     // Opening the scene is what stamps these files.
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     stamped(&inputs, "scene image", &scene_tex);
     stamped(&inputs, "library image", &lib_tex);
     stamped(&inputs, "library", &lib);
@@ -224,7 +224,7 @@ fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
     );
 
     // After an explicit reload/rebase the new file is what the session holds.
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("rebased inputs");
 
     // Deleting an image is refused too.
@@ -238,7 +238,7 @@ fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
 
     // Recreate it, rebase, then change the library file itself.
     png(&scene_tex, 32, [30, 220, 30]);
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("recreated image and library");
     std::fs::write(&lib, b"library changed on disk").expect("overwrite library");
     let error = expect_invalid(&inputs, "a changed library");
@@ -256,7 +256,7 @@ fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
 
 /// Packed pixels and generated pixels are already session data; their old filepaths are not
 /// external inputs, so deleting those files does not refuse a render.
-fn packed_and_generated_images_are_ignored(eng: &BlenderEngine) {
+fn packed_and_generated_images_are_ignored(eng: &mut NativeEngine) {
     let dir = fresh_dir("packed");
     let tex = dir.join("packed.png");
     let scene = dir.join("packed.blend");
@@ -277,7 +277,7 @@ fn packed_and_generated_images_are_ignored(eng: &BlenderEngine) {
     assert_eq!(state["source"], "GENERATED", "{state}");
 
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     assert!(
         inputs.is_empty(),
         "packed/generated images were stamped: {:?}",
@@ -293,7 +293,7 @@ fn packed_and_generated_images_are_ignored(eng: &BlenderEngine) {
 
 /// Refreshing after an unrelated script keeps the load-time stamp: a file that changed on disk
 /// is still refused, and only an explicit rebase adopts it.
-fn refresh_preserves_stamps_for_unrelated_scripts(eng: &BlenderEngine) {
+fn refresh_preserves_stamps_for_unrelated_scripts(eng: &mut NativeEngine) {
     let dir = fresh_dir("preserve");
     let tex = dir.join("texture.png");
     let scene = dir.join("preserve.blend");
@@ -309,19 +309,19 @@ fn refresh_preserves_stamps_for_unrelated_scripts(eng: &BlenderEngine) {
              return 1;"
     ));
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("unchanged input");
     stamped(&inputs, "image", &tex);
 
     png(&tex, 32, [1, 2, 3]);
     s.script("C.scene.collection.objects.link(D.objects.new('Probe', null)); return 1;");
     inputs
-        .refresh(eng)
+        .refresh(s.eng)
         .expect("refresh after an unrelated script");
     let error = expect_invalid(&inputs, "a changed image after an unrelated script");
     assert!(error.message.contains("Kept"), "{error:?}");
 
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs
         .verify()
         .expect("explicit rebase adopts the loaded file");
@@ -332,7 +332,7 @@ fn refresh_preserves_stamps_for_unrelated_scripts(eng: &BlenderEngine) {
 /// Every external kind a renderer reloads is stamped at load: a movie and an image sequence,
 /// UDIM tiles, a VDB volume, an Alembic cache, an external font, IES and external OSL nodes, a
 /// mesh cache and a disk point cache. Rewriting any of them refuses the render.
-fn every_external_kind_is_stamped(eng: &BlenderEngine) {
+fn every_external_kind_is_stamped(eng: &mut NativeEngine) {
     let dir = fresh_dir("kinds");
     let scene = dir.join("kinds.blend");
     let movie = dir.join("clip.mp4");
@@ -456,7 +456,7 @@ return [...udim.tiles].map((tile) => tile.number);
     );
 
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     let mut cases: Vec<(&str, &Path)> = vec![
         ("movie image", &movie),
         ("image sequence", &sequence[1]),
@@ -484,7 +484,7 @@ return [...udim.tiles].map((tile) => tile.number);
 
     // A file the scene does not read is not an input, even in the same folder.
     std::fs::write(dir.join("notes.txt"), b"unrelated").expect("unrelated file");
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("an unrelated file is not stamped");
 
     let mut changed: Vec<(&str, &Path)> = vec![
@@ -501,7 +501,7 @@ return [...udim.tiles].map((tile) => tile.number);
         changed.push(("font", font));
     }
     for (what, path) in changed {
-        inputs.rebase(eng).expect("rebase inputs");
+        inputs.rebase(s.eng).expect("rebase inputs");
         rewrite(path);
         let error = expect_invalid(&inputs, what);
         assert!(
@@ -511,7 +511,7 @@ return [...udim.tiles].map((tile) => tile.number);
     }
 
     // A disk point cache is a directory: a file appearing in it refuses the render.
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     std::fs::write(cache_dir.join("frame_2.bphys"), b"another frame").expect("cache frame");
     let error = expect_invalid(&inputs, "a changed point cache");
     assert!(error.message.contains("cache"), "{error:?}");
@@ -522,7 +522,7 @@ return [...udim.tiles].map((tile) => tile.number);
 
 /// A path first seen by a refresh has no load-time stamp and fails closed; the load hook stamps
 /// it, and a write after that load is still refused.
-fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
+fn refresh_does_not_bless_a_new_input(eng: &mut NativeEngine) {
     let dir = fresh_dir("late");
     let scene = dir.join("late.blend");
     let first = dir.join("first.png");
@@ -541,7 +541,7 @@ fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
         scene.to_string_lossy()
     ));
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("the opened scene's image");
 
     // The program loads another image; a refresh sees it but cannot know when it was read.
@@ -552,7 +552,7 @@ fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
          return 1;",
         late.to_string_lossy()
     ));
-    inputs.refresh(eng).expect("refresh inputs");
+    inputs.refresh(s.eng).expect("refresh inputs");
     let error = expect_invalid(&inputs, "a file first seen by a refresh");
     assert!(error.message.contains("unverified"), "{error:?}");
 
@@ -562,12 +562,12 @@ fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
 
     // ...and a write after that load is refused, not blessed by the refresh.
     rewrite(&late);
-    inputs.refresh(eng).expect("refresh inputs");
+    inputs.refresh(s.eng).expect("refresh inputs");
     let error = expect_invalid(&inputs, "a write after the load");
     assert!(error.message.contains("changed"), "{error:?}");
 
     // A file that did not exist at load is not an input until it appears.
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.loaded(&absent);
     inputs.verify().expect("a file that does not exist yet");
     std::fs::write(&absent, b"appeared").expect("appeared file");
@@ -575,7 +575,7 @@ fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
     assert!(error.message.contains("appeared"), "{error:?}");
 
     // Reopening adopts the bytes that are there now.
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     inputs.verify().expect("reopened inputs");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -583,7 +583,7 @@ fn refresh_does_not_bless_a_new_input(eng: &BlenderEngine) {
 
 /// A packed UDIM is session data: its tile files are not stamped, and deleting them does not
 /// refuse a render.
-fn a_packed_udim_is_not_an_external_input(eng: &BlenderEngine) {
+fn a_packed_udim_is_not_an_external_input(eng: &mut NativeEngine) {
     let dir = fresh_dir("udim");
     let scene = dir.join("udim.blend");
     let tiles = [dir.join("packed.1001.png"), dir.join("packed.1002.png")];
@@ -606,7 +606,7 @@ fn a_packed_udim_is_not_an_external_input(eng: &BlenderEngine) {
     assert_eq!(loaded, json!([1001, 1002]), "{loaded}");
 
     let mut inputs = Inputs::default();
-    inputs.rebase(eng).expect("rebase inputs");
+    inputs.rebase(s.eng).expect("rebase inputs");
     assert!(
         !has_path(&inputs, &tiles[0]) && !has_path(&inputs, &tiles[1]),
         "packed UDIM tiles were stamped: {:?}",

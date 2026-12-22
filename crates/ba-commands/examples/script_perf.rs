@@ -1,21 +1,20 @@
 //! Headless timings: cargo run --release -p ba-commands --features script --example script_perf
 //! Median wall sample per row. Post includes the receipt and outer dispatch.
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
 fn main() {
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let registry = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("script-perf");
     let mut config = BaConfig::default();
     let mut dispatch = |cmd, args: Value| {
         registry
-            .dispatch(cmd, &args, &engine, &mut state, &mut config, &specs)
+            .dispatch(cmd, &args, &mut engine, &mut state, &mut config, &specs)
             .unwrap()
     };
     dispatch("session.reset", json!({}));

@@ -6,8 +6,15 @@
 // Each test crate compiles this module and uses part of it.
 #![allow(dead_code)]
 
+pub use ba_commands::NativeEngine;
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
+
+pub fn shared_engine<R>(f: impl FnOnce(&mut NativeEngine) -> R) -> R {
+    let mut engine = NativeEngine::new().expect("NativeEngine::new");
+    f(&mut engine)
+}
 
 /// `script.run` params that put two keys on `object`'s `data_path[index]`: create the action
 /// when the object has none, add the points, write them in one `foreach_set`, set the
@@ -57,9 +64,8 @@ pub fn stock_blender() -> Option<PathBuf> {
 }
 
 /// Re-run the current test in its own OS process when invoked under plain `cargo test`
-/// (Blender can only be initialised once per process via `BlenderEngine::init*`,
-/// and some tests mutate process env/cwd). Under `cargo nextest` (which already
-/// spawns one process per test), the test runs inline. Only the parent returns false.
+/// (some tests mutate process-wide env/cwd or once-per-process globals). Under `cargo nextest`
+/// (which already spawns one process per test), the test runs inline. Only the parent returns false.
 #[must_use]
 pub fn in_fresh_process() -> bool {
     if std::env::var_os("NEXTEST").is_some() {

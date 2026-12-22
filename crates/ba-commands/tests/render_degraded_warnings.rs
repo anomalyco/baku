@@ -7,19 +7,26 @@ use ba_commands::{
 };
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[test]
 fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping render_degraded_warnings: ba-cycles-worker not configured");
+        return;
+    }
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).unwrap();
+    let mut eng = NativeEngine::init_default(false).unwrap();
     eng.file_reset(32, 24, 1, 24).unwrap();
-    eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
-        .unwrap();
+    {
+        let cam_data = eng.create(ba_core::dom::Kind::Camera, "Camera").unwrap();
+        let cam_obj = eng.create_object("Camera", Some(cam_data)).unwrap();
+        eng.set_vec(cam_obj, "location", &[0.0, 0.0, 6.0]).unwrap();
+    }
     eng.rna_set_any_json("scene.camera", r#""Camera""#).unwrap();
     eng.rna_set_any_json("scene.render.engine", r#""CYCLES""#)
         .unwrap();
@@ -63,7 +70,7 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
             reg.dispatch(
                 "render.sequence",
                 &params,
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut cfg,
                 &specs,
@@ -129,13 +136,13 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
     let path = dir.path().join("still.png");
     let mut params = json!({"frame":12, "samples":1, "path":path, "strict_warnings":true});
     let still = reg
-        .dispatch("render.frame", &params, &eng, &mut state, &mut cfg, &specs)
+        .dispatch("render.frame", &params, &mut eng, &mut state, &mut cfg, &specs)
         .unwrap();
     assert!(still.get("degraded_warnings").is_none());
     render_executor::install(Some(Box::new(Worker(still))));
     params["engine"] = json!("BLENDER_EEVEE");
     let error = reg
-        .dispatch("render.frame", &params, &eng, &mut state, &mut cfg, &specs)
+        .dispatch("render.frame", &params, &mut eng, &mut state, &mut cfg, &specs)
         .unwrap_err();
     render_executor::install(None);
     assert_eq!(error.code, ErrorCode::BlenderError, "{error:?}");
@@ -143,10 +150,6 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
     let details = error.details.unwrap();
     assert_eq!(details["degraded_warnings"][0]["frame"], 12);
     assert!(path.is_file() && details["result"]["path"] == json!(path));
-    assert!(
-        state.mirror.active(),
-        "a warning must not evict the warm replica"
-    );
     let schema = &specs.get("render.frame").unwrap().result_schema;
     let errors = ba_spec::validate_params(&details["result"], schema);
     assert!(errors.is_empty(), "{errors:?}");

@@ -11,7 +11,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use image::RgbImage;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -130,7 +130,7 @@ fn cold_renders_wait_for_eevee_shaders() {
         std::env::set_var("XDG_CACHE_HOME", &cache);
         std::env::set_var("__GL_SHADER_DISK_CACHE_PATH", cache.join("nv"));
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true)");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -142,7 +142,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     let (w, h, b) = (160u32, 90u32, 2u32);
     let mut run = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let script = |run: &mut dyn FnMut(&str, Value) -> Value, code: String| {

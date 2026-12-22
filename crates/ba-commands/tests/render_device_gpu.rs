@@ -9,7 +9,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -68,7 +68,7 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-device-cpu");
@@ -83,10 +83,10 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         ..BaConfig::default()
     };
     // Resolve the compute device type like a daemon at session start (standing ruling / Bug #3).
-    ba_commands::handlers::render::init_cycles_device(&eng, &cfg);
+    ba_commands::handlers::render::init_cycles_device(&mut eng, &cfg);
     let out = dir.join("frame.png").to_string_lossy().into_owned();
     let mut call = |cmd: &str, params: serde_json::Value| {
-        handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+        handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
     };
     macro_rules! ok {
         ($cmd:expr, $params:expr) => {
@@ -100,7 +100,7 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         "script.run",
         json!({"code": "const r = C.scene.render;\nr.engine = 'CYCLES';\nC.scene.cycles.samples = 1;\nr.resolution_x = 64;\nr.resolution_y = 36;\nC.scene.cycles.device = 'GPU'"})
     );
-    let before = eng.cycles_get_device().expect("cycles device");
+    let before = ok!("session.info", json!({}))["gpu"]["cycles_device"].clone();
     let scene_device = ok!(
         "script.run",
         json!({"code": "return C.scene.cycles.device"})
@@ -170,7 +170,7 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
 
     // The override is per call: the session's device and the scene's own are back.
     assert_eq!(
-        eng.cycles_get_device().expect("cycles device"),
+        ok!("session.info", json!({}))["gpu"]["cycles_device"],
         before,
         "the session's Cycles device is restored"
     );

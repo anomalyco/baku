@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 // ------------------------------------------------------------------ Rust source: hint strings
@@ -914,7 +914,7 @@ fn shipped_text_names_paths_and_commands_that_exist() {
     let dir = std::env::temp_dir().join(format!("ba_text_references_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     ba_commands::handlers::config::set_config_path_override(Some(dir.join("config.json")));
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-text-references");
@@ -925,7 +925,7 @@ fn shipped_text_names_paths_and_commands_that_exist() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
 
@@ -991,7 +991,7 @@ fn shipped_text_names_paths_and_commands_that_exist() {
         }
     }
     let hint_count = texts.len();
-    for (module, source) in ba_commands::handlers::script::js_sources() {
+    for (module, source) in ba_commands::native_script_ops::js_sources() {
         for s in js_strings(&source) {
             texts.push(Text {
                 origin: format!("js {module}"),
@@ -1133,7 +1133,7 @@ return true;"#}),
                     .dispatch(
                         "schema.describe",
                         &json!({"id": wants[*want][0].1, "kind": "operator"}),
-                        &eng,
+                        &mut eng,
                         &mut state,
                         &mut cfg,
                         &specs,
@@ -1161,7 +1161,7 @@ return true;"#}),
                     .dispatch(
                         "schema.describe",
                         &json!({"id": id, "kind": "operator"}),
-                        &eng,
+                        &mut eng,
                         &mut state,
                         &mut cfg,
                         &specs,

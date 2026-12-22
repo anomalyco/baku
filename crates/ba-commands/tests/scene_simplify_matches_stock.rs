@@ -7,7 +7,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -77,7 +77,7 @@ fn scene_simplify_renders_like_stock_blender() {
             "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
         )
     });
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-scene-simplify");
@@ -88,7 +88,7 @@ fn scene_simplify_renders_like_stock_blender() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_scene_simplify_{}", std::process::id()));

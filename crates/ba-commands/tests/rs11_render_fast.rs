@@ -12,8 +12,8 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
-use serde_json::{Value, json};
+use crate::support::NativeEngine;
+use serde_json::json;
 
 /// Optional external .blend (`BA_TEST_SCENE`) for checks on a larger scene of your own.
 fn test_scene() -> Option<std::path::PathBuf> {
@@ -27,7 +27,7 @@ fn rs11_gpu_render_suite() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(GPU) failed");
     // The factory startup scene (cube, light, camera), or BA_TEST_SCENE when set.
     if let Some(scene) = test_scene() {
         let objects = eng.file_open(&scene).expect("open BA_TEST_SCENE");
@@ -42,14 +42,16 @@ fn rs11_gpu_render_suite() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("rs11-gpu-suite");
     let mut cfg = BaConfig::default();
-    let mut ok = |cmd: &str, params: Value| -> Value {
-        handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
-            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
-    };
+    macro_rules! ok {
+        ($cmd:expr, $params:expr $(,)?) => {
+            handlers
+                .dispatch($cmd, &$params, &mut eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|e| panic!("{} {} failed: {e:?}", $cmd, $params))
+        };
+    }
 
     // One warm EEVEE scene: all three preview modes on the 320x180 frame.
-    let workbench = ok(
+    let workbench = ok!(
         "render.frame",
         json!({
             "preset": "workbench", "frame": 15, "width": 320, "height": 180,
@@ -67,7 +69,7 @@ fn rs11_gpu_render_suite() {
         std::fs::read(workbench["path"].as_str().unwrap()).unwrap()
     );
 
-    let eevee_fast = ok(
+    let eevee_fast = ok!(
         "render.frame",
         json!({
             "preset": "eevee_fast", "frame": 15, "width": 320, "height": 180,
@@ -79,7 +81,7 @@ fn rs11_gpu_render_suite() {
         "EEVEE fast preview is blank"
     );
 
-    let eevee_full = ok(
+    let eevee_full = ok!(
         "render.frame",
         json!({
             "preset": "eevee_full", "frame": 15, "width": 320, "height": 180,
@@ -101,7 +103,7 @@ fn rs11_gpu_render_suite() {
     );
 
     // render.frame: tiny PNG (160x90) plus a JPEG variant.
-    let frame = ok(
+    let frame = ok!(
         "render.frame",
         json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,
@@ -112,7 +114,7 @@ fn rs11_gpu_render_suite() {
     assert_eq!(frame["stats"]["is_blank"], false);
     assert_eq!(frame["width"], 160);
 
-    let jpeg = ok(
+    let jpeg = ok!(
         "render.frame",
         json!({
             "frame": 15, "width": 160, "height": 90, "samples": 2,
@@ -126,7 +128,7 @@ fn rs11_gpu_render_suite() {
     assert_eq!(jpeg["preview"]["mime"], "image/jpeg");
 
     // Contact sheet: six uniform stepped frames -> ONE ba_render_anim call.
-    let sheet = ok(
+    let sheet = ok!(
         "render.contact_sheet",
         json!({
             "count": 6, "frame_start": 1, "frame_end": 11, "detail": true,
@@ -144,7 +146,7 @@ fn rs11_gpu_render_suite() {
     assert_eq!(sheet["stats"]["is_blank"], false);
 
     // Non-uniform key frames still use one anim call when the gcd stays tight.
-    let gcd_sheet = ok(
+    let gcd_sheet = ok!(
         "render.contact_sheet",
         json!({
             "frames": [1, 2, 4], "detail": true,
@@ -158,7 +160,7 @@ fn rs11_gpu_render_suite() {
     // Sequence: four stepped frames in one chunk -> ONE ba_render_anim call.
     eng.rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
         .expect("scene engine");
-    let seq = ok(
+    let seq = ok!(
         "render.sequence",
         json!({
             "frame_start": 1, "frame_end": 7, "frame_step": 2,
@@ -171,7 +173,7 @@ fn rs11_gpu_render_suite() {
     assert_eq!(seq["chunks"][0]["frame_start"], 1);
     assert_eq!(seq["chunks"][0]["frame_end"], 7);
 
-    let seq_mp4 = ok(
+    let seq_mp4 = ok!(
         "render.sequence",
         json!({
             "frame_start": 1, "frame_end": 5, "frame_step": 2,
@@ -195,7 +197,7 @@ fn rs11_gpu_render_suite() {
 
     // Cycles on the session's compute device (resolved at start) proves GPU rendering
     // end-to-end; scene.cycles.device is what selects it.
-    let cycles_frame = ok(
+    let cycles_frame = ok!(
         "render.frame",
         json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,

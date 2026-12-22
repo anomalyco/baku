@@ -6,7 +6,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 #[test]
@@ -14,7 +14,7 @@ fn script_result_is_inline_or_in_a_file() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-script-result");
@@ -29,7 +29,7 @@ fn script_result_is_inline_or_in_a_file() {
             .dispatch(
                 "script.run",
                 &json!({"code": code}),
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut cfg,
                 &specs,

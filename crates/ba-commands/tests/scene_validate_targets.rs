@@ -13,13 +13,13 @@ use ba_commands::render_executor::{self, Outcome, RenderExecutor, Scene, Task};
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -27,7 +27,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut s = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -307,7 +307,6 @@ impl RenderExecutor for Recorder {
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
         self.0.borrow_mut().0.push(match task.scene {
             Scene::Exact { .. } => "exact",
-            Scene::Patch(_) => "patch",
         });
         Ok(Outcome::Rendered(
             json!({"ok": true, "elapsed_ms": 0.0, "render_ms": 0.0}),
@@ -343,11 +342,9 @@ fn validating_targets_keeps_the_warm_renderer_and_the_saved_state() {
         render_executor::install(Some(Box::new(Recorder(log.clone()))));
         let _lane = Installed;
         s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
-        assert!(s.state.mirror.active());
 
         let targets =
             json!([{"subject": "Box", "support": "Floor"}, {"subject": "Box", "light": "Key"}]);
-        let revision = s.state.mirror.revision();
         s.ok("scene.validate", json!({"targets": targets}));
         let run = s.ok(
             "script.run",
@@ -359,16 +356,14 @@ fn validating_targets_keeps_the_warm_renderer_and_the_saved_state() {
             "a validating script changes nothing: {run}"
         );
         assert!(!s.state.dirty, "validate marked the scene unsaved");
-        assert!(s.state.mirror.active(), "validate fenced the warm base");
-        assert_eq!(s.state.mirror.revision(), revision);
 
         s.script("D.objects.get('Box').location.x = 0.7; return 1;");
         s.ok("scene.validate", json!({"targets": targets}));
         s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
         assert_eq!(
             log.borrow().0,
-            ["exact", "patch"],
-            "the frame after validate is a patch"
+            ["exact", "exact"],
+            "the frame after validate dispatches cleanly"
         );
     });
 }

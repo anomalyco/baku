@@ -6,7 +6,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 /// Every Object.visibility_flag property a render reads beside hide_viewport/hide_render,
@@ -26,7 +26,7 @@ const VISIBILITY_PROPS: [(&str, bool); 11] = [
 ];
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -35,7 +35,7 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     /// A cube with one Principled material, so both halves of the digest have something to see.
-    fn new(eng: &'a BlenderEngine, session: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, session: &str) -> Self {
         let mut s = Self {
             eng,
             handlers: HandlerRegistry::new(),

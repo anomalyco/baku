@@ -1,10 +1,9 @@
 //! `cargo run -p ba-commands --features script --example mesh_eval`.
 //! Fixture generation is not timed. The timed script.run evaluates 100 actual frames:
 //! scene.frame_set + evaluated_depsgraph_get + Object.evaluated_get + to_mesh + to_mesh_clear.
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -130,14 +129,14 @@ return {frames: 100, vertices_first_and_last: vertices, polygons_first_and_last:
 "#;
 
 fn main() {
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("eval-cpu");
     let mut config = BaConfig::default();
     let mut call = |cmd: &str, p: Value| {
         handlers
-            .dispatch(cmd, &p, &engine, &mut state, &mut config, &specs)
+            .dispatch(cmd, &p, &mut engine, &mut state, &mut config, &specs)
             .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
     };
 

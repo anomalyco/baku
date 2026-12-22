@@ -23,7 +23,7 @@ use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::{CommandSpec, SpecRegistry};
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -84,7 +84,7 @@ fn truncate(result: &Value) -> String {
     }
 }
 
-fn reset_scene(engine: &BlenderEngine) {
+fn reset_scene(engine: &mut NativeEngine) {
     engine.file_reset(320, 180, 1, 24).expect("file_reset");
 }
 
@@ -130,7 +130,7 @@ return "built";
 "#;
 
 fn build_fixture(
-    engine: &BlenderEngine,
+    engine: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     handlers: &HandlerRegistry,
@@ -164,7 +164,7 @@ fn schema_errors(spec: &CommandSpec, result: &Value) -> Vec<String> {
 fn run_example(
     spec: &CommandSpec,
     params: &Value,
-    engine: &BlenderEngine,
+    engine: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     handlers: &HandlerRegistry,
@@ -196,7 +196,7 @@ fn every_safe_command_result_matches_its_result_schema() {
     let handlers = HandlerRegistry::new();
 
     // Blender can only be initialised once per process, GPU-free here.
-    let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
+    let mut engine = NativeEngine::init_default(false).expect("ba_init(gpu=false)");
     let mut state = SessionState::new("spec-results");
     let mut cfg = BaConfig::default();
     assert_ne!(
@@ -227,12 +227,12 @@ fn every_safe_command_result_matches_its_result_schema() {
         // result, retry on the demo fixture (many examples name guide objects).
         for attempt in 0..2 {
             if attempt == 0 {
-                reset_scene(&engine);
+                reset_scene(&mut engine);
             } else {
                 if command_results > 0 {
                     break;
                 }
-                build_fixture(&engine, &mut state, &mut cfg, &handlers, &specs);
+                build_fixture(&mut engine, &mut state, &mut cfg, &handlers, &specs);
             }
             for (index, example) in spec.examples.iter().enumerate() {
                 if !example_is_safe(&spec.name, &example.params) {
@@ -242,7 +242,7 @@ fn every_safe_command_result_matches_its_result_schema() {
                 match run_example(
                     spec,
                     &example.params,
-                    &engine,
+                    &mut engine,
                     &mut state,
                     &mut cfg,
                     &handlers,
@@ -283,7 +283,7 @@ fn every_safe_command_result_matches_its_result_schema() {
     ] {
         let spec = specs.get(cmd).expect("session spec");
         let result = handlers
-            .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut engine, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
         let errs = schema_errors(spec, &result);
         assert!(
@@ -299,7 +299,7 @@ fn every_safe_command_result_matches_its_result_schema() {
     // Documented examples cover only some scene.inspect variants: the overview and the row
     // selections with their filters must all match on a scene with the detail each row shape
     // reports (parent, custom props, material use).
-    reset_scene(&engine);
+    reset_scene(&mut engine);
     handlers
         .dispatch(
             "script.run",
@@ -318,7 +318,7 @@ C.scene.camera = cam;
 body["label"] = "hero";
 return "built";
 "#}),
-            &engine,
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,
@@ -337,7 +337,7 @@ return "built";
             .dispatch(
                 "scene.inspect",
                 &extra,
-                &engine,
+                &mut engine,
                 &mut state,
                 &mut cfg,
                 &specs,
@@ -371,7 +371,7 @@ return 1;
 "#,
                 "params": {"path": glb},
             }),
-            &engine,
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,
@@ -391,19 +391,19 @@ return 1;
     ] {
         let spec = specs.get(cmd).unwrap();
         let result = run_example(
-            spec, &params, &engine, &mut state, &mut cfg, &handlers, &specs,
+            spec, &params, &mut engine, &mut state, &mut cfg, &handlers, &specs,
         )
         .unwrap();
         let errors = schema_errors(spec, &result);
         assert!(errors.is_empty(), "{cmd}: {errors:?}");
     }
-    reset_scene(&engine);
+    reset_scene(&mut engine);
     let spec = specs.get("asset.import").expect("asset.import spec");
     let imported = handlers
         .dispatch(
             "asset.import",
             &json!({"path": glb}),
-            &engine,
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,

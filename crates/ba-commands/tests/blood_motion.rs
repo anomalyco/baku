@@ -1,7 +1,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 #[test]
@@ -9,7 +9,7 @@ fn solved_camera_and_cycles_passes() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).unwrap();
+    let mut eng = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-bm");
@@ -24,7 +24,7 @@ fn solved_camera_and_cycles_passes() {
             .dispatch(
                 "script.run",
                 &json!({"root":dir.path(),"code":code,"params":params,"timeout_ms":60000}),
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut cfg,
                 &specs,

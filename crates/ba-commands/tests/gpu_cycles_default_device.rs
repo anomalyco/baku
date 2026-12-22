@@ -14,7 +14,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -41,8 +41,10 @@ sc.render.simplify_subdivision_render = 0;
 return true;
 "#;
 
-fn device(eng: &BlenderEngine) -> Value {
-    serde_json::from_str(&eng.cycles_get_device().expect("cycles_get_device")).unwrap()
+fn device(ok: &mut dyn FnMut(&str, Value) -> Value) -> Value {
+    let mut d = ba_commands::handlers::render::enabled_cycles_devices().unwrap();
+    d["scene_device"] = ok("script.run", json!({"code": "return C.scene.cycles.device;"}))["result"].clone();
+    d
 }
 
 fn rgb(path: &Path) -> Vec<u8> {
@@ -55,7 +57,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-cycles-default-device");
@@ -65,24 +67,24 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         ..BaConfig::default()
     };
     // This process resolves the compute device type like a daemon at session start.
-    ba_commands::handlers::render::init_cycles_device(&eng, &cfg);
+    ba_commands::handlers::render::init_cycles_device(&mut eng, &cfg);
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_cycles_default_device_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let chosen = device(&eng)["compute_device_type"]
+    let chosen = device(&mut ok)["compute_device_type"]
         .as_str()
         .unwrap_or_default()
         .to_string();
     assert!(
         !matches!(chosen.as_str(), "" | "NONE"),
         "AUTO should pick this machine's GPU backend: {:?}",
-        device(&eng)
+        device(&mut ok)
     );
 
     // bpy's own view tells the truth: the add-on's device list holds this machine's devices of
@@ -109,7 +111,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let blend = dir.join("cycles.blend");
     ok("session.save", json!({"path": blend}));
     ok("session.open", json!({"path": blend}));
-    let opened = device(&eng);
+    let opened = device(&mut ok);
     assert_eq!(opened["compute_device_type"], chosen.as_str(), "{opened}");
     assert_eq!(opened["scene_device"], "GPU", "{opened}");
     let on_gpu = ok("render.frame", json!({"path": dir.join("f1.png")}));
@@ -124,7 +126,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let on_cpu = ok("render.frame", json!({"path": dir.join("f2.png")}));
     assert_eq!(on_cpu["device"], "CPU", "{on_cpu}");
     assert!(on_cpu.get("gpu_slot").is_none(), "{on_cpu}");
-    assert_eq!(device(&eng)["compute_device_type"], chosen.as_str());
+    assert_eq!(device(&mut ok)["compute_device_type"], chosen.as_str());
     ok(
         "script.run",
         json!({"code": "C.scene.cycles.device = 'GPU'; return true;"}),
@@ -157,7 +159,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         json!({"path": dir.join("f4.png"), "device": "GPU"}),
     );
     assert_eq!(rechecked["device"], chosen.as_str(), "{rechecked}");
-    assert_eq!(device(&eng)["compute_device_type"], chosen.as_str());
+    assert_eq!(device(&mut ok)["compute_device_type"], chosen.as_str());
 
     // Preview modes override the scene's Simplify (on, max subdivision 0) per call:
     // eevee_full renders as if Simplify were off, eevee_fast at subdivision 0.

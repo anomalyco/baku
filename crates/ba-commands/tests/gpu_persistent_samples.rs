@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -74,7 +74,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-cycles-persistent-samples-gpu");
@@ -85,7 +85,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_gpu_persist_samples_{}", std::process::id()));

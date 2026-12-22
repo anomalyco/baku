@@ -5,13 +5,13 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::{SpecRegistry, validate_params};
 use base64::Engine as _;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 
 struct Session<'a> {
-    engine: &'a BlenderEngine,
+    engine: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -20,7 +20,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(engine: &'a BlenderEngine) -> Self {
+    fn new(engine: &'a mut NativeEngine) -> Self {
         let state = SessionState::new("teartest-script-post-files");
         let dir = state.scratch_dir.join("work");
         fs::create_dir(&dir).unwrap();

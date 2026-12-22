@@ -8,7 +8,7 @@
 use ba_commands::{HandlerRegistry, SessionState, handlers::jobs};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};

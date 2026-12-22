@@ -6,11 +6,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 struct Harness {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -22,7 +22,7 @@ impl Harness {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -71,7 +71,7 @@ fn compact_results_detail_and_more() {
         return;
     }
     let mut h = Harness {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-compact-results"),

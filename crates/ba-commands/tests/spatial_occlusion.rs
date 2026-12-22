@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 fn close(a: &Value, b: f64, tol: f64, what: &str) {
@@ -16,7 +16,7 @@ fn close(a: &Value, b: f64, tol: f64, what: &str) {
 }
 
 struct T {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -29,7 +29,7 @@ impl T {
             .dispatch(
                 cmd,
                 &params,
-                &self.eng,
+                &mut self.eng,
                 &mut self.state,
                 &mut self.cfg,
                 &self.specs,
@@ -124,7 +124,7 @@ fn occlusion_fractions_and_occluders() {
         return;
     }
     let mut t = T {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-r2-occlusion"),

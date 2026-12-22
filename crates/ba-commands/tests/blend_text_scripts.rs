@@ -1,16 +1,16 @@
 //! .blend text blocks: a file's Psychoscript in Text datablocks (bpy.data.texts) runs through
 //! the confined VM, by name (script.run {text}) or on open (session.open {run_scripts: true});
-//! Python blocks never do. GPU-free, on the shared engine (blender_sys::shared_engine).
+//! Python blocks never do. GPU-free, on the shared engine (crate::support::shared_engine).
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -18,7 +18,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),

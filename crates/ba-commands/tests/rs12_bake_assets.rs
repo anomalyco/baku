@@ -5,16 +5,16 @@
 //! The engine is initialized without the GPU and this test never renders, so
 //! it is safe to run while the RTX 5090 is busy with model training.
 
-use ba_commands::handlers::{asset, bake, script};
+use ba_commands::handlers::script;
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
 fn call(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -45,7 +45,7 @@ fn assert_result_schema(specs: &SpecRegistry, cmd: &str, result: &Value) {
 /// rigid-body and geometry-node setup this test needs has no command of its own, so it is
 /// written through the bpy binding.
 fn js(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -67,7 +67,7 @@ fn js(
 
 /// Run a scene-setup program for its effects.
 fn js_ok(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -93,12 +93,12 @@ fn node_names(gltf: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn reset(eng: &BlenderEngine) {
+fn reset(eng: &mut NativeEngine) {
     eng.file_reset(320, 180, 4, 24).unwrap();
 }
 
 fn add_cube(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -131,7 +131,7 @@ ob.location = [{x}, 0, 0];
 }
 
 fn add_grid(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -181,7 +181,7 @@ fn bake_and_assets_in_process() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let mut cfg = BaConfig::default();
     let mut state = SessionState::new("test-rs12");
@@ -198,13 +198,13 @@ fn bake_and_assets_in_process() {
     let out_str = |name: &str| out(name).to_string_lossy().into_owned();
 
     // ---------------------------------------------------------------- exports
-    reset(&eng);
+    reset(&mut eng);
     assert_eq!(
-        add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0),
+        add_cube(&mut eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0),
         "CubeA"
     );
     assert_eq!(
-        add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0),
+        add_cube(&mut eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0),
         "CubeB"
     );
 
@@ -221,12 +221,12 @@ fn bake_and_assets_in_process() {
     ] {
         let path = out(file);
         let exported = call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            asset::handle_export,
+            HandlerRegistry::shared().handler("asset.export").unwrap(),
             json!({"path": path}),
         )
         .unwrap_or_else(|e| panic!("{file} export: {e:?}"));
@@ -244,12 +244,12 @@ fn bake_and_assets_in_process() {
     // A .blend is session.save's job, so it is not an export format any more.
     let blend_format = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            asset::handle_export,
+            HandlerRegistry::shared().handler("asset.export").unwrap(),
             json!({"path": out("asset.blend")}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -264,12 +264,12 @@ fn bake_and_assets_in_process() {
     std::fs::write(&junk, b"not a model").unwrap();
     let unsupported = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            asset::handle_export,
+            HandlerRegistry::shared().handler("asset.export").unwrap(),
             json!({"path": out_str("junk.xyz")}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -281,12 +281,12 @@ fn bake_and_assets_in_process() {
 
     let no_ext = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            asset::handle_export,
+            HandlerRegistry::shared().handler("asset.export").unwrap(),
             json!({"path": out_str("model")}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -301,12 +301,12 @@ fn bake_and_assets_in_process() {
 
     let bad_filter = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            asset::handle_export,
+            HandlerRegistry::shared().handler("asset.export").unwrap(),
             json!({"path": out("x.obj"), "objects": ["DoesNotExist"]}),
         ),
         ba_protocol::ErrorCode::NotFound,
@@ -316,11 +316,11 @@ fn bake_and_assets_in_process() {
     // ------------------------------------------------- export option mapping
     // objects / selected_only / export_animations / frame_start..frame_end reach each
     // exporter as its own options; the selection and scene range are left as they were.
-    reset(&eng);
-    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0);
-    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0);
+    reset(&mut eng);
+    add_cube(&mut eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0);
+    add_cube(&mut eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0);
     js_ok(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
@@ -337,12 +337,12 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
     macro_rules! export {
         ($params:expr) => {
             call(
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut cfg,
                 &specs,
                 &names,
-                asset::handle_export,
+                HandlerRegistry::shared().handler("asset.export").unwrap(),
                 $params,
             )
         };
@@ -358,7 +358,7 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
     assert!(gltf.get("animations").is_none(), "{gltf}");
     assert_eq!(
         js(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
@@ -369,9 +369,9 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
         "selection restored"
     );
 
-    let scene_range = |state: &mut SessionState, cfg: &mut BaConfig| -> Value {
+    let scene_range = |eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig| -> Value {
         js(
-            &eng,
+            eng,
             state,
             cfg,
             &specs,
@@ -379,7 +379,7 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
             "return [C.scene.frame_start, C.scene.frame_end]",
         )
     };
-    let range_before = scene_range(&mut state, &mut cfg);
+    let range_before = scene_range(&mut eng, &mut state, &mut cfg);
     let animated = out("animated.glb");
     export!(json!({"path": animated, "objects": ["CubeA"], "frame_start": 1, "frame_end": 5}))
         .expect("animated export");
@@ -390,7 +390,7 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
         "a frame range exports animation"
     );
     assert_eq!(
-        scene_range(&mut state, &mut cfg),
+        scene_range(&mut eng, &mut state, &mut cfg),
         range_before,
         "scene range restored"
     );
@@ -432,11 +432,11 @@ for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
 
     // ----------------------------------------------------------------- bakes
     // Cloth point cache, restricted to one object, tiny frame range.
-    reset(&eng);
-    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "ClothA", -1.0);
-    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "ClothB", 1.0);
+    reset(&mut eng);
+    add_grid(&mut eng, &mut state, &mut cfg, &specs, &names, "ClothA", -1.0);
+    add_grid(&mut eng, &mut state, &mut cfg, &specs, &names, "ClothB", 1.0);
     js_ok(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
@@ -447,12 +447,12 @@ for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Clot
     );
 
     let baked = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_physics,
+        HandlerRegistry::shared().handler("bake.physics").unwrap(),
         json!({"kind": "CLOTH", "objects": ["ClothA"], "frame_start": 1, "frame_end": 3}),
     )
     .expect("cloth bake");
@@ -467,12 +467,12 @@ for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Clot
     );
 
     let cleared = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_clear,
+        HandlerRegistry::shared().handler("bake.clear").unwrap(),
         json!({"type": "cloth", "objects": ["ClothA"]}),
     )
     .expect("cloth clear");
@@ -481,33 +481,33 @@ for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Clot
     assert_eq!(cleared["errors"].as_array().unwrap().len(), 0);
 
     let baked = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_physics,
+        HandlerRegistry::shared().handler("bake.physics").unwrap(),
         json!({"kind": "CLOTH", "frame_start": 1, "frame_end": 2}),
     )
     .expect("cloth bake all");
     assert_eq!(baked["count"], 2, "cloth bake all: {}", baked);
     let cleared = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_clear,
+        HandlerRegistry::shared().handler("bake.clear").unwrap(),
         json!({}),
     )
     .expect("clear all");
     assert_eq!(cleared["cleared_count"], 2, "clear all: {}", cleared);
 
     // Rigid body world point cache.
-    reset(&eng);
-    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "RBCube", 0.0);
+    reset(&mut eng);
+    add_cube(&mut eng, &mut state, &mut cfg, &specs, &names, "RBCube", 0.0);
     js_ok(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
@@ -521,12 +521,12 @@ bpy.ops.rigidbody.object_add();
 "#,
     );
     let baked = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_physics,
+        HandlerRegistry::shared().handler("bake.physics").unwrap(),
         json!({"kind": "RIGIDBODY", "frame_start": 1, "frame_end": 2}),
     )
     .expect("rigidbody bake");
@@ -534,10 +534,10 @@ bpy.ops.rigidbody.object_add();
     assert_eq!(baked["baked"][0]["kind"], "RIGIDBODY");
 
     // Geometry Nodes simulation cache.
-    reset(&eng);
-    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "GNPlane", 0.0);
+    reset(&mut eng);
+    add_grid(&mut eng, &mut state, &mut cfg, &specs, &names, "GNPlane", 0.0);
     js_ok(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
@@ -559,12 +559,12 @@ mod.node_group = ng;
 "#,
     );
     let baked = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_physics,
+        HandlerRegistry::shared().handler("bake.physics").unwrap(),
         json!({"kind": "GEONODES", "frame_start": 1, "frame_end": 3}),
     )
     .expect("geonodes bake");
@@ -579,12 +579,12 @@ mod.node_group = ng;
     assert_eq!(baked["count"], 1, "geonodes bake: {}", baked);
 
     let cleared = call(
-        &eng,
+        &mut eng,
         &mut state,
         &mut cfg,
         &specs,
         &names,
-        bake::handle_clear,
+        HandlerRegistry::shared().handler("bake.clear").unwrap(),
         json!({"type": "geometry_nodes"}),
     )
     .expect("geonodes clear");
@@ -593,12 +593,12 @@ mod.node_group = ng;
     // Bake validation errors.
     let bad_type = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            bake::handle_physics,
+            HandlerRegistry::shared().handler("bake.physics").unwrap(),
             json!({"type": "teleport"}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -607,12 +607,12 @@ mod.node_group = ng;
 
     let bad_range = expect_err(
         call(
-            &eng,
+            &mut eng,
             &mut state,
             &mut cfg,
             &specs,
             &names,
-            bake::handle_physics,
+            HandlerRegistry::shared().handler("bake.physics").unwrap(),
             json!({"type": "cloth", "frame_start": 8, "frame_end": 2}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -620,5 +620,5 @@ mod.node_group = ng;
     assert!(bad_range.fix_hint.is_some());
 
     let _ = std::fs::remove_dir_all(Path::new(&root));
-    reset(&eng);
+    reset(&mut eng);
 }

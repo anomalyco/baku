@@ -13,7 +13,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +24,7 @@ const CHECK_FRAMES: [i64; 5] = [1, 6, 12, 18, 24];
 const BOXES: [&str; 6] = ["Box0", "Box1", "Box2", "Box3", "Box4", "Box5"];
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -32,7 +32,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -236,8 +236,8 @@ fn max_rotation_difference(a: &[Vec<[f64; 3]>], b: &[Vec<[f64; 3]>]) -> f64 {
 fn run_bake_phase(dir: &Path) {
     let blend = dir.join("rigid_gpu_baked.blend");
     let expected_path = dir.join("rigid_gpu_expected.json");
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true) failed");
-    let mut s = Session::new(&eng);
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true) failed");
+    let mut s = Session::new(&mut eng);
     build_scene(&mut s);
 
     let bake_params = json!({
@@ -344,8 +344,8 @@ fn run_reopen_phase(dir: &Path) {
     let expected: Value =
         serde_json::from_slice(&std::fs::read(dir.join("rigid_gpu_expected.json")).unwrap())
             .unwrap();
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true) failed");
-    let mut s = Session::new(&eng);
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true) failed");
+    let mut s = Session::new(&mut eng);
     let open = s.ok("session.open", json!({"path": blend.to_string_lossy()}));
     s.assert_schema("session.open", &open);
 
@@ -387,8 +387,8 @@ fn run_reopen_phase(dir: &Path) {
 }
 
 fn fallback_phase() {
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
-    let mut s = Session::new(&eng);
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu=true)");
+    let mut s = Session::new(&mut eng);
     build_scene(&mut s);
     assert_eq!(
         s.ok("rigid.presets", json!({}))["presets"],

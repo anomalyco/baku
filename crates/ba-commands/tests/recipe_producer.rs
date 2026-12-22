@@ -14,13 +14,13 @@ use ba_commands::render_executor::{self, Outcome, RenderExecutor, Task};
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -28,7 +28,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine) -> Self {
+    fn new(eng: &'a mut NativeEngine) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -224,8 +224,8 @@ fn a_renderer_that_cannot_identify_itself_refuses_the_recipe() {
 #[test]
 fn cycles_devices_read_the_add_on_preferences() {
     shared_engine(|eng| {
-        eng.cycles_set_device("CPU")
-            .expect("resolve the CPU device");
+        let mut s = Session::new(eng);
+        s.ok("config.set", json!({"cycles_device": "CPU", "persist": false}));
         let devices = ba_commands::handlers::render::enabled_cycles_devices().unwrap();
         assert_eq!(
             devices,

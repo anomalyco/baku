@@ -8,7 +8,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::{SpecRegistry, validate_params};
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use psychoscript::HostValue;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -29,19 +29,20 @@ fn script_call_overhead() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-script-call-overhead");
     let mut cfg = BaConfig::default();
-    let ok = |cmd: &str, params: &Value, state: &mut SessionState, cfg: &mut BaConfig| {
+    let ok = |eng: &mut NativeEngine, cmd: &str, params: &Value, state: &mut SessionState, cfg: &mut BaConfig| {
         handlers
-            .dispatch(cmd, params, &eng, state, cfg, &specs)
+            .dispatch(cmd, params, eng, state, cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
-    ok("session.reset", &json!({}), &mut state, &mut cfg);
+    ok(&mut eng, "session.reset", &json!({}), &mut state, &mut cfg);
     // A scene to read: one mesh object and the material it uses.
     ok(
+        &mut eng,
         "script.run",
         &json!({"code": "const me = D.meshes.new('AMe');\nme.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                [2, 6, 7, 3], [3, 7, 4, 0]]);\nconst ob = D.objects.new('A', me);\nC.scene.collection.objects.link(ob);\nme.materials.append(D.materials.new('M0'));"}),
         &mut state,
@@ -66,9 +67,9 @@ fn script_call_overhead() {
         let validate = per_call_us(&mut || {
             let _ = validate_params(params, schema);
         });
-        let result = ok(cmd, params, &mut state, &mut cfg);
+        let result = ok(&mut eng, cmd, params, &mut state, &mut cfg);
         let dispatch = per_call_us(&mut || {
-            ok(cmd, params, &mut state, &mut cfg);
+            ok(&mut eng, cmd, params, &mut state, &mut cfg);
         });
         let host_params = HostValue::from_json(params);
         let convert = per_call_us(&mut || {
@@ -76,12 +77,12 @@ fn script_call_overhead() {
             let _ = HostValue::from_json(&result);
         });
         let (ns, name) = cmd.split_once('.').expect("category.command");
-        let run = |code: String, state: &mut SessionState, cfg: &mut BaConfig| {
+        let mut run = |code: String, state: &mut SessionState, cfg: &mut BaConfig| {
             let out = handlers
                 .dispatch(
                     "script.run",
                     &json!({"code": code, "params": {"p": params, "n": N}}),
-                    &eng,
+                    &mut eng,
                     state,
                     cfg,
                     &specs,

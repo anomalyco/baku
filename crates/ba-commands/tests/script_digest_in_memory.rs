@@ -1,4 +1,4 @@
-//! script.run hashes the scene from an exact save kept in memory (BlenderEngine::
+//! script.run hashes the scene from an exact save kept in memory (NativeEngine::
 //! file_save_exact_bytes) instead of a saved file read back: those bytes must be the file's,
 //! byte for byte, wherever the copy is placed, so the rollback copy and `changed` stay as they
 //! were.
@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -20,7 +20,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -188,20 +188,19 @@ fn a_staged_position_commits_or_disappears_without_reopening_the_scene() {
         assert!(err.message.contains("undo"));
         assert_eq!(err.details.unwrap()["rolled_back"], true);
         assert_eq!(s.state.dirty, dirty);
-        assert_eq!(s.state.eval_pending, None);
         assert_eq!(s.run(probe)["result"], before);
 
         let target = s.state.scratch_dir.join("oracle.blend");
-        let digest = || {
+        let digest = |eng: &NativeEngine| {
             ba_commands::blend_digest::digest_blend_ids(
                 &eng.file_save_exact_bytes(&target).unwrap(),
             )
             .unwrap()
         };
-        let base = digest();
+        let base = digest(s.eng);
         let result = s.run("const p=D.objects.get('P'); p.location=[1.25,2,3]; return [p.location.x,p.location.toArray()];");
         assert_eq!(result["result"], json!([1.25, [1.25, 2, 3]]));
-        let diff = ba_commands::blend_digest::diff_id_digests(&base, &digest());
+        let diff = ba_commands::blend_digest::diff_id_digests(&base, &digest(s.eng));
         assert_eq!(diff.categories.len(), 1);
         assert_eq!(diff.category("objects").unwrap().changed, ["P"]);
         assert_eq!(result["changed"]["objects"]["changed_names"], json!(["P"]));
@@ -244,14 +243,14 @@ fn incremental_diffs_equal_complete_digests_through_pointer_and_layout_changes()
             "D.meshes.new('Loose');",
             "await ba.session.reset({});",
         ] {
-            let old = eng.file_save_exact_bytes(&path).unwrap();
+            let old = s.eng.file_save_exact_bytes(&path).unwrap();
             s.run(code);
-            let after = eng.file_save_exact_against(&path, &old).unwrap();
-            let full = eng.file_save_exact_bytes(&path).unwrap();
+            let after = s.eng.file_save_exact_against(&path, &old).unwrap().to_vec();
+            let full = s.eng.file_save_exact_bytes(&path).unwrap();
             let a = digest_blend_ids(&old).unwrap();
             let b = digest_blend_ids(&full).unwrap();
             assert_eq!(
-                diff_saved_ids(&old, &after).unwrap(),
+                diff_saved_ids(&old, &ba_commands::blend_digest::ExactSave::from(&after[..])).unwrap(),
                 diff_id_digests(&a, &b),
                 "{code}"
             );

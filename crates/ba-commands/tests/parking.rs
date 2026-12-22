@@ -12,12 +12,12 @@ use ba_commands::blend_digest::digest_blend_ids;
 use ba_commands::{HandlerRegistry, SessionState, checkpoint};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -25,7 +25,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -140,7 +140,7 @@ fn shot_restore_keeps_readers_and_recovers_parked_work_without_stealing() {
         let meta = s.save(&dir).unwrap();
         drop(s);
         let writer = one.checkout("other", None, false).unwrap();
-        let resume = || {
+        let resume = |eng: &mut NativeEngine| {
             let mut restored = Session::new(eng, "teartest-shot");
             restored.restore(&dir, &meta).unwrap();
             assert_eq!(restored.info()["read_only"], true);
@@ -151,16 +151,16 @@ fn shot_restore_keeps_readers_and_recovers_parked_work_without_stealing() {
                     .is_err()
             );
         };
-        resume();
+        resume(eng);
         drop(writer);
         let mut b = Session::new(eng, "teartest-new-author");
         b.ok("session.open", json!({"path":first}));
         b.run("C.scene.frame_end=88");
         b.ok("session.save", json!({"path":first}));
         drop(b);
-        resume();
+        resume(eng);
         std::fs::remove_file(&first).unwrap();
-        resume();
+        resume(eng);
     });
 }
 

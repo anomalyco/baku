@@ -28,7 +28,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -456,7 +456,7 @@ fn assert_same(path: &str, ba: &Value, stock: &Value) {
 }
 
 /// The engine's dump for a case: a fresh session, then the case's script.
-fn ours(eng: &BlenderEngine, state: &mut SessionState, cfg: &mut BaConfig, js: &str) -> Value {
+fn ours(eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig, js: &str) -> Value {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     handlers
@@ -531,7 +531,7 @@ fn theirs(stock: &Path, dir: &Path, name: &str, py: &str) -> Value {
 /// Run one case against both, compare the dumps, return ours for the case's own assertions.
 #[allow(clippy::too_many_arguments)]
 fn parity(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     dir: &Path,
@@ -974,7 +974,7 @@ POLLS = polls();
 
 /// A run that returns its own value: a fresh session, the preamble, then the program.
 fn run_program(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     js: &str,
@@ -2192,12 +2192,12 @@ def setup():
             cycles_device: "CPU".into(),
             ..BaConfig::default()
         };
-        let reset = |state: &mut SessionState, cfg: &mut BaConfig| {
+        let reset = |eng: &mut NativeEngine, state: &mut SessionState, cfg: &mut BaConfig| {
             handlers
                 .dispatch("session.reset", &json!({}), eng, state, cfg, &specs)
                 .expect("session.reset");
         };
-        let run = |code: String, state: &mut SessionState, cfg: &mut BaConfig| -> Value {
+        let run = |eng: &mut NativeEngine, code: String, state: &mut SessionState, cfg: &mut BaConfig| -> Value {
             handlers
                 .dispatch(
                     "script.run",
@@ -2301,10 +2301,11 @@ def setup():
         let mut stock_wall = Vec::new();
         for round in 0..ROUNDS {
             let mut baku = || -> f64 {
-                reset(&mut state, &mut cfg);
+                reset(eng, &mut state, &mut cfg);
                 // The program times only its own cycle loop: the same boundary as stock's
                 // in-process perf_counter above, with no VM preparation in the number.
                 run(
+                    eng,
                     format!(
                         "{CYCLE_JS}\nconst started = Date.now();\nfor (let i = 0; i < {REPEATS}; i++) {{ cycle(); }}\nreturn Date.now() - started;"
                     ),
@@ -2340,8 +2341,8 @@ def setup():
         let mut stock_calls: std::collections::BTreeMap<&str, Vec<f64>> = Default::default();
         for _ in 0..ROUNDS {
             for op in ops {
-                reset(&mut state, &mut cfg);
-                let baku_ms = run(per_call_js(op, REPEATS), &mut state, &mut cfg)["result"]
+                reset(eng, &mut state, &mut cfg);
+                let baku_ms = run(eng, per_call_js(op, REPEATS), &mut state, &mut cfg)["result"]
                     .as_f64()
                     .unwrap_or(f64::NAN);
                 let stock_value = stock_ms(op);

@@ -1,16 +1,15 @@
 //! Opt-in measurement, GPU required. Build this same fixture in release
 //! against dev and the candidate. Alternate processes, one GPU owner at
 //! a time. No speed assertion: compare paired timings outside the test suite.
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, NativeEngine, SessionState};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
 use serde_json::json;
 use std::time::Instant;
 
 fn main() {
     assert!(std::env::var_os("BAKU_FRAME_STORE").is_none());
-    let engine = BlenderEngine::init_default(true).unwrap();
+    let mut engine = NativeEngine::init_default(true).unwrap();
     let registry = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("sequence-1080p");
@@ -19,17 +18,20 @@ fn main() {
         ..Default::default()
     };
     engine.file_reset(1920, 1080, 1, 24).unwrap();
-    engine
-        .op_call_json("MESH_OT_primitive_cube_add", "{}", None)
-        .unwrap();
-    engine
-        .op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
-        .unwrap();
-    engine
-        .rna_set_any_json("scene.camera", r#""Camera""#)
-        .unwrap();
-    engine
-        .rna_set_any_json("scene.render.engine", r#""BLENDER_EEVEE""#)
+    registry
+        .dispatch(
+            "script.run",
+            &json!({
+                "code": "await bpy.ops.mesh.primitive_cube_add({});\n\
+                         await bpy.ops.object.camera_add({location: [0, 0, 6]});\n\
+                         C.scene.camera = D.objects.get('Camera');\n\
+                         C.scene.render.engine = 'BLENDER_EEVEE';"
+            }),
+            &mut engine,
+            &mut state,
+            &mut config,
+            &specs,
+        )
         .unwrap();
     engine.depsgraph_update().unwrap();
     let tmp = std::path::PathBuf::from(
@@ -47,7 +49,7 @@ fn main() {
             .dispatch(
                 "render.sequence",
                 &request,
-                &engine,
+                &mut engine,
                 &mut state,
                 &mut config,
                 &specs,

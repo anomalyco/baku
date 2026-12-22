@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 const SCENE: &str = r#"
@@ -41,7 +41,7 @@ fn render_frame_results_match_their_result_schema() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-render-result-schemas");
@@ -53,7 +53,7 @@ fn render_frame_results_match_their_result_schema() {
     let schema = specs.get("render.frame").unwrap().result_schema.clone();
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     let dir = std::env::temp_dir().join(format!("ba_render_result_schemas_{}", std::process::id()));
@@ -153,7 +153,7 @@ fn lineage_guards_the_author_before_dispatch() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).unwrap();
+    let mut eng = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("lineage-author");
@@ -163,7 +163,7 @@ fn lineage_guards_the_author_before_dispatch() {
         ..BaConfig::default()
     };
     let mut call = |name: &str, args: Value| {
-        handlers.dispatch(name, &args, &eng, &mut state, &mut cfg, &specs)
+        handlers.dispatch(name, &args, &mut eng, &mut state, &mut cfg, &specs)
     };
     let dir = tempfile::tempdir().unwrap();
     let p = ba_edit::Project::open(dir.path()).unwrap();
@@ -324,7 +324,7 @@ fn lineage_auto_bake_with_sibling_edit() {
 
 #[cfg(feature = "farm")]
 fn verify_auto_bake(sibling: bool) {
-    let eng = BlenderEngine::init_default(true).unwrap();
+    let mut eng = NativeEngine::init_default(true).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("lineage-fluid");
@@ -334,7 +334,7 @@ fn verify_auto_bake(sibling: bool) {
     };
     let mut call = |name: &str, args: Value| {
         handlers
-            .dispatch(name, &args, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(name, &args, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{name} {e:?}"))
     };
     let dir = tempfile::tempdir().unwrap();

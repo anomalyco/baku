@@ -9,7 +9,7 @@ use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -78,7 +78,7 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
     let handlers = HandlerRegistry::new();
 
     // Blender can only be initialised once per process, GPU-free here.
-    let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
+    let mut engine = NativeEngine::init_default(false).expect("ba_init(gpu=false)");
     engine.file_reset(160, 90, 2, 24).expect("file_reset");
     let mut state = SessionState::new("spec-examples");
     let mut cfg = BaConfig::default();
@@ -118,23 +118,21 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 spec.name.as_str(),
                 "spatial.clearance" | "spatial.section" | "mesh.compare" | "mesh.evaluate"
             ) {
-                handlers
-                    .dispatch(
-                        "script.run",
-                        &json!({"code": r#"
-                    for (const name of ["Floor","Foot","Pipe","Base","Pose","Cube"]) {
-                        if (!D.objects.get(name)) {
-                            bpy.ops.mesh.primitive_cube_add();
-                            C.active_object.name = name;
-                        }
+                let verts: [f32; 24] = [
+                    -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+                    -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+                ];
+                let faces: [i32; 24] = [
+                    0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+                    1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7,
+                ];
+                for name in ["Floor", "Foot", "Pipe", "Base", "Pose", "Cube"] {
+                    if engine.find(ba_core::dom::Kind::Object, name).is_err() {
+                        engine
+                            .mesh_upload(name, &verts, &faces, &[4; 6], false)
+                            .expect("spatial example mesh");
                     }
-                "#}),
-                        &engine,
-                        &mut state,
-                        &mut cfg,
-                        &specs,
-                    )
-                    .expect("spatial example meshes");
+                }
             }
             if spec.category == "texture" {
                 let mut p = example.params.clone();
@@ -151,7 +149,7 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                     }
                 }
                 let out = handlers
-                    .dispatch(&spec.name, &p, &engine, &mut state, &mut cfg, &specs)
+                    .dispatch(&spec.name, &p, &mut engine, &mut state, &mut cfg, &specs)
                     .unwrap();
                 assert!(!out["files"].as_array().unwrap().is_empty());
                 continue;
@@ -164,7 +162,7 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 params["post"]["save"] = json!(dir.join("take01.blend"));
             }
             if let Err(error) =
-                handlers.dispatch(&spec.name, &params, &engine, &mut state, &mut cfg, &specs)
+                handlers.dispatch(&spec.name, &params, &mut engine, &mut state, &mut cfg, &specs)
                 && error.code == ErrorCode::ValidationError
             {
                 failures.push(format!(
@@ -179,20 +177,20 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
     // file; a real glTF scene must still be accepted and answer with the full loaded contract,
     // not just the schema. Build a triangle, export it to a temporary .glb, import it back.
     let glb = dir.join("imported.glb");
+    engine
+        .mesh_upload(
+            "ImportTri",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 2],
+            &[3],
+            false,
+        )
+        .expect("upload ImportTri");
     handlers
         .dispatch(
-            "script.run",
-            &json!({
-                "code": r#"
-const me = D.meshes.new("ImportTriMe");
-me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
-C.scene.collection.objects.link(D.objects.new("ImportTri", me));
-await ba.asset.export({path: params.path, objects: ["ImportTri"], apply_modifiers: false});
-return 1;
-"#,
-                "params": {"path": glb},
-            }),
-            &engine,
+            "asset.export",
+            &json!({"path": glb, "objects": ["ImportTri"], "apply_modifiers": false}),
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,
@@ -203,7 +201,7 @@ return 1;
         .dispatch(
             "asset.import",
             &json!({"path": glb}),
-            &engine,
+            &mut engine,
             &mut state,
             &mut cfg,
             &specs,

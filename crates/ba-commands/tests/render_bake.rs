@@ -5,11 +5,11 @@
 use ba_commands::{HandlerRegistry, SessionState, render_bake};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 fn run(
-    engine: &BlenderEngine,
+    engine: &mut NativeEngine,
     state: &mut SessionState,
     config: &mut BaConfig,
     code: &str,
@@ -116,7 +116,7 @@ fn a_dirty_tiled_image_is_refused_by_capture() {
         assert_eq!(out["result"][0], json!("TILED"));
         assert_eq!(out["result"][1], json!(true));
 
-        let error = render_bake::capture_scoped(&dir).unwrap_err();
+        let error = render_bake::capture_scoped(engine, &dir).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
         assert!(error.message.contains("UDIM"), "{}", error.message);
         assert!(error.message.contains("tiled"), "{}", error.message);
@@ -645,19 +645,18 @@ fn replica_detects_authored_curve_changes_with_real_or_fake_users() {
                     "bpy.ops.object.text_add();C.object.data.name='Guard';C.object.data.body='Before';"
                 },
             );
-            let save = || {
-                engine
-                    .file_save_exact_bytes(std::env::temp_dir().join("curve-guard.blend"))
+            let save = |eng: &NativeEngine| {
+                eng.file_save_exact_bytes(std::env::temp_dir().join("curve-guard.blend"))
                     .unwrap()
             };
-            let before = save();
+            let before = save(engine);
             run(
                 engine,
                 &mut state,
                 &mut cfg,
                 "D.curves['Guard'].body='After';",
             );
-            let after = save();
+            let after = save(engine);
             use ba_commands::blend_digest::{first_render_difference, worker_digest};
             assert_ne!(
                 worker_digest(&before).unwrap(),

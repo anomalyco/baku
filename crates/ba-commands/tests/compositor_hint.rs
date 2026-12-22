@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 /// Validate, follow the fix_hint of the issue `code` and check the issue is gone.
@@ -52,7 +52,7 @@ fn compositor_hints_fix_what_they_warn_about() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-compositor-hint");
@@ -63,7 +63,7 @@ fn compositor_hints_fix_what_they_warn_about() {
     };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
 
@@ -92,7 +92,7 @@ fn missing_scene_node_tree_points_to_blender_53_compositor() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).unwrap();
+    let mut eng = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("scene-compositor-hint");
@@ -105,7 +105,7 @@ fn missing_scene_node_tree_points_to_blender_53_compositor() {
             .dispatch(
                 "script.run",
                 &json!({"code":code}),
-                &eng,
+                &mut eng,
                 &mut state,
                 &mut config,
                 &specs,

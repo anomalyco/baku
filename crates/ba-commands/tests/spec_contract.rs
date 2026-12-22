@@ -6,7 +6,7 @@ use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -133,7 +133,7 @@ fn all_specs_match_handlers_and_dispatch_gpu_free() {
     set_config_path_override(Some(dir.join("config.json")));
 
     // Initialize Blender once in strict GPU-free mode.
-    let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
+    let mut engine = NativeEngine::init_default(false).expect("ba_init(gpu=false)");
     engine.file_reset(160, 90, 2, 24).expect("file_reset");
     let mut state = SessionState::new("spec-contract");
     let mut cfg = BaConfig::default();
@@ -149,7 +149,7 @@ fn all_specs_match_handlers_and_dispatch_gpu_free() {
     );
 
     let mut dispatch = |cmd: &str, params: Value| {
-        handlers.dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
+        handlers.dispatch(cmd, &params, &mut engine, &mut state, &mut cfg, &specs)
     };
 
     // Representative GPU-free dispatch sweep across the commands that need no render, no

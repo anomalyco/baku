@@ -23,6 +23,61 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "stream_progress",
         "ba-daemon streams the job's progress frames before the handler's result",
     ),
+    (
+        "schema.search",
+        "headless_only",
+        "ba_core::schema_oracle::search parses headless_only from the forwarded params",
+    ),
+    (
+        "script.run",
+        "disable_extension",
+        "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
+    ),
+    (
+        "script.run",
+        "no_default_extensions",
+        "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",
+    ),
+    (
+        "session.open",
+        "disable_extension",
+        "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
+    ),
+    (
+        "session.open",
+        "no_default_extensions",
+        "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",
+    ),
+    (
+        "bake.maps",
+        "ao_distance",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
+    (
+        "bake.maps",
+        "cage_extrusion",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
+    (
+        "bake.maps",
+        "directx",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
+    (
+        "bake.maps",
+        "format",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
+    (
+        "bake.maps",
+        "maps",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
+    (
+        "bake.maps",
+        "max_ray_distance",
+        "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
+    ),
 ];
 
 /// String literals and identifiers (called or passed by name) of one function body or
@@ -157,12 +212,36 @@ fn parse(
     fns: &mut BTreeMap<String, Vec<Body>>,
     registered: &mut BTreeMap<String, Body>,
 ) {
-    // In-file unit tests: a #[cfg(test)] mod at the end.
-    let tests = src
-        .match_indices("#[cfg(test)]")
-        .find(|(at, tag)| src[at + tag.len()..].trim_start().starts_with("mod "));
+    // In-file unit tests: an inline `#[cfg(test)] mod name { ... }` at the end (never `#[cfg(test)] mod tests;` at the top).
+    let tests = src.match_indices("#[cfg(test)]").find(|(at, tag)| {
+        let rest = src[at + tag.len()..].trim_start();
+        rest.starts_with("mod ")
+            && match (rest.find('{'), rest.find(';')) {
+                (Some(brace), Some(semi)) => brace < semi,
+                (Some(_), None) => true,
+                _ => false,
+            }
+    });
     let src = tests.map_or(src, |(at, _)| &src[..at]);
     let tokens = tokens(src);
+    let mut const_strs = BTreeMap::<String, String>::new();
+    for k in 0..tokens.len() {
+        if let (Token::Ident(kw), Some(Token::Ident(name))) = (&tokens[k], tokens.get(k + 1))
+            && kw == "const"
+        {
+            let end = (k + 2..tokens.len())
+                .find(|&j| matches!(tokens[j], Token::Punct(b';')))
+                .unwrap_or(tokens.len());
+            for tok in &tokens[k + 2..end] {
+                if let Token::Str(s) = tok
+                    && s.contains('.')
+                {
+                    const_strs.insert(name.clone(), s.clone());
+                    break;
+                }
+            }
+        }
+    }
     for k in 0..tokens.len() {
         match (&tokens[k], tokens.get(k + 1), tokens.get(k + 2)) {
             (Token::Ident(kw), Some(Token::Ident(name)), _) if kw == "fn" => {
@@ -204,6 +283,32 @@ fn parse(
             {
                 let end = matching(&tokens, k + 1, (b'(', b')'));
                 registered.insert(command.clone(), body(&tokens[k + 3..end]));
+            }
+            (Token::Ident(name), Some(Token::Punct(b'(')), Some(Token::Ident(const_name)))
+                if name == "register" && const_strs.contains_key(const_name) =>
+            {
+                let end = matching(&tokens, k + 1, (b'(', b')'));
+                registered.insert(
+                    const_strs[const_name].clone(),
+                    body(&tokens[k + 3..end]),
+                );
+            }
+            (Token::Punct(b'('), Some(Token::Str(command)), Some(Token::Punct(b',')))
+                if command.contains('.')
+                    && matches!(
+                        (tokens.get(k + 3), tokens.get(k + 4), tokens.get(k + 5)),
+                        (
+                            Some(Token::Ident(_)),
+                            Some(Token::Punct(b':')),
+                            Some(Token::Punct(b':'))
+                        )
+                    ) =>
+            {
+                let end = matching(&tokens, k, (b'(', b')'));
+                let b = body(&tokens[k + 3..end]);
+                let entry = registered.entry(command.clone()).or_default();
+                entry.literals.extend(b.literals);
+                entry.idents.extend(b.idents);
             }
             _ => {}
         }

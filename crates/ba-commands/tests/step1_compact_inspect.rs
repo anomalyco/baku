@@ -7,11 +7,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Harness<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -19,7 +19,7 @@ struct Harness<'a> {
 }
 
 impl<'a> Harness<'a> {
-    fn new(eng: &'a BlenderEngine, state: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, state: &str) -> Self {
         let mut harness = Self {
             eng,
             handlers: HandlerRegistry::new(),

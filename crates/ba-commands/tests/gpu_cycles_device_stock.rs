@@ -10,7 +10,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -81,7 +81,7 @@ fn warns_cpu(result: &Value) -> bool {
 /// The session as a daemon starts it (its Cycles compute device resolved), then the stock
 /// steps, rendering before each save. Returns the devices seen and, per render, whether it
 /// warned and the device it reports.
-fn run_session(eng: &BlenderEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
+fn run_session(eng: &mut NativeEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
     {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
@@ -142,8 +142,8 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // Its own engine, shut down before the process ends (a GPU engine cannot be the shared one).
-    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
-    let (seen, renders) = run_session(&eng, true, &dir);
+    let mut eng = NativeEngine::init_default(true).expect("ba_init(gpu) failed");
+    let (seen, renders) = run_session(&mut eng, true, &dir);
     assert_eq!(seen, json!(["CPU", "CPU", "GPU", "CPU"]));
     // Fresh (CPU): on the CPU, warned. GPU: on the card, no warning. CPU: on the CPU, warned.
     assert!(renders[0].0 && renders[0].1 == "CPU", "{renders:?}");
@@ -165,7 +165,7 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         };
         let mut ok = |cmd: &str, params: Value| {
             handlers
-                .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+                .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
                 .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
         };
         ok(

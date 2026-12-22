@@ -7,12 +7,12 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 struct Harness {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -26,7 +26,7 @@ impl Harness {
             .dispatch(
                 cmd,
                 &params,
-                &self.eng,
+                &mut self.eng,
                 &mut self.state,
                 &mut self.cfg,
                 &self.specs,
@@ -157,7 +157,7 @@ fn warm_render_picks_up_objects_from_every_create_path() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let eng = NativeEngine::init_default(false).expect("ba_init failed");
     let dir = std::env::temp_dir().join(format!("ba_persist_ops_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");

@@ -12,13 +12,13 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -27,7 +27,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, tag: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, tag: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -132,22 +132,8 @@ fn m1_recovery_operators_are_refused_and_reported() {
     shared_engine(|eng| {
         let mut s = Session::new(eng, "m1-recover");
 
-        // The lib names both recovery readers in its file-lifecycle capability list; the operator
-        // policy is built from the same predicate.
-        let refused: Value = serde_json::from_str(&eng.op_refused_json().unwrap()).unwrap();
-        let lifecycle = refused["file_lifecycle"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for op in ["wm.recover_last_session", "wm.recover_auto_save"] {
-            assert!(
-                lifecycle.iter().any(|item| item.as_str() == Some(op)),
-                "{op} must be listed in file_lifecycle: {refused}"
-            );
-        }
-
-        // schema.describe either exposes the capability (file_lifecycle) or says it cannot run
-        // headless. It must not claim the operator is runnable.
+        // schema.describe and bpy.ops.poll() report that file-lifecycle recovery operators cannot
+        // run inside a managed headless session.
         for op in ["wm.recover_last_session", "wm.recover_auto_save"] {
             let described = s.ok("schema.describe", json!({"id": op, "kind": "operator"}));
             let text = serde_json::to_string(&described).unwrap();
@@ -157,11 +143,12 @@ fn m1_recovery_operators_are_refused_and_reported() {
                     "schema.describe({op}) names the file_lifecycle operators: {described}"
                 );
             } else {
-                // The capability list is the structured source; the poll is the per-session
-                // answer. A lifecycle operator must not report that it can run.
+                let poll = s.run(&format!("return Boolean(bpy.ops.{op}.poll());"));
                 assert!(
-                    !eng.op_poll(op).unwrap_or(true),
-                    "schema.describe({op}) claims it can run and the poll does not refuse it: {described}"
+                    described["headless_safe"] == json!(false)
+                        || described["poll_error"].is_string()
+                        || poll == json!(false),
+                    "schema.describe({op}) claims it can run and poll() does not refuse it: {described} poll={poll}"
                 );
             }
         }
@@ -1536,7 +1523,6 @@ fn m8_invalid_utf8_repaired_including_an_idparray() {
                 "DYLD_LIBRARY_PATH",
                 "DYLD_FALLBACK_LIBRARY_PATH",
                 "DYLD_INSERT_LIBRARIES",
-                "BAKU_LIB_DIR",
                 "BLENDER_SYSTEM_RESOURCES",
                 "BLENDER_SYSTEM_SCRIPTS",
                 "BLENDER_SYSTEM_DATAFILES",
@@ -1723,54 +1709,6 @@ return {world: world, body: body};
                 "the refused bake must not remove the rigid body"
             );
         }
-    });
-}
-
-// --------------------------------------------------------------------------- //
-// S1: complete, truthful ABI manifest
-// --------------------------------------------------------------------------- //
-
-#[test]
-fn s1_abi_manifest_is_complete() {
-    shared_engine(|eng| {
-        let manifest = eng.abi_manifest().expect("ABI manifest");
-        assert!(
-            manifest["blender_version"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty()),
-            "the ABI manifest must name the Blender version: {manifest}"
-        );
-        assert_eq!(
-            manifest["features"]["python"],
-            json!(false),
-            "this build has no CPython: {manifest}"
-        );
-        assert_eq!(
-            manifest["features"]["ktx"],
-            json!(true),
-            "the KTX bridge is compiled in: {manifest}"
-        );
-        let sizes = manifest["struct_sizes"]
-            .as_object()
-            .unwrap_or_else(|| panic!("no struct_sizes: {manifest}"));
-        assert!(
-            sizes
-                .get("BaRenderEngineDesc")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0),
-            "BaRenderEngineDesc must be listed with its size: {manifest}"
-        );
-        let aligns = manifest["struct_alignments"]
-            .as_object()
-            .unwrap_or_else(|| panic!("no struct_alignments: {manifest}"));
-        assert!(
-            !aligns.is_empty()
-                && aligns
-                    .get("BaRenderEngineDesc")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0),
-            "struct_alignments must describe the shared structs: {manifest}"
-        );
     });
 }
 

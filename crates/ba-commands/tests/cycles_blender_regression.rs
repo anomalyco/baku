@@ -10,8 +10,8 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
-use serde_json::{Value, json};
+use crate::support::NativeEngine;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -218,7 +218,7 @@ fn run_one_blend(
     device: &str,
     extra_js: Option<&str>,
     handlers: &HandlerRegistry,
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -267,7 +267,7 @@ fn run_one_blend(
 
     if cat.starts_with("bake") {
         // Exact port of `tests/files/render/util/render_bake.py`: runs Cycles bake in-process and
-        // reads `bake_result.pixels` directly as raw f32 via `blender_sys::rna::prop_foreach`
+        // reads `bake_result.pixels` directly as raw f32 via `NativeEngine::image_pixels`
         // (zero JS loop / zero JSON), then compares float-for-float against stock Blender 5.3.0.
         let bake_js = r#"
 const sc = C.scene;
@@ -305,45 +305,13 @@ return true;
 
         // Read `bpy.data.images["bake_result"].pixels` directly into a Rust Vec<u8> (f32 LE).
         let ours_bytes: Vec<u8> = {
-            use blender_sys::rna;
-            rna::begin().map_err(|e| format!("rna::begin: {e:?}"))?;
-            let read_res: std::result::Result<Vec<u8>, String> = (|| {
-                let data_h = rna::root(0).map_err(|e| format!("rna::root: {e:?}"))?;
-                let data_ty: Value = serde_json::from_str(
-                    &rna::type_json((data_h as u64 % 65536) as u32)
-                        .map_err(|e| format!("type_json data: {e:?}"))?,
-                )
-                .map_err(|e| e.to_string())?;
-                let images_prop = data_ty["props"]
-                    .as_array()
-                    .and_then(|a| a.iter().position(|p| p[0].as_str() == Some("images")))
-                    .ok_or_else(|| "no BlendData.images prop".to_string())?
-                    as u32;
-                let images_val =
-                    rna::get(data_h, images_prop).map_err(|e| format!("get images: {e:?}"))?;
-                let img_h = rna::coll_get(images_val.num, 0, Some("bake_result"))
-                    .map_err(|e| format!("coll_get bake_result: {e:?}"))?
-                    .ok_or_else(|| "bake_result image not found".to_string())?;
-                let img_ty: Value = serde_json::from_str(
-                    &rna::type_json((img_h as u64 % 65536) as u32)
-                        .map_err(|e| format!("type_json image: {e:?}"))?,
-                )
-                .map_err(|e| e.to_string())?;
-                let pixels_prop = img_ty["props"]
-                    .as_array()
-                    .and_then(|a| a.iter().position(|p| p[0].as_str() == Some("pixels")))
-                    .ok_or_else(|| "no Image.pixels prop".to_string())?
-                    as u32;
-                let len = rna::prop_len(img_h, pixels_prop)
-                    .map_err(|e| format!("prop_len pixels: {e:?}"))?;
-                let mut buf = vec![0u8; len as usize * 4];
-                const PROP_RAW_FLOAT: i32 = 5;
-                rna::prop_foreach(img_h, pixels_prop, false, &mut buf, PROP_RAW_FLOAT, len)
-                    .map_err(|e| format!("prop_foreach pixels: {e:?}"))?;
-                Ok(buf)
-            })();
-            let _ = rna::end();
-            read_res?
+            let img_h = eng
+                .find(ba_core::dom::Kind::Image, "bake_result")
+                .map_err(|e| format!("find bake_result: {e}"))?;
+            let pixels = eng
+                .image_pixels(img_h)
+                .map_err(|e| format!("image_pixels bake_result: {e}"))?;
+            bytemuck::cast_slice(&pixels.rgba).to_vec()
         };
 
         // Run stock Blender 5.3.0 with the exact same bake logic and dump raw f32 binary!
@@ -510,7 +478,6 @@ with open({bin_path:?}, 'wb') as f:
         );
         let status = Command::new(&stock)
             .env_remove("LD_LIBRARY_PATH")
-            .env_remove("BAKU_LIB_DIR")
             .env_remove("BLENDER_SYSTEM_RESOURCES")
             .env_remove("BLENDER_SYSTEM_SCRIPTS")
             .env_remove("BLENDER_SYSTEM_DATAFILES")
@@ -567,10 +534,22 @@ with open({bin_path:?}, 'wb') as f:
                 .map_err(|e| format!("updates render frame {f} failed: {e:?}"))?;
         }
     } else {
-        // Match Blender's `-f 1` (bpy.ops.render.render(write_still=True)): preserves stereo 3D,
-        // compositor-only multi-scene wrappers, and the .blend's own use_persistent_data setting.
-        eng.op_call_json("RENDER_OT_render", r#"{"write_still": true}"#, None)
-            .map_err(|e| format!("RENDER_OT_render failed: {e:?}"))?;
+        handlers
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": out_img.to_str().unwrap(),
+                    "engine": "CYCLES",
+                    "device": if device == "CPU" { "CPU" } else { "AUTO" },
+                    "file_format": "PNG",
+                    "frame": 1,
+                }),
+                eng,
+                state,
+                cfg,
+                specs,
+            )
+            .map_err(|e| format!("render.frame failed: {e:?}"))?;
     }
 
     let (threshold, percent) = category_thresholds(cat);
@@ -588,7 +567,6 @@ with open({bin_path:?}, 'wb') as f:
         let stock_image = out_img.with_extension("stock-0001.png");
         let output = Command::new(stock)
             .env_remove("LD_LIBRARY_PATH")
-            .env_remove("BAKU_LIB_DIR")
             .env_remove("BLENDER_SYSTEM_RESOURCES")
             .env_remove("BLENDER_SYSTEM_SCRIPTS")
             .env_remove("BLENDER_SYSTEM_DATAFILES")
@@ -669,7 +647,7 @@ fn blender_cycles_render_regression_suite() {
         _ => HEADLESS_CATEGORIES.iter().map(|s| s.to_string()).collect(),
     };
 
-    let eng = BlenderEngine::init_default(use_gpu).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(use_gpu).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("blender-cycles-regression");
@@ -683,7 +661,8 @@ fn blender_cycles_render_regression_suite() {
         ..BaConfig::default()
     };
     if use_gpu {
-        eng.cycles_set_device(&device).expect("cycles_set_device");
+        ba_commands::handlers::render::activate_cycles_device(&mut eng, &device)
+            .expect("activate_cycles_device");
     }
 
     let out_dir = std::env::temp_dir().join(format!("ba_cycles_reg_{}", std::process::id()));
@@ -770,7 +749,7 @@ fn blender_cycles_render_regression_suite() {
                     &device,
                     extra_js.as_deref(),
                     &handlers,
-                    &eng,
+                    &mut eng,
                     &mut state,
                     &mut cfg,
                     &specs,

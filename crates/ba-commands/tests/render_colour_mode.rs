@@ -7,7 +7,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -48,7 +48,7 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-colour-mode");
@@ -62,7 +62,7 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut call = |cmd: &str, params: Value| -> Value {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     call("script.run", json!({"code": SCENE}));
@@ -166,7 +166,7 @@ fn bloom_lights_the_halo_only_for_the_requested_render() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).unwrap();
+    let mut eng = NativeEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("render-bloom");
@@ -177,7 +177,7 @@ fn bloom_lights_the_halo_only_for_the_requested_render() {
     };
     let mut call = |cmd: &str, params: Value| {
         handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
     };
     let tmp = tempfile::tempdir().unwrap();

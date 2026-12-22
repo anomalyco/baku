@@ -9,7 +9,7 @@
 use ba_commands::{CommandContext, HandlerRegistry, SessionState, handlers::script};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
@@ -30,7 +30,7 @@ fn stock_blender() -> PathBuf {
 }
 
 fn make_ctx<'a>(
-    engine: &'a BlenderEngine,
+    engine: &'a mut NativeEngine,
     state: &'a mut SessionState,
     cfg: &'a mut BaConfig,
     specs: &'a SpecRegistry,
@@ -545,10 +545,10 @@ fn options_sets(name: &str) -> Vec<Value> {
 
 #[test]
 fn import_matches_stock() {
-    blender_sys::shared_engine(import_matches_stock_run);
+    crate::support::shared_engine(import_matches_stock_run);
 }
 
-fn import_matches_stock_run(engine: &BlenderEngine) {
+fn import_matches_stock_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-import");
@@ -618,10 +618,10 @@ fn import_matches_stock_run(engine: &BlenderEngine) {
 
 #[test]
 fn export_matches_stock() {
-    blender_sys::shared_engine(export_matches_stock_run);
+    crate::support::shared_engine(export_matches_stock_run);
 }
 
-fn export_matches_stock_run(engine: &BlenderEngine) {
+fn export_matches_stock_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-export");
@@ -697,10 +697,10 @@ fn export_matches_stock_run(engine: &BlenderEngine) {
 
 #[test]
 fn poll_matches_stock() {
-    blender_sys::shared_engine(poll_matches_stock_run);
+    crate::support::shared_engine(poll_matches_stock_run);
 }
 
-fn poll_matches_stock_run(engine: &BlenderEngine) {
+fn poll_matches_stock_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-poll");
@@ -771,10 +771,10 @@ fn poll_matches_stock_run(engine: &BlenderEngine) {
 
 #[test]
 fn schema_matches_stock_rna() {
-    blender_sys::shared_engine(schema_matches_stock_run);
+    crate::support::shared_engine(schema_matches_stock_run);
 }
 
-fn schema_matches_stock_run(engine: &BlenderEngine) {
+fn schema_matches_stock_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-schema");
@@ -787,9 +787,12 @@ fn schema_matches_stock_run(engine: &BlenderEngine) {
         "import_cases": [],
         "export_cases": [],
     }));
+    let schema_reg = HandlerRegistry::new();
+    let describe_fn = schema_reg.handler("schema.describe").unwrap();
+    let search_fn = schema_reg.handler("schema.search").unwrap();
     let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
     for id in ["import_anim.bvh", "export_anim.bvh"] {
-        let native = ba_commands::handlers::schema::handle_describe(&mut ctx, &json!({"id": id}))
+        let native = describe_fn(&mut ctx, &json!({"id": id}))
             .unwrap_or_else(|e| panic!("{id}: {}", e.message));
         let meta = &stock["meta"][id];
         assert_eq!(native["kind"], "operator", "{id}");
@@ -847,7 +850,7 @@ fn schema_matches_stock_run(engine: &BlenderEngine) {
             }
         }
     }
-    let search = ba_commands::handlers::schema::handle_search(
+    let search = search_fn(
         &mut ctx,
         &json!({"query": "bvh", "category": "operator", "headless_only": true}),
     )
@@ -865,10 +868,10 @@ fn schema_matches_stock_run(engine: &BlenderEngine) {
 
 #[test]
 fn round_trip_matches_stock() {
-    blender_sys::shared_engine(round_trip_matches_stock_run);
+    crate::support::shared_engine(round_trip_matches_stock_run);
 }
 
-fn round_trip_matches_stock_run(engine: &BlenderEngine) {
+fn round_trip_matches_stock_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-roundtrip");
@@ -990,10 +993,10 @@ fn performance_against_stock() {
         );
         return;
     }
-    blender_sys::shared_engine(performance_run);
+    crate::support::shared_engine(performance_run);
 }
 
-fn performance_run(engine: &BlenderEngine) {
+fn performance_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-perf");
@@ -1137,10 +1140,10 @@ fn rss_supported() -> bool {
 /// restored when the import errors. Each case is one of the M6 adverse inputs.
 #[test]
 fn adverse_inputs_are_rejected_and_roll_timing_back() {
-    blender_sys::shared_engine(adverse_run);
+    crate::support::shared_engine(adverse_run);
 }
 
-fn adverse_run(engine: &BlenderEngine) {
+fn adverse_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-adverse");
@@ -1228,10 +1231,10 @@ fn adverse_run(engine: &BlenderEngine) {
 /// every imported F-curve, for both import targets.
 #[test]
 fn filter_glob_and_cyclic_options() {
-    blender_sys::shared_engine(filter_glob_cyclic_run);
+    crate::support::shared_engine(filter_glob_cyclic_run);
 }
 
-fn filter_glob_cyclic_run(engine: &BlenderEngine) {
+fn filter_glob_cyclic_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-options");
@@ -1333,10 +1336,10 @@ return out;"#;
 }
 #[test]
 fn soak_cycles() {
-    blender_sys::shared_engine(soak_run);
+    crate::support::shared_engine(soak_run);
 }
 
-fn soak_run(engine: &BlenderEngine) {
+fn soak_run(engine: &mut NativeEngine) {
     let specs = SpecRegistry::load_all();
     let names = HandlerRegistry::new().names();
     let mut state = SessionState::new("test-addon-bvh-soak");
@@ -1352,20 +1355,21 @@ fn soak_run(engine: &BlenderEngine) {
     for cycle in 0..cycles {
         engine.file_reset(320, 180, 4, 24).unwrap();
         let out = dir.join(format!("soak.{cycle}.bvh"));
-        // The soak drives the ported operators directly: script.run compiles the bpy and
-        // bl_ops modules per program, and its allocator high-water mark would hide the add-on's
-        // own behaviour. The bpy.ops path is covered by the differential tests.
-        ba_commands::handlers::asset::import_bvh(
-            engine,
-            &json!({"filepath": fixture.to_string_lossy()}),
-        )
-        .unwrap_or_else(|e| panic!("cycle {cycle} import: {e}"));
-        ba_commands::handlers::asset::export_bvh(
-            engine,
-            &json!({"filepath": out.to_string_lossy(), "frame_start": 1, "frame_end": 400}),
-            None,
-        )
-        .unwrap_or_else(|e| panic!("cycle {cycle} export: {e}"));
+        {
+            let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+            run_script(
+                &mut ctx,
+                "await bpy.ops.import_anim.bvh(params.options); return true;",
+                json!({"options": {"filepath": fixture.to_string_lossy()}}),
+            )
+            .unwrap_or_else(|e| panic!("cycle {cycle} import: {e}"));
+            run_script(
+                &mut ctx,
+                "await bpy.ops.export_anim.bvh(params.options); return true;",
+                json!({"options": {"filepath": out.to_string_lossy(), "frame_start": 1, "frame_end": 400}}),
+            )
+            .unwrap_or_else(|e| panic!("cycle {cycle} export: {e}"));
+        }
         let written = std::fs::read_to_string(&out).unwrap();
         match &first {
             None => first = Some(written),

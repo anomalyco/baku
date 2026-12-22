@@ -5,11 +5,11 @@
 //! Blender is initialized once for this binary; sub-cases reset the file. No GPU, no render.
 //! Run with --test-threads=1.
 
-use ba_commands::handlers::{bake, scene, script};
+use ba_commands::handlers::script;
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 const FRAME_END: i64 = 48;
@@ -17,7 +17,7 @@ const CHECK_FRAMES: [i64; 5] = [1, 12, 24, 36, 48];
 const BOXES: [&str; 3] = ["Box0", "Box1", "Box2"];
 
 struct Fixture {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     specs: SpecRegistry,
     cfg: BaConfig,
     state: SessionState,
@@ -27,7 +27,7 @@ struct Fixture {
 impl Fixture {
     fn call(&mut self, handler: HandlerFn, params: Value) -> Result<Value, CommandError> {
         let mut ctx = CommandContext {
-            engine: &self.eng,
+            engine: &mut self.eng,
             state: &mut self.state,
             config: &mut self.cfg,
             registry: &self.specs,
@@ -108,7 +108,7 @@ cache.frame_end = {end};
 fn locations(fixture: &mut Fixture, frames: &[i64]) -> Vec<Vec<[f64; 3]>> {
     let result = fixture
         .call(
-            scene::handle_object_inspect,
+            HandlerRegistry::shared().handler("scene.object_inspect").unwrap(),
             json!({"objects": BOXES, "frames": frames}),
         )
         .expect("object_inspect frames");
@@ -139,7 +139,7 @@ fn locations(fixture: &mut Fixture, frames: &[i64]) -> Vec<Vec<[f64; 3]>> {
 
 fn current_frame(fixture: &mut Fixture) -> i64 {
     fixture
-        .call(scene::handle_inspect, json!({"detail": true}))
+        .call(HandlerRegistry::shared().handler("scene.inspect").unwrap(), json!({"detail": true}))
         .expect("scene.inspect")["frame_current"]
         .as_i64()
         .expect("frame_current")
@@ -164,7 +164,7 @@ fn bake_rigidbody(fixture: &mut Fixture, extra: Value) -> Value {
         params[key] = value;
     }
     let result = fixture
-        .call(bake::handle_physics, params.clone())
+        .call(HandlerRegistry::shared().handler("bake.physics").unwrap(), params.clone())
         .unwrap_or_else(|e| panic!("bake.physics {params}: {e:?}"));
     fixture.assert_schema("bake.physics", &result);
     result
@@ -176,7 +176,7 @@ fn rigidbody_bake_behaviour() {
         return;
     }
     let mut fixture = Fixture {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         specs: SpecRegistry::load_all(),
         cfg: BaConfig::default(),
         state: SessionState::new("test-rigidbody-bake"),
@@ -310,7 +310,7 @@ return {keys: res, bodies: [...D.objects].filter(o => o.rigid_body).map(o => o.n
     build_scene(&mut fixture);
     let wrong_kind = fixture
         .call(
-            bake::handle_physics,
+            HandlerRegistry::shared().handler("bake.physics").unwrap(),
             json!({"kind": "CLOTH", "to_keyframes": true, "frame_start": 1, "frame_end": 2}),
         )
         .expect_err("to_keyframes with kind CLOTH");
@@ -322,7 +322,7 @@ return {keys: res, bodies: [...D.objects].filter(o => o.rigid_body).map(o => o.n
     assert!(wrong_kind.fix_hint.is_some());
     let not_a_body = fixture
         .call(
-            bake::handle_physics,
+            HandlerRegistry::shared().handler("bake.physics").unwrap(),
             json!({"kind": "RIGIDBODY", "objects": ["Floor"], "to_keyframes": true,
                    "frame_start": 1, "frame_end": 2}),
         )

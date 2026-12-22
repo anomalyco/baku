@@ -11,7 +11,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use crate::support::shared_engine;
 use serde_json::{Value, json};
 
 /// The collection node of that name, anywhere in the tree.

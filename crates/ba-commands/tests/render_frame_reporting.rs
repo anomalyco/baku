@@ -6,7 +6,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 const SCENE: &str = r#"
@@ -30,7 +30,7 @@ fn render_frame_reports_the_frame_it_wrote() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-frame-reporting");
@@ -40,7 +40,7 @@ fn render_frame_reports_the_frame_it_wrote() {
         ..BaConfig::default()
     };
     let mut call = |cmd: &str, params: Value| {
-        handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+        handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
     };
     macro_rules! ok {
         ($cmd:expr, $params:expr $(,)?) => {{
@@ -99,16 +99,10 @@ fn render_frame_reports_the_frame_it_wrote() {
 
     // The numeric ID property is how an NVIDIA-authored file stores OptiX.
     // Even where the enum item is hidden, render only the evaluated copy with OIDN.
-    use blender_sys::rna;
     ok!(
         "script.run",
-        json!({"code":"C.scene.cycles.use_denoising=true;"})
+        json!({"code":"C.scene.cycles.use_denoising=true; C.scene.cycles['denoiser']=2;"})
     );
-    rna::begin().unwrap();
-    let cycles = rna::path_resolve(rna::root(1).unwrap(), "scene.cycles", false).unwrap();
-    eng.rna_idprop_set_typed((cycles.num as u64) >> 16, "denoiser", "int", "2")
-        .unwrap();
-    rna::end();
     let translated = ok!(
         "render.frame",
         json!({"device":"CPU","file_format":"PNG","path":dir.join("oidn.png")})

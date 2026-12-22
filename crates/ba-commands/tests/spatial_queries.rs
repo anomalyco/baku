@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ fn close_rect(a: &Value, b: &Value, tol: f64, what: &str) {
 }
 
 struct T {
-    eng: BlenderEngine,
+    eng: NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -38,7 +38,7 @@ impl T {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            &mut self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -77,7 +77,7 @@ fn spatial_queries_match_analytic_geometry() {
         return;
     }
     let mut t = T {
-        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        eng: NativeEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-r2-spatial"),
@@ -568,7 +568,7 @@ return true;"#,
     t.lat("scene.overlaps", json!({"objects": objects, "exact": true}));
 }
 
-fn vis_names(eng: &BlenderEngine) -> Vec<String> {
+fn vis_names(eng: &NativeEngine) -> Vec<String> {
     let raw = eng.scene_inspect_json().unwrap();
     let v: Value = serde_json::from_str(&raw).unwrap();
     v["objects"]

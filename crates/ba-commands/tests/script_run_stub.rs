@@ -4,7 +4,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 #[test]
@@ -12,13 +12,13 @@ fn script_run_without_the_feature_says_how_to_get_it() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let mut state = SessionState::new("teartest-script-stub");
     let error = HandlerRegistry::new()
         .dispatch(
             "script.run",
             &json!({"code": "return 1"}),
-            &eng,
+            &mut eng,
             &mut state,
             &mut BaConfig::default(),
             &SpecRegistry::load_all(),

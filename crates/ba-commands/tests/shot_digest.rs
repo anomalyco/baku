@@ -6,7 +6,7 @@ use ba_commands::handlers::script;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::json;
 
 const SCENE: &str = r#"
@@ -45,7 +45,7 @@ fn cams() -> Vec<String> {
     ["CamA", "CamB", "CamC"].map(String::from).to_vec()
 }
 
-fn digest(eng: &BlenderEngine) -> SceneDigest {
+fn digest(eng: &mut NativeEngine) -> SceneDigest {
     // Under the cargo state dir (target/test-state), not the temp directory, so the .blend
     // copies these tests save go with target/.
     let dir =
@@ -59,7 +59,7 @@ fn digest(eng: &BlenderEngine) -> SceneDigest {
 
 #[allow(clippy::too_many_arguments)]
 fn py(
-    eng: &BlenderEngine,
+    eng: &mut NativeEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
     specs: &SpecRegistry,
@@ -91,7 +91,7 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init");
     eng.file_reset(64, 36, 1, 24).expect("file_reset");
     let handlers = HandlerRegistry::new();
     let names = handlers.names();
@@ -100,18 +100,18 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     let mut cfg = BaConfig::default();
     macro_rules! py {
         ($code:expr) => {
-            py(&eng, &mut state, &mut cfg, &specs, &names, $code)
+            py(&mut eng, &mut state, &mut cfg, &specs, &names, $code)
         };
     }
     py!(SCENE);
 
     // The first save after creating datablocks may still order their IDProperties
     // differently (a one-off cache miss, never a false hit).
-    digest(&eng);
-    let base = digest(&eng);
+    digest(&mut eng);
+    let base = digest(&mut eng);
     assert_eq!(base.uncacheable, None);
     assert_eq!(
-        digest(&eng),
+        digest(&mut eng),
         base,
         "saving twice without edits must not change the digest"
     );
@@ -123,35 +123,35 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     // digest. (Animated values the current frame wrote back into the scene are part of it.)
     py!(r#"C.scene.camera = D.objects.get("CamC");
 C.scene.timeline_markers[1].frame = 12;"#);
-    let moved = digest(&eng);
+    let moved = digest(&mut eng);
     assert_eq!(moved.global, base.global, "camera/marker edits");
     assert_eq!(moved.cameras, base.cameras);
     eng.scene_set_frame(5).unwrap();
     assert_ne!(
-        digest(&eng).global,
+        digest(&mut eng).global,
         base.global,
         "animated values at frame 5"
     );
     eng.scene_set_frame(1).unwrap();
-    digest(&eng);
-    assert_eq!(digest(&eng), base, "back at frame 1");
+    digest(&mut eng);
+    assert_eq!(digest(&mut eng), base, "back at frame 1");
 
     // Editing one isolated camera changes only its own digest.
-    let before = digest(&eng);
+    let before = digest(&mut eng);
     py!(r#"D.objects.get("CamA").location.z = 11"#);
-    let after = digest(&eng);
+    let after = digest(&mut eng);
     assert_eq!(after.global, before.global);
     assert_ne!(local(&after, "CamA"), local(&before, "CamA"));
     assert_eq!(local(&after, "CamB"), local(&before, "CamB"));
     py!(r#"D.cameras.get("CamC").lens = 35"#);
-    let lens = digest(&eng);
+    let lens = digest(&mut eng);
     assert_eq!(lens.global, after.global);
     assert_ne!(local(&lens, "CamC"), local(&after, "CamC"));
     // A camera's own action is local to it.
     py!(r#"const cb = D.objects.get("CamB");
 cb.location.y = 3;
 cb.keyframe_insert("location", {frame: 15});"#);
-    let anim = digest(&eng);
+    let anim = digest(&mut eng);
     assert_eq!(anim.global, lens.global);
     assert_ne!(local(&anim, "CamB"), local(&lens, "CamB"));
 
@@ -176,9 +176,9 @@ m.use_auto_texspace = false;
 m.texspace_location = [1, 2, 3]"#,
     ];
     for edit in edits {
-        let before = digest(&eng);
+        let before = digest(&mut eng);
         py!(edit);
-        let after = digest(&eng);
+        let after = digest(&mut eng);
         assert_ne!(after.global, before.global, "edit not detected: {edit}");
         assert_eq!(
             after.cameras, before.cameras,
@@ -196,7 +196,7 @@ con.target = D.objects.get("CamB");"#
     );
     py!(r#"const fc = D.objects.get("Plane").driver_add("scale", 0);
 fc.driver.expression = "bpy.data.objects['CamC'].location.x";"#);
-    let shared = digest(&eng);
+    let shared = digest(&mut eng);
     for cam in ["CamA", "CamB", "CamC"] {
         assert!(
             !shared.cameras[cam].isolated,
@@ -206,36 +206,36 @@ fc.driver.expression = "bpy.data.objects['CamC'].location.x";"#);
     // ID properties pointing at a camera (as geometry-node inputs do) count as references.
     py!(r#"const c = D.objects.new("CamE", D.cameras.new("CamE"));
 sc.collection.objects.link(c);"#);
-    let cam_e = |eng: &BlenderEngine| {
+    let cam_e = |eng: &mut NativeEngine| {
         digest_blend(&std::fs::read(save(eng)).unwrap(), &["CamE".into()]).unwrap()
     };
-    assert!(cam_e(&eng).cameras["CamE"].isolated);
+    assert!(cam_e(&mut eng).cameras["CamE"].isolated);
     py!(r#"D.objects.get("Plane")["target"] = D.objects.get("CamE")"#);
-    assert!(!cam_e(&eng).cameras["CamE"].isolated);
-    let before = digest(&eng);
+    assert!(!cam_e(&mut eng).cameras["CamE"].isolated);
+    let before = digest(&mut eng);
     py!(r#"D.objects.get("CamA").location.z = 12"#);
-    assert_ne!(digest(&eng).global, before.global);
+    assert_ne!(digest(&mut eng).global, before.global);
 
     // A camera in an instanced collection is not isolated either.
     py!(r#"const c = D.objects.new("CamD", D.cameras.new("CamD"));
 const col = D.collections.new("Rig");
 sc.collection.children.link(col);
 col.objects.link(c);"#);
-    let rig = digest_blend(&std::fs::read(save(&eng)).unwrap(), &["CamD".into()]).unwrap();
+    let rig = digest_blend(&std::fs::read(save(&mut eng)).unwrap(), &["CamD".into()]).unwrap();
     assert!(rig.cameras["CamD"].isolated);
     py!(r#"const e = D.objects.new("Inst", null);
 sc.collection.objects.link(e);
 e.instance_type = "COLLECTION";
 e.instance_collection = D.collections.get("Rig");"#);
-    let inst = digest_blend(&std::fs::read(save(&eng)).unwrap(), &["CamD".into()]).unwrap();
+    let inst = digest_blend(&std::fs::read(save(&mut eng)).unwrap(), &["CamD".into()]).unwrap();
     assert!(!inst.cameras["CamD"].isolated);
 
     // Physics caches make the scene uncacheable.
     py!(r#"D.objects.get("Plane").modifiers.new("Cloth", "CLOTH")"#);
-    assert!(digest(&eng).uncacheable.is_some());
+    assert!(digest(&mut eng).uncacheable.is_some());
 }
 
-fn save(eng: &BlenderEngine) -> std::path::PathBuf {
+fn save(eng: &mut NativeEngine) -> std::path::PathBuf {
     let dir = ba_protocol::platform::state_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("ba-shot-digest-{}-x.blend", std::process::id()));

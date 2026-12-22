@@ -9,7 +9,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ fn a_cancelled_gpu_wait_rolls_back_the_run_and_names_the_saved_file() {
     shared_engine(main_test);
 }
 
-fn main_test(eng: &BlenderEngine) {
+fn main_test(eng: &mut NativeEngine) {
     let dir = std::env::temp_dir().join(format!("ba-gpu-busy-rollback-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");

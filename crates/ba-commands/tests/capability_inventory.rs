@@ -11,11 +11,11 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -23,7 +23,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a mut NativeEngine, name: &str) -> Self {
         let mut session = Self {
             eng,
             handlers: HandlerRegistry::new(),
@@ -1782,7 +1782,8 @@ fn inspect_snapshot_schema_and_cpu_render() {
               diff: [diff.objects.added, diff.objects.removed, diff.unchanged, diff.snapshot],
               saved: [saved.path, saved.bytes],
               info: [info.filepath, info.dirty, info.file === undefined ? null : info.file.size,
-                     info.file === undefined ? null : info.file.mtime, info.build.lib],
+                     info.file === undefined ? null : info.file.mtime, info.build.lib,
+                     info.build.lib_patch],
               inspected: [inspected.scene_name, inspected.engine, inspected.resolution,
                           inspected.objects.map((row) => [row.name, row.type, row.modifiers.length,
                                                            row.constraints.length, row.materials])],
@@ -1848,11 +1849,8 @@ fn inspect_snapshot_schema_and_cpu_render() {
                 && number(&out["info"][3], "file mtime") > 0.0,
             "session.info.file: {out}"
         );
-        assert!(
-            std::path::Path::new(text(&out["info"][4], "loaded library"))
-                .ends_with(blender_sys::lib_file_name()),
-            "{out}"
-        );
+        assert_eq!(text(&out["info"][4], "loaded library"), "", "{out}");
+        assert_eq!(out["info"][5], Value::Null, "{out}");
 
         assert_eq!(text(&out["inspected"][0], "scene name"), "Scene", "{out}");
         assert_eq!(text(&out["inspected"][1], "engine"), "CYCLES", "{out}");

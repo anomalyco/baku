@@ -13,7 +13,7 @@ use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::{SpecRegistry, validate_params};
-use blender_sys::shared_engine;
+use crate::support::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;

@@ -4,7 +4,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -86,7 +86,7 @@ fn swapping_a_linked_collection_for_its_override_misses_the_tile_cache() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-linked-cache");
@@ -96,7 +96,7 @@ fn swapping_a_linked_collection_for_its_override_misses_the_tile_cache() {
         ..BaConfig::default()
     };
     let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {
-        handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+        handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs)
     };
     macro_rules! ok {
         ($cmd:expr, $params:expr) => {

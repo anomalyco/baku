@@ -14,7 +14,7 @@ use ba_ext::{
 };
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+use crate::support::{NativeEngine, shared_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,7 +45,7 @@ impl Drop for TempDir {
 }
 
 struct Session<'a> {
-    eng: &'a BlenderEngine,
+    eng: &'a mut NativeEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -53,7 +53,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, ext_project: PathBuf) -> Self {
+    fn new(eng: &'a mut NativeEngine, ext_project: PathBuf) -> Self {
         let mut state = SessionState::new("ext-e2e");
         state.extensions_project = Some(ext_project);
         Self {
@@ -710,7 +710,7 @@ fn disabled_default_never_falls_through_to_files_or_cached_imports() {
             ID
         );
         assert!(
-            !ba_commands::handlers::script::js_sources()
+            !ba_commands::native_script_ops::js_sources()
                 .iter()
                 .any(|(n, _)| *n == "blood_motion")
         );

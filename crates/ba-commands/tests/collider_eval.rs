@@ -1,11 +1,15 @@
 //! Exercise the same collision stack through both shape-key publishers.
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,
-    handlers::{bake, gpu, script},
+    handlers::{gpu, script},
 };
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
+fn bake_physics(ctx: &mut CommandContext<'_>, params: &serde_json::Value) -> Result<serde_json::Value, ba_protocol::CommandError> {
+    HandlerRegistry::shared().handler("bake.physics").unwrap()(ctx, params)
+}
+
 use serde_json::{Value, json};
 
 const SETUP: &str = r#"
@@ -120,9 +124,9 @@ fn exercise(kind: &str, key: &str, options: Value, vertices: usize) {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("collider-eval"),
         registry: &SpecRegistry::load_all(),
@@ -132,13 +136,13 @@ fn exercise(kind: &str, key: &str, options: Value, vertices: usize) {
     gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
 
     let run = |ctx: &mut CommandContext<'_>, reference: bool| {
-        engine.file_reset(320, 180, 4, 24).unwrap();
+        ctx.engine.file_reset(320, 180, 4, 24).unwrap();
         script::handle_run(
             ctx,
             &json!({"code":SETUP,"params":{"kind":kind,"reference":reference},"atomic":false}),
         )
         .unwrap();
-        let receipt = bake::handle_physics(
+        let receipt = bake_physics(
             ctx,
             &json!({"kind":kind,"solver":"GPU","objects":["Body"],(key):options}),
         )
@@ -167,14 +171,14 @@ fn exercise(kind: &str, key: &str, options: Value, vertices: usize) {
     assert_eq!(run(&mut ctx, false), mixed, "repeat bake");
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mixed.blend");
-    engine.file_save(&path, false, false).unwrap();
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    engine.file_open(&path).unwrap();
+    ctx.engine.file_save(&path, false, false).unwrap();
+    ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+    ctx.engine.file_open(&path).unwrap();
     assert_eq!(probe(&mut ctx, vertices), mixed, "reopened playback");
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn cloth_mixed_colliders_match_blender() {
     exercise(
         "CLOTH",
@@ -185,7 +189,7 @@ fn cloth_mixed_colliders_match_blender() {
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn softbody_mixed_colliders_match_blender() {
     exercise(
         "SOFT_BODY",
@@ -196,15 +200,15 @@ fn softbody_mixed_colliders_match_blender() {
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn mirrored_resident_shell_recovers_initial_overlap() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("collider-shell"),
         registry: &SpecRegistry::load_all(),
@@ -229,7 +233,7 @@ fn mirrored_resident_shell_recovers_initial_overlap() {
             .modifiers.new("Solve","CLOTH");
     "#;
     script::handle_run(&mut ctx, &json!({"code":setup,"atomic":false})).unwrap();
-    let receipt = bake::handle_physics(
+    let receipt = bake_physics(
         &mut ctx,
         &json!({"kind":"CLOTH","solver":"GPU","objects":["Sheet"],
             "gpu_cloth":{"preset":"linen","thickness":0.006,"relax_pins":true}}),
@@ -249,15 +253,15 @@ fn mirrored_resident_shell_recovers_initial_overlap() {
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn hidden_subsurf_skips_singular_pose_and_restores_flags() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     engine.file_reset(320, 180, 4, 24).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("collider-visibility"),
         registry: &SpecRegistry::load_all(),
@@ -281,14 +285,14 @@ fn hidden_subsurf_skips_singular_pose_and_restores_flags() {
         &json!({"code":setup,"params":{"kind":"CLOTH","reference":false},"atomic":false}),
     )
     .unwrap();
-    let result=bake::handle_physics(&mut ctx,&json!({"kind":"CLOTH","solver":"GPU","objects":["Body"],"gpu_cloth":{"preset":"linen","thickness":0.006}})).unwrap();
+    let result=bake_physics(&mut ctx,&json!({"kind":"CLOTH","solver":"GPU","objects":["Body"],"gpu_cloth":{"preset":"linen","thickness":0.006}})).unwrap();
     check_receipt(&result["gpu_cloth"], false, 6);
     let flags=script::handle_run(&mut ctx,&json!({"code":"return [C.scene.frame_current,D.objects.Floor.hide_viewport,D.objects.Floor.modifiers.Refine.show_viewport]","atomic":false})).unwrap();
     assert_eq!(flags["result"], json!([3, false, true]));
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn animated_shrinkwrap_uses_resident_endpoints() {
     wrap_take(
         "CLOTH",
@@ -299,7 +303,7 @@ fn animated_shrinkwrap_uses_resident_endpoints() {
 }
 
 #[test]
-#[ignore = "requires libbaku and a compute adapter"]
+#[ignore = "requires a compute adapter"]
 fn softbody_shrinkwrap_take_admission() {
     wrap_take(
         "SOFT_BODY",
@@ -313,9 +317,9 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let engine = BlenderEngine::init_default(false).unwrap();
+    let mut engine = NativeEngine::init_default(false).unwrap();
     let mut ctx = CommandContext {
-        engine: &engine,
+        engine: &mut engine,
         config: &mut BaConfig::default(),
         state: &mut SessionState::new("collider-wrap"),
         registry: &SpecRegistry::load_all(),
@@ -350,13 +354,13 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
         );
     let run =
         |ctx: &mut CommandContext<'_>, code: &str, reference: bool, late: bool, visible: usize| {
-            engine.file_reset(320, 180, 4, 24).unwrap();
+            ctx.engine.file_reset(320, 180, 4, 24).unwrap();
             script::handle_run(
                 ctx,
                 &json!({"code":code,"params":{"kind":kind,"reference":reference},"atomic":false}),
             )
             .unwrap();
-            let result = bake::handle_physics(
+            let result = bake_physics(
                 ctx,
                 &json!({"kind":kind,"solver":"GPU","objects":["Body"],(key):options}),
             )
@@ -434,9 +438,9 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
         );
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("wrap.blend");
-        engine.file_save(&path, false, false).unwrap();
-        engine.file_reset(320, 180, 4, 24).unwrap();
-        engine.file_open(&path).unwrap();
+        ctx.engine.file_save(&path, false, false).unwrap();
+        ctx.engine.file_reset(320, 180, 4, 24).unwrap();
+        ctx.engine.file_open(&path).unwrap();
         assert_eq!(playback(&mut ctx), samples, "cold reopen, late={late}");
     }
 }

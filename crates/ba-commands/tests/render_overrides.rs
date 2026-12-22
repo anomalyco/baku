@@ -5,7 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use crate::support::NativeEngine;
 use serde_json::{Value, json};
 
 /// Three emissive planes far apart (red, green, blue), a camera above each, black world.
@@ -51,7 +51,7 @@ fn render_overrides_leave_the_scene_unchanged() {
     if !crate::support::in_fresh_process() {
         return;
     }
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut eng = NativeEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-render-overrides");
@@ -66,14 +66,10 @@ fn render_overrides_leave_the_scene_unchanged() {
     let out = dir.join("frame.png").to_string_lossy().into_owned();
 
     let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {
-        let before = (state.mirror.revision(), state.dirty);
-        let res = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs);
+        let before = state.dirty;
+        let res = handlers.dispatch(cmd, &params, &mut eng, &mut state, &mut cfg, &specs);
         if params.get("view").is_some() || params.get("views").is_some() {
-            assert_eq!(
-                (state.mirror.revision(), state.dirty),
-                before,
-                "{cmd}: {res:?}"
-            );
+            assert_eq!(state.dirty, before, "{cmd}: {res:?}");
         }
         let res = res?;
         let errors = ba_spec::validate_params(&res, &specs.get(cmd).unwrap().result_schema);
