@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod lasso;
 pub mod lightmap;
 pub mod lint;
+pub mod perf_ring;
 pub mod preview_raster;
 pub mod projection;
 pub mod route;
