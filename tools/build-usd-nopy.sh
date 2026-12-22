@@ -140,7 +140,10 @@ done
 case "$(uname -s)" in
   Linux)
     PLATFORM="linux"
-    PLATFORM_LIBS="linux_x64"
+    case "$(uname -m)" in
+      aarch64) PLATFORM_LIBS="linux_arm64" ;;
+      *)       PLATFORM_LIBS="linux_x64" ;;
+    esac
     SHLIB_EXT="so"
     DEFAULT_JOBS=8
     DEFAULT_NICE=19

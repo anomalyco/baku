@@ -20,6 +20,10 @@
 #
 # Measured clean build time on 32-core Linux (28 Ninja jobs + ld.lld): ~6m 27s.
 #
+# Linux arm64 builds from the same sources: lib/linux_arm64 has no archive on the mirror, so it
+# is cloned with Git LFS from Blender's repository; the OptiX headers and the Cycles kernels are
+# the Linux x64 ones (host-independent GPU code).
+#
 # Overrides: BLENDER_DIR (source tree, e.g. a git worktree), BLENDER_BUILD_DIR, BLENDER_LIBDIR
 # (precompiled libs, to share one checkout between trees), BAKU_USD_WORKDIR (OpenUSD build root),
 # CCACHE (compiler launcher), BAKU_PATCH (the patch file the source tree carries, default
@@ -65,9 +69,18 @@ case "$(uname -s)" in
     )
     ;;
   *)
-    PLATFORM_LIBS="linux_x64"
+    case "$(uname -m)" in
+      aarch64) PLATFORM_LIBS="linux_arm64" ;;
+      *)       PLATFORM_LIBS="linux_x64" ;;
+    esac
     LIB_COMMIT="e92f1a54a92c774fbeb0cf51c4652bc510d9a50a"
     LIB_SHA256="9e5fab019a0b1635c4e65f624c66f18b8fcc28b4195608ed162f43a4bf38ea93"
+    if [ "$PLATFORM_LIBS" = linux_arm64 ]; then
+      # What Blender v5.3.0 gitlinks as lib/linux_arm64
+      LIB_COMMIT="a478c8bd90f327e8bd26085544c8d41ac22657a9"
+      LIB_URL="https://projects.blender.org/blender/lib-linux_arm64.git"
+      LIB_BRANCH="blender-v5.3-release"
+    fi
     LIB_EXT="so"
     LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
@@ -359,11 +372,37 @@ install_tree() (
   mv "$tmp/tree" "$dir"
 )
 
+# A lib dir the mirror has no archive for: a clone at the pinned commit with the Git LFS pointers
+# materialized. A checkout already at that commit is kept, as install_tree keeps one.
+install_clone() (
+  local dir=$1 commit=$2 url=$3 branch=$4
+  if [ -e "$dir/.git" ]; then
+    [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || {
+      echo "Expected $commit in $dir" >&2; exit 1
+    }
+    return
+  fi
+  mkdir -p "$(dirname "$dir")"
+  if [ -d "$dir" ]; then rmdir "$dir"; fi
+  tmp="$(mktemp -d "$dir.tmp.XXXXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  echo "Cloning $dir at $commit"
+  git clone "$url" "$tmp/tree"
+  git -C "$tmp/tree" lfs install --local
+  git -C "$tmp/tree" checkout --detach "$commit"
+  git -C "$tmp/tree" lfs pull
+  mv "$tmp/tree" "$dir"
+)
+
 echo "Blender $BLENDER_TAG and lib/$PLATFORM_LIBS"
 install_tree "$BLENDER_DIR" "$BLENDER_COMMIT" "$BLENDER_SHA256" "${MIRROR%/}/blender.tar.zst"
 # BLENDER_LIBDIR may name a prepared local overlay.
 if [ -z "${BLENDER_LIBDIR:-}" ]; then
-  install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256" "${MIRROR%/}/$PLATFORM_LIBS.tar.zst"
+  if [ -n "${LIB_URL:-}" ]; then
+    install_clone "$LIBDIR" "$LIB_COMMIT" "$LIB_URL" "$LIB_BRANCH"
+  else
+    install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256" "${MIRROR%/}/$PLATFORM_LIBS.tar.zst"
+  fi
   # platform_apple.cmake checks for .git even on a verified archive.
   if [ "$PLATFORM_LIBS" = macos_arm64 ] && [ ! -e "$LIBDIR/.git" ]; then mkdir "$LIBDIR/.git"; fi
 fi
@@ -467,7 +506,7 @@ if [ -n "${CCACHE:-}" ]; then
   EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
-if [ "$PLATFORM_LIBS" = linux_x64 ]; then
+if [ "$(uname -s)" = Linux ]; then
   install_tree "$OPTIX_DIR" "$OPTIX_COMMIT" \
     4edf6be8cef40b4f41c181ff181a033b996daf1d8c4206695e4da746137e6af1 \
     "https://github.com/NVIDIA/optix-dev/archive/$OPTIX_COMMIT.tar.gz"
@@ -567,7 +606,7 @@ no_python
 # Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
-if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
+if [ "${LIB_EXT}" = "so" ]; then
   KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
   for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then
