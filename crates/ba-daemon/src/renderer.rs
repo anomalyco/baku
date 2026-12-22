@@ -612,6 +612,7 @@ impl RenderExecutor for Local {
 struct Replica {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     external: Option<Box<stream::Transfer>>,
+    worker: std::path::PathBuf,
     engine: NativeEngine,
     commands: HandlerRegistry,
     specs: SpecRegistry,
@@ -714,12 +715,15 @@ impl Replica {
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), CommandError> {
-        render::activate_cycles_device(&mut self.engine, device).map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!("Cycles device '{device}' was rejected: {e}"),
+        let target = if device.trim().eq_ignore_ascii_case("CPU") {
+            "CPU".to_owned()
+        } else {
+            probe_worker_for_device(&self.worker, device)?.device
+        };
+        render::activate_cycles_device(&mut self.engine, &target).map_err(|e| {
+            gpu_unavailable(format!("Cycles device '{device}' was rejected: {e}")).with_hint(
+                "Use AUTO or CPU, or apply_engine: false to store the preference without activating it.",
             )
-            .with_hint("Use AUTO or CPU, or apply_engine: false to store the preference without activating it.")
         })?;
         self.config.cycles_device = device.to_owned();
         self.identity = identity_of(&self.engine);
@@ -939,23 +943,23 @@ fn parse_device_line(output: &str) -> Option<String> {
     })
 }
 
+/// Backends accepted by `ba_commands::handlers::render::activate_cycles_device`
+/// on this platform. `"CPU"` at render-worker startup still probes a real GPU
+/// backend so a GPU-less host cannot boot the GPU replica.
 fn probe_candidates(requested: &str) -> Vec<&'static str> {
     match requested.trim().to_ascii_uppercase().as_str() {
-        "AUTO" | "" => ba_protocol::CYCLES_AUTO_ORDER
+        "AUTO" | "CPU" | "" => ba_protocol::CYCLES_AUTO_ORDER
             .iter()
             .copied()
             .filter(|&d| match d {
                 "METAL" => cfg!(target_os = "macos"),
-                "OPTIX" | "CUDA" | "HIP" | "ONEAPI" => cfg!(not(target_os = "macos")),
+                "OPTIX" | "CUDA" => cfg!(not(target_os = "macos")),
                 _ => false,
             })
             .collect(),
-        "METAL" => vec!["METAL"],
-        "OPTIX" => vec!["OPTIX"],
-        "CUDA" => vec!["CUDA"],
-        "HIP" => vec!["HIP"],
-        "ONEAPI" => vec!["ONEAPI"],
-        "CPU" => vec!["CPU"],
+        "METAL" if cfg!(target_os = "macos") => vec!["METAL"],
+        "OPTIX" if cfg!(not(target_os = "macos")) => vec!["OPTIX"],
+        "CUDA" if cfg!(not(target_os = "macos")) => vec!["CUDA"],
         _ => Vec::new(),
     }
 }
@@ -964,6 +968,12 @@ fn probe_worker_for_device(
     worker: &std::path::Path,
     requested: &str,
 ) -> Result<WorkerProbe, CommandError> {
+    let candidates = probe_candidates(requested);
+    if candidates.is_empty() {
+        return Err(gpu_unavailable(format!(
+            "Unsupported Cycles compute device '{requested}'"
+        )));
+    }
     let version_out = Command::new(worker)
         .args(["--version", "--features"])
         .env_remove("LD_LIBRARY_PATH")
@@ -1001,12 +1011,6 @@ fn probe_worker_for_device(
         return Err(gpu_unavailable(format!(
             "Cycles worker '{}' does not report a valid version with 'serve' feature",
             worker.display()
-        )));
-    }
-    let candidates = probe_candidates(requested);
-    if candidates.is_empty() {
-        return Err(gpu_unavailable(format!(
-            "Unsupported Cycles compute device '{requested}'"
         )));
     }
     let mut errors = Vec::new();
@@ -1126,17 +1130,21 @@ pub fn serve() -> Result<(), String> {
         let worker = runtime.join(crate::CYCLES_WORKER_EXE);
         let probe = probe_worker_for_device(&worker, &cfg.cycles_device)?;
         let mut engine = NativeEngine::init_default(true).map_err(failure)?;
-        render::activate_cycles_device(&mut engine, &probe.device).map_err(|err| {
+        let active_device = if cfg.cycles_device.trim().eq_ignore_ascii_case("CPU") {
+            "CPU"
+        } else {
+            probe.device.as_str()
+        };
+        render::activate_cycles_device(&mut engine, active_device).map_err(|err| {
             gpu_unavailable(format!(
-                "Cycles device '{}' was rejected: {err}",
-                probe.device
+                "Cycles device '{active_device}' was rejected: {err}"
             ))
         })?;
         let info = build_gpu_info(&engine, &probe)?;
         gpu::remember_info(&info);
-        Ok((permit, engine))
+        Ok((permit, engine, worker))
     })();
-    let (permit, engine) = match startup {
+    let (permit, engine, worker) = match startup {
         Ok(ok) => ok,
         Err(err) => {
             return output.send(Message::Failed(err.to_body()));
@@ -1145,6 +1153,7 @@ pub fn serve() -> Result<(), String> {
     let mut replica = Replica {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         external: None,
+        worker,
         identity: identity_of(&engine),
         engine,
         config: cfg,

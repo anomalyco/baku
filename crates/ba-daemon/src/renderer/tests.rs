@@ -913,6 +913,35 @@ fn gpu_info_json_and_probe_info_match_session_schema() {
 }
 
 #[cfg(unix)]
+fn platform_gpu() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "METAL"
+    } else {
+        "OPTIX"
+    }
+}
+
+#[test]
+fn probe_candidates_match_supported_gpu_backends() {
+    let expected = if cfg!(target_os = "macos") {
+        vec!["METAL"]
+    } else {
+        vec!["OPTIX", "CUDA"]
+    };
+    for req in ["AUTO", "CPU", "", "auto", "cpu"] {
+        assert_eq!(probe_candidates(req), expected, "{req}");
+    }
+    assert!(probe_candidates("HIP").is_empty());
+    assert!(probe_candidates("ONEAPI").is_empty());
+    if cfg!(target_os = "macos") {
+        assert!(probe_candidates("OPTIX").is_empty());
+        assert!(probe_candidates("CUDA").is_empty());
+    } else {
+        assert!(probe_candidates("METAL").is_empty());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
     use std::os::unix::fs::PermissionsExt;
@@ -926,15 +955,7 @@ fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
 
     let write_script = |name: &str, body: &str| {
         let path = dir.join(name);
-        std::fs::write(
-            &path,
-            format!(
-                "#!/bin/sh
-{body}
-"
-            ),
-        )
-        .unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
@@ -942,13 +963,22 @@ fn probe_worker_rejects_missing_or_unusable_gpu_and_parses_device() {
     // Missing 'serve' feature -> InvalidState.
     let no_serve = write_script(
         "no-serve",
-        "echo 'ba-cycles-worker 5.3.0'
-echo 'features=aovs,bake'",
+        "echo 'ba-cycles-worker 5.3.0'\necho 'features=aovs,bake'",
     );
     let err = probe_worker_for_device(&no_serve, "AUTO").unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 
-    // No usable GPU device on AUTO -> InvalidState (never silently succeeds on CPU).
+    // Unsupported backends (HIP, ONEAPI) are refused without spawning the worker.
+    let marker = dir.join("invoked");
+    let spy = write_script("spy", &format!("touch '{}'\nexit 1", marker.display()));
+    for unsupported in ["HIP", "ONEAPI"] {
+        let err = probe_worker_for_device(&spy, unsupported).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState, "{unsupported}: {err:?}");
+        assert!(!marker.exists(), "{unsupported} must not spawn worker");
+    }
+
+    // No usable GPU device -> InvalidState for both AUTO and CPU (never starts
+    // the GPU replica on a host without a GPU).
     let no_gpu = write_script(
         "no-gpu",
         r#"if [ "$1" = "--version" ]; then
@@ -963,13 +993,13 @@ fi
 echo "ba-cycles-worker: requested device unavailable: $4" >&2
 exit 1"#,
     );
-    let err = probe_worker_for_device(&no_gpu, "AUTO").unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
-    let cpu = probe_worker_for_device(&no_gpu, "CPU").unwrap();
-    assert_eq!(cpu.device, "CPU");
-    assert_eq!(cpu.renderer.as_deref(), Some("Fake CPU"));
+    for req in ["AUTO", "CPU"] {
+        let err = probe_worker_for_device(&no_gpu, req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState, "{req}: {err:?}");
+    }
 
-    // Usable GPU device -> parsed renderer, vendor, version.
+    // Usable GPU device -> parsed renderer, vendor, version; CPU startup still
+    // reports the real GPU backend rather than backend="CPU".
     let gpu = write_script(
         "ok-gpu",
         r#"if [ "$1" = "--version" ]; then
@@ -977,13 +1007,75 @@ exit 1"#,
   echo 'features=aovs,serve'
   exit 0
 fi
-echo "device=NVIDIA RTX 5090 id=4_0" >&2"#,
+if [ "$4" = "METAL" ]; then
+  echo 'device=Apple M5 Max (GPU - 40 cores) id=METAL_0' >&2
+else
+  echo "device=NVIDIA RTX 5090 id=${4}_0" >&2
+fi"#,
     );
-    let found = probe_worker_for_device(&gpu, "OPTIX").unwrap();
-    assert_eq!(found.device, "OPTIX");
-    assert_eq!(found.vendor.as_deref(), Some("NVIDIA"));
-    assert_eq!(found.renderer.as_deref(), Some("NVIDIA RTX 5090"));
+    let backend = platform_gpu();
+    let found = probe_worker_for_device(&gpu, backend).unwrap();
+    assert_eq!(found.device, backend);
     assert_eq!(found.version, "ba-cycles-worker BSG1 Cycles 5.3.0");
+    if cfg!(target_os = "macos") {
+        assert_eq!(found.vendor.as_deref(), Some("Apple"));
+        assert_eq!(
+            found.renderer.as_deref(),
+            Some("Apple M5 Max (GPU - 40 cores)")
+        );
+    } else {
+        assert_eq!(found.vendor.as_deref(), Some("NVIDIA"));
+        assert_eq!(found.renderer.as_deref(), Some("NVIDIA RTX 5090"));
+    }
+
+    let cpu_probe = probe_worker_for_device(&gpu, "CPU").unwrap();
+    assert_eq!(cpu_probe.device, backend);
+    let engine = NativeEngine::init_default(true).unwrap();
+    let info = build_gpu_info(&engine, &cpu_probe).unwrap();
+    assert_eq!(info["enabled"], true);
+    assert_eq!(info["backend"], backend);
+    assert_ne!(info["backend"], "CPU");
+
+    // Replica::set_device probes the worker for non-CPU devices, refuses with
+    // InvalidState leaving config untouched on failure, and skips probing for CPU.
+    let make_replica = |session: &str, worker: std::path::PathBuf, initial: &str| Replica {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        external: None,
+        worker,
+        engine: NativeEngine::init_default(true).unwrap(),
+        commands: HandlerRegistry::new(),
+        specs: SpecRegistry::load_all(),
+        state: SessionState::new(session),
+        config: BaConfig {
+            cycles_device: initial.to_owned(),
+            ..Default::default()
+        },
+        revision: None,
+        changed: None,
+        render_data: None,
+        pressure_read: Instant::now(),
+        identity: json!({}),
+    };
+
+    let mut failing = make_replica("set-device-failing", no_gpu.clone(), "CPU");
+    let err = failing.set_device(backend).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(failing.config.cycles_device, "CPU");
+    let err = failing.set_device("HIP").unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
+    assert_eq!(failing.config.cycles_device, "CPU");
+    drop(failing);
+
+    let mut spy_replica = make_replica("set-device-cpu", spy, backend);
+    spy_replica.set_device("CPU").unwrap();
+    assert_eq!(spy_replica.config.cycles_device, "CPU");
+    assert!(!marker.exists(), "set_device(CPU) must not spawn worker");
+    drop(spy_replica);
+
+    let mut working = make_replica("set-device-working", gpu, "CPU");
+    working.set_device(backend).unwrap();
+    assert_eq!(working.config.cycles_device, backend);
+    drop(working);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
