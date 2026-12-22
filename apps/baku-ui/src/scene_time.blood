@@ -175,20 +175,20 @@ fn paint_scene_rail(r: SceneRail, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let w = c.bounds.w
     let y = c.bounds.h*0.5
     let play = std.num.clamp(w*r.t,2.0f32,w-2.0)
-    let track = ui.canvas.StrokeStyle { width:2.0,ink:rgb(0x515159),caps:ui.CAP_ROUND }
+    let track = ui.canvas.StrokeStyle { width:2.0,ink:rgb(0x4e4a45),caps:ui.CAP_ROUND }
     c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(w,y),track)
-    c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(play,y),ui.canvas.StrokeStyle { width:2.0,ink:rgb(0xb4b4be) })
+    c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(play,y),ui.canvas.StrokeStyle { width:2.0,ink:rgb(0xb8a996) })
     for i in 0..r.count {
         let x = r.ranges[2*i]*w
         let end = std.f32.max(x+1.0,r.ranges[2*i+1]*w)
-        c.line(ui.canvas.Pt.new(x,y+5.0),ui.canvas.Pt.new(end,y+5.0),ui.canvas.StrokeStyle { width:1.6,ink:rgb(0x6bc5ad) })
+        c.line(ui.canvas.Pt.new(x,y+5.0),ui.canvas.Pt.new(end,y+5.0),ui.canvas.StrokeStyle { width:1.6,ink:rgb(0x46c97f) })
     }
     let step = 1u64
     while step.to_f32()*w < 9.0*r.span.to_f32() { step *= 2 }
     for i in 0..(r.span/step)+1 {
         let x = i.to_f32()*step.to_f32()/r.span.to_f32()*w
         let h = if i%5 == 0 { 6.0f32 } else { 3.0f32 }
-        c.line(ui.canvas.Pt.new(x,y-h-2.0),ui.canvas.Pt.new(x,y-2.0),ui.canvas.StrokeStyle { width:1.0,ink:rgb(0x85858d) })
+        c.line(ui.canvas.Pt.new(x,y-h-2.0),ui.canvas.Pt.new(x,y-2.0),ui.canvas.StrokeStyle { width:1.0,ink:rgb(FAINT) })
     }
     c.line(ui.canvas.Pt.new(play,y-9.0),ui.canvas.Pt.new(play,y+9.0),ui.canvas.StrokeStyle { width:2.5,ink:rgb(ACCENT),caps:ui.CAP_ROUND })
     c.tri_solid(ui.canvas.Pt.new(play-4.0,y-10.0),ui.canvas.Pt.new(play+4.0,y-10.0),ui.canvas.Pt.new(play,y-4.0),rgb(ACCENT),0u32)
@@ -198,8 +198,8 @@ fn paint_scene_rail(r: SceneRail, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
 fn scene_deck(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let t = s.vp.time
     let row = open_aligned(mut v, "scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
-    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(23,23,26,0.96)),radius:12.0,
-        border_w:s.kit.hair,border:.Some(rgb(0x444448)),pad:ui.Insets.xy(10.0,0.0) })
+    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(22,22,22,0.96)),radius:12.0,
+        border_w:s.kit.hair,border:.Some(rgb(0x3f3c39)),pad:ui.Insets.xy(10.0,0.0) })
     let live = (!s.vp.read_only || t.ready.len() > 0) && !s.vp.offline
     if live {
         let names = ["Start","Step back",if t.playing { "Pause" } else { "Play" },"Step forward","End"]
@@ -207,7 +207,7 @@ fn scene_deck(s: Studio, mut v: ui.View<Msg>, width: f32) {
         let ids = ["first","back","play","next","last"]
         for i in 0..5u64 {
             button(mut v,s.kit,Btn { key:"scene.time.${ids[i]}",label:names[i].clone(),symbol:symbols[i].clone(),icon_only:true,
-                tone:if i == 2 { Tone.Primary } else { Tone.Quiet },ground:CARD,round:true,width:30.0,height:30.0 },
+                tone:if i == 2 { if t.playing { Tone.Accent } else { Tone.Primary } } else { Tone.Quiet },ground:CARD,round:true,width:30.0,height:30.0 },
                 .Transport { action:ids[i].clone() })
         }
     } else { label(mut v,"follow",if s.vp.offline { "Offline" } else { "Following host" },150.0,26.0,12.0,MEDIUM,MUTED) }

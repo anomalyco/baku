@@ -17,10 +17,12 @@ const PIP_Y: f32 = 62.0
 pub const MAX_STUDIO_TOOLS: u64 = 16
 pub const MAX_STUDIO_GROUPS: u64 = 24
 pub const MAX_CARD_CONTROLS: u64 = 64
-const BLUE: u32 = 0x2563eb
-const GLASS: u32 = 0x18181b
-const ANIMATOR_INK: u32 = 0x3b82f6
-const AGENT_INK: u32 = 0xa855f7
+const GLASS: u32 = 0x181818
+const BORDER_INK: u32 = 0x3a3835
+const ANIMATOR_INK: u32 = 0xe5484d
+const ANIMATOR_TEXT: u32 = 0xf48b8f
+const AGENT_INK: u32 = 0xe8a849
+const AGENT_TEXT: u32 = 0xf5c678
 
 fn studio_mode(s: Studio) -> bool {
     live_view(s) && s.desk.panel == 0 && s.vp.ext.id != "" && s.vp.ext.id == extension_target(s) && s.vp.ext.page.is_studio()
@@ -37,11 +39,11 @@ fn viewer_height(s: Studio, height: f32) -> f32 {
 }
 
 fn studio_card(mut v: ui.View<Msg>, k: Kit, pad: f32) {
-    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(24,24,27,0.96)),radius:R_LG+2.0,squircle:true,
-        border_w:k.hair,border:.Some(rgb(0x3f3f46)),pad:ui.Insets.all(pad) })
+    apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(22,22,22,0.96)),radius:R_LG+2.0,squircle:true,
+        border_w:k.hair,border:.Some(rgb(BORDER_INK)),pad:ui.Insets.all(pad) })
 }
 
-// A pill on a floating card: Rune's hit target, royal blue while active,
+// A pill on a floating card: Rune's hit target, Blood crimson while active,
 // with an optional quieter shortcut after its label.
 fn studio_pill(mut v: ui.View<Msg>, k: Kit, key: str, label: str, value: str, shown: str, note: str, active: bool,
     width: f32, height: f32, move msg: Msg) {
@@ -49,7 +51,7 @@ fn studio_pill(mut v: ui.View<Msg>, k: Kit, key: str, label: str, value: str, sh
     let group = open_stack(mut v, key, if fixed { .Fixed(width) } else { .Hug }, .Fixed(height))
     put_button_box(mut v, "hit", "", .Fill, .Fill, ui.Font.body(), move msg)
     let id = v.last_id()
-    let fill = if active { if id == k.held { 0x1d4ed8u32 } else { BLUE } }
+    let fill = if active { if id == k.held { ACCENT_DEEP } else if id == k.hot { ACCENT_HOVER } else { ACCENT_CRIMSON } }
         else if id == k.held { mix(GLASS,WHITE,PRESSED) } else if id == k.hot { mix(GLASS,WHITE,HOVER) } else { GLASS }
     apply_style(mut v, ui.Style { radius:R_SM+1.0,squircle:true,bg:.Some(rgb(fill)) })
     ax(mut v, key, label, value)
@@ -57,8 +59,8 @@ fn studio_pill(mut v: ui.View<Msg>, k: Kit, key: str, label: str, value: str, sh
     v.decorative()
     apply_pad(mut v, ui.Insets.xy(if fixed { 0.0 } else { 9.0 }, 0.0))
     if fixed { v.spacer("lead", .Fill, .Fill) }
-    word(mut v, "label", shown, 12.0, MEDIUM, if active { WHITE } else { TEXT })
-    if note != "" { word(mut v, "note", note, 10.5, MONO, if active { WHITE } else { MUTED }) }
+    word(mut v, "label", shown, 12.0, MEDIUM, TEXT)
+    if note != "" { word(mut v, "note", note, 10.5, MONO, if active { TEXT } else { MUTED }) }
     if fixed { v.spacer("tail", .Fill, .Fill) }
     v.end(move content)
     v.end(move group)
@@ -69,7 +71,7 @@ fn tone_ink(tone: str) -> u32 {
 }
 
 fn tone_text(tone: str) -> u32 {
-    match tone { "agent" => 0xd8b4fe, "animator" => 0x93c5fd, "accent" => ACCENT, _ => MUTED }
+    match tone { "agent" => AGENT_TEXT, "animator" => ANIMATOR_TEXT, "accent" => ACCENT_SOFT, _ => MUTED }
 }
 
 // An Animator or Agent badge: the tone's wash, rim and lighter ink.
@@ -110,7 +112,7 @@ fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
         let item = page.toolbar[i]
         if i > 0 && item.group != page.toolbar[i-1].group {
             v.spacer("gap$i", .Fixed(4.0), .Fill)
-            block(mut v, "divider$i", .Fixed(1.0), .Fixed(18.0), 0x3f3f46, 0.0)
+            block(mut v, "divider$i", .Fixed(1.0), .Fixed(18.0), BORDER_INK, 0.0)
             v.spacer("after$i", .Fixed(4.0), .Fill)
         }
         let note = if notes { short(item.shortcut,3) } else { "" }
@@ -118,7 +120,7 @@ fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
             short(item.label,14),note,item.active,0.0,28.0,.Anim { action:"tool",i,choice:0 })
     }
     v.spacer("exit-gap", .Fixed(4.0), .Fill)
-    block(mut v, "exit-divider", .Fixed(1.0), .Fixed(18.0), 0x3f3f46, 0.0)
+    block(mut v, "exit-divider", .Fixed(1.0), .Fixed(18.0), BORDER_INK, 0.0)
     v.spacer("exit-after", .Fixed(4.0), .Fill)
     studio_pill(mut v,s.kit,"studio.exit","Show panels","tab=${s.tab}","Panels","",false,0.0,28.0,.Anim { action:"exit",i:0,choice:0 })
     v.end(move pill)
@@ -158,8 +160,9 @@ fn studio_control(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
             let main = open_stack(mut v, "row", .Fill, .Fill)
             put_button_box(mut v, "hit", "", .Fill, .Fill, ui.Font.body(), .Panel { action:"clip",i,choice:0 })
             let id = v.last_id()
-            let fill = if c.selected { mix(GLASS,BLUE,0.34) } else if id == k.held { mix(GLASS,WHITE,PRESSED) } else if id == k.hot { mix(GLASS,WHITE,HOVER) } else { GLASS }
-            apply_style(mut v, ui.Style { radius:R_SM,squircle:true,bg:.Some(rgb(fill)) })
+            let fill = if c.selected { mix(GLASS,ACCENT_CRIMSON,0.36) } else if id == k.held { mix(GLASS,WHITE,PRESSED) } else if id == k.hot { mix(GLASS,WHITE,HOVER) } else { GLASS }
+            apply_style(mut v, ui.Style { radius:R_SM,squircle:true,bg:.Some(rgb(fill)),
+                border_w:if c.selected { k.hair } else { 0.0 },border:.Some(rgb(mix(GLASS,ACCENT,0.48))) })
             ax(mut v, "panel.control.${c.id}", c.label, "selected=${c.selected} looping=${c.looping} tag=${c.tag}")
             let line = open_aligned(mut v, "line", .Fill, .Fill, 5.0, .Center)
             v.decorative()
@@ -344,7 +347,7 @@ fn reference_pip(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     let slot = open_col(mut v, "reference-slot", .Fill, .Fill, 0.0)
     apply_pad(mut v, ui.Insets { left:at.x,top:at.y,right:0.0,bottom:0.0 })
     let card = open_stack(mut v, "studio-reference", .Fixed(at.w), .Fixed(at.h))
-    apply_style(mut v, ui.Style { bg:.Some(rgb(DEEP)),radius:R_LG,squircle:true,border_w:s.kit.hair,border:.Some(rgb(0x52525b)) })
+    apply_style(mut v, ui.Style { bg:.Some(rgb(DEEP)),radius:R_LG,squircle:true,border_w:s.kit.hair,border:.Some(rgb(0x4a4642)) })
     let index = ref_video_index(r,s.vp.time,s.vp.time.shown)
     ax(mut v,"studio.reference.video","Reference video","frame=$index scene_frame=${s.vp.time.shown} muted=${r.muted} path=${r.path}")
     let picture = open_col(mut v, "picture", .Fill, .Fill, 0.0)
@@ -411,7 +414,7 @@ fn studio_hud(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         let row = open_row(mut v, "notice-row", .Fill, .Fixed(26.0), 0.0)
         v.spacer("left", .Fill, .Fill)
         let note = open_aligned(mut v, "notice", .Hug, .Fixed(26.0), 0.0, .Center)
-        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,18,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
         word(mut v, "message", short(first(s.status,s.vp.ext.error),42), 11.5, MEDIUM, TEXT)
         v.end(move note)
         v.spacer("right", .Fill, .Fill)

@@ -402,7 +402,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     let .Some(v) = c.resolved(p,w.to_f32(),h.to_f32()) else { return false }
     // The clear is visible above finite ground planes. Match unoccluded
     // upward-facing clay at grazing incidence; keep wire contrast in Wire.
-    let sky = if mode == 2 { vec3(0.105,0.12,0.145) } else { vec3(0.84,0.86,0.90) }
+    let sky = if mode == 2 { vec3(0.10,0.098,0.096) } else { vec3(0.87,0.86,0.84) }
     let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color:sky,density:0.0 },0.0)
     if !c.fast && mode != 2 && (!c.gate || c.current(p).ortho == 0.0) {
         view.ao = Ao { mode: .Full, radius: c.ao_radius() }
@@ -424,7 +424,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
         let authored = part.color.len() >= 3 && (std.f32.abs(part.color[0]-1.0) > 0.01 || std.f32.abs(part.color[1]-1.0) > 0.01 || std.f32.abs(part.color[2]-1.0) > 0.01)
         let tint = if mode == 1 || (mode == 0 && authored) { triple(part.color,0) } else if mode == 3 && flagged.contains(part.name) {
             vec3(0.94,0.085,0.034)
-        } else { vec3(0.54,0.56,0.6) }
+        } else { vec3(0.57,0.55,0.53) }
         if part.slot >= base { return false }
         let world = part_matrix(part)
         let id = if mirrored(world) { reflected(mut m,part.slot)? } else { MeshId.of(part.slot) }

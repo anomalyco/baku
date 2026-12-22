@@ -12,7 +12,7 @@ const LANE_PAD: f32 = 8.0
 pub const MAX_LANE_KEYS: u64 = 60
 pub const MAX_SPARK: u64 = 96
 pub const MAX_LANES: u64 = 4
-const SPARK_INK: u32 = 0x60a5fa
+const SPARK_INK: u32 = 0xb8a996
 
 fn anim_active(t: AnimTimeline) -> u64 {
     for i in 0..t.tracks.len() { if t.tracks[i].clip == t.active_clip { return i } }
@@ -66,11 +66,11 @@ fn paint_ruler(r: RulerInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let h = c.bounds.h
     for i in 0..r.ticks {
         c.line(ui.canvas.Pt.new(r.tx[i],h-(if r.major[i] { 7.0f32 } else { 3.5f32 })),ui.canvas.Pt.new(r.tx[i],h),
-            ui.canvas.StrokeStyle { width:1.0,ink:rgb(if r.major[i] { 0x71717a } else { 0x52525b }) })
+            ui.canvas.StrokeStyle { width:1.0,ink:rgb(if r.major[i] { FAINT } else { 0x4a4642 }) })
     }
     if r.play >= 0.0 {
-        c.line(ui.canvas.Pt.new(r.play,4.0),ui.canvas.Pt.new(r.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ANIMATOR_INK) })
-        c.tri_solid(ui.canvas.Pt.new(r.play-5.0,2.0),ui.canvas.Pt.new(r.play+5.0,2.0),ui.canvas.Pt.new(r.play,9.0),rgb(ANIMATOR_INK),0u32)
+        c.line(ui.canvas.Pt.new(r.play,4.0),ui.canvas.Pt.new(r.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ACCENT) })
+        c.tri_solid(ui.canvas.Pt.new(r.play-5.0,2.0),ui.canvas.Pt.new(r.play+5.0,2.0),ui.canvas.Pt.new(r.play,9.0),rgb(ACCENT),0u32)
     }
     c
 }
@@ -99,16 +99,17 @@ fn paint_lane(l: LaneInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let w = c.bounds.w
     let h = c.bounds.h
     let mid = h*0.5
-    c.line(ui.canvas.Pt.new(0.0,h-0.5),ui.canvas.Pt.new(w,h-0.5),ui.canvas.StrokeStyle { width:1.0,ink:rgb(0x27272a) })
-    let line = if l.active { ui.Color.srgb(96,165,250,0.9) } else { ui.Color.srgb(148,163,184,0.55) }
+    c.line(ui.canvas.Pt.new(0.0,h-0.5),ui.canvas.Pt.new(w,h-0.5),ui.canvas.StrokeStyle { width:1.0,ink:rgb(0x262422) })
+    let spark = if l.active { SPARK_INK } else { FAINT }
+    let line = ui.Color.srgb(((spark>>16)&255u32).to_u8(),((spark>>8)&255u32).to_u8(),(spark&255u32).to_u8(),if l.active { 0.88 } else { 0.50 })
     for i in 1..l.spark {
         c.line(ui.canvas.Pt.new(l.sx[i-1],l.sy[i-1]),ui.canvas.Pt.new(l.sx[i],l.sy[i]),ui.canvas.StrokeStyle { width:1.3,ink:line,caps:ui.CAP_ROUND })
     }
-    if l.play >= 0.0 { c.line(ui.canvas.Pt.new(l.play,0.0),ui.canvas.Pt.new(l.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ANIMATOR_INK) }) }
+    if l.play >= 0.0 { c.line(ui.canvas.Pt.new(l.play,0.0),ui.canvas.Pt.new(l.play,h),ui.canvas.StrokeStyle { width:2.0,ink:rgb(ACCENT) }) }
     for i in 0..l.keys {
         let r = if l.here[i] { 5.5f32 } else { 4.5f32 }
-        if l.agent[i] { diamond(mut c,l.kx[i],mid,r,rgb(AGENT_INK),true) }
-        else { diamond(mut c,l.kx[i],mid,r,rgb(if l.here[i] { 0x93c5fd } else { ANIMATOR_INK }),false) }
+        if l.agent[i] { diamond(mut c,l.kx[i],mid,r,rgb(if l.here[i] { AGENT_TEXT } else { AGENT_INK }),true) }
+        else { diamond(mut c,l.kx[i],mid,r,rgb(if l.here[i] { ANIMATOR_TEXT } else { ANIMATOR_INK }),false) }
     }
     c
 }
@@ -162,7 +163,7 @@ fn timeline_controls(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let ids = ["first","back","play","next","last"]
     for i in 0..5u64 {
         button(mut v,k,Btn { key:"studio.time.${ids[i]}",label:names[i].clone(),symbol:symbols[i].clone(),icon_only:true,
-            tone:if i == 2 { Tone.Primary } else { Tone.Quiet },round:true,width:28.0,height:28.0,dim:!live,
+            tone:if i == 2 { if t.playing { Tone.Accent } else { Tone.Primary } } else { Tone.Quiet },round:true,width:28.0,height:28.0,dim:!live,
             value:"frame=${t.shown}" },.Transport { action:ids[i].clone() })
     }
     let r = s.vp.ref_video

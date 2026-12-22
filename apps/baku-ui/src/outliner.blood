@@ -32,12 +32,12 @@ fn entity_symbol(kind: str) -> str {
 
 fn entity_ink(kind: str, active: bool) -> u32 {
     match kind {
-        "CAMERA" => if active { 0xffad51 } else { 0x9dbde2 }
-        "LIGHT" => 0xefbe64
-        "ARMATURE" => 0x72d5ae
+        "CAMERA" => if active { ACCENT } else { 0xd4c9b8 }
+        "LIGHT" => 0xf5c063
+        "ARMATURE" => 0x46c97f
         "GROUP" => 0xc5b294
-        "CURVE" | "CURVES" | "HAIR" => 0xc2a5ec
-        _ => 0xabb1bb
+        "CURVE" | "CURVES" | "HAIR" => 0xe8a849
+        _ => MUTED
     }
 }
 

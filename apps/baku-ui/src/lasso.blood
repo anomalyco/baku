@@ -1235,9 +1235,9 @@ fn paint_lasso_fill(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     cy /= d.count.to_f32()
     let center = ui.canvas.Pt.new(cx, cy)
     let fill_ink = if d.closed && !d.hit {
-        ui.Color.srgb(240, 180, 41, 0.10)
+        ui.Color.srgb(232, 168, 73, 0.12)
     } else {
-        ui.Color.srgb(140, 184, 255, 0.14)
+        ui.Color.srgb(229, 72, 77, 0.16)
     }
     // Triangle fan from centroid capped at 120 triangles (CTX_TRIS = 128).
     if d.count >= 3 {
@@ -1255,7 +1255,7 @@ fn paint_lasso_fill(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
         }
     }
     // Dark outer backing halo stroke (at most MAX_LASSO_PTS = 128 strokes <= 256).
-    let halo = ui.canvas.StrokeStyle { width: 3.4, ink: ui.Color.srgb(10, 12, 16, 0.80), caps: ui.CAP_ROUND }
+    let halo = ui.canvas.StrokeStyle { width: 3.4, ink: ui.Color.srgb(12, 11, 11, 0.82), caps: ui.CAP_ROUND }
     let segs = if d.closed { d.count } else { d.count - 1 }
     for i in 0..segs {
         let j = (i + 1) % d.count
@@ -1272,9 +1272,9 @@ fn paint_lasso_stroke(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let h = c.bounds.h
     if w <= 4.0 || h <= 4.0 { return c }
     let stroke_ink = if d.closed && !d.hit {
-        ui.Color.srgb(252, 190, 84, 0.94)
+        ui.Color.srgb(245, 192, 99, 0.94)
     } else {
-        ui.Color.srgb(140, 200, 255, 0.96)
+        ui.Color.srgb(229, 72, 77, 0.96)
     }
     let core = ui.canvas.StrokeStyle { width: 1.8, ink: stroke_ink, caps: ui.CAP_ROUND }
     let segs = if d.closed { d.count } else { d.count - 1 }
@@ -1297,7 +1297,7 @@ fn paint_lasso_stroke(d: LassoCanvas, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
         let last_pt = ui.canvas.Pt.new(std.num.clamp(d.pts[(d.count - 1) * 2] * w, 2.0f32, w - 2.0), std.num.clamp(d.pts[(d.count - 1) * 2 + 1] * h, 2.0f32, h - 2.0))
         if last_pt.dist(first_pt) > 1.0 {
             let chord = ui.canvas.StrokeStyle {
-                width: 1.4, ink: ui.Color.srgb(140, 200, 255, 0.58), dash_period: 7.0, dash_duty: 0.5, caps: ui.CAP_DASH
+                width: 1.4, ink: ui.Color.srgb(244, 139, 143, 0.62), dash_period: 7.0, dash_duty: 0.5, caps: ui.CAP_DASH
             }
             c.line(last_pt, first_pt, chord)
         }

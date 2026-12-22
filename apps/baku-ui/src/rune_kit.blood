@@ -22,7 +22,7 @@ pub fn lit(k: Kit) -> Option<ui.GlassRim> {
 
 /// What a button is for, and so what it is made of (`button.rs`, `ButtonTone`).
 @derive(Eq, Copy)
-pub enum Tone { Neutral, Primary, Ghost, Quiet, Danger }
+pub enum Tone { Neutral, Primary, Accent, Ghost, Quiet, Danger }
 
 @derive(Copy)
 pub struct Material { fill: u32, hover: u32, pressed: u32, rim: u32, ink: u32, lit: u32 }
@@ -30,8 +30,9 @@ pub struct Material { fill: u32, hover: u32, pressed: u32, rim: u32, ink: u32, l
 /// `tone`'s surface over the opaque `ground` it sits on, at rest, hovered and pressed.
 pub fn material(tone: Tone, ground: u32) -> Material {
     match tone {
-        .Primary => Material { fill: PRIMARY_FILL, hover: 0xefefef, pressed: 0xd6d6da, rim: mix(PRIMARY_FILL, WHITE, 0.5), ink: PRIMARY_INK, lit: PRIMARY_INK }
-        .Neutral => Material { fill: NEUTRAL_FILL, hover: 0x2f2f32, pressed: 0x212123, rim: mix(NEUTRAL_FILL, WHITE, 0.14), ink: TEXT, lit: TEXT }
+        .Primary => Material { fill: PRIMARY_FILL, hover: 0xf6f1e4, pressed: 0xd8d0c1, rim: mix(PRIMARY_FILL, WHITE, 0.5), ink: PRIMARY_INK, lit: PRIMARY_INK }
+        .Accent => Material { fill: ACCENT_CRIMSON, hover: ACCENT_HOVER, pressed: ACCENT_DEEP, rim: mix(ACCENT, WHITE, 0.25), ink: TEXT, lit: WHITE }
+        .Neutral => Material { fill: NEUTRAL_FILL, hover: 0x2f2f2f, pressed: 0x202020, rim: mix(NEUTRAL_FILL, WHITE, 0.14), ink: TEXT, lit: TEXT }
         .Danger => {
             let signal = Role.Danger.signal()
             let ink = mix(Role.Danger.ink(), WHITE, 0.25)
@@ -243,7 +244,7 @@ pub fn button(mut v: ui.View<Msg>, k: Kit, move b: Btn, move msg: Msg) {
     let bare = b.tone == Tone.Ghost || b.tone == Tone.Quiet
     let fill = if b.dim { b.ground } else if held { m.pressed } else if hot || b.selected { m.hover } else { m.fill }
     apply_style(mut v, ui.Style {
-        radius, squircle: true, bg: .Some(if b.glass && !hot && !held && !b.selected { ui.Color.srgb(24,24,27,0.94) } else { rgb(fill) })
+        radius, squircle: true, bg: .Some(if b.glass && !hot && !held && !b.selected { ui.Color.srgb(23,22,22,0.94) } else { rgb(fill) })
         border: .Some(rgb(if bare { fill } else if b.selected { mix(fill, WHITE, 0.26) } else { m.rim }))
         glass_rim: if bare { .None } else { lit(k) }
     })
@@ -282,7 +283,7 @@ pub fn segments(mut v: ui.View<Msg>, k: Kit, key: str, labels: [str], values: [s
     let groove = mix(ground, BLACK, 0.30)
     let group = open_stack(mut v, key, .Fixed(w * labels.len.to_f32() + 4.0), .Fixed(26.0))
     apply_style(mut v, ui.Style {
-        radius: if floating { 13.0 } else { R_MD }, squircle: true, pad: ui.Insets.all(2.0), bg: .Some(if floating { ui.Color.srgb(20,20,22,0.96) } else { rgb(groove) })
+        radius: if floating { 13.0 } else { R_MD }, squircle: true, pad: ui.Insets.all(2.0), bg: .Some(if floating { ui.Color.srgb(20,20,20,0.96) } else { rgb(groove) })
         border_w: k.hair, border: .Some(rgb(mix(groove, WHITE, 0.07)))
     })
     let rail = open_row(mut v, "rail", .Fill, .Fill, 0.0)

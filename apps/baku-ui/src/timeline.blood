@@ -158,7 +158,7 @@ fn shots(s: Studio, mut v: ui.View<Msg>, width: f32) {
             let content = open_aligned(mut v, "content", .Fill, .Fill, 6.0, .Center)
             v.decorative()
             apply_pad(mut v, ui.Insets.xy(8.0, 0.0))
-            word(mut v, "shot", name, 12.0, MEDIUM, if selected { TEXT } else { 0xdbdbdb })
+            word(mut v, "shot", name, 12.0, MEDIUM, if selected { TEXT } else { 0xe0d9cc })
             let more = room - measure(name, 12.0) - 6.0
             if more >= measure(c.take, 11.0) { word(mut v, "take", c.take, 11.0, MONO, MUTED) }
             if changed && more >= measure(c.take, 11.0) + 14.0 {
@@ -253,7 +253,7 @@ fn cue(s: Studio, mut v: ui.View<Msg>, i: u64, role_index: u64, role: str, w: f3
         if name != "" { word(mut v, "name", name, size, MEDIUM, mix(hue, WHITE, if selected { 0.74 } else { 0.5 })) }
         // What the mix does to this cue, in the order a mixer asks: processing, ducking, level.
         let more = room - measure(name, size) - 6.0
-        let tag = if selected { mix(hue, WHITE, 0.45) } else { mix(DEEP, hue, 0.9) }
+        let tag = mix(hue, WHITE, if selected { 0.45 } else { 0.25 })
         if a.fx != "" && more >= 22.0 { word(mut v, "fx", "FX", 9.0, BOLD, tag); more -= 22.0 }
         if a.duck != "" && more >= 36.0 { word(mut v, "duck", "DUCK", 9.0, BOLD, tag); more -= 36.0 }
         v.end(move plate)
@@ -393,9 +393,9 @@ fn ruler(s: Studio, mut v: ui.View<Msg>, width: f32) {
         v.decorative()
         v.spacer("x", .Fixed(std.num.clamp(point(s, width, s.frame.to_f64()) - w / 2.0, 0.0f32, width - w)), .Fill)
         let badge = open_aligned(mut v, "badge", .Fixed(w), .Fixed(15.0), 2.0, .Center)
-        apply_style(mut v, ui.Style { bg: .Some(rgb(ACCENT)), radius: 4.0, pad: ui.Insets.xy(if pinned { 4.0 } else { 0.0 }, 0.0) })
-        if pinned { icon(mut v, k, "pin", "flag.fill", 10.0, 8.0, 0x0a1424) }
-        label_at(mut v, "frame", text, 0.0, 15.0, 10.5, MONO, 0x0a1424, .Center)
+        apply_style(mut v, ui.Style { bg: .Some(rgb(ACCENT_DEEP)), radius: 4.0, pad: ui.Insets.xy(if pinned { 4.0 } else { 0.0 }, 0.0) })
+        if pinned { icon(mut v, k, "pin", "flag.fill", 10.0, 8.0, TEXT) }
+        label_at(mut v, "frame", text, 0.0, 15.0, 10.5, MONO, TEXT, .Center)
         v.end(move badge)
         v.end(move head)
     }

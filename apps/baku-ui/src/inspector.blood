@@ -157,7 +157,7 @@ fn outliner(s: Studio, mut v: ui.View<Msg>, c: Clip) {
         apply_pad(mut v, ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 })
         block(mut v, "bar", .Fixed(2.0), .Fixed(14.0), if chosen { ACCENT } else { BASE }, 1.0)
         icon(mut v, k, "kind", object_symbol(c, name), 16.0, 11.5, if chosen { TEXT } else { FAINT })
-        word(mut v, "name", short(name, 30), 12.5, if chosen { MEDIUM } else { ui.FACE_REGULAR }, if chosen { TEXT } else { 0xdbdbdb })
+        word(mut v, "name", short(name, 30), 12.5, if chosen { MEDIUM } else { ui.FACE_REGULAR }, if chosen { TEXT } else { 0xe0d9cc })
         v.spacer("push", .Fill, .Fill)
         if name == c.camera && c.lens != "" { word(mut v, "lens", "${c.lens} mm", 10.5, MONO, FAINT) }
         if flagged { icon(mut v, k, "lint", "exclamationmark.triangle.fill", 16.0, 10.5, worst(s).signal()) }
@@ -326,7 +326,7 @@ fn flags_panel(s: Studio, mut v: ui.View<Msg>) {
         chip(mut v, k, "shot", short(std.text.upper(f.shot), 8), Role.Neutral, CARD)
         chip(mut v, k, "take", short(f.take, 8), Role.Neutral, CARD)
         v.end(move top)
-        label(mut v, "note", short(f.note, 46), 0.0, 20.0, 12.5, ui.FACE_REGULAR, 0xdbdbdb)
+        label(mut v, "note", short(f.note, 46), 0.0, 20.0, 12.5, ui.FACE_REGULAR, 0xe0d9cc)
         if st.text != "" { label(mut v, "drift", short(st.text, 50), 0.0, 18.0, 11.0, MEDIUM, st.role.ink()) }
         v.end(move content)
         v.end(move cell)

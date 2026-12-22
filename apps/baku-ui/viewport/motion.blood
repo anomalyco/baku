@@ -240,7 +240,7 @@ fn upload_items(mut staging: Vec<f32>, skins: Vec<DeformBody>, r: Renderer, buff
         world.normal_matrix().push_to(mut staging)
         let tint = if part.name == selected { vec4(0.89,0.57,0.28,1.0) }
             else if mode == 3 && flagged.contains(part.name) { vec4(0.94,0.085,0.034,1.0) }
-            else if mode == 1 { triple(part.color,0).to_vec4(1.0) } else { vec4(0.54,0.56,0.6,1.0) }
+            else if mode == 1 { triple(part.color,0).to_vec4(1.0) } else { vec4(0.57,0.55,0.53,1.0) }
         push_vec4(mut staging,tint)
         push_vec4(mut staging,vec4(part.bone_base.to_f32(),if part.visible { 1.0 } else { 0.0 },mode.to_f32(),if part.name == selected { 1.0 } else { 0.0 }))
     }

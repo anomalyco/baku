@@ -331,7 +331,7 @@ fn overlay_body(color: u32, radius: f32, gizmo: u8, twin: bool) -> std.bytes.Byt
     b.push_byte(1); b.push_byte(1)
     b.push_u32_le(1)
     for v in [0.0f32,0.0,0.9,0.0,0.0,1.15] { bk_f32(mut b,v) }
-    b.push_u32_le(0x94a3b8); bk_f32(mut b,1.5)
+    b.push_u32_le(0xb0a99f); bk_f32(mut b,1.5)
     b.push_u32_le(2)
     for i in 0..2u64 {
         bk_str(mut b,if i == 0 || twin { "l_wrist" } else { "pelvis" }); bk_str(mut b,if i == 0 { "Left wrist" } else { "Pelvis" })
@@ -343,18 +343,18 @@ fn overlay_body(color: u32, radius: f32, gizmo: u8, twin: bool) -> std.bytes.Byt
 }
 
 test "BKU1 0x8c overlay keeps Blender coordinates and enforces colors, radii, gizmos and unique handles" {
-    let r = reply_fixture(140,overlay_body(0x3b82f6,7.0,1,false).view_of())
+    let r = reply_fixture(140,overlay_body(0x46c97f,7.0,1,false).view_of())
     assert r.inspect() == 1
     let o = r.overlay
-    assert o.show_joints && o.studio_floor && o.bones.len() == 1 && o.bones[0].b[2] == 1.15f32 && o.bones[0].color == 0x94a3b8
+    assert o.show_joints && o.studio_floor && o.bones.len() == 1 && o.bones[0].b[2] == 1.15f32 && o.bones[0].color == 0xb0a99f
     assert o.handles.len() == 2 && o.handles[0].id == "l_wrist" && o.handles[0].pos[1] == -0.18f32 && o.handles[0].rot[3] == 1.0f32
     assert o.handles[0].selected && o.handles[0].gizmo == GIZMO_TRANSLATE && o.handles[1].pinned && o.handles[1].label == "Pelvis"
-    for bad in [overlay_body(0x1000000,7.0,1,false),overlay_body(0x3b82f6,40.0,1,false),overlay_body(0x3b82f6,1.0,1,false),
-        overlay_body(0x3b82f6,7.0,3,false),overlay_body(0x3b82f6,7.0,1,true)] {
+    for bad in [overlay_body(0x1000000,7.0,1,false),overlay_body(0x46c97f,40.0,1,false),overlay_body(0x46c97f,1.0,1,false),
+        overlay_body(0x46c97f,7.0,3,false),overlay_body(0x46c97f,7.0,1,true)] {
         let broken = reply_fixture(140,bad.view_of())
         assert broken.inspect() == -1
     }
-    let body = overlay_body(0xef4444,7.0,2,false)
+    let body = overlay_body(0xe5484d,7.0,2,false)
     for i in 0..body.len() {
         let cut = reply_fixture(140,body.view_of()[0..i])
         assert cut.inspect() == -1

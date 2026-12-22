@@ -9,7 +9,7 @@ pub const GIZMO_NONE: u8 = 0
 pub const GIZMO_TRANSLATE: u8 = 1
 pub const GIZMO_ROTATE: u8 = 2
 
-struct OverlayBone { a: [f32;3] = [0.0f32;3], b: [f32;3] = [0.0f32;3], color: u32 = 0x94a3b8, width: f32 = 1.5 }
+struct OverlayBone { a: [f32;3] = [0.0f32;3], b: [f32;3] = [0.0f32;3], color: u32 = 0xb0a99f, width: f32 = 1.5 }
 
 struct OverlayHandle {
     id: str, label: str, pos: [f32;3] = [0.0f32;3], rot: [f32;4] = [0.0f32,0.0,0.0,1.0]

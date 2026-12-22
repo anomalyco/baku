@@ -348,7 +348,7 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         (s.status == "" || s.status == s.vp.lasso.badge)
     if show_lasso_badge {
         let badge = open_aligned(mut v, "lasso-badge",.Hug,.Fixed(26.0),7.0,.Center)
-        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.96)),corners:.Capsule,
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,18,0.96)),corners:.Capsule,
             border_w:k.hair,border:.Some(rgb(mix(BASE,WHITE,0.16))),pad:ui.Insets.xy(11.0,0.0) })
         ax(mut v,"viewport.lasso_badge","Lasso selection",s.vp.lasso.badge)
         block(mut v,"dot",.Fixed(6.0),.Fixed(6.0),if s.vp.lasso.hit { Role.Accent.signal() } else { Role.Warn.signal() },3.0)
@@ -357,7 +357,7 @@ fn scene_canvas(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         v.spacer("badge-gap",.Fill,.Fixed(6.0))
     } else if (s.vp.cycles && !preview) || s.status != "" {
         let note = open_aligned(mut v, "notice",.Hug,.Fixed(26.0),0.0,.Center)
-        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
+        apply_style(mut v, ui.Style { bg:.Some(ui.Color.srgb(18,18,18,0.94)),corners:.Capsule,pad:ui.Insets.xy(12.0,0.0) })
         word(mut v,"message",if s.vp.cycles && !preview { "Rendering preview…" } else { short(s.status,42) },11.5,MEDIUM,TEXT)
         v.end(move note)
         v.spacer("notice-gap",.Fill,.Fixed(6.0))

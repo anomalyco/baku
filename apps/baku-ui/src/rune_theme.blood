@@ -9,19 +9,23 @@ pub const CARD: u32 = 0x1b1b1d
 pub const L1: u32 = 0x242424
 pub const L2: u32 = 0x2e2e2e
 pub const L3: u32 = 0x3a3a3a
-pub const TEXT: u32 = 0xfafafa
-pub const MUTED: u32 = 0xaeaeae
-pub const FAINT: u32 = 0x808080
-pub const GHOST: u32 = 0x5c5c5c
+pub const TEXT: u32 = 0xf6f1e4
+pub const MUTED: u32 = 0xb0a99f
+pub const FAINT: u32 = 0x868078
+pub const GHOST: u32 = 0x5c5852
 pub const WHITE: u32 = 0xffffff
 pub const BLACK: u32 = 0x000000
 
-// One accent: the playhead, what the agent changed, and what is live.
-pub const ACCENT: u32 = 0x8cb8ff
+// Blood crimson accent: the playhead, what the agent changed, and what is live.
+pub const ACCENT: u32 = 0xe5484d
+pub const ACCENT_CRIMSON: u32 = 0xc91e36
+pub const ACCENT_HOVER: u32 = 0xd42039
+pub const ACCENT_DEEP: u32 = 0xb91c2e
+pub const ACCENT_SOFT: u32 = 0xf48b8f
 
-pub const PRIMARY_FILL: u32 = 0xe4e4e7
+pub const PRIMARY_FILL: u32 = 0xeae4d7
 pub const PRIMARY_INK: u32 = 0x111111
-pub const NEUTRAL_FILL: u32 = 0x262628
+pub const NEUTRAL_FILL: u32 = 0x262626
 
 // Border alphas over white: muted and base.
 pub const EDGE_MUTED: f32 = 0.08
@@ -51,16 +55,16 @@ pub const FOOT: f32 = 318.0
 pub enum Role { Muted, Neutral, Accent, Ok, Warn, Danger }
 
 pub fn Role.ink(r: Role) -> u32 {
-    match r { .Muted => MUTED, .Neutral => TEXT, .Accent => ACCENT, .Ok => 0x8de8b8, .Warn => 0xfcbe54, .Danger => 0xfc9382 }
+    match r { .Muted => MUTED, .Neutral => TEXT, .Accent => ACCENT_SOFT, .Ok => 0x8de8b8, .Warn => 0xf5c063, .Danger => 0xff7b6b }
 }
 
 pub fn Role.signal(r: Role) -> u32 {
-    match r { .Muted => GHOST, .Neutral => 0xdbdbdb, .Accent => 0x5b8def, .Ok => 0x46c97f, .Warn => 0xf0b429, .Danger => 0xeb5a46 }
+    match r { .Muted => GHOST, .Neutral => 0xe0d9cc, .Accent => ACCENT, .Ok => 0x46c97f, .Warn => 0xe8a849, .Danger => 0xd93829 }
 }
 
 /// An audio role's hue: a pip in the track header and a stained wash under its cues.
 pub fn role_hue(role: str) -> u32 {
-    match role { "dialogue" => 0x6bd586, "music" => 0x9e99f7, "sfx" => 0xffa478, "ambience" => 0x65d9eb, _ => MUTED }
+    match role { "dialogue" => 0x6bd586, "music" => 0xe8a849, "sfx" => 0xe5484d, "ambience" => 0xd4c9b8, _ => MUTED }
 }
 
 fn channel(a: u32, b: u32, shift: u32, t: f32) -> u32 {

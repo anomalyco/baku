@@ -10,9 +10,9 @@ pub const MAX_DRAWN_HANDLES: u64 = 60
 const RING_STEPS: u64 = 24
 const GIZMO_PT: f32 = 64.0
 const PICK_PT: f32 = 6.0
-const SELECT_INK: u32 = 0xfacc15
+const SELECT_INK: u32 = 0xf5c542
 const PIN_INK: u32 = 0x18181b
-const AXIS_INK: [u32;3] = [0xef4444u32,0x22c55e,0x3b82f6]
+const AXIS_INK: [u32;3] = [0xe5484du32,0x46c97f,0xe8a849]
 
 // A handle drag: which handle, which gizmo part (0 the dot itself, pulled in
 // the camera-facing plane; 1..3 an axis; 4..6 the plane normal to an axis;
@@ -348,7 +348,7 @@ struct FloorInk {
 
 fn paint_floor(f: FloorInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     for i in 0..f.lines {
-        let ink = if f.major[i] { ui.Color.srgb(203,213,225,0.34) } else { ui.Color.srgb(148,163,184,0.16) }
+        let ink = if f.major[i] { ui.Color.srgb(214,206,194,0.34) } else { ui.Color.srgb(168,160,150,0.16) }
         c.line(ui.canvas.Pt.new(f.seg[4*i],f.seg[4*i+1]),ui.canvas.Pt.new(f.seg[4*i+2],f.seg[4*i+3]),
             ui.canvas.StrokeStyle { width:if f.major[i] { 1.2 } else { 0.8 },ink })
     }
@@ -361,7 +361,7 @@ fn paint_floor(f: FloorInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
             c.tri(centre,ui.canvas.Pt.new(f.ring[2*j],f.ring[2*j+1]),ui.canvas.Pt.new(f.ring[2*k],f.ring[2*k+1]),core,rim,rim,0u32)
         }
     }
-    // The world axis triad, X red, Y green and Z blue, in the lower left.
+    // The world axis triad, X crimson, Y emerald and Z brass, in the lower left.
     let o = ui.canvas.Pt.new(30.0,f.h-30.0)
     for k in 0..3u64 {
         let tip = ui.canvas.Pt.new(o.x+f.triad[2*k]*20.0,o.y+f.triad[2*k+1]*20.0)
@@ -474,14 +474,17 @@ fn paint_joints(j: JointInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
         let p = ui.canvas.Pt.new(j.x[i],j.y[i])
         let r = j.r[i]
         if (j.flags[i] & 1u8) != 0 {
-            c.arc(p,r+3.8,0.0,6.2832,ui.canvas.StrokeStyle { width:3.2,ink:rgb(PIN_INK) })
+            c.arc(p,r+3.6,0.0,6.2832,ui.canvas.StrokeStyle { width:3.4,ink:rgb(PIN_INK) })
+            if (j.flags[i] & 6u8) == 0 {
+                c.arc(p,r+5.3,0.0,6.2832,ui.canvas.StrokeStyle { width:1.1,ink:rgb(TEXT) })
+            }
         }
         c.arc(p,r*0.5,0.0,6.2832,ui.canvas.StrokeStyle { width:r,ink:rgb(j.color[i]) })
-        c.arc(p,r,0.0,6.2832,ui.canvas.StrokeStyle { width:1.1,ink:ui.Color.srgb(255,255,255,0.55) })
+        c.arc(p,r,0.0,6.2832,ui.canvas.StrokeStyle { width:1.1,ink:ui.Color.srgb(246,241,228,0.72) })
         if (j.flags[i] & 6u8) != 0 {
             let lit = (j.flags[i] & 2u8) != 0
             c.arc(p,r+(if (j.flags[i] & 1u8) != 0 { 7.0f32 } else { 4.0f32 }),0.0,6.2832,
-                ui.canvas.StrokeStyle { width:if lit { 2.0 } else { 1.4 },ink:if lit { rgb(SELECT_INK) } else { ui.Color.srgb(255,255,255,0.7) } })
+                ui.canvas.StrokeStyle { width:if lit { 2.0 } else { 1.4 },ink:if lit { rgb(SELECT_INK) } else { ui.Color.srgb(246,241,228,0.78) } })
         }
     }
     c
@@ -551,7 +554,7 @@ fn paint_gizmo(k: GizmoInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
             c.tri_solid(ui.canvas.Pt.new(tip.x+ux*10.0,tip.y+uy*10.0),ui.canvas.Pt.new(tip.x-uy*4.8,tip.y+ux*4.8),
                 ui.canvas.Pt.new(tip.x+uy*4.8,tip.y-ux*4.8),ink,0u32)
         }
-        c.arc(o,3.0,0.0,6.2832,ui.canvas.StrokeStyle { width:6.0,ink:rgb(0xf4f4f5) })
+        c.arc(o,3.0,0.0,6.2832,ui.canvas.StrokeStyle { width:6.0,ink:rgb(TEXT) })
     } else if g.kind == GIZMO_ROTATE {
         for n in 0..3u64 {
             let ink = rgb(if k.hot == 7+n { SELECT_INK } else { AXIS_INK[n] })
@@ -562,7 +565,7 @@ fn paint_gizmo(k: GizmoInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
                 c.line(ui.canvas.Pt.new(g.rings[2*a],g.rings[2*a+1]),ui.canvas.Pt.new(g.rings[2*a+2],g.rings[2*a+3]),st)
             }
         }
-        c.arc(o,2.5,0.0,6.2832,ui.canvas.StrokeStyle { width:5.0,ink:rgb(0xf4f4f5) })
+        c.arc(o,2.5,0.0,6.2832,ui.canvas.StrokeStyle { width:5.0,ink:rgb(TEXT) })
     }
     c
 }

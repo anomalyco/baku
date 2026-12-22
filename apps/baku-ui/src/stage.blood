@@ -164,7 +164,7 @@ pub fn transport(s: Studio, mut v: ui.View<Msg>) {
     key(mut v, k, "transport.back", "Step back", "Left", "backward.frame.fill", .Back)
     button(mut v, k, Btn {
         key: "transport.play", label: if s.playing { "Pause" } else { "Play" }, value: "Space"
-        symbol: if s.playing { "pause.fill" } else { "play.fill" }, icon_only: true, tone: Tone.Primary, round: true, width: 44.0, height: 30.0
+        symbol: if s.playing { "pause.fill" } else { "play.fill" }, icon_only: true, tone: if s.playing { Tone.Accent } else { Tone.Primary }, round: true, width: 44.0, height: 30.0
     }, .Play)
     key(mut v, k, "transport.forward", "Step forward", "Right", "forward.frame.fill", .Forward)
     key(mut v, k, "transport.next", "Next shot", "]", "forward.end.fill", .Next)
@@ -251,14 +251,14 @@ fn compare_badge(s: Studio, mut v: ui.View<Msg>, b: bool, width: f32) {
     let c = s.project.clips[clip_at(s.project,t.frame)]
     let side = if b { "B" } else { "A" }
     let badge = open_aligned(mut v, "badge$side",.Hug,.Fixed(23.0),6.0,.Center)
-    apply_style(mut v, ui.Style { overlay:true,radius:R_SM,bg:.Some(ui.Color.srgb(16,16,18,0.96)),
+    apply_style(mut v, ui.Style { overlay:true,radius:R_SM,bg:.Some(ui.Color.srgb(16,16,16,0.96)),
         pad:ui.Insets.xy(8.0,0.0),border_w:s.kit.hair,border:.Some(rgb(L3)) })
     word(mut v,"side",side,11.5,BOLD,if b { ACCENT } else { TEXT })
     if width >= 205.0 {
         let n = if width >= 320.0 { 12u64 } else { 7u64 }
         word(mut v,"take","·  ${short(std.text.upper(c.shot),n)}  ·  ${short(t.take,n)}",11.5,MEDIUM,TEXT)
     }
-    word(mut v,"frame","·  f${t.frame}",11.0,MONO,0xdadada)
+    word(mut v,"frame","·  f${t.frame}",11.0,MONO,0xe0d9cc)
     v.end(move badge)
 }
 

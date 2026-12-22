@@ -56,7 +56,7 @@ fn paint_parameter(r: RailInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let w = c.bounds.w
     let y = c.bounds.h*0.5
     let p = 6.0+(w-12.0)*r.fraction
-    let track = ui.canvas.StrokeStyle { width:3.0,ink:rgb(0x414145),caps:ui.CAP_ROUND }
+    let track = ui.canvas.StrokeStyle { width:3.0,ink:rgb(0x3f3c39),caps:ui.CAP_ROUND }
     let fill = ui.canvas.StrokeStyle { width:3.0,ink:rgb(if r.dim { FAINT } else { r.color }),caps:ui.CAP_ROUND }
     c.line(ui.canvas.Pt.new(6.0,y),ui.canvas.Pt.new(w-6.0,y),track)
     c.line(ui.canvas.Pt.new(6.0,y),ui.canvas.Pt.new(p,y),fill)
@@ -115,10 +115,10 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
         "toggle" => {
             let on = display == "true"
             let toggle = open_aligned(mut v, "toggle",.Fixed(32.0),.Fixed(19.0),0.0,.Center)
-            apply_style(mut v, ui.Style { corners:.Capsule,bg:.Some(rgb(if on && !dim { ACCENT } else { 0x525259 })),
+            apply_style(mut v, ui.Style { corners:.Capsule,bg:.Some(rgb(if on && !dim { ACCENT_CRIMSON } else { 0x4a4642 })),
                 pad:ui.Insets.xy(3.0,0.0) })
             if on { v.spacer("left",.Fill,.Fill) }
-            block(mut v,"knob",.Fixed(13.0),.Fixed(13.0),if on && !dim { BASE } else { ink },6.5)
+            block(mut v,"knob",.Fixed(13.0),.Fixed(13.0),if on && !dim { TEXT } else { ink },6.5)
             v.end(move toggle)
         }
         "select" => {
@@ -147,7 +147,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
     } else if c.kind == "color" && expanded {
         for j in 0..3u64 {
             let f = number_value(c.value.at(j))
-            let color = [0xf38981u32,0x83dca8,0x80b9ff][j]
+            let color = [0xf48b8fu32,0x8de8b8,0xd4c9b8][j]
             let title = ["Red","Green","Blue"][j]
             label(mut v,"channel$j","$title  ${std.text.fmt_f64_fixed(f,3)}",0.0,18.0,11.0,MONO,color)
             parameter_rail(mut v,i,j,f,color,dim,width)
