@@ -139,6 +139,36 @@ pub fn search_help(query: &str) -> Option<String> {
     }
     if matches!(
         q.as_str(),
+        "sculpt"
+            | "voxel"
+            | "voxelremesh"
+            | "voxel_remesh"
+            | "remesh"
+            | "crease"
+            | "edge_crease"
+            | "edgecrease"
+            | "subdiv"
+            | "extrudefaces"
+            | "extrude_faces"
+            | "insetfaces"
+            | "inset_faces"
+            | "loopcut"
+            | "loop_cut"
+            | "mirrorx"
+            | "mirror_x"
+            | "symmetrize"
+            | "clay"
+            | "sdf"
+            | "profilehull"
+            | "profile_hull"
+            | "smoothunion"
+            | "smoothdiff"
+            | "rulers"
+    ) {
+        return Some("ba.shape\tsculpt\tDeclarative smooth-SDF CSG (sdf.profileHull, sdf.ellipsoid, sdf.taperedCapsule, sdf.spline, .smoothUnion, .smoothDiff, .planeCut, .mirrorX, .toMesh), labeled ortho rulers (studio(\"clay\",{rulers:true})), SubD (.crease, .subdiv) & .sculpt. Run: ba guide sculpt".into());
+    }
+    if matches!(
+        q.as_str(),
         "rigid" | "rigid solve" | "rigid.solve" | "ba rigid" | "rigid presets" | "rigid.presets"
     ) {
         return Some("rigid.solve\trigid\tRigid-body solve with AUTO, BULLET or GPU; see ba rigid presets and ba describe rigid.solve.".into());

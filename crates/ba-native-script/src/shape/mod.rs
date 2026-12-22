@@ -7,9 +7,13 @@ mod import;
 mod modify;
 mod physics;
 mod placement;
+mod poly;
 mod qa;
+mod remesh;
 mod rig;
 mod round;
+mod rulers;
+mod sculpt;
 mod sdf;
 mod solids;
 mod sweep;
@@ -215,6 +219,7 @@ fn user_part_names(draft: &Draft) -> Vec<&str> {
 #[derive(Default)]
 pub(crate) struct Arena {
     meshes: Vec<Object>,
+    polys: Vec<Option<poly::PolyMesh>>,
     pub(crate) warnings: Vec<Value>,
     pub(crate) used: bool,
 }
@@ -226,7 +231,38 @@ impl Arena {
             .context("error[BA301]: pass a Shape created in this script")
     }
 
-    fn store(&mut self, mut g: Geometry) -> Result<Value> {
+    fn get_poly(&self, id: &Value) -> Result<poly::PolyMesh> {
+        let idx = id
+            .as_u64()
+            .map(|n| n as usize)
+            .filter(|&n| n < self.meshes.len())
+            .context("error[BA301]: pass a Shape created in this script")?;
+        if let Some(pm) = &self.polys[idx] {
+            Ok(pm.clone())
+        } else {
+            Ok(poly::PolyMesh::from_geometry(&self.meshes[idx].geometry, &std::collections::BTreeMap::new()))
+        }
+    }
+
+    fn peek_poly(&self, id: &Value) -> Option<&poly::PolyMesh> {
+        id.as_u64()
+            .and_then(|n| self.polys.get(n as usize))
+            .and_then(Option::as_ref)
+    }
+
+    fn store(&mut self, g: Geometry) -> Result<Value> {
+        self.store_with_poly(g, None)
+    }
+
+    fn store_poly(&mut self, mut pm: poly::PolyMesh) -> Result<Value> {
+        let mut g = pm.to_geometry()?;
+        orient(&mut g);
+        // Sync oriented winding if orient() flipped triangles on an inverted closed shell
+        pm.positions = g.positions.clone();
+        self.store_with_poly(g, Some(pm))
+    }
+
+    fn store_with_poly(&mut self, mut g: Geometry, mut pm: Option<poly::PolyMesh>) -> Result<Value> {
         check_size(g.positions.len(), g.indices.len())?;
         let has_degen = |g: &Geometry| {
             g.indices.iter().any(|t| {
@@ -243,6 +279,9 @@ impl Arena {
             && let Some(repaired) = crate::boolean::repair_degenerates(&g)
             && !repaired.indices.is_empty()
         {
+            if repaired.positions.len() != g.positions.len() {
+                pm = None;
+            }
             g = repaired;
         }
         ensure!(!g.indices.is_empty() && !g.positions.is_empty(), "error[BA303]: empty mesh; check dimensions and overlap");
@@ -257,8 +296,16 @@ impl Arena {
             max_dim > 0. && (max_dim * max_dim) >= f32::MIN_POSITIVE,
             "error[BA302]: part size underflows normal f32 area precision"
         );
+        if let Some(p) = &mut pm {
+            if p.positions.len() == g.positions.len() {
+                p.positions = g.positions.clone();
+            } else {
+                pm = None;
+            }
+        }
         let id = self.meshes.len();
         self.meshes.push(Object { geometry: g, ..Default::default() });
+        self.polys.push(pm);
         Ok(json!(id))
     }
 
@@ -333,10 +380,30 @@ impl Arena {
                         t.swap(1, 2);
                     }
                 }
-                return self.store(g);
+                let mut creases = std::collections::BTreeMap::new();
+                if let Some(rec) = crate::studio::named(&draft.doc.studio["objects"], name)
+                    && let Some(arr) = rec["shapeCreases"].as_array()
+                {
+                    for item in arr {
+                        if let (Some(u), Some(v), Some(w)) =
+                            (item[0].as_u64(), item[1].as_u64(), item[2].as_f64())
+                        {
+                            let (u, v) = (u as u32, v as u32);
+                            if (u as usize) < g.positions.len()
+                                && (v as usize) < g.positions.len()
+                                && w > 0.0
+                            {
+                                creases.insert(poly::edge_key(u, v), (w as f32).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+                let pm = (!creases.is_empty()).then(|| poly::PolyMesh::from_geometry(&g, &creases));
+                return self.store_with_poly(g, pm);
             }
             "stats" => {
                 let obj = self.get(&p["id"])?;
+                let creases_cnt = self.peek_poly(&p["id"]).map_or(0, |pm| pm.creases.len());
                 let stats = crate::topology::inspect(obj)?;
                 let g = &obj.geometry;
                 let (lo, hi) = bounds(g);
@@ -356,6 +423,7 @@ impl Arena {
                 return Ok(json!({
                     "verts": g.positions.len(),
                     "tris": g.indices.len(),
+                    "creased_edges": creases_cnt,
                     "watertight": stats["watertight"],
                     "boundary_edges": stats["boundary_edges"],
                     "non_manifold": stats["non_manifold_edges"],
@@ -365,6 +433,14 @@ impl Arena {
                     "size": (hi - lo).to_array(),
                     "center": ((lo + hi) * 0.5).to_array(),
                 }));
+            }
+            "faces_inspect" => {
+                let pm = self.get_poly(&p["id"])?;
+                return poly::inspect_faces(&pm, &p["selector"]);
+            }
+            "edges_inspect" => {
+                let pm = self.get_poly(&p["id"])?;
+                return poly::inspect_edges(&pm, &p["selector"]);
             }
             "face_frame" => {
                 let g = &self.get(&p["id"])?.geometry;
@@ -383,6 +459,13 @@ impl Arena {
             }
             "commit" => {
                 let g = self.get(&p["id"])?.geometry.clone();
+                let creases_json: Vec<Value> = self
+                    .peek_poly(&p["id"])
+                    .into_iter()
+                    .flat_map(|pm| pm.creases.iter())
+                    .filter(|(_, w)| **w > 1e-6)
+                    .map(|(&(u, v), &w)| json!([u, v, w]))
+                    .collect();
                 let name = p["name"].as_str().context("error[BA201]: supply a part name")?;
                 let replace = p["replace"].as_bool().unwrap_or(false);
                 if replace
@@ -391,9 +474,10 @@ impl Arena {
                     existing.geometry = g;
                     existing.transform = crate::Transform::default();
                     draft.dirty = true;
-                    return Ok(json!({"object": name, "replaced": true}));
+                    return Ok(json!({"object": name, "replaced": true, "creases": creases_json}));
                 }
-                let result = draft.add("Shape", &json!({"name": name}), g)?;
+                let mut result = draft.add("Shape", &json!({"name": name}), g)?;
+                result["creases"] = json!(creases_json);
                 draft.dirty = true;
                 return Ok(result);
             }
@@ -432,6 +516,16 @@ impl Arena {
                 let tol = p["tol"].as_f64().unwrap_or(0.0) as f32;
                 return Ok(qa::exact_overlaps(draft, tol));
             }
+            "sdf_tree" => {
+                let g = sdf::build_tree(self, &p["tree"], &p["opts"])?;
+                return self.store(g);
+            }
+            "ortho_rulers" => {
+                let (axes, grid) = rulers::build_ortho_rulers(&p["opts"])?;
+                let axes_id = self.store(axes)?;
+                let grid_id = self.store(grid)?;
+                return Ok(json!({ "axes": axes_id, "grid": grid_id }));
+            }
             _ => {}
         }
 
@@ -461,11 +555,87 @@ impl Arena {
         }
 
         let base = self.get(id)?.geometry.clone();
+        let base_poly = self.peek_poly(id).cloned();
         let target = if p["target"].is_null() {
             None
         } else {
             Some(self.get(&p["target"])?.geometry.clone())
         };
+        match kind {
+            "extrude_faces" => {
+                let mut pm = self.get_poly(id)?;
+                let sel = a.first().unwrap_or(&Value::Null);
+                let dist = num(a.get(1).unwrap_or(&Value::Null), "dist")?;
+                poly::extrude_faces(&mut pm, sel, dist, o)?;
+                return self.store_poly(pm);
+            }
+            "inset_faces" => {
+                let mut pm = self.get_poly(id)?;
+                let sel = a.first().unwrap_or(&Value::Null);
+                let thickness = positive(a.get(1).unwrap_or(&Value::Null), "thickness")?;
+                poly::inset_faces(&mut pm, sel, thickness, o)?;
+                return self.store_poly(pm);
+            }
+            "loop_cut" => {
+                let mut pm = self.get_poly(id)?;
+                let ax = a.first().unwrap_or(&Value::Null);
+                let pos = a.get(1).unwrap_or(&Value::Null);
+                poly::loop_cut(&mut pm, ax, pos, o)?;
+                return self.store_poly(pm);
+            }
+            "bevel_edges" => {
+                let mut pm = self.get_poly(id)?;
+                let sel = a.first().unwrap_or(&Value::Null);
+                let width = positive(a.get(1).unwrap_or(&Value::Null), "width")?;
+                poly::bevel_edges(&mut pm, sel, width, o)?;
+                return self.store_poly(pm);
+            }
+            "edge_crease" => {
+                let mut pm = self.get_poly(id)?;
+                let sel = a.first().unwrap_or(&Value::Null);
+                let weight = num(a.get(1).unwrap_or(&Value::Null), "weight")?;
+                poly::set_crease(&mut pm, sel, weight)?;
+                return self.store_poly(pm);
+            }
+            "mirror_x" | "symmetrize" => {
+                let mut pm = self.get_poly(id)?;
+                let ax_s = a.first().and_then(Value::as_str).unwrap_or("x");
+                let ax = match ax_s.trim().to_ascii_lowercase().as_str() {
+                    "x" | "+x" | "-x" => 0,
+                    "y" | "+y" | "-y" => 1,
+                    "z" | "+z" | "-z" => 2,
+                    other => return Err(diag::unknown("BA302", "axis", other, &["x", "y", "z"], |h| format!("\"{h}\""))),
+                };
+                poly::mirror_axis(&mut pm, ax, o)?;
+                return self.store_poly(pm);
+            }
+            "subdiv" | "subsurf" => {
+                let levels = count(a.first().unwrap_or(&Value::Null), 1, 0, 8, "levels")? as u32;
+                let pm = self.get_poly(id)?;
+                let sub = poly::subdiv_catmull_clark(&pm, levels)?;
+                return self.store_poly(sub);
+            }
+            "voxel_remesh" => {
+                let remeshed = remesh::voxel_remesh(&base, a, o)?;
+                return self.store(remeshed);
+            }
+            "sculpt" => {
+                let sculpted = sculpt::apply_strokes(&base, a, o)?;
+                let carried = base_poly.filter(|pm| pm.positions.len() == sculpted.positions.len());
+                return self.store_with_poly(sculpted, carried);
+            }
+            "grab" | "clay" | "sculpt_crease" | "ridge" | "pinch" | "flatten" | "inflate" | "deflate" | "sculpt_smooth" => {
+                let bname = match kind {
+                    "sculpt_crease" => "crease",
+                    "sculpt_smooth" => "smooth",
+                    other => other,
+                };
+                let sculpted = sculpt::apply_single_brush(&base, bname, a, o)?;
+                let carried = base_poly.filter(|pm| pm.positions.len() == sculpted.positions.len());
+                return self.store_with_poly(sculpted, carried);
+            }
+            _ => {}
+        }
         let result = match kind {
             "add" | "cut" | "intersect" => {
                 let other = target.as_ref().context("error[BA301]: pass another Shape as operand")?;
@@ -505,6 +675,13 @@ impl Arena {
                 const MASKS: &[&str] = &["vertical", "horizontal", "top_rim", "bottom_rim", "outer_rim", "rim", "convex", "all"];
                 let first = a.first().unwrap_or(&Value::Null);
                 let width_val = a.get(1).unwrap_or(&Value::Null);
+                if first.is_object() || first.is_array() {
+                    let mut pm = self.get_poly(id)?;
+                    let width = positive(width_val, "width")?;
+                    let segs = count(a.get(2).unwrap_or(&Value::Null), if kind == "fillet" { 4 } else { 1 }, 1, 32, "segs")?;
+                    poly::bevel_edges(&mut pm, first, width, &json!({ "segs": segs }))?;
+                    return self.store_poly(pm);
+                }
                 if first.is_number() && width_val.is_null() {
                     return Err(diag::err(
                         "BA306",
@@ -539,7 +716,7 @@ impl Arena {
                     })?
                 }
             }
-            "shell" | "solidify" | "subsurf" => modify::apply(&base, kind, a, o)?,
+            "shell" | "solidify" => modify::apply(&base, kind, a, o)?,
             "deform" => modify::deform(&base, a, o)?,
             "cleave" => modify::cleave(&base, a, o)?,
             "flip" => modify::flip(&base, a, o)?,
@@ -548,7 +725,21 @@ impl Arena {
             "recess" | "hole" | "louver" => modify::detail(&base, kind, a, o)?,
             _ => placement::apply(&base, kind, a, target.as_ref(), o)?,
         };
-        self.store(result)
+        let carried = if matches!(kind, "move" | "rot" | "scale" | "z0" | "on" | "align") {
+            base_poly.filter(|pm| pm.positions.len() == result.positions.len())
+        } else if kind == "flip" {
+            base_poly
+                .filter(|pm| pm.positions.len() == result.positions.len())
+                .map(|mut pm| {
+                    for f in &mut pm.faces {
+                        f.reverse();
+                    }
+                    pm
+                })
+        } else {
+            None
+        };
+        self.store_with_poly(result, carried)
     }
 }
 
@@ -556,3 +747,5 @@ impl Arena {
 mod tests;
 #[cfg(test)]
 mod extended_tests;
+#[cfg(test)]
+mod sculpt_tests;

@@ -12,6 +12,7 @@ Author 3D scenes in JS with `ba.shape` (alias `shape`) — Z-up, meters (`cm()`,
 ```sh
 ba guide --list               # List guide topics
 ba guide shape                # Solids, freeform, ops, anchors & placement
+ba guide sculpt               # Box-modeling, semi-sharp SubD, voxelRemesh & curve sculpting
 ba guide materials            # 36 PBR presets, decals, studio, sky & framing
 ba guide scene                # Groups, pivots, keyframes, physics, import & doc edits
 ba guide qa                   # QA, clearances, contact sheets & BA1xx-BA5xx errors
@@ -47,6 +48,12 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 - **Decals:** `.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05 })` (path confined to `--root`, scalar `size` preserves PNG aspect ratio).
 - **Surgical live edits:** Pass `--session NAME` and use `doc.update(name, patch)`, `doc.replace`, `doc.cut`, `doc.add`, `doc.remove`, `group(..., { pivot })`, `key(...)`, and `turntable(frames)` without rebuilding unrelated parts.
 - **Self-teaching errors:** Single-line `error[BAxxx]` with `got`, `help`, and `fix`. Check `qa` for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, `warnings`.
+
+## Organic smooth-SDF, profile hulls, SubD & ortho rulers (`ba guide sculpt`)
+
+- **1. Smooth-blended SDF & 2D silhouettes (primary organic workflow):** `sdf.profileHull({ front: [[x,z],...], side: [[y,z],...], top: [[x,y],...], k: 0.012, round: 0.004 })`, `sdf.ellipsoid(rx,ry,rz)`, `sdf.taperedCapsule(p0,p1,r0,r1)`, `sdf.spline(pts, radii)`, `sdf.rbox(w,d,h,r)`, `sdf.extrude2D(poly2d,depth,{plane,round})`, `sdf.mesh(shape)` — chain `.at()`, `.rot()`, `.scale()`, `.mirrorX(k)`, `.planeCut(pt, outwardNormal, k, { mirrorX })` (cuts `(p-pt)·n > 0`), `.smoothUnion(b, k)`, `.smoothDiff(b, k)`, `.smoothIntersect(b, k)` → `.toMesh(voxelSize, { smooth, adaptivity })`.
+- **2. Coordinate-ruler contact sheets:** `studio("clay", { rulers: true })` overlays labeled meter `(X, Z)` and `(Y, Z)` rulers/grids onto Front & Side contact-sheet views (keeping 3/4 hero clean!) so you read exact coordinates in 1–2 turns instead of guessing.
+- **3. Box-model SubD & finishing touch-up:** `.loopCut(ax,pos)`, `.extrudeFaces(sel,d,{scale,inset})`, `.insetFaces(sel,t)`, `.bevelEdges(sel,w)`, `.mirrorX()`, `.crease(edgeSel,0..1)`, `.subdiv(levels)`, `.voxelRemesh(size)`, and optional `.sculpt([...])`.
 
 ## Other capabilities
 

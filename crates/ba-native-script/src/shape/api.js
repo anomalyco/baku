@@ -152,6 +152,13 @@ function __shapeMat(preset, overrides = {}) {
     if (typeof preset === "string" && preset.trim().startsWith("#")) {
         return __shapeMat("matte_plastic", { color: preset.trim(), ...overrides });
     }
+    if (preset === "clay" || preset === "sculpt_clay") {
+        return __shapeMat("matte_ceramic", {
+            color: "#b8a38e", roughness: 0.56, coat: 0.05, coatRough: 0.30,
+            sheen: 0.14, pattern: "none", bump: 0, dirt: 0.38, dirtDist: 0.032, dirtColor: "#44342a",
+            ...overrides,
+        });
+    }
     if (typeof preset !== "string")
         throw __shapeErr("BA102", "mat() expects a preset name, '#hex', or { ... }", JSON.stringify(preset), "see ba guide materials", `mat("brass")`);
     const resolved = __PRESET_ALIASES[preset] || preset;
@@ -641,6 +648,54 @@ function __shapeCall(kind, args, opts = {}, id = null, target = null) {
     return __call("shape", { kind, args, opts, id, target });
 }
 
+function __normTarget(t) {
+    if (typeof t === "string" || t == null) return t;
+    if (t && typeof t === "object" && (t.pos || typeof t.toArray === "function")) return __toPt(t);
+    if (Array.isArray(t)) {
+        if (t.length > 0 && (Array.isArray(t[0]) || (t[0] && typeof t[0] === "object"))) return t.map(__toPt);
+        return __toPt(t);
+    }
+    return t;
+}
+
+function __normSelector(sel) {
+    if (typeof sel === "string" || sel == null) return sel;
+    if (Array.isArray(sel)) {
+        if (sel.length === 3 && sel.every(Number.isFinite)) return sel.slice();
+        return sel.map(__normSelector);
+    }
+    if (typeof sel === "object") {
+        if (sel.pos || typeof sel.toArray === "function") return { near: __toPt(sel) };
+        const out = { ...sel };
+        for (const k of ["near", "at", "point"]) if (out[k] !== undefined) out[k] = __toPt(out[k]);
+        if (out.normal !== undefined && typeof out.normal !== "string") out.normal = __toPt(out.normal);
+        for (const k of ["along", "path"]) if (Array.isArray(out[k])) out[k] = out[k].map(__toPt);
+        if (Array.isArray(out.box) && out.box.length === 2) out.box = [__toPt(out.box[0]), __toPt(out.box[1])];
+        if (out.plane && typeof out.plane === "object") {
+            out.plane = { ...out.plane };
+            if (out.plane.normal && typeof out.plane.normal !== "string") out.plane.normal = __toPt(out.plane.normal);
+            if (out.plane.at && typeof out.plane.at === "object") out.plane.at = __toPt(out.plane.at);
+        }
+        return out;
+    }
+    return sel;
+}
+
+function __normStroke(st) {
+    if (!st || typeof st !== "object") return st;
+    const out = { ...st };
+    for (const k of ["from", "to", "delta", "normal", "center", "pos"]) {
+        if (out[k] !== undefined && out[k] !== null) out[k] = __toPt(out[k]);
+    }
+    if (out.at !== undefined && out.at !== null && typeof out.at !== "string") {
+        out.at = __normTarget(out.at);
+    }
+    for (const k of ["path", "curve", "points"]) {
+        if (out[k] !== undefined && out[k] !== null) out[k] = __normTarget(out[k]);
+    }
+    return out;
+}
+
 class __Shape {
     constructor(id, surface = null, angle = 35, anchors = {}, decals = []) {
         this.id = id;
@@ -657,9 +712,12 @@ class __Shape {
     mat(spec, overrides) {
         return new __Shape(this.id, __shapeMat(spec, overrides), this.angle, this.anchors, this.decals);
     }
-    smooth(deg = 35) {
-        __numRange(deg, "smooth angle", 0, 180, "BA302");
-        return new __Shape(this.id, this.surface, deg, this.anchors, this.decals);
+    smooth(arg0 = 35, radius, strength = 0.6, opts = {}) {
+        if (arguments.length === 0 || typeof arg0 === "number") {
+            __numRange(arg0, "smooth angle", 0, 180, "BA302");
+            return new __Shape(this.id, this.surface, arg0, this.anchors, this.decals);
+        }
+        return this.sculptSmooth(arg0, radius, strength, opts);
     }
     flat() { return new __Shape(this.id, this.surface, null, this.anchors, this.decals); }
     withAnchor(name, pos, opts = {}) {
@@ -718,6 +776,7 @@ class __Shape {
         return new __Shape(id, this.surface, this.angle, anchors, this.decals);
     }
     scale(sx, sy, sz) {
+        if (Array.isArray(sx)) return this.scale(sx[0], sx[1], sx[2]);
         const args = sy === undefined ? [sx] : (sz === undefined ? [sx, sy] : [sx, sy, sz]);
         const s = [sx, sy ?? sx, sz ?? sy ?? sx];
         const id = __shapeCall("scale", args, {}, this.id);
@@ -748,11 +807,137 @@ class __Shape {
         const list = (others.length === 1 && Array.isArray(others[0]) ? others[0] : others).map(__shapeId);
         return new __Shape(__shapeCall("join", [list], {}, this.id), this.surface, this.angle, this.anchors, this.decals);
     }
-    bevel(mask, w, segs = 1) { return new __Shape(__shapeCall("bevel", [mask, w, segs], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
-    fillet(mask, r, segs = 4) { return new __Shape(__shapeCall("fillet", [mask, r, segs], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
+    bevel(mask, w, segs = 1) { return new __Shape(__shapeCall("bevel", [__normSelector(mask), w, segs], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
+    fillet(mask, r, segs = 4) { return new __Shape(__shapeCall("fillet", [__normSelector(mask), r, segs], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
+    bevelEdges(selector, w, opts = {}) {
+        const o = typeof opts === "number" ? { segs: opts } : (opts || {});
+        return new __Shape(__shapeCall("bevel_edges", [__normSelector(selector), w], o, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    bevel_edges(selector, w, opts = {}) { return this.bevelEdges(selector, w, opts); }
+    faces(selector = "all") {
+        const norm = __normSelector(selector);
+        const info = __call("shape", { kind: "faces_inspect", id: this.id, selector: norm });
+        const self = this;
+        return Object.freeze({
+            ...info,
+            selector: norm,
+            extrude: (dist, opts = {}) => self.extrudeFaces(norm, dist, opts),
+            inset: (thickness, opts = {}) => self.insetFaces(norm, thickness, opts),
+        });
+    }
+    edges(selector = "all") {
+        const norm = __normSelector(selector);
+        const info = __call("shape", { kind: "edges_inspect", id: this.id, selector: norm });
+        const self = this;
+        return Object.freeze({
+            ...info,
+            selector: norm,
+            crease: (weight) => self.edgeCrease(norm, weight),
+            bevel: (width, opts = {}) => self.bevelEdges(norm, width, opts),
+        });
+    }
+    extrudeFaces(selector, dist, opts = {}) {
+        const o = { ...(opts || {}) };
+        if (o.offset) o.offset = __toPt(o.offset);
+        return new __Shape(__shapeCall("extrude_faces", [__normSelector(selector), dist], o, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    extrude_faces(selector, dist, opts = {}) { return this.extrudeFaces(selector, dist, opts); }
+    insetFaces(selector, thickness, opts = {}) {
+        return new __Shape(__shapeCall("inset_faces", [__normSelector(selector), thickness], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    inset_faces(selector, thickness, opts = {}) { return this.insetFaces(selector, thickness, opts); }
+    loopCut(axisOrPlane, pos = null, opts = {}) {
+        let p = pos, o = opts || {};
+        if (p && typeof p === "object" && !Array.isArray(p) && !p.pos && p.normal === undefined && p.axis === undefined) {
+            o = p;
+            p = null;
+        } else if (p && typeof p === "object" && p.pos) {
+            p = __toPt(p);
+        }
+        let ax = axisOrPlane;
+        if (ax && typeof ax === "object" && !Array.isArray(ax)) {
+            ax = { ...ax };
+            if (ax.normal && typeof ax.normal !== "string") ax.normal = __toPt(ax.normal);
+            if (ax.at && typeof ax.at === "object") ax.at = __toPt(ax.at);
+        }
+        return new __Shape(__shapeCall("loop_cut", [ax, p ?? null], o, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    loop_cut(axisOrPlane, pos = null, opts = {}) { return this.loopCut(axisOrPlane, pos, opts); }
+    edgeCrease(selector, weight) {
+        return new __Shape(__shapeCall("edge_crease", [__normSelector(selector), weight], {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    edge_crease(selector, weight) { return this.edgeCrease(selector, weight); }
+    crease(arg0, arg1, arg2, arg3 = {}) {
+        if (typeof arg2 === "number") {
+            return this.sculptCrease(arg0, arg1, arg2, arg3);
+        }
+        return this.edgeCrease(arg0, arg1);
+    }
+    mirrorX(opts = {}) {
+        return new __Shape(__shapeCall("mirror_x", ["x"], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    mirror_x(opts = {}) { return this.mirrorX(opts); }
+    symmetrize(axis = "x", opts = {}) {
+        if (axis && typeof axis === "object") return this.symmetrize("x", axis);
+        return new __Shape(__shapeCall("symmetrize", [axis], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    subdiv(levels = 2) { return new __Shape(__shapeCall("subdiv", [levels], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
+    subsurf(levels = 1) { return new __Shape(__shapeCall("subsurf", [levels], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
+    voxelRemesh(voxelSize, opts = {}) {
+        if (voxelSize && typeof voxelSize === "object") {
+            return new __Shape(__shapeCall("voxel_remesh", [], voxelSize, this.id), this.surface, this.angle, {}, this.decals);
+        }
+        const args = voxelSize === undefined || voxelSize === null ? [] : [voxelSize];
+        return new __Shape(__shapeCall("voxel_remesh", args, opts || {}, this.id), this.surface, this.angle, {}, this.decals);
+    }
+    voxel_remesh(voxelSize, opts = {}) { return this.voxelRemesh(voxelSize, opts); }
+    remesh(voxelSize, opts = {}) { return this.voxelRemesh(voxelSize, opts); }
+    sculpt(strokes, opts = {}) {
+        if (!Array.isArray(strokes)) throw __shapeErr("BA301", "sculpt() expects an array of stroke objects", JSON.stringify(strokes));
+        const norm = strokes.map(__normStroke);
+        return new __Shape(__shapeCall("sculpt", [norm], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    grab(from, to, radius, opts = {}) {
+        return new __Shape(__shapeCall("grab", [__toPt(from), __toPt(to), radius], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    clay(pathOrAt, radius, strength, opts = {}) {
+        return new __Shape(__shapeCall("clay", [__normTarget(pathOrAt), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    sculptCrease(pathOrAt, radius, strength, opts = {}) {
+        return new __Shape(__shapeCall("sculpt_crease", [__normTarget(pathOrAt), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    ridge(pathOrAt, radius, strength, opts = {}) {
+        return new __Shape(__shapeCall("ridge", [__normTarget(pathOrAt), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    pinch(pathOrAt, radius, strength = 0.6, opts = {}) {
+        if (strength && typeof strength === "object") return this.pinch(pathOrAt, radius, strength.strength ?? 0.6, strength);
+        return new __Shape(__shapeCall("pinch", [__normTarget(pathOrAt), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    flatten(atOrPath, radius, strength = 0.6, opts = {}) {
+        if (strength && typeof strength === "object") return this.flatten(atOrPath, radius, strength.strength ?? 0.6, strength);
+        const o = { ...(opts || {}) };
+        if (o.normal) o.normal = __toPt(o.normal);
+        return new __Shape(__shapeCall("flatten", [__normTarget(atOrPath), radius, strength], o, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    inflate(atOrPath, radius, strength, opts = {}) {
+        return new __Shape(__shapeCall("inflate", [__normTarget(atOrPath), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    deflate(atOrPath, radius, strength, opts = {}) {
+        return new __Shape(__shapeCall("deflate", [__normTarget(atOrPath), radius, strength], opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    sculptSmooth(atOrPath = "all", radius = null, strength = 0.6, opts = {}) {
+        if (atOrPath && typeof atOrPath === "object" && !Array.isArray(atOrPath) && !atOrPath.pos && typeof atOrPath.toArray !== "function") {
+            return new __Shape(__shapeCall("sculpt_smooth", [atOrPath], {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+        }
+        if (strength && typeof strength === "object") {
+            return this.sculptSmooth(atOrPath, radius, strength.strength ?? 0.6, strength);
+        }
+        const args = radius == null ? [__normTarget(atOrPath)] : [__normTarget(atOrPath), radius, strength];
+        return new __Shape(__shapeCall("sculpt_smooth", args, opts || {}, this.id), this.surface, this.angle, this.anchors, this.decals);
+    }
+    smoothMesh(opts = {}) { return this.sculptSmooth(opts); }
     shell(t, opts = {}) { return new __Shape(__shapeCall("shell", [t], opts, this.id), this.surface, this.angle, this.anchors, this.decals); }
     solidify(t) { return new __Shape(__shapeCall("solidify", [t], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
-    subsurf(levels = 1) { return new __Shape(__shapeCall("subsurf", [levels], {}, this.id), this.surface, this.angle, this.anchors, this.decals); }
     cleave(axis, at = 0, opts = {}) { return new __Shape(__shapeCall("cleave", [axis, at], opts, this.id), this.surface, this.angle, this.anchors, this.decals); }
     deform(kind, opts = {}) { return new __Shape(__shapeCall("deform", [kind], opts, this.id), this.surface, this.angle, {}, this.decals); }
     recess(face, opts = {}) { return new __Shape(__shapeCall("recess", [face], opts, this.id), this.surface, this.angle, this.anchors, this.decals); }
@@ -843,6 +1028,8 @@ class __Shape {
             rec.smooth = this.angle !== null;
             if (rec.smooth) rec.angle = this.angle * Math.PI / 180;
             rec.shapeAnchors = this.anchors;
+            if (res.creases && res.creases.length) rec.shapeCreases = res.creases;
+            else delete rec.shapeCreases;
             changed();
         } else {
             rec = registerMesh(res.object);
@@ -851,6 +1038,7 @@ class __Shape {
             rec.smooth = this.angle !== null;
             if (rec.smooth) rec.angle = this.angle * Math.PI / 180;
             rec.shapeAnchors = this.anchors;
+            if (res.creases && res.creases.length) rec.shapeCreases = res.creases;
             changed();
         }
         if (opts.parent) rec.shapeParent = opts.parent;
@@ -1020,7 +1208,161 @@ __builders.loft = (rings, opts = {}) => {
     });
     return __mkSolid("loft", [norm], o);
 };
-__builders.sdf = (ops, opts = {}) => {
+// --- Analytical Smooth-Blended SDF CSG DAG (`sdf.*` + `sdf.profileHull`) ---
+class __Sdf {
+    constructor(node) {
+        this.__isSdf = true;
+        this.node = node;
+        Object.freeze(this);
+    }
+    at(x, y, z) {
+        const p = (Array.isArray(x) || (x && typeof x === "object")) ? __toPt(x) : [x, y ?? 0, z ?? 0];
+        return new __Sdf({ op: "translate", child: this.node, offset: p });
+    }
+    move(x, y, z) { return this.at(x, y, z); }
+    rot(rx, ry, rz) {
+        const d = Array.isArray(rx) ? [rx[0], rx[1] ?? 0, rx[2] ?? 0] : [rx, ry ?? 0, rz ?? 0];
+        return new __Sdf({ op: "rotate", child: this.node, deg: d });
+    }
+    scale(sx, sy, sz) {
+        const s = Array.isArray(sx) ? [sx[0], sx[1] ?? sx[0], sx[2] ?? sx[0]] : [sx, sy ?? sx, sz ?? sy ?? sx];
+        return new __Sdf({ op: "scale", child: this.node, scale: s });
+    }
+    offset(d) { return new __Sdf({ op: "offset", child: this.node, d }); }
+    round(r) { return this.offset(r); }
+    shell(t) { return new __Sdf({ op: "shell", child: this.node, t }); }
+    onion(t) { return this.shell(t); }
+    mirrorX(k = 0) {
+        const kk = typeof k === "object" ? (k?.k ?? 0) : (k ?? 0);
+        return new __Sdf({ op: "mirror", child: this.node, axis: "x", k: kk });
+    }
+    mirror_x(k = 0) { return this.mirrorX(k); }
+    mirror(axis = "x", k = 0) {
+        if (typeof axis === "number") return this.mirrorX(axis);
+        return new __Sdf({ op: "mirror", child: this.node, axis, k: k ?? 0 });
+    }
+    symmetrize(axis = "x", k = 0) { return this.mirror(axis, k); }
+    union(other, k = 0) {
+        if (Array.isArray(other)) return other.reduce((acc, item) => acc.union(item, k), this);
+        const oNode = __toSdfNode(other);
+        const kk = typeof k === "object" ? (k?.k ?? 0) : (k ?? 0);
+        if (this.node.op === "union") {
+            return new __Sdf({ op: "union", items: [...this.node.items, { node: oNode, k: kk }] });
+        }
+        return new __Sdf({ op: "union", items: [{ node: this.node, k: 0 }, { node: oNode, k: kk }] });
+    }
+    smoothUnion(other, k = 0.012) { return this.union(other, k); }
+    smooth_union(other, k = 0.012) { return this.union(other, k); }
+    add(other, k = 0) { return this.union(other, k); }
+    diff(other, k = 0) {
+        if (Array.isArray(other)) return other.reduce((acc, item) => acc.diff(item, k), this);
+        const oNode = __toSdfNode(other);
+        const kk = typeof k === "object" ? (k?.k ?? 0) : (k ?? 0);
+        if (this.node.op === "diff") {
+            return new __Sdf({ op: "diff", a: this.node.a, cutters: [...this.node.cutters, { node: oNode, k: kk }] });
+        }
+        return new __Sdf({ op: "diff", a: this.node, cutters: [{ node: oNode, k: kk }] });
+    }
+    smoothDiff(other, k = 0.008) { return this.diff(other, k); }
+    smooth_diff(other, k = 0.008) { return this.diff(other, k); }
+    cut(other, k = 0) { return this.diff(other, k); }
+    smoothCut(other, k = 0.008) { return this.diff(other, k); }
+    sub(other, k = 0) { return this.diff(other, k); }
+    intersect(other, k = 0) {
+        if (Array.isArray(other)) return other.reduce((acc, item) => acc.intersect(item, k), this);
+        const oNode = __toSdfNode(other);
+        const kk = typeof k === "object" ? (k?.k ?? 0) : (k ?? 0);
+        return new __Sdf({ op: "intersect", a: this.node, b: oNode, k: kk });
+    }
+    smoothIntersect(other, k = 0.012) { return this.intersect(other, k); }
+    smooth_intersect(other, k = 0.012) { return this.intersect(other, k); }
+    planeCut(point, normal, k = 0.008, opts = {}) {
+        const pt = __toPt(point), nm = __toPt(normal);
+        let cur = this.intersect(new __Sdf({ op: "plane", point: pt, normal: nm }), k);
+        if (opts && (opts.mirrorX || opts.symmetry === "x")) {
+            cur = cur.intersect(new __Sdf({ op: "plane", point: [-pt[0], pt[1], pt[2]], normal: [-nm[0], nm[1], nm[2]] }), k);
+        }
+        return cur;
+    }
+    plane_cut(point, normal, k = 0.008) { return this.planeCut(point, normal, k); }
+    toMesh(voxelSize, opts = {}) {
+        let o = { ...(opts || {}) };
+        if (voxelSize && typeof voxelSize === "object") {
+            o = { ...voxelSize };
+        } else if (voxelSize !== undefined && voxelSize !== null) {
+            o.voxelSize = voxelSize;
+        }
+        const surface = o.mat;
+        delete o.mat;
+        const id = __call("shape", { kind: "sdf_tree", tree: this.node, opts: o });
+        const sh = new __Shape(id);
+        return surface !== undefined ? sh.mat(surface) : sh;
+    }
+    toShape(voxelSize, opts = {}) { return this.toMesh(voxelSize, opts); }
+    // Forgiving fallbacks if an agent calls Shape methods directly on an __Sdf without .toMesh()
+    mat(spec, overrides) { return this.toMesh().mat(spec, overrides); }
+    put(name, opts) { return this.toMesh().put(name, opts); }
+    set(name, opts) { return this.toMesh().set(name, opts); }
+    commit(name) { return this.toMesh().commit(name); }
+    stats() { return this.toMesh().stats(); }
+}
+
+function __toSdfNode(x) {
+    if (x instanceof __Sdf) return x.node;
+    if (x instanceof __Shape || (x && x.__shapePart)) return { op: "mesh", id: __shapeId(x) };
+    if (typeof x === "string") return { op: "mesh", id: __call("shape", { kind: "from_object", name: x }) };
+    if (x && typeof x === "object" && x.op) return x;
+    throw __shapeErr("BA301", "expected an SDF node (e.g. sdf.sphere(0.1)) or Shape", String(x));
+}
+
+function __applySdfOpts(s, opts) {
+    if (!opts || typeof opts !== "object") return s;
+    let cur = s;
+    if (opts.scale !== undefined) cur = cur.scale(opts.scale);
+    if (opts.rot !== undefined) cur = cur.rot(opts.rot);
+    if (opts.at !== undefined) cur = cur.at(opts.at);
+    if (opts.mirrorX) cur = cur.mirrorX(typeof opts.mirrorX === "number" ? opts.mirrorX : 0);
+    return cur;
+}
+
+function __smoothClosed2D(pts, per = 5) {
+    const L = pts.length;
+    if (L < 4 || per <= 1) return pts;
+    const out = [];
+    for (let i = 0; i < L; i++) {
+        const p0 = pts[(i - 1 + L) % L], p1 = pts[i], p2 = pts[(i + 1) % L], p3 = pts[(i + 2) % L];
+        for (let k = 0; k < per; k++) {
+            const t = k / per, t2 = t * t, t3 = t2 * t;
+            out.push([
+                0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+                0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+            ]);
+        }
+    }
+    return out;
+}
+
+function __norm2DPoly(pts, autoMirrorX = false, smoothCurve = false) {
+    if (!Array.isArray(pts) || pts.length < 3)
+        throw __shapeErr("BA302", "2D polygon requires at least 3 [u, v] points", JSON.stringify(pts));
+    // Strip duplicate closing vertex if repeated
+    let clean = pts.map(p => [Number(p[0]), Number(p[1])]);
+    if (clean.length > 3 && Math.hypot(clean[0][0] - clean[clean.length - 1][0], clean[0][1] - clean[clean.length - 1][1]) < 1e-6) {
+        clean.pop();
+    }
+    if (autoMirrorX) {
+        const minU = Math.min(...clean.map(p => p[0]));
+        const maxU = Math.max(...clean.map(p => p[0]));
+        if (minU >= -1e-4 && maxU > 1e-4 && Math.abs(clean[0][0]) <= 1.5e-3 && Math.abs(clean[clean.length - 1][0]) <= 1.5e-3) {
+            const left = clean.slice(1, -1).reverse().map(([u, v]) => [-u, v]);
+            clean = [...clean, ...left];
+        }
+    }
+    return smoothCurve ? __smoothClosed2D(clean, 5) : clean;
+}
+
+const __sdfFn = (ops, opts = {}) => {
+    if (ops instanceof __Sdf) return ops.toMesh(opts);
     const norm = ops.map(op => {
         const out = { ...op };
         if (out.kind && !out.type) { out.type = out.kind; delete out.kind; }
@@ -1035,6 +1377,107 @@ __builders.sdf = (ops, opts = {}) => {
     });
     return __mkSolid("sdf", [norm], { ...opts });
 };
+
+Object.assign(__sdfFn, {
+    sphere: (r, opts) => __applySdfOpts(new __Sdf({ op: "sphere", r }), opts),
+    ellipsoid: (rx, ry, rz, opts) => {
+        if (Array.isArray(rx)) return __applySdfOpts(new __Sdf({ op: "ellipsoid", r: [rx[0], rx[1] ?? rx[0], rx[2] ?? rx[0]] }), ry);
+        return __applySdfOpts(new __Sdf({ op: "ellipsoid", r: [rx, ry ?? rx, rz ?? ry ?? rx] }), opts);
+    },
+    capsule: (p0, p1, r, opts) => __applySdfOpts(new __Sdf({ op: "capsule", a: __toPt(p0), b: __toPt(p1), r }), opts),
+    taperedCapsule: (p0, p1, r0, r1, opts) => __applySdfOpts(new __Sdf({ op: "tapered_capsule", a: __toPt(p0), b: __toPt(p1), r0, r1: r1 ?? r0 }), opts),
+    roundCone: (p0, p1, r0, r1, opts) => __sdfFn.taperedCapsule(p0, p1, r0, r1, opts),
+    spline: (points, radii = 0.01, opts = {}) => {
+        const pts = points.map(__toPt);
+        let rads;
+        if (typeof radii === "number") rads = pts.map(() => radii);
+        else if (typeof radii === "function") rads = pts.map((_, i) => radii(pts.length > 1 ? i / (pts.length - 1) : 0, i));
+        else if (Array.isArray(radii)) {
+            if (radii.length === pts.length) rads = radii.slice();
+            else if (radii.length >= 2) {
+                rads = pts.map((_, i) => {
+                    const u = (pts.length > 1 ? i / (pts.length - 1) : 0) * (radii.length - 1);
+                    const k = Math.min(radii.length - 2, Math.floor(u));
+                    return radii[k] + (radii[k + 1] - radii[k]) * (u - k);
+                });
+            } else rads = pts.map(() => radii[0] ?? 0.01);
+        } else throw __shapeErr("BA302", "sdf.spline radii must be a number, array, or (t) => r function");
+        return __applySdfOpts(new __Sdf({ op: "spline", points: pts, radii: rads, linear: !!opts?.linear, k: opts?.k ?? 0 }), opts);
+    },
+    rbox: (w, d, h, r = 0, opts) => {
+        if (Array.isArray(w)) return __applySdfOpts(new __Sdf({ op: "rbox", size: [w[0], w[1] ?? w[0], w[2] ?? w[0]], r: d ?? 0 }), h);
+        if (typeof d === "object" && d !== null) return __applySdfOpts(new __Sdf({ op: "rbox", size: [w, w, w], r: d.r ?? 0 }), d);
+        if (typeof r === "object" && r !== null) return __applySdfOpts(new __Sdf({ op: "rbox", size: [w, d ?? w, h ?? w], r: r.r ?? 0 }), r);
+        return __applySdfOpts(new __Sdf({ op: "rbox", size: [w, d ?? w, h ?? d ?? w], r }), opts);
+    },
+    box: (w, d, h, opts) => __sdfFn.rbox(w, d ?? w, h ?? d ?? w, 0, opts),
+    cyl: (r, h, opts = {}) => __applySdfOpts(new __Sdf({ op: "cyl", r, h, round: opts?.round ?? opts?.r ?? 0, axis: opts?.axis ?? "z" }), opts),
+    cone: (r0, r1, h, opts = {}) => __applySdfOpts(new __Sdf({ op: "cone", r0, r1, h, round: opts?.round ?? 0, axis: opts?.axis ?? "z" }), opts),
+    torus: (R, r, opts = {}) => __applySdfOpts(new __Sdf({ op: "torus", major: R, minor: r, axis: opts?.axis ?? "z" }), opts),
+    extrude2D: (poly2d, depth, opts = {}) => {
+        const plane = opts.plane ?? "xz";
+        const poly = __norm2DPoly(poly2d, plane === "xz" && opts.autoMirror !== false, !!opts.smooth);
+        const s = new __Sdf({ op: "extrude2d", poly, depth, plane, round: opts.round ?? 0 });
+        return __applySdfOpts(s, opts);
+    },
+    extrude2d: (poly2d, depth, opts = {}) => __sdfFn.extrude2D(poly2d, depth, opts),
+    planeCut: (point, normal) => new __Sdf({ op: "plane", point: __toPt(point), normal: __toPt(normal) }),
+    mesh: (shapeOrPart) => new __Sdf(__toSdfNode(shapeOrPart)),
+    union: (list, k = 0) => {
+        const arr = Array.isArray(list) ? list : [list];
+        if (!arr.length) throw __shapeErr("BA301", "sdf.union expects a non-empty array of SDF nodes");
+        let acc = arr[0] instanceof __Sdf ? arr[0] : new __Sdf(__toSdfNode(arr[0]));
+        for (let i = 1; i < arr.length; i++) acc = acc.union(arr[i], k);
+        return acc;
+    },
+    smoothUnion: (list, k = 0.012) => __sdfFn.union(list, k),
+    intersect: (list, k = 0) => {
+        const arr = Array.isArray(list) ? list : [list];
+        if (!arr.length) throw __shapeErr("BA301", "sdf.intersect expects a non-empty array of SDF nodes");
+        let acc = arr[0] instanceof __Sdf ? arr[0] : new __Sdf(__toSdfNode(arr[0]));
+        for (let i = 1; i < arr.length; i++) acc = acc.intersect(arr[i], k);
+        return acc;
+    },
+    smoothIntersect: (list, k = 0.012) => __sdfFn.intersect(list, k),
+    profileHull: (spec = {}) => {
+        const k = spec.k ?? 0.012;
+        const round = spec.round ?? 0.004;
+        const smooth = spec.smooth !== false && !spec.linear;
+        const front = spec.front ? __norm2DPoly(spec.front, true, smooth) : null;
+        const side = spec.side ? __norm2DPoly(spec.side, false, smooth) : null;
+        const top = spec.top ? __norm2DPoly(spec.top, true, smooth) : null;
+        if (!front && !side && !top)
+            throw __shapeErr("BA302", "sdf.profileHull({ front?, side?, top?, k?, round? }) requires at least front or side 2D polygon");
+        const spanOf = (pts, idx) => {
+            if (!pts) return null;
+            let lo = Infinity, hi = -Infinity;
+            for (const p of pts) { lo = Math.min(lo, p[idx]); hi = Math.max(hi, p[idx]); }
+            return [lo, hi, hi - lo];
+        };
+        const xSpan = spanOf(front, 0) ?? spanOf(top, 0) ?? [-0.5, 0.5, 1.0];
+        const ySpan = spanOf(side, 0) ?? spanOf(top, 1) ?? [-0.5, 0.5, 1.0];
+        const zSpan = spanOf(front, 1) ?? spanOf(side, 1) ?? [-0.5, 0.5, 1.0];
+        const pad = 4 * (k + round) + 0.2;
+        const parts = [];
+        if (front) {
+            const dY = spec.depth ?? (Math.max(Math.abs(ySpan[0]), Math.abs(ySpan[1])) * 2 + pad);
+            parts.push(new __Sdf({ op: "extrude2d", poly: front, depth: dY, plane: "xz", round }));
+        }
+        if (side) {
+            const dX = spec.depth ?? (Math.max(Math.abs(xSpan[0]), Math.abs(xSpan[1])) * 2 + pad);
+            parts.push(new __Sdf({ op: "extrude2d", poly: side, depth: dX, plane: "yz", round }));
+        }
+        if (top) {
+            const zMid = (zSpan[0] + zSpan[1]) * 0.5;
+            const dZ = spec.depth ?? (zSpan[2] + pad);
+            parts.push(new __Sdf({ op: "extrude2d", poly: top, depth: dZ, plane: "xy", round }).at(0, 0, zMid));
+        }
+        let acc = parts[0];
+        for (let i = 1; i < parts.length; i++) acc = acc.intersect(parts[i], k);
+        return __applySdfOpts(acc, spec);
+    },
+});
+__builders.sdf = __sdfFn;
 
 function __stack(shapes, opts = {}) {
     if (!Array.isArray(shapes) || !shapes.length) throw __shapeErr("BA302", "stack() expects a nonempty array of shapes");
@@ -1188,11 +1631,40 @@ const __STUDIO_PRESETS = ["product", "daylight", "dramatic", "warm", "dark", "cl
 function __shapeStudio(preset = "product", opts = {}) {
     if (!__STUDIO_PRESETS.includes(preset))
         throw __shapeUnknown("BA102", "studio preset", preset, __STUDIO_PRESETS, h => `studio("${h}")`);
+    if (opts && opts.rulers !== undefined) {
+        state.shapeRulers = opts.rulers;
+        changed();
+    }
     __shapeRig = { preset, opts };
 }
 
+function __shapeRulers(enabled = true) {
+    state.shapeRulers = enabled;
+    changed();
+}
+
+function __compileRulerMats() {
+    let axMat = state.materials.find(m => m.name === "__StudioRulerAxesMat")?.name;
+    if (!axMat) {
+        axMat = __shapeMat.graph(n =>
+            n.mixShader(n.transparent("#ffffff"), n.emission("#ffd166", 1.8), n.lightPath().isCameraRay),
+            { name: "__StudioRulerAxesMat" }
+        ).name;
+    }
+    let grMat = state.materials.find(m => m.name === "__StudioRulerGridMat")?.name;
+    if (!grMat) {
+        grMat = __shapeMat.graph(n =>
+            n.mixShader(n.transparent("#ffffff"), n.emission("#7dd3fc", 1.1), n.math("MULTIPLY", n.lightPath().isCameraRay, 0.30)),
+            { name: "__StudioRulerGridMat" }
+        ).name;
+    }
+    return { axMat, grMat };
+}
+
 const __VIEWS = {
-    hero: [32, 20], front: [0, 8], back: [180, 8], left: [-90, 8], right: [90, 8], top: [0, 88], iso: [45, 35],
+    hero: [32, 20], three_quarter: [32, 16], quarter: [32, 16],
+    front: [0, 8], back: [180, 8], left: [-90, 8], right: [90, 8],
+    profile: [90, 6], side: [90, 6], top: [0, 88], iso: [45, 35],
 };
 function __shapeFrame(target = "all", opts = {}) {
     const view = opts.view ? __VIEWS[opts.view] : null;
@@ -1271,18 +1743,27 @@ function __shapeFinish() {
 
     if (__shapeRig) {
         const { preset, opts } = __shapeRig;
+        const isClay = preset === "clay";
         const dark = preset === "dramatic" || preset === "dark";
         const warm = preset === "warm" || preset === "daylight";
-        const fillRatio = opts.fillRatio ?? (dark ? 0.14 : 0.42);
-        for (const item of state.objects.filter(o => o.studioRig)) remove(item);
+        const fillRatio = opts.fillRatio ?? (dark ? 0.14 : isClay ? 0.28 : 0.42);
+        if (isClay) {
+            const clayMatName = __shapeCompileMat(__shapeMat("clay", opts.color ? { color: opts.color } : {}));
+            for (const o of state.objects) {
+                if (o.type === "MESH" && !o.studioRig && !o.isDecal && o.linked !== false) {
+                    if (!o.material || opts.override === true) o.material = clayMatName;
+                }
+            }
+        }
+        for (const item of state.objects.filter(o => o.studioRig && !o.isRuler)) remove(item);
         if (opts.floor !== false) {
             const floor = mesh.cube({ name: "Studio Ground", size: 1, scale: [size * 80, size * 80, size * 0.01], location: [mid[0], mid[1], all.min[2] - size * 0.00505] });
             const fRec = find(state.objects, floor.object);
             fRec.studioRig = true;
-            const fHex = typeof opts.floor === "string" ? opts.floor : (dark ? "#1e2026" : warm ? "#d6cec2" : "#cfd3d8");
+            const fHex = typeof opts.floor === "string" ? opts.floor : (dark ? "#1e2026" : isClay ? "#262930" : warm ? "#d6cec2" : "#cfd3d8");
             fRec.material = opts.floor && opts.floor.__shapeMat
                 ? __shapeCompileMat(opts.floor)
-                : __shapeCompileMat(__shapeMat("matte_plastic", { color: fHex, roughness: dark ? 0.55 : 0.72, bump: 0 }));
+                : __shapeCompileMat(__shapeMat("matte_plastic", { color: fHex, roughness: (dark || isClay) ? 0.62 : 0.72, bump: 0 }));
         }
         const area = (name, dx, dy, dz, power, width, hex) => {
             const loc = [mid[0] + dx * size, mid[1] + dy * size, mid[2] + dz * size];
@@ -1293,17 +1774,19 @@ function __shapeFinish() {
             lRec.hide_camera = true;
         };
         // High-contrast 3-point softboxes positioned above the camera cone for crisp speculars without visible cards.
-        const keyP = dark ? 220 : warm ? 240 : 210;
-        area("Key", -1.4, -1.5, 2.2, keyP, dark ? 0.85 : 1.65, warm ? "#ffebd2" : "#fff3e4");
-        area("Fill", 1.8, -0.8, 1.5, keyP * fillRatio, 2.0, "#d0e2ff");
-        area("Rim", 0.4, 1.7, 2.3, dark ? 260 : 170, 1.4, "#fff7ec");
+        const keyP = dark ? 220 : warm ? 240 : isClay ? 225 : 210;
+        area("Key", isClay ? -1.55 : -1.4, isClay ? -1.35 : -1.5, 2.2, keyP, dark ? 0.85 : isClay ? 1.15 : 1.65, warm ? "#ffebd2" : "#fff3e4");
+        area("Fill", 1.8, -0.8, 1.5, keyP * fillRatio, 2.0, isClay ? "#c6dbf7" : "#d0e2ff");
+        area("Rim", 0.4, 1.7, 2.3, dark ? 260 : isClay ? 245 : 170, 1.4, "#fff7ec");
         if (opts.world !== false && !__shapeWorldSet) {
             // Soft studio cyclorama gradient gives smooth horizon roll-off and crisp reflections on chrome.
             __shapeWorld(dark
                 ? { top: "#10141c", horizon: "#242b38", bottom: "#0a0c10", strength: 0.45 }
-                : warm
-                    ? { top: "#6f7d8c", horizon: "#cfc4b4", bottom: "#9b9184", strength: 0.40 }
-                    : { top: "#5c6573", horizon: "#c4c8ce", bottom: "#9499a2", strength: 0.44 });
+                : isClay
+                    ? { top: "#272b34", horizon: "#383e4a", bottom: "#181b21", strength: 0.42 }
+                    : warm
+                        ? { top: "#6f7d8c", horizon: "#cfc4b4", bottom: "#9b9184", strength: 0.40 }
+                        : { top: "#5c6573", horizon: "#c4c8ce", bottom: "#9499a2", strength: 0.44 });
             __shapeWorldSet = false;
         }
         state.scene.view_settings.view_transform = "AgX";
@@ -1314,12 +1797,41 @@ function __shapeFinish() {
     }
     if (__shapeView) {
         const { box, azimuth, elevation, fov, fill, offset, dof, exclude } = __shapeView;
+        for (const item of state.objects.filter(o => o.isRuler)) remove(item);
         let b = box ?? all;
         if (!box && Array.isArray(exclude) && exclude.length) {
             const keep = state.objects
                 .filter(o => o.type === "MESH" && !o.studioRig && !o.isDecal && o.linked !== false && !exclude.includes(o.name))
                 .map(o => o.name);
             if (keep.length) b = __doc.bounds(keep) ?? all;
+        }
+        if (state.shapeRulers) {
+            const azN = ((azimuth % 360) + 360) % 360;
+            let rView = null;
+            if (elevation >= 75) rView = "top";
+            else if (Math.abs(elevation) <= 18) {
+                if (azN <= 15 || azN >= 345) rView = "front";
+                else if (Math.abs(azN - 90) <= 15) rView = "side";
+                else if (Math.abs(azN - 180) <= 15) rView = "back";
+                else if (Math.abs(azN - 270) <= 15) rView = "left";
+            }
+            if (rView) {
+                const { axMat, grMat } = __compileRulerMats();
+                const built = __call("shape", { kind: "ortho_rulers", opts: { min: b.min, max: b.max, view: rView } });
+                const rAx = __call("shape", { kind: "commit", id: built.axes, name: "__StudioRulerAxes", replace: true });
+                let recAx = state.objects.find(o => o.name === "__StudioRulerAxes") || registerMesh(rAx.object);
+                recAx.studioRig = true; recAx.isRuler = true; recAx.smooth = false; recAx.material = axMat;
+                const rGr = __call("shape", { kind: "commit", id: built.grid, name: "__StudioRulerGrid", replace: true });
+                let recGr = state.objects.find(o => o.name === "__StudioRulerGrid") || registerMesh(rGr.object);
+                recGr.studioRig = true; recGr.isRuler = true; recGr.smooth = false; recGr.material = grMat;
+                const rb = __call("shape", { kind: "obj_bounds", name: "__StudioRulerAxes" });
+                if (rb) {
+                    b = {
+                        min: [Math.min(b.min[0], rb.min[0]), Math.min(b.min[1], rb.min[1]), Math.min(b.min[2], rb.min[2])],
+                        max: [Math.max(b.max[0], rb.max[0]), Math.max(b.max[1], rb.max[1]), Math.max(b.max[2], rb.max[2])],
+                    };
+                }
+            }
         }
         const c = [(b.min[0] + b.max[0]) / 2 + offset[0], (b.min[1] + b.max[1]) / 2 + offset[1], (b.min[2] + b.max[2]) / 2 + offset[2]];
         const yaw = azimuth * Math.PI / 180, pitch = elevation * Math.PI / 180;
@@ -1656,6 +2168,7 @@ const __doc = {
         return newShape.put(name, { replace: true });
     },
     toShape(name) {
+        __flush();
         const id = __call("shape", { kind: "from_object", name });
         const r = state.objects.find(o => o.name === name);
         return new __Shape(id, null, r?.smooth === false ? null : 35, r?.shapeAnchors ?? {});
@@ -2109,7 +2622,7 @@ const __shapeApi = Object.freeze({
     sketch: __sketch, spline: __spline, bezier: __bezier, path: __path, stack: __stack,
     V: __V, seq: __seq, lerp: __lerp, clamp: __clamp, smoothstep: __smoothstep,
     cm: __cm, mm: __mm, deg: __deg, rad: __rad, rgb: __rgb, linear: __linear,
-    mat: __shapeMat, studio: __shapeStudio, world: __shapeWorld, sky: __shapeSky, light: __shapeLight,
+    mat: __shapeMat, studio: __shapeStudio, rulers: __shapeRulers, world: __shapeWorld, sky: __shapeSky, light: __shapeLight,
     frame: __shapeFrame, camera: __shapeCamera,
     group: __shapeGroup, inst: __shapeInst, key: __key, turntable: __turntable,
     timeline: __timeline, physics: __physics, cloth: __cloth, fluid: __fluid, rigid: __rigid,

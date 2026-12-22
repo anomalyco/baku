@@ -511,6 +511,17 @@ physics
   Seek one mesh: ba.fluid.load_sequence_frame({object:"Wave",sequence_dir:"/abs/lake",layer:"shallow_water",frame:8}).
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
+sculpt
+  Declarative smooth-SDF CSG, 2D profile hulls, semi-sharp SubD & ortho-ruler workflow on ba.shape (Z-up, front=-Y):
+  1. 2D silhouette + smooth SDF CSG (prefer over blind brush guessing!): const { sdf, studio } = ba.shape;
+     sdf.profileHull({ front: [[x,z],...], side: [[y,z],...], top: [[x,y],...], k: 0.012, round: 0.004 }) // 1-line 3D silhouette!
+     Primitives: sdf.sphere(r), sdf.ellipsoid(rx,ry,rz), sdf.capsule(p0,p1,r), sdf.taperedCapsule(p0,p1,r0,r1),
+     sdf.spline(pts, r|[r0,r1]|(t)=>r), sdf.rbox(w,d,h,r), sdf.cyl(r,h,{round,axis}), sdf.extrude2D(poly2d,depth,{plane,round}), sdf.mesh(shape)
+     Chain: .at([x,y,z]) .rot(rx,ry,rz) .scale(sx,sy,sz) .mirrorX(k=0) .offset(d) .shell(t) .planeCut(pt,outwardNormal,k=0.008,{mirrorX}) // cuts (p-pt)·n > 0
+     Smooth CSG (k in meters): .smoothUnion(b,k) / .union(b,k=0) | .smoothDiff(b,k) / .diff(b,k=0) | .smoothIntersect(b,k) -> .toMesh(voxelSize,{smooth:2,adaptivity:0})
+  2. Ortho-ruler inspection: studio("clay",{rulers:true}) draws labeled meter (X,Z)/(Y,Z) grids on Front/Side contact-sheet tiles (while keeping 3/4 hero clean!) so you read exact coordinates in 1-2 turns.
+  3. Hybrid SubD & finishing brushes: .loopCut(ax,pos) .extrudeFaces(sel,d,{scale,inset}) .insetFaces(sel,t) .bevelEdges(sel,w) .mirrorX() .crease(edgeSel,0..1) .subdiv(levels) | .voxelRemesh(size) | .sculpt([{brush:"clay"|"crease"|"pinch"|"flatten"|"grab",path,r,s}])
+
 CLI
   Mesh: ba mesh.remesh --object Hero --voxel_size_mm 1; ba mesh.boolean --a A --b B --op difference; ba mesh.decimate --object Hero --ratio 0.5 (ba mesh <verb> ... routes too); ba describe mesh.remesh|mesh.boolean|mesh.decimate.
   Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
@@ -598,7 +609,10 @@ JS
   .mat(preset or spec) or ba.mat(preset,{color:[r,g,b],metallic,roughness,clearcoat,transmission,emission,bump}) linear RGB
   steel brushed_steel chrome aluminum gold brass copper glass tinted_glass water plastic rubber leather crimson_clearcoat
   ceramic wood walnut oak marble concrete terracotta fabric carbon neon
-  ba.studio("product"|"daylight"|"dramatic") adds ground + lights. ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
+  Smooth SDF & silhouettes: sdf.profileHull({front:[[x,z],...],side:[[y,z],...],k,round}), sdf.sphere/ellipsoid/taperedCapsule/spline/rbox/extrude2D/mesh,
+  .at() .rot() .scale() .mirrorX(k) .planeCut(pt,n,k) .smoothUnion(b,k) .smoothDiff(b,k) .smoothIntersect(b,k) .toMesh(voxelSize).
+  Box-model & SubD: .loopCut(ax,pos) .extrudeFaces(sel,dist,{scale,inset}) .insetFaces(sel,t) .bevelEdges(sel,w) .mirrorX() .crease(edgeSel,0..1) .subdiv(levels) .voxelRemesh(size) .sculpt([...]).
+  ba.studio("product"|"daylight"|"dramatic"|"clay",{rulers:true}) adds ground + lights ("clay" applies AO clay; rulers:true labels Front/Side X/Y/Z meter coordinates). ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
   Front is −Y, azimuth 0 faces front; fill 0..1. Use ba.session.reset({width,height}) to match the output aspect.
 
 MCP primer

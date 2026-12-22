@@ -90,23 +90,61 @@ pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
         };
         let mesh = mesh?;
         ensure!(mesh.name == object.name, "unexpected mesh order");
-        let (name, domain, flags) = if meta["smooth"] == true {
-            let Some(angle) = meta["angle"].as_f64() else {
-                continue;
-            };
-            (
-                b"sharp_edge\0",
-                1,
-                sharp_edges(mesh, &object.geometry, angle as f32)?,
-            )
+        let sharp_attr = if meta["smooth"] == true {
+            meta["angle"]
+                .as_f64()
+                .map(|angle| -> Result<(&[u8], u64, Vec<u8>)> {
+                    Ok((
+                        b"sharp_edge\0",
+                        1,
+                        sharp_edges(mesh, &object.geometry, angle as f32)?,
+                    ))
+                })
+                .transpose()?
         } else {
-            (
-                b"sharp_face\0",
+            Some((
+                b"sharp_face\0" as &[u8],
                 2,
                 vec![1; mesh.face_offsets.len.saturating_sub(1)],
-            )
+            ))
+        }
+        .filter(|(_, _, flags)| flags.contains(&1));
+
+        let crease_weights = if let Some(arr) = meta["shapeCreases"].as_array()
+            && !arr.is_empty()
+        {
+            let mut map = std::collections::HashMap::with_capacity(arr.len());
+            for item in arr {
+                if let (Some(u), Some(v), Some(w)) =
+                    (item[0].as_u64(), item[1].as_u64(), item[2].as_f64())
+                {
+                    let (a, b) = (u as u32, v as u32);
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    let wf = (w as f32).clamp(0.0, 1.0);
+                    if wf > 0.0 {
+                        map.insert(key, wf);
+                    }
+                }
+            }
+            let mut floats = Vec::with_capacity(mesh.edges.len);
+            let mut any = false;
+            for eb in mesh.edges.items {
+                let a = u32::from_le_bytes([eb[0], eb[1], eb[2], eb[3]]);
+                let b = u32::from_le_bytes([eb[4], eb[5], eb[6], eb[7]]);
+                let key = if a < b { (a, b) } else { (b, a) };
+                let w = map.get(&key).copied().unwrap_or(0.0);
+                if w > 0.0 {
+                    any = true;
+                }
+                floats.push(w);
+            }
+            any.then_some(floats)
+        } else {
+            None
         };
-        if !flags.contains(&1) {
+
+        let added_count = usize::from(sharp_attr.is_some()) + usize::from(crease_weights.is_some());
+        if added_count == 0 {
             continue;
         }
 
@@ -132,7 +170,7 @@ pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
             out.reserve_exact(raw.len());
         }
         out.extend_from_slice(&raw[cursor..offset]);
-        out.extend(u32::try_from(attrs.count + 1)?.to_le_bytes());
+        out.extend(u32::try_from(attrs.count + added_count)?.to_le_bytes());
         out.extend_from_slice(&raw[offset + 4..attrs.start - header.block_size()]);
         let mut append = |sdna, bytes: &[u8]| -> Result<u64> {
             address = address.checked_add(16).context("mesh address overflow")?;
@@ -150,31 +188,56 @@ pub(crate) fn write(raw: Vec<u8>, doc: &crate::Document) -> Result<Vec<u8>> {
             out.extend_from_slice(bytes);
             Ok(address)
         };
-        let data = record(
-            dna,
-            array,
-            &[("data", append(0, &flags)?), ("size", flags.len() as u64)],
-        )?;
-        // Zero-initialized data_type and storage_type mean Bool and Array.
-        let attr = record(
-            dna,
-            attrs.sdna,
-            &[
-                ("domain", domain),
-                ("name", append(0, name)?),
-                ("data", append(array, &data)?),
-            ],
-        )?;
+        let mut extra_attrs = Vec::new();
+        if let Some((name, domain, flags)) = sharp_attr {
+            let data = record(
+                dna,
+                array,
+                &[("data", append(0, &flags)?), ("size", flags.len() as u64)],
+            )?;
+            // Zero-initialized data_type and storage_type mean Bool and Array.
+            extra_attrs.extend(record(
+                dna,
+                attrs.sdna,
+                &[
+                    ("domain", domain),
+                    ("name", append(0, name)?),
+                    ("data", append(array, &data)?),
+                ],
+            )?);
+        }
+        if let Some(floats) = crease_weights {
+            let raw_floats: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let data = record(
+                dna,
+                array,
+                &[
+                    ("data", append(0, &raw_floats)?),
+                    ("size", floats.len() as u64),
+                ],
+            )?;
+            // domain = 1 (Edge), data_type = 5 (CD_PROP_FLOAT / DT_FLOAT), storage_type = 0 (Array).
+            extra_attrs.extend(record(
+                dna,
+                attrs.sdna,
+                &[
+                    ("domain", 1),
+                    ("data_type", 5),
+                    ("name", append(0, b"crease_edge\0")?),
+                    ("data", append(array, &data)?),
+                ],
+            )?);
+        }
         out.extend(
             Block {
-                count: attrs.count + 1,
-                len: attrs.len + attr.len(),
+                count: attrs.count + added_count,
+                len: attrs.len + extra_attrs.len(),
                 ..attrs
             }
             .encode(header)?,
         );
         out.extend_from_slice(file.payload(&attrs));
-        out.extend(attr);
+        out.extend(extra_attrs);
         cursor = attrs.start + attrs.len;
     }
     if cursor == 0 {
