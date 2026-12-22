@@ -91,6 +91,11 @@ check_binary() {
       case "$path" in "" | \$ORIGIN | \$ORIGIN/*) ;; *) die "Unexpected search path $path in $rel" ;; esac
     done <<< "$paths"
     linked=$(env -u LD_LIBRARY_PATH ldd "$binary")
+    case "$(basename "$binary")" in
+      *OpenImageDenoise_device_cuda*) linked=$(grep -Ev '^[[:space:]]*libcuda\.so\.1 => not found' <<< "$linked" || true) ;;
+      *OpenImageDenoise_device_hip*) linked=$(grep -Ev '^[[:space:]]*libamdhip64\.so(\.[0-9]+)? => not found' <<< "$linked" || true) ;;
+      *OpenImageDenoise_device_sycl*) linked=$(grep -Ev '^[[:space:]]*libze_loader\.so(\.[0-9]+)? => not found' <<< "$linked" || true) ;;
+    esac
     [[ "$linked" != *"not found"* ]] || die "$rel: $linked"
     versions=$(readelf --version-info "$binary")
     check_floor() {
