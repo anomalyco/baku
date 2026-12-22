@@ -947,6 +947,7 @@ fn restrict_files_for_role(
         "/etc/localtime",
         "/etc/mime.types",
         "/proc/self",
+        "/proc/sys/vm/mmap_min_addr",
         "/proc/cpuinfo",
         "/proc/devices",
         "/proc/meminfo",
@@ -959,6 +960,12 @@ fn restrict_files_for_role(
         if path.exists() {
             allow(path, if path.is_dir() { READ | LIST } else { READ })?;
         }
+    }
+    // NVIDIA libcuda.so (drivers <= 595.x) names its "cuda-EvtHandlr" helper
+    // thread via pthread_setname_np -> openat("/proc/self/task/<tid>/comm", O_RDWR).
+    let proc_self_task = Path::new("/proc/self/task");
+    if proc_self_task.is_dir() {
+        allow(proc_self_task, READ | WRITE | LIST)?;
     }
     allow(Path::new("/dev/null"), READ | WRITE)?;
     for path in device_binds(device)? {
