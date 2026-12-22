@@ -104,6 +104,12 @@ pub struct Provider {
     /// Custom adapter descriptor accepted by `ba farm provider add --file`.
     pub provider_file: Option<String>,
     pub origin: Option<String>,
+    #[serde(default)]
+    pub cloud_region: Option<String>,
+    #[serde(default)]
+    pub cloud_volume: Option<String>,
+    #[serde(default)]
+    pub cloud_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,14 +151,18 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let run = &self.run;
         for scenario in &run.scenarios {
-            let eligible = match scenario.as_str() {
+            let Some(canon) = canonical_scenario(scenario) else {
+                anyhow::bail!("unknown or inapplicable scenario {scenario}");
+            };
+            let eligible = match canon {
                 "F1" | "F2" | "F3" => self
                     .workers
                     .iter()
-                    .any(|l| l.faults.iter().any(|f| fault_id(f) == scenario)),
+                    .any(|l| l.faults.iter().any(|f| fault_id(f) == canon)),
                 "F4" => self.providers.iter().any(|p| p.count >= 3),
                 "F6" => !self.providers.is_empty(),
-                "F5" | "F7" | "F8" | "F9" | "F10" | "F11" => true,
+                "F5" | "F7" | "F8" | "F9" | "F10" | "F11" | "G1" | "G2" | "G3" | "G4" | "G5"
+                | "G6" => true,
                 _ => false,
             };
             ensure!(eligible, "unknown or inapplicable scenario {scenario}");
@@ -268,6 +278,12 @@ impl Config {
                     && safe(&p.funding_project),
                 "invalid provider or funding project"
             );
+            if let Some(region) = &p.cloud_region {
+                ensure!(valid_cloud_region(region), "invalid provider cloud_region");
+            }
+            if let Some(volume) = &p.cloud_volume {
+                ensure!(valid_cloud_volume(volume), "invalid provider cloud_volume");
+            }
             match p.builtin.as_str() {
                 "runpod" => ensure!(
                     p.image
@@ -343,6 +359,63 @@ fn device(s: &str) -> bool {
     matches!(s, "CPU" | "CUDA" | "METAL" | "OPTIX")
 }
 
+pub fn canonical_scenario(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "F1" => Some("F1"),
+        "F2" => Some("F2"),
+        "F3" => Some("F3"),
+        "F4" => Some("F4"),
+        "F5" => Some("F5"),
+        "F6" => Some("F6"),
+        "F7" => Some("F7"),
+        "F8" => Some("F8"),
+        "F9" => Some("F9"),
+        "F10" => Some("F10"),
+        "F11" => Some("F11"),
+        "G1" | "async_late_join_p2p_swarm" => Some("G1"),
+        "G2" | "cloud_only_and_crosscheck_fault" => Some("G2"),
+        "G3" | "high_rtt_bdp_and_ttl_renewal" | "residential_uplink_high_rtt" => Some("G3"),
+        "G4" | "nonblocking_status_storm" => Some("G4"),
+        "G5" | "short_job_upload_eta_guard" => Some("G5"),
+        "G6" | "runpod_region_and_volume_wiring" => Some("G6"),
+        _ => None,
+    }
+}
+
+fn valid_cloud_region(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && trimmed.split(',').all(|part| {
+            !part.is_empty()
+                && part.len() <= 64
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+fn valid_cloud_volume(s: &str) -> bool {
+    let (id, mount) = match s.split_once(':') {
+        Some((id, mount)) => (id, Some(mount)),
+        None => (s, None),
+    };
+    let id_ok = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let mount_ok = mount.is_none_or(|m| {
+        (2..=128).contains(&m.len())
+            && m.starts_with('/')
+            && !m.ends_with('/')
+            && !m.contains("//")
+            && !m.split('/').any(|seg| matches!(seg, "." | ".."))
+            && m.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    });
+    id_ok && mount_ok
+}
+
 pub(crate) fn fault_id(fault: &str) -> &'static str {
     match fault {
         "flap" => "F1",
@@ -364,6 +437,32 @@ mod tests {
         assert!(hybrid.validate().is_err());
         hybrid.providers.clear();
         hybrid.workers[0].host = "-V".into();
+        assert!(hybrid.validate().is_err());
+    }
+
+    #[test]
+    fn new_gate_aliases_and_cloud_placement_options_validate() {
+        let mut cfg = Config::local_only();
+        cfg.run.scenarios = vec![
+            "G1".into(),
+            "cloud_only_and_crosscheck_fault".into(),
+            "residential_uplink_high_rtt".into(),
+            "nonblocking_status_storm".into(),
+            "short_job_upload_eta_guard".into(),
+            "runpod_region_and_volume_wiring".into(),
+        ];
+        cfg.validate().unwrap();
+
+        let mut hybrid = Config::parse(include_str!("../examples/hybrid-lan-cloud.toml")).unwrap();
+        hybrid.providers[0].cloud_region = Some("EU-RO-1,EU-NL-1".into());
+        hybrid.providers[0].cloud_volume = Some("vol_eu_01:/runpod-volume".into());
+        hybrid.providers[0].cloud_only = true;
+        hybrid.validate().unwrap();
+
+        hybrid.providers[0].cloud_region = Some("../bad".into());
+        assert!(hybrid.validate().is_err());
+        hybrid.providers[0].cloud_region = Some("EU".into());
+        hybrid.providers[0].cloud_volume = Some("vol_eu_01:../escape".into());
         assert!(hybrid.validate().is_err());
     }
 }

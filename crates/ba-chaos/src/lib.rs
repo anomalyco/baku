@@ -365,7 +365,12 @@ impl Report {
 
 fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
     let selection = h.cfg.run.scenarios.clone();
-    let selected = |id: &str| selection.is_empty() || selection.iter().any(|s| s == id);
+    let selected = |id: &str| {
+        selection.is_empty()
+            || selection
+                .iter()
+                .any(|s| config::canonical_scenario(s) == Some(id))
+    };
     let workloads = h.cfg.workloads.clone();
     let w = &workloads[0];
     h.open(w)?;
@@ -431,6 +436,48 @@ fn suite(h: &mut Harness, r: &mut Report) -> Result<()> {
         h.ready()?;
         h.open(w)?;
         r.record(&format!("F10-{}", w.name), scenarios::endurance(h, w));
+    }
+    if selected("G1") {
+        h.check()?;
+        r.record(
+            "G1-async_late_join_p2p_swarm",
+            scenarios::swarm_cloud::async_late_join_p2p_swarm(h),
+        );
+    }
+    if selected("G2") {
+        h.check()?;
+        r.record(
+            "G2-cloud_only_and_crosscheck_fault",
+            scenarios::swarm_cloud::cloud_only_and_crosscheck_fault(h),
+        );
+    }
+    if selected("G3") {
+        h.check()?;
+        r.record(
+            "G3-high_rtt_bdp_and_ttl_renewal",
+            scenarios::swarm_cloud::high_rtt_bdp_and_ttl_renewal(h),
+        );
+    }
+    if selected("G4") {
+        h.check()?;
+        r.record(
+            "G4-nonblocking_status_storm",
+            scenarios::swarm_cloud::nonblocking_status_storm(h),
+        );
+    }
+    if selected("G5") {
+        h.check()?;
+        r.record(
+            "G5-short_job_upload_eta_guard",
+            scenarios::swarm_cloud::short_job_upload_eta_guard(h),
+        );
+    }
+    if selected("G6") {
+        h.check()?;
+        r.record(
+            "G6-runpod_region_and_volume_wiring",
+            scenarios::swarm_cloud::runpod_region_and_volume_wiring(h),
+        );
     }
     if !selected("F8") {
         return Ok(());

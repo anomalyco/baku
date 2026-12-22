@@ -1,6 +1,8 @@
 pub mod cloud;
 pub mod jobs;
 pub mod lan;
+pub mod swarm_cloud;
+pub mod udp_proxy;
 pub mod watch;
 
 use crate::{Harness, Profile, Workload, process};
@@ -145,7 +147,7 @@ pub fn crash(h: &Harness, w: &Workload, flags: &[&str]) -> Result<Value> {
         "interrupted job leaked frames"
     );
     let start = Instant::now();
-    let daemon = Path::new(&h.cfg.home.ba_bin).with_file_name("ba-daemon");
+    let daemon = crate::lan::resolve_local_daemon(&h.cfg.home.ba_bin);
     *h.resumed.borrow_mut() = Some(
         process::isolated(h, daemon.to_str().context("daemon path")?)
             .args(["--farm-home", "--resume"])

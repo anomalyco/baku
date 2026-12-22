@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const USAGE: &str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios.";
+const USAGE: &str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G6] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios.";
 
 fn main() -> Result<()> {
     let mut scenarios = None;

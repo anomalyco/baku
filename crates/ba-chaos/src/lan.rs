@@ -80,6 +80,43 @@ fn remote_flag(worker: &Worker) -> Result<bool> {
     }
 }
 
+pub(crate) fn resolve_local_daemon(ba_bin: &str) -> PathBuf {
+    let sibling = if cfg!(windows) {
+        "ba-daemon.exe"
+    } else {
+        "ba-daemon"
+    };
+    let raw = Path::new(ba_bin.trim());
+    let located = if raw.components().count() > 1 {
+        Some(raw.to_path_buf())
+    } else {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths).find_map(|dir| {
+                let candidate = dir.join(raw);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                #[cfg(windows)]
+                {
+                    let exe = dir.join(format!("{}.exe", ba_bin.trim()));
+                    if exe.is_file() {
+                        return Some(exe);
+                    }
+                }
+                None
+            })
+        })
+    };
+    if let Some(found) = located {
+        let resolved = found.canonicalize().unwrap_or(found);
+        let adjacent = resolved.with_file_name(sibling);
+        if adjacent.is_file() {
+            return adjacent;
+        }
+    }
+    raw.with_file_name(sibling)
+}
+
 fn daemon_bin(worker: &Worker, remote: bool) -> Result<String> {
     let raw = worker.ba_bin.trim();
     ensure!(
@@ -97,12 +134,13 @@ fn daemon_bin(worker: &Worker, remote: bool) -> Result<String> {
         "worker {} binary path does not name a file",
         worker.name
     );
-    let sibling = if !remote && cfg!(windows) {
-        "ba-daemon.exe"
-    } else {
-        "ba-daemon"
-    };
-    Ok(path.with_file_name(sibling).to_string_lossy().into_owned())
+    if !remote {
+        return Ok(resolve_local_daemon(raw).to_string_lossy().into_owned());
+    }
+    Ok(path
+        .with_file_name("ba-daemon")
+        .to_string_lossy()
+        .into_owned())
 }
 
 fn ssh_command(host: &str, script: &str) -> Command {
@@ -320,6 +358,10 @@ impl Lane {
         lane.setup()?;
         lane.id = lane.read_id()?;
         Ok(lane)
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
     }
 
     pub fn join(&self, ticket: &str) -> Result<()> {

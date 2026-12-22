@@ -556,6 +556,12 @@ impl<'a> Cloud<'a> {
             "--max-lifetime-s".to_owned(),
             lifetime.to_string(),
         ];
+        if let Some(region) = &p.cloud_region {
+            args.extend(["--cloud-region".to_owned(), region.clone()]);
+        }
+        if let Some(volume) = &p.cloud_volume {
+            args.extend(["--cloud-volume".to_owned(), volume.clone()]);
+        }
         if p.builtin == "custom" {
             args.splice(
                 4..6,
@@ -606,7 +612,7 @@ impl<'a> Cloud<'a> {
     fn dry_run(&self, h: &Harness, count: u32) -> Result<Value> {
         let count_s = count.to_string();
         let keep_s = format!("{}s", self.keep_warm_s);
-        let args = [
+        let mut args = vec![
             "farm",
             "up",
             "--provider",
@@ -621,6 +627,12 @@ impl<'a> Cloud<'a> {
             self.max_usd.as_str(),
             "--dry-run",
         ];
+        if let Some(region) = &self.provider.cloud_region {
+            args.extend(["--cloud-region", region.as_str()]);
+        }
+        if let Some(volume) = &self.provider.cloud_volume {
+            args.extend(["--cloud-volume", volume.as_str()]);
+        }
         let text = h.ba(&args)?;
         let value: Value = serde_json::from_str(&text).context("invalid farm dry-run JSON")?;
         ensure!(
@@ -631,7 +643,7 @@ impl<'a> Cloud<'a> {
     }
 
     pub(crate) fn render_flags(&self) -> Vec<String> {
-        vec![
+        let mut flags = vec![
             "--provider".into(),
             self.provider.name.clone(),
             "--preset".into(),
@@ -642,7 +654,17 @@ impl<'a> Cloud<'a> {
             format!("{}s", self.keep_warm_s),
             "--max-usd".into(),
             self.max_usd.clone(),
-        ]
+        ];
+        if self.provider.cloud_only {
+            flags.push("--cloud-only".into());
+        }
+        if let Some(region) = &self.provider.cloud_region {
+            flags.extend(["--cloud-region".into(), region.clone()]);
+        }
+        if let Some(volume) = &self.provider.cloud_volume {
+            flags.extend(["--cloud-volume".into(), volume.clone()]);
+        }
+        flags
     }
 
     fn status_rows(&mut self, h: &Harness) -> Result<Vec<OwnedRow>> {
@@ -749,7 +771,7 @@ impl<'a> Cloud<'a> {
                 self.known_rows.values().map(|r| r.tag.clone()).collect();
             let count_s = count.to_string();
             let keep_s = format!("{}s", self.keep_warm_s);
-            let args = [
+            let mut args = vec![
                 "farm",
                 "up",
                 "--provider",
@@ -763,6 +785,12 @@ impl<'a> Cloud<'a> {
                 "--max-usd",
                 self.max_usd.as_str(),
             ];
+            if let Some(region) = &self.provider.cloud_region {
+                args.extend(["--cloud-region", region.as_str()]);
+            }
+            if let Some(volume) = &self.provider.cloud_volume {
+                args.extend(["--cloud-volume", volume.as_str()]);
+            }
             let text = h.ba(&args)?;
             let summary: Value = serde_json::from_str(&text).context("invalid farm up JSON")?;
             ensure!(
@@ -1064,8 +1092,8 @@ fn check_hashes(hashes: &[String], w: &Workload, failures: &mut Vec<String>) {
 
 pub fn reuse(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> Result<Value> {
     ensure!(
-        w.calibration != "off",
-        "cloud render requires farm calibration"
+        p.cloud_only || w.calibration != "off",
+        "cloud render requires farm calibration unless cloud_only is enabled"
     );
     ensure!(p.count >= 1, "reuse requires at least one cloud worker");
     let out1 = h.root.join(format!("f6-reuse-1-{}", p.name));
@@ -1217,8 +1245,8 @@ fn select_active_target(
 
 pub fn loss(h: &Harness, w: &Workload, p: &Provider, cloud: &mut Cloud<'_>) -> Result<Value> {
     ensure!(
-        w.calibration != "off",
-        "cloud render requires farm calibration"
+        p.cloud_only || w.calibration != "off",
+        "cloud render requires farm calibration unless cloud_only is enabled"
     );
     ensure!(p.count >= 2, "loss requires at least two cloud workers");
     let out = h.root.join(format!("f4-loss-{}", p.name));
