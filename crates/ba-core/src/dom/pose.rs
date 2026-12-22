@@ -29,7 +29,204 @@ fn unsolved(name: &str, error: impl std::fmt::Display) -> ShimError {
     ShimError::unsupported(format!("armature '{name}' cannot be posed: {error}"))
 }
 
+const IDENTITY4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
 impl NativeEngine {
+    /// Ensure an armature Object owns a `bPose` whose `chanbase` matches its `bArmature`'s
+    /// bones in depth-first order. Does not touch the document when the pose already matches.
+    pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
+        let (armature, up_to_date) = {
+            let obj = self.value(object)?;
+            if obj.ty() != "Object" {
+                return Ok(None);
+            }
+            let Some(data) = obj.follow("data").filter(|d| d.ty() == "bArmature") else {
+                return Ok(None);
+            };
+            let arm_handle = self.handle(Key::id(data.old()))?;
+            let bones = self.bones(arm_handle)?;
+            let mut bone_specs = Vec::with_capacity(bones.len());
+            for &b in &bones {
+                let bv = self.value(b)?;
+                let name = bv.string("name").to_owned();
+                let parent_name = bv
+                    .follow("parent")
+                    .filter(|p| p.ty() == "Bone")
+                    .map(|p| p.string("name").to_owned());
+                bone_specs.push((name, parent_name));
+            }
+            let matches = if let Some(pose) = obj.follow("pose").filter(|p| p.ty() == "bPose") {
+                let channels: Vec<_> = pose.list("chanbase").collect();
+                if channels.len() == bone_specs.len() {
+                    let mut addr_by_name = std::collections::HashMap::new();
+                    let mut ok = true;
+                    for (ch, (bname, parent_name)) in channels.iter().zip(&bone_specs) {
+                        if ch.ty() != "bPoseChannel" || ch.string("name") != bname {
+                            ok = false;
+                            break;
+                        }
+                        let wanted_parent = parent_name
+                            .as_ref()
+                            .and_then(|pn| addr_by_name.get(pn.as_str()).copied())
+                            .unwrap_or(0);
+                        if ch.ptr("parent") != wanted_parent {
+                            ok = false;
+                            break;
+                        }
+                        addr_by_name.insert(bname.as_str(), ch.old());
+                    }
+                    ok
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (arm_handle, matches)
+        };
+        if up_to_date {
+            return self.ptr(object, "pose");
+        }
+        self.writable(object)?;
+        let bones = self.bones(armature)?;
+        let mut bone_specs = Vec::with_capacity(bones.len());
+        for b in bones {
+            let bv = self.value(b)?;
+            let name = bv.string("name").to_owned();
+            let parent_name = bv
+                .follow("parent")
+                .filter(|p| p.ty() == "Bone")
+                .map(|p| p.string("name").to_owned());
+            bone_specs.push((name, parent_name));
+        }
+        let owner = object.owner();
+        let object_key = object.key;
+        self.edit(move |e| {
+            let pose_old = e.value(object_key)?.ptr("pose");
+            let pose_key = if pose_old == 0 {
+                let pose = e.add(owner, "bPose", 1)?;
+                e.ptr(object_key, "pose", pose.old)?;
+                pose
+            } else {
+                Key::data(owner, pose_old)
+            };
+            #[allow(clippy::type_complexity)]
+            let existing: Vec<(u64, String, Vec<(u64, u64)>)> = if pose_old == 0 {
+                Vec::new()
+            } else {
+                e.value(pose_key)?
+                    .list("chanbase")
+                    .map(|ch| {
+                        let constraints = ch
+                            .list("constraints")
+                            .map(|c| (c.old(), c.ptr("data")))
+                            .collect();
+                        (ch.old(), ch.string("name").to_owned(), constraints)
+                    })
+                    .collect()
+            };
+            for &(ch_old, _, _) in &existing {
+                e.unlink(pose_key, "chanbase", Key::data(owner, ch_old))?;
+            }
+            let keep_names: std::collections::HashSet<&str> =
+                bone_specs.iter().map(|(n, _)| n.as_str()).collect();
+            let mut reusable = std::collections::HashMap::new();
+            for (ch_old, name, constraints) in existing {
+                if keep_names.contains(name.as_str()) && !reusable.contains_key(&name) {
+                    reusable.insert(name, Key::data(owner, ch_old));
+                } else {
+                    for (c_old, d_old) in constraints {
+                        if d_old != 0 {
+                            let _ = e.delete(Key::data(owner, d_old));
+                        }
+                        let _ = e.delete(Key::data(owner, c_old));
+                    }
+                    let _ = e.delete(Key::data(owner, ch_old));
+                }
+            }
+            let has_custom_scale = e
+                .file
+                .dna()
+                .find("bPoseChannel")
+                .and_then(|s| e.file.dna().field(s, "custom_scale"))
+                .is_some();
+            let has_custom_scale_xyz = e
+                .file
+                .dna()
+                .find("bPoseChannel")
+                .and_then(|s| e.file.dna().field(s, "custom_scale_xyz"))
+                .is_some();
+            let size_field = if e
+                .file
+                .dna()
+                .find("bPoseChannel")
+                .and_then(|s| e.file.dna().field(s, "scale"))
+                .is_some()
+            {
+                "scale"
+            } else {
+                "size"
+            };
+            let mut channel_addrs = std::collections::HashMap::new();
+            for (bname, parent_name) in &bone_specs {
+                let ch_key = if let Some(existing_key) = reusable.remove(bname) {
+                    existing_key
+                } else {
+                    let ch = e.add(owner, "bPoseChannel", 1)?;
+                    e.string(ch, "name", bname)?;
+                    e.floats(ch, "loc", &[0.0, 0.0, 0.0])?;
+                    e.floats(ch, size_field, &[1.0, 1.0, 1.0])?;
+                    e.floats(ch, "eul", &[0.0, 0.0, 0.0])?;
+                    e.floats(ch, "quat", &[1.0, 0.0, 0.0, 0.0])?;
+                    e.floats(ch, "rotAxis", &[0.0, 1.0, 0.0])?;
+                    e.floats(ch, "rotAngle", &[0.0])?;
+                    e.int(ch, "rotmode", 0)?;
+                    if has_custom_scale {
+                        e.floats(ch, "custom_scale", &[1.0])?;
+                    }
+                    if has_custom_scale_xyz {
+                        e.floats(ch, "custom_scale_xyz", &[1.0, 1.0, 1.0])?;
+                    }
+                    e.floats(ch, "chan_mat", &IDENTITY4)?;
+                    e.floats(ch, "pose_mat", &IDENTITY4)?;
+                    e.floats(ch, "constinv", &IDENTITY4)?;
+                    ch
+                };
+                let parent_old = parent_name
+                    .as_ref()
+                    .and_then(|pn| channel_addrs.get(pn.as_str()).copied())
+                    .unwrap_or(0);
+                e.ptr(ch_key, "parent", parent_old)?;
+                e.push(pose_key, "chanbase", ch_key)?;
+                channel_addrs.insert(bname.as_str(), ch_key.old);
+            }
+            Ok(())
+        })?;
+        self.ptr(object, "pose")
+    }
+
+    /// Sync `bPose` on every editable Object referencing `armature`.
+    pub fn sync_armature_poses(&mut self, armature: Handle) -> Result<()> {
+        let arm_old = armature.old();
+        let users: Vec<Handle> = self
+            .items(super::Kind::Object)
+            .into_iter()
+            .filter(|&ob| {
+                self.value(ob)
+                    .is_ok_and(|v| v.ptr("id.lib") == 0 && v.ptr("data") == arm_old)
+            })
+            .collect();
+        for user in users {
+            let _ = self.ensure_object_pose(user)?;
+        }
+        Ok(())
+    }
+
     /// The bones of armature object `armature` at the scene's frame, subframe included:
     /// its stored channels, then actions, drivers, bone constraints and IK, as the scene
     /// evaluator poses the rig for skinning. An armature in rest position is at rest.

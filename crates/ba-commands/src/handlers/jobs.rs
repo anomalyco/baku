@@ -460,6 +460,11 @@ pub fn stop_all() {
     render_cancel_if_ready();
 }
 
+/// Clear the process-wide stop flag before starting a fresh in-process daemon session.
+pub fn reset_stopping() {
+    STOPPING.store(false, Ordering::SeqCst);
+}
+
 /// True once [`stop_all`] was called.
 pub fn stopping() -> bool {
     STOPPING.load(Ordering::SeqCst)
@@ -468,7 +473,9 @@ pub fn stopping() -> bool {
 /// True once the command running on this thread is to stop: job.cancel of its job, its
 /// client disconnecting, or the daemon shutting down.
 pub fn is_cancelled() -> bool {
-    stopping() || current_scope().is_some_and(|s| s.cancel_flag()) || request_gone()
+    (cancellable() && stopping())
+        || current_scope().is_some_and(|s| s.cancel_flag())
+        || request_gone()
 }
 
 /// True when the command running on this thread can be cancelled: a job, or a daemon request.
@@ -480,8 +487,9 @@ pub fn cancellable() -> bool {
 pub fn cancel_check() -> impl Fn() -> bool + Send + 'static {
     let job = current_scope().map(|s| Arc::clone(&s.cancel));
     let gone = REQUEST_GONE.with(|g| g.borrow().clone());
+    let in_server = job.is_some() || gone.is_some();
     move || {
-        stopping()
+        (in_server && stopping())
             || job.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
             || gone.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
     }

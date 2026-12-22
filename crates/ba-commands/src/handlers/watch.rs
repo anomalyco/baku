@@ -95,7 +95,95 @@ pub(super) fn affine_to_mat4(a: &[f32; 12]) -> Mat4 {
 }
 
 /// Encode an evaluated BSG1 mesh into the watch binary chunk wire layout.
-pub(super) fn encode_geometry(mesh: &ba_core::dom::eval::EvaluatedMesh) -> Result<Vec<u8>, String> {
+fn triangle_edge_masks(
+    mesh: &ba_core::dom::eval::EvaluatedMesh,
+    authored: Option<&ba_blend::mesh::Mesh>,
+) -> Vec<u8> {
+    let t = mesh.triangles.len();
+    let Some(auth) = authored else {
+        return vec![0b111; t];
+    };
+    let n_faces = auth.face_offsets.len().saturating_sub(1);
+    if n_faces == 0 || auth.positions.is_empty() {
+        return vec![0b111; t];
+    }
+    let v_map: Option<Vec<usize>> = if auth.positions.len() == mesh.positions.len() {
+        Some((0..mesh.positions.len()).collect())
+    } else {
+        let mut by_pos = std::collections::HashMap::with_capacity(auth.positions.len());
+        let mut unique = true;
+        for (idx, p) in auth.positions.iter().enumerate() {
+            let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+            if by_pos.insert(key, idx).is_some() {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            mesh.positions
+                .iter()
+                .map(|p| {
+                    by_pos
+                        .get(&[p[0].to_bits(), p[1].to_bits(), p[2].to_bits()])
+                        .copied()
+                })
+                .collect()
+        } else {
+            None
+        }
+    };
+    let Some(v_map) = v_map else {
+        return vec![0b111; t];
+    };
+    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); auth.positions.len()];
+    for fi in 0..n_faces {
+        let start = auth.face_offsets[fi].max(0) as usize;
+        let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
+        for &cv in &auth.corner_verts[start..end] {
+            if let Ok(vi) = usize::try_from(cv)
+                && vi < vert_faces.len()
+            {
+                vert_faces[vi].push(fi);
+            }
+        }
+    }
+    let mut masks = Vec::with_capacity(t);
+    for &[a, b, c] in &mesh.triangles {
+        let (ua, ub, uc) = (v_map[a as usize], v_map[b as usize], v_map[c as usize]);
+        let found = vert_faces[ua].iter().copied().find(|&fi| {
+            let start = auth.face_offsets[fi].max(0) as usize;
+            let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
+            let ring = &auth.corner_verts[start..end];
+            ring.contains(&(ub as i32)) && ring.contains(&(uc as i32))
+        });
+        if let Some(fi) = found {
+            let start = auth.face_offsets[fi].max(0) as usize;
+            let end = (auth.face_offsets[fi + 1].max(0) as usize).min(auth.corner_verts.len());
+            let ring = &auth.corner_verts[start..end];
+            let len = ring.len();
+            let tri = [ua as i32, ub as i32, uc as i32];
+            let mut mask = 0u8;
+            for i in 0..3 {
+                let (x, y) = (tri[i], tri[(i + 1) % 3]);
+                let real = (0..len).any(|k| {
+                    let (r0, r1) = (ring[k], ring[(k + 1) % len]);
+                    (r0 == x && r1 == y) || (r0 == y && r1 == x)
+                });
+                if real {
+                    mask |= 1 << i;
+                }
+            }
+            masks.push(mask);
+        } else {
+            masks.push(0b111);
+        }
+    }
+    masks
+}
+pub(super) fn encode_geometry(
+    mesh: &ba_core::dom::eval::EvaluatedMesh,
+    authored: Option<&ba_blend::mesh::Mesh>,
+) -> Result<Vec<u8>, String> {
     let v = mesh.positions.len();
     let t = mesh.triangles.len();
     if v > CHUNK / 24 || t > CHUNK / 13 || 8 + 24 * v + 13 * t > CHUNK {
@@ -153,7 +241,7 @@ pub(super) fn encode_geometry(mesh: &ba_core::dom::eval::EvaluatedMesh) -> Resul
         bytes.extend_from_slice(&b.to_le_bytes());
         bytes.extend_from_slice(&c.to_le_bytes());
     }
-    bytes.resize(bytes.len() + t, 0b111);
+    bytes.extend_from_slice(&triangle_edge_masks(mesh, authored));
     Ok(bytes)
 }
 
@@ -426,7 +514,10 @@ fn capture_after(
             let (hash, bytes) = match prior {
                 Some((hash, bytes, Some(old))) if *old == stamp => (hash.to_owned(), bytes.clone()),
                 _ => {
-                    let bytes = encode_geometry(mesh)?;
+                    let authored = (ob.list("modifiers").next().is_none() && ob.ptr("data") != 0)
+                        .then(|| file.mesh(ob.ptr("data")).ok())
+                        .flatten();
+                    let bytes = encode_geometry(mesh, authored.as_ref())?;
                     if let Some((hash, old, _)) = prior
                         && **old == bytes
                     {

@@ -32,7 +32,6 @@ pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc
         None => builder.tempfile()?,
     };
     stream.write_all(bytes)?;
-    stream.flush()?;
     lower_path(stream.path())
 }
 pub(super) fn lower_path(path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {

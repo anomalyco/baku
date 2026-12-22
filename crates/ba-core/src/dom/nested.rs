@@ -983,6 +983,13 @@ fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<
             e.int(key, "reserved1", 4)?;
             e.int(key, "reserved2", 1)?;
         }
+        3 => {
+            e.int(key, "flag", 1 | 16 | 32)?;
+            e.int(key, "iterations", 500)?;
+            floats_if(e, key, ty, "weight", &[1.0_f32])?;
+            floats_if(e, key, ty, "orientweight", &[1.0_f32])?;
+            floats_if(e, key, ty, "dist", &[1.0_f32])?;
+        }
         8..=10 => {
             e.int(key, "flag", 7)?;
             if kind_id == 10 {
@@ -1422,6 +1429,30 @@ impl NativeEngine {
             return Ok(tree);
         }
         self.create_node_tree(owner, name)
+    }
+
+    /// Create a top-level `bNodeTree` node group (`"ShaderNodeTree"` or `"GeometryNodeTree"`).
+    pub fn create_node_group(&mut self, name: &str, tree_idname: &str) -> Result<Handle> {
+        let tree_type = match tree_idname {
+            "ShaderNodeTree" => 0,
+            "GeometryNodeTree" => 3,
+            _ => {
+                return Err(ShimError::unsupported(format!(
+                    "unsupported node tree type {tree_idname:?}"
+                )));
+            }
+        };
+        let tree = self.create(Kind::ShaderNodeTree, name)?;
+        if tree_type != 0 {
+            let key = tree.key;
+            let idname = tree_idname.to_owned();
+            self.edit(move |e| {
+                e.string(key, "idname", &idname)?;
+                e.int(key, "type", tree_type)?;
+                Ok(())
+            })?;
+        }
+        Ok(tree)
     }
 
     /// List a tree's nodes in ListBase order.
@@ -2273,6 +2304,474 @@ impl NativeEngine {
             }
             Ok(())
         })
+    }
+
+    /// Armature-space EditBone properties: (arm_head, arm_tail, arm_roll, length, use_connect, parent).
+    #[allow(clippy::type_complexity)]
+    pub fn edit_bone_info(
+        &self,
+        bone: Handle,
+    ) -> Result<([f32; 3], [f32; 3], f32, f32, bool, Option<Handle>)> {
+        let v = self.value(bone)?;
+        if v.ty() != "Bone" {
+            return Err(ShimError::invalid("expected a bone"));
+        }
+        let head = v.floats::<3>("arm_head");
+        let tail = v.floats::<3>("arm_tail");
+        let roll = v.float("arm_roll");
+        let length = v.float("length");
+        let use_connect = v.int("flag") & (1 << 4) != 0;
+        let parent_old = v.ptr("parent");
+        let parent = if parent_old == 0 {
+            None
+        } else {
+            Some(self.handle(Key::data(bone.owner(), parent_old))?)
+        };
+        Ok((head, tail, roll, length, use_connect, parent))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn recompute_bone_subtree(
+        e: &mut Edit<'_>,
+        owner: u64,
+        bone_key: Key,
+        override_self: Option<([f32; 3], [f32; 3], f32, i64, u64)>,
+        parent_state: Option<([f32; 3], [f32; 9])>,
+    ) -> Result<()> {
+        let children: Vec<u64> = e
+            .value(bone_key)?
+            .list("childbase")
+            .map(|c| c.old())
+            .collect();
+        let (mut arm_head, arm_tail, arm_roll, flag, parent_old) = match override_self {
+            Some(s) => s,
+            None => {
+                let v = e.value(bone_key)?;
+                (
+                    v.floats::<3>("arm_head"),
+                    v.floats::<3>("arm_tail"),
+                    v.float("arm_roll"),
+                    v.int("flag"),
+                    v.ptr("parent"),
+                )
+            }
+        };
+        let resolved_parent = match parent_state {
+            Some(ps) => Some(ps),
+            None if parent_old != 0 => {
+                let pv = e.value(Key::data(owner, parent_old))?;
+                Some((
+                    pv.floats::<3>("arm_tail"),
+                    mat3_from_arm_mat(&pv.floats::<16>("arm_mat")),
+                ))
+            }
+            None => None,
+        };
+        if let Some((ptail, _)) = resolved_parent
+            && flag & (1 << 4) != 0
+        {
+            arm_head = ptail;
+        }
+        let arm_vec = [
+            arm_tail[0] - arm_head[0],
+            arm_tail[1] - arm_head[1],
+            arm_tail[2] - arm_head[2],
+        ];
+        let length =
+            (arm_vec[0] * arm_vec[0] + arm_vec[1] * arm_vec[1] + arm_vec[2] * arm_vec[2]).sqrt();
+        let arm_orientation = vec_roll_to_mat3(arm_vec, arm_roll);
+        let (local_head, local_tail, local_orientation) =
+            if let Some((parent_tail, parent_rot)) = resolved_parent {
+                let parent_rot_inv = mat3_transpose(&parent_rot);
+                let to_local = |point: [f32; 3]| {
+                    mat3_apply(
+                        &parent_rot_inv,
+                        [
+                            point[0] - parent_tail[0],
+                            point[1] - parent_tail[1],
+                            point[2] - parent_tail[2],
+                        ],
+                    )
+                };
+                (
+                    to_local(arm_head),
+                    to_local(arm_tail),
+                    mat3_mul(&parent_rot_inv, &arm_orientation),
+                )
+            } else {
+                (arm_head, arm_tail, arm_orientation)
+            };
+        let local_vec = [
+            local_tail[0] - local_head[0],
+            local_tail[1] - local_head[1],
+            local_tail[2] - local_head[2],
+        ];
+        let local_zero = vec_roll_to_mat3(local_vec, 0.0);
+        let relative = mat3_mul(&mat3_transpose(&local_zero), &local_orientation);
+        let local_roll = relative[6].atan2(relative[8]);
+        let bone_mat = vec_roll_to_mat3(local_vec, local_roll);
+        let arm_mat = arm_mat_from(&arm_orientation, arm_head);
+        e.floats(bone_key, "head", &local_head)?;
+        e.floats(bone_key, "tail", &local_tail)?;
+        e.floats(bone_key, "roll", &[local_roll])?;
+        e.floats(bone_key, "arm_head", &arm_head)?;
+        e.floats(bone_key, "arm_tail", &arm_tail)?;
+        e.floats(bone_key, "arm_roll", &[arm_roll])?;
+        e.floats(bone_key, "length", &[length])?;
+        e.floats(bone_key, "arm_mat", &arm_mat)?;
+        e.floats(bone_key, "bone_mat", &bone_mat)?;
+        let my_state = Some((arm_tail, arm_orientation));
+        for child_old in children {
+            Self::recompute_bone_subtree(e, owner, Key::data(owner, child_old), None, my_state)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_edit_bone_geometry(
+        &mut self,
+        bone: Handle,
+        arm_head: [f32; 3],
+        arm_tail: [f32; 3],
+        arm_roll: f32,
+    ) -> Result<()> {
+        finite3(arm_head, "bone head")?;
+        finite3(arm_tail, "bone tail")?;
+        if !arm_roll.is_finite() {
+            return Err(ShimError::value("non-finite bone roll"));
+        }
+        let (flag, parent_old) = {
+            let v = self.value(bone)?;
+            if v.ty() != "Bone" {
+                return Err(ShimError::invalid("expected a bone"));
+            }
+            (v.int("flag"), v.ptr("parent"))
+        };
+        self.writable(bone)?;
+        let owner = bone.owner();
+        let bone_key = bone.key;
+        self.edit(move |e| {
+            Self::recompute_bone_subtree(
+                e,
+                owner,
+                bone_key,
+                Some((arm_head, arm_tail, arm_roll, flag, parent_old)),
+                None,
+            )
+        })
+    }
+
+    pub fn set_edit_bone_use_connect(&mut self, bone: Handle, connect: bool) -> Result<()> {
+        let (arm_head, arm_tail, arm_roll, old_flag, parent_old) = {
+            let v = self.value(bone)?;
+            if v.ty() != "Bone" {
+                return Err(ShimError::invalid("expected a bone"));
+            }
+            (
+                v.floats::<3>("arm_head"),
+                v.floats::<3>("arm_tail"),
+                v.float("arm_roll"),
+                v.int("flag"),
+                v.ptr("parent"),
+            )
+        };
+        self.writable(bone)?;
+        let owner = bone.owner();
+        let bone_key = bone.key;
+        let flag = if connect && parent_old != 0 {
+            old_flag | (1 << 4)
+        } else {
+            old_flag & !(1 << 4)
+        };
+        self.edit(move |e| {
+            e.int(bone_key, "flag", flag)?;
+            Self::recompute_bone_subtree(
+                e,
+                owner,
+                bone_key,
+                Some((arm_head, arm_tail, arm_roll, flag, parent_old)),
+                None,
+            )
+        })
+    }
+
+    pub fn set_edit_bone_parent(&mut self, bone: Handle, parent: Option<Handle>) -> Result<()> {
+        let (arm_head, arm_tail, arm_roll, old_flag, old_parent) = {
+            let v = self.value(bone)?;
+            if v.ty() != "Bone" {
+                return Err(ShimError::invalid("expected a bone"));
+            }
+            (
+                v.floats::<3>("arm_head"),
+                v.floats::<3>("arm_tail"),
+                v.float("arm_roll"),
+                v.int("flag"),
+                v.ptr("parent"),
+            )
+        };
+        self.writable(bone)?;
+        let owner = bone.owner();
+        let armature = self.handle(Key::id(owner))?;
+        if self.value(armature)?.ty() != "bArmature" {
+            return Err(ShimError::invalid("expected an armature owner"));
+        }
+        if let Some(p) = parent {
+            if self.value(p)?.ty() != "Bone" || p.owner() != owner {
+                return Err(ShimError::value("parent bone belongs to another armature"));
+            }
+            let mut cursor = Some(p);
+            let mut depth = 0usize;
+            while let Some(cur) = cursor {
+                if cur.key == bone.key || depth > 4096 {
+                    return Err(ShimError::value("bone parent cycle"));
+                }
+                depth += 1;
+                let p_old = self.value(cur)?.ptr("parent");
+                cursor = if p_old == 0 {
+                    None
+                } else {
+                    Some(self.handle(Key::data(owner, p_old))?)
+                };
+            }
+        }
+        let new_parent = parent.map_or(0, Handle::old);
+        if old_parent == new_parent {
+            return Ok(());
+        }
+        let flag = if new_parent == 0 {
+            old_flag & !(1 << 4)
+        } else {
+            old_flag
+        };
+        let bone_key = bone.key;
+        let arm_key = armature.key;
+        self.edit(move |e| {
+            if old_parent == 0 {
+                e.unlink(arm_key, "bonebase", bone_key)?;
+            } else {
+                e.unlink(Key::data(owner, old_parent), "childbase", bone_key)?;
+            }
+            e.ptr(bone_key, "parent", new_parent)?;
+            e.int(bone_key, "flag", flag)?;
+            if new_parent == 0 {
+                e.push(arm_key, "bonebase", bone_key)?;
+            } else {
+                e.push(Key::data(owner, new_parent), "childbase", bone_key)?;
+            }
+            Self::recompute_bone_subtree(
+                e,
+                owner,
+                bone_key,
+                Some((arm_head, arm_tail, arm_roll, flag, new_parent)),
+                None,
+            )
+        })?;
+        self.sync_armature_poses(armature)
+    }
+
+    /// List interface sockets of a `bNodeTree` as `(identifier, name, socket_type, description, is_output)`.
+    #[allow(clippy::type_complexity)]
+    pub fn tree_interface_sockets(
+        &self,
+        tree: Handle,
+    ) -> Result<Vec<(String, String, String, String, bool)>> {
+        let view = self.value(tree)?;
+        if view.ty() != "bNodeTree" {
+            return Err(ShimError::invalid("expected a node tree"));
+        }
+        let Some(root) = view
+            .field("tree_interface")
+            .and_then(|i| i.field("root_panel"))
+        else {
+            return Ok(Vec::new());
+        };
+        let count = usize::try_from(root.int("items_num").max(0)).unwrap_or(0);
+        let mut out = Vec::new();
+        let mut pending: Vec<u64> = root.pointers("items_array").take(count).collect();
+        pending.reverse();
+        let mut seen = HashSet::new();
+        while let Some(addr) = pending.pop() {
+            if addr == 0 || !seen.insert(addr) {
+                continue;
+            }
+            let Some(item) = self.document().get(addr) else {
+                continue;
+            };
+            match item.ty() {
+                "bNodeTreeInterfacePanel" => {
+                    let n = usize::try_from(item.int("items_num").max(0)).unwrap_or(0);
+                    let children: Vec<u64> = item.pointers("items_array").take(n).collect();
+                    pending.extend(children.into_iter().rev());
+                }
+                "bNodeTreeInterfaceSocket" => {
+                    let cstr = |field: &str| -> String {
+                        match item.data(field) {
+                            Some(bytes) => {
+                                let end =
+                                    bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                                String::from_utf8_lossy(&bytes[..end]).into_owned()
+                            }
+                            None => item.string(field).to_owned(),
+                        }
+                    };
+                    let flag = item.int("flag");
+                    out.push((
+                        cstr("identifier"),
+                        cstr("name"),
+                        cstr("socket_type"),
+                        cstr("description"),
+                        flag & 2 != 0,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Add an interface socket to `tree.tree_interface.root_panel` and sync any existing
+    /// `NodeGroupInput` / `NodeGroupOutput` nodes in `tree`.
+    pub fn tree_interface_new_socket(
+        &mut self,
+        tree: Handle,
+        name: &str,
+        in_out: &str,
+        socket_type: &str,
+        description: &str,
+    ) -> Result<(String, String, String, bool)> {
+        if self.value(tree)?.ty() != "bNodeTree" {
+            return Err(ShimError::invalid("expected a node tree"));
+        }
+        self.writable(tree)?;
+        if name.contains('\0') || description.contains('\0') || socket_type.contains('\0') {
+            return Err(ShimError::value("NUL byte in socket metadata"));
+        }
+        let is_output = match in_out {
+            "OUTPUT" => true,
+            "INPUT" => false,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "in_out must be 'INPUT' or 'OUTPUT', got '{in_out}'"
+                )));
+            }
+        };
+        let sock_code = socket_type_from_idname(socket_type)?;
+        let existing = self.tree_interface_sockets(tree)?;
+        let mut idx = existing.len();
+        let identifier = loop {
+            let candidate = format!("Socket_{idx}");
+            if !existing.iter().any(|(id, ..)| id == &candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let owner = tree.owner();
+        let tree_key = tree.key;
+        let name_s = name.to_owned();
+        let desc_s = description.to_owned();
+        let stype_s = socket_type.to_owned();
+        let id_s = identifier.clone();
+        self.transaction(|engine| {
+            engine.edit(move |e| {
+                let header = e.file.header();
+                let (old_array_ptr, old_addrs, next_uid) = {
+                    let view = e.value(tree_key)?;
+                    let root = view
+                        .field("tree_interface")
+                        .and_then(|i| i.field("root_panel"))
+                        .ok_or_else(|| {
+                            ShimError::unsupported("bNodeTree has no tree_interface.root_panel")
+                        })?;
+                    let n = usize::try_from(root.int("items_num").max(0)).unwrap_or(0);
+                    let addrs: Vec<u64> = root.pointers("items_array").take(n).collect();
+                    let ptr = root.ptr("items_array");
+                    let uid = view
+                        .field("tree_interface")
+                        .map_or(0, |i| i.int("next_uid"));
+                    (ptr, addrs, uid)
+                };
+                let cstr_raw = |e: &mut Edit<'_>, text: &str| -> Result<u64> {
+                    let mut bytes = Vec::with_capacity(text.len() + 1);
+                    bytes.extend_from_slice(text.as_bytes());
+                    bytes.push(0);
+                    Ok(e.raw(owner, &bytes)?.old)
+                };
+                let sock = e.add(owner, "bNodeTreeInterfaceSocket", 1)?;
+                e.int(sock, "item.item_type", 0)?;
+                let name_ptr = cstr_raw(e, &name_s)?;
+                let desc_ptr = cstr_raw(e, &desc_s)?;
+                let stype_ptr = cstr_raw(e, &stype_s)?;
+                let id_ptr = cstr_raw(e, &id_s)?;
+                e.ptr(sock, "name", name_ptr)?;
+                e.ptr(sock, "description", desc_ptr)?;
+                e.ptr(sock, "socket_type", stype_ptr)?;
+                e.ptr(sock, "identifier", id_ptr)?;
+                e.int(sock, "flag", if is_output { 2 } else { 1 })?;
+                let mut addrs = old_addrs;
+                addrs.push(sock.old);
+                let mut raw_ptrs = Vec::with_capacity(addrs.len() * header.pointer_size);
+                for addr in &addrs {
+                    match (header.endian, header.pointer_size) {
+                        (ba_blend::Endian::Little, 4) => {
+                            raw_ptrs.extend_from_slice(&(*addr as u32).to_le_bytes())
+                        }
+                        (ba_blend::Endian::Big, 4) => {
+                            raw_ptrs.extend_from_slice(&(*addr as u32).to_be_bytes())
+                        }
+                        (ba_blend::Endian::Little, _) => {
+                            raw_ptrs.extend_from_slice(&addr.to_le_bytes())
+                        }
+                        (ba_blend::Endian::Big, _) => {
+                            raw_ptrs.extend_from_slice(&addr.to_be_bytes())
+                        }
+                    }
+                }
+                let arr_key = e.raw(owner, &raw_ptrs)?;
+                e.ptr(tree_key, "tree_interface.root_panel.items_array", arr_key.old)?;
+                e.int(
+                    tree_key,
+                    "tree_interface.root_panel.items_num",
+                    addrs.len() as i64,
+                )?;
+                if has_field(e, "bNodeTree", "tree_interface.next_uid") {
+                    e.int(tree_key, "tree_interface.next_uid", next_uid.saturating_add(1))?;
+                }
+                if old_array_ptr != 0 {
+                    let _ = e.delete(Key::data(owner, old_array_ptr));
+                }
+                Ok(())
+            })?;
+            let target_idname = if is_output {
+                "NodeGroupOutput"
+            } else {
+                "NodeGroupInput"
+            };
+            let nodes: Vec<Handle> = engine
+                .nodes(tree)?
+                .into_iter()
+                .filter(|&n| {
+                    engine
+                        .value(n)
+                        .is_ok_and(|v| v.string("idname") == target_idname)
+                })
+                .collect();
+            for node in nodes {
+                engine.create_socket_typed(
+                    node,
+                    is_output,
+                    sock_code,
+                    socket_type,
+                    &identifier,
+                    name,
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok((
+            identifier,
+            name.to_owned(),
+            socket_type.to_owned(),
+            is_output,
+        ))
     }
 }
 

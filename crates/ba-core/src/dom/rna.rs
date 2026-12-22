@@ -80,6 +80,8 @@ impl RnaRef {
                     "images" => Kind::Image,
                     "worlds" => Kind::World,
                     "texts" => Kind::Text,
+                    "fonts" => Kind::Font,
+                    "volumes" => Kind::Volume,
                     "libraries" => Kind::Library,
                     _ => return Err(ShimError::missing(key)),
                 };

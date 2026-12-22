@@ -204,8 +204,11 @@ fn object_missing(name: &str) -> CommandError {
 pub fn surface(engine: &NativeEngine, name: &str) -> Result<Surface, CommandError> {
     let object = author::object_handle(engine, name)?;
     let snapshot = engine.snapshot();
-    evaluated_mesh_named(&snapshot, name)
-        .map(|mesh| Surface::from_evaluated(mesh, || Authored::of(engine.document(), object.old())))
+    let mesh = match engine.object_entity_id(name) {
+        Some(id) => ba_core::dom::eval::evaluated_mesh(&snapshot, id),
+        None => evaluated_mesh_named(&snapshot, name),
+    };
+    mesh.map(|mesh| Surface::from_evaluated(mesh, || Authored::of(engine.document(), object.old())))
         .map_err(|_| {
             validation(format!("Object '{name}' has no mesh geometry"))
                 .with_hint("Use an object with evaluated mesh geometry in the active scene.")
@@ -222,7 +225,13 @@ pub fn surfaces(engine: &NativeEngine) -> Result<Vec<Surface>, CommandError> {
     let mut out: Vec<Surface> = evaluated_meshes(&snapshot)
         .map_err(shim)?
         .into_iter()
-        .filter(|mesh| !mesh.triangles.is_empty() && seen.insert(mesh.name.clone()))
+        .filter(|mesh| {
+            !mesh.triangles.is_empty()
+                && engine
+                    .object_entity_id(&mesh.name)
+                    .is_none_or(|direct| direct == mesh.entity)
+                && seen.insert(mesh.name.clone())
+        })
         .filter_map(|mesh| {
             let object = *known.get(mesh.name.as_str())?;
             Some(Surface::from_evaluated(mesh, || Authored::of(file, object)))
@@ -295,10 +304,14 @@ fn entity_name(snapshot: &Snapshot, entity: &Entity) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-fn entities_by_name(snapshot: &Snapshot) -> HashMap<String, Entity> {
+fn entities_by_name(engine: &NativeEngine, snapshot: &Snapshot) -> HashMap<String, Entity> {
     let mut out = HashMap::new();
     for entity in ba_core::scene::entities(snapshot) {
-        if let Some(name) = entity_name(snapshot, &entity) {
+        if let Some(name) = entity_name(snapshot, &entity)
+            && engine
+                .object_entity_id(&name)
+                .is_none_or(|direct| direct == entity.id)
+        {
             out.entry(name).or_insert(entity);
         }
     }
@@ -501,7 +514,7 @@ impl SceneIndex {
         let (file, scene) = (engine.document(), active_scene(engine));
         let snapshot = engine.snapshot();
         Self {
-            entities: entities_by_name(&snapshot),
+            entities: entities_by_name(engine, &snapshot),
             snapshot,
             members: scene_members(scene),
             render_enabled: render_enabled(engine),
@@ -817,7 +830,7 @@ pub fn camera(engine: &NativeEngine, name: Option<&str>) -> Result<CameraView, C
     let snapshot = engine.snapshot();
     // A camera outside the scene has no entity; one of its name belongs to another object.
     let in_scene = scene_members(scene).is_none_or(|members| members.contains(&object.old));
-    let entity = entities_by_name(&snapshot)
+    let entity = entities_by_name(engine, &snapshot)
         .remove(&object.name)
         .filter(|_| in_scene);
     let evaluated = entity

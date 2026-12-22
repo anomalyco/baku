@@ -83,6 +83,18 @@ pub fn remember_session(session_id: impl Into<String>, life_lock: std::path::Pat
     let _ = LIFE_LOCK.set(life_lock);
 }
 
+static DAEMON_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as a `ba-daemon` session host.
+pub fn mark_daemon_process() {
+    DAEMON_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True when this process is a `ba-daemon` session (as opposed to an in-process library caller).
+pub fn has_daemon_session() -> bool {
+    DAEMON_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Why this daemon has the GPU or not (config, environment, device probe), set once at start.
 static REASON: OnceLock<String> = OnceLock::new();
 
@@ -467,6 +479,14 @@ impl AdmissionWait {
 
     pub fn render_time(&self) -> Duration {
         self.snapshot().renders
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .is_some()
     }
 }
 

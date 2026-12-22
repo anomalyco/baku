@@ -277,6 +277,9 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.compositor_device") if record.field("r.compositor_device").is_some() => {
+            Enum("r.compositor_device", &[("CPU", 0), ("GPU", 1)])
+        }
         ("Scene", "render.dither_intensity") if record.field("r.dither_intensity").is_some() => {
             Number("r.dither_intensity", 0.0, 2.0)
         }
@@ -318,7 +321,35 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "hide_viewport") => Bit(flag, 1),
         ("Object", "hide_select") => Bit(flag, 2),
         ("Object", "hide_render") => Bit(flag, 4),
+        ("Object", "display_type") => Enum(
+            "dt",
+            &[
+                ("BOUNDS", 1),
+                ("WIRE", 2),
+                ("SOLID", 3),
+                ("TEXTURED", 5),
+                ("TEXTURED", 0),
+                ("SOLID", 4),
+                ("TEXTURED", 6),
+            ],
+        ),
         ("Object", "empty_display_size") => Number("empty_drawsize", 0.0001, 1000.),
+        ("Object", "empty_display_type") => Enum(
+            "empty_drawtype",
+            &[
+                ("PLAIN_AXES", 1),
+                ("ARROWS", 2),
+                ("SINGLE_ARROW", 3),
+                ("CIRCLE", 4),
+                ("CUBE", 5),
+                ("CONE", 6),
+                ("SPHERE", 7),
+                ("IMAGE", 8),
+            ],
+        ),
+        ("Object", "empty_image_offset") if record.field("ima_ofs").is_some() => {
+            Vector("ima_ofs", 2)
+        }
         ("Camera", "lens") => Number("lens", 1., MAX),
         ("Camera", "clip_start") => Number("clipsta", 1e-6, MAX),
         ("Camera", "clip_end") => Number("clipend", 1e-6, MAX),
@@ -368,18 +399,64 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             3,
         ),
         ("Text", "use_module") => Bit("flags", 16),
+        ("Volume", "is_sequence") => Bit("is_sequence", 1),
+        ("Volume", "frame_start") => Int("frame_start", -1_048_574, 1_048_574),
+        ("Volume", "frame_duration") => Int("frame_duration", 0, 1_048_574),
+        ("Volume", "frame_offset") => Int("frame_offset", -1_048_574, 1_048_574),
+        ("Volume", "sequence_mode") => Enum(
+            "sequence_mode",
+            &[("CLIP", 0), ("EXTEND", 1), ("REPEAT", 2), ("PING_PONG", 3)],
+        ),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
+        ("Image", "source") => Enum(
+            "source",
+            &[
+                ("FILE", 1),
+                ("SEQUENCE", 2),
+                ("MOVIE", 3),
+                ("GENERATED", 4),
+                ("VIEWER", 5),
+                ("TILED", 6),
+            ],
+        ),
         ("bNode", "label") => Text("label"),
         ("bNode", "location") => NodeLocation,
         ("bNode", "width") => Number("width", 0., MAX),
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bConstraint", "influence") => Number("enforce", 0., 1.),
+        ("bConstraint", "head_tail") => Number("headtail", 0., 1.),
         ("bConstraint", "mute") => Bit("flag", 1 << 10),
         ("FCurve", "mute") => Bit("flag", 1 << 4),
         ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
         ("Bone", "head") => Vector("head", 3),
         ("Bone", "tail") => Vector("tail", 3),
         ("Bone", "roll") => Number("roll", -MAX, MAX),
+        ("Bone", "length") => Number("length", 0., MAX),
+        ("Bone", "use_connect") => Bit("flag", 1 << 4),
+        ("bPoseChannel", "location") => Vector("loc", 3),
+        ("bPoseChannel", "scale") => Vector(
+            if record.field("scale").is_some() {
+                "scale"
+            } else {
+                "size"
+            },
+            3,
+        ),
+        ("bPoseChannel", "rotation_euler") => Vector("eul", 3),
+        ("bPoseChannel", "rotation_quaternion") => Vector("quat", 4),
+        ("bPoseChannel", "rotation_mode") => Enum(
+            "rotmode",
+            &[
+                ("AXIS_ANGLE", -1),
+                ("QUATERNION", 0),
+                ("XYZ", 1),
+                ("XZY", 2),
+                ("YXZ", 3),
+                ("YZX", 4),
+                ("ZXY", 5),
+                ("ZYX", 6),
+            ],
+        ),
         (ty, "show_render") if ty.ends_with("ModifierData") => Bit(
             if ty == "ModifierData" {
                 "mode"
@@ -756,6 +833,19 @@ impl NativeEngine {
                     ba_blend::scene::ObjectType::from_raw(v.int("type") as i16).as_str()
                 ));
             }
+            (Kind::Object, "instance_type") => {
+                let tf = v.int("transflag");
+                let mode = if tf & (1 << 8) != 0 {
+                    "COLLECTION"
+                } else if tf & (1 << 4) != 0 {
+                    "VERTS"
+                } else if tf & (1 << 9) != 0 {
+                    "FACES"
+                } else {
+                    "NONE"
+                };
+                return Ok(json!(mode));
+            }
             (Kind::Object, "matrix_world") => {
                 if let Some(id) = self.doc.evaluated().object_id(v.id_name())
                     && let Some(ob) = self.snapshot().entity(id)
@@ -775,6 +865,26 @@ impl NativeEngine {
             }
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
+            (Kind::Font, "filepath") => return Ok(json!(self.font_filepath(h)?)),
+            (Kind::Volume, "filepath") => return Ok(json!(self.volume_filepath(h)?)),
+            (Kind::Constraint, "subtarget" | "chain_count" | "iterations" | "pole_subtarget" | "pole_angle" | "use_tail") => {
+                let Some(data) = v.follow("data") else {
+                    return Err(ShimError::missing(format!("{}.{path}", v.ty())));
+                };
+                return match (data.ty(), path) {
+                    (_, "subtarget") if data.field("subtarget").is_some() => {
+                        Ok(json!(data.string("subtarget")))
+                    }
+                    ("bKinematicConstraint", "chain_count") => Ok(json!(data.int("rootbone"))),
+                    ("bKinematicConstraint", "iterations") => Ok(json!(data.int("iterations"))),
+                    ("bKinematicConstraint", "pole_subtarget") => {
+                        Ok(json!(data.string("polesubtarget")))
+                    }
+                    ("bKinematicConstraint", "pole_angle") => Ok(json!(data.float("poleangle"))),
+                    ("bKinematicConstraint", "use_tail") => Ok(json!(data.int("flag") & 1 != 0)),
+                    _ => Err(ShimError::missing(format!("{}.{path}", v.ty()))),
+                };
+            }
             (Kind::Material | Kind::World, "use_nodes") => {
                 let use_nodes = v.field("use_nodes").is_none() || v.int("use_nodes") != 0;
                 return Ok(json!(use_nodes && v.ptr("nodetree") != 0));
@@ -854,6 +964,18 @@ impl NativeEngine {
         }
         match (kind, path) {
             (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
+            (Kind::Object, "instance_type") => {
+                let bits = match string()? {
+                    "NONE" => 0,
+                    "VERTS" => 1 << 4,
+                    "FACES" => 1 << 9,
+                    "COLLECTION" => 1 << 8,
+                    _ => return Err(ShimError::value("invalid enum")),
+                };
+                const MASK: i64 = (1 << 4) | (1 << 8) | (1 << 9) | (1 << 11);
+                let next = (v.int("transflag") & !MASK) | bits;
+                return self.edit(move |e| e.int(key, "transflag", next));
+            }
             (Kind::Socket, "default_value") => {
                 let data = v
                     .follow("default_value")
@@ -929,6 +1051,55 @@ impl NativeEngine {
             }
             (Kind::Image, "filepath") => return self.set_image_filepath(h, string()?),
             (Kind::Text, "filepath") => return self.set_text_filepath(h, string()?),
+            (Kind::Font, "filepath") => return self.set_font_filepath(h, string()?),
+            (Kind::Volume, "filepath") => return self.set_volume_filepath(h, string()?),
+            (Kind::Constraint, "subtarget" | "chain_count" | "iterations" | "pole_subtarget" | "pole_angle" | "use_tail") => {
+                let data_old = v.ptr("data");
+                let Some(data) = v.follow("data") else {
+                    return Err(ShimError::read_only(path));
+                };
+                let data_ty = data.ty().to_owned();
+                let has_sub = data.field("subtarget").is_some();
+                let data_key = Key::data(h.owner(), data_old);
+                match (data_ty.as_str(), path) {
+                    (_, "subtarget") if has_sub => {
+                        let s = string()?;
+                        self.edit(move |e| e.string(data_key, "subtarget", s))?;
+                    }
+                    ("bKinematicConstraint", "chain_count") => {
+                        let n = value.as_i64().ok_or_else(|| ShimError::value("expected integer"))?;
+                        if !(0..=255).contains(&n) {
+                            return Err(ShimError::range(path));
+                        }
+                        self.edit(move |e| e.int(data_key, "rootbone", n))?;
+                    }
+                    ("bKinematicConstraint", "iterations") => {
+                        let n = value.as_i64().ok_or_else(|| ShimError::value("expected integer"))?;
+                        if !(0..=10_000).contains(&n) {
+                            return Err(ShimError::range(path));
+                        }
+                        self.edit(move |e| e.int(data_key, "iterations", n))?;
+                    }
+                    ("bKinematicConstraint", "pole_subtarget") => {
+                        let s = string()?;
+                        self.edit(move |e| e.string(data_key, "polesubtarget", s))?;
+                    }
+                    ("bKinematicConstraint", "pole_angle") => {
+                        let n = number(&value)?;
+                        self.edit(move |e| e.floats(data_key, "poleangle", &[n as f32]))?;
+                    }
+                    ("bKinematicConstraint", "use_tail") => {
+                        let b = boolean()?;
+                        self.edit(move |e| {
+                            let old = e.value(data_key)?.int("flag");
+                            e.int(data_key, "flag", if b { old | 1 } else { old & !1 })
+                        })?;
+                    }
+                    _ => return Err(ShimError::read_only(path)),
+                }
+                self.note_animated_write(h, path, -1);
+                return Ok(());
+            }
             (Kind::Material | Kind::World, "use_nodes") => {
                 let enabled = boolean()?;
                 if enabled && kind == Kind::Material {

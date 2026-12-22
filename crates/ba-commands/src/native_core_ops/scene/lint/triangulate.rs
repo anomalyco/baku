@@ -22,11 +22,7 @@ pub(super) fn polygon(
         // The two triangle normals across diagonal 0-2 decide; projecting
         // a folded quad first can turn it into a bow tie.
         let [b, c, d] = [1, 2, 3].map(|i| position(i) - origin);
-        let left = b.cross(c);
-        let right = c.cross(d);
-        let flip = left.dot(right) < 0.
-            || ((left == DVec3::ZERO || right == DVec3::ZERO)
-                && b.cross(d).dot((c - b).cross(d - b)) > 0.);
+        let flip = b.cross(c).dot(c.cross(d)) < 0.;
         output.extend(if flip {
             [[0, 1, 3], [1, 2, 3]]
         } else {

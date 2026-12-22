@@ -610,7 +610,10 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
             project = true;
         }
     }
-    if !project && ids(snapshot, root.geometry).count() == used.len() {
+    if !project
+        && ids(snapshot, root.geometry).count() == used.len()
+        && ids(snapshot, root.lights).count() <= 1
+    {
         return Ok(std::borrow::Cow::Borrowed(snapshot));
     }
     let mut scene = rebuild(snapshot)?;
@@ -667,6 +670,35 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
                 *x *= scale;
             }
         }
+    }
+    // Canonicalize light map keys by owning entity name + transform (leaving entity
+    // and camera IDs untouched) so warm and cold imports enumerate multiple lights in
+    // identical BTreeMap order regardless of document_id.
+    if scene.lights.len() > 1 {
+        let mut light_list: Vec<_> = scene
+            .lights
+            .into_values()
+            .filter_map(|light| {
+                let ent = scene.entities.get(&light.entity)?;
+                let tf: [u32; 12] = ent.transform.map(f32::to_bits);
+                Some((ent.name, tf, light))
+            })
+            .collect();
+        light_list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut new_lights = std::collections::BTreeMap::new();
+        for (ordinal, (name, _, light)) in light_list.into_iter().enumerate() {
+            let mut h = blake3::Hasher::new();
+            h.update(b"ba-cycles-live/light/v1\0");
+            h.update(&name);
+            h.update(&(ordinal as u64).to_le_bytes());
+            let mut lid = [0u8; 16];
+            lid.copy_from_slice(&h.finalize().as_bytes()[..16]);
+            if lid == [0u8; 16] {
+                lid[0] = 1;
+            }
+            new_lights.insert(lid, light);
+        }
+        scene.lights = new_lights;
     }
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))

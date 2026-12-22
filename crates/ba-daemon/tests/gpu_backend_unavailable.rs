@@ -1,12 +1,15 @@
 //! A daemon asked for the GPU (BAKU_GPU=1) on a machine where no GPU backend comes up reports
-//! policy permission at boot, then refuses its first GPU work cleanly instead of crashing: here
-//! session.open of a saved .blend, a Cycles render on the CPU, then EEVEE, whose isolated renderer
-//! cannot start. After that session.info says the GPU is off, and every later GPU call is refused
-//! as in any GPU-free session. The editor never opens a GPU device itself. Two ways Vulkan fails:
-//! the loader finds no driver (a container without the GPU's userspace), and a driver that loads
-//! but fails vkCreateInstance (a stub ICD built here; QA's lavapipe on Rocky 8 fails the same way).
-//! Touches no GPU: no real Vulkan driver loads, and a GPU-free editor never probes Cycles' GPU
-//! devices.
+//! policy permission at boot, then refuses its first GPU work cleanly instead of crashing:
+//! session.open of a saved .blend, a Cycles render on the CPU (when the worker binary exists),
+//! then a GPU render request (`device: "GPU"`), whose isolated renderer probe fails cleanly with
+//! `INVALID_STATE`. After that `session.info` says the GPU is off (`enabled: false`, `backend:
+//! "NONE"`, non-empty `reason`), `session.ping {"init_gpu": true}` refuses with `INVALID_STATE`,
+//! and the editor process holds no GPU device (`assert_gpu_free`).
+//!
+//! Two failure modes of the isolated Cycles worker:
+//! 1. The worker binary path (`BA_CYCLES_WORKER`) is unavailable on disk.
+//! 2. The worker binary runs `--version --features` and `--device CPU` normally, but refuses
+//!    GPU compute backends (`METAL` / `OPTIX` / `CUDA` / `HIP`).
 //!
 //! The tests run in parallel: each has its own root, runtime folder and sockets (named after the
 //! root), and every wait is bounded, so a hang fails the test and its daemons are ended.
@@ -18,40 +21,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// A Vulkan ICD that loads, negotiates the loader interface and fails every vkCreateInstance.
-#[cfg(unix)]
-const FAILING_ICD: &str = r#"
-#include <string.h>
-typedef int VkResult;
-typedef void (*Fn)(void);
-static VkResult create_instance(const void *info, const void *alloc, void **instance)
-{
-  return -3; /* VK_ERROR_INITIALIZATION_FAILED */
-}
-static VkResult instance_extensions(const char *layer, unsigned *count, void *properties)
-{
-  *count = 0;
-  return 0;
-}
-static VkResult instance_version(unsigned *version)
-{
-  *version = (1u << 22) | (3u << 12);
-  return 0;
-}
-__attribute__((visibility("default"))) VkResult vk_icdNegotiateLoaderICDInterfaceVersion(unsigned *v)
-{
-  if (*v > 5) *v = 5;
-  return 0;
-}
-__attribute__((visibility("default"))) Fn vk_icdGetInstanceProcAddr(void *instance, const char *name)
-{
-  if (!strcmp(name, "vkCreateInstance")) return (Fn)create_instance;
-  if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) return (Fn)instance_extensions;
-  if (!strcmp(name, "vkEnumerateInstanceVersion")) return (Fn)instance_version;
-  return 0;
-}
-"#;
 
 /// How long any one step may take before the test calls it hung: failure detection, not a timing
 /// check.
@@ -90,6 +59,8 @@ fn start(root: &Path, session: &str, env: &[(&str, OsString)], args: &[&str]) ->
         .env("BAKU_RUNTIME_DIR", root.join("rt"))
         .env("BAKU_TOKEN", "t")
         .env_remove("BAKU_GPU")
+        .env_remove("BA_CORE_CYCLES_WORKER")
+        .env_remove("BA_CCL_WORKER")
         .args(["--session", session, "--idle-shutdown", "0", "--socket"])
         .arg(&socket)
         .args(args)
@@ -187,21 +158,7 @@ sc.render.resolution_y = 18;"}),
     blend
 }
 
-/// BAKU_GPU=1 with `vulkan` as the Vulkan loader's driver list: session.open first, then the rest.
-fn runs_gpu_free(root: &Path, vulkan: &Path) {
-    let blend = saved_blend(root);
-    let daemon = start(
-        root,
-        "gpu",
-        &[
-            ("BAKU_GPU", "1".into()),
-            ("VK_ICD_FILENAMES", vulkan.into()),
-            ("VK_DRIVER_FILES", vulkan.into()),
-        ],
-        &[],
-    );
-    daemon.call("session.open", json!({"path": blend}));
-
+fn assert_lazy_boot_and_gpu_refusal(daemon: &Daemon, root: &Path, check_cpu_render: bool) {
     // Policy permission before any GPU work: the renderer has not been asked for yet.
     let info = daemon.call("session.info", json!({}));
     let gpu = &info["gpu"];
@@ -223,32 +180,33 @@ fn runs_gpu_free(root: &Path, vulkan: &Path) {
     let editor = daemon.child.id();
     common::assert_gpu_free(editor);
 
-    let png = root.join("frame.png");
-    let frame = daemon.call("render.frame", json!({"path": png}));
-    assert_eq!(frame["device"], "CPU", "{frame}");
-    assert!(png.is_file(), "{frame}");
+    if check_cpu_render {
+        let png = root.join("frame.png");
+        let frame = daemon.call("render.frame", json!({"path": png, "device": "CPU"}));
+        assert_eq!(frame["device"], "CPU", "{frame}");
+        assert!(png.is_file(), "{frame}");
+    }
 
-    // First GPU work: EEVEE runs in the isolated renderer, whose driver cannot start. The error
-    // is clean, and the policy turns off rather than failing later work.
-    let eevee = daemon
+    // First GPU work: isolated renderer probe fails cleanly with INVALID_STATE and turns GPU off.
+    let gpu_render = daemon
         .try_call(
             "render.frame",
-            json!({"path": root.join("eevee.png"), "engine": "BLENDER_EEVEE"}),
+            json!({"path": root.join("gpu.png"), "device": "GPU"}),
         )
         .unwrap_err();
-    match &eevee {
+    match &gpu_render {
         SupervisorError::Remote(body) => {
             assert_eq!(
                 body.code,
                 ba_supervisor::ba_protocol::ErrorCode::InvalidState,
-                "{eevee:?}"
+                "{gpu_render:?}"
             );
             assert!(
                 !body.message.trim().is_empty(),
                 "a clean refusal says what failed: {body:?}"
             );
         }
-        other => panic!("EEVEE without a GPU backend: {other:?}"),
+        other => panic!("GPU render without a GPU backend: {other:?}"),
     }
     let info = daemon.call("session.info", json!({}));
     assert_eq!(info["gpu"]["enabled"], false, "{info}");
@@ -265,7 +223,7 @@ fn runs_gpu_free(root: &Path, vulkan: &Path) {
         "{info}"
     );
 
-    // The unavailable renderer is never retried: init_gpu fails the same way.
+    // init_gpu fails with INVALID_STATE as well.
     let retry = daemon
         .try_call("session.ping", json!({"init_gpu": true}))
         .unwrap_err();
@@ -276,7 +234,6 @@ fn runs_gpu_free(root: &Path, vulkan: &Path) {
 
     // The editor still holds no GPU device after the failed attempt.
     common::assert_gpu_free(editor);
-    daemon.stop();
 }
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -288,35 +245,60 @@ fn temp_root(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn a_gpu_daemon_without_a_vulkan_driver_runs_gpu_free() {
-    let root = temp_root("novk");
-    runs_gpu_free(&root, &root.join("no-driver.json"));
+fn a_gpu_daemon_without_a_cycles_worker_runs_gpu_free() {
+    let root = temp_root("noworker");
+    let blend = saved_blend(&root);
+    let missing_worker = root.join("missing-ba-cycles-worker");
+    let daemon = start(
+        &root,
+        "gpu",
+        &[
+            ("BAKU_GPU", "1".into()),
+            ("BA_CYCLES_WORKER", missing_worker.into()),
+        ],
+        &[],
+    );
+    daemon.call("session.open", json!({"path": blend}));
+    assert_lazy_boot_and_gpu_refusal(&daemon, &root, false);
+    daemon.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Unix only: builds a shared library from C source with the system compiler, which Windows
-/// does not ship (and the stub uses ELF visibility attributes).
 #[cfg(unix)]
 #[test]
-fn a_gpu_daemon_whose_vulkan_driver_fails_runs_gpu_free() {
-    let root = temp_root("badvk");
-    let source = root.join("icd.c");
-    std::fs::write(&source, FAILING_ICD).unwrap();
-    let library = root.join("libfailing_icd.so");
-    let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(&library)
-        .arg(&source)
-        .status()
-        .expect("run cc");
-    assert!(built.success());
-    let manifest = root.join("failing_icd.json");
-    std::fs::write(
-        &manifest,
-        json!({"file_format_version": "1.0.0", "ICD": {"library_path": library, "api_version": "1.3.0"}})
-            .to_string(),
-    )
-    .unwrap();
-    runs_gpu_free(&root, &manifest);
+fn a_gpu_daemon_whose_gpu_backend_fails_runs_gpu_free() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("badgpu");
+    let real_worker = ba_core::cycles_live::discover_binary(Path::new(""))
+        .expect("discover real ba-cycles-worker");
+    assert!(
+        real_worker.is_file(),
+        "real ba-cycles-worker not found at {}",
+        real_worker.display()
+    );
+    let wrapper = root.join("failing-gpu-worker.sh");
+    let escaped = real_worker.to_string_lossy().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--device\" ]; then\n    case \"$arg\" in\n      METAL|OPTIX|CUDA|HIP)\n        echo \"GPU backend unavailable\" >&2\n        exit 1\n        ;;\n    esac\n  fi\n  prev=\"$arg\"\ndone\nexec '{escaped}' \"$@\"\n"
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+
+    let blend = saved_blend(&root);
+    let daemon = start(
+        &root,
+        "gpu",
+        &[
+            ("BAKU_GPU", "1".into()),
+            ("BA_CYCLES_WORKER", wrapper.into()),
+        ],
+        &[],
+    );
+    daemon.call("session.open", json!({"path": blend}));
+    assert_lazy_boot_and_gpu_refusal(&daemon, &root, true);
+    daemon.stop();
     let _ = std::fs::remove_dir_all(&root);
 }

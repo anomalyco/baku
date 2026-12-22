@@ -1419,6 +1419,241 @@ impl NativeEngine {
             ))),
         }
     }
+
+    /// Update UI metadata (`IDPropertyUIData*`) on an existing custom property `key` of `h`
+    /// (`ob.id_properties_ui(key).update({...})`).
+    pub fn idprop_ui_update(
+        &mut self,
+        h: Handle,
+        key: &str,
+        updates: &Map<String, JsonValue>,
+    ) -> Result<()> {
+        self.writable(h)?;
+        validate_key(key)?;
+        for k in updates.keys() {
+            if !matches!(
+                k.as_str(),
+                "min"
+                    | "max"
+                    | "soft_min"
+                    | "soft_max"
+                    | "step"
+                    | "precision"
+                    | "default"
+                    | "description"
+                    | "subtype"
+            ) {
+                return Err(ShimError::invalid(format!(
+                    "id_properties_ui.update: unknown keyword '{k}'"
+                )));
+            }
+        }
+        let root = self
+            .read_prop_root(h)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        let child_val = read_only_find_child(root, key)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        let ty = prop_type(child_val)?;
+        let subtype = child_val.int("subtype") as u8;
+        let current_val = prop_to_json(child_val, 0)?;
+        let is_float =
+            ty == IDP_FLOAT || ty == IDP_DOUBLE || (ty == IDP_ARRAY && matches!(subtype, IDP_FLOAT | IDP_DOUBLE));
+        let is_int = ty == IDP_INT || (ty == IDP_ARRAY && subtype == IDP_INT);
+        let is_bool = ty == IDP_BOOLEAN || (ty == IDP_ARRAY && subtype == IDP_BOOLEAN);
+        let is_str = ty == IDP_STRING;
+        let ui_struct = if is_float {
+            "IDPropertyUIDataFloat"
+        } else if is_int {
+            "IDPropertyUIDataInt"
+        } else if is_bool {
+            "IDPropertyUIDataBool"
+        } else if is_str {
+            "IDPropertyUIDataString"
+        } else {
+            return Err(ShimError::unsupported(format!(
+                "ID property '{key}' does not support UI data"
+            )));
+        };
+        let as_f64 = |name: &str| -> Result<Option<f64>> {
+            let Some(v) = updates.get(name) else {
+                return Ok(None);
+            };
+            v.as_f64()
+                .filter(|n| n.is_finite())
+                .map(Some)
+                .ok_or_else(|| ShimError::value(format!("'{name}' expects a finite number")))
+        };
+        let as_i32 = |name: &str| -> Result<Option<i32>> {
+            let Some(v) = updates.get(name) else {
+                return Ok(None);
+            };
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| ShimError::value(format!("'{name}' expects an integer")))
+        };
+        let description = match updates.get("description") {
+            None => None,
+            Some(JsonValue::String(s)) if !s.contains('\0') => Some(s.clone()),
+            Some(_) => return Err(ShimError::value("'description' expects a string")),
+        };
+        let f_min = if is_float { as_f64("min")? } else { None };
+        let f_max = if is_float { as_f64("max")? } else { None };
+        let f_smin = if is_float { as_f64("soft_min")? } else { None };
+        let f_smax = if is_float { as_f64("soft_max")? } else { None };
+        let f_step = if is_float { as_f64("step")? } else { None };
+        let f_prec = if is_float { as_i32("precision")? } else { None };
+        let f_def = if is_float && ty != IDP_ARRAY {
+            as_f64("default")?
+        } else {
+            None
+        };
+        let i_min = if is_int { as_i32("min")? } else { None };
+        let i_max = if is_int { as_i32("max")? } else { None };
+        let i_smin = if is_int { as_i32("soft_min")? } else { None };
+        let i_smax = if is_int { as_i32("soft_max")? } else { None };
+        let i_step = if is_int { as_i32("step")? } else { None };
+        let i_def = if is_int && ty != IDP_ARRAY {
+            as_i32("default")?
+        } else {
+            None
+        };
+
+        let root_old = {
+            let info = self.id_value_with_props(h)?;
+            let ty_name = info.ty().to_owned();
+            let path = id_properties_path(info.file().dna(), &ty_name)
+                .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
+            info.ptr(path)
+        };
+        let owner_old = h.owner();
+        let key_owned = key.to_owned();
+        self.edit(move |e| {
+            let layout = Layout::load(e.file.dna())?;
+            let header = e.file.header();
+            let root_key = Key::data(owner_old, root_old);
+            let child = find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
+                .ok_or_else(|| ShimError::missing(format!("ID property '{key_owned}' not found")))?;
+            let existing_ui_old = e.value(child)?.ptr("ui_data");
+            let (ui_key, fresh) = if existing_ui_old != 0
+                && e.value(Key::data(owner_old, existing_ui_old))
+                    .is_ok_and(|u| u.ty() == ui_struct)
+            {
+                (Key::data(owner_old, existing_ui_old), false)
+            } else {
+                if existing_ui_old != 0 {
+                    free_ui_data(e, header, owner_old, existing_ui_old)?;
+                }
+                let ui = e.add(owner_old, ui_struct, 1)?;
+                e.ptr(child, "ui_data", ui.old)?;
+                (ui, true)
+            };
+            let write_f64_field = |e: &mut Edit<'_>, field: &str, val: f64| -> Result<()> {
+                let (off, size) = field_span(e.file.dna(), ui_struct, field)?;
+                match size {
+                    8 => write_at(e, ui_key, off, &endian_f64(val, header.endian)),
+                    4 => write_at(e, ui_key, off, &endian_f32(val as f32, header.endian)),
+                    _ => Err(ShimError::unsupported("unexpected UI float width")),
+                }
+            };
+            if fresh && is_float {
+                let def = current_val.as_f64().unwrap_or(0.0);
+                write_f64_field(e, "min", -10_000.0)?;
+                write_f64_field(e, "max", 10_000.0)?;
+                write_f64_field(e, "soft_min", -10_000.0)?;
+                write_f64_field(e, "soft_max", 10_000.0)?;
+                e.floats(ui_key, "step", &[1.0])?;
+                e.int(ui_key, "precision", 3)?;
+                if ty != IDP_ARRAY {
+                    write_f64_field(e, "default_value", def)?;
+                }
+            } else if fresh && is_int {
+                let def = current_val.as_i64().unwrap_or(0);
+                e.int(ui_key, "min", -10_000)?;
+                e.int(ui_key, "max", 10_000)?;
+                e.int(ui_key, "soft_min", -10_000)?;
+                e.int(ui_key, "soft_max", 10_000)?;
+                e.int(ui_key, "step", 1)?;
+                if ty != IDP_ARRAY {
+                    e.int(ui_key, "default_value", def)?;
+                }
+            }
+            if let Some(desc) = &description {
+                let old_desc = if fresh {
+                    0
+                } else {
+                    e.value(ui_key)?.ptr("base.description")
+                };
+                let new_desc = if desc.is_empty() {
+                    0
+                } else {
+                    let mut bytes = Vec::with_capacity(desc.len() + 1);
+                    bytes.extend_from_slice(desc.as_bytes());
+                    bytes.push(0);
+                    e.raw(owner_old, &bytes)?.old
+                };
+                e.ptr(ui_key, "base.description", new_desc)?;
+                if old_desc != 0 {
+                    delete_block_if_present(e, Key::data(owner_old, old_desc));
+                }
+            }
+            if is_float {
+                if let Some(v) = f_min {
+                    write_f64_field(e, "min", v)?;
+                    if f_smin.is_none() && fresh {
+                        write_f64_field(e, "soft_min", v)?;
+                    }
+                }
+                if let Some(v) = f_max {
+                    write_f64_field(e, "max", v)?;
+                    if f_smax.is_none() && fresh {
+                        write_f64_field(e, "soft_max", v)?;
+                    }
+                }
+                if let Some(v) = f_smin {
+                    write_f64_field(e, "soft_min", v)?;
+                }
+                if let Some(v) = f_smax {
+                    write_f64_field(e, "soft_max", v)?;
+                }
+                if let Some(v) = f_step {
+                    e.floats(ui_key, "step", &[v as f32])?;
+                }
+                if let Some(v) = f_prec {
+                    e.int(ui_key, "precision", i64::from(v))?;
+                }
+                if let Some(v) = f_def {
+                    write_f64_field(e, "default_value", v)?;
+                }
+            } else if is_int {
+                if let Some(v) = i_min {
+                    e.int(ui_key, "min", i64::from(v))?;
+                    if i_smin.is_none() && fresh {
+                        e.int(ui_key, "soft_min", i64::from(v))?;
+                    }
+                }
+                if let Some(v) = i_max {
+                    e.int(ui_key, "max", i64::from(v))?;
+                    if i_smax.is_none() && fresh {
+                        e.int(ui_key, "soft_max", i64::from(v))?;
+                    }
+                }
+                if let Some(v) = i_smin {
+                    e.int(ui_key, "soft_min", i64::from(v))?;
+                }
+                if let Some(v) = i_smax {
+                    e.int(ui_key, "soft_max", i64::from(v))?;
+                }
+                if let Some(v) = i_step {
+                    e.int(ui_key, "step", i64::from(v))?;
+                }
+                if let Some(v) = i_def {
+                    e.int(ui_key, "default_value", i64::from(v))?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

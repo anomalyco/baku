@@ -1311,6 +1311,17 @@ fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
         if !value.is_finite() {
             continue;
         }
+        match path.as_str() {
+            "hide_viewport" => {
+                object.hide_viewport = value as i32 != 0;
+                continue;
+            }
+            "hide_render" => {
+                object.hide_render = value as i32 != 0;
+                continue;
+            }
+            _ => {}
+        }
         let channel = match path.as_str() {
             "location" => &mut object.loc,
             "rotation_euler" => &mut object.rot,
@@ -1397,8 +1408,8 @@ fn object_detail_value(
         out.insert("evaluated".into(), Json::Bool(false));
     }
     out.insert("parent".into(), parent);
-    out.insert("hide_viewport".into(), Json::Bool(object.hide_viewport));
-    out.insert("hide_render".into(), Json::Bool(object.hide_render));
+    out.insert("hide_viewport".into(), Json::Bool(transform.hide_viewport));
+    out.insert("hide_render".into(), Json::Bool(transform.hide_render));
     out.insert(
         "transform".into(),
         json!({

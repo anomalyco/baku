@@ -186,6 +186,11 @@ pub trait CommandHost {
     fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
         None
     }
+
+    /// Whether the session holds unsaved edits (`D.is_dirty`), when tracked by the host.
+    fn is_dirty(&self, _engine: &NativeEngine) -> Option<bool> {
+        None
+    }
 }
 
 /// A session that serves no command: `D`, `C`, `bulk` and `fs` alone.

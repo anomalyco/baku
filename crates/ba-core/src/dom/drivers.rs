@@ -64,13 +64,21 @@ fn validate_simple_expression(
     expression: &str,
     variables: &[String],
 ) -> std::result::Result<(), &'static str> {
+    validate_simple_expression_inner(expression, variables, false)
+}
+
+fn validate_simple_expression_inner(
+    expression: &str,
+    variables: &[String],
+    allow_any_ident: bool,
+) -> std::result::Result<(), &'static str> {
     if expression.is_empty() {
         return Ok(());
     }
     if expression.len() > MAX_EXPRESSION_BYTES {
         return Err("expression exceeds length limit");
     }
-    let mut parser = ExpressionValidator::new(expression, variables)?;
+    let mut parser = ExpressionValidator::new(expression, variables, allow_any_ident)?;
     parser.parse_expr()?;
     if !matches!(&parser.token, Token::Eof) {
         return Err("unexpected trailing tokens");
@@ -249,6 +257,7 @@ impl<'a> Lexer<'a> {
 
 struct ExpressionValidator<'a> {
     variables: &'a [String],
+    allow_any_ident: bool,
     lexer: Lexer<'a>,
     token: Token,
     nodes: usize,
@@ -256,11 +265,12 @@ struct ExpressionValidator<'a> {
 }
 
 impl<'a> ExpressionValidator<'a> {
-    fn new(expression: &'a str, variables: &'a [String]) -> PResult<Self> {
+    fn new(expression: &'a str, variables: &'a [String], allow_any_ident: bool) -> PResult<Self> {
         let mut lexer = Lexer::new(expression);
         let token = lexer.next()?;
         Ok(Self {
             variables,
+            allow_any_ident,
             lexer,
             token,
             nodes: 0,
@@ -450,7 +460,11 @@ impl<'a> ExpressionValidator<'a> {
                 if matches!(&self.token, Token::LParen) {
                     self.parse_call_args(&name)
                 } else {
-                    if !matches!(name.as_str(), "frame" | "pi" | "True" | "False")
+                    if name.starts_with("__") {
+                        return Err("dunder identifiers are not allowed");
+                    }
+                    if !self.allow_any_ident
+                        && !matches!(name.as_str(), "frame" | "pi" | "True" | "False")
                         && !self.variables.contains(&name)
                     {
                         return Err("unknown driver variable");
@@ -1327,6 +1341,170 @@ impl NativeEngine {
     /// Convenience alias for setting an expression by F-Curve handle.
     pub fn set_driver_expression(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.driver_set_expression(curve, expression)
+    }
+
+    /// Set a driver expression checking simple-expression syntax (allowing variable names
+    /// that may be bound before or after the expression is assigned).
+    pub fn driver_set_expression_syntax(&mut self, curve: Handle, expression: &str) -> Result<()> {
+        self.writable(curve)?;
+        let channel_key = self.driver_channel_key(curve)?;
+        validate_simple_expression_inner(expression, &[], true).map_err(|message| {
+            ShimError::new(
+                BA_ERR_DRIVER_UNSAFE,
+                RNA_VALUE,
+                format!("driver expression is not a simple expression: {message}"),
+            )
+        })?;
+        self.edit(move |e| e.string(channel_key, "expression", expression))
+    }
+
+    pub fn driver_type_name(&self, curve: Handle) -> Result<&'static str> {
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        Ok(match channel.int("type") {
+            0 => "AVERAGE",
+            1 => "SCRIPTED",
+            2 => "SUM",
+            3 => "MIN",
+            4 => "MAX",
+            _ => "SCRIPTED",
+        })
+    }
+
+    pub fn driver_set_type_name(&mut self, curve: Handle, kind: &str) -> Result<()> {
+        let code = match kind {
+            "AVERAGE" => 0,
+            "SCRIPTED" => 1,
+            "SUM" => 2,
+            "MIN" => 3,
+            "MAX" => 4,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver type {kind:?}"
+                )));
+            }
+        };
+        self.writable(curve)?;
+        let channel_key = self.driver_channel_key(curve)?;
+        self.edit(move |e| e.int(channel_key, "type", code))
+    }
+
+    pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        if channel.int("flag") & (1 << 5) != 0 {
+            return Ok(false);
+        }
+        if channel.int("type") != DRIVER_TYPE_SCRIPTED {
+            return Ok(true);
+        }
+        let names = Self::variable_names(channel);
+        Ok(driver_expression_is_simple(channel.string("expression"), &names))
+    }
+
+    pub fn driver_variables(&self, curve: Handle) -> Result<Vec<Handle>> {
+        let channel_key = self.driver_channel_key(curve)?;
+        let channel = channel_key.value(self.document())?;
+        let mut out = Vec::new();
+        for v in channel.list("variables") {
+            out.push(self.handle(Key::data(channel_key.owner, v.old()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn driver_variable_type_name(&self, variable: Handle) -> Result<&'static str> {
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        Ok(match var.int("type") {
+            0 => "SINGLE_PROP",
+            1 => "TRANSFORMS",
+            2 => "ROTATION_DIFF",
+            3 => "LOC_DIFF",
+            4 => "CONTEXT_PROP",
+            _ => "SINGLE_PROP",
+        })
+    }
+
+    pub fn driver_target_count(&self, variable: Handle) -> Result<usize> {
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        Ok(match var.int("type") {
+            2 | 3 => 2,
+            _ => 1,
+        })
+    }
+
+    pub fn driver_target_id(&self, variable: Handle, target_index: usize) -> Result<Option<Handle>> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let Some(target) = var.field("targets").and_then(|t| t.at(target_index)) else {
+            return Ok(None);
+        };
+        let addr = target.ptr("id");
+        if addr == 0 {
+            return Ok(None);
+        }
+        self.handle(Key::id(addr)).map(Some)
+    }
+
+    pub fn driver_target_path(&self, variable: Handle, target_index: usize) -> Result<String> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let Some(target) = var.field("targets").and_then(|t| t.at(target_index)) else {
+            return Ok(String::new());
+        };
+        Ok(match target.data("rna_path") {
+            Some(bytes) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                String::from_utf8_lossy(&bytes[..end]).into_owned()
+            }
+            None => target.string("rna_path").to_owned(),
+        })
+    }
+
+    pub fn driver_target_bone(&self, variable: Handle, target_index: usize) -> Result<String> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let Some(target) = var.field("targets").and_then(|t| t.at(target_index)) else {
+            return Ok(String::new());
+        };
+        Ok(target.string("pchan_name").to_owned())
+    }
+
+    pub fn driver_set_target_bone(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        bone: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        if bone.contains('\0') || bone.len() >= 64 {
+            return Err(ShimError::value("invalid driver target bone name"));
+        }
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        let mut buf = [0u8; 64];
+        buf[..bone.len()].copy_from_slice(bone.as_bytes());
+        self.edit(move |e| write_target_bytes(e, var_key, target_index, "pchan_name", &buf))
     }
 
     /// Add a variable to a driver and return its DriverVar handle.

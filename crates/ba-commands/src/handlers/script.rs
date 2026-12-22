@@ -194,6 +194,10 @@ impl CommandHost for SessionCommands<'_> {
     fn review_slot(&mut self) -> Option<&mut Option<PathBuf>> {
         Some(&mut self.state.post_preview)
     }
+
+    fn is_dirty(&self, engine: &NativeEngine) -> Option<bool> {
+        Some(self.state.dirty || engine.diff(&self.clean).authored_changed)
+    }
 }
 
 /// A deprecated parameter name or value as the one that replaced it; the warnings go on the

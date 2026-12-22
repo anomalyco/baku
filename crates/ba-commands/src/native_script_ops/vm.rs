@@ -10,7 +10,6 @@ use super::scope::{Refs, Run, Stats, enter, with_run};
 use super::{CancelCheck, MAX_RESULT_BYTES, Session};
 use crate::handlers::script_modules::{Roots, SourceLimits, Stats as ImportStats};
 use crate::native_core_ops::mesh::buffers::with_columns;
-use ba_blend::Blend;
 use ba_protocol::{CommandError, ErrorCode};
 use psychoscript::{
     DiagnosticKind, HostError, HostFunction, HostValue, LimitNames, Limits, Outcome,
@@ -446,6 +445,7 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
         run.touched = true;
         run.wrote = true;
     }
+    let is_copy_save = cmd == "session.save" && params.get("copy") == Some(&Value::Bool(true));
     let result = run.commands.dispatch(run.engine, cmd, params);
     if let Ok(value) = &result {
         // A command that saves or replaces the open file changes what the session holds, the
@@ -458,6 +458,9 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
         }
         match cmd {
             "session.save" => {
+                if !is_copy_save {
+                    run.clean = run.engine.checkpoint();
+                }
                 if let Some(path) = value["path"].as_str()
                     && !run.saved.iter().any(|saved| saved == path)
                 {
@@ -465,12 +468,16 @@ fn dispatch(run: &mut Run<'_>, cmd: &str, params: Value) -> Result<Value, Comman
                 }
             }
             "session.open" => {
+                run.clean = run.engine.checkpoint();
                 run.replaced = Some(json!({"command": cmd, "path": value["path"]}));
             }
             "snapshot.restore" => {
                 run.replaced = Some(json!({"command": cmd, "name": value["name"]}));
             }
-            "session.reset" => run.replaced = Some(json!({"command": cmd})),
+            "session.reset" => {
+                run.clean = run.engine.checkpoint();
+                run.replaced = Some(json!({"command": cmd}));
+            }
             _ => {}
         }
     }
@@ -773,38 +780,51 @@ fn fs_object() -> HostValue {
     ])
 }
 
-/// Stops the run at its next step once it is cancelled or its budget is spent. The program
-/// computes on the session's thread, so only another thread can interrupt it.
-struct Watch {
-    stop: Option<mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+struct WatchTask {
+    cancel: Option<CancelCheck>,
+    budget: Arc<Budget>,
+    suspender: Suspender,
+    state: Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>,
 }
 
-impl Watch {
-    fn start(
-        cancel: Option<CancelCheck>,
-        budget: Arc<Budget>,
-        suspender: Suspender,
-    ) -> Result<Self, CommandError> {
-        let (stop, stopped) = mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
+struct WatchWorker {
+    tx: mpsc::Sender<WatchTask>,
+}
+
+impl WatchWorker {
+    fn spawn_new() -> Result<Self, CommandError> {
+        let (tx, rx) = mpsc::channel::<WatchTask>();
+        std::thread::Builder::new()
             .name("ba-script-watch".into())
             .spawn(move || {
-                loop {
-                    let wait = budget
-                        .remaining()
-                        .unwrap_or(Duration::ZERO)
-                        .clamp(WATCH_FLOOR, WATCH_SLICE);
-                    match stopped.recv_timeout(wait) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        _ => return,
+                while let Ok(task) = rx.recv() {
+                    let (lock, cvar) = &*task.state;
+                    loop {
+                        let wait = task
+                            .budget
+                            .remaining()
+                            .unwrap_or(Duration::ZERO)
+                            .clamp(WATCH_FLOOR, WATCH_SLICE);
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard != 0 {
+                            break;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard != 0 {
+                            break;
+                        }
+                        drop(guard);
+                        let due =
+                            task.budget.spent() || task.cancel.as_ref().is_some_and(|check| check());
+                        if due && task.suspender.suspend(None).is_ok() {
+                            break;
+                        }
                     }
-                    let due = budget.spent() || cancel.as_ref().is_some_and(|check| check());
-                    // Refused while a synchronous host call runs: that call ends first, and
-                    // host calls check the same themselves.
-                    if due && suspender.suspend(None).is_ok() {
-                        return;
-                    }
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = 2;
+                    cvar.notify_all();
                 }
             })
             .map_err(|error| {
@@ -814,18 +834,71 @@ impl Watch {
                 )
                 .with_hint("A run that could not be interrupted is not started; retry.")
             })?;
-        Ok(Self {
-            stop: Some(stop),
-            thread: Some(thread),
-        })
+        Ok(Self { tx })
+    }
+}
+
+/// Stops the run at its next step once it is cancelled or its budget is spent. The program
+/// computes on the session's thread, so only another thread can interrupt it.
+struct Watch {
+    state: Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>,
+}
+
+impl Watch {
+    fn start(
+        cancel: Option<CancelCheck>,
+        budget: Arc<Budget>,
+        suspender: Suspender,
+    ) -> Result<Self, CommandError> {
+        thread_local! {
+            static WORKER: std::cell::RefCell<Option<WatchWorker>> = const { std::cell::RefCell::new(None) };
+        }
+        let state = Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+        WORKER.with(|slot| -> Result<(), CommandError> {
+            let mut opt = slot.borrow_mut();
+            if opt.is_none() {
+                *opt = Some(WatchWorker::spawn_new()?);
+            }
+            let send_res = opt.as_ref().unwrap().tx.send(WatchTask {
+                cancel: cancel.clone(),
+                budget: Arc::clone(&budget),
+                suspender: suspender.clone(),
+                state: Arc::clone(&state),
+            });
+            if send_res.is_err() {
+                let fresh = WatchWorker::spawn_new()?;
+                fresh
+                    .tx
+                    .send(WatchTask {
+                        cancel,
+                        budget,
+                        suspender,
+                        state: Arc::clone(&state),
+                    })
+                    .map_err(|error| {
+                        CommandError::new(
+                            ErrorCode::InternalError,
+                            format!("script.run: could not start the run's watcher: {error}"),
+                        )
+                    })?;
+                *opt = Some(fresh);
+            }
+            Ok(())
+        })?;
+        Ok(Self { state })
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            *guard = 1;
+            cvar.notify_all();
+        }
+        while *guard != 2 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -875,10 +948,13 @@ fn execute(
         .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
         .program(compiled, &ProgramOptions::new());
     let _watch = Watch::start(cancel, Arc::clone(&budget), program.suspender())?;
-    with_budget(budget, || match program.run_resumable() {
-        Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
-        // Stopped by the watcher or interrupted by a host call: the budget or a cancel says why.
-        Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
+    let admission = budget.admission();
+    crate::handlers::gpu::with_admission_wait(admission, || {
+        with_budget(budget, || match program.run_resumable() {
+            Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
+            // Stopped by the watcher or interrupted by a host call: the budget or a cancel says why.
+            Ok(RunOutcome::Suspended(_)) | Err(_) => Ok(None),
+        })
     })
 }
 
@@ -926,7 +1002,8 @@ struct Finished<'a> {
     previews: &'a [String],
     started: Instant,
     prep: Duration,
-    waited: Duration,
+    gpu_wait: Duration,
+    render: Duration,
 }
 
 /// The run's result, or the error of a program that threw.
@@ -939,7 +1016,8 @@ fn finish(outcome: Outcome, done: Finished<'_>, shape: &Shape) -> Result<Value, 
         previews,
         started,
         prep,
-        waited,
+        gpu_wait,
+        render,
     } = done;
     let logs: Vec<String> = outcome.log_lines();
     let errors: u64 = stats.commands.values().map(|c| c.1).sum();
@@ -950,7 +1028,8 @@ fn finish(outcome: Outcome, done: Finished<'_>, shape: &Shape) -> Result<Value, 
             "logs": logs.len(),
             "elapsed_ms": round3(elapsed.as_secs_f64() * 1000.0),
             "prep_ms": round3(prep.as_secs_f64() * 1000.0),
-            "gpu_wait_ms": round3(waited.as_secs_f64() * 1000.0),
+            "gpu_wait_ms": round3(gpu_wait.as_secs_f64() * 1000.0),
+            "render_ms": round3(render.as_secs_f64() * 1000.0),
         })
     };
     let detail = || {
@@ -1328,39 +1407,111 @@ pub(super) fn run(
     let typescript = params["typescript"]
         .as_bool()
         .unwrap_or_else(|| entry.as_deref().is_some_and(modules::is_typescript));
-    let prepared = module_system
-        .prepare_entry(&source, "<program>", typescript)
-        .map_err(|error| prepare_error(error, &shape))?;
-    let limits = Limits {
-        max_heap_bytes: Some(super::max_heap_mb(params).saturating_mul(1 << 20)),
-        max_objects: Some(super::max_objects(params) as usize),
-        max_strings: Some(super::max_strings(params) as usize),
-        max_array_length: Some(super::max_array_length(params) as usize),
-        max_output_bytes: Some(super::max_output_bytes(params) as usize),
-        max_result_bytes: Some(super::max_result_mb(params).saturating_mul(1 << 20) as usize),
-        max_value_depth: Some(MAX_VALUE_DEPTH),
-        max_source_bytes: Some(max_source.max(prepared.code().len())),
-        // A file's program gets a step ceiling as well as the wall clock.
-        max_steps: origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
-        names: LimitNames {
-            max_objects: Some("max_objects"),
-            max_strings: Some("max_strings"),
-            max_heap_bytes: Some("max_heap_mb"),
-            max_result_bytes: Some("max_result_mb"),
-        },
-        ..Limits::default()
-    };
-    let compiled = prepared
-        .compile(&Runtime::make().limits(limits))
-        .map_err(|diagnostic| {
-            prepare_error(
-                ModuleError::Compile {
-                    name: "<program>".into(),
-                    diagnostic,
+    let can_cache = !typescript && !code.contains("import") && !code.contains("export");
+    type CompileKey = (
+        [u8; 32],
+        Option<u64>,
+        Option<usize>,
+        Option<usize>,
+        Option<u64>,
+        Option<usize>,
+    );
+    thread_local! {
+        static COMPILED_CACHE: std::cell::RefCell<Vec<(CompileKey, std::rc::Rc<psychoscript::Compiled>)>> =
+            std::cell::RefCell::new(Vec::with_capacity(64));
+    }
+    let cache_key: Option<CompileKey> = can_cache.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(source.as_bytes());
+        (
+            *h.finalize().as_bytes(),
+            origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
+            Some(super::max_objects(params) as usize),
+            Some(super::max_strings(params) as usize),
+            Some(super::max_heap_mb(params).saturating_mul(1 << 20)),
+            Some(super::max_result_mb(params).saturating_mul(1 << 20) as usize),
+        )
+    });
+    let cached_compiled = cache_key.and_then(|key| {
+        COMPILED_CACHE.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, c)| std::rc::Rc::clone(c))
+        })
+    });
+    let (limits, compiled): (Limits, std::rc::Rc<psychoscript::Compiled>) =
+        if let Some(compiled) = cached_compiled {
+            let limits = Limits {
+                max_heap_bytes: Some(super::max_heap_mb(params).saturating_mul(1 << 20)),
+                max_objects: Some(super::max_objects(params) as usize),
+                max_strings: Some(super::max_strings(params) as usize),
+                max_array_length: Some(super::max_array_length(params) as usize),
+                max_output_bytes: Some(super::max_output_bytes(params) as usize),
+                max_result_bytes: Some(
+                    super::max_result_mb(params).saturating_mul(1 << 20) as usize
+                ),
+                max_value_depth: Some(MAX_VALUE_DEPTH),
+                max_source_bytes: Some(max_source.max(source.len())),
+                max_steps: origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
+                names: LimitNames {
+                    max_objects: Some("max_objects"),
+                    max_strings: Some("max_strings"),
+                    max_heap_bytes: Some("max_heap_mb"),
+                    max_result_bytes: Some("max_result_mb"),
                 },
-                &shape,
-            )
-        })?;
+                ..Limits::default()
+            };
+            (limits, compiled)
+        } else {
+            let prepared = module_system
+                .prepare_entry(&source, "<program>", typescript)
+                .map_err(|error| prepare_error(error, &shape))?;
+            let limits = Limits {
+                max_heap_bytes: Some(super::max_heap_mb(params).saturating_mul(1 << 20)),
+                max_objects: Some(super::max_objects(params) as usize),
+                max_strings: Some(super::max_strings(params) as usize),
+                max_array_length: Some(super::max_array_length(params) as usize),
+                max_output_bytes: Some(super::max_output_bytes(params) as usize),
+                max_result_bytes: Some(
+                    super::max_result_mb(params).saturating_mul(1 << 20) as usize
+                ),
+                max_value_depth: Some(MAX_VALUE_DEPTH),
+                max_source_bytes: Some(max_source.max(prepared.code().len())),
+                // A file's program gets a step ceiling as well as the wall clock.
+                max_steps: origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
+                names: LimitNames {
+                    max_objects: Some("max_objects"),
+                    max_strings: Some("max_strings"),
+                    max_heap_bytes: Some("max_heap_mb"),
+                    max_result_bytes: Some("max_result_mb"),
+                },
+                ..Limits::default()
+            };
+            let compiled = std::rc::Rc::new(
+                prepared
+                    .compile(&Runtime::make().limits(limits))
+                    .map_err(|diagnostic| {
+                        prepare_error(
+                            ModuleError::Compile {
+                                name: "<program>".into(),
+                                diagnostic,
+                            },
+                            &shape,
+                        )
+                    })?,
+            );
+            if let Some(key) = cache_key {
+                COMPILED_CACHE.with(|slot| {
+                    let mut list = slot.borrow_mut();
+                    if list.len() >= 64 {
+                        list.remove(0);
+                    }
+                    list.push((key, std::rc::Rc::clone(&compiled)));
+                });
+            }
+            (limits, compiled)
+        };
     let prep = started.elapsed();
     let (budget_ms, budget_from) = super::budget(params, config);
     let budget = Arc::new(Budget::new(budget_ms, budget_from, started));
@@ -1406,6 +1557,8 @@ pub(super) fn run(
         asset_pins: Default::default(),
         held: Default::default(),
         flushed: Default::default(),
+        clean: checkpoint.clone(),
+        modes: Default::default(),
     };
     let cancel = run.cancel.clone();
     let active_jail = Arc::clone(&run.jail);
@@ -1456,7 +1609,8 @@ pub(super) fn run(
                 previews: &run.previews,
                 started,
                 prep,
-                waited: budget.waited(),
+                gpu_wait: budget.gpu_wait(),
+                render: budget.render_time(),
             },
             &shape,
         ),
@@ -1483,9 +1637,7 @@ fn after_run(
     rollback: bool,
 ) -> Result<Value, CommandError> {
     let changed = |run: &Run<'_>| {
-        Blend::parse(checkpoint.exact_save())
-            .ok()
-            .and_then(|before| super::changes::describe(&before, run.engine.document(), 10))
+        super::changes::describe(checkpoint.document(), run.engine.document(), 10)
             .unwrap_or_else(unchanged)
     };
     let result = match result {

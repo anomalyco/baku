@@ -334,22 +334,147 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
     let mut fields: Vec<(psychoscript::HostString, HostValue)> = Vec::new();
     if modified {
         run.engine.depsgraph_update().map_err(failed)?;
-        let mesh = run.engine.evaluated_mesh_named(&object).map_err(failed)?;
+        let base = run.engine.mesh_read(handle).ok();
+        let has_quad_source = base
+            .as_ref()
+            .is_some_and(|b| b.face_offsets.windows(2).any(|w| w[1] - w[0] == 4))
+            || run
+                .engine
+                .modifiers(handle)
+                .ok()
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    run.engine.modifier_kind(m).is_ok_and(|k| {
+                        matches!(
+                            k,
+                            "SUBSURF" | "NODES" | "SOLIDIFY" | "BEVEL" | "MULTIRES" | "SKIN"
+                        )
+                    })
+                });
+        let has_geonodes = run
+            .engine
+            .modifiers(handle)
+            .ok()
+            .into_iter()
+            .flatten()
+            .any(|m| run.engine.modifier_kind(m).ok() == Some("NODES"));
+        let shown = std::slice::from_ref(&object);
+        let mesh = crate::native_core_ops::mesh::evaluate::with_viewport_stacks(
+            run.engine,
+            shown,
+            |eng| {
+                eng.evaluated_mesh_named(&object)
+                    .map_err(shim_command_error)
+            },
+        )?;
+        let has_uvs = !mesh.uvs.is_empty() && mesh.uvs.len() == 3 * mesh.triangles.len();
+        let mut corners = Vec::with_capacity(mesh.triangles.len() * 3);
+        let mut face_sizes = Vec::with_capacity(mesh.triangles.len());
+        let mut materials = Vec::with_capacity(mesh.triangles.len());
+        let mut poly_uvs = Vec::with_capacity(if has_uvs { mesh.uvs.len() } else { 0 });
+        let tri_normal = |t: [u32; 3]| -> Option<Vec3> {
+            let a = *mesh.positions.get(t[0] as usize)?;
+            let b = *mesh.positions.get(t[1] as usize)?;
+            let c = *mesh.positions.get(t[2] as usize)?;
+            let ab = sub(b, a);
+            let ac = sub(c, a);
+            let n = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let len = dot(n, n).sqrt();
+            (len > 1e-12 && len.is_finite()).then(|| n.map(|v| v / len))
+        };
+        let mut i = 0usize;
+        while i < mesh.triangles.len() {
+            let t0 = mesh.triangles[i];
+            let mat0 = mesh.tri_material.get(i).map_or(0, |m| *m as i32);
+            #[allow(clippy::type_complexity)]
+            let mut merged: Option<([u32; 4], Option<[[f32; 2]; 4]>)> = None;
+            if has_quad_source && i + 1 < mesh.triangles.len() {
+                let t1 = mesh.triangles[i + 1];
+                let mat1 = mesh.tri_material.get(i + 1).map_or(0, |m| *m as i32);
+                if mat0 == mat1
+                    && mesh.tri_flags.get(i) == mesh.tri_flags.get(i + 1)
+                    && let (Some(n0), Some(n1)) = (tri_normal(t0), tri_normal(t1))
+                    && dot(n0, n1) >= 0.5
+                {
+                    'pair: for e0 in 0..3 {
+                        let a = t0[e0];
+                        let b = t0[(e0 + 1) % 3];
+                        let o0 = t0[(e0 + 2) % 3];
+                        for e1 in 0..3 {
+                            if t1[e1] == b && t1[(e1 + 1) % 3] == a {
+                                let o1 = t1[(e1 + 2) % 3];
+                                if o1 != o0 && o1 != a && o1 != b {
+                                    let uv_ok = if has_uvs {
+                                        let u0a = mesh.uvs[i * 3 + e0];
+                                        let u0b = mesh.uvs[i * 3 + (e0 + 1) % 3];
+                                        let u1b = mesh.uvs[(i + 1) * 3 + e1];
+                                        let u1a = mesh.uvs[(i + 1) * 3 + (e1 + 1) % 3];
+                                        let close = |p: [f32; 2], q: [f32; 2]| {
+                                            (p[0] - q[0]).abs() <= 1e-5
+                                                && (p[1] - q[1]).abs() <= 1e-5
+                                        };
+                                        close(u0a, u1a) && close(u0b, u1b)
+                                    } else {
+                                        true
+                                    };
+                                    if uv_ok {
+                                        let quad = match e0 {
+                                            2 => [t0[0], t0[1], t0[2], o1],
+                                            1 => [t0[0], t0[1], o1, t0[2]],
+                                            _ => [t0[0], o1, t0[1], t0[2]],
+                                        };
+                                        let quv = has_uvs.then(|| {
+                                            let u0 = [
+                                                mesh.uvs[i * 3],
+                                                mesh.uvs[i * 3 + 1],
+                                                mesh.uvs[i * 3 + 2],
+                                            ];
+                                            let uo1 = mesh.uvs[(i + 1) * 3 + (e1 + 2) % 3];
+                                            match e0 {
+                                                2 => [u0[0], u0[1], u0[2], uo1],
+                                                1 => [u0[0], u0[1], uo1, u0[2]],
+                                                _ => [u0[0], uo1, u0[1], u0[2]],
+                                            }
+                                        });
+                                        merged = Some((quad, quv));
+                                        break 'pair;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((quad, quv)) = merged {
+                corners.extend(quad.into_iter().map(|v| v as i32));
+                face_sizes.push(4);
+                materials.push(mat0);
+                if let Some(quv) = quv {
+                    poly_uvs.extend_from_slice(&quv);
+                }
+                i += 2;
+            } else {
+                corners.extend(t0.into_iter().map(|v| v as i32));
+                face_sizes.push(3);
+                materials.push(mat0);
+                if has_uvs {
+                    poly_uvs.extend_from_slice(&mesh.uvs[i * 3..i * 3 + 3]);
+                }
+                i += 1;
+            }
+        }
         let flat: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
-        let corners: Vec<i32> = mesh.triangles.iter().flatten().map(|v| *v as i32).collect();
         fields.push(("positions".into(), f32_array(&flat)));
         fields.push(("face_vertices".into(), i32_array(&corners)));
-        fields.push((
-            "face_sizes".into(),
-            i32_array(&vec![3; mesh.triangles.len()]),
-        ));
-        let materials: Vec<i32> = (0..mesh.triangles.len())
-            .map(|i| mesh.tri_material.get(i).map_or(0, |m| *m as i32))
-            .collect();
+        fields.push(("face_sizes".into(), i32_array(&face_sizes)));
         fields.push(("material_indices".into(), i32_array(&materials)));
         if normals {
             let per_vertex: Vec<Vec3> = if mesh.corner_normals {
-                // Normals stored per corner: a vertex takes the mean of its corners'.
                 let mut sums = vec![[0f32; 3]; mesh.positions.len()];
                 for (corner, vertex) in mesh.triangles.iter().flatten().enumerate() {
                     if let (Some(normal), Some(sum)) =
@@ -378,10 +503,83 @@ fn mesh_read(run: &mut Run<'_>, args: &[HostValue]) -> Call<HostValue> {
                 fields.push(("normals".into(), f32_array(&flat)));
             }
         }
-        // The evaluated mesh keeps one UV per triangle corner, in corner order.
-        if !mesh.uvs.is_empty() && mesh.uvs.len() == 3 * mesh.triangles.len() {
-            let flat: Vec<f32> = mesh.uvs.iter().flatten().copied().collect();
+        if has_uvs && poly_uvs.len() == corners.len() {
+            let uv_name = base
+                .as_ref()
+                .filter(|_| !has_geonodes)
+                .and_then(|b| {
+                    b.uv_maps
+                        .iter()
+                        .find(|l| std::sync::Arc::ptr_eq(&l.values, &b.uvs) || *l.values == *b.uvs)
+                        .or_else(|| b.uv_maps.first())
+                })
+                .map_or("UVMap", |l| l.name.as_str());
+            fields.push(("uv_name".into(), HostValue::from(uv_name)));
+            let flat: Vec<f32> = poly_uvs.iter().flatten().copied().collect();
             fields.push(("uvs".into(), f32_array(&flat)));
+        }
+        if !has_geonodes
+            && let Some(base) = &base
+            && let Some(color) = base.colors.first()
+        {
+            use ba_blend::mesh::MeshDomain;
+            match color.domain {
+                MeshDomain::Point if color.values.len() == mesh.positions.len() => {
+                    fields.push(("color_name".into(), HostValue::from(color.name.as_str())));
+                    fields.push(("color_domain".into(), HostValue::from("POINT")));
+                    let flat: Vec<f32> = color.values.iter().flatten().copied().collect();
+                    fields.push(("colors".into(), f32_array(&flat)));
+                }
+                MeshDomain::Corner if color.values.len() == base.corner_verts.len() => {
+                    let mut cur_offsets = base.face_offsets.clone();
+                    let mut cur_colors: Vec<[f32; 4]> = color.values.to_vec();
+                    while cur_colors.len() < corners.len()
+                        && cur_colors.len().saturating_mul(4) <= corners.len()
+                        && cur_offsets.len() >= 2
+                    {
+                        let mut next_offsets = Vec::with_capacity((cur_offsets.len() - 1) * 4 + 1);
+                        let mut next_colors = Vec::with_capacity(cur_colors.len() * 4);
+                        next_offsets.push(0);
+                        for w in cur_offsets.windows(2) {
+                            let s = w[0] as usize;
+                            let e = w[1] as usize;
+                            let k = e - s;
+                            if k < 3 {
+                                break;
+                            }
+                            let mut center = [0.0_f32; 4];
+                            for c in &cur_colors[s..e] {
+                                for ch in 0..4 {
+                                    center[ch] += c[ch] / k as f32;
+                                }
+                            }
+                            for idx in 0..k {
+                                let ci = cur_colors[s + idx];
+                                let cnext = cur_colors[s + (idx + 1) % k];
+                                let cprev = cur_colors[s + (idx + k - 1) % k];
+                                let mid_next =
+                                    std::array::from_fn(|ch| 0.5 * (ci[ch] + cnext[ch]));
+                                let mid_prev =
+                                    std::array::from_fn(|ch| 0.5 * (ci[ch] + cprev[ch]));
+                                next_colors.extend([ci, mid_next, center, mid_prev]);
+                                next_offsets.push(next_colors.len() as i32);
+                            }
+                        }
+                        if next_colors.is_empty() {
+                            break;
+                        }
+                        cur_colors = next_colors;
+                        cur_offsets = next_offsets;
+                    }
+                    if cur_colors.len() == corners.len() {
+                        fields.push(("color_name".into(), HostValue::from(color.name.as_str())));
+                        fields.push(("color_domain".into(), HostValue::from("CORNER")));
+                        let flat: Vec<f32> = cur_colors.iter().flatten().copied().collect();
+                        fields.push(("colors".into(), f32_array(&flat)));
+                    }
+                }
+                _ => {}
+            }
         }
         return Ok(HostValue::Object(fields));
     }

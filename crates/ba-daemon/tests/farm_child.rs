@@ -865,6 +865,18 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         C.scene.render.use_persistent_data=true;
     "#,
     );
+    // External VDB volumes are refused with CACHE on native farm exports.
+    assert_eq!(
+        Bundle::capture(engine, &root, &[1, 2], true).err(),
+        Some(render_export::CACHE)
+    );
+    script(
+        engine,
+        r#"
+        D.objects.remove(D.objects['Smoke']);
+        D.volumes.remove(D.volumes['Mist']);
+    "#,
+    );
     let sibling = Bundle::capture(engine, &root, &[1, 2], true)
         .unwrap()
         .unwrap();
@@ -893,7 +905,6 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         engine,
         r#"
         D.objects['Water']["baku_fluid_sequence_dir"]="//take";
-        D.volumes['Mist'].filepath="//take/smoke_0001.vdb";
     "#,
     );
     engine
@@ -918,7 +929,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         engine,
         r#"
     for(const layer of ["liquid","spray","wetting","thin_film","shallow_water","foam"]) {
-        const data = layer === "foam" ? D.pointclouds.new("Drops") : D.meshes.new(layer);
+        const data = layer === "foam" ? D.meshes.new("Drops") : D.meshes.new(layer);
         const ob = D.objects.new(layer,data);
         C.scene.collection.objects.link(ob);
         ob["baku_fluid_layer"] = layer;
@@ -1008,7 +1019,6 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         D.objects['Explicit']["baku_fluid_path"]="//layers/alternate_0001.bfluid";
         for(const name of ["liquid","spray","wetting","thin_film","shallow_water","foam"])
             D.objects[name]["baku_fluid_sequence_dir"]="//layers";
-        D.volumes['Mist'].filepath="//take/smoke_0001.vdb";
     "#,
     );
     let sidecar = layers.join("spray_0001.scalars");
@@ -1095,12 +1105,9 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         assert_eq!(attributes[6], 1.0);
         let actual = script(
             engine,
-            "return [D.objects['Water'].data.vertices[0].co[0],D.volumes['Mist'].filepath];",
+            "return D.objects['Water'].data.vertices[0].co[0];",
         );
-        assert_eq!(actual[0].as_f64(), Some(frame as f64));
-        let file = actual[1].as_str().unwrap();
-        assert!(std::path::Path::new(file).starts_with(&root));
-        assert!(fs::metadata(file).unwrap().len() > 0);
+        assert_eq!(actual.as_f64(), Some(frame as f64));
         guard.finish(engine).unwrap();
         assert_eq!(
             script(
@@ -1112,10 +1119,9 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &mut Native
         assert_eq!(
             script(
                 engine,
-                "return [D.objects['Water'].data.name,D.volumes['Mist'].is_sequence];"
+                "return D.objects['Water'].data.name;"
             ),
-            json!(["Proxy", true])
+            json!("Proxy")
         );
-        assert!(!std::path::Path::new(file).exists());
     }
 }

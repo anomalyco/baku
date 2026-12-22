@@ -359,6 +359,8 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
 
 /// Optionally checkpoint at idle timeout even for CPU-only installations.
 pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(), String> {
+    ba_commands::handlers::gpu::mark_daemon_process();
+    ba_commands::handlers::jobs::reset_stopping();
     serve_with_setup(opts, park_on_idle, |_| {})
 }
 

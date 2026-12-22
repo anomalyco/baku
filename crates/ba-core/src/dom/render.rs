@@ -224,7 +224,27 @@ impl NativeEngine {
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
         self.delivered = None;
+        self.render_object_set = None;
         Ok(())
+    }
+
+    fn current_render_object_set(&self) -> [u8; 32] {
+        let s = self.snapshot();
+        let root = s.root_record();
+        let mut names: Vec<([u8; 32], u32, bool)> = crate::scene::entities(&s)
+            .map(|e| (e.name, e.visibility, e.geometry != [0; 16]))
+            .collect();
+        names.sort_unstable();
+        let mut h = blake3::Hasher::new();
+        h.update(&(names.len() as u64).to_le_bytes());
+        for (name, vis, geom) in names {
+            h.update(&name);
+            h.update(&vis.to_le_bytes());
+            h.update(&[u8::from(geom)]);
+        }
+        h.update(&(crate::scene::ids(&s, root.lights).count() as u64).to_le_bytes());
+        h.update(&(crate::scene::ids(&s, root.cameras).count() as u64).to_le_bytes());
+        *h.finalize().as_bytes()
     }
     pub fn release_gpu(&mut self) -> Result<()> {
         self.gpu_release()
@@ -334,7 +354,10 @@ impl NativeEngine {
         let cancel = self.cancel_token();
         let start = cancel.counter();
         let now = Instant::now();
-        if self.delivered == Some(revision) {
+        let obj_set = self.current_render_object_set();
+        if self.delivered == Some(revision)
+            || (self.render_object_set.is_some() && self.render_object_set != Some(obj_set))
+        {
             self.renderer.take();
         }
         let live = self.live_renderer(config)?;
@@ -360,6 +383,7 @@ impl NativeEngine {
         };
         if result.is_ok() {
             self.delivered = Some(revision);
+            self.render_object_set = Some(obj_set);
         } else {
             self.renderer.take();
         }
@@ -391,7 +415,10 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::value("missing sample milestone"))?;
         let cancel = self.cancel_token();
         let start = cancel.counter();
-        if self.delivered == Some(revision) {
+        let obj_set = self.current_render_object_set();
+        if self.delivered == Some(revision)
+            || (self.render_object_set.is_some() && self.render_object_set != Some(obj_set))
+        {
             self.renderer.take();
         }
         let live = self.live_renderer(config)?;
@@ -418,6 +445,7 @@ impl NativeEngine {
         let frame = match result {
             Ok(frame) => {
                 self.delivered = Some(revision);
+                self.render_object_set = Some(obj_set);
                 frame
             }
             Err(err) => {

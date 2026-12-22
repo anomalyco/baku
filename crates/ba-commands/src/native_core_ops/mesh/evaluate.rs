@@ -1036,7 +1036,7 @@ fn viewport_edits(
 /// viewports and renders already agree, `read` sees the session itself. A setting that
 /// cannot be changed there (a linked object, a driven or out-of-range value) is a state of
 /// the scene, not a fault of the request.
-pub(super) fn with_viewport_stacks<T>(
+pub(crate) fn with_viewport_stacks<T>(
     engine: &mut NativeEngine,
     names: &[String],
     read: impl FnOnce(&mut NativeEngine) -> Result<T, CommandError>,

@@ -636,6 +636,8 @@ fn set_object_defaults(e: &mut Edit<'_>, key: Key) -> Result<()> {
     e.floats(key, "col", &[1.0, 1.0, 1.0, 1.0])?;
     e.floats(key, "empty_drawsize", &[1.0])?;
     e.int(key, "empty_drawtype", 1)?;
+    int_if(e, key, "Object", "dt", 5)?;
+    int_if(e, key, "Object", "duplicator_visibility_flag", 3)?;
     e.int(key, "trackflag", 1)?;
     e.int(key, "upflag", 2)?;
     e.int(key, "lay", 1)?;
@@ -799,7 +801,12 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             floats_if(e, key, "World", "sun_shadow_maximum_resolution", &[0.001])?;
             floats_if(e, key, "World", "sun_shadow_filter_radius", &[1.0])?;
         }
-        Kind::Text => {}
+        Kind::Text | Kind::Font => {}
+        Kind::Volume => {
+            int_if(e, key, "Volume", "frame_start", 1)?;
+            int_if(e, key, "Volume", "frame_duration", 1)?;
+            floats_if(e, key, "Volume", "velocity_scale", &[1.0])?;
+        }
         Kind::Library => {
             e.string(key, "name", name)?;
         }
@@ -849,6 +856,8 @@ fn creatable(kind: Kind) -> bool {
             | Kind::Image
             | Kind::World
             | Kind::Text
+            | Kind::Font
+            | Kind::Volume
             | Kind::Library
     )
 }
@@ -866,6 +875,7 @@ fn object_type_for_ty(ty: &str) -> Option<i64> {
         "LightProbe" => Some(13),
         "Lattice" => Some(22),
         "bArmature" => Some(25),
+        "Volume" => Some(29),
         _ => None,
     }
 }
@@ -1140,6 +1150,8 @@ impl NativeEngine {
                 | Kind::Image
                 | Kind::World
                 | Kind::Text
+                | Kind::Font
+                | Kind::Volume
                 | Kind::Library
         );
         if !supported {

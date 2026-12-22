@@ -38,9 +38,28 @@ const NATIVE: &[(&str, &[&str])] = &[
         "mesh.primitive_circle_add",
         &["vertices", "radius", "fill_type"],
     ),
+    (
+        "mesh.primitive_ico_sphere_add",
+        &["subdivisions", "radius"],
+    ),
+    (
+        "mesh.primitive_torus_add",
+        &[
+            "major_segments",
+            "minor_segments",
+            "mode",
+            "major_radius",
+            "minor_radius",
+            "abso_major_rad",
+            "abso_minor_rad",
+            "generate_uvs",
+        ],
+    ),
+    ("mesh.primitive_monkey_add", &["size"]),
     ("object.empty_add", &["type", "radius"]),
     ("object.camera_add", &[]),
     ("object.light_add", &["type", "radius"]),
+    ("object.mode_set", &["mode", "toggle"]),
     ("object.select_all", &["action"]),
     ("object.delete", &["use_global", "confirm"]),
     ("object.shade_smooth", &["keep_sharp_edges"]),
@@ -321,6 +340,258 @@ fn circle(vertices: usize, radius: f32, fill: &str) -> Shape {
     shape
 }
 
+fn ico_sphere(subdivisions: usize, radius: f32) -> Shape {
+    let t = (1.0_f32 + 5.0_f32.sqrt()) * 0.5;
+    let norm = |p: [f32; 3]| -> [f32; 3] {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if len > 0.0 {
+            [p[0] / len, p[1] / len, p[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    };
+    let mut positions: Vec<[f32; 3]> = [
+        [-1., t, 0.],
+        [1., t, 0.],
+        [-1., -t, 0.],
+        [1., -t, 0.],
+        [0., -1., t],
+        [0., 1., t],
+        [0., -1., -t],
+        [0., 1., -t],
+        [t, 0., -1.],
+        [t, 0., 1.],
+        [-t, 0., -1.],
+        [-t, 0., 1.],
+    ]
+    .into_iter()
+    .map(norm)
+    .collect();
+    let mut tris: Vec<[i32; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 1..subdivisions {
+        let mut cache = std::collections::HashMap::<(i32, i32), i32>::new();
+        let mut mid = |a: i32, b: i32, pos: &mut Vec<[f32; 3]>| -> i32 {
+            let key = (a.min(b), a.max(b));
+            if let Some(&idx) = cache.get(&key) {
+                return idx;
+            }
+            let pa = pos[a as usize];
+            let pb = pos[b as usize];
+            let idx = pos.len() as i32;
+            pos.push(norm([
+                (pa[0] + pb[0]) * 0.5,
+                (pa[1] + pb[1]) * 0.5,
+                (pa[2] + pb[2]) * 0.5,
+            ]));
+            cache.insert(key, idx);
+            idx
+        };
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        for [a, b, c] in tris {
+            let ab = mid(a, b, &mut positions);
+            let bc = mid(b, c, &mut positions);
+            let ca = mid(c, a, &mut positions);
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+    for p in &mut positions {
+        p[0] *= radius;
+        p[1] *= radius;
+        p[2] *= radius;
+    }
+    Shape {
+        positions,
+        faces: tris.into_iter().map(|t| t.to_vec()).collect(),
+        edges: Vec::new(),
+    }
+}
+
+fn torus(
+    major_segments: usize,
+    minor_segments: usize,
+    major_radius: f32,
+    minor_radius: f32,
+) -> Shape {
+    let total = major_segments * minor_segments;
+    let mut positions = Vec::with_capacity(total);
+    let mut faces = Vec::with_capacity(total);
+    for i in 0..major_segments {
+        let phi = TAU * i as f32 / major_segments as f32;
+        let (sp, cp) = phi.sin_cos();
+        for j in 0..minor_segments {
+            let theta = TAU * j as f32 / minor_segments as f32;
+            let (st, ct) = theta.sin_cos();
+            let r = major_radius + ct * minor_radius;
+            positions.push([r * cp, r * sp, st * minor_radius]);
+            let i_next = (i + 1) % major_segments;
+            let j_next = (j + 1) % minor_segments;
+            let v0 = (i * minor_segments + j) as i32;
+            let v1 = (i_next * minor_segments + j) as i32;
+            let v2 = (i_next * minor_segments + j_next) as i32;
+            let v3 = (i * minor_segments + j_next) as i32;
+            faces.push(vec![v0, v1, v2, v3]);
+        }
+    }
+    Shape {
+        positions,
+        faces,
+        edges: Vec::new(),
+    }
+}
+
+fn monkey(size: f32) -> Shape {
+    // Closed orientable 2-manifold head mesh: 3x3x3 subdivided cube surface with
+    // sculpted cranium/brow/sockets plus clean quad extrusions for snout and ears.
+    let mut idx_map = std::collections::HashMap::<(usize, usize, usize), i32>::new();
+    let mut positions = Vec::new();
+    for iz in 0..=3 {
+        for iy in 0..=3 {
+            for ix in 0..=3 {
+                if ix == 0 || ix == 3 || iy == 0 || iy == 3 || iz == 0 || iz == 3 {
+                    let x = (ix as f32 / 1.5) - 1.0;
+                    let y = (iy as f32 / 1.5) - 1.0;
+                    let z = (iz as f32 / 1.5) - 1.0;
+                    let len = (x * x + y * y + z * z).sqrt().max(1e-6);
+                    let sx = x / len;
+                    let sy = y / len;
+                    let sz = z / len;
+                    // Blend cube and sphere for a rounded cranium, tapered chin, and brow ridge.
+                    let mut px = 0.45 * x + 0.55 * sx;
+                    let mut py = 0.45 * y + 0.55 * sy;
+                    let pz = 0.45 * z + 0.55 * sz;
+                    if iz == 0 {
+                        px *= 0.72;
+                        py *= 0.80;
+                    }
+                    if iy == 0 && iz == 2 && (ix == 1 || ix == 2) {
+                        py += 0.14; // recessed eye sockets
+                    }
+                    if iy == 0 && iz == 3 && (ix == 1 || ix == 2) {
+                        py -= 0.12; // brow ridge
+                    }
+                    let id = positions.len() as i32;
+                    positions.push([px * 0.72, py * 0.68, pz * 0.75]);
+                    idx_map.insert((ix, iy, iz), id);
+                }
+            }
+        }
+    }
+    let at = |ix: usize, iy: usize, iz: usize| idx_map[&(ix, iy, iz)];
+    let mut faces = Vec::with_capacity(66);
+    let mut snout_face = 0usize;
+    let mut left_ear_face = 0usize;
+    let mut right_ear_face = 0usize;
+    // -Y front face (outward normal -Y)
+    for iz in 0..3 {
+        for ix in 0..3 {
+            if ix == 1 && iz == 0 {
+                snout_face = faces.len();
+            }
+            faces.push(vec![at(ix, 0, iz), at(ix + 1, 0, iz), at(ix + 1, 0, iz + 1), at(ix, 0, iz + 1)]);
+        }
+    }
+    // +Y back face (outward normal +Y)
+    for iz in 0..3 {
+        for ix in 0..3 {
+            faces.push(vec![at(ix + 1, 3, iz), at(ix, 3, iz), at(ix, 3, iz + 1), at(ix + 1, 3, iz + 1)]);
+        }
+    }
+    // -X left face (outward normal -X)
+    for iz in 0..3 {
+        for iy in 0..3 {
+            if iy == 1 && iz == 1 {
+                left_ear_face = faces.len();
+            }
+            faces.push(vec![at(0, iy + 1, iz), at(0, iy, iz), at(0, iy, iz + 1), at(0, iy + 1, iz + 1)]);
+        }
+    }
+    // +X right face (outward normal +X)
+    for iz in 0..3 {
+        for iy in 0..3 {
+            if iy == 1 && iz == 1 {
+                right_ear_face = faces.len();
+            }
+            faces.push(vec![at(3, iy, iz), at(3, iy + 1, iz), at(3, iy + 1, iz + 1), at(3, iy, iz + 1)]);
+        }
+    }
+    // -Z bottom face (outward normal -Z)
+    for iy in 0..3 {
+        for ix in 0..3 {
+            faces.push(vec![at(ix, iy + 1, 0), at(ix + 1, iy + 1, 0), at(ix + 1, iy, 0), at(ix, iy, 0)]);
+        }
+    }
+    // +Z top face (outward normal +Z)
+    for iy in 0..3 {
+        for ix in 0..3 {
+            faces.push(vec![at(ix, iy, 3), at(ix + 1, iy, 3), at(ix + 1, iy + 1, 3), at(ix, iy + 1, 3)]);
+        }
+    }
+    let mut extrude = |fi: usize, offset: [f32; 3], taper: f32| {
+        let q = faces[fi].clone();
+        let mut center = [0.0_f32; 3];
+        for &v in &q {
+            for k in 0..3 {
+                center[k] += positions[v as usize][k] * 0.25;
+            }
+        }
+        let mut nq = Vec::with_capacity(4);
+        for &v in &q {
+            let p = positions[v as usize];
+            let id = positions.len() as i32;
+            positions.push([
+                center[0] + (p[0] - center[0]) * taper + offset[0],
+                center[1] + (p[1] - center[1]) * taper + offset[1],
+                center[2] + (p[2] - center[2]) * taper + offset[2],
+            ]);
+            nq.push(id);
+        }
+        faces[fi] = nq.clone();
+        for k in 0..4 {
+            let k1 = (k + 1) % 4;
+            faces.push(vec![q[k], q[k1], nq[k1], nq[k]]);
+        }
+    };
+    extrude(snout_face, [0.0, -0.34, -0.06], 0.78);
+    extrude(left_ear_face, [-0.28, 0.04, 0.05], 0.82);
+    extrude(right_ear_face, [0.28, 0.04, 0.05], 0.82);
+    let scale = size * 0.5;
+    for p in &mut positions {
+        p[0] *= scale;
+        p[1] *= scale;
+        p[2] *= scale;
+    }
+    Shape {
+        positions,
+        faces,
+        edges: Vec::new(),
+    }
+}
+
 fn vector3(kwargs: &Map<String, Value>, key: &str) -> Rna<Option<Value>> {
     match kwargs.get(key) {
         None => Ok(None),
@@ -411,6 +682,7 @@ fn add_mesh(engine: &mut NativeEngine, name: &str, shape: Shape, placement: &Pla
 /// layer's selection.
 struct Targets {
     selected: Option<Vec<Handle>>,
+    active: Option<Handle>,
 }
 
 impl Targets {
@@ -464,7 +736,7 @@ impl Targets {
         if selected.is_none() {
             selected = active.map(|object| vec![object]);
         }
-        Ok(Self { selected })
+        Ok(Self { selected, active })
     }
 
     fn selected(&self, engine: &NativeEngine) -> Rna<Vec<Handle>> {
@@ -563,6 +835,33 @@ fn execute(
                     choice(kwargs, "fill_type", "NOTHING", FILL)?,
                 ),
             ),
+            "mesh.primitive_ico_sphere_add" => {
+                let subs = count(kwargs, "subdivisions", 2, 1, 10)?;
+                let radius = number(kwargs, "radius", 1., 0., SIZE_MAX)?;
+                ("Icosphere", ico_sphere(subs, radius))
+            }
+            "mesh.primitive_torus_add" => {
+                let major_seg = count(kwargs, "major_segments", 48, 3, 10_000)?;
+                let minor_seg = count(kwargs, "minor_segments", 12, 3, 10_000)?;
+                addressable(major_seg.saturating_mul(minor_seg))?;
+                let mode = choice(kwargs, "mode", "MAJOR_MINOR", &["MAJOR_MINOR", "EXT_INT"])?;
+                let (major_rad, minor_rad) = if mode == "EXT_INT" {
+                    let ext = number(kwargs, "abso_major_rad", 1.25, 0., SIZE_MAX)?;
+                    let int = number(kwargs, "abso_minor_rad", 0.75, 0., SIZE_MAX)?;
+                    let minor = (ext - int) * 0.5;
+                    (int + minor, minor)
+                } else {
+                    (
+                        number(kwargs, "major_radius", 1., 0., SIZE_MAX)?,
+                        number(kwargs, "minor_radius", 0.25, 0., SIZE_MAX)?,
+                    )
+                };
+                ("Torus", torus(major_seg, minor_seg, major_rad, minor_rad))
+            }
+            "mesh.primitive_monkey_add" => {
+                let size = number(kwargs, "size", 2., 0., SIZE_MAX)?;
+                ("Suzanne", monkey(size))
+            }
             other => {
                 return Err(ShimError::unsupported(format!(
                     "bpy.ops.{other} has no native body"
@@ -761,6 +1060,74 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 return Err(thrown(&error));
             }
         };
+        if op == "object.mode_set" {
+            let started = Instant::now();
+            let step = (|| -> Rna<&'static str> {
+                let target = targets
+                    .active
+                    .or_else(|| run.engine.active_object())
+                    .ok_or_else(|| ShimError::invalid("context has no active object"))?;
+                let requested = choice(
+                    &kwargs,
+                    "mode",
+                    "OBJECT",
+                    &[
+                        "OBJECT",
+                        "EDIT",
+                        "POSE",
+                        "SCULPT",
+                        "VERTEX_PAINT",
+                        "WEIGHT_PAINT",
+                        "TEXTURE_PAINT",
+                    ],
+                )?;
+                let toggle = match kwargs.get("toggle") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(ShimError::value("'toggle' expects a boolean")),
+                };
+                let next = if toggle && run.object_mode(target) == requested {
+                    "OBJECT"
+                } else {
+                    requested
+                };
+                let ob_type = run.engine.value(target)?.int("type");
+                let ok = match next {
+                    "OBJECT" => true,
+                    "POSE" => ob_type == 25,
+                    "EDIT" => matches!(ob_type, 1 | 2 | 3 | 4 | 5 | 22 | 25),
+                    "SCULPT" | "VERTEX_PAINT" | "WEIGHT_PAINT" | "TEXTURE_PAINT" => ob_type == 1,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(ShimError::value(format!(
+                        "object cannot enter mode '{next}'"
+                    )));
+                }
+                if ob_type == 25 && run.engine.value(target)?.ptr("id.lib") == 0 {
+                    let _ = run.engine.ensure_object_pose(target)?;
+                }
+                if next == "OBJECT" {
+                    run.modes.remove(&target.old());
+                } else {
+                    run.modes.insert(target.old(), next.to_owned());
+                }
+                Ok("FINISHED")
+            })()
+            .map_err(|mut error| {
+                error.message = format!("{name}: {}", error.message);
+                error
+            });
+            let recorded: Result<(), CommandError> = match &step {
+                Ok(_) => Ok(()),
+                Err(error) => Err(super::rna::shim_command_error(error.clone())),
+            };
+            run.stats.record(&name, &recorded, None, started);
+            return match step {
+                Ok(status) => Ok(HostValue::array([HostValue::from(status)])),
+                Err(error) => Err(thrown(&error)),
+            };
+        }
         let started = Instant::now();
         let mut warnings = Vec::new();
         let result = run

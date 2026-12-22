@@ -244,7 +244,8 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         .map(str::to_string)
         .or_else(|| rna_str(eng, "scene.render.engine"))
         .unwrap_or_default();
-    if effective == "BLENDER_WORKBENCH" {
+    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    if effective == "BLENDER_WORKBENCH" && !daemon_gpu_free {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -258,7 +259,7 @@ fn admit_render(eng: &NativeEngine, engine: Option<&str>) -> Result<(), CommandE
         }
         return super::gpu::acquire();
     }
-    if effective == "CYCLES" || effective == "BLENDER_EEVEE" || effective.is_empty() {
+    if effective == "CYCLES" || effective.is_empty() || (effective == "BLENDER_EEVEE" && !daemon_gpu_free) {
         if !super::gpu::cpu_renders_queue() {
             super::gpu::skip_slot();
         }
@@ -1353,10 +1354,14 @@ fn native_render_one(
     if let Some(cp) = frame_cp {
         let _ = eng.restore(&cp);
     }
-    match (outcome, crop_rect) {
+    let mut outcome = match (outcome, crop_rect) {
         (Ok(out), Some(rect)) => crop_render_output(out, rect),
         (other, _) => other,
+    };
+    if let Ok(out) = &mut outcome {
+        bloom::process(out);
     }
+    outcome
 }
 
 fn crop_render_output(
@@ -2738,7 +2743,8 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // explicit engine/preset requests on the normal device admission path.
     let canonical_req = requested
         .map(|raw| ba_spec::deprecated::canonical_value("render.frame", "engine", raw));
-    let fallback = canonical_req == Some("BLENDER_EEVEE")
+    let daemon_gpu_free = !eng.gpu_enabled() && super::gpu::has_daemon_session();
+    let fallback = (!daemon_gpu_free && canonical_req == Some("BLENDER_EEVEE"))
         || (canonical_req.is_none()
             && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE"));
     let engine = if fallback {

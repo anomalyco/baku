@@ -80,6 +80,7 @@ struct Document {
     path: PathBuf,
     generation: u64,
     lifetimes: Arc<HashMap<Key, u64>>,
+    object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
 }
 
 fn keys<'a>(file: &'a Blend<'_>) -> impl Iterator<Item = Key> + 'a {
@@ -127,20 +128,46 @@ impl Document {
                 return Err(ShimError::invalid("blend changed during open"));
             }
             (file, graph)
+        } else if previous.is_none() && path.as_os_str().is_empty() {
+            type CachedInit = (
+                [u8; 32],
+                Arc<crate::blend_bridge::BlendSidecar>,
+                Arc<Snapshot>,
+            );
+            static INIT_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedInit>>> =
+                std::sync::OnceLock::new();
+            let digest = *blake3::hash(bytes).as_bytes();
+            let cache = INIT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
+            let hit = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(h, _, _)| *h == digest)
+                .map(|(_, f, g)| (Arc::clone(f), Arc::clone(g)));
+            if let Some(pair) = hit {
+                pair
+            } else {
+                let pair = eval::lower(bytes, &path)?;
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 8 {
+                    guard.remove(0);
+                }
+                guard.push((digest, Arc::clone(&pair.0), Arc::clone(&pair.1)));
+                pair
+            }
         } else {
             eval::lower(bytes, &path)?
         };
         let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::from(bytes));
         let fresh = generation();
-        let lifetimes = keys(file.blend())
-            .map(|key| {
-                let lifetime = previous
-                    .and_then(|d| d.lifetimes.get(&key))
-                    .copied()
-                    .unwrap_or(fresh);
-                (key, lifetime)
-            })
-            .collect();
+        let mut lifetimes = HashMap::with_capacity(file.blend().blocks().len());
+        for key in keys(file.blend()) {
+            let lifetime = previous
+                .and_then(|d| d.lifetimes.get(&key))
+                .copied()
+                .unwrap_or(fresh);
+            lifetimes.insert(key, lifetime);
+        }
         let mut doc = Self {
             evaluated: None,
             pending_writes: previous
@@ -153,12 +180,42 @@ impl Document {
             path,
             generation: previous.map_or(fresh, |d| d.generation),
             lifetimes: Arc::new(lifetimes),
+            object_ids: Arc::new(std::sync::OnceLock::new()),
         };
         doc.apply_stacks()?;
+        doc.object_ids = Arc::new(std::sync::OnceLock::new());
         Ok(doc)
     }
     fn frame(&self) -> i32 {
         scene(self.file.blend()).map_or(1, |v| v.int("r.cfra") as i32)
+    }
+    pub(super) fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
+        let map = self.object_ids.get_or_init(|| {
+            let sidecar = self.evaluated();
+            let blend = sidecar.blend();
+            let doc_id: [u8; 16] = blake3::hash(blend.as_bytes()).as_bytes()[..16]
+                .try_into()
+                .unwrap();
+            let sidecar_key = |ns: [u8; 16], domain: &[u8], addr: u64| -> [u8; 16] {
+                let mut h = blake3::Hasher::new();
+                h.update(&ns).update(domain).update(&addr.to_le_bytes());
+                h.finalize().as_bytes()[..16].try_into().unwrap()
+            };
+            let ns = sidecar_key(doc_id, b"import", 0);
+            let mut out = HashMap::new();
+            for ob in blend.ids("OB") {
+                let ob_name = ob.id_name();
+                if out.contains_key(ob_name) {
+                    continue;
+                }
+                let id = sidecar_key(ns, b"OB", ob.old());
+                if self.graph.entity(id).is_some() {
+                    out.insert(ob_name.to_owned(), id);
+                }
+            }
+            out
+        });
+        map.get(name).copied()
     }
     fn bytes(&self) -> &[u8] {
         self.original
@@ -176,6 +233,9 @@ pub struct Checkpoint {
 impl Checkpoint {
     pub fn exact_save(&self) -> &[u8] {
         self.document.bytes()
+    }
+    pub fn document(&self) -> &Blend<'static> {
+        self.document.file.blend()
     }
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -196,10 +256,36 @@ pub struct NativeEngine {
     renderer: Option<LiveRenderer>,
     cancel: RenderCancel,
     delivered: Option<u64>,
+    render_object_set: Option<[u8; 32]>,
     gpu: bool,
     temp: std::sync::OnceLock<tempfile::TempDir>,
 }
 
+fn strip_fluid_trailer(bytes: &[u8]) -> &[u8] {
+    if !bytes.ends_with(b"BAFLUID1") || bytes.len() < 12 {
+        return bytes;
+    }
+    let end = bytes.len() - 12;
+    let Ok(len_bytes) = bytes[end..end + 4].try_into() else {
+        return bytes;
+    };
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > (32 << 20) || len > end {
+        return bytes;
+    }
+    #[derive(serde::Deserialize)]
+    struct Header {
+        blend: usize,
+    }
+    let Ok(header) = serde_json::from_slice::<Header>(&bytes[end - len..end]) else {
+        return bytes;
+    };
+    if header.blend <= end - len {
+        &bytes[..header.blend]
+    } else {
+        bytes
+    }
+}
 impl NativeEngine {
     pub fn new() -> Result<Self> {
         Self::from_bytes(&ResetSpec::default().encode()?)
@@ -214,7 +300,8 @@ impl NativeEngine {
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        Self::load(&std::fs::read(path)?, path.to_owned())
+        let raw = std::fs::read(path)?;
+        Self::load(strip_fluid_trailer(&raw), path.to_owned())
     }
     fn load(bytes: &[u8], path: PathBuf) -> Result<Self> {
         let doc = Document::parse(bytes, path, None)?;
@@ -225,6 +312,7 @@ impl NativeEngine {
             renderer: None,
             cancel: RenderCancel::default(),
             delivered: None,
+            render_object_set: None,
             epochs: epochs::Epochs::default(),
             gpu: false,
             temp: std::sync::OnceLock::new(),
@@ -238,6 +326,11 @@ impl NativeEngine {
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.store.head()
+    }
+    /// The evaluated BSG1 entity id of the authored scene object named `name`,
+    /// distinct from any synthetic instance copies sharing that name.
+    pub fn object_entity_id(&self, name: &str) -> Option<ba_scene_graph::Id> {
+        self.doc.object_entity_id(name)
     }
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
@@ -265,6 +358,7 @@ impl NativeEngine {
             renderer: None,
             cancel: RenderCancel::default(),
             delivered: None,
+            render_object_set: None,
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,
             temp: std::sync::OnceLock::new(),
@@ -454,16 +548,17 @@ impl NativeEngine {
         Ok(count)
     }
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
-        let bytes = std::fs::read(path)?;
+        let raw = std::fs::read(path)?;
+        let bytes = strip_fluid_trailer(&raw);
         // A session without a path takes the one the copy recorded.
         let mut home = self.doc.path.clone();
         if home.as_os_str().is_empty() {
-            let copy = Blend::from_reader(bytes.as_slice(), 2 << 30)?;
+            let copy = Blend::from_reader(bytes, 2 << 30)?;
             if let Some(global) = copy.ids("GLOB").next() {
                 home = PathBuf::from(global.string("filename"));
             }
         }
-        let doc = Document::parse_from(&bytes, home, None, false)?;
+        let doc = Document::parse_from(bytes, home, None, false)?;
         let count = doc.file.blend().ids("OB").count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;

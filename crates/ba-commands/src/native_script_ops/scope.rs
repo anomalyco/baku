@@ -143,12 +143,28 @@ pub(super) struct Run<'a> {
     /// What the engine noted as a write over an F-curve when it was the host that settled a
     /// property on its animated value: not a write to warn the program about.
     pub(super) flushed: HashMap<(Handle, String), Vec<Value>>,
+    /// The document at the last clean baseline (run start or non-copy save/open/reset).
+    pub(super) clean: ba_core::dom::Checkpoint,
+    /// Per-object mode set via `bpy.ops.object.mode_set` during this run (default `"OBJECT"`).
+    pub(super) modes: HashMap<u64, String>,
 }
 
 impl Run<'_> {
     /// Whether the run was cancelled or used its budget: every host call ends it then.
     pub(super) fn cancelled(&self) -> bool {
         self.budget.spent() || self.cancel.as_ref().is_some_and(|check| check())
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.commands
+            .is_dirty(self.engine)
+            .unwrap_or_else(|| self.engine.diff(&self.clean).authored_changed)
+    }
+
+    pub(super) fn object_mode(&self, handle: Handle) -> &str {
+        self.modes
+            .get(&handle.old())
+            .map_or("OBJECT", String::as_str)
     }
 }
 

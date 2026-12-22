@@ -207,6 +207,12 @@ fn tracked_render_with_large_inline_collider() {
         &author,
         "script.run",
         json!({"code":r#"
+        await bpy.ops.mesh.primitive_cube_add();
+        const cam = D.objects.new("Camera", D.cameras.new("Camera"));
+        C.scene.collection.objects.link(cam);
+        cam.location = [4, -4, 3];
+        cam.rotation_euler = [1.1, 0, 0.785];
+        C.scene.camera = cam;
         C.scene.frame_end=3;
         D.objects["Cube"]["baku_fluid_bfluid_dir"]="//take";
     "#}),

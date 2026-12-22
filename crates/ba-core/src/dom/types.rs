@@ -56,6 +56,8 @@ kinds! {
     Image=>("IM","Image"),
     World=>("WO","World"),
     Text=>("TX","Text"),
+    Font=>("VF","VFont"),
+    Volume=>("VO","Volume"),
     IDProperty=>("","IDProperty"),
     Library=>("LI","Library"),
     Node=>("","bNode"),

@@ -333,7 +333,8 @@ pub(super) fn handle_run(session: &mut Session<'_>, params: &Value) -> Result<Va
     }
     // The steps run on what is left of the program's budget, a render's time left out of it as
     // it was for the program.
-    let waited = out["summary"]["gpu_wait_ms"].as_f64().unwrap_or_default();
+    let waited = out["summary"]["gpu_wait_ms"].as_f64().unwrap_or_default()
+        + out["summary"]["render_ms"].as_f64().unwrap_or_default();
     let budget = Arc::new(Budget::resumed(
         budget_ms,
         budget_from,

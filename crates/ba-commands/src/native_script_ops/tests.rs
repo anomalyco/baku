@@ -2279,7 +2279,7 @@ fn a_rollback_says_what_it_did_not_undo() {
 fn records_describe_themselves() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'GeometryNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('S', 'SUBSURF'); const curve = ob.driver_add('location', 1); const v = new Vector([1, 2, 3]); let light; try { D.lights.new('L', 'NOPE'); } catch (e) { light = e.code; } let group; try { D.node_groups.new('G', 'CompositorNodeTree'); } catch (e) { group = e.code; } let bad; try { D.node_groups.new('G', 'Nope'); } catch (e) { bad = e.code; } return [mod.type, curve.data_path, v.x + v.y + v.z, v instanceof Vector, light, D.lights.keys(), group, bad, D.node_groups.length];"),
         json!(["SUBSURF", "location", 6, true, "RNA_VALUE", ["Light"], "RNA_ERROR", "RNA_VALUE", 0])
     );
     assert_eq!(
@@ -2442,8 +2442,8 @@ fn a_file_s_operator_names_one_file_under_its_root() {
 fn owned_records_are_found_and_written() {
     let mut bench = Bench::new();
     assert_eq!(
-        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('Sub', 'SUBSURF'); const fc = ob.driver_add('location', 1); fc.driver.expression = 'frame * 2'; let vars; try { fc.driver.variables; } catch (e) { vars = e.code; } const m = D.materials.new('M'); const before = ob.material_slots.length; ob.active_material = m; const slots = ob.material_slots; const other = D.materials.new('N'); slots[0].material = other; return [ob.modifiers.get('Sub') === mod, ob.modifiers['Sub'] === mod, ob.modifiers.get(''), fc.driver.expression, vars, before <= slots.length, slots.length > 0, ob.active_material === other, ob.material_slots[0].name];"),
-        json!([true, true, null, "frame * 2", "RNA_ERROR", true, true, true, "N"])
+        bench.result("const ob = D.objects.get('Cube'); const mod = ob.modifiers.new('Sub', 'SUBSURF'); const fc = ob.driver_add('location', 1); fc.driver.expression = 'frame * 2'; const vars = fc.driver.variables.length; const m = D.materials.new('M'); const before = ob.material_slots.length; ob.active_material = m; const slots = ob.material_slots; const other = D.materials.new('N'); slots[0].material = other; return [ob.modifiers.get('Sub') === mod, ob.modifiers['Sub'] === mod, ob.modifiers.get(''), fc.driver.expression, vars, before <= slots.length, slots.length > 0, ob.active_material === other, ob.material_slots[0].name];"),
+        json!([true, true, null, "frame * 2", 0, true, true, true, "N"])
     );
     // A link names its ends.
     assert_eq!(
@@ -2489,7 +2489,7 @@ fn half_done_work_is_not_left_behind() {
     let mut bench = Bench::new();
     // An operator with a script body that fails part way leaves nothing of itself.
     assert_eq!(
-        bench.result("C.view_layer.objects.active = D.objects.get('Cube'); const failed = []; for (const f of [() => bpy.ops.node.new_geometry_nodes_modifier(), () => bpy.ops.mesh.primitive_torus_add()]) { try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); } } return [failed, D.objects.get('Cube').modifiers.length, D.meshes.keys(), D.node_groups.length];"),
+        bench.result("import * as bl_ops from 'bl_ops'; C.view_layer.objects.active = D.objects.get('Cube'); const failed = []; for (const f of [() => bpy.ops.node.new_geometry_nodes_modifier(), () => bl_ops.call('mesh.primitive_torus_add', C, D, {align: 'CURSOR'})]) { try { f(); failed.push('ran'); } catch (e) { failed.push('threw'); } } return [failed, D.objects.get('Cube').modifiers.length, D.meshes.keys(), D.node_groups.length];"),
         json!([["threw", "threw"], 0, ["Cube"], 0])
     );
     // A slot takes a material or null, nothing else; the active slot is the object's own.

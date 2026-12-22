@@ -1570,7 +1570,9 @@ impl NativeEngine {
             return json_components(&json);
         }
         match self.get_json(h, path) {
-            Ok(json) => json_components(&json),
+            Ok(json) => json_components(&json).or_else(|error| {
+                simple_property_values(self.document(), value, path).ok_or(error)
+            }),
             Err(error) => {
                 if let Some(values) = simple_property_values(self.document(), value, path) {
                     return Ok(values);
@@ -1708,6 +1710,364 @@ impl NativeEngine {
             Ok(removed)
         })
     }
+
+    /// Create or return the `AnimData` record on an ID datablock (`ob.animation_data_create()`).
+    pub fn animation_data_create(&mut self, h: Handle) -> Result<Handle> {
+        let existing = {
+            let v = self.value(h)?;
+            if v.field("adt").is_none() {
+                return Err(ShimError::unsupported(format!(
+                    "{} has no animation data",
+                    v.ty()
+                )));
+            }
+            v.ptr("adt")
+        };
+        let owner = h.owner();
+        if existing != 0 {
+            return self.handle(Key::data(owner, existing));
+        }
+        self.writable(h)?;
+        let target_key = h.key;
+        let adt_old = self.edit(move |e| {
+            let adt = e.add(owner, "AnimData", 1)?;
+            if has_field(e.file, "AnimData", "act_influence") {
+                e.floats(adt, "act_influence", &[1.0])?;
+            }
+            e.ptr(target_key, "adt", adt.old)?;
+            Ok(adt.old)
+        })?;
+        self.handle(Key::data(owner, adt_old))
+    }
+
+    /// Ensure an F-Curve exists in `action` for `(datablock, data_path, index)`, creating the
+    /// action's layered slot/layer/strip/channelbag (and binding `datablock.animation_data`'s
+    /// slot if bound to `action`) when needed.
+    pub fn action_fcurve_ensure_for_datablock(
+        &mut self,
+        action: Handle,
+        datablock: Handle,
+        path: &str,
+        index: i32,
+    ) -> Result<Handle> {
+        if self.value(action)?.ty() != "bAction" {
+            return Err(ShimError::invalid("expected an Action"));
+        }
+        if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+            return Err(ShimError::value("invalid animation data path"));
+        }
+        let array_index = index.max(0);
+        self.writable(action)?;
+        let mut owner = self.animation_owner(datablock, path)?;
+        let bind_datablock = owner.action_old == action.old();
+        owner.action_old = action.old();
+        if !bind_datablock {
+            owner.adt_old = 0;
+            owner.slot_handle = 0;
+        } else {
+            self.writable(datablock)?;
+        }
+        let action_path = owner.action_path.clone();
+        let action_owner = action.old();
+        let curve_old = self.edit(move |e| {
+            let mut container = if bind_datablock {
+                prepared_container(e, &owner)?
+            } else {
+                let temp = owner;
+                // Do not bind datablock.adt when datablock plays another action: prepare container on action directly.
+                let saved_target = temp.target_key;
+                let saved_adt = e.value(saved_target).map(|v| v.ptr("adt")).unwrap_or(0);
+                let c = prepared_container(e, &temp)?;
+                if saved_adt == 0
+                    && let Ok(now_adt) = e.value(saved_target).map(|v| v.ptr("adt"))
+                    && now_adt != 0
+                {
+                    let _ = e.ptr(saved_target, "adt", 0);
+                    let _ = e.delete(Key::data(temp.namespace_owner, now_adt));
+                }
+                c
+            };
+            if let Some(found) = container
+                .curves
+                .iter()
+                .find(|c| c.path == action_path && c.array_index == array_index)
+            {
+                return Ok(found.addr);
+            }
+            let path_field = fcurve_path_field(e.file)?;
+            let curve = e.add(container.namespace_owner, "FCurve", 1)?;
+            let path_old = write_text_field(
+                e,
+                container.namespace_owner,
+                curve,
+                "FCurve",
+                path_field,
+                &action_path,
+            )?;
+            e.ptr(curve, "bezt", 0)?;
+            e.int(curve, "totvert", 0)?;
+            e.int(curve, "array_index", i64::from(array_index))?;
+            if has_field(e.file, "FCurve", "flag") {
+                e.int(curve, "flag", 7)?;
+            }
+            if has_field(e.file, "FCurve", "auto_smoothing") {
+                e.int(curve, "auto_smoothing", 1)?;
+            }
+            if !container.layered {
+                e.push(container.owner_key, "curves", curve)?;
+            }
+            container.curves.push(CurveSpec {
+                addr: curve.old,
+                path_old,
+                bezt_old: 0,
+                path: action_path,
+                array_index,
+                keys: Vec::new(),
+            });
+            finalize_container(e, &container)?;
+            Ok(curve.old)
+        })?;
+        self.handle(Key::data(action_owner, curve_old))
+    }
+
+    pub fn fcurve_keyframe_count(&self, curve: Handle) -> Result<usize> {
+        let v = self.value(curve)?;
+        if v.ty() != "FCurve" {
+            return Err(ShimError::invalid("expected an FCurve"));
+        }
+        Ok(usize::try_from(v.int("totvert").max(0)).unwrap_or(0))
+    }
+
+    pub fn fcurve_keyframe_points_add(&mut self, curve: Handle, count: usize) -> Result<()> {
+        let v = self.value(curve)?;
+        if v.ty() != "FCurve" {
+            return Err(ShimError::invalid("expected an FCurve"));
+        }
+        self.writable(curve)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let existing = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
+        let total = existing
+            .checked_add(count)
+            .filter(|&n| n <= 1_000_000)
+            .ok_or_else(|| ShimError::range("invalid keyframe count"))?;
+        let old_bezt = v.ptr("bezt");
+        let owner = curve.owner();
+        let curve_key = curve.key;
+        self.edit(move |e| {
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let new_block = e.add(owner, "BezTriple", total)?;
+            let old_bytes = if old_bezt != 0 && existing > 0 {
+                e.bytes(Key::data(owner, old_bezt))
+                    .ok()
+                    .and_then(|b| b.get(..existing * layout.size))
+                    .map(|s| s.to_vec())
+            } else {
+                None
+            };
+            {
+                let dst = e.bytes_mut(new_block)?;
+                let copy_n = if let Some(src) = &old_bytes {
+                    dst[..src.len()].copy_from_slice(src);
+                    existing
+                } else {
+                    0
+                };
+                for i in copy_n..total {
+                    let base = i * layout.size;
+                    let key = KeyData::new(0.0, 0.0);
+                    let coords = [
+                        key.handle_left[0],
+                        key.handle_left[1],
+                        0.0,
+                        key.frame,
+                        key.value,
+                        0.0,
+                        key.handle_right[0],
+                        key.handle_right[1],
+                        0.0,
+                    ];
+                    for (j, val) in coords.into_iter().enumerate() {
+                        put_f32(dst, base + layout.vec.offset + j * 4, val, endian)?;
+                    }
+                    put_optional_uint(dst, base, layout.ipo, u64::from(key.interpolation), endian)?;
+                    put_optional_uint(
+                        dst,
+                        base,
+                        layout.h1,
+                        u64::from(key.handle_left_type),
+                        endian,
+                    )?;
+                    put_optional_uint(
+                        dst,
+                        base,
+                        layout.h2,
+                        u64::from(key.handle_right_type),
+                        endian,
+                    )?;
+                    put_optional_uint(dst, base, layout.f1, u64::from(key.f1), endian)?;
+                    put_optional_uint(dst, base, layout.f2, u64::from(key.f2), endian)?;
+                    put_optional_uint(dst, base, layout.f3, u64::from(key.f3), endian)?;
+                }
+            }
+            e.ptr(curve_key, "bezt", new_block.old)?;
+            e.int(curve_key, "totvert", total as i64)?;
+            if old_bezt != 0 {
+                let _ = e.delete(Key::data(owner, old_bezt));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn fcurve_keyframe_points_get_co(&self, curve: Handle) -> Result<Vec<f32>> {
+        let v = self.value(curve)?;
+        if v.ty() != "FCurve" {
+            return Err(ShimError::invalid("expected an FCurve"));
+        }
+        let total = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let layout = bez_layout(self.document())?;
+        let endian = self.document().header().endian;
+        let bytes = v
+            .data("bezt")
+            .ok_or_else(|| ShimError::missing("FCurve has no BezTriple block"))?;
+        let read_f32 = |off: usize| -> Result<f32> {
+            let chunk = bytes
+                .get(off..off + 4)
+                .ok_or_else(|| ShimError::invalid("truncated BezTriple"))?;
+            let raw: [u8; 4] = chunk.try_into().unwrap();
+            Ok(f32::from_bits(endian.u32(raw)))
+        };
+        let mut out = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            let base = i * layout.size + layout.vec.offset;
+            out.push(read_f32(base + 12)?);
+            out.push(read_f32(base + 16)?);
+        }
+        Ok(out)
+    }
+
+    pub fn fcurve_keyframe_points_set_co(&mut self, curve: Handle, co: &[f32]) -> Result<()> {
+        let v = self.value(curve)?;
+        if v.ty() != "FCurve" {
+            return Err(ShimError::invalid("expected an FCurve"));
+        }
+        self.writable(curve)?;
+        let total = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
+        if co.len() != total * 2 {
+            return Err(ShimError::value(format!(
+                "foreach_set('co'): expected {} floats, got {}",
+                total * 2,
+                co.len()
+            )));
+        }
+        if co.iter().any(|x| !x.is_finite()) {
+            return Err(ShimError::value("non-finite keyframe coordinate"));
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let bezt_old = v.ptr("bezt");
+        if bezt_old == 0 {
+            return Err(ShimError::missing("FCurve has no BezTriple block"));
+        }
+        let owner = curve.owner();
+        let bezt_key = Key::data(owner, bezt_old);
+        let co = co.to_vec();
+        self.edit(move |e| {
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let dst = e.bytes_mut(bezt_key)?;
+            for i in 0..total {
+                let frame = co[i * 2];
+                let val = co[i * 2 + 1];
+                let base = i * layout.size + layout.vec.offset;
+                let coords = [
+                    frame - 1.0 / 3.0,
+                    val,
+                    0.0,
+                    frame,
+                    val,
+                    0.0,
+                    frame + 1.0 / 3.0,
+                    val,
+                    0.0,
+                ];
+                for (j, x) in coords.into_iter().enumerate() {
+                    put_f32(dst, base + j * 4, x, endian)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn fcurve_update(&mut self, curve: Handle) -> Result<()> {
+        let v = self.value(curve)?;
+        if v.ty() != "FCurve" {
+            return Err(ShimError::invalid("expected an FCurve"));
+        }
+        self.writable(curve)?;
+        let total = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
+        if total <= 1 {
+            return Ok(());
+        }
+        let bezt_old = v.ptr("bezt");
+        if bezt_old == 0 {
+            return Ok(());
+        }
+        let owner = curve.owner();
+        let bezt_key = Key::data(owner, bezt_old);
+        self.edit(move |e| {
+            let layout = bez_layout(e.file)?;
+            let endian = e.file.header().endian;
+            let dst = e.bytes_mut(bezt_key)?;
+            let read_f32 = |buf: &[u8], off: usize| -> Result<f32> {
+                let chunk = buf
+                    .get(off..off + 4)
+                    .ok_or_else(|| ShimError::invalid("truncated BezTriple"))?;
+                let raw: [u8; 4] = chunk.try_into().unwrap();
+                Ok(f32::from_bits(endian.u32(raw)))
+            };
+            let mut rows: Vec<(f32, Vec<u8>)> = Vec::with_capacity(total);
+            for i in 0..total {
+                let start = i * layout.size;
+                let row = dst[start..start + layout.size].to_vec();
+                let frame = read_f32(&row, layout.vec.offset + 12)?;
+                rows.push((frame, row));
+            }
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (i, (_, row)) in rows.iter().enumerate() {
+                let start = i * layout.size;
+                dst[start..start + layout.size].copy_from_slice(row);
+            }
+            let mut keys = Vec::with_capacity(total);
+            for i in 0..total {
+                let base = i * layout.size + layout.vec.offset;
+                let hl = [read_f32(dst, base)?, read_f32(dst, base + 4)?];
+                let frame = read_f32(dst, base + 12)?;
+                let value = read_f32(dst, base + 16)?;
+                let hr = [read_f32(dst, base + 24)?, read_f32(dst, base + 28)?];
+                let mut kd = KeyData::new(frame, value);
+                kd.handle_left = hl;
+                kd.handle_right = hr;
+                keys.push(kd);
+            }
+            for i in 0..total {
+                if let Ok((left, right)) = compute_key_handles(&keys, i) {
+                    let base = i * layout.size + layout.vec.offset;
+                    put_f32(dst, base, left[0], endian)?;
+                    put_f32(dst, base + 4, left[1], endian)?;
+                    put_f32(dst, base + 24, right[0], endian)?;
+                    put_f32(dst, base + 28, right[1], endian)?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 fn json_number(value: &serde_json::Value) -> Option<f32> {
@@ -1804,6 +2164,9 @@ fn simple_property_values(file: &Blend<'_>, value: Value<'_>, path: &str) -> Opt
         return None;
     }
     let ty = value.ty();
+    if ty == "Scene" && path == "render.compositor_device" {
+        return read_field_floats(file, value, "r.compositor_device");
+    }
     if ty == "Object" {
         match path {
             "location" => return read_field_floats(file, value, "loc"),

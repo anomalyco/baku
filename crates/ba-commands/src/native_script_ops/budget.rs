@@ -1,6 +1,7 @@
 //! The program's budget: its own work, wall time less what the host excluded (a render, a wait
 //! for a GPU slot). Kept by the host, not the VM, whose clock cannot leave waits out.
 
+use crate::handlers::gpu::AdmissionWait;
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::json;
 use std::cell::RefCell;
@@ -13,12 +14,14 @@ pub(super) fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-/// The time left out of the run's own work: what finished waits took, and the wait in progress.
+/// The time left out of the run's own work outside an [`AdmissionWait`] meter: what finished
+/// waits took, and the wait in progress.
 #[derive(Default)]
 struct Waits {
     done: Duration,
-    /// When the outermost wait in progress started, and how many are nested in it.
-    active: Option<(Instant, u32)>,
+    /// When the outermost wait in progress started, how many are nested in it, and whether
+    /// [`AdmissionWait`] was already active when it entered (so it is not counted twice).
+    active: Option<(Instant, u32, bool)>,
 }
 
 pub(super) struct Budget {
@@ -26,6 +29,7 @@ pub(super) struct Budget {
     pub(super) from: &'static str,
     pub(super) started: Instant,
     waits: Mutex<Waits>,
+    admission: Arc<AdmissionWait>,
     spent: AtomicBool,
 }
 
@@ -44,39 +48,62 @@ impl Budget {
                 done: waited,
                 active: None,
             }),
+            admission: Arc::new(AdmissionWait::default()),
             spent: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn admission(&self) -> Arc<AdmissionWait> {
+        Arc::clone(&self.admission)
     }
 
     fn waits(&self) -> std::sync::MutexGuard<'_, Waits> {
         self.waits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn unmetered(&self) -> Duration {
+        let waits = self.waits();
+        waits.done
+            + match waits.active {
+                Some((since, _, false)) => since.elapsed(),
+                _ => Duration::ZERO,
+            }
+    }
+
+    /// GPU queue and kernel compilation wait excluded so far.
+    pub(super) fn gpu_wait(&self) -> Duration {
+        self.unmetered() + self.admission.slot_wait() + self.admission.kernel_compile()
+    }
+
+    /// Render execution time excluded so far (excluding queue wait and kernel compilation).
+    pub(super) fn render_time(&self) -> Duration {
+        self.admission.render_time()
+    }
+
     /// The time left out so far, a wait still in progress included: the watcher never counts
     /// a render under way as the program's work.
     pub(super) fn waited(&self) -> Duration {
-        let waits = self.waits();
-        waits.done
-            + waits
-                .active
-                .map_or(Duration::ZERO, |(since, _)| since.elapsed())
+        self.unmetered() + self.admission.total()
     }
 
     fn enter_wait(&self) {
+        let covered = self.admission.is_active();
         let mut waits = self.waits();
         match &mut waits.active {
-            Some((_, depth)) => *depth += 1,
-            None => waits.active = Some((Instant::now(), 1)),
+            Some((_, depth, _)) => *depth += 1,
+            None => waits.active = Some((Instant::now(), 1, covered)),
         }
     }
 
     fn leave_wait(&self) {
         let mut waits = self.waits();
-        if let Some((since, depth)) = waits.active {
+        if let Some((since, depth, covered)) = waits.active {
             if depth > 1 {
-                waits.active = Some((since, depth - 1));
+                waits.active = Some((since, depth - 1, covered));
             } else {
-                waits.done += since.elapsed();
+                if !covered {
+                    waits.done += since.elapsed();
+                }
                 waits.active = None;
             }
         }
@@ -96,8 +123,13 @@ impl Budget {
 
     /// True once the run's own work reached the budget, and from then on.
     pub(super) fn spent(&self) -> bool {
-        if !self.spent.load(Ordering::SeqCst) && self.work() >= Duration::from_millis(self.ms) {
-            self.spent.store(true, Ordering::SeqCst);
+        if !self.spent.load(Ordering::SeqCst) {
+            let work = self.work();
+            if work >= Duration::from_millis(self.ms)
+                && round3(work.as_secs_f64() * 1000.0) >= self.ms as f64
+            {
+                self.spent.store(true, Ordering::SeqCst);
+            }
         }
         self.spent.load(Ordering::SeqCst)
     }
@@ -105,7 +137,9 @@ impl Budget {
     /// The TIMEOUT of a run stopped by its budget.
     pub(super) fn timed_out(&self, program: &str, calls: u64, errors: u64) -> CommandError {
         let elapsed = self.started.elapsed();
-        let waited = self.waited().min(elapsed);
+        let gpu_wait = self.gpu_wait().min(elapsed);
+        let render = self.render_time().min(elapsed.saturating_sub(gpu_wait));
+        let waited = (gpu_wait + render).min(elapsed);
         let ms = |d: Duration| round3(d.as_secs_f64() * 1000.0);
         let (budget, from) = (self.ms, self.from);
         let raise = match from {
@@ -128,7 +162,8 @@ impl Budget {
             "timeout_ms": budget,
             "timeout_from": from,
             "elapsed_ms": ms(elapsed),
-            "gpu_wait_ms": ms(waited),
+            "gpu_wait_ms": ms(gpu_wait),
+            "render_ms": ms(render),
             "work_ms": ms(elapsed - waited),
             "summary": {"calls": calls, "errors": errors},
         }))
