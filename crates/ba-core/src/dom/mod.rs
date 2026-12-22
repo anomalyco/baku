@@ -84,6 +84,7 @@ struct Document {
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
+    eval_cache: Arc<crate::blend_bridge::EvalCache>,
 }
 
 fn keys<'a>(file: &'a Blend<'_>) -> impl Iterator<Item = Key> + 'a {
@@ -120,18 +121,33 @@ impl Document {
         previous: Option<&Self>,
         on_disk: bool,
     ) -> Result<Self> {
+        Self::parse_with_identity(
+            bytes,
+            path,
+            previous,
+            on_disk,
+            previous.map(|doc| doc.file.namespace()),
+            previous.map(|doc| doc.file.document_id()),
+        )
+    }
+    fn parse_with_identity(
+        bytes: &[u8],
+        path: PathBuf,
+        previous: Option<&Self>,
+        on_disk: bool,
+        namespace: Option<ba_scene_graph::Id>,
+        document_id: Option<ba_scene_graph::Id>,
+    ) -> Result<Self> {
+        let eval_cache = previous
+            .map(|doc| Arc::clone(&doc.eval_cache))
+            .unwrap_or_default();
         let (file, graph) = if on_disk && !path.as_os_str().is_empty() {
-            let (file, graph) = eval::lower_path(&path)?;
-            let same = if bytes.starts_with(b"BLENDER") {
-                file.blend().as_bytes() == bytes
-            } else {
-                file.blend().as_bytes() == Blend::parse(bytes)?.as_bytes()
-            };
-            if !same {
-                return Err(ShimError::invalid("blend changed during open"));
-            }
-            (file, graph)
-        } else if previous.is_none() && path.as_os_str().is_empty() {
+            eval::lower_in_memory(bytes, &path, namespace, document_id, Some(&eval_cache))?
+        } else if previous.is_none()
+            && namespace.is_none()
+            && document_id.is_none()
+            && path.as_os_str().is_empty()
+        {
             type CachedInit = (
                 [u8; 32],
                 Arc<crate::blend_bridge::BlendSidecar>,
@@ -150,7 +166,8 @@ impl Document {
             if let Some(pair) = hit {
                 pair
             } else {
-                let pair = eval::lower(bytes, &path)?;
+                let pair =
+                    eval::lower_in_memory(bytes, &path, None, None, Some(&eval_cache))?;
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() >= 8 {
                     guard.remove(0);
@@ -159,7 +176,7 @@ impl Document {
                 pair
             }
         } else {
-            eval::lower(bytes, &path)?
+            eval::lower_in_memory(bytes, &path, namespace, document_id, Some(&eval_cache))?
         };
         let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::from(bytes));
         let fresh = generation();
@@ -190,6 +207,7 @@ impl Document {
             ephemeral_packed: previous
                 .map(|d| Arc::clone(&d.ephemeral_packed))
                 .unwrap_or_default(),
+            eval_cache,
         };
         doc.apply_stacks()?;
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
@@ -202,15 +220,12 @@ impl Document {
         let map = self.object_ids.get_or_init(|| {
             let sidecar = self.evaluated();
             let blend = sidecar.blend();
-            let doc_id: [u8; 16] = blake3::hash(blend.as_bytes()).as_bytes()[..16]
-                .try_into()
-                .unwrap();
             let sidecar_key = |ns: [u8; 16], domain: &[u8], addr: u64| -> [u8; 16] {
                 let mut h = blake3::Hasher::new();
                 h.update(&ns).update(domain).update(&addr.to_le_bytes());
                 h.finalize().as_bytes()[..16].try_into().unwrap()
             };
-            let ns = sidecar_key(doc_id, b"import", 0);
+            let ns = sidecar.namespace();
             let mut out = HashMap::new();
             for ob in blend.ids("OB") {
                 let ob_name = ob.id_name();
@@ -264,8 +279,6 @@ pub struct NativeEngine {
     epochs: epochs::Epochs,
     renderer: Option<LiveRenderer>,
     cancel: RenderCancel,
-    delivered: Option<u64>,
-    render_object_set: Option<[u8; 32]>,
     gpu: bool,
     temp: std::sync::OnceLock<tempfile::TempDir>,
 }
@@ -320,8 +333,6 @@ impl NativeEngine {
             store: SceneStore::new(graph),
             renderer: None,
             cancel: RenderCancel::default(),
-            delivered: None,
-            render_object_set: None,
             epochs: epochs::Epochs::default(),
             gpu: false,
             temp: std::sync::OnceLock::new(),
@@ -335,6 +346,9 @@ impl NativeEngine {
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.store.head()
+    }
+    pub fn eval_cache_stats(&self) -> (u64, u64) {
+        (self.doc.eval_cache.hits(), self.doc.eval_cache.misses())
     }
     /// The evaluated BSG1 entity id of the authored scene object named `name`,
     /// distinct from any synthetic instance copies sharing that name.
@@ -356,11 +370,17 @@ impl NativeEngine {
         }
     }
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        if self.renderer.is_none() && self.epochs.readers.iter().all(|r| r.strong_count() == 0) {
+        if self
+            .renderer
+            .as_ref()
+            .is_none_or(LiveRenderer::is_explicit_only)
+            && self.epochs.readers.iter().all(|r| r.strong_count() == 0)
+        {
             self.store = SceneStore::new((*checkpoint.snapshot).clone());
+            if let Some(live) = &self.renderer {
+                live.reattach(&self.store);
+            }
             self.doc = checkpoint.document.clone();
-            self.delivered = None;
-            self.render_object_set = None;
             self.epochs = epochs::Epochs::default();
             return Ok(());
         }
@@ -374,8 +394,6 @@ impl NativeEngine {
             store: SceneStore::new((*self.snapshot()).clone()),
             renderer: None,
             cancel: RenderCancel::default(),
-            delivered: None,
-            render_object_set: None,
             epochs: epochs::Epochs::default(),
             gpu: self.gpu,
             temp: std::sync::OnceLock::new(),
@@ -570,12 +588,19 @@ impl NativeEngine {
         // A session without a path takes the one the copy recorded.
         let mut home = self.doc.path.clone();
         if home.as_os_str().is_empty() {
-            let copy = Blend::from_reader(bytes, 2 << 30)?;
+            let copy = Blend::from_reader(bytes, usize::MAX)?;
             if let Some(global) = copy.ids("GLOB").next() {
                 home = PathBuf::from(global.string("filename"));
             }
         }
-        let doc = Document::parse_from(bytes, home, None, false)?;
+        let doc = Document::parse_with_identity(
+            bytes,
+            home,
+            None,
+            false,
+            Some(self.doc.file.namespace()),
+            Some(self.doc.file.document_id()),
+        )?;
         let count = doc.file.blend().ids("OB").count() as i32;
         let graph = (*doc.graph).clone();
         self.publish(doc, graph)?;

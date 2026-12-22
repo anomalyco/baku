@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,8 +14,10 @@ using Clock = std::chrono::steady_clock;
 struct Request {
   Clock::time_point received;
   uint64_t revision;
+  uint64_t request_id = 0;
   std::string scene, arena;
   int width, height, denoise_start;
+  std::optional<bool> denoise;
   std::vector<int> milestones;
   std::string bake_object, bake_type, exr, png;
   int margin = 0;
@@ -28,7 +31,8 @@ struct Header {
   uint64_t frame_seq, revision;
   uint32_t samples_done, width, height, denoised;
   double elapsed_ms;
-  uint8_t reserved[24];
+  uint64_t request_id;
+  uint8_t reserved[16];
 };
 static_assert(sizeof(Header) == 64);
 

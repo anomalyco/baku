@@ -54,9 +54,6 @@ pub use farm::render_farm_unit;
 /// this is >= 0. `-1` keeps the format configured through RNA, which we use for TARGA_RAW.
 const PNG_COMPRESSION: i32 = 15;
 const TGA_FORMAT: &str = "TARGA_RAW";
-const MAX_CONTACT_PIXELS: u64 = 64_000_000;
-const MAX_CONTACT_FRAMES: usize = 512;
-const MAX_SEQUENCE_FRAMES: usize = 100_000;
 
 // Blender's own RNA ranges, so ba never refuses a value Blender accepts.
 /// RenderSettings.resolution_x / resolution_y.
@@ -481,7 +478,7 @@ fn probe_cycles_device(device: &str, gpu: bool) -> Result<String, ShimError> {
     }
     let supported = match device {
         "METAL" => cfg!(target_os = "macos"),
-        "OPTIX" | "CUDA" => cfg!(not(target_os = "macos")),
+        "OPTIX" | "CUDA" | "HIP" => cfg!(not(target_os = "macos")),
         other => {
             return Err(ShimError::value(format!(
                 "Unknown Cycles compute device '{other}'"
@@ -1197,7 +1194,7 @@ struct AnimResult {
     frames_rendered: i32,
 }
 
-const CYCLES_RENDER_TIMEOUT: Duration = Duration::from_secs(3600);
+const CYCLES_RENDER_TIMEOUT: Duration = Duration::MAX;
 
 fn effective_cycles_backend(eng: &NativeEngine) -> String {
     if cycles_uses_gpu(eng) {
@@ -1253,6 +1250,31 @@ fn native_render_one(
     samples: i32,
     device_override: Option<&str>,
 ) -> Result<RenderOutput, CommandError> {
+    native_render_one_with(
+        eng,
+        engine,
+        frame,
+        width,
+        height,
+        percentage,
+        samples,
+        device_override,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_render_one_with(
+    eng: &mut NativeEngine,
+    engine: Option<&str>,
+    frame: Option<i32>,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    device_override: Option<&str>,
+    restore_frame: bool,
+) -> Result<RenderOutput, CommandError> {
     if super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
@@ -1278,13 +1300,17 @@ fn native_render_one(
         None
     };
     let target_frame = frame.unwrap_or_else(|| eng.frame());
-    let mut frame_cp = if eng.frame() != target_frame {
+    let changed_frame = eng.frame() != target_frame;
+    let mut frame_cp = if changed_frame && restore_frame {
         let cp = eng.checkpoint();
         eng.frame_set(target_frame).map_err(render_err)?;
         Some(cp)
     } else {
         None
     };
+    if changed_frame && !restore_frame {
+        eng.frame_set(target_frame).map_err(render_err)?;
+    }
     if CAMERA_OVERRIDE_DEPTH.get() == 0
         && let Some(shot) = crate::shots::scene_shots(eng, target_frame, target_frame)
             .0
@@ -1334,7 +1360,7 @@ fn native_render_one(
                 .filter(|n| *n > 0)
                 .unwrap_or(64) as u32
         };
-        let spp = spp.clamp(1, 65_536);
+        let spp = spp.clamp(1, 16_777_216);
         let backend = device_override
             .map(str::to_owned)
             .unwrap_or_else(|| effective_cycles_backend(eng));
@@ -1605,7 +1631,21 @@ fn render_frame_raw(
     })
 }
 
+#[allow(dead_code)]
 fn render_sequence_run(
+    eng: &mut NativeEngine,
+    frames: &[i32],
+    step: i32,
+    dims: [i32; 4],
+    stage: &Path,
+    frame_cb: FrameCb,
+    uncached: bool,
+) -> Result<(AnimResult, Vec<f64>), CommandError> {
+    render_sequence_run_with(eng, frames, step, dims, stage, frame_cb, uncached, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sequence_run_with(
     eng: &mut NativeEngine,
     frames: &[i32],
     _step: i32,
@@ -1613,8 +1653,10 @@ fn render_sequence_run(
     stage: &Path,
     frame_cb: FrameCb,
     _uncached: bool,
+    restore_frame: bool,
 ) -> Result<(AnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
+    let initial_frame = eng.frame();
     let color_mode =
         rna_str(eng, "scene.render.image_settings.color_mode").unwrap_or_else(|| "RGBA".into());
     let color_depth =
@@ -1628,12 +1670,24 @@ fn render_sequence_run(
         if super::jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let out =
-            native_render_one(eng, None, Some(frame), width, height, percentage, samples, None)?;
+        let out = native_render_one_with(
+            eng,
+            None,
+            Some(frame),
+            width,
+            height,
+            percentage,
+            samples,
+            None,
+            restore_frame,
+        )?;
         let png = encode_render_output(&out, "PNG", &color_mode, &color_depth, 90)?;
         write_bytes(&frame_png_path(stage, frame), &png)?;
         rendered += 1;
         frame_cb(frame, rendered, total, rendered as f32 / total.max(1) as f32);
+    }
+    if !restore_frame && eng.frame() != initial_frame {
+        let _ = eng.frame_set(initial_frame);
     }
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     Ok((
@@ -1940,7 +1994,7 @@ fn compose_tiles(
         border: gutter,
         label_scale,
         cell: Some((tile_width, tile_height)),
-        max_pixels: MAX_CONTACT_PIXELS,
+        max_pixels: u64::MAX,
         title: title.map(str::to_string),
         label_position,
         alpha,
@@ -2042,7 +2096,7 @@ fn resolve_labels(
     Ok(vec![None; frames.len()])
 }
 
-fn gcd(a: i32, b: i32) -> i32 {
+fn gcd(a: i64, b: i64) -> i64 {
     let (mut a, mut b) = (a.abs(), b.abs());
     while b != 0 {
         let t = a % b;
@@ -2090,37 +2144,43 @@ fn plan_tiles(frames: &[i32]) -> TilePlan {
             rendered: vec![f],
         };
     }
-    let base_step = sorted[1] - sorted[0];
-    let uniform = base_step > 0 && sorted.windows(2).all(|w| w[1] - w[0] == base_step);
-    if uniform {
+    let delta = |a: i32, b: i32| i64::from(b) - i64::from(a);
+    let base_step = delta(sorted[0], sorted[1]);
+    let uniform = base_step > 0 && sorted.windows(2).all(|w| delta(w[0], w[1]) == base_step);
+    if uniform && let Ok(step) = i32::try_from(base_step) {
         return TilePlan {
             mode: TilePlanMode::Anim,
             start: sorted[0],
             end: *sorted.last().unwrap(),
-            step: base_step,
+            step,
             rendered: sorted,
         };
     }
 
-    let mut g = 0;
+    let mut g = 0i64;
     for pair in sorted.windows(2) {
-        g = gcd(g, pair[1] - pair[0]);
+        g = gcd(g, delta(pair[0], pair[1]));
     }
-    let span = *sorted.last().unwrap() - sorted[0];
+    let span = delta(sorted[0], *sorted.last().unwrap());
     if g > 0 {
         let rendered_count = span / g + 1;
-        if rendered_count as usize <= sorted.len() * 4 {
+        if rendered_count <= (sorted.len() as i64) * 4
+            && let Ok(step) = i32::try_from(g)
+        {
             let mut rendered = Vec::with_capacity(rendered_count as usize);
-            let mut f = sorted[0];
-            while f <= *sorted.last().unwrap() {
-                rendered.push(f);
+            let last = i64::from(*sorted.last().unwrap());
+            let mut f = i64::from(sorted[0]);
+            while f <= last {
+                if let Ok(frame) = i32::try_from(f) {
+                    rendered.push(frame);
+                }
                 f += g;
             }
             return TilePlan {
                 mode: TilePlanMode::Anim,
                 start: sorted[0],
                 end: *sorted.last().unwrap(),
-                step: g,
+                step,
                 rendered,
             };
         }
@@ -2177,15 +2237,6 @@ fn resolve_frames(
                 "Pass at least one integer frame number.",
             ));
         }
-        if array.len() > MAX_CONTACT_FRAMES {
-            return Err(invalid(
-                format!(
-                    "At most {} frames are allowed per contact sheet",
-                    MAX_CONTACT_FRAMES
-                ),
-                "Limit the sheet to a key-frame selection or split it into several sheets.",
-            ));
-        }
         let mut frames = Vec::with_capacity(array.len());
         for (i, item) in array.iter().enumerate() {
             let Some(n) = item.as_i64().and_then(|n| i32::try_from(n).ok()) else {
@@ -2200,7 +2251,7 @@ fn resolve_frames(
     }
 
     let count = get_i32(params, "count")?.unwrap_or(1);
-    check_range("count", count, 1, 256)?;
+    check_range("count", count, 1, i32::MAX)?;
     let start = get_i32(params, "frame_start")?.unwrap_or(default_start);
     let end = get_i32(params, "frame_end")?.unwrap_or(default_end);
     if end < start {
@@ -2212,10 +2263,12 @@ fn resolve_frames(
     if count == 1 {
         return Ok(vec![start]);
     }
-    let span = end - start;
+    let span = i64::from(end) - i64::from(start);
     let mut frames = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let frame = start + (i as i64 * span as i64 + (count as i64 - 1) / 2) as i32 / (count - 1);
+        let offset = (i128::from(i) * i128::from(span) + i128::from(count - 1) / 2)
+            / i128::from(count - 1);
+        let frame = i32::try_from(i64::from(start) + offset as i64).unwrap_or(end);
         if frames.last() != Some(&frame) {
             frames.push(frame);
         }
@@ -2277,7 +2330,7 @@ fn render_tiles(
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
     denoise::render(eng, engine, |eng| {
-        render_tiles_cb(
+        render_tiles_cb_with(
             eng,
             engine,
             frames,
@@ -2286,12 +2339,38 @@ fn render_tiles(
             samples,
             simplify_subdiv,
             on_timed_frame,
+            false,
         )
     })
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "farm"), allow(dead_code))]
 fn render_tiles_cb(
+    eng: &mut NativeEngine,
+    engine: Option<&str>,
+    frames: &[i32],
+    width: i32,
+    height: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    frame_cb: FrameCb,
+) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
+    render_tiles_cb_with(
+        eng,
+        engine,
+        frames,
+        width,
+        height,
+        samples,
+        simplify_subdiv,
+        frame_cb,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tiles_cb_with(
     eng: &mut NativeEngine,
     engine: Option<&str>,
     frames: &[i32],
@@ -2300,8 +2379,10 @@ fn render_tiles_cb(
     samples: i32,
     _simplify_subdiv: i32,
     frame_cb: FrameCb,
+    restore_frame: bool,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
     ensure_render_device(eng, engine)?;
+    let initial_frame = eng.frame();
     let total = frames.len() as i32;
     let mut images: Vec<RgbaImage> = Vec::with_capacity(frames.len());
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
@@ -2311,7 +2392,17 @@ fn render_tiles_cb(
         if super::jobs::is_cancelled() {
             return Err(cancelled_render());
         }
-        let out = native_render_one(eng, engine, Some(frame), width, height, 100, samples, None)?;
+        let out = native_render_one_with(
+            eng,
+            engine,
+            Some(frame),
+            width,
+            height,
+            100,
+            samples,
+            None,
+            restore_frame,
+        )?;
         images.push(RgbaImage {
             width: out.width,
             height: out.height,
@@ -2319,6 +2410,9 @@ fn render_tiles_cb(
         });
         let done = images.len() as i32;
         frame_cb(frame, done, total, done as f32 / total.max(1) as f32);
+    }
+    if !restore_frame && eng.frame() != initial_frame {
+        let _ = eng.frame_set(initial_frame);
     }
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     Ok((images, frame_intervals(start, &marks)))
@@ -3228,7 +3322,7 @@ fn handle_contact_sheet_scene(
         ));
     };
     let samples = match get_i32(params, "samples")? {
-        Some(n) => check_range("samples", n, 1, 256)?,
+        Some(n) => check_range("samples", n, 1, SAMPLES_MAX)?,
         None if mode == "scene" => 0,
         None => 4,
     };
@@ -3282,15 +3376,6 @@ fn handle_contact_sheet_scene(
         ),
     };
     let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
-    check_sheet_pixels(
-        cols,
-        rows,
-        (tile_width, tile_height),
-        gutter,
-        title,
-        label_scale,
-        label_position,
-    )?;
     let target_views = params["targets"]
         .as_array()
         .map(|names| {
@@ -3926,7 +4011,7 @@ fn sheet_source(
         .collect();
     cameras.sort();
     let current = rna_i32(eng, "scene.frame_current").unwrap_or(start);
-    if cameras.len() > 1 && cameras.len() <= MAX_CONTACT_FRAMES {
+    if cameras.len() > 1 {
         let mut chosen = with("frames", json!(vec![current; cameras.len()]));
         if params.get("labels").is_none_or(Value::is_null) {
             chosen["labels"] = json!(cameras);
@@ -3987,34 +4072,6 @@ fn sheet_label_position(params: &Value) -> Result<ba_imaging::LabelPosition, Com
             )
         }),
     }
-}
-
-/// Reject sheets above the pixel safety limit before any work is done.
-fn check_sheet_pixels(
-    cols: u32,
-    rows: u32,
-    (tile_width, tile_height): (u32, u32),
-    gutter: u32,
-    title: Option<&str>,
-    label_scale: u32,
-    label_position: ba_imaging::LabelPosition,
-) -> Result<(), CommandError> {
-    let sheet_w = cols * tile_width + (cols + 1) * gutter;
-    let sheet_h = ba_imaging::title_strip_height(title, label_scale)
-        + rows * (ba_imaging::label_band_height(label_position, label_scale) + tile_height)
-        + (rows + 1) * gutter;
-    if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
-        return Err(invalid(
-            format!(
-                "Contact sheet would be {}x{} ({:.1} MP), above the 64 MP safety limit",
-                sheet_w,
-                sheet_h,
-                sheet_w as f64 * sheet_h as f64 / 1_000_000.0
-            ),
-            "Reduce tile_width/tile_height or the number of frames.",
-        ));
-    }
-    Ok(())
 }
 
 /// The sheet's output PNG path (parent directories created).
@@ -4156,11 +4213,8 @@ fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> 
             Ok(images)
         }
         Value::Array(items) => {
-            if items.is_empty() || items.len() > MAX_CONTACT_FRAMES {
-                return Err(invalid(
-                    format!("'images' must list 1 to {MAX_CONTACT_FRAMES} images"),
-                    usage,
-                ));
+            if items.is_empty() {
+                return Err(invalid("'images' must list at least one image", usage));
             }
             let mut images = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
@@ -4282,7 +4336,7 @@ fn select_sheet_images(
             .collect());
     }
     if let Some(count) = get_i32(params, "count")? {
-        let count = check_range("count", count, 1, 256)? as usize;
+        let count = check_range("count", count, 1, i32::MAX)? as usize;
         if count >= images.len() {
             return Ok(images);
         }
@@ -4299,16 +4353,6 @@ fn select_sheet_images(
             }
         }
         return Ok(picked.into_iter().map(|i| images[i].clone()).collect());
-    }
-    if images.len() > MAX_CONTACT_FRAMES {
-        return Err(invalid(
-            format!(
-                "{} images is above the {} tile limit",
-                images.len(),
-                MAX_CONTACT_FRAMES
-            ),
-            "Pass count to sample them evenly, or frames / frame_start..frame_end to pick some.",
-        ));
     }
     Ok(images)
 }
@@ -4465,15 +4509,6 @@ fn contact_sheet_from_images(
         ),
     };
     let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
-    check_sheet_pixels(
-        cols,
-        rows,
-        (tile_width, tile_height),
-        gutter,
-        title,
-        label_scale,
-        label_position,
-    )?;
     let out = sheet_out_path(ctx, params)?;
 
     let alpha = get_bool(params, "alpha")?.unwrap_or(false);
@@ -4523,7 +4558,7 @@ fn contact_sheet_from_images(
         border: gutter,
         label_scale,
         cell: Some((tile_width, tile_height)),
-        max_pixels: MAX_CONTACT_PIXELS,
+        max_pixels: u64::MAX,
         title: title.map(str::to_string),
         label_position,
         alpha,
@@ -4670,18 +4705,6 @@ fn plan_shot_tiles(
         for frame in crate::shots::shot_frames(shot, per_shot) {
             tiles.push(ShotTile { shot: index, frame });
         }
-    }
-    if tiles.len() > MAX_CONTACT_FRAMES {
-        return Err(invalid(
-            format!(
-                "{} shots x per_shot {} is {} tiles, above the {} tile limit",
-                shots.len(),
-                per_shot,
-                tiles.len(),
-                MAX_CONTACT_FRAMES
-            ),
-            "Lower per_shot or limit the range with frame_start/frame_end.",
-        ));
     }
     Ok(Some(ShotTilePlan {
         shots,
@@ -5555,15 +5578,6 @@ fn sequence_frames(eng: &NativeEngine, params: &Value) -> Result<(Vec<i32>, i32)
             "Widen frame_start..frame_end or lower step.",
         ));
     }
-    if count > MAX_SEQUENCE_FRAMES {
-        return Err(invalid(
-            format!(
-                "Sequence selects {} frames, above the {} frame limit",
-                count, MAX_SEQUENCE_FRAMES
-            ),
-            "Split the shot into smaller ranges or increase step.",
-        ));
-    }
     let frames: Vec<i32> = (0..count).map(|i| frame_start + i as i32 * step).collect();
     Ok((frames, step))
 }
@@ -5864,7 +5878,7 @@ fn render_sequence_inner(
                 .chunk(sub_run, step, || {
                     let mut draw = |eng: &mut NativeEngine| {
                         denoise::render(eng, None, |eng| {
-                            let res = render_sequence_run(
+                            let res = render_sequence_run_with(
                                 eng,
                                 sub_run,
                                 step,
@@ -5872,6 +5886,7 @@ fn render_sequence_inner(
                                 stage,
                                 on_timed_frame,
                                 uncached,
+                                false,
                             );
                             if res.is_ok() {
                                 native_ok = true;

@@ -12,7 +12,6 @@ use ba_blend::{Blend, Value};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
 
-const MAX_ITEMS: usize = 100_000;
 /* FileGlobal.fileflags bit G_FILE_AUTOPACK from Blender's BKE_blender.h. */
 const G_FILE_AUTOPACK: i64 = 1 << 1;
 
@@ -553,9 +552,7 @@ fn steps_are_fields(steps: &[Step]) -> Option<String> {
 }
 
 fn pointer_values(v: Value<'_>, field: &str, count_field: &str) -> Vec<u64> {
-    let count = usize::try_from(v.int(count_field).max(0))
-        .unwrap_or(0)
-        .min(MAX_ITEMS);
+    let count = usize::try_from(v.int(count_field).max(0)).unwrap_or(0);
     if count == 0 {
         return Vec::new();
     }
@@ -1379,16 +1376,15 @@ impl NativeEngine {
             return Ok(None);
         }
         let mut items = Vec::new();
-        for index in 0..4096 {
-            let Some(element) = field.at(index) else {
-                break;
-            };
+        let mut index = 0usize;
+        while let Some(element) = field.at(index) {
             if floats {
                 let f = element.float("");
                 items.push(if f.is_finite() { json!(f) } else { json!(0.0) });
             } else {
                 items.push(json!(element.int("")));
             }
+            index += 1;
         }
         if items.is_empty() {
             return Ok(None);
@@ -1424,8 +1420,8 @@ impl NativeEngine {
             Ok(value) => value,
             Err(error) => {
                 if let Some(items) = self.paths_collection_items_opt(handle, &base)? {
-                    let mut names = Vec::with_capacity(items.len().min(1000));
-                    for (index, &item) in items.iter().take(1000).enumerate() {
+                    let mut names = Vec::with_capacity(items.len());
+                    for (index, &item) in items.iter().enumerate() {
                         match self.paths_handle_name_json(item)? {
                             Json::String(name) => names.push(Json::String(name)),
                             _ => names.push(json!(index)),
@@ -1835,7 +1831,7 @@ impl NativeEngine {
         let owner = h.owner();
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for item in value.list(field).take(MAX_ITEMS) {
+        for item in value.list(field) {
             let old = item.old();
             if old == 0 || !seen.insert(old) {
                 continue;
@@ -1900,17 +1896,17 @@ impl NativeEngine {
         let mut stack = vec![root];
         while let Some(collection) = stack.pop() {
             let collection_old = collection.old();
-            if !seen_collections.insert(collection_old) || seen_collections.len() > MAX_ITEMS {
+            if !seen_collections.insert(collection_old) {
                 continue;
             }
-            for link in collection.list("gobject").take(MAX_ITEMS) {
+            for link in collection.list("gobject") {
                 let object = link.ptr("ob");
                 if object != 0 && seen_objects.insert(object) {
                     out.push(self.handle(Key::id(object))?);
                 }
             }
             let mut children = Vec::new();
-            for link in collection.list("children").take(MAX_ITEMS) {
+            for link in collection.list("children") {
                 let child = link.ptr("collection");
                 if child != 0
                     && let Some(child_value) = collection.get(child)
@@ -1929,7 +1925,7 @@ impl NativeEngine {
         let value = self.value(h)?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for link in value.list("gobject").take(MAX_ITEMS) {
+        for link in value.list("gobject") {
             let object = link.ptr("ob");
             if object != 0 && seen.insert(object) {
                 out.push(self.handle(Key::id(object))?);
@@ -1942,7 +1938,7 @@ impl NativeEngine {
         let value = self.value(h)?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for link in value.list("children").take(MAX_ITEMS) {
+        for link in value.list("children") {
             let child = link.ptr("collection");
             if child != 0 && seen.insert(child) {
                 out.push(self.handle(Key::id(child))?);
@@ -1954,7 +1950,7 @@ impl NativeEngine {
     fn paths_object_children(&self, h: Handle) -> Result<Vec<Handle>> {
         let old = h.old();
         let mut out = Vec::new();
-        for value in self.document().ids("OB").take(MAX_ITEMS) {
+        for value in self.document().ids("OB") {
             if value.ptr("parent") == old {
                 out.push(self.handle(Key::id(value.old()))?);
             }

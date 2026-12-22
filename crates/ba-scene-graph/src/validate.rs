@@ -4,7 +4,7 @@ use crate::{
     wire::{self, Codec, Entry},
     *,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Blocks<'a> = BTreeMap<H, (Entry, &'a [u8])>;
 
@@ -100,8 +100,10 @@ impl<'a> Walk<'_, 'a> {
         if e.kind != kind {
             return Err(Error::Reference);
         }
-        self.budget = self.budget.checked_sub(e.byte_len).ok_or(Error::Size)?;
         if self.live.insert(h) {
+            // Charge each distinct slab once; shared references must not
+            // exhaust a work budget on a valid scene.
+            self.budget = self.budget.checked_sub(e.byte_len).ok_or(Error::Size)?;
             match kind {
                 13 if matches!(e.format, 5..=8 | 10) => {
                     // Entry::check guarantees a multiple of four bytes.
@@ -298,16 +300,29 @@ impl<'a> Walk<'_, 'a> {
                 parents.insert(id, e.parent);
             }
         }
+        // 0 = unvisited, 1 = visiting, 2 = done.
+        let mut colors = HashMap::<Id, u8>::new();
         for &id in parents.keys() {
+            if colors.get(&id) == Some(&2) {
+                continue;
+            }
+            let mut chain = Vec::new();
             let mut current = id;
-            for _ in 0..64 {
+            loop {
+                match colors.get(&current).copied().unwrap_or(0) {
+                    2 => break,
+                    1 => return Err(Error::Depth),
+                    _ => {}
+                }
+                colors.insert(current, 1);
+                chain.push(current);
                 current = *parents.get(&current).ok_or(Error::Reference)?;
                 if current == [0; 16] {
                     break;
                 }
             }
-            if current != [0; 16] {
-                return Err(Error::Depth);
+            for node in chain {
+                colors.insert(node, 2);
             }
         }
         Ok(parents)

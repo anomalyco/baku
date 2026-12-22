@@ -411,7 +411,7 @@ function __object_members(p) {
   __method(p, "select_get", function () { return __host.selget(this.__h); });
   __method(p, "visible_get", function () { return !this.hide_viewport; });
   __method(p, "shape_key_add", function (opts, from_mix) {
-    let name = "Key", mix = false;
+    let name = "Key", mix = true;
     if (typeof opts === "string") { name = opts; if (typeof from_mix === "boolean") mix = from_mix; else if (from_mix && typeof from_mix === "object" && from_mix.from_mix !== undefined) mix = !!from_mix.from_mix; }
     else if (opts !== undefined && opts !== null && typeof opts === "object") { if (opts.name !== undefined) name = String(opts.name); if (opts.from_mix !== undefined) mix = !!opts.from_mix; }
     return __wrap(__host.skadd(this.__h, name, mix));

@@ -29,7 +29,7 @@ impl Channel {
 fn channel(map: Value<'_>, index: usize) -> Option<Channel> {
     let cm = map.field("cm")?.at(index)?;
     let n = usize::try_from(cm.int("totpoint")).ok()?;
-    if !(2..=1024).contains(&n) {
+    if n < 2 {
         return None;
     }
     let points: Vec<_> = cm
@@ -50,16 +50,14 @@ fn channel(map: Value<'_>, index: usize) -> Option<Channel> {
 pub(super) fn bake(points: &[(Vec2, i64)], clip: [f32; 2], extend: bool) -> Option<Channel> {
     let n = points.len();
     if n < 2
-        || points
-            .iter()
-            .any(|(p, _)| !p.is_finite() || p.abs().max_element() > 1e6)
+        || points.iter().any(|(p, _)| !p.is_finite())
         || points.windows(2).any(|w| w[0].0.x > w[1].0.x)
     {
         return None;
     }
     let lo = clip[0].min(points[0].0.x);
     let hi = clip[1].max(points[n - 1].0.x);
-    if !(1e-6..=1e7).contains(&(hi - lo)) {
+    if hi <= lo || !(hi - lo).is_finite() {
         return None;
     }
     let mut handles = Vec::with_capacity(n);
@@ -231,7 +229,7 @@ pub(super) fn shader(file: &Blend<'_>, n: &super::BlenderNode) -> Option<super::
         lo = lo.min(points.next()?.float("x"));
         hi = hi.max(points.last()?.float("x"));
     }
-    if !(1e-6..=1e7).contains(&(hi - lo)) {
+    if hi <= lo || !(hi - lo).is_finite() {
         return None;
     }
     let mut bytes = b"BACRV001".to_vec();

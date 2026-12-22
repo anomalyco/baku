@@ -21,12 +21,6 @@ use std::{
     time::SystemTime,
 };
 
-/// A pattern naming more files than this fails closed instead of turning every
-/// render into thousands of stat calls.
-const MAX_PATTERN_FILES: usize = 8192;
-/// A cache directory with more entries than this fails closed.
-const MAX_DIR_ENTRIES: usize = 8192;
-
 #[derive(Debug, Default, Clone)]
 pub struct Inputs {
     /// A warm renderer can reuse already-loaded linked IDs. Size and mtime
@@ -169,7 +163,7 @@ fn load(path: &Path) -> State {
 }
 
 /// A geometry-nodes bake may split metadata and blobs into subfolders.
-/// Fail closed on links, unreadable entries, or an unbounded walk.
+/// Fail closed on links, unreadable entries, or a deeply nested walk.
 fn dir_stamp(path: &Path) -> State {
     fn walk(
         base: &Path,
@@ -182,7 +176,7 @@ fn dir_stamp(path: &Path) -> State {
         }
         for entry in std::fs::read_dir(path).ok()? {
             let entry = entry.ok()?;
-            if out.len() >= MAX_DIR_ENTRIES || entry.file_type().ok()?.is_symlink() {
+            if entry.file_type().ok()?.is_symlink() {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -318,9 +312,6 @@ impl Inputs {
 
 fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<PathBuf>> {
     let text = path.to_string_lossy();
-    if frames > MAX_PATTERN_FILES as i64 {
-        return None;
-    }
     let (hash, digits, first) = if let Some(hash) = text.find('#') {
         (
             hash,
@@ -376,9 +367,6 @@ fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<Pat
             }
             if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
                 paths.insert(directory.join(&name));
-                if paths.len() > MAX_PATTERN_FILES {
-                    return None;
-                }
             }
         }
     }
@@ -388,7 +376,7 @@ fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<Pat
             width = digits
         )));
     }
-    (paths.len() <= MAX_PATTERN_FILES).then(|| paths.into_iter().collect())
+    Some(paths.into_iter().collect())
 }
 
 /// Lexically remove `.` and `..` so one file has one path across scans (a save

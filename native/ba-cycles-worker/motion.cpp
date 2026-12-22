@@ -200,7 +200,7 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
     streams.push_back(input.bytes);
     if (changed)
       while (!input.bytes.empty())
-        require(std::abs(input.f32()) <= 1e10f, "invalid deformation coordinate");
+        input.f32();
   }
   if (!changed)
     return;
@@ -258,7 +258,7 @@ void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &
   require(position != nullptr, "missing mesh positions");
   if (!steps.empty())
     for (float v : positions)
-      require(std::abs(v) <= 1e10f, "invalid deformation coordinate");
+      require(std::isfinite(v), "invalid deformation coordinate");
   position->remove_motion();
   const auto n = uint32_t(steps.size());
   mesh->set_use_motion_blur(n > 1);

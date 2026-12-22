@@ -85,7 +85,17 @@ mod native {
                 xyz
             );
             let graph = reopened.snapshot();
-            assert_eq!(graph.root(), engine.snapshot().root());
+            // Live engines preserve document_id/namespace across edits so incremental
+            // Cycles sync stays warm; a fresh open derives its ID from saved bytes.
+            assert_eq!(
+                ba_core::scene::entities(&graph).count(),
+                ba_core::scene::entities(&engine.snapshot()).count()
+            );
+            assert!(ba_core::scene::entities(&engine.snapshot()).any(|e| [
+                e.transform[3],
+                e.transform[7],
+                e.transform[11]
+            ] == xyz));
             let descriptor = graph.descriptor();
             let mut payload = Vec::new();
             let mut payload_len = 0u64;

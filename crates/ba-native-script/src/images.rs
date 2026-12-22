@@ -13,7 +13,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_IMAGE: usize = 64 << 20;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -99,7 +98,6 @@ fn decode_base64(text: &str) -> Result<Vec<u8>> {
         if pad < 1 {
             out.push((n & 0xff) as u8);
         }
-        ensure!(out.len() <= MAX_IMAGE, "image exceeds 64 MiB");
     }
     Ok(out)
 }
@@ -131,7 +129,6 @@ fn decode_bytes(value: &Value) -> Result<Option<Vec<u8>>> {
             }
         }
         Value::Array(items) => {
-            ensure!(items.len() <= MAX_IMAGE, "image exceeds 64 MiB");
             let mut bytes = Vec::with_capacity(items.len());
             for item in items {
                 let byte = item.as_u64().context("image data must contain bytes")?;
@@ -189,7 +186,6 @@ pub(crate) fn embedded_data(image: &Value) -> Result<Option<Vec<u8>>> {
 }
 
 fn validate_png(bytes: &[u8]) -> Result<()> {
-    ensure!(bytes.len() <= MAX_IMAGE, "image exceeds 64 MiB");
     if !bytes.starts_with(PNG_SIGNATURE) || bytes.len() < 33 {
         return Err(fallback("unsupported image format: expected PNG"));
     }
@@ -228,7 +224,6 @@ fn resolve(root: Option<&Path>, path: &str) -> Result<PathBuf> {
     let file = File::open(&resolved).context("open image file")?;
     let metadata = file.metadata().context("image metadata")?;
     ensure!(metadata.is_file(), "expected a regular image file");
-    ensure!(metadata.len() <= MAX_IMAGE as u64, "image exceeds 64 MiB");
     Ok(resolved)
 }
 
@@ -236,11 +231,9 @@ fn resolve(root: Option<&Path>, path: &str) -> Result<PathBuf> {
 /// later when a material projects this record into BSG1.
 pub(crate) fn load(root: Option<&Path>, path: &str) -> Result<Value> {
     let resolved = resolve(root, path)?;
-    let file = File::open(&resolved).context("open image file")?;
+    let mut file = File::open(&resolved).context("open image file")?;
     let mut bytes = Vec::new();
-    file.take(MAX_IMAGE as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("read image file")?;
+    file.read_to_end(&mut bytes).context("read image file")?;
     validate_png(&bytes)?;
     let name = Path::new(path)
         .file_name()

@@ -531,7 +531,7 @@ fn emit_numeric(graph: &mut MaterialGraph) -> Option<()> {
     Some(())
 }
 
-fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
+pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
     if !scene.provenance.contains("\ncycles-v1 ") {
         world_settings::apply(file, scene)?;
         light_settings::apply(file, scene);

@@ -47,16 +47,16 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
     hair->clear(true);
   hair->curve_shape = shape ? CURVE_THICK : CURVE_RIBBON;
   scene.params.hair_shape = hair->curve_shape;
-  scene.params.hair_subdivisions = 2;
+  if (!scene.params.hair_subdivisions)
+    scene.params.hair_subdivisions = 2;
   hair->resize_curves(strands, keys);
   auto *p = hair->attributes.find(ATTR_STD_POSITION)->data_for_write<packed_float3>();
   auto *rad = hair->attributes.find(ATTR_STD_RADIUS)->data_for_write<float>();
   for (uint32_t i = 0; i < keys; i++) {
     float x = positions.f32(), y = positions.f32(), z = positions.f32();
-    require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f, "hair key outside range");
     p[i] = make_float3(x, y, z);
     rad[i] = radii.f32();
-    require(rad[i] >= 0 && rad[i] <= 1e10f, "invalid radius");
+    require(rad[i] >= 0, "invalid radius");
   }
   uint32_t prev = off.u32();
   require(prev == 0, "first strand must start at zero");
@@ -94,9 +94,7 @@ void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bo
     auto *rad = hair->get_radius_for_write();
     for (uint32_t i = 0; i < keys; ++i) {
       const float x = r.f32(), y = r.f32(), z = r.f32(), radius = r.f32();
-      require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f && radius >= 0 &&
-                  radius <= 1e10f,
-              "invalid particle hair key");
+      require(radius >= 0, "invalid particle hair key");
       p[i] = make_float3(x, y, z);
       rad[i] = radius;
     }
@@ -131,8 +129,6 @@ void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bo
       auto *data = attr->data_for_write<packed_float3>();
       for (uint32_t i = 0; i < curves; ++i) {
         const float x = r.f32(), y = r.f32(), z = r.f32();
-        require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f,
-                "invalid hair generated coordinate");
         data[i] = make_float3(x, y, z);
       }
     }

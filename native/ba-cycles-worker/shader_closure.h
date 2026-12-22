@@ -1,6 +1,8 @@
 #pragma once
 #include "bsg_reader.h"
 
+#include <cmath>
+
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 
@@ -22,7 +24,7 @@ inline bool restore_closure(ccl::ShaderGraph &g, ccl::ShaderNode *marker, Bytes 
   Reader r{bytes.subspan(8)};
   auto scalar = [&]() {
     const float f = r.f32();
-    require(std::abs(f) <= 1e10f, "closure parameter out of bounds");
+    require(std::isfinite(f), "closure parameter out of bounds");
     return f;
   };
   auto color = [&]() {
@@ -183,8 +185,8 @@ inline void restore_curve(ccl::ShaderGraph &g, ccl::ShaderNode *marker, Bytes by
   Reader r{bytes.subspan(8)};
   const auto kind = r.u32(), extend = r.u32();
   const float lo = r.f32(), hi = r.f32();
-  require(kind <= 2 && extend <= 1 && std::abs(lo) <= 1e6f && std::abs(hi) <= 1e6f &&
-              hi - lo >= 1e-6f, "invalid shader curve");
+  require(kind <= 2 && extend <= 1 && std::isfinite(lo) && std::isfinite(hi) && lo < hi,
+          "invalid shader curve");
   auto *out = marker->output(kind == 2 ? "Alpha" : "Color");
   require(out->links.size() == 1 && marker->output(kind == 2 ? "Color" : "Alpha")->links.empty() &&
               !marker->input("Vector")->link, "invalid curve marker");
@@ -193,7 +195,7 @@ inline void restore_curve(ccl::ShaderGraph &g, ccl::ShaderNode *marker, Bytes by
               mix->input("B") == out->links.front(), "invalid curve inputs");
   auto sample = [&]() {
     const float x = r.f32();
-    require(std::abs(x) <= 1e10f, "invalid curve value");
+    require(std::isfinite(x), "invalid curve value");
     return x;
   };
   ShaderNode *node = nullptr;

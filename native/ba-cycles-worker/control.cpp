@@ -45,6 +45,12 @@ bool receive(Request &job)
     return true;
   });
   job.revision = number(msg.at("revision"), UINT64_MAX);
+  job.request_id = msg.contains("request_id") ? number(msg.at("request_id"), UINT64_MAX) :
+                                                job.revision;
+  if (msg.contains("denoise")) {
+    require(msg.at("denoise").is_boolean(), "invalid denoise field");
+    job.denoise = msg.at("denoise").get<bool>();
+  }
   job.width = number(msg.at("width"), INT32_MAX);
   job.height = number(msg.at("height"), INT32_MAX);
   check_frame_shape(job.width, job.height);
@@ -101,6 +107,7 @@ void notify(const Header &h, const std::filesystem::path &path, unsigned meshes,
 {
   Json msg = {{"frame_seq", h.frame_seq},
               {"revision", h.revision},
+              {"request_id", h.request_id},
               {"samples_done", h.samples_done},
               {"width", h.width},
               {"height", h.height},

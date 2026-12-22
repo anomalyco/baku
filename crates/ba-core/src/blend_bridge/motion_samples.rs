@@ -43,7 +43,7 @@ fn temp_id(old: u64) -> Id {
 }
 
 fn finite(value: f32) -> bool {
-    value.is_finite() && value.abs() <= 1e10
+    value.is_finite()
 }
 
 fn determinant(r0: &[f32; 12], r1: &[f32; 12], r2: &[f32; 12]) -> f64 {

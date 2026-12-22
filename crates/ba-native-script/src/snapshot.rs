@@ -13,7 +13,6 @@ use std::{
 };
 
 const MAGIC: &[u8; 5] = b"BANS4";
-const LIMIT: u64 = 2 << 30;
 
 pub(super) enum Head {
     Editable(Box<Document>),
@@ -95,8 +94,6 @@ pub(super) fn open(path: &Path, head: Head, params: &Value) -> Result<Value> {
     let snap = store.head();
     let count = scene::entities(&snap).count();
     let descriptor = snap.descriptor();
-    let len: u64 = snap.slabs().map(|s| s.entry.byte_len).sum();
-    ensure!(len <= LIMIT, "native snapshot exceeds 2 GiB");
     let mut tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing session directory")?)?;
     {
@@ -185,7 +182,6 @@ pub(super) fn execute(
         .len()
         .checked_sub((MAGIC.len() + 16 + size) as u64)
         .context("truncated snapshot")?;
-    ensure!(len <= LIMIT, "oversized snapshot");
     let evaluated = scene::rebuild(&Snapshot::read_payloads(&desc, input, len)?)?;
     let mut report = glb::export(&evaluated, &path, overwrite)?;
     report["revision"] = json!(revision);

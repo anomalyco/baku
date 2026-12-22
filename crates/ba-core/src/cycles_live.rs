@@ -9,14 +9,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use ba_scene_graph::Snapshot;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
         mpsc::{self, Receiver, TryRecvError},
     },
@@ -24,16 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_DIMENSION: u32 = 16_384;
-const MAX_PIXELS: u64 = 16_777_216;
-const MAX_SAMPLES: usize = 64;
-const MAX_SAMPLE_COUNT: u32 = 65_536;
+const MAX_DIMENSION: u32 = 65_536;
+const MAX_SAMPLE_COUNT: u32 = 16_777_216;
 const HEADER_LEN: usize = 64;
-const MAX_CONTROL_LEN: usize = 16_382;
-const MAX_OUTPUT_LINE: usize = 1 << 20;
-const MAX_SLABS: usize = 262_144;
-const MAX_ARENA: u64 = 1 << 30;
-const MAX_STAGED: usize = 3;
+const MAX_OUTPUT_LINE: usize = 64 << 20;
+const MAX_STAGED: usize = 16;
 const MAX_QUEUED_FRAMES: usize = 2;
 const MAX_QUEUED_ERRORS: usize = 8;
 const MAX_RESTARTS: usize = 4;
@@ -52,7 +47,7 @@ pub struct LiveConfig {
     pub binary: PathBuf,
     pub width: u32,
     pub height: u32,
-    /// Strictly increasing sample milestones, at most 64 in 1..=65,536.
+    /// Strictly increasing sample milestones in 1..=16,777,216.
     pub samples: Vec<u32>,
     /// Cycles device passed as `--device`; defaults to `CPU`.
     pub device: String,
@@ -220,37 +215,42 @@ pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     Ok(requested.to_path_buf())
 }
 
-fn prepare_config(mut config: LiveConfig) -> Result<Config> {
-    if config.width == 0
-        || config.height == 0
-        || config.width > MAX_DIMENSION
-        || config.height > MAX_DIMENSION
-    {
-        bail!(
-            "live dimensions must be 1..={MAX_DIMENSION}, got {}x{}",
-            config.width,
-            config.height
-        );
+fn validate_shape(width: u32, height: u32, samples: &[u32]) -> Result<()> {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        bail!("live dimensions must be 1..={MAX_DIMENSION}, got {width}x{height}");
     }
-    if u64::from(config.width) * u64::from(config.height) > MAX_PIXELS {
-        bail!("live frame exceeds {MAX_PIXELS} pixels");
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > i32::MAX as u64 {
+        bail!("live frame {width}x{height} exceeds the Cycles dimension product limit");
     }
-    if config.samples.is_empty() || config.samples.len() > MAX_SAMPLES {
-        bail!("live render needs 1..={MAX_SAMPLES} progressive sample milestones");
+    let frame_bytes = pixels
+        .checked_mul(20)
+        .and_then(|value| value.checked_add(HEADER_LEN as u64))
+        .ok_or_else(|| anyhow!("live frame size overflow"))?;
+    if usize::try_from(frame_bytes).is_err() {
+        bail!("live frame {width}x{height} exceeds addressable memory");
+    }
+    if samples.is_empty() {
+        bail!("live render needs at least one progressive sample milestone");
     }
     let mut previous = 0u32;
-    for &sample in &config.samples {
+    for &sample in samples {
         if sample == 0 || sample > MAX_SAMPLE_COUNT || sample <= previous {
             bail!("live sample milestones must be strictly increasing in 1..={MAX_SAMPLE_COUNT}");
         }
         previous = sample;
     }
-    let device = config.device.trim();
-    config.device = if device.is_empty() {
-        "CPU".to_owned()
-    } else {
-        device.to_owned()
-    };
+    Ok(())
+}
+
+fn normalized_device(device: &str) -> &str {
+    let device = device.trim();
+    if device.is_empty() { "CPU" } else { device }
+}
+
+fn prepare_config(mut config: LiveConfig) -> Result<Config> {
+    validate_shape(config.width, config.height, &config.samples)?;
+    config.device = normalized_device(&config.device).to_owned();
     let binary = discover_binary(&config.binary)?;
     Ok(Config {
         binary,
@@ -262,9 +262,69 @@ fn prepare_config(mut config: LiveConfig) -> Result<Config> {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct WorkerFeatures {
+    profile_v2: bool,
+    request_id: bool,
+}
+
+fn worker_features(binary: &Path) -> WorkerFeatures {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, WorkerFeatures>>> = OnceLock::new();
+    let key = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+    {
+        return found;
+    }
+    let mut features = WorkerFeatures::default();
+    if let Ok(output) = Command::new(&key)
+        .arg("--features")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(line) = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("features="))
+        {
+            for feature in line.split(',').map(str::trim) {
+                match feature {
+                    "profile_v2" => features.profile_v2 = true,
+                    "request_id" => features.request_id = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, features);
+    features
+}
+
+enum SupervisorCmd {
+    Render {
+        request_id: u64,
+        snapshot: Arc<Snapshot>,
+        width: u32,
+        height: u32,
+        samples: Vec<u32>,
+        denoise: bool,
+    },
+    Reattach(SceneStore),
+}
+
 struct SharedState {
-    frames: VecDeque<LiveFrame>,
+    frames: VecDeque<(u64, LiveFrame)>,
     errors: VecDeque<(u64, String)>,
+    commands: VecDeque<SupervisorCmd>,
     closed: Option<String>,
 }
 
@@ -272,6 +332,9 @@ struct Shared {
     state: Mutex<SharedState>,
     ready: Condvar,
     latest_revision: AtomicU64,
+    latest_request_id: AtomicU64,
+    next_request_id: AtomicU64,
+    worker_pid: AtomicU64,
     stopped: AtomicBool,
 }
 
@@ -281,10 +344,14 @@ impl Shared {
             state: Mutex::new(SharedState {
                 frames: VecDeque::new(),
                 errors: VecDeque::new(),
+                commands: VecDeque::new(),
                 closed: None,
             }),
             ready: Condvar::new(),
             latest_revision: AtomicU64::new(revision),
+            latest_request_id: AtomicU64::new(0),
+            next_request_id: AtomicU64::new(1),
+            worker_pid: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         }
     }
@@ -295,23 +362,60 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn push_frame(&self, frame: LiveFrame) {
+    fn allocate_request_id(&self) -> Result<u64> {
+        let request_id = self
+            .next_request_id
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| anyhow!("live request id exhausted"))?;
+        self.latest_request_id
+            .fetch_max(request_id, Ordering::AcqRel);
+        Ok(request_id)
+    }
+
+    fn push_frame(&self, request_id: u64, frame: LiveFrame) {
         let mut state = self.lock();
-        state.frames.retain(|item| item.revision >= frame.revision);
+        state.frames.retain(|(id, _)| *id == request_id);
         if state.frames.len() >= MAX_QUEUED_FRAMES {
             state.frames.pop_front();
         }
-        state.frames.push_back(frame);
+        state.frames.push_back((request_id, frame));
         self.ready.notify_all();
     }
 
-    fn push_error(&self, revision: u64, message: String) {
+    fn push_error(&self, request_id: u64, message: String) {
         let mut state = self.lock();
         if state.errors.len() >= MAX_QUEUED_ERRORS {
             state.errors.pop_front();
         }
-        state.errors.push_back((revision, message));
+        state.errors.push_back((request_id, message));
         self.ready.notify_all();
+    }
+
+    fn push_command(&self, command: SupervisorCmd) {
+        let mut state = self.lock();
+        state.commands.push_back(command);
+        self.ready.notify_all();
+    }
+
+    fn take_commands(&self, out: &mut Vec<SupervisorCmd>) {
+        let mut state = self.lock();
+        out.extend(state.commands.drain(..));
+    }
+
+    fn wait_for_work(&self) {
+        let state = self.lock();
+        if !state.commands.is_empty()
+            || self.stopped.load(Ordering::Acquire)
+            || state.closed.is_some()
+        {
+            return;
+        }
+        let _ = self
+            .ready
+            .wait_timeout(state, TICK)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     fn close(&self, reason: String) {
@@ -563,12 +667,58 @@ fn unit_scale(m: &ba_scene_graph::Affine) -> f32 {
     scale
 }
 
+fn canonical_light_id(name: ba_scene_graph::H, ordinal: usize) -> ba_scene_graph::Id {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ba-cycles-live/light/v1\0");
+    h.update(&name);
+    h.update(&(ordinal as u64).to_le_bytes());
+    let mut lid = [0u8; 16];
+    lid[..8].copy_from_slice(&(ordinal as u64).to_be_bytes());
+    lid[8..].copy_from_slice(&h.finalize().as_bytes()[..8]);
+    if lid == [0u8; 16] {
+        lid[15] = 1;
+    }
+    lid
+}
+
+/// Light keys need canonical ordering only when the store's existing key
+/// order differs from the owning entity name + transform order. The ordinal
+/// encoded into canonical keys yields the same order, so skipping already
+/// sorted scenes preserves warm/cold parity.
+fn lights_are_canonical(snapshot: &Snapshot) -> bool {
+    let root = snapshot.root_record();
+    let mut previous: Option<(ba_scene_graph::H, [u32; 12])> = None;
+    for id in crate::scene::ids(snapshot, root.lights) {
+        let Some(light) = snapshot.light(id) else {
+            return false;
+        };
+        let Some(entity) = snapshot.entity(light.entity) else {
+            return false;
+        };
+        let key = (entity.name, entity.transform.map(f32::to_bits));
+        if previous.as_ref().is_some_and(|previous| *previous > key) {
+            return false;
+        }
+        previous = Some(key);
+    }
+    true
+}
+
 /// The editor retains reusable meshes after their last instance is removed.
-/// The worker accepts only bound shapes, one active camera and light actors.
-/// Project that subset on a private pin; never delete reusable data from MVCC.
+/// The worker accepts only bound shapes, light actors and (unless it reads
+/// profile-v2 snapshots) one active camera. Project that subset on a private
+/// pin; never delete reusable data from MVCC.
+#[cfg(test)]
 fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
+    render_view_with(snapshot, false)
+}
+
+fn render_view_with(
+    snapshot: &Snapshot,
+    strip_profile_v2: bool,
+) -> Result<std::borrow::Cow<'_, Snapshot>> {
     use crate::scene::{entities, ids, rebuild};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     let root = snapshot.root_record();
     let camera = snapshot.render_settings().camera;
     let active = snapshot
@@ -581,10 +731,20 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     if let Some(id) = active {
         actors.insert(snapshot.camera(id).unwrap().entity);
     }
-    let mut used = std::collections::HashMap::new();
-    let mut project = ids(snapshot, root.cameras).count() > 1;
+    let mut used = HashMap::new();
+    let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1;
+    if strip_profile_v2
+        && ids(snapshot, root.assets).any(|id| {
+            snapshot
+                .asset(id)
+                .is_some_and(|data| data.starts_with(b"BACYC001"))
+        })
+    {
+        project = true;
+    }
     for entity in entities(snapshot) {
         project |= entity.parent != [0; 16];
+        project |= entity.override_slots != ba_scene_graph::NULL;
         if entity.geometry == [0; 16] {
             project |= !actors.contains(&entity.id);
         } else if let Some(mesh) = snapshot.mesh(entity.geometry).filter(|m| m.triangles != 0) {
@@ -601,7 +761,7 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
                             uv.as_chunks::<4>()
                                 .0
                                 .iter()
-                                .any(|&v| f32::from_le_bytes(v).abs() > 1e10)
+                                .any(|&v| !f32::from_le_bytes(v).is_finite())
                         });
                     }
                     scale
@@ -612,7 +772,7 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     }
     if !project
         && ids(snapshot, root.geometry).count() == used.len()
-        && ids(snapshot, root.lights).count() <= 1
+        && lights_are_canonical(snapshot)
     {
         return Ok(std::borrow::Cow::Borrowed(snapshot));
     }
@@ -620,6 +780,68 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     scene.cameras.retain(|id, _| Some(*id) == active);
     scene.render.camera = active.unwrap_or_default();
     scene.meshes.retain(|id, _| used.contains_key(id));
+    scene.entities.retain(|id, e| {
+        // BSG1 transforms are already world space.
+        e.parent = [0; 16];
+        actors.contains(id) || used.contains_key(&e.geometry)
+    });
+    {
+        let ba_scene_graph::Scene {
+            entities: scene_entities,
+            meshes,
+            resources,
+            ..
+        } = &mut scene;
+        let mut override_meshes: HashMap<
+            (ba_scene_graph::Id, ba_scene_graph::H),
+            ba_scene_graph::Id,
+        > = HashMap::new();
+        for entity in scene_entities.values_mut() {
+            if entity.override_slots == ba_scene_graph::NULL {
+                continue;
+            }
+            let base_id = entity.geometry;
+            let slots_hash = entity.override_slots;
+            entity.override_slots = ba_scene_graph::NULL;
+            if base_id == [0; 16] {
+                continue;
+            }
+            let new_id = if let Some(&id) = override_meshes.get(&(base_id, slots_hash)) {
+                id
+            } else {
+                let Some(base) = meshes.get(&base_id).cloned() else {
+                    continue;
+                };
+                let Some(bytes) = resources.bytes(slots_hash) else {
+                    continue;
+                };
+                let slots: Vec<ba_scene_graph::Id> = bytes.as_chunks::<16>().0.to_vec();
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"ba-cycles-live/override-mesh/v1\0");
+                hasher.update(&base_id);
+                hasher.update(&slots_hash);
+                let mut salt = 0u32;
+                let id = loop {
+                    let mut h = hasher.clone();
+                    h.update(&salt.to_le_bytes());
+                    let mut id = [0u8; 16];
+                    id.copy_from_slice(&h.finalize().as_bytes()[..16]);
+                    if !meshes.contains_key(&id) && !used.contains_key(&id) {
+                        break id;
+                    }
+                    salt = salt.wrapping_add(1);
+                };
+                let mut copy = base;
+                copy.slots = slots;
+                meshes.insert(id, copy);
+                let scale = used.get(&base_id).copied().unwrap_or(1.0);
+                used.insert(id, scale);
+                override_meshes.insert((base_id, slots_hash), id);
+                id
+            };
+            entity.geometry = new_id;
+        }
+    }
     // Explicit UV output links can feed procedural nodes without an
     // Image Texture. Tangent-space normal maps also request the UV layer.
     // Exclude unused layers from this private projection: some authored
@@ -639,11 +861,6 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
             mesh.uv = Vec::new();
         }
     }
-    scene.entities.retain(|id, e| {
-        // BSG1 transforms are already world space.
-        e.parent = [0; 16];
-        actors.contains(id) || used.contains_key(&e.geometry)
-    });
     for e in scene.entities.values_mut() {
         let Some(&scale) = used.get(&e.geometry) else {
             continue;
@@ -677,28 +894,27 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     if scene.lights.len() > 1 {
         let mut light_list: Vec<_> = scene
             .lights
-            .into_values()
+            .values()
             .filter_map(|light| {
                 let ent = scene.entities.get(&light.entity)?;
                 let tf: [u32; 12] = ent.transform.map(f32::to_bits);
-                Some((ent.name, tf, light))
+                Some((ent.name, tf, light.clone()))
             })
             .collect();
         light_list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut new_lights = std::collections::BTreeMap::new();
         for (ordinal, (name, _, light)) in light_list.into_iter().enumerate() {
-            let mut h = blake3::Hasher::new();
-            h.update(b"ba-cycles-live/light/v1\0");
-            h.update(&name);
-            h.update(&(ordinal as u64).to_le_bytes());
-            let mut lid = [0u8; 16];
-            lid.copy_from_slice(&h.finalize().as_bytes()[..16]);
-            if lid == [0u8; 16] {
-                lid[0] = 1;
-            }
-            new_lights.insert(lid, light);
+            new_lights.insert(canonical_light_id(name, ordinal), light);
         }
-        scene.lights = new_lights;
+        if !new_lights.keys().eq(scene.lights.keys()) {
+            scene.lights = new_lights;
+        }
+    }
+    if strip_profile_v2 {
+        scene
+            .assets
+            .0
+            .retain(|_, data| !data.starts_with(b"BACYC001"));
     }
     let view = crate::store::retag(scene.build()?, snapshot.revision())?;
     Ok(std::borrow::Cow::Owned(view))
@@ -711,17 +927,27 @@ pub(crate) struct StagedInput {
 
 impl StagedInput {
     pub(crate) fn create(snapshot: &Snapshot) -> Result<Self> {
-        let snapshot = render_view(snapshot)?;
+        Self::create_with(snapshot, false)
+    }
+
+    fn create_with(snapshot: &Snapshot, strip_profile_v2: bool) -> Result<Self> {
+        let snapshot = render_view_with(snapshot, strip_profile_v2)?;
         let descriptor = snapshot.descriptor();
-        let max_descriptor = 128 + 64 * MAX_SLABS;
-        if descriptor.len() < 128 || descriptor.len() > max_descriptor {
+        let max_descriptor = ba_scene_graph::wire::HEADER
+            .checked_add(
+                ba_scene_graph::wire::ENTRY
+                    .checked_mul(ba_scene_graph::wire::MAX_ENTRIES)
+                    .ok_or_else(|| anyhow!("snapshot descriptor limit overflow"))?,
+            )
+            .ok_or_else(|| anyhow!("snapshot descriptor limit overflow"))?;
+        if descriptor.len() < ba_scene_graph::wire::HEADER || descriptor.len() > max_descriptor {
             bail!(
                 "snapshot descriptor length {} out of range",
                 descriptor.len()
             );
         }
         let slabs = snapshot.slabs().len();
-        if slabs == 0 || slabs > MAX_SLABS {
+        if slabs == 0 || slabs > ba_scene_graph::wire::MAX_ENTRIES {
             bail!("snapshot slab count {slabs} out of range");
         }
         let mut arena_len = 0u64;
@@ -737,7 +963,7 @@ impl StagedInput {
             };
             arena_len = arena_len
                 .checked_add(rounded)
-                .filter(|&total| total <= MAX_ARENA)
+                .filter(|&total| total <= ba_scene_graph::wire::MAX_BYTES)
                 .ok_or_else(|| anyhow!("snapshot arena exceeds worker limit"))?;
         }
         let dir = tempfile::Builder::new()
@@ -775,7 +1001,17 @@ impl StagedInput {
         })
     }
 
-    fn control_line(&self, config: &Config, revision: u64) -> Result<Vec<u8>> {
+    #[allow(clippy::too_many_arguments)]
+    fn control_line(
+        &self,
+        request_id: Option<u64>,
+        revision: u64,
+        width: u32,
+        height: u32,
+        samples: &[u32],
+        denoise: bool,
+        denoise_start_sample: u32,
+    ) -> Result<Vec<u8>> {
         let bsg = self
             .bsg
             .to_str()
@@ -784,20 +1020,21 @@ impl StagedInput {
             .arena
             .to_str()
             .ok_or_else(|| anyhow!("snapshot arena path is not UTF-8"))?;
-        let message = serde_json::json!({
+        let mut message = serde_json::json!({
             "revision": revision,
             "bsg_path": bsg,
             "arena_path": arena,
-            "width": config.width,
-            "height": config.height,
-            "progressive_samples": config.samples,
-            "denoise_start_sample": 1,
+            "width": width,
+            "height": height,
+            "progressive_samples": samples,
+            "denoise_start_sample": denoise_start_sample,
             "cancel_previous": true,
         });
-        let line = serde_json::to_string(&message).context("encoding worker control request")?;
-        if line.len() > MAX_CONTROL_LEN {
-            bail!("worker control request is {} bytes", line.len());
+        if let Some(request_id) = request_id {
+            message["request_id"] = serde_json::json!(request_id);
+            message["denoise"] = serde_json::json!(denoise);
         }
+        let line = serde_json::to_string(&message).context("encoding worker control request")?;
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
         Ok(bytes)
@@ -807,6 +1044,7 @@ impl StagedInput {
 struct Notification {
     frame_seq: u64,
     revision: u64,
+    request_id: u64,
     samples_done: u32,
     width: u32,
     height: u32,
@@ -865,9 +1103,15 @@ fn parse_worker_line(line: &str) -> Result<WorkerMessage, String> {
         .filter(|path| !path.is_empty() && path.len() <= 65_536 && !path.contains('\0'))
         .ok_or_else(|| "worker notification has invalid shm_path".to_owned())?
         .to_owned();
+    let revision = json_u64(object, "revision")?;
+    let request_id = match object.get("request_id") {
+        None => revision,
+        Some(_) => json_u64(object, "request_id")?,
+    };
     Ok(WorkerMessage::Frame(Notification {
         frame_seq: json_u64(object, "frame_seq")?,
-        revision: json_u64(object, "revision")?,
+        revision,
+        request_id,
         samples_done: json_u32(object, "samples_done")?,
         width: json_u32(object, "width")?,
         height: json_u32(object, "height")?,
@@ -912,7 +1156,10 @@ fn le_f64(bytes: &[u8], offset: usize) -> f64 {
     ])
 }
 
-fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> {
+fn read_frame(
+    notification: &Notification,
+    verify_request_id: Option<u64>,
+) -> Result<Option<LiveFrame>, String> {
     let mut file = match File::open(&notification.shm_path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1005,6 +1252,11 @@ fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> 
     if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
         return Err("shm elapsed_ms is invalid".to_owned());
     }
+    if let Some(expected) = verify_request_id
+        && le_u64(&header, 40) != expected
+    {
+        return Err("shm request_id does not match notification".to_owned());
+    }
     let tolerance = 1e-9 * elapsed_ms.abs().max(1.0);
     if (elapsed_ms - notification.elapsed_ms).abs() > tolerance {
         return Err("shm elapsed_ms does not match notification".to_owned());
@@ -1027,17 +1279,42 @@ fn read_frame(notification: &Notification) -> Result<Option<LiveFrame>, String> 
     }))
 }
 
+struct InFlight {
+    orig_revision: u64,
+    width: u32,
+    height: u32,
+    samples: Vec<u32>,
+    denoise: bool,
+    staged: Arc<StagedInput>,
+}
+
+#[derive(Clone)]
+struct PendingRender {
+    request_id: u64,
+    snapshot: Arc<Snapshot>,
+    width: u32,
+    height: u32,
+    samples: Vec<u32>,
+    denoise: bool,
+}
+
 struct Supervisor {
     store: SceneStore,
     subscription: Subscription,
     config: Config,
+    features: WorkerFeatures,
     shared: Arc<Shared>,
     viewport: Viewport,
     worker: Option<WorkerProc>,
-    staged: BTreeMap<u64, StagedInput>,
-    pending_revision: Option<u64>,
+    staged: BTreeMap<u64, Arc<StagedInput>>,
+    inflight: BTreeMap<u64, InFlight>,
+    last_staged: Option<([u8; 32], u64, bool, Arc<StagedInput>)>,
+    last_explicit: Option<PendingRender>,
+    pending_explicit: VecDeque<PendingRender>,
+    pending_subscription: Option<(u64, u64)>,
+    explicit_only: bool,
     latest_revision: u64,
-    sent_revision: Option<u64>,
+    sent_request: Option<u64>,
     superseding: bool,
     last_frame_seq: u64,
     last_delivered: Option<(u64, u32)>,
@@ -1054,21 +1331,29 @@ impl Supervisor {
         store: SceneStore,
         subscription: Subscription,
         config: Config,
+        features: WorkerFeatures,
         shared: Arc<Shared>,
         viewport: Viewport,
-    ) -> Self {
+        explicit_only: bool,
+    ) -> Result<Self> {
         let latest_revision = subscription.cursor();
-        Self {
+        let mut supervisor = Self {
             store,
             subscription,
             config,
+            features,
             shared,
             viewport,
             worker: None,
             staged: BTreeMap::new(),
-            pending_revision: Some(latest_revision),
+            inflight: BTreeMap::new(),
+            last_staged: None,
+            last_explicit: None,
+            pending_explicit: VecDeque::new(),
+            pending_subscription: None,
+            explicit_only,
             latest_revision,
-            sent_revision: None,
+            sent_request: None,
             superseding: false,
             last_frame_seq: 0,
             last_delivered: None,
@@ -1078,18 +1363,73 @@ impl Supervisor {
             rejected: None,
             next_spawn: None,
             fatal: false,
+        };
+        if !explicit_only {
+            supervisor.queue_subscription(latest_revision)?;
         }
+        Ok(supervisor)
     }
 
     fn start_worker(&mut self) -> Result<()> {
         let worker = WorkerProc::spawn(&self.config)?;
+        let pid = u64::from(worker.child.id());
         self.worker = Some(worker);
-        self.sent_revision = None;
+        self.shared.worker_pid.store(pid, Ordering::Release);
+        self.sent_request = None;
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
-        self.pending_revision = Some(self.latest_revision);
         Ok(())
+    }
+
+    fn queue_subscription(&mut self, revision: u64) -> Result<()> {
+        let request_id = self.shared.allocate_request_id()?;
+        self.pending_subscription = Some((request_id, revision));
+        Ok(())
+    }
+
+    fn reattach_store(&mut self, store: SceneStore) {
+        self.store = store;
+        self.subscription = self.store.subscribe("ba-core.cycles-live");
+        let head = self.store.head().revision();
+        self.latest_revision = head;
+        self.shared
+            .latest_revision
+            .fetch_max(head, Ordering::AcqRel);
+        self.pending_subscription = None;
+        if !self.explicit_only
+            && let Err(error) = self.queue_subscription(head)
+        {
+            self.fatal_close(format!("scheduling live render: {error:#}"));
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        let mut commands = Vec::new();
+        self.shared.take_commands(&mut commands);
+        for command in commands {
+            if self.fatal {
+                break;
+            }
+            match command {
+                SupervisorCmd::Render {
+                    request_id,
+                    snapshot,
+                    width,
+                    height,
+                    samples,
+                    denoise,
+                } => self.pending_explicit.push_back(PendingRender {
+                    request_id,
+                    snapshot,
+                    width,
+                    height,
+                    samples,
+                    denoise,
+                }),
+                SupervisorCmd::Reattach(store) => self.reattach_store(store),
+            }
+        }
     }
 
     fn poll_store(&mut self) {
@@ -1109,17 +1449,21 @@ impl Supervisor {
         }
         if newest > self.latest_revision {
             self.latest_revision = newest;
-            self.pending_revision = Some(newest);
             self.shared
                 .latest_revision
                 .fetch_max(newest, Ordering::AcqRel);
+            if !self.explicit_only
+                && let Err(error) = self.queue_subscription(newest)
+            {
+                self.fatal_close(format!("scheduling live render: {error:#}"));
+            }
         }
     }
 
-    fn release_leases_upto(&mut self, revision: u64) {
+    fn release_staged_upto(&mut self, request_id: u64) {
         let old: Vec<u64> = self
             .staged
-            .range(..=revision)
+            .range(..=request_id)
             .map(|(key, _)| *key)
             .collect();
         for key in old {
@@ -1142,9 +1486,11 @@ impl Supervisor {
         if let Some(worker) = self.worker.take() {
             worker.stop(grace);
         }
+        self.shared.worker_pid.store(0, Ordering::Release);
         self.staged.clear();
+        self.inflight.clear();
         self.cleanup_shm();
-        self.sent_revision = None;
+        self.sent_request = None;
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
@@ -1155,9 +1501,29 @@ impl Supervisor {
             return;
         }
         self.fatal = true;
-        self.shared
-            .push_error(self.latest_revision, message.clone());
+        let request_id = self.shared.latest_request_id.load(Ordering::Acquire);
+        self.shared.push_error(request_id, message.clone());
         self.shared.close(message);
+    }
+
+    fn requeue_after_failure(&mut self) {
+        if self.fatal {
+            return;
+        }
+        if !self.explicit_only {
+            if let Err(error) = self.queue_subscription(self.latest_revision) {
+                self.fatal_close(format!("scheduling live render: {error:#}"));
+            }
+            return;
+        }
+        let Some(last) = self.last_explicit.take() else {
+            return;
+        };
+        let latest = self.shared.latest_request_id.load(Ordering::Acquire);
+        if last.request_id < latest {
+            return;
+        }
+        self.pending_explicit.push_front(last);
     }
 
     fn worker_failed(&mut self, reason: String) {
@@ -1182,14 +1548,15 @@ impl Supervisor {
         }
         let attempt = self.recent_failures.len() as u32;
         self.next_spawn = Some(now + RESTART_DELAY * attempt);
-        self.pending_revision = Some(self.latest_revision);
+        self.requeue_after_failure();
     }
 
     fn report_and_restart(&mut self, message: String) {
-        self.shared.push_error(
-            self.sent_revision.unwrap_or(self.latest_revision),
-            message.clone(),
-        );
+        let failed = self
+            .sent_request
+            .or_else(|| self.inflight.keys().next_back().copied())
+            .unwrap_or_else(|| self.shared.latest_request_id.load(Ordering::Acquire));
+        self.shared.push_error(failed, message.clone());
         self.worker_failed(message);
     }
 
@@ -1226,13 +1593,25 @@ impl Supervisor {
                 // Snapshot errors are deterministic. Do not spin on the same
                 // input or exhaust the process crash budget. An untagged
                 // error with multiple requests in flight may be stale: retry
-                // the newest revision alone to disambiguate it.
+                // the newest request alone to disambiguate it.
                 if !self.superseding {
-                    let failed = self.sent_revision.unwrap_or(self.latest_revision);
+                    let failed = self
+                        .sent_request
+                        .unwrap_or_else(|| self.shared.latest_request_id.load(Ordering::Acquire));
                     self.shared.push_error(failed, message);
                     self.rejected = Some(failed);
+                    if self
+                        .last_explicit
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == failed)
+                    {
+                        self.last_explicit = None;
+                    }
+                    self.stop_and_cleanup(ERROR_GRACE);
+                } else {
+                    self.stop_and_cleanup(ERROR_GRACE);
+                    self.requeue_after_failure();
                 }
-                self.stop_and_cleanup(ERROR_GRACE);
             }
             Ok(WorkerMessage::Frame(notification)) => self.handle_notification(notification),
         }
@@ -1247,35 +1626,46 @@ impl Supervisor {
             return;
         }
         self.last_frame_seq = notification.frame_seq;
-        if notification.width != self.config.width || notification.height != self.config.height {
+        let request_id = notification.request_id;
+        let latest_request = self.shared.latest_request_id.load(Ordering::Acquire);
+        if request_id < latest_request {
+            // Stale frame from a request superseded by a newer one.
+            self.release_staged_upto(request_id);
+            return;
+        }
+        let Some((orig_revision, width, height, sample_ok, last_sample, _denoise)) =
+            self.inflight.get(&request_id).map(|inflight| {
+                (
+                    inflight.orig_revision,
+                    inflight.width,
+                    inflight.height,
+                    inflight.samples.contains(&notification.samples_done),
+                    *inflight.samples.last().unwrap(),
+                    inflight.denoise,
+                )
+            })
+        else {
+            self.report_and_restart(format!("worker frame for unknown request {request_id}"));
+            return;
+        };
+        if notification.width != width || notification.height != height {
             self.report_and_restart(format!(
-                "worker frame dimensions {}x{} do not match configured {}x{}",
-                notification.width, notification.height, self.config.width, self.config.height
+                "worker frame dimensions {}x{} do not match request {}x{}",
+                notification.width, notification.height, width, height
             ));
             return;
         }
-        if !self.config.samples.contains(&notification.samples_done) {
+        if !sample_ok {
             self.report_and_restart(format!(
                 "worker reported unrequested sample milestone {}",
                 notification.samples_done
             ));
             return;
         }
-        let Some(sent_revision) = self.sent_revision else {
-            self.report_and_restart("worker frame arrived before any request".to_owned());
-            return;
-        };
-        if notification.revision > sent_revision {
-            self.report_and_restart(format!(
-                "worker frame revision {} is ahead of request {}",
-                notification.revision, sent_revision
-            ));
-            return;
-        }
         // Stream::prepare fully reads the descriptor and arena before
         // session.start(). The first frame acknowledges both input files.
-        self.release_leases_upto(notification.revision);
-        if notification.revision == sent_revision {
+        self.release_staged_upto(request_id);
+        if self.sent_request == Some(request_id) {
             self.superseding = false;
         }
         let shm_path = PathBuf::from(&notification.shm_path);
@@ -1293,84 +1683,196 @@ impl Supervisor {
         if linux_slot {
             self.track_shm(&shm_path);
         }
-        let latest = self.shared.latest_revision.load(Ordering::Acquire);
-        if notification.revision < latest {
+        let latest = self.shared.latest_request_id.load(Ordering::Acquire);
+        if request_id < latest {
             return;
         }
-        if let Some((revision, samples)) = self.last_delivered {
-            if notification.revision == revision && notification.samples_done <= samples {
+        if let Some((last_request, samples)) = self.last_delivered {
+            if request_id == last_request && notification.samples_done <= samples {
                 return;
             }
-            if notification.revision < revision {
+            if request_id < last_request {
                 return;
             }
         }
-        match read_frame(&notification) {
+        let verify_request_id = self.features.request_id.then_some(request_id);
+        match read_frame(&notification, verify_request_id) {
             Ok(None) => {}
-            Ok(Some(frame)) => {
-                self.last_delivered = Some((frame.revision, frame.samples_done));
+            Ok(Some(mut frame)) => {
+                frame.revision = orig_revision;
+                self.last_delivered = Some((request_id, frame.samples_done));
                 self.consecutive_failures = 0;
                 // Publish a separate encoded snapshot without removing the
                 // raw frame from the local recv_timeout queue. Local-only
                 // renderers keep the viewport inactive and skip PNG work.
-                let converged = self.config.samples.last().copied() == Some(frame.samples_done);
+                let converged = frame.samples_done == last_sample;
+                if converged
+                    && self
+                        .last_explicit
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == request_id)
+                {
+                    self.last_explicit = None;
+                }
                 if converged || self.viewport.is_active() {
                     self.viewport.stage(&frame, converged);
                 }
-                self.shared.push_frame(frame);
+                self.shared.push_frame(request_id, frame);
             }
             Err(message) => self.report_and_restart(message),
         }
     }
 
     fn pump_pending(&mut self) {
-        let Some(revision) = self.pending_revision else {
-            return;
-        };
         if self.worker.is_none() || self.fatal || self.shared.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        if self.sent_revision.is_some_and(|sent| sent >= revision) {
-            if self.pending_revision == Some(revision) {
-                self.pending_revision = None;
-            }
             return;
         }
         if self.staged.len() >= MAX_STAGED {
             return;
         }
-        let snapshot = match self.store.pin(revision) {
-            Some(snapshot) if snapshot.revision() == revision => snapshot,
-            _ => {
-                self.fatal_close(format!("snapshot revision {revision} is unavailable"));
-                return;
+        let pending = if let Some(pending) = self.pending_explicit.pop_front() {
+            pending
+        } else if let Some((request_id, revision)) = self.pending_subscription.take() {
+            let snapshot = match self.store.pin(revision) {
+                Some(snapshot) if snapshot.revision() == revision => snapshot,
+                _ => {
+                    self.fatal_close(format!("snapshot revision {revision} is unavailable"));
+                    return;
+                }
+            };
+            PendingRender {
+                request_id,
+                snapshot,
+                width: self.config.width,
+                height: self.config.height,
+                samples: self.config.samples.clone(),
+                denoise: self.config.denoise,
+            }
+        } else {
+            return;
+        };
+        let orig_revision = pending.snapshot.revision();
+        let worker_revision = if self.features.request_id {
+            orig_revision
+        } else {
+            pending.request_id
+        };
+        let root = pending.snapshot.root();
+        let strip_profile_v2 = !self.features.profile_v2;
+        let cached = if let Some(previous) = self.inflight.get(&pending.request_id) {
+            Some(Arc::clone(&previous.staged))
+        } else {
+            self.last_staged
+                .as_ref()
+                .filter(|(cached_root, cached_revision, cached_strip, _)| {
+                    *cached_root == root
+                        && *cached_revision == worker_revision
+                        && *cached_strip == strip_profile_v2
+                })
+                .map(|(_, _, _, staged)| Arc::clone(staged))
+        };
+        let staged = if let Some(staged) = cached {
+            staged
+        } else {
+            let retagged;
+            let source = if self.features.request_id {
+                pending.snapshot.as_ref()
+            } else {
+                match pending.snapshot.with_revision(pending.request_id) {
+                    Ok(snapshot) => {
+                        retagged = snapshot;
+                        &retagged
+                    }
+                    Err(error) => {
+                        self.fatal_close(format!(
+                            "retagging snapshot revision {orig_revision}: {error:#}"
+                        ));
+                        return;
+                    }
+                }
+            };
+            match StagedInput::create_with(source, strip_profile_v2) {
+                Ok(staged) => Arc::new(staged),
+                Err(error) => {
+                    self.fatal_close(format!(
+                        "staging snapshot revision {orig_revision}: {error:#}"
+                    ));
+                    return;
+                }
             }
         };
-        let staged = match StagedInput::create(&snapshot) {
-            Ok(staged) => staged,
-            Err(error) => {
-                self.fatal_close(format!("staging snapshot revision {revision}: {error:#}"));
-                return;
-            }
+        let request_id_field = self.features.request_id.then_some(pending.request_id);
+        let revision_field = if self.features.request_id {
+            orig_revision
+        } else {
+            pending.request_id
         };
-        let line = match staged.control_line(&self.config, revision) {
+        let denoise_start: u32 = if self.features.request_id {
+            if pending.denoise { 1 } else { 0 }
+        } else if pending.denoise || pending.samples.len() > 1 {
+            1
+        } else {
+            0
+        };
+        let line = match staged.control_line(
+            request_id_field,
+            revision_field,
+            pending.width,
+            pending.height,
+            &pending.samples,
+            pending.denoise,
+            denoise_start,
+        ) {
             Ok(line) => line,
             Err(error) => {
-                self.fatal_close(format!("encoding snapshot revision {revision}: {error:#}"));
+                self.fatal_close(format!(
+                    "encoding snapshot revision {orig_revision}: {error:#}"
+                ));
                 return;
             }
         };
-        let head = self.store.head().revision();
-        if head > revision {
-            self.latest_revision = self.latest_revision.max(head);
-            self.pending_revision = Some(self.latest_revision);
-            self.shared
-                .latest_revision
-                .fetch_max(self.latest_revision, Ordering::AcqRel);
-            // Still dispatch the completed lease under continuous edits.
-            // Keep the newer revision pending for the next supervisor tick.
+        if !self.explicit_only {
+            let head = self.store.head().revision();
+            if head > self.latest_revision {
+                self.latest_revision = head;
+                self.shared
+                    .latest_revision
+                    .fetch_max(head, Ordering::AcqRel);
+                if self.pending_subscription.is_none()
+                    && let Err(error) = self.queue_subscription(head)
+                {
+                    self.fatal_close(format!("scheduling live render: {error:#}"));
+                    return;
+                }
+                // Still dispatch the completed lease under continuous edits.
+                // Keep the newer revision pending for the next supervisor tick.
+            }
         }
-        self.staged.insert(revision, staged);
+        let previous_unfinished = self
+            .sent_request
+            .and_then(|previous| {
+                self.inflight
+                    .get(&previous)
+                    .map(|inflight| (previous, *inflight.samples.last().unwrap()))
+            })
+            .is_some_and(|(previous, last)| self.last_delivered != Some((previous, last)));
+        self.staged.insert(pending.request_id, Arc::clone(&staged));
+        self.inflight.insert(
+            pending.request_id,
+            InFlight {
+                orig_revision,
+                width: pending.width,
+                height: pending.height,
+                samples: pending.samples.clone(),
+                denoise: pending.denoise,
+                staged: Arc::clone(&staged),
+            },
+        );
+        self.inflight.retain(|&id, _| id >= pending.request_id);
+        self.last_staged = Some((root, worker_revision, strip_profile_v2, Arc::clone(&staged)));
+        if self.explicit_only {
+            self.last_explicit = Some(pending.clone());
+        }
         if self
             .worker
             .as_ref()
@@ -1383,31 +1885,28 @@ impl Supervisor {
         } else {
             // Even after the first frame has released the old input files
             // its remaining samples can fail while cancellation is pending.
-            self.superseding = self.sent_revision.is_some_and(|previous| {
-                self.last_delivered != Some((previous, *self.config.samples.last().unwrap()))
-            });
-            self.sent_revision = Some(revision);
-            if self.pending_revision == Some(revision) {
-                self.pending_revision = None;
-            }
+            self.sent_request = Some(pending.request_id);
+            self.superseding = previous_unfinished;
         }
     }
 
     fn run(&mut self) {
         while !self.fatal && !self.shared.stopped.load(Ordering::Acquire) {
+            self.drain_commands();
             self.poll_store();
             self.poll_output();
             if self.fatal || self.shared.stopped.load(Ordering::Acquire) {
                 break;
             }
             if self.worker.is_none() {
-                if self.rejected == Some(self.latest_revision) {
-                    thread::sleep(TICK);
+                let latest_request = self.shared.latest_request_id.load(Ordering::Acquire);
+                if self.rejected == Some(latest_request) {
+                    self.shared.wait_for_work();
                     continue;
                 }
                 if let Some(deadline) = self.next_spawn {
                     if Instant::now() < deadline {
-                        thread::sleep(TICK);
+                        self.shared.wait_for_work();
                         continue;
                     }
                     self.next_spawn = None;
@@ -1424,7 +1923,7 @@ impl Supervisor {
             if self.fatal || self.shared.stopped.load(Ordering::Acquire) {
                 break;
             }
-            thread::sleep(TICK);
+            self.shared.wait_for_work();
         }
         let grace = if self.fatal {
             ERROR_GRACE
@@ -1437,11 +1936,14 @@ impl Supervisor {
 
 /// Live supervisor for one persistent `ba-cycles-worker --serve stdio` child.
 pub struct LiveRenderer {
-    store: SceneStore,
+    store: Mutex<SceneStore>,
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     config: LiveConfig,
     viewport: Viewport,
+    binary: PathBuf,
+    features: WorkerFeatures,
+    explicit_only: bool,
 }
 
 impl LiveRenderer {
@@ -1449,13 +1951,28 @@ impl LiveRenderer {
         Self::start_with_viewport(store, config, Viewport::default())
     }
 
+    pub(crate) fn start_idle(store: &SceneStore, config: LiveConfig) -> Result<Self> {
+        Self::start_inner(store, config, Viewport::default(), true)
+    }
+
     pub(crate) fn start_with_viewport(
         store: &SceneStore,
         config: LiveConfig,
         viewport: Viewport,
     ) -> Result<Self> {
+        Self::start_inner(store, config, viewport, false)
+    }
+
+    fn start_inner(
+        store: &SceneStore,
+        config: LiveConfig,
+        viewport: Viewport,
+        explicit_only: bool,
+    ) -> Result<Self> {
         let requested = config.clone();
         let config = prepare_config(config)?;
+        let features = worker_features(&config.binary);
+        let binary = config.binary.clone();
         let store_for_supervisor = store.clone();
         let store_for_reader = store.clone();
         let subscription = store_for_supervisor.subscribe("ba-core.cycles-live");
@@ -1467,13 +1984,21 @@ impl LiveRenderer {
         let handle = thread::Builder::new()
             .name("ba-cycles-live-supervisor".to_owned())
             .spawn(move || {
-                let mut supervisor = Supervisor::new(
+                let mut supervisor = match Supervisor::new(
                     store_for_supervisor,
                     subscription,
                     config,
+                    features,
                     shared_for_thread,
                     viewport_for_thread,
-                );
+                    explicit_only,
+                ) {
+                    Ok(supervisor) => supervisor,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("{error:#}")));
+                        return;
+                    }
+                };
                 match supervisor.start_worker() {
                     Ok(()) => {
                         if ready_tx.send(Ok(())).is_err() {
@@ -1492,11 +2017,14 @@ impl LiveRenderer {
             .context("spawning live Cycles supervisor thread")?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                store: store_for_reader,
+                store: Mutex::new(store_for_reader),
                 shared,
                 worker: Mutex::new(Some(handle)),
                 config: requested,
                 viewport,
+                binary,
+                features,
+                explicit_only,
             }),
             Ok(Err(message)) => {
                 let _ = handle.join();
@@ -1509,6 +2037,10 @@ impl LiveRenderer {
         }
     }
 
+    pub(crate) fn is_explicit_only(&self) -> bool {
+        self.explicit_only
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared.stopped.load(Ordering::Acquire) || self.shared.lock().closed.is_some()
     }
@@ -1517,10 +2049,71 @@ impl LiveRenderer {
         &self.config
     }
 
+    pub fn worker_pid(&self) -> Option<u32> {
+        let pid = self.shared.worker_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return None;
+        }
+        u32::try_from(pid).ok()
+    }
+
+    pub fn is_compatible(&self, config: &LiveConfig) -> Result<bool> {
+        if self.is_closed() {
+            return Ok(false);
+        }
+        let requested = discover_binary(&config.binary)?;
+        let requested = fs::canonicalize(&requested).unwrap_or(requested);
+        let current = fs::canonicalize(&self.binary).unwrap_or_else(|_| self.binary.clone());
+        if requested != current {
+            return Ok(false);
+        }
+        if !normalized_device(&config.device)
+            .eq_ignore_ascii_case(normalized_device(&self.config.device))
+        {
+            return Ok(false);
+        }
+        Ok(self.features.request_id || config.denoise == self.config.denoise)
+    }
+
     /// Attach a remote viewport consumer. The returned hub is cheap to clone
     /// and shares the renderer's bounded latest slot.
     pub fn viewport(&self) -> Viewport {
         self.viewport.attach()
+    }
+
+    /// Submit one explicit render request to the persistent worker.
+    pub fn submit_render(
+        &self,
+        snapshot: Arc<Snapshot>,
+        width: u32,
+        height: u32,
+        samples: Vec<u32>,
+        denoise: bool,
+    ) -> Result<u64> {
+        if self.is_closed() {
+            bail!("live Cycles renderer stopped");
+        }
+        validate_shape(width, height, &samples)?;
+        let request_id = self.shared.allocate_request_id()?;
+        self.shared.push_command(SupervisorCmd::Render {
+            request_id,
+            snapshot,
+            width,
+            height,
+            samples,
+            denoise,
+        });
+        Ok(request_id)
+    }
+
+    /// Point a subscription-mode renderer at a rotated scene store.
+    pub fn reattach(&self, store: &SceneStore) {
+        *self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store.clone();
+        self.shared
+            .push_command(SupervisorCmd::Reattach(store.clone()));
     }
 
     /// Stop the underlying session even when other readers still hold an Arc.
@@ -1544,25 +2137,31 @@ impl LiveRenderer {
                 .unwrap_or(start)
         });
         loop {
-            let head = self.store.head().revision();
+            let head = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .head()
+                .revision();
             self.shared
                 .latest_revision
                 .fetch_max(head, Ordering::AcqRel);
             let latest = self.shared.latest_revision.load(Ordering::Acquire);
+            let latest_request = self.shared.latest_request_id.load(Ordering::Acquire);
             let mut state = self.shared.lock();
             if self.shared.stopped.load(Ordering::Acquire) {
                 bail!("live Cycles renderer stopped");
             }
-            let latest = latest.max(self.store.head().revision());
-            while let Some(frame) = state.frames.front() {
-                if frame.revision < latest {
+            let latest = latest.max(head);
+            while let Some((request_id, frame)) = state.frames.front() {
+                if *request_id < latest_request || frame.revision < latest {
                     state.frames.pop_front();
                 } else {
                     break;
                 }
             }
-            while let Some((revision, _)) = state.errors.front() {
-                if *revision < latest {
+            while let Some((request_id, _)) = state.errors.front() {
+                if *request_id < latest_request {
                     state.errors.pop_front();
                 } else {
                     break;
@@ -1571,7 +2170,63 @@ impl LiveRenderer {
             if let Some((_, message)) = state.errors.pop_front() {
                 return Err(anyhow!("live Cycles worker: {message}"));
             }
-            if let Some(frame) = state.frames.pop_front() {
+            if let Some((_, frame)) = state.frames.pop_front() {
+                return Ok(frame);
+            }
+            if let Some(reason) = &state.closed {
+                return Err(anyhow!("live Cycles renderer stopped: {reason}"));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(anyhow!("timed out waiting for live frame"));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .shared
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(guard);
+        }
+    }
+
+    pub fn recv_request_timeout(&self, request_id: u64, timeout: Duration) -> Result<LiveFrame> {
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout).unwrap_or_else(|| {
+            start
+                .checked_add(Duration::from_secs(31_536_000))
+                .unwrap_or(start)
+        });
+        loop {
+            let mut state = self.shared.lock();
+            if self.shared.stopped.load(Ordering::Acquire) {
+                bail!("live Cycles renderer stopped");
+            }
+            while let Some((id, _)) = state.frames.front() {
+                if *id < request_id {
+                    state.frames.pop_front();
+                } else {
+                    break;
+                }
+            }
+            while let Some((id, _)) = state.errors.front() {
+                if *id < request_id {
+                    state.errors.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if state
+                .errors
+                .front()
+                .is_some_and(|(id, _)| *id == request_id)
+                && let Some((_, message)) = state.errors.pop_front()
+            {
+                return Err(anyhow!("live Cycles worker: {message}"));
+            }
+            if let Some(index) = state.frames.iter().position(|(id, _)| *id == request_id)
+                && let Some((_, frame)) = state.frames.remove(index)
+            {
                 return Ok(frame);
             }
             if let Some(reason) = &state.closed {
@@ -1640,10 +2295,11 @@ impl StudioRenderer {
         config: LiveConfig,
     ) -> Result<()> {
         self.animated = None;
-        // Cap editor history in this private, single-reader stream.
-        if self.current.as_ref().is_some_and(|(s, r)| {
-            r.is_closed() || r.config() != &config || s.head().revision() >= 32
-        }) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(_, r)| r.is_closed() || r.config() != &config)
+        {
             self.current = None;
         }
         let parsed = ba_blend::Blend::from_reader(std::fs::File::open(blend)?, usize::MAX)?;
@@ -1753,7 +2409,8 @@ mod tests {
 
     fn script(dir: &Path, body: &str) -> Result<PathBuf> {
         let path = dir.join("fake-worker.py");
-        fs::write(&path, format!("#!/usr/bin/env python3\n{body}"))?;
+        let probe = "import sys\nif \"--features\" in sys.argv:\n    print(\"features=\", flush=True)\n    sys.exit(0)\n";
+        fs::write(&path, format!("#!/usr/bin/env python3\n{probe}{body}"))?;
         let mut permissions = fs::metadata(&path)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions)?;
@@ -1804,9 +2461,13 @@ def emit(rev, w, h, spp, seq, den):
             LiveRenderer::start(&store, LiveConfig::new(empty.clone(), 0, 8, vec![1])).is_err()
         );
         assert!(
+            LiveRenderer::start(&store, LiveConfig::new(empty.clone(), 65_537, 8, vec![1]))
+                .is_err()
+        );
+        assert!(
             LiveRenderer::start(
                 &store,
-                LiveConfig::new(empty.clone(), 16_384, 16_384, vec![1])
+                LiveConfig::new(empty.clone(), 65_536, 65_536, vec![1])
             )
             .is_err()
         );
@@ -1846,13 +2507,13 @@ def emit(rev, w, h, spp, seq, den):
         assert_eq!(first.rgba8.len(), 8 * 6 * 4);
         assert_eq!(first.linear.len(), 8 * 6);
         assert_eq!(&first.rgba8[..4], &[48, 10, 20, 255]);
-        assert_eq!(first.linear[0], [0.001, 0.25, 0.5, 1.0]);
+        assert_eq!(first.linear[0], [1.001, 0.25, 0.5, 1.0]);
         let second = renderer.recv_timeout(Duration::from_secs(10))?;
         assert_eq!(second.revision, 0);
         assert_eq!(second.samples_done, 3);
         assert_eq!(second.elapsed_ms, 4.5);
         assert_eq!(&second.rgba8[..4], &[85, 10, 20, 255]);
-        assert_eq!(second.linear[0], [0.003, 0.25, 0.5, 1.0]);
+        assert_eq!(second.linear[0], [1.003, 0.25, 0.5, 1.0]);
         assert!(renderer.recv_timeout(Duration::from_millis(100)).is_err());
         Ok(())
     }
@@ -2074,8 +2735,8 @@ with open(path, "xb+") as slot:
         let body = format!(
             r#"{EMIT}
 req = json.loads(sys.stdin.readline())
-if req["revision"] == 0:
-    emit(0, 4, 4, 1, 1, False)
+if req["revision"] == 1:
+    emit(req["revision"], 4, 4, 1, 1, False)
     sys.stdin.readline()
     print(json.dumps({{"error":"old render failed during cancellation"}}),flush=True)
     sys.stdin.read()
@@ -2196,11 +2857,18 @@ mod projection_tests {
     }
 
     #[test]
-    fn unused_uv_outside_worker_range_forces_projection_at_unit_scale() -> Result<()> {
-        verify_projection(false)
+    fn unused_finite_uv_keeps_the_shared_snapshot() -> Result<()> {
+        let pin = projection_scene(false).build()?;
+        let staged = render_view(&pin)?;
+        assert!(matches!(staged, std::borrow::Cow::Borrowed(_)));
+        for original in crate::scene::entities(&pin) {
+            let actor = staged.entity(original.id).unwrap();
+            assert!(staged.mesh_view(actor.geometry).unwrap().uv.is_some());
+        }
+        Ok(())
     }
 
-    fn verify_projection(miniature: bool) -> Result<()> {
+    fn projection_scene(miniature: bool) -> Scene {
         let mut scene = Scene::default();
         scene
             .materials
@@ -2237,7 +2905,11 @@ mod projection_tests {
                 },
             );
         }
-        let pin = scene.build()?;
+        scene
+    }
+
+    fn verify_projection(miniature: bool) -> Result<()> {
+        let pin = projection_scene(miniature).build()?;
         let staged = render_view(&pin)?;
         for original in crate::scene::entities(&pin) {
             let actor = staged.entity(original.id).unwrap();

@@ -136,7 +136,7 @@ pub(in crate::blend_bridge) fn light_cycles(
         portal: cycles("is_portal") == Some(1.),
         caustics: cycles("is_caustics_light") == Some(1.),
         max_bounces: cycles("max_bounces")
-            .filter(|v| (0.0..=1024.).contains(v))
+            .filter(|v| v.is_finite() && (0.0..i32::MAX as f32).contains(v))
             .unwrap_or(1024.) as u32,
     }
 }
@@ -169,12 +169,12 @@ pub(in crate::blend_bridge) fn adaptive_profile(
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .unwrap_or(0.01),
         adaptive_min_samples: cycles("adaptive_min_samples")
-            .filter(|v| v.is_finite() && (0.0..=4096.0).contains(v))
+            .filter(|v| v.is_finite() && (0.0..=i32::MAX as f32).contains(v))
             .unwrap_or(0.0) as i32,
         dither_intensity: dither
             .filter(|v| v.is_finite())
             .unwrap_or(1.0)
-            .clamp(0.0, 2.0),
+            .max(0.0),
     }
 }
 
@@ -211,11 +211,12 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let mut data = b"BALIT001".to_vec();
     let settings = u32::from(reflective) | (u32::from(refractive) << 1) | (u32::from(biased) << 2);
     let steps = number(group, "volume_max_steps")
-        .unwrap_or(1024.)
-        .clamp(2., 65536.) as u32;
+        .filter(|v| (2.0..i32::MAX as f32).contains(v))
+        .unwrap_or(1024.) as u32;
     let rate = number(group, "volume_step_rate")
+        .filter(|v| *v > 0.0)
         .unwrap_or(1.)
-        .clamp(0.01, 100.);
+        .max(f32::MIN_POSITIVE);
     data.extend(settings.to_le_bytes());
     data.extend(steps.to_le_bytes());
     data.extend(rate.to_le_bytes());
@@ -227,8 +228,8 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         1.
     } else {
         number(group, "filter_width")
+            .filter(|v| *v >= 0.0)
             .unwrap_or(1.5)
-            .clamp(0.01, 10.)
     };
     let threshold = number(group, "light_sampling_threshold")
         .unwrap_or(0.01)

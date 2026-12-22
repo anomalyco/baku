@@ -1,6 +1,5 @@
 #include "bsg_reader.h"
 #include "registry.h"
-#include "compact.h"
 #include "sky.h"
 #include "shader_closure.h"
 
@@ -10,9 +9,13 @@
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 
+#include <OpenColorIO/OpenColorIO.h>
+
 #include <algorithm>
 #include <bit>
 #include <set>
+
+namespace OCIO = OCIO_NAMESPACE;
 
 namespace ba
 {
@@ -79,15 +82,16 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
       if (label != "auto")
         label = label == "straight" ? "unassociated" : "associated";
     }
-    if (store.compact_registry && !store.extended_registry && name == "dimensions")
-      require(label != "1D", "unsupported dimensions");
     const ustring key(label.c_str());
     require(s.enum_values && s.enum_values->exists(key), "invalid socket enum");
     node.set(s, (*s.enum_values)[key]);
   } else if (tag == (store.compact_registry ? 7 : 8) && type == S::STRING && name == "colorspace") {
     const auto &space = strings.at(value.u32());
-    require(space == "sRGB" || space == "Non-Color" || space == "Linear", "unsupported texture space");
-    node.set(s, ustring(space == "Linear" ? "Linear Rec.709" : space.c_str()));
+    const std::string mapped = space == "Linear" ? "Linear Rec.709" : space;
+    const OCIO::ConstConfigRcPtr config = OCIO::Config::CreateFromEnv();
+    require(!mapped.empty() && config && config->getColorSpace(mapped.c_str()),
+            "unsupported texture space");
+    node.set(s, ustring(mapped.c_str()));
   } else if (tag == 8 && type == S::STRING && name == "attribute" && store.extended_registry) {
     const auto &label = strings.at(value.u32());
     node.set(s, ustring(("ba:" + label).c_str()));
@@ -123,20 +127,6 @@ void parameter(Store &store, const Strings &strings, const Assets &assets, Shade
   value.end();
 }
 
-// The portable graph registry declares fewer inputs than the Cycles
-// registry. '*' denotes a required value or connection, checked after linking.
-void check_compact(const std::string &type, const std::set<std::string> &assigned)
-{
-  size_t found = 0;
-  for (auto &field : compact_inputs.at(type)) {
-    bool required = field[0] == '*';
-    bool present = assigned.contains(field.substr(required ? 1 : 0));
-    require(!required || present, "missing required shader input");
-    found += present;
-  }
-  require(found == assigned.size(), "unknown compact shader input");
-}
-
 std::string input_name(bool compact, std::string name)
 {
   if (compact) {
@@ -153,7 +143,6 @@ struct Vertex {
   std::set<std::string> assigned;
   std::vector<Vertex *> dependencies;
   bool tangent = false;
-  bool sky_marker = false;
   enum State { Fresh, Active, Done } state = Fresh;
 
   // Iterative DFS keeps cycle checks independent of graph depth.
@@ -209,15 +198,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto name = strings.at(r.u32());
     if (name == "bsdf_toon")
       name = "toon_bsdf";
-    static const std::set<std::string> supported = {
-        "principled_bsdf", "noise_texture", "rgb_ramp",   "bump",
-        "image_texture",   "emission",      "mix",        "mix_color",
-        "mix_float",       "mix_vector",    "mix_closure"};
-    require(store.extended_registry ? compact_inputs.contains(name) && (world || name != "background_shader")
-                                    : (world ? name == "background_shader" : supported.contains(name)),
-            "unsupported shader node");
     const NodeType *type = NodeType::find(ustring(name.c_str()));
-    require(type && type->type == NodeType::SHADER && type->create, "missing Cycles node type");
+    require(type && type->type == NodeType::SHADER && type->create, "unsupported shader node");
     auto &v = nodes.emplace(id, Vertex{g->create_node(type), {}, {}}).first->second;
     const TextureAsset *asset = nullptr;
     const auto params = r.u32();
@@ -283,7 +265,6 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         // Replace before resolving links; the only shared sockets are
         // Vector and Color. The unlinked file node is pruned by Cycles.
         v.node = sky_node(*g, asset->sky);
-        v.sky_marker = true;
       }
       has_assets = true;
     }
@@ -297,7 +278,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     auto &a = nodes.at(src), &b = nodes.at(dst);
     const auto &name = strings.at(input);
     const auto socket = input_name(store.compact_registry, name);
-    require((dst || name == "surface" || (!world && store.extended_registry && name == "displacement")) && b.assigned.insert(name).second,
+    require((dst || name == "surface" || name == "volume" || (!world && name == "displacement")) &&
+                b.assigned.insert(name).second,
             "unsupported output or duplicate input");
     ShaderOutput *out = nullptr;
     ShaderInput *in = nullptr;
@@ -315,13 +297,10 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       if (socket == s->socket_type.name.c_str() && external(s->socket_type))
         in = s;
     auto numeric = [](auto t) { return t == SocketType::FLOAT || t == SocketType::INT || SocketType::is_float3(t); };
-    require(out && in && (out->type() == in->type() ||
-                          (store.extended_registry && numeric(out->type()) && numeric(in->type()))),
+    require(out && in &&
+                (out->type() == in->type() || (numeric(out->type()) && numeric(in->type()))),
             "incompatible shader sockets");
     const std::string_view source_type(a.node->type->name.c_str());
-    if (source_type == "geometry")
-      require(strings.at(output) != "pointiness" && strings.at(output) != "random_per_island",
-              "unsupported geometry output");
     if (source_type == "texture_coordinate") {
       generated |= strings.at(output) == "generated";
       uv |= strings.at(output) == "UV";
@@ -335,7 +314,8 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   }
   r.end();
   nodes.at(0).visit();
-  for (auto &[id, v] : nodes) {
+  for (auto &entry : nodes) {
+    auto &v = entry.second;
     require(v.state == Vertex::Done, "unreachable shader node");
     const std::string_view ty(v.node->type->name.c_str());
     // A constant is an assignment, but Cycles still binds automatic
@@ -357,9 +337,6 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
           ustring(ty == "principled_bsdf" ? "anisotropic" : "anisotropy"));
       generated |= v.tangent || (socket && v.node->get_float(*socket) != 0.0f);
     }
-    if (store.compact_registry && id)
-      check_compact(v.sky_marker ? "environment_texture" : v.node->type->name.c_str(),
-                    v.assigned);
   }
   Hash volume_marker{};
   for (auto [marker, asset] : closures) {

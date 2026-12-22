@@ -248,10 +248,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
                 continue;
             };
             if values.is_empty()
-                || !values
-                    .iter()
-                    .flatten()
-                    .all(|v| v.is_finite() && v.abs() <= 1e10)
+                || !values.iter().flatten().all(|v| v.is_finite())
             {
                 continue;
             }

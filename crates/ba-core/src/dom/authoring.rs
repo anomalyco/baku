@@ -743,13 +743,13 @@ impl NativeEngine {
             )));
         }
         let dtype: u64 = match width {
-            1 => 0,  // DT_FLOAT
-            2 => 8,  // DT_FLOAT2
+            1 => 5,  // DT_FLOAT
+            2 => 6,  // DT_FLOAT2
             3 => 7,  // DT_FLOAT3
-            4 => 5,  // DT_COLOR_FLOAT
+            4 => 10, // DT_COLOR_FLOAT
             _ => return Err(ShimError::unsupported("unsupported Curves float width")),
         };
-        let dom_id: u64 = if domain == "CURVE" { 1 } else { 0 };
+        let dom_id: u64 = if domain == "CURVE" { 4 } else { 0 };
         self.writable(curves)?;
         let endian = self.document().header().endian;
         let raw_bytes = write_f32_bytes(endian, values);
@@ -1237,13 +1237,22 @@ impl NativeEngine {
         new_h: u32,
         current: &super::media::ImagePixels,
     ) -> Result<()> {
-        if new_w == 0 || new_h == 0 || u64::from(new_w) * u64::from(new_h) > 268_435_456 {
+        if new_w == 0 || new_h == 0 {
             return Err(ShimError::range("invalid image.scale dimensions"));
         }
+        let out_len = usize::try_from(new_w)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(new_h)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| ShimError::range("image.scale dimensions overflow"))?;
         self.writable(image)?;
         let was_unpacked = self.image_packed_bytes(image)?.is_none()
             || self.image_is_ephemeral_packed(image);
-        let mut out = vec![0.0_f32; (new_w as usize) * (new_h as usize) * 4];
+        let mut out = vec![0.0_f32; out_len];
         for y in 0..new_h {
             let sy = ((u64::from(y) * u64::from(current.height)) / u64::from(new_h))
                 .min(u64::from(current.height.saturating_sub(1))) as usize;

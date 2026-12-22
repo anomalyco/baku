@@ -42,7 +42,6 @@ static PRELUDE: LazyLock<String> = LazyLock::new(|| {
 });
 const START: &str = "\nconst __value = await (async () => {\n";
 const END: &str = "\n})(); __flush(); return __value;";
-const MAX_SOURCE: usize = 4 << 20;
 
 pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
     only(
@@ -116,14 +115,12 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
             } else {
                 path
             };
-            let file = std::fs::File::open(path)?;
+            let mut file = std::fs::File::open(path)?;
             ensure!(file.metadata()?.is_file(), "expected regular script file");
-            file.take(MAX_SOURCE as u64 + 1)
-                .read_to_string(&mut source)?;
+            file.read_to_string(&mut source)?;
         }
         _ => anyhow::bail!("expected exactly one of code or path"),
     }
-    ensure!(source.len() <= MAX_SOURCE, "script exceeds 4 MiB");
     let body = crate::imports::lower(&source)?;
     let source = format!("{}{START}{body}{END}", PRELUDE.as_str());
     let cap = |k: &str, default: u64| p[k].as_u64().unwrap_or(default).clamp(1, u32::MAX as u64);
@@ -137,7 +134,7 @@ pub(crate) fn run(draft: &mut Draft, p: &Value) -> Result<Value> {
         max_objects: Some(cap("max_objects", 20_000_000) as usize),
         max_strings: Some(cap("max_strings", 24_000_000) as usize),
         max_array_length: Some(cap("max_array_length", 67_108_864) as usize),
-        max_value_depth: Some(64),
+        max_value_depth: Some(256),
         ..Default::default()
     };
     let state = Arc::new(Mutex::new((

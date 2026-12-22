@@ -13,7 +13,7 @@ const IDP_GROUP: i64 = 6;
 const IDP_DOUBLE: i64 = 8;
 const IDP_BOOLEAN: i64 = 10;
 /// The subtype of a UTF-8 string property.
-const IDP_STRING_UTF8: i64 = 1;
+const IDP_STRING_UTF8: i64 = 0;
 
 /// The group `name` among the system properties of an ID: where Blender 5 and the renderer
 /// read an add-on's settings before they look at the ID's custom properties.
@@ -287,7 +287,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             Enum("r.compositor_device", &[("CPU", 0), ("GPU", 1)])
         }
         ("Scene", "render.dither_intensity") if record.field("r.dither_intensity").is_some() => {
-            Number("r.dither_intensity", 0.0, 2.0)
+            Number("r.dither_intensity", 0.0, f64::from(f32::MAX))
         }
         ("Scene", "eevee.taa_render_samples") => Int("eevee.taa_render_samples", 1, 16777216),
         ("Scene", "view_settings.exposure") => Number("view_settings.exposure", -32., 32.),
@@ -656,7 +656,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("SolidifyModifierData", "use_rim_only") => Bit("flag", 1 << 6),
         ("SolidifyModifierData", "material_offset") => Int("mat_ofs", -32768, 32767),
         ("SolidifyModifierData", "material_offset_rim") => Int("mat_ofs_rim", -32768, 32767),
-        ("ArrayModifierData", "count") => Int("count", 1, 100000),
+        ("ArrayModifierData", "count") => Int("count", 1, i64::from(i32::MAX)),
         ("ArrayModifierData", "fit_type") => Enum(
             "fit_type",
             &[("FIXED_COUNT", 0), ("FIT_LENGTH", 1), ("FIT_CURVE", 2)],
@@ -830,6 +830,306 @@ fn name_path(v: Record<'_>) -> &'static str {
         "name"
     }
 }
+const CYCLES_BOOLS: &[(&str, bool)] = &[
+    ("shading_system", false),
+    ("preview_pause", false),
+    ("use_denoising", true),
+    ("denoising_use_gpu", false),
+    ("use_preview_denoising", false),
+    ("preview_denoising_use_gpu", true),
+    ("use_sample_subset", false),
+    ("preview_scrambling_distance", false),
+    ("auto_scrambling_distance", false),
+    ("use_adaptive_sampling", true),
+    ("use_preview_adaptive_sampling", true),
+    ("use_light_tree", true),
+    ("caustics_reflective", true),
+    ("caustics_refractive", true),
+    ("use_guiding", false),
+    ("use_deterministic_guiding", true),
+    ("use_surface_guiding", true),
+    ("use_volume_guiding", true),
+    ("use_guiding_direct_light", true),
+    ("use_guiding_mis_weights", true),
+    ("volume_biased", false),
+    ("film_transparent_glass", false),
+    ("use_pixel_jitter", false),
+    ("use_animated_seed", false),
+    ("debug_use_spatial_splits", false),
+    ("debug_use_hair_bvh", true),
+    ("debug_use_compact_bvh", false),
+    ("use_camera_cull", false),
+    ("use_distance_cull", false),
+    ("use_fast_gi", false),
+    ("use_auto_tile", true),
+    ("debug_use_cpu_avx2", true),
+    ("debug_use_cpu_sse42", true),
+    ("debug_use_cuda_adaptive_compile", false),
+    ("debug_use_optix_debug", false),
+    ("debug_use_hip_adaptive_compile", false),
+    ("debug_use_metal_adaptive_compile", false),
+    ("debug_use_texture_cache_eviction", true),
+];
+
+const CYCLES_INTS: &[(&str, i64)] = &[
+    ("preview_denoising_start_sample", 1),
+    ("preview_samples", 1024),
+    ("sample_offset", 0),
+    ("sample_subset_length", 2048),
+    ("adaptive_min_samples", 0),
+    ("preview_adaptive_min_samples", 0),
+    ("min_light_bounces", 0),
+    ("min_transparent_bounces", 0),
+    ("guiding_training_samples", 128),
+    ("max_bounces", 12),
+    ("diffuse_bounces", 4),
+    ("glossy_bounces", 4),
+    ("transmission_bounces", 12),
+    ("volume_bounces", 0),
+    ("transparent_max_bounces", 8),
+    ("volume_max_steps", 1024),
+    ("max_subdivisions", 12),
+    ("seed", 0),
+    ("debug_bvh_time_steps", 0),
+    ("ao_bounces", 1),
+    ("ao_bounces_render", 1),
+    ("tile_size", 2048),
+    ("debug_texture_cache_preserve_unused", 0),
+];
+
+const CYCLES_FLOATS: &[(&str, f64)] = &[
+    ("time_limit", 0.0),
+    ("scrambling_distance", 1.0),
+    ("light_sampling_threshold", 0.01),
+    ("adaptive_threshold", 0.01),
+    ("preview_adaptive_threshold", 0.1),
+    ("blur_glossy", 1.0),
+    ("surface_guiding_probability", 0.5),
+    ("volume_guiding_probability", 0.5),
+    ("guiding_roughness_threshold", 0.05),
+    ("volume_step_rate", 1.0),
+    ("volume_preview_step_rate", 1.0),
+    ("dicing_rate", 1.0),
+    ("preview_dicing_rate", 8.0),
+    ("offscreen_dicing_scale", 4.0),
+    ("film_exposure", 1.0),
+    ("film_transparent_roughness", 0.1),
+    ("filter_width", 1.5),
+    ("sample_clamp_direct", 0.0),
+    ("sample_clamp_indirect", 10.0),
+    ("camera_cull_margin", 0.1),
+    ("distance_cull_margin", 50.0),
+    ("rolling_shutter_duration", 0.1),
+    ("texture_resolution", 1.0),
+    ("texture_resolution_render", 1.0),
+];
+
+const CYCLES_DEVICE: &[(&str, i64)] = &[("CPU", 0), ("GPU", 1)];
+
+const CYCLES_DENOISER: &[(&str, i64)] = &[
+    ("NONE", 0),
+    ("OPTIX", 2),
+    ("OPENIMAGEDENOISE", 4),
+    ("DLSS", 8),
+];
+
+const CYCLES_PREVIEW_DENOISER: &[(&str, i64)] = &[
+    ("NONE", 0),
+    ("AUTO", 0),
+    ("OPTIX", 2),
+    ("OPENIMAGEDENOISE", 4),
+    ("DLSS", 8),
+];
+
+const CYCLES_DENOISING_PREFILTER: &[(&str, i64)] =
+    &[("NONE", 1), ("FAST", 2), ("ACCURATE", 3)];
+
+const CYCLES_DENOISING_QUALITY: &[(&str, i64)] =
+    &[("HIGH", 1), ("BALANCED", 2), ("FAST", 3)];
+
+const CYCLES_DENOISING_INPUT_PASSES: &[(&str, i64)] = &[
+    ("RGB", 1),
+    ("RGB_ALBEDO", 2),
+    ("RGB_ALBEDO_NORMAL", 3),
+];
+
+const CYCLES_UPSCALE_QUALITY: &[(&str, i64)] = &[
+    ("NONE", 0),
+    ("QUALITY", 1),
+    ("BALANCED", 2),
+    ("PERFORMANCE", 3),
+    ("ULTRA_PERFORMANCE", 4),
+];
+
+const CYCLES_SAMPLING_PATTERN: &[(&str, i64)] = &[
+    ("SOBOL_BURLEY", 0),
+    ("TABULATED_SOBOL", 1),
+    ("BLUE_NOISE", 2),
+    ("BLUE_NOISE_FIRST", 3),
+    ("BLUE_NOISE_ROUND", 4),
+    ("AUTOMATIC", 5),
+];
+
+const CYCLES_LAYER_SAMPLES: &[(&str, i64)] =
+    &[("USE", 0), ("BOUNDED", 1), ("IGNORE", 2)];
+
+const CYCLES_DIRECT_LIGHT_SAMPLING: &[(&str, i64)] = &[
+    ("MULTIPLE_IMPORTANCE_SAMPLING", 0),
+    ("FORWARD_PATH_TRACING", 1),
+    ("NEXT_EVENT_ESTIMATION", 2),
+];
+
+const CYCLES_PIXEL_FILTER: &[(&str, i64)] = &[
+    ("BOX", 0),
+    ("GAUSSIAN", 1),
+    ("BLACKMAN_HARRIS", 2),
+];
+
+const CYCLES_GUIDING_DISTRIBUTION: &[(&str, i64)] = &[
+    ("PARALLAX_AWARE_VMM", 0),
+    ("DIRECTIONAL_QUAD_TREE", 1),
+    ("VMM", 2),
+];
+
+const CYCLES_GUIDING_DIRECTIONAL_SAMPLING: &[(&str, i64)] =
+    &[("MIS", 0), ("RIS", 1), ("ROUGHNESS", 2)];
+
+const CYCLES_DEBUG_BVH_TYPE: &[(&str, i64)] = &[("DYNAMIC_BVH", 0), ("STATIC_BVH", 1)];
+
+const CYCLES_DEBUG_BVH_LAYOUT: &[(&str, i64)] = &[("BVH2", 1), ("EMBREE", 4)];
+
+const CYCLES_BAKE_TYPE: &[(&str, i64)] = &[
+    ("COMBINED", 0),
+    ("AO", 1),
+    ("SHADOW", 2),
+    ("POSITION", 11),
+    ("NORMAL", 3),
+    ("UV", 4),
+    ("ROUGHNESS", 5),
+    ("EMIT", 6),
+    ("ENVIRONMENT", 7),
+    ("DIFFUSE", 8),
+    ("GLOSSY", 9),
+    ("TRANSMISSION", 10),
+];
+
+const CYCLES_ROLLING_SHUTTER_TYPE: &[(&str, i64)] = &[("NONE", 0), ("TOP", 1)];
+
+const CYCLES_TEXTURE_LIMIT: &[(&str, i64)] = &[
+    ("OFF", 0),
+    ("128", 1),
+    ("256", 2),
+    ("512", 3),
+    ("1024", 4),
+    ("2048", 5),
+    ("4096", 6),
+    ("8192", 7),
+];
+
+const CYCLES_FAST_GI_METHOD: &[(&str, i64)] = &[("REPLACE", 0), ("ADD", 1)];
+
+const CYCLES_CURVE_SHAPE: &[(&str, i64)] =
+    &[("RIBBONS", 0), ("THICK", 1), ("THICK_LINEAR", 2)];
+
+fn cycles_enum_spec(key: &str) -> Option<(&'static [(&'static str, i64)], &'static str)> {
+    Some(match key {
+        "device" => (CYCLES_DEVICE, "CPU"),
+        "denoiser" => (CYCLES_DENOISER, "OPENIMAGEDENOISE"),
+        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "NONE"),
+        "denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "ACCURATE"),
+        "preview_denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "FAST"),
+        "denoising_quality" => (CYCLES_DENOISING_QUALITY, "HIGH"),
+        "preview_denoising_quality" => (CYCLES_DENOISING_QUALITY, "BALANCED"),
+        "denoising_input_passes" => (CYCLES_DENOISING_INPUT_PASSES, "RGB_ALBEDO_NORMAL"),
+        "preview_denoising_input_passes" => (CYCLES_DENOISING_INPUT_PASSES, "RGB_ALBEDO"),
+        "preview_denoising_upscale_quality" => (CYCLES_UPSCALE_QUALITY, "BALANCED"),
+        "sampling_pattern" => (CYCLES_SAMPLING_PATTERN, "AUTOMATIC"),
+        "use_layer_samples" => (CYCLES_LAYER_SAMPLES, "USE"),
+        "direct_light_sampling_type" => {
+            (CYCLES_DIRECT_LIGHT_SAMPLING, "MULTIPLE_IMPORTANCE_SAMPLING")
+        }
+        "guiding_distribution_type" => (CYCLES_GUIDING_DISTRIBUTION, "PARALLAX_AWARE_VMM"),
+        "guiding_directional_sampling_type" => {
+            (CYCLES_GUIDING_DIRECTIONAL_SAMPLING, "RIS")
+        }
+        "pixel_filter_type" => (CYCLES_PIXEL_FILTER, "BLACKMAN_HARRIS"),
+        "debug_bvh_type" => (CYCLES_DEBUG_BVH_TYPE, "DYNAMIC_BVH"),
+        "bake_type" => (CYCLES_BAKE_TYPE, "COMBINED"),
+        "rolling_shutter_type" => (CYCLES_ROLLING_SHUTTER_TYPE, "NONE"),
+        "texture_limit" | "texture_limit_render" => (CYCLES_TEXTURE_LIMIT, "OFF"),
+        "debug_bvh_layout" => (CYCLES_DEBUG_BVH_LAYOUT, "EMBREE"),
+        "fast_gi_method" => (CYCLES_FAST_GI_METHOD, "REPLACE"),
+        _ => return None,
+    })
+}
+
+fn cycles_bool(raw: Option<&Value>, default: bool) -> bool {
+    match raw {
+        Some(Value::Bool(value)) => *value,
+        Some(value) => value
+            .as_i64()
+            .map(|n| n != 0)
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n != 0.0)
+            })
+            .unwrap_or(default),
+        None => default,
+    }
+}
+
+fn cycles_int(raw: Option<&Value>) -> Option<i64> {
+    raw.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+    })
+}
+
+fn cycles_float(raw: Option<&Value>) -> Option<f64> {
+    raw.and_then(|v| v.as_f64().filter(|n| n.is_finite()))
+}
+
+fn cycles_enum_get(
+    raw: Option<&Value>,
+    items: &[(&'static str, i64)],
+    default: &'static str,
+) -> &'static str {
+    let id = match raw {
+        Some(Value::String(s)) => {
+            return items
+                .iter()
+                .find(|(label, _)| label.eq_ignore_ascii_case(s))
+                .map_or(default, |(label, _)| *label);
+        }
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(|n| n as i64)),
+        None => None,
+    };
+    id.and_then(|id| items.iter().find(|(_, item)| *item == id).map(|(label, _)| *label))
+        .unwrap_or(default)
+}
+
+fn cycles_enum_store(key: &str, value: &Value, items: &[(&str, i64)]) -> Result<Value> {
+    match value {
+        Value::String(s) => items
+            .iter()
+            .find(|(label, _)| *label == s)
+            .map(|(_, id)| json!(id))
+            .ok_or_else(|| ShimError::value(format!("invalid cycles.{key} '{s}'"))),
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|id| items.iter().any(|(_, item)| item == id))
+            .map(|id| json!(id))
+            .ok_or_else(|| ShimError::range(format!("cycles.{key}"))),
+        _ => Err(ShimError::value(format!(
+            "cycles.{key} expects string or int"
+        ))),
+    }
+}
+
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
         let h = self.driver_base(h, path);
@@ -1792,190 +2092,142 @@ impl NativeEngine {
             .and_then(|group| group.get(key).cloned()))
     }
 
+    /// Whether `key` is a non-pointer scalar or enum property of Blender's
+    /// `CyclesRenderSettings`.
+    pub fn is_scene_cycles_property(key: &str) -> bool {
+        key == "samples"
+            || CYCLES_BOOLS.iter().any(|(name, _)| *name == key)
+            || CYCLES_INTS.iter().any(|(name, _)| *name == key)
+            || CYCLES_FLOATS.iter().any(|(name, _)| *name == key)
+            || cycles_enum_spec(key).is_some()
+    }
+
     fn get_scene_cycles(&self, scene: Handle, key: &str) -> Result<Value> {
         let raw = self.scene_cycles_setting(scene, key)?;
         let raw = raw.as_ref();
-        let int_or = |v: &Value| {
-            v.as_i64()
-                .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
-        };
-        let bool_or = |v: &Value| v.as_bool().or_else(|| int_or(v).map(|n| n != 0));
-        match key {
-            "device" => Ok(json!(match raw {
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("GPU") => "GPU",
-                Some(Value::String(_)) => "CPU",
-                Some(v) if int_or(v) == Some(1) => "GPU",
-                _ => "CPU",
-            })),
-            "samples" => raw
-                .and_then(int_or)
+        if key == "samples" {
+            return cycles_int(raw)
                 .map(|n| json!(n))
-                .ok_or_else(|| ShimError::missing("Scene.cycles.samples")),
-            "use_denoising" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
-            "denoiser" => Ok(json!(match raw {
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPTIX") => "OPTIX",
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("OPENIMAGEDENOISE") => {
-                    "OPENIMAGEDENOISE"
-                }
-                Some(v) if int_or(v) == Some(1) => "OPTIX",
-                _ => "OPENIMAGEDENOISE",
-            })),
-            "denoising_use_gpu" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
-            "use_auto_tile" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
-            "tile_size" => Ok(json!(raw.and_then(int_or).unwrap_or(2048))),
-            "seed" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
-            "use_animated_seed" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
-            "use_adaptive_sampling" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
-            "adaptive_threshold" => Ok(json!(
-                raw.and_then(|v| v.as_f64().filter(|n| n.is_finite()))
-                    .unwrap_or(0.01)
-            )),
-            "adaptive_min_samples" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
-            "use_osl" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
-            "shading_system" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
-            other => raw
-                .cloned()
-                .ok_or_else(|| ShimError::missing(format!("Scene.cycles.{other}"))),
+                .ok_or_else(|| ShimError::missing("Scene.cycles.samples"));
         }
+        if let Some(&(_, default)) = CYCLES_BOOLS.iter().find(|(name, _)| *name == key) {
+            return Ok(json!(cycles_bool(raw, default)));
+        }
+        if key == "use_osl" {
+            return Ok(json!(cycles_bool(raw, false)));
+        }
+        if let Some(&(_, default)) = CYCLES_INTS.iter().find(|(name, _)| *name == key) {
+            return Ok(json!(cycles_int(raw).unwrap_or(default)));
+        }
+        if let Some(&(_, default)) = CYCLES_FLOATS.iter().find(|(name, _)| *name == key) {
+            return Ok(json!(cycles_float(raw).unwrap_or(default)));
+        }
+        if let Some((items, default)) = cycles_enum_spec(key) {
+            return Ok(json!(cycles_enum_get(raw, items, default)));
+        }
+        raw.cloned()
+            .ok_or_else(|| ShimError::missing(format!("Scene.cycles.{key}")))
     }
 
     fn set_scene_cycles(&mut self, scene: Handle, key: &str, value: Value) -> Result<()> {
-        let stored = match key {
-            "device" => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| ShimError::value("cycles.device expects string"))?;
-                match s {
-                    "CPU" => json!(0),
-                    "GPU" => json!(1),
-                    _ => return Err(ShimError::value(format!("invalid cycles.device '{s}'"))),
-                }
+        let stored = if key == "samples" {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| ShimError::value("cycles.samples expects integer"))?;
+            if !(1..=16_777_216).contains(&n) {
+                return Err(ShimError::range("cycles.samples"));
             }
-            "samples" => {
-                let n = value
-                    .as_i64()
-                    .ok_or_else(|| ShimError::value("cycles.samples expects integer"))?;
-                if !(1..=16_777_216).contains(&n) {
-                    return Err(ShimError::range("cycles.samples"));
-                }
-                json!(n)
+            json!(n)
+        } else if let Some((items, _)) = cycles_enum_spec(key) {
+            cycles_enum_store(key, &value, items)?
+        } else if CYCLES_BOOLS.iter().any(|(name, _)| *name == key) || key == "use_osl" {
+            let b = value
+                .as_bool()
+                .ok_or_else(|| ShimError::value(format!("cycles.{key} expects boolean")))?;
+            json!(i64::from(b))
+        } else if key == "tile_size" {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| ShimError::value("cycles.tile_size expects integer"))?;
+            if !(8..=8192).contains(&n) {
+                return Err(ShimError::range("cycles.tile_size"));
             }
-            "denoiser" => {
-                let s = value
-                    .as_str()
-                    .ok_or_else(|| ShimError::value("cycles.denoiser expects string"))?;
-                match s {
-                    "OPENIMAGEDENOISE" => json!(2),
-                    "OPTIX" => json!(1),
-                    _ => return Err(ShimError::value(format!("invalid cycles.denoiser '{s}'"))),
-                }
+            json!(n)
+        } else if key == "adaptive_threshold" {
+            let n = value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| ShimError::value("cycles.adaptive_threshold expects number"))?;
+            if !(0.0..=1.0).contains(&n) {
+                return Err(ShimError::range("cycles.adaptive_threshold"));
             }
-            "use_denoising"
-            | "denoising_use_gpu"
-            | "use_auto_tile"
-            | "use_adaptive_sampling"
-            | "use_osl"
-            | "shading_system" => {
-                let b = value
-                    .as_bool()
-                    .ok_or_else(|| ShimError::value(format!("cycles.{key} expects boolean")))?;
-                json!(i64::from(b))
+            json!(n)
+        } else if key == "adaptive_min_samples" {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| ShimError::value("cycles.adaptive_min_samples expects integer"))?;
+            if !(0..=16_777_216).contains(&n) {
+                return Err(ShimError::range("cycles.adaptive_min_samples"));
             }
-            "adaptive_threshold" => {
-                let n = value
-                    .as_f64()
-                    .filter(|n| n.is_finite())
-                    .ok_or_else(|| ShimError::value("cycles.adaptive_threshold expects number"))?;
-                if !(0.0..=1.0).contains(&n) {
-                    return Err(ShimError::range("cycles.adaptive_threshold"));
-                }
-                json!(n)
-            }
-            "adaptive_min_samples" => {
-                let n = value.as_i64().ok_or_else(|| {
-                    ShimError::value("cycles.adaptive_min_samples expects integer")
-                })?;
-                if !(0..=4096).contains(&n) {
-                    return Err(ShimError::range("cycles.adaptive_min_samples"));
-                }
-                json!(n)
-            }
-            "tile_size" => {
-                let n = value
-                    .as_i64()
-                    .ok_or_else(|| ShimError::value("cycles.tile_size expects integer"))?;
-                if !(8..=8192).contains(&n) {
-                    return Err(ShimError::range("cycles.tile_size"));
-                }
-                json!(n)
-            }
-            "sampling_pattern" => match &value {
-                Value::String(s) => match s.as_str() {
-                    "SOBOL_BURLEY" => json!(0),
-                    "TABULATED_SOBOL" => json!(1),
-                    "BLUE_NOISE" | "AUTOMATIC" => json!(2),
-                    _ => return Err(ShimError::value(format!("invalid sampling_pattern '{s}'"))),
-                },
-                Value::Number(_) => value,
-                _ => {
-                    return Err(ShimError::value(
-                        "cycles.sampling_pattern expects string or int",
-                    ));
-                }
-            },
-            "pixel_filter_type" => match &value {
-                Value::String(s) => match s.as_str() {
-                    "BOX" => json!(0),
-                    "GAUSSIAN" => json!(1),
-                    "BLACKMAN_HARRIS" => json!(2),
-                    _ => return Err(ShimError::value(format!("invalid pixel_filter_type '{s}'"))),
-                },
-                Value::Number(_) => value,
-                _ => {
-                    return Err(ShimError::value(
-                        "cycles.pixel_filter_type expects string or int",
-                    ));
-                }
-            },
-            _ => value,
+            json!(n)
+        } else {
+            value
         };
-        if system_group(self.value(scene)?, "cycles").is_none() {
+        self.set_scene_group_value(scene, "cycles", key, stored)
+    }
+
+    /// Writes one member of a render settings property group that the scene holds in its
+    /// system properties, or among its custom properties when it has no such system group.
+    fn set_scene_group_value(
+        &mut self,
+        scene: Handle,
+        group_name: &str,
+        key: &str,
+        stored: Value,
+    ) -> Result<()> {
+        if system_group(self.value(scene)?, group_name).is_none() {
             let mut group = self
-                .idprop_get(scene, "cycles")
+                .idprop_get(scene, group_name)
                 .ok()
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
             group.insert(key.to_owned(), stored);
-            return self.idprop_set(scene, "cycles", Value::Object(group));
+            return self.idprop_set(scene, group_name, Value::Object(group));
         }
         // A copy of the group among the custom properties, from before the settings moved,
         // is kept in step: nothing reads two answers for one setting.
         let copy = self
-            .idprop_get(scene, "cycles")
+            .idprop_get(scene, group_name)
             .ok()
             .and_then(|v| v.as_object().cloned());
         let Some(mut copy) = copy else {
-            return self.set_system_cycles(scene, key, &stored);
+            return self.set_system_property(scene, group_name, key, &stored);
         };
         copy.insert(key.to_owned(), stored.clone());
         self.transaction(|staged| {
-            staged.set_system_cycles(scene, key, &stored)?;
-            staged.idprop_set(scene, "cycles", Value::Object(copy))
+            staged.set_system_property(scene, group_name, key, &stored)?;
+            staged.idprop_set(scene, group_name, Value::Object(copy))
         })
     }
 
-    /// Sets member `key` of the Cycles group in a scene's system properties, in place when
+    /// Sets member `key` of group `group_name` in a scene's system properties, in place when
     /// the member exists.
-    fn set_system_cycles(&mut self, scene: Handle, key: &str, value: &Value) -> Result<()> {
+    fn set_system_property(
+        &mut self,
+        scene: Handle,
+        group_name: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
         self.writable(scene)?;
-        let what = format!("cycles.{key}");
+        let what = format!("{group_name}.{key}");
         if key.is_empty() || key.contains('\0') {
             return Err(ShimError::value(format!("invalid setting name '{key}'")));
         }
         let owner = scene.owner();
         let (group, member, text) = {
-            let group = system_group(self.value(scene)?, "cycles")
-                .ok_or_else(|| ShimError::missing("Scene.cycles"))?;
+            let group = system_group(self.value(scene)?, group_name)
+                .ok_or_else(|| ShimError::missing(format!("Scene.{group_name}")))?;
             let member = group_member(group, key);
             if let Some(member) = member
                 && !matches!(
@@ -2084,24 +2336,33 @@ impl NativeEngine {
                 .and_then(|g| g.get(key).cloned())
         };
         match key {
-            "shape" => Ok(match raw {
-                Some(Value::Number(n)) if n.as_i64() == Some(0) => json!("RIBBONS"),
-                Some(Value::String(s)) if s == "RIBBONS" => json!("RIBBONS"),
-                _ => json!("THICK"),
-            }),
-            "subdivisions" => Ok(json!(raw.and_then(|v| v.as_i64()).unwrap_or(2))),
+            "shape" => Ok(json!(cycles_enum_get(
+                raw.as_ref(),
+                CYCLES_CURVE_SHAPE,
+                "RIBBONS"
+            ))),
+            "subdivisions" => Ok(json!(cycles_int(raw.as_ref()).unwrap_or(2))),
             other => Err(ShimError::missing(format!("Scene.cycles_curves.{other}"))),
         }
     }
 
     fn set_scene_cycles_curves(&mut self, scene: Handle, key: &str, value: Value) -> Result<()> {
         let stored = match key {
-            "shape" => match value.as_str() {
-                Some("RIBBONS") => json!(0),
-                Some("THICK") => json!(1),
+            "shape" => match &value {
+                Value::String(s) => match s.as_str() {
+                    "RIBBONS" => json!(0),
+                    "THICK" => json!(1),
+                    "THICK_LINEAR" => json!(2),
+                    _ => {
+                        return Err(ShimError::value(format!(
+                            "invalid cycles_curves.shape '{s}'"
+                        )));
+                    }
+                },
+                Value::Number(_) => value,
                 _ => {
                     return Err(ShimError::value(
-                        "cycles_curves.shape expects RIBBONS or THICK",
+                        "cycles_curves.shape expects RIBBONS, THICK or THICK_LINEAR",
                     ));
                 }
             },
@@ -2116,13 +2377,7 @@ impl NativeEngine {
             }
             _ => return Err(ShimError::read_only(format!("cycles_curves.{key}"))),
         };
-        let mut group = self
-            .idprop_get(scene, "cycles_curves")
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        group.insert(key.to_owned(), stored);
-        self.idprop_set(scene, "cycles_curves", Value::Object(group))
+        self.set_scene_group_value(scene, "cycles_curves", key, stored)
     }
 
     fn get_node_extra(&self, h: Handle, path: &str) -> Result<Option<Value>> {
@@ -2720,7 +2975,10 @@ mod tests {
                 json!(false)
             );
             assert_eq!(engine.get_json(scene, "cycles.device")?, json!("GPU"));
-            assert_eq!(engine.get_json(scene, "cycles.sampling_pattern")?, json!(2));
+            assert_eq!(
+                engine.get_json(scene, "cycles.sampling_pattern")?,
+                json!("BLUE_NOISE")
+            );
             assert_eq!(
                 engine.scene_cycles_setting(scene, "seed")?,
                 None,

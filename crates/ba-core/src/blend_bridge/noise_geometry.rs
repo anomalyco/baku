@@ -34,7 +34,7 @@ pub(super) fn decode(file: &Blend<'_>, object: &Object, old: u64) -> Option<Disp
         || tex.int("stype") != 0
         || tex.int("flag") & 1 != 0
         || !matches!(tex.int("noisetype"), 0 | 1)
-        || !(0..=15).contains(&tex.int("noisedepth"))
+        || !(0..=30).contains(&tex.int("noisedepth"))
     {
         return None;
     }

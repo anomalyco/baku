@@ -497,9 +497,6 @@ fn inspect_attrs(doc: &Blend<'_>, me: Value<'_>, schema: &AttrSchema) -> Result<
             uv,
         });
     }
-    if count > 65_536 {
-        return Err(ShimError::range("too many mesh attributes"));
-    }
     let block = me
         .block(array_old)
         .ok_or_else(|| ShimError::invalid("missing mesh attribute array"))?;

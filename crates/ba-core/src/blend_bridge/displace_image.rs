@@ -92,7 +92,11 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
         }
         let ima = tex.follow("ima").filter(|v| v.ty() == "Image")?;
         let bytes = packed_image_bytes(ima)?;
-        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(image::Limits::no_limits());
+        let img = reader.decode().ok()?.to_rgba8();
         let extend = tex.int("extend") == 1;
         let bright = tex.float("bright");
         let contrast = tex.float("contrast");

@@ -566,14 +566,12 @@ fn scene_cycles_bool(scene: Record<'_>, key: &str) -> bool {
         };
         let Some(grp) = root
             .list("data.group")
-            .take(256)
             .find(|p| p.ty() == "IDProperty" && p.int("type") == 6 && p.string("name") == "cycles")
         else {
             continue;
         };
         if let Some(item) = grp
             .list("data.group")
-            .take(256)
             .find(|p| p.ty() == "IDProperty" && p.string("name") == key)
         {
             return match item.int("type") {

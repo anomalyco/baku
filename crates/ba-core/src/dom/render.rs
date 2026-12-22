@@ -139,7 +139,7 @@ impl RenderOutput {
         use image::{ExtendedColorType, ImageEncoder};
         self.check_raster()?;
         let mut png = Vec::new();
-        PngEncoder::new_with_quality(&mut png, CompressionType::Best, FilterType::Adaptive)
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
             .write_image(
                 &self.rgba,
                 self.width,
@@ -223,29 +223,9 @@ impl NativeEngine {
     }
     pub fn gpu_release(&mut self) -> Result<()> {
         self.renderer.take();
-        self.delivered = None;
-        self.render_object_set = None;
         Ok(())
     }
 
-    fn current_render_object_set(&self) -> [u8; 32] {
-        let s = self.snapshot();
-        let root = s.root_record();
-        let mut names: Vec<([u8; 32], u32, bool)> = crate::scene::entities(&s)
-            .map(|e| (e.name, e.visibility, e.geometry != [0; 16]))
-            .collect();
-        names.sort_unstable();
-        let mut h = blake3::Hasher::new();
-        h.update(&(names.len() as u64).to_le_bytes());
-        for (name, vis, geom) in names {
-            h.update(&name);
-            h.update(&vis.to_le_bytes());
-            h.update(&[u8::from(geom)]);
-        }
-        h.update(&(crate::scene::ids(&s, root.lights).count() as u64).to_le_bytes());
-        h.update(&(crate::scene::ids(&s, root.cameras).count() as u64).to_le_bytes());
-        *h.finalize().as_bytes()
-    }
     pub fn release_gpu(&mut self) -> Result<()> {
         self.gpu_release()
     }
@@ -253,6 +233,9 @@ impl NativeEngine {
         self.renderer
             .as_ref()
             .is_some_and(|renderer| !renderer.is_closed())
+    }
+    pub fn renderer_pid(&self) -> Option<u32> {
+        self.renderer.as_ref().and_then(LiveRenderer::worker_pid)
     }
     pub fn stop_renderer(&mut self) {
         let _ = self.gpu_release();
@@ -331,63 +314,95 @@ impl NativeEngine {
         if self
             .renderer
             .as_ref()
-            .is_none_or(|live| live.is_closed() || live.config() != &config)
+            .is_none_or(|live| !live.is_compatible(&config).unwrap_or(false))
         {
             self.renderer = Some(LiveRenderer::start(&self.store, config)?);
         }
         Ok(self.renderer.as_ref().unwrap())
     }
-    /// Wait for the final milestone for this exact revision. Retain the
-    /// renderer across frame changes; repeated requests for a consumed frame
-    /// need a new worker because the live protocol is revision-triggered.
-    pub fn render_cycles(
+    fn render_cycles_inner<F, P>(
         &mut self,
+        snapshot: Arc<Snapshot>,
         config: LiveConfig,
         timeout: Duration,
-        mut progress: impl FnMut(&LiveFrame),
-    ) -> Result<LiveFrame> {
-        let revision = self.snapshot().revision();
+        started: Instant,
+        mut cancelled: F,
+        mut progress: P,
+    ) -> Result<LiveFrame>
+    where
+        F: FnMut() -> bool,
+        P: FnMut(&LiveFrame),
+    {
+        if !self.gpu && !config.device.eq_ignore_ascii_case("CPU") {
+            return Err(ShimError::invalid(
+                "GPU rendering is disabled for this session",
+            ));
+        }
         let target = *config
             .samples
             .last()
             .ok_or_else(|| ShimError::value("missing sample milestone"))?;
+        let compatible = self
+            .renderer
+            .as_ref()
+            .is_some_and(|live| live.is_compatible(&config).unwrap_or(false));
+        if !compatible {
+            self.renderer = Some(LiveRenderer::start_idle(&self.store, config.clone())?);
+        }
+        let request_id = self.renderer.as_ref().unwrap().submit_render(
+            snapshot,
+            config.width,
+            config.height,
+            config.samples.clone(),
+            config.denoise,
+        )?;
         let cancel = self.cancel_token();
         let start = cancel.counter();
-        let now = Instant::now();
-        let obj_set = self.current_render_object_set();
-        if self.delivered == Some(revision)
-            || (self.render_object_set.is_some() && self.render_object_set != Some(obj_set))
-        {
-            self.renderer.take();
-        }
-        let live = self.live_renderer(config)?;
-        let result = loop {
-            if start != cancel.counter() {
-                break Err(ShimError::invalid("The render was cancelled"));
-            }
-            let left = timeout.saturating_sub(now.elapsed());
-            if left.is_zero() {
-                break Err(ShimError::invalid("live frame timed out"));
-            }
-            match live.recv_timeout(left.min(Duration::from_millis(50))) {
-                Ok(frame) if frame.revision == revision => {
-                    progress(&frame);
-                    if frame.samples_done >= target {
-                        break Ok(frame);
-                    }
+        let result: Result<LiveFrame> = {
+            let live = self.renderer.as_ref().unwrap();
+            loop {
+                if start != cancel.counter() || cancelled() {
+                    break Err(ShimError::invalid("The render was cancelled"));
                 }
-                Ok(_) => continue,
-                Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
-                Err(e) => break Err(e.into()),
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break Err(ShimError::invalid("live frame timed out"));
+                }
+                match live.recv_request_timeout(request_id, left.min(Duration::from_millis(50))) {
+                    Ok(frame) => {
+                        progress(&frame);
+                        if frame.samples_done >= target {
+                            break Ok(frame);
+                        }
+                    }
+                    Err(error) if error.to_string() == "timed out waiting for live frame" => {
+                        continue;
+                    }
+                    Err(error) => break Err(error.into()),
+                }
             }
         };
-        if result.is_ok() {
-            self.delivered = Some(revision);
-            self.render_object_set = Some(obj_set);
-        } else {
-            self.renderer.take();
+        match result {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                let cancelled_error = error.message == "The render was cancelled";
+                if self.renderer.as_ref().is_some_and(LiveRenderer::is_closed) || !cancelled_error {
+                    self.renderer.take();
+                }
+                Err(error)
+            }
         }
-        result
+    }
+    /// Wait for the final milestone of a render of the current snapshot.
+    pub fn render_cycles(
+        &mut self,
+        config: LiveConfig,
+        timeout: Duration,
+        progress: impl FnMut(&LiveFrame),
+    ) -> Result<LiveFrame> {
+        let started = Instant::now();
+        let snapshot = self.snapshot();
+        self.render_cycles_inner(snapshot, config, timeout, started, || false, progress)
     }
     /// Convenience wrapper around [`NativeEngine::render_cycles`] returning
     /// encoded output metadata and pixels.
@@ -404,56 +419,19 @@ impl NativeEngine {
         &mut self,
         config: LiveConfig,
         timeout: Duration,
-        mut cancelled: impl FnMut() -> bool,
-        mut progress: impl FnMut(&LiveFrame),
+        cancelled: impl FnMut() -> bool,
+        progress: impl FnMut(&LiveFrame),
     ) -> Result<RenderOutput> {
         let started = Instant::now();
-        let revision = self.snapshot().revision();
-        let target = *config
-            .samples
-            .last()
-            .ok_or_else(|| ShimError::value("missing sample milestone"))?;
-        let cancel = self.cancel_token();
-        let start = cancel.counter();
-        let obj_set = self.current_render_object_set();
-        if self.delivered == Some(revision)
-            || (self.render_object_set.is_some() && self.render_object_set != Some(obj_set))
-        {
-            self.renderer.take();
-        }
-        let live = self.live_renderer(config)?;
-        let result = loop {
-            if start != cancel.counter() || cancelled() {
-                break Err(ShimError::invalid("The render was cancelled"));
-            }
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                break Err(ShimError::invalid("live frame timed out"));
-            }
-            match live.recv_timeout(left.min(Duration::from_millis(50))) {
-                Ok(frame) if frame.revision == revision => {
-                    progress(&frame);
-                    if frame.samples_done >= target {
-                        break Ok(frame);
-                    }
-                }
-                Ok(_) => continue,
-                Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
-                Err(e) => break Err(e.into()),
-            }
-        };
-        let frame = match result {
-            Ok(frame) => {
-                self.delivered = Some(revision);
-                self.render_object_set = Some(obj_set);
-                frame
-            }
-            Err(err) => {
-                self.renderer.take();
-                return Err(err);
-            }
-        };
         let snapshot = self.snapshot();
+        let frame = self.render_cycles_inner(
+            Arc::clone(&snapshot),
+            config,
+            timeout,
+            started,
+            cancelled,
+            progress,
+        )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))
     }

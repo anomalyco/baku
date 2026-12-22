@@ -17,7 +17,7 @@ pub(super) fn apply(
     if n < 2
         || !src.corner_verts.is_empty()
         || src.edges.len() != n - 1
-        || loose_levels > 6
+        || loose_levels > 11
         || raw.ty() != "SkinModifierData"
     {
         return None;

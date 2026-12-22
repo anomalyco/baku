@@ -61,7 +61,7 @@ fn attr_layout(data_type: i64) -> Option<AttrLayout> {
         DT_FLOAT3 => (Scalar::Float, 3, 12),
         DT_BYTE_COLOR => (Scalar::Float, 4, 4),
         DT_FLOAT_COLOR | DT_QUATERNION => (Scalar::Float, 4, 16),
-        12 | 13 => (Scalar::Float, 4, 16),
+        13 => (Scalar::Float, 4, 16),
         _ => return None,
     };
     Some(AttrLayout {
@@ -392,7 +392,7 @@ fn read_attr_floats(
         let item = if attr.single { 0 } else { i };
         let base = item * layout.stride;
         match attr.data_type {
-            DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 12 | 13 => {
+            DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
                 for c in 0..width {
                     out.push(draw_f32(endian, bytes, base + c * 4));
                 }
@@ -1343,7 +1343,7 @@ fn existing_attr_plan(
         )));
     }
     let encoding = match attr.data_type {
-        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 12 | 13 => {
+        DT_FLOAT | DT_FLOAT2 | DT_FLOAT3 | DT_FLOAT_COLOR | DT_QUATERNION | 13 => {
             Encoding::F32
         }
         DT_INT32 | DT_INT32_2D => Encoding::I32,

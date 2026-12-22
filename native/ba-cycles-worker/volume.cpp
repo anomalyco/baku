@@ -45,7 +45,7 @@ template<typename Grids> void add_generated_transform(Scene &scene, Volume &volu
     const auto world = grid->transform().indexToWorld(index);
     for (const auto &p : {world.min(), world.max()}) {
       for (int axis = 0; axis < 3; ++axis)
-        require(std::isfinite(p[axis]) && std::abs(p[axis]) <= 1e10, "invalid VDB bounds");
+        require(std::isfinite(p[axis]), "invalid VDB bounds");
       box.grow(make_float3(float(p[0]), float(p[1]), float(p[2])));
     }
   }
@@ -111,7 +111,7 @@ Geometry *sync_volume(Scene &scene, Store &store, Reader &r, Geometry *node,
     for (const auto &point : {bounds.min(), bounds.max()}) {
       const auto world = grid->transform().indexToWorld(point);
       for (int axis = 0; axis < 3; ++axis)
-        require(std::isfinite(world[axis]) && std::abs(world[axis]) <= 1e10, "invalid VDB bounds");
+        require(std::isfinite(world[axis]), "invalid VDB bounds");
     }
     auto n = grid->activeVoxelCount();
     require(n, "invalid active voxel count");
@@ -191,11 +191,11 @@ ParsedVolume parse_volume(const Hash &asset, Bytes payload)
   p.precision = r.u32();
   require(p.precision <= 2, "invalid volume precision");
   p.clipping = r.f32();
-  require(p.clipping >= 0.0f && p.clipping <= 1e10f, "invalid volume clipping");
+  require(p.clipping >= 0.0f, "invalid volume clipping");
   p.step_size = r.f32();
-  require(p.step_size >= 0.0f && p.step_size <= 1e10f, "invalid volume step size");
+  require(p.step_size >= 0.0f, "invalid volume step size");
   p.velocity_scale = r.f32();
-  require(std::abs(p.velocity_scale) <= 1e10f, "invalid volume velocity scale");
+  require(std::isfinite(p.velocity_scale), "invalid volume velocity scale");
   p.velocity_unit = r.u32();
   require(p.velocity_unit <= 1, "invalid volume velocity unit");
   p.visibility = r.u32();
@@ -245,7 +245,7 @@ void load_volume_grids(Scene &scene,
     for (const auto &point : {bounds.min(), bounds.max()}) {
       const auto world = grid->transform().indexToWorld(point);
       for (int axis = 0; axis < 3; ++axis)
-        require(std::isfinite(world[axis]) && std::abs(world[axis]) <= 1e10, "invalid VDB bounds");
+        require(std::isfinite(world[axis]), "invalid VDB bounds");
     }
     const int channels = grid_channels(grid);
     require(channels == 1 || channels == 3, "unsupported VDB grid type");
@@ -262,6 +262,41 @@ void load_volume_grids(Scene &scene,
         scene.image_manager->add_image(std::move(loader), ImageParams(), false);
   }
   add_generated_transform(scene, volume, *grids);
+}
+
+Hash volume_grid_key(const ParsedVolume &p)
+{
+  std::string key(reinterpret_cast<const char *>(p.asset.payload.data()), p.asset.payload.size());
+  auto append = [&](const auto &value) {
+    key.append(reinterpret_cast<const char *>(&value), sizeof(value));
+  };
+  append(p.flags);
+  append(p.precision);
+  append(p.clipping);
+  append(p.step_size);
+  append(p.velocity_scale);
+  append(p.velocity_unit);
+  append(uint64_t(p.velocity_grid.size()));
+  key.append(p.velocity_grid);
+  return digest(key);
+}
+
+Transform volume_transform(const Matrix &m)
+{
+  return make_transform(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10],
+                        m[11]);
+}
+
+uint32_t volume_visibility(uint32_t bits)
+{
+  constexpr uint32_t flags[] = {PATH_RAY_VISIBILITY_CAMERA, PATH_RAY_VISIBILITY_DIFFUSE,
+                                PATH_RAY_VISIBILITY_GLOSSY, PATH_RAY_VISIBILITY_TRANSMIT,
+                                PATH_RAY_VISIBILITY_VOLUME_SCATTER, PATH_RAY_VISIBILITY_SHADOW};
+  uint32_t result = 0;
+  for (unsigned i = 0; i < std::size(flags); ++i)
+    if (bits & (1u << i))
+      result |= flags[i];
+  return result | PATH_RAY_VISIBILITY_RAYCAST;
 }
 } // namespace
 
@@ -312,12 +347,16 @@ VolumeDelta sync_volume_assets(Scene &scene,
   }
   for (auto &[actor, p] : active) {
     auto *shader = materials.at(p.material).shader;
+    p.asset.payload = volume_grid_key(p);
     p.asset.graph = graphs.at(p.material);
     p.asset.motion = motion;
     auto &entry = state.entries[actor];
     auto *volume = static_cast<Volume *>(entry.geometry);
-    if (!volume || entry.asset != p.asset || entry.shader != shader ||
-        (volume->transform_applied && scene.params.bvh_type != BVH_TYPE_STATIC)) {
+    const bool reload = !volume || entry.asset.payload != p.asset.payload ||
+                        (volume->transform_applied && scene.params.bvh_type != BVH_TYPE_STATIC);
+    Instance pose{p.transform, p.visibility};
+    pose.name = p.name;
+    if (reload) {
       if (!volume)
         delta.structural = true;
       // Build into a fresh geometry. Never clear an actor's current grids
@@ -337,8 +376,6 @@ VolumeDelta sync_volume_assets(Scene &scene,
         remove_geometry(scene, next);
         throw;
       }
-      Instance pose{p.transform, p.visibility};
-      pose.name = p.name;
       entry.object = sync_instance(scene, next, pose, entry.object);
       if (volume)
         remove_geometry(scene, volume);
@@ -350,9 +387,31 @@ VolumeDelta sync_volume_assets(Scene &scene,
       entry.material = p.material;
       ++delta.meshes;
       ++delta.objects;
+    } else {
+      if (entry.shader != shader || entry.asset.graph != p.asset.graph) {
+        ccl::array<ccl::Node *> used;
+        shader->tag_used(&scene);
+        used.push_back_slow(shader);
+        volume->set_used_shaders(used);
+        volume->tag_update(&scene, false);
+        entry.shader = shader;
+      }
+      const uint32_t visibility = volume_visibility(p.visibility);
+      const bool visibility_changed =
+          !entry.object || entry.object->get_visibility() != visibility;
+      if (!entry.object || entry.object->get_geometry() != volume ||
+          entry.object->get_tfm() != volume_transform(p.transform) ||
+          entry.object->name != ustring(p.name.c_str()) || visibility_changed) {
+        entry.object = sync_instance(scene, volume, pose, entry.object);
+        ++delta.objects;
+        delta.structural |= visibility_changed;
+      }
+      entry.asset = p.asset;
+      entry.binding = p.binding;
+      entry.material = p.material;
     }
     const float velocity = p.velocity_scale * (p.velocity_unit ? shutter_seconds : 1.0f);
-    require(std::isfinite(velocity) && std::abs(velocity) <= 1e10f, "invalid volume velocity");
+    require(std::isfinite(velocity), "invalid volume velocity");
     if (volume->get_velocity_scale() != velocity) {
       volume->set_velocity_scale(velocity);
       volume->tag_update(&scene, true);

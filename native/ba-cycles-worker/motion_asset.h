@@ -47,10 +47,8 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
   const auto count = r.u32();
   require(count >= 2 && count <= ccl::Object::MAX_MOTION_STEPS, "invalid motion asset sample count");
   asset.times.resize(count);
-  for (auto &time : asset.times) {
+  for (auto &time : asset.times)
     time = r.f32();
-    require(std::abs(time) <= 1e10f, "motion asset time out of range");
-  }
   for (uint32_t i = 1; i < count; ++i)
     require(asset.times[i] > asset.times[i - 1], "motion asset sample order");
   asset.zero = count;
@@ -99,10 +97,8 @@ inline void read_motion_asset(Reader r, Shutter shutter, MotionAsset &asset, uin
       const uint64_t total = uint64_t(steps) * record.vertices * 3;
       require(total <= r.bytes.size() / 4, "motion asset positions truncated");
       record.positions.resize(size_t(total));
-      for (auto &value : record.positions) {
+      for (auto &value : record.positions)
         value = r.f32();
-        require(std::abs(value) <= 1e10f, "invalid motion asset position");
-      }
       if (flags & 4) {
         uint64_t total = uint64_t(steps) * record.vertices * 3;
         if (flags & 8) {

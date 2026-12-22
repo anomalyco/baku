@@ -1103,10 +1103,19 @@ impl<'a> Compiler<'a> {
                 Ok(("translucent_bsdf", params))
             }
             ShaderKind::Toon => {
-                let mut params = Params::new();
+                let component = match node.prop("component").and_then(Json::as_str) {
+                    Some("GLOSSY") => "glossy",
+                    _ => "diffuse",
+                };
+                let mut params = Params::from([("component", Value::Enum(component.to_owned()))]);
                 let c = self.bind_color(node, &["Color"], [0.8; 3], "Toon Color")?;
+                let size = self.bind_f32(node, &["Size"], 0.5, "Toon Size")?;
+                let smooth = self.bind_f32(node, &["Smooth"], 0.0, "Toon Smooth")?;
                 self.put_binding(dst, "color", c, &mut params);
-                Ok(("diffuse_bsdf", params))
+                self.put_binding(dst, "size", size, &mut params);
+                self.put_binding(dst, "smooth", smooth, &mut params);
+                if let Some(n) = self.bind_vector_opt(node, &["Normal"], "Toon Normal")? { self.put_binding(dst, "normal", n, &mut params); }
+                Ok(("toon_bsdf", params))
             }
             ShaderKind::Hair => {
                 let mut params = Params::from([("distribution", Value::Enum("ggx".to_owned()))]);

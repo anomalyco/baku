@@ -1,7 +1,7 @@
 //! Scene-level settings associated with the active Blender 5.0+ world.
 use anyhow::Result;
 use ba_blend::{Blend, Value};
-use ba_scene_graph::Scene;
+use ba_scene_graph::{Scene, wire};
 use std::fmt::Write;
 
 // Add-on settings reside in ID.system_properties (or ID.properties) in 5.x.
@@ -38,49 +38,30 @@ fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
 fn view(scene: &mut Scene, settings: Value<'_>) -> Result<()> {
     let transform = match settings.string("view_transform") {
         "Default" => "Standard",
-        s @ ("AgX" | "Standard" | "Filmic" | "Khronos PBR Neutral") => s,
-        _ => return Ok(()),
+        s => s,
     };
+    if !transform.is_empty() {
+        scene.color.view = scene.resources.string(transform)?;
+    }
     let look = settings.string("look");
-    let suffix = match transform {
-        "AgX" => look.strip_prefix("AgX - "),
-        "Filmic" => Some(look),
-        _ => None,
-    };
-    let valid = matches!(
-        suffix,
-        Some(
-            "Very High Contrast"
-                | "High Contrast"
-                | "Medium High Contrast"
-                | "Medium Low Contrast"
-                | "Low Contrast"
-                | "Very Low Contrast"
-        )
-    ) || matches!(
-        look,
-        "AgX - Punchy" | "AgX - Base Contrast" | "AgX - Greyscale"
-    ) && transform == "AgX"
-        || look == "Medium Contrast" && transform == "Filmic";
-    scene.color.view = scene.resources.string(transform)?;
-    scene.color.look = if valid {
-        scene.resources.string(look)?
-    } else {
+    scene.color.look = if look.is_empty() || look == "None" {
         ba_scene_graph::NULL
+    } else {
+        scene.resources.string(look)?
     };
     let exposure = settings.float("exposure");
-    let gamma = settings.float("gamma");
-    if (-32.0..=32.0).contains(&exposure) {
+    if exposure.is_finite() {
         scene.color.exposure = exposure;
     }
-    if gamma > 0. && gamma <= 5. {
+    let gamma = settings.float("gamma");
+    if gamma > 0.0 && gamma.is_finite() {
         scene.color.gamma = gamma;
     }
     Ok(())
 }
 
 pub(super) fn interval(enabled: bool, width: f32, position: i64) -> [f32; 2] {
-    if !enabled || !(0.0..=1024.).contains(&width) {
+    if !enabled || !(width.is_finite() && width >= 0.0) {
         return [0.; 2];
     }
     match position {
@@ -118,32 +99,39 @@ pub(in crate::blend_bridge) fn integrator_profile(
     world_ao: Option<(Option<f32>, Option<f32>)>,
     alphamode: i64,
 ) -> IntegratorProfile {
-    let get = |name: &str, default: f32, max: f32| {
+    let nonneg = |name: &str, default: f32| {
         cycles(name)
-            .filter(|v| (0.0..=max).contains(v))
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(default)
     };
-    let bounces = |name: &str, default: f32| get(name, default, 1024.) as u32;
+    let bounces = |name: &str, default: f32| {
+        cycles(name)
+            .filter(|v| v.is_finite() && (0.0..i32::MAX as f32).contains(v))
+            .unwrap_or(default) as u32
+    };
     let sampling = match world_cycles("sampling_method") {
         Some(v) if (0.0..=2.0).contains(&v) => v,
         _ => 1.,
     };
     let map_resolution = if sampling == 2. {
         world_cycles("sample_map_resolution")
-            .filter(|v| (4.0..=8192.).contains(v))
-            .unwrap_or(1024.) as u32
+            .filter(|v| v.is_finite() && *v >= 4.0)
+            .map(|v| v as u32)
+            .filter(|w| {
+                let w = i128::from(*w);
+                (w + 1) * (w / 2) <= i128::from(i32::MAX)
+            })
+            .unwrap_or(1024)
     } else {
         0
     };
-    let clamp =
-        |v: Option<f32>, default: f32| v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default);
-    let direct = clamp(cycles("sample_clamp_direct"), 0.);
-    let indirect = clamp(cycles("sample_clamp_indirect"), 10.);
-    let blur = get("blur_glossy", 1., 100.);
+    let direct = nonneg("sample_clamp_direct", 0.);
+    let indirect = nonneg("sample_clamp_indirect", 10.);
+    let blur = nonneg("blur_glossy", 1.);
     let volume = bounces("volume_bounces", 0.);
     let fast_gi = cycles("use_fast_gi").is_some_and(|v| v != 0.);
     let ao_bounces = cycles("ao_bounces_render")
-        .filter(|v| (0.0..=1024.).contains(v))
+        .filter(|v| v.is_finite() && (0.0..i32::MAX as f32).contains(v))
         .map_or(1, |v| v as u32);
     let fast_gi_method = cycles("fast_gi_method")
         .filter(|v| matches!(v, 0. | 1.))
@@ -169,8 +157,8 @@ pub(in crate::blend_bridge) fn integrator_profile(
         direct,
         indirect,
         blur,
-        exposure: get("film_exposure", 1., 1e6),
-        light_tree: get("use_light_tree", 1., 1.) as u32,
+        exposure: nonneg("film_exposure", 1.),
+        light_tree: cycles("use_light_tree").map_or(1, |v| u32::from(v != 0.0)),
         alphamode: (alphamode & 1) as u32,
         world_mis: u32::from(sampling != 0.),
         map_resolution,
@@ -195,6 +183,13 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
     else {
         return Ok(());
     };
+    let display = source
+        .field("display_settings")
+        .map(|d| d.string("display_device"))
+        .unwrap_or("");
+    if !display.is_empty() {
+        scene.color.display = scene.resources.string(display)?;
+    }
     if let Some(settings) = source.field("view_settings") {
         view(scene, settings)?;
     }
@@ -252,5 +247,98 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         profile.ao_energy,
         profile.ao_distance
     )?;
+
+    let canon = |v: f32| if v == 0.0 { 0.0f32 } else { v };
+    let flag = |name: &str, default: bool, bit: u32| {
+        u32::from(property(cycles, name).map_or(default, |v| v != 0.0)) << bit
+    };
+    let flags = flag("use_adaptive_sampling", true, 0)
+        | flag("use_pixel_jitter", false, 1)
+        | flag("auto_scrambling_distance", false, 2)
+        | flag("film_transparent_glass", false, 3)
+        | flag("use_animated_seed", false, 4);
+    let adaptive_threshold = property(cycles, "adaptive_threshold")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.01);
+    let adaptive_min_samples = property(cycles, "adaptive_min_samples")
+        .filter(|v| v.is_finite() && (0.0..=i32::MAX as f32).contains(v))
+        .unwrap_or(0.0) as u32;
+    let adaptive_min_samples = adaptive_min_samples.min(i32::MAX as u32);
+    let min_bounce = property(cycles, "min_light_bounces")
+        .filter(|v| v.is_finite() && (0.0..i32::MAX as f32).contains(v))
+        .unwrap_or(0.0) as u32;
+    let transparent_min_bounce = property(cycles, "min_transparent_bounces")
+        .filter(|v| v.is_finite() && (0.0..i32::MAX as f32).contains(v))
+        .unwrap_or(0.0) as u32;
+    let sampling_pattern = property(cycles, "sampling_pattern")
+        .filter(|v| (0.0..=5.0).contains(v))
+        .map_or(5, |v| v as u32);
+    let scrambling_distance = property(cycles, "scrambling_distance")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+    let film_transparent_roughness = property(cycles, "film_transparent_roughness")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.1);
+    let denoiser_type = property(cycles, "denoiser").map_or(0, |v| {
+        let n = v as u32;
+        if matches!(n, 0 | 2 | 4 | 8) { n } else { 0 }
+    });
+    let denoise_use_gpu = match property(cycles, "denoising_use_gpu") {
+        None => 0u8,
+        Some(0.0) => 1,
+        Some(_) => 2,
+    };
+    let denoiser_prefilter = property(cycles, "denoising_prefilter")
+        .filter(|v| (1.0..=3.0).contains(v))
+        .map_or(3, |v| v as u8);
+    let denoiser_quality = property(cycles, "denoising_quality")
+        .filter(|v| (1.0..=3.0).contains(v))
+        .map_or(1, |v| v as u8);
+    let denoiser_input_passes = property(cycles, "denoising_input_passes")
+        .filter(|v| (1.0..=3.0).contains(v))
+        .map_or(3, |v| v as u8);
+    let dither_intensity = source
+        .field("r.dither_intensity")
+        .map(|f| f.float(""))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+    let display_device = if display == "sRGB" { "" } else { display };
+    let defaults = flags == 0
+        && canon(adaptive_threshold) == 0.01
+        && adaptive_min_samples == 0
+        && min_bounce == 0
+        && transparent_min_bounce == 0
+        && matches!(sampling_pattern, 1 | 2)
+        && canon(scrambling_distance) == 1.0
+        && canon(film_transparent_roughness) == 0.1
+        && denoiser_type == 0
+        && denoise_use_gpu == 0
+        && denoiser_prefilter == 3
+        && denoiser_quality == 1
+        && denoiser_input_passes == 3
+        && canon(dither_intensity) == 0.0
+        && display_device.is_empty();
+    if !defaults {
+        let mut data = b"BACYC001".to_vec();
+        data.extend(1u32.to_le_bytes());
+        data.extend(flags.to_le_bytes());
+        data.extend(canon(adaptive_threshold).to_le_bytes());
+        data.extend(adaptive_min_samples.to_le_bytes());
+        data.extend(min_bounce.to_le_bytes());
+        data.extend(transparent_min_bounce.to_le_bytes());
+        data.extend(sampling_pattern.to_le_bytes());
+        data.extend(canon(scrambling_distance).to_le_bytes());
+        data.extend(canon(film_transparent_roughness).to_le_bytes());
+        data.extend(denoiser_type.to_le_bytes());
+        data.push(denoise_use_gpu);
+        data.push(denoiser_prefilter);
+        data.push(denoiser_quality);
+        data.push(denoiser_input_passes);
+        data.extend(canon(dither_intensity).to_le_bytes());
+        data.extend((display_device.len() as u32).to_le_bytes());
+        data.extend(display_device.as_bytes());
+        let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+        scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
+    }
     Ok(())
 }

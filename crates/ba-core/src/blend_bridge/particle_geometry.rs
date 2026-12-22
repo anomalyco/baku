@@ -1274,13 +1274,7 @@ fn load_proto(
     let empty_skins = HashMap::new();
     let empty_worlds = HashMap::new();
     let empty_poses = HashMap::new();
-    let empty_nodes = super::NodesContext {
-        objects: &empty_objs,
-        skins: &empty_skins,
-        worlds: &empty_worlds,
-        poses: &empty_poses,
-        active: std::cell::RefCell::new(Vec::new()),
-    };
+    let empty_nodes = super::NodesContext::new(&empty_objs, &empty_skins, &empty_worlds, &empty_poses);
     let mut eval_cage = None;
     let mut mesh = match super::lower_in_with_cage(
         file,
@@ -1545,13 +1539,7 @@ pub(super) fn instances(
                 let empty_skins = HashMap::new();
                 let empty_worlds = HashMap::new();
                 let empty_poses = HashMap::new();
-                let empty_nodes = super::NodesContext {
-                    objects: &empty_objs,
-                    skins: &empty_skins,
-                    worlds: &empty_worlds,
-                    poses: &empty_poses,
-                    active: std::cell::RefCell::new(Vec::new()),
-                };
+                let empty_nodes = super::NodesContext::new(&empty_objs, &empty_skins, &empty_worlds, &empty_poses);
                 let use_mod_stack = part.int("use_modifier_stack") != 0;
                 let Ok((emit_mesh, deformed_only)) = super::hair_emitter_pair(
                     file,

@@ -1,6 +1,8 @@
 #pragma once
 #include "bsg_reader.h"
 
+#include <cmath>
+
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 
@@ -29,9 +31,19 @@ inline ccl::SkyTextureNode *sky_node(ccl::ShaderGraph &graph, Bytes data)
   sky->set_turbidity(parameter(1, 10));
   sky->set_ground_albedo(parameter(0, 1));
   sky->set_sun_size(parameter(0, 6.284f));
-  sky->set_sun_intensity(parameter(0, 1e8f));
-  sky->set_sun_elevation(parameter(-1e6f, 1e6f));
-  sky->set_sun_rotation(parameter(-1e6f, 1e6f));
+  auto finite = [&]() {
+    const float v = r.f32();
+    require(std::isfinite(v), "sky parameter out of bounds");
+    return v;
+  };
+  auto non_negative = [&]() {
+    const float v = r.f32();
+    require(std::isfinite(v) && v >= 0.0f, "sky parameter out of bounds");
+    return v;
+  };
+  sky->set_sun_intensity(non_negative());
+  sky->set_sun_elevation(finite());
+  sky->set_sun_rotation(finite());
   sky->set_altitude(parameter(0, 1e5f));
   sky->set_air_density(parameter(0, 1000));
   sky->set_aerosol_density(parameter(0, 1000));

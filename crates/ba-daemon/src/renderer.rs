@@ -953,13 +953,14 @@ fn probe_candidates(requested: &str) -> Vec<&'static str> {
             .copied()
             .filter(|&d| match d {
                 "METAL" => cfg!(target_os = "macos"),
-                "OPTIX" | "CUDA" => cfg!(not(target_os = "macos")),
+                "OPTIX" | "CUDA" | "HIP" => cfg!(not(target_os = "macos")),
                 _ => false,
             })
             .collect(),
         "METAL" if cfg!(target_os = "macos") => vec!["METAL"],
         "OPTIX" if cfg!(not(target_os = "macos")) => vec!["OPTIX"],
         "CUDA" if cfg!(not(target_os = "macos")) => vec!["CUDA"],
+        "HIP" if cfg!(not(target_os = "macos")) => vec!["HIP"],
         _ => Vec::new(),
     }
 }

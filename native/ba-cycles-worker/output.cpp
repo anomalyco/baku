@@ -45,8 +45,33 @@ OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
       throw std::runtime_error("ba: failed to load OCIO configuration");
     }
 
-    const char *display_name = "sRGB";
+    const std::string display_name_string = display.display.empty() ? "sRGB" : display.display;
+    const char *display_name = display_name_string.c_str();
     const char *view_name = display.view.c_str();
+
+    bool display_found = false;
+    for (int i = 0; i < config->getNumDisplays(); ++i) {
+      const char *name = config->getDisplay(i);
+      if (name && display_name_string == name) {
+        display_found = true;
+        break;
+      }
+    }
+    if (!display_found) {
+      throw std::runtime_error("ba: unknown OCIO display '" + display_name_string + "'");
+    }
+    bool view_found = false;
+    for (int i = 0; i < config->getNumViews(display_name); ++i) {
+      const char *name = config->getView(display_name, i);
+      if (name && display.view == name) {
+        view_found = true;
+        break;
+      }
+    }
+    if (!view_found) {
+      throw std::runtime_error("ba: unknown OCIO view '" + display.view + "' for display '" +
+                               display_name_string + "'");
+    }
 
     OCIO::ConstColorSpaceRcPtr scene_linear = config->getColorSpace(OCIO::ROLE_SCENE_LINEAR);
     if (!scene_linear) {
@@ -151,6 +176,9 @@ OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
 
 OCIO::ConstCPUProcessorRcPtr cached_display_processor(const ba::Display &display)
 {
+  if (!std::isfinite(display.dither) || display.dither < 0.0f) {
+    throw std::runtime_error("ba: invalid display dither intensity");
+  }
   // Priming and output can run on different threads. Curves are applied
   // separately in transform_row and do not affect the processor.
   static std::mutex mutex;
@@ -158,7 +186,8 @@ OCIO::ConstCPUProcessorRcPtr cached_display_processor(const ba::Display &display
   static OCIO::ConstCPUProcessorRcPtr cpu;
   std::lock_guard lock(mutex);
   if (!cpu || current.exposure != display.exposure || current.gamma != display.gamma ||
-      current.look != display.look || current.view != display.view) {
+      current.look != display.look || current.view != display.view ||
+      current.display != display.display) {
     auto next = build_display_processor(display);
     current = display;
     cpu = std::move(next);
@@ -219,6 +248,7 @@ void transform_row(const float *src, float *row, unsigned char *bytes, int width
     throw std::runtime_error(ocio_message(e));
   }
 
+  const bool dither = display.dither > 0.0f;
   for (size_t i = 0; i < count; i += 4) {
     const float alpha = row[i + 3];
     if (alpha != 0.0f && alpha != 1.0f) {
@@ -227,7 +257,7 @@ void transform_row(const float *src, float *row, unsigned char *bytes, int width
       row[i + 2] *= alpha;
     }
 
-    const float d = (display.dither != 0.0f)
+    const float d = dither
                         ? (dither_random_value(static_cast<int>(i >> 2), blender_y) * 0.0033f *
                            display.dither)
                         : 0.0f;

@@ -232,8 +232,7 @@ impl Session {
             cause,
             conflicting_entities,
         };
-        if actor_id.trim().is_empty() || actor_id.len() > 128 || ops.is_empty() || ops.len() > 4096
-        {
+        if actor_id.trim().is_empty() || ops.is_empty() {
             return Err(reject(
                 Cause::Invalid("actor or operation count".into()),
                 vec![],

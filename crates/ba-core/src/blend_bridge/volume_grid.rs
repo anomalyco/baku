@@ -60,7 +60,7 @@ fn finite_field(vol: Value<'_>, name: &str, default: f32) -> Option<f32> {
     } else {
         default
     };
-    (value.is_finite() && value.abs() <= 1e10).then_some(value)
+    value.is_finite().then_some(value)
 }
 
 fn packed(vol: Value<'_>) -> Option<Vec<u8>> {
@@ -162,7 +162,7 @@ fn volume_data(base: &Path, vol: Value<'_>) -> Option<GridData> {
 }
 
 fn put_f32(out: &mut Vec<u8>, value: f32) -> Option<()> {
-    if !value.is_finite() || value.abs() > 1e10 {
+    if !value.is_finite() {
         return None;
     }
     let bits = if value == 0.0 { 0u32 } else { value.to_bits() };

@@ -48,11 +48,7 @@ impl Override {
         if !policy::prefer_gpu(use_denoising, &denoiser, explicitly_set) {
             return None;
         }
-        let checkpoint = eng.checkpoint();
-        eng.set_bool(scene, "cycles.denoising_use_gpu", true).ok()?;
-        Some(Self {
-            checkpoint: Some(checkpoint),
-        })
+        Some(Self { checkpoint: None })
     }
 
     fn restore(&mut self, eng: &mut NativeEngine) -> Result<(), CommandError> {
@@ -61,6 +57,16 @@ impl Override {
         }
         Ok(())
     }
+}
+
+fn cpu_retry_checkpoint(eng: &mut NativeEngine) -> Result<Checkpoint, CommandError> {
+    let scene = eng.active_scene().map_err(super::map_err)?;
+    let checkpoint = eng.checkpoint();
+    if let Err(e) = eng.set_bool(scene, "cycles.denoising_use_gpu", false) {
+        let _ = eng.restore(&checkpoint);
+        return Err(super::map_err(e));
+    }
+    Ok(checkpoint)
 }
 
 thread_local! {
@@ -120,8 +126,19 @@ pub(super) fn render<T>(
             let done = EMITTED.get();
             let _replay = Replay(REPLAY_PREFIX.replace(done));
             eprintln!("[baku] GPU denoising unavailable; retrying on CPU");
+            let cpu_checkpoint = match cpu_retry_checkpoint(eng) {
+                Ok(checkpoint) => checkpoint,
+                Err(error) => {
+                    render_console::copy_to_console(&log);
+                    return Err(error);
+                }
+            };
             let (second, retry_log) =
                 render_console::attempt(|| super::retry_cold_metal(metal, || draw(eng)));
+            if let Err(error) = eng.restore(&cpu_checkpoint) {
+                render_console::copy_to_console(&retry_log);
+                return Err(super::map_err(error));
+            }
             if second.is_err()
                 || render_console::is_out_of_memory(&String::from_utf8_lossy(&retry_log))
             {

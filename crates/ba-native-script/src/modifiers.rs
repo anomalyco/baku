@@ -10,9 +10,7 @@ use glam::{Mat4, Vec3};
 use serde_json::Value;
 use std::collections::HashMap;
 
-const MAX_VERTICES: usize = 4_000_000;
-const MAX_TRIANGLES: usize = 2_000_000;
-const MAX_TOPOLOGY_INDICES: usize = 32_000_000;
+const MAX_ELEMENTS: usize = u32::MAX as usize;
 const MAX_COORD: f64 = 1.0e30;
 
 const COMMON_KEYS: &[&str] = &[
@@ -291,18 +289,14 @@ fn validate_input(geometry: &Geometry) -> Result<Bounds> {
     let vertex_count = geometry.positions.len();
     let triangle_count = geometry.indices.len();
     ensure!(
-        vertex_count <= MAX_VERTICES,
-        "modifier: input exceeds {MAX_VERTICES} vertices"
-    );
-    ensure!(
-        triangle_count <= MAX_TRIANGLES,
-        "modifier: input exceeds {MAX_TRIANGLES} triangles"
+        vertex_count <= MAX_ELEMENTS,
+        "modifier: input vertex count exceeds the u32 index range"
     );
     ensure!(
         triangle_count
             .checked_mul(3)
-            .is_some_and(|count| count <= MAX_TOPOLOGY_INDICES),
-        "modifier: input topology exceeds index limit"
+            .is_some_and(|count| count <= MAX_ELEMENTS),
+        "modifier: input topology exceeds the u32 index range"
     );
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
@@ -344,20 +338,20 @@ fn validate_output(geometry: &Geometry) -> Result<()> {
 
 fn check_counts(vertices: u64, triangles: u64, label: &str) -> Result<()> {
     ensure!(
-        vertices <= MAX_VERTICES as u64,
-        "modifier: {label} output exceeds {MAX_VERTICES} vertices"
+        vertices <= MAX_ELEMENTS as u64,
+        "modifier: {label} output vertex count exceeds the u32 index range"
     );
     ensure!(
-        triangles <= MAX_TRIANGLES as u64,
-        "modifier: {label} output exceeds {MAX_TRIANGLES} triangles"
+        triangles <= MAX_ELEMENTS as u64,
+        "modifier: {label} output triangle count exceeds the u32 index range"
     );
     Ok(())
 }
 
 fn check_topology_indices(indices: u64, label: &str) -> Result<()> {
     ensure!(
-        indices <= MAX_TOPOLOGY_INDICES as u64,
-        "modifier: {label} output topology exceeds index limit"
+        indices <= MAX_ELEMENTS as u64,
+        "modifier: {label} output topology exceeds the u32 index range"
     );
     Ok(())
 }
@@ -586,8 +580,8 @@ fn preflight_subsurf(geometry: &Geometry, bounds: Bounds, levels: u32) -> Result
             .ok_or_else(|| anyhow!("modifier: SUBSURF index count overflow"))?;
         check_counts(vertices, triangles, "SUBSURF")?;
         ensure!(
-            faces <= MAX_VERTICES as u64,
-            "modifier: SUBSURF output faces exceed limit"
+            faces <= MAX_ELEMENTS as u64,
+            "modifier: SUBSURF output faces exceed the u32 index range"
         );
         check_topology_indices(indices, "SUBSURF")?;
     }
@@ -995,8 +989,8 @@ fn preflight_solidify(
         .and_then(|value| value.checked_add(rim_edges.checked_mul(4)?))
         .ok_or_else(|| anyhow!("modifier: SOLIDIFY index count overflow"))?;
     ensure!(
-        faces <= MAX_VERTICES as u64,
-        "modifier: SOLIDIFY output faces exceed limit"
+        faces <= MAX_ELEMENTS as u64,
+        "modifier: SOLIDIFY output faces exceed the u32 index range"
     );
     check_counts(vertices, triangles, "SOLIDIFY")?;
     check_topology_indices(indices, "SOLIDIFY")
@@ -1572,8 +1566,8 @@ fn apply_boolean(doc: &mut Document, target_index: usize, m: &Value) -> Result<(
         .checked_add(operand_geometry.indices.len())
         .ok_or_else(|| anyhow!("BOOLEAN input triangle count overflow"))?;
     ensure!(
-        total_triangles <= MAX_TRIANGLES,
-        "BOOLEAN input exceeds {MAX_TRIANGLES} triangles"
+        total_triangles <= MAX_ELEMENTS,
+        "BOOLEAN input exceeds the u32 index range"
     );
     let base = std::mem::take(&mut doc.meshes[target_index].geometry);
     let mut temp = Document::default();
@@ -1684,12 +1678,12 @@ fn geometry_to_mesh(engine: &Engine, geometry: &Geometry) -> Result<Mesh> {
     let vertices = geometry.positions.len();
     let triangles = geometry.indices.len();
     ensure!(
-        vertices <= MAX_VERTICES,
-        "modifier: mesh exceeds {MAX_VERTICES} vertices"
+        vertices <= MAX_ELEMENTS,
+        "modifier: mesh vertex count exceeds the u32 index range"
     );
     ensure!(
-        triangles <= MAX_TRIANGLES,
-        "modifier: mesh exceeds {MAX_TRIANGLES} triangles"
+        triangles <= MAX_ELEMENTS,
+        "modifier: mesh triangle count exceeds the u32 index range"
     );
     let mut positions = Vec::with_capacity(vertices);
     for position in &geometry.positions {
@@ -1713,8 +1707,8 @@ fn mesh_to_geometry(engine: &Engine, mesh: &Mesh) -> Result<Geometry> {
     let raw_positions = engine.download(&mesh.positions)?;
     let vertex_count = raw_positions.len();
     ensure!(
-        vertex_count <= MAX_VERTICES,
-        "modifier: output exceeds {MAX_VERTICES} vertices"
+        vertex_count <= MAX_ELEMENTS,
+        "modifier: output vertex count exceeds the u32 index range"
     );
     let mut positions = Vec::with_capacity(vertex_count);
     for position in &raw_positions {
@@ -1741,8 +1735,8 @@ fn mesh_to_geometry(engine: &Engine, mesh: &Mesh) -> Result<Geometry> {
             indices
                 .len()
                 .checked_add(added)
-                .is_some_and(|count| count <= MAX_TRIANGLES),
-            "modifier: output exceeds {MAX_TRIANGLES} triangles"
+                .is_some_and(|count| count <= MAX_ELEMENTS),
+            "modifier: output triangle count exceeds the u32 index range"
         );
         for pair in face[1..].windows(2) {
             indices.push([face[0], pair[0], pair[1]]);
@@ -2001,7 +1995,7 @@ mod tests {
         let error = apply(
             &mut doc,
             "Cube",
-            &json!({"type": "ARRAY", "count": 10_000_000}),
+            &json!({"type": "ARRAY", "count": u32::MAX}),
         )
         .expect_err("huge array must be preflighted");
         assert!(!error.to_string().is_empty());

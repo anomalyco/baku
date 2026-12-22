@@ -75,7 +75,9 @@ impl NativeEngine {
             for (queue, reader) in readers {
                 queue.lock().unwrap().push_back(reader);
             }
-            self.renderer.take();
+            if let Some(live) = &self.renderer {
+                live.reattach(&store);
+            }
             self.store = store;
             self.epochs.retired.clear();
         } else {

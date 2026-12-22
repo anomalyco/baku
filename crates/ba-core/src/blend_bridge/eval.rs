@@ -756,10 +756,6 @@ fn polygon_mesh(mesh: &Mesh, stack: &[Step], remaining: &mut usize) -> Result<Me
                 sharp.push(edge.map(|i| i as u32));
             }
         }
-        ensure!(
-            sharp.len() <= mesh.corner_verts.len(),
-            "excess loose sharp edges"
-        );
     }
     // Mirror duplicates edges in authored order, omitting welded seam
     // duplicates. Face traversal order cannot reconstruct that ordering.
@@ -1108,13 +1104,7 @@ pub(super) fn lower_with_cage(
     let skins = std::collections::HashMap::new();
     let worlds = std::collections::HashMap::new();
     let poses = std::collections::HashMap::new();
-    let nodes = NodesContext {
-        objects: &objects,
-        skins: &skins,
-        worlds: &worlds,
-        poses: &poses,
-        active: std::cell::RefCell::new(Vec::new()),
-    };
+    let nodes = NodesContext::new(&objects, &skins, &worlds, &poses);
     lower_in_with_cage(
         file,
         mesh,
@@ -1293,13 +1283,7 @@ pub(super) fn emitter_mesh(
     let skins = std::collections::HashMap::new();
     let worlds = std::collections::HashMap::new();
     let poses = std::collections::HashMap::new();
-    let nodes = NodesContext {
-        objects: &objects,
-        skins: &skins,
-        worlds: &worlds,
-        poses: &poses,
-        active: std::cell::RefCell::new(Vec::new()),
-    };
+    let nodes = NodesContext::new(&objects, &skins, &worlds, &poses);
     match run_stack(
         file,
         object,
@@ -1420,49 +1404,74 @@ pub(super) fn target_mesh(
         !nodes.active.borrow().contains(&object_old),
         "cyclic object info dependency"
     );
-    ensure!(
-        file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
-        "linked object info target"
-    );
-    let object = nodes
-        .objects
-        .iter()
-        .find(|o| o.old == object_old)
-        .context("missing object info target")?;
-    ensure!(
-        object.ty == ba_blend::scene::ObjectType::Mesh,
-        "unsupported object info target type"
-    );
-    let mut mesh = file.mesh(object.data)?;
-    let skin = nodes.skins.get(&object_old).cloned();
-    if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
-        mesh.normals.clear();
-        mesh.custom_normals = None;
+    if let Some(cached) = nodes.target_cache.borrow().get(&object_old).cloned() {
+        return cached
+            .map(|m| (*m).clone())
+            .context("cached unsupported target mesh");
     }
-    if !object
-        .modifiers
-        .iter()
-        .any(|m| m.show_render && !skip_in_stack(&m.kind))
-    {
-        return Ok(mesh);
+    let result = (|| -> Result<Mesh> {
+        ensure!(
+            file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
+            "linked object info target"
+        );
+        let object = nodes
+            .objects
+            .iter()
+            .find(|o| o.old == object_old)
+            .context("missing object info target")?;
+        ensure!(
+            object.ty == ba_blend::scene::ObjectType::Mesh,
+            "unsupported object info target type"
+        );
+        let mut mesh = file.mesh(object.data)?;
+        let skin = nodes.skins.get(&object_old).cloned();
+        if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
+            mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+            mesh.normals.clear();
+            mesh.custom_normals = None;
+        }
+        if !object
+            .modifiers
+            .iter()
+            .any(|m| m.show_render && !skip_in_stack(&m.kind))
+        {
+            return Ok(mesh);
+        }
+        let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
+        let mut eval_cage = None;
+        nodes.active.borrow_mut().push(object_old);
+        let result = lower_in_with_cage(
+            file,
+            &mut mesh,
+            object,
+            &slots,
+            skin,
+            remaining,
+            nodes,
+            Some(&mut eval_cage),
+        );
+        nodes.active.borrow_mut().pop();
+        result?;
+        eval_cage.context("target modifier stack did not produce a polygon mesh")
+    })();
+    match result {
+        Ok(mesh) => {
+            nodes
+                .target_cache
+                .borrow_mut()
+                .insert(object_old, Some(std::sync::Arc::new(mesh.clone())));
+            Ok(mesh)
+        }
+        Err(err) => {
+            if !err
+                .chain()
+                .any(|cause| cause.to_string().contains("cyclic object info dependency"))
+            {
+                nodes.target_cache.borrow_mut().insert(object_old, None);
+            }
+            Err(err)
+        }
     }
-    let slots: Vec<Id> = vec![[0u8; 16]; object.material_slots.len().max(1)];
-    let mut eval_cage = None;
-    nodes.active.borrow_mut().push(object_old);
-    let result = lower_in_with_cage(
-        file,
-        &mut mesh,
-        object,
-        &slots,
-        skin,
-        remaining,
-        nodes,
-        Some(&mut eval_cage),
-    );
-    nodes.active.borrow_mut().pop();
-    result?;
-    eval_cage.context("target modifier stack did not produce a polygon mesh")
 }
 
 pub(super) fn target_geometry(

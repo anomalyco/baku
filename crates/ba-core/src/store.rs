@@ -293,27 +293,17 @@ impl SceneStore {
     }
 }
 
-// Scene::build always starts at zero. A no-op graph commit is the only
-// public way to retag a validated snapshot, including its lease descriptor.
-// Bound transient history while advancing; do not replay any scene edits.
-pub(crate) fn retag(mut snapshot: Snapshot, revision: u64) -> Result<Snapshot> {
+// Retag a validated snapshot in O(1), including its lease descriptor,
+// without replaying scene edits or advancing transient history.
+pub(crate) fn retag(snapshot: Snapshot, revision: u64) -> Result<Snapshot> {
+    if snapshot.revision() == revision {
+        return Ok(snapshot);
+    }
     ensure!(
         snapshot.revision() <= revision,
         "snapshot is ahead of target revision"
     );
-    while snapshot.revision() < revision {
-        let start = snapshot.revision();
-        let scratch = graph::SceneStore::new(snapshot);
-        for base_revision in start..revision.min(start.saturating_add(256)) {
-            scratch.commit(CommitRequest {
-                base_revision,
-                actor_id: String::new(),
-                ops: vec![],
-            })?;
-        }
-        snapshot = (*scratch.head()).clone();
-    }
-    Ok(snapshot)
+    snapshot.with_revision(revision).map_err(Into::into)
 }
 
 pub struct Subscription {

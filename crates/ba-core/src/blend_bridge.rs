@@ -47,12 +47,22 @@ pub struct LoadedBlend {
 pub struct BlendSidecar {
     blend: Blend<'static>,
     namespace: Id,
+    document_id: Id,
     original: Arc<Snapshot>,
 }
 
 impl BlendSidecar {
     pub fn blend(&self) -> &Blend<'static> {
         &self.blend
+    }
+    pub fn namespace(&self) -> Id {
+        self.namespace
+    }
+    pub fn document_id(&self) -> Id {
+        self.document_id
+    }
+    pub(crate) fn original(&self) -> &Arc<Snapshot> {
+        &self.original
     }
     pub fn object_id(&self, name: &str) -> Option<Id> {
         self.blend
@@ -140,6 +150,7 @@ pub fn load_blend_to_store(
         sidecar: BlendSidecar {
             blend,
             namespace,
+            document_id,
             original,
         },
     })
@@ -424,20 +435,754 @@ fn sidecar_cannot_change_a_hidden_shared_user_or_child() -> Result<()> {
     Ok(())
 }
 
-fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
-    let key = |domain: &[u8], address| key(namespace, domain, address);
-    let mut scene = Scene {
-        document_id,
-        provenance: format!("ba-blend {}", blend.header().version),
-        ..Scene::default()
-    };
-    scene.color.view = scene.resources.string("AgX")?;
-    let source = blend
+#[derive(Default)]
+pub struct EvalCache(std::sync::Mutex<EvalCacheInner>);
+
+impl EvalCache {
+    pub fn hits(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .hits
+    }
+    pub fn misses(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .misses
+    }
+    pub fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last = None;
+    }
+}
+
+#[derive(Default)]
+struct EvalCacheInner {
+    hits: u64,
+    misses: u64,
+    last: Option<Arc<CachedLower>>,
+}
+
+struct CachedLower {
+    non_scene_hash: [u8; 32],
+    scene_struct_hash: [u8; 32],
+    dir: std::path::PathBuf,
+    namespace: Id,
+    document_id: Id,
+    frame_bits: u32,
+    subframe_bits: u32,
+    evaluation: ba_blend::scene::InstanceMode,
+    base_scene: Scene,
+    skins_hash: [u8; 32],
+    worlds_hash: [u8; 32],
+    has_time_mods: bool,
+    meshes: HashMap<Id, (u64, graph::Mesh)>,
+    cages: HashMap<Id, Vec<[f32; 3]>>,
+    axes: HashMap<Id, usize>,
+}
+
+struct CachedReuse<'a> {
+    meshes: &'a HashMap<Id, (u64, graph::Mesh)>,
+    cages: &'a HashMap<Id, Vec<[f32; 3]>>,
+    axes: &'a HashMap<Id, usize>,
+}
+
+struct LoweredScene {
+    scene: Scene,
+    skins_hash: [u8; 32],
+    worlds_hash: [u8; 32],
+    has_time_mods: bool,
+    mesh_updates: Vec<(Id, u64, graph::Mesh)>,
+    cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)>,
+    axes: Option<HashMap<Id, usize>>,
+}
+
+fn is_settings_asset(data: &[u8]) -> bool {
+    [
+        b"BALIT001",
+        b"BACYC001",
+        b"BAMOT001",
+        b"BAHAIR01",
+        b"BAHAIR02",
+        b"BACNR001",
+        b"BACAM001",
+        b"BAVIEW01",
+        b"BALINK01",
+        b"BALUV001",
+    ]
+    .into_iter()
+    .any(|magic| data.starts_with(magic))
+}
+
+fn is_rebuilt_asset(data: &[u8]) -> bool {
+    is_settings_asset(data) || data.starts_with(b"BAPHAR01") || data.starts_with(b"BAORD001")
+}
+
+fn source_scene<'a>(blend: &'a Blend<'_>) -> Option<ba_blend::Value<'a>> {
+    blend
         .ids("GLOB")
         .next()
         .and_then(|v| v.follow("curscene"))
         .filter(|v| v.ty() == "Scene")
-        .or_else(|| blend.ids("SC").next());
+        .or_else(|| blend.ids("SC").next())
+}
+
+fn hash_block(hasher: &mut blake3::Hasher, block: &ba_blend::Block, payload: &[u8]) {
+    hasher.update(&block.code);
+    hasher.update(&block.old.to_le_bytes());
+    hasher.update(&(block.sdna as u64).to_le_bytes());
+    hasher.update(&(block.count as u64).to_le_bytes());
+    hasher.update(payload);
+}
+
+fn non_scene_hash(blend: &Blend<'_>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let mut owner = [0u8; 4];
+    for block in blend.blocks() {
+        if block.code != *b"DATA" {
+            owner = block.code;
+        }
+        if matches!(
+            &owner,
+            b"SC\0\0" | b"GLOB" | b"WM\0\0" | b"SCR\0" | b"WS\0\0"
+        ) {
+            continue;
+        }
+        hash_block(&mut hasher, block, blend.payload(block));
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn collect_idprop(value: ba_blend::Value<'_>, out: &mut HashSet<u64>) {
+    if !out.insert(value.old()) {
+        return;
+    }
+    for child in value.list("data.group") {
+        collect_idprop(child, out);
+    }
+    for field in ["data.pointer", "data.array"] {
+        let old = value.ptr(field);
+        if old != 0 {
+            out.insert(old);
+        }
+    }
+}
+
+fn excluded_scene_data(scene: ba_blend::Value<'_>) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for field in ["id.system_properties", "id.properties"] {
+        let Some(root) = scene.follow(field) else {
+            continue;
+        };
+        if root.ty() != "IDProperty" || root.int("type") != 6 {
+            continue;
+        }
+        for item in root.list("data.group") {
+            if item.ty() == "IDProperty"
+                && matches!(item.string("name"), "cycles" | "cycles_curves")
+            {
+                collect_idprop(item, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn scene_struct_hash(blend: &Blend<'_>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&blend.header().version.to_le_bytes());
+    if let Some(glob) = blend.ids("GLOB").next() {
+        hasher.update(&glob.ptr("curscene").to_le_bytes());
+        hasher.update(&glob.ptr("cur_view_layer").to_le_bytes());
+        hasher.update(&glob.int("subversion").to_le_bytes());
+    }
+    let source = source_scene(blend);
+    if let Some(scene) = source {
+        hasher.update(&scene.old().to_le_bytes());
+        for field in ["world", "master_collection", "toolsettings", "adt"] {
+            hasher.update(&scene.ptr(field).to_le_bytes());
+        }
+        for field in [
+            "view_layers.first",
+            "view_layers.last",
+            "base.first",
+            "base.last",
+        ] {
+            hasher.update(&scene.ptr(field).to_le_bytes());
+        }
+        if let Some(render) = scene.field("r") {
+            hasher.update(&render.int("mode").to_le_bytes());
+            hasher.update(&render.float("blurfac").to_bits().to_le_bytes());
+            hasher
+                .update(&render.int("motion_blur_position").to_le_bytes());
+            hasher.update(&render.int("alphamode").to_le_bytes());
+            hasher.update(&render.int("actlay").to_le_bytes());
+            hasher.update(&render.float("simplify_particles_render").to_bits().to_le_bytes());
+        }
+        let excluded = excluded_scene_data(scene);
+        let mut in_scene = false;
+        for block in blend.blocks() {
+            if block.code != *b"DATA" {
+                in_scene = block.code == *b"SC\0\0" && block.old == scene.old();
+                continue;
+            }
+            if !in_scene || excluded.contains(&block.old) {
+                continue;
+            }
+            hash_block(&mut hasher, block, blend.payload(block));
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn scene_frame(blend: &Blend<'_>) -> (i32, f32) {
+    let Some(scene) = source_scene(blend) else {
+        return (1, 0.);
+    };
+    let frame = scene
+        .field("r")
+        .map_or(1, |render| render.int("cfra") as i32);
+    (frame, scene.float("r.subframe"))
+}
+
+fn frame_bits(blend: &Blend<'_>) -> (u32, u32) {
+    let (frame, subframe) = scene_frame(blend);
+    let frame_bits = (frame as f32).to_bits();
+    let subframe_bits = if subframe == 0.0 {
+        0
+    } else {
+        subframe.to_bits()
+    };
+    (frame_bits, subframe_bits)
+}
+
+fn time_modifier(kind: &str) -> bool {
+    matches!(
+        kind,
+        "CLOTH"
+            | "SOFT_BODY"
+            | "SOFTBODY"
+            | "FLUID"
+            | "FLUID_SIM"
+            | "DYNAMIC_PAINT"
+            | "PARTICLE_SYSTEM"
+            | "MESH_CACHE"
+            | "MESH_SEQUENCE_CACHE"
+            | "NODES"
+            | "OCEAN"
+            | "WAVE"
+            | "BUILD"
+            | "EXPLODE"
+    )
+}
+
+fn scene_has_time_mods(
+    blend: &Blend<'_>,
+    objects: &[ba_blend::scene::Object],
+    linked_nonempty: bool,
+) -> bool {
+    if linked_nonempty {
+        return true;
+    }
+    if let Some(scene) = source_scene(blend)
+        && scene
+            .field("r")
+            .is_some_and(|render| render.int("mode") & (1 << 14) != 0)
+    {
+        return true;
+    }
+    if objects
+        .iter()
+        .any(|object| object.modifiers.iter().any(|m| time_modifier(&m.kind)))
+    {
+        return true;
+    }
+    if scene_has_animated_shaders(blend) {
+        return true;
+    }
+    blend.ids("ME").any(|mesh| {
+        mesh.ptr("key") != 0
+            && mesh
+                .follow("key")
+                .is_some_and(|keys| keys.ptr("adt") != 0)
+    })
+}
+
+fn id_or_tree_has_adt(id: ba_blend::Value<'_>) -> bool {
+    if id.field("adt").is_some() && id.ptr("adt") != 0 {
+        return true;
+    }
+    id.follow("nodetree")
+        .filter(|t| t.ty() == "bNodeTree")
+        .is_some_and(|t| t.field("adt").is_some() && t.ptr("adt") != 0)
+}
+
+fn scene_has_animated_shaders(blend: &Blend<'_>) -> bool {
+    ["MA", "WO", "LA", "NT", "CA"]
+        .into_iter()
+        .any(|code| blend.ids(code).any(id_or_tree_has_adt))
+}
+
+fn hash_mat4(hasher: &mut blake3::Hasher, matrix: Mat4) {
+    for value in matrix.to_cols_array() {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+}
+
+fn hash_affine(hasher: &mut blake3::Hasher, affine: graph::Affine) {
+    for value in affine {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+}
+
+fn hash_pose(hasher: &mut blake3::Hasher, pose: &rigs::Pose) {
+    hash_mat4(hasher, pose.world);
+    let mut bones: Vec<_> = pose.bones.iter().collect();
+    bones.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    hasher.update(&(bones.len() as u64).to_le_bytes());
+    for (name, value) in bones {
+        let (matrix, length) = *value;
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hash_mat4(hasher, matrix);
+        hasher.update(&length.to_bits().to_le_bytes());
+    }
+}
+
+fn hash_worlds(worlds: &HashMap<u64, Mat4>, entities: &BTreeMap<Id, Entity>, objects: &[ba_blend::scene::Object], namespace: Id) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let mut keys: Vec<_> = worlds.keys().copied().collect();
+    keys.sort_unstable();
+    hasher.update(&(keys.len() as u64).to_le_bytes());
+    for old in keys {
+        hasher.update(&old.to_le_bytes());
+        hash_mat4(&mut hasher, worlds[&old]);
+        if let Some(ent) = entities.get(&key(namespace, b"OB", old)) {
+            hasher.update(&ent.visibility.to_le_bytes());
+            hasher.update(&ent.flags.to_le_bytes());
+        }
+    }
+    let mut raw: Vec<_> = objects.iter().map(|o| (o.old, world_transform(o))).collect();
+    raw.sort_unstable_by_key(|(old, _)| *old);
+    for (old, tf) in raw {
+        hasher.update(&old.to_le_bytes());
+        hash_affine(&mut hasher, tf);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn hash_skins(
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    poses: &HashMap<u64, rigs::Pose>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let mut keys: Vec<_> = skins.keys().copied().collect();
+    keys.sort_unstable();
+    hasher.update(&(keys.len() as u64).to_le_bytes());
+    for key in keys {
+        hasher.update(&key.to_le_bytes());
+        let points = &skins[&key];
+        hasher.update(&(points.len() as u64).to_le_bytes());
+        for point in points {
+            for value in point {
+                hasher.update(&value.to_bits().to_le_bytes());
+            }
+        }
+    }
+    let mut keys: Vec<_> = poses.keys().copied().collect();
+    keys.sort_unstable();
+    hasher.update(&(keys.len() as u64).to_le_bytes());
+    for key in keys {
+        hasher.update(&key.to_le_bytes());
+        hash_pose(&mut hasher, &poses[&key]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn mesh_key_animated(blend: &Blend<'_>, mesh_old: u64) -> bool {
+    blend
+        .get(mesh_old)
+        .filter(|value| value.ty() == "Mesh")
+        .and_then(|value| value.follow("key"))
+        .is_some_and(|keys| keys.ptr("adt") != 0)
+}
+
+fn object_mesh_data_old(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> u64 {
+    blend
+        .get(object.old)
+        .map(|value| value.ptr("data"))
+        .unwrap_or(object.data)
+}
+
+fn modifier_targets(blend: &Blend<'_>, object: &ba_blend::scene::Object) -> Vec<u64> {
+    const FIELDS: [&str; 12] = [
+        "object",
+        "target",
+        "auxTarget",
+        "mirror_ob",
+        "offset_ob",
+        "curve_ob",
+        "object_from",
+        "object_to",
+        "map",
+        "texture",
+        "tar",
+        "origin_ob",
+    ];
+    let mut targets = Vec::new();
+    for modifier in &object.modifiers {
+        if let Some(target) = modifier.target {
+            targets.push(target);
+        }
+        let Some(raw) = blend.get(modifier.old) else {
+            continue;
+        };
+        for field in FIELDS {
+            let target = raw.ptr(field);
+            if target != 0 {
+                targets.push(target);
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+fn dep_time_dep(
+    blend: &Blend<'_>,
+    old: u64,
+    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    visited: &mut HashSet<u64>,
+) -> bool {
+    if !visited.insert(old) {
+        return false;
+    }
+    let Some(object) = objects.get(&old) else {
+        return false;
+    };
+    if object
+        .modifiers
+        .iter()
+        .any(|m| time_modifier(&m.kind))
+    {
+        return true;
+    }
+    if mesh_key_animated(blend, object_mesh_data_old(blend, object)) {
+        return true;
+    }
+    modifier_targets(blend, object)
+        .into_iter()
+        .any(|target| dep_time_dep(blend, target, objects, visited))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dep_state_hash(
+    blend: &Blend<'_>,
+    old: u64,
+    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    worlds: &HashMap<u64, Mat4>,
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    poses: &HashMap<u64, rigs::Pose>,
+    visited: &mut HashSet<u64>,
+    hasher: &mut blake3::Hasher,
+) {
+    if !visited.insert(old) {
+        return;
+    }
+    hasher.update(&old.to_le_bytes());
+    let Some(object) = objects.get(&old) else {
+        return;
+    };
+    if let Some(world) = worlds.get(&old) {
+        hash_mat4(hasher, *world);
+    } else {
+        hash_affine(hasher, world_transform(object));
+    }
+    if let Some(skin) = skins.get(&old) {
+        hasher.update(&(skin.len() as u64).to_le_bytes());
+        for point in skin {
+            for value in point {
+                hasher.update(&value.to_bits().to_le_bytes());
+            }
+        }
+    } else {
+        hasher.update(&0u64.to_le_bytes());
+    }
+    if let Some(pose) = poses.get(&old) {
+        hash_pose(hasher, pose);
+    } else {
+        hasher.update(&0u64.to_le_bytes());
+    }
+    for target in modifier_targets(blend, object) {
+        if objects.contains_key(&target) {
+            dep_state_hash(
+                blend, target, objects, worlds, skins, poses, visited, hasher,
+            );
+        } else {
+            hasher.update(&target.to_le_bytes());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_input_hash(
+    blend: &Blend<'_>,
+    mesh_old: u64,
+    id: Id,
+    slots: &[Id],
+    owner: Option<&ba_blend::scene::Object>,
+    objects: &HashMap<u64, &ba_blend::scene::Object>,
+    worlds: &HashMap<u64, Mat4>,
+    skins: &HashMap<u64, Vec<[f32; 3]>>,
+    poses: &HashMap<u64, rigs::Pose>,
+) -> (u64, bool) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&id);
+    hasher.update(&mesh_old.to_le_bytes());
+    for slot in slots {
+        hasher.update(slot);
+    }
+    let mut frame_sensitive = mesh_key_animated(blend, mesh_old);
+    if let Some(owner) = owner {
+        let mut visited = HashSet::new();
+        dep_state_hash(
+            blend,
+            owner.old,
+            objects,
+            worlds,
+            skins,
+            poses,
+            &mut visited,
+            &mut hasher,
+        );
+        frame_sensitive |= dep_time_dep(blend, owner.old, objects, &mut HashSet::new());
+    }
+    let digest = hasher.finalize();
+    let hash = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());
+    (hash, frame_sensitive)
+}
+
+fn materials_frame_stable(blend: &Blend<'_>) -> bool {
+    if ["MA", "NT"]
+        .into_iter()
+        .any(|code| blend.ids(code).any(id_or_tree_has_adt))
+    {
+        return false;
+    }
+    for material in blend.materials() {
+        let Some(tree) = material.node_tree() else {
+            continue;
+        };
+        let mut coordinates = tree.nodes_of("ShaderNodeTexCoord");
+        if let Some(coord) = coordinates.next()
+            && coordinates.next().is_none()
+            && coord
+                .tex_coord()
+                .is_some_and(|c| {
+                    !c.from_instancer
+                        && c.object_name.as_deref().is_some_and(|name| !name.is_empty())
+                })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scene_pose(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    frame: f32,
+) -> ([u8; 32], [u8; 32], bool) {
+    let key = |domain: &[u8], address| key(namespace, domain, address);
+    let source = source_scene(blend);
+    let membership = source.and_then(members);
+    let mut objects: Vec<_> = blend.objects().collect();
+    let influences = animation::sample(blend, &mut objects, frame);
+    let rigs::Sample {
+        skins,
+        poses,
+        linked,
+    } = rigs::evaluate(blend, dir, &objects, frame);
+    let mut probe = Scene::default();
+    for object in &objects {
+        if membership
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&object.old))
+        {
+            continue;
+        }
+        let id = key(b"OB", object.old);
+        let mut entity = Entity::new(id);
+        entity.visibility = visibility(object);
+        entity.transform = world_transform(object);
+        if matrix(entity.transform).determinant() == 0. {
+            entity.visibility = 0;
+            entity.transform = graph::IDENTITY;
+            for i in 0..3 {
+                entity.transform[i * 4 + 3] = object.matrix_world[3][i];
+            }
+        } else if entity.visibility == 0 {
+            entity.flags |= Entity::AUTHORED_HIDDEN;
+        }
+        probe.entities.insert(id, entity);
+    }
+    constraints::solve(blend, &mut probe, &poses, &influences, &|old| {
+        key(b"OB", old)
+    });
+    let worlds: HashMap<u64, Mat4> = objects
+        .iter()
+        .filter_map(|object| {
+            probe
+                .entities
+                .get(&key(b"OB", object.old))
+                .map(|entity| (object.old, matrix(entity.transform)))
+        })
+        .collect();
+    (
+        hash_worlds(&worlds, &probe.entities, &objects, namespace),
+        hash_skins(&skins, &poses),
+        !linked.is_empty(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_scene(
+    blend: &Blend<'_>,
+    base: &Scene,
+    dir: &Path,
+    namespace: Id,
+    document_id: Id,
+    frame_changed: bool,
+) -> Result<Scene> {
+    let mut scene = base.clone();
+    let previous_fps = scene.fps;
+    scene.document_id = document_id;
+    scene.provenance = format!("ba-blend {}", blend.header().version);
+    scene.color.ocio_digest = NULL;
+    scene.color.linear_space = scene.resources.string("scene_linear")?;
+    scene.color.display = scene.resources.string("sRGB")?;
+    scene.color.view = scene.resources.string("AgX")?;
+    scene.color.look = NULL;
+    scene.color.exposure = 0.;
+    scene.color.gamma = 1.;
+    scene.render.width = 1920;
+    scene.render.height = 1080;
+    scene.render.samples = 1;
+    scene.render.seed = 0;
+    scene.render.shutter = [0., 0.];
+    scene.frame = 1;
+    scene.subframe = 0.;
+    scene.fps = [24, 1];
+    let previous_camera = scene.render.camera;
+    scene.render.camera = [0; 16];
+    let source = source_scene(blend);
+    if let Some(scene_value) = source {
+        scene.scene_id = key(namespace, b"SC", scene_value.old());
+        if let Some(render) = scene_value.field("r") {
+            scene.frame = render.int("cfra") as i32;
+            let size = render.int("size").max(1);
+            let dimension = |name| {
+                (render.int(name) * size / 100).clamp(1, i64::from(u32::MAX)) as u32
+            };
+            scene.render.width = dimension("xsch");
+            scene.render.height = dimension("ysch");
+            if render.int("frs_sec") > 0 {
+                scene.fps = [
+                    render.int("frs_sec") as u32 * 1000,
+                    (render.float("frs_sec_base") * 1000.).max(1.) as u32,
+                ];
+            }
+        }
+        scene.subframe = scene_value.float("r.subframe");
+        let active = scene_value.ptr("camera");
+        if active != 0 {
+            let candidate = key(namespace, b"OB", active);
+            if scene.cameras.contains_key(&candidate) {
+                scene.render.camera = candidate;
+            }
+        }
+    }
+    if scene.render.camera == [0; 16] && scene.cameras.contains_key(&previous_camera) {
+        scene.render.camera = previous_camera;
+    }
+    let rebuild_motion = frame_changed || scene.fps != previous_fps;
+    scene.assets.0.retain(|_, data| {
+        if is_settings_asset(data.as_slice()) {
+            !rebuild_motion && data.starts_with(b"BAMOT001")
+        } else {
+            true
+        }
+    });
+    surface::settings(blend, &mut scene, dir)?;
+    Ok(scene)
+}
+
+fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Result<Scene> {
+    Ok(lower_impl(blend, document_id, namespace, dir, None, None, false, false)?.scene)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_impl(
+    blend: &Blend<'_>,
+    document_id: Id,
+    namespace: Id,
+    dir: &Path,
+    reuse: Option<&CachedReuse<'_>>,
+    seed: Option<Scene>,
+    preserve_materials: bool,
+    collect_cache: bool,
+) -> Result<LoweredScene> {
+    let key = |domain: &[u8], address| key(namespace, domain, address);
+    let seeded = seed.is_some();
+    let mut scene = match seed {
+        Some(mut scene) => {
+            scene.document_id = document_id;
+            scene.provenance = format!("ba-blend {}", blend.header().version);
+            scene.entities.clear();
+            scene.cameras.clear();
+            scene.lights.clear();
+            scene.color.ocio_digest = NULL;
+            scene.color.linear_space = scene.resources.string("scene_linear")?;
+            scene.color.display = scene.resources.string("sRGB")?;
+            scene.color.view = scene.resources.string("AgX")?;
+            scene.color.look = NULL;
+            scene.color.exposure = 0.;
+            scene.color.gamma = 1.;
+            scene.render.width = 1920;
+            scene.render.height = 1080;
+            scene.render.samples = 1;
+            scene.render.seed = 0;
+            scene.render.shutter = [0., 0.];
+            scene.render.camera = [0; 16];
+            scene.frame = 1;
+            scene.subframe = 0.;
+            scene.fps = [24, 1];
+            scene
+                .assets
+                .0
+                .retain(|_, data| !is_rebuilt_asset(data.as_slice()));
+            scene
+        }
+        None => {
+            let mut scene = Scene {
+                document_id,
+                provenance: format!("ba-blend {}", blend.header().version),
+                ..Scene::default()
+            };
+            scene.color.view = scene.resources.string("AgX")?;
+            scene
+        }
+    };
+    if !preserve_materials {
+        scene.materials.clear();
+    }
+    let source = source_scene(blend);
     let membership = source.and_then(members);
     let mut active = 0;
     let mut world = 0;
@@ -461,24 +1206,35 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
     }
     scene.subframe = source.map_or(0., |sc| sc.float("r.subframe"));
     let frame = scene.frame as f32 + scene.subframe;
-    if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
+    let world_animated = ["WO", "NT"]
+        .into_iter()
+        .any(|code| blend.ids(code).any(id_or_tree_has_adt));
+    if (!seeded || world_animated)
+        && let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none())
+    {
         background(blend, &w, frame, &mut scene, dir)?;
     }
     let mut objects: Vec<_> = blend.objects().collect();
     let influences = animation::sample(blend, &mut objects, frame);
     let mut axes = HashMap::new();
-    for mut m in blend.materials() {
-        if let Some(raw) = blend.get(m.old) {
-            animation::sample_material(blend, raw, frame, &mut m);
+    let recompute_axes = reuse.is_none() || !preserve_materials;
+    if recompute_axes {
+        for mut m in blend.materials() {
+            if let Some(raw) = blend.get(m.old) {
+                animation::sample_material(blend, raw, frame, &mut m);
+            }
+            let mut graph = surface::lower(blend, &m, &mut scene, dir)
+                .with_context(|| format!("material {}", m.name))?;
+            let id = key(b"MA", m.old);
+            if let Some(axis) = generated::lower(&m, &mut graph, &mut scene, &objects)? {
+                axes.insert(id, axis);
+            }
+            scene.materials.insert(id, graph);
         }
-        let mut graph = surface::lower(blend, &m, &mut scene, dir)
-            .with_context(|| format!("material {}", m.name))?;
-        let id = key(b"MA", m.old);
-        if let Some(axis) = generated::lower(&m, &mut graph, &mut scene, &objects)? {
-            axes.insert(id, axis);
-        }
-        scene.materials.insert(id, graph);
+    } else if let Some(cached) = reuse {
+        axes = cached.axes.clone();
     }
+    surface::settings(blend, &mut scene, dir)?;
     // Resolve instance bindings first. Decode one source mesh at a time,
     // sharing its polygon buffers across all object material overrides.
     let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();
@@ -630,15 +1386,23 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 .map(|e| (o.old, matrix(e.transform)))
         })
         .collect();
-    let nodes_context = eval::NodesContext {
-        objects: &objects,
-        skins: &skins,
-        worlds: &worlds,
-        poses: &poses,
-        active: std::cell::RefCell::new(Vec::new()),
+    let (worlds_hash, skins_hash, has_time_mods) = if collect_cache || reuse.is_some() {
+        (
+            hash_worlds(&worlds, &scene.entities, &objects, namespace),
+            hash_skins(&skins, &poses),
+            scene_has_time_mods(blend, &objects, !linked.is_empty()),
+        )
+    } else {
+        ([0; 32], [0; 32], false)
     };
+    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let object_index: HashMap<u64, &ba_blend::scene::Object> =
+        objects.iter().map(|o| (o.old, o)).collect();
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
+    let mut mesh_updates: Vec<(Id, u64, graph::Mesh)> = Vec::new();
+    let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
+    let mut used_meshes = HashSet::new();
     for mesh in blend.meshes().chain(linked.into_values().map(Ok)) {
         let mut mesh = mesh?;
         let Some(users) = bindings.remove(&mesh.old) else {
@@ -657,7 +1421,42 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             mesh.custom_normals = None;
         }
         for (mut id, slots) in users {
+            let binding_id = id;
+            let owner = evaluated.get(&binding_id).copied();
+            let (input_hash, frame_sensitive) = if collect_cache || reuse.is_some() {
+                mesh_input_hash(
+                    blend,
+                    mesh.old,
+                    binding_id,
+                    &slots,
+                    owner,
+                    &object_index,
+                    &worlds,
+                    &skins,
+                    &poses,
+                )
+            } else {
+                (0, false)
+            };
+            if let Some(cached) = reuse
+                && !frame_sensitive
+                && let Some((stored, cached_mesh)) = cached.meshes.get(&binding_id)
+                && *stored == input_hash
+            {
+                if let Some(owner) = owner
+                    && let Some(cage) = cached.cages.get(&binding_id)
+                {
+                    eval_cages.insert(owner.old, cage.clone());
+                }
+                scene
+                    .meshes
+                    .entry(binding_id)
+                    .or_insert_with(|| cached_mesh.clone());
+                used_meshes.insert(binding_id);
+                continue;
+            }
             let mut eval_cage = None;
+            let mut cacheable = true;
             let mut lowered = if let Some(owner) = evaluated.get(&id)
                 && let Ok(result) = eval::lower_in_with_cage(
                     blend,
@@ -689,13 +1488,14 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                     && !owner.material_slots.iter().any(|s| s.linked_to_object)
                 {
                     id = key(b"ME", mesh.old);
+                    cacheable = false;
                     scene
                         .entities
                         .get_mut(&key(b"OB", owner.old))
                         .context("missing mesh user")?
                         .geometry = id;
                 }
-                if scene.meshes.contains_key(&id) {
+                if used_meshes.contains(&id) {
                     continue;
                 }
                 geometry::lower(&mesh, slots).with_context(|| format!("mesh {}", mesh.name))?
@@ -719,10 +1519,21 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             if !color_source.colors.is_empty() {
                 geometry::colors(color_source, &mut lowered, &mut scene)?;
             }
+            if collect_cache && !frame_sensitive && cacheable {
+                mesh_updates.push((binding_id, input_hash, lowered.clone()));
+                if owner.is_some() {
+                    cage_updates.push((
+                        binding_id,
+                        eval_cage.as_ref().map(|cage| cage.positions.clone()),
+                    ));
+                }
+            }
             scene.meshes.insert(id, lowered);
+            used_meshes.insert(id);
         }
     }
     ensure!(bindings.is_empty(), "unresolved mesh bindings");
+    scene.meshes.retain(|id, _| used_meshes.contains(id));
     for o in &objects {
         let Some(raw) = blend.get(o.old) else {
             continue;
@@ -866,7 +1677,210 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
                 .or_insert(bytes);
         }
     }
-    Ok(scene)
+    Ok(LoweredScene {
+        scene,
+        skins_hash,
+        worlds_hash,
+        has_time_mods,
+        mesh_updates,
+        cage_updates,
+        axes: recompute_axes.then_some(axes),
+    })
+}
+
+fn lower_cached(
+    blend: &Blend<'_>,
+    document_id: Id,
+    namespace: Id,
+    dir: &Path,
+    cache: Option<&EvalCache>,
+) -> Result<Scene> {
+    let Some(cache) = cache else {
+        return Ok(
+            lower_impl(blend, document_id, namespace, dir, None, None, false, false)?.scene,
+        );
+    };
+    let evaluation = blend.evaluation();
+    let non_scene = non_scene_hash(blend);
+    let scene_struct = scene_struct_hash(blend);
+    let (frame_bits, subframe_bits) = frame_bits(blend);
+    let mut guard = cache.0.lock().unwrap_or_else(|error| error.into_inner());
+    let matches = guard.last.as_ref().is_some_and(|last| {
+        last.non_scene_hash == non_scene
+            && last.scene_struct_hash == scene_struct
+            && last.dir.as_path() == dir
+            && last.namespace == namespace
+            && last.document_id == document_id
+            && last.evaluation == evaluation
+    });
+    if !matches {
+        let lowered = lower_impl(
+            blend, document_id, namespace, dir, None, None, false, true,
+        )?;
+        let meshes: HashMap<Id, (u64, graph::Mesh)> = lowered
+            .mesh_updates
+            .into_iter()
+            .map(|(id, hash, mesh)| (id, (hash, mesh)))
+            .collect();
+        let cages: HashMap<Id, Vec<[f32; 3]>> = lowered
+            .cage_updates
+            .into_iter()
+            .filter_map(|(id, cage)| cage.map(|cage| (id, cage)))
+            .collect();
+        guard.last = Some(Arc::new(CachedLower {
+            non_scene_hash: non_scene,
+            scene_struct_hash: scene_struct,
+            dir: dir.to_path_buf(),
+            namespace,
+            document_id,
+            frame_bits,
+            subframe_bits,
+            evaluation,
+            base_scene: lowered.scene.clone(),
+            skins_hash: lowered.skins_hash,
+            worlds_hash: lowered.worlds_hash,
+            has_time_mods: lowered.has_time_mods,
+            meshes,
+            cages,
+            axes: lowered.axes.unwrap_or_default(),
+        }));
+        guard.misses += 1;
+        return Ok(lowered.scene);
+    }
+    let last = Arc::clone(guard.last.as_ref().unwrap());
+    if last.frame_bits == frame_bits && last.subframe_bits == subframe_bits {
+        let scene = refresh_scene(blend, &last.base_scene, dir, namespace, document_id, false)?;
+        guard.hits += 1;
+        return Ok(scene);
+    }
+    if !last.has_time_mods {
+        let (frame, subframe) = scene_frame(blend);
+        let (worlds_hash, skins_hash, linked) =
+            scene_pose(blend, dir, namespace, frame as f32 + subframe);
+        if worlds_hash == last.worlds_hash && skins_hash == last.skins_hash && !linked {
+            let scene =
+                refresh_scene(blend, &last.base_scene, dir, namespace, document_id, true)?;
+            drop(last);
+            if let Some(cached) = guard
+                .last
+                .as_mut()
+                .and_then(Arc::get_mut)
+            {
+                cached.frame_bits = frame_bits;
+                cached.subframe_bits = subframe_bits;
+                cached.base_scene.document_id = scene.document_id;
+                cached.base_scene.scene_id = scene.scene_id;
+                cached.base_scene.frame = scene.frame;
+                cached.base_scene.subframe = scene.subframe;
+                cached.base_scene.fps = scene.fps;
+                cached.base_scene.render = scene.render.clone();
+                cached.base_scene.color = scene.color.clone();
+                cached.base_scene.provenance = scene.provenance.clone();
+                cached
+                    .base_scene
+                    .assets
+                    .0
+                    .retain(|_, data| !is_rebuilt_asset(data));
+                for (id, data) in &scene.assets.0 {
+                    if is_rebuilt_asset(data.as_slice()) {
+                        cached.base_scene.assets.0.insert(*id, data.clone());
+                    }
+                }
+            }
+            guard.hits += 1;
+            return Ok(scene);
+        }
+    }
+    let preserve_materials = materials_frame_stable(blend);
+    drop(last);
+    let result = {
+        let cached = guard
+            .last
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("unique cache entry");
+        let seed = std::mem::take(&mut cached.base_scene);
+        let reuse = CachedReuse {
+            meshes: &cached.meshes,
+            cages: &cached.cages,
+            axes: &cached.axes,
+        };
+        lower_impl(
+            blend,
+            document_id,
+            namespace,
+            dir,
+            Some(&reuse),
+            Some(seed),
+            preserve_materials,
+            true,
+        )
+    };
+    let lowered = match result {
+        Ok(lowered) => lowered,
+        Err(error) => {
+            guard.last = None;
+            return Err(error);
+        }
+    };
+    let cached = guard
+        .last
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .expect("unique cache entry");
+    cached.base_scene = lowered.scene;
+    cached.frame_bits = frame_bits;
+    cached.subframe_bits = subframe_bits;
+    cached.skins_hash = lowered.skins_hash;
+    cached.worlds_hash = lowered.worlds_hash;
+    cached.has_time_mods = lowered.has_time_mods;
+    for (id, hash, mesh) in lowered.mesh_updates {
+        cached.meshes.insert(id, (hash, mesh));
+    }
+    for (id, cage) in lowered.cage_updates {
+        match cage {
+            Some(cage) => {
+                cached.cages.insert(id, cage);
+            }
+            None => {
+                cached.cages.remove(&id);
+            }
+        }
+    }
+    if let Some(axes) = lowered.axes {
+        cached.axes = axes;
+    }
+    let out = cached.base_scene.clone();
+    guard.hits += 1;
+    Ok(out)
+}
+
+pub fn load_blend_bytes_cached(
+    bytes: &[u8],
+    dir: &Path,
+    namespace: Option<Id>,
+    document_id: Option<Id>,
+    cache: Option<&EvalCache>,
+) -> Result<LoadedBlend> {
+    let blend = Blend::from_reader(bytes, usize::MAX)?;
+    let document_id = document_id.unwrap_or_else(|| {
+        blake3::hash(blend.as_bytes()).as_bytes()[..16]
+            .try_into()
+            .unwrap()
+    });
+    let namespace = namespace.unwrap_or_else(|| key(document_id, b"import", 0));
+    let scene = lower_cached(&blend, document_id, namespace, dir, cache)?;
+    let original = Arc::new(scene.build()?);
+    let revision = original.revision();
+    Ok(LoadedBlend {
+        revision,
+        sidecar: BlendSidecar {
+            blend,
+            namespace,
+            document_id,
+            original,
+        },
+    })
 }
 
 /// Pass `None` to construct a fresh 5.3 file. Edits to a supplied sidecar

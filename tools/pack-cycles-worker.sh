@@ -34,6 +34,8 @@ pkg, out, prefix = (Path(p).resolve() for p in sys.argv[1:4])
 flavor, archive, install = sys.argv[4:]
 exe = pkg / 'ba-cycles-worker'
 darwin = sys.platform == 'darwin'
+linux = sys.platform.startswith('linux')
+windows = sys.platform == 'win32'
 env = dict(os.environ, LC_ALL='C')
 for var in ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'DYLD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES']:
     env.pop(var, None)
@@ -48,8 +50,16 @@ def inspect(path):
     deps = (re.findall(r'^\s+(.+?) \(compatibility version', text, re.M) if darwin
             else re.findall(r'\(NEEDED\).*?\[(.*?)\]', text))
     check(deps, f'No imports in {path}')
+    gpu_oidn = (path.parent == pkg / 'lib' and
+                re.search(r'OpenImageDenoise_device_(cuda|hip|sycl)', path.name))
+    linux_gpu_driver = re.compile(
+        r'^lib(cuda\.so\.1|amdhip64\.so(\.[0-9]+)?|ze_loader\.so(\.[0-9]+)?)$')
+    windows_gpu_driver = re.compile(r'^(nvcuda|amdhip64.*|ze_loader)\.dll$', re.I)
     for dep in deps:
         check(not forbidden.search(dep), f'Forbidden import: {dep} in {path}')
+        if gpu_oidn and ((linux and linux_gpu_driver.match(dep)) or
+                         (windows and windows_gpu_driver.match(dep))):
+            continue
         if darwin:
             if dep.startswith(('/System/Library/', '/usr/lib/')):
                 continue

@@ -496,9 +496,8 @@ fn write_face_indices(edit: &mut Edit, mesh_id: u64, indices: &[i32]) -> Result<
                 && attr.int("domain") == 2
         });
     let old_attr_ptr = value.ptr("attribute_storage.dna_attributes");
-    let old_attr_count = usize::try_from(value.int("attribute_storage.dna_attributes_num").max(0))
-        .unwrap_or(0)
-        .min(65536);
+    let old_attr_count =
+        usize::try_from(value.int("attribute_storage.dna_attributes_num").max(0)).unwrap_or(0);
     let raw_bytes = encode_i32s(edit.file.header().endian, indices);
     let data_old = if raw_bytes.is_empty() {
         0

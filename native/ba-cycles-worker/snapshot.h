@@ -12,12 +12,14 @@
 #include "volume.h"
 #include "scene/mesh.h"
 #include "scene/integrator.h"
+#include "util/hash.h"
 
 #include <OpenImageIO/imageio.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -465,7 +467,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                 "invalid auxiliary attribute count");
         Reader values{a.values};
         while (!values.bytes.empty())
-          require(std::abs(values.f32()) <= 1e10f, "invalid auxiliary attribute value");
+          values.f32();
         m.colors.emplace(a.name, std::pair{a.corners, a.values});
         attribute_hashes.push_back(a.hash);
       }
@@ -554,7 +556,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   for (auto bytes : {m.p, m.uv, m.n}) {
     Reader values{bytes};
     while (!values.bytes.empty())
-      require(std::abs(values.f32()) <= 1e10f, "mesh coordinate out of range");
+      values.f32();
   }
   Reader indices{m.i}, materials_by_face{m.material};
   for (uint32_t j = 0; j < t; ++j) {
@@ -660,12 +662,11 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     return result;
   };
   absent(color, 1); // Pinned build configuration, no per-job overrides.
-  require(name(color.hash()) == "scene_linear" && name(color.hash()) == "sRGB",
-          "unsupported color management");
+  require(name(color.hash()) == "scene_linear", "unsupported color management");
+  settings.display.display = name(color.hash());
   settings.display.view = name(color.hash());
-  const auto &view = settings.display.view;
-  require(view == "AgX" || view == "Standard" || view == "Filmic" || view == "Khronos PBR Neutral",
-          "unsupported display view");
+  require(!settings.display.display.empty() && !settings.display.view.empty(),
+          "unsupported color management");
   if (auto look = color.hash(); look != Hash{})
     settings.display.look = name(look);
   settings.display.exposure = color.f32();
@@ -690,6 +691,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   Hash motion_hash{};
   std::map<std::string, RaySettings> rays;
   bool has_lighting = false;
+  bool has_profile_v2 = false;
   ExtraAttributes attributes;
   ImportedBindings imported;
   imported.blender = source.starts_with("ba-blend ");
@@ -780,11 +782,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       require(tone <= 1 && settings.display.curves.empty(), "invalid display curve");
       settings.display.film_like = tone;
       settings.display.curves.resize(3);
-      auto value = [&]() {
-        const float v = curves.f32();
-        require(std::abs(v) <= 1e10f, "invalid display curve value");
-        return v;
-      };
+      auto value = [&]() { return curves.f32(); };
       for (auto &c : settings.display.curves) {
         c.black = value();
         c.multiplier = value();
@@ -792,7 +790,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         c.high = value();
         c.left = value();
         c.right = value();
-        require(c.high - c.low >= 1e-6f && c.multiplier > 0, "invalid display curve bounds");
+        require(c.high > c.low && c.multiplier > 0, "invalid display curve bounds");
         for (float &y : c.table)
           y = value();
       }
@@ -807,6 +805,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       require(!has_lighting, "duplicate light settings");
       has_lighting = true;
       read_light_settings({data.subspan(8)}, profile, rays);
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACYC001")) {
+      require(!has_profile_v2, "duplicate Cycles profile");
+      has_profile_v2 = true;
+      read_cycles_profile_v2({data.subspan(8)}, profile);
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAMOT001")) {
@@ -846,6 +850,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   const bool same_assets = sync.images == assets;
   MotionBinding motions(motion_asset, objects);
   settings.profile = profile;
+  if (!profile.display_device.empty())
+    settings.display.display = profile.display_device;
+  settings.display.dither = profile.dither;
+  if (profile.use_animated_seed) {
+    uint32_t s = ccl::hash_uint2(frame, uint32_t(settings.seed));
+    if (fraction != 0.0f)
+      s += ccl::hash_uint2(uint32_t(int(fraction * float(INT_MAX))), uint32_t(settings.seed));
+    settings.seed = int(s);
+  }
   if (!rays.empty()) {
     auto resolve = [&](auto &actors) {
       for (auto &[id, actor] : actors)
@@ -1010,6 +1023,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     return true;
   });
 
+  for (auto &entry : sync.particle_hair)
+    entry.second.active = false;
   for (auto &[asset_id, asset] : particle_hair_assets) {
     auto &slot = sync.particle_hair[asset_id];
     slot.active = true;
@@ -1044,6 +1059,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         slot.has_object = true;
         ++changes.objects;
       }
+      if (auto *sample = motions.match(pose); sample && sample->transform && pose.motion == Hash{})
+        sync_asset_motion(scene, slot.object, sample->times, sample->transforms, shutter);
+      else
+        sync_motion(scene, slot.object, store, pose.motion, shutter);
       break;
     }
     if (!found && slot.has_object) {
@@ -1071,9 +1090,16 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     require(!entry.empty(), "missing light or camera entity");
     return entry.mapped();
   };
-  require(cameras.size() == 1, "expected one active camera");
-  auto camera = store.get(cameras.begin()->second, 7);
+  require(!cameras.empty(), "expected an active camera");
+  const Id active_cam_id = camera_id != Id{} ? camera_id : cameras.begin()->first;
+  auto camera = store.get(cameras.at(active_cam_id), 7);
   auto pose = actor(camera.id());
+  for (const auto &[other_id, h] : cameras) {
+    if (other_id == active_cam_id)
+      continue;
+    auto other = store.get(h, 7);
+    require(!objects.standalone.extract(other.id()).empty(), "missing camera entity");
+  }
   Camera c{camera.u32(), camera.u32(), camera.f32(), camera.f32(), camera.f32(),
            camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32(),
            camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.u32()};
@@ -1088,9 +1114,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   if (!camera_owner.empty() && camera_owner == pose.name && authored == pose.transform &&
       pose.motion == Hash{} && !motions.match(pose))
     pose.transform = evaluated;
-  if (sync.camera != cameras.begin()->second || sync.matrix != pose.transform ||
+  if (sync.camera != cameras.at(active_cam_id) || sync.matrix != pose.transform ||
       sync.width != settings.width || sync.height != settings.height) {
-    sync.camera = cameras.begin()->second;
+    sync.camera = cameras.at(active_cam_id);
     sync.matrix = pose.transform;
     sync.width = settings.width;
     sync.height = settings.height;

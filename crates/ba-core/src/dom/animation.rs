@@ -502,7 +502,7 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
 }
 
 fn create_bezts(e: &mut Edit<'_>, namespace_owner: u64, keys: &[KeyData]) -> Result<Key> {
-    if keys.is_empty() || keys.len() > 1_000_000 {
+    if keys.is_empty() {
         return Err(ShimError::range("invalid keyframe count"));
     }
     if keys.iter().any(|k| {
@@ -1864,7 +1864,6 @@ impl NativeEngine {
         let existing = usize::try_from(v.int("totvert").max(0)).unwrap_or(0);
         let total = existing
             .checked_add(count)
-            .filter(|&n| n <= 1_000_000)
             .ok_or_else(|| ShimError::range("invalid keyframe count"))?;
         let old_bezt = v.ptr("bezt");
         let owner = curve.owner();

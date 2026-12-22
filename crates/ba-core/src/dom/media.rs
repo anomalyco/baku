@@ -10,11 +10,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_IMAGE_SIDE: u32 = 32_768;
-const MAX_IMAGE_PIXELS: u64 = 268_435_456;
-const MAX_IMAGE_ALLOC: u64 = 2 << 30;
-const MAX_TEXT_LINES: usize = 1_000_000;
-
 /// Decoded RGBA pixels in Blender order: four f32 channels per pixel, bottom
 /// row first. Byte images are normalized to 0..=1 without colour conversion.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +94,19 @@ fn parse_output_format(format: &str) -> Result<image::ImageFormat> {
     }
 }
 
+fn rgba_len(width: u32, height: u32) -> Result<usize> {
+    if width == 0 || height == 0 {
+        return Err(ShimError::range(format!(
+            "invalid image dimensions {width}x{height}"
+        )));
+    }
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|components| usize::try_from(components).ok())
+        .ok_or_else(|| ShimError::range(format!("image dimensions overflow {width}x{height}")))
+}
+
 /// Decode PNG, JPEG, WebP or EXR bytes into bottom-row-first RGBA f32 pixels.
 pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
     if bytes.is_empty() {
@@ -122,25 +130,17 @@ pub fn decode_image_pixels(bytes: &[u8]) -> Result<ImagePixels> {
             "unsupported image format {format:?}"
         )));
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits);
+    reader.limits(image::Limits::no_limits());
     let image = reader
         .decode()
         .map_err(|error| ShimError::invalid(format!("cannot decode image: {error}")))?;
     let rgba = image.to_rgba32f();
     let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err(ShimError::range(format!(
-            "invalid image dimensions {width}x{height}"
-        )));
-    }
+    let components = rgba_len(width, height)?;
     let raw = rgba.into_raw();
     let row = width as usize * 4;
-    let mut bottom_up = Vec::with_capacity(raw.len());
+    let mut bottom_up = Vec::with_capacity(components);
     for y in (0..height as usize).rev() {
         bottom_up.extend_from_slice(&raw[y * row..(y + 1) * row]);
     }
@@ -502,9 +502,6 @@ impl NativeEngine {
         }
         let mut lines = Vec::new();
         for line in value.list("lines") {
-            if lines.len() >= MAX_TEXT_LINES {
-                return Err(ShimError::range("Text has too many lines"));
-            }
             let len = line.int("len");
             if len < 0 {
                 return Err(ShimError::invalid("TextLine has a negative length"));
@@ -878,10 +875,8 @@ impl NativeEngine {
                 .map_err(|_| ShimError::range("generated image width out of range"))?;
             let height = u32::try_from(gen_y)
                 .map_err(|_| ShimError::range("generated image height out of range"))?;
-            if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-                return Err(ShimError::range("generated image is too large"));
-            }
-            let mut rgba = vec![0f32; (width as usize) * (height as usize) * 4];
+            let components = rgba_len(width, height)?;
+            let mut rgba = vec![0f32; components];
             for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&gen_color);
             }

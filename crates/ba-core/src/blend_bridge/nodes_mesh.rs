@@ -1405,6 +1405,27 @@ pub(crate) struct NodesContext<'a> {
     pub worlds: &'a HashMap<u64, Mat4>,
     pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
     pub active: RefCell<Vec<u64>>,
+    pub(super) target_cache: std::cell::RefCell<
+        std::collections::HashMap<u64, Option<std::sync::Arc<ba_blend::mesh::Mesh>>>,
+    >,
+}
+
+impl<'a> NodesContext<'a> {
+    pub(in crate::blend_bridge) fn new(
+        objects: &'a [Object],
+        skins: &'a HashMap<u64, Vec<[f32; 3]>>,
+        worlds: &'a HashMap<u64, Mat4>,
+        poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
+    ) -> Self {
+        Self {
+            objects,
+            skins,
+            worlds,
+            poses,
+            active: Default::default(),
+            target_cache: Default::default(),
+        }
+    }
 }
 
 struct Tree {
@@ -2894,7 +2915,7 @@ impl<'f, 'a> Interp<'f, 'a> {
                 };
                 match geo {
                     Some(geo) if level > 0 => {
-                        ensure!(level <= 6, "unsupported subdivision level");
+                        ensure!(level <= 15, "unsupported subdivision level");
                         done(mesh_subdiv::subdivide(
                             &geo,
                             level as u32,

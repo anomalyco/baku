@@ -134,7 +134,8 @@ pub(super) fn apply(file: &Blend<'_>, old: u64, mesh: &Mesh) -> Option<Mesh> {
         let nw = mix_weight(org, wb, mix_mode);
         let fac = if let Some(im) = idx_mask {
             let mw = find_w(&out.weights[vi], im).unwrap_or(0.0);
-            if inv_mask { 1.0 - mw } else { mw }
+            let mw = if inv_mask { 1.0 - mw } else { mw };
+            mw * mask_const
         } else if inv_mask {
             1.0 - mask_const
         } else {

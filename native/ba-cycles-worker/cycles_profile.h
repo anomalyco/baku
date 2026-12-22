@@ -28,6 +28,21 @@ struct CyclesProfile {
   float adaptive_threshold = 0.01f;
   int adaptive_min_samples = 0;
   float dither = 0.0f;
+  int min_bounce = 0;
+  int transparent_min_bounce = 0;
+  bool use_pixel_jitter = false;
+  int sampling_pattern = -1; // -1 = use legacy bool sobol; 0..=5 = SamplingPattern
+  float scrambling_distance = 1.0f;
+  bool auto_scrambling_distance = false;
+  bool film_transparent_glass = false;
+  float film_transparent_roughness = 0.1f;
+  int denoiser_type = 0;
+  uint8_t denoise_use_gpu = 0;
+  int denoiser_prefilter = 3;
+  int denoiser_quality = 1;
+  int denoiser_input_passes = 3;
+  bool use_animated_seed = false;
+  std::string display_device;
 
   bool operator==(const CyclesProfile &) const = default;
 
@@ -56,13 +71,13 @@ struct CyclesProfile {
                   adaptive >= 0 && adaptive <= 1 &&
                   std::isfinite(p.adaptive_threshold) && p.adaptive_threshold >= 0.0f &&
                   p.adaptive_threshold <= 1.0f &&
-                  p.adaptive_min_samples >= 0 && p.adaptive_min_samples <= 4096,
+                  p.adaptive_min_samples >= 0 && p.adaptive_min_samples <= INT32_MAX,
               "invalid adaptive sampling settings");
       p.adaptive_sampling = adaptive != 0;
       if (!in.eof()) {
         float dither = 0.0f;
         if (in >> dither) {
-          require(std::isfinite(dither) && dither >= 0.0f && dither <= 2.0f,
+          require(std::isfinite(dither) && dither >= 0.0f,
                   "invalid dither settings");
           p.dither = dither;
         }
@@ -70,22 +85,77 @@ struct CyclesProfile {
     }
     require(in.eof(), "invalid Cycles profile");
     require(fast_gi >= 0 && fast_gi <= 1 && method >= 0 && method <= 1 && p.ao_bounces >= 0 &&
-                p.ao_bounces <= 1024,
+                p.ao_bounces < INT32_MAX,
             "invalid Fast GI settings");
     p.fast_gi = fast_gi != 0;
     p.fast_gi_method = method;
     for (int count : {p.total, p.diffuse, p.glossy, p.transmission, p.transparent, p.volume})
       require(count >= 0 && count < INT32_MAX, "invalid bounce count");
-    auto valid = [](float n, float max) { return std::isfinite(n) && n >= 0 && n <= max; };
+    auto valid = [](float n) { return std::isfinite(n) && n >= 0.0f; };
     // Cycles uses signed row offsets into its (width + 1) x height CDF.
     const int64_t width = p.map_resolution;
     require(width == 0 || (width >= 4 && (width + 1) * (width / 2) <= INT32_MAX),
             "invalid environment map resolution");
-    require(valid(p.direct, 1e8f) && valid(p.indirect, 1e8f) && valid(p.filter, 100) &&
-                valid(p.exposure, 1e6f) && valid(p.ao_energy, 2147483647.0f) &&
+    require(valid(p.direct) && valid(p.indirect) && valid(p.filter) &&
+                valid(p.exposure) && valid(p.ao_energy) &&
                 std::isfinite(p.ao_distance) && p.ao_distance >= 0,
             "invalid Cycles settings");
     return p;
   }
 };
+
+inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
+{
+  require(r.u32() == 1, "unsupported Cycles profile version");
+  const uint32_t flags = r.u32();
+  require(flags <= 31, "invalid Cycles profile flags");
+  const float adaptive_threshold = r.f32();
+  const uint32_t adaptive_min_samples = r.u32();
+  const uint32_t min_bounce = r.u32();
+  const uint32_t transparent_min_bounce = r.u32();
+  const uint32_t sampling_pattern = r.u32();
+  const float scrambling_distance = r.f32();
+  const float film_transparent_roughness = r.f32();
+  const uint32_t denoiser_type = r.u32();
+  const uint8_t denoise_use_gpu = r.u8();
+  const uint8_t denoiser_prefilter = r.u8();
+  const uint8_t denoiser_quality = r.u8();
+  const uint8_t denoiser_input_passes = r.u8();
+  const float dither_intensity = r.f32();
+  std::string display_device = r.text();
+  r.end();
+  auto valid = [](float n) { return std::isfinite(n) && n >= 0.0f; };
+  require(valid(adaptive_threshold) && valid(scrambling_distance) &&
+              valid(film_transparent_roughness) && valid(dither_intensity),
+          "invalid Cycles profile float");
+  require(adaptive_min_samples <= INT32_MAX && min_bounce < INT32_MAX &&
+              transparent_min_bounce < INT32_MAX,
+          "invalid Cycles profile bounce count");
+  require(sampling_pattern <= 5, "invalid Cycles sampling pattern");
+  require(denoiser_type == 0 || denoiser_type == 2 || denoiser_type == 4 || denoiser_type == 8,
+          "invalid Cycles denoiser type");
+  require(denoise_use_gpu <= 2 && denoiser_prefilter >= 1 && denoiser_prefilter <= 3 &&
+              denoiser_quality >= 1 && denoiser_quality <= 3 &&
+              denoiser_input_passes >= 1 && denoiser_input_passes <= 3,
+          "invalid Cycles denoiser settings");
+  p.adaptive_sampling = (flags & 1u) != 0;
+  p.use_pixel_jitter = (flags & 2u) != 0;
+  p.auto_scrambling_distance = (flags & 4u) != 0;
+  p.film_transparent_glass = (flags & 8u) != 0;
+  p.use_animated_seed = (flags & 16u) != 0;
+  p.adaptive_threshold = adaptive_threshold;
+  p.adaptive_min_samples = int(adaptive_min_samples);
+  p.min_bounce = int(min_bounce);
+  p.transparent_min_bounce = int(transparent_min_bounce);
+  p.sampling_pattern = int(sampling_pattern);
+  p.scrambling_distance = scrambling_distance;
+  p.film_transparent_roughness = film_transparent_roughness;
+  p.denoiser_type = int(denoiser_type);
+  p.denoise_use_gpu = denoise_use_gpu;
+  p.denoiser_prefilter = int(denoiser_prefilter);
+  p.denoiser_quality = int(denoiser_quality);
+  p.denoiser_input_passes = int(denoiser_input_passes);
+  p.dither = dither_intensity;
+  p.display_device = display_device;
+}
 } // namespace ba

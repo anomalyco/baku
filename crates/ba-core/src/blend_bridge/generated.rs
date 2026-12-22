@@ -79,7 +79,7 @@ fn rewrite_object_coordinates(
         .enumerate()
         .filter_map(|(index, link)| (link.src == coord_id && link.out == "object").then_some(index))
         .collect();
-    if object_links.is_empty() || graph.nodes.len() > 62 || graph.links.len() >= 128 {
+    if object_links.is_empty() {
         return;
     }
     let mut transform = None;

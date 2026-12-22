@@ -225,7 +225,13 @@ pub(super) fn fan_normals(
         let start = pair[0] as usize;
         let end = pair[1] as usize;
         owner[start..end].fill(f as u32);
-        for (c, &edge) in corner_edges.iter().enumerate().take(end).skip(start) {
+        for (k, &edge) in corner_edges
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let c = start + k;
             let edge = edge as usize;
             let side = sides
                 .get_mut(edge)

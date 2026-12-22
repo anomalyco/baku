@@ -484,10 +484,12 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         .filter(|layer| layer.domain == MeshDomain::Corner)
         .cloned()
         .collect();
+    let default_uv = id.string("default_uv_map_attribute");
     let active_uv = id.string("active_uv_map_attribute");
     let uvs = uv_maps
         .iter()
-        .find(|layer| !active_uv.is_empty() && layer.name == active_uv)
+        .find(|layer| !default_uv.is_empty() && layer.name == default_uv)
+        .or_else(|| uv_maps.iter().find(|layer| !active_uv.is_empty() && layer.name == active_uv))
         .or_else(|| uv_maps.iter().find(|layer| layer.name == "UVMap"))
         .or_else(|| uv_maps.first())
         .map(|layer| layer.values.clone())

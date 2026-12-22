@@ -106,10 +106,7 @@ impl<'a> Blocks<'a> {
     }
     fn curve(&mut self, curve: &Value) -> Result<u64> {
         let keys = curve["keys"].as_array().context("missing keys")?;
-        ensure!(
-            !keys.is_empty() && keys.len() <= 1_000_000,
-            "invalid key count"
-        );
+        ensure!(!keys.is_empty(), "invalid key count");
         let mut points = Vec::new();
         let mut index = 0;
         let mut pairs = Vec::with_capacity(keys.len());

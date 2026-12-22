@@ -1029,13 +1029,7 @@ mod cases {
                 let objects = [];
                 let skins = HashMap::new();
                 let poses = HashMap::new();
-                let ctx = NodesContext {
-                    objects: &objects,
-                    skins: &skins,
-                    worlds: &worlds,
-                    poses: &poses,
-                    active: std::cell::RefCell::new(Vec::new()),
-                };
+                let ctx = NodesContext::new(&objects, &skins, &worlds, &poses);
                 let geo = Geo {
                     positions: vec![input_vertex],
                     ..Geo::default()
@@ -3332,29 +3326,34 @@ mod cases {
             let bounded = |map: &HashMap<&'static str, f32>, key: &str, max: f32| {
                 get(map, key).filter(|v| (0.0..=max).contains(v))
             };
-            let bounce =
-                |key: &str, default: f32| bounded(scene, key, 1024.).unwrap_or(default) as u32;
-            let clamp = |v: Option<f32>, default: f32| {
-                v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default)
+            let bounce = |key: &str, default: f32| {
+                get(scene, key)
+                    .filter(|v| (0.0..i32::MAX as f32).contains(v))
+                    .unwrap_or(default) as u32
             };
-            let direct = clamp(get(scene, "sample_clamp_direct"), 0.);
-            let indirect = clamp(get(scene, "sample_clamp_indirect"), 10.);
-            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(1.);
+            let nonneg = |v: Option<f32>, default: f32| {
+                v.filter(|v| *v >= 0.0).unwrap_or(default)
+            };
+            let direct = nonneg(get(scene, "sample_clamp_direct"), 0.);
+            let indirect = nonneg(get(scene, "sample_clamp_indirect"), 10.);
+            let blur = nonneg(get(scene, "blur_glossy"), 1.);
             let volume = bounce("volume_bounces", 0.);
             let sampling = match get(world, "sampling_method") {
                 Some(v) if (0.0..=2.0).contains(&v) => v,
                 _ => 1.,
             };
             let map_resolution = if sampling == 2. {
-                bounded(world, "sample_map_resolution", 8192.)
+                get(world, "sample_map_resolution")
                     .filter(|v| *v >= 4.)
-                    .unwrap_or(1024.) as u32
+                    .map(|v| v as u32)
+                    .filter(|w| (i128::from(*w) + 1) * (i128::from(*w) / 2) <= i128::from(i32::MAX))
+                    .unwrap_or(1024)
             } else {
                 0
             };
-            let light_tree = bounded(scene, "use_light_tree", 1.).unwrap_or(1.) as u32;
+            let light_tree = get(scene, "use_light_tree").map_or(1, |v| u32::from(v != 0.0));
             let fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
-            let ao_bounces = bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32);
+            let ao_bounces = bounce("ao_bounces_render", 1.);
             let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
             let (ao_energy, ao_distance) = match world_ao {
                 Some((energy, distance)) => (
@@ -3377,7 +3376,7 @@ mod cases {
                 direct,
                 indirect,
                 blur,
-                bounded(scene, "film_exposure", 1e6).unwrap_or(1.),
+                nonneg(get(scene, "film_exposure"), 1.),
                 light_tree as f32,
                 (alphamode & 1) as f32,
                 f32::from(sampling != 0.),
@@ -3606,7 +3605,7 @@ mod cases {
             let portal = get("is_portal") == Some(1.);
             let caustics = get("is_caustics_light") == Some(1.);
             let max_bounces = get("max_bounces")
-                .filter(|v| (0.0..=1024.).contains(v))
+                .filter(|v| (0.0..i32::MAX as f32).contains(v))
                 .unwrap_or(1024.) as u32;
             (cast_shadow, mis, portal, caustics, max_bounces)
         }

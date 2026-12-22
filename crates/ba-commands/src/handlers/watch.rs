@@ -75,6 +75,29 @@ pub struct RigidStamp {
     triangles: usize,
 }
 
+fn has_animation(id: ba_blend::Value<'_>) -> bool {
+    id.follow("adt").is_some_and(|data| {
+        data.ptr("action") != 0
+            || data.list("drivers").next().is_some()
+            || data.list("nla_tracks").next().is_some()
+    })
+}
+
+/// Deforming meshes can keep the same evaluated geometry id, vertex and
+/// triangle counts across frames; never cache their bytes as rigid.
+fn rigid_mesh(ob: ba_blend::Value<'_>) -> bool {
+    let Some(data) = ob.follow("data") else {
+        return false;
+    };
+    if data.ptr("key") != 0 || has_animation(data) {
+        return false;
+    }
+    !ob.list("modifiers").any(|md| {
+        let mode = md.int("modifier.mode") as u32;
+        mode & 1 != 0 && mode & (1 << 31) == 0
+    })
+}
+
 pub(super) fn decode_entity_name(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 8 {
         return None;
@@ -498,12 +521,12 @@ fn capture_after(
         if mesh.visibility == 0 || mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
-        let stamp = RigidStamp {
+        let stamp = rigid_mesh(ob).then_some(RigidStamp {
             epoch,
             geometry: mesh.geometry,
             vertices: mesh.positions.len(),
             triangles: mesh.triangles.len(),
-        };
+        });
         let hash = if let Some(hash) = by_geometry.get(&mesh.geometry) {
             hash.clone()
         } else {
@@ -512,7 +535,9 @@ fn capture_after(
                 Some((hash, old.meshes.get(hash)?, old.rigid.get(&name)))
             });
             let (hash, bytes) = match prior {
-                Some((hash, bytes, Some(old))) if *old == stamp => (hash.to_owned(), bytes.clone()),
+                Some((hash, bytes, Some(old))) if stamp.as_ref() == Some(old) => {
+                    (hash.to_owned(), bytes.clone())
+                }
                 _ => {
                     let authored = (ob.list("modifiers").next().is_none() && ob.ptr("data") != 0)
                         .then(|| file.mesh(ob.ptr("data")).ok())
@@ -538,7 +563,9 @@ fn capture_after(
             hash
         };
         let poly_count = mesh.triangles.len();
-        out.rigid.insert(name.clone(), stamp);
+        if let Some(stamp) = stamp {
+            out.rigid.insert(name.clone(), stamp);
+        }
         let rgba = [0, 1, 2, 3].map(|i| {
             ob.field("col")
                 .and_then(|f| f.at(i))

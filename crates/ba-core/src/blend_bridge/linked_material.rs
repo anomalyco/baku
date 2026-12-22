@@ -292,7 +292,7 @@ fn stage_uv((file, old): (&Blend<'_>, u64), name: &str, scene: &mut Scene) -> Op
         return None;
     }
     let mesh = super::super::geometry::lower(&source, vec![[1; 16]]).ok()?;
-    if mesh.uv.is_empty() || mesh.uv.iter().flatten().any(|v| v.abs() > 1e10) {
+    if mesh.uv.is_empty() || mesh.uv.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
     let mut data = b"BALUV001".to_vec();

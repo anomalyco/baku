@@ -500,4 +500,342 @@ mod worker {
             run(&bin, graph, true);
         }
     }
+
+    #[test]
+    fn deep_parent_hierarchy_and_large_string_table_validate() {
+        use ba_scene_graph::{
+            Entity, Error, Scene, Slab, Validated,
+            shader::{Link as ShaderLink, MaterialGraph, Node as ShaderNode, Value as ShaderValue},
+        };
+        use std::collections::BTreeMap;
+
+        fn id(n: u32) -> [u8; 16] {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            id
+        }
+
+        let mut deep = Scene::default();
+        for n in 1..=150u32 {
+            let mut entity = Entity::new(id(n));
+            if n > 1 {
+                entity.parent = id(n - 1);
+            }
+            deep.entities.insert(entity.id, entity);
+        }
+        let snapshot = deep.build().expect("150-deep hierarchy");
+        let descriptor = snapshot.descriptor();
+        let validated = Validated::new(&descriptor, snapshot.slabs().map(Slab::bytes))
+            .expect("validated 150-deep hierarchy");
+        assert_eq!(validated.root(), snapshot.root());
+        assert_eq!(validated.revision(), snapshot.revision());
+
+        let mut cyclic = Scene::default();
+        for (n, parent) in [(1u32, 2u32), (2, 3), (3, 1)] {
+            let mut entity = Entity::new(id(n));
+            entity.parent = id(parent);
+            cyclic.entities.insert(entity.id, entity);
+        }
+        assert!(matches!(cyclic.build(), Err(Error::Depth)));
+
+        const STRINGS: usize = 5000;
+        const ATTRIBUTES: usize = 4988;
+        const MATH: usize = ATTRIBUTES / 2;
+        assert_eq!(ATTRIBUTES % 2, 0);
+        let mut nodes = BTreeMap::new();
+        for i in 0..ATTRIBUTES {
+            nodes.insert(
+                i as u32 + 1,
+                ShaderNode {
+                    ty: "attribute",
+                    params: BTreeMap::from([(
+                        "attribute",
+                        ShaderValue::Str(format!("attribute_{i:04}")),
+                    )]),
+                },
+            );
+        }
+        let first_math = ATTRIBUTES as u32 + 1;
+        for i in 0..MATH {
+            nodes.insert(
+                first_math + i as u32,
+                ShaderNode {
+                    ty: "math",
+                    params: BTreeMap::new(),
+                },
+            );
+        }
+        let background = first_math + MATH as u32;
+        nodes.insert(
+            background,
+            ShaderNode {
+                ty: "background_shader",
+                params: BTreeMap::from([("strength", ShaderValue::F32(1.0))]),
+            },
+        );
+        let mut links = Vec::new();
+        for i in 0..MATH {
+            let math = first_math + i as u32;
+            if i > 0 {
+                links.push(ShaderLink {
+                    src: math - 1,
+                    out: "value",
+                    dst: math,
+                    inlet: "value1",
+                });
+            }
+            links.push(ShaderLink {
+                src: (2 * i) as u32 + 1,
+                out: "fac",
+                dst: math,
+                inlet: "value2",
+            });
+            links.push(ShaderLink {
+                src: (2 * i + 1) as u32 + 1,
+                out: "fac",
+                dst: math,
+                inlet: "value3",
+            });
+        }
+        links.push(ShaderLink {
+            src: background - 1,
+            out: "value",
+            dst: background,
+            inlet: "color",
+        });
+        links.push(ShaderLink {
+            src: background,
+            out: "background",
+            dst: 0,
+            inlet: "surface",
+        });
+        let material = MaterialGraph { nodes, links };
+        let (encoded, strings) = material.encode().expect("large material graph encodes");
+        let count = u32::from_le_bytes(strings[..4].try_into().unwrap()) as usize;
+        assert_eq!(count, STRINGS);
+        let decoded = MaterialGraph::decode(&encoded, &strings).expect("large graph decodes");
+        assert_eq!(decoded.nodes, material.nodes);
+        let mut got_links = decoded.links.clone();
+        let mut want_links = material.links.clone();
+        got_links.sort_by_key(|l| (l.dst, l.inlet, l.src, l.out));
+        want_links.sort_by_key(|l| (l.dst, l.inlet, l.src, l.out));
+        assert_eq!(got_links, want_links);
+    }
+
+    #[test]
+    fn live_config_accepts_8k_and_high_samples_without_arbitrary_caps() {
+        use ba_commands::NativeEngine;
+        use ba_core::SceneStore;
+        use ba_core::cycles_live::{LiveConfig, LiveRenderer};
+        use ba_core::dom::{Kind, ResetSpec};
+        use serde_json::json;
+
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let scene_handle = engine.active_scene().unwrap();
+        for (path, value) in [
+            ("render.resolution_x", json!(8192)),
+            ("render.resolution_y", json!(8192)),
+            ("cycles.samples", json!(100_000)),
+            ("render.dither_intensity", json!(5.0_f64)),
+            ("cycles.film_exposure", json!(1_000_000_000.0_f64)),
+            ("cycles.blur_glossy", json!(500.0_f64)),
+            ("cycles.volume_max_steps", json!(100_000)),
+            ("cycles.max_bounces", json!(2048)),
+        ] {
+            engine.set_json(scene_handle, path, value.clone()).unwrap();
+            match path {
+                "render.dither_intensity" | "cycles.film_exposure" | "cycles.blur_glossy" => {
+                    assert_eq!(
+                        engine.get_json(scene_handle, path).unwrap().as_f64(),
+                        value.as_f64(),
+                        "{path}"
+                    );
+                }
+                _ => assert_eq!(
+                    engine.get_json(scene_handle, path).unwrap(),
+                    value,
+                    "{path}"
+                ),
+            }
+        }
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let array = engine.create_modifier(cube, "ARRAY", "Array").unwrap();
+        engine.set_json(array, "count", json!(200_000)).unwrap();
+        assert_eq!(engine.get_json(array, "count").unwrap(), json!(200_000));
+
+        let store = SceneStore::new(ba_scene_graph::Scene::default().build().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-ba-cycles-worker");
+        let start_error = |width: u32, height: u32, samples: Vec<u32>| match LiveRenderer::start(
+            &store,
+            LiveConfig::new(missing.clone(), width, height, samples),
+        ) {
+            Ok(_) => panic!("unexpected live renderer start for {width}x{height}"),
+            Err(error) => error.to_string(),
+        };
+        for (width, height, samples, expected) in [
+            (0, 8, vec![1], "live dimensions must be 1..=65536"),
+            (8, 0, vec![1], "live dimensions must be 1..=65536"),
+            (65_537, 8, vec![1], "live dimensions must be 1..=65536"),
+            (8, 65_537, vec![1], "live dimensions must be 1..=65536"),
+            (
+                65_536,
+                65_536,
+                vec![1],
+                "exceeds the Cycles dimension product limit",
+            ),
+            (
+                8,
+                8,
+                vec![],
+                "live render needs at least one progressive sample milestone",
+            ),
+            (8, 8, vec![0, 1], "strictly increasing in 1..=16777216"),
+            (8, 8, vec![4, 4], "strictly increasing in 1..=16777216"),
+            (
+                8,
+                8,
+                vec![16_777_217],
+                "strictly increasing in 1..=16777216",
+            ),
+        ] {
+            let error = start_error(width, height, samples);
+            assert!(error.contains(expected), "{width}x{height}: {error}");
+        }
+        let error = start_error(8192, 8192, vec![100_000]);
+        assert!(
+            !error.contains("live dimensions")
+                && !error.contains("live frame")
+                && !error.contains("live render needs")
+                && !error.contains("live sample milestones"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn worker_accepts_unrestricted_shaders_colorspaces_and_extents() {
+        let Some(bin) = std::env::var_os("BA_CYCLES_WORKER") else {
+            return;
+        };
+        let bin = Path::new(&bin).canonicalize().unwrap();
+        let validate_dir = |dir: &Path| {
+            let output = Command::new(&bin)
+                .current_dir(dir)
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH")
+                .args([
+                    "--scene",
+                    "scene.bsg",
+                    "--arena",
+                    "scene.bin",
+                    "--device",
+                    "CPU",
+                    "--validate",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        fn tiny_png() -> Vec<u8> {
+            use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+            let mut bytes = Vec::new();
+            PngEncoder::new(&mut bytes)
+                .write_image(&[255u8, 128, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+                .unwrap();
+            bytes
+        }
+
+        let mut large = scene();
+        large.dimensions = [8192, 4320];
+        large.samples = 100_000;
+        run(&bin, large, false);
+
+        for output in ["pointiness", "random_per_island"] {
+            let mut geometry = scene();
+            geometry.nodes = vec![node(1, "geometry", vec![]), node(2, "emission", vec![])];
+            geometry.links = vec![
+                link(1, output, 2, "strength"),
+                link(2, "emission", 0, "surface"),
+            ];
+            run(&bin, geometry, false);
+        }
+
+        let mut volume = scene();
+        volume.links = vec![link(1, "emission", 0, "volume")];
+        run(&bin, volume, false);
+
+        let mut absorption = scene();
+        absorption.nodes = vec![node(1, "absorption_volume", vec![])];
+        absorption.links = vec![link(1, "volume", 0, "volume")];
+        run(&bin, absorption, false);
+
+        let mut holdout = scene();
+        holdout.nodes = vec![node(1, "holdout", vec![])];
+        holdout.links = vec![link(1, "holdout", 0, "surface")];
+        run(&bin, holdout, false);
+
+        let mut diffuse = scene();
+        diffuse.nodes = vec![node(
+            1,
+            "diffuse_bsdf",
+            vec![("color", Float3([0.8, 0.6, 0.4]))],
+        )];
+        diffuse.links = vec![link(1, "BSDF", 0, "surface")];
+        run(&bin, diffuse, false);
+
+        let mut noise = scene();
+        noise.nodes = vec![
+            node(
+                1,
+                "noise_texture",
+                vec![("dimensions", Enum("1D")), ("scale", Float(4.))],
+            ),
+            node(2, "emission", vec![]),
+        ];
+        noise.links = vec![
+            link(1, "fac", 2, "strength"),
+            link(2, "emission", 0, "surface"),
+        ];
+        run(&bin, noise, false);
+
+        let mut extreme_emission = scene();
+        extreme_emission.nodes = vec![node(1, "emission", vec![("strength", Float(1e12))])];
+        run(&bin, extreme_emission, false);
+
+        let transform = tempfile::tempdir().unwrap();
+        fixture::live(transform.path(), 1, 0., 1e12, 0., 0., 0);
+        validate_dir(transform.path());
+
+        let mut textured = scene();
+        textured.asset = Some(tiny_png());
+        textured.nodes = vec![
+            node(
+                1,
+                "image_texture",
+                vec![
+                    ("filename", Asset([0; 32])),
+                    ("colorspace", Enum("Linear Rec.709")),
+                    ("alpha_type", Enum("auto")),
+                ],
+            ),
+            node(2, "emission", vec![("strength", Float(1.))]),
+        ];
+        textured.links = vec![
+            link(1, "color", 2, "color"),
+            link(2, "emission", 0, "surface"),
+        ];
+        run(&bin, textured, false);
+    }
 }

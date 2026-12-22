@@ -6,39 +6,28 @@ use crate::blend_bridge::{self, BlendSidecar};
 use anyhow::{anyhow, bail, ensure};
 use ba_geonodes_gpu::{Engine, Modifier, NodeGraph};
 use ba_scene_graph::{Id, Mesh as BsgMesh, NULL, Scene, Snapshot};
-use std::{collections::BTreeSet, io::Write, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-/// The bridge accepts paths. Keep its temporary stream next to the document
-/// so that `//` texture, library and cache references resolve as authored.
-/// The bridge owns its decoded bytes before the temporary stream is dropped.
+/// The bridge accepts paths. Relative assets resolve against the document
+/// directory, as authored; the stream is parsed in memory without a
+/// temporary file.
 pub(super) fn lower(bytes: &[u8], path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".ba-eval-").suffix(".blend");
-    // A missing or read-only document directory must not block editing;
-    // relative assets are then unresolved, as for an unsaved document.
-    let beside = (!path.as_os_str().is_empty())
-        .then(|| {
-            builder
-                .tempfile_in(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )
-                .ok()
-        })
-        .flatten();
-    let mut stream = match beside {
-        Some(stream) => stream,
-        None => builder.tempfile()?,
-    };
-    stream.write_all(bytes)?;
-    lower_path(stream.path())
+    lower_in_memory(bytes, path, None, None, None)
 }
-pub(super) fn lower_path(path: &Path) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
-    let mut store =
-        ba_scene_graph::SceneStore::new(Scene::default().build().map_err(ShimError::value)?);
-    let loaded = blend_bridge::load_blend_to_store(path, &mut store)?;
-    Ok((Arc::new(loaded.sidecar), store.head()))
+pub(super) fn lower_in_memory(
+    bytes: &[u8],
+    path: &Path,
+    namespace: Option<Id>,
+    document_id: Option<Id>,
+    cache: Option<&blend_bridge::EvalCache>,
+) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let loaded = blend_bridge::load_blend_bytes_cached(bytes, dir, namespace, document_id, cache)?;
+    let snapshot = Arc::clone(loaded.sidecar.original());
+    Ok((Arc::new(loaded.sidecar), snapshot))
 }
 
 fn snapshot_name(snapshot: &Snapshot, name: ba_scene_graph::H) -> String {
@@ -804,7 +793,7 @@ fn visibility_patch(
         endian,
     )?;
     let hidden = value.is_finite() && value as i32 != 0;
-    if (flags.int("") & i64::from(bit) != 0) == hidden {
+    if (id.bytes()[low] & bit != 0) == hidden {
         return None;
     }
     Some((id.old(), low, bit, hidden))
@@ -994,7 +983,13 @@ impl super::Document {
                     .ok_or_else(|| ShimError::range("channel patch outside block"))?;
                 dst.copy_from_slice(&bytes);
             }
-            let (sampled, graph) = lower(&edit.finish()?, &self.path)?;
+            let (sampled, graph) = lower_in_memory(
+                &edit.finish()?,
+                &self.path,
+                Some(self.file.namespace()),
+                Some(self.file.document_id()),
+                Some(&self.eval_cache),
+            )?;
             self.graph = graph;
             self.evaluated = Some(sampled);
         }
@@ -1004,7 +999,14 @@ impl super::Document {
     /// Lower the authored bytes again and reapply sampled channels and stacks.
     pub(super) fn reevaluated(&self) -> Result<Self> {
         let mut doc = self.clone();
-        (doc.file, doc.graph) = lower(self.file.blend().as_bytes(), &self.path)?;
+        self.eval_cache.clear();
+        (doc.file, doc.graph) = lower_in_memory(
+            self.file.blend().as_bytes(),
+            &self.path,
+            Some(self.file.namespace()),
+            Some(self.file.document_id()),
+            Some(&self.eval_cache),
+        )?;
         doc.apply_stacks()?;
         Ok(doc)
     }
@@ -1081,7 +1083,8 @@ mod tests {
         assert_eq!(engine.evaluated_mesh_named("Cube")?.transform[3], 14.);
         assert_eq!(engine.value(cube)?.float("loc"), 0.);
         let reopened = NativeEngine::from_bytes(engine.exact_save())?;
-        assert_eq!(reopened.snapshot().root(), engine.snapshot().root());
+        assert_eq!(reopened.frame(), 7);
+        assert_eq!(reopened.evaluated_mesh_named("Cube")?.transform[3], 14.);
         Ok(())
     }
     #[test]

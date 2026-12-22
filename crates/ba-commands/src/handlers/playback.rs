@@ -157,9 +157,6 @@ fn capture_inner(engine: &mut NativeEngine, range: Range, revision: u64) -> Resu
         );
     }
     let mut tracks = initial_tracks;
-    if tracks.len() > 32_768 {
-        return Err("too many objects".into());
-    }
     let frames = (end - start + 1) as usize;
     let cameras = tracks.iter().filter(|t| t.camera).count();
     let mut active = tracks.iter().filter(|t| t.samples.is_some()).count();

@@ -19,8 +19,10 @@
 
 #include <OpenImageIO/sysutil.h>
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <random>
@@ -133,23 +135,59 @@ void checkpoint(const char *phase)
 
 DeviceInfo select_device(const std::string &name)
 {
-  require(name == "CPU" || name == "OPTIX" || name == "METAL", "unsupported device");
-  auto type = Device::type_from_string(name.c_str());
+  const auto type = Device::type_from_string(name.c_str());
+  require(type == DEVICE_CPU || type == DEVICE_CUDA || type == DEVICE_OPTIX || type == DEVICE_HIP ||
+              type == DEVICE_METAL || type == DEVICE_ONEAPI,
+          "unsupported device");
   for (auto info : Device::available_devices(DEVICE_MASK(type))) {
-    if (info.type == type && info.error_msg.empty()) {
-      if (type == DEVICE_METAL)
-        info.use_hardware_raytracing = true;
+    if (info.type == type && info.error_msg.empty() && info.meets_driver_requirement)
       return info;
-    }
   }
   throw std::runtime_error("requested device unavailable: " + name);
+}
+
+DenoiserType effective_denoiser_type(const DeviceInfo &dev, const CyclesProfile &profile,
+                                     bool force_oidn)
+{
+  if (force_oidn)
+    return DENOISER_OPENIMAGEDENOISE;
+  const auto type = DenoiserType(profile.denoiser_type);
+  if (type == DENOISER_OPTIX || type == DENOISER_DLSS) {
+    if (dev.type != DEVICE_CPU && (dev.denoisers & type) != 0)
+      return type;
+  }
+  return DENOISER_OPENIMAGEDENOISE;
+}
+
+bool effective_denoise_use_gpu(const DeviceInfo &dev, const CyclesProfile &profile,
+                               DenoiserType dtype)
+{
+  if (dtype == DENOISER_OPTIX || dtype == DENOISER_DLSS)
+    return dev.type != DEVICE_CPU && (dev.denoisers & dtype) != 0;
+  if (profile.denoise_use_gpu == 1 || dev.type == DEVICE_CPU)
+    return false;
+  return (dev.denoisers & DENOISER_OPENIMAGEDENOISE) != 0;
 }
 
 void apply_profile(Scene &scene, const CyclesProfile &profile)
 {
   auto *integrator = scene.integrator;
-  integrator->set_sampling_pattern(profile.sobol ? SAMPLING_PATTERN_TABULATED_SOBOL :
-                                                   SAMPLING_PATTERN_BLUE_NOISE_PURE);
+  SamplingPattern pattern;
+  if (profile.sampling_pattern >= 0) {
+    pattern = profile.sampling_pattern == SAMPLING_PATTERN_AUTOMATIC ?
+                  SAMPLING_PATTERN_BLUE_NOISE_PURE :
+                  SamplingPattern(profile.sampling_pattern);
+  } else {
+    pattern = profile.sobol ? SAMPLING_PATTERN_TABULATED_SOBOL :
+                              SAMPLING_PATTERN_BLUE_NOISE_PURE;
+  }
+  integrator->set_sampling_pattern(pattern);
+  integrator->set_use_adaptive_sampling(profile.adaptive_sampling);
+  integrator->set_adaptive_threshold(profile.adaptive_threshold);
+  integrator->set_adaptive_min_samples(profile.adaptive_min_samples);
+  integrator->set_use_pixel_jitter(profile.use_pixel_jitter);
+  integrator->set_min_bounce(profile.min_bounce);
+  integrator->set_transparent_min_bounce(profile.transparent_min_bounce);
   integrator->set_light_sampling_threshold(profile.light_threshold);
   scene.film->set_filter_type(FilterType(profile.pixel_filter));
   scene.film->set_filter_width(profile.filter_width);
@@ -172,18 +210,45 @@ void apply_profile(Scene &scene, const CyclesProfile &profile)
   integrator->set_ao_additive_factor(profile.fast_gi && profile.fast_gi_method == 1 ? profile.ao_energy :
                                                                                       0.0f);
   integrator->set_ao_distance(profile.ao_distance);
-  integrator->set_use_adaptive_sampling(profile.adaptive_sampling);
-  integrator->set_adaptive_threshold(profile.adaptive_threshold);
-  integrator->set_adaptive_min_samples(profile.adaptive_min_samples);
   integrator->set_use_light_tree(profile.light_tree);
   if (integrator->use_light_tree_is_modified())
     scene.light_manager->tag_update(&scene, LightManager::UPDATE_ALL);
+
+  float scrambling_distance = profile.scrambling_distance;
+  if (profile.auto_scrambling_distance) {
+    int samples = integrator->get_aa_samples();
+    if (samples == 0)
+      samples = 4096;
+    if (profile.adaptive_sampling) {
+      const AdaptiveSampling adaptive_sampling = integrator->get_adaptive_sampling();
+      if (adaptive_sampling.min_samples > 0)
+        samples = std::min(samples, adaptive_sampling.min_samples);
+    }
+    if (samples > 0)
+      scrambling_distance *= 4.0f / std::sqrt(float(samples));
+  }
+  if (pattern != SAMPLING_PATTERN_TABULATED_SOBOL)
+    scrambling_distance = 1.0f;
+  integrator->set_scrambling_distance(scrambling_distance);
+
+  const auto &device = scene.device->info;
+  const auto denoiser_type = effective_denoiser_type(device, profile, false);
+  integrator->set_denoiser_type(denoiser_type);
+  integrator->set_denoise_use_gpu(effective_denoise_use_gpu(device, profile, denoiser_type));
+  integrator->set_denoiser_prefilter(DenoiserPrefilter(profile.denoiser_prefilter));
+  integrator->set_denoiser_quality(DenoiserQuality(profile.denoiser_quality));
+  const auto passes = profile.denoiser_input_passes == 1 ? DENOISER_PASS_NONE :
+                      profile.denoiser_input_passes == 2 ? DENOISER_PASS_ALBEDO :
+                                                           DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL;
+  integrator->set_denoiser_passes(passes);
   integrator->tag_update(&scene, Integrator::UPDATE_NONE);
   scene.film->set_exposure(profile.exposure);
   // Light roulette without the light tree also depends on film exposure.
   if (scene.film->exposure_is_modified())
     integrator->tag_modified();
   scene.background->set_transparent(profile.transparent_film);
+  scene.background->set_transparent_glass(profile.film_transparent_glass);
+  scene.background->set_transparent_roughness_threshold(profile.film_transparent_roughness);
   scene.background->tag_update(&scene);
 }
 
@@ -197,9 +262,6 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   // plates retain their separate coverage and transparent-film contract.
   scene.film->set_use_approximate_shadow_catcher(aovs == nullptr);
   integrator->set_use_denoise(job.denoise);
-  integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
-  integrator->set_denoise_use_gpu(false);
-  integrator->set_denoiser_prefilter(DENOISER_PREFILTER_ACCURATE);
   if (aovs) {
     add_aov_passes(scene, *aovs);
   } else {
@@ -218,14 +280,14 @@ int run(int argc, char **argv)
 {
   const std::string_view arg1 = argc > 1 ? argv[1] : "";
   if (argc == 2 && (arg1 == "--help" || arg1 == "-h")) {
-    std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL]
+    std::cout << R"(ba-cycles-worker --scene FILE --arena FILE [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI]
   --validate | --out-exr FILE [--out-png FILE] | --out-png FILE
   --oidn (alias --denoise)
   --aovs beauty,alpha,normal,depth,albedo,emission,diffuse_direct,glossy_direct,transmittance,holdout
     [--transparent-film | --holdout-object HEX_ID] [--depth-bg 0..65504]
   --bake-object HEX_ID --bake-type TYPE [--bake-margin PX]
   --lease-object HEX_ID --lease JSON
-ba-cycles-worker --serve stdio [--device CPU|OPTIX|METAL] [--oidn]
+ba-cycles-worker --serve stdio [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn]
 ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h | --help
 )";
     return 0;
@@ -239,7 +301,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
-                   "external_lease\n";
+                   "external_lease,profile_v2,request_id,gpu_oidn\n";
     return 0;
   }
   log_init(nullptr);
@@ -295,7 +357,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   if (live)
     require(options.at("--serve") == "stdio" && !validate &&
                 options.size() == 1 + options.count("--device"),
-            "usage: ba-cycles-worker --serve stdio [--device CPU|OPTIX|METAL] [--oidn]");
+            "usage: ba-cycles-worker --serve stdio [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] "
+            "[--oidn]");
   const bool baking = options.contains("--bake-object");
   const bool leased = options.contains("--lease");
   require(baking == options.contains("--bake-type") &&
@@ -315,7 +378,8 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
   auto exr = options["--out-exr"], png = options["--out-png"];
   require(live || (!options["--scene"].empty() && !options["--arena"].empty() &&
                    (validate ? exr.empty() && png.empty() : exr != png)),
-          "usage: ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL] [--oidn] "
+          "usage: ba-cycles-worker --scene FILE --arena FILE [--device "
+          "CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] [--oidn] "
           "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
 
   const bool aov_mode = options.contains("--aovs");
@@ -356,8 +420,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
 #endif
   SessionParams params;
   params.device = select_device(options.contains("--device") ? options.at("--device") : "CPU");
-  params.denoise_device =
-      live && !denoise && params.device.type == DEVICE_OPTIX ? params.device : select_device("CPU");
+  params.denoise_device = params.device;
   params.background = params.headless = true;
   params.use_auto_tile = false;
   SceneParams scene_params;
@@ -380,8 +443,13 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | -h
     settings = populate(*session.scene, store, scratch.path, sync);
     check_gpu_work(gpu_work_states(*session.device), settings.width, settings.height,
                    settings.samples);
-    if (denoise)
-      check_denoise(*session.scene, settings.width, settings.height, false);
+    if (denoise) {
+      const auto denoiser_type =
+          effective_denoiser_type(session.device->info, settings.profile, false);
+      check_denoise(*session.scene, settings.width, settings.height,
+                    effective_denoise_use_gpu(session.device->info, settings.profile,
+                                              denoiser_type));
+    }
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
               << ",\"slabs\":" << store.entries.size() << "}\n";

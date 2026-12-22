@@ -36,13 +36,11 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
   auto *radius = hair->get_radius_for_write();
   for (uint32_t i = 0; i < keys; ++i) {
     const float x = r.f32(), y = r.f32(), z = r.f32();
-    require(std::max({std::abs(x), std::abs(y), std::abs(z)}) <= 1e10f,
-            "invalid strand position");
     p[i] = make_float3(x, y, z);
   }
   for (uint32_t i = 0; i < keys; ++i) {
     radius[i] = r.f32();
-    require(radius[i] >= 0 && radius[i] <= 1e10f, "invalid strand radius");
+    require(radius[i] >= 0, "invalid strand radius");
   }
   uint32_t start = r.u32();
   require(start == 0, "missing first strand");

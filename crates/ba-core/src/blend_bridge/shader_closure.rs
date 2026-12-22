@@ -18,7 +18,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> 
     let mut bytes = b"BACL0001".to_vec();
     bytes.extend(kind.to_le_bytes());
     let mut push = |value: f32| {
-        if !value.is_finite() || value.abs() > 1e10 {
+        if !value.is_finite() {
             return None;
         }
         bytes.extend(if value == 0. { 0f32 } else { value }.to_le_bytes());
@@ -142,7 +142,7 @@ pub(super) fn attach(graph: &mut MaterialGraph, id: u32, bytes: &mut [u8]) -> Op
     // Constant folding can replace the socket's SDNA default.
     if let Some(Value::F3(color)) = graph.nodes.get_mut(&id)?.params.remove("color") {
         for (chunk, value) in bytes[12..24].as_chunks_mut::<4>().0.iter_mut().zip(color) {
-            if !value.is_finite() || value.abs() > 1e10 {
+            if !value.is_finite() {
                 return None;
             }
             chunk.copy_from_slice(&super::super::geometry::color_bytes(value));

@@ -37,10 +37,10 @@ struct Mailbox {
   bool synchronous = false;
   bool running = false; // lifecycle lock
 
-  bool current(uint64_t revision)
+  bool current(uint64_t request_id)
   {
     std::lock_guard lock(publication);
-    return revision == latest;
+    return request_id == latest;
   }
 };
 
@@ -57,6 +57,11 @@ struct Stream final : OutputDriver {
   size_t index = 0;
   std::exception_ptr error;
   std::future<void> display_ready;
+  std::string last_scene_path, last_arena_path;
+  uint64_t last_revision = 0;
+  bool last_had_lease = false;
+  bool last_preview_optix = false;
+  std::optional<bool> last_denoise;
 
   const int work_states;
 
@@ -67,43 +72,61 @@ struct Stream final : OutputDriver {
 
   void prepare(const fs::path &scratch, SessionParams &params)
   {
-    auto descriptor = load(request.scene);
-    auto arena = load(request.arena);
-    Store store(descriptor, arena);
-    require(request.revision == store.revision, "control/BSG1 revision mismatch");
     check_gpu_work(work_states, request.width, request.height, request.milestones.back());
     const bool first = !sync.width;
     auto &scene = *session.scene;
     const auto previous = settings.profile;
-    settings = populate(scene, store, scratch, sync, request.width, request.height,
-                        request.lease.empty());
-    if (!first && previous != settings.profile)
-      apply_profile(scene, settings.profile);
+    const bool reusable = !first && request.revision == last_revision &&
+                          request.scene == last_scene_path &&
+                          request.arena == last_arena_path && request.width == sync.width &&
+                          request.height == sync.height && request.lease.empty() &&
+                          !last_had_lease;
+    if (!reusable) {
+      auto descriptor = load(request.scene);
+      auto arena = load(request.arena);
+      Store store(descriptor, arena);
+      require(request.revision == store.revision, "control/BSG1 revision mismatch");
+      settings = populate(scene, store, scratch, sync, request.width, request.height,
+                          request.lease.empty());
+    } else {
+      sync.changes = {};
+    }
     settings.samples = request.milestones.back();
     settings.denoise = true;
+    const bool effective_oidn = request.denoise.value_or(oidn);
+    const bool preview_optix = !effective_oidn && request.milestones.size() > 1 &&
+                               params.device.type == DEVICE_OPTIX &&
+                               settings.profile.denoiser_type == 0;
+    const bool reapply_profile = !first && (previous != settings.profile ||
+                                            request.denoise != last_denoise ||
+                                            preview_optix != last_preview_optix);
     if (first) {
       // Build the first display LUT while Cycles prepares kernels and BVHs.
       // Own the key independently of a cancelled/superseded request.
       display_ready = std::async([display = settings.display] { validate_display(display); });
       configure(scene, settings);
-      if (params.device.type == DEVICE_OPTIX && !oidn) {
-        scene.integrator->set_denoiser_type(DENOISER_OPTIX);
-        scene.integrator->set_denoise_use_gpu(true);
-      }
       // Keep both passes alive: denoising is for previews, the default
       // production output is the same noisy Combined pass as one-shot.
       auto *raw = scene.create_node<Pass>();
       raw->set_type(PASS_COMBINED);
       raw->set_mode(PassMode::NOISY);
       raw->set_name(ustring("Raw"));
+    } else if (reapply_profile) {
+      scene.integrator->set_aa_samples(settings.samples);
+      apply_profile(scene, settings.profile);
+    }
+    if (preview_optix && (first || reapply_profile)) {
+      scene.integrator->set_denoiser_type(DENOISER_OPTIX);
+      scene.integrator->set_denoise_use_gpu(true);
     }
     scene.integrator->set_seed(settings.seed);
     // Final-only farm renders never publish denoised pixels. Avoid building
     // an OIDN/OptiX denoising pipeline when no milestone can consume it.
-    const bool denoise = request.denoise_start && (oidn || request.milestones.size() > 1);
+    const bool denoise =
+        request.denoise_start && (effective_oidn || request.milestones.size() > 1);
     if (denoise)
       check_denoise(scene, settings.width, settings.height,
-                    !oidn && params.device.type == DEVICE_OPTIX);
+                    scene.integrator->get_denoise_use_gpu());
     scene.integrator->set_use_denoise(denoise);
     scene.integrator->set_denoise_start_sample(request.denoise_start);
     params.samples = settings.samples;
@@ -121,6 +144,12 @@ struct Stream final : OutputDriver {
     vertex_bytes = 0;
     tlas_builds = 0;
     tlas_refits = 0;
+    last_scene_path = request.scene;
+    last_arena_path = request.arena;
+    last_revision = request.revision;
+    last_had_lease = !request.lease.empty();
+    last_preview_optix = preview_optix;
+    last_denoise = request.denoise;
     session.progress.reset();
     session.reset(params, buffer);
   }
@@ -128,7 +157,7 @@ struct Stream final : OutputDriver {
   void write_render_tile(const Tile &tile) override
   {
     try {
-      if (!mail.current(request.revision) || session.progress.get_cancel())
+      if (!mail.current(request.request_id) || session.progress.get_cancel())
         return;
       // Do not publish a proxy frame if the external BLAS or table splice
       // failed. The release line follows the joined render, not this tile.
@@ -136,7 +165,7 @@ struct Stream final : OutputDriver {
         ExternalLease::verify_upload();
       const auto spp = request.milestones.at(index);
       const bool denoised = request.denoise_start && spp >= request.denoise_start &&
-                            (oidn || spp != settings.samples);
+                            (request.denoise.value_or(oidn) || spp != settings.samples);
       require(tile.size == tile.full_size && tile.size.x == settings.width &&
                   tile.size.y == settings.height &&
                   tile.get_pass_pixels(denoised ? "Combined" : "Raw", 4, pixels.data()),
@@ -149,9 +178,10 @@ struct Stream final : OutputDriver {
       convert_frame(pixels, settings.width, settings.height, settings.display,
                     reinterpret_cast<float *>(rgba + pixels.size()), rgba);
       std::lock_guard lock(mail.publication);
-      if (request.revision != mail.latest)
+      if (request.request_id != mail.latest)
         return;
       h->revision = request.revision;
+      h->request_id = request.request_id;
       h->samples_done = spp;
       h->width = settings.width;
       h->height = settings.height;
@@ -192,7 +222,8 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
   auto n = bake(session, params, target, settings, job.bake_type, job.margin, job.exr, job.png);
-  std::cout << "{\"revision\":" << job.revision << ",\"texels\":" << n << "}" << std::endl;
+  std::cout << "{\"revision\":" << job.revision << ",\"request_id\":" << job.request_id
+            << ",\"texels\":" << n << "}" << std::endl;
   require(bool(std::cout), "bake notification failed");
 }
 
@@ -229,7 +260,7 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
     }
     {
       std::lock_guard lock(mail.lifecycle);
-      if (!mail.current(out.request.revision))
+      if (!mail.current(out.request.request_id))
         continue;
       session.start();
       mail.running = true;
@@ -244,14 +275,15 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
     if (session.progress.get_error())
       throw std::runtime_error(session.progress.get_error_message());
     require(!session.device->have_error(), "Cycles device error");
-    require(!mail.current(out.request.revision) || out.index == out.request.milestones.size(),
+    require(!mail.current(out.request.request_id) ||
+                out.index == out.request.milestones.size(),
             "incomplete progressive render");
     if (lease) {
       auto stats = lease->stats();
       lease.reset();
       std::lock_guard lock(mail.publication);
-      std::cout << "{\"released\":" << out.request.revision << ",\"stats\":" << stats << "}"
-                << std::endl;
+      std::cout << "{\"released\":" << out.request.revision << ",\"request_id\":"
+                << out.request.request_id << ",\"stats\":" << stats << "}" << std::endl;
       require(bool(std::cout), "lease release notification failed");
       mail.synchronous = false;
       mail.ready.notify_all();
@@ -287,20 +319,20 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
     bool first = true;
     Request next{};
     while (receive(next)) {
-      const auto revision = next.revision;
+      const auto request_id = next.request_id;
       {
         std::lock_guard lock(mail.publication);
         if (failed)
           break;
-        require(first || revision > mail.latest, "expected increasing revision");
+        require(first || request_id > mail.latest, "expected increasing request_id");
         first = false;
-        mail.latest = revision;
+        mail.latest = request_id;
         mail.synchronous = !next.bake_object.empty() || !next.lease.empty();
         mail.pending = std::move(next);
       }
       {
         std::lock_guard lock(mail.lifecycle);
-        if (mail.running && out.request.revision != revision)
+        if (mail.running && out.request.request_id != request_id)
           session.cancel(true);
       }
       mail.ready.notify_one();

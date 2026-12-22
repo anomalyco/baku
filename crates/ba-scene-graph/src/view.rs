@@ -85,3 +85,34 @@ macro_rules! accessors {
 accessors!(Snapshot);
 accessors!(Validated<'_>);
 accessors!(ReadLease);
+
+impl Snapshot {
+    /// Re-tag the same immutable payload and graph at a new revision in O(1).
+    pub fn with_revision(&self, revision: u64) -> Result<Snapshot, Error> {
+        let (snapshot, _, _) = self.apply(revision, &[])?;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Scene, Slab, Validated};
+
+    #[test]
+    fn with_revision_shares_slabs_and_validates() {
+        let original = Scene::default().build().expect("empty scene");
+        let retagged = original.with_revision(42).expect("retag");
+        assert_eq!(retagged.revision(), 42);
+        assert_eq!(retagged.root(), original.root());
+        assert_eq!(retagged.slabs().len(), original.slabs().len());
+        for (a, b) in original.slabs().zip(retagged.slabs()) {
+            assert_eq!(a.entry, b.entry);
+            assert!(std::ptr::eq(a.bytes().as_ptr(), b.bytes().as_ptr()));
+        }
+        let descriptor = retagged.descriptor();
+        let validated = Validated::new(&descriptor, retagged.slabs().map(Slab::bytes))
+            .expect("retagged descriptor validates");
+        assert_eq!(validated.revision(), 42);
+        assert_ne!(descriptor, original.descriptor());
+    }
+}

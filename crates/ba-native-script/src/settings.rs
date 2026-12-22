@@ -80,7 +80,7 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-fn fps_pair(value: &Value, default: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+fn fps_rational(value: &Value, default: [u32; 2]) -> anyhow::Result<[u32; 2]> {
     if value.is_null() {
         return Ok(default);
     }
@@ -101,6 +101,34 @@ fn fps_pair(value: &Value, default: [u32; 2]) -> anyhow::Result<[u32; 2]> {
     let divisor = gcd(numerator, denominator);
     numerator /= divisor;
     denominator /= divisor;
+    ensure!(
+        numerator <= u64::from(u32::MAX) && denominator <= u64::from(u32::MAX),
+        "invalid render fps"
+    );
+    Ok([numerator as u32, denominator as u32])
+}
+
+fn fps_pair(value: &Value, base: &Value, default: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+    let fps = fps_rational(value, default)?;
+    if base.is_null() {
+        return Ok(fps);
+    }
+    let base = base.as_f64().context("render fps_base must be a number")?;
+    ensure!(base.is_finite() && base > 0.0, "invalid render fps_base");
+    let base_scaled = (base * 1000.0).round();
+    ensure!(
+        base_scaled >= 1.0 && base_scaled <= (u32::MAX as f64) * 1000.0,
+        "invalid render fps_base"
+    );
+    let numerator = u64::from(fps[0])
+        .checked_mul(1000)
+        .context("render fps overflow")?;
+    let denominator = u64::from(fps[1])
+        .checked_mul(base_scaled as u64)
+        .context("render fps_base overflow")?;
+    let divisor = gcd(numerator, denominator);
+    let numerator = numerator / divisor;
+    let denominator = denominator / divisor;
     ensure!(
         numerator <= u64::from(u32::MAX) && denominator <= u64::from(u32::MAX),
         "invalid render fps"
@@ -379,7 +407,7 @@ fn project_scene(
         let height = (u64::from(resolution_y) * u64::from(percentage) / 100).max(1);
         scene.render.width = u32::try_from(width).context("render width overflow")?;
         scene.render.height = u32::try_from(height).context("render height overflow")?;
-        scene.fps = fps_pair(&render["fps"], scene.fps)?;
+        scene.fps = fps_pair(&render["fps"], &render["fps_base"], scene.fps)?;
     }
 
     let cycles = &scene_value["cycles"];

@@ -117,9 +117,11 @@ pub(super) fn apply(
                 .max(target_data.int("totloop")),
         )
         .ok()?;
-        let work = corners
-            .checked_add(points)?
-            .checked_add(mesh.positions.len().checked_mul(corners)?)?;
+        let work = corners.checked_add(points)?.checked_add(
+            points
+                .checked_add(corners)?
+                .checked_add(mesh.positions.len())?,
+        )?;
         charge(remaining, work).ok()?;
         file.mesh(target.data).ok()?
     };
@@ -338,13 +340,7 @@ struct Tri {
     face: usize,
 }
 
-fn deform(
-    source: &Mesh,
-    target: &Mesh,
-    settings: &Settings,
-    to_target: Mat4,
-    from_target: Mat4,
-) -> Option<Mesh> {
+fn collect_tris(target: &Mesh) -> Option<Vec<Tri>> {
     let mut tris = Vec::new();
     let mut local_tris = Vec::new();
     for face in 0..target.face_count() {
@@ -380,10 +376,331 @@ fn deform(
             });
         }
     }
+    Some(tris)
+}
+
+const BVH_LEAF_SIZE: usize = 8;
+
+#[derive(Clone, Copy)]
+struct BvhNode {
+    min: Vec3,
+    max: Vec3,
+    left: u32,
+    right: u32,
+    start: u32,
+    count: u32,
+}
+
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<usize>,
+}
+
+impl Bvh {
+    fn build(tris: &[Tri], positions: &[[f32; 3]]) -> Self {
+        let count = tris.len();
+        let mut tri_min = Vec::with_capacity(count);
+        let mut tri_max = Vec::with_capacity(count);
+        let mut centroids = Vec::with_capacity(count);
+        for tri in tris {
+            let a = Vec3::from(positions[tri.verts[0]]);
+            let b = Vec3::from(positions[tri.verts[1]]);
+            let c = Vec3::from(positions[tri.verts[2]]);
+            tri_min.push(a.min(b).min(c));
+            tri_max.push(a.max(b).max(c));
+            centroids.push((a + b + c) / 3.0);
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        let mut nodes = Vec::with_capacity(count);
+        if count > 0 {
+            build_node(
+                &mut order, 0, count, &tri_min, &tri_max, &centroids, &mut nodes,
+            );
+        }
+        Self { nodes, order }
+    }
+
+    fn search<F>(&self, query: Vec3, bound: f32, mut visit_tri: F) -> f32
+    where
+        F: FnMut(usize, f32) -> f32,
+    {
+        if self.nodes.is_empty() {
+            return bound;
+        }
+        bvh_visit(&self.nodes, &self.order, 0, query, bound, &mut visit_tri)
+    }
+}
+
+fn build_node(
+    order: &mut [usize],
+    start: usize,
+    end: usize,
+    tri_min: &[Vec3],
+    tri_max: &[Vec3],
+    centroids: &[Vec3],
+    nodes: &mut Vec<BvhNode>,
+) -> u32 {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut centroids_lo = Vec3::splat(f32::INFINITY);
+    let mut centroids_hi = Vec3::splat(f32::NEG_INFINITY);
+    for &index in &order[start..end] {
+        lo = lo.min(tri_min[index]);
+        hi = hi.max(tri_max[index]);
+        centroids_lo = centroids_lo.min(centroids[index]);
+        centroids_hi = centroids_hi.max(centroids[index]);
+    }
+    let slot = nodes.len();
+    nodes.push(BvhNode {
+        min: lo,
+        max: hi,
+        left: u32::MAX,
+        right: u32::MAX,
+        start: start as u32,
+        count: (end - start) as u32,
+    });
+    if end - start <= BVH_LEAF_SIZE {
+        return slot as u32;
+    }
+    let extent = centroids_hi - centroids_lo;
+    let axis = if extent.x >= extent.y && extent.x >= extent.z {
+        0
+    } else if extent.y >= extent.z {
+        1
+    } else {
+        2
+    };
+    let mid = start + (end - start) / 2;
+    order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+        centroids[a].to_array()[axis]
+            .total_cmp(&centroids[b].to_array()[axis])
+            .then_with(|| a.cmp(&b))
+    });
+    let left = build_node(order, start, mid, tri_min, tri_max, centroids, nodes);
+    let right = build_node(order, mid, end, tri_min, tri_max, centroids, nodes);
+    nodes[slot].left = left;
+    nodes[slot].right = right;
+    nodes[slot].start = 0;
+    nodes[slot].count = 0;
+    slot as u32
+}
+
+fn aabb_dist_sq(p: Vec3, min: Vec3, max: Vec3) -> f32 {
+    (min - p).max(p - max).max(Vec3::ZERO).length_squared()
+}
+
+fn prunes(node_dist: f32, bound: f32) -> bool {
+    node_dist as f64 > bound as f64 * (1.0 + 1.0e-5) + 1.0e-12
+}
+
+fn bvh_visit<F>(
+    nodes: &[BvhNode],
+    order: &[usize],
+    slot: u32,
+    query: Vec3,
+    bound: f32,
+    visit_tri: &mut F,
+) -> f32
+where
+    F: FnMut(usize, f32) -> f32,
+{
+    let node = &nodes[slot as usize];
+    if prunes(aabb_dist_sq(query, node.min, node.max), bound) {
+        return bound;
+    }
+    if node.left == u32::MAX {
+        let mut bound = bound;
+        let start = node.start as usize;
+        let end = start + node.count as usize;
+        for &index in &order[start..end] {
+            bound = visit_tri(index, bound);
+        }
+        return bound;
+    }
+    let left = &nodes[node.left as usize];
+    let right = &nodes[node.right as usize];
+    let dl = aabb_dist_sq(query, left.min, left.max);
+    let dr = aabb_dist_sq(query, right.min, right.max);
+    let ((near, dn), (far, df)) = if dl <= dr {
+        ((node.left, dl), (node.right, dr))
+    } else {
+        ((node.right, dr), (node.left, dl))
+    };
+    let mut bound = bound;
+    if !prunes(dn, bound) {
+        bound = bvh_visit(nodes, order, near, query, bound, visit_tri);
+    }
+    if !prunes(df, bound) {
+        bound = bvh_visit(nodes, order, far, query, bound, visit_tri);
+    }
+    bound
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    dist: f32,
+    tri: usize,
+    point: Vec3,
+    bary: [f32; 3],
+    tp_no: Option<Vec3>,
+}
+
+impl Hit {
+    fn initial() -> Self {
+        Self {
+            dist: f32::MAX,
+            tri: 0,
+            point: Vec3::ZERO,
+            bary: [0.0; 3],
+            tp_no: None,
+        }
+    }
+}
+
+fn solve_nearest(query: Vec3, target: &Mesh, tri: &Tri) -> (Vec3, [f32; 3], f32) {
+    let a = Vec3::from(target.positions[tri.verts[0]]);
+    let b = Vec3::from(target.positions[tri.verts[1]]);
+    let c = Vec3::from(target.positions[tri.verts[2]]);
+    closest_on_tri(query, a, b, c)
+}
+
+fn solve_project(
+    query: Vec3,
+    target: &Mesh,
+    tri: &Tri,
+    bound: f32,
+) -> Option<(Vec3, [f32; 3], Vec3, f32)> {
+    let a = Vec3::from(target.positions[tri.verts[0]]);
+    let b = Vec3::from(target.positions[tri.verts[1]]);
+    let c = Vec3::from(target.positions[tri.verts[2]]);
+    let (raw_hit, bary, raw_dist_sq) = closest_on_tri(query, a, b, c);
+    if raw_dist_sq > bound {
+        return None;
+    }
+    let na = Vec3::from(target.normals[tri.verts[0]]);
+    let nb = Vec3::from(target.normals[tri.verts[1]]);
+    let nc = Vec3::from(target.normals[tri.verts[2]]);
+    let (tp_hit, tp_no, tp_bary) =
+        target_project_solve_point_tri([a, b, c], [na, nb, nc], query, raw_hit, bary, raw_dist_sq)?;
+    let d2 = query.distance_squared(tp_hit);
+    Some((tp_hit, tp_bary, tp_no, d2))
+}
+
+fn search_bvh(query: Vec3, target: &Mesh, tris: &[Tri], bvh: &Bvh, settings: &Settings) -> Hit {
+    let mut hit = Hit::initial();
+    if settings.shrink_type == TARGET_PROJECT {
+        let bound = bvh.search(query, hit.dist, |index, bound| {
+            let Some((tp_hit, tp_bary, tp_no, d2)) =
+                solve_project(query, target, &tris[index], bound)
+            else {
+                return bound;
+            };
+            if d2 < bound || (d2 == bound && index < hit.tri) {
+                hit.tri = index;
+                hit.point = tp_hit;
+                hit.bary = tp_bary;
+                hit.tp_no = Some(tp_no.normalize_or_zero());
+                d2
+            } else {
+                bound
+            }
+        });
+        hit.dist = bound;
+    }
+    if hit.dist == f32::MAX {
+        let bound = bvh.search(query, hit.dist, |index, bound| {
+            let (point, bary, dist_sq) = solve_nearest(query, target, &tris[index]);
+            if dist_sq < bound || (dist_sq == bound && index < hit.tri) {
+                hit.tri = index;
+                hit.point = point;
+                hit.bary = bary;
+                hit.tp_no = None;
+                dist_sq
+            } else {
+                bound
+            }
+        });
+        hit.dist = bound;
+    }
+    hit
+}
+
+#[cfg(test)]
+fn search_brute(query: Vec3, target: &Mesh, tris: &[Tri], settings: &Settings) -> Hit {
+    let mut hit = Hit::initial();
+    if settings.shrink_type == TARGET_PROJECT {
+        let mut bound = hit.dist;
+        for (index, tri) in tris.iter().enumerate() {
+            let Some((tp_hit, tp_bary, tp_no, d2)) = solve_project(query, target, tri, bound)
+            else {
+                continue;
+            };
+            if d2 < bound || (d2 == bound && index < hit.tri) {
+                bound = d2;
+                hit.tri = index;
+                hit.point = tp_hit;
+                hit.bary = tp_bary;
+                hit.tp_no = Some(tp_no.normalize_or_zero());
+            }
+        }
+        hit.dist = bound;
+    }
+    if hit.dist == f32::MAX {
+        let mut bound = hit.dist;
+        for (index, tri) in tris.iter().enumerate() {
+            let (point, bary, dist_sq) = solve_nearest(query, target, tri);
+            if dist_sq < bound || (dist_sq == bound && index < hit.tri) {
+                bound = dist_sq;
+                hit.tri = index;
+                hit.point = point;
+                hit.bary = bary;
+                hit.tp_no = None;
+            }
+        }
+        hit.dist = bound;
+    }
+    hit
+}
+
+fn target_snap(
+    query: Vec3,
+    hit: &Hit,
+    target: &Mesh,
+    tris: &[Tri],
+    settings: &Settings,
+) -> Option<Vec3> {
+    let tri = tris[hit.tri];
+    let a = Vec3::from(target.positions[tri.verts[0]]);
+    let b = Vec3::from(target.positions[tri.verts[1]]);
+    let c = Vec3::from(target.positions[tri.verts[2]]);
+    let hit_no = hit.tp_no.unwrap_or_else(|| tri_normal(a, b, c));
+    let smooth = if settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0 {
+        Some(smooth_normal(target, &tri, hit.bary)?)
+    } else {
+        None
+    };
+    Some(snap(
+        settings.mode,
+        settings.keep_dist,
+        query,
+        hit.point,
+        hit_no,
+        smooth,
+    ))
+}
+
+fn deform(
+    source: &Mesh,
+    target: &Mesh,
+    settings: &Settings,
+    to_target: Mat4,
+    from_target: Mat4,
+) -> Option<Mesh> {
+    let tris = collect_tris(target)?;
     if tris.is_empty() {
         return Some(source.clone());
     }
-
+    let bvh = Bvh::build(&tris, &target.positions);
     let mut positions = source.positions.clone();
     for (i, p) in positions.iter_mut().enumerate() {
         let w = weight(source, settings, i);
@@ -392,77 +709,11 @@ fn deform(
         }
         let original = Vec3::from(*p);
         let query = to_target.transform_point3(original);
-        let mut best_dist = f32::MAX;
-        let mut best_tri = 0usize;
-        let mut best_hit = Vec3::ZERO;
-        let mut best_bary = [0.0f32; 3];
-        let mut best_tp_no: Option<Vec3> = None;
-        if settings.shrink_type == TARGET_PROJECT {
-            for (index, tri) in tris.iter().enumerate() {
-                let a = Vec3::from(target.positions[tri.verts[0]]);
-                let b = Vec3::from(target.positions[tri.verts[1]]);
-                let c = Vec3::from(target.positions[tri.verts[2]]);
-                let (raw_hit, bary, raw_dist_sq) = closest_on_tri(query, a, b, c);
-                if raw_dist_sq >= best_dist {
-                    continue;
-                }
-                let na = Vec3::from(target.normals[tri.verts[0]]);
-                let nb = Vec3::from(target.normals[tri.verts[1]]);
-                let nc = Vec3::from(target.normals[tri.verts[2]]);
-                if let Some((tp_hit, tp_no, tp_bary)) = target_project_solve_point_tri(
-                    [a, b, c],
-                    [na, nb, nc],
-                    query,
-                    raw_hit,
-                    bary,
-                    raw_dist_sq,
-                ) {
-                    let d2 = query.distance_squared(tp_hit);
-                    if d2 < best_dist {
-                        best_dist = d2;
-                        best_tri = index;
-                        best_hit = tp_hit;
-                        best_bary = tp_bary;
-                        best_tp_no = Some(tp_no.normalize_or_zero());
-                    }
-                }
-            }
-        }
-        if best_dist == f32::MAX {
-            for (index, tri) in tris.iter().enumerate() {
-                let a = Vec3::from(target.positions[tri.verts[0]]);
-                let b = Vec3::from(target.positions[tri.verts[1]]);
-                let c = Vec3::from(target.positions[tri.verts[2]]);
-                let (hit, bary, dist_sq) = closest_on_tri(query, a, b, c);
-                if dist_sq < best_dist {
-                    best_dist = dist_sq;
-                    best_tri = index;
-                    best_hit = hit;
-                    best_bary = bary;
-                }
-            }
-        }
-        if best_dist == f32::MAX {
+        let hit = search_bvh(query, target, &tris, &bvh, settings);
+        if hit.dist == f32::MAX {
             continue;
         }
-        let tri = tris[best_tri];
-        let a = Vec3::from(target.positions[tri.verts[0]]);
-        let b = Vec3::from(target.positions[tri.verts[1]]);
-        let c = Vec3::from(target.positions[tri.verts[2]]);
-        let hit_no = best_tp_no.unwrap_or_else(|| tri_normal(a, b, c));
-        let smooth = if settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0 {
-            Some(smooth_normal(target, &tri, best_bary)?)
-        } else {
-            None
-        };
-        let snapped = snap(
-            settings.mode,
-            settings.keep_dist,
-            query,
-            best_hit,
-            hit_no,
-            smooth,
-        );
+        let snapped = target_snap(query, &hit, target, &tris, settings)?;
         let local = from_target.transform_point3(snapped);
         *p = original.lerp(local, w).to_array();
     }
@@ -746,13 +997,7 @@ mod tests {
         let skins = std::collections::HashMap::new();
         let worlds = std::collections::HashMap::new();
         let poses = std::collections::HashMap::new();
-        let nodes = super::super::nodes_mesh::NodesContext {
-            objects: &[],
-            skins: &skins,
-            worlds: &worlds,
-            poses: &poses,
-            active: std::cell::RefCell::new(Vec::new()),
-        };
+        let nodes = super::super::nodes_mesh::NodesContext::new(&[], &skins, &worlds, &poses);
         assert!(
             apply(
                 &file,
@@ -766,5 +1011,167 @@ mod tests {
         );
         assert!(apply(&file, &object, 0, &mesh, &mut remaining, &nodes).is_none());
         assert_eq!(remaining, 1000);
+    }
+
+    #[test]
+    fn bvh_matches_brute_force_bit_exact() {
+        fn next_unit(state: &mut u64) -> f32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            ((*state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+        }
+
+        fn random_point(state: &mut u64, scale: f32) -> [f32; 3] {
+            [
+                next_unit(state) * scale,
+                next_unit(state) * scale,
+                next_unit(state) * scale,
+            ]
+        }
+
+        fn push_tri(target: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3]) {
+            let base = target.positions.len() as i32;
+            target.positions.extend_from_slice(&[a, b, c]);
+            let normal = tri_normal(Vec3::from(a), Vec3::from(b), Vec3::from(c)).to_array();
+            target.normals.extend_from_slice(&[normal, normal, normal]);
+            target
+                .corner_verts
+                .extend_from_slice(&[base, base + 1, base + 2]);
+            target.face_offsets.push(target.corner_verts.len() as i32);
+        }
+
+        fn brute_force_deform(
+            source: &Mesh,
+            target: &Mesh,
+            settings: &Settings,
+            to_target: Mat4,
+            from_target: Mat4,
+        ) -> Mesh {
+            let tris = collect_tris(target).unwrap();
+            let mut positions = source.positions.clone();
+            for (i, p) in positions.iter_mut().enumerate() {
+                let w = weight(source, settings, i);
+                if w == 0.0 {
+                    continue;
+                }
+                let original = Vec3::from(*p);
+                let query = to_target.transform_point3(original);
+                let hit = search_brute(query, target, &tris, settings);
+                if hit.dist == f32::MAX {
+                    continue;
+                }
+                let snapped = target_snap(query, &hit, target, &tris, settings).unwrap();
+                let local = from_target.transform_point3(snapped);
+                *p = original.lerp(local, w).to_array();
+            }
+            let mut output = source.clone();
+            output.positions = positions;
+            output.custom_normals = None;
+            output.normals.clear();
+            output
+        }
+
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut target = Mesh {
+            face_offsets: Vec::with_capacity(301),
+            corner_verts: Vec::with_capacity(900),
+            positions: Vec::with_capacity(900),
+            normals: Vec::with_capacity(900),
+            ..Default::default()
+        };
+        target.face_offsets.push(0);
+        for _ in 0..294 {
+            let a = random_point(&mut state, 1.0);
+            let b = random_point(&mut state, 1.0);
+            let c = random_point(&mut state, 1.0);
+            push_tri(&mut target, a, b, c);
+        }
+        for axis in 0..3 {
+            for centre in [11.0f32, 9.0] {
+                let mut corners = [
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ];
+                for corner in &mut corners {
+                    let mut array = [0.0f32; 3];
+                    let mut k = 0;
+                    for (d, slot) in array.iter_mut().enumerate() {
+                        if d == axis {
+                            *slot = centre;
+                        } else {
+                            *slot = corner.to_array()[k];
+                            k += 1;
+                        }
+                    }
+                    *corner = Vec3::from(array);
+                }
+                push_tri(
+                    &mut target,
+                    corners[0].to_array(),
+                    corners[1].to_array(),
+                    corners[2].to_array(),
+                );
+            }
+        }
+        assert_eq!(target.face_count(), 300);
+
+        let mut source_positions = Vec::with_capacity(256);
+        for i in 0..256 {
+            let p = match i {
+                0 => Vec3::new(10.0, 0.0, 0.0).to_array(),
+                1 => Vec3::new(0.0, 10.0, 0.0).to_array(),
+                2 => Vec3::new(0.0, 0.0, 10.0).to_array(),
+                3 => Vec3::new(-10.0, 0.0, 0.0).to_array(),
+                4 => Vec3::new(0.0, -10.0, 0.0).to_array(),
+                5 => Vec3::new(0.0, 0.0, -10.0).to_array(),
+                6 => target.positions[0],
+                7 => target.positions[1],
+                8 => target.positions[2],
+                9 => target.positions[3],
+                10 => {
+                    let a = Vec3::from(target.positions[0]);
+                    let b = Vec3::from(target.positions[1]);
+                    ((a + b) * 0.5).to_array()
+                }
+                _ => random_point(&mut state, 2.0),
+            };
+            source_positions.push(p);
+        }
+        let source = Mesh {
+            positions: source_positions,
+            face_offsets: vec![0, 3],
+            corner_verts: vec![0, 1, 2],
+            ..Default::default()
+        };
+
+        for (shrink_type, mode, keep_dist) in
+            [(NEAREST_SURFACE, 0, 0.0f32), (TARGET_PROJECT, 0, 0.0f32)]
+        {
+            let s = Settings {
+                shrink_type,
+                mode,
+                keep_dist,
+                group: None,
+                invert: false,
+            };
+            let to_target = Mat4::IDENTITY;
+            let from_target = Mat4::IDENTITY;
+            let bvh_out = deform(&source, &target, &s, to_target, from_target).unwrap();
+            let brute_out = brute_force_deform(&source, &target, &s, to_target, from_target);
+            assert_eq!(bvh_out.positions.len(), brute_out.positions.len());
+            for (a, b) in bvh_out
+                .positions
+                .iter()
+                .flatten()
+                .zip(brute_out.positions.iter().flatten())
+            {
+                assert_eq!(a.to_bits(), b.to_bits(), "{shrink_type} mismatch");
+            }
+            if shrink_type == NEAREST_SURFACE {
+                assert_eq!(brute_out.positions[0], [11.0, 0.0, 0.0]);
+            }
+        }
     }
 }

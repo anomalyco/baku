@@ -84,26 +84,9 @@ pub(super) fn asset(
     disc: bool,
     params: [f32; 13],
 ) -> Option<Definition> {
-    let limits = [
-        (-1e6, 1e6),
-        (-1e6, 1e6),
-        (-1e6, 1e6),
-        (1., 10.),
-        (0., 1.),
-        (0., std::f32::consts::TAU),
-        (0., 1e8),
-        (-1e6, 1e6),
-        (-1e6, 1e6),
-        (0., 1e5),
-        (0., 1000.),
-        (0., 1000.),
-        (0., 1000.),
-    ];
     if !(0..=3).contains(&model)
-        || params
-            .iter()
-            .zip(limits)
-            .any(|(v, (lo, hi))| !(lo..=hi).contains(v))
+        || params.iter().any(|v| !v.is_finite())
+        || params[6] < 0.0
     {
         return None;
     }

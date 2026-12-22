@@ -45,9 +45,7 @@ fn bridge_key(namespace: Id, domain: &[u8], address: u64) -> Id {
 /// Whether `graph`, lowered from `file`, binds the object at `object` to a mesh evaluated
 /// for it rather than to one that other users of its mesh data share.
 fn bound_to_evaluation(file: &BlendSidecar, graph: &Snapshot, object: u64) -> Result<bool> {
-    let mut document = [0; 16];
-    document.copy_from_slice(&blake3::hash(file.blend().as_bytes()).as_bytes()[..16]);
-    let namespace = bridge_key(document, b"import", 0);
+    let namespace = file.namespace();
     let entity = graph
         .entity(bridge_key(namespace, b"OB", object))
         .ok_or_else(|| ShimError::missing("the object has no evaluated entity"))?;

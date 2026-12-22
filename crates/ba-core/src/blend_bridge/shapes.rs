@@ -25,8 +25,12 @@ pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Ve
     if let Some(data) = action::anim_data(key) {
         let actions: Vec<_> = blend.actions().collect();
         let stacks = ba_anim::fmodifier::stacks(blend, &actions);
-        let values =
+        let mut values =
             action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)?;
+        if key.follow("adt").is_some_and(|a| a.ptr("drivers.first") != 0) {
+            let drivers = ba_anim::driver::Drivers::read(key)?;
+            drivers.evaluate(frame, &mut values)?;
+        }
         binding::apply_shapes(&values, &keys, &mut weights, &mut time)?;
     }
     let coefficients = shape::coefficients(&keys, &weights, time)?;

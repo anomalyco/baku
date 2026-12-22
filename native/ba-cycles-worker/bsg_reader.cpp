@@ -71,22 +71,11 @@ float Reader::f32()
 Matrix Reader::matrix()
 {
   Matrix m;
-  for (auto &v : m) {
+  for (auto &v : m)
     v = f32();
-    require(std::abs(v) <= 1e10f, "transform out of range");
-  }
   const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
                     m[2] * (m[4] * m[9] - m[5] * m[8]);
-  // A uniformly scaled object at 1e-6 has determinant 1e-18 but a
-  // perfectly conditioned basis. Distinguish this from a collapsed axis.
-  if (std::abs(det) <= 1e-12f) {
-    float scale = 0;
-    for (int i = 0; i < 12; ++i)
-      if (i % 4 != 3)
-        scale = std::max(scale, std::abs(m[i]));
-    require(std::abs(det) > std::max(1e-24f, 1e-6f * scale * scale * scale),
-            "singular transform");
-  }
+  require(std::isfinite(det), "singular transform");
   return m;
 }
 

@@ -125,6 +125,7 @@ impl AssetIndex {
 
 /// Builder inputs. BTreeMap order is the raw ID byte order, independent of
 /// insertion sequence. Extra streams can be interned in `resources` by hash.
+#[derive(Clone)]
 pub struct Scene {
     pub document_id: Id,
     pub scene_id: Id,

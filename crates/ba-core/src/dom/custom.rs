@@ -21,13 +21,10 @@ const IDP_DOUBLE: u8 = 8;
 const IDP_IDPARRAY: u8 = 9;
 const IDP_BOOLEAN: u8 = 10;
 
-const IDP_STRING_SUB_UTF8: u8 = 1;
+const IDP_STRING_SUB_UTF8: u8 = 0;
 
 const MAX_IDPROP_NAME_BYTES: usize = 64;
-const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
-const MAX_GROUP_CHILDREN: usize = 16_384;
 const MAX_NESTING: usize = 64;
-const MAX_STRING_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -306,8 +303,8 @@ fn list_children(
     let mut seen = HashSet::new();
     let mut current = first;
     while current != 0 {
-        if !seen.insert(current) || children.len() >= MAX_GROUP_CHILDREN {
-            return Err(ShimError::invalid("cyclic or oversized IDProperty group"));
+        if !seen.insert(current) {
+            return Err(ShimError::invalid("cyclic IDProperty group"));
         }
         let key = Key::data(owner, current);
         let meta = read_meta(e, layout, header, key)?;
@@ -686,9 +683,6 @@ fn write_array_property(
     values: &[JsonValue],
     existing_subtype: Option<u8>,
 ) -> Result<()> {
-    if values.len() > MAX_ARRAY_ELEMENTS {
-        return Err(ShimError::invalid("ID property array is too large"));
-    }
     let mut bytes = Vec::new();
     let subtype;
     if values.is_empty() {
@@ -737,7 +731,11 @@ fn write_array_property(
             };
             match subtype {
                 IDP_INT => {
-                    bytes.reserve(values.len() * 4);
+                    let size = values
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| ShimError::invalid("ID property array size overflow"))?;
+                    bytes.reserve(size);
                     for value in values {
                         let number = value
                             .as_number()
@@ -748,7 +746,11 @@ fn write_array_property(
                     }
                 }
                 IDP_FLOAT => {
-                    bytes.reserve(values.len() * 4);
+                    let size = values
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| ShimError::invalid("ID property array size overflow"))?;
+                    bytes.reserve(size);
                     for value in values {
                         let number = value
                             .as_number()
@@ -761,7 +763,11 @@ fn write_array_property(
                     }
                 }
                 IDP_DOUBLE => {
-                    bytes.reserve(values.len() * 8);
+                    let size = values
+                        .len()
+                        .checked_mul(8)
+                        .ok_or_else(|| ShimError::invalid("ID property array size overflow"))?;
+                    bytes.reserve(size);
                     for value in values {
                         let number = value
                             .as_number()
@@ -862,14 +868,14 @@ fn populate_property(
             }
         }
         JsonValue::String(text) => {
-            if text.len() + 1 > MAX_STRING_BYTES {
-                return Err(ShimError::invalid("ID property string is too long"));
-            }
             if text.as_bytes().contains(&0) {
                 return Err(ShimError::invalid("ID property string contains a NUL byte"));
             }
-            let len = i32::try_from(text.len() + 1)
-                .map_err(|_| ShimError::invalid("ID property string length overflow"))?;
+            let len = text
+                .len()
+                .checked_add(1)
+                .and_then(|len| i32::try_from(len).ok())
+                .ok_or_else(|| ShimError::invalid("ID property string length overflow"))?;
             let mut bytes = Vec::with_capacity(text.len() + 1);
             bytes.extend_from_slice(text.as_bytes());
             bytes.push(0);
@@ -890,11 +896,6 @@ fn populate_property(
             write_array_property(e, header, owner, key, values, existing_subtype)?;
         }
         JsonValue::Object(map) => {
-            if map.len() > MAX_GROUP_CHILDREN {
-                return Err(ShimError::invalid(
-                    "ID property group has too many children",
-                ));
-            }
             e.int(key, "type", i64::from(IDP_GROUP))?;
             e.int(key, "subtype", 0)?;
             e.int(key, "len", 0)?;
@@ -974,9 +975,6 @@ fn read_prop_string(prop: BlendValue<'_>) -> Result<String> {
     }
     let len = usize::try_from(raw_len)
         .map_err(|_| ShimError::invalid("negative IDProperty string length"))?;
-    if len > MAX_STRING_BYTES {
-        return Err(ShimError::invalid("IDProperty string is too long"));
-    }
     let Some(bytes) = prop.data("data.pointer") else {
         return Err(ShimError::invalid("IDProperty string has no data block"));
     };
@@ -990,9 +988,6 @@ fn prop_array_to_json(prop: BlendValue<'_>, subtype: u8) -> Result<JsonValue> {
     let raw_len = prop.int("len");
     let len = usize::try_from(raw_len)
         .map_err(|_| ShimError::invalid("negative IDProperty array length"))?;
-    if len > MAX_ARRAY_ELEMENTS {
-        return Err(ShimError::invalid("IDProperty array is too large"));
-    }
     let element_size = match subtype {
         IDP_INT | IDP_FLOAT => 4usize,
         IDP_DOUBLE => 8usize,
@@ -1065,8 +1060,7 @@ fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
         IDP_ARRAY => prop_array_to_json(prop, subtype),
         IDP_GROUP => {
             let mut map = Map::new();
-            let mut count = 0usize;
-            for child in prop.list("data.group").take(MAX_GROUP_CHILDREN) {
+            for child in prop.list("data.group") {
                 if child.ty() != "IDProperty" {
                     return Err(ShimError::invalid(
                         "ID property group member is not an IDProperty",
@@ -1075,12 +1069,6 @@ fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
                 let name = child.string("name").to_owned();
                 let value = prop_to_json(child, depth + 1)?;
                 map.insert(name, value);
-                count += 1;
-            }
-            if count >= MAX_GROUP_CHILDREN {
-                return Err(ShimError::invalid(
-                    "ID property group is too large or cyclic",
-                ));
             }
             Ok(JsonValue::Object(map))
         }
@@ -1098,9 +1086,6 @@ fn prop_to_json(prop: BlendValue<'_>, depth: usize) -> Result<JsonValue> {
             let raw_len = prop.int("len");
             let len = usize::try_from(raw_len)
                 .map_err(|_| ShimError::invalid("negative IDProperty array length"))?;
-            if len > MAX_ARRAY_ELEMENTS {
-                return Err(ShimError::invalid("IDProperty array is too large"));
-            }
             let mut out = Vec::with_capacity(len);
             for element in prop.array("data.pointer").take(len) {
                 if element.ty() != "IDProperty" {
@@ -1122,17 +1107,10 @@ fn read_only_find_child<'a>(root: BlendValue<'a>, key: &str) -> Result<Option<Bl
     if root.int("type") != i64::from(IDP_GROUP) {
         return Err(ShimError::invalid("ID properties root is not a group"));
     }
-    let mut count = 0usize;
-    for child in root.list("data.group").take(MAX_GROUP_CHILDREN) {
-        count += 1;
+    for child in root.list("data.group") {
         if child.ty() == "IDProperty" && child.string("name") == key {
             return Ok(Some(child));
         }
-    }
-    if count >= MAX_GROUP_CHILDREN {
-        return Err(ShimError::invalid(
-            "ID property group is too large or cyclic",
-        ));
     }
     Ok(None)
 }
@@ -1202,20 +1180,13 @@ impl NativeEngine {
             return Err(ShimError::invalid("ID properties root is not a group"));
         }
         let mut keys = Vec::new();
-        let mut count = 0usize;
-        for child in root.list("data.group").take(MAX_GROUP_CHILDREN) {
+        for child in root.list("data.group") {
             if child.ty() != "IDProperty" {
                 return Err(ShimError::invalid(
                     "ID property group member is not an IDProperty",
                 ));
             }
             keys.push(child.string("name").to_owned());
-            count += 1;
-        }
-        if count >= MAX_GROUP_CHILDREN {
-            return Err(ShimError::invalid(
-                "ID property group is too large or cyclic",
-            ));
         }
         Ok(keys)
     }
@@ -1349,14 +1320,12 @@ impl NativeEngine {
                     if root.int("type") != i64::from(IDP_GROUP) {
                         return Err(ShimError::invalid("ID properties root is not a group"));
                     }
-                    let mut count = 0usize;
-                    for child in root.list("data.group").take(MAX_GROUP_CHILDREN) {
+                    for child in root.list("data.group") {
                         if child.ty() != "IDProperty" {
                             return Err(ShimError::invalid(
                                 "ID property group member is not an IDProperty",
                             ));
                         }
-                        count += 1;
                         let name = child.string("name").to_owned();
                         if name == "_RNA_UI" {
                             continue;
@@ -1364,11 +1333,6 @@ impl NativeEngine {
                         if let Some(entry) = adapter_entry(child)? {
                             out.insert(name, entry);
                         }
-                    }
-                    if count >= MAX_GROUP_CHILDREN {
-                        return Err(ShimError::invalid(
-                            "ID property group is too large or cyclic",
-                        ));
                     }
                 }
                 Ok(serde_json::to_string(&JsonValue::Object(out))?)

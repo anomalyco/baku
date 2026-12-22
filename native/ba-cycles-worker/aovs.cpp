@@ -5,7 +5,6 @@
 #include "scene/scene.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <stdexcept>
 
@@ -184,9 +183,9 @@ void AovDriver::write_render_tile(const Tile &tile)
       case AovKind::Beauty: {
         const size_t count = pixel_count_ * 4;
         for (size_t i = 0; i < count; i += 4) {
-          output.pixels[i + 0] = bound(combined_[i + 0], 0.0f, FLT_MAX);
-          output.pixels[i + 1] = bound(combined_[i + 1], 0.0f, FLT_MAX);
-          output.pixels[i + 2] = bound(combined_[i + 2], 0.0f, FLT_MAX);
+          output.pixels[i + 0] = combined_[i + 0];
+          output.pixels[i + 1] = combined_[i + 1];
+          output.pixels[i + 2] = combined_[i + 2];
           output.pixels[i + 3] = bound(combined_[i + 3], 0.0f, 1.0f);
         }
         break;
@@ -251,9 +250,6 @@ void AovDriver::write_render_tile(const Tile &tile)
         if (!tile.get_pass_pixels(pass_name, 3, output.pixels.data())) {
           complete_ = false;
           return;
-        }
-        for (float &value : output.pixels) {
-          value = bound(value, 0.0f, FLT_MAX);
         }
         break;
       }

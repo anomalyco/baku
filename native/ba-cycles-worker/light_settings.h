@@ -3,13 +3,16 @@
 #include "scene/light.h"
 #include "scene/object.h"
 
+#include <cmath>
+
 namespace ba
 {
 inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string, RaySettings> &rays)
 {
   const auto mode = r.u32(), steps = r.u32();
   const float rate = r.f32();
-  require(mode <= 7 && steps >= 2 && steps <= INT32_MAX && rate >= 0.01f && rate <= 100,
+  require(mode <= 7 && steps >= 2 && steps <= INT32_MAX &&
+              std::isfinite(rate) && rate > 0.0f,
           "invalid volume and caustic settings");
   p.reflective = mode & 1;
   p.refractive = mode & 2;
@@ -19,7 +22,7 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
   const auto sobol = r.u32(), filter = r.u32();
   p.filter_width = r.f32();
   p.light_threshold = r.f32();
-  require(sobol <= 1 && filter <= 2 && p.filter_width >= 0.01f && p.filter_width <= 10 &&
+  require(sobol <= 1 && filter <= 2 && p.filter_width >= 0.0f &&
               p.light_threshold >= 0.f && p.light_threshold <= 1.f, "invalid sampler settings");
   p.sobol = sobol;
   p.pixel_filter = int(filter);
@@ -37,7 +40,7 @@ inline void read_light_settings(Reader r, CyclesProfile &p, std::map<std::string
     a.max_bounces = r.u32();
     require(!name.empty() && a.flags < 1024 && a.pass <= 32767 &&
                 a.spread >= 0 && a.spread <= 3.141593f && a.receiver < 64 && a.blocker < 64 &&
-                a.light_flags < 4 && a.max_bounces <= 1024 &&
+                a.light_flags < 4 && a.max_bounces <= INT32_MAX &&
                 rays.emplace(std::move(name), a).second,
             "invalid object ray settings");
   }

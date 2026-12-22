@@ -610,45 +610,6 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
     })
 }
 
-/// Cycles render settings a scene holds only once they are set: a write to one is a property
-/// write, also on a scene that never stored it.
-const CYCLES_SETTINGS: &[&str] = &[
-    "adaptive_min_samples",
-    "adaptive_threshold",
-    "ao_bounces",
-    "ao_bounces_render",
-    "blur_glossy",
-    "caustics_reflective",
-    "caustics_refractive",
-    "diffuse_bounces",
-    "film_exposure",
-    "film_transparent_glass",
-    "film_transparent_roughness",
-    "filter_width",
-    "glossy_bounces",
-    "light_sampling_threshold",
-    "max_bounces",
-    "min_light_bounces",
-    "min_transparent_bounces",
-    "pixel_filter_type",
-    "preview_samples",
-    "sample_clamp_direct",
-    "sample_clamp_indirect",
-    "samples",
-    "sampling_pattern",
-    "seed",
-    "time_limit",
-    "transmission_bounces",
-    "transparent_max_bounces",
-    "use_adaptive_sampling",
-    "use_animated_seed",
-    "use_fast_gi",
-    "use_light_tree",
-    "volume_bounces",
-    "volume_max_steps",
-    "volume_step_rate",
-];
-
 /// Whether the type has the property, so a write to it is a property write.
 fn has(args: Vec<HostValue>) -> Host {
     step("D", |run| {
@@ -667,7 +628,7 @@ fn has(args: Vec<HostValue>) -> Host {
             && run.engine.kind(*handle).ok() == Some(Kind::Scene)
             && (key
                 .strip_prefix("cycles.")
-                .is_some_and(|name| CYCLES_SETTINGS.contains(&name))
+                .is_some_and(ba_core::dom::NativeEngine::is_scene_cycles_property)
                 || matches!(
                     key.as_str(),
                     "cycles_curves.shape" | "cycles_curves.subdivisions"
@@ -1004,10 +965,11 @@ fn create(args: Vec<HostValue>) -> Host {
                 let no_room = || {
                     ShimError::range(format!("a {width} x {height} image does not fit in memory"))
                 };
-                let texels = u64::from(width) * u64::from(height);
-                if texels > 16_777_216 {
-                    return Err(no_room());
-                }
+                u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|texels| texels.checked_mul(16))
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .ok_or_else(no_room)?;
                 run.engine.transaction(|engine| {
                     let image = engine.create(Kind::Image, &name)?;
                     engine.set_image_generated_meta(
@@ -4620,7 +4582,10 @@ fn shape_key_add_fn(args: Vec<HostValue>) -> Host {
     step("Object", |run| {
         let object = run.refs.record(number(&args, 0)?)?;
         let name = optional_text(&args, 1).unwrap_or_else(|| "Key".to_owned());
-        let from_mix = matches!(args.get(2), Some(HostValue::Bool(true)));
+        let from_mix = match args.get(2) {
+            Some(HostValue::Bool(value)) => *value,
+            _ => true,
+        };
         run.touched = true;
         let kb = run.engine.shape_key_add(object, &name, from_mix)?;
         Ok(wrap_record(run, kb))

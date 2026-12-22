@@ -10,9 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod registry;
 pub use registry::REGISTRY;
 
-const MAX_STRINGS: usize = 4096;
-const MAX_STRING_LEN: usize = 1024;
-const MAX_STRINGS_BYTES: usize = 1 << 20;
 /// Extra references carry distinct stream contracts, even though both
 /// payloads have kind 13. A LUT is not interchangeable with an encoded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -171,19 +168,14 @@ fn is_zero_h(h: &H) -> bool {
 }
 
 fn parse_strings(bytes: &[u8]) -> Result<Vec<&str>, Error> {
-    if bytes.len() > MAX_STRINGS_BYTES {
-        return Err(Error::Invalid("string table too large"));
-    }
     let mut r = bytes;
     let count = u32::read(&mut r)? as usize;
-    if count > MAX_STRINGS {
-        return Err(Error::Invalid("too many strings"));
-    }
-    let mut out = Vec::with_capacity(count);
+    // Every entry needs at least a 4-byte length and a nonempty body.
+    let mut out = Vec::with_capacity(count.min(r.len() / 5));
     let mut prev: Option<&str> = None;
     for _ in 0..count {
         let len = u32::read(&mut r)? as usize;
-        if len == 0 || len > MAX_STRING_LEN {
+        if len == 0 {
             return Err(Error::Invalid("invalid string length"));
         }
         let raw = take(&mut r, len)?;
@@ -209,22 +201,22 @@ pub fn validate_strings(bytes: &[u8]) -> Result<(), Error> {
 }
 
 fn encode_strings(strings: &[String]) -> Result<Vec<u8>, Error> {
-    if strings.len() > MAX_STRINGS {
-        return Err(Error::Invalid("too many strings"));
-    }
-    let mut out = Vec::new();
     let count = u32::try_from(strings.len()).map_err(|_| Error::Size)?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for text in strings {
-        if text.is_empty() || text.len() > MAX_STRING_LEN || text.contains('\0') {
+    let total = strings.iter().try_fold(4usize, |n, text| {
+        if text.is_empty() || text.contains('\0') {
             return Err(Error::Invalid("invalid string"));
         }
         let len = u32::try_from(text.len()).map_err(|_| Error::Size)?;
+        let entry = (len as usize).checked_add(4).ok_or(Error::Size)?;
+        n.checked_add(entry).ok_or(Error::Size)
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| Error::Size)?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for text in strings {
+        let len = u32::try_from(text.len()).map_err(|_| Error::Size)?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(text.as_bytes());
-    }
-    if out.len() > MAX_STRINGS_BYTES {
-        return Err(Error::Invalid("string table too large"));
     }
     Ok(out)
 }
@@ -332,9 +324,6 @@ impl MaterialGraph {
         }
         for link in &self.links {
             names.extend([link.out, link.inlet]);
-        }
-        if names.len() > MAX_STRINGS {
-            return Err(Error::Size);
         }
         let names: Vec<_> = names.into_iter().map(str::to_owned).collect();
         let string_bytes = encode_strings(&names)?;
@@ -494,8 +483,10 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
 
     let mut used = vec![false; table.len()];
-    let mut nodes: Vec<(u32, &'static NodeSpec)> = Vec::with_capacity(node_count as usize);
-    let mut satisfied: Vec<Vec<bool>> = Vec::with_capacity(node_count as usize);
+    // Each node record is at least id, type SID and parameter count.
+    let node_cap = (node_count as usize).min(r.len() / 12);
+    let mut nodes: Vec<(u32, &'static NodeSpec)> = Vec::with_capacity(node_cap);
+    let mut satisfied: Vec<Vec<bool>> = Vec::with_capacity(node_cap);
     let mut refs: Vec<Resource> = Vec::new();
 
     for _ in 0..node_count {
@@ -563,7 +554,9 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
         satisfied.push(present);
     }
 
-    let mut links: Vec<(u32, u32)> = Vec::with_capacity(link_count as usize);
+    // Each link record is four u32 fields.
+    let mut links: Vec<(u32, u32)> =
+        Vec::with_capacity((link_count as usize).min(r.len() / 16));
     let mut prev_key: Option<(u32, u32)> = None;
     let mut linked_output = false;
     for _ in 0..link_count {
@@ -648,13 +641,9 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     let mut adjacency = vec![Vec::new(); total_nodes];
     let mut incoming = vec![Vec::new(); total_nodes];
     let mut indegree = vec![0u32; total_nodes];
-    let mut height = vec![None; total_nodes];
-    for (&(src, dst), link) in links.iter().zip(&decoded.links) {
+    for &(src, dst) in &links {
         let s = node_index(src, &nodes).ok_or(Error::Invalid("link source missing"))?;
         let d = node_index(dst, &nodes).ok_or(Error::Invalid("link destination missing"))?;
-        if link.inlet == "height" && d != 0 && nodes[d - 1].1.name == "bump" {
-            height[d] = Some(s);
-        }
         adjacency[s].push(d);
         incoming[d].push(s);
         indegree[d] = indegree[d].checked_add(1).ok_or(Error::Size)?;
@@ -667,41 +656,10 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
     let mut depth = vec![0u32; total_nodes];
     let mut processed = 0usize;
-    let mut expanded = nodes.len() + links.len();
-    let words = total_nodes.div_ceil(64);
-    let mut ancestors = vec![vec![0u64; words]; total_nodes];
-    let mut extra = vec![0usize; total_nodes];
     while let Some(u) = queue.pop_front() {
         processed += 1;
-        // Same bound as the standalone worker: each Height branch gets
-        // two extra samples. Count shared ancestors once per branch, not
-        // once per path. Index zero is the implicit output, never a source.
-        if let Some(source) = height[u] {
-            let mut cost = 1 + incoming[source].len() + extra[source];
-            for (word, &bits) in ancestors[source].iter().enumerate() {
-                let mut bits = bits;
-                while bits != 0 {
-                    let i = word * 64 + bits.trailing_zeros() as usize + 1;
-                    if i < total_nodes {
-                        cost += 1 + incoming[i].len() + extra[i];
-                    }
-                    bits &= bits - 1;
-                }
-            }
-            extra[u] = 2 * cost;
-            expanded += extra[u];
-            crate::require(expanded <= 16384, "shader bump expansion exceeded")?;
-        }
         let current = depth[u];
-        let upstream = ancestors[u].clone();
         for &v in &adjacency[u] {
-            if u > 0 {
-                let bit = u - 1;
-                ancestors[v][bit / 64] |= 1u64 << (bit % 64);
-            }
-            for (slot, bits) in ancestors[v].iter_mut().zip(&upstream) {
-                *slot |= bits;
-            }
             let next = current.checked_add(1).ok_or(Error::Size)?;
             if next > depth[v] {
                 depth[v] = next;
@@ -882,9 +840,8 @@ mod tests {
         huge_len.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(validate_strings(&huge_len).is_err());
 
-        let mut too_many = Vec::new();
-        too_many.extend_from_slice(&(MAX_STRINGS as u32 + 1).to_le_bytes());
-        assert!(validate_strings(&too_many).is_err());
+        let long: Vec<String> = vec!["a".repeat(1025)];
+        assert!(validate_strings(&manual_strings(&long)).is_ok());
     }
 
     #[test]

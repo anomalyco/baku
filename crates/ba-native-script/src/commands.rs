@@ -181,11 +181,17 @@ impl Document {
             }
             let offset = u32::try_from(g.positions.len())?;
             ensure!(
-                g.positions.len() + object.geometry.positions.len() <= u32::MAX as usize,
+                g.positions
+                    .len()
+                    .checked_add(object.geometry.positions.len())
+                    .is_some_and(|len| len <= u32::MAX as usize),
                 "join too large"
             );
             ensure!(
-                g.indices.len() + object.geometry.indices.len() <= 2_000_000,
+                g.indices
+                    .len()
+                    .checked_add(object.geometry.indices.len())
+                    .is_some(),
                 "join too large"
             );
             g.positions.extend(
