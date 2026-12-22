@@ -89,12 +89,27 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         s.vp.time.seek(s.vp.packet.frame)
     }
     let measuring = link.measure && s.vp.time.pending
-    if !commit && s.vp.time.pending && link.pack.show(link.state,mut s.vp,s.vp.time.frame) {
-        if measuring { link.apply_ns += std.sys.Clock.now()-now }
+    if !commit && s.vp.time.pending && link.bku2.active && link.bku2.show_frame(link.state, mut s.vp, s.vp.time.frame) {
+        let done_ns = std.sys.Clock.now()
+        if measuring { link.apply_ns += done_ns - now }
         link.cache.local = true
         link.cache.displayed = 0
         s.vp.time.pending = false
-        if !s.vp.time.playing && !s.vp.time.dragging { s.event = "scene_frame" }
+        if s.vp.time.playing {
+            link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "bmot")
+        } else if !s.vp.time.dragging {
+            s.event = "scene_frame"
+        }
+        changed = true
+    } else if !commit && s.vp.time.pending && link.pack.show(link.state,mut s.vp,s.vp.time.frame) {
+        let done_ns = std.sys.Clock.now()
+        if measuring { link.apply_ns += done_ns - now }
+        link.cache.local = true
+        link.cache.displayed = 0
+        s.vp.time.pending = false
+        if s.vp.time.playing {
+            link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "pack")
+        } else if !s.vp.time.dragging { s.event = "scene_frame" }
         changed = true
     } else if !commit && s.vp.time.pending && link.cache.replay(mut s.vp,s.vp.time.frame) {
         if measuring { link.apply_ns += std.sys.Clock.now()-now }
@@ -113,15 +128,29 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
     }
     if s.vp.time.waiting && now-s.vp.time.sent_at > 30000000000 { s.vp.time.waiting = false }
     if !failed && s.vp.time.pending && !s.vp.time.waiting {
-        if !commit && !link.pack.unavailable { return changed }
+        if !commit && (link.bku2.active || !link.pack.unavailable) { return changed }
         if s.vp.read_only { deny_control(mut s.vp); leave_render(mut s.vp); return true }
         link.cache.local = false
         link.cache.requests += 1
         s.vp.time.sent_at = now
         s.vp.time.pending = false
         s.vp.time.sent = s.vp.time.frame
-        s.vp.time.waiting = true
-        failed = !link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame:s.vp.time.frame })
+        if link.bku2.active {
+            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+            let perf = move link.perf; link.perf = PerfRing {}
+            let ok = false
+            if args_set_frame(s.vp.time.frame) is .Some(fargs) {
+                let (seq, _) = bku2.send_action(TOPIC_SCENE, ACT_SET_FRAME, 1, fargs, "", "", "", "", mut perf, now)
+                ok = seq != 0
+            }
+            link.bku2 = move bku2
+            link.perf = move perf
+            s.vp.time.waiting = false
+            failed = !ok
+        } else {
+            s.vp.time.waiting = true
+            failed = !link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame:s.vp.time.frame })
+        }
     }
     if failed {
         s.vp.time.playing = false

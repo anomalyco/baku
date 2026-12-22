@@ -11,6 +11,12 @@ pub fn main() -> u8 {
         // Keep the pthread callback reachable on the native linker.
         if false { let _ = edit_entry(0) }
         std.sys.Process.ignore_sigpipe()
+        for ai in 0..args.len() {
+            if args[ai] == "--qoi-roundtrip" {
+                if ai + 2 >= args.len() { return 2 }
+                return qoi_roundtrip_cli(args[ai + 1], args[ai + 2])
+            }
+        }
         if args.contains("--rpc-bench") { return rpc_bench(args) }
         if args.len() == 2 && args[0] == "--open-worker" { return open_worker(args[1]) }
         if args.len() == 2 && args[0] == "--director-worker" { return director_worker(args[1]) }
@@ -75,8 +81,10 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     }
     if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
     let output = option(args, "--screenshot", "")
-    let s = Studio { project, live: live(runtime,farm,session), scene: standalone || args.contains("--scene") }
+    let want_studio = args.contains("--studio")
+    let s = Studio { project, live: live(runtime,farm,session), scene: standalone || args.contains("--scene") || want_studio, want_studio }
     let link = SceneLink { root:runtime.clone(), trace:args.contains("--scene-stats") }
+    link.perf.init(runtime, session, std.sys.Process.pid(), std.sys.Clock.now(), output == "")
     let reference = option(args,"--reference","")
     if reference != "" { s.vp.ref_video = RefVideo { path:std.sys.Fs.resolve(reference) ?? reference.clone(),visible:true } }
     let endpoint = option(args,"--opencode-server",std.os.env("OPENCODE_SERVER") ?? "")
@@ -151,6 +159,9 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     s.reviewed = std.num.parse_u64(option(args, "--since", "")) ?? last_reviewed(s.project, home)
     review_state(mut s)
     s.wall_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    if args.contains("--e2e-studio-bench") {
+        return studio_e2e_bench(args, mut s, mut link, mut gpu)
+    }
     let retina = option(args, "--scale", "1") == "2"
     let mode: ui.SurfaceMode = if output == "" { .Standard { min_w_pt: 900.0, min_h_pt: 800.0 } }
         else if retina { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
@@ -273,11 +284,14 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             // Drain an active burst without a window sleep per socket buffer.
             // A paused peer returns to the normal idle cadence after one tick.
             let burst = (link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000) || link.pack.uploading ||
-                (link.transfer.rx.len() > 0 && std.sys.Clock.now()-link.transfer.last < 4000000)
-            let wait = if s.remote.pending != 0 || s.directory.waiting > 0 ||
-                (s.remote.id != "" && !s.remote.offline && (s.remote.buffering || pictures.ahead || pictures.ahead_b || s.dragging)) { 1u64 }
-                else if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.lasso.dragging || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
-                else if s.playing || rolling { 4u64 } else { 30u64 }
+                (link.transfer.rx.len() > 0 && std.sys.Clock.now()-link.transfer.last < 4000000) || link.socket_ready()
+            let wait = if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 }
+                else if s.remote.pending != 0 || s.directory.waiting > 0 ||
+                    (s.remote.id != "" && !s.remote.offline && (s.remote.buffering || pictures.ahead || pictures.ahead_b || s.dragging)) { 1u64 }
+                else if s.vp.held || s.vp.lasso.dragging || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging || s.vp.ext.grab.active { 1u64 }
+                else if s.playing || rolling { 4u64 }
+                else if live_view(s) && link.bku2.active { 8u64 }
+                else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
         if expire(mut s, std.sys.Clock.now()) { w.invalidate() }
@@ -332,7 +346,17 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
                     _ => ()
                 }
             }
+            let prev_mode = current_top_mode(s)
+            let prev_rpcs = link.bku2.rpcs_sent
+            let ev_t0 = std.sys.Clock.now()
             if !sh.route_event(e, mut w, mut s) { open = false }
+            let next_mode = current_top_mode(s)
+            if next_mode != prev_mode {
+                let ev_t1 = std.sys.Clock.now()
+                let rpcs_d = (link.bku2.rpcs_sent - prev_rpcs).to_u32()
+                link.perf.record(PERF_UI_MODE_SWITCH, 0, 0, ev_t0, ev_t1, 0, 0,
+                    (prev_mode << 8) | next_mode, rpcs_d, "${top_mode_name(prev_mode)}->${top_mode_name(next_mode)}")
+            }
             if s.event == "session" { session = s.live.session.clone(); next_poll = 0 }
             if s.event != "" { emit(mut s, home, sh); w.invalidate() }
         }
@@ -400,7 +424,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         }
         if picture_tick(mut pictures,mut s,workers,mut plates,mut sh,now) { w.invalidate() }
         if s.remote.id == "" && plates.sync(mut s,mut sh,if reload { .Reload } else if retry { .Retry } else { .Normal }) { w.invalidate() }
-        if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
+        let target_session = if s.live.session != "" && (s.scene || s.vp.session == s.live.session) { s.live.session.clone() } else { "" }
+        if engine.HAS_SCENE && s.vp.session != target_session {
             sh.clear_external(SCENE_SLOT)
             connect(mut s,mut link)
             w.invalidate()
@@ -453,10 +478,15 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         rolling = s.clock.frame.advance(dt)
         for i in 0..s.clock.digits.len() { if s.clock.digits[i].advance(dt) { rolling = true } }
         if rolling { w.invalidate() }
+        let frame_t0 = std.sys.Clock.now()
         let update = w.step_host(s, mut sh)
         focus_chat(mut s,mut w)
         let flush_start = if orbiting || link.measure { std.sys.Clock.now() } else { 0u64 }
-        if !(update is .Idle) { let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame()) }
+        if !(update is .Idle) {
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame())
+            let frame_t1 = std.sys.Clock.now()
+            link.perf.record(PERF_UI_FRAME, 0, 0, frame_t0, frame_t1, 0, 0, iterations.to_u32(), 0, "frame")
+        }
         if link.measure {
             link.flush_ns += std.sys.Clock.now()-flush_start
             if local_bench && (update is .Idle || sh.core.gpu.error.is_some()) {
@@ -490,6 +520,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         if stop_after > 0 && iterations >= stop_after { open = false }
         continue(client)
     }
+    let shutdown_wall = if std.sys.Clock.wall().ns > 0 { std.sys.Clock.wall().ns.to_u64() } else { 0u64 }
+    let _ = link.perf.flush(PERF_TRIG_SHUTDOWN, shutdown_wall, std.sys.Clock.now())
     link.close()
     plates.close(mut s,mut sh)
     ref_video_close(mut s,mut sh)

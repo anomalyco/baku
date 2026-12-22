@@ -53,6 +53,7 @@ pub struct Studio {
     solo: u64 = 0, muted: u64 = 0, folded: u64 = 0
     armed_job: str = "", armed_session: str = ""
     now: u64 = 0, armed: u64 = 0, copied: u64 = 0, wall_ms: u64 = 0, gallery: bool = false
+    want_studio: bool = false
     allow_clipboard: bool = false, allow_daemon_lasso: bool = false
 }
 
@@ -205,12 +206,25 @@ impl ui.App<Msg> for Studio {
                 } else {
                     let ext = studio_extension_tab(s)
                     s.scene = true
-                    s.tab = if ext != NONE { ext } else { FIRST_EXTENSION }
-                    s.vp.ext.reload = true
+                    let next_tab = if ext != NONE { ext } else { FIRST_EXTENSION }
+                    s.tab = next_tab
+                    let target_id = if next_tab >= FIRST_EXTENSION && next_tab - FIRST_EXTENSION < s.vp.ext.tabs.len() {
+                        s.vp.ext.tabs[next_tab - FIRST_EXTENSION].id.clone()
+                    } else { "" }
+                    if !panel_loaded_for(s.vp.ext, target_id) { s.vp.ext.reload = true }
                     s.event = "inspector"
                 }
             }
-            .Tab { i } => { s.tab = i; s.event = "inspector"; if i >= FIRST_EXTENSION { s.vp.ext.reload = true } }
+            .Tab { i } => {
+                s.tab = i
+                s.event = "inspector"
+                if i >= FIRST_EXTENSION {
+                    let target_id = if i - FIRST_EXTENSION < s.vp.ext.tabs.len() {
+                        s.vp.ext.tabs[i - FIRST_EXTENSION].id.clone()
+                    } else { "" }
+                    if !panel_loaded_for(s.vp.ext, target_id) { s.vp.ext.reload = true }
+                }
+            }
             .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }
             .StemAt { i } => { s.stem = i; s.tab = 1; s.event = "select_stem" }
             .Select { i } => {

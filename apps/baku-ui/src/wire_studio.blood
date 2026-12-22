@@ -21,6 +21,9 @@ struct OverlayPage {
     bones: Vec<OverlayBone> = [], handles: Vec<OverlayHandle> = []
 }
 
+pub const KEY_AUTHOR_ANIMATOR: u8 = 0
+pub const KEY_AUTHOR_AGENT: u8 = 1
+
 // author: 0 animator, 1 agent. Ease: 0 auto, 1 linear, 2 step, 3 ease.
 struct AnimKey { frame: i64, author: u8 = 0, ease_in: u8 = 0, ease_out: u8 = 0 }
 

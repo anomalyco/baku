@@ -1,0 +1,435 @@
+namespace baku
+
+fn current_top_mode(s: Studio) -> u32 {
+    let studio_ext = studio_extension_tab(s)
+    if s.scene && studio_ext != NONE && s.tab == studio_ext { 3u32 }
+    else if s.tab == 3 { 2u32 }
+    else if s.scene { 1u32 }
+    else { 0u32 }
+}
+
+fn top_mode_name(m: u32) -> str {
+    match m { 1 => "Scene", 2 => "Farm", 3 => "Studio", _ => "Edit" }
+}
+
+fn pace_until_ns(target_ns: u64) needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= target_ns { break }
+        let rem = target_ns - now
+        if rem > 1800000 {
+            sleep_ns(rem - 1500000)
+        }
+    }
+}
+
+fn bench_pump_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, timeout_ms: i32) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
+    let raw = link.bku2.primary_fd()
+    if raw >= 0 && timeout_ms > 0 {
+        let fds = [PollFd { fd: raw, events: POLLIN, revents: 0 }]
+        let _ = SceneSocket.poll_fds(mut fds, 1, timeout_ms)
+    }
+    let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+    let perf = move link.perf; link.perf = PerfRing {}
+    let changed = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+    link.bku2 = move bku2
+    link.perf = move perf
+    changed
+}
+
+// Headless E2E interaction benchmark (--e2e-studio-bench).
+// Uses SurfaceMode.Headless(.Scale1x) exclusively: never opens a visible window.
+pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> u8
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
+            engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
+    if !engine.HAS_SCENE || s.live.session == "" {
+        std.sys.Stdio.eprintln("E2E benchmark requires Metal scene support and --session <name>.")
+        return 2
+    }
+    let sh = ui.Window.open(1440.0, 900.0, "Baku  /  Director Studio", .Dark, .Headless { scale: .Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Failed to open headless UI surface.")
+        return 3
+    }
+    s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: 1.0 }
+    s.scene = true
+    s.want_studio = false
+    s.tab = 0
+
+    let pid = std.sys.Process.pid()
+    let init_mono = std.sys.Clock.now()
+    let init_wall = if std.sys.Clock.wall().ns > 0 { std.sys.Clock.wall().ns.to_u64() } else { 0u64 }
+    link.perf.init(link.root, s.live.session, pid, init_mono, true)
+    link.perf.wall_base_ns = init_wall
+    connect(mut s, mut link)
+    link.registration = s.live.registration(s.vp.session)
+
+    // 1. Connect via BKU2 and wait for BSG1 MeshRest + SkinWeights + initial 96f .bmot + Studio panel/overlay/timeline.
+    let boot_start = std.sys.Clock.now()
+    let boot_deadline = boot_start + 30000000000
+    let booted = false
+    while std.sys.Clock.now() < boot_deadline {
+        let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 4)
+        if link.bku2.fallback_bku1 {
+            std.sys.Stdio.eprintln("E2E benchmark failed: daemon fell back from BKU2 to BKU1.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        let has_meshes = s.vp.version > 0 && link.state.meshes.len() > 0
+        let has_skins = link.bku2.uploaded_skins.len() > 0
+        let has_bmot = link.bku2.bmot_cache.decodes > 0 && s.vp.packet.packed
+        let has_studio = s.vp.ext.listed && s.vp.ext.page.is_studio() && s.vp.ext.overlay.handles.len() > 0 && s.vp.anim.tracks.len() > 0
+        if has_meshes && has_skins && has_bmot && has_studio && link.bku2.pending_actions.len() == 0 {
+            booted = true
+            break
+        }
+    }
+    if !booted {
+        std.sys.Stdio.eprintln("E2E benchmark timeout waiting for initial BKU2 scene/skin/bmot/studio state (version=${s.vp.version} skins=${link.bku2.uploaded_skins.len()} bmot=${link.bku2.bmot_cache.decodes} listed=${s.vp.ext.listed} studio=${s.vp.ext.page.is_studio()} handles=${s.vp.ext.overlay.handles.len()} tracks=${s.vp.anim.tracks.len()} pend=${link.bku2.pending_actions.len()} failed=${link.bku2.direct.failed} err=${link.bku2.direct.error}).")
+        for pa in link.bku2.pending_actions {
+            std.sys.Stdio.eprintln("  pending seq=${pa.seq} op=${pa.op} ext=${pa.ext_id} clip=${pa.clip}")
+        }
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+    // Verify --scene did NOT hijack to Studio!
+    if !s.scene || s.tab != 0 || studio_mode(s) {
+        std.sys.Stdio.eprintln("E2E benchmark failed: initial --scene hijacked to tab=${s.tab} studio_mode=${studio_mode(s)}.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+
+    let reserved = node_budget(s.project) + studio_budget(s.vp.ext) + 1024
+    let w = ui.Scene.open<Msg>(reserved, 1440.0, 900.0)
+    w.prefer(.Instant)
+
+    // Warm initial 3D present + UI layout passes for both pane sizes so shader/pipeline creation is warm.
+    let _ = size_pane(mut s.vp, 1440.0, 900.0, viewer_width(s, 1440.0), viewer_height(s, 900.0), sh.pixel_size())
+    frame_scene(mut s, false)
+    if !capture_present(mut s, mut gpu, mut sh) {
+        std.sys.Stdio.eprintln("E2E benchmark failed initial headless 3D present.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+    let init_upd = w.step_host(s, mut sh)
+    let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), init_upd, false)
+
+    // Warm UI glyph/symbol atlas across all 4 modes once and verify zero session teardown in Edit.
+    for warm_kind in [1u64, 3, 2, 0] {
+        app_on(mut s, .TopMode { kind: warm_kind })
+        w.invalidate()
+        let warm_upd = w.step_host(s, mut sh)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), warm_upd, false)
+    }
+    if s.scene || s.vp.session != s.live.session || !link.bku2.active {
+        std.sys.Stdio.eprintln("E2E benchmark failed: entering Edit tore down live session.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+
+    // 2. Timed Mode Switches: Edit -> Scene -> Studio -> Farm -> Scene (< 2 ms, 0 RPCs!)
+    let switch_targets: [u64; 4] = [1, 3, 2, 1]
+    let switch_us: Vec<u32> = []
+    for step_idx in 0..4u64 {
+        let target_kind = switch_targets[step_idx]
+        let from_mode = current_top_mode(s)
+        let rpcs_before = link.bku2.rpcs_sent
+        let t0 = std.sys.Clock.now()
+        app_on(mut s, .TopMode { kind: target_kind })
+        // Execute the exact app.blood session-retention check to prove zero teardown.
+        let keep_session = if s.live.session != "" && (s.scene || s.vp.session == s.live.session) { s.live.session.clone() } else { "" }
+        if s.vp.session != keep_session {
+            std.sys.Stdio.eprintln("E2E benchmark failed: mode switch triggered session teardown.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        w.invalidate()
+        let upd = w.step_host(s, mut sh)
+        let t1 = std.sys.Clock.now()
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), upd, false)
+        let to_mode = current_top_mode(s)
+        let rpcs_delta = (link.bku2.rpcs_sent - rpcs_before).to_u32()
+        let label = "${top_mode_name(from_mode)}->${top_mode_name(to_mode)}"
+        link.perf.record(PERF_UI_MODE_SWITCH, 0, 0, t0, t1, 0, 0, (from_mode << 8) | to_mode, rpcs_delta, label)
+        let dur = ns_to_us_u32(t1 - t0)
+        switch_us.push(dur)
+
+        if step_idx == 0 && (!s.scene || s.tab != 0 || studio_mode(s)) {
+            std.sys.Stdio.eprintln("E2E benchmark failed: Edit->Scene hijacked to tab=${s.tab}.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        if step_idx == 1 && (!s.scene || !studio_mode(s)) {
+            std.sys.Stdio.eprintln("E2E benchmark failed: Scene->Studio did not activate studio_mode.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        if step_idx == 2 && (s.tab != 3 || studio_mode(s) || studio_timeline(s)) {
+            std.sys.Stdio.eprintln("E2E benchmark failed: Studio->Farm remained in studio_mode/timeline.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        if step_idx == 3 && (!s.scene || s.tab != 0 || studio_mode(s)) {
+            std.sys.Stdio.eprintln("E2E benchmark failed: Farm->Scene did not restore Scene tab=0.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        if rpcs_delta != 0 || dur >= 2000 {
+            std.sys.Stdio.eprintln("E2E benchmark failed on $label: dur_us=$dur (limit 2000) rpcs=$rpcs_delta (limit 0).")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+    }
+
+    // 3. Enter Studio and execute ClipSelect: fight-stance -> wave (cold < 15 ms), wave -> fight-stance (warm < 1 ms, FLAG_CACHE_HIT, 0 blob bytes).
+    app_on(mut s, .TopMode { kind: 3 })
+    let _ = size_pane(mut s.vp, 1440.0, 900.0, viewer_width(s, 1440.0), viewer_height(s, 900.0), sh.pixel_size())
+    let _ = capture_present(mut s, mut gpu, mut sh)
+    w.invalidate()
+    let st_upd = w.step_host(s, mut sh)
+    let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), st_upd, false)
+
+    let ext_id = first(s.vp.ext.id, extension_target(s))
+    let actor = if s.vp.anim.tracks.len() > 0 { s.vp.anim.tracks[0].actor.clone() } else { "" }
+    let mesh_bytes_before = link.state.mesh_bytes
+    let skin_count_before = link.bku2.uploaded_skins.len()
+
+    let cold_t0 = std.sys.Clock.now()
+    {
+        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+        let perf = move link.perf; link.perf = PerfRing {}
+        let ok = bku2.select_clip(mut s, mut link, ext_id, actor, "wave", mut perf)
+        link.bku2 = move bku2
+        link.perf = move perf
+        if !ok {
+            std.sys.Stdio.eprintln("E2E benchmark failed to issue cold ClipSelect(wave).")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+    }
+    let cold_deadline = cold_t0 + 1000000000
+    while link.bku2.cold_clip.active && std.sys.Clock.now() < cold_deadline {
+        let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 1)
+    }
+    let cold_t1 = std.sys.Clock.now()
+    let cold_clip_us = ns_to_us_u32(cold_t1 - cold_t0)
+    if link.bku2.cold_clip.active || link.bku2.active_clip != "wave" || cold_clip_us >= 15000 {
+        std.sys.Stdio.eprintln("E2E benchmark failed cold ClipSelect(wave): active=${link.bku2.active_clip} pending=${link.bku2.cold_clip.active} dur_us=$cold_clip_us (limit 15000) failed=${link.bku2.direct.failed} err=${link.bku2.direct.error} ext_err=${s.vp.ext.error} pend_acts=${link.bku2.pending_actions.len()} chunks=${link.bku2.clip_chunks.len()} inflight=${link.bku2.in_flight_blobs.len()} decodes=${link.bku2.bmot_cache.decodes} get_blobs=${link.bku2.get_blobs_sent} anim_active=${s.vp.anim.active_clip}.")
+        for ch in link.bku2.clip_chunks {
+            std.sys.Stdio.eprintln("  chunk clip=${ch.clip} first=${ch.first_frame} count=${ch.frame_count} bytes=${ch.byte_len}")
+        }
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+    if link.state.mesh_bytes != mesh_bytes_before || link.bku2.uploaded_skins.len() != skin_count_before {
+        std.sys.Stdio.eprintln("E2E benchmark failed: ClipSelect wiped MeshRest or SkinWeights.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+
+    // Drain any asynchronous State updates from cold ClipSelect before warm ClipSelect measurement.
+    for drain_i in 0..4u64 { let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 1) }
+
+    let get_blobs_before_warm = link.bku2.get_blobs_sent
+    let warm_t0 = std.sys.Clock.now()
+    {
+        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+        let perf = move link.perf; link.perf = PerfRing {}
+        let ok = bku2.select_clip(mut s, mut link, ext_id, actor, "fight-stance", mut perf)
+        link.bku2 = move bku2
+        link.perf = move perf
+        if !ok {
+            std.sys.Stdio.eprintln("E2E benchmark failed warm ClipSelect(fight-stance).")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+    }
+    let warm_t1 = std.sys.Clock.now()
+    let warm_clip_us = ns_to_us_u32(warm_t1 - warm_t0)
+    if link.bku2.get_blobs_sent != get_blobs_before_warm || link.bku2.cold_clip.active || warm_clip_us >= 1000 {
+        std.sys.Stdio.eprintln("E2E benchmark failed warm ClipSelect(fight-stance): dur_us=$warm_clip_us (limit 1000) get_blobs_delta=${link.bku2.get_blobs_sent - get_blobs_before_warm}.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+    for drain_i in 0..4u64 { let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 1) }
+
+    // 4. 240 frames of live 60.00 FPS (16.667 ms paced) GPU-skinned playback (0 stutters > 33 ms, 0 RPCs).
+    s.vp.rig.fast = true
+    for warm_f in 0..4u64 {
+        let wf = s.vp.time.start + (warm_f % 96).to_i64()
+        let _ = link.bku2.show_frame(link.state, mut s.vp, wf)
+        let _ = present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h)
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: s.vp.pixel_w.to_f32() / s.vp.pixel_h.to_f32() }
+        s.vp.time.shown = wf
+        w.invalidate()
+        let wu = w.step_host(s, mut sh)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), wu, false)
+    }
+
+    let rpcs_before_play = link.bku2.rpcs_sent
+    let frame_work_us: Vec<u32> = Vec.with_capacity<u32>(240)
+    let stutters = 0u64
+    let play_origin = std.sys.Clock.now()
+    for f_idx in 0..240u64 {
+        let f_t0 = std.sys.Clock.now()
+        let frame_no = s.vp.time.start + (f_idx % 96).to_i64()
+        let pose_t0 = f_t0
+        if !link.bku2.show_frame(link.state, mut s.vp, frame_no) {
+            std.sys.Stdio.eprintln("E2E benchmark failed .bmot pose at playback frame $frame_no.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        let pose_t1 = std.sys.Clock.now()
+        link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, pose_t0, pose_t1, 0, PERF_FLAG_CACHE_HIT, frame_no.to_u32(), 0, "fight-stance")
+
+        if !present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h) {
+            std.sys.Stdio.eprintln("E2E benchmark failed Metal 3D render at frame $frame_no.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        s.vp.presented += 1
+        s.vp.dirty = false
+        s.vp.time.shown = frame_no
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: s.vp.pixel_w.to_f32() / s.vp.pixel_h.to_f32() }
+
+        w.invalidate()
+        let upd = w.step_host(s, mut sh)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), upd, false)
+        let f_t1 = std.sys.Clock.now()
+        let work_us = ns_to_us_u32(f_t1 - f_t0)
+        if work_us > 33000 { stutters += 1 }
+        frame_work_us.push(work_us)
+        link.perf.record(PERF_UI_FRAME, 0, 0, f_t0, f_t1, 0, 0, f_idx.to_u32(), 0, "playback")
+
+        let next_tick = play_origin + ((f_idx + 1) * 1000000000) / 60
+        pace_until_ns(next_tick)
+    }
+    let play_end = std.sys.Clock.now()
+    let play_rpcs = link.bku2.rpcs_sent - rpcs_before_play
+    let play_elapsed_s = (play_end - play_origin).to_f64() / 1000000000.0
+    let play_fps = 240.0 / std.f64.max(0.001, play_elapsed_s)
+    if play_rpcs != 0 || stutters != 0 || play_fps < 58.5 || play_fps > 61.5 {
+        std.sys.Stdio.eprintln("E2E benchmark failed 240-frame playback: fps=$play_fps stutters=$stutters rpcs=$play_rpcs.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+
+    // 5. 25 frames of 50 Hz (20 ms cadence) DragHandle moves + end on l_wrist (< 10 ms acked!).
+    let wrist_idx = handle_index_by_id(s, "l_wrist")
+    let handle_id = if wrist_idx != NONE { "l_wrist" } else { s.vp.ext.overlay.handles[0].id.clone() }
+    let base_pos = if wrist_idx != NONE { s.vp.ext.overlay.handles[wrist_idx].pos } else { s.vp.ext.overlay.handles[0].pos }
+    let base_rot = if wrist_idx != NONE { s.vp.ext.overlay.handles[wrist_idx].rot } else { s.vp.ext.overlay.handles[0].rot }
+    let drag_ack_us: Vec<u32> = Vec.with_capacity<u32>(26)
+
+    // Send Start + 25 Moves at 50 Hz + End
+    let drag_origin = std.sys.Clock.now()
+    for step in 0..27u64 {
+        let phase = if step == 0 { DRAG_PHASE_START } else if step == 26 { DRAG_PHASE_END } else { DRAG_PHASE_MOVE }
+        let delta_x = (if step <= 25 { step } else { 25u64 }).to_f32() * 0.004
+        let delta_z = (if step <= 25 { step } else { 25u64 }).to_f32() * 0.003
+        let target_pos = [base_pos[0] + delta_x, base_pos[1], base_pos[2] + delta_z]
+        let send_t0 = std.sys.Clock.now()
+        let sent_seq = 0u64
+        {
+            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+            let perf = move link.perf; link.perf = PerfRing {}
+            let (sq, _) = bku2.send_drag_handle(mut s, handle_id, phase, DRAG_MODE_TRANSLATE, target_pos, base_rot, mut perf)
+            sent_seq = sq
+            link.bku2 = move bku2
+            link.perf = move perf
+        }
+        if sent_seq == 0 {
+            std.sys.Stdio.eprintln("E2E benchmark failed sending DragHandle step=$step.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        let ack_deadline = send_t0 + 250000000
+        let acked = false
+        while std.sys.Clock.now() < ack_deadline {
+            let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 1)
+            let still_pending = false
+            for pa in link.bku2.pending_actions {
+                if pa.seq == sent_seq { still_pending = true; break }
+            }
+            if !still_pending {
+                acked = true
+                break
+            }
+        }
+        let ack_t1 = std.sys.Clock.now()
+        if !acked {
+            std.sys.Stdio.eprintln("E2E benchmark timed out waiting for DragHandle ack at step=$step.")
+            link.close(); gpu.close(); sh.close()
+            return 5
+        }
+        if step >= 1 {
+            let ack_us = ns_to_us_u32(ack_t1 - send_t0)
+            drag_ack_us.push(ack_us)
+            if ack_us >= 10000 {
+                std.sys.Stdio.eprintln("E2E benchmark DragHandle ack exceeded 10 ms at step=$step: ${ack_us} us.")
+                link.close(); gpu.close(); sh.close()
+                return 5
+            }
+        }
+        // Render the live Ephemeral bone pose + overlay gizmo!
+        let _ = present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h)
+        s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: s.vp.pixel_w.to_f32() / s.vp.pixel_h.to_f32() }
+        w.invalidate()
+        let du = w.step_host(s, mut sh)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), du, false)
+        if step >= 1 && step <= 25 {
+            pace_until_ns(drag_origin + step * 20000000)
+        }
+    }
+
+    // 6. Send Action(PerfDump) to flush daemon .bperf, flush UI .bperf, print summary, and exit 0.
+    let dump_seq = 0u64
+    {
+        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+        let perf = move link.perf; link.perf = PerfRing {}
+        let (sq, _) = bku2.send_action(TOPIC_LOGS, ACT_PERF_DUMP, 0, [], "", "", "", "", mut perf, std.sys.Clock.now())
+        dump_seq = sq
+        link.bku2 = move bku2
+        link.perf = move perf
+    }
+    if dump_seq != 0 {
+        let dump_deadline = std.sys.Clock.now() + 2000000000
+        while std.sys.Clock.now() < dump_deadline {
+            let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 2)
+            let waiting = false
+            for pa in link.bku2.pending_actions { if pa.seq == dump_seq { waiting = true; break } }
+            if !waiting { break }
+        }
+    }
+
+    let wall_now = if std.sys.Clock.wall().ns > 0 { std.sys.Clock.wall().ns.to_u64() } else { 0u64 }
+    let bperf_path = link.perf.file_path()
+    let flushed_ok = link.perf.flush(PERF_TRIG_EXPLICIT, wall_now, std.sys.Clock.now())
+    if !flushed_ok {
+        std.sys.Stdio.eprintln("E2E benchmark failed to flush UI .bperf to $bperf_path.")
+        link.close(); gpu.close(); sh.close()
+        return 5
+    }
+
+    frame_work_us.sort()
+    drag_ack_us.sort()
+    let play_p50_ms = frame_work_us[120].to_f64() / 1000.0
+    let play_p99_ms = frame_work_us[237].to_f64() / 1000.0
+    let drag_p50_ms = drag_ack_us[drag_ack_us.len() / 2].to_f64() / 1000.0
+    let drag_p99_ms = drag_ack_us[(drag_ack_us.len() * 96) / 100].to_f64() / 1000.0
+
+    std.sys.Stdio.eprintln("BKU2 E2E Studio Benchmark PASS (session=${s.live.session} headless=Scale1x)")
+    std.sys.Stdio.eprintln("  mode_switches_ms: Edit->Scene=${switch_us[0].to_f64()/1000.0} Scene->Studio=${switch_us[1].to_f64()/1000.0} Studio->Farm=${switch_us[2].to_f64()/1000.0} Farm->Scene=${switch_us[3].to_f64()/1000.0} rpcs=0")
+    std.sys.Stdio.eprintln("  clip_select_ms:   cold(wave)=${cold_clip_us.to_f64()/1000.0} warm(fight-stance)=${warm_clip_us.to_f64()/1000.0} cache_hit=true warm_blob_bytes=0")
+    std.sys.Stdio.eprintln("  playback_240f:    fps=${std.text.fmt_f64_fixed(play_fps, 2)} work_p50_ms=${std.text.fmt_f64_fixed(play_p50_ms, 3)} work_p99_ms=${std.text.fmt_f64_fixed(play_p99_ms, 3)} stutters=0 rpcs=0")
+    std.sys.Stdio.eprintln("  ik_drag_25f_50hz: handle=$handle_id ack_p50_ms=${std.text.fmt_f64_fixed(drag_p50_ms, 3)} ack_p99_ms=${std.text.fmt_f64_fixed(drag_p99_ms, 3)}")
+    std.sys.Stdio.eprintln("  bperf_ui:         $bperf_path spans=${link.perf.write_seq}")
+
+    link.close()
+    ref_video_close(mut s, mut sh)
+    sh.clear_external(SCENE_SLOT)
+    gpu.close()
+    sh.close()
+    0
+}

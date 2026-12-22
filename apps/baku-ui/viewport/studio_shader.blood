@@ -1,7 +1,7 @@
 namespace engine
 
-// Geometry pass for the studio monitor. UV holds two barycentrics and
-// the three original-edge bits; triangulation diagonals never draw.
+// Geometry pass for the studio monitor (--rgba software fallback). UV holds two
+// barycentrics and the three original-edge bits; triangulation diagonals never draw.
 const STUDIO_WGSL: str = "
 struct Camera { vp: mat4x4f, eye: vec4f, key: vec4f }
 struct Item { world: mat4x4f, normal: mat4x4f, color: vec4f, style: vec4f, padding: array<vec4f,4> }
@@ -51,8 +51,6 @@ fn studio(p: Point, ambient: f32, sun: f32) -> vec4f {
     }
     return vec4f(c,1.);
 }
-// Resolve the screen-space masks before lighting. A normalized tent kernel
-// suppresses isolated samples without averaging surface colors or normals.
 fn soft(mask: texture_2d<f32>, at: vec2i) -> f32 {
     let hi = vec2i(textureDimensions(mask))-vec2i(1);
     var sum = 0.;
@@ -134,8 +132,8 @@ struct Fragment { @location(0) color:vec4f, @builtin(frag_depth) z:f32 }
 }
 "
 
-// Wire modes keep the per-corner edge mask. Map the expanded corner back
-// to its indexed bind vertex before skinning, never to a posed snapshot.
+// Wire modes read directly from compact indexed buffers + packed face edge masks,
+// requiring zero CPU vertex de-indexing.
 const MOTION_WIRE: str = "
 struct View { vp: mat4x4f, eye: vec4f, key: vec4f }
 struct Item { world: mat4x4f, normal: mat4x4f, tint: vec4f, params: vec4f }
@@ -143,10 +141,12 @@ struct Item { world: mat4x4f, normal: mat4x4f, tint: vec4f, params: vec4f }
 @group(0) @binding(1) var<storage,read> items: array<Item>;
 struct Face { @builtin(position) clip:vec4f, @location(0) n:vec3f, @location(1) bary:vec3f,
     @location(2) @interpolate(flat) mask:u32, @location(3) @interpolate(flat) id:u32 }
-fn face(id:u32,world:vec4f,n:vec3f,uv:vec2f) -> Face {
-    let bits = floor(uv.y*0.5);
-    let v = uv.y-2.*bits;
-    return Face(camera.vp*world,n,vec3f(uv.x,v,1.-uv.x-v),u32(bits),id);
+fn corner_face(id:u32, world:vec4f, n:vec3f, corner:u32, sides:u32) -> Face {
+    let k = corner % 3u;
+    let mask = ((sides & 1u) << 2u) | ((sides >> 1u) & 3u);
+    let bary = vec3f(select(0.,1.,k==0u), select(0.,1.,k==1u), select(0.,1.,k==2u));
+    let clip = select(camera.vp*world, vec4f(0.,0.,-1.,1.), items[id].params.y==0.);
+    return Face(clip, n, bary, mask, id);
 }
 @fragment fn fs_main(f:Face) -> @location(0) vec4f {
     let p = items[f.id];
@@ -166,9 +166,16 @@ fn face(id:u32,world:vec4f,n:vec3f,uv:vec2f) -> Face {
 "
 
 const WIRE_RIGID: str = "
-@vertex fn vs_main(@location(0) xyz:vec3f,@location(1) normal:vec3f,@location(2) uv:vec2f,
+@group(0) @binding(2) var<storage,read> rest:array<f32>;
+@group(0) @binding(3) var<storage,read> edge_words:array<u32>;
+@vertex fn vs_main(@location(0) idx:u32, @builtin(vertex_index) corner:u32,
                    @builtin(instance_index) id:u32) -> Face {
-    return face(id,items[id].world*vec4f(xyz,1.),(items[id].normal*vec4f(normal,0.)).xyz,uv);
+    let base = idx * 6u;
+    let xyz = vec3f(rest[base], rest[base+1u], rest[base+2u]);
+    let normal = vec3f(rest[base+3u], rest[base+4u], rest[base+5u]);
+    let face_idx = corner / 3u;
+    let sides = (edge_words[face_idx >> 2u] >> ((face_idx & 3u) * 8u)) & 0xffu;
+    return corner_face(id, items[id].world*vec4f(xyz,1.), (items[id].normal*vec4f(normal,0.)).xyz, corner, sides);
 }
 "
 
@@ -176,14 +183,16 @@ const WIRE_SKIN: str = "
 struct BindVertex { p:array<f32,3>, n:array<f32,3>, pair:vec2u, weights:vec4f }
 @group(0) @binding(2) var<storage,read> bones:array<mat4x4f>;
 @group(0) @binding(3) var<storage,read> rest:array<BindVertex>;
-@group(0) @binding(4) var<storage,read> source:array<u32>;
-@vertex fn vs_main(@location(2) uv:vec2f,@builtin(vertex_index) corner:u32,
+@group(0) @binding(4) var<storage,read> edge_words:array<u32>;
+@vertex fn vs_main(@location(0) idx:u32, @builtin(vertex_index) corner:u32,
                    @builtin(instance_index) id:u32) -> Face {
-    let v = rest[source[corner]];
+    let v = rest[idx];
     let j = vec4u(v.pair.x&65535u,v.pair.x>>16u,v.pair.y&65535u,v.pair.y>>16u)+vec4u(u32(items[id].params.x));
     let m = bones[j.x]*v.weights.x+bones[j.y]*v.weights.y+bones[j.z]*v.weights.z+bones[j.w]*v.weights.w;
     let p = m*(items[id].world*vec4f(v.p[0],v.p[1],v.p[2],1.));
     let n = m*(items[id].normal*vec4f(v.n[0],v.n[1],v.n[2],0.));
-    return face(id,vec4f(p.x,p.z,-p.y,1.),vec3f(n.x,n.z,-n.y),uv);
+    let face_idx = corner / 3u;
+    let sides = (edge_words[face_idx >> 2u] >> ((face_idx & 3u) * 8u)) & 0xffu;
+    return corner_face(id, vec4f(p.x,p.z,-p.y,1.), vec3f(n.x,n.z,-n.y), corner, sides);
 }
 "

@@ -9,11 +9,24 @@ struct SceneLink {
     pack: PlaybackPack = PlaybackPack {}, transfer: Rpc = Rpc {}
     cache: FrameCache = FrameCache {}
     state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
+    bku2: Bku2Client = Bku2Client {}, perf: PerfRing = PerfRing {}
     disabled: bool = false, wait_ns: u64 = 0, flush_ns: u64 = 0
     trace: bool = false, measure: bool = false, apply_ns: u64 = 0, draw_ns: u64 = 0
 }
 
-fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
+fn SceneLink.socket_ready(link: SceneLink) -> bool needs { SceneSocket } {
+    let fds: Vec<PollFd> = []
+    for raw in [link.bku2.primary_fd(), link.bku2.secondary_fd(), link.watch.raw, link.transfer.raw,
+        link.panels.raw, link.seek.raw, link.preview.raw, link.lint.raw] {
+        if raw >= 0 { fds.push(PollFd { fd: raw, events: POLLIN, revents: 0 }) }
+    }
+    if fds.len() == 0 { return false }
+    let count = fds.len().to_u32()
+    SceneSocket.poll_fds(mut fds, count, 0) > 0
+}
+
+fn SceneLink.close(mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
+    link.bku2.close()
     link.transfer.close()
     link.transfer = Rpc {}
     link.pack = PlaybackPack {}
@@ -30,7 +43,7 @@ fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
     link.lint_at = 0
 }
 
-fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
+fn connect(mut s: Studio, mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
     link.close()
     if s.vp.session != "" && !s.desk.detached {
         s.object = ""
@@ -52,7 +65,7 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
     s.vp.session = s.live.session.clone()
 }
 
-fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { std.sys.Net } {
+fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { SceneSocket, std.sys.Net } {
     let why = link.watch.error.clone()
     link.close()
     link.retry_at = now + 1000000000

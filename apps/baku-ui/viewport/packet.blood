@@ -116,3 +116,9 @@ pub struct SkinSource {
     slot: u64, vertices: u64, positions: u64, normals: u64, joints: u64, weights: u64
     bone_count: u64, to_rig: [f32;16] = [1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
 }
+
+@derive(Copy, std.Eq, std.Json)
+pub struct SlotHandle {
+    pub index: u32 = 0
+    pub gen: u32 = 0
+}

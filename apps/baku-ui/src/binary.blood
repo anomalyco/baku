@@ -53,7 +53,7 @@ fn encode_query(mut b: std.bytes.Bytes, q: Query, target: str, token: str) -> u8
         wire_string(mut b,session)?
     }
     match op {
-        2 => b.push_u32_le(40)
+        2 => b.push_u32_le(8)
         4 => {
             if q.width < 4 || q.height < 4 || q.width > 2048 || q.height > 2048 ||
                 q.width*q.height > 1000000 || q.camera.contains("\0") { fail WireError.Invalid }

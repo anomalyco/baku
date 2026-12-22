@@ -1267,6 +1267,10 @@ test "Anim Studio HUD is full bleed with floating cards and a keyframe timeline 
         let s = studio_fixture()
         assert studio_mode(s) && studio_timeline(s) && s.vp.ext.page.is_studio()
         s.vp.ref_video.visible = true
+        assert !s.vp.ref_video.has_audio
+        let silent = studio_frame(s,1440.0,900.0)
+        assert ax_id(silent,"baku.studio.reference.mute").is_none() && check_frame(silent,s,true) == "" && audit(silent) == 0
+        s.vp.ref_video.has_audio = true
         for size in [[900.0f32,800.0],[1180.0f32,820.0],[1280.0f32,800.0],[1320.0f32,860.0],[1400.0f32,900.0],[1440.0f32,900.0],[2560.0f32,1440.0]] {
             let w = studio_frame(s,size[0],size[1])
             let canvas = centre(w,"baku.viewport.3d")
@@ -1460,7 +1464,7 @@ test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enter
         s.vp.time.shown = 100
         let zoomed = lane_view(s)
         assert zoomed.span == 30 && zoomed.left == 85 && lane_frame(zoomed,lane_x(zoomed,100,w),w) == 100
-        // Listing an extension with an overlay operation opens its studio at once.
+        // Listing an extension in --scene stays in Scene (tab == 0) unless --studio (want_studio) requested it.
         let fresh = sample()
         fresh.scene = true
         fresh.live.session = "studio"
@@ -1468,12 +1472,16 @@ test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enter
         let meta = Rpc { tabs:[PanelTab { id:"plain",title:"Plain",icon:"",actions:[] },
             PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
         extension_reply(mut fresh.vp,Query { cmd:"ext.list" },mut meta,"")
-        studio_entry(mut fresh)
-        assert fresh.tab == FIRST_EXTENSION+1 && extension_target(fresh) == "baku.humanoid"
-        // A tab already chosen among the extensions stays chosen.
-        fresh.tab = FIRST_EXTENSION
-        studio_entry(mut fresh)
-        assert fresh.tab == FIRST_EXTENSION
+        apply_want_studio(mut fresh)
+        assert fresh.tab == 0 && extension_target(fresh) == ""
+        // With --studio (want_studio = true), ext.list enters the studio tab once and clears want_studio.
+        fresh.want_studio = true
+        apply_want_studio(mut fresh)
+        assert !fresh.want_studio && fresh.tab == FIRST_EXTENSION+1 && extension_target(fresh) == "baku.humanoid"
+        // Returning to Scene (tab == 0) stays in Scene even if apply_want_studio runs again.
+        fresh.tab = 0
+        apply_want_studio(mut fresh)
+        assert fresh.tab == 0
     }
 }
 
@@ -1589,5 +1597,95 @@ test "real pointer coordinates and keyboard shortcuts drive every Anim Studio co
             [0.1f32,0.0,1.0]
         )
         assert std.f32.abs(moved[0] - 0.35) < 0.0001 && std.f32.abs(moved[1] + 0.2) < 0.0001 && std.f32.abs(moved[2] - 1.25) < 0.0001
+    }
+}
+test "playback emit clears event with zero ui-context.json disk writes; explicit user events still publish" {
+    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, ui.WindowHost } {
+        let dir = "target/no-playback-io-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let s = sample()
+        let sh = ui.Window.open(900.0, 800.0, "Baku Test", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        s.event = "playback"
+        emit(mut s, dir, sh)
+        assert s.event == ""
+        assert !(std.sys.Fs.exists("$dir/ui-context.json") ?? true)
+        assert !(std.sys.Fs.exists("$dir/ui-events.jsonl") ?? true)
+
+        s.event = "pause"
+        emit(mut s, dir, sh)
+        assert s.event == ""
+        assert std.sys.Fs.exists("$dir/ui-context.json") ?? false
+        sh.close()
+        assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+    }
+}
+
+test "zero-teardown mode switching preserves SceneView, Studio panel cache and Farm layout with zero RPCs" {
+    provide { SceneSocket, std.sys.Host, std.os.Libc } {
+        let s = studio_fixture()
+        let link = SceneLink { root: "/tmp/nonexistent-baku-rt" }
+        link.watch.raw = 1
+        link.state.packet.frame = 51
+
+        // Studio -> Farm -> Scene -> Edit -> Studio must keep s.vp.ext.page, overlay and timeline intact with 0 RPCs!
+        assert studio_mode(s) && studio_timeline(s)
+        app_on(mut s, .TopMode { kind: 2 })
+        assert s.tab == 3 && !studio_mode(s) && !studio_timeline(s)
+        assert !poll_extensions(mut s, mut link) && link.panels.raw < 0
+        assert s.vp.ext.page.is_studio() && s.vp.anim.tracks.len() == 2
+
+        app_on(mut s, .TopMode { kind: 1 })
+        assert s.scene && s.tab == 0 && !studio_mode(s) && !studio_timeline(s)
+        assert !poll_extensions(mut s, mut link) && link.panels.raw < 0
+
+        app_on(mut s, .TopMode { kind: 0 })
+        assert !s.scene && s.tab == 0 && !studio_mode(s)
+        let target_session = if s.live.session != "" && (s.scene || s.vp.session == s.live.session) { s.live.session.clone() } else { "" }
+        assert target_session == "studio" && s.vp.session == target_session
+
+        app_on(mut s, .TopMode { kind: 3 })
+        assert s.scene && studio_mode(s) && studio_timeline(s) && !s.vp.ext.reload
+        assert !poll_extensions(mut s, mut link) && link.panels.raw < 0
+    }
+}
+
+test "DeltaState generational LRU evicts cold unreferenced meshes without gpu.reset and reuses slots cleanly" {
+    provide { engine.gpu.Dawn } {
+        let gpu = engine.Monitor { shared: true }
+        defer gpu.close()
+        let d = DeltaState { mesh_budget: 350 }
+        let pos: Vec<u8> = []
+        let norm: Vec<u8> = []
+        let p_bytes = std.bytes.Bytes.new()
+        let n_bytes = std.bytes.Bytes.new()
+        for f in [-0.5f32, -0.5, 0.0,  0.5, -0.5, 0.0,  0.5, 0.5, 0.0,  -0.5, 0.5, 0.0] { p_bytes.push_u32_le(std.f32.to_bits(f)) }
+        for _i in 0..4u64 {
+            n_bytes.push_u32_le(std.f32.to_bits(0.0))
+            n_bytes.push_u32_le(std.f32.to_bits(0.0))
+            n_bytes.push_u32_le(std.f32.to_bits(1.0))
+        }
+        let i_bytes = std.bytes.Bytes.new()
+        for idx in [0u32, 1, 2, 0, 2, 3] { i_bytes.push_u32_le(idx) }
+        let edges = [7u8, 7u8]
+        let _ = pos; let _ = norm
+
+        // Each 4v/2t mesh has cost 4*36 + 2*25 = 194 bytes; budget 350 fits 1 unreferenced + 1 active before evicting.
+        let k_active = MeshKey { a: 101 }
+        let k_cold1 = MeshKey { a: 202 }
+        let k_cold2 = MeshKey { a: 303 }
+
+        let .Some(h_active) = d.insert_bsg_mesh(k_active, 4, 2, p_bytes.view_of(), n_bytes.view_of(), i_bytes.view_of(), edges, mut gpu) else { assert false; return }
+        d.instances.push(Instance { name: "Hero", hash: k_active, visible: true })
+
+        let .Some(h_cold1) = d.insert_bsg_mesh(k_cold1, 4, 2, p_bytes.view_of(), n_bytes.view_of(), i_bytes.view_of(), edges, mut gpu) else { assert false; return }
+        assert d.valid_handle(h_active) && d.valid_handle(h_cold1)
+
+        // Inserting k_cold2 exceeds budget 350 -> evicts unreferenced k_cold1 (never touching k_active!), reusing its slot at gen=2!
+        let .Some(h_cold2) = d.insert_bsg_mesh(k_cold2, 4, 2, p_bytes.view_of(), n_bytes.view_of(), i_bytes.view_of(), edges, mut gpu) else { assert false; return }
+        assert d.valid_handle(h_active) && !d.valid_handle(h_cold1) && d.valid_handle(h_cold2)
+        assert h_cold2.index == h_cold1.index && h_cold2.gen == h_cold1.gen + 1
+        assert gpu.slot_triangles(d.meshes[h_active.index.to_u64()].slot) == 2
+        assert gpu.slot_triangles(d.meshes[h_cold2.index.to_u64()].slot) == 2
     }
 }

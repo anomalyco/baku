@@ -13,7 +13,7 @@ extern service RefVideoDecoder {
 }
 
 struct RefVideo {
-    path: str = "", visible: bool = false, muted: bool = false, error: str = ""
+    path: str = "", visible: bool = false, has_audio: bool = false, muted: bool = false, error: str = ""
     handle: u64 = 0, opened: bool = false, w: u32 = 0, h: u32 = 0, fps: f64 = 24.0, frames: u64 = 0
     shown: i64 = -2147483648, image: ui.ImageId = ui.ImageId.none(), pixels: Vec<u8> = []
     // Where the card was dragged to, from its resting place.

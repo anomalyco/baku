@@ -1,11 +1,15 @@
 namespace engine
 
-// Keep shared vertices and true indices for the shaded pass. The expanded
-// corner stream is reserved for original-edge wire drawing and picking.
+// Keep shared vertices and true indices for both shaded and wireframe passes.
 @derive(Copy)
 struct IndexedBody {
-    vertex: engine.gpu.Buffer, index: engine.gpu.Buffer
-    vertices: u64, count: u32
+    vertex: engine.gpu.Buffer = engine.gpu.Buffer { raw:0 }
+    index: engine.gpu.Buffer = engine.gpu.Buffer { raw:0 }
+    edges: engine.gpu.Buffer = engine.gpu.Buffer { raw:0 }
+    vertices: u64 = 0
+    count: u32 = 0
+    gen: u32 = 1
+    alive: bool = false
 }
 
 @derive(Copy)
@@ -16,8 +20,10 @@ struct MotionPass {
 
 @derive(Copy)
 struct DeformBody {
-    slot: u64, vertex: engine.gpu.Buffer, inverse_bind: Mat4, bone_count: u64
+    slot: u64, vertex: engine.gpu.Buffer, inverse_bind: Mat4, bone_count: u64, alive: bool = true
 }
+
+const FORMAT_UINT32: u32 = 0x20
 
 struct MotionGpu {
     source: Vec<IndexedBody> = [], skins: Vec<DeformBody> = []
@@ -25,11 +31,12 @@ struct MotionGpu {
     bones: engine.gpu.Buffer = engine.gpu.Buffer { raw:0 }
     triangle: engine.gpu.Buffer = engine.gpu.Buffer { raw:0 }
     wires: MotionPass = MotionPass {}, skin_wires: MotionPass = MotionPass {}
+    rigid_wire_groups: Vec<engine.gpu.BindGroup> = []
     wire_groups: Vec<engine.gpu.BindGroup> = []
     rigid: MotionPass = MotionPass {}, deform: MotionPass = MotionPass {}, composite: MotionPass = MotionPass {}
     color: engine.gpu.TextureView = engine.gpu.TextureView { raw:0 }
     depth: engine.gpu.TextureView = engine.gpu.TextureView { raw:0 }
-    item_capacity: u64 = 0, bone_capacity: u64 = 0
+    item_capacity: u64 = 0, bone_capacity: u64 = 0, part_count: u64 = 0
     flags: Vec<str> = []
     layout: u64 = 0, mode: u64 = 0, selected: str = ""
     fixed: Vec<u64> = [], dynamic: Vec<u64> = [], staging: Vec<f32> = []
@@ -42,9 +49,16 @@ fn MotionPass.close(p: MotionPass) needs { engine.gpu.Dawn } {
     if p.pipe.raw != 0 { engine.gpu.Dawn.pipeline_release(p.pipe) }
 }
 
+fn release_IndexedBody(b: IndexedBody) needs { engine.gpu.Dawn } {
+    if b.vertex.raw != 0 { engine.gpu.Dawn.buffer_release(b.vertex) }
+    if b.index.raw != 0 { engine.gpu.Dawn.buffer_release(b.index) }
+    if b.edges.raw != 0 { engine.gpu.Dawn.buffer_release(b.edges) }
+}
+
 fn release_motion_bindings(g: MotionGpu) needs { engine.gpu.Dawn } {
     g.rigid.close(); g.deform.close()
-    for bind in g.wire_groups { engine.gpu.Dawn.bind_group_release(bind) }
+    for bind in g.rigid_wire_groups { if bind.raw != 0 { engine.gpu.Dawn.bind_group_release(bind) } }
+    for bind in g.wire_groups { if bind.raw != 0 { engine.gpu.Dawn.bind_group_release(bind) } }
     g.wires.close(); g.skin_wires.close()
     if g.items.raw != 0 { engine.gpu.Dawn.buffer_release(g.items) }
     if g.bones.raw != 0 { engine.gpu.Dawn.buffer_release(g.bones) }
@@ -56,41 +70,58 @@ fn MotionGpu.close(g: MotionGpu) needs { engine.gpu.Dawn } {
     if g.color.raw != 0 { engine.gpu.Dawn.view_release(g.color) }
     if g.depth.raw != 0 { engine.gpu.Dawn.view_release(g.depth) }
     if g.triangle.raw != 0 { engine.gpu.Dawn.buffer_release(g.triangle) }
-    for b in g.source {
-        engine.gpu.Dawn.buffer_release(b.vertex)
-        engine.gpu.Dawn.buffer_release(b.index)
-    }
-    for b in g.skins { engine.gpu.Dawn.buffer_release(b.vertex) }
+    for b in g.source { release_IndexedBody(b) }
+    for b in g.skins { if b.vertex.raw != 0 { engine.gpu.Dawn.buffer_release(b.vertex) } }
 }
 
-fn indexed_source(mut g: MotionGpu, r: Renderer, data: [u8], v: u64, t: u64)
+fn upload_indexed_slot(mut g: MotionGpu, r: Renderer, slot: u64, gen: u32, v: u64, t: u64,
+    pos_bytes: [u8], norm_bytes: [u8], idx_bytes: [u8], edge_bytes: [u8])
     needs { engine.gpu.Dawn } fails { GpuError } {
     let verts = std.bytes.Bytes.with_capacity(v*24)
     for i in 0..v {
-        let a = 8+12*i
-        let b = a+12*v
-        verts.push_bytes(data[a..a+12])
-        verts.push_bytes(data[b..b+12])
+        let a = 12*i
+        verts.push_bytes(pos_bytes[a..a+12])
+        verts.push_bytes(norm_bytes[a..a+12])
     }
-    let vertex = new_buffer(r.device,v*24,engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_COPY_DST)?
+    let edge_padded_len = std.num.max(4u64, ((t + 3) / 4) * 4)
+    let edge_padded = std.bytes.Bytes.with_capacity(edge_padded_len)
+    edge_padded.push_bytes(edge_bytes)
+    while edge_padded.len() < edge_padded_len { edge_padded.push_byte(0) }
+
+    let vertex = new_buffer(r.device, v*24, engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST)?
     errdefer { engine.gpu.Dawn.buffer_release(vertex) }
-    let index = new_buffer(r.device,t*12,engine.gpu.USAGE_INDEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST)?
-    engine.gpu.Dawn.write_bytes(r.queue,vertex,0,verts.view_of())
-    engine.gpu.Dawn.write_bytes(r.queue,index,0,data[8+24*v..8+24*v+12*t])
-    g.source.push(IndexedBody { vertex,index,vertices:v,count:(t*3).to_u32() })
+    let index = new_buffer(r.device, t*12, engine.gpu.USAGE_INDEX | engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST)?
+    errdefer { engine.gpu.Dawn.buffer_release(index) }
+    let edges = new_buffer(r.device, edge_padded_len, engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST)?
+    engine.gpu.Dawn.write_bytes(r.queue, vertex, 0, verts.view_of())
+    engine.gpu.Dawn.write_bytes(r.queue, index, 0, idx_bytes)
+    engine.gpu.Dawn.write_bytes(r.queue, edges, 0, edge_padded.view_of())
+
+    let body = IndexedBody { vertex, index, edges, vertices:v, count:(t*3).to_u32(), gen, alive:true }
+    while g.source.len() <= slot { g.source.push(IndexedBody {}) }
+    if g.source[slot].alive || g.source[slot].vertex.raw != 0 {
+        release_IndexedBody(g.source[slot])
+    }
+    if slot < g.rigid_wire_groups.len() && g.rigid_wire_groups[slot].raw != 0 {
+        engine.gpu.Dawn.bind_group_release(g.rigid_wire_groups[slot])
+        g.rigid_wire_groups[slot] = engine.gpu.BindGroup { raw:0 }
+    }
+    g.source[slot] = body
+    g.valid = false
 }
 
 pub fn Monitor.clear_skin(mut m: Monitor) needs { engine.gpu.Dawn } {
-    for b in m.motion.skins { engine.gpu.Dawn.buffer_release(b.vertex) }
+    for b in m.motion.skins { if b.vertex.raw != 0 { engine.gpu.Dawn.buffer_release(b.vertex) } }
     m.motion.skins.clear()
-    for bind in m.motion.wire_groups { engine.gpu.Dawn.bind_group_release(bind) }
+    for bind in m.motion.wire_groups { if bind.raw != 0 { engine.gpu.Dawn.bind_group_release(bind) } }
     m.motion.wire_groups.clear()
     m.motion.layout = 0
     m.motion.valid = false
 }
 
 pub fn Monitor.store_skin(mut m: Monitor, source: SkinSource, data: [u8]) -> bool needs { engine.gpu.Dawn } {
-    if source.slot >= m.motion.source.len() || source.vertices != m.motion.source[source.slot].vertices { return false }
+    if m.apps.len() == 0 || source.slot >= m.motion.source.len() || !m.motion.source[source.slot].alive ||
+        source.vertices != m.motion.source[source.slot].vertices { return false }
     let n = source.vertices
     // Check each plane before forming offsets. The four consecutive joint
     // lanes are little-endian u16s; zero is the identity palette entry.
@@ -106,8 +137,6 @@ pub fn Monitor.store_skin(mut m: Monitor, source: SkinSource, data: [u8]) -> boo
         for k in 0..4u64 {
             if ((lanes >> (k*16)) & 65535) > source.bone_count { return false }
         }
-        // Two float3s, four joint indices and four weights; preserve the
-        // original float bits and reuse the joint word we just checked.
         packed.push_u64_le(std.bytes.load_u64_le(positions,i*12))
         packed.push_u32_le(std.bytes.load_u32_le(positions,i*12+8))
         packed.push_u64_le(std.bytes.load_u64_le(normals,i*12))
@@ -118,8 +147,154 @@ pub fn Monitor.store_skin(mut m: Monitor, source: SkinSource, data: [u8]) -> boo
     }
     let .Ok(buffer) = try new_buffer(m.apps[0].renderer.device,n*48,engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST) else { return false }
     engine.gpu.Dawn.write_bytes(m.apps[0].renderer.queue,buffer,0,packed.view_of())
-    m.motion.skins.push(DeformBody { slot:source.slot,vertex:buffer,inverse_bind:Mat4 { m:source.to_rig }.inverse(),bone_count:source.bone_count })
+    m.motion.skins.push(DeformBody { slot:source.slot,vertex:buffer,inverse_bind:Mat4 { m:source.to_rig }.inverse(),bone_count:source.bone_count,alive:true })
     true
+}
+
+fn valid_skin_jw(j_bytes: [u8], j_at: u64, w_bytes: [u8], w_at: u64, bone_count: u64) -> bool {
+    if j_at + 8 > j_bytes.len || w_at + 16 > w_bytes.len { return false }
+    let lanes = std.bytes.load_u64_le(j_bytes, j_at)
+    for k in 0..4u64 {
+        if ((lanes >> (k * 16)) & 65535) > bone_count { return false }
+    }
+    let sum = 0.0f32
+    for k in 0..4u64 {
+        let w = std.f32.from_bits(std.bytes.load_u32_le(w_bytes, w_at + k * 4))
+        if !std.f32.is_finite(w) || w < -0.002 || w > 1.002 { return false }
+        sum += w
+    }
+    std.f32.abs(sum - 1.0) <= 0.025
+}
+
+fn finite_xyz(b: [u8], at: u64) -> bool {
+    if at + 12 > b.len { return false }
+    std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(b, at))) &&
+        std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(b, at + 4))) &&
+        std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(b, at + 8)))
+}
+
+pub fn Monitor.store_bsg_skin(mut m: Monitor, slot: u64, vertices: u64, bone_count: u64, to_rig: [f32;16],
+    skin_bytes: [u8], mesh_pos: [u8], mesh_norm: [u8]) -> u64 needs { engine.gpu.Dawn } {
+    if m.apps.len() == 0 || vertices == 0 || slot >= m.motion.source.len() || !m.motion.source[slot].alive ||
+        m.motion.source[slot].vertices != vertices { return 0 }
+    let packed = std.bytes.Bytes.with_capacity(vertices * 48)
+    let ok = false
+    if skin_bytes.len == vertices * 48 {
+        // Check 1: AoS 48B [pos:12, norm:12, joints:8, weights:16]
+        let aos_ok = true
+        for i in 0..vertices {
+            let base = i * 48
+            if !finite_xyz(skin_bytes, base) || !finite_xyz(skin_bytes, base + 12) ||
+                !valid_skin_jw(skin_bytes, base + 24, skin_bytes, base + 32, bone_count) {
+                aos_ok = false
+                break
+            }
+        }
+        if aos_ok {
+            packed.push_bytes(skin_bytes)
+            ok = true
+        }
+        if !ok {
+            // Check 2: SoA [joints:8V, weights:16V, pos:12V, norm:12V] (playback/skin.rs order)
+            let soa_jw_first = true
+            for i in 0..vertices {
+                if !valid_skin_jw(skin_bytes, i * 8, skin_bytes, 8 * vertices + i * 16, bone_count) ||
+                    !finite_xyz(skin_bytes, 24 * vertices + i * 12) || !finite_xyz(skin_bytes, 36 * vertices + i * 12) {
+                    soa_jw_first = false
+                    break
+                }
+            }
+            if soa_jw_first {
+                for i in 0..vertices {
+                    let p_at = 24 * vertices + i * 12
+                    let n_at = 36 * vertices + i * 12
+                    packed.push_bytes(skin_bytes[p_at..p_at+12])
+                    packed.push_bytes(skin_bytes[n_at..n_at+12])
+                    packed.push_u64_le(std.bytes.load_u64_le(skin_bytes, i * 8))
+                    packed.push_bytes(skin_bytes[8 * vertices + i * 16 .. 8 * vertices + i * 16 + 16])
+                }
+                ok = true
+            }
+        }
+        if !ok {
+            // Check 3: SoA [pos:12V, norm:12V, joints:8V, weights:16V]
+            let soa_pos_first = true
+            for i in 0..vertices {
+                if !finite_xyz(skin_bytes, i * 12) || !finite_xyz(skin_bytes, 12 * vertices + i * 12) ||
+                    !valid_skin_jw(skin_bytes, 24 * vertices + i * 8, skin_bytes, 32 * vertices + i * 16, bone_count) {
+                    soa_pos_first = false
+                    break
+                }
+            }
+            if soa_pos_first {
+                for i in 0..vertices {
+                    packed.push_bytes(skin_bytes[i * 12 .. i * 12 + 12])
+                    packed.push_bytes(skin_bytes[12 * vertices + i * 12 .. 12 * vertices + i * 12 + 12])
+                    packed.push_u64_le(std.bytes.load_u64_le(skin_bytes, 24 * vertices + i * 8))
+                    packed.push_bytes(skin_bytes[32 * vertices + i * 16 .. 32 * vertices + i * 16 + 16])
+                }
+                ok = true
+            }
+        }
+    } else if skin_bytes.len == vertices * 24 && mesh_pos.len == vertices * 12 && mesh_norm.len == vertices * 12 {
+        let rig_mat = Mat4 { m: to_rig }
+        let norm_mat = rig_mat.normal_matrix()
+        let soa24 = true
+        for i in 0..vertices {
+            if !valid_skin_jw(skin_bytes, i * 8, skin_bytes, 8 * vertices + i * 16, bone_count) { soa24 = false; break }
+        }
+        let aos24 = !soa24
+        if aos24 {
+            for i in 0..vertices {
+                if !valid_skin_jw(skin_bytes, i * 24, skin_bytes, i * 24 + 8, bone_count) { aos24 = false; break }
+            }
+        }
+        if soa24 || aos24 {
+            for i in 0..vertices {
+                let px = std.f32.from_bits(std.bytes.load_u32_le(mesh_pos, i * 12))
+                let py = std.f32.from_bits(std.bytes.load_u32_le(mesh_pos, i * 12 + 4))
+                let pz = std.f32.from_bits(std.bytes.load_u32_le(mesh_pos, i * 12 + 8))
+                let nx = std.f32.from_bits(std.bytes.load_u32_le(mesh_norm, i * 12))
+                let ny = std.f32.from_bits(std.bytes.load_u32_le(mesh_norm, i * 12 + 4))
+                let nz = std.f32.from_bits(std.bytes.load_u32_le(mesh_norm, i * 12 + 8))
+                let tp = rig_mat.transform_point(vec3(px, py, pz))
+                let tn_raw = vec3(
+                    norm_mat.m[0]*nx + norm_mat.m[4]*ny + norm_mat.m[8]*nz,
+                    norm_mat.m[1]*nx + norm_mat.m[5]*ny + norm_mat.m[9]*nz,
+                    norm_mat.m[2]*nx + norm_mat.m[6]*ny + norm_mat.m[10]*nz
+                )
+                let tn = if tn_raw.length() > 0.000001 { tn_raw.normalize() } else { vec3(0.0, 0.0, 1.0) }
+                for f in [tp.x, tp.y, tp.z, tn.x, tn.y, tn.z] { packed.push_u32_le(std.f32.to_bits(f)) }
+                if soa24 {
+                    packed.push_u64_le(std.bytes.load_u64_le(skin_bytes, i * 8))
+                    packed.push_bytes(skin_bytes[8 * vertices + i * 16 .. 8 * vertices + i * 16 + 16])
+                } else {
+                    packed.push_bytes(skin_bytes[i * 24 .. i * 24 + 24])
+                }
+            }
+            ok = true
+        }
+    }
+    if !ok { return 0 }
+    let .Ok(buffer) = try new_buffer(m.apps[0].renderer.device, vertices * 48,
+        engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST) else { return 0 }
+    engine.gpu.Dawn.write_bytes(m.apps[0].renderer.queue, buffer, 0, packed.view_of())
+    let body = DeformBody { slot, vertex: buffer, inverse_bind: Mat4 { m: to_rig }.inverse(), bone_count, alive: true }
+    for idx in 0..m.motion.skins.len() {
+        if m.motion.skins[idx].slot == slot {
+            if m.motion.skins[idx].vertex.raw != 0 { engine.gpu.Dawn.buffer_release(m.motion.skins[idx].vertex) }
+            if idx < m.motion.wire_groups.len() && m.motion.wire_groups[idx].raw != 0 {
+                engine.gpu.Dawn.bind_group_release(m.motion.wire_groups[idx])
+                m.motion.wire_groups[idx] = engine.gpu.BindGroup { raw:0 }
+            }
+            m.motion.skins[idx] = body
+            m.motion.valid = false
+            return idx + 1
+        }
+    }
+    m.motion.skins.push(body)
+    m.motion.valid = false
+    m.motion.skins.len()
 }
 
 fn motion_pipe(r: Renderer, code: str, stride: u64, attrs: [u32]) -> engine.gpu.Pipeline
@@ -150,18 +325,21 @@ fn motion_program(r: Renderer, items: engine.gpu.Buffer, bones: engine.gpu.Buffe
 
 fn allocate_motion(mut g: MotionGpu, r: Renderer, p: Packet) needs { engine.gpu.Dawn } fails { GpuError } {
     let usage = engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST
-    let items = new_buffer(r.device,std.num.max(1u64,p.parts.len())*160,usage)?
+    let item_cap = std.num.max(64u64, p.parts.len() * 2)
+    let bone_cap = std.num.max(256u64, p.palette.len() * 2)
+    let items = new_buffer(r.device, item_cap * 160, usage)?
     errdefer { engine.gpu.Dawn.buffer_release(items) }
-    let bones = new_buffer(r.device,std.num.max(16u64,p.palette.len())*4,usage)?
+    let bones = new_buffer(r.device, bone_cap * 4, usage)?
     errdefer { engine.gpu.Dawn.buffer_release(bones) }
     let rigid = motion_program(r,items,bones,false)?
     errdefer { rigid.close() }
     let deform = motion_program(r,items,bones,true)?
     release_motion_bindings(g)
+    g.rigid_wire_groups.clear()
     g.wire_groups.clear(); g.wires = MotionPass {}; g.skin_wires = MotionPass {}
     g.items = items; g.bones = bones; g.rigid = rigid; g.deform = deform
-    g.item_capacity = p.parts.len()
-    g.bone_capacity = p.palette.len()
+    g.item_capacity = item_cap
+    g.bone_capacity = bone_cap
 }
 
 fn motion_bind(mut g: MotionGpu, r: Renderer, p: Packet) needs { engine.gpu.Dawn } fails { GpuError } {
@@ -170,12 +348,13 @@ fn motion_bind(mut g: MotionGpu, r: Renderer, p: Packet) needs { engine.gpu.Dawn
     }
     g.fixed.clear(); g.dynamic.clear()
     let driven = Vec.filled(p.parts.len(),false)
-    for i in p.drivers { driven[i] = true }
+    for i in p.drivers { if i < driven.len() { driven[i] = true } }
     let buckets = Vec.filled(g.source.len(),NONE_MESH)
     let next = Vec.filled(p.parts.len(),NONE_MESH)
     for i in 0..p.parts.len() {
         if p.parts[i].skin != 0 { continue }
         let slot = p.parts[i].slot
+        if slot >= g.source.len() || !g.source[slot].alive { continue }
         next[i] = buckets[slot]
         buckets[slot] = i
     }
@@ -186,7 +365,14 @@ fn motion_bind(mut g: MotionGpu, r: Renderer, p: Packet) needs { engine.gpu.Dawn
             i = next[i]
         }
     }
-    for i in 0..p.parts.len() { if p.parts[i].skin != 0 { g.dynamic.push(i) } }
+    for i in 0..p.parts.len() {
+        let sk = p.parts[i].skin
+        if sk != 0 && sk <= g.skins.len() && g.skins[sk-1].alive {
+            let slot = p.parts[i].slot
+            if slot < g.source.len() && g.source[slot].alive { g.dynamic.push(i) }
+        }
+    }
+    g.part_count = p.parts.len()
     g.layout = p.layout
     g.valid = false
 }
@@ -259,7 +445,7 @@ fn draw_parts(pass: engine.gpu.Pass, g: MotionGpu, p: Packet, ids: Vec<u64>, bas
     let j = 0u64
     while j < ids.len() {
         let part = p.parts[ids[j]]
-        if !part.visible { j += 1; continue }
+        if !part.visible || part.slot >= g.source.len() || !g.source[part.slot].alive { j += 1; continue }
         let first = j
         j += 1
         while j < ids.len() && p.parts[ids[j]].slot == part.slot && p.parts[ids[j]].skin == part.skin && p.parts[ids[j]].visible {
@@ -286,43 +472,84 @@ fn draw_parts(pass: engine.gpu.Pass, g: MotionGpu, p: Packet, ids: Vec<u64>, bas
 const NONE_MESH: u64 = 18446744073709551615
 
 fn ensure_wires(mut g: MotionGpu, r: Renderer) needs { engine.gpu.Dawn } fails { GpuError } {
+    let wire_attrs = [FORMAT_UINT32, 0, 0]
     if g.wires.pipe.raw == 0 {
-        g.wires.pipe = motion_pipe(r,"$MOTION_WIRE$WIRE_RIGID",VERTEX_STRIDE,VERTEX_ATTRS)?
-        g.skin_wires.pipe = motion_pipe(r,"$MOTION_WIRE$WIRE_SKIN",VERTEX_STRIDE,VERTEX_ATTRS)?
-        g.wires.bind = bind_frame(r.device,g.wires.pipe,r.frame_ubo,g.items)?
+        g.wires.pipe = motion_pipe(r,"$MOTION_WIRE$WIRE_RIGID",4,wire_attrs)?
+        g.skin_wires.pipe = motion_pipe(r,"$MOTION_WIRE$WIRE_SKIN",4,wire_attrs)?
+    }
+    while g.rigid_wire_groups.len() < g.source.len() {
+        g.rigid_wire_groups.push(engine.gpu.BindGroup { raw:0 })
+    }
+    for slot in 0..g.source.len() {
+        if g.source[slot].alive && g.rigid_wire_groups[slot].raw == 0 {
+            let body = g.source[slot]
+            let bind = engine.gpu.Dawn.bind_group(r.device, g.wires.pipe, 0,
+                [r.frame_ubo.raw, g.items.raw, body.vertex.raw, body.edges.raw])
+            checked(bind.raw, .BindGroup)?
+            g.rigid_wire_groups[slot] = bind
+        }
     }
     while g.wire_groups.len() < g.skins.len() {
-        let skin = g.skins[g.wire_groups.len()]
-        let bind = engine.gpu.Dawn.bind_group(r.device,g.skin_wires.pipe,0,
-            [r.frame_ubo.raw,g.items.raw,g.bones.raw,skin.vertex.raw,g.source[skin.slot].index.raw])
-        checked(bind.raw,.BindGroup)?
-        g.wire_groups.push(bind)
+        g.wire_groups.push(engine.gpu.BindGroup { raw:0 })
+    }
+    for si in 0..g.skins.len() {
+        if g.skins[si].alive && g.wire_groups[si].raw == 0 {
+            let skin = g.skins[si]
+            if skin.slot < g.source.len() && g.source[skin.slot].alive {
+                let bind = engine.gpu.Dawn.bind_group(r.device, g.skin_wires.pipe, 0,
+                    [r.frame_ubo.raw, g.items.raw, g.bones.raw, skin.vertex.raw, g.source[skin.slot].edges.raw])
+                checked(bind.raw, .BindGroup)?
+                g.wire_groups[si] = bind
+            }
+        }
     }
 }
 
-fn wire_parts(pass: engine.gpu.Pass, g: MotionGpu, r: Renderer, p: Packet, ids: Vec<u64>, base: u64)
+fn wire_parts(pass: engine.gpu.Pass, g: MotionGpu, p: Packet, ids: Vec<u64>, base: u64)
     needs { engine.gpu.Dawn } {
-    let last = NONE_MESH
+    let last_pipe = NONE_MESH
+    let last_slot = NONE_MESH
+    let last_skin = NONE_MESH
     for j in 0..ids.len() {
         let part = p.parts[ids[j]]
-        if !part.visible { continue }
-        if part.skin != last {
-            if part.skin == 0 { bind_motion(pass,g.wires) }
-            else {
-                engine.gpu.Dawn.set_pipeline(pass,g.skin_wires.pipe)
-                engine.gpu.Dawn.pass_bind_group(pass,0,g.wire_groups[part.skin-1])
+        if !part.visible || part.slot >= g.source.len() || !g.source[part.slot].alive { continue }
+        let body = g.source[part.slot]
+        if part.skin == 0 {
+            if last_pipe != 0 {
+                engine.gpu.Dawn.set_pipeline(pass, g.wires.pipe)
+                last_pipe = 0
+                last_slot = NONE_MESH
             }
-            last = part.skin
+            if last_slot != part.slot {
+                engine.gpu.Dawn.pass_bind_group(pass, 0, g.rigid_wire_groups[part.slot])
+                engine.gpu.Dawn.set_vertex_buffer(pass, 0, body.index, 0, engine.gpu.WHOLE_SIZE)
+                last_slot = part.slot
+            }
+        } else {
+            if last_pipe != 1 {
+                engine.gpu.Dawn.set_pipeline(pass, g.skin_wires.pipe)
+                last_pipe = 1
+                last_skin = NONE_MESH
+                last_slot = NONE_MESH
+            }
+            if last_skin != part.skin {
+                engine.gpu.Dawn.pass_bind_group(pass, 0, g.wire_groups[part.skin-1])
+                last_skin = part.skin
+            }
+            if last_slot != part.slot {
+                engine.gpu.Dawn.set_vertex_buffer(pass, 0, body.index, 0, engine.gpu.WHOLE_SIZE)
+                last_slot = part.slot
+            }
         }
-        let mesh = r.meshes[part.slot]
-        engine.gpu.Dawn.set_vertex_buffer(pass,0,mesh.vertex,0,engine.gpu.WHOLE_SIZE)
-        engine.gpu.Dawn.draw(pass,mesh.index_count,1,0,(base+j).to_u32())
+        engine.gpu.Dawn.draw(pass, body.count, 1, 0, (base+j).to_u32())
     }
 }
 
 fn motion_draw(mut g: MotionGpu, mut r: Renderer, p: Packet, view: View, selected: str, flagged: Vec<str>, mode: u64, overlay: Overlay, w: u64, h: u64)
     needs { engine.gpu.Dawn } fails { GpuError } {
-    if g.layout != p.layout || g.items.raw == 0 { motion_bind(mut g,r,p)? }
+    if !p.packed || g.layout == 0 || g.layout != p.layout || g.items.raw == 0 || g.part_count != p.parts.len() {
+        motion_bind(mut g,r,p)?
+    }
     let edges = mode == 1 || mode == 2
     if edges { ensure_wires(mut g,r)? }
     motion_target(mut g,r,w,h)?
@@ -344,7 +571,7 @@ fn motion_draw(mut g: MotionGpu, mut r: Renderer, p: Packet, view: View, selecte
     if engine.gpu.Dawn.frame_acquire(r.ctx) == 0 { fail GpuError { stage:.Device } }
     if !g.valid {
         let bake = engine.gpu.Dawn.render_begin(r.ctx,g.color,g.depth,engine.gpu.TextureView { raw:0 },sky.x,sky.y,sky.z,1.0)
-        if edges { wire_parts(bake,g,r,p,g.fixed,g.dynamic.len()) } else { draw_parts(bake,g,p,g.fixed,g.dynamic.len()) }
+        if edges { wire_parts(bake,g,p,g.fixed,g.dynamic.len()) } else { draw_parts(bake,g,p,g.fixed,g.dynamic.len()) }
         engine.gpu.Dawn.pass_end(r.ctx)
         g.bakes += 1
         g.valid = true
@@ -353,7 +580,7 @@ fn motion_draw(mut g: MotionGpu, mut r: Renderer, p: Packet, view: View, selecte
     bind_motion(pass,g.composite)
     engine.gpu.Dawn.set_vertex_buffer(pass,0,g.triangle,0,engine.gpu.WHOLE_SIZE)
     engine.gpu.Dawn.draw(pass,3,1,0,0)
-    if edges { wire_parts(pass,g,r,p,g.dynamic,0) } else { draw_parts(pass,g,p,g.dynamic,0) }
+    if edges { wire_parts(pass,g,p,g.dynamic,0) } else { draw_parts(pass,g,p,g.dynamic,0) }
     if n > 0 { r.draw_overlay(pass,overlay,n) }
     engine.gpu.Dawn.frame_end(r.ctx)
 }
@@ -364,6 +591,13 @@ fn motion_frame(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, fla
     overlay.begin(w.to_f32(),h.to_f32())
     camera_gizmos(mut overlay,v,p,c)
     if c.gate { gate_lines(mut overlay,c.current(p).aspect,c.scale) }
+    if mode == 3 {
+        for j in 0..p.zones.len()/6 {
+            if v.project(triple(p.zones,j*6)) is .Some(a) && v.project(triple(p.zones,j*6+3)) is .Some(b) {
+                overlay.line(a.x,a.y,b.x,b.y,3.0,vec4(1.0,0.86,0.2,1.0))
+            }
+        }
+    }
     m.apps[0].renderer.resize(w.to_u32(),h.to_u32())
     motion_draw(mut m.motion,mut m.apps[0].renderer,p,view,selected,flagged,mode,overlay,w,h)?
     if m.shared { return true }

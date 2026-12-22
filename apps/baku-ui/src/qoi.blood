@@ -1,0 +1,261 @@
+namespace baku
+
+// Pure-Blood lossless QOI ("qoif" v1.0) RGBA8 encoder and decoder.
+// Official spec-compliant: 14-byte big-endian header, 64-entry zero-initialized
+// color table, prev=[0,0,0,255], RUN/INDEX/DIFF/LUMA/RGB/RGBA ops, 8-byte end marker.
+pub const QOI_HEADER_SIZE: u64 = 14
+pub const QOI_END_MARKER_SIZE: u64 = 8
+pub const QOI_SRGB: u8 = 0
+pub const QOI_LINEAR: u8 = 1
+
+const QOI_LANE_MASK: u64 = 0x00ff_00ff_00ff_00ff
+const QOI_HASH_MUL: u64  = 0x0003_0007_0005_000b
+const QOI_INIT_PREV_LE: u32 = 0xff00_0000
+const QOI_END_MARKER_U64_LE: u64 = 0x0100_0000_0000_0000
+const QOI_BUF_SAFE: u64 = 16368
+
+pub struct QoiImage {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub channels: u8 = 4
+    pub colorspace: u8 = QOI_SRGB
+    pub pixels: Vec<u8> = []
+}
+
+@inline
+@overflow(wrap)
+fn qoi_lanes(px: u32) -> u64 {
+    let v = px.to_u64()
+    (v | (v << 24)) & QOI_LANE_MASK
+}
+
+@inline
+@overflow(wrap)
+fn qoi_slot(lanes: u64) -> u64 {
+    (lanes.wrapping_mul(QOI_HASH_MUL) >> 48) & 63u64
+}
+
+@inline
+@overflow(wrap)
+fn qoi_load_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+@overflow(wrap)
+fn qoi_scan_and_emit_run(src: [u8], run_start: u64, end: u64, px: u32, mut buf: [u8], used_in: u64) -> (u64, u64) {
+    let off = run_start + 4
+    let max_bytes = (QOI_BUF_SAFE - used_in) * (62 * 4)
+    let avail = end - run_start
+    let run_end = if avail > max_bytes { run_start + max_bytes } else { end }
+    let px64 = px.to_u64() | (px.to_u64() << 32)
+    if off + 32 <= run_end && std.bytes.load_u64_le(src, off) == px64 {
+        let needle = std.simd.u32x8.splat(px)
+        while off + 32 <= run_end {
+            let mask = (std.simd.u32x8.load(src, off) == needle).bitmask()
+            if mask != 0xffu32 {
+                off += std.u32.trailing_zeros(~mask).to_u64() * 4
+                break
+            }
+            off += 32
+        }
+    }
+    while off + 8 <= run_end && std.bytes.load_u64_le(src, off) == px64 {
+        off += 8
+    }
+    if off + 4 <= run_end && std.bytes.load_u32_le(src, off) == px {
+        off += 4
+    }
+    let used = used_in
+    let rlen = (off - run_start) >> 2
+    while rlen > 62 * 8 {
+        std.bytes.store_u64_le_slice(mut buf, used, 0xfdfd_fdfd_fdfd_fdfdu64)
+        used += 8
+        rlen -= 62 * 8
+    }
+    while rlen > 62 {
+        buf[used] = 0xfdu8
+        used += 1
+        rlen -= 62
+    }
+    buf[used] = (0xbfu64 + rlen).to_u8()
+    (off, used + 1)
+}
+
+@overflow(wrap)
+pub fn qoi_encode_rgba8(w: u32, h: u32, rgba: [u8], colorspace: u8) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || colorspace > 1 { return .None }
+    let num_pixels = w.to_u64() * h.to_u64()
+    if num_pixels > SNAPSHOT_LIMIT / 4 { return .None }
+    let expected_bytes = num_pixels * 4
+    if rgba.len != expected_bytes { return .None }
+
+    let out = Vec.with_capacity<u8>(QOI_HEADER_SIZE + num_pixels + QOI_END_MARKER_SIZE)
+    let hdr: [u8; 14] = [
+        0x71u8, 0x6f, 0x69, 0x66,
+        ((w >> 24) & 255u32).to_u8(), ((w >> 16) & 255u32).to_u8(), ((w >> 8) & 255u32).to_u8(), (w & 255u32).to_u8(),
+        ((h >> 24) & 255u32).to_u8(), ((h >> 16) & 255u32).to_u8(), ((h >> 8) & 255u32).to_u8(), (h & 255u32).to_u8(),
+        4u8, colorspace,
+    ]
+    out.push_bytes(hdr)
+
+    let index: [u32; 64] = [0u32; 64]
+    let buf: [u8; 16384] = [0u8; 16384]
+    let bp = 0u64
+    let prev = QOI_INIT_PREV_LE
+    let prev_lanes = qoi_lanes(QOI_INIT_PREV_LE)
+    let src_off = 0u64
+
+    while src_off < expected_bytes {
+        let px = std.bytes.load_u32_le(rgba, src_off)
+        if px == prev {
+            let (next_off, next_bp) = qoi_scan_and_emit_run(rgba, src_off, expected_bytes, px, mut buf, bp)
+            src_off = next_off
+            bp = next_bp
+        } else {
+            src_off += 4
+            let lanes = qoi_lanes(px)
+            let slot = qoi_slot(lanes)
+            if index[slot] == px {
+                buf[bp] = slot.to_u8()
+                bp += 1
+            } else {
+                index[slot] = px
+                if ((px ^ prev) >> 24) != 0 {
+                    std.bytes.store_u64_le_slice(mut buf, bp, (px.to_u64() << 8) | 0xffu64)
+                    bp += 5
+                } else {
+                    // 64-bit SWAR diff across [g (bit 32), b (bit 16), r (bit 0)] with +0x0102 bias per lane!
+                    let d = (lanes - prev_lanes) + 0x0102_0102_0102u64
+                    if (d & 0x00fc_00fc_00fcu64) == 0 {
+                        buf[bp] = (0x40u64 | ((d & 3u64) << 4) | ((d >> 30) & 12u64) | ((d >> 16) & 3u64)).to_u8()
+                        bp += 1
+                    } else {
+                        let g = (d >> 32) & 255u64
+                        let dg = (g + 30u64) & 255u64
+                        let chroma = ((d & 0x00ff_00ffu64) + 0x0108_0108u64) - (g * 0x0001_0001u64)
+                        if dg < 64u64 && (chroma & 0x00f0_00f0u64) == 0 {
+                            let rb = ((chroma & 15u64) << 4) | ((chroma >> 16) & 15u64)
+                            std.bytes.store_u16_le_slice(mut buf, bp, (0x80u64 | dg | (rb << 8)).to_u16())
+                            bp += 2
+                        } else {
+                            std.bytes.store_u32_le_slice(mut buf, bp, (px << 8) | 0xfeu32)
+                            bp += 4
+                        }
+                    }
+                }
+            }
+            prev = px
+            prev_lanes = lanes
+        }
+        if bp >= QOI_BUF_SAFE {
+            out.push_bytes(buf[0..bp])
+            bp = 0
+        }
+    }
+
+    if bp > 0 {
+        out.push_bytes(buf[0..bp])
+    }
+    out.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 1])
+    .Some(move out)
+}
+
+@overflow(wrap)
+pub fn qoi_decode_rgba8(data: [u8]) -> Option<QoiImage> {
+    if data.len < QOI_HEADER_SIZE + QOI_END_MARKER_SIZE { return .None }
+    if std.bytes.load_u32_le(data, 0) != 0x6669_6f71u32 { return .None }
+    let end_at = data.len - QOI_END_MARKER_SIZE
+    if std.bytes.load_u64_le(data, end_at) != QOI_END_MARKER_U64_LE { return .None }
+
+    let w = qoi_load_u32_be(data, 4)
+    let h = qoi_load_u32_be(data, 8)
+    let channels = data[12]
+    let colorspace = data[13]
+    if w == 0 || h == 0 || (channels != 3 && channels != 4) || colorspace > 1 { return .None }
+    let num_pixels = w.to_u64() * h.to_u64()
+    if num_pixels > SNAPSHOT_LIMIT / 4 { return .None }
+    if (num_pixels + 61) / 62 > end_at - QOI_HEADER_SIZE { return .None }
+    let total_bytes = num_pixels * 4
+
+    let pixels = Vec.filled(total_bytes, 0u8)
+    let dst = pixels.slice_mut(0, total_bytes)
+    let index: [u32; 64] = [0u32; 64]
+    let px: u32 = QOI_INIT_PREV_LE
+    let p = QOI_HEADER_SIZE
+    let dst_off = 0u64
+
+    while dst_off < total_bytes {
+        if p >= end_at { return .None }
+        let b1 = data[p].to_u32()
+        p += 1
+        if b1 < 0x40u32 {
+            px = index[b1.to_u64()]
+            std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+            dst_off += 4
+        } else if b1 < 0x80u32 {
+            let r = ((px & 255u32) + ((b1 >> 4) & 3u32) - 2u32) & 255u32
+            let g = (((px >> 8) & 255u32) + ((b1 >> 2) & 3u32) - 2u32) & 255u32
+            let b = (((px >> 16) & 255u32) + (b1 & 3u32) - 2u32) & 255u32
+            px = (px & 0xff00_0000u32) | r | (g << 8) | (b << 16)
+            index[qoi_slot(qoi_lanes(px))] = px
+            std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+            dst_off += 4
+        } else if b1 < 0xc0u32 {
+            if p >= end_at { return .None }
+            let b2 = data[p].to_u32()
+            p += 1
+            let vg = (b1 & 0x3fu32) - 32u32
+            let r = ((px & 255u32) + vg + ((b2 >> 4) & 0x0fu32) - 8u32) & 255u32
+            let g = (((px >> 8) & 255u32) + vg) & 255u32
+            let b = (((px >> 16) & 255u32) + vg + (b2 & 0x0fu32) - 8u32) & 255u32
+            px = (px & 0xff00_0000u32) | r | (g << 8) | (b << 16)
+            index[qoi_slot(qoi_lanes(px))] = px
+            std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+            dst_off += 4
+        } else if b1 < 0xfeu32 {
+            let run_bytes = ((b1 & 0x3fu32).to_u64() + 1u64) * 4u64
+            if run_bytes > total_bytes - dst_off { return .None }
+            index[qoi_slot(qoi_lanes(px))] = px
+            let run_end = dst_off + run_bytes
+            if run_bytes >= 32 {
+                let v8 = std.simd.u32x8.splat(px)
+                while dst_off + 32 <= run_end {
+                    std.simd.u32x8.store(v8, mut dst, dst_off)
+                    dst_off += 32
+                }
+            }
+            while dst_off < run_end {
+                std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+                dst_off += 4
+            }
+        } else if b1 == 0xfeu32 {
+            if p + 3 > end_at { return .None }
+            let rgb = (data[p].to_u32()) | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16)
+            p += 3
+            px = (px & 0xff00_0000u32) | rgb
+            index[qoi_slot(qoi_lanes(px))] = px
+            std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+            dst_off += 4
+        } else {
+            if p + 4 > end_at { return .None }
+            px = std.bytes.load_u32_le(data, p)
+            p += 4
+            index[qoi_slot(qoi_lanes(px))] = px
+            std.bytes.store_u32_le_slice(mut dst, dst_off, px)
+            dst_off += 4
+        }
+    }
+
+    if p != end_at { return .None }
+    .Some(QoiImage { w, h, channels, colorspace, pixels: move pixels })
+}
+
+pub fn qoi_roundtrip_cli(in_path: str, out_path: str) -> u8 needs { std.sys.Fs } {
+    if in_path == "" || out_path == "" { return 2 }
+    let .Ok(raw) = try std.sys.Fs.read(in_path) else { return 2 }
+    let .Some(decoded) = qoi_decode_rgba8(raw.view_of()) else { return 3 }
+    let .Some(reencoded) = qoi_encode_rgba8(decoded.w, decoded.h, decoded.pixels.view_of(), decoded.colorspace) else { return 4 }
+    if (try std.sys.Fs.write(out_path, reencoded)).is_err() { return 5 }
+    if (try std.sys.Fs.write("$out_path.rgba", decoded.pixels)).is_err() { return 5 }
+    0
+}

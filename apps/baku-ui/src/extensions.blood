@@ -287,6 +287,7 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
             if !vp.ext.grab.active {
                 vp.ext.overlay = move reply.overlay
                 reply.overlay = OverlayPage {}
+                vp.ext.frame = vp.time.frame
                 vp.ext.live_frame = -2147483648
                 vp.ext.live_pos.clear()
             }
@@ -345,11 +346,19 @@ fn studio_extension_tab(s: Studio) -> u64 {
     NONE
 }
 
-// Opening a session whose extension draws an overlay enters its studio at once.
-fn studio_entry(mut s: Studio) {
-    if s.tab >= FIRST_EXTENSION { return }
+fn panel_loaded_for(e: Extensions, id: str) -> bool {
+    id != "" && e.id == id && (e.page.is_studio() || e.page.sections.len() > 0 || e.page.controls.len() > 0)
+}
+
+// Enter the studio overlay tab once only when explicitly requested via `--studio`.
+fn apply_want_studio(mut s: Studio) {
+    if !s.want_studio { return }
     let ext = studio_extension_tab(s)
-    if ext != NONE { s.tab = ext }
+    if ext != NONE {
+        s.scene = true
+        s.tab = ext
+        s.want_studio = false
+    }
 }
 
 fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
@@ -357,13 +366,14 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
     if s.vp.offline || link.watch.raw < 0 { return false }
     let moving = s.vp.time.playing || s.vp.time.dragging
     let id = extension_target(s)
-    let changed = s.vp.ext.id != id || s.vp.ext.selection != s.object
-    if changed {
+    let changed = false
+    if id != "" && (s.vp.ext.id != id || s.vp.ext.selection != s.object) {
         if s.vp.ext.id != id { s.vp.anim = AnimTimeline {} }
         panel_target(mut s.vp.ext,id,s.object)
+        changed = true
     }
     // A seek, or the host moving its own frame, refreshes the overlay once settled.
-    if !moving && s.vp.ext.overlay_op != "" && link.state.packet.frame != s.vp.ext.frame {
+    if !moving && id != "" && s.vp.ext.overlay_op != "" && link.state.packet.frame != s.vp.ext.frame {
         s.vp.ext.frame = link.state.packet.frame
         s.vp.ext.overlay_reload = true
     }
@@ -381,9 +391,17 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
             let chunk_at = link.pack.find(s.vp.packet.frame)
             if chunk_at != NONE { update_live_handles(link.pack,link.state,mut s.vp,chunk_at,s.vp.packet.frame) }
         }
-        if listing && why == "" { studio_entry(mut s) }
+        if listing && why == "" {
+            apply_want_studio(mut s)
+            let after_id = extension_target(s)
+            if after_id != "" && (s.vp.ext.id != after_id || s.vp.ext.selection != s.object) {
+                if s.vp.ext.id != after_id { s.vp.anim = AnimTimeline {} }
+                panel_target(mut s.vp.ext,after_id,s.object)
+            }
+        }
         changed = true
     }
+    if s.vp.ext.listed && id == "" && s.vp.ext.queue.len() == 0 { return changed }
     if moving && s.vp.ext.listed && s.vp.ext.queue.len() == 0 { return changed }
     if s.vp.ext.queue.len() > 0 && (s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0) { return changed }
     let q = next_extension(mut s.vp.ext,std.sys.Clock.now())

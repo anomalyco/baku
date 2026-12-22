@@ -59,18 +59,15 @@ pub fn flags_path(s: Studio, home: str) -> str { "$home/ui-flags-${ui.key(s.proj
 
 pub fn emit(mut s: Studio, home: str, sh: ui.Window) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     if s.event == "" { return }
+    if s.event == "playback" {
+        s.event = ""
+        return
+    }
     if s.remote.id != "" && (s.event == "take_pick" || s.event == "build" || s.event == "flag_retake") {
         queue_edit(mut s)
     }
     let stamp = std.sys.Clock.wall().ns
     let json = context(s, stamp / 1000000)
-    // Playback updates the exact current frame without treating every tick
-    // as an operator scrub. Play, cut and pause are durable log boundaries.
-    if s.event == "playback" {
-        if (try std.sys.Fs.write_atomic("$home/ui-context.json", json)).is_err() { s.status = "Context write failed" }
-        s.event = ""
-        return
-    }
     if s.event == "viewport.lasso_select" {
         lasso_live_sync(mut s, sh)
         json = context(s, stamp / 1000000)

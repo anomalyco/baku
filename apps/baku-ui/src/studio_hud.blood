@@ -29,7 +29,7 @@ fn studio_mode(s: Studio) -> bool {
 }
 
 fn studio_timeline(s: Studio) -> bool {
-    studio_mode(s) || (live_view(s) && s.desk.panel == 0 && s.vp.anim.tracks.len() > 0)
+    studio_mode(s) || (live_view(s) && s.desk.panel == 0 && s.tab >= FIRST_EXTENSION && s.vp.anim.tracks.len() > 0)
 }
 
 fn viewer_width(s: Studio, width: f32) -> f32 { if studio_mode(s) { width } else { width-SIDE-s.kit.hair } }
@@ -362,12 +362,14 @@ fn reference_pip(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         v.spacer("below", .Fill, .Fill)
     }
     v.end(move picture)
-    let corner = open_col(mut v, "corner", .Fill, .Fill, 0.0)
-    apply_pad(mut v, ui.Insets.all(6.0))
-    button(mut v,s.kit,Btn { key:"studio.reference.mute",label:if r.muted { "Unmute reference" } else { "Mute reference" },
-        value:"muted=${r.muted}",symbol:if r.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },icon_only:true,
-        width:24.0,height:24.0,round:true,glass:true,selected:r.muted },.Anim { action:"mute",i:0,choice:0 })
-    v.end(move corner)
+    if r.has_audio {
+        let corner = open_col(mut v, "corner", .Fill, .Fill, 0.0)
+        apply_pad(mut v, ui.Insets.all(6.0))
+        button(mut v,s.kit,Btn { key:"studio.reference.mute",label:if r.muted { "Unmute reference" } else { "Mute reference" },
+            value:"muted=${r.muted}",symbol:if r.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },icon_only:true,
+            width:24.0,height:24.0,round:true,glass:true,selected:r.muted },.Anim { action:"mute",i:0,choice:0 })
+        v.end(move corner)
+    }
     v.end(move card)
     v.end(move slot)
 }

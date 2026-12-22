@@ -141,7 +141,20 @@ fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.
             let _ = try active.swap_remove(i)
             let _ = pipe.replies.send(move reply)
         }
-        if active.len() > 0 { sleep_ns(50000) }
+        if active.len() > 0 {
+            let fds: Vec<PollFd> = Vec.with_capacity<PollFd>(active.len())
+            for k in 0..active.len() {
+                if active[k].raw >= 0 {
+                    fds.push(PollFd { fd: active[k].raw, events: POLLIN, revents: 0 })
+                }
+            }
+            if fds.len() > 0 {
+                let count = fds.len().to_u32()
+                let _ = SceneSocket.poll_fds(mut fds, count, 6)
+            } else {
+                sleep_ns(1000000)
+            }
+        }
     }
     for i in 0..active.len() { active[i].close() }
 }

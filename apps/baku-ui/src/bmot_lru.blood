@@ -1,0 +1,611 @@
+namespace baku
+
+// .bmot v1 binary motion chunk codec + FK GPU bone palette evaluator + generational LRU.
+// Header is 128 bytes (64-byte aligned); payload sections are 16-byte aligned.
+// Key provenance wire bytes: 0 = KEY_AUTHOR_ANIMATOR, 1 = KEY_AUTHOR_AGENT.
+pub const BMOT_HEADER_BYTES: u64 = 128
+pub const BMOT_VERSION: u32 = 1
+pub const BMOT_FLAG_CONTACTS: u32 = 1
+pub const BMOT_FLAG_AUTHOR: u32 = 2
+pub const BMOT_FLAG_LOOPING: u32 = 4
+pub const BMOT_DEFAULT_BUDGET: u64 = 268435456
+
+pub struct BmotClip {
+    pub fps: f32 = 24.0
+    pub rig_kind: u32 = 0
+    pub looping: bool = false
+    pub flags: u32 = 0
+    pub frame_count: u64 = 0
+    pub joint_count: u64 = 0
+    pub blendshape_count: u64 = 0
+    pub joint_names: Vec<str> = []
+    pub parent_indices: Vec<i64> = []
+    pub rest_offsets: Vec<f32> = []
+    pub blendshape_names: Vec<str> = []
+    pub root_pos: Vec<f32> = []
+    pub joint_rot: Vec<f32> = []
+    pub foot_contacts: Vec<f32> = []
+    pub blendshapes: Vec<f32> = []
+    pub key_author: Vec<u8> = []
+}
+
+fn bmot_align_up(v: u64, align: u64) -> u64 {
+    let r = v % align
+    if r == 0 { v } else { v + (align - r) }
+}
+
+fn bmot_load_i16(b: [u8], at: u64) -> i64 {
+    let raw = std.bytes.load_u16_le(b, at).to_i64()
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+fn bmot_valid_parent_graph(parents: Vec<i64>) -> bool {
+    let n = parents.len()
+    if n == 0 || n > 512 { return false }
+    for j in 0..n {
+        let p = parents[j]
+        if p < -1 || p >= n.to_i64() || p == j.to_i64() { return false }
+        let cur = p
+        let steps = 0u64
+        while cur >= 0 {
+            if cur == j.to_i64() || steps > n { return false }
+            cur = parents[cur.to_u64()]
+            steps += 1
+        }
+    }
+    true
+}
+
+fn bmot_topo_order(parents: Vec<i64>) -> Vec<u64> {
+    let n = parents.len()
+    let visited = Vec.filled(n, false)
+    let order = Vec.with_capacity<u64>(n)
+    for pass in 0..n {
+        let progress = false
+        for j in 0..n {
+            if visited[j] { continue }
+            let p = parents[j]
+            if p < 0 || visited[p.to_u64()] {
+                visited[j] = true
+                order.push(j)
+                progress = true
+            }
+        }
+        if order.len() == n || !progress { break }
+    }
+    order
+}
+
+pub fn decode_bmot_v1(bytes: [u8]) -> Option<BmotClip> {
+    if bytes.len < BMOT_HEADER_BYTES { return .None }
+    if bytes[0] != 66 || bytes[1] != 77 || bytes[2] != 79 || bytes[3] != 84 { return .None }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != BMOT_VERSION { return .None }
+    let flags = std.bytes.load_u32_le(bytes, 8)
+    if flags > (BMOT_FLAG_CONTACTS | BMOT_FLAG_AUTHOR | BMOT_FLAG_LOOPING) { return .None }
+    let fps = read_float(bytes, 12)
+    if !std.f32.is_finite(fps) || fps <= 0.0 || fps > 1000.0 { return .None }
+    let frames = std.bytes.load_u32_le(bytes, 16).to_u64()
+    let joints = std.bytes.load_u32_le(bytes, 20).to_u64()
+    let shapes = std.bytes.load_u32_le(bytes, 24).to_u64()
+    let rig_kind = std.bytes.load_u32_le(bytes, 28)
+    if frames == 0 || frames > 4096 || joints == 0 || joints > 512 || shapes > 512 || rig_kind > 4 { return .None }
+    for i in 32..96u64 { if bytes[i] != 0 { return .None } }
+    let expected_hash = mesh_key(bytes[96..128])
+    let actual_hash = mesh_key(std.hash.blake3(bytes[BMOT_HEADER_BYTES..bytes.len]))
+    if expected_hash != actual_hash { return .None }
+
+    let cur = BMOT_HEADER_BYTES
+    let parent_bytes = joints * 2
+    let parent_padded = bmot_align_up(parent_bytes, 4)
+    if cur + parent_padded > bytes.len { return .None }
+    for i in (cur + parent_bytes)..(cur + parent_padded) { if bytes[i] != 0 { return .None } }
+    let parents = Vec.with_capacity<i64>(joints)
+    for j in 0..joints { parents.push(bmot_load_i16(bytes, cur + j * 2)) }
+    if !bmot_valid_parent_graph(parents) { return .None }
+    cur += parent_padded
+
+    let rest_bytes = joints * 12
+    if cur + rest_bytes > bytes.len { return .None }
+    let rest_offsets = Vec.with_capacity<f32>(joints * 3)
+    for i in 0..(joints * 3) {
+        let v = read_float(bytes, cur + i * 4)
+        if !std.f32.is_finite(v) { return .None }
+        rest_offsets.push(v)
+    }
+    cur += rest_bytes
+
+    let joint_names = Vec.with_capacity<str>(joints)
+    let seen_joints = std.Set.new<str>()
+    for j in 0..joints {
+        if cur + 2 > bytes.len { return .None }
+        let n = std.bytes.load_u16_le(bytes, cur).to_u64()
+        cur += 2
+        if n == 0 || cur + n > bytes.len { return .None }
+        let .Ok(name) = try std.text.from_utf8_slice(bytes[cur..cur+n]) else { return .None }
+        if !seen_joints.insert(name.clone()) { return .None }
+        joint_names.push(name)
+        cur += n
+    }
+
+    let blendshape_names = Vec.with_capacity<str>(shapes)
+    let seen_shapes = std.Set.new<str>()
+    for s in 0..shapes {
+        if cur + 2 > bytes.len { return .None }
+        let n = std.bytes.load_u16_le(bytes, cur).to_u64()
+        cur += 2
+        if n == 0 || cur + n > bytes.len { return .None }
+        let .Ok(name) = try std.text.from_utf8_slice(bytes[cur..cur+n]) else { return .None }
+        if !seen_shapes.insert(name.clone()) { return .None }
+        blendshape_names.push(name)
+        cur += n
+    }
+
+    let numeric_start = bmot_align_up(cur, 16)
+    if numeric_start > bytes.len { return .None }
+    for i in cur..numeric_start { if bytes[i] != 0 { return .None } }
+    cur = numeric_start
+
+    let root_bytes = frames * 12
+    let rot_count = frames * joints
+    let rot_bytes = rot_count * 16
+    let contact_bytes = if (flags & BMOT_FLAG_CONTACTS) != 0 { frames * 16 } else { 0u64 }
+    let shape_bytes = frames * shapes * 4
+    let author_bytes = if (flags & BMOT_FLAG_AUTHOR) != 0 { frames } else { 0u64 }
+    if cur + root_bytes + rot_bytes + contact_bytes + shape_bytes + author_bytes != bytes.len { return .None }
+
+    let root_pos = Vec.with_capacity<f32>(frames * 3)
+    for i in 0..(frames * 3) {
+        let v = read_float(bytes, cur + i * 4)
+        if !std.f32.is_finite(v) { return .None }
+        root_pos.push(v)
+    }
+    cur += root_bytes
+
+    let joint_rot = Vec.with_capacity<f32>(rot_count * 4)
+    for idx in 0..rot_count {
+        let at = cur + idx * 16
+        let qx = read_float(bytes, at)
+        let qy = read_float(bytes, at + 4)
+        let qz = read_float(bytes, at + 8)
+        let qw = read_float(bytes, at + 12)
+        let nsq = qx*qx + qy*qy + qz*qz + qw*qw
+        if !std.f32.is_finite(nsq) || std.f32.abs(nsq - 1.0) > 0.025 { return .None }
+        joint_rot.push(qx); joint_rot.push(qy); joint_rot.push(qz); joint_rot.push(qw)
+    }
+    cur += rot_bytes
+
+    let foot_contacts: Vec<f32> = []
+    if contact_bytes > 0 {
+        foot_contacts = Vec.with_capacity<f32>(frames * 4)
+        for i in 0..(frames * 4) {
+            let w = read_float(bytes, cur + i * 4)
+            if !std.f32.is_finite(w) || w < -0.002 || w > 1.002 { return .None }
+            foot_contacts.push(std.num.clamp(w, 0.0f32, 1.0f32))
+        }
+        cur += contact_bytes
+    }
+
+    let blendshapes: Vec<f32> = []
+    if shape_bytes > 0 {
+        blendshapes = Vec.with_capacity<f32>(frames * shapes)
+        for i in 0..(frames * shapes) {
+            let w = read_float(bytes, cur + i * 4)
+            if !std.f32.is_finite(w) { return .None }
+            blendshapes.push(w)
+        }
+        cur += shape_bytes
+    }
+
+    let key_author: Vec<u8> = []
+    if author_bytes > 0 {
+        key_author = Vec.with_capacity<u8>(frames)
+        for i in 0..frames {
+            let a = bytes[cur + i]
+            if a > KEY_AUTHOR_AGENT { return .None }
+            key_author.push(a)
+        }
+        cur += author_bytes
+    }
+    if cur != bytes.len { return .None }
+
+    .Some(BmotClip {
+        fps,
+        rig_kind,
+        looping: (flags & BMOT_FLAG_LOOPING) != 0,
+        flags,
+        frame_count: frames,
+        joint_count: joints,
+        blendshape_count: shapes,
+        joint_names,
+        parent_indices: parents,
+        rest_offsets,
+        blendshape_names,
+        root_pos,
+        joint_rot,
+        foot_contacts,
+        blendshapes,
+        key_author,
+    })
+}
+
+pub fn encode_bmot_v1(c: BmotClip) -> Option<Vec<u8>> {
+    let frames = c.frame_count
+    let joints = c.joint_count
+    let shapes = c.blendshape_count
+    if frames == 0 || joints == 0 || c.fps <= 0.0 || !std.f32.is_finite(c.fps) { return .None }
+    if c.joint_names.len() != joints || c.parent_indices.len() != joints || c.rest_offsets.len() != joints * 3 { return .None }
+    if c.root_pos.len() != frames * 3 || c.joint_rot.len() != frames * joints * 4 || c.blendshape_names.len() != shapes { return .None }
+    if !bmot_valid_parent_graph(c.parent_indices) { return .None }
+    let flags = (if c.foot_contacts.len() == frames * 4 { BMOT_FLAG_CONTACTS } else { 0u32 }) |
+        (if c.key_author.len() == frames { BMOT_FLAG_AUTHOR } else { 0u32 }) |
+        (if c.looping { BMOT_FLAG_LOOPING } else { 0u32 })
+    if (flags & BMOT_FLAG_AUTHOR) != 0 {
+        for a in c.key_author { if a > KEY_AUTHOR_AGENT { return .None } }
+    }
+
+    let payload = std.bytes.Bytes.new()
+    for p in c.parent_indices {
+        let u: u16 = if p < 0 { (65536 + p).to_u16() } else { p.to_u16() }
+        payload.push_u16_le(u)
+    }
+    while payload.len() % 4 != 0 { payload.push_byte(0) }
+    for v in c.rest_offsets { payload.push_u32_le(std.f32.to_bits(v)) }
+    for s in c.joint_names {
+        if s.len == 0 || s.len > 65535 { return .None }
+        payload.push_u16_le(s.len.to_u16())
+        payload.push_str(s)
+    }
+    for s in c.blendshape_names {
+        if s.len == 0 || s.len > 65535 { return .None }
+        payload.push_u16_le(s.len.to_u16())
+        payload.push_str(s)
+    }
+    while (BMOT_HEADER_BYTES + payload.len()) % 16 != 0 { payload.push_byte(0) }
+    for v in c.root_pos { payload.push_u32_le(std.f32.to_bits(v)) }
+    for v in c.joint_rot { payload.push_u32_le(std.f32.to_bits(v)) }
+    if (flags & BMOT_FLAG_CONTACTS) != 0 {
+        for v in c.foot_contacts { payload.push_u32_le(std.f32.to_bits(v)) }
+    }
+    if shapes > 0 {
+        if c.blendshapes.len() != frames * shapes { return .None }
+        for v in c.blendshapes { payload.push_u32_le(std.f32.to_bits(v)) }
+    }
+    if (flags & BMOT_FLAG_AUTHOR) != 0 {
+        for a in c.key_author { payload.push_byte(a) }
+    }
+
+    let digest = std.hash.blake3(payload.view_of())
+    let out = std.bytes.Bytes.with_capacity(BMOT_HEADER_BYTES + payload.len())
+    out.push_str("BMOT")
+    out.push_u32_le(BMOT_VERSION)
+    out.push_u32_le(flags)
+    out.push_u32_le(std.f32.to_bits(c.fps))
+    out.push_u32_le(frames.to_u32())
+    out.push_u32_le(joints.to_u32())
+    out.push_u32_le(shapes.to_u32())
+    out.push_u32_le(c.rig_kind)
+    out.push_bytes([0u8; 64])
+    out.push_bytes(digest)
+    out.push_bytes(payload.view_of())
+    let vec = Vec.with_capacity<u8>(out.len())
+    vec.push_bytes(out.view_of())
+    .Some(vec)
+}
+
+fn quat_to_mat3(qx: f32, qy: f32, qz: f32, qw: f32) -> [f32; 9] {
+    let n = std.f32.sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
+    let inv = if n > 0.000001 { 1.0 / n } else { 1.0f32 }
+    let x = qx * inv; let y = qy * inv; let z = qz * inv; let w = qw * inv
+    let xx = x*x; let yy = y*y; let zz = z*z
+    let xy = x*y; let xz = x*z; let yz = y*z
+    let wx = w*x; let wy = w*y; let wz = w*z
+    // Column-major 3x3
+    [
+        1.0 - 2.0*(yy + zz), 2.0*(xy + wz),       2.0*(xz - wy),
+        2.0*(xy - wz),       1.0 - 2.0*(xx + zz), 2.0*(yz + wx),
+        2.0*(xz + wy),       2.0*(yz - wx),       1.0 - 2.0*(xx + yy),
+    ]
+}
+
+fn mat3_mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let out = [0.0f32; 9]
+    for col in 0..3u64 {
+        for row in 0..3u64 {
+            out[col*3 + row] = a[row]*b[col*3] + a[3 + row]*b[col*3 + 1] + a[6 + row]*b[col*3 + 2]
+        }
+    }
+    out
+}
+
+fn mat3_vec(m: [f32; 9], vx: f32, vy: f32, vz: f32) -> [f32; 3] {
+    [
+        m[0]*vx + m[3]*vy + m[6]*vz,
+        m[1]*vx + m[4]*vy + m[7]*vz,
+        m[2]*vx + m[5]*vy + m[8]*vz,
+    ]
+}
+
+fn mat4_mul_16(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    for col in 0..4u64 {
+        for row in 0..4u64 {
+            let sum = 0.0f32
+            for k in 0..4u64 { sum += a[k*4 + row] * b[col*4 + k] }
+            out[col*4 + row] = sum
+        }
+    }
+    out
+}
+
+// Precompute armature-space skinning matrices M_arm[f, j] (16 floats each, column-major Z-up)
+// mapping rest armature vertex p -> R_arm[j]*(p - rest_head[j]) + posed_head[j].
+pub fn evaluate_bmot_arm_palettes(c: BmotClip) -> Vec<f32> {
+    let joints = c.joint_count
+    let frames = c.frame_count
+    let topo = bmot_topo_order(c.parent_indices)
+    let rest_head = Vec.filled(joints * 3, 0.0f32)
+    for j in topo {
+        let off_x = c.rest_offsets[j*3]
+        let off_y = c.rest_offsets[j*3 + 1]
+        let off_z = c.rest_offsets[j*3 + 2]
+        let p = c.parent_indices[j]
+        if p < 0 {
+            rest_head[j*3] = off_x; rest_head[j*3 + 1] = off_y; rest_head[j*3 + 2] = off_z
+        } else {
+            let pi = p.to_u64()
+            rest_head[j*3] = rest_head[pi*3] + off_x
+            rest_head[j*3 + 1] = rest_head[pi*3 + 1] + off_y
+            rest_head[j*3 + 2] = rest_head[pi*3 + 2] + off_z
+        }
+    }
+
+    // Detect MHR body_world -> root hierarchy where root_pos is anchored at pelvis ("root") rather than body_world.
+    let pelvis_anchor = NONE
+    if joints >= 2 && c.parent_indices[0] < 0 && c.joint_names[0] == "body_world" {
+        for j in 1..joints {
+            if c.parent_indices[j] == 0 && (c.joint_names[j] == "root" || c.joint_names[j] == "pelvis" || c.joint_names[j] == "hips") {
+                let r0z = c.root_pos[2]
+                let d_bw = std.f32.abs(r0z - rest_head[2])
+                let d_pel = std.f32.abs(r0z - rest_head[j*3 + 2])
+                if rest_head[j*3 + 2] > 0.3 && d_pel < d_bw {
+                    pelvis_anchor = j
+                }
+                break
+            }
+        }
+    }
+
+    let out = Vec.filled(frames * joints * 16, 0.0f32)
+    let r_arm = Vec.filled(joints * 9, 0.0f32)
+    let p_arm = Vec.filled(joints * 3, 0.0f32)
+
+    for f in 0..frames {
+        let rx = c.root_pos[f*3]
+        let ry = c.root_pos[f*3 + 1]
+        let rz = c.root_pos[f*3 + 2]
+        for j in topo {
+            let q_at = (f * joints + j) * 4
+            let r_loc = quat_to_mat3(c.joint_rot[q_at], c.joint_rot[q_at + 1], c.joint_rot[q_at + 2], c.joint_rot[q_at + 3])
+            let p = c.parent_indices[j]
+            let r_cur = if p < 0 {
+                r_loc
+            } else {
+                let pi = p.to_u64() * 9
+                let rp = [r_arm[pi], r_arm[pi+1], r_arm[pi+2], r_arm[pi+3], r_arm[pi+4], r_arm[pi+5], r_arm[pi+6], r_arm[pi+7], r_arm[pi+8]]
+                mat3_mul(rp, r_loc)
+            }
+            for k in 0..9u64 { r_arm[j*9 + k] = r_cur[k] }
+
+            if p < 0 {
+                if pelvis_anchor != NONE {
+                    let off = mat3_vec(r_cur, c.rest_offsets[pelvis_anchor*3], c.rest_offsets[pelvis_anchor*3 + 1], c.rest_offsets[pelvis_anchor*3 + 2])
+                    p_arm[j*3] = rx - off[0]; p_arm[j*3 + 1] = ry - off[1]; p_arm[j*3 + 2] = rz - off[2]
+                } else {
+                    p_arm[j*3] = rx; p_arm[j*3 + 1] = ry; p_arm[j*3 + 2] = rz
+                }
+            } else if j == pelvis_anchor {
+                p_arm[j*3] = rx; p_arm[j*3 + 1] = ry; p_arm[j*3 + 2] = rz
+            } else {
+                let pi = p.to_u64()
+                let rp = [r_arm[pi*9], r_arm[pi*9+1], r_arm[pi*9+2], r_arm[pi*9+3], r_arm[pi*9+4], r_arm[pi*9+5], r_arm[pi*9+6], r_arm[pi*9+7], r_arm[pi*9+8]]
+                let off = mat3_vec(rp, c.rest_offsets[j*3], c.rest_offsets[j*3 + 1], c.rest_offsets[j*3 + 2])
+                p_arm[j*3] = p_arm[pi*3] + off[0]
+                p_arm[j*3 + 1] = p_arm[pi*3 + 1] + off[1]
+                p_arm[j*3 + 2] = p_arm[pi*3 + 2] + off[2]
+            }
+
+            let rot_rest = mat3_vec(r_cur, rest_head[j*3], rest_head[j*3 + 1], rest_head[j*3 + 2])
+            let tx = p_arm[j*3] - rot_rest[0]
+            let ty = p_arm[j*3 + 1] - rot_rest[1]
+            let tz = p_arm[j*3 + 2] - rot_rest[2]
+            let dst = (f * joints + j) * 16
+            out[dst + 0] = r_cur[0]; out[dst + 1] = r_cur[1]; out[dst + 2] = r_cur[2]; out[dst + 3] = 0.0
+            out[dst + 4] = r_cur[3]; out[dst + 5] = r_cur[4]; out[dst + 6] = r_cur[5]; out[dst + 7] = 0.0
+            out[dst + 8] = r_cur[6]; out[dst + 9] = r_cur[7]; out[dst + 10] = r_cur[8]; out[dst + 11] = 0.0
+            out[dst + 12] = tx;      out[dst + 13] = ty;      out[dst + 14] = tz;      out[dst + 15] = 1.0
+        }
+    }
+    out
+}
+
+pub struct BmotEntry {
+    pub hash: MeshKey = MeshKey {}
+    pub handle: engine.SlotHandle = engine.SlotHandle {}
+    pub clip: BmotClip = BmotClip {}
+    pub arm_palettes: Vec<f32> = []
+    pub mapped_sig: u64 = 0
+    pub mapped_bone_count: u64 = 0
+    pub mapped_palettes: Vec<f32> = []
+    pub bytes: u64 = 0
+    pub used: u64 = 0
+    pub gen: u32 = 1
+    pub alive: bool = false
+}
+
+pub struct BmotCache {
+    pub entries: Vec<BmotEntry> = []
+    pub by_hash: std.Map<MeshKey, engine.SlotHandle> = std.Map.new<MeshKey, engine.SlotHandle>()
+    pub free_slots: Vec<u32> = []
+    pub tick: u64 = 0
+    pub live_bytes: u64 = 0
+    pub budget: u64 = BMOT_DEFAULT_BUDGET
+    pub evictions: u64 = 0
+    pub hits: u64 = 0
+    pub decodes: u64 = 0
+}
+
+pub fn BmotCache.valid(c: BmotCache, h: engine.SlotHandle) -> bool {
+    let idx = h.index.to_u64()
+    idx < c.entries.len() && c.entries[idx].alive && c.entries[idx].gen == h.gen
+}
+
+pub fn BmotCache.lookup(mut c: BmotCache, hash: MeshKey) -> Option<engine.SlotHandle> {
+    if (try c.by_hash.get(hash)) is .Ok(h) && c.valid(h) {
+        c.tick += 1
+        c.entries[h.index.to_u64()].used = c.tick
+        c.hits += 1
+        return .Some(h)
+    }
+    .None
+}
+
+pub fn BmotCache.evict_handle(mut c: BmotCache, h: engine.SlotHandle) -> bool {
+    if !c.valid(h) { return false }
+    let idx = h.index.to_u64()
+    let hash = c.entries[idx].hash
+    let cost = c.entries[idx].bytes
+    let _ = c.by_hash.remove(hash)
+    if c.live_bytes >= cost { c.live_bytes -= cost } else { c.live_bytes = 0 }
+    let next_gen = if c.entries[idx].gen >= 4294967295u32 { 1u32 } else { c.entries[idx].gen + 1u32 }
+    c.entries[idx] = BmotEntry {
+        handle: engine.SlotHandle { index: h.index, gen: next_gen },
+        gen: next_gen,
+        alive: false,
+    }
+    c.free_slots.push(h.index)
+    c.evictions += 1
+    true
+}
+
+fn BmotCache.evict_cold(mut c: BmotCache, needed: u64, pinned: engine.SlotHandle) {
+    while c.live_bytes + needed > c.budget {
+        let victim = NONE
+        let oldest = NONE
+        for i in 0..c.entries.len() {
+            if !c.entries[i].alive { continue }
+            if c.valid(pinned) && i == pinned.index.to_u64() { continue }
+            if c.entries[i].used < oldest {
+                oldest = c.entries[i].used
+                victim = i
+            }
+        }
+        if victim == NONE { break }
+        let vh = c.entries[victim].handle
+        if !c.evict_handle(vh) { break }
+    }
+}
+
+pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u8], pinned: engine.SlotHandle) -> Option<engine.SlotHandle> {
+    if c.lookup(hash) is .Some(existing) { return .Some(existing) }
+    let .Some(clip) = decode_bmot_v1(raw_bytes) else { return .None }
+    let arm_palettes = evaluate_bmot_arm_palettes(clip)
+    let cost = raw_bytes.len + arm_palettes.len() * 4
+    c.evict_cold(cost, pinned)
+
+    let slot_u32 = if c.free_slots.len() > 0 { c.free_slots.pop() ?? c.entries.len().to_u32() } else { c.entries.len().to_u32() }
+    let slot = slot_u32.to_u64()
+    while c.entries.len() <= slot { c.entries.push(BmotEntry {}) }
+    let gen = if c.entries[slot].gen == 0 { 1u32 } else { c.entries[slot].gen }
+    let handle = engine.SlotHandle { index: slot_u32, gen }
+    c.tick += 1
+    c.entries[slot] = BmotEntry {
+        hash,
+        handle,
+        clip,
+        arm_palettes,
+        bytes: cost,
+        used: c.tick,
+        gen,
+        alive: true,
+    }
+    c.by_hash.insert(hash, handle)
+    c.live_bytes += cost
+    c.decodes += 1
+    .Some(handle)
+}
+
+fn rig_mapping_signature(bone_names: Vec<str>, rig_world: [f32; 16]) -> u64 {
+    let h = 14695981039346656037u64
+    for name in bone_names {
+        for i in 0..name.len { h = std.u64.wrapping_mul(h ^ name.byte(i).to_u64(), 1099511628211) }
+        h = std.u64.wrapping_mul(h ^ 255u64, 1099511628211)
+    }
+    for i in 0..16u64 {
+        h = std.u64.wrapping_mul(h ^ std.f32.to_bits(rig_world[i]).to_u64(), 1099511628211)
+    }
+    if h == 0 { 1 } else { h }
+}
+
+// Materialize the mapped world-space GPU palette [[f32;16]; bone_count + 1] * frame_count
+// once per (bmot_entry, rig bone order, rig_world) so frame playback is a pure slice copy!
+pub fn BmotCache.write_frame_palette(mut c: BmotCache, h: engine.SlotHandle, row: u64, bone_names: Vec<str>,
+    rig_world: [f32; 16], mut dst_palette: Vec<f32>) -> bool {
+    if !c.valid(h) { return false }
+    let idx = h.index.to_u64()
+    let frames = c.entries[idx].clip.frame_count
+    if row >= frames { return false }
+    let bone_count = bone_names.len()
+    let stride = (bone_count + 1) * 16
+    let sig = rig_mapping_signature(bone_names, rig_world)
+    if c.entries[idx].mapped_sig != sig || c.entries[idx].mapped_bone_count != bone_count ||
+        c.entries[idx].mapped_palettes.len() != frames * stride {
+        let joints = c.entries[idx].clip.joint_count
+        let jnames = c.entries[idx].clip.joint_names
+        let map_idx = Vec.filled(bone_count, NONE)
+        for b in 0..bone_count {
+            let found = NONE
+            for j in 0..joints {
+                if jnames[j] == bone_names[b] { found = j; break }
+            }
+            if found == NONE { found = handle_bone_index(jnames, bone_names[b]) }
+            map_idx[b] = found
+        }
+        let mapped = Vec.filled(frames * stride, 0.0f32)
+        for f in 0..frames {
+            let f_base = f * stride
+            for b in 0..bone_count {
+                let mj = map_idx[b]
+                let mat = if mj != NONE && mj < joints {
+                    let src = (f * joints + mj) * 16
+                    let m_arm = [0.0f32; 16]
+                    for k in 0..16u64 { m_arm[k] = c.entries[idx].arm_palettes[src + k] }
+                    mat4_mul_16(rig_world, m_arm)
+                } else {
+                    rig_world
+                }
+                for k in 0..16u64 { mapped[f_base + b * 16 + k] = mat[k] }
+            }
+            let tail = f_base + bone_count * 16
+            for k in 0..16u64 { mapped[tail + k] = rig_world[k] }
+        }
+        let old_mapped_bytes = c.entries[idx].mapped_palettes.len() * 4
+        let new_mapped_bytes = mapped.len() * 4
+        if c.live_bytes >= old_mapped_bytes { c.live_bytes -= old_mapped_bytes }
+        c.live_bytes += new_mapped_bytes
+        c.entries[idx].bytes = c.entries[idx].bytes - old_mapped_bytes + new_mapped_bytes
+        c.entries[idx].mapped_palettes = move mapped
+        c.entries[idx].mapped_sig = sig
+        c.entries[idx].mapped_bone_count = bone_count
+    }
+    if dst_palette.len() != stride {
+        dst_palette = Vec.filled(stride, 0.0f32)
+    }
+    let src_off = row * stride
+    for k in 0..stride {
+        dst_palette[k] = c.entries[idx].mapped_palettes[src_off + k]
+    }
+    c.tick += 1
+    c.entries[idx].used = c.tick
+    true
+}

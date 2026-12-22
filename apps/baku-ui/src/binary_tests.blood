@@ -429,3 +429,61 @@ test "studio scheduling: drag moves coalesce at 50 Hz, phases never merge and wr
     vp.ext.grab.active = false
     assert next_extension(mut vp.ext,200000000).cmd == "ext.panel"
 }
+test "canonical KeyProvenance 0=Animator and 1=Agent round-trip identically across .bmot v1 FLAG_AUTHOR, 0x8d AnimTimeline, and LaneInk diamonds" {
+    assert KEY_AUTHOR_ANIMATOR == 0u8 && KEY_AUTHOR_AGENT == 1u8
+
+    // 1. .bmot v1 FLAG_AUTHOR binary round-trip: frame 0 = Animator (0), frame 1 = Agent (1), frame 2 = Animator (0).
+    let clip = BmotClip {
+        fps: 24.0,
+        rig_kind: 0,
+        looping: true,
+        frame_count: 3,
+        joint_count: 2,
+        blendshape_count: 0,
+        joint_names: ["pelvis", "l_wrist"],
+        parent_indices: [-1, 0],
+        rest_offsets: [0.0f32, 0.0, 0.95, 0.24, -0.18, 0.33],
+        root_pos: [0.0f32, 0.0, 0.95, 0.0, 0.01, 0.95, 0.0, 0.02, 0.95],
+        joint_rot: [
+            0.0f32, 0.0, 0.0, 1.0,  0.0, 0.0, 0.0, 1.0,
+            0.0f32, 0.0, 0.0, 1.0,  0.0, 0.1, 0.0, 0.995,
+            0.0f32, 0.0, 0.0, 1.0,  0.0, 0.2, 0.0, 0.980,
+        ],
+        key_author: [KEY_AUTHOR_ANIMATOR, KEY_AUTHOR_AGENT, KEY_AUTHOR_ANIMATOR],
+    }
+    let .Some(encoded) = encode_bmot_v1(clip) else { assert false; return }
+    let raw = encoded.view_of()
+    // Trailing 3 bytes of .bmot v1 payload are the exact FLAG_AUTHOR bytes [0, 1, 0].
+    let n = raw.len
+    assert raw[n - 3] == 0u8 && raw[n - 2] == 1u8 && raw[n - 1] == 0u8
+    let .Some(decoded) = decode_bmot_v1(raw) else { assert false; return }
+    assert decoded.key_author.len() == 3
+    assert decoded.key_author[0] == KEY_AUTHOR_ANIMATOR && decoded.key_author[1] == KEY_AUTHOR_AGENT && decoded.key_author[2] == KEY_AUTHOR_ANIMATOR
+
+    // Corrupting an author byte to 2 (with valid payload hash) must fail-closed.
+    let bad = Vec.with_capacity<u8>(n)
+    bad.push_bytes(raw)
+    bad[n - 2] = 2u8
+    let bad_hash = std.hash.blake3(bad.view_of()[BMOT_HEADER_BYTES..n])
+    for i in 0..32u64 { bad[96 + i] = bad_hash[i] }
+    assert decode_bmot_v1(bad.view_of()).is_none()
+
+    // 2. 0x8d AnimTimeline wire reply + LaneInk diamond provenance (0 = Animator solid, 1 = Agent hollow).
+    let b = std.bytes.Bytes.new()
+    bk_str(mut b, "fight-stance")
+    b.push_u32_le(1)
+    bk_str(mut b, "Shinobi"); bk_str(mut b, "fight-stance"); b.push_u32_le(96); bk_f32(mut b, 24.0); b.push_byte(1)
+    b.push_u32_le(2)
+    b.push_u32_le(1);  b.push_byte(KEY_AUTHOR_ANIMATOR); b.push_byte(0); b.push_byte(0)
+    b.push_u32_le(24); b.push_byte(KEY_AUTHOR_AGENT);    b.push_byte(1); b.push_byte(1)
+    b.push_u32_le(0)
+    let r = reply_fixture(141, b.view_of())
+    assert r.inspect() == 1
+    let tr = r.timeline.tracks[0]
+    assert tr.keys[0].author == KEY_AUTHOR_ANIMATOR && tr.keys[1].author == KEY_AUTHOR_AGENT
+
+    let st = Studio { project: Project { dir: ".", title: "T", revision: 0, fps: 24.0, total: 1, clips: [Clip { shot: "S", end: 1, source: 1 }] } }
+    st.vp.time = SceneTime { start: 1, end: 96, fps: 24.0, shown: 1, frame: 1 }
+    let ink = lane_ink(st, tr, true, LaneView { left: 1, span: 95 }, 800.0, 22.0)
+    assert ink.keys == 2 && !ink.agent[0] && ink.agent[1]
+}

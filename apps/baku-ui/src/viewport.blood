@@ -529,12 +529,54 @@ fn capture_present(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.Window) ->
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }
-    let changed = watch_scene(mut s,mut link,mut gpu)
-    if poll_frame(mut s,mut link) { changed = true }
-    if poll_pack(mut s,mut link,mut gpu) { changed = true }
-    if poll_extensions(mut s,mut link) { changed = true }
-    if poll_preview(mut s,mut link,mut sh) { changed = true }
-    if poll_lint(mut s,mut link,gpu) { changed = true }
+    let changed = false
+    if !link.disabled && link.bku2.enabled && !link.bku2.fallback_bku1 {
+        let now = std.sys.Clock.now()
+        if now >= link.retry_at {
+            if link.bku2.primary_fd() < 0 { link.registration = s.live.registration(s.vp.session) }
+            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
+            let perf = move link.perf; link.perf = PerfRing {}
+            let bku2_changed = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+            let is_active = bku2.active
+            let fell_back = bku2.fallback_bku1
+            link.bku2 = move bku2
+            link.perf = move perf
+            if bku2_changed { changed = true }
+            if is_active {
+                if poll_frame(mut s, mut link) { changed = true }
+                if s.vp.requested && s.vp.cycles {
+                    s.vp.requested = false
+                    let cam = if s.vp.rig.gate { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
+                    let bku2_p = move link.bku2; link.bku2 = Bku2Client {}
+                    let perf_p = move link.perf; link.perf = PerfRing {}
+                    if args_cycles_preview(PREVIEW_WIDTH.to_u32(), PREVIEW_HEIGHT.to_u32(), 16, cam) is .Some(pargs) {
+                        let _ = bku2_p.send_action(TOPIC_CYCLES_LIVE, ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf_p, std.sys.Clock.now())
+                    }
+                    link.bku2 = move bku2_p
+                    link.perf = move perf_p
+                }
+                if s.vp.refresh {
+                    s.vp.refresh = false
+                    let bku2_l = move link.bku2; link.bku2 = Bku2Client {}
+                    let perf_l = move link.perf; link.perf = PerfRing {}
+                    let _ = bku2_l.send_action(TOPIC_SCENE, ACT_SCENE_LINT, 10, args_scene_lint(true, 20, false), "", "", "", "", mut perf_l, std.sys.Clock.now())
+                    link.bku2 = move bku2_l
+                    link.perf = move perf_l
+                }
+            } else if !fell_back {
+                disconnect(mut s, mut link, now)
+                changed = true
+            }
+        }
+    }
+    if !link.bku2.active && (link.disabled || !link.bku2.enabled || link.bku2.fallback_bku1) {
+        if watch_scene(mut s,mut link,mut gpu) { changed = true }
+        if poll_frame(mut s,mut link) { changed = true }
+        if poll_pack(mut s,mut link,mut gpu) { changed = true }
+        if poll_extensions(mut s,mut link) { changed = true }
+        if poll_preview(mut s,mut link,mut sh) { changed = true }
+        if poll_lint(mut s,mut link,gpu) { changed = true }
+    }
     let moving = s.vp.time.playing || s.vp.time.dragging
     let fast = moving || s.vp.time.pending || s.vp.time.waiting
     if fast != s.vp.rig.fast {

@@ -6,15 +6,22 @@ pub struct NoFrame { raw: u64 = 0 }
 pub fn NoFrame.release(move frame: NoFrame) {}
 pub fn Monitor.take_frame(m: Monitor) -> Option<NoFrame> { .None }
 
-pub struct PortableMesh {
-    tris: Vec<f32> = []
+pub struct BankMesh {
+    pub positions: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub edges: Vec<u8> = []
+    pub gen: u32 = 1
+    pub alive: bool = false
+    pub bytes: u64 = 0
 }
 
 pub struct Monitor {
     wait_ns: u64 = 0
     shared: bool = false
     pixels: Vec<u8> = []
-    bank: Vec<PortableMesh> = []
+    bank: Vec<BankMesh> = []
+    pub free_slots: Vec<u32> = []
+    pub live_bytes: u64 = 0
 }
 
 fn portable_f32(b: [u8], i: u64) -> f32 {
@@ -27,40 +34,87 @@ fn portable_u32(b: [u8], i: u64) -> u64 {
 
 pub fn Monitor.reset(mut m: Monitor) {
     m.bank.clear()
+    m.free_slots.clear()
+    m.live_bytes = 0
 }
 
-pub fn Monitor.store(mut m: Monitor, bytes: [u8]) -> bool {
-    if bytes.len < 8 { return false }
-    let v = portable_u32(bytes, 0)
-    let t = portable_u32(bytes, 4)
-    if t == 0 || bytes.len != 8 + 24 * v + 13 * t { return false }
-    let tris = Vec.with_capacity<f32>(t * 9)
-    let indices = 8 + 24 * v
-    for face in 0..t {
-        for k in 0..3u64 {
-            let idx = portable_u32(bytes, indices + (face * 3 + k) * 4)
-            if idx >= v { return false }
-            let off = 8 + idx * 12
-            tris.push(portable_f32(bytes, off))
-            tris.push(portable_f32(bytes, off + 4))
-            tris.push(portable_f32(bytes, off + 8))
-        }
-    }
-    m.bank.push(PortableMesh { tris })
+pub fn Monitor.slot_valid(m: Monitor, h: SlotHandle) -> bool {
+    let idx = h.index.to_u64()
+    idx < m.bank.len() && m.bank[idx].alive && m.bank[idx].gen == h.gen
+}
+
+pub fn Monitor.evict_slot(mut m: Monitor, h: SlotHandle) -> bool {
+    let idx = h.index.to_u64()
+    if idx >= m.bank.len() || !m.bank[idx].alive || m.bank[idx].gen != h.gen { return false }
+    if m.live_bytes >= m.bank[idx].bytes { m.live_bytes -= m.bank[idx].bytes } else { m.live_bytes = 0 }
+    let next_gen = if m.bank[idx].gen >= 4294967295u32 { 1u32 } else { m.bank[idx].gen + 1u32 }
+    m.bank[idx].positions.clear()
+    m.bank[idx].indices.clear()
+    m.bank[idx].edges.clear()
+    m.bank[idx].bytes = 0
+    m.bank[idx].alive = false
+    m.bank[idx].gen = next_gen
+    m.free_slots.push(h.index)
     true
 }
 
+pub fn Monitor.store_bsg_mesh(mut m: Monitor, v: u64, t: u64, pos_bytes: [u8], norm_bytes: [u8], idx_bytes: [u8], edge_bytes: [u8]) -> Option<SlotHandle> {
+    if v == 0 || t == 0 || pos_bytes.len != 12 * v || norm_bytes.len != 12 * v || idx_bytes.len != 12 * t || edge_bytes.len != t {
+        return .None
+    }
+    let positions = Vec.with_capacity<f32>(v * 3)
+    for i in 0..v {
+        let off = i * 12
+        let px = portable_f32(pos_bytes, off)
+        let py = portable_f32(pos_bytes, off + 4)
+        let pz = portable_f32(pos_bytes, off + 8)
+        if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) { return .None }
+        positions.push(px); positions.push(py); positions.push(pz)
+    }
+    let indices = Vec.with_capacity<u32>(t * 3)
+    for j in 0..t * 3 {
+        let idx = std.bytes.load_u32_le(idx_bytes, j * 4)
+        if idx.to_u64() >= v { return .None }
+        indices.push(idx)
+    }
+    let edges = Vec.with_capacity<u8>(t)
+    edges.push_bytes(edge_bytes)
+    let slot_u32 = if m.free_slots.len() > 0 { m.free_slots.pop() ?? m.bank.len().to_u32() } else { m.bank.len().to_u32() }
+    let slot = slot_u32.to_u64()
+    while m.bank.len() <= slot { m.bank.push(BankMesh {}) }
+    let gen = if m.bank[slot].gen == 0 { 1u32 } else { m.bank[slot].gen }
+    let cost = v * 36 + t * 25
+    m.bank[slot] = BankMesh { positions: move positions, indices: move indices, edges: move edges, gen, alive: true, bytes: cost }
+    m.live_bytes += cost
+    .Some(SlotHandle { index: slot_u32, gen })
+}
+
+pub fn Monitor.store_slot(mut m: Monitor, bytes: [u8]) -> Option<SlotHandle> {
+    if bytes.len < 8 { return .None }
+    let v = portable_u32(bytes, 0)
+    let t = portable_u32(bytes, 4)
+    if v == 0 || t == 0 || bytes.len != 8 + 24 * v + 13 * t { return .None }
+    m.store_bsg_mesh(v, t, bytes[8..8+12*v], bytes[8+12*v..8+24*v], bytes[8+24*v..8+24*v+12*t], bytes[8+24*v+12*t..8+24*v+13*t])
+}
+
+pub fn Monitor.store(mut m: Monitor, bytes: [u8]) -> bool {
+    m.store_slot(bytes).is_some()
+}
+
 pub fn Monitor.slot_triangles(m: Monitor, slot: u64) -> u64 {
-    if slot >= m.bank.len() { 0 } else { m.bank[slot].tris.len() / 9 }
+    if slot >= m.bank.len() || !m.bank[slot].alive { 0 } else { m.bank[slot].indices.len() / 3 }
 }
 
 pub fn Monitor.slot_tri_verts(m: Monitor, slot: u64, face: u64) -> [f32; 9] {
-    if slot >= m.bank.len() || face * 9 + 9 > m.bank[slot].tris.len() {
+    if slot >= m.bank.len() || !m.bank[slot].alive || face * 3 + 3 > m.bank[slot].indices.len() {
         return [0.0f32; 9]
     }
-    let t = m.bank[slot].tris
-    let b = face * 9
-    [t[b], t[b + 1], t[b + 2], t[b + 3], t[b + 4], t[b + 5], t[b + 6], t[b + 7], t[b + 8]]
+    let mesh = m.bank[slot]
+    let i0 = mesh.indices[face * 3].to_u64() * 3
+    let i1 = mesh.indices[face * 3 + 1].to_u64() * 3
+    let i2 = mesh.indices[face * 3 + 2].to_u64() * 3
+    let p = mesh.positions
+    [p[i0], p[i0 + 1], p[i0 + 2], p[i1], p[i1 + 1], p[i1 + 2], p[i2], p[i2 + 1], p[i2 + 2]]
 }
 
 pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f32>) {}
@@ -76,10 +130,10 @@ pub fn Rig.pose(c: Rig, p: Packet) -> Vec<f32> {
     let ez = c.z + std.f32.cos(c.yaw) * cp * c.distance
     [ex, ey, ez, c.x, c.y, c.z, 0.0, 1.0, 0.0, c.fov, c.near(), c.far()]
 }
-// Without a native scene there is no view to project through.
 pub fn project_world(p: Packet, c: Rig, w: f32, h: f32, bx: f32, by: f32, bz: f32) -> Vec<f32> { [] }
 pub fn Rig.frame(mut c: Rig, p: Packet, name: str) { c.fit(p.bounds, c.aspect(p)) }
 
 pub fn Monitor.clear_skin(mut m: Monitor) {}
 pub fn Monitor.store_skin(mut m: Monitor, source: SkinSource, data: [u8]) -> bool { false }
+pub fn Monitor.store_bsg_skin(mut m: Monitor, slot: u64, vertices: u64, bone_count: u64, to_rig: [f32;16], skin_bytes: [u8], mesh_pos: [u8], mesh_norm: [u8]) -> u64 { 0 }
 pub fn Monitor.drain(m: Monitor) -> bool { false }
