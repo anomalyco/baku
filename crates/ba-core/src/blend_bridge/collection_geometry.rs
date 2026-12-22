@@ -3,16 +3,14 @@
 //! object shares its evaluated mesh; linked or off-scene members get one
 //! prototype mesh in the defining document's address space.
 use crate::blend_bridge::{
-    animation, eval, geometry, key, legacy, matrix, shapes, surface, visibility, world_transform,
+    animation, eval, geometry, key, matrix, shapes, surface, visibility, world_transform,
 };
 use anyhow::Result;
 use ba_blend::{
     Blend, Value,
     material::{Material, NodeTree},
     mesh::Mesh,
-    scene::{
-        Instance, InstanceLimits, InstanceMode, LinkedFiles, MaterialSlot, Object, Visibility,
-    },
+    scene::{Instance, InstanceLimits, InstanceMode, LinkedFiles, MaterialSlot, Object},
 };
 use ba_scene_graph::{Attribute, Entity, Id, MaterialGraph, Scene, shader};
 use glam::Mat4;
@@ -351,7 +349,6 @@ fn prototype(
             return Ok(None);
         };
         let mut mesh = mesh_doc.mesh(mesh_old)?;
-        legacy::restore(mesh_doc, &mut mesh)?;
         let frame = scene.frame as f32 + scene.subframe;
         if raw_mesh.ptr("key") != 0
             && let Ok(positions) = shapes::positions(mesh_doc, &mesh, frame)
@@ -500,42 +497,6 @@ fn instanced(doc: &Blend<'_>, object: &Object) -> bool {
             .is_none_or(|v| v.int("transflag") & (OB_DUPLIVERTS | OB_DUPLIFACES) != 0)
 }
 
-/// Object flags as `blo_do_versions_300` leaves them for a file older than
-/// 3.0.17: the three restriction bits, then ray visibility, holdout and
-/// shadow catcher from the Cycles ID properties. `None` when a stored value
-/// is not the integer 0 or 1, which the name-bound ray settings read alike.
-fn versioned(file: &Blend<'_>, o: &Object) -> Option<Visibility> {
-    fn named<'a>(group: Option<Value<'a>>, name: &str) -> Option<Value<'a>> {
-        group?.list("data.group").find(|p| p.string("name") == name)
-    }
-    let root = file.get(o.old).and_then(|v| v.follow("id.properties"));
-    let group = |name| named(root, name).filter(|p| p.int("type") == 6);
-    let flag = |group, name, default| match named(group, name) {
-        Some(p) => match (p.int("type"), p.int("data.val")) {
-            (1, 0) => Some(false),
-            (1, 1) => Some(true),
-            (1 | 2 | 8 | 10, _) => None,
-            _ => Some(default),
-        },
-        None => Some(default),
-    };
-    let (rays, cycles) = (group("cycles_visibility"), group("cycles"));
-    Some(Visibility {
-        hide_viewport: o.hide_viewport,
-        hide_select: o.hide_select,
-        hide_render: o.hide_render,
-        hide_camera: o.object_type == 10 || !flag(rays, "camera", true)?,
-        hide_diffuse: !flag(rays, "diffuse", true)?,
-        hide_glossy: !flag(rays, "glossy", true)?,
-        hide_transmission: !flag(rays, "transmission", true)?,
-        hide_volume_scatter: !flag(rays, "scatter", true)?,
-        hide_shadow: !flag(rays, "shadow", true)?,
-        holdout: flag(cycles, "is_holdout", false)?,
-        shadow_catcher: o.object_type == 10 || flag(cycles, "is_shadow_catcher", false)?,
-        ..Visibility::default()
-    })
-}
-
 /// Whether a shader tree of `material` reads a value Blender gives every
 /// copy anew: Object Info's Random (`make_dupli`) or the Generated
 /// coordinate taken from the instancer (`BlenderSync::sync_object`). The
@@ -617,23 +578,6 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
     }) {
         return Ok(());
     }
-    let version = (
-        file.header().version,
-        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    );
-    let mut unread = HashSet::new();
-    if version < (300, 17) {
-        for o in &mut objects {
-            if let Some(flags) = versioned(file, o) {
-                o.visibility = flags;
-                o.hide_camera = flags.hide_camera;
-                o.holdout = flags.holdout;
-                o.shadow_catcher = flags.shadow_catcher;
-            } else {
-                unread.insert(o.old);
-            }
-        }
-    }
     animation::sample(file, &mut objects, scene.frame as f32 + scene.subframe);
     let id = |old: u64| key(namespace, b"OB", old);
     let mut roots = HashMap::new();
@@ -669,11 +613,7 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
     ) else {
         return Ok(());
     };
-    let authored: HashMap<_, _> = objects
-        .iter()
-        .filter(|o| !unread.contains(&o.old))
-        .map(|o| (o.old, o.clone()))
-        .collect();
+    let authored: HashMap<_, _> = objects.iter().map(|o| (o.old, o.clone())).collect();
     let color_label = scene.resources.string("color")?;
     let dupli_label = scene.resources.string("dupli")?;
     let mut prototypes = Prototypes::default();
@@ -697,25 +637,9 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
                 let doc = linked.blend(instance.file)?;
                 let mut raw = doc.object(instance.object.old);
                 if let Some(object) = raw.as_mut() {
-                    let doc_version = (
-                        doc.header().version,
-                        doc.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-                    );
-                    if doc_version < (300, 17) {
-                        if let Some(flags) = versioned(doc, object) {
-                            object.visibility = flags;
-                            object.hide_camera = flags.hide_camera;
-                            object.holdout = flags.holdout;
-                            object.shadow_catcher = flags.shadow_catcher;
-                        } else {
-                            raw = None;
-                        }
-                    }
-                    if let Some(object) = raw.as_mut() {
-                        object.visibility.hide_render = object.hide_render;
-                        object.visibility.hide_camera = object.hide_camera;
-                        object.visibility.holdout = object.holdout;
-                    }
+                    object.visibility.hide_render = object.hide_render;
+                    object.visibility.hide_camera = object.hide_camera;
+                    object.visibility.holdout = object.holdout;
                 }
                 raw
             });
@@ -733,13 +657,7 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
         if instanced(member_doc, &member) || instanced(file, empty) {
             continue;
         }
-        let mut instancer = member.transflag & OB_DUPLI;
-        if version < (300, 39)
-            && member.object_type != 0
-            && member_doc.get(member.instance_collection).is_some()
-        {
-            instancer &= !OB_DUPLICOLLECTION;
-        }
+        let instancer = member.transflag & OB_DUPLI;
         if member.duplicator_visibility_flag & OB_DUPLI_FLAG_RENDER == 0
             && (instancer != 0
                 || member_doc
@@ -957,23 +875,6 @@ pub(in crate::blend_bridge) fn instances(
     }) {
         return;
     }
-    let version = (
-        file.header().version,
-        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    );
-    let mut unread = HashSet::new();
-    if version < (300, 17) {
-        for o in &mut objects {
-            if let Some(flags) = versioned(file, o) {
-                o.visibility = flags;
-                o.hide_camera = flags.hide_camera;
-                o.holdout = flags.holdout;
-                o.shadow_catcher = flags.shadow_catcher;
-            } else {
-                unread.insert(o.old);
-            }
-        }
-    }
     animation::sample(file, &mut objects, scene.frame as f32 + scene.subframe);
     // Cycles reads Indirect Only and Holdout from the base of the Empty
     // that starts an expansion, never from a member's or nested Empty's.
@@ -1007,11 +908,7 @@ pub(in crate::blend_bridge) fn instances(
     ) else {
         return;
     };
-    let authored: HashMap<_, _> = objects
-        .iter()
-        .filter(|o| !unread.contains(&o.old))
-        .map(|o| (o.old, o))
-        .collect();
+    let authored: HashMap<_, _> = objects.iter().map(|o| (o.old, o)).collect();
     // A library material is bound by object name once it is lowered, so a
     // slot without a local material may hold any graph of the scene.
     let foreign = file.libraries().next().is_some()
@@ -1077,15 +974,7 @@ pub(in crate::blend_bridge) fn instances(
         if instanced(member) || instanced(empty) {
             continue;
         }
-        // Before 3.0.39 `do_versions_after_linking_280` takes the collection
-        // and its flag from anything but an Empty.
-        let mut instancer = member.transflag & OB_DUPLI;
-        if version < (300, 39)
-            && member.object_type != 0
-            && file.get(member.instance_collection).is_some()
-        {
-            instancer &= !OB_DUPLICOLLECTION;
-        }
+        let instancer = member.transflag & OB_DUPLI;
         // `BKE_object_visibility`: an emitter or instancer whose Show
         // Instancer is off for renders is not drawn itself.
         if member.duplicator_visibility_flag & OB_DUPLI_FLAG_RENDER == 0

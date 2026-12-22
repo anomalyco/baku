@@ -1,6 +1,6 @@
 //! Native library tests run inside the cage evaluator. The small 5.3 fixture
 //! contains one triangular scatter emitter (unit area), a procedural grid and a level-one
-//! Multires cube. cube293 contains the legacy cube ME, light, DATA and SDNA blocks.
+//! Multires cube.
 #![allow(unexpected_cfgs)]
 #[cfg(not(feature = "standalone-mbt"))]
 #[test]
@@ -31,7 +31,6 @@ mod cases {
     use glam::Mat4;
     const TRIALS: usize = 1024;
     const DATA: &[u8] = include_bytes!("../../crates/ba-blend/tests/geometry.blend");
-    const OLD: &[u8] = include_bytes!("../../crates/ba-blend/tests/cube293.blend");
 
     fn snapshot(mesh: RenderMesh) -> Result<Scene> {
         let mut scene = Scene::default();
@@ -276,29 +275,7 @@ mod cases {
     }
 
     #[test]
-    fn pc43_grid_and_legacy_sdna() -> Result<()> {
-        let mut old = Blend::parse(OLD)?;
-        let id = old.ids("ME").next().context("old cube")?.old();
-        let key = old
-            .lights()
-            .find(|l| l.name == "Key_Area")
-            .context("legacy area")?;
-        let at = old.get(key.old).unwrap().field("energy").unwrap().offset();
-        let point = old
-            .lights()
-            .find(|l| l.name == "Accent_Point")
-            .context("legacy point")?;
-        assert_eq!(point.radius, 0.35);
-        assert!(point.use_soft_falloff);
-        assert_ne!(point.mode & (1 << 21), 0);
-        let block = old
-            .blocks()
-            .iter()
-            .find(|b| b.sdna == old.dna().find("MVert").unwrap())
-            .context("MVert")?;
-        let stride = old.dna().structure(block.sdna).unwrap().size;
-        let off = old.dna().field(block.sdna, "co").unwrap().offset;
-        let data = block.old;
+    fn pc43_multires_grid_displacement() -> Result<()> {
         let mut file = Blend::parse(DATA)?;
         let obj = file.objects().find(|o| o.name == "Sculpt").unwrap();
         let source = file.mesh(obj.data)?;
@@ -315,15 +292,6 @@ mod cases {
         assert_eq!(grids.len(), 24);
         for i in 0..TRIALS {
             let scale = 0.25 + i as f32 / 256.;
-            let v = i % 8;
-            old.patch_in(id, data, off + stride * v, &[scale])?;
-            old.patch_f32(key.old, at, &[scale])?;
-            let lamp = old.lights().find(|l| l.old == key.old).unwrap();
-            assert!((lamp.energy - scale * std::f32::consts::FRAC_PI_4).abs() < 1e-6);
-            let mesh = old.mesh(id)?;
-            assert_eq!(mesh.positions[v][0], scale);
-            assert_eq!(mesh.corner_verts.len(), 24);
-            assert_eq!(mesh.uvs.len(), 24);
             let mut scaled = source.clone();
             for p in &mut scaled.positions {
                 *p = p.map(|x| x * scale);

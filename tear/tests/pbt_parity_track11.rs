@@ -3314,24 +3314,13 @@ mod cases {
         }
 
         fn random_version(rng: &mut Rng) -> (u16, i64) {
-            let versions = [
-                200u16, 270, 271, 276, 278, 279, 280, 293, 300, 305, 306, 402, 403, 500, 503,
-            ];
+            let versions = [500u16, 501, 502, 503];
             let v = versions[(rng.next() as usize) % versions.len()];
-            let sub = match rng.next() % 6 {
-                0 => 0,
-                1 => 2,
-                2 => 8,
-                3 => 16,
-                4 => 39,
-                _ => (rng.next() % 60) as i64,
-            };
+            let sub = (rng.next() % 60) as i64;
             (v, sub)
         }
 
         fn model_integrator(
-            version: (u16, i64),
-            simplify: bool,
             scene: &HashMap<&'static str, f32>,
             world: &HashMap<&'static str, f32>,
             world_ao: Option<(Option<f32>, Option<f32>)>,
@@ -3345,64 +3334,29 @@ mod cases {
             };
             let bounce =
                 |key: &str, default: f32| bounded(scene, key, 1024.).unwrap_or(default) as u32;
-            let mut clamp_direct = get(scene, "sample_clamp_direct");
-            let mut clamp_indirect = get(scene, "sample_clamp_indirect");
-            if version <= (270, 0)
-                && clamp_direct.is_none()
-                && clamp_indirect.is_none()
-                && let Some(v) = get(scene, "sample_clamp").filter(|v| *v != 0.)
-            {
-                clamp_direct = Some(v);
-                clamp_indirect = Some(v);
-            }
             let clamp = |v: Option<f32>, default: f32| {
                 v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default)
             };
-            let direct = clamp(clamp_direct, 0.);
-            let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
-            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(if version <= (279, 0) {
-                0.
-            } else {
-                1.
-            });
-            let volume = bounce("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
+            let direct = clamp(get(scene, "sample_clamp_direct"), 0.);
+            let indirect = clamp(get(scene, "sample_clamp_indirect"), 10.);
+            let blur = bounded(scene, "blur_glossy", 100.).unwrap_or(1.);
+            let volume = bounce("volume_bounces", 0.);
             let sampling = match get(world, "sampling_method") {
                 Some(v) if (0.0..=2.0).contains(&v) => v,
-                _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
-                    if get(world, "sample_as_light") != Some(0.) {
-                        2.
-                    } else {
-                        0.
-                    }
-                }
                 _ => 1.,
             };
             let map_resolution = if sampling == 2. {
                 bounded(world, "sample_map_resolution", 8192.)
                     .filter(|v| *v >= 4.)
-                    .unwrap_or(if version <= (276, 9) { 256. } else { 1024. })
-                    as u32
+                    .unwrap_or(1024.) as u32
             } else {
                 0
             };
-            let light_tree = bounded(scene, "use_light_tree", 1.)
-                .unwrap_or(if version <= (305, 3) { 0. } else { 1. })
-                as u32;
-            let mut fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
-            let ao_bounces_raw = bounded(scene, "ao_bounces", 1024.).map_or(0, |v| v as u32);
-            let ao_render_raw = bounded(scene, "ao_bounces_render", 1024.).map_or(0, |v| v as u32);
-            let ao_bounces = if version <= (293, 16) {
-                if simplify && (ao_bounces_raw != 0 || ao_render_raw != 0) {
-                    fast_gi = true;
-                    ao_render_raw
-                } else {
-                    1
-                }
-            } else {
-                bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32)
-            };
+            let light_tree = bounded(scene, "use_light_tree", 1.).unwrap_or(1.) as u32;
+            let fast_gi = get(scene, "use_fast_gi").is_some_and(|v| v != 0.);
+            let ao_bounces = bounded(scene, "ao_bounces_render", 1024.).map_or(1, |v| v as u32);
             let fast_gi_method = bounded(scene, "fast_gi_method", 1.).unwrap_or(0.) as u32;
-            let (mut ao_energy, mut ao_distance) = match world_ao {
+            let (ao_energy, ao_distance) = match world_ao {
                 Some((energy, distance)) => (
                     energy
                         .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
@@ -3413,14 +3367,6 @@ mod cases {
                 ),
                 None => (0., 10.),
             };
-            if world_ao.is_some() && version.0 <= 232 {
-                if ao_distance == 0. {
-                    ao_distance = 10.;
-                }
-                if ao_energy == 0. {
-                    ao_energy = 1.;
-                }
-            }
             vec![
                 bounce("max_bounces", 12.) as f32,
                 bounce("diffuse_bounces", 4.) as f32,
@@ -3472,7 +3418,7 @@ mod cases {
             let mut rng = Rng::new(0x57_1001);
             for trial in 0..TRIALS {
                 let version = random_version(&mut rng);
-                let simplify = rng.next().is_multiple_of(2);
+                let _ = rng.next();
                 let mut scene = HashMap::new();
                 for key in scene_keys {
                     if rng.next() % 10 < 7 {
@@ -3515,8 +3461,6 @@ mod cases {
                 };
                 let alphamode = (rng.next() % 4) as i64 - 1;
                 let profile = world_settings::integrator_profile(
-                    version,
-                    simplify,
                     &|name| scene.get(name).copied(),
                     &|name| world.get(name).copied(),
                     world_ao,
@@ -3543,8 +3487,7 @@ mod cases {
                     profile.ao_energy,
                     profile.ao_distance,
                 ];
-                let expected =
-                    model_integrator(version, simplify, &scene, &world, world_ao, alphamode);
+                let expected = model_integrator(&scene, &world, world_ao, alphamode);
                 assert_eq!(got, expected, "integrator seed {trial} version {version:?}");
             }
             Ok(())
@@ -3647,35 +3590,19 @@ mod cases {
                     .skip(1)
                     .map(|token| token.parse::<f32>().context("profile number"))
                     .collect::<Result<_>>()?;
-                let expected = model_integrator(
-                    (version.0, i64::from(sub)),
-                    false,
-                    &scene_props,
-                    &empty_world,
-                    None,
-                    0,
-                );
+                let expected = model_integrator(&scene_props, &empty_world, None, 0);
                 assert_eq!(got, expected, "entry seed {trial} version {version:?}");
             }
             Ok(())
         }
 
         fn model_light_cycles(
-            version: (u16, i64),
-            legacy_shadow: bool,
             mode: i64,
             cycles: &HashMap<&'static str, f32>,
         ) -> (bool, bool, bool, bool, u32) {
             let get = |key: &str| cycles.get(key).copied().filter(|v| v.is_finite());
-            let cast_shadow = if legacy_shadow {
-                get("cast_shadow") != Some(0.)
-            } else {
-                mode & 1 != 0
-            };
-            let mis = match get("use_multiple_importance_sampling") {
-                Some(v) => v != 0.,
-                None => version > (276, 5),
-            };
+            let cast_shadow = mode & 1 != 0;
+            let mis = get("use_multiple_importance_sampling") != Some(0.);
             let portal = get("is_portal") == Some(1.);
             let caustics = get("is_caustics_light") == Some(1.);
             let max_bounces = get("max_bounces")
@@ -3687,7 +3614,6 @@ mod cases {
         #[test]
         fn p_pc_57_light_cycles_sync() -> Result<()> {
             let light_keys = [
-                "cast_shadow",
                 "use_multiple_importance_sampling",
                 "is_portal",
                 "is_caustics_light",
@@ -3696,13 +3622,11 @@ mod cases {
             let caustic_keys = [
                 "caustics_reflective",
                 "caustics_refractive",
-                "no_caustics",
                 "volume_biased",
             ];
             let mut rng = Rng::new(0x57_2001);
             for trial in 0..TRIALS {
                 let version = random_version(&mut rng);
-                let legacy_shadow = version < (402, 39);
                 let mode = (rng.next() as i64) & 0x7ff;
                 let mut props = HashMap::new();
                 for key in light_keys {
@@ -3715,10 +3639,8 @@ mod cases {
                         props.insert(key, random_value(&mut rng, kind));
                     }
                 }
-                let got = light_settings::light_cycles(version, legacy_shadow, mode, &|name| {
-                    props.get(name).copied()
-                });
-                let expected = model_light_cycles(version, legacy_shadow, mode, &props);
+                let got = light_settings::light_cycles(mode, &|name| props.get(name).copied());
+                let expected = model_light_cycles(mode, &props);
                 assert_eq!(
                     (
                         got.cast_shadow,
@@ -3737,24 +3659,15 @@ mod cases {
                         cprops.insert(key, random_value(&mut rng, kind));
                     }
                 }
-                let (r, f, b) =
-                    light_settings::caustic_settings(version, &|name| cprops.get(name).copied());
-                let mut refl = cprops
+                let (r, f, b) = light_settings::caustic_settings(&|name| cprops.get(name).copied());
+                let refl = cprops
                     .get("caustics_reflective")
                     .copied()
                     .filter(|v| v.is_finite());
-                let mut refr = cprops
+                let refr = cprops
                     .get("caustics_refractive")
                     .copied()
                     .filter(|v| v.is_finite());
-                if version <= (272, 0)
-                    && refl.is_none()
-                    && refr.is_none()
-                    && cprops.get("no_caustics").copied().is_some_and(|v| v != 0.)
-                {
-                    refl = Some(0.);
-                    refr = Some(0.);
-                }
                 let expected_caustic = (
                     refl != Some(0.),
                     refr != Some(0.),
@@ -3855,18 +3768,9 @@ mod cases {
                     .find(|b| b.starts_with(b"BALIT001"))
                     .and_then(|data| parse_balit(data, "Light"));
                 let version = (version.0, i64::from(sub));
-                let legacy_shadow = version < (402, 39);
                 let (cast_shadow, mis, portal, caustics, max_bounces) =
-                    model_light_cycles(version, legacy_shadow, i64::from(mode), &HashMap::new());
-                let legacy_visibility = version < (300, 17);
-                let mut flags = if legacy_visibility {
-                    let mut f = 0u32;
-                    // The lamp is invisible to camera rays in old files.
-                    f |= 1 << 4 | 2;
-                    f
-                } else {
-                    (visibility >> 9) & 3
-                };
+                    model_light_cycles(i64::from(mode), &HashMap::new());
+                let mut flags = (visibility >> 9) & 3;
                 if !cast_shadow {
                     flags |= 4;
                 }
@@ -7187,7 +7091,6 @@ mod cases {
     // size limits and with the legacy node versioning applied on read.
     mod p_pc_64_material_graphs {
         use super::super::super::*;
-        use crate::blend_bridge::groups::legacy_nodes::upgrade_tree;
         use crate::blend_bridge::surface;
         use anyhow::bail;
         use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
@@ -7945,49 +7848,21 @@ mod cases {
                         );
                     }
                     3 => {
-                        let sheen = next().is_multiple_of(2);
                         let variant = (next() % 2) as i16;
                         let rough = real(&mut next);
-                        let sigma = real(&mut next);
-                        if sheen {
-                            let mut n = node(
-                                4,
-                                "ShaderNodeBsdfSheen",
-                                variant,
-                                vec![
-                                    socket(
-                                        41,
-                                        "Color",
-                                        true,
-                                        SocketValue::Color([0.7, 0.6, 0.5, 1.]),
-                                    ),
-                                    socket(42, "Roughness", true, SocketValue::Float(rough)),
-                                    socket(43, "Normal", true, SocketValue::Vector([0.; 4])),
-                                ],
-                                vec![shader_socket(44, "BSDF", false)],
-                            );
-                            n.inputs[2].linked = true;
-                            nodes.push(n);
-                        } else {
-                            let mut n = node(
-                                4,
-                                "ShaderNodeBsdfVelvet",
-                                variant,
-                                vec![
-                                    socket(
-                                        41,
-                                        "Color",
-                                        true,
-                                        SocketValue::Color([0.7, 0.6, 0.5, 1.]),
-                                    ),
-                                    socket(42, "Sigma", true, SocketValue::Float(sigma)),
-                                    socket(43, "Normal", true, SocketValue::Vector([0.; 4])),
-                                ],
-                                vec![shader_socket(44, "BSDF", false)],
-                            );
-                            n.inputs[2].linked = true;
-                            nodes.push(n);
-                        }
+                        let mut n = node(
+                            4,
+                            "ShaderNodeBsdfSheen",
+                            variant,
+                            vec![
+                                socket(41, "Color", true, SocketValue::Color([0.7, 0.6, 0.5, 1.])),
+                                socket(42, "Roughness", true, SocketValue::Float(rough)),
+                                socket(43, "Normal", true, SocketValue::Vector([0.; 4])),
+                            ],
+                            vec![shader_socket(44, "BSDF", false)],
+                        );
+                        n.inputs[2].linked = true;
+                        nodes.push(n);
                         // A linked normal source for the sheen normal input.
                         nodes.push(node(
                             5,
@@ -8009,12 +7884,11 @@ mod cases {
                             link(3, 3, 34, 1, 11),
                             link(4, 5, 51, 4, 43),
                         ];
-                        let mut upgraded = tree(nodes, links.clone());
-                        ensure!(upgrade_tree((400, 11), &mut upgraded, |_| None).is_some());
+                        let t = tree(nodes, links.clone());
                         let mut scene = Scene::default();
                         let graph = surface::graph_method(
                             &file,
-                            &upgraded,
+                            &t,
                             &mut scene,
                             Path::new("."),
                             "ShaderNodeOutputMaterial",
@@ -8022,14 +7896,13 @@ mod cases {
                         )?
                         .context("sheen graph")?;
                         let (sid, n) = find_node(&graph, "sheen_bsdf").context("sheen")?;
-                        let want_dist = if sheen && variant == 1 {
+                        let want_dist = if variant == 1 {
                             "microfiber"
                         } else {
                             "ashikhmin"
                         };
                         ensure!(enum_param(n, "distribution") == Some(want_dist));
-                        let want_rough = if sheen { rough } else { sigma };
-                        ensure!(f32_param(n, "roughness") == Some(want_rough));
+                        ensure!(f32_param(n, "roughness") == Some(rough));
                         ensure!(
                             graph
                                 .links
@@ -8087,265 +7960,6 @@ mod cases {
                         let (pid, n) = find_node(&graph, "particle_info").context("particle")?;
                         ensure!(n.params.is_empty());
                         ensure!(graph.links.iter().any(|l| l.src == pid && l.out == reg));
-                    }
-                }
-            }
-            ensure!(counts.iter().all(|&n| n > 150), "counts {counts:?}");
-            Ok(())
-        }
-
-        #[test]
-        fn p_pc_64_legacy_versioning_rules() -> Result<()> {
-            let mut counts = [0usize; 4];
-            for seed in 0..TRIALS {
-                let mut next = rng(seed + 37 * TRIALS);
-                let kind = (next() % 4) as usize;
-                counts[kind] += 1;
-                match kind {
-                    0 => {
-                        let versions = [
-                            (276u16, 0i64),
-                            (279, 0),
-                            (279, 2),
-                            (279, 3),
-                            (280, 0),
-                            (280, 4),
-                            (280, 5),
-                            (281, 11),
-                            (400, 11),
-                            (503, 0),
-                        ];
-                        let version = versions[(next() % versions.len() as u32) as usize];
-                        let mut out = output(1);
-                        out.inputs.retain(|s| s.identifier != "Volume");
-                        // Existing displacement node space conversion before 2.79.3.
-                        let existing = !next().is_multiple_of(3);
-                        let existing_space = (next() % 3) as i16;
-                        let mut t;
-                        if existing {
-                            let mut disp = node(
-                                3,
-                                "ShaderNodeDisplacement",
-                                existing_space,
-                                vec![],
-                                vec![socket(
-                                    31,
-                                    "Displacement",
-                                    false,
-                                    SocketValue::Vector([0.; 4]),
-                                )],
-                            );
-                            disp.outputs[0].identifier = "Displacement".into();
-                            t = tree(vec![out, disp], vec![link(1, 3, 31, 1, 13)]);
-                        } else {
-                            let mut source = node(
-                                2,
-                                "ShaderNodeMath",
-                                0,
-                                vec![],
-                                vec![socket(21, "Value", false, SocketValue::Float(0.5))],
-                            );
-                            source.idname = if next().is_multiple_of(2) {
-                                "ShaderNodeMath".into()
-                            } else {
-                                "ShaderNodeValue".into()
-                            };
-                            source.outputs[0].identifier = "Value".into();
-                            t = tree(vec![out, source], vec![link(1, 2, 21, 1, 13)]);
-                        }
-                        let before = t
-                            .nodes
-                            .iter()
-                            .find(|n| n.idname == "ShaderNodeDisplacement")
-                            .map(|n| n.custom1);
-                        ensure!(upgrade_tree(version, &mut t, |_| None).is_some());
-                        let inserted =
-                            version < (279, 2) || ((280, 0)..(280, 4)).contains(&version);
-                        if existing {
-                            let n = t
-                                .nodes
-                                .iter()
-                                .find(|n| n.idname == "ShaderNodeDisplacement")
-                                .context("existing displacement")?;
-                            let want = if before == Some(2) {
-                                2
-                            } else if version < (279, 3) {
-                                1
-                            } else {
-                                before.unwrap()
-                            };
-                            ensure!(n.custom1 == want, "space version {version:?}");
-                            ensure!(
-                                t.nodes
-                                    .iter()
-                                    .filter(|n| n.idname == "ShaderNodeDisplacement")
-                                    .count()
-                                    == 1
-                            );
-                        } else if inserted {
-                            let n = t
-                                .nodes
-                                .iter()
-                                .find(|n| n.idname == "ShaderNodeDisplacement")
-                                .context("inserted displacement")?;
-                            ensure!(n.custom1 == 1);
-                            let mid = n
-                                .inputs
-                                .iter()
-                                .find(|s| s.identifier == "Midlevel")
-                                .context("mid")?;
-                            let scale = n
-                                .inputs
-                                .iter()
-                                .find(|s| s.identifier == "Scale")
-                                .context("scale")?;
-                            ensure!(matches!(mid.default, SocketValue::Float(v) if v == 0.));
-                            ensure!(
-                                matches!(scale.default, SocketValue::Float(v) if (v - 0.1).abs() < 1e-6)
-                            );
-                            let height = n
-                                .inputs
-                                .iter()
-                                .find(|s| s.identifier == "Height")
-                                .context("height")?;
-                            let disp = n
-                                .outputs
-                                .iter()
-                                .find(|s| s.identifier == "Displacement")
-                                .context("out")?;
-                            ensure!(t.links.iter().any(|l| l.from_node == 2
-                                && l.to_node == n.old
-                                && l.to_socket == height.old));
-                            ensure!(t.links.iter().any(|l| l.from_node == n.old
-                                && l.from_socket == disp.old
-                                && l.to_node == 1
-                                && l.to_socket == 13));
-                        } else {
-                            ensure!(t.nodes.iter().all(|n| n.idname != "ShaderNodeDisplacement"));
-                            ensure!(
-                                t.links.iter().any(|l| l.from_node == 2
-                                    && l.to_node == 1
-                                    && l.to_socket == 13)
-                            );
-                        }
-                    }
-                    1 => {
-                        let versions = [
-                            (276u16, 0i64),
-                            (280, 5),
-                            (281, 10),
-                            (281, 11),
-                            (400, 0),
-                            (503, 0),
-                        ];
-                        let version = versions[(next() % versions.len() as u32) as usize];
-                        let mut voronoi = node(
-                            2,
-                            "ShaderNodeTexVoronoi",
-                            0,
-                            vec![],
-                            vec![
-                                socket(21, "Color", false, SocketValue::Color([0.; 4])),
-                                socket(22, "Fac", false, SocketValue::Float(0.)),
-                            ],
-                        );
-                        voronoi.outputs[1].identifier = "Fac".into();
-                        voronoi.outputs[1].name = "Fac".into();
-                        let mut t = tree(vec![voronoi], vec![]);
-                        ensure!(upgrade_tree(version, &mut t, |_| None).is_some());
-                        let s = &t.nodes[0].outputs[1];
-                        if version < (281, 11) {
-                            ensure!(s.identifier == "Distance" && s.name == "Distance");
-                        } else {
-                            ensure!(s.identifier == "Fac" && s.name == "Fac");
-                        }
-                    }
-                    2 => {
-                        let versions = [(276u16, 0i64), (400, 11), (400, 12), (503, 0)];
-                        let version = versions[(next() % versions.len() as u32) as usize];
-                        let mode = (next() % 3) as i16;
-                        let mut velvet = node(
-                            2,
-                            "ShaderNodeBsdfVelvet",
-                            mode,
-                            vec![
-                                socket(21, "Color", true, SocketValue::Color([0.5, 0.5, 0.5, 1.])),
-                                socket(22, "Sigma", true, SocketValue::Float(real(&mut next))),
-                                socket(23, "Normal", true, SocketValue::Vector([0.; 4])),
-                            ],
-                            vec![shader_socket(24, "BSDF", false)],
-                        );
-                        velvet.outputs[0].identifier = "BSDF".into();
-                        let mut t = tree(vec![velvet], vec![]);
-                        ensure!(upgrade_tree(version, &mut t, |_| None).is_some());
-                        let n = &t.nodes[0];
-                        if version < (400, 12) {
-                            ensure!(n.idname == "ShaderNodeBsdfSheen");
-                            ensure!(n.custom1 == 0);
-                            let s = n
-                                .inputs
-                                .iter()
-                                .find(|s| s.identifier == "Roughness")
-                                .context("roughness")?;
-                            ensure!(s.name == "Roughness");
-                        } else {
-                            ensure!(n.idname == "ShaderNodeBsdfVelvet");
-                            ensure!(n.custom1 == mode);
-                            ensure!(n.inputs.iter().any(|s| s.identifier == "Sigma"));
-                        }
-                    }
-                    _ => {
-                        // A mapping node saved before 2.81.8 moves its transform to sockets.
-                        let versions = [(276u16, 0i64), (281, 7), (281, 8), (503, 0)];
-                        let version = versions[(next() % versions.len() as u32) as usize];
-                        let loc = triple(&mut next);
-                        let rot = [0., 0., 0.];
-                        let scale = [1., 1., 1.];
-                        let mapping = node(
-                            2,
-                            "ShaderNodeMapping",
-                            0,
-                            vec![
-                                socket(21, "Vector", true, SocketValue::Vector([0.; 4])),
-                                socket(22, "Location", true, SocketValue::Vector([0.; 4])),
-                                socket(23, "Rotation", true, SocketValue::Vector([0.; 4])),
-                                socket(24, "Scale", true, SocketValue::Vector([1., 1., 1., 0.])),
-                            ],
-                            vec![socket(25, "Vector", false, SocketValue::Vector([0.; 4]))],
-                        );
-                        let mut t = tree(vec![mapping], vec![]);
-                        let legacy = crate::blend_bridge::groups::legacy_nodes::LegacyMapping {
-                            kind: 0,
-                            location: loc,
-                            rotation: rot,
-                            scale,
-                            min: None,
-                            max: None,
-                        };
-                        let before_nodes = t.nodes.len();
-                        ensure!(
-                            upgrade_tree(version, &mut t, |_| Some(
-                                crate::blend_bridge::groups::legacy_nodes::LegacyMapping {
-                                    ..legacy
-                                }
-                            ))
-                            .is_some()
-                        );
-                        let n = &t.nodes[0];
-                        let loc_socket = n
-                            .inputs
-                            .iter()
-                            .find(|s| s.identifier == "Location")
-                            .context("location")?;
-                        let want = if version < (281, 8) { loc } else { [0.; 3] };
-                        match loc_socket.default {
-                            SocketValue::Vector(v)
-                                if (0..3).all(|i| (v[i] - want[i]).abs() < 1e-6) => {}
-                            _ => bail!("mapping location version"),
-                        }
-                        if version < (281, 8) {
-                            ensure!(t.nodes.len() == before_nodes);
-                        }
                     }
                 }
             }

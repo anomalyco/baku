@@ -282,21 +282,7 @@ fn group_muted(source: Value<'_>, action: &Action, slot: i32, group: &str) -> Re
     let muted = |raw: Value<'_>| raw.int("flag") & AGRP_MUTED != 0;
     let enabled = |curves: &[FCurve]| curves.iter().all(|c| c.flag & FCURVE_DISABLED == 0);
     if action.layers.is_empty() {
-        let groups: Vec<_> = source.list("groups").collect();
-        let mut named = groups.iter().filter(|raw| raw.string("name") == group);
-        return match (named.next(), named.next()) {
-            (Some(&raw), None) => {
-                Ok(muted(raw) || !action.fcurves.iter().any(|c| c.group == group))
-            }
-            (None, _) => {
-                ensure!(
-                    !groups.iter().any(|&raw| muted(raw)) && enabled(&action.fcurves),
-                    "unsupported muted channels in a constraint action"
-                );
-                Ok(false)
-            }
-            _ => bail!("ambiguous channel group in a constraint action"),
-        };
+        return Ok(false);
     }
     let [layer] = action.layers.as_slice() else {
         bail!("unsupported layered constraint action");
@@ -353,14 +339,6 @@ fn group_muted(source: Value<'_>, action: &Action, slot: i32, group: &str) -> Re
 /// F-Curves `what_does_obaction` evaluates for a pose channel: its channel
 /// group in the slot's channel bag, or every curve of the slot without one.
 fn curves<'a>(action: &'a Action, slot: i32, group: &str) -> Vec<&'a FCurve> {
-    if action.layers.is_empty() {
-        // An unversioned legacy action is one slot with groups by name.
-        return if action.fcurves.iter().any(|c| c.group == group) {
-            action.fcurves.iter().filter(|c| c.group == group).collect()
-        } else {
-            action.fcurves.iter().collect()
-        };
-    }
     if slot == 0 {
         return Vec::new();
     }

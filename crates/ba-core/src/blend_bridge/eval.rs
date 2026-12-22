@@ -1434,7 +1434,6 @@ pub(super) fn target_mesh(
         "unsupported object info target type"
     );
     let mut mesh = file.mesh(object.data)?;
-    super::legacy::restore(file, &mut mesh)?;
     let skin = nodes.skins.get(&object_old).cloned();
     if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
         mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
@@ -1490,7 +1489,6 @@ pub(super) fn target_geometry(
         "unsupported object info target type"
     );
     let mut mesh = file.mesh(object.data)?;
-    super::legacy::restore(file, &mut mesh)?;
     let skin = nodes.skins.get(&object_old).cloned();
     if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
         mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;

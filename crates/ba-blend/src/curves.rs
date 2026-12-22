@@ -5,7 +5,7 @@
 //! extruded curves sweep the round bevel profile along the sampled path.
 
 use crate::mesh::{Float2Attribute, Mesh, MeshDomain};
-use crate::{Blend, Endian, Value};
+use crate::{Blend, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -57,13 +57,7 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     let twist_mode = int_field(cu, &["twist_mode"], CU_TWIST_MINIMUM);
     let twist_smooth = float_field(cu, &["twist_smooth"], 0.0);
     let do_radius = cu_flag & (CU_PATH_RADIUS | CU_3D) != 0 || extrude != 0.0 || bevel != 0.0;
-    let file_ver = (
-        file.header().version,
-        file.ids("GLOB")
-            .next()
-            .map_or(0, |g| int_field(g, &["subversionfile"], 0)),
-    );
-    let (mut bevfac1, mut bevfac2) = if cu.field("bevfac2").is_some() {
+    let (bevfac1, bevfac2) = if cu.field("bevfac2").is_some() {
         (
             float_field(cu, &["bevfac1"], 0.0).clamp(0.0, 1.0),
             float_field(cu, &["bevfac2"], 1.0).clamp(0.0, 1.0),
@@ -71,10 +65,6 @@ pub fn tessellate(file: &Blend<'_>, old: u64) -> Option<Mesh> {
     } else {
         (0.0, 1.0)
     };
-    if file_ver < (263, 4) && bevfac2 == 0.0 {
-        bevfac1 = 0.0;
-        bevfac2 = 1.0;
-    }
     let bevfac1_mapping = int_field(cu, &["bevfac1_mapping"], CU_BEVFAC_MAP_RESOLU);
     let bevfac2_mapping = int_field(cu, &["bevfac2_mapping"], CU_BEVFAC_MAP_RESOLU);
 
@@ -329,10 +319,10 @@ fn float_field(v: Value<'_>, names: &[&str], default: f32) -> f32 {
     default
 }
 
-fn read_f32(endian: Endian, bytes: &[u8], index: usize) -> Option<f32> {
+fn read_f32(bytes: &[u8], index: usize) -> Option<f32> {
     let start = index.checked_mul(4)?;
     let chunk: [u8; 4] = bytes.get(start..start + 4)?.try_into().ok()?;
-    Some(endian.f32(chunk))
+    Some(f32::from_le_bytes(chunk))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -489,7 +479,7 @@ fn read_nurb(n: Value<'_>, resolu_ren: i64) -> Option<NurbSpec> {
             {
                 loaded = true;
                 for (i, slot) in knots.iter_mut().take(knot_count).enumerate() {
-                    *slot = read_f32(n.header().endian, data, i)?;
+                    *slot = read_f32(data, i)?;
                 }
             }
             if !loaded {

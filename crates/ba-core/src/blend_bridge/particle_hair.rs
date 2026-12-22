@@ -252,8 +252,7 @@ pub(in crate::blend_bridge) fn stage(
             let rest_entry = match meshes.entry(o.data) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let loaded = file.mesh(o.data).ok().and_then(|mut m_src| {
-                        crate::blend_bridge::legacy::restore(file, &mut m_src).ok()?;
+                    let loaded = file.mesh(o.data).ok().map(|mut m_src| {
                         if data.ptr("key") != 0
                             && !nodes.skins.contains_key(&o.old)
                             && let Ok(pos) =
@@ -263,7 +262,7 @@ pub(in crate::blend_bridge) fn stage(
                             m_src.normals.clear();
                             m_src.custom_normals = None;
                         }
-                        Some(m_src)
+                        m_src
                     });
                     e.insert(loaded)
                 }

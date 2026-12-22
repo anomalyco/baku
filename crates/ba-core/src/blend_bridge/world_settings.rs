@@ -1,10 +1,10 @@
-//! Scene-level settings associated with the active Blender world.
+//! Scene-level settings associated with the active Blender 5.0+ world.
 use anyhow::Result;
 use ba_blend::{Blend, Value};
 use ba_scene_graph::Scene;
 use std::fmt::Write;
 
-// Add-on settings moved from ID.properties to ID.system_properties in 5.x.
+// Add-on settings reside in ID.system_properties (or ID.properties) in 5.x.
 // Value::list() detects malformed cyclic IDProperty lists.
 fn group<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
     ["id.system_properties", "id.properties"]
@@ -28,7 +28,7 @@ fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
             let a = p.field("data.val")?.bytes();
             let b = p.field("data.val2")?.bytes();
             let bytes: [u8; 8] = [a, b].concat().try_into().ok()?;
-            f64::from_bits(p.header().endian.u64(bytes)) as f32
+            f64::from_bits(u64::from_le_bytes(bytes)) as f32
         }
         _ => return None,
     };
@@ -113,8 +113,6 @@ pub(in crate::blend_bridge) struct IntegratorProfile {
 }
 
 pub(in crate::blend_bridge) fn integrator_profile(
-    version: (u16, i64),
-    simplify: bool,
     cycles: &dyn Fn(&str) -> Option<f32>,
     world_cycles: &dyn Fn(&str) -> Option<f32>,
     world_ao: Option<(Option<f32>, Option<f32>)>,
@@ -128,67 +126,29 @@ pub(in crate::blend_bridge) fn integrator_profile(
     let bounces = |name: &str, default: f32| get(name, default, 1024.) as u32;
     let sampling = match world_cycles("sampling_method") {
         Some(v) if (0.0..=2.0).contains(&v) => v,
-        _ if version <= (279, 4) || ((280, 0)..=(280, 18)).contains(&version) => {
-            if world_cycles("sample_as_light") != Some(0.) {
-                2.
-            } else {
-                0.
-            }
-        }
         _ => 1.,
     };
-    let map_default = if version <= (276, 9) { 256. } else { 1024. };
     let map_resolution = if sampling == 2. {
         world_cycles("sample_map_resolution")
             .filter(|v| (4.0..=8192.).contains(v))
-            .unwrap_or(map_default) as u32
+            .unwrap_or(1024.) as u32
     } else {
         0
     };
-    let tree_default = if version <= (305, 3) { 0. } else { 1. };
-    let mut clamp_direct = cycles("sample_clamp_direct");
-    let mut clamp_indirect = cycles("sample_clamp_indirect");
-    if version <= (270, 0)
-        && clamp_direct.is_none()
-        && clamp_indirect.is_none()
-        && let Some(v) = cycles("sample_clamp").filter(|v| *v != 0.)
-    {
-        clamp_direct = Some(v);
-        clamp_indirect = Some(v);
-    }
     let clamp =
         |v: Option<f32>, default: f32| v.filter(|v| (0.0..=1e8).contains(v)).unwrap_or(default);
-    let direct = clamp(clamp_direct, 0.);
-    let indirect = clamp(clamp_indirect, if version <= (279, 0) { 0. } else { 10. });
-    let blur = get(
-        "blur_glossy",
-        if version <= (279, 0) { 0. } else { 1. },
-        100.,
-    );
-    let volume = bounces("volume_bounces", if version <= (271, 0) { 1. } else { 0. });
-    let mut fast_gi = cycles("use_fast_gi").is_some_and(|v| v != 0.);
-    let legacy_ao_bounces = cycles("ao_bounces")
+    let direct = clamp(cycles("sample_clamp_direct"), 0.);
+    let indirect = clamp(cycles("sample_clamp_indirect"), 10.);
+    let blur = get("blur_glossy", 1., 100.);
+    let volume = bounces("volume_bounces", 0.);
+    let fast_gi = cycles("use_fast_gi").is_some_and(|v| v != 0.);
+    let ao_bounces = cycles("ao_bounces_render")
         .filter(|v| (0.0..=1024.).contains(v))
-        .map_or(0, |v| v as u32);
-    let legacy_ao_render = cycles("ao_bounces_render")
-        .filter(|v| (0.0..=1024.).contains(v))
-        .map_or(0, |v| v as u32);
-    let ao_bounces = if version <= (293, 16) {
-        if simplify && (legacy_ao_bounces != 0 || legacy_ao_render != 0) {
-            fast_gi = true;
-            legacy_ao_render
-        } else {
-            1
-        }
-    } else {
-        cycles("ao_bounces_render")
-            .filter(|v| (0.0..=1024.).contains(v))
-            .map_or(1, |v| v as u32)
-    };
+        .map_or(1, |v| v as u32);
     let fast_gi_method = cycles("fast_gi_method")
         .filter(|v| matches!(v, 0. | 1.))
         .unwrap_or(0.) as u32;
-    let (mut ao_energy, mut ao_distance) = match world_ao {
+    let (ao_energy, ao_distance) = match world_ao {
         Some((energy, distance)) => (
             energy
                 .filter(|v| v.is_finite() && (0.0..=2_147_483_647.).contains(v))
@@ -199,14 +159,6 @@ pub(in crate::blend_bridge) fn integrator_profile(
         ),
         None => (0., 10.),
     };
-    if world_ao.is_some() && version.0 <= 232 {
-        if ao_distance == 0. {
-            ao_distance = 10.;
-        }
-        if ao_energy == 0. {
-            ao_energy = 1.;
-        }
-    }
     IntegratorProfile {
         total: bounces("max_bounces", 12.),
         diffuse: bounces("diffuse_bounces", 4.),
@@ -218,7 +170,7 @@ pub(in crate::blend_bridge) fn integrator_profile(
         indirect,
         blur,
         exposure: get("film_exposure", 1., 1e6),
-        light_tree: get("use_light_tree", tree_default, 1.) as u32,
+        light_tree: get("use_light_tree", 1., 1.) as u32,
         alphamode: (alphamode & 1) as u32,
         world_mis: u32::from(sampling != 0.),
         map_resolution,
@@ -263,13 +215,6 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         source.int("r.motion_blur_position"),
     );
 
-    // Record the numeric Cycles source profile with the Blender version.
-    // BSG1 has no integrator fields. The worker accepts only this bounded,
-    // versioned profile; sampling budgets, seed and display remain job-owned.
-    let version = (
-        file.header().version,
-        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    );
     let cycles = group(source, "cycles");
     let world_cycles = world.and_then(|w| group(w, "cycles"));
     let world_ao = world.map(|w| {
@@ -279,8 +224,6 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         )
     });
     let profile = integrator_profile(
-        version,
-        source.int("r.mode") & (1 << 24) != 0,
         &|name| property(cycles, name),
         &|name| property(world_cycles, name),
         world_ao,

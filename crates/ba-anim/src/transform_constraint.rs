@@ -202,37 +202,27 @@ fn decode_one(raw: Value<'_>, c: &ba_blend::pose::Constraint) -> Result<Decoded>
     }
     let expo = int_field(data, "expo")?;
     ensure!((0..=1).contains(&expo), "invalid transform expo {expo}");
-    // Before the mix controls existed, location and rotation added
-    // to the input transform and scale replaced it. These are the zero
-    // enum values in the extended DNA; validate any explicitly saved field.
-    let selector = |key: &str| {
-        if data.header().version < 290 && data.field(key).is_none() {
-            Ok(0)
-        } else {
-            int_field(data, key)
-        }
-    };
-    let from_rotation_mode = selector("from_rotation_mode")?;
+    let from_rotation_mode = int_field(data, "from_rotation_mode")?;
     ensure!(
         (0..=10).contains(&from_rotation_mode),
         "invalid transform source rotation mode {from_rotation_mode}"
     );
-    let to_euler_order = selector("to_euler_order")?;
+    let to_euler_order = int_field(data, "to_euler_order")?;
     ensure!(
         (0..=6).contains(&to_euler_order),
         "invalid transform output euler order {to_euler_order}"
     );
-    let mix_mode_loc = selector("mix_mode_loc")?;
+    let mix_mode_loc = int_field(data, "mix_mode_loc")?;
     ensure!(
         (0..=1).contains(&mix_mode_loc),
         "invalid transform location mix mode {mix_mode_loc}"
     );
-    let mix_mode_rot = selector("mix_mode_rot")?;
+    let mix_mode_rot = int_field(data, "mix_mode_rot")?;
     ensure!(
         (0..=3).contains(&mix_mode_rot),
         "invalid transform rotation mix mode {mix_mode_rot}"
     );
-    let mix_mode_scale = selector("mix_mode_scale")?;
+    let mix_mode_scale = int_field(data, "mix_mode_scale")?;
     ensure!(
         (0..=1).contains(&mix_mode_scale),
         "invalid transform scale mix mode {mix_mode_scale}"

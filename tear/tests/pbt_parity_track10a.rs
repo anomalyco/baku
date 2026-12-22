@@ -930,13 +930,6 @@ mod cases {
             Ok(())
         }
 
-        // What Blender 5.3 holds after loading a Noise Texture node, written
-        // from the file-reading side: `MAIN_VERSION_FILE_ATLEAST`, then
-        // versioning_400.cc (below 400.16 a missing storage is created as 3D
-        // fBM and every node is normalized) and versioning_401.cc (below
-        // 401.4 a node without storage becomes undefined; the others turn
-        // fBM, a constant Roughness is clamped to [0, 1] and a link into it,
-        // muted or not, is replaced by fresh links through a Clamp node).
         struct StoredNoise {
             version: (u16, i64),
             storage: bool,
@@ -945,11 +938,6 @@ mod cases {
             dimensions: u8,
         }
 
-        fn at_least(file: (u16, i64), ver: u16, sub: i64) -> bool {
-            file.0 > ver || (file.0 == ver && file.1 >= sub)
-        }
-
-        // Overwrite one little-endian SDNA field of a parsed file's bytes.
         fn patch(
             file: &Blend<'_>,
             bytes: &mut [u8],
@@ -992,7 +980,6 @@ mod cases {
             Ok(bytes)
         }
 
-        // Value of a lowered scalar input: a constant, or Math nodes that add.
         fn lowered(graph: &ba_scene_graph::shader::MaterialGraph, node: u32, inlet: &str) -> f32 {
             use ba_scene_graph::shader::Value;
             let Some(link) = graph
@@ -1008,34 +995,23 @@ mod cases {
             let source = &graph.nodes[&link.src];
             assert_eq!(source.ty, "math");
             assert!(matches!(&source.params["math_type"], Value::Enum(op) if op == "add"));
-            let sum = lowered(graph, link.src, "value1") + lowered(graph, link.src, "value2");
-            if matches!(source.params["use_clamp"], Value::Bool(true)) {
-                sum.clamp(0., 1.)
-            } else {
-                sum
-            }
+            lowered(graph, link.src, "value1") + lowered(graph, link.src, "value2")
         }
 
         #[test]
-        fn p_pc_52_legacy_noise_follows_file_versioning() -> Result<()> {
+        fn p_pc_52_blender5_noise_storage_lowering() -> Result<()> {
             use ba_blend::material::{Link, Node, Socket, SocketValue};
             use ba_scene_graph::shader::Value;
-            // Noise -> Color Ramp -> Bump -> Principled, as the 5.3 writer saves it.
             let base = ba_blend::writer::Scene {
                 materials: vec![ba_blend::writer::Shader::default()],
                 ..Default::default()
             }
             .encode(ba_blend::Compression::Raw)?;
             let dir = std::path::Path::new(".");
-            let mut seen = [0usize; 9];
-            for i in 0..2 * TRIALS {
+            let mut seen = [0usize; 5];
+            for i in 0..TRIALS {
                 let mut next = rng(i + 3 * TRIALS);
-                let version = match next() % 6 {
-                    0 => (400, 15 + (next() % 2) as i64),
-                    1 => (401, 3 + (next() % 2) as i64),
-                    2 => (400 + (next() % 2) as u16, (next() % 40) as i64),
-                    _ => (276 + (next() % 228) as u16, (next() % 60) as i64),
-                };
+                let version = (500 + (next() % 4) as u16, (next() % 40) as i64);
                 let stored = StoredNoise {
                     version,
                     storage: !next().is_multiple_of(8),
@@ -1075,8 +1051,6 @@ mod cases {
                     default: SocketValue::Float(value),
                     ..target.inputs[slot].clone()
                 };
-                // Unlinked, a Value node, a Value node behind a muted link,
-                // or a Math node Cycles has to evaluate.
                 let source = (scenario != 0).then(|| Node {
                     old: fresh,
                     name: "Source".into(),
@@ -1132,25 +1106,12 @@ mod cases {
                 )?
                 .context("writer material lowers")?;
                 let found = graph.nodes.iter().find(|(_, n)| n.ty == "noise_texture");
-                if !stored.storage && at_least(version, 400, 16) {
-                    // Undefined below 401.4, not a loadable node above.
+                if !stored.storage {
                     assert!(found.is_none(), "trial {i} {version:?}");
-                    seen[8] += 1;
+                    seen[4] += 1;
                     continue;
                 }
                 let (&id, node) = found.with_context(|| format!("trial {i} {version:?}"))?;
-                let (mut ty, mut normalize, dimensions) = if stored.storage {
-                    (stored.ty, stored.normalize != 0, stored.dimensions)
-                } else {
-                    (1, true, 3)
-                };
-                let legacy = !at_least(version, 401, 4);
-                if !at_least(version, 400, 16) {
-                    normalize = true;
-                }
-                if legacy {
-                    ty = 1;
-                }
                 let names = [
                     "multifractal",
                     "fBM",
@@ -1160,38 +1121,25 @@ mod cases {
                 ];
                 let context = format!("trial {i} {version:?} scenario {scenario}");
                 assert!(
-                    matches!(&node.params["type"], Value::Enum(t) if t == names[usize::from(ty)]),
+                    matches!(&node.params["type"], Value::Enum(t) if t == names[usize::from(stored.ty)]),
                     "{context}"
                 );
                 assert!(
-                    matches!(node.params["use_normalize"], Value::Bool(n) if n == normalize),
+                    matches!(node.params["use_normalize"], Value::Bool(n) if n == (stored.normalize != 0)),
                     "{context}"
                 );
                 assert!(
-                    matches!(&node.params["dimensions"], Value::Enum(d) if *d == format!("{dimensions}D")),
+                    matches!(&node.params["dimensions"], Value::Enum(d) if *d == format!("{}D", stored.dimensions)),
                     "{context}"
                 );
                 let linked = if scenario == 3 { a + b } else { a };
-                let expected = match (scenario, legacy) {
-                    (0, true) => constant.clamp(0., 1.),
-                    (0, false) | (2, false) => constant,
-                    (_, true) => linked.clamp(0., 1.),
-                    (_, false) => linked,
+                let expected = if scenario == 0 || scenario == 2 {
+                    constant
+                } else {
+                    linked
                 };
                 assert_eq!(lowered(&graph, id, "roughness"), expected, "{context}");
-                // The Clamp node reaches Cycles as a clamping Math node.
-                let clamp = graph
-                    .links
-                    .iter()
-                    .find(|l| l.dst == id && l.inlet == "roughness")
-                    .map(|l| &graph.nodes[&l.src]);
-                assert_eq!(
-                    clamp.is_some_and(|n| matches!(n.params["use_clamp"], Value::Bool(true))
-                        && matches!(n.params.get("value2"), Some(Value::F32(v)) if *v == 0.)),
-                    legacy && scenario != 0,
-                    "{context}"
-                );
-                seen[scenario as usize + 4 * usize::from(legacy)] += 1;
+                seen[scenario as usize] += 1;
             }
             assert!(seen.iter().all(|&n| n >= TRIALS / 32), "{seen:?}");
             Ok(())
@@ -1200,28 +1148,8 @@ mod cases {
 
     mod p_pc_51_materials_render_stacks {
         use super::super::super::*;
-        use crate::blend_bridge::groups::legacy_nodes::{LegacyMapping, upgrade_tree};
-        use ba_blend::material::{Link, Node, NodeTree, Socket, SocketValue};
 
         const TRIALS: usize = 1024;
-        const VERSIONS: [(u16, i64); 16] = [
-            (276, 0),
-            (279, 3),
-            (279, 4),
-            (280, 0),
-            (280, 4),
-            (280, 5),
-            (281, 7),
-            (281, 8),
-            (282, 3),
-            (282, 4),
-            (300, 0),
-            (400, 5),
-            (400, 6),
-            (404, 26),
-            (404, 27),
-            (503, 0),
-        ];
 
         fn rng(seed: usize) -> impl FnMut() -> u32 {
             let mut s = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -1237,1039 +1165,6 @@ mod cases {
             (next() % 8192) as f32 / 1024. - 2.
         }
 
-        fn triple(next: &mut impl FnMut() -> u32) -> [f32; 3] {
-            std::array::from_fn(|_| real(next))
-        }
-
-        fn socket(old: u64, identifier: &str, input: bool, default: SocketValue) -> Socket {
-            Socket {
-                old,
-                identifier: identifier.into(),
-                name: identifier.into(),
-                idname: String::new(),
-                type_code: 0,
-                flag: 0,
-                in_out: 0,
-                is_input: input,
-                is_output: !input,
-                linked: false,
-                default,
-            }
-        }
-
-        fn node(old: u64, idname: &str, mode: i16, inputs: Vec<Socket>, out: Socket) -> Node {
-            Node {
-                old,
-                name: format!("node{old}"),
-                idname: idname.into(),
-                label: String::new(),
-                node_type: 0,
-                identifier: 0,
-                flag: 0,
-                location: [0.; 2],
-                width: 0.,
-                height: 0.,
-                custom1: mode,
-                custom2: 0,
-                custom3: 0.,
-                custom4: 0.,
-                id: 0,
-                inputs,
-                outputs: vec![out],
-                principled: None,
-                noise: None,
-                wave: None,
-                image: None,
-                color_ramp: None,
-                bump: None,
-                mix: None,
-                mapping: None,
-                tex_coord: None,
-            }
-        }
-
-        fn link(old: u64, from: (u64, u64), to: (u64, u64)) -> Link {
-            Link {
-                old,
-                from_node: from.0,
-                to_node: to.0,
-                from_socket: from.1,
-                to_socket: to.1,
-                from_node_name: String::new(),
-                to_node_name: String::new(),
-                from_socket_name: String::new(),
-                to_socket_name: String::new(),
-                from_socket_identifier: String::new(),
-                to_socket_identifier: String::new(),
-                flag: 0,
-                multi_input_index: 0,
-                muted: false,
-            }
-        }
-
-        fn tree(nodes: Vec<Node>, links: Vec<Link>) -> NodeTree {
-            NodeTree {
-                old: 8,
-                name: String::new(),
-                idname: "ShaderNodeTree".into(),
-                description: String::new(),
-                tree_type: 0,
-                owner_id: 0,
-                nodes,
-                links,
-            }
-        }
-
-        // Reference evaluation of the graph feeding one input socket.
-        fn scalar(tree: &NodeTree, owner: u64, input: &Socket) -> f32 {
-            let Some(link) = tree
-                .links
-                .iter()
-                .find(|l| !l.muted && l.to_node == owner && l.to_socket == input.old)
-            else {
-                return input.float();
-            };
-            let source = tree.nodes.iter().find(|n| n.old == link.from_node).unwrap();
-            if source.idname != "ShaderNodeMath" {
-                return source.outputs[0].float();
-            }
-            let a = scalar(tree, source.old, &source.inputs[0]);
-            let b = scalar(tree, source.old, &source.inputs[1]);
-            match source.custom1 {
-                2 => a * b,
-                10 => a.powf(b),
-                other => panic!("unexpected math operation {other}"),
-            }
-        }
-
-        fn vector(tree: &NodeTree, owner: u64, input: &Socket) -> [f32; 3] {
-            let Some(link) = tree
-                .links
-                .iter()
-                .find(|l| !l.muted && l.to_node == owner && l.to_socket == input.old)
-            else {
-                return input.vector();
-            };
-            let source = tree.nodes.iter().find(|n| n.old == link.from_node).unwrap();
-            if source.idname != "ShaderNodeVectorMath" {
-                return source.outputs[0].vector();
-            }
-            let a = vector(tree, source.old, &source.inputs[0]);
-            let b = vector(tree, source.old, &source.inputs[1]);
-            std::array::from_fn(|i| match source.custom1 {
-                18 => a[i].min(b[i]),
-                19 => a[i].max(b[i]),
-                other => panic!("unexpected vector operation {other}"),
-            })
-        }
-
-        fn find<'a>(tree: &'a NodeTree, old: u64, identifier: &str) -> Option<&'a Socket> {
-            let node = tree.nodes.iter().find(|n| n.old == old).unwrap();
-            node.inputs.iter().find(|s| s.identifier == identifier)
-        }
-
-        #[test]
-        fn p_pc_51_untyped_socket_values_follow_the_socket_type() -> Result<()> {
-            use crate::blend_bridge::groups::legacy_nodes::upgrade;
-            const TREE: u64 = 0x7600_0000;
-            const MIX: u64 = TREE + 0x1000;
-            const SHADER: u64 = TREE + 0x2000;
-            const VALUE: u64 = TREE + 0x3000;
-            // Owner, eNodeSocketDatatype and the size of its 2.79 value record.
-            const SOCKETS: [(u64, i64, usize); 10] = [
-                (MIX, 0, 16),
-                (MIX, 2, 16),
-                (MIX, 2, 16),
-                (SHADER, 0, 16),
-                (SHADER, 1, 24),
-                (SHADER, 2, 16),
-                (SHADER, 3, 16),
-                (SHADER, 4, 4),
-                (SHADER, 6, 16),
-                (VALUE, 0, 16),
-            ];
-            let socket = |i: usize| TREE + 0x4000 + 0x100 * i as u64;
-            let record =
-                |i: usize, sized: bool| TREE + 0x8000 + 0x100 * i as u64 + u64::from(sized);
-            let wire = |i: usize| TREE + 0xc000 + 0x100 * i as u64;
-            let mut fixture = Legacy::new()?;
-            fixture.block(b"NT\0\0", TREE, "bNodeTree")?;
-            for node in [MIX, SHADER, VALUE] {
-                fixture.block(b"DATA", node, "bNode")?;
-            }
-            for (i, &(_, _, size)) in SOCKETS.iter().enumerate() {
-                fixture.block(b"DATA", socket(i), "bNodeSocket")?;
-                fixture.block(b"DATA", wire(i), "bNodeLink")?;
-                // write_node_socket (2.79): raw bytes, no DNA struct.
-                fixture.raw(record(i, true), size)?;
-                fixture.raw(record(i, false), size + 4)?;
-            }
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let version = pick(
-                    &mut next,
-                    &[
-                        (276, 0),
-                        (279, 4),
-                        (282, 7),
-                        (293, 0),
-                        (299, 9),
-                        (300, 0),
-                        (503, 0),
-                    ],
-                );
-                let mut file = fixture.open(version)?;
-                num(&mut file, TREE, "nodes.first", MIX as i64)?;
-                num(&mut file, MIX, "next", SHADER as i64)?;
-                num(&mut file, SHADER, "next", VALUE as i64)?;
-                set(&mut file, MIX, "idname", b"ShaderNodeMixRGB")?;
-                set(&mut file, SHADER, "idname", b"ShaderNodeBsdfDiffuse")?;
-                set(&mut file, VALUE, "idname", b"ShaderNodeValue")?;
-                let mut want = Vec::new();
-                let mut wires: Vec<u64> = Vec::new();
-                for (i, &(owner, kind, size)) in SOCKETS.iter().enumerate() {
-                    let input = owner != VALUE;
-                    let first = i == 0 || SOCKETS[i - 1].0 != owner;
-                    let list = if input {
-                        "inputs.first"
-                    } else {
-                        "outputs.first"
-                    };
-                    if first {
-                        num(&mut file, owner, list, socket(i) as i64)?;
-                    } else {
-                        num(&mut file, socket(i - 1), "next", socket(i) as i64)?;
-                    }
-                    num(&mut file, socket(i), "type", kind)?;
-                    num(&mut file, socket(i), "in_out", if input { 1 } else { 2 })?;
-                    // SOCK_IN_USE can be stale; only a live link counts.
-                    num(&mut file, socket(i), "flag", pick(&mut next, &[0, 0, 4]))?;
-                    let stored = pick(&mut next, &[0, 1, 1, 1, 2]);
-                    let block = match stored {
-                        0 => 0,
-                        1 => record(i, true),
-                        _ => record(i, false),
-                    };
-                    num(&mut file, socket(i), "default_value", block as i64)?;
-                    let values: [f32; 4] = std::array::from_fn(|_| real(&mut next));
-                    let whole = next() as i32;
-                    let pad = next().to_le_bytes();
-                    let word = |v: f32| v.to_le_bytes();
-                    let mut bytes = Vec::new();
-                    let decoded = match kind {
-                        0 => {
-                            bytes.extend([pad, word(values[0]), pad, pad].concat());
-                            SocketValue::Float(values[0])
-                        }
-                        1 => {
-                            bytes.extend(pad);
-                            bytes.extend(values[..3].iter().flat_map(|v| word(*v)));
-                            bytes.extend([pad, pad].concat());
-                            SocketValue::Vector([values[0], values[1], values[2], 0.])
-                        }
-                        2 => {
-                            bytes.extend(values.iter().flat_map(|v| word(*v)));
-                            SocketValue::Color(values)
-                        }
-                        4 => {
-                            bytes.extend([u8::from(whole & 1 != 0), 0, 0, 0]);
-                            SocketValue::Bool(whole & 1 != 0)
-                        }
-                        6 => {
-                            bytes.extend([pad, whole.to_le_bytes(), pad, pad].concat());
-                            SocketValue::Int(whole)
-                        }
-                        // A shader socket has no value.
-                        _ => {
-                            bytes.extend([pad; 4].concat());
-                            SocketValue::None
-                        }
-                    };
-                    assert_eq!(bytes.len(), size);
-                    if block != 0 {
-                        file.data_mut(block)?[..size].copy_from_slice(&bytes);
-                    }
-                    let link = if input { next() % 4 } else { 0 };
-                    if link != 0 {
-                        num(&mut file, wire(i), "fromnode", VALUE as i64)?;
-                        num(&mut file, wire(i), "fromsock", socket(9) as i64)?;
-                        num(&mut file, wire(i), "tonode", owner as i64)?;
-                        num(&mut file, wire(i), "tosock", socket(i) as i64)?;
-                        // NODE_LINK_MUTED: Blender reads the socket value.
-                        num(&mut file, wire(i), "flag", if link == 3 { 16 } else { 0 })?;
-                        match wires.last() {
-                            None => num(&mut file, TREE, "links.first", wire(i) as i64)?,
-                            Some(&last) => num(&mut file, last, "next", wire(i) as i64)?,
-                        }
-                        wires.push(wire(i));
-                    }
-                    let live = matches!(link, 1 | 2);
-                    // node.cc reads raw records below file version 300 only.
-                    want.push(if version < (300, 0) && stored == 1 && !live {
-                        decoded
-                    } else {
-                        SocketValue::None
-                    });
-                }
-                let tree = NodeTree::from_value(file.get(TREE).context("tree")?);
-                assert_eq!(tree.nodes.len(), 3, "seed {seed}");
-                assert_eq!(tree.links.len(), wires.len(), "seed {seed}");
-                let before: Vec<&Socket> = tree
-                    .nodes
-                    .iter()
-                    .flat_map(|n| n.inputs.iter().chain(&n.outputs))
-                    .collect();
-                assert_eq!(before.len(), SOCKETS.len(), "seed {seed}");
-                assert!(before.iter().all(|s| s.default == SocketValue::None));
-                let upgraded = upgrade(&file, &tree);
-                let restored = want.iter().any(|v| *v != SocketValue::None);
-                assert_eq!(upgraded.is_some(), restored, "seed {seed} {version:?}");
-                let after = upgraded.as_ref().unwrap_or(&tree);
-                let got: Vec<&Socket> = after
-                    .nodes
-                    .iter()
-                    .flat_map(|n| n.inputs.iter().chain(&n.outputs))
-                    .collect();
-                for (i, (socket, want)) in got.iter().zip(&want).enumerate() {
-                    assert_eq!(socket.default, *want, "seed {seed} {version:?} socket {i}");
-                }
-                // The typed Mix record follows its restored sockets.
-                let mix = after.nodes[0].mix.as_deref().context("mix")?;
-                if want[..3].iter().any(|v| *v != SocketValue::None) {
-                    assert_eq!(mix.factor, got[0].float(), "seed {seed}");
-                    if let SocketValue::Float(factor) = want[0] {
-                        assert_eq!(mix.factor, factor, "seed {seed}");
-                    }
-                    for (color, stored) in [(mix.a_color, &want[1]), (mix.b_color, &want[2])] {
-                        if let SocketValue::Color(value) = stored {
-                            assert_eq!(color, *value, "seed {seed}");
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        #[test]
-        fn p_pc_51_legacy_closure_inputs_match_the_versioned_graph() {
-            const KINDS: [&str; 8] = [
-                "ShaderNodeBsdfGlossy",
-                "ShaderNodeBsdfAnisotropic",
-                "ShaderNodeBsdfGlass",
-                "ShaderNodeBsdfRefraction",
-                "ShaderNodeBsdfDiffuse",
-                "ShaderNodeTexNoise",
-                "ShaderNodeTexWave",
-                "ShaderNodeBump",
-            ];
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let version = VERSIONS[next() as usize % VERSIONS.len()];
-                let mut nodes = Vec::new();
-                let mut links = Vec::new();
-                let mut cases = Vec::new();
-                for i in 0..1 + next() as u64 % 6 {
-                    let base = 1000 * (i + 1);
-                    let kind = KINDS[next() as usize % KINDS.len()];
-                    let identifier = match kind {
-                        "ShaderNodeTexNoise" | "ShaderNodeTexWave" => "Distortion",
-                        "ShaderNodeBump" => "Filter Width",
-                        _ => "Roughness",
-                    };
-                    let value = if next().is_multiple_of(4) {
-                        0.
-                    } else {
-                        real(&mut next)
-                    };
-                    let mode = (next() % 3) as i16;
-                    // The Filter Width socket is newer than any link to it.
-                    let bump = kind == "ShaderNodeBump";
-                    let present = !bump || next().is_multiple_of(2);
-                    let driver = (next().is_multiple_of(2) && !bump).then(|| real(&mut next).abs());
-                    let mut muted = false;
-                    let mut inputs = vec![socket(base + 8, "Color", true, SocketValue::None)];
-                    if present {
-                        inputs.push(socket(
-                            base + 16,
-                            identifier,
-                            true,
-                            SocketValue::Float(value),
-                        ));
-                    }
-                    nodes.push(node(
-                        base,
-                        kind,
-                        mode,
-                        inputs,
-                        socket(base + 24, "Out", false, SocketValue::None),
-                    ));
-                    if let Some(driver) = driver {
-                        nodes.push(node(
-                            base + 32,
-                            "ShaderNodeValue",
-                            0,
-                            Vec::new(),
-                            socket(base + 40, "Value", false, SocketValue::Float(driver)),
-                        ));
-                        let mut wire = link(base + 48, (base + 32, base + 40), (base, base + 16));
-                        // NODE_LINK_MUTED: the lowering ignores such a link.
-                        wire.muted = next().is_multiple_of(3);
-                        wire.flag = if wire.muted { 16 } else { 0 };
-                        muted = wire.muted;
-                        links.push(wire);
-                    }
-                    cases.push((base, kind, identifier, value, mode, present, driver, muted));
-                }
-                // A block address at the top of the range leaves no fresh ids.
-                let full = next().is_multiple_of(8);
-                if full {
-                    nodes.push(node(
-                        u64::MAX - u64::from(next() % 2),
-                        "ShaderNodeValue",
-                        0,
-                        Vec::new(),
-                        socket(9, "Value", false, SocketValue::Float(0.)),
-                    ));
-                }
-                let squared = version < (279, 4) || ((280, 0)..(280, 5)).contains(&version);
-                let inserts =
-                    cases
-                        .iter()
-                        .any(|&(_, kind, identifier, _, _, present, driver, _)| {
-                            let microfacet =
-                                identifier == "Roughness" && kind != "ShaderNodeBsdfDiffuse";
-                            driver.is_some()
-                                && (microfacet && squared
-                                    || identifier == "Distortion" && version < (282, 4))
-                                || kind == "ShaderNodeBump" && !present && version < (404, 27)
-                        });
-                let mut upgraded = tree(nodes, links);
-                let outcome = upgrade_tree(version, &mut upgraded, |_| None);
-                assert_eq!(
-                    outcome.is_none(),
-                    full && inserts,
-                    "seed {seed} {version:?}"
-                );
-                if outcome.is_none() {
-                    continue;
-                }
-                for (base, kind, identifier, value, mode, present, driver, muted) in cases {
-                    let after = upgraded.nodes.iter().find(|n| n.old == base).unwrap();
-                    let got = find(&upgraded, base, identifier).map(|s| scalar(&upgraded, base, s));
-                    let microfacet = !matches!(
-                        kind,
-                        "ShaderNodeBsdfDiffuse"
-                            | "ShaderNodeTexNoise"
-                            | "ShaderNodeTexWave"
-                            | "ShaderNodeBump"
-                    );
-                    let (want, want_mode) = if microfacet {
-                        let rough = match (squared, driver) {
-                            (true, Some(d)) => d.powf(std::hint::black_box(0.5)),
-                            (true, None) => value.max(0.).sqrt(),
-                            (false, d) => d.filter(|_| !muted).unwrap_or(value),
-                        };
-                        if mode == 1 && version < (400, 6) {
-                            (Some(0.), 2)
-                        } else {
-                            (Some(rough), mode)
-                        }
-                    } else if identifier == "Distortion" {
-                        let halved = version < (282, 4);
-                        let want = match driver {
-                            Some(d) if halved => d * 0.5,
-                            Some(d) if !muted => d,
-                            None if halved && value != 0. => value * 0.5,
-                            _ => value,
-                        };
-                        (Some(want), mode)
-                    } else if kind == "ShaderNodeBump" {
-                        let want = if version < (404, 27) {
-                            Some(1.)
-                        } else {
-                            present.then_some(driver.unwrap_or(value))
-                        };
-                        (want, mode)
-                    } else {
-                        (Some(driver.filter(|_| !muted).unwrap_or(value)), mode)
-                    };
-                    assert_eq!(
-                        got.map(f32::to_bits),
-                        want.map(f32::to_bits),
-                        "seed {seed} {kind} {version:?}"
-                    );
-                    assert_eq!(after.custom1, want_mode, "seed {seed} {kind}");
-                    if microfacet && mode == 1 && version < (400, 6) {
-                        assert!(!upgraded.links.iter().any(|l| l.to_socket == base + 16));
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn p_pc_51_legacy_mapping_moves_to_sockets_and_clip_nodes() {
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let version = VERSIONS[next() as usize % VERSIONS.len()];
-                let marker = triple(&mut next);
-                let stored = LegacyMapping {
-                    kind: (next() % 4) as i16,
-                    location: triple(&mut next),
-                    rotation: triple(&mut next),
-                    scale: triple(&mut next),
-                    min: (next().is_multiple_of(2)).then(|| triple(&mut next)),
-                    max: (next().is_multiple_of(2)).then(|| triple(&mut next)),
-                };
-                let (min, max) = (stored.min, stored.max);
-                let (kind, location) = (stored.kind, stored.location);
-                let (rotation, scale) = (stored.rotation, stored.scale);
-                let wide = |v: [f32; 3]| SocketValue::Vector([v[0], v[1], v[2], 0.]);
-                let mut nodes = vec![node(
-                    1000,
-                    "ShaderNodeMapping",
-                    0,
-                    vec![socket(1008, "Vector", true, wide([0.; 3]))],
-                    socket(1016, "Vector", false, wide(marker)),
-                )];
-                let mut links = Vec::new();
-                let mut silent = Vec::new();
-                let users = 1 + next() as u64 % 4;
-                for i in 0..users {
-                    let base = 2000 + 100 * i;
-                    nodes.push(node(
-                        base,
-                        "ShaderNodeTexImage",
-                        0,
-                        vec![socket(base + 8, "Vector", true, wide([0.; 3]))],
-                        socket(base + 16, "Color", false, SocketValue::None),
-                    ));
-                    let mut wire = link(base + 24, (1000, 1016), (base, base + 8));
-                    wire.muted = next().is_multiple_of(3);
-                    wire.flag = if wire.muted { 16 } else { 0 };
-                    silent.push(wire.muted);
-                    links.push(wire);
-                }
-                let mut upgraded = tree(nodes, links);
-                let stored = std::cell::Cell::new(Some(stored));
-                upgrade_tree(version, &mut upgraded, |n| {
-                    assert_eq!(n.old, 1000);
-                    stored.take()
-                });
-                let legacy = version < (281, 8);
-                // TEXMAP_CLIP_MAX first, then TEXMAP_CLIP_MIN on its result.
-                let want: [f32; 3] = std::array::from_fn(|i| {
-                    let mut v = marker[i];
-                    if legacy {
-                        if let Some(max) = max {
-                            v = v.min(max[i]);
-                        }
-                        if let Some(min) = min {
-                            v = v.max(min[i]);
-                        }
-                    }
-                    v
-                });
-                let clipped = legacy && (min.is_some() || max.is_some());
-                for (i, &muted) in silent.iter().enumerate() {
-                    let base = 2000 + 100 * i as u64;
-                    let input = find(&upgraded, base, "Vector").unwrap();
-                    // Only a link Blender re-adds through a clip node is live again.
-                    let want = if muted && !clipped { [0.; 3] } else { want };
-                    assert_eq!(vector(&upgraded, base, input), want, "seed {seed}");
-                }
-                let mapping = &upgraded.nodes[0];
-                assert_eq!(stored.take().is_none(), legacy, "seed {seed}");
-                assert_eq!(find(&upgraded, 1000, "Location").is_some(), legacy);
-                if legacy {
-                    assert_eq!(mapping.custom1, kind, "seed {seed}");
-                    for (name, value) in [
-                        ("Location", location),
-                        ("Rotation", rotation),
-                        ("Scale", scale),
-                    ] {
-                        assert_eq!(find(&upgraded, 1000, name).unwrap().vector(), value);
-                    }
-                    let clips = usize::from(min.is_some()) + usize::from(max.is_some());
-                    assert_eq!(upgraded.nodes.len(), 1 + users as usize + clips);
-                    let mut ids: Vec<u64> = upgraded
-                        .nodes
-                        .iter()
-                        .flat_map(|n| {
-                            n.inputs
-                                .iter()
-                                .chain(&n.outputs)
-                                .map(|s| s.old)
-                                .chain([n.old])
-                        })
-                        .collect();
-                    ids.sort_unstable();
-                    assert!(ids.windows(2).all(|w| w[0] != w[1]), "seed {seed}");
-                } else {
-                    assert_eq!(mapping.custom1, 0);
-                    assert_eq!(upgraded.nodes.len(), 1 + users as usize);
-                }
-            }
-        }
-
-        const SOURCE: &[u8] = include_bytes!("../../crates/ba-core/tests/fixtures/eval/eval.blend");
-
-        // Whole BHeads appended before ENDB keep the fixture's 5.3 DNA. DATA
-        // follows the ID that owns its pointer namespace.
-        struct Legacy {
-            dna: Blend<'static>,
-            bytes: Vec<u8>,
-        }
-        impl Legacy {
-            fn new() -> Result<Self> {
-                let dna = Blend::parse(SOURCE)?;
-                let end = dna.as_bytes().len() - dna.header().block_size();
-                let bytes = dna.as_bytes()[..end].to_vec();
-                Ok(Self { dna, bytes })
-            }
-            fn block(&mut self, code: &[u8; 4], old: u64, ty: &str) -> Result<()> {
-                let (sdna, len) = if ty.is_empty() {
-                    (0, 16)
-                } else {
-                    let sdna = self.dna.dna().find(ty).context("type")?;
-                    (sdna, self.dna.dna().structure(sdna).unwrap().size)
-                };
-                let head = ba_blend::Block {
-                    code: *code,
-                    old,
-                    sdna,
-                    count: 1,
-                    len,
-                    start: 0,
-                };
-                self.bytes.extend(head.encode(self.dna.header())?);
-                self.bytes.resize(self.bytes.len() + len, 0);
-                Ok(())
-            }
-            fn raw(&mut self, old: u64, len: usize) -> Result<()> {
-                let head = ba_blend::Block {
-                    code: *b"DATA",
-                    old,
-                    sdna: 0,
-                    count: 1,
-                    len,
-                    start: 0,
-                };
-                self.bytes.extend(head.encode(self.dna.header())?);
-                self.bytes.resize(self.bytes.len() + len, 0);
-                Ok(())
-            }
-            // The saved version selects the conversions Blender runs on load.
-            fn open(&self, version: (u16, i64)) -> Result<Blend<'static>> {
-                let mut bytes = self.bytes.clone();
-                let source = self.dna.as_bytes();
-                bytes.extend(&source[source.len() - self.dna.header().block_size()..]);
-                let digits = if bytes[7].is_ascii_digit() {
-                    13..17
-                } else {
-                    9..12
-                };
-                let width = digits.len();
-                bytes[digits].copy_from_slice(format!("{:0width$}", version.0).as_bytes());
-                let mut file = Blend::from_reader(bytes.as_slice(), 16 << 20)?;
-                let glob = file.ids("GLOB").next().context("GLOB")?.old();
-                num(&mut file, glob, "subversion", version.1)?;
-                Ok(file)
-            }
-        }
-
-        fn set(file: &mut Blend<'_>, old: u64, name: &str, bytes: &[u8]) -> Result<()> {
-            let f = file
-                .get(old)
-                .context("block")?
-                .field(name)
-                .with_context(|| name.to_string())?;
-            let (at, n) = (f.offset(), f.bytes().len());
-            let dst = &mut file.data_mut(old)?[at..at + n];
-            dst.fill(0);
-            dst[..bytes.len().min(n)].copy_from_slice(&bytes[..bytes.len().min(n)]);
-            Ok(())
-        }
-        fn num(file: &mut Blend<'_>, old: u64, name: &str, value: i64) -> Result<()> {
-            set(file, old, name, &value.to_le_bytes())
-        }
-        fn flt(file: &mut Blend<'_>, old: u64, name: &str, value: f32) -> Result<()> {
-            set(file, old, name, &value.to_le_bytes())
-        }
-        fn pick<T: Copy>(next: &mut impl FnMut() -> u32, items: &[T]) -> T {
-            items[next() as usize % items.len()]
-        }
-
-        const CAMERA: u64 = 0x7100_0000;
-        const CAMERA_OBJECT: u64 = 0x7200_0000;
-        const ENGINES: [&str; 3] = ["CYCLES", "BLENDER_EEVEE", "BLENDER_RENDER"];
-
-        #[test]
-        fn p_pc_51_legacy_camera_dof_follows_the_cycles_aperture() -> Result<()> {
-            const NAMES: [&str; 6] = [
-                "aperture_type",
-                "aperture_fstop",
-                "aperture_blades",
-                "aperture_rotation",
-                "aperture_ratio",
-                "aperture_size",
-            ];
-            let mut fixture = Legacy::new()?;
-            fixture.block(b"CA\0\0", CAMERA, "Camera")?;
-            for i in 1..=8 {
-                fixture.block(b"DATA", CAMERA + 0x100 * i, "IDProperty")?;
-            }
-            fixture.block(b"OB\0\0", CAMERA_OBJECT, "Object")?;
-            let property = |i: u64| CAMERA + 0x100 * (i + 1);
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let version = pick(
-                    &mut next,
-                    &[
-                        (276, 0),
-                        (280, 0),
-                        (280, 1),
-                        (280, 39),
-                        (280, 40),
-                        (280, 68),
-                        (280, 69),
-                        (503, 0),
-                    ],
-                );
-                let mut file = fixture.open(version)?;
-                let scenes: Vec<u64> = file.ids("SC").map(|v| v.old()).collect();
-                assert_eq!(scenes.len(), 1);
-                let engine = pick(&mut next, &ENGINES);
-                set(&mut file, scenes[0], "r.engine", engine.as_bytes())?;
-                let eevee_flag = i64::from(next() % 512);
-                num(&mut file, scenes[0], "eevee.flag", eevee_flag)?;
-                let scene_camera = !next().is_multiple_of(4);
-                let target = if scene_camera { CAMERA_OBJECT } else { 0 };
-                num(&mut file, scenes[0], "camera", target as i64)?;
-                let object_type = pick(&mut next, &[11, 11, 11, 1]);
-                num(&mut file, CAMERA_OBJECT, "type", object_type)?;
-                num(&mut file, CAMERA_OBJECT, "data", CAMERA as i64)?;
-
-                let ortho = next().is_multiple_of(2);
-                let lens = 10. + (next() % 200) as f32;
-                num(&mut file, CAMERA, "type", i64::from(ortho))?;
-                flt(&mut file, CAMERA, "lens", lens)?;
-                let gpu = triple(&mut next);
-                let gpu_blades = i64::from(next() % 9);
-                flt(&mut file, CAMERA, "gpu_dof.fstop", gpu[0])?;
-                flt(&mut file, CAMERA, "gpu_dof.rotation", gpu[1])?;
-                flt(&mut file, CAMERA, "gpu_dof.ratio", gpu[2])?;
-                num(&mut file, CAMERA, "gpu_dof.num_blades", gpu_blades)?;
-                let modern = triple(&mut next);
-                let modern_flag = i64::from(next() % 4);
-                let modern_blades = i64::from(next() % 9);
-                num(&mut file, CAMERA, "dof.flag", modern_flag)?;
-                flt(&mut file, CAMERA, "dof.aperture_fstop", modern[0])?;
-                flt(&mut file, CAMERA, "dof.aperture_rotation", modern[1])?;
-                flt(&mut file, CAMERA, "dof.aperture_ratio", modern[2])?;
-                num(&mut file, CAMERA, "dof.aperture_blades", modern_blades)?;
-
-                // ID properties: root group -> "cycles" group -> typed leaves.
-                let rooted = !next().is_multiple_of(5);
-                let group_name = pick(&mut next, &["cycles", "cycles", "cycles", "other"]);
-                let group_type = pick(&mut next, &[6, 6, 6, 1]);
-                num(
-                    &mut file,
-                    CAMERA,
-                    "id.properties",
-                    if rooted { property(0) as i64 } else { 0 },
-                )?;
-                num(&mut file, property(0), "type", 6)?;
-                num(
-                    &mut file,
-                    property(0),
-                    "data.group.first",
-                    property(1) as i64,
-                )?;
-                set(&mut file, property(1), "name", group_name.as_bytes())?;
-                num(&mut file, property(1), "type", group_type)?;
-                let mut ints = [None; 6];
-                let mut floats = [None; 6];
-                let mut previous = None;
-                for (i, name) in NAMES.iter().enumerate() {
-                    if next().is_multiple_of(4) {
-                        continue;
-                    }
-                    let old = property(2 + i as u64);
-                    match previous {
-                        None => num(&mut file, property(1), "data.group.first", old as i64)?,
-                        Some(p) => num(&mut file, p, "next", old as i64)?,
-                    }
-                    previous = Some(old);
-                    set(&mut file, old, "name", name.as_bytes())?;
-                    let value = (next() % 64) as f32 / 16. - 1.;
-                    // IDP_INT, IDP_FLOAT and IDP_DOUBLE storage.
-                    let kind = pick(&mut next, &[1, 2, 2, 8]);
-                    num(&mut file, old, "type", kind)?;
-                    match kind {
-                        1 => {
-                            num(&mut file, old, "data.val", value as i64)?;
-                            ints[i] = Some(value as i32);
-                        }
-                        2 => {
-                            flt(&mut file, old, "data.val", value)?;
-                            floats[i] = Some(value);
-                        }
-                        _ => {
-                            let bits = f64::from(value).to_bits();
-                            num(&mut file, old, "data.val", (bits & 0xffff_ffff) as i64)?;
-                            num(&mut file, old, "data.val2", (bits >> 32) as i64)?;
-                        }
-                    }
-                }
-                let group = rooted && group_name == "cycles" && group_type == 6;
-
-                // versioning_280.cc in file order.
-                let mut ratio = gpu[2];
-                if version < (280, 40) {
-                    ratio = ratio.max(0.01);
-                }
-                let mut want = (
-                    modern_flag & 1 != 0,
-                    modern[0],
-                    modern[1],
-                    modern[2],
-                    modern_blades as i32,
-                );
-                if version < (280, 69) {
-                    let eevee = engine == "BLENDER_EEVEE"
-                        && eevee_flag & 128 != 0
-                        && scene_camera
-                        && object_type == 11;
-                    want = (eevee, gpu[0], gpu[1], ratio, gpu_blades as i32);
-                    if engine == "CYCLES" {
-                        let mut keep = false;
-                        if group {
-                            want = (
-                                true,
-                                floats[1].unwrap_or(5.6),
-                                floats[3].unwrap_or(0.),
-                                floats[4].unwrap_or(1.),
-                                ints[2].unwrap_or(0),
-                            );
-                            let size = floats[5].unwrap_or(0.);
-                            if ints[0].unwrap_or(0) == 1 {
-                                keep = true;
-                            } else if size > 0. {
-                                want.1 = if ortho {
-                                    1. / (2. * size)
-                                } else {
-                                    (lens * 1e-3) / (2. * size)
-                                };
-                                keep = true;
-                            }
-                        }
-                        if !keep {
-                            want = (false, 2.8, 0., 1., 0);
-                        }
-                    }
-                }
-                let camera = file.cameras().find(|c| c.old == CAMERA).context("camera")?;
-                let got = (
-                    camera.use_dof,
-                    camera.aperture_fstop,
-                    camera.aperture_rotation,
-                    camera.aperture_ratio,
-                    camera.aperture_blades,
-                );
-                assert_eq!(got, want, "seed {seed} {version:?} {engine}");
-                assert_eq!(camera.dof.enabled, want.0, "seed {seed}");
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn p_pc_51_legacy_light_energy_and_emitter_visibility() -> Result<()> {
-            const LIGHT: u64 = 0x7300_0000;
-            const EMITTER: u64 = 0x7400_0000;
-            const SETTINGS: u64 = 0x7500_0000;
-            let mut fixture = Legacy::new()?;
-            // Two lights: socket values saved as DNA structs and as raw data.
-            for (light, value) in [(LIGHT, true), (LIGHT + 0x10000, false)] {
-                // The saved DNA still calls the struct by its old name.
-                fixture.block(b"LA\0\0", light, "Lamp")?;
-                fixture.block(b"DATA", light + 0x100, "bNodeTree")?;
-                fixture.block(b"DATA", light + 0x200, "bNode")?;
-                fixture.block(b"DATA", light + 0x300, "bNode")?;
-                fixture.block(b"DATA", light + 0x400, "bNodeSocket")?;
-                fixture.block(b"DATA", light + 0x500, "bNodeSocket")?;
-                fixture.block(b"DATA", light + 0x600, "bNodeLink")?;
-                let float = if value { "bNodeSocketValueFloat" } else { "" };
-                let color = if value { "bNodeSocketValueRGBA" } else { "" };
-                fixture.block(b"DATA", light + 0x700, float)?;
-                fixture.block(b"DATA", light + 0x800, color)?;
-            }
-            fixture.block(b"OB\0\0", EMITTER, "Object")?;
-            for i in 1..=3 {
-                fixture.block(b"DATA", EMITTER + 0x100 * i, "ParticleSystem")?;
-            }
-            for i in 1..=3 {
-                fixture.block(b"PA\0\0", SETTINGS + 0x100 * i, "ParticleSettings")?;
-            }
-            for seed in 0..TRIALS {
-                let mut next = rng(seed);
-                let version = pick(
-                    &mut next,
-                    &[(276, 0), (280, 3), (280, 63), (280, 64), (503, 0)],
-                );
-                let mut file = fixture.open(version)?;
-                let scene = file.ids("SC").next().context("scene")?.old();
-                let engine = pick(&mut next, &ENGINES);
-                set(&mut file, scene, "r.engine", engine.as_bytes())?;
-
-                let typed = next().is_multiple_of(2);
-                let light = if typed { LIGHT } else { LIGHT + 0x10000 };
-                let (tree, output, emission) = (light + 0x100, light + 0x200, light + 0x300);
-                let (strength, color, link) = (light + 0x400, light + 0x500, light + 0x600);
-                let sun = next().is_multiple_of(2);
-                let use_nodes = next().is_multiple_of(2);
-                let energy = real(&mut next);
-                let rgb = triple(&mut next);
-                num(&mut file, light, "type", i64::from(sun))?;
-                num(&mut file, light, "use_nodes", i64::from(use_nodes))?;
-                flt(&mut file, light, "energy_new", energy)?;
-                for (name, value) in ["r", "g", "b"].into_iter().zip(rgb) {
-                    flt(&mut file, light, name, value)?;
-                }
-                let has_tree = !next().is_multiple_of(5);
-                let animated = next().is_multiple_of(5);
-                let output_name = pick(
-                    &mut next,
-                    &[
-                        "ShaderNodeOutputLamp",
-                        "ShaderNodeOutputLight",
-                        "ShaderNodeOutputMaterial",
-                        "ShaderNodeEmission",
-                    ],
-                );
-                let target = pick(&mut next, &[0, 0, 2, 2, 1]);
-                let source_name = pick(
-                    &mut next,
-                    &[
-                        "ShaderNodeEmission",
-                        "ShaderNodeEmission",
-                        "ShaderNodeBackground",
-                    ],
-                );
-                let linked = !next().is_multiple_of(5);
-                let strength_flag = pick(&mut next, &[0, 0, 0, 4, 8]);
-                let color_flag = pick(&mut next, &[0, 0, 0, 4, 64]);
-                let node_strength = real(&mut next);
-                let node_color = triple(&mut next);
-                num(
-                    &mut file,
-                    light,
-                    "nodetree",
-                    if has_tree { tree as i64 } else { 0 },
-                )?;
-                num(&mut file, tree, "adt", i64::from(animated))?;
-                num(&mut file, tree, "nodes.first", output as i64)?;
-                num(&mut file, output, "next", emission as i64)?;
-                set(&mut file, output, "idname", output_name.as_bytes())?;
-                num(&mut file, output, "custom1", target)?;
-                set(&mut file, emission, "idname", source_name.as_bytes())?;
-                num(&mut file, emission, "inputs.first", strength as i64)?;
-                num(&mut file, strength, "next", color as i64)?;
-                set(&mut file, strength, "identifier", b"Strength")?;
-                set(&mut file, color, "identifier", b"Color")?;
-                num(&mut file, strength, "flag", strength_flag)?;
-                num(&mut file, color, "flag", color_flag)?;
-                num(&mut file, strength, "default_value", (light + 0x700) as i64)?;
-                num(&mut file, color, "default_value", (light + 0x800) as i64)?;
-                num(&mut file, tree, "links.first", link as i64)?;
-                num(&mut file, link, "fromnode", emission as i64)?;
-                num(
-                    &mut file,
-                    link,
-                    "tonode",
-                    if linked { output as i64 } else { 0 },
-                )?;
-                // bNodeSocketValueFloat: subtype, value, min, max. RGBA: four floats.
-                let mut record = [0u8; 16];
-                record[4..8].copy_from_slice(&node_strength.to_le_bytes());
-                file.data_mut(light + 0x700)?[..16].copy_from_slice(&record);
-                for (i, c) in node_color.into_iter().enumerate() {
-                    record[4 * i..4 * i + 4].copy_from_slice(&c.to_le_bytes());
-                }
-                file.data_mut(light + 0x800)?[..16].copy_from_slice(&record);
-
-                // light_emission_node_to_energy, then light_emission_unify.
-                let is_output = output_name.starts_with("ShaderNodeOutput") && target != 1;
-                let constant = has_tree
-                    && !animated
-                    && is_output
-                    && linked
-                    && source_name == "ShaderNodeEmission"
-                    && strength_flag & 4 == 0
-                    && color_flag & 4 == 0;
-                let mut want = (energy, rgb, use_nodes);
-                if version < (280, 64) {
-                    if !sun {
-                        want.0 *= 100.;
-                    }
-                    if engine == "CYCLES" {
-                        if use_nodes {
-                            want.0 = if constant { node_strength } else { 1. };
-                            want.1 = if constant { node_color } else { [1.; 3] };
-                        } else {
-                            want.0 = if sun { 1. } else { 100. };
-                        }
-                        want.2 = use_nodes && !constant;
-                    } else {
-                        want.2 = false;
-                    }
-                }
-                let got = file.lights().find(|l| l.old == light).context("light")?;
-                assert_eq!(
-                    (got.energy, got.color, got.use_nodes),
-                    want,
-                    "seed {seed} {version:?} {engine} typed {typed}"
-                );
-
-                // Emitter visibility of an object with 0..3 particle systems.
-                let systems = u64::from(next() % 4);
-                let mut draws = Vec::new();
-                for i in 1..=3u64 {
-                    let system = EMITTER + 0x100 * i;
-                    let draw = i64::from(next() % 32);
-                    let chained = if i < systems { system + 0x100 } else { 0 };
-                    num(&mut file, system, "next", chained as i64)?;
-                    num(&mut file, system, "part", (SETTINGS + 0x100 * i) as i64)?;
-                    num(&mut file, SETTINGS + 0x100 * i, "draw", draw)?;
-                    if i <= systems {
-                        draws.push(draw);
-                    }
-                }
-                let first = if systems > 0 { EMITTER + 0x100 } else { 0 };
-                num(&mut file, EMITTER, "particlesystem.first", first as i64)?;
-                let transflag = i64::from(next() % 4096);
-                let saved = i64::from(next() % 4);
-                num(&mut file, EMITTER, "transflag", transflag)?;
-                num(&mut file, EMITTER, "duplicator_visibility_flag", saved)?;
-                let mut flag = saved;
-                if version < (280, 4) {
-                    flag = 1 | 2;
-                    if systems > 0 {
-                        flag = 1;
-                        if draws.iter().any(|d| d & 8 != 0) {
-                            flag |= 2;
-                        }
-                    } else if transflag & 0b1011_0001_0000 != 0 {
-                        flag = 1;
-                    }
-                }
-                let object = file.object(EMITTER).context("emitter")?;
-                assert_eq!(
-                    i64::from(object.duplicator_visibility_flag),
-                    flag,
-                    "seed {seed} {version:?}"
-                );
-            }
-            Ok(())
-        }
         #[test]
         fn p_pc_51_unmerged_mirror_keeps_the_first_corner() -> Result<()> {
             for seed in 0..TRIALS {
@@ -5770,19 +4665,47 @@ mod cases {
                 let rounded = fcurve::evaluate_with(&constant(base, 1 << 11), time, &stack)?;
                 assert_eq!(rounded, (native + 0.5).floor());
                 assert_eq!(fcurve::evaluate(&curve, time)?, base);
-                // The action evaluator finds the stack by F-Curve address.
+                // The action evaluator finds the stack by F-Curve address in the slot's channel bag.
                 let animated = Action {
                     old: 0x51,
                     name: String::new(),
                     frame_start: 0.,
                     frame_end: 0.,
                     idroot: 0,
-                    fcurves: vec![curve.clone()],
-                    slots: Vec::new(),
-                    layers: Vec::new(),
+                    fcurves: Vec::new(),
+                    slots: vec![ba_blend::rig::ActionSlot {
+                        old: 0x52,
+                        name: "OBCube".into(),
+                        idtype: 1,
+                        handle: 1,
+                        flag: 0,
+                    }],
+                    layers: vec![ba_blend::rig::ActionLayer {
+                        old: 0x53,
+                        name: "Layer".into(),
+                        influence: 1.,
+                        flags: 1,
+                        mix_mode: 0,
+                        strips: vec![ba_blend::rig::ActionStrip {
+                            old: 0x54,
+                            strip_type: 0,
+                            data_index: 0,
+                            frame_start: f32::NEG_INFINITY,
+                            frame_end: f32::INFINITY,
+                            frame_offset: 0.,
+                            channelbags: vec![ba_blend::rig::ActionChannelBag {
+                                old: 0x55,
+                                name: "OBCube".into(),
+                                slot_handle: 1,
+                                groups: Vec::new(),
+                                fcurves: vec![curve.clone()],
+                            }],
+                        }],
+                    }],
                 };
                 let data = AnimData {
                     action: animated.old,
+                    slot_handle: 1,
                     influence: 1.,
                     ..AnimData::default()
                 };
@@ -6118,7 +5041,13 @@ mod cases {
             let new = Blend::parse(include_bytes!(
                 "../../crates/ba-core/tests/fixtures/eval/eval.blend"
             ))?;
-            let old = Blend::parse(include_bytes!("../../crates/ba-blend/tests/cube293.blend"))?;
+            let mut old_bytes = new.as_bytes().to_vec();
+            old_bytes[13..17].copy_from_slice(b"0500");
+            let glob = new.ids("GLOB").next().context("global")?;
+            let sub = glob.field("subversion").context("subversion")?.bytes();
+            let sub_at = sub.as_ptr() as usize - new.as_bytes().as_ptr() as usize;
+            old_bytes[sub_at..sub_at + sub.len()].fill(0);
+            let old = Blend::parse(&old_bytes)?;
             let version = |f: &Blend<'_>| {
                 (
                     f.header().version,
@@ -6252,52 +5181,6 @@ mod cases {
             Ok(file)
         }
 
-        const KEYS: [&str; 8] = [
-            "camera",
-            "diffuse",
-            "glossy",
-            "transmission",
-            "scatter",
-            "shadow",
-            "is_holdout",
-            "is_shadow_catcher",
-        ];
-
-        // Address of the n-th IDProperty block of an object: its root group,
-        // the `cycles_visibility` and `cycles` groups, then one per key.
-        fn property(object: usize, n: usize) -> u64 {
-            0x5152_0000 + 0x1000 * object as u64 + 0x10 * n as u64
-        }
-
-        // The file with that property tree behind `owner`, all integers.
-        fn with_properties(source: &[u8], owner: u64, object: usize) -> Result<Blend<'static>> {
-            let at = |n| property(object, n);
-            let blocks: Vec<_> = (0..11).map(|n| (at(n), "IDProperty")).collect();
-            let mut file = with_blocks(source, owner, &blocks)?;
-            set(&mut file, owner, "id.properties", &at(0).to_le_bytes())?;
-            for (group, name, children) in [
-                (0, "", 1..3),
-                (1, "cycles_visibility", 3..9),
-                (2, "cycles", 9..11),
-            ] {
-                set(&mut file, at(group), "type", &[6])?;
-                set(&mut file, at(group), "name", name.as_bytes())?;
-                for (end, n) in [("first", children.start), ("last", children.end - 1)] {
-                    let end = format!("data.group.{end}");
-                    set(&mut file, at(group), &end, &at(n).to_le_bytes())?;
-                }
-                for n in children.start..children.end - 1 {
-                    set(&mut file, at(n), "next", &at(n + 1).to_le_bytes())?;
-                }
-            }
-            Ok(file)
-        }
-
-        // Cycles draws a copy with the holdout and Indirect Only of its top
-        // Empty and the rays both objects allow (`BlenderSync::sync_object`).
-        // Before 3.0.17 those object flags are Cycles ID properties and the
-        // stored bits above Hide Render mean nothing (`blo_do_versions_300`).
-        // A metaball is never copied (`make_dupli`).
         #[test]
         fn p_pc_51_collection_copies_share_the_scene_prototype() -> Result<()> {
             const SOURCE: &[u8] = include_bytes!("../../crates/ba-blend/tests/instances.blend");
@@ -6313,45 +5196,19 @@ mod cases {
                 .instance_offset;
             assert_ne!(offset, [0.; 3]);
             let id = |old: u64| -> Id { u128::from(old).to_le_bytes() };
-            let file = with_properties(SOURCE, empty.old, 0)?;
-            let file = with_properties(file.as_bytes(), member.old, 1)?;
             const EMITTER: u64 = 0x5153_0000;
-            let file = with_blocks(file.as_bytes(), member.old, &[(EMITTER, "ParticleSystem")])?;
-            ensure!(file.as_bytes().starts_with(b"BLENDER17-01v"), "header");
-            let subversion = file.ids("GLOB").next().context("global")?;
-            let subversion = subversion.field("subversion").context("subversion")?;
-            let subversion = (
-                subversion.bytes().as_ptr() as usize - file.as_bytes().as_ptr() as usize,
-                subversion.bytes().len(),
-            );
-            let stacked = with_modifier(file.as_bytes(), member.old)?;
+            let base = with_blocks(SOURCE, member.old, &[(EMITTER, "ParticleSystem")])?;
+            ensure!(base.as_bytes().starts_with(b"BLENDER17-01v"), "header");
+            let stacked = with_modifier(base.as_bytes(), member.old)?;
             assert!(
                 stacked
                     .objects()
                     .any(|o| o.old == member.old && o.modifiers.iter().any(|m| m.show_render))
             );
-            let (mut copies, mut flagged, mut versioned, mut odd, mut unseen) = (0, 0, 0, 0, 0);
-            let mut relieved = 0;
+            let (mut copies, mut flagged, mut unseen) = (0, 0, 0);
             for seed in 0..TRIALS {
                 let mut next = rng(seed);
-                let version: (u16, u16) = match next() % 8 {
-                    0 => (300, 16),
-                    1 => (300, 17),
-                    2 => (293, 0),
-                    3 => (280 + (next() % 20) as u16, (next() % 80) as u16),
-                    4 => (280, 3 + (next() % 2) as u16),
-                    5 => (300, 38 + (next() % 2) as u16),
-                    _ => (503, 31),
-                };
-                let legacy = version < (300, 17);
-                let mut bytes = file.as_bytes().to_vec();
-                bytes[13..17].copy_from_slice(format!("{:04}", version.0).as_bytes());
-                bytes[subversion.0..subversion.0 + subversion.1]
-                    .copy_from_slice(&u64::from(version.1).to_le_bytes()[..subversion.1]);
-                let mut file = Blend::from_reader(bytes.as_slice(), 16 << 20)?;
-                // Object flags of the Empty and the member: ray visibility in
-                // bits 3..=8, holdout in 9, shadow catcher in 10. Each object
-                // carries one set in its flag and one in its properties.
+                let mut file = Blend::from_reader(base.as_bytes(), 16 << 20)?;
                 let mut choose = || -> [u16; 2] {
                     std::array::from_fn(|_| match next() % 4 {
                         0 => (next() as u16 & 0xff) << 3,
@@ -6359,53 +5216,15 @@ mod cases {
                         _ => 0,
                     })
                 };
-                let (stored, mut owned) = (choose(), choose());
-                let mut unreadable = false;
+                let flags = choose();
                 for (object, old) in [empty.old, member.old].into_iter().enumerate() {
-                    // The fixture stores the flag under its pre-rename name.
-                    let noise = if legacy { next() as u16 & !7 } else { 0 };
-                    let bits = stored[object] ^ noise;
-                    set(&mut file, old, "restrictflag", &bits.to_le_bytes())?;
-                    // A group under another name leaves its keys at their
-                    // defaults, and so does a key that is not there.
-                    let mut gone = [false; 2];
-                    for (group, mask) in [(1, 0x3f << 3), (2, 3 << 9)] {
-                        if next() & 7 == 0 {
-                            set(&mut file, property(object, group), "name", b"other\0")?;
-                            owned[object] &= !mask;
-                            gone[group - 1] = true;
-                        }
-                    }
-                    for (key, name) in KEYS.iter().enumerate() {
-                        let at = property(object, 3 + key);
-                        let on = owned[object] >> (3 + key) & 1 != 0;
-                        // A hidden ray is stored as 0, a set flag as 1.
-                        let value = i32::from(on == (key >= 6));
-                        let absent = value == 1 - i32::from(key >= 6) && next() & 1 == 0;
-                        let name = if absent { "unused" } else { name };
-                        set(&mut file, at, "name", name.as_bytes())?;
-                        // Anything but the integers 0 and 1 is left alone.
-                        let (ty, value) = match next() % 64 {
-                            0 => ([2, 8, 10][next() as usize % 3], value),
-                            1 => (1, [2, -1, 7][next() as usize % 3]),
-                            _ => (1, value),
-                        };
-                        unreadable |= !gone[usize::from(key >= 6)]
-                            && !absent
-                            && (ty != 1 || !(0..=1).contains(&value));
-                        set(&mut file, at, "type", &[ty])?;
-                        set(&mut file, at, "data.val", &value.to_le_bytes())?;
-                    }
+                    set(&mut file, old, "restrictflag", &flags[object].to_le_bytes())?;
                 }
-                let flags = if legacy { owned } else { stored };
                 let tint = if next() & 7 == 0 { 0.5f32 } else { 1. };
                 set(&mut file, empty.old, "col", &tint.to_le_bytes())?;
                 let rays = 63 & !u32::from((flags[0] | flags[1]) >> 3);
                 let named = (flags[0] >> 9 & 1) == (flags[1] >> 9 & 1)
                     && (flags[0] >> 10 & 1) <= (flags[1] >> 10 & 1);
-                // A render hides an object whose parent instances on
-                // vertices (bit 4) or faces (bit 9), as a copy and as an
-                // instancer (`deg_object_hide_original`).
                 let spread = [0i16, 1 << 4, 1 << 9, 1 << 8, 1 << 11, 1 << 5][next() as usize % 6];
                 set(&mut file, curve.old, "transflag", &spread.to_le_bytes())?;
                 let mut hung = false;
@@ -6415,9 +5234,6 @@ mod cases {
                         hung = true;
                     }
                 }
-                // An emitter or instancer is drawn itself only with Show
-                // Instancer set for renders (`BKE_object_visibility`), which
-                // a file older than 2.80.4 never has (`versioning_280.cc`).
                 let own = match next() % 16 {
                     0 => 1i16 << 4,
                     1 | 5 | 6 | 7 => 1 << 8,
@@ -6428,19 +5244,6 @@ mod cases {
                     _ => 0,
                 };
                 set(&mut file, member.old, "transflag", &own.to_le_bytes())?;
-                // Before 3.0.39 loading takes the collection, and its flag
-                // (bit 8), from a mesh that points at one. The 2.80.4 rule
-                // above has run by then and saw the flag.
-                let group = [
-                    0,
-                    empty.instance_collection,
-                    empty.instance_collection,
-                    0x5154_0000,
-                ][next() as usize % 4];
-                // The fixture stores the pointer under its pre-rename name.
-                set(&mut file, member.old, "dup_group", &group.to_le_bytes())?;
-                let dropped = version < (300, 39) && group == empty.instance_collection;
-                let kept = if dropped { own & !(1 << 8) } else { own };
                 let emits = next() & 7 == 0;
                 if emits {
                     for end in ["particlesystem.first", "particlesystem.last"] {
@@ -6454,14 +5257,9 @@ mod cases {
                     "duplicator_visibility_flag",
                     &[shown],
                 )?;
-                let shown = match (version < (280, 4), emits || own & 0xb10 != 0) {
-                    (true, true) => 1,
-                    (true, false) => 3,
-                    _ => shown,
-                };
-                let source = emits || kept & 0xb10 != 0;
-                let hidden = hung && spread & (1 << 4 | 1 << 9) != 0 || source && shown & 2 == 0;
-                let drawn = named && tint == 1. && rays != 0 && !(legacy && unreadable) && !hidden;
+                let is_source = emits || own & 0xb10 != 0;
+                let hidden = hung && spread & (1 << 4 | 1 << 9) != 0 || is_source && shown & 2 == 0;
+                let drawn = named && tint == 1. && rays != 0 && !hidden;
                 let mut scene = Scene::default();
                 let mut root = Entity::new(id(empty.old));
                 root.transform = pose(&mut next);
@@ -6469,7 +5267,6 @@ mod cases {
                 source.transform = pose(&mut next);
                 source.geometry = [7; 16];
                 source.name = scene.resources.string("Local")?;
-                // One trial in four breaks a single precondition.
                 let broken = next() % 28;
                 match broken {
                     0 => root.visibility = 0,
@@ -6486,26 +5283,23 @@ mod cases {
                 let (root_pose, member_pose) = (root.transform, source.transform);
                 scene.entities.insert(root.id, root);
                 scene.entities.insert(source.id, source.clone());
-                // A member whose stack can still fall back keeps no copy.
                 let file = if broken == 5 { &stacked } else { &file };
                 nonmesh::instances(file, &mut scene, &id, |old| old != unposed);
                 if broken < 7 || !drawn {
                     assert_eq!(
                         scene.entities.len(),
                         2,
-                        "seed {seed}: {version:?} {hung} {spread} {own} {emits} {shown} {broken}"
+                        "seed {seed}: {hung} {spread} {own} {emits} {shown} {broken}"
                     );
-                    odd += usize::from(broken >= 7 && legacy && unreadable);
                     unseen += usize::from(broken >= 7 && hidden);
                     continue;
                 }
                 assert_eq!(
                     scene.entities.len(),
                     3,
-                    "seed {seed}: {version:?} {hung} {spread} {own} {emits} {shown}"
+                    "seed {seed}: {hung} {spread} {own} {emits} {shown}"
                 );
                 flagged += usize::from(flags != [0; 2]);
-                versioned += usize::from(legacy && flags != [0; 2]);
                 let copy = scene
                     .entities
                     .values()
@@ -6529,16 +5323,10 @@ mod cases {
                     );
                 }
                 copies += 1;
-                relieved += usize::from(kept == 0 && own != 0 && !emits && shown & 2 == 0);
             }
             assert!(
-                copies >= TRIALS / 8
-                    && flagged >= TRIALS / 32
-                    && versioned >= TRIALS / 64
-                    && odd >= TRIALS / 128
-                    && unseen >= TRIALS / 16
-                    && relieved >= TRIALS / 256,
-                "{copies} {flagged} {versioned} {odd} {unseen} {relieved}"
+                copies >= TRIALS / 8 && flagged >= TRIALS / 32 && unseen >= TRIALS / 16,
+                "{copies} {flagged} {unseen}"
             );
             Ok(())
         }

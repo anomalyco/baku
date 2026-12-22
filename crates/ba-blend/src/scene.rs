@@ -3,7 +3,7 @@
 //! All records are snapshots copied from the file; edits go through the
 //! fixed-size transform setters on [`Blend`].
 
-use crate::{Blend, Endian, Error, Result, Value};
+use crate::{Blend, Error, Result, Value};
 use std::collections::HashSet;
 use std::fmt;
 
@@ -888,41 +888,7 @@ impl Object {
         } else {
             v.int("restrictflag")
         };
-        let visibility = if file_version(blend) < (300, 17) {
-            let mut vis = Visibility::from_bits(raw_bits & 7);
-            let props = v.follow("id.properties");
-            let find_group = |gname: &str| {
-                props.and_then(|root| {
-                    root.list("data.group")
-                        .find(|p| p.int("type") == 6 && p.string("name") == gname)
-                })
-            };
-            let prop_bool = |grp: Option<Value<'_>>, key: &str, default: bool| -> bool {
-                grp.and_then(|g| g.list("data.group").find(|p| p.string("name") == key))
-                    .map_or(default, |p| p.int("data.val") != 0)
-            };
-            let cvis = find_group("cycles_visibility");
-            if cvis.is_some() {
-                vis.hide_camera = !prop_bool(cvis, "camera", true);
-                vis.hide_diffuse = !prop_bool(cvis, "diffuse", true);
-                vis.hide_glossy = !prop_bool(cvis, "glossy", true);
-                vis.hide_transmission = !prop_bool(cvis, "transmission", true);
-                vis.hide_volume_scatter = !prop_bool(cvis, "scatter", true);
-                vis.hide_shadow = !prop_bool(cvis, "shadow", true);
-            }
-            let cobj = find_group("cycles");
-            if cobj.is_some() {
-                vis.holdout = prop_bool(cobj, "is_holdout", false);
-                vis.shadow_catcher = prop_bool(cobj, "is_shadow_catcher", false);
-            }
-            if raw_type == 10 {
-                vis.hide_camera = true;
-                vis.shadow_catcher = true;
-            }
-            vis
-        } else {
-            Visibility::from_bits(raw_bits)
-        };
+        let visibility = Visibility::from_bits(raw_bits);
         let visible = visibility.viewport() && visibility.render();
         let data = v.ptr("data");
         let data_name = if data == 0 {
@@ -936,19 +902,7 @@ impl Object {
         let material_slots = read_material_slots(blend, v);
         let modifiers = read_modifiers(v);
         let transflag = int_any(v, &["transflag"], 0) as i16;
-        let duplicator_visibility_flag = if file_version(blend) < (280, 4) {
-            const PART_DRAW_EMITTER: i64 = 1 << 3;
-            let mut systems = v.list("particlesystem").peekable();
-            let emitter = systems.peek().is_some().then(|| {
-                systems.any(|psys| {
-                    psys.follow("part")
-                        .is_some_and(|part| part.int("draw") & PART_DRAW_EMITTER != 0)
-                })
-            });
-            legacy_instancer_visibility(emitter, transflag)
-        } else {
-            int_any(v, &["duplicator_visibility_flag"], 3) as u8
-        };
+        let duplicator_visibility_flag = int_any(v, &["duplicator_visibility_flag"], 3) as u8;
         let instance_collection = ["instance_collection", "dup_group", "dupli_group"]
             .into_iter()
             .map(|name| v.ptr(name))
@@ -1058,86 +1012,6 @@ impl fmt::Display for SensorFit {
     }
 }
 
-/// `versioning_280.cc`: before 2.80.4 the emitter was drawn at render time
-/// only when a particle system asked for it.
-fn legacy_instancer_visibility(emitter_draw: Option<bool>, transflag: i16) -> u8 {
-    const OB_DUPLI: i16 = (1 << 4) | (1 << 8) | (1 << 9) | (1 << 11);
-    match emitter_draw {
-        Some(render) => 1 | (u8::from(render) << 1),
-        None if transflag & OB_DUPLI != 0 => 1,
-        None => 3,
-    }
-}
-/// File version and subversion, ordered like `MAIN_VERSION_FILE_ATLEAST`.
-fn file_version(blend: &Blend<'_>) -> (u16, i64) {
-    (
-        blend.header().version,
-        blend.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    )
-}
-
-/// The Cycles add-on's ID property group of a data-block saved before its
-/// settings moved into DNA.
-fn cycles_properties(id: Value<'_>) -> Option<Value<'_>> {
-    let root = id.follow("id.properties")?;
-    root.list("data.group")
-        .find(|p| p.int("type") == 6 && p.string("name") == "cycles")
-}
-
-// `version_cycles_property_int` and `_float`: only a property of exactly
-// that type counts.
-fn cycles_number(group: Value<'_>, name: &str, float: bool) -> Option<f64> {
-    let p = group
-        .list("data.group")
-        .find(|p| p.string("name") == name)?;
-    match (p.int("type"), float) {
-        (1, false) => Some(p.int("data.val") as f64),
-        (2, true) => Some(f64::from(p.float("data.val"))),
-        _ => None,
-    }
-}
-
-fn first_scene_is_cycles(blend: &Blend<'_>) -> bool {
-    blend
-        .ids("SC")
-        .next()
-        .is_none_or(|scene| scene.string("r.engine") == "CYCLES")
-}
-
-/// `do_versions_after_linking_280`: depth of field moved from the Cycles
-/// add-on properties and the GPU settings into `Camera.dof` in 2.80.69.
-fn legacy_dof(
-    cycles_engine: bool,
-    eevee_dof: bool,
-    ortho: bool,
-    lens: f32,
-    gpu: [f32; 3],
-    gpu_blades: i32,
-    cycles: Option<[Option<f64>; 6]>,
-) -> (bool, f32, f32, f32, i32) {
-    let [fstop, rotation, ratio] = gpu;
-    if !cycles_engine {
-        return (eevee_dof, fstop, rotation, ratio, gpu_blades);
-    }
-    if let Some([kind, fstop, blades, rotation, ratio, size]) = cycles {
-        let blades = blades.unwrap_or(0.) as i32;
-        let rotation = rotation.unwrap_or(0.) as f32;
-        let ratio = ratio.unwrap_or(1.) as f32;
-        let size = size.unwrap_or(0.) as f32;
-        if kind.unwrap_or(0.) as i32 == 1 {
-            return (true, fstop.unwrap_or(5.6) as f32, rotation, ratio, blades);
-        }
-        if size > 0. {
-            let fstop = if ortho {
-                1. / (2. * size)
-            } else {
-                (lens * 1e-3) / (2. * size)
-            };
-            return (true, fstop, rotation, ratio, blades);
-        }
-    }
-    (false, 2.8, 0., 1., 0)
-}
 /// Depth-of-field settings from `CameraDOFSettings`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DofSettings {
@@ -1248,73 +1122,6 @@ impl Camera {
             .map(|d| d.int("aperture_blades") as i32)
             .unwrap_or(0);
         let lens = f32_any(v, &["lens"], 50.0);
-        let version = file_version(blend);
-        let legacy = version < (280, 69);
-        let (use_dof, aperture_fstop, aperture_rotation, aperture_ratio, aperture_blades) =
-            if legacy {
-                let gpu = v.field("gpu_dof");
-                // `versioning_270.cc` and `versioning_280.cc` fill the members
-                // older files lack and clamp the ratio.
-                let fstop = gpu.map_or(128., |g| f32_any(g, &["fstop"], 0.));
-                let rotation = gpu.map_or(0., |g| f32_any(g, &["rotation"], 0.));
-                let missing = if version < (280, 1) { 1. } else { 0. };
-                let ratio = gpu.map_or(missing, |g| f32_any(g, &["ratio"], missing));
-                let ratio = if version < (280, 40) {
-                    ratio.max(0.01)
-                } else {
-                    ratio
-                };
-                // The EEVEE scene flag enabled depth of field on its camera.
-                let eevee_dof = blend.ids("SC").any(|scene| {
-                    scene.string("r.engine") == "BLENDER_EEVEE"
-                        && scene.int("eevee.flag") & (1 << 7) != 0
-                        && scene
-                            .follow("camera")
-                            .is_some_and(|ob| ob.int("type") == 11 && ob.ptr("data") == v.old())
-                });
-                let cycles = cycles_properties(v).map(|group| {
-                    [
-                        ("aperture_type", false),
-                        ("aperture_fstop", true),
-                        ("aperture_blades", false),
-                        ("aperture_rotation", true),
-                        ("aperture_ratio", true),
-                        ("aperture_size", true),
-                    ]
-                    .map(|(name, float)| cycles_number(group, name, float))
-                });
-                legacy_dof(
-                    first_scene_is_cycles(blend),
-                    eevee_dof,
-                    camera_type == 1,
-                    lens,
-                    [fstop, rotation, ratio],
-                    gpu.map_or(0, |g| g.int("num_blades") as i32),
-                    cycles,
-                )
-            } else {
-                (
-                    use_dof,
-                    aperture_fstop,
-                    aperture_rotation,
-                    aperture_ratio,
-                    aperture_blades,
-                )
-            };
-        let (focus_object, focus_object_name, focus_distance) = if legacy {
-            let old = v.ptr("dof_ob");
-            let name = blend
-                .get(old)
-                .map(|o| o.id_name().to_string())
-                .filter(|n| !n.is_empty());
-            (
-                (old != 0).then_some(old),
-                name,
-                f32_any(v, &["YF_dofdist", "dof_distance"], 0.),
-            )
-        } else {
-            (focus_object, focus_object_name, focus_distance)
-        };
         let dof = DofSettings {
             enabled: use_dof,
             focus_object,
@@ -1434,91 +1241,6 @@ impl fmt::Display for LightType {
     }
 }
 
-/// `light_emission_node_to_energy`: a constant Emission node on the light
-/// output becomes the light's own energy and colour.
-fn light_emission(light: Value<'_>) -> Option<(f32, [f32; 3])> {
-    let tree = light.follow("nodetree")?;
-    if tree.ptr("adt") != 0 {
-        return None;
-    }
-    let nodes: Vec<_> = tree.list("nodes").collect();
-    let mut output: Option<Value<'_>> = None;
-    for &node in &nodes {
-        if !matches!(
-            node.string("idname"),
-            "ShaderNodeOutputMaterial"
-                | "ShaderNodeOutputWorld"
-                | "ShaderNodeOutputLamp"
-                | "ShaderNodeOutputLight"
-        ) {
-            continue;
-        }
-        let active = |n: Value<'_>| n.int("flag") & 0x40 != 0;
-        let replace = match (node.int("custom1"), output.map(|o| o.int("custom1"))) {
-            (0 | 2, None) | (2, Some(0)) => true,
-            (0, Some(0)) | (2, Some(_)) => active(node) && !output.is_some_and(active),
-            _ => false,
-        };
-        if replace {
-            output = Some(node);
-        }
-    }
-    let output = output?.old();
-    let links: Vec<_> = tree.list("links").collect();
-    let emission = links.iter().find_map(|link| {
-        let from = link.follow("fromnode")?;
-        (link.ptr("tonode") == output && from.string("idname") == "ShaderNodeEmission")
-            .then_some(from)
-    })?;
-    let input = |name: &str| {
-        let socket = emission
-            .list("inputs")
-            .find(|s| s.string("identifier") == name)?;
-        let linked = socket.int("flag") & 4 != 0
-            || links.iter().any(|link| link.ptr("tosock") == socket.old());
-        (!linked).then_some(socket)
-    };
-    let strength = input("Strength")?;
-    let color = input("Color")?;
-    let endian = light.header().endian;
-    let floats = |socket: Value<'_>, typed: bool, at: usize| {
-        if let Some(value) = socket.follow("default_value").filter(|_| typed) {
-            return Some(value.floats::<4>("value"));
-        }
-        let bytes = socket.data("default_value")?.get(at..at + 12)?;
-        Some(std::array::from_fn(|i| {
-            if i < 3 {
-                endian.f32(bytes[4 * i..4 * i + 4].try_into().unwrap())
-            } else {
-                0.
-            }
-        }))
-    };
-    let typed = |socket: Value<'_>| socket.follow("default_value").is_some();
-    let energy = floats(strength, typed(strength), 4)?[0];
-    let [r, g, b, _] = floats(color, typed(color), 0)?;
-    Some((energy, [r, g, b]))
-}
-
-/// `light_emission_unify`: energy and colour of a light saved before 2.80.64.
-fn legacy_light_energy(
-    cycles_engine: bool,
-    sun: bool,
-    use_nodes: bool,
-    emission: Option<(f32, [f32; 3])>,
-    energy: f32,
-    color: [f32; 3],
-) -> (f32, [f32; 3], bool) {
-    let energy = if sun { energy } else { energy * 100. };
-    if !cycles_engine {
-        return (energy, color, false);
-    }
-    if use_nodes {
-        let (energy, color) = emission.unwrap_or((1., [1.; 3]));
-        return (energy, color, emission.is_none());
-    }
-    (if sun { 1. } else { 100. }, color, false)
-}
 /// Typed light record copied from an `LA` (`Lamp`) block.
 ///
 /// Energy prefers the 5.3 `energy_new` field and otherwise reads the current
@@ -1575,33 +1297,7 @@ impl Light {
         let g = f32_any(v, &["g"], 1.0);
         let b = f32_any(v, &["b"], 1.0);
         let use_nodes = v.int("use_nodes") != 0;
-        let (energy, [r, g, b], use_nodes) = if file_version(v.file()) < (280, 64) {
-            legacy_light_energy(
-                first_scene_is_cycles(v.file()),
-                ty == LightType::Sun,
-                use_nodes,
-                light_emission(v),
-                energy,
-                [r, g, b],
-            )
-        } else {
-            (energy, [r, g, b], use_nodes)
-        };
-        // Blender 4.0.9 changed the area emitter's power convention.
-        // Earlier SDNA has only the old energy field; later writers keep
-        // both for compatibility. Never rescale a modern value twice.
-        let version = v.header().version;
-        let energy = if ty == LightType::Area
-            && (version < 400 || (version == 400 && v.field("energy_new").is_none()))
-        {
-            (f64::from(energy) * std::f64::consts::FRAC_PI_4) as f32
-        } else {
-            energy
-        };
-        let mut mode = v.int("mode") as u32;
-        if version < 400 && matches!(ty, LightType::Point | LightType::Spot) {
-            mode |= 1 << 21;
-        }
+        let mode = v.int("mode") as u32;
         let spot_size = f32_any(v, &["spot_size", "spotsize"], std::f32::consts::FRAC_PI_4);
         let spot_blend = f32_any(v, &["spot_blend", "spotblend"], 0.15);
         let area_shape_id = v.int("area_shape") as i32;
@@ -1630,14 +1326,12 @@ impl Light {
             r,
             g,
             b,
-            // Until 3.5.7, point/spot shadow radius shared area_size.
-            radius: f32_any(v, &["radius"], if version <= 305 { area_size } else { 0. }),
+            radius: f32_any(v, &["radius"], 0.0),
             spot_size,
             spot_blend,
             spotsize: spot_size,
             spotblend: spot_blend,
-            // `versioning_280.cc`: the angular diameter replaces the soft size.
-            sun_angle: f32_any(v, &["sun_angle"], 2. * area_size.atan()),
+            sun_angle: f32_any(v, &["sun_angle"], 0.009_180_433),
             area_shape,
             area_shape_id,
             area_size,
@@ -1915,7 +1609,7 @@ impl<'a> Blend<'a> {
     }
 
     fn write_i16_field(&mut self, old: u64, names: &[&str], value: i16) -> Result<()> {
-        let (offset, endian) = {
+        let offset = {
             let v = self
                 .get(old)
                 .ok_or(Error::Invalid("missing object block"))?;
@@ -1929,17 +1623,13 @@ impl<'a> Blend<'a> {
             if f.bytes().len() != 2 {
                 return Err(Error::Invalid("unexpected object field size"));
             }
-            (f.offset(), self.header().endian)
+            f.offset()
         };
         let dest = self
             .data_mut(old)?
             .get_mut(offset..offset + 2)
             .ok_or(Error::Invalid("edit outside block"))?;
-        let bytes = match endian {
-            Endian::Little => value.to_le_bytes(),
-            Endian::Big => value.to_be_bytes(),
-        };
-        dest.copy_from_slice(&bytes);
+        dest.copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
 }

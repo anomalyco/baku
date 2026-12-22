@@ -1,6 +1,6 @@
 //! A byte-preserving block index. Payloads stay in file order; SDNA is
 //! consulted only for typed access, never to reserialize unknown data.
-use crate::{Block, Compression, Dna, Endian, Error, Header, Result, Value, compression};
+use crate::{Block, Compression, Dna, Error, Header, Result, Value, compression};
 use std::{borrow::Cow, collections::HashMap, io::Write, path::PathBuf};
 
 pub struct Blend<'a> {
@@ -208,17 +208,13 @@ impl<'a> Blend<'a> {
         self.patch_in(0, old, offset, values)
     }
     pub fn patch_in(&mut self, owner: u64, old: u64, offset: usize, values: &[f32]) -> Result<()> {
-        let endian = self.header.endian;
         let dest = self
             .data_mut_in(owner, old)?
             .get_mut(offset..)
             .and_then(|s| s.get_mut(..values.len().checked_mul(4)?))
             .ok_or(Error::Invalid("edit outside block"))?;
         for (chunk, &v) in dest.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            chunk.copy_from_slice(&match endian {
-                Endian::Little => v.to_le_bytes(),
-                Endian::Big => v.to_be_bytes(),
-            });
+            chunk.copy_from_slice(&v.to_le_bytes());
         }
         Ok(())
     }

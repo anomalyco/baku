@@ -1,19 +1,17 @@
-//! Blend-file and block-header encoding and decoding.
-//!
-//! Blender 5.x uses the 17-byte variable-length header (`BLENDER17-01v####`) with
-//! 32-byte `LargeBHead8` block headers. Older files use the 12-byte header
-//! (`BLENDER-v###`/`BLENDER_v###`, with `v` or `V` for endianness) and either
-//! 24-byte `SmallBHead8` (64-bit pointers) or 20-byte `BHead4` (32-bit pointers)
-//! block headers.
+//! Blend-file header encoding and decoding for Blender 5.0+ (`BLENDER17-01v05xx`).
 
 use crate::{Error, Result};
+
+/// User-facing error returned for pre-Blender 5.0 `.blend` files.
+pub const LEGACY_BLEND_UNSUPPORTED: &str =
+    "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+";
 
 /// Byte order of multi-byte values in a blend file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Endian {
     /// Little-endian (`v` in the file header).
     Little,
-    /// Big-endian (`V` in a legacy file header).
+    /// Big-endian (retained only for downstream enum exhaustiveness; rejected on parse).
     Big,
 }
 
@@ -50,49 +48,32 @@ impl Endian {
     pub fn f32(self, bytes: [u8; 4]) -> f32 {
         f32::from_bits(self.u32(bytes))
     }
-
-    /// Encode a 32-bit unsigned integer in this byte order.
-    pub(crate) fn put_u32(self, value: u32) -> [u8; 4] {
-        match self {
-            Self::Little => value.to_le_bytes(),
-            Self::Big => value.to_be_bytes(),
-        }
-    }
-
-    /// Encode a 64-bit unsigned integer in this byte order.
-    pub(crate) fn put_u64(self, value: u64) -> [u8; 8] {
-        match self {
-            Self::Little => value.to_le_bytes(),
-            Self::Big => value.to_be_bytes(),
-        }
-    }
 }
 
-/// Parsed `.blend` file header.
+/// Parsed Blender 5.0+ `.blend` file header (`BLENDER17-01v####`, 64-bit little-endian).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Header {
-    /// Byte order of all block headers and field data in the file.
+    /// Byte order of all block headers and field data in the file (always `Endian::Little`).
     pub endian: Endian,
-    /// Pointer width in bytes: 4 (classic `BHead4`) or 8.
+    /// Pointer width in bytes (always `8`).
     pub pointer_size: usize,
-    /// Blender version number, e.g. `503` for 5.3 and `402` for 4.2.
+    /// Blender version number, e.g. `503` for 5.3 (`>= 500`).
     pub version: u16,
     /// `true` for the 17-byte v1 header and `LargeBHead8` block headers.
     pub large: bool,
 }
 
-const LEGACY_HEADER_LEN: usize = 12;
+const CLASSIC_HEADER_LEN: usize = 12;
 const MODERN_HEADER_LEN: usize = 17;
-const BHEAD4_SIZE: usize = 20;
-const SMALL_BHEAD8_SIZE: usize = 24;
 const LARGE_BHEAD8_SIZE: usize = 32;
+const MIN_BLENDER_VERSION: u16 = 500;
 
 impl Header {
-    /// Parse the header at the start of `bytes`.
+    /// Parse the Blender 5.0+ v1 header at the start of `bytes`.
     ///
-    /// `bytes` may be a complete file or just its prefix. Modern v1 headers are
-    /// always 64-bit little-endian; classic headers support 32/64-bit pointers
-    /// and both byte orders.
+    /// Classic 12-byte `.blend` headers (`BLENDER-v...`, `BLENDER_v...`, `BLENDER-V...`,
+    /// `BLENDER_V...`) and v1 headers with version `< 500` are rejected with a clear
+    /// user-facing error asking to re-save in Blender 5.0+.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let magic = bytes
             .get(..7)
@@ -105,21 +86,13 @@ impl Header {
             .ok_or(Error::Invalid("truncated blend header"))?;
         if style == b'_' || style == b'-' {
             let head = bytes
-                .get(..LEGACY_HEADER_LEN)
+                .get(..CLASSIC_HEADER_LEN)
                 .ok_or(Error::Invalid("truncated blend header"))?;
-            let pointer_size = if style == b'_' { 4 } else { 8 };
-            let endian = match head[8] {
-                b'v' => Endian::Little,
-                b'V' => Endian::Big,
-                _ => return Err(Error::Invalid("invalid blend header endianness")),
-            };
-            let version = parse_digits(&head[9..12])?;
-            return Ok(Self {
-                endian,
-                pointer_size,
-                version,
-                large: false,
-            });
+            if !matches!(head[8], b'v' | b'V') {
+                return Err(Error::Invalid("invalid blend header endianness"));
+            }
+            let _ = parse_digits(&head[9..12])?;
+            return Err(Error::Invalid(LEGACY_BLEND_UNSUPPORTED));
         }
         if style != b'1' {
             return Err(Error::Invalid("unsupported blend header"));
@@ -140,6 +113,9 @@ impl Header {
             return Err(Error::Invalid("unsupported blend header endianness"));
         }
         let version = parse_digits(&head[13..17])?;
+        if version < MIN_BLENDER_VERSION {
+            return Err(Error::Invalid(LEGACY_BLEND_UNSUPPORTED));
+        }
         Ok(Self {
             endian: Endian::Little,
             pointer_size: 8,
@@ -148,62 +124,41 @@ impl Header {
         })
     }
 
-    /// Encode this header in its canonical form.
-    ///
-    /// Fails if the fields cannot be represented by the selected header format.
+    /// Encode this header in canonical 17-byte v1 form (`BLENDER17-01v####`).
     pub fn encode(self) -> Result<Vec<u8>> {
-        if self.large {
-            if self.pointer_size != 8 {
-                return Err(Error::Invalid("v1 blend header requires 64-bit pointers"));
-            }
-            if self.endian != Endian::Little {
-                return Err(Error::Invalid("v1 blend header requires little-endian"));
-            }
-            if self.version > 9999 {
-                return Err(Error::Invalid("blend version does not fit header"));
-            }
-            let mut out = Vec::with_capacity(MODERN_HEADER_LEN);
-            out.extend_from_slice(b"BLENDER17-01v");
-            push_decimal(&mut out, self.version, 4);
-            return Ok(out);
-        }
-        if self.pointer_size != 4 && self.pointer_size != 8 {
-            return Err(Error::Invalid("invalid blend pointer size"));
-        }
-        if self.version > 999 {
+        self.validate()?;
+        if self.version > 9999 {
             return Err(Error::Invalid("blend version does not fit header"));
         }
-        let mut out = Vec::with_capacity(LEGACY_HEADER_LEN);
-        out.extend_from_slice(b"BLENDER");
-        out.push(if self.pointer_size == 4 { b'_' } else { b'-' });
-        out.push(match self.endian {
-            Endian::Little => b'v',
-            Endian::Big => b'V',
-        });
-        push_decimal(&mut out, self.version, 3);
+        let mut out = Vec::with_capacity(MODERN_HEADER_LEN);
+        out.extend_from_slice(b"BLENDER17-01v");
+        push_decimal_4(&mut out, self.version);
         Ok(out)
     }
 
-    /// Length of this encoded file header in bytes: 12 for classic and 17 for v1.
-    #[must_use]
-    pub fn len_bytes(self) -> usize {
-        if self.large {
-            MODERN_HEADER_LEN
-        } else {
-            LEGACY_HEADER_LEN
+    pub(crate) fn validate(self) -> Result<()> {
+        if self.pointer_size != 8 {
+            return Err(Error::Invalid("v1 blend header requires 64-bit pointers"));
         }
+        if self.endian != Endian::Little {
+            return Err(Error::Invalid("v1 blend header requires little-endian"));
+        }
+        if !self.large || self.version < MIN_BLENDER_VERSION {
+            return Err(Error::Invalid(LEGACY_BLEND_UNSUPPORTED));
+        }
+        Ok(())
     }
 
-    /// Size in bytes of one `BHead` following this header.
+    /// Length of this encoded file header in bytes (always 17 for v1).
+    #[must_use]
+    pub fn len_bytes(self) -> usize {
+        MODERN_HEADER_LEN
+    }
+
+    /// Size in bytes of one `LargeBHead8` following this header (always 32).
     #[must_use]
     pub fn block_size(self) -> usize {
-        if self.pointer_size == 4 {
-            BHEAD4_SIZE
-        } else if self.large {
-            LARGE_BHEAD8_SIZE
-        } else {
-            SMALL_BHEAD8_SIZE
-        }
+        LARGE_BHEAD8_SIZE
     }
 }
 
@@ -221,13 +176,13 @@ fn parse_digits(bytes: &[u8]) -> Result<u16> {
     Ok(value)
 }
 
-fn push_decimal(out: &mut Vec<u8>, mut value: u16, width: usize) {
+fn push_decimal_4(out: &mut Vec<u8>, mut value: u16) {
     let mut digits = [b'0'; 4];
-    for slot in digits[..width].iter_mut().rev() {
+    for slot in digits.iter_mut().rev() {
         *slot = b'0' + (value % 10) as u8;
         value /= 10;
     }
-    out.extend_from_slice(&digits[..width]);
+    out.extend_from_slice(&digits);
 }
 
 #[cfg(test)]
@@ -239,91 +194,57 @@ mod tests {
     }
 
     #[test]
-    fn endian_reads_both_orders() {
+    fn endian_reads_little_endian_values() {
         assert_eq!(Endian::Little.u16([0x34, 0x12]), 0x1234);
-        assert_eq!(Endian::Big.u16([0x12, 0x34]), 0x1234);
         assert_eq!(Endian::Little.u32([0x78, 0x56, 0x34, 0x12]), 0x1234_5678);
-        assert_eq!(Endian::Big.u32([0x12, 0x34, 0x56, 0x78]), 0x1234_5678);
         assert_eq!(
             Endian::Little.u64([1, 2, 3, 4, 5, 6, 7, 8]),
             0x0807_0605_0403_0201
         );
-        assert_eq!(
-            Endian::Big.u64([1, 2, 3, 4, 5, 6, 7, 8]),
-            0x0102_0304_0506_0708
-        );
         assert_eq!(Endian::Little.f32(1.5f32.to_le_bytes()), 1.5);
-        assert_eq!(Endian::Big.f32((-2.25f32).to_be_bytes()), -2.25);
     }
 
     #[test]
-    fn parses_and_encodes_modern_header() {
-        let raw = b"BLENDER17-01v0503";
-        let h = Header::parse(raw).unwrap();
-        assert_eq!(
-            h,
-            Header {
-                endian: Endian::Little,
-                pointer_size: 8,
-                version: 503,
-                large: true,
-            }
-        );
-        assert_eq!(h.len_bytes(), 17);
-        assert_eq!(h.block_size(), 32);
-        assert_eq!(h.encode().unwrap(), raw);
-    }
-
-    #[test]
-    fn parses_and_encodes_classic_headers() {
-        let cases = [
-            (
-                b"BLENDER_v402".as_slice(),
-                Header {
-                    endian: Endian::Little,
-                    pointer_size: 4,
-                    version: 402,
-                    large: false,
-                },
-                20,
-            ),
-            (
-                b"BLENDER_V305".as_slice(),
-                Header {
-                    endian: Endian::Big,
-                    pointer_size: 4,
-                    version: 305,
-                    large: false,
-                },
-                20,
-            ),
-            (
-                b"BLENDER-v403".as_slice(),
-                Header {
-                    endian: Endian::Little,
-                    pointer_size: 8,
-                    version: 403,
-                    large: false,
-                },
-                24,
-            ),
-            (
-                b"BLENDER-V404".as_slice(),
-                Header {
-                    endian: Endian::Big,
-                    pointer_size: 8,
-                    version: 404,
-                    large: false,
-                },
-                24,
-            ),
-        ];
-        for (raw, expected, block_size) in cases {
+    fn parses_and_encodes_blender_5_headers() {
+        for (raw, version) in [
+            (b"BLENDER17-01v0500".as_slice(), 500),
+            (b"BLENDER17-01v0503".as_slice(), 503),
+        ] {
             let h = Header::parse(raw).unwrap();
-            assert_eq!(h, expected);
-            assert_eq!(h.len_bytes(), 12);
-            assert_eq!(h.block_size(), block_size);
+            assert_eq!(
+                h,
+                Header {
+                    endian: Endian::Little,
+                    pointer_size: 8,
+                    version,
+                    large: true,
+                }
+            );
+            assert_eq!(h.len_bytes(), 17);
+            assert_eq!(h.block_size(), 32);
             assert_eq!(h.encode().unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn rejects_pre_blender_5_headers_with_clear_message() {
+        for raw in [
+            b"BLENDER-v279".as_slice(),
+            b"BLENDER-v293".as_slice(),
+            b"BLENDER-v360".as_slice(),
+            b"BLENDER_v402".as_slice(),
+            b"BLENDER_V305".as_slice(),
+            b"BLENDER-v403".as_slice(),
+            b"BLENDER-V404".as_slice(),
+            b"BLENDER17-01v0405".as_slice(),
+            b"BLENDER17-01v0499".as_slice(),
+        ] {
+            let err = Header::parse(raw).unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid(LEGACY_BLEND_UNSUPPORTED)),
+                "unexpected error for {:?}: {err}",
+                std::str::from_utf8(raw)
+            );
         }
     }
 
@@ -361,7 +282,7 @@ mod tests {
             Header {
                 endian: Endian::Little,
                 pointer_size: 4,
-                version: 100,
+                version: 503,
                 large: true,
             }
             .encode(),
@@ -370,7 +291,7 @@ mod tests {
             Header {
                 endian: Endian::Big,
                 pointer_size: 8,
-                version: 500,
+                version: 503,
                 large: true,
             }
             .encode(),
@@ -378,8 +299,8 @@ mod tests {
         assert_invalid(
             Header {
                 endian: Endian::Little,
-                pointer_size: 2,
-                version: 100,
+                pointer_size: 8,
+                version: 403,
                 large: false,
             }
             .encode(),
@@ -388,8 +309,8 @@ mod tests {
             Header {
                 endian: Endian::Little,
                 pointer_size: 8,
-                version: 1000,
-                large: false,
+                version: 499,
+                large: true,
             }
             .encode(),
         );
@@ -402,17 +323,5 @@ mod tests {
             }
             .encode(),
         );
-    }
-
-    #[test]
-    fn encode_pads_small_versions() {
-        let h = Header {
-            endian: Endian::Big,
-            pointer_size: 4,
-            version: 7,
-            large: false,
-        };
-        assert_eq!(h.encode().unwrap(), b"BLENDER_V007");
-        assert_eq!(Header::parse(b"BLENDER17-01v0007").unwrap().version, 7);
     }
 }

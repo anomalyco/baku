@@ -1555,45 +1555,6 @@ mod tests {
     }
 
     #[test]
-    fn version_specific_id_defaults_guard_older_sdna() {
-        let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
-                .unwrap();
-        let light = engine.create(Kind::Light, "Key").unwrap();
-        let value = engine.value(light).unwrap();
-        assert_eq!(value.ty(), "Lamp");
-        assert!((value.float("energy") - 1000.0).abs() < 1e-6);
-
-        let world = engine.create(Kind::World, "Backdrop").unwrap();
-        let value = engine.value(world).unwrap();
-        assert_eq!(value.ty(), "World");
-        assert!((value.float("horr") - 0.050_876_09).abs() < 1e-6);
-
-        let scene = engine.create(Kind::Scene, "Second").unwrap();
-        let value = engine.value(scene).unwrap();
-        assert_eq!(value.ty(), "Scene");
-        assert_eq!(value.field("r.cfra").unwrap().int(""), 1);
-        assert_eq!(value.list("view_layers").count(), 1);
-        // A new scene shows through the default view, with no gamma applied.
-        assert_eq!(value.string("view_settings.view_transform"), "AgX");
-        assert_eq!(value.string("view_settings.look"), "None");
-        assert_eq!(value.string("display_settings.display_device"), "sRGB");
-        assert_eq!(value.float("view_settings.gamma"), 1.0);
-        assert_eq!(value.float("view_settings.exposure"), 0.0);
-
-        let object = engine.create_object("Empty", None).unwrap();
-        let collection = engine.create(Kind::Collection, "Props").unwrap();
-        engine.link_object(collection, object).unwrap();
-        assert!(
-            engine
-                .value(collection)
-                .unwrap()
-                .list("gobject")
-                .any(|link| link.ptr("ob") == object.old())
-        );
-    }
-
-    #[test]
     fn image_creation_uses_generated_source_enum() {
         let mut engine = NativeEngine::new().unwrap();
         let image = engine.create(Kind::Image, "Texture").unwrap();

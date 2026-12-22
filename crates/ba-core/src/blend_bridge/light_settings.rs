@@ -24,7 +24,7 @@ pub(super) fn number(group: Option<Value<'_>>, name: &str) -> Option<f32> {
         2 => p.float("data.val"),
         8 => {
             let bytes = [p.field("data.val")?.bytes(), p.field("data.val2")?.bytes()].concat();
-            f64::from_bits(p.header().endian.u64(bytes.try_into().ok()?)) as f32
+            f64::from_bits(u64::from_le_bytes(bytes.try_into().ok()?)) as f32
         }
         _ => return None,
     };
@@ -126,22 +126,12 @@ pub(in crate::blend_bridge) struct LightCycles {
 }
 
 pub(in crate::blend_bridge) fn light_cycles(
-    version: (u16, i64),
-    legacy_shadow: bool,
     mode: i64,
     cycles: &dyn Fn(&str) -> Option<f32>,
 ) -> LightCycles {
-    let cast_shadow = if legacy_shadow {
-        cycles("cast_shadow") != Some(0.)
-    } else {
-        mode & 1 != 0
-    };
     LightCycles {
-        cast_shadow,
-        mis: match cycles("use_multiple_importance_sampling") {
-            Some(v) => v != 0.,
-            None => version > (276, 5),
-        },
+        cast_shadow: mode & 1 != 0,
+        mis: cycles("use_multiple_importance_sampling") != Some(0.),
         portal: cycles("is_portal") == Some(1.),
         caustics: cycles("is_caustics_light") == Some(1.),
         max_bounces: cycles("max_bounces")
@@ -151,22 +141,11 @@ pub(in crate::blend_bridge) fn light_cycles(
 }
 
 pub(in crate::blend_bridge) fn caustic_settings(
-    version: (u16, i64),
     cycles: &dyn Fn(&str) -> Option<f32>,
 ) -> (bool, bool, bool) {
-    let mut reflective = cycles("caustics_reflective");
-    let mut refractive = cycles("caustics_refractive");
-    if version <= (272, 0)
-        && reflective.is_none()
-        && refractive.is_none()
-        && cycles("no_caustics").is_some_and(|v| v != 0.)
-    {
-        reflective = Some(0.);
-        refractive = Some(0.);
-    }
     (
-        reflective != Some(0.),
-        refractive != Some(0.),
+        cycles("caustics_reflective") != Some(0.),
+        cycles("caustics_refractive") != Some(0.),
         cycles("volume_biased") == Some(1.),
     )
 }
@@ -182,11 +161,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         return;
     };
     let group = properties(source, "cycles");
-    let version = (
-        file.header().version,
-        file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-    );
-    let (reflective, refractive, biased) = caustic_settings(version, &|name| number(group, name));
+    let (reflective, refractive, biased) = caustic_settings(&|name| number(group, name));
     let mut data = b"BALIT001".to_vec();
     let settings = u32::from(reflective) | (u32::from(refractive) << 1) | (u32::from(biased) << 2);
     let steps = number(group, "volume_max_steps")
@@ -198,17 +173,10 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     data.extend(settings.to_le_bytes());
     data.extend(steps.to_le_bytes());
     data.extend(rate.to_le_bytes());
-    // Match Cycles version_update.py. Older projects explicitly kept
-    // Tabulated Sobol when the background default changed to blue noise.
-    let sobol = version <= (402, 52) || number(group, "sampling_pattern") == Some(1.);
+    let sobol = number(group, "sampling_pattern") == Some(1.);
     let filter = number(group, "pixel_filter_type")
-        .or_else(|| {
-            (version <= (276, 10))
-                .then(|| number(group, "filter_type"))
-                .flatten()
-        })
         .filter(|n| (0.0..=2.).contains(n))
-        .unwrap_or(if version <= (276, 8) { 1. } else { 2. }) as u32;
+        .unwrap_or(2.) as u32;
     let width = if filter == 0 {
         1.
     } else {
@@ -217,7 +185,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
             .clamp(0.01, 10.)
     };
     let threshold = number(group, "light_sampling_threshold")
-        .unwrap_or(if version <= (278, 2) { 0. } else { 0.01 })
+        .unwrap_or(0.01)
         .clamp(0., 1.);
     data.extend(u32::from(sobol).to_le_bytes());
     data.extend(filter.to_le_bytes());
@@ -230,9 +198,6 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     for o in &objects {
         *unique.entry(o.id_name()).or_insert(0usize) += 1;
     }
-    // versioning_300.cc migrated these from add-on properties in 3.0.17.
-    let legacy = version < (300, 17);
-    let legacy_shadow = version < (402, 39);
     for o in objects {
         let name = o.id_name();
         if name.is_empty() || unique[name] != 1 {
@@ -243,30 +208,6 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
             .or_else(|| o.field("restrictflag"))
             .map_or(0, |v| v.int(""));
         let mut flags = ((visibility as u32) >> 9) & 3;
-        if legacy {
-            let c = properties(o, "cycles");
-            flags = u32::from(number(c, "is_holdout") == Some(1.))
-                | (u32::from(number(c, "is_shadow_catcher") == Some(1.)) << 1);
-            let vis = properties(o, "cycles_visibility");
-            for (i, key) in [
-                "camera",
-                "diffuse",
-                "glossy",
-                "transmission",
-                "scatter",
-                "shadow",
-            ]
-            .iter()
-            .enumerate()
-            {
-                if number(vis, key) == Some(0.) {
-                    flags |= 1 << (4 + i);
-                }
-            }
-            if o.int("type") == 10 {
-                flags |= 2 | 16;
-            }
-        }
         let pass = o.int("index").clamp(0, 32767) as u32;
         let mut spread = std::f32::consts::PI;
         let mut light_flags = 0u32;
@@ -284,9 +225,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
                 }
             }
             let cycles = properties(light, "cycles");
-            let fields = light_cycles(version, legacy_shadow, light.int("mode"), &|name| {
-                number(cycles, name)
-            });
+            let fields = light_cycles(light.int("mode"), &|name| number(cycles, name));
             if !fields.cast_shadow {
                 flags |= 4;
             }

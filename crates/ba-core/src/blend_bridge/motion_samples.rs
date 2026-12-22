@@ -1,9 +1,7 @@
 //! Saved-frame shutter motion for transform and deformation animation.
 //! The surface hook runs before BSG1 entities and meshes exist, so bind by a
 //! content-addressed BAMOT001 asset payload consumed by the worker.
-use crate::blend_bridge::{
-    animation, constraints, legacy, matrix, members, rigs, shapes, world_transform,
-};
+use crate::blend_bridge::{animation, constraints, matrix, members, rigs, shapes, world_transform};
 use anyhow::Result;
 use ba_blend::{
     Blend,
@@ -85,8 +83,7 @@ fn deform_positions(
     if value.ty() != "Mesh" || value.ptr("key") == 0 {
         return None;
     }
-    let mut mesh: Mesh = file.mesh(object.data).ok()?;
-    legacy::restore(file, &mut mesh).ok()?;
+    let mesh: Mesh = file.mesh(object.data).ok()?;
     shapes::positions(file, &mesh, frame).ok()
 }
 

@@ -12,7 +12,6 @@ mod geometry;
 mod groups;
 mod image;
 pub use image::texture;
-mod legacy;
 mod modifiers;
 mod operations;
 mod ramp;
@@ -635,7 +634,6 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         let Some(users) = bindings.remove(&mesh.old) else {
             continue;
         };
-        legacy::restore(blend, &mut mesh)?;
         if blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
             && users.keys().any(|id| {
                 !evaluated
@@ -1156,7 +1154,7 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
             let positions: Vec<_> = (0..after.positions.len())
                 .map(|i| after.position(i).unwrap())
                 .collect();
-            legacy::set_positions(&mut blend, address, &positions)?;
+            blend.set_positions(address, &positions)?;
         } else {
             replacements.push((address, after));
         }

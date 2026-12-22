@@ -1,10 +1,10 @@
-//! Blender DNA (SDNA) schema parsing and encoding.
+//! Blender 5.0+ DNA (SDNA) schema parsing and encoding (64-bit little-endian).
 //!
 //! The SDNA payload is a self-describing schema: interned member names,
 //! interned type names, one size per type, and a layout per structure. Fields
 //! store indexes into those tables rather than copied strings, so parsing a
 //! large schema allocates no string per field. Pointer and function-pointer
-//! members use the file pointer width, and any number of nested array
+//! members use 8-byte 64-bit pointers, and any number of nested array
 //! dimensions are folded into the field's element count and total byte size.
 
 use crate::{Endian, Error, Header, Result};
@@ -12,12 +12,11 @@ use std::collections::{HashMap, HashSet};
 
 /// SDNA table indices are signed shorts in Blender.
 const MAX_IDS: usize = i16::MAX as usize;
+const POINTER_SIZE: usize = 8;
 
 /// Parsed SDNA schema.
 #[derive(Debug, Clone)]
 pub struct Dna {
-    endian: Endian,
-    pointer_size: usize,
     names: Vec<String>,
     types: Vec<String>,
     type_sizes: Vec<usize>,
@@ -57,24 +56,17 @@ pub struct Field {
     pub size: usize,
     /// Number of elements: product of all array dimensions, or 1.
     pub count: usize,
-    /// True for pointers and function pointers (stored at file pointer width).
+    /// True for pointers and function pointers (stored as 8-byte 64-bit pointers).
     pub pointer: bool,
     /// Index into the SDNA type table.
     pub ty: usize,
 }
 
 impl Dna {
-    /// Parse a DNA1 payload (starting with `SDNA`) using the file header's
-    /// byte order and pointer width.
+    /// Parse a Blender 5.0+ DNA1 payload (starting with `SDNA`).
     pub fn parse(bytes: &[u8], header: Header) -> Result<Self> {
-        if header.pointer_size != 4 && header.pointer_size != 8 {
-            return Err(Error::Invalid("invalid SDNA pointer size"));
-        }
-        let mut reader = Reader {
-            bytes,
-            pos: 0,
-            endian: header.endian,
-        };
+        header.validate()?;
+        let mut reader = Reader { bytes, pos: 0 };
         reader.tag(b"SDNA")?;
 
         let names = reader.strings(b"NAME")?;
@@ -94,8 +86,6 @@ impl Dna {
 
         reader.tag(b"STRC")?;
         let struct_count = reader.u32()? as usize;
-        // Every structure uses a distinct type index, so there can be no more
-        // structures than types. This also bounds allocation before reading.
         if struct_count == 0 || struct_count > types.len() {
             return Err(Error::Invalid("invalid SDNA struct count"));
         }
@@ -140,7 +130,7 @@ impl Dna {
                 }
                 let meta = metas[name_idx];
                 let unit = if meta.pointer {
-                    header.pointer_size
+                    POINTER_SIZE
                 } else {
                     type_sizes[ty]
                 };
@@ -184,8 +174,6 @@ impl Dna {
         }
 
         Ok(Self {
-            endian: header.endian,
-            pointer_size: header.pointer_size,
             names,
             types,
             type_sizes,
@@ -194,8 +182,7 @@ impl Dna {
         })
     }
 
-    /// Encode the schema back to a canonical DNA1 payload using the byte order
-    /// and pointer width it was parsed with.
+    /// Encode the schema back to a canonical little-endian DNA1 payload.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.names.is_empty()
             || self.types.is_empty()
@@ -213,21 +200,21 @@ impl Dna {
 
         let mut out = Vec::new();
         out.extend_from_slice(b"SDNA");
-        encode_strings(&mut out, self.endian, b"NAME", &self.names)?;
-        encode_strings(&mut out, self.endian, b"TYPE", &self.types)?;
+        encode_strings(&mut out, b"NAME", &self.names)?;
+        encode_strings(&mut out, b"TYPE", &self.types)?;
 
         out.extend_from_slice(b"TLEN");
         for &size in &self.type_sizes {
             let size = u16::try_from(size)
                 .map_err(|_| Error::Invalid("SDNA type size does not fit TLEN"))?;
-            put_u16(&mut out, self.endian, size);
+            out.extend_from_slice(&size.to_le_bytes());
         }
         pad4(&mut out);
 
         out.extend_from_slice(b"STRC");
         let struct_count = u32::try_from(self.structures.len())
             .map_err(|_| Error::Invalid("SDNA struct count overflow"))?;
-        put_u32(&mut out, self.endian, struct_count);
+        out.extend_from_slice(&struct_count.to_le_bytes());
 
         let mut seen_types = HashSet::with_capacity(self.structures.len());
         for structure in &self.structures {
@@ -238,8 +225,8 @@ impl Dna {
                 .map_err(|_| Error::Invalid("SDNA struct type index overflow"))?;
             let field_count = u16::try_from(structure.fields.len())
                 .map_err(|_| Error::Invalid("SDNA field count overflow"))?;
-            put_u16(&mut out, self.endian, type_idx);
-            put_u16(&mut out, self.endian, field_count);
+            out.extend_from_slice(&type_idx.to_le_bytes());
+            out.extend_from_slice(&field_count.to_le_bytes());
             for field in &structure.fields {
                 if field.ty >= self.types.len() || field.name >= self.names.len() {
                     return Err(Error::Invalid("invalid SDNA field index"));
@@ -248,8 +235,8 @@ impl Dna {
                     .map_err(|_| Error::Invalid("SDNA field type index overflow"))?;
                 let name = u16::try_from(field.name)
                     .map_err(|_| Error::Invalid("SDNA field name index overflow"))?;
-                put_u16(&mut out, self.endian, ty);
-                put_u16(&mut out, self.endian, name);
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
             }
         }
         Ok(out)
@@ -266,10 +253,6 @@ impl Dna {
     }
 
     /// Field of structure `sdna` named `name`.
-    ///
-    /// A query without pointer or array decoration matches the member's bare
-    /// identifier (so `"name"` matches `name[258]` and `"prev"` matches
-    /// `*prev`); a full decorated spelling is also accepted.
     pub fn field(&self, sdna: usize, name: &str) -> Option<&Field> {
         if name.is_empty() {
             return None;
@@ -306,14 +289,14 @@ impl Dna {
         &self.structures
     }
 
-    /// Pointer width this schema was parsed with.
+    /// Pointer width (always 8 for Blender 5.0+).
     pub fn pointer_size(&self) -> usize {
-        self.pointer_size
+        POINTER_SIZE
     }
 
-    /// Byte order this schema was parsed with.
+    /// Byte order (always little-endian for Blender 5.0+).
     pub fn endian(&self) -> Endian {
-        self.endian
+        Endian::Little
     }
 }
 
@@ -327,7 +310,6 @@ impl Field {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    endian: Endian,
 }
 
 impl<'a> Reader<'a> {
@@ -350,18 +332,12 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Result<u16> {
         let bytes = self.take(2)?;
-        Ok(match self.endian {
-            Endian::Little => u16::from_le_bytes([bytes[0], bytes[1]]),
-            Endian::Big => u16::from_be_bytes([bytes[0], bytes[1]]),
-        })
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
     fn u32(&mut self) -> Result<u32> {
         let bytes = self.take(4)?;
-        Ok(match self.endian {
-            Endian::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            Endian::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        })
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn tag(&mut self, expected: &[u8; 4]) -> Result<()> {
@@ -382,8 +358,6 @@ impl<'a> Reader<'a> {
         if count == 0 || count > MAX_IDS {
             return Err(Error::Invalid("invalid SDNA string count"));
         }
-        // Every string is non-empty and NUL-terminated, so one byte per
-        // entry is a safe lower bound and rejects huge counts before alloc.
         if count > self.remaining() {
             return Err(Error::Invalid("SDNA string count exceeds input"));
         }
@@ -410,8 +384,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Parse the pointer and array decorations of a member name once per unique
-/// NAME entry, rejecting malformed brackets and overflowing counts.
 fn parse_member_name(name: &str) -> Result<NameMeta> {
     let pointer = name.starts_with('*') || name.starts_with("(*");
     let bytes = name.as_bytes();
@@ -450,7 +422,6 @@ fn parse_member_name(name: &str) -> Result<NameMeta> {
     Ok(NameMeta { count, pointer })
 }
 
-/// Bare C identifier of a decorated member spelling, e.g. `*rect[2]` -> `rect`.
 fn bare_name(full: &str) -> &str {
     fn is_id(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
@@ -467,19 +438,14 @@ fn bare_name(full: &str) -> &str {
     &rest[..end]
 }
 
-fn encode_strings(
-    out: &mut Vec<u8>,
-    endian: Endian,
-    tag: &[u8; 4],
-    values: &[String],
-) -> Result<()> {
+fn encode_strings(out: &mut Vec<u8>, tag: &[u8; 4], values: &[String]) -> Result<()> {
     if values.is_empty() || values.len() > MAX_IDS {
         return Err(Error::Invalid("invalid SDNA table size"));
     }
     out.extend_from_slice(tag);
     let count =
         u32::try_from(values.len()).map_err(|_| Error::Invalid("SDNA string count overflow"))?;
-    put_u32(out, endian, count);
+    out.extend_from_slice(&count.to_le_bytes());
     for value in values {
         if value.is_empty() || value.as_bytes().contains(&0) {
             return Err(Error::Invalid("invalid SDNA string"));
@@ -489,20 +455,6 @@ fn encode_strings(
     }
     pad4(out);
     Ok(())
-}
-
-fn put_u16(out: &mut Vec<u8>, endian: Endian, value: u16) {
-    match endian {
-        Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
-        Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
-    }
-}
-
-fn put_u32(out: &mut Vec<u8>, endian: Endian, value: u32) {
-    match endian {
-        Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
-        Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
-    }
 }
 
 fn pad4(out: &mut Vec<u8>) {
@@ -518,34 +470,22 @@ mod tests {
         Header::parse(b"BLENDER17-01v0503").expect("header")
     }
 
-    fn legacy_header(little: bool, pointer_size: usize) -> Header {
-        let text: &[u8] = match (little, pointer_size) {
-            (true, 8) => b"BLENDER-v300",
-            (true, 4) => b"BLENDER_v300",
-            (false, 8) => b"BLENDER-V300",
-            (false, 4) => b"BLENDER_V300",
-            _ => panic!("unsupported header"),
-        };
-        Header::parse(text).expect("legacy header")
-    }
-
-    /// Build a small schema with nested arrays, pointers, and a function pointer.
-    fn synthetic(endian: Endian, pointer: usize) -> Vec<u8> {
+    fn synthetic() -> Vec<u8> {
         let names = ["a", "mat[2][3]", "*ptr", "(*fn)()", "*ptrs[2]", "bytes[4]"];
         let types = ["char", "float", "void", "Thing"];
-        let sizes: [usize; 4] = [1, 4, 0, 1 + 24 + 4 + 4 * pointer];
+        let sizes: [u16; 4] = [1, 4, 0, 1 + 24 + 4 + 4 * 8];
 
         let mut out = Vec::new();
         out.extend_from_slice(b"SDNA");
         out.extend_from_slice(b"NAME");
-        put_u32(&mut out, endian, names.len() as u32);
+        out.extend_from_slice(&(names.len() as u32).to_le_bytes());
         for name in names {
             out.extend_from_slice(name.as_bytes());
             out.push(0);
         }
         pad4(&mut out);
         out.extend_from_slice(b"TYPE");
-        put_u32(&mut out, endian, types.len() as u32);
+        out.extend_from_slice(&(types.len() as u32).to_le_bytes());
         for ty in types {
             out.extend_from_slice(ty.as_bytes());
             out.push(0);
@@ -553,83 +493,80 @@ mod tests {
         pad4(&mut out);
         out.extend_from_slice(b"TLEN");
         for size in sizes {
-            put_u16(&mut out, endian, size as u16);
+            out.extend_from_slice(&size.to_le_bytes());
         }
         pad4(&mut out);
         out.extend_from_slice(b"STRC");
-        put_u32(&mut out, endian, 1);
-        put_u16(&mut out, endian, 3); // Thing
-        put_u16(&mut out, endian, 6);
-        let fields: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (2, 3), (2, 4), (0, 5)];
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // Thing
+        out.extend_from_slice(&6u16.to_le_bytes());
+        let fields: [(u16, u16); 6] = [(0, 0), (1, 1), (2, 2), (2, 3), (2, 4), (0, 5)];
         for (ty, name) in fields {
-            put_u16(&mut out, endian, ty as u16);
-            put_u16(&mut out, endian, name as u16);
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&name.to_le_bytes());
         }
         out
     }
 
     #[test]
     fn parses_and_roundtrips_synthetic() {
-        for (little, pointer) in [(true, 8), (true, 4), (false, 8), (false, 4)] {
-            let endian = if little { Endian::Little } else { Endian::Big };
-            let bytes = synthetic(endian, pointer);
-            let header = legacy_header(little, pointer);
-            let dna = Dna::parse(&bytes, header).expect("parse");
-            assert_eq!(dna.encode().expect("encode"), bytes);
+        let bytes = synthetic();
+        let header = modern_header();
+        let dna = Dna::parse(&bytes, header).expect("parse");
+        assert_eq!(dna.encode().expect("encode"), bytes);
+        assert_eq!(dna.pointer_size(), 8);
+        assert_eq!(dna.endian(), Endian::Little);
 
-            let sdna = dna.find("Thing").expect("Thing");
-            let structure = dna.structure(sdna).expect("structure");
-            assert_eq!(structure.size, 29 + 4 * pointer);
-            assert_eq!(structure.name, "Thing");
-            assert_eq!(dna.type_name(structure.ty), "Thing");
+        let sdna = dna.find("Thing").expect("Thing");
+        let structure = dna.structure(sdna).expect("structure");
+        assert_eq!(structure.size, 29 + 32);
+        assert_eq!(structure.name, "Thing");
+        assert_eq!(dna.type_name(structure.ty), "Thing");
 
-            let mat = dna.field(sdna, "mat").expect("mat");
-            assert_eq!(
-                (mat.offset, mat.size, mat.count, mat.pointer),
-                (1, 24, 6, false)
-            );
-            assert_eq!(dna.field(sdna, "mat[2][3]"), Some(mat));
+        let mat = dna.field(sdna, "mat").expect("mat");
+        assert_eq!(
+            (mat.offset, mat.size, mat.count, mat.pointer),
+            (1, 24, 6, false)
+        );
+        assert_eq!(dna.field(sdna, "mat[2][3]"), Some(mat));
 
-            let ptr = dna.field(sdna, "ptr").expect("ptr");
-            assert_eq!(
-                (ptr.offset, ptr.size, ptr.count, ptr.pointer),
-                (25, pointer, 1, true)
-            );
-            let func = dna.field(sdna, "fn").expect("fn");
-            assert_eq!(
-                (func.offset, func.size, func.count, func.pointer),
-                (25 + pointer, pointer, 1, true)
-            );
-            let ptrs = dna.field(sdna, "ptrs").expect("ptrs");
-            assert_eq!(
-                (ptrs.offset, ptrs.size, ptrs.count, ptrs.pointer),
-                (25 + 2 * pointer, 2 * pointer, 2, true)
-            );
-            let bytes_field = dna.field(sdna, "bytes").expect("bytes");
-            assert_eq!(
-                (
-                    bytes_field.offset,
-                    bytes_field.size,
-                    bytes_field.count,
-                    bytes_field.pointer
-                ),
-                (25 + 4 * pointer, 4, 4, false)
-            );
-        }
+        let ptr = dna.field(sdna, "ptr").expect("ptr");
+        assert_eq!(
+            (ptr.offset, ptr.size, ptr.count, ptr.pointer),
+            (25, 8, 1, true)
+        );
+        let func = dna.field(sdna, "fn").expect("fn");
+        assert_eq!(
+            (func.offset, func.size, func.count, func.pointer),
+            (33, 8, 1, true)
+        );
+        let ptrs = dna.field(sdna, "ptrs").expect("ptrs");
+        assert_eq!(
+            (ptrs.offset, ptrs.size, ptrs.count, ptrs.pointer),
+            (41, 16, 2, true)
+        );
+        let bytes_field = dna.field(sdna, "bytes").expect("bytes");
+        assert_eq!(
+            (
+                bytes_field.offset,
+                bytes_field.size,
+                bytes_field.count,
+                bytes_field.pointer
+            ),
+            (57, 4, 4, false)
+        );
     }
 
     #[test]
     fn rejects_malicious_counts() {
         let header = modern_header();
-        let bytes = synthetic(Endian::Little, 8);
+        let bytes = synthetic();
         assert!(Dna::parse(&bytes, header).is_ok());
 
-        // Huge NAME count.
         let mut bad = b"SDNA NAME".to_vec();
-        put_u32(&mut bad, Endian::Little, u32::MAX);
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Dna::parse(&bad, header).is_err());
 
-        // Huge TYPE count after a valid NAME table.
         let name_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let mut pos = 12;
         for _ in 0..name_count {
@@ -641,35 +578,32 @@ mod tests {
         pos = (pos + 3) & !3;
         let mut bad = bytes[..pos].to_vec();
         bad.extend_from_slice(b"TYPE");
-        put_u32(&mut bad, Endian::Little, u32::MAX);
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Dna::parse(&bad, header).is_err());
 
-        // Huge STRC count.
         let strc = bytes
             .windows(4)
             .position(|window| window == b"STRC")
             .expect("STRC");
         let mut bad = bytes[..strc].to_vec();
         bad.extend_from_slice(b"STRC");
-        put_u32(&mut bad, Endian::Little, u32::MAX);
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Dna::parse(&bad, header).is_err());
 
-        // Huge field count in STRC.
         let mut bad = bytes[..strc].to_vec();
         bad.extend_from_slice(b"STRC");
-        put_u32(&mut bad, Endian::Little, 1);
-        put_u16(&mut bad, Endian::Little, 3);
-        put_u16(&mut bad, Endian::Little, u16::MAX);
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        bad.extend_from_slice(&3u16.to_le_bytes());
+        bad.extend_from_slice(&u16::MAX.to_le_bytes());
         assert!(Dna::parse(&bad, header).is_err());
 
-        // Huge array dimension in a member name.
         let needle = b"bytes[4]";
         let at = bytes
             .windows(needle.len())
             .position(|window| window == needle)
             .expect("name");
         let replacement = b"bytes[999999999]";
-        let mut bad = bytes.clone();
+        let mut bad = bytes;
         bad.splice(at..at + needle.len(), replacement.iter().copied());
         assert!(Dna::parse(&bad, header).is_err());
     }
@@ -677,14 +611,13 @@ mod tests {
     #[test]
     fn rejects_truncation_and_layout_errors() {
         let header = modern_header();
-        let bytes = synthetic(Endian::Little, 8);
+        let bytes = synthetic();
         assert!(Dna::parse(&bytes[..bytes.len() - 1], header).is_err());
 
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(Dna::parse(&trailing, header).is_err());
 
-        // Change declared Thing size so the field sum no longer matches.
         let tlen = bytes
             .windows(4)
             .position(|window| window == b"TLEN")
@@ -694,7 +627,6 @@ mod tests {
         bad[last_size] = bad[last_size].wrapping_add(1);
         assert!(Dna::parse(&bad, header).is_err());
 
-        // Out-of-range field name index.
         let mut bad = bytes;
         let last = bad.len() - 2;
         bad[last] = 0xff;

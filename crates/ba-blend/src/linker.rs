@@ -973,19 +973,12 @@ fn compatible_type(
     }
     Ok(target)
 }
-fn read_ptr(bytes: &[u8], width: usize, e: Endian) -> u64 {
-    if width == 4 {
-        u64::from(e.u32(bytes.try_into().unwrap()))
-    } else {
-        e.u64(bytes.try_into().unwrap())
-    }
+fn read_ptr(bytes: &[u8], _width: usize, _e: Endian) -> u64 {
+    u64::from_le_bytes(bytes.try_into().unwrap())
 }
 
-fn write_ptr(dst: &mut [u8], value: u64, width: usize, e: Endian) {
-    match e {
-        Endian::Little => dst.copy_from_slice(&value.to_le_bytes()[..width]),
-        Endian::Big => dst.copy_from_slice(&value.to_be_bytes()[8 - width..]),
-    }
+fn write_ptr(dst: &mut [u8], value: u64, width: usize, _e: Endian) {
+    dst.copy_from_slice(&value.to_le_bytes()[..width]);
 }
 fn bare_ident(name: &str) -> &str {
     name.trim_start_matches('*')

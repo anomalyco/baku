@@ -1,7 +1,7 @@
 //! Native Hair/Curves (`CV`) and PointCloud (`PT`) readers that
 //! tessellate stored geometry into renderable surfaces.
 //!
-//! Curves are read from 5.x `AttributeStorage` or legacy `CustomData`
+//! Curves are read from Blender 5.0+ `AttributeStorage`
 //! (`position`, `radius`, `curve_type`, `cyclic`, `resolution`). Poly
 //! curves keep their control points; Catmull-Rom curves use Blender's basis
 //! and per-curve resolution. Bezier and NURBS curves fall back to their
@@ -33,21 +33,10 @@ const DT_BOOL: i16 = 0;
 const DT_INT8: i16 = 1;
 const DT_INT32: i16 = 3;
 const DT_FLOAT: i16 = 5;
-const DT_FLOAT2: i16 = 6;
 const DT_FLOAT3: i16 = 7;
-const DT_COLOR_FLOAT: i16 = 10;
-const DT_FLOAT4: i16 = 13;
 
 const DOMAIN_POINT: i8 = 0;
 const DOMAIN_CURVE: i8 = 4;
-
-const CD_PROP_FLOAT: i32 = 10;
-const CD_PROP_INT32: i32 = 11;
-const CD_PROP_FLOAT4: i32 = 24;
-const CD_PROP_INT8: i32 = 45;
-const CD_PROP_FLOAT3: i32 = 48;
-const CD_PROP_FLOAT2: i32 = 49;
-const CD_PROP_BOOL: i32 = 50;
 
 struct NamedAttr<'a> {
     name: String,
@@ -56,20 +45,6 @@ struct NamedAttr<'a> {
     bytes: &'a [u8],
     count: usize,
     single: bool,
-}
-
-fn attr_stride(dtype: i16) -> Option<usize> {
-    match dtype {
-        DT_BOOL => Some(1),
-        DT_INT8 => Some(1),
-        DT_INT32 => Some(4),
-        DT_FLOAT => Some(4),
-        DT_FLOAT2 => Some(8),
-        DT_FLOAT3 => Some(12),
-        DT_COLOR_FLOAT => Some(16),
-        DT_FLOAT4 => Some(16),
-        _ => None,
-    }
 }
 
 fn read_usize(bytes: &[u8], at: usize, width: usize, endian: Endian) -> Option<u64> {
@@ -92,11 +67,6 @@ fn read_i32(bytes: &[u8], at: usize, endian: Endian) -> Option<i32> {
 fn member_offset(dna: &crate::Dna, structure: &str, member: &str) -> Option<usize> {
     let id = dna.find(structure)?;
     dna.field(id, member).map(|field| field.offset)
-}
-
-fn member_size(dna: &crate::Dna, structure: &str, member: &str) -> Option<usize> {
-    let id = dna.find(structure)?;
-    dna.field(id, member).map(|field| field.size)
 }
 
 fn read_storage_attrs<'a>(blend: &'a Blend<'a>, storage: Value<'a>) -> Option<Vec<NamedAttr<'a>>> {
@@ -193,118 +163,13 @@ fn read_storage_attrs<'a>(blend: &'a Blend<'a>, storage: Value<'a>) -> Option<Ve
     Some(out)
 }
 
-fn legacy_dtype(layer_type: i32) -> Option<i16> {
-    match layer_type {
-        CD_PROP_FLOAT => Some(DT_FLOAT),
-        CD_PROP_INT32 => Some(DT_INT32),
-        CD_PROP_FLOAT4 => Some(DT_FLOAT4),
-        CD_PROP_INT8 => Some(DT_INT8),
-        CD_PROP_FLOAT3 => Some(DT_FLOAT3),
-        CD_PROP_FLOAT2 => Some(DT_FLOAT2),
-        CD_PROP_BOOL => Some(DT_BOOL),
-        _ => None,
-    }
-}
-
-fn read_legacy_layers<'a>(
-    blend: &'a Blend<'a>,
-    owner: Value<'a>,
-    path: &str,
-    domain: i8,
-) -> Option<Vec<NamedAttr<'a>>> {
-    let Some(custom) = owner.field(path) else {
-        return Some(Vec::new());
-    };
-    let count_i = custom.int("totlayer");
-    if count_i == 0 {
-        return Some(Vec::new());
-    }
-    let count = usize::try_from(count_i).ok()?;
-    let ptr = custom.ptr("layers");
-    if ptr == 0 {
-        return None;
-    }
-    let block = custom.block(ptr)?;
-    let endian = blend.header().endian;
-    let pointer_size = blend.header().pointer_size;
-    let mut out = Vec::new();
-    if block.sdna != 0 && count <= block.count {
-        for layer in custom.array("layers").take(count) {
-            let Some(dtype) = legacy_dtype(layer.int("type") as i32) else {
-                continue;
-            };
-            let name = layer.string("name").to_string();
-            let data_ptr = layer.ptr("data");
-            if name.is_empty() || data_ptr == 0 {
-                continue;
-            }
-            let Some(data_block) = custom.block(data_ptr) else {
-                continue;
-            };
-            let bytes = blend.payload(data_block);
-            let stride = attr_stride(dtype)?;
-            out.push(NamedAttr {
-                name,
-                domain,
-                dtype,
-                bytes,
-                count: bytes.len() / stride,
-                single: false,
-            });
-        }
-        return Some(out);
-    }
-    let layout_id = blend.dna().find("CustomDataLayer")?;
-    let stride = blend.dna().structure(layout_id)?.size;
-    let type_off = member_offset(blend.dna(), "CustomDataLayer", "type")?;
-    let name_off = member_offset(blend.dna(), "CustomDataLayer", "name")?;
-    let name_size = member_size(blend.dna(), "CustomDataLayer", "name")?;
-    let data_off = member_offset(blend.dna(), "CustomDataLayer", "data")?;
-    let raw = blend.payload(block);
-    let need = count.checked_mul(stride)?;
-    if raw.len() < need {
-        return None;
-    }
-    for index in 0..count {
-        let start = index.checked_mul(stride)?;
-        let layer = raw.get(start..start.checked_add(stride)?)?;
-        let Some(dtype) = legacy_dtype(read_i32(layer, type_off, endian)?) else {
-            continue;
-        };
-        let name_bytes = layer.get(name_off..name_off.checked_add(name_size)?)?;
-        let name = std::str::from_utf8(name_bytes.split(|&b| b == 0).next().unwrap_or_default())
-            .ok()?
-            .to_string();
-        let data_ptr = read_usize(layer, data_off, pointer_size, endian)?;
-        if name.is_empty() || data_ptr == 0 {
-            continue;
-        }
-        let Some(data_block) = custom.block(data_ptr) else {
-            continue;
-        };
-        let bytes = blend.payload(data_block);
-        let attr_s = attr_stride(dtype)?;
-        out.push(NamedAttr {
-            name,
-            domain,
-            dtype,
-            bytes,
-            count: bytes.len() / attr_s,
-            single: false,
-        });
-    }
-    Some(out)
-}
-
 fn find_attr<'a, 'b>(
     storage: &'b [NamedAttr<'a>],
-    legacy: &'b [NamedAttr<'a>],
     name: &str,
     domain: i8,
 ) -> Option<&'b NamedAttr<'a>> {
     storage
         .iter()
-        .chain(legacy.iter())
         .find(|attr| attr.name == name && (attr.domain == domain || attr.domain < 0))
 }
 
@@ -1005,53 +870,34 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
         Some(storage) => read_storage_attrs(blend, storage)?,
         None => Vec::new(),
     };
-    let mut legacy = Vec::new();
-    legacy.extend(read_legacy_layers(
-        blend,
-        id,
-        "geometry.point_data",
-        DOMAIN_POINT,
-    )?);
-    legacy.extend(read_legacy_layers(
-        blend,
-        id,
-        "geometry.curve_data",
-        DOMAIN_CURVE,
-    )?);
-    legacy.extend(read_legacy_layers(
-        blend,
-        id,
-        "geometry.curve_data_legacy",
-        DOMAIN_CURVE,
-    )?);
 
-    let pos_attr = find_attr(&storage, &legacy, "position", DOMAIN_POINT)?;
+    let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)?;
     if pos_attr.dtype != DT_FLOAT3 {
         return None;
     }
     validate_attr(pos_attr, points, 12)?;
-    let rad_attr = find_attr(&storage, &legacy, "radius", DOMAIN_POINT);
+    let rad_attr = find_attr(&storage, "radius", DOMAIN_POINT);
     if let Some(attr) = rad_attr {
         if attr.dtype != DT_FLOAT {
             return None;
         }
         validate_attr(attr, points, 4)?;
     }
-    let type_attr = find_attr(&storage, &legacy, "curve_type", DOMAIN_CURVE);
+    let type_attr = find_attr(&storage, "curve_type", DOMAIN_CURVE);
     if let Some(attr) = type_attr {
         if attr.dtype != DT_INT8 {
             return None;
         }
         validate_attr(attr, curves, 1)?;
     }
-    let cyc_attr = find_attr(&storage, &legacy, "cyclic", DOMAIN_CURVE);
+    let cyc_attr = find_attr(&storage, "cyclic", DOMAIN_CURVE);
     if let Some(attr) = cyc_attr {
         if attr.dtype != DT_BOOL && attr.dtype != DT_INT8 {
             return None;
         }
         validate_attr(attr, curves, 1)?;
     }
-    let res_attr = find_attr(&storage, &legacy, "resolution", DOMAIN_CURVE);
+    let res_attr = find_attr(&storage, "resolution", DOMAIN_CURVE);
     if let Some(attr) = res_attr {
         if attr.dtype != DT_INT32 {
             return None;
@@ -1128,16 +974,13 @@ fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
         Some(storage) => read_storage_attrs(blend, storage)?,
         None => Vec::new(),
     };
-    let mut legacy = Vec::new();
-    legacy.extend(read_legacy_layers(blend, id, "pdata_legacy", DOMAIN_POINT)?);
-    legacy.extend(read_legacy_layers(blend, id, "pdata", DOMAIN_POINT)?);
     let endian = blend.header().endian;
-    let pos_attr = find_attr(&storage, &legacy, "position", DOMAIN_POINT)?;
+    let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)?;
     if pos_attr.dtype != DT_FLOAT3 {
         return None;
     }
     validate_attr(pos_attr, count, 12)?;
-    let rad_attr = find_attr(&storage, &legacy, "radius", DOMAIN_POINT);
+    let rad_attr = find_attr(&storage, "radius", DOMAIN_POINT);
     if let Some(attr) = rad_attr {
         if attr.dtype != DT_FLOAT {
             return None;

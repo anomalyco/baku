@@ -332,7 +332,6 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         "shape_keys" => push_candidate(&mut out, "key"),
         "focus_object" => {
             push_candidate(&mut out, "dof.focus_object");
-            push_candidate(&mut out, "dof_ob");
         }
         "mirror_object" => push_candidate(&mut out, "mirror_ob"),
         "offset_object" => push_candidate(&mut out, "offset_ob"),
@@ -357,7 +356,11 @@ fn pointer_field_name(v: Value<'_>, key: &str) -> Option<String> {
         return None;
     }
     if v.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
-        let data_field = if key == "pole_target" { "poletar" } else { "tar" };
+        let data_field = if key == "pole_target" {
+            "poletar"
+        } else {
+            "tar"
+        };
         let data_old = v.ptr("data");
         if data_old != 0
             && let Some(data) = v.get(data_old)
@@ -421,7 +424,7 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
             _ => None,
         },
         "Camera" => match key {
-            "focus_object" | "dof.focus_object" | "dof_ob" => kinds(OBJECT_KINDS),
+            "focus_object" | "dof.focus_object" => kinds(OBJECT_KINDS),
             _ => None,
         },
         "Material" => match key {
@@ -848,7 +851,11 @@ impl NativeEngine {
     pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
         let value = self.value(h)?;
         if value.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
-            let data_field = if key == "pole_target" { "poletar" } else { "tar" };
+            let data_field = if key == "pole_target" {
+                "poletar"
+            } else {
+                "tar"
+            };
             let data_old = value.ptr("data");
             if data_old == 0 {
                 return Ok(None);
@@ -930,16 +937,21 @@ impl NativeEngine {
         let direct_collection = value_ty == "Object"
             && matches!(key, "receiver_collection" | "blocker_collection")
             && self.value(h)?.field(key).is_none();
-        let constraint_data = if value_ty == "bConstraint" && matches!(key, "target" | "pole_target") {
-            let data_old = self.value(h)?.ptr("data");
-            if data_old == 0 {
-                return Err(ShimError::missing("constraint has no typed data"));
-            }
-            let data_field = if key == "pole_target" { "poletar" } else { "tar" };
-            Some((Key::data(h.owner(), data_old), data_field))
-        } else {
-            None
-        };
+        let constraint_data =
+            if value_ty == "bConstraint" && matches!(key, "target" | "pole_target") {
+                let data_old = self.value(h)?.ptr("data");
+                if data_old == 0 {
+                    return Err(ShimError::missing("constraint has no typed data"));
+                }
+                let data_field = if key == "pole_target" {
+                    "poletar"
+                } else {
+                    "tar"
+                };
+                Some((Key::data(h.owner(), data_old), data_field))
+            } else {
+                None
+            };
         let new_mesh = if value_ty == "Object" && key == "data" {
             match target {
                 Some(target) if self.value(target)?.ty() == "Mesh" => Some(target.old()),

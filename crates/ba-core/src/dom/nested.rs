@@ -1078,7 +1078,12 @@ fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<
                     dst[2] = 2;
                 }
             }
-            for f in ["from_min_scale", "from_max_scale", "to_min_scale", "to_max_scale"] {
+            for f in [
+                "from_min_scale",
+                "from_max_scale",
+                "to_min_scale",
+                "to_max_scale",
+            ] {
                 floats_if(e, key, ty, f, &[1.0, 1.0, 1.0])?;
             }
         }
@@ -2764,8 +2769,7 @@ impl NativeEngine {
                     let cstr = |field: &str| -> String {
                         match item.data(field) {
                             Some(bytes) => {
-                                let end =
-                                    bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
                                 String::from_utf8_lossy(&bytes[..end]).into_owned()
                             }
                             None => item.string(field).to_owned(),
@@ -2884,14 +2888,22 @@ impl NativeEngine {
                     }
                 }
                 let arr_key = e.raw(owner, &raw_ptrs)?;
-                e.ptr(tree_key, "tree_interface.root_panel.items_array", arr_key.old)?;
+                e.ptr(
+                    tree_key,
+                    "tree_interface.root_panel.items_array",
+                    arr_key.old,
+                )?;
                 e.int(
                     tree_key,
                     "tree_interface.root_panel.items_num",
                     addrs.len() as i64,
                 )?;
                 if has_field(e, "bNodeTree", "tree_interface.next_uid") {
-                    e.int(tree_key, "tree_interface.next_uid", next_uid.saturating_add(1))?;
+                    e.int(
+                        tree_key,
+                        "tree_interface.next_uid",
+                        next_uid.saturating_add(1),
+                    )?;
                 }
                 if old_array_ptr != 0 {
                     let _ = e.delete(Key::data(owner, old_array_ptr));
@@ -3318,31 +3330,6 @@ mod tests {
     }
 
     #[test]
-    fn vector_socket_initialization_matches_older_sdna_width() {
-        let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
-                .unwrap();
-        let material = engine.create(Kind::Material, "Mat").unwrap();
-        let tree = engine.create_node_tree(material, "Tree").unwrap();
-        let node = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
-        let sock = engine
-            .create_input_socket(node, "NodeSocketVector", "Normal", "Normal")
-            .unwrap();
-        let default_old = engine.value(sock).unwrap().ptr("default_value");
-        let default = engine
-            .handle(Key::data(material.key.owner, default_old))
-            .unwrap();
-        {
-            let value = engine.value(default).unwrap();
-            assert_eq!(value.field("value").unwrap().bytes().len(), 12);
-            assert!(value.field("dimensions").is_none());
-        }
-        engine.set_socket_vector(sock, [0.0, 1.0, 0.0]).unwrap();
-        let value = engine.value(default).unwrap();
-        assert_eq!(value.floats::<3>("value"), [0.0, 1.0, 0.0]);
-    }
-
-    #[test]
     fn create_bone_rest_matrices_follow_blender_bone_space() {
         fn close(actual: &[f32], expected: &[f32]) {
             assert_eq!(actual.len(), expected.len());
@@ -3523,22 +3510,6 @@ mod tests {
             assert_eq!(value.ty(), "bSizeLikeConstraint");
             assert_eq!(value.float("power"), 1.0);
         }
-    }
-
-    #[test]
-    fn nested_creation_guards_version_specific_sdna_fields() {
-        let mut engine =
-            NativeEngine::from_bytes(include_bytes!("../../../ba-blend/tests/cube293.blend"))
-                .unwrap();
-        let material = engine.create(Kind::Material, "Mat").unwrap();
-        let tree = engine.create_node_tree(material, "Tree").unwrap();
-        let node = engine
-            .create_node_at(tree, "ShaderNodeMath", "Math", [12.0, 34.0])
-            .unwrap();
-        let value = engine.value(node).unwrap();
-        assert!((value.float("locx") - 12.0).abs() < 1e-6);
-        assert!((value.float("locy") - 34.0).abs() < 1e-6);
-        assert!(value.field("location").is_none());
     }
 
     #[test]

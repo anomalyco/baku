@@ -19,27 +19,15 @@ fn real(storage: Option<ba_blend::Value<'_>>, name: &str, default: f32) -> f32 {
 pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
     match n.idname.as_str() {
         "ShaderNodeTexNoise" => {
-            let storage = file.get(n.old).and_then(|value| value.follow("storage"));
-            let dimensions = match integer(storage, "dimensions", 3) {
+            let storage = file.get(n.old).and_then(|value| value.follow("storage"))?;
+            let dimensions = match integer(Some(storage), "dimensions", 3) {
                 1 => "1D",
                 2 => "2D",
                 3 => "3D",
                 4 => "4D",
                 _ => return None,
             };
-            // versioning_400.cc gives a node saved before 400.16 its storage
-            // and normalizes it; versioning_401.cc makes one saved before
-            // 401.4 fBM (its roughness is clamped with the legacy nodes).
-            // Later files have no valid node without storage.
-            let version = (
-                file.header().version,
-                file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-            );
-            if storage.is_none() && version >= (400, 16) {
-                return None;
-            }
-            let noise_type = match integer(storage, "type", 1) {
-                _ if version < (401, 4) => "fBM",
+            let noise_type = match integer(Some(storage), "type", 1) {
                 0 => "multifractal",
                 1 => "fBM",
                 2 => "hybrid_multifractal",
@@ -62,7 +50,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                     .param("type", Value::Enum(noise_type.to_owned()))
                     .param(
                         "use_normalize",
-                        Value::Bool(version < (400, 16) || integer(storage, "normalize", 1) != 0),
+                        Value::Bool(integer(Some(storage), "normalize", 1) != 0),
                     )
                     .out("Factor", "fac")
                     .out("Color", "color"),
@@ -121,16 +109,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                 4 => "4D",
                 _ => return None,
             };
-            let version = (
-                file.header().version,
-                file.ids("GLOB").next().map_or(0, |v| v.int("subversion")),
-            );
-            let saved_feature = integer(storage, "feature", 0);
-            let feature = match if version < (281, 11) && (2..=3).contains(&saved_feature) {
-                1
-            } else {
-                saved_feature
-            } {
+            let feature = match integer(storage, "feature", 0) {
                 0 => "f1",
                 1 => "f2",
                 2 => "smooth_f1",

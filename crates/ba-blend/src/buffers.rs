@@ -1,6 +1,6 @@
-//! Borrowed mesh buffers for streaming consumers (hashing, uploads, exporters).
-//! File payloads are not necessarily aligned, even for 32-bit scalars. Return
-//! byte arrays rather than casting them to potentially misaligned Rust slices.
+//! Borrowed Blender 5.0+ `AttributeStorage` mesh buffers for streaming consumers
+//! (hashing, uploads, exporters). File payloads are not necessarily aligned, even
+//! for 32-bit scalars; return byte arrays rather than casting to misaligned slices.
 use crate::{Blend, Endian, Error, Result, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +30,7 @@ impl<'a, const N: usize> Buffer<'a, N> {
     }
 }
 
-/// Raw position and topology views. Attribute components use file byte order.
+/// Raw position and topology views from Blender 5.0+ `AttributeStorage`.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshBuffers<'a> {
     pub name: &'a str,
@@ -145,39 +145,6 @@ impl<'a> MeshBuffers<'a> {
                 single,
             )?;
         }
-        for (domain, (new_name, old_name)) in [
-            ("vert_data", "vdata"),
-            ("edge_data", "edata"),
-            ("face_data", "pdata"),
-            ("corner_data", "ldata"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let Some(custom) = mesh.field(new_name).or_else(|| mesh.field(old_name)) else {
-                continue;
-            };
-            let layer_count = usize::try_from(custom.int("totlayer")).unwrap_or(0);
-            for layer in custom.array("layers").take(layer_count) {
-                let kind = match layer.int("type") {
-                    48 => 7,
-                    46 => 4,
-                    11 => 3,
-                    49 => 6,
-                    50 => 0,
-                    _ => continue,
-                };
-                let bytes = layer.data("data").unwrap_or_default();
-                assign(
-                    domain as i64,
-                    kind,
-                    layer.string("name"),
-                    bytes,
-                    None,
-                    false,
-                )?;
-            }
-        }
         let offsets = mesh
             .data("poly_offset_indices")
             .or_else(|| mesh.data("face_offset_indices"))
@@ -185,7 +152,7 @@ impl<'a> MeshBuffers<'a> {
         Ok(Self {
             name: mesh.id_name(),
             old: mesh.old(),
-            endian: mesh.header().endian,
+            endian: Endian::Little,
             positions: required(positions, nv)?,
             edges: required(edges, ne)?,
             corner_verts: required(verts, nc)?,

@@ -283,19 +283,9 @@ impl Params {
             2 => Some(Miter::Arc),
             _ => None,
         };
-        // versioning_290.cc: pre-2.90 stored custom-profile in flags bit 7,
-        // and pre-2.91 stored vertex-bevel in flags bit 1.
-        let profile_type = if raw.field("profile_type").is_some() {
-            raw.int("profile_type")
-        } else if flags & (1 << 7) != 0 {
-            1
-        } else {
-            0
-        };
+        let profile_type = raw.int("profile_type");
         let affect_type = if raw.field("affect_type").is_some() {
             raw.int("affect_type")
-        } else if flags & (1 << 1) != 0 {
-            0
         } else {
             1
         };

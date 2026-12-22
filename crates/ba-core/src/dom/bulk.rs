@@ -17,10 +17,7 @@ use std::collections::HashSet;
 mod attributes;
 mod groups;
 
-const CD_MVERT: i64 = 0;
 const CD_MDEFORMVERT: i64 = 2;
-const CD_MPOLY: i64 = 25;
-const CD_MLOOP: i64 = 26;
 
 const DOMAIN_POINT: i64 = 0;
 const DOMAIN_EDGE: i64 = 1;
@@ -1271,14 +1268,12 @@ fn read_ints(
 enum Encoding {
     F32,
     I32,
-    I16,
     U8Bool,
 }
 
 fn encoding_size(encoding: Encoding) -> usize {
     match encoding {
         Encoding::F32 | Encoding::I32 => 4,
-        Encoding::I16 => 2,
         Encoding::U8Bool => 1,
     }
 }
@@ -1322,93 +1317,6 @@ struct Payload {
     bytes: Vec<u8>,
     item_bytes: usize,
     promote: bool,
-}
-
-fn struct_layout(mesh: Value<'_>, ty: &str, field: &str) -> Result<(usize, usize)> {
-    let dna = mesh.file().dna();
-    let index = dna
-        .find(ty)
-        .ok_or_else(|| ShimError::unsupported(format!("missing SDNA type {ty}")))?;
-    let stride = dna.structure(index).map_or(0, |s| s.size);
-    if stride == 0 {
-        return Err(ShimError::unsupported(format!("invalid SDNA type {ty}")));
-    }
-    let offset = field_offset(dna, ty, field)?;
-    Ok((stride, offset))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn legacy_struct_plan(
-    mesh: Value<'_>,
-    old: u64,
-    struct_name: &str,
-    field_name: &str,
-    count: usize,
-    width: usize,
-    scalar: Scalar,
-    encoding: Encoding,
-    invert_bool: bool,
-) -> Result<TargetPlan> {
-    let (stride, offset) = struct_layout(mesh, struct_name, field_name)?;
-    Ok(TargetPlan {
-        count,
-        width,
-        scalar,
-        encoding,
-        endian: mesh.header().endian,
-        single: false,
-        invert_bool,
-        location: Location::Existing {
-            old,
-            offset,
-            stride,
-            attr: None,
-        },
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn legacy_plan(
-    mesh: Value<'_>,
-    domain_field: &str,
-    layer_type: i64,
-    pointer_field: &str,
-    struct_name: &str,
-    field_name: &str,
-    count: usize,
-    width: usize,
-    scalar: Scalar,
-    encoding: Encoding,
-    invert_bool: bool,
-) -> Result<Option<TargetPlan>> {
-    if let Some(layer) = find_layer(mesh, domain_field, layer_type, None)? {
-        return Ok(Some(legacy_struct_plan(
-            mesh,
-            layer.data_old,
-            struct_name,
-            field_name,
-            count,
-            width,
-            scalar,
-            encoding,
-            invert_bool,
-        )?));
-    }
-    let old = mesh.ptr(pointer_field);
-    if old != 0 {
-        return Ok(Some(legacy_struct_plan(
-            mesh,
-            old,
-            struct_name,
-            field_name,
-            count,
-            width,
-            scalar,
-            encoding,
-            invert_bool,
-        )?));
-    }
-    Ok(None)
 }
 
 fn existing_attr_plan(
@@ -1558,21 +1466,6 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 if attr_name_exists(&attrs, "position") {
                     return Err(ShimError::value("attribute name conflict: position"));
                 }
-                if let Some(plan) = legacy_plan(
-                    mesh,
-                    "vdata",
-                    CD_MVERT,
-                    "mvert",
-                    "MVert",
-                    "co",
-                    counts.verts,
-                    3,
-                    Scalar::Float,
-                    Encoding::F32,
-                    false,
-                )? {
-                    return Ok(plan);
-                }
                 Ok(TargetPlan {
                     count: counts.verts,
                     width: 3,
@@ -1628,21 +1521,6 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 if attr_name_exists(&attrs, ".corner_vert") {
                     return Err(ShimError::value("attribute name conflict: .corner_vert"));
                 }
-                if let Some(plan) = legacy_plan(
-                    mesh,
-                    "ldata",
-                    CD_MLOOP,
-                    "mloop",
-                    "MLoop",
-                    "v",
-                    counts.corners,
-                    1,
-                    Scalar::Int,
-                    Encoding::I32,
-                    false,
-                )? {
-                    return Ok(plan);
-                }
                 Ok(TargetPlan {
                     count: counts.corners,
                     width: 1,
@@ -1667,21 +1545,6 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 }
                 if attr_name_exists(&attrs, ".corner_edge") {
                     return Err(ShimError::value("attribute name conflict: .corner_edge"));
-                }
-                if let Some(plan) = legacy_plan(
-                    mesh,
-                    "ldata",
-                    CD_MLOOP,
-                    "mloop",
-                    "MLoop",
-                    "e",
-                    counts.corners,
-                    1,
-                    Scalar::Int,
-                    Encoding::I32,
-                    false,
-                )? {
-                    return Ok(plan);
                 }
                 Ok(TargetPlan {
                     count: counts.corners,
@@ -1712,21 +1575,6 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                 }
                 if attr_name_exists(&attrs, "material_index") {
                     return Err(ShimError::value("attribute name conflict: material_index"));
-                }
-                if let Some(plan) = legacy_plan(
-                    mesh,
-                    "pdata",
-                    CD_MPOLY,
-                    "mpoly",
-                    "MPoly",
-                    "mat_nr",
-                    counts.faces,
-                    1,
-                    Scalar::Int,
-                    Encoding::I16,
-                    false,
-                )? {
-                    return Ok(plan);
                 }
                 Ok(TargetPlan {
                     count: counts.faces,
@@ -1880,11 +1728,6 @@ fn encode_ints(plan: &TargetPlan, values: &[i32]) -> Result<Payload> {
             let dst = &mut item[c * scalar_size..(c + 1) * scalar_size];
             match plan.encoding {
                 Encoding::I32 => put_i32(plan.endian, dst, value),
-                Encoding::I16 => {
-                    let value = i16::try_from(value)
-                        .map_err(|_| ShimError::range("value does not fit 16-bit field"))?;
-                    put_i16(plan.endian, dst, value);
-                }
                 Encoding::U8Bool => {
                     let flag = (value != 0) ^ plan.invert_bool;
                     dst[0] = u8::from(flag);

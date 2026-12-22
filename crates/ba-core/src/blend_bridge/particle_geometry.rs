@@ -1256,7 +1256,6 @@ fn load_proto(
         return None;
     }
     let mut source = file.mesh(object.data).ok()?;
-    let _ = crate::blend_bridge::legacy::restore(file, &mut source);
     let mut slots: Vec<Id> = object
         .material_slots
         .iter()
@@ -1295,8 +1294,7 @@ fn load_proto(
     ) {
         Ok(mesh) => mesh,
         Err(_) => {
-            let mut raw_src = file.mesh(object.data).ok()?;
-            let _ = crate::blend_bridge::legacy::restore(file, &mut raw_src);
+            let raw_src = file.mesh(object.data).ok()?;
             geometry::lower(&raw_src, slots.clone()).ok()?
         }
     };
@@ -1513,10 +1511,9 @@ pub(super) fn instances(
             if protos.values().all(Option::is_none) {
                 continue;
             }
-            let Some(mut source) = file.mesh(owner.data).ok() else {
+            let Some(source) = file.mesh(owner.data).ok() else {
                 continue;
             };
-            let _ = crate::blend_bridge::legacy::restore(file, &mut source);
             let emitter = scene
                 .entities
                 .get(&owner_key)

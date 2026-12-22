@@ -23,7 +23,6 @@ const NEW_POSITIONS: [[f32; 3]; 5] = [
 
 const EDGES: [[i32; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [3, 4], [4, 2]];
 
-// Six edges with distinct endpoints; face 1 uses edges 2, 5, 4, 3.
 const CORNER_VERTS: [i32; 7] = [0, 1, 2, 0, 2, 4, 3];
 const CORNER_EDGES: [i32; 7] = [0, 1, 2, 2, 5, 4, 3];
 const FACE_OFFSETS: [i32; 3] = [0, 3, 7];
@@ -38,12 +37,12 @@ const UVS: [[f32; 2]; 7] = [
     [0.875, 0.125],
 ];
 
-fn header(large: bool) -> Header {
+fn header() -> Header {
     Header {
         endian: Endian::Little,
         pointer_size: PTR_SIZE,
-        version: if large { 503 } else { 293 },
-        large,
+        version: 503,
+        large: true,
     }
 }
 
@@ -330,41 +329,7 @@ fn shuffled_layout(rng: &mut Rng, semantic: &[(&str, &str)]) -> Vec<(String, Str
 fn build_dna(seed: u32) -> DnaBuilder {
     let mut rng = Rng::new(seed);
     let mut dna = DnaBuilder::new(PTR_SIZE);
-    // SDNA index zero denotes untyped DATA blocks.
     dna.add_struct("Link", &fields(&[("void", "*next"), ("void", "*prev")]));
-    dna.add_struct(
-        "CustomDataLayer",
-        &shuffled_layout(
-            &mut rng,
-            &[
-                ("int", "type"),
-                ("int", "offset"),
-                ("int", "flag"),
-                ("int", "active"),
-                ("int", "active_rnd"),
-                ("int", "uid"),
-                ("char", "name[68]"),
-                ("char", "_pad1[4]"),
-                ("void", "*data"),
-                ("void", "*sharing_info"),
-            ],
-        ),
-    );
-    dna.add_struct(
-        "CustomData",
-        &shuffled_layout(
-            &mut rng,
-            &[
-                ("CustomDataLayer", "*layers"),
-                ("int", "typemap[53]"),
-                ("int", "totlayer"),
-                ("int", "maxlayer"),
-                ("int", "totsize"),
-                ("void", "*pool"),
-                ("void", "*external"),
-            ],
-        ),
-    );
     dna.add_struct(
         "AttributeArray",
         &shuffled_layout(
@@ -405,38 +370,6 @@ fn build_dna(seed: u32) -> DnaBuilder {
         ),
     );
     dna.add_struct("ID", &fields(&[("char", "name[258]")]));
-
-    let mvert = shuffled_layout(
-        &mut rng,
-        &[("float", "co[3]"), ("char", "flag"), ("char", "bweight")],
-    );
-    dna.add_struct("MVert", &mvert);
-    let medge = shuffled_layout(
-        &mut rng,
-        &[
-            ("int", "v1"),
-            ("int", "v2"),
-            ("char", "crease"),
-            ("char", "bweight"),
-            ("short", "flag"),
-        ],
-    );
-    dna.add_struct("MEdge", &medge);
-    let mpoly = shuffled_layout(
-        &mut rng,
-        &[
-            ("int", "loopstart"),
-            ("int", "totloop"),
-            ("short", "mat_nr"),
-            ("char", "flag"),
-        ],
-    );
-    dna.add_struct("MPoly", &mpoly);
-    let mloop = shuffled_layout(&mut rng, &[("int", "v"), ("int", "e")]);
-    dna.add_struct("MLoop", &mloop);
-    let mloopuv = shuffled_layout(&mut rng, &[("float", "uv[2]"), ("int", "flag")]);
-    dna.add_struct("MLoopUV", &mloopuv);
-
     dna.add_struct(
         "Mesh",
         &shuffled_layout(
@@ -449,16 +382,8 @@ fn build_dna(seed: u32) -> DnaBuilder {
                 ("int", "totloop"),
                 ("int", "*poly_offset_indices"),
                 ("AttributeStorage", "attribute_storage"),
-                ("CustomData", "vdata"),
-                ("CustomData", "edata"),
-                ("CustomData", "pdata"),
-                ("CustomData", "ldata"),
                 ("char", "*active_uv_map_attribute"),
                 ("short", "totcol"),
-                ("MPoly", "*mpoly"),
-                ("MLoop", "*mloop"),
-                ("MVert", "*mvert"),
-                ("MEdge", "*medge"),
             ],
         ),
     );
@@ -590,10 +515,6 @@ fn put_i64(buf: &mut [u8], offset: usize, value: i64) {
     buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn put_f32(buf: &mut [u8], offset: usize, value: f32) {
-    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
 fn put_ptr(buf: &mut [u8], offset: usize, value: u64) {
     buf[offset..offset + PTR_SIZE].copy_from_slice(&value.to_le_bytes());
 }
@@ -613,126 +534,6 @@ fn set_id_name(dna: &DnaBuilder, mesh: &mut [u8], name: &str) {
     let name_field = id_struct.field("name");
     let base = mesh_struct.offset("id") + name_field.offset;
     put_cstr(mesh, base, 258, name);
-}
-
-fn mvert_bytes(dna: &DnaBuilder, positions: &[[f32; 3]]) -> Vec<u8> {
-    let structure = dna.structure("MVert");
-    let co = structure.offset("co");
-    let flag = structure.offset("flag");
-    let bweight = structure.offset("bweight");
-    let mut out = vec![0xA5u8; positions.len() * structure.size];
-    for (index, position) in positions.iter().enumerate() {
-        let base = index * structure.size;
-        for (axis, value) in position.iter().enumerate() {
-            put_f32(&mut out, base + co + axis * 4, *value);
-        }
-        out[base + flag] = 0x5A;
-        out[base + bweight] = u8::try_from(index + 3).expect("bweight");
-    }
-    out
-}
-
-fn medge_bytes(dna: &DnaBuilder, edges: &[[i32; 2]]) -> Vec<u8> {
-    let structure = dna.structure("MEdge");
-    let v1 = structure.offset("v1");
-    let v2 = structure.offset("v2");
-    let crease = structure.offset("crease");
-    let bweight = structure.offset("bweight");
-    let flag = structure.offset("flag");
-    let mut out = vec![0xA5u8; edges.len() * structure.size];
-    for (index, edge) in edges.iter().enumerate() {
-        let base = index * structure.size;
-        put_i32(&mut out, base + v1, edge[0]);
-        put_i32(&mut out, base + v2, edge[1]);
-        out[base + crease] = 0x40;
-        out[base + bweight] = 0x20;
-        put_i16(&mut out, base + flag, 0);
-    }
-    out
-}
-
-fn mpoly_bytes(dna: &DnaBuilder) -> Vec<u8> {
-    let structure = dna.structure("MPoly");
-    let loopstart = structure.offset("loopstart");
-    let totloop = structure.offset("totloop");
-    let mat_nr = structure.offset("mat_nr");
-    let flag = structure.offset("flag");
-    let faces = MATERIALS.len();
-    let mut out = vec![0xA5u8; faces * structure.size];
-    for index in 0..faces {
-        let base = index * structure.size;
-        let start = FACE_OFFSETS[index];
-        let count = FACE_OFFSETS[index + 1] - start;
-        put_i32(&mut out, base + loopstart, start);
-        put_i32(&mut out, base + totloop, count);
-        put_i16(
-            &mut out,
-            base + mat_nr,
-            i16::try_from(MATERIALS[index]).expect("material index"),
-        );
-        out[base + flag] = 1;
-    }
-    out
-}
-
-fn mloop_bytes(dna: &DnaBuilder) -> Vec<u8> {
-    let structure = dna.structure("MLoop");
-    let v = structure.offset("v");
-    let e = structure.offset("e");
-    let mut out = vec![0xA5u8; CORNER_VERTS.len() * structure.size];
-    for index in 0..CORNER_VERTS.len() {
-        let base = index * structure.size;
-        put_i32(&mut out, base + v, CORNER_VERTS[index]);
-        put_i32(&mut out, base + e, CORNER_EDGES[index]);
-    }
-    out
-}
-
-fn mloopuv_bytes(dna: &DnaBuilder) -> Vec<u8> {
-    let structure = dna.structure("MLoopUV");
-    let uv = structure.offset("uv");
-    let flag = structure.offset("flag");
-    let mut out = vec![0xA5u8; UVS.len() * structure.size];
-    for (index, coord) in UVS.iter().enumerate() {
-        let base = index * structure.size;
-        put_f32(&mut out, base + uv, coord[0]);
-        put_f32(&mut out, base + uv + 4, coord[1]);
-        put_i32(
-            &mut out,
-            base + flag,
-            i32::try_from(index).expect("UV flag"),
-        );
-    }
-    out
-}
-
-fn layer_block(dna: &DnaBuilder, layers: &[(&str, i32, u64)]) -> Vec<u8> {
-    let structure = dna.structure("CustomDataLayer");
-    let type_offset = structure.offset("type");
-    let name = structure.field("name");
-    let name_offset = name.offset;
-    let name_capacity = 68usize;
-    let data_offset = structure.offset("data");
-    let mut out = vec![0u8; structure.size * layers.len()];
-    for (index, (layer_name, layer_type, data_old)) in layers.iter().enumerate() {
-        let base = index * structure.size;
-        put_i32(&mut out, base + type_offset, *layer_type);
-        put_cstr(&mut out, base + name_offset, name_capacity, layer_name);
-        put_ptr(&mut out, base + data_offset, *data_old);
-    }
-    out
-}
-
-fn set_custom_data(dna: &DnaBuilder, mesh: &mut [u8], field: &str, layers_old: u64, count: usize) {
-    let mesh_struct = dna.structure("Mesh");
-    let custom = dna.structure("CustomData");
-    let base = mesh_struct.offset(field);
-    put_ptr(mesh, base + custom.offset("layers"), layers_old);
-    put_i32(
-        mesh,
-        base + custom.offset("totlayer"),
-        i32::try_from(count).expect("layer count"),
-    );
 }
 
 fn i32_bytes(values: &[i32]) -> Vec<u8> {
@@ -794,76 +595,6 @@ fn write_counts(dna: &DnaBuilder, mesh: &mut [u8]) {
         structure.offset("totloop"),
         i32::try_from(CORNER_VERTS.len()).expect("corner count"),
     );
-}
-
-fn build_legacy(dna: &DnaBuilder, header: Header) -> Built {
-    let mut builder = SceneBuilder::new(header);
-    let mesh_old = builder.alloc();
-    let mvert_old = builder.raw(mvert_bytes(dna, &POSITIONS));
-    let medge_old = builder.raw(medge_bytes(dna, &EDGES));
-    // Blender permits polygon records out of order with respect to loops.
-    let mut polygons = mpoly_bytes(dna);
-    polygons.rotate_left(dna.structure("MPoly").size);
-    let mpoly_old = builder.raw(polygons);
-    let mloop_old = builder.raw(mloop_bytes(dna));
-    let uv_old = builder.raw(mloopuv_bytes(dna));
-    let ldata_old = builder.typed(
-        dna.index("CustomDataLayer"),
-        1,
-        layer_block(dna, &[("UVMap", 16, uv_old)]),
-    );
-    let mesh_struct = dna.structure("Mesh");
-    let mut mesh = vec![0u8; mesh_struct.size];
-    set_id_name(dna, &mut mesh, "MELegacy");
-    write_counts(dna, &mut mesh);
-    put_ptr(&mut mesh, mesh_struct.offset("mvert"), mvert_old);
-    put_ptr(&mut mesh, mesh_struct.offset("medge"), medge_old);
-    put_ptr(&mut mesh, mesh_struct.offset("mpoly"), mpoly_old);
-    put_ptr(&mut mesh, mesh_struct.offset("mloop"), mloop_old);
-    set_custom_data(dna, &mut mesh, "ldata", ldata_old, 1);
-    let raw = builder.finish(dna, mesh_old, &mesh);
-    Built {
-        raw,
-        mesh_old,
-        positions_old: mvert_old,
-    }
-}
-
-fn build_custom_data(dna: &DnaBuilder, header: Header) -> Built {
-    let mut builder = SceneBuilder::new(header);
-    let mesh_old = builder.alloc();
-    let mvert_old = builder.raw(mvert_bytes(dna, &POSITIONS));
-    let medge_old = builder.raw(medge_bytes(dna, &EDGES));
-    let mpoly_old = builder.raw(mpoly_bytes(dna));
-    let mloop_old = builder.raw(mloop_bytes(dna));
-    let uv_old = builder.raw(mloopuv_bytes(dna));
-    let layer_sdna = dna.index("CustomDataLayer");
-    let vdata_old = builder.typed(
-        layer_sdna,
-        1,
-        layer_block(dna, &[("position", 0, mvert_old)]),
-    );
-    let edata_old = builder.typed(layer_sdna, 1, layer_block(dna, &[("edge", 3, medge_old)]));
-    let pdata_old = builder.typed(layer_sdna, 1, layer_block(dna, &[("face", 25, mpoly_old)]));
-    let ldata_old = builder.typed(
-        layer_sdna,
-        2,
-        layer_block(dna, &[("UVMap", 16, uv_old), ("corner", 26, mloop_old)]),
-    );
-    let mesh_struct = dna.structure("Mesh");
-    let mut mesh = vec![0u8; mesh_struct.size];
-    set_id_name(dna, &mut mesh, "MECustom");
-    write_counts(dna, &mut mesh);
-    set_custom_data(dna, &mut mesh, "vdata", vdata_old, 1);
-    set_custom_data(dna, &mut mesh, "edata", edata_old, 1);
-    set_custom_data(dna, &mut mesh, "pdata", pdata_old, 1);
-    set_custom_data(dna, &mut mesh, "ldata", ldata_old, 2);
-    let raw = builder.finish(dna, mesh_old, &mesh);
-    Built {
-        raw,
-        mesh_old,
-        positions_old: mvert_old,
-    }
 }
 
 struct AttrData {
@@ -1015,52 +746,6 @@ fn extract(raw: &[u8]) -> Mesh {
     mesh
 }
 
-fn assert_mesh(actual: &Mesh, expected: &Mesh) {
-    assert_eq!(actual.positions, expected.positions);
-    assert_eq!(actual.normals, expected.normals);
-    assert_eq!(actual.sharp_edge, expected.sharp_edge);
-    assert_eq!(actual.sharp_face, expected.sharp_face);
-    assert_eq!(actual.edges, expected.edges);
-    assert_eq!(actual.corner_verts, expected.corner_verts);
-    assert_eq!(actual.corner_edges, expected.corner_edges);
-    assert_eq!(actual.face_offsets, expected.face_offsets);
-    assert_eq!(actual.uvs.as_ref(), expected.uvs.as_ref());
-    assert_eq!(actual.material_indices, expected.material_indices);
-}
-
-fn assert_padded_positions(dna: &DnaBuilder, fixture: &Built) {
-    let original = Blend::parse(&fixture.raw)
-        .expect("parse original")
-        .data(fixture.positions_old)
-        .expect("position data")
-        .to_vec();
-    let mut file = Blend::parse(&fixture.raw).expect("parse mutable");
-    file.set_positions(fixture.mesh_old, &NEW_POSITIONS)
-        .expect("set positions");
-    let edited = file
-        .data(fixture.positions_old)
-        .expect("edited position data")
-        .to_vec();
-    let structure = dna.structure("MVert");
-    let co = structure.offset("co");
-    let stride = structure.size;
-    assert_eq!(edited.len(), original.len());
-    for (index, expected) in NEW_POSITIONS.iter().enumerate() {
-        let base = index * stride;
-        assert_eq!(&edited[base..base + co], &original[base..base + co]);
-        for (axis, value) in expected.iter().enumerate() {
-            let offset = base + co + axis * 4;
-            assert_eq!(edited[offset..offset + 4], value.to_le_bytes());
-        }
-        assert_eq!(
-            &edited[base + co + 12..base + stride],
-            &original[base + co + 12..base + stride]
-        );
-    }
-    let mesh = file.mesh(fixture.mesh_old).expect("edited mesh");
-    assert_eq!(mesh.positions, NEW_POSITIONS);
-}
-
 #[test]
 fn layouts() {
     let seed = env::var("BLEND_CASE")
@@ -1068,18 +753,9 @@ fn layouts() {
         .parse::<u32>()
         .unwrap_or(42);
     let dna = build_dna(seed);
-    let attributes = build_attributes(&dna, header(true));
-    let legacy = build_legacy(&dna, header(false));
-    let custom = build_custom_data(
-        &dna,
-        Header {
-            version: 306,
-            ..header(false)
-        },
-    );
+    let attributes = build_attributes(&dna, header());
 
     let expected = extract(&attributes.raw);
-    assert_mesh(&extract(&build_named(&dna).raw), &expected);
     assert_eq!(expected.positions.as_slice(), &POSITIONS[..]);
     assert_eq!(expected.edges.as_slice(), &EDGES[..]);
     assert_eq!(expected.corner_verts.as_slice(), &CORNER_VERTS[..]);
@@ -1088,58 +764,13 @@ fn layouts() {
     assert_eq!(expected.uvs.as_ref(), &UVS[..]);
     assert_eq!(expected.material_indices.as_slice(), &MATERIALS[..]);
 
-    let legacy_mesh = extract(&legacy.raw);
-    assert_mesh(&legacy_mesh, &expected);
-    let custom_mesh = extract(&custom.raw);
-    assert_mesh(&custom_mesh, &expected);
-
-    assert_padded_positions(&dna, &legacy);
-    assert_padded_positions(&dna, &custom);
-}
-
-fn build_named(dna: &DnaBuilder) -> Built {
-    let mut h = header(false);
-    h.version = 402;
-    let mut builder = SceneBuilder::new(h);
-    let mesh_old = builder.alloc();
-    let s = dna.structure("Mesh");
-    let mut mesh = vec![0; s.size];
-    set_id_name(dna, &mut mesh, "MENamed");
-    write_counts(dna, &mut mesh);
-    let positions_old = builder.raw(float3_bytes(&POSITIONS));
-    let edges = builder.raw(i32_pairs_bytes(&EDGES));
-    let corners = builder.raw(i32_bytes(&CORNER_VERTS));
-    let corner_edges = builder.raw(i32_bytes(&CORNER_EDGES));
-    let uv = builder.raw(float2_bytes(&UVS));
-    let mat = builder.raw(i32_bytes(&MATERIALS));
-    for (domain, layers) in [
-        ("vdata", vec![("position", 48, positions_old)]),
-        ("edata", vec![(".edge_verts", 46, edges)]),
-        (
-            "ldata",
-            vec![
-                (".corner_vert", 11, corners),
-                (".corner_edge", 11, corner_edges),
-                ("UVMap", 49, uv),
-            ],
-        ),
-        ("pdata", vec![("material_index", 11, mat)]),
-    ] {
-        let old = builder.typed(
-            dna.index("CustomDataLayer"),
-            layers.len(),
-            layer_block(dna, &layers),
-        );
-        set_custom_data(dna, &mut mesh, domain, old, layers.len());
-    }
-    put_ptr(
-        &mut mesh,
-        s.offset("poly_offset_indices"),
-        builder.raw(i32_bytes(&FACE_OFFSETS)),
-    );
-    Built {
-        raw: builder.finish(dna, mesh_old, &mesh),
-        mesh_old,
-        positions_old,
-    }
+    let mut file = Blend::parse(&attributes.raw).expect("parse mutable");
+    file.set_positions(attributes.mesh_old, &NEW_POSITIONS)
+        .expect("set positions");
+    let edited = file
+        .data(attributes.positions_old)
+        .expect("edited position data");
+    assert_eq!(edited, float3_bytes(&NEW_POSITIONS).as_slice());
+    let mesh = file.mesh(attributes.mesh_old).expect("edited mesh");
+    assert_eq!(mesh.positions, NEW_POSITIONS);
 }

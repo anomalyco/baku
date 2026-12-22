@@ -193,16 +193,9 @@ fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &Stacks) -> Result<Va
 /* ------------------------------------------------------------------------- */
 
 fn evaluate_layers(action: &Action, slot: i32, frame: f32, stacks: &Stacks) -> Result<Values> {
-    /* Blender 5.3 converts legacy animato actions to the layered model on
-     * load. Raw files still carrying only legacy curves evaluate as the
-     * single legacy slot for compatibility with unversioned snapshots. */
-    if action.layers.is_empty() {
-        if action.fcurves.is_empty() {
-            return Ok(Values::new());
-        }
-        return evaluate_fcurves(&action.fcurves, frame, stacks);
+    if slot == 0 {
+        return Ok(Values::new());
     }
-
     let mut result = Values::new();
     for layer in &action.layers {
         if layer.influence <= 0.0 {
@@ -510,9 +503,6 @@ fn add_action_domain(action: &Action, slot: i32, domain: &mut BTreeSet<Key>) {
 /// Channel bag lookup used by the NLA code: the first channel bag for a slot
 /// across the action's layers and strips (Blender's fcurves_for_action_slot).
 fn nla_slot_fcurves(action: &Action, slot: i32) -> &[FCurve] {
-    if action.layers.is_empty() && !action.fcurves.is_empty() {
-        return &action.fcurves;
-    }
     if slot == 0 {
         return &[];
     }
@@ -806,26 +796,22 @@ fn key_range<'a>(curves: impl Iterator<Item = &'a FCurve>, include_modifiers: bo
 /// Frame range of all keys in the action (all layers, strips, slots and
 /// bags), including modifier extents, with a non-zero length ensured.
 fn action_key_range(action: &Action) -> (f32, f32) {
-    let (start, mut end) = if action.layers.is_empty() {
-        key_range(action.fcurves.iter(), true)
-    } else {
-        let mut min = 999_999_999.0_f32;
-        let mut max = -999_999_999.0_f32;
-        let mut found = false;
-        for layer in &action.layers {
-            for strip in &layer.strips {
-                if strip.strip_type != 0 {
-                    continue;
-                }
-                for bag in &strip.channelbags {
-                    for curve in &bag.fcurves {
-                        include_curve_range(curve, true, &mut min, &mut max, &mut found);
-                    }
+    let mut min = 999_999_999.0_f32;
+    let mut max = -999_999_999.0_f32;
+    let mut found = false;
+    for layer in &action.layers {
+        for strip in &layer.strips {
+            if strip.strip_type != 0 {
+                continue;
+            }
+            for bag in &strip.channelbags {
+                for curve in &bag.fcurves {
+                    include_curve_range(curve, true, &mut min, &mut max, &mut found);
                 }
             }
         }
-        finish_range(min, max, found)
-    };
+    }
+    let (start, mut end) = finish_range(min, max, found);
     if end <= start {
         end = start + 1.0;
     }
@@ -1347,6 +1333,36 @@ mod tests {
         }
         assert!(upper.is_empty());
     }
+    #[test]
+    fn unslotted_legacy_fcurves_are_ignored() {
+        let legacy = Action {
+            old: 0x100,
+            name: "Legacy".into(),
+            frame_start: 0.0,
+            frame_end: 10.0,
+            idroot: 0,
+            fcurves: vec![constant("location", 0, 42.0)],
+            slots: Vec::new(),
+            layers: Vec::new(),
+        };
+        let mut base = Values::new();
+        base.insert(key("location", 0), 3.0);
+
+        let direct = evaluate_action(&legacy, 7, 5.0, &base).unwrap();
+        check(&direct, "location", 0, 3.0);
+
+        let nla = anim_data(
+            0x100,
+            7,
+            vec![NlaTrack {
+                flags: 0,
+                strips: vec![nla_strip(0x100, 7, 0.0, 10.0, 0.0, 10.0)],
+            }],
+        );
+        let stacked = evaluate(&nla, &[legacy], 5.0, &base).unwrap();
+        check(&stacked, "location", 0, 3.0);
+    }
+
     #[test]
     fn missing_action_is_an_error() {
         let data = anim_data(0x999, 7, Vec::new());

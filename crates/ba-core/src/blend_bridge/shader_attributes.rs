@@ -154,12 +154,9 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             if !seen.insert(o.data) {
                 continue;
             }
-            let Ok(mut mesh) = file.mesh(o.data) else {
+            let Ok(mesh) = file.mesh(o.data) else {
                 continue;
             };
-            if super::super::legacy::restore(file, &mut mesh).is_err() {
-                continue;
-            }
             classify_uvs(&mesh, &wanted, &mut present, &mut auxiliary);
         }
     }
@@ -189,16 +186,13 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
     let mut evaluated = BTreeMap::new();
     super::super::eval::nonmesh::collect(file, &objects, &mut evaluated);
     for o in objects {
-        let Some(mut mesh) = evaluated
+        let Some(mesh) = evaluated
             .get(&o.data)
             .cloned()
             .or_else(|| file.mesh(o.data).ok())
         else {
             continue;
         };
-        if super::super::legacy::restore(file, &mut mesh).is_err() {
-            continue;
-        }
         for name in &wanted {
             let label = name.as_str();
             let mut mesh = mesh.clone();

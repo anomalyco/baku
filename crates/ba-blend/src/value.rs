@@ -1,5 +1,5 @@
-//! Checked, borrowed SDNA field views. Dotted paths descend through inline
-//! structs only. Use `follow` to explicitly cross a pointer.
+//! Checked, borrowed SDNA field views (64-bit little-endian Blender 5.0+).
+//! Dotted paths descend through inline structs only. Use `follow` to explicitly cross a pointer.
 use crate::{Blend, Block, Header};
 use std::collections::HashSet;
 
@@ -90,17 +90,13 @@ impl<'a> Value<'a> {
             ..self
         })
     }
-    fn address(self, bytes: &[u8]) -> Option<u64> {
-        let h = self.header();
-        match h.pointer_size {
-            4 => Some(h.endian.u32(bytes.get(..4)?.try_into().ok()?) as u64),
-            _ => Some(h.endian.u64(bytes.get(..8)?.try_into().ok()?)),
-        }
+    fn address(bytes: &[u8]) -> Option<u64> {
+        Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
     }
     pub fn ptr(self, name: &str) -> u64 {
         self.field(name)
             .filter(|v| v.pointer)
-            .and_then(|v| v.address(v.data))
+            .and_then(|v| Self::address(v.data))
             .unwrap_or_default()
     }
     /// Scalar accessors default to zero for fields absent in this file version.
@@ -112,20 +108,19 @@ impl<'a> Value<'a> {
         else {
             return 0;
         };
-        let e = self.header().endian;
         let unsigned = v.ty.starts_with('u') || matches!(v.ty, "bool" | "char");
         match v.data.len() {
             1 if unsigned => v.data[0] as i64,
             1 => v.data[0] as i8 as i64,
             2 => {
-                let x = e.u16(v.data.try_into().unwrap());
+                let x = u16::from_le_bytes(v.data.try_into().unwrap());
                 if unsigned { x as i64 } else { x as i16 as i64 }
             }
             4 => {
-                let x = e.u32(v.data.try_into().unwrap());
+                let x = u32::from_le_bytes(v.data.try_into().unwrap());
                 if unsigned { x as i64 } else { x as i32 as i64 }
             }
-            8 => e.u64(v.data.try_into().unwrap()) as i64,
+            8 => u64::from_le_bytes(v.data.try_into().unwrap()) as i64,
             _ => 0,
         }
     }
@@ -136,7 +131,7 @@ impl<'a> Value<'a> {
         let mut out = [0.; N];
         if let Some(v) = self.field(name).filter(|v| !v.pointer) {
             for (x, chunk) in out.iter_mut().zip(v.data.as_chunks::<4>().0) {
-                *x = self.header().endian.f32(*chunk);
+                *x = f32::from_le_bytes(*chunk);
             }
         }
         out
@@ -191,8 +186,10 @@ impl<'a> Value<'a> {
     pub fn pointers(self, name: &str) -> impl Iterator<Item = u64> {
         self.data(name)
             .unwrap_or_default()
-            .chunks_exact(self.header().pointer_size)
-            .filter_map(move |b| self.address(b))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| u64::from_le_bytes(b))
     }
     pub fn list(self, name: &str) -> impl Iterator<Item = Self> {
         let mut next = self.field(name).and_then(|v| v.follow("first"));
@@ -203,7 +200,7 @@ impl<'a> Value<'a> {
                 return None;
             }
             // Link can be embedded as the first member of a derived struct.
-            next = item.address(item.data).and_then(|old| item.get(old));
+            next = Self::address(item.data).and_then(|old| item.get(old));
             Some(item)
         })
     }

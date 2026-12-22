@@ -196,13 +196,13 @@ mod tests {
         assert_eq!(engine.exact_save(), before);
         assert_eq!(engine.snapshot().revision(), revision);
         // Last in the stack, first in the stack, and after one that renders skip.
-        let cast = engine.create_modifier(cube, "CAST", "Cast")?;
+        let explode = engine.create_modifier(cube, "EXPLODE", "Explode")?;
         engine.set_json(screw, "show_render", json!(false))?;
         assert_eq!(
             engine.mesh_stack_decline(cube)?,
-            stopped_at("Cast", "CAST", 3)
+            stopped_at("Explode", "EXPLODE", 3)
         );
-        engine.set_json(cast, "show_render", json!(false))?;
+        engine.set_json(explode, "show_render", json!(false))?;
         assert_eq!(engine.mesh_stack_decline(cube)?, None);
         assert!(engine.evaluated_mesh_named("Cube")?.positions.len() > 8);
         let mut engine = factory()?;

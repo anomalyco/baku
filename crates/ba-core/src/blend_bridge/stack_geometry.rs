@@ -376,10 +376,9 @@ pub(super) fn corrective(
     }
 
     let rest_coords: Vec<[f32; 3]> = if rest_source == 0 {
-        let mut orig = file
+        let orig = file
             .mesh(object.data)
             .context("missing corrective smooth rest mesh")?;
-        let _ = crate::blend_bridge::legacy::restore(file, &mut orig);
         if orig.positions.len() != n {
             // Match Blender's BKE_modifier_set_error(..., "Original vertex count mismatch"):
             // leave vertexCos unchanged when topology changed upstream.

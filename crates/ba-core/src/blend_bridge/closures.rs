@@ -6,7 +6,6 @@ use ba_scene_graph::shader::Value;
 
 // Blender 5.3 DNA_node_types.h enum values.
 const GLOSSY_BECKMANN: i16 = 0;
-const GLOSSY_SHARP_DEPRECATED: i16 = 1;
 const GLOSSY_GGX: i16 = 2;
 const GLOSSY_ASHIKHMIN_SHIRLEY: i16 = 3;
 const GLOSSY_MULTI_GGX: i16 = 4;
@@ -28,7 +27,7 @@ fn glossy_distribution(code: i16) -> Option<&'static str> {
     match code {
         GLOSSY_ASHIKHMIN_SHIRLEY => Some("ashikhmin_shirley"),
         GLOSSY_BECKMANN => Some("beckmann"),
-        GLOSSY_SHARP_DEPRECATED | GLOSSY_GGX => Some("ggx"),
+        GLOSSY_GGX => Some("ggx"),
         GLOSSY_MULTI_GGX => Some("multi_ggx"),
         _ => None,
     }
@@ -37,7 +36,7 @@ fn glossy_distribution(code: i16) -> Option<&'static str> {
 fn glass_distribution(code: i16) -> Option<&'static str> {
     match code {
         GLOSSY_BECKMANN => Some("beckmann"),
-        GLOSSY_SHARP_DEPRECATED | GLOSSY_GGX => Some("ggx"),
+        GLOSSY_GGX => Some("ggx"),
         GLOSSY_MULTI_GGX => Some("multi_ggx"),
         _ => None,
     }
@@ -46,7 +45,7 @@ fn glass_distribution(code: i16) -> Option<&'static str> {
 fn refraction_distribution(code: i16) -> Option<&'static str> {
     match code {
         GLOSSY_BECKMANN => Some("beckmann"),
-        GLOSSY_SHARP_DEPRECATED | GLOSSY_GGX => Some("ggx"),
+        GLOSSY_GGX => Some("ggx"),
         _ => None,
     }
 }
@@ -279,10 +278,12 @@ mod tests {
             "ShaderNodeBsdfAnisotropic"
         );
         assert_eq!(glossy_distribution(0), Some("beckmann"));
-        assert_eq!(glossy_distribution(1), Some("ggx"));
+        assert_eq!(glossy_distribution(1), None);
         assert_eq!(glossy_distribution(2), Some("ggx"));
         assert_eq!(glossy_distribution(4), Some("multi_ggx"));
-        assert_eq!(glass_distribution(1), Some("ggx"));
-        assert_eq!(refraction_distribution(1), Some("ggx"));
+        assert_eq!(glass_distribution(1), None);
+        assert_eq!(glass_distribution(2), Some("ggx"));
+        assert_eq!(refraction_distribution(1), None);
+        assert_eq!(refraction_distribution(2), Some("ggx"));
     }
 }

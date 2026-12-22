@@ -1570,9 +1570,8 @@ impl NativeEngine {
             return json_components(&json);
         }
         match self.get_json(h, path) {
-            Ok(json) => json_components(&json).or_else(|error| {
-                simple_property_values(self.document(), value, path).ok_or(error)
-            }),
+            Ok(json) => json_components(&json)
+                .or_else(|error| simple_property_values(self.document(), value, path).ok_or(error)),
             Err(error) => {
                 if let Some(values) = simple_property_values(self.document(), value, path) {
                     return Ok(values);
@@ -2872,42 +2871,6 @@ mod tests {
         engine.frame_set(6)?;
         assert!(engine.keyframe_delete(object, "location", 0, None)?);
         assert!(action_curves(&engine, 1).is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_action_curves_are_updated_and_evaluated() -> Result<()> {
-        let mut engine = NativeEngine::new()?;
-        let object = engine.create_object("Cube", None)?;
-        let object_old = object.old();
-        engine.edit(move |e| {
-            let action = e.add_id(Kind::Action, "Legacy")?;
-            let keys = [KeyData::new(1.0, 1.0)];
-            let curve = create_fcurve(e, action.old, "location", 0, &keys)?;
-            e.push(action, "curves", curve.key)?;
-            let adt = e.add(object_old, "AnimData", 1)?;
-            e.ptr(Key::id(object_old), "adt", adt.old)?;
-            e.ptr(adt, "action", action.old)?;
-            e.int(adt, "slot_handle", 0)?;
-            e.floats(adt, "act_influence", &[1.0])?;
-            Ok(())
-        })?;
-        let action = engine.document().actions().next().expect("legacy action");
-        assert!(action.layers.is_empty());
-        assert_eq!(action.fcurves.len(), 1);
-        engine.frame_set(1)?;
-        assert_eq!(translation(&engine), [1.0, 0.0, 0.0]);
-
-        engine.set_json(object, "location", json!([5.0, 2.0, 0.0]))?;
-        engine.keyframe_insert(object, "location", 0, Some(10.0))?;
-        engine.keyframe_insert(object, "location", 1, Some(10.0))?;
-        let action = engine.document().actions().next().expect("legacy action");
-        assert!(action.layers.is_empty());
-        assert_eq!(action.fcurves.len(), 2);
-        engine.frame_set(10)?;
-        assert_eq!(translation(&engine), [5.0, 2.0, 0.0]);
-        engine.frame_set(1)?;
-        assert_eq!(translation(&engine), [1.0, 2.0, 0.0]);
         Ok(())
     }
 

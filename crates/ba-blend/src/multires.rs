@@ -158,45 +158,25 @@ impl Blend<'_> {
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing multires mesh ID"))?;
         let find = |field: &str| id.array(field).find(|v| v.int("type") == CD_MDISPS as i64);
-        let (layer, per_face) =
-            if let Some(layer) = find("corner_data.layers").or_else(|| find("ldata.layers")) {
-                (layer, false)
-            } else if let Some(layer) = find("fdata.layers") {
-                (layer, true)
-            } else {
-                return Ok(None);
-            };
+        let Some(layer) = find("corner_data.layers").or_else(|| find("ldata.layers")) else {
+            return Ok(None);
+        };
         let corners = mesh.corner_verts.len();
-        let entries = if per_face { mesh.face_count() } else { corners };
         let mut grids = Vec::with_capacity(corners);
         let mut grid_size = 0;
-        let endian = self.header().endian;
         let mut records = layer.array("data");
-        for index in 0..entries {
+        for _ in 0..corners {
             let record = records
                 .next()
                 .filter(|v| v.ty() == "MDisps")
                 .ok_or(Error::Invalid("missing MDisps record"))?;
-            let copies = if per_face {
-                mesh.face_verts(index)
-                    .ok_or(Error::Invalid("missing multires face"))?
-                    .len()
-            } else {
-                1
-            };
-            if copies == 0 || grids.len() + copies > corners {
-                return Err(Error::Invalid("invalid multires face size"));
-            }
             let count = usize::try_from(record.int("totdisp"))
                 .map_err(|_| Error::Invalid("negative multires grid size"))?;
             if count == 0 || record.ptr("disps") == 0 {
-                grids.extend(std::iter::repeat_n(None, copies));
+                grids.push(None);
                 continue;
             }
-            if !count.is_multiple_of(copies) {
-                return Err(Error::Invalid("multires grid count mismatch"));
-            }
-            let side = grid_side(count / copies)?;
+            let side = grid_side(count)?;
             if grid_size != 0 && grid_size != side {
                 return Err(Error::Invalid("inconsistent multires grid sizes"));
             }
@@ -208,19 +188,17 @@ impl Blend<'_> {
                 .data("disps")
                 .and_then(|v| v.get(..bytes))
                 .ok_or(Error::Invalid("truncated multires displacement grid"))?;
-            for chunk in data.chunks_exact(12 * side * side) {
-                let mut grid = Vec::with_capacity(side * side);
-                for bytes in chunk.as_chunks::<12>().0 {
-                    let p = std::array::from_fn(|i| {
-                        endian.f32(bytes[i * 4..i * 4 + 4].try_into().unwrap())
-                    });
-                    if !p.iter().all(|x| x.is_finite()) {
-                        return Err(Error::Invalid("non-finite multires displacement"));
-                    }
-                    grid.push(p);
+            let mut grid = Vec::with_capacity(side * side);
+            for bytes in data.as_chunks::<12>().0 {
+                let p = std::array::from_fn(|i| {
+                    f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                if !p.iter().all(|x| x.is_finite()) {
+                    return Err(Error::Invalid("non-finite multires displacement"));
                 }
-                grids.push(Some(grid));
+                grid.push(p);
             }
+            grids.push(Some(grid));
         }
         if grids.len() != corners || records.next().is_some() {
             return Err(Error::Invalid("multires layer length mismatch"));
