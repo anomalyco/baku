@@ -363,6 +363,7 @@ impl HandlerRegistry {
                     val["render_input_error"] = Value::String(err.message);
                 }
                 ctx.state.command_count += 1;
+                handlers::macros::record_session_command(&ctx.state.session_id, cmd, &clean_params);
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
                 }

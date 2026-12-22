@@ -74,6 +74,12 @@ impl SpecRegistry {
                 | "scene.lint"
                 | "rigid.solve"
                 | "rigid.presets"
+                | "macro.save"
+                | "macro.record"
+                | "macro.list"
+                | "macro.show"
+                | "macro.rm"
+                | "macro.run"
         )
     }
 
