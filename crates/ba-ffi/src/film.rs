@@ -149,6 +149,20 @@ impl Document {
         shutter: Option<[f32; 2]>,
         diagnostic: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.export_configured(frame, [width, height, samples], shutter, |graph| {
+            if let Some(pass) = diagnostic {
+                passes::override_materials(graph, pass)?;
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn export_configured(
+        &mut self,
+        frame: u32,
+        [width, height, samples]: [u32; 3],
+        shutter: Option<[f32; 2]>,
+        configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
         let interval = match (shutter, self.film.shots.range(..=frame).next_back()) {
             (Some(v), _) => v,
             (_, Some((_, (_, _, c)))) => {
@@ -177,6 +191,7 @@ impl Document {
                     let camera = graph.cameras.get_mut(&graph.render.camera).unwrap();
                     camera.focus_m = shot.focus_m;
                     camera.fstop = shot.fstop;
+                    shot.clip(camera);
                 }
                 for (i, (pose, lamp)) in self.film.lights.iter().enumerate() {
                     let id = scene::id(2, i);
@@ -233,10 +248,7 @@ impl Document {
                     mesh.normals = values;
                     mesh.tri_flags.fill(1);
                 }
-                if let Some(pass) = diagnostic {
-                    passes::override_materials(graph, pass)?;
-                }
-                Ok(())
+                configure(graph)
             },
         )
         .map_err(engine)
@@ -578,7 +590,15 @@ pub struct BaCamera {
     pub continuous: u32,
 }
 
-fn aim(eye: [f32; 3], target: [f32; 3]) -> Result<Transform> {
+impl BaCamera {
+    pub(super) fn clip(&self, camera: &mut ba_scene_graph::Camera) {
+        let distance = Vec3::from(self.eye).distance(self.target.into());
+        camera.near = camera.near.min(distance * f32::EPSILON.sqrt() * 0.25);
+        camera.far = camera.far.max(distance * 4.);
+    }
+}
+
+pub(super) fn aim(eye: [f32; 3], target: [f32; 3]) -> Result<Transform> {
     let eye = Vec3::from(eye);
     let dir = (Vec3::from(target) - eye)
         .try_normalize()
@@ -731,10 +751,7 @@ pub unsafe extern "C" fn ba_scene_render(
         }
         let frames =
             unsafe { std::slice::from_raw_parts(pointer(frames.cast_mut())?.as_ptr(), count) };
-        let worker = worker::resolve(None)?;
-        let dir = tempfile::tempdir().map_err(io)?;
-        let descriptor = dir.path().join("scene.bsg");
-        let arena = dir.path().join("scene.bin");
+        let dir = worker::scratch()?;
         let mut tiles = Vec::new();
         with(&SCENES, scene, |d| {
             for (i, &frame) in frames.iter().enumerate() {
@@ -746,27 +763,8 @@ pub unsafe extern "C" fn ba_scene_render(
                     cfg.interval()?,
                     None,
                 )?;
-                fs::write(&descriptor, desc).map_err(io)?;
-                fs::write(&arena, data).map_err(io)?;
                 let tile = dir.path().join(format!("{i}.png"));
-                let output = Command::new(&worker)
-                    .arg("--scene")
-                    .arg(&descriptor)
-                    .arg("--arena")
-                    .arg(&arena)
-                    .arg("--out-png")
-                    .arg(&tile)
-                    .arg("--device")
-                    .arg(&device)
-                    .output()
-                    .map_err(io)?;
-                if !output.status.success() {
-                    return Err(engine(format!(
-                        "frame {frame}, {device}: {}: {}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
+                worker::png(dir.path(), (desc, data), &device, &tile)?;
                 let mut label = format!("F{frame:03}");
                 if let Some((_, (name, _, _))) = d.film.shots.range(..=frame).next_back() {
                     label.push_str(&format!("  {name}"));

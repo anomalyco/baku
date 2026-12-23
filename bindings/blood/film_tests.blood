@@ -102,3 +102,119 @@ test "bad physics and worker requests fail before submission" {
         assert pass == BA_INVALID_ARGUMENT
     }
 }
+
+test "image handles, float samples, UDIM, UV seams and photo reprojection" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let bad = try { s.image_from_rgba8("short",1,2,[1,2,3,4],ColorSpace {})?; false } catch { BaError { .. } => true }
+        assert bad
+        let color = s.image_from_rgba8("patch",2,2,[255,24,8,255, 0,240,20,255, 30,20,245,255, 255,230,50,255],ColorSpace {})?
+        let hdr = s.image_from_rgba32f("bright",1,1,[3.5,0.5,1.0,1.0],ColorSpace { space: "Linear Rec.709", alpha: "premul" })?
+        let tiles = s.image_udim("paint",[Tile { number: 1002, image: color },Tile { number: 1001, image: hdr }],ColorSpace { space: "ACEScg", alpha: "none" })?
+        let g = s.graph("Surface")?
+        let tex = g.node("image_texture")?.image_id(tiles)?.uv_map("DetailUV")?
+        g.bsdf().input("base_color",tex,"color")?
+        let p = s.plane("Swatch",2.0,2.0)?.uv_named("UVMap",[0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,1.0])?.mat(g.mat)?
+        p.uv_unwrap("DetailUV","smart",0.01)?.uv_unwrap("Lightmap","angle",0.02)?
+        let rect = color.texture_extract([0.0,0.0, 1.0,0.0, 1.0,1.0, 0.0,1.0],32,32)?
+        let even = rect.texture_delight(0.8,0.5)?
+        let bake = p.texture_project("UVMap",[
+            Photo { image: even, eye: [0.0,0.0,3.0], target: [0.0,0.0,0.0], up: [0.0,1.0,0.0], ortho_width: 2.2 },
+            Photo { image: rect, eye: [0.5,0.0,3.0], target: [0.0,0.0,0.0], up: [0.0,1.0,0.0], focal: [30.0,30.0] }
+        ],32,2)?
+        assert bake.coverage_pct > 80.0
+        bake.albedo.save_png(".blood/albedo.png")?
+        let stats = image_stats(".blood/albedo.png")?
+        assert stats.width == 32 && stats.std_luma > 0.01
+        s.lint()?
+        s.shot(Shot { frame: 0, name: "Top", camera: camera(50.0).at(0.0,0.0,4.0) })?
+        s.render(Film { width: 48, height: 48, samples: 1 },".blood/udim.png",0)?
+        assert image_stats(".blood/udim.png")?.is_blank == 0
+    }
+}
+
+test "signed BVH distance, overlap enumeration, plane cuts and projection round trip" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.box("A",2.0,2.0,2.0)?
+        let b = s.box("B",2.0,2.0,2.0)?.at(3.0,0.0,0.0)?
+        let gap = clearance_exact(a,b)?
+        assert gap.surface_distance == 1.0 && gap.p_a[0] == 1.0 && gap.p_b[0] == 2.0
+        b.at(1.5,0.0,0.0)?
+        let hit = clearance_exact(a,b)?
+        assert hit.signed_distance < 0.0 && hit.surface_distance == 0.0
+        let pairs = s.overlaps([a,b])?
+        assert pairs.len() == 1 && pairs[0].b == b.id && pairs[0].contact.intersects == 1
+        let cuts = b.section([0.0,0.0,0.5],[0.0,0.0,1.0])?
+        assert cuts.len() == 8 && cuts[0].a[2] == 0.5
+        let f = Film { width: 320, height: 200 }
+        let cam = s.camera_fit([a],f,0.0,0.0,0.8,50.0)?
+        let px = cam.project(f,[0.0,-1.0,1.0])?
+        assert px[0] == 160.0 && px[1] > 19.99 && px[1] < 20.01
+        let xyz = cam.unproject(f,px)?
+        assert xyz[1] < -0.999 && xyz[2] > 0.999
+        let button = s.box("Button",0.002,0.002,0.002)?
+        let macro_cam = s.camera_fit([button],f,0.0,0.0,0.8,50.0)?
+        let edge = macro_cam.project(f,[0.0,-0.001,0.001])?
+        assert edge[1] > 19.99 && edge[1] < 20.01
+    }
+}
+
+test "rulers and visual diff measure the edit without changing the hero camera" {
+    provide { Baku } {
+        let r = parse(Film {},["--views","four_angles","--rulers","--target","Box"])?
+        assert r.rulers && r.sheet == "views.png"
+        let s = Scene.new()?
+        defer s.close()?
+        let f = Film { width: 96, height: 80, samples: 2 }
+        let tex = s.image_from_rgba8("dots",2,1,[240,70,10,255, 20,120,250,255],ColorSpace {})?
+        let m = s.material("Vinyl",Pbr {})?.map_image(0,tex,1.0)?
+        let o = s.box("Box",1.0,1.0,1.0)?.uv_unwrap("UVMap","box",0.0)?.mat(m)?
+        o.key_loc(0,0.0,0.0,0.0)?.key_loc(1,0.5,0.0,0.0)?
+        s.sky(0.3,0.4,0.5)?
+        s.shot(Shot { frame: 0, name: "Hero", camera: camera(50.0) })?
+        s.render(f,".blood/a.png",0)?
+        s.views("four_angles",f,".blood/rulers.png",Views { rulers: true, targets: [s.find_mesh("Box")?] })?
+        let stats = image_stats(".blood/rulers.png")?
+        assert stats.width > 192 && stats.height > 160 && stats.is_blank == 0
+        s.render(f,".blood/b.png",1)?
+        let diff = visual_diff(".blood/a.png",".blood/b.png",".blood/comparison.png")?
+        assert diff.has_2d == 1 && diff.has_3d == 0 && diff.changed_pct > 1.0 && diff.ssim < 1.0
+        let frames = visual_diff_scenes(s,0,s,1,f,".blood/frames.png")?
+        assert frames.has_3d == 1 && frames.bbox_3d[0] == -0.5 && frames.bbox_3d[3] == 1.0
+        assert frames.mse == diff.mse
+        let same_pixels = image_diff(".blood/a.png",".blood/a.png",".blood/heat.png")?
+        assert same_pixels.mse == 0.0 && same_pixels.has_2d == 0 && same_pixels.ssim > 0.99999
+    }
+}
+
+test "overlapping bounds are not a triangle hit" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.mesh("Lower",[0.0,0.0,0.0, 2.0,0.0,0.0, 0.0,2.0,0.0],[0,1,2])?
+        let b = s.mesh("Upper",[2.0,2.0,0.0, 1.0,2.0,0.0, 2.0,1.0,0.0],[0,1,2])?
+        let gap = clearance_exact(a,b)?
+        assert gap.intersects == 0 && gap.signed_distance > 0.70710 && gap.signed_distance < 0.70711
+        assert s.overlaps([a,b])?.len() == 0
+    }
+}
+
+test "known RGB deltas retain precision and inclusive bounds" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let a = s.image_from_rgba8("Black",2,1,[0,0,0,255, 0,0,0,255],ColorSpace {})?
+        let b = s.image_from_rgba8("Split",2,1,[0,0,0,255, 255,255,255,255],ColorSpace {})?
+        a.save_png(".blood/black.png")?
+        b.save_png(".blood/split.png")?
+        let stats = image_stats(".blood/split.png")?
+        assert stats.mean_luma > 0.49999 && stats.mean_luma < 0.50001 && stats.clipped_pct == 50.0
+        assert stats.std_luma > 0.49999 && stats.std_luma < 0.50001 && stats.min_luma == 0.0
+        let d = image_diff(".blood/black.png",".blood/split.png",".blood/delta.png")?
+        assert d.mse == 0.5 && d.mean_abs_diff == 0.5 && d.max_abs_diff == 1.0 && d.changed_pct == 50.0
+        assert d.psnr_db > 3.01029 && d.psnr_db < 3.01031 && d.bbox_2d[0] == 1 && d.bbox_2d[2] == 1
+    }
+}

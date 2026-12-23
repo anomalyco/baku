@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -140,7 +141,13 @@ struct Material {
   bool displaced = false;
   std::vector<Hash> asset_hashes;
 };
+struct PixelTile {
+  uint32_t number, width, height, component_bytes;
+  std::shared_ptr<const std::vector<uint8_t>> data;
+  bool operator==(const PixelTile &) const = default;
+};
 struct TextureAsset {
+  std::vector<PixelTile> pixels;
   std::string path, ies;
   std::vector<int> tiles;
   std::vector<uint8_t> sky, closure, curve;

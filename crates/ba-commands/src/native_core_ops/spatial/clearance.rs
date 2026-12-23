@@ -2,7 +2,8 @@
 //! or for many pairs over many frames.
 
 mod instances;
-mod solid;
+pub(super) use ba_core::dom::geom::solid::Welded;
+use ba_core::dom::geom::solid::{self, Welder};
 
 use crate::native_core_ops::geom::math::transform_point;
 use crate::native_core_ops::geom::select::FRAME_LIMIT;
@@ -11,82 +12,12 @@ use crate::native_core_ops::support::{invalid_state, str_param, validation};
 use crate::native_core_ops::{NativeCommandContext, NativeRegistry};
 use ba_core::dom::{Kind, NativeEngine, ShimError};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::DVec3;
 use instances::{Instances, Linking, Named};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use solid::{Measurement, Solid};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-
-/// An evaluated world-space triangle mesh whose vertices are identified by position: the
-/// evaluated surface splits a vertex along UV and normal seams, and gaps, sections and
-/// closedness are about the sheet those copies form together.
-pub(super) struct Welded {
-    pub points: Vec<DVec3>,
-    /// The triangles with three different vertices.
-    pub faces: Vec<[usize; 3]>,
-    /// The triangles with corners in one place: the segment between the two vertices left,
-    /// or a point when both are one. They have no area and join nothing, but they are where
-    /// the mesh is: a mesh scaled to nothing is made of them.
-    pub slivers: Vec<[usize; 2]>,
-}
-
-/// Joins triangle corners at one position into one vertex.
-#[derive(Default)]
-struct Welder {
-    ids: HashMap<[u64; 3], usize>,
-    points: Vec<DVec3>,
-    faces: Vec<[usize; 3]>,
-    slivers: Vec<[usize; 2]>,
-    /// The slivers so far, each kept once.
-    listed: HashSet<[usize; 2]>,
-}
-
-impl Welder {
-    /// Adds triangles over `positions`. A triangle with two corners at one position is kept
-    /// as the segment or the point it is. False when a triangle names a vertex that is not
-    /// there.
-    fn add(&mut self, positions: &[V3], triangles: &[[u32; 3]]) -> bool {
-        self.faces.reserve(triangles.len());
-        for triangle in triangles {
-            let mut face = [0; 3];
-            for (corner, &vertex) in face.iter_mut().zip(triangle) {
-                let Some(p) = positions.get(vertex as usize) else {
-                    return false;
-                };
-                // Adding zero folds -0.0 into 0.0, which are one position.
-                let p = p.map(|x| x + 0.0);
-                *corner = *self.ids.entry(p.map(f64::to_bits)).or_insert_with(|| {
-                    self.points.push(DVec3::from_array(p));
-                    self.points.len() - 1
-                });
-            }
-            let [a, b, c] = face;
-            if a != b && b != c && c != a {
-                self.faces.push(face);
-                continue;
-            }
-            // Two corners are one vertex: what is left is the other one, if any.
-            let other = if a == b { c } else { b };
-            let sliver = [a.min(other), a.max(other)];
-            if self.listed.insert(sliver) {
-                self.slivers.push(sliver);
-            }
-        }
-        true
-    }
-
-    /// The mesh, when it has triangles and every vertex is finite.
-    fn finish(self) -> Option<Welded> {
-        let any = !self.faces.is_empty() || !self.slivers.is_empty();
-        (any && self.points.iter().all(|p| p.is_finite())).then_some(Welded {
-            points: self.points,
-            faces: self.faces,
-            slivers: self.slivers,
-        })
-    }
-}
 
 /// How a request may name a scene object.
 #[derive(Clone, Copy, PartialEq)]

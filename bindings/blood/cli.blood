@@ -1,6 +1,6 @@
 namespace baku
 
-priv const USAGE: str = "film --still PATH --at f8 | --sheet PATH --frames 0,4,8 | --save PATH [--at f8] [--device OPTIX|METAL|CPU] [--samples N] [--columns N] [--size WxH]"
+priv const USAGE: str = "film --still PATH --at f8 | --sheet PATH --frames 0,4,8 | --views four_angles|six_angles|turntable [--rulers] [--sheet PATH] [--target NAME] [--steps N] | --save PATH [--at f8] [--device OPTIX|METAL|CPU] [--samples N] [--columns N] [--size WxH]"
 
 priv struct Request {
     film: Film
@@ -9,7 +9,11 @@ priv struct Request {
     save: str = ""
     at: u32 = 0
     frames: Vec<u32> = []
-    columns: u32 = 3
+    columns: u32 = 0
+    views: str = ""
+    rulers: bool = false
+    steps: u32 = 12
+    targets: Vec<str> = []
 }
 @derive(Copy) priv struct Usage {}
 
@@ -24,13 +28,21 @@ priv fn frame(s: str) -> u32 fails { Usage } {
 }
 priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
     let r = Request { film: film.clone() }
-    if args.len() % 2 != 0 { fail Usage {} }
     let i = 0u64
     while i < args.len() {
         let flag = args[i]
+        if flag == "--rulers" {
+            r.rulers = true
+            i = i + 1
+            continue
+        }
+        if i + 1 >= args.len() { fail Usage {} }
         let arg = args[i+1]
         if arg.is_empty() || arg.starts_with("--") { fail Usage {} }
         match flag {
+            "--views" => r.views = arg.clone(),
+            "--steps" => r.steps = number(arg)?,
+            "--target" => r.targets.push(arg.clone()),
             "--still" => r.still = arg.clone(),
             "--sheet" => r.sheet = arg.clone(),
             "--save" => r.save = arg.clone(),
@@ -39,7 +51,10 @@ priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
                 for part in arg.split(",") { r.frames.push(frame(part.trim())?) }
             }
             "--device" => r.film.device = arg.clone(),
-            "--columns" => r.columns = number(arg)?,
+            "--columns" => {
+                r.columns = number(arg)?
+                if r.columns == 0 { fail Usage {} }
+            }
             "--samples" => r.film.samples = number(arg)?,
             "--size" => {
                 let dims = arg.split("x")
@@ -51,10 +66,17 @@ priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
         }
         i = i + 2
     }
+    if !r.views.is_empty() {
+        if r.views != "four_angles" && r.views != "six_angles" && r.views != "turntable" { fail Usage {} }
+        if !r.frames.is_empty() || r.steps == 0 { fail Usage {} }
+        if r.sheet.is_empty() { r.sheet = "views.png" }
+    } else {
+        if r.rulers || !r.targets.is_empty() || r.sheet.is_empty() != r.frames.is_empty() { fail Usage {} }
+        if r.columns == 0 { r.columns = 3 }
+    }
     if r.still.is_empty() && r.sheet.is_empty() && r.save.is_empty() { fail Usage {} }
     if !r.still.is_empty() && (r.still == r.sheet || r.still == r.save) { fail Usage {} }
     if !r.sheet.is_empty() && r.sheet == r.save { fail Usage {} }
-    if r.sheet.is_empty() != r.frames.is_empty() || r.columns == 0 { fail Usage {} }
     if r.film.samples == 0 || r.film.width == 0 || r.film.height == 0 { fail Usage {} }
     if r.film.device != "OPTIX" && r.film.device != "METAL" && r.film.device != "CPU" { fail Usage {} }
     r
@@ -76,7 +98,12 @@ pub fn run_cli(film: Film, build: Scene -> Result<(), BaError>) -> u8 needs { Ba
     let s = try { Scene.new()? } catch { BaError { status } => return report(status) }
     let code = try {
         if build(s) is .Err(e) { fail e }
-        if !request.sheet.is_empty() {
+        if !request.views.is_empty() {
+            let objects: Vec<Obj> = []
+            for name in request.targets { objects.push(s.find_mesh(name)?) }
+            let options = Views { targets: objects, frame: request.at, columns: request.columns, rulers: request.rulers, steps: request.steps }
+            s.views(request.views, request.film, request.sheet, options)?
+        } else if !request.sheet.is_empty() {
             let sheet = ContactSheet { frames: request.frames.clone(), columns: request.columns }
             s.contact_sheet(request.film, request.sheet, sheet)?
         }

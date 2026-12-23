@@ -62,6 +62,29 @@ pub struct BaError {
 
 /// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
 pub extern service Baku {
+    fn rgba8(scene: u64, name: std.ffi.CStr, w: u32, h: u32, @ptr rgba: [u8], space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_from_rgba8";
+    fn rgba32f(scene: u64, name: std.ffi.CStr, w: u32, h: u32, @ptr rgba: [f32], space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_from_rgba32f";
+    fn image_load(scene: u64, path: std.ffi.CStr, space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_load";
+    fn image_save(scene: u64, id: u32, path: std.ffi.CStr) -> i32 = "ba_image_save_png";
+    fn udim(scene: u64, name: std.ffi.CStr, @ptr tiles: [u32], n: std.ffi.CSize, space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_udim";
+    fn shader_image_id(scene: u64, mat: u32, node: u32, image: u32) -> i32 = "ba_shader_set_image_id";
+    fn map_image(scene: u64, mat: u32, channel: u32, image: u32, strength: f32) -> i32 = "ba_scene_map_image";
+    fn uv_named(scene: u64, id: u32, name: std.ffi.CStr, @ptr uv: [f32], n: std.ffi.CSize) -> i32 = "ba_mesh_set_uv_named";
+    fn uv_unwrap(scene: u64, id: u32, name: std.ffi.CStr, method: std.ffi.CStr, margin: f32) -> i32 = "ba_mesh_uv_unwrap";
+    fn extract(scene: u64, image: u32, @ptr quad: [f64], width: u32, height: u32, mut id: u32) -> i32 = "ba_texture_extract";
+    fn delight(scene: u64, image: u32, strength: f32, specular: f32, mut id: u32) -> i32 = "ba_texture_delight";
+    fn project_texture(scene: u64, mesh: u32, uv: std.ffi.CStr, views: [BaPhoto], size: u32, gutter: u32, mut id: u32, mut coverage: f64) -> i32 = "ba_texture_project";
+    fn find_mesh(scene: u64, name: std.ffi.CStr, mut id: u32) -> i32 = "ba_scene_find_mesh";
+    fn views(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, preset: std.ffi.CStr, ids: [u32], rulers: u32, steps: u32, png: std.ffi.CStr) -> i32 = "ba_scene_views";
+    fn camera_fit(scene: u64, ids: [u32], width: u32, height: u32, az: f32, el: f32, fill: f32, lens: f32, mut result: Camera) -> i32 = "ba_camera_fit";
+    fn camera_project(@ptr cam: [Camera], width: u32, height: u32, @ptr p: [f32], inverse: u32, @ptr mut result: [f32]) -> i32 = "ba_camera_project";
+    fn exact(scene: u64, a: u32, b: u32, mut result: Clearance) -> i32 = "ba_spatial_clearance_exact";
+    fn overlaps(scene: u64, ids: [u32], @ptr mut pairs: Option<[Overlap]>, capacity: std.ffi.CSize, mut n: std.ffi.CSize) -> i32 = "ba_spatial_overlaps";
+    fn section(scene: u64, id: u32, @ptr origin: [f64], @ptr normal: [f64], @ptr mut cuts: Option<[Segment]>, capacity: std.ffi.CSize, mut n: std.ffi.CSize) -> i32 = "ba_spatial_section";
+    fn stats(path: std.ffi.CStr, mut result: ImageStats) -> i32 = "ba_image_stats";
+    fn image_diff(a: std.ffi.CStr, b: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_image_diff";
+    fn visual_diff(a: std.ffi.CStr, b: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_visual_diff";
+    fn diff_scenes(a: u64, frame_a: u32, b: u64, frame_b: u32, @ptr cfg: [BaFilm], device: std.ffi.CStr, png: std.ffi.CStr, mut result: Diff) -> i32 = "ba_visual_diff_scenes";
     fn ba_scene_material(scene: u64, name: std.ffi.CStr, @ptr spec: [BaMaterial], mut id: u32) -> i32 = "ba_scene_material";
     fn ba_scene_jet(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet]) -> i32 = "ba_scene_jet";
     fn ba_scene_rain(scene: u64, mat: u32, @ptr rain: [BaRain]) -> i32 = "ba_scene_rain";

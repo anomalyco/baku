@@ -187,9 +187,22 @@ pub fn extract_region(
     size: (u32, u32),
     keep_aspect: bool,
 ) -> Result<(RgbaImage, ExtractMetrics)> {
+    let (_, span) = region.validate_and_quad(src.width(), src.height())?;
+    extract_pixels(src, region, resolve_size(span, size, keep_aspect)?)
+}
+
+/// Rectify a region to explicit buffer dimensions without command-level size policy.
+pub fn extract_pixels(
+    src: &RgbaImage,
+    region: Region,
+    (out_w, out_h): (u32, u32),
+) -> Result<(RgbaImage, ExtractMetrics)> {
+    ensure!(
+        out_w >= 2 && out_h >= 2 && u64::from(out_w) * u64::from(out_h) <= isize::MAX as u64 / 4,
+        "invalid output dimensions"
+    );
     let (w, h) = src.dimensions();
     let (quad, span) = region.validate_and_quad(w, h)?;
-    let (out_w, out_h) = resolve_size(span, size, keep_aspect)?;
     let transform = Homography::new(quad)?;
     let mut out = RgbaImage::new(out_w, out_h);
     let step_x = 1. / (out_w - 1) as f64;

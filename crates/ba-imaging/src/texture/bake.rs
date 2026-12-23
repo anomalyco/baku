@@ -41,7 +41,7 @@ impl View {
         read: &super::Reader<'_>,
         remaining: &mut u64,
     ) -> Result<Self> {
-        let path = dir.join(c.image);
+        let path = dir.join(&c.image);
         let bytes = read(&path)?;
         let (w, h) = super::dimensions(&bytes).with_context(|| path.display().to_string())?;
         *remaining = remaining
@@ -49,8 +49,8 @@ impl View {
             .context("aggregate photo and depth buffers exceed 512 MiB")?;
         let mut img = super::decode(&bytes)?;
         drop(bytes);
-        let dims = Vec2::new(img.width() as f32, img.height() as f32);
-        if let Some(mask) = c.mask {
+
+        if let Some(mask) = &c.mask {
             let mask = decode_mask(&read(&dir.join(mask))?, img.dimensions())?;
             ensure!(
                 mask.dimensions() == img.dimensions(),
@@ -63,6 +63,10 @@ impl View {
         if let Some(opts) = lighting {
             delight(&mut img, opts)
         }
+        Self::from_pixels(c, img, mesh)
+    }
+    fn from_pixels(c: Camera, img: RgbaImage, mesh: &Mesh) -> Result<Self> {
+        let dims = Vec2::new(img.width() as f32, img.height() as f32);
         let eye = Vec3::from_array(c.eye);
         let forward = (Vec3::from_array(c.target) - eye).normalize_or_zero();
         let right = forward.cross(Vec3::from_array(c.up)).normalize_or_zero();
@@ -407,7 +411,6 @@ pub fn project_with(
         (512..=4096).contains(&size) && gutter <= 16,
         "size must be 512..4096, gutter 0..16"
     );
-    let n = size as usize;
     let mask = mask
         .map(|p| decode_mask(&read(p)?, (size, size)))
         .transpose()?;
@@ -423,6 +426,62 @@ pub fn project_with(
         .into_iter()
         .map(|c| View::open(c, dir, mesh, lighting, read, &mut remaining))
         .collect::<Result<Vec<_>>>()?;
+    bake_views(mesh, size, mask, gutter, views)
+}
+
+/// A calibrated image, in pixels (top left origin), or an orthographic photo.
+pub struct Photo {
+    pub image: RgbaImage,
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub focal: Option<[f32; 2]>,
+    pub center: Option<[f32; 2]>,
+    pub ortho_width: Option<f32>,
+}
+
+pub fn project_pixels(
+    mesh: &Mesh,
+    photos: Vec<Photo>,
+    size: u32,
+    gutter: u32,
+) -> Result<Projection> {
+    ensure!(
+        size > 0 && u64::from(size).pow(2) <= (isize::MAX as u64) / 16,
+        "invalid atlas dimensions"
+    );
+    ensure!(!photos.is_empty(), "empty view list");
+    let views = photos
+        .into_iter()
+        .map(|p| {
+            View::from_pixels(
+                Camera {
+                    image: PathBuf::new(),
+                    mask: None,
+                    eye: p.eye,
+                    target: p.target,
+                    up: p.up,
+                    focal: p.focal,
+                    center: p.center,
+                    ortho_width: p.ortho_width,
+                    auto_bbox: false,
+                },
+                p.image,
+                mesh,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    bake_views(mesh, size, None, gutter, views)
+}
+
+fn bake_views(
+    mesh: &Mesh,
+    size: u32,
+    mask: Option<GrayImage>,
+    gutter: u32,
+    views: Vec<View>,
+) -> Result<Projection> {
+    let n = size as usize;
     let (ids, bvh) = rayon::join(
         || raster(mesh, n, mask.as_ref()),
         || Bvh::new(mesh.0.iter().map(|t| t.pos)),
@@ -516,6 +575,9 @@ pub fn project_with(
         .filter(|&i| filled[i] && neighbors(i, n).iter().any(|&j| !filled[j]))
         .collect();
     for _ in 0..gutter {
+        if frontier.is_empty() {
+            break;
+        }
         let mut next = Vec::new();
         for i in frontier {
             for j in neighbors(i, n) {

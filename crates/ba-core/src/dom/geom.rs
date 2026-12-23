@@ -5,6 +5,7 @@
 
 pub mod bvh;
 pub mod math;
+pub mod solid;
 
 pub use bvh::{PairHit, PointHit, RayHit, TriBvh};
 pub use math::{M4, V3};

@@ -30,6 +30,11 @@ pub(super) fn world(d: &mut Document, id: u32) -> Result<(Triangles, Mat4)> {
     } else {
         std::borrow::Cow::Borrowed(&d.scene)
     };
+    world_in(&scene, id)
+}
+
+// Batch queries resolve the animated scene once, then transform each mesh.
+pub(super) fn world_in(scene: &Scene, id: u32) -> Result<(Triangles, Mat4)> {
     let obj = scene
         .meshes
         .get(id as usize)

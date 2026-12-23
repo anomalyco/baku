@@ -18,6 +18,9 @@ mod physical;
 mod scene;
 mod shader;
 mod smoke;
+mod spatial;
+mod texture;
+mod vision;
 mod worker;
 
 pub use asset::*;
@@ -32,6 +35,9 @@ pub use passes::*;
 pub use physical::*;
 pub use shader::*;
 pub use smoke::*;
+pub use spatial::*;
+pub use texture::*;
+pub use vision::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
