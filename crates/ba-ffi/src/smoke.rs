@@ -150,7 +150,7 @@ pub unsafe extern "C" fn ba_scene_smoke(
     cfg: *const BaSmoke,
     out: *mut u32,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    dynamics::edit_scene(scene, &[], |d, _| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         let out = pointer(out)?;
         if !c
@@ -225,11 +225,12 @@ pub unsafe extern "C" fn ba_scene_smoke_ex(
     collider_count: usize,
     out: *mut u32,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    boundary(|| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         let emit_list = unsafe { slice(emitters, emitter_count)? };
         let col_ids = unsafe { slice(colliders, collider_count)? };
         let out = pointer(out)?;
+        dynamics::edit_document(scene, col_ids, |d, map| {
         if emit_list.is_empty() {
             return Err(invalid("smoke_ex requires at least one gas emitter"));
         }
@@ -346,7 +347,8 @@ pub unsafe extern "C" fn ba_scene_smoke_ex(
         }
         let s0 = d.film.geometry(&d.scene, 0)?;
         for &mid in col_ids {
-            let (tri, _) = model::world_in(&s0, mid)?;
+            let local_mid = map.get(&mid).copied().unwrap_or(mid);
+            let (tri, _) = model::world_in(&s0, local_mid)?;
             let shape = ColliderShape::TriangleMesh(TriangleMeshData {
                 vertices: tri.positions,
                 triangles: tri.indices,
@@ -386,6 +388,7 @@ pub unsafe extern "C" fn ba_scene_smoke_ex(
         unsafe { out.write(d.film.smoke.len() as u32) };
         d.film.smoke.push(Arc::new(Mutex::new(Smoke { sim, optics })));
         Ok(())
+        })
     })
 }
 
@@ -399,18 +402,29 @@ pub unsafe extern "C" fn ba_scene_vdb(
     path: *const c_char,
 ) -> BaStatus {
     boundary(|| {
-        with(&SCENES, scene, |d| {
-            let smoke = d
-                .film
-                .smoke
-                .get(id as usize)
-                .ok_or_else(|| invalid("smoke index"))?;
-            let mut guard = smoke.lock().map_err(|_| engine("smoke lock poisoned"))?;
-            fs::write(
-                unsafe { path_text(path)? },
-                guard.sample(frame).map_err(engine)?,
-            )
-            .map_err(io)
-        })
+        let smoke = if engine::is_engine_scene(scene) {
+            engine::with_engine(scene, |ctx| {
+                ctx.overlay
+                    .doc
+                    .as_ref()
+                    .and_then(|doc| doc.film.smoke.get(id as usize))
+                    .cloned()
+                    .ok_or_else(|| invalid("smoke index"))
+            })?
+        } else {
+            with(&SCENES, scene, |d| {
+                d.film
+                    .smoke
+                    .get(id as usize)
+                    .cloned()
+                    .ok_or_else(|| invalid("smoke index"))
+            })?
+        };
+        let mut guard = smoke.lock().map_err(|_| engine("smoke lock poisoned"))?;
+        fs::write(
+            unsafe { path_text(path)? },
+            guard.sample(frame).map_err(engine)?,
+        )
+        .map_err(io)
     })
 }

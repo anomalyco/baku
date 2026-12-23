@@ -122,19 +122,6 @@ pub(crate) fn execute_on_actor(
                 engine, &entity, &slot_id, &bytes,
             )
             .map_err(|e| (format!("{:?}", e.code), e.message))?;
-            if let Some(bs) = state.blood_scene.as_ref() {
-                let c_ent = std::ffi::CString::new(entity.as_str()).unwrap_or_default();
-                let c_slot = std::ffi::CString::new(slot_id.as_str()).unwrap_or_default();
-                unsafe {
-                    let _ = ba_ffi::ba_ext_state_set(
-                        bs.scene.handle(),
-                        c_ent.as_ptr(),
-                        c_slot.as_ptr(),
-                        bytes.as_ptr(),
-                        bytes.len(),
-                    );
-                }
-            }
             if !ephemeral {
                 state.dirty = true;
                 state.command_count += 1;
@@ -151,25 +138,26 @@ pub(crate) fn execute_on_actor(
             })
         }
         ExtV2Rpc::OpCall { op_name, req } => {
-            let scene_handle = if let Some(bs) = state.blood_scene.as_ref() {
-                bs.scene.handle()
-            } else {
-                let scene = ba_ffi::LiveScene::new()
-                    .map_err(|m| ("INTERNAL_ERROR".to_owned(), m))?;
-                let h = scene.handle();
-                let digest = *blake3::hash(engine.exact_save()).as_bytes();
-                state.blood_scene = Some(ba_commands::handlers::blood::BloodSceneState {
-                    scene,
-                    synced_engine_digest: digest,
-                });
-                h
+            let engine_cp = engine.checkpoint();
+            let deferred = engine.defer_edit_no_flush(|eng| {
+                Ok(ba_ffi::with_engine_scene(eng, |scene_handle| {
+                    reg.call_op(&op_name, scene_handle, &req)
+                }))
+            });
+            let (call_result, edited) = deferred
+                .map_err(|e| ("INTERNAL_ERROR".to_owned(), e.to_string()))?;
+            let resp = match call_result {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let _ = engine.restore(&engine_cp);
+                    return Err(("EXT_CALL_FAILED".to_owned(), e.to_string()));
+                }
             };
-            let resp = reg
-                .call_op(&op_name, scene_handle, &req)
-                .map_err(|e| ("EXT_CALL_FAILED".to_owned(), e.to_string()))?;
-            if let Some(bs) = state.blood_scene.as_mut() {
-                let _ = bs.scene.sync_to_engine(engine);
-                bs.synced_engine_digest = *blake3::hash(engine.exact_save()).as_bytes();
+            if (edited || engine.is_dirty())
+                && let Err(e) = engine.flush_deferred()
+            {
+                let _ = engine.restore(&engine_cp);
+                return Err(("INTERNAL_ERROR".to_owned(), e.to_string()));
             }
             state.dirty = true;
             state.command_count += 1;

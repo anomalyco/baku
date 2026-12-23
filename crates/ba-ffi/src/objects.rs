@@ -274,6 +274,23 @@ pub unsafe extern "C" fn ba_mesh_set_attribute(
     data: *const f32,
     count: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            if !matches!(components, 1 | 3 | 4) {
+                return Err(invalid("attribute tuple count or width"));
+            }
+            let name = unsafe { text(name)? };
+            let len = count
+                .checked_mul(components as usize)
+                .ok_or_else(|| invalid("attribute overflow"))?;
+            let data = unsafe { slice(data, len)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_attribute(
+                    ctx, id, &name, domain, components, data,
+                )
+            })
+        });
+    }
     film::edit(scene, |d| {
         let name = unsafe { text(name)? };
         let geo = &film::mesh(d, id)?.geometry;
@@ -382,6 +399,18 @@ pub unsafe extern "C" fn ba_mesh_add_shape_key(
     count: usize,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let name = unsafe { text(name)? };
+            let xyz = unsafe { slice(xyz.cast::<[f32; 3]>(), count)? };
+            let index = crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::add_shape_key(ctx, id, &name, xyz)
+            })?;
+            unsafe { out.write(index) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         let name = unsafe { text(name)? };
@@ -438,6 +467,13 @@ fn weight(scene: u64, id: u32, key: u32, frame: Option<u32>, value: f32) -> BaSt
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_set_shape_key(scene: u64, id: u32, key: u32, value: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_shape_key(ctx, id, key, value)
+            })
+        });
+    }
     weight(scene, id, key, None, value)
 }
 #[unsafe(no_mangle)]
@@ -448,6 +484,13 @@ pub extern "C" fn ba_mesh_key_shape_key(
     frame: u32,
     value: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::key_shape_key(ctx, id, key, frame, value)
+            })
+        });
+    }
     weight(scene, id, key, Some(frame), value)
 }
 
@@ -459,6 +502,22 @@ pub extern "C" fn ba_object_set_visibility(
     holdout: u32,
     catcher: u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            if mask > 63 || holdout > 1 || catcher > 1 {
+                return Err(invalid("visibility bits"));
+            }
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::object_ops::set_visibility(
+                    ctx,
+                    id,
+                    mask,
+                    holdout != 0,
+                    catcher != 0,
+                )
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::mesh(d, id)?;
         if mask > 63 || holdout > 1 || catcher > 1 {
@@ -505,6 +564,58 @@ pub unsafe extern "C" fn ba_scene_curves(
     strands: usize,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let id = crate::engine::with_engine(scene, |ctx| {
+                let _ = ctx.resolve_material(mat)?;
+                if strands == 0
+                    || strands > count / 2
+                    || count > MAX_VERTICES / 2
+                    || count - strands > MAX_TRIANGLES / 2
+                {
+                    return Err(invalid("strand counts"));
+                }
+                let (points, radii, offsets) = unsafe {
+                    (
+                        slice(xyz.cast::<[f32; 3]>(), count)?,
+                        slice(radius, count)?,
+                        slice(offsets, strands + 1)?,
+                    )
+                };
+                if offsets[0] != 0
+                    || offsets[strands] as usize != count
+                    || offsets.windows(2).any(|w| w[1].saturating_sub(w[0]) < 2)
+                    || !points.iter().flatten().all(|v| v.is_finite())
+                    || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
+                {
+                    return Err(invalid("strand data"));
+                }
+                let verts = ribbon(points, radii, offsets);
+                let mut indices = vec![];
+                for w in offsets.windows(2) {
+                    for i in w[0]..w[1] - 1 {
+                        let k = 2 * i;
+                        indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
+                    }
+                }
+                let mut geo = film::triangles(verts, indices)?;
+                let faces = geo.face_offsets.len().saturating_sub(1);
+                geo.material_indices = vec![0; faces];
+                let geometry = crate::engine::mesh_ops::writer_geo_to_dom(&geo);
+                let name = unsafe { text(name)? };
+                let existing = ctx.engine.items(ba_core::dom::Kind::Object);
+                for object in existing {
+                    ctx.intern_object(object);
+                }
+                let id = ctx.make_mesh_object(&name, &geometry, false)?;
+                crate::engine::object_ops::assign_material(ctx, id, mat)?;
+                Ok(id)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         film::check_material(d, mat)?;
@@ -670,6 +781,102 @@ pub unsafe extern "C" fn ba_scene_decal(
     cfg: *const BaDecal,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let (path, c) = unsafe { (text(path)?, pointer(cfg.cast_mut())?.read()) };
+            let resolved = resolve_host_path(path.clone());
+            let bytes = fs::read(&resolved).map_err(io)?;
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .map_err(io)?
+                .into_dimensions()
+                .map_err(engine)?;
+            let id = crate::engine::with_engine(scene, |ctx| {
+                let (_, target_mesh) = ctx.resolve_mesh_object(target)?;
+                let mesh_geometry = ctx
+                    .engine
+                    .mesh_geometry(target_mesh)
+                    .map_err(crate::engine::shim_err)?;
+                let writer_geometry =
+                    crate::engine::mesh_ops::dom_to_writer_geo(&mesh_geometry);
+                let mut geo = project(&writer_geometry, c, w as f32 / h as f32)?;
+                let faces = geo.face_offsets.len().saturating_sub(1);
+                geo.material_indices = vec![0; faces];
+                if ctx
+                    .engine
+                    .items(ba_core::dom::Kind::Material)
+                    .is_empty()
+                {
+                    crate::engine::shader_ops::create_material(
+                        ctx,
+                        "Material",
+                        &film::BaMaterial {
+                            rgb: [0.8; 3],
+                            metallic: 0.0,
+                            roughness: 0.5,
+                            emission: [0.0; 3],
+                            strength: 0.0,
+                            transmission: 0.0,
+                            bump: 0.0,
+                            noise_scale: 5.0,
+                        },
+                    )?;
+                }
+                let existing = ctx.engine.items(ba_core::dom::Kind::Material);
+                let mat_index = existing.len() as u32;
+                for material in existing {
+                    ctx.intern_material(material);
+                }
+                let name = format!("Decal.{}.{}", target, mat_index);
+                let material = crate::engine::shader_ops::create_pbr(
+                    ctx,
+                    &name,
+                    &crate::physical::BaPbr {
+                        base_color: [1.0; 3],
+                        roughness: 0.5,
+                        ior: 1.45,
+                        specular: 0.5,
+                        ..Default::default()
+                    },
+                )?;
+                let existing_images = ctx.engine.items(ba_core::dom::Kind::Image);
+                for image in existing_images {
+                    ctx.intern_image(image);
+                }
+                let image = crate::engine::shader_ops::image_load(ctx, &path, "sRGB", "auto")?;
+                let node =
+                    crate::engine::shader_ops::shader_node_add(ctx, material, "image_texture")?;
+                crate::engine::shader_ops::shader_set_image_id(ctx, material, node, image)?;
+                crate::engine::shader_ops::shader_set_str(
+                    ctx, material, node, "extension", "black",
+                )?;
+                crate::engine::shader_ops::shader_link(
+                    ctx,
+                    material,
+                    node,
+                    "color",
+                    1,
+                    "base_color",
+                )?;
+                crate::engine::shader_ops::shader_link(
+                    ctx, material, node, "alpha", 1, "alpha",
+                )?;
+                let geometry = crate::engine::mesh_ops::writer_geo_to_dom(&geo);
+                let existing_objects = ctx.engine.items(ba_core::dom::Kind::Object);
+                for object in existing_objects {
+                    ctx.intern_object(object);
+                }
+                let id = ctx.make_mesh_object(&name, &geometry, false)?;
+                crate::engine::object_ops::assign_material(ctx, id, material)?;
+                crate::engine::object_ops::set_parent(ctx, id, target)?;
+                crate::engine::object_ops::set_visibility(ctx, id, 31, false, false)?;
+                Ok(id)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         let (path, c) = unsafe { (path_text(path)?, pointer(cfg.cast_mut())?.read()) };
@@ -724,6 +931,15 @@ pub unsafe extern "C" fn ba_mesh_set_vertex_group(
     weights: *const f32,
     count: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let weights = unsafe { slice(weights, count)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_vertex_group(ctx, id, &name, weights)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let name = unsafe { text(name)? };
         let vcount = film::mesh(d, id)?.geometry.positions.len();
@@ -748,6 +964,14 @@ pub unsafe extern "C" fn ba_mesh_set_creases(
     values: *const f32,
     count: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let values = unsafe { slice(values, count)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_creases(ctx, id, values)
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::mesh(d, id)?;
         let ws = unsafe { slice(values, count)? };
@@ -768,6 +992,14 @@ pub unsafe extern "C" fn ba_mesh_set_sharp_edges(
     edges: *const u32,
     pair_count: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let pairs = unsafe { slice(edges.cast::<[u32; 2]>(), pair_count)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_sharp_edges(ctx, id, pairs)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let vcount = film::mesh(d, id)?.geometry.positions.len();
         let pairs = unsafe { slice(edges.cast::<[u32; 2]>(), pair_count)? };

@@ -38,6 +38,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     ext_v2::register(reg);
     physics::register(reg);
     script::register(reg);
+    reg.register("script.run_blood", blood::handle);
     jobs::register(reg);
     macros::register(reg);
     mocap::register(reg);

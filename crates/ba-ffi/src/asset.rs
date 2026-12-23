@@ -1,18 +1,44 @@
 //! An import owns one contiguous range of mesh handles. Motion changes a
 //! sampled copy, never the bind pose. All paths are resolved at import.
 use super::*;
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use ba_anim::{bmot::BmotClip, rig::Rig};
 use ba_blend::writer::Shader;
 use ba_geonodes_gpu::{AnimatedRig, Engine};
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
 
-mod formats;
+pub(crate) mod formats;
 mod glb;
 
 pub(super) fn load_mesh_geometry_from_file(path: &Path) -> anyhow::Result<Geometry> {
     formats::load_mesh_geometry_from_file(path)
+}
+
+pub(crate) fn import_source(path: &Path, kind: Option<u32>) -> anyhow::Result<Import> {
+    match kind {
+        Some(0 | 2) => Import::blend(path),
+        Some(1 | 3) => Import::glb(path),
+        Some(_) => bail!("import format"),
+        None => formats::import_any(path),
+    }
+}
+
+pub(crate) fn export_writer_scene(scene: &Scene, path: &Path) -> anyhow::Result<()> {
+    formats::export_any(scene, path)
+}
+
+impl Import {
+    pub(crate) fn validate_for_install(&self, require_rig: bool) -> anyhow::Result<()> {
+        ensure!(!self.objects.is_empty(), "no visible mesh");
+        ensure!(
+            !require_rig
+                || self.asset.has_rigs()
+                || self.asset.glb.as_ref().is_some_and(|g| g.rigged()),
+            "no bound skin"
+        );
+        Ok(())
+    }
 }
 
 struct Player {
@@ -22,7 +48,7 @@ struct Player {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Asset {
+pub(crate) struct Asset {
     first: usize,
     names: Vec<String>,
     placement: Transform,
@@ -202,11 +228,11 @@ impl Asset {
 }
 
 #[derive(Default)]
-struct Import {
+pub(crate) struct Import {
     asset: Asset,
-    objects: Vec<MeshObject>,
-    materials: Vec<Shader>,
-    graph: ba_scene_graph::Scene,
+    pub(crate) objects: Vec<MeshObject>,
+    pub(crate) materials: Vec<Shader>,
+    pub(crate) graph: ba_scene_graph::Scene,
 }
 
 impl Import {
@@ -367,6 +393,17 @@ pub unsafe extern "C" fn ba_scene_import(
     kind: u32,
     out: *mut u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let raw = unsafe { path_text(path)? };
+            let id = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::import_blend_or_glb(ctx, &raw, kind)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         let path = fs::canonicalize(unsafe { path_text(path)? }).map_err(io)?;
@@ -398,6 +435,14 @@ pub unsafe extern "C" fn ba_scene_part(
     out: *mut u32,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let name = unsafe { text(name)? };
+            let part = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::asset_part(ctx, id, &name)
+            })?;
+            unsafe { pointer(out)?.write(part) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| {
             let a = asset(d, id)?;
             let name = unsafe { text(name)? };
@@ -424,6 +469,18 @@ pub unsafe extern "C" fn ba_scene_asset_pose(
     y: f32,
     z: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let bone = if channel == 3 {
+                unsafe { text(name)? }
+            } else {
+                String::new()
+            };
+            engine::with_engine(scene, |ctx| {
+                engine::spatial_render::asset_pose(ctx, id, channel, &bone, x, y, z)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let a = asset(d, id)?;
         let v = [x, y, z];
@@ -477,6 +534,17 @@ pub unsafe extern "C" fn ba_scene_import_asset(
     path: *const c_char,
     out: *mut u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let raw = unsafe { path_text(path)? };
+            let id = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::import_asset(ctx, &raw)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         let path = fs::canonicalize(unsafe { path_text(path)? }).map_err(io)?;
@@ -497,6 +565,11 @@ pub unsafe extern "C" fn ba_scene_export_asset(
 ) -> BaStatus {
     boundary(|| {
         let out_path = unsafe { path_text(path)? };
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                engine::spatial_render::export_asset(ctx, frame, &out_path)
+            });
+        }
         let eval_scene = with(&SCENES, scene, |d| {
             let mut snapshot = d.film.sample(&d.scene, frame)?.scene.into_owned();
             let mut idx = 0u32;

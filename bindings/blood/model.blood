@@ -181,3 +181,32 @@ pub fn Obj.clear_modifiers(o: Obj) -> Obj needs { Baku } fails { BaError } {
     expect_ok(Baku.mesh_clear_modifiers(o.scene.handle, o.id))?
     o
 }
+/// Join other meshes in the same scene into this object's mesh data.
+pub fn Obj.join(o: Obj, others: [Obj]) -> Obj needs { Baku } fails { BaError } {
+    let ids: Vec<u32> = []
+    for other in others {
+        same(o.scene, other.scene)?
+        ids.push(other.id)
+    }
+    expect_ok(Baku.mesh_join(o.scene.handle, o.id, ids.view_of()))?
+    o
+}
+/// Set a named parameter on an existing modifier.
+pub fn Obj.set_modifier_param(o: Obj, mod_name: str, param_name: str, value: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_set_modifier_param(o.scene.handle, o.id, cstr(mod_name)?, cstr(param_name)?, value))?
+    }
+    o
+}
+/// Remove a named modifier from this object.
+pub fn Obj.remove_modifier(o: Obj, mod_name: str) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_remove_modifier(o.scene.handle, o.id, cstr(mod_name)?))?
+    }
+    o
+}
+/// Apply the full modifier stack to this object's mesh data.
+pub fn Obj.apply_modifiers(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_apply_modifiers(o.scene.handle, o.id))?
+    o
+}

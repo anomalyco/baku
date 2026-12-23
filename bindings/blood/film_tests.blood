@@ -340,3 +340,163 @@ test "in-place mesh update, bmesh ops, modifier stack, typed matgraph, keyframed
         s.lint()?
     }
 }
+
+/// Type-checked exercise of the Blood 0.0.20 direct-engine scene/object/material/camera API surface.
+pub fn exercise_blood_020_direct_api(s: Scene) -> Option<Obj> needs { Baku } fails { BaError } {
+    let info = s.scene_info()?
+    let _ = info.object_count + info.mesh_count + info.material_count + info.light_count + info.camera_count + info.collection_count
+    let _ = info.frame_current + info.frame_start + info.frame_end
+    let _ = info.fps.to_f32() + info.fps_base
+    let _ = info.total_vertices + info.total_faces
+    let _ = info.is_engine_backed
+    let active_id = match info.active_camera {
+        .Some(cam) => cam.id,
+        .None => 0u32,
+    }
+    let _ = active_id
+    let bounds_span = match info.bounds {
+        .Some(b) => b.size()[0] + b.center()[1],
+        .None => 0.0f32,
+    }
+    let _ = bounds_span
+
+    let obj = s.object("Object")?
+    let found = s.find_object("Object")?
+    let listed = s.objects("*")?
+    let bounds = obj.bounds()?
+    let _ = bounds.size()
+    let _ = bounds.center()
+    let moved = obj.move_by(0.0f32, 0.0f32, 0.0f32)?
+    let placed = moved.place_on(obj)?
+    let duplicated = placed.duplicate("Duplicate")?
+    let instanced = duplicated.instance("Instance")?
+    let _ = instanced.set_shape_key("Basis", 0.0f32)?
+    let _ = s.clearance(obj, moved)?
+    let _ = listed.len()
+    let _ = s.link_asset("master.blend", "Asset", true)?
+
+    let mat = s.material("Material", Pbr {})?
+    let _ = mat.set_base_color(0.5f32, 0.5f32, 0.5f32)?.set_roughness(0.5f32)?
+
+    let _ = s.find_light("Key")?
+    let _ = s.camera("Camera")?
+    let _ = s.active_camera()?
+
+    let _ = s.graph("Grime")?.make_grime([0.4f32, 0.4f32, 0.4f32], [0.1f32, 0.1f32, 0.1f32], 0.5f32, 6.0f32)?
+    let _ = s.graph("WornMetal")?.make_worn_metal([0.6f32, 0.6f32, 0.6f32], [0.9f32, 0.9f32, 0.9f32], 0.3f32, 0.5f32, 8.0f32)?
+    let _ = s.graph("Glass")?.make_glass([0.9f32, 0.95f32, 1.0f32], 1.45f32, 0.05f32)?
+    let _ = s.graph("Emissive")?.make_emissive([1.0f32, 0.8f32, 0.4f32], 5.0f32)?
+    let _ = s.graph("Weathering")?.make_weathering([0.5f32, 0.5f32, 0.5f32], [0.75f32, 0.7f32, 0.6f32], [0.1f32, 0.08f32, 0.06f32], 0.5f32, 5.0f32)?
+    let _ = s.graph("Window")?.make_parallax_window("interior.png", 0.1f32, [1.0f32, 0.9f32, 0.7f32], 2.0f32)?
+    found
+}
+
+test "Blood 0.0.20 ObjectKind and AlignMode map native discriminants" {
+    assert object_kind_from_u32(BA_OBJ_UNKNOWN) == ObjectKind.Unknown
+    assert object_kind_from_u32(BA_OBJ_MESH) == ObjectKind.Mesh
+    assert object_kind_from_u32(BA_OBJ_CURVE) == ObjectKind.Curve
+    assert object_kind_from_u32(BA_OBJ_LIGHT) == ObjectKind.Light
+    assert object_kind_from_u32(BA_OBJ_CAMERA) == ObjectKind.Camera
+    assert object_kind_from_u32(BA_OBJ_EMPTY) == ObjectKind.Empty
+    assert object_kind_from_u32(BA_OBJ_ARMATURE) == ObjectKind.Armature
+    assert object_kind_from_u32(BA_OBJ_TEXT) == ObjectKind.Text
+    assert object_kind_from_u32(BA_OBJ_VOLUME) == ObjectKind.Volume
+    assert object_kind_from_u32(BA_OBJ_CURVES) == ObjectKind.Curves
+    assert object_kind_from_u32(BA_OBJ_POINTCLOUD) == ObjectKind.PointCloud
+    assert object_kind_from_u32(BA_OBJ_LATTICE) == ObjectKind.Lattice
+    assert object_kind_from_u32(BA_OBJ_SPEAKER) == ObjectKind.Speaker
+    assert object_kind_from_u32(BA_OBJ_LIGHTPROBE) == ObjectKind.LightProbe
+    assert object_kind_from_u32(999u32) == ObjectKind.Unknown
+    assert align_mode_to_u32(AlignMode.Center) == BA_ALIGN_CENTER
+    assert align_mode_to_u32(AlignMode.Min) == BA_ALIGN_MIN
+    assert align_mode_to_u32(AlignMode.Max) == BA_ALIGN_MAX
+    assert align_mode_to_u32(AlignMode.MinToMax) == BA_ALIGN_MIN_TO_MAX
+    assert align_mode_to_u32(AlignMode.MaxToMin) == BA_ALIGN_MAX_TO_MIN
+}
+
+test "Blood 0.0.20 Bounds and SceneInfo expose size, center and engine metadata" {
+    let b = Bounds { min: [-1.0f32, 2.0f32, 0.5f32], max: [3.0f32, 4.0f32, 2.5f32] }
+    let sz = b.size()
+    let ctr = b.center()
+    assert sz[0] == 4.0f32 && sz[1] == 2.0f32 && sz[2] == 2.0f32
+    assert ctr[0] == 1.0f32 && ctr[1] == 3.0f32 && ctr[2] == 1.5f32
+    let cam = Cam { scene: Scene { handle: 7u64 }, id: 9u32 }
+    let info = SceneInfo {
+        object_count: 5u32,
+        mesh_count: 2u32,
+        material_count: 1u32,
+        light_count: 1u32,
+        camera_count: 1u32,
+        collection_count: 1u32,
+        frame_current: 12i32,
+        frame_start: 1i32,
+        frame_end: 48i32,
+        fps: 24u32,
+        fps_base: 1.0f32,
+        active_camera: Option.Some { value: cam },
+        bounds: Option.Some { value: b },
+        total_vertices: 12u64,
+        total_faces: 8u64,
+        is_engine_backed: true,
+    }
+    assert info.object_count == 5u32 && info.mesh_count == 2u32 && info.material_count == 1u32
+    assert info.light_count == 1u32 && info.camera_count == 1u32 && info.collection_count == 1u32
+    assert info.frame_current == 12i32 && info.frame_start == 1i32 && info.frame_end == 48i32
+    assert info.fps == 24u32 && info.fps_base == 1.0f32
+    assert info.total_vertices == 12u64 && info.total_faces == 8u64 && info.is_engine_backed
+    let cam_ok = match info.active_camera {
+        .Some(c) => c.id == 9u32 && c.scene.handle == 7u64,
+        .None => false,
+    }
+    assert cam_ok
+    let bounds_ok = match info.bounds {
+        .Some(bb) => bb.size()[2] == 2.0f32 && bb.center()[0] == 1.0f32,
+        .None => false,
+    }
+    assert bounds_ok
+}
+
+test "Blood 0.0.20 buffer helpers decode UTF-8 and NUL-separated lists" {
+    let hello: Vec<u8> = []
+    hello.push(104u8)
+    hello.push(105u8)
+    assert read_utf8_from_buf(hello, 2u64)? == "hi"
+    let empty: Vec<u8> = []
+    assert read_utf8_from_buf(empty, 0u64)? == ""
+    let short: Vec<u8> = []
+    short.push(65u8)
+    let bad_len = try { read_utf8_from_buf(short, 2u64)?; false } catch { BaError { .. } => true }
+    assert bad_len
+    let invalid_utf8: Vec<u8> = []
+    invalid_utf8.push(255u8)
+    let bad_utf8 = try { read_utf8_from_buf(invalid_utf8, 1u64)?; false } catch { BaError { .. } => true }
+    assert bad_utf8
+
+    let list: Vec<u8> = []
+    list.push(111u8)
+    list.push(110u8)
+    list.push(101u8)
+    list.push(0u8)
+    list.push(116u8)
+    list.push(119u8)
+    list.push(111u8)
+    list.push(0u8)
+    let parts = split_nul_strings(list, 8u64)?
+    assert parts.len() == 2 && parts[0] == "one" && parts[1] == "two"
+    let other: Vec<u8> = []
+    other.push(97u8)
+    other.push(0u8)
+    other.push(0u8)
+    other.push(98u8)
+    let sparse = split_nul_strings(other, 4u64)?
+    assert sparse.len() == 3 && sparse[0] == "a" && sparse[1] == "" && sparse[2] == "b"
+    let no_nul: Vec<u8> = []
+    no_nul.push(122u8)
+    no_nul.push(101u8)
+    let tail = split_nul_strings(no_nul, 2u64)?
+    assert tail.len() == 1 && tail[0] == "ze"
+    let too_short: Vec<u8> = []
+    too_short.push(65u8)
+    let bad_split = try { split_nul_strings(too_short, 2u64)?; false } catch { BaError { .. } => true }
+    assert bad_split
+}

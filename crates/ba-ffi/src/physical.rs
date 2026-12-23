@@ -115,6 +115,22 @@ pub unsafe extern "C" fn ba_scene_pbr(
     spec: *const BaPbr,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let name = unsafe { text(name)? };
+            let p = unsafe { pointer(spec.cast_mut())?.read() };
+            let id = crate::engine::with_engine(scene, |ctx| {
+                let existing = ctx.engine.items(ba_core::dom::Kind::Material);
+                for material in existing {
+                    ctx.intern_material(material);
+                }
+                crate::engine::shader_ops::create_pbr(ctx, &name, &p)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let (name, p, out) =
             unsafe { (text(name)?, pointer(spec.cast_mut())?.read(), pointer(out)?) };
@@ -239,6 +255,18 @@ pub unsafe extern "C" fn ba_scene_map(
     path: *const c_char,
     strength: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let path = unsafe { text(path)? };
+            crate::engine::with_engine(scene, |ctx| {
+                let existing = ctx.engine.items(ba_core::dom::Kind::Image);
+                for image in existing {
+                    ctx.intern_image(image);
+                }
+                crate::engine::shader_ops::scene_map(ctx, mat, channel, &path, strength)
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::check_material(d, mat)?;
         if !strength.is_finite() || strength < 0. || channel > 4 {
@@ -262,6 +290,13 @@ pub unsafe extern "C" fn ba_scene_map(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_uv_scale(scene: u64, mat: u32, u: f32, v: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::scene_uv_scale(ctx, mat, u, v)
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::check_material(d, mat)?;
         if !(u.is_finite() && v.is_finite()) {
@@ -281,6 +316,14 @@ pub unsafe extern "C" fn ba_scene_hdri(
     strength: f32,
     rotation: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let path = unsafe { path_text(path)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::scene_ops::world_hdri(ctx, &path, strength, rotation, [1.0; 3])
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !(rotation.is_finite() && strength.is_finite() && strength >= 0.) {
             return Err(invalid("invalid environment"));

@@ -9,6 +9,93 @@ pub const BA_IO: i32 = 4i32;
 pub const BA_ENGINE: i32 = 5i32;
 pub const BA_PANIC: i32 = 6i32;
 
+/// Object handle kinds (`ba_object_kind`).
+pub const BA_OBJ_UNKNOWN: u32 = 0u32;
+pub const BA_OBJ_MESH: u32 = 1u32;
+pub const BA_OBJ_CURVE: u32 = 2u32;
+pub const BA_OBJ_LIGHT: u32 = 3u32;
+pub const BA_OBJ_CAMERA: u32 = 4u32;
+pub const BA_OBJ_EMPTY: u32 = 5u32;
+pub const BA_OBJ_ARMATURE: u32 = 6u32;
+pub const BA_OBJ_TEXT: u32 = 7u32;
+pub const BA_OBJ_VOLUME: u32 = 8u32;
+pub const BA_OBJ_CURVES: u32 = 9u32;
+pub const BA_OBJ_POINTCLOUD: u32 = 10u32;
+pub const BA_OBJ_LATTICE: u32 = 11u32;
+pub const BA_OBJ_SPEAKER: u32 = 12u32;
+pub const BA_OBJ_LIGHTPROBE: u32 = 13u32;
+
+/// Object alignment modes (`ba_object_align_to`).
+pub const BA_ALIGN_CENTER: u32 = 0u32;
+pub const BA_ALIGN_MIN: u32 = 1u32;
+pub const BA_ALIGN_MAX: u32 = 2u32;
+pub const BA_ALIGN_MIN_TO_MAX: u32 = 3u32;
+pub const BA_ALIGN_MAX_TO_MIN: u32 = 4u32;
+
+/// Material scalar parameters (`ba_material_set_float`, `ba_material_get_float`).
+pub const BA_MAT_METALLIC: u32 = 0u32;
+pub const BA_MAT_ROUGHNESS: u32 = 1u32;
+pub const BA_MAT_IOR: u32 = 2u32;
+pub const BA_MAT_ALPHA: u32 = 3u32;
+pub const BA_MAT_SUBSURFACE: u32 = 4u32;
+pub const BA_MAT_SUBSURFACE_SCALE: u32 = 5u32;
+pub const BA_MAT_SPECULAR: u32 = 6u32;
+pub const BA_MAT_ANISOTROPIC: u32 = 7u32;
+pub const BA_MAT_TRANSMISSION: u32 = 8u32;
+pub const BA_MAT_COAT: u32 = 9u32;
+pub const BA_MAT_COAT_ROUGHNESS: u32 = 10u32;
+pub const BA_MAT_COAT_IOR: u32 = 11u32;
+pub const BA_MAT_SHEEN: u32 = 12u32;
+pub const BA_MAT_SHEEN_ROUGHNESS: u32 = 13u32;
+pub const BA_MAT_EMISSION_STRENGTH: u32 = 14u32;
+pub const BA_MAT_THIN_FILM_THICKNESS: u32 = 15u32;
+pub const BA_MAT_THIN_FILM_IOR: u32 = 16u32;
+pub const BA_MAT_DIFFUSE_ROUGHNESS: u32 = 17u32;
+
+/// Material color parameters (`ba_material_set_color`, `ba_material_get_color`).
+pub const BA_MAT_BASE_COLOR: u32 = 100u32;
+pub const BA_MAT_EMISSION_COLOR: u32 = 101u32;
+pub const BA_MAT_SPECULAR_TINT: u32 = 102u32;
+pub const BA_MAT_COAT_TINT: u32 = 103u32;
+pub const BA_MAT_SHEEN_TINT: u32 = 104u32;
+pub const BA_MAT_SUBSURFACE_RADIUS: u32 = 105u32;
+
+/// Null object, material, collection, light or camera handle.
+pub const BA_INVALID_ID: u32 = 4294967295u32;
+
+/// Scene statistics (`ba_scene_info`).
+@repr(C)
+pub struct BaSceneInfo {
+    pub object_count: u32 = 0u32
+    pub mesh_count: u32 = 0u32
+    pub material_count: u32 = 0u32
+    pub light_count: u32 = 0u32
+    pub camera_count: u32 = 0u32
+    pub collection_count: u32 = 0u32
+    pub frame_current: i32 = 0i32
+    pub frame_start: i32 = 0i32
+    pub frame_end: i32 = 0i32
+    pub fps: u32 = 0u32
+    pub fps_base: f32 = 0.0f32
+    pub has_active_camera: u32 = 0u32
+    pub active_camera_id: u32 = 0u32
+    pub has_bounds: u32 = 0u32
+    pub bounds_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub bounds_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub total_vertices: u64 = 0u64
+    pub total_faces: u64 = 0u64
+    pub is_engine_backed: u32 = 0u32
+    pub _pad: u32 = 0u32
+}
+
+/// World-space AABB (`ba_object_bounds`).
+@derive(Copy)
+@repr(C)
+pub struct BaBounds {
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
 /// Fluid mask passes.
 pub const BA_COVERAGE: u32 = 0u32;
 pub const BA_BUBBLE_OPACITY: u32 = 1u32;
@@ -510,12 +597,135 @@ pub extern service Baku {
                       arena: std.ffi.CStr, out_exr: std.ffi.CStr, device: std.ffi.CStr,
                       aovs: Option<std.ffi.CStr>,
                       @ptr options: [BaRenderOptions]) -> i32 = "ba_render_bsg1_with_options";
+    fn ba_scene_open_native(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_native";
+    fn scene_info(scene: u64, mut out: BaSceneInfo) -> i32 = "ba_scene_info";
+    fn scene_get_frame(scene: u64, mut out_frame: i32) -> i32 = "ba_scene_get_frame";
+    fn scene_set_frame_range(scene: u64, start: i32, end: i32) -> i32 = "ba_scene_set_frame_range";
+    fn scene_set_fps(scene: u64, fps: u32, fps_base: f32) -> i32 = "ba_scene_set_fps";
+    fn scene_find_object(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_find_object";
+    fn scene_objects(scene: u64, pattern: std.ffi.CStr, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_objects";
+    fn scene_selected(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_selected";
+    fn scene_set_selected(scene: u64, ids: [u32], active_id: u32) -> i32 = "ba_scene_set_selected";
+    fn scene_find_collection(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_find_collection";
+    fn scene_collections(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_collections";
+    fn collection_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_collection_name";
+    fn collection_objects(scene: u64, id: u32, recursive: u32, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_collection_objects";
+    fn scene_materials(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_materials";
+    fn scene_lights(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_lights";
+    fn scene_cameras(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_cameras";
+    fn scene_link_asset(scene: u64, blend_path: std.ffi.CStr, name: std.ffi.CStr, make_override: u32, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_link_asset";
+    fn object_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_name";
+    fn object_kind(scene: u64, id: u32, mut out_kind: u32) -> i32 = "ba_object_kind";
+    fn object_bounds(scene: u64, id: u32, evaluated: u32, mut out: BaBounds) -> i32 = "ba_object_bounds";
+    fn object_get_pos(scene: u64, id: u32, @ptr mut out_xyz: [f32]) -> i32 = "ba_object_get_pos";
+    fn object_get_rot(scene: u64, id: u32, @ptr mut out_xyz: [f32]) -> i32 = "ba_object_get_rot";
+    fn object_get_scale(scene: u64, id: u32, @ptr mut out_xyz: [f32]) -> i32 = "ba_object_get_scale";
+    fn object_move_by(scene: u64, id: u32, dx: f32, dy: f32, dz: f32) -> i32 = "ba_object_move_by";
+    fn object_rotate_by(scene: u64, id: u32, drx: f32, dry: f32, drz: f32) -> i32 = "ba_object_rotate_by";
+    fn object_get_parent(scene: u64, id: u32, mut out_has_parent: u32, mut out_parent_id: u32) -> i32 = "ba_object_get_parent";
+    fn object_unparent(scene: u64, id: u32) -> i32 = "ba_object_unparent";
+    fn object_children(scene: u64, id: u32, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_object_children";
+    fn object_duplicate(scene: u64, id: u32, new_name: std.ffi.CStr, linked_data: u32, mut out_id: u32) -> i32 = "ba_object_duplicate";
+    fn object_delete(scene: u64, id: u32) -> i32 = "ba_object_delete";
+    fn object_set_hidden(scene: u64, id: u32, hidden: u32) -> i32 = "ba_object_set_hidden";
+    fn object_is_hidden(scene: u64, id: u32, mut out_hidden: u32) -> i32 = "ba_object_is_hidden";
+    fn object_place_on(scene: u64, id: u32, target_id: u32, gap: f32) -> i32 = "ba_object_place_on";
+    fn object_align_to(scene: u64, id: u32, target_id: u32, axis_mask: u32, mode: u32) -> i32 = "ba_object_align_to";
+    fn object_material_slots(scene: u64, id: u32, mut out_mat_ids: [u32], mut out_len: u64) -> i32 = "ba_object_material_slots";
+    fn object_modifiers(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_modifiers";
+    fn object_shape_keys(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_shape_keys";
+    fn object_attributes(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_attributes";
+    fn mesh_join(scene: u64, target_id: u32, other_ids: [u32]) -> i32 = "ba_mesh_join";
+    fn mesh_set_modifier_param(scene: u64, id: u32, mod_name: std.ffi.CStr, param_name: std.ffi.CStr, value: f32) -> i32 = "ba_mesh_set_modifier_param";
+    fn mesh_remove_modifier(scene: u64, id: u32, mod_name: std.ffi.CStr) -> i32 = "ba_mesh_remove_modifier";
+    fn mesh_apply_modifiers(scene: u64, id: u32) -> i32 = "ba_mesh_apply_modifiers";
+    fn mesh_set_shape_key_name(scene: u64, id: u32, key_name: std.ffi.CStr, value: f32) -> i32 = "ba_mesh_set_shape_key_name";
+    fn mesh_key_shape_key_name(scene: u64, id: u32, key_name: std.ffi.CStr, frame: u32, value: f32) -> i32 = "ba_mesh_key_shape_key_name";
+    fn material_name(scene: u64, mat_id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_material_name";
+    fn material_set_float(scene: u64, mat_id: u32, param: u32, value: f32) -> i32 = "ba_material_set_float";
+    fn material_get_float(scene: u64, mat_id: u32, param: u32, mut out_value: f32) -> i32 = "ba_material_get_float";
+    fn material_set_color(scene: u64, mat_id: u32, param: u32, r: f32, g: f32, b: f32, a: f32) -> i32 = "ba_material_set_color";
+    fn material_get_color(scene: u64, mat_id: u32, param: u32, @ptr mut out_rgba: [f32]) -> i32 = "ba_material_get_color";
+    fn light_find(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_light_find";
+    fn light_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_light_name";
+    fn light_as_object(scene: u64, id: u32, mut out_obj_id: u32) -> i32 = "ba_light_as_object";
+    fn light_get_pos(scene: u64, id: u32, @ptr mut out_xyz: [f32]) -> i32 = "ba_light_get_pos";
+    fn light_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) -> i32 = "ba_light_set_pos";
+    fn light_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) -> i32 = "ba_light_look_at";
+    fn light_set_energy(scene: u64, id: u32, watts: f32) -> i32 = "ba_light_set_energy";
+    fn light_get_energy(scene: u64, id: u32, mut out_watts: f32) -> i32 = "ba_light_get_energy";
+    fn light_set_color(scene: u64, id: u32, r: f32, g: f32, b: f32) -> i32 = "ba_light_set_color";
+    fn light_get_color(scene: u64, id: u32, @ptr mut out_rgb: [f32]) -> i32 = "ba_light_get_color";
+    fn light_set_temperature(scene: u64, id: u32, kelvin: f32) -> i32 = "ba_light_set_temperature";
+    fn light_set_shadow(scene: u64, id: u32, enabled: u32) -> i32 = "ba_light_set_shadow";
+    fn camera_find(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_camera_find";
+    fn camera_active(scene: u64, mut out_id: u32) -> i32 = "ba_camera_active";
+    fn camera_set_active(scene: u64, id: u32) -> i32 = "ba_camera_set_active";
+    fn camera_add(scene: u64, name: std.ffi.CStr, @ptr cam: [Camera], mut out_id: u32) -> i32 = "ba_camera_add";
+    fn camera_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_camera_name";
+    fn camera_as_object(scene: u64, id: u32, mut out_obj_id: u32) -> i32 = "ba_camera_as_object";
+    fn camera_get_pos(scene: u64, id: u32, @ptr mut out_xyz: [f32]) -> i32 = "ba_camera_get_pos";
+    fn camera_set_pos(scene: u64, id: u32, x: f32, y: f32, z: f32) -> i32 = "ba_camera_set_pos";
+    fn camera_look_at(scene: u64, id: u32, tx: f32, ty: f32, tz: f32) -> i32 = "ba_camera_look_at";
+    fn camera_set_lens(scene: u64, id: u32, lens_mm: f32) -> i32 = "ba_camera_set_lens";
+    fn camera_get_lens(scene: u64, id: u32, mut out_lens_mm: f32) -> i32 = "ba_camera_get_lens";
+    fn camera_set_dof(scene: u64, id: u32, focus_m: f32, fstop: f32) -> i32 = "ba_camera_set_dof";
+    fn camera_set_shift(scene: u64, id: u32, shift_x: f32, shift_y: f32) -> i32 = "ba_camera_set_shift";
+    fn camera_frame_object(scene: u64, cam_id: u32, obj_id: u32, margin: f32) -> i32 = "ba_camera_frame_object";
 }
+
 
 fn expect_ok(status: i32) fails { BaError } {
     if status != BA_OK {
         fail BaError { status: status }
     }
+}
+
+/// Decode the first `n` bytes of `buf` as UTF-8.
+priv fn read_utf8_from_buf(buf: Vec<u8>, n: u64) -> str fails { BaError } {
+    if n > buf.len() {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let view = buf.view_of()
+    let s = try {
+        std.text.from_utf8_slice(view[0..n])?
+    } catch {
+        std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    s
+}
+
+/// Split NUL-terminated UTF-8 strings from the first `n` bytes of `buf`.
+/// A trailing NUL terminator does not produce a final empty string.
+priv fn split_nul_strings(buf: Vec<u8>, n: u64) -> Vec<str> fails { BaError } {
+    if n > buf.len() {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let out: Vec<str> = []
+    let view = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if view[i] == 0u8 {
+            let s = try {
+                std.text.from_utf8_slice(view[start..i])?
+            } catch {
+                std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+            }
+            out.push(s)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let s = try {
+            std.text.from_utf8_slice(view[start..n])?
+        } catch {
+            std.Malformed { .. } => fail BaError { status: BA_INVALID_ARGUMENT }
+        }
+        out.push(s)
+    }
+    out
 }
 
 /// Borrowed error text for the last status call on this thread.
@@ -534,6 +744,13 @@ pub fn scene_new() -> u64 needs { Baku } fails { BaError } {
 pub fn scene_open_blend(path: std.ffi.CStr) -> u64 needs { Baku } fails { BaError } {
     let out: u64 = 0u64
     expect_ok(Baku.ba_scene_open_blend(path, mut out))?
+    out
+}
+
+/// Open a `.blend` file as an engine-backed scene.
+pub fn scene_open_native(path: std.ffi.CStr) -> u64 needs { Baku } fails { BaError } {
+    let out: u64 = 0u64
+    expect_ok(Baku.ba_scene_open_native(path, mut out))?
     out
 }
 

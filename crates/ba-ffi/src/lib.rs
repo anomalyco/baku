@@ -5,6 +5,7 @@
 
 mod asset;
 mod dynamics;
+mod engine;
 mod eval;
 pub mod ext;
 pub mod farm;
@@ -28,6 +29,7 @@ mod workbench;
 mod worker;
 pub use asset::*;
 pub use dynamics::*;
+pub use engine::*;
 pub use ext::*;
 pub use farm::*;
 pub use film::*;
@@ -289,6 +291,9 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
 pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) -> BaStatus {
     boundary(|| {
         let path = unsafe { path_text(path) }?;
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| engine::scene_ops::save_blend(ctx, &path));
+        }
         with(&SCENES, scene, |doc| {
             if !doc.edited
                 && let Some(bytes) = &doc.source
@@ -326,6 +331,15 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_free(scene: u64) -> BaStatus {
     boundary(|| {
+        if engine::is_borrowed_engine_scene(scene) {
+            return Err((
+                BaStatus::InvalidHandle,
+                "cannot free the host session's live scene".into(),
+            ));
+        }
+        if engine::is_engine_scene(scene) {
+            return engine::free_owned_engine(scene);
+        }
         with(&SCENES, scene, |doc| {
             if doc.live_borrowed {
                 return Err((
@@ -363,6 +377,15 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         }
         pointer(xyz.cast_mut())?;
         pointer(indices.cast_mut())?;
+        if engine::is_engine_scene(scene) {
+            let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), vertex_count)? };
+            let triangles = unsafe { slice(indices.cast::<[u32; 3]>(), triangle_count)? };
+            let id = engine::with_engine(scene, |ctx| {
+                engine::mesh_ops::add_mesh(ctx, &name, positions, triangles)
+            })?;
+            unsafe { out.write(id) };
+            return Ok(());
+        }
         with(&SCENES, scene, |doc| {
             let meshes = &mut doc.scene.meshes;
             if meshes
@@ -464,6 +487,11 @@ pub unsafe extern "C" fn ba_scene_update_mesh(
         } else {
             None
         };
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                engine::mesh_ops::update_mesh(ctx, mesh_id, positions, custom_normals, new_tris)
+            });
+        }
         with(&SCENES, scene, |doc| {
             if doc.film.hidden.contains(&mesh_id) {
                 return Err(invalid("cannot update removed mesh"));
@@ -551,6 +579,12 @@ pub unsafe extern "C" fn ba_scene_set_transform(
         {
             return Err(invalid("invalid TRS"));
         }
+        if engine::is_engine_scene(scene) {
+            let trs = [location, rotation, scale];
+            return engine::with_engine(scene, |ctx| {
+                engine::object_ops::set_transform(ctx, mesh_id, trs.as_flattened())
+            });
+        }
         with(&SCENES, scene, |doc| {
             let mesh = doc
                 .scene
@@ -633,6 +667,11 @@ pub unsafe extern "C" fn ba_scene_export_bsg1(
         let (descriptor, arena) = unsafe { (path_text(descriptor)?, path_text(arena)?) };
         if descriptor == arena {
             return Err(invalid("descriptor and arena must differ"));
+        }
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                engine::scene_ops::export_bsg1(ctx, &descriptor, &arena, width, height, samples)
+            });
         }
         let (d, a) = with(&SCENES, scene, |doc| {
             doc.export(doc.film.frame, width, height, samples)

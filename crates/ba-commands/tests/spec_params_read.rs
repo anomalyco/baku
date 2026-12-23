@@ -34,6 +34,46 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "ba_ext::policy::ExtensionPolicy::from_params parses disable_extension",
     ),
     (
+        "script.run_blood",
+        "code",
+        "CLI/MCP compiles Blood source to a trusted blood-cache plugin before RPC",
+    ),
+    (
+        "script.run_blood",
+        "path",
+        "CLI/MCP compiles a .blood file to a trusted blood-cache plugin before RPC",
+    ),
+    (
+        "script.run_blood",
+        "root",
+        "CLI/MCP forwards --root to `ba run --blood` as the working directory",
+    ),
+    (
+        "script.run_blood",
+        "render",
+        "CLI/MCP translates render into a post_render still or views output path",
+    ),
+    (
+        "script.run_blood",
+        "views",
+        "CLI/MCP translates views into the post_render contact-sheet preset",
+    ),
+    (
+        "script.run_blood",
+        "size",
+        "CLI/MCP translates size into post_render still/views dimensions",
+    ),
+    (
+        "script.run_blood",
+        "spp",
+        "CLI/MCP translates spp into post_render still/views sample counts",
+    ),
+    (
+        "script.run_blood",
+        "device",
+        "CLI/MCP translates device into post_render.device",
+    ),
+    (
         "script.run",
         "no_default_extensions",
         "ba_ext::policy::ExtensionPolicy::from_params parses no_default_extensions",

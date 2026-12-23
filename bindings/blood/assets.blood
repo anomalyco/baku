@@ -62,3 +62,26 @@ pub fn Scene.import_asset(s: Scene, path: str) -> Asset needs { Baku } fails { B
 pub fn Scene.export_asset(s: Scene, frame: u32, path: str) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.export_asset(s.handle, frame, cstr(path)?))? }
 }
+/// Link a named object or collection from another `.blend` library into this scene.
+pub fn Scene.link_asset(s: Scene, blend_path: str, name: str, make_override: bool) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids: Vec<u32> = []
+    let n = 0u64
+    let override_flag = if make_override { 1u32 } else { 0u32 }
+    provide { std.mem.Arena } {
+        let bp = cstr(blend_path)?
+        let nm = cstr(name)?
+        let st = Baku.scene_link_asset(s.handle, bp, nm, override_flag, mut std.Vec.view_of_mut(mut ids), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            ids = Vec.filled(n, 0u32)
+            expect_ok(Baku.scene_link_asset(s.handle, bp, nm, override_flag, mut std.Vec.view_of_mut(mut ids), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    ids.truncate(n)
+    let out: Vec<Obj> = []
+    for id in ids.view_of() {
+        out.push(Obj { scene: s, id })
+    }
+    out
+}

@@ -1655,9 +1655,12 @@ impl NativeEngine {
         run: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.defer_eval_depth = self.defer_eval_depth.saturating_add(1);
-        let outcome = run(self);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
         self.defer_eval_depth = self.defer_eval_depth.saturating_sub(1);
-        outcome
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
     /// Flush any deferred edits and publish the evaluated snapshot, returning
     /// any evaluation error loudly instead of falling back to a prior snapshot.
@@ -1677,8 +1680,12 @@ impl NativeEngine {
     /// run evaluation once when the outermost batch finishes.
     pub fn defer_evaluation<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.defer_eval_depth = self.defer_eval_depth.saturating_add(1);
-        let outcome = run(self);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
         self.defer_eval_depth = self.defer_eval_depth.saturating_sub(1);
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         let value = outcome?;
         if self.defer_eval_depth == 0 && self.doc.dirty {
             let flushed = self.doc.flush_document()?;
@@ -1700,6 +1707,10 @@ impl NativeEngine {
     /// Monotonic revision bumped on every non-frame scene mutation, open, or reset.
     pub fn authored_rev(&self) -> u64 {
         self.doc.authored_rev
+    }
+    /// Whether the document has unflushed edits pending evaluation.
+    pub fn is_dirty(&self) -> bool {
+        self.doc.dirty
     }
     /// Set or clear an ephemeral render-time override for `cycles.denoising_use_gpu`
     /// without mutating the authored `.blend` byte buffer (zero copy, O(1)).

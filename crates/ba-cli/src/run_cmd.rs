@@ -585,6 +585,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     req_params.insert("plugin".into(), json!(compiled.plugin_path));
     req_params.insert("cwd".into(), json!(work_cwd));
     req_params.insert("denoise".into(), json!(opts.denoise));
+    req_params.insert("include_qa".into(), json!(opts.qa));
     if !abs_inputs.is_empty() {
         req_params.insert("inputs".into(), json!(abs_inputs));
     }
@@ -620,14 +621,17 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
         let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
         let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
+        let flush_ms = daemon_res["flush_ms"].as_f64().unwrap_or(sync_ms);
         let render_ms = daemon_res["render_ms"].as_f64().unwrap_or(0.0);
         let mut env = json!({
             "ok": true,
             "schema": "baku.run/1",
             "engine": "ba-daemon",
+            "backend": daemon_res.get("backend").cloned().unwrap_or(json!("direct-engine")),
             "language": "blood",
             "session": session_name,
             "libbaku_loaded": false,
+            "flush_ms": flush_ms,
             "blood": {
                 "cache_hit": compiled.cache_hit,
                 "artifact_hash": compiled.artifact_hash,
@@ -647,8 +651,23 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
             },
             "artifacts": daemon_res["artifacts"],
         });
+        if let Some(worker_render_ms) = daemon_res
+            .get("worker_render_ms")
+            .filter(|value| !value.is_null())
+            .cloned()
+        {
+            env["worker_render_ms"] = worker_render_ms;
+        }
         if opts.qa && !daemon_res["qa"].is_null() {
             env["qa"] = daemon_res["qa"].take();
+        }
+        if let Some(previews) = daemon_res
+            .get("previews")
+            .and_then(Value::as_array)
+            .filter(|previews| !previews.is_empty())
+            .cloned()
+        {
+            env["previews"] = Value::Array(previews);
         }
         Ok(env)
     } else {
@@ -687,14 +706,17 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         })?;
         let dlopen_exec_ms = res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
         let sync_ms = res["sync_ms"].as_f64().unwrap_or(0.0);
+        let flush_ms = res["flush_ms"].as_f64().unwrap_or(sync_ms);
         let render_ms = res["render_ms"].as_f64().unwrap_or(0.0);
         let export_ms = res["export_ms"].as_f64().unwrap_or(0.0);
         let mut env = json!({
             "ok": true,
             "schema": "baku.run/1",
             "engine": "ba-core",
+            "backend": res.get("backend").cloned().unwrap_or(json!("direct-engine")),
             "language": "blood",
             "libbaku_loaded": false,
+            "flush_ms": flush_ms,
             "blood": {
                 "cache_hit": compiled.cache_hit,
                 "artifact_hash": compiled.artifact_hash,
@@ -714,8 +736,23 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
             },
             "artifacts": res["artifacts"],
         });
+        if let Some(worker_render_ms) = res
+            .get("worker_render_ms")
+            .filter(|value| !value.is_null())
+            .cloned()
+        {
+            env["worker_render_ms"] = worker_render_ms;
+        }
         if opts.qa && !res["qa"].is_null() {
             env["qa"] = res["qa"].take();
+        }
+        if let Some(previews) = res
+            .get("previews")
+            .and_then(Value::as_array)
+            .filter(|previews| !previews.is_empty())
+            .cloned()
+        {
+            env["previews"] = Value::Array(previews);
         }
         Ok(env)
     }

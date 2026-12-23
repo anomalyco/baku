@@ -146,12 +146,21 @@ pub unsafe extern "C" fn ba_ext_call(
             unsafe { slice(req_ptr, req_len) }?
         };
         let reg = native_ext_registry();
+        // Do not borrow the active engine (or SCENES table) across call_op:
+        // native extensions may call back into ba_* on the same scene/thread.
         let resp = reg.call_op(&op, scene, req).map_err(engine)?;
         if scene != 0 {
-            let _ = with(&SCENES, scene, |d| {
-                d.edited = true;
-                Ok(())
-            });
+            if engine::is_engine_scene(scene) {
+                let _ = engine::with_engine(scene, |ctx| {
+                    ctx.mark_edited();
+                    Ok(())
+                });
+            } else {
+                let _ = with(&SCENES, scene, |d| {
+                    d.edited = true;
+                    Ok(())
+                });
+            }
         }
         copy_out_bytes(&resp, out_ptr, out_cap, out_len)
     })
@@ -173,16 +182,22 @@ pub unsafe extern "C" fn ba_ext_state_get(
     boundary(|| {
         let entity = unsafe { opt_text(entity_name) }?;
         let slot = unsafe { text(slot_id) }?;
-        let bytes = with(&SCENES, scene, |d| {
-            d.ext_states
-                .get(&(entity.clone(), slot.clone()))
-                .cloned()
-                .ok_or_else(|| {
-                    (
-                        BaStatus::InvalidArgument,
-                        format!("state slot '{slot}' not set on entity '{entity}'"),
-                    )
-                })
+        let bytes = if engine::is_engine_scene(scene) {
+            engine::with_engine(scene, |ctx| {
+                engine::spatial_render::ext_state_get(ctx, &entity, &slot)
+            })?
+        } else {
+            with(&SCENES, scene, |d| {
+                Ok(d.ext_states
+                    .get(&(entity.clone(), slot.clone()))
+                    .cloned())
+            })?
+        }
+        .ok_or_else(|| {
+            (
+                BaStatus::InvalidArgument,
+                format!("state slot '{slot}' not set on entity '{entity}'"),
+            )
         })?;
         copy_out_bytes(&bytes, out_ptr, out_cap, out_len)
     })
@@ -216,6 +231,11 @@ pub unsafe extern "C" fn ba_ext_state_set(
             Ok(()) => {}
             Err(ba_ext::native_v2::NativeExtError::NotFound { .. }) => {}
             Err(err) => return Err(engine(err)),
+        }
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                engine::spatial_render::ext_state_set(ctx, &entity, &slot, data)
+            });
         }
         with(&SCENES, scene, |d| {
             d.ext_states.insert((entity, slot), data.to_vec());
@@ -362,6 +382,18 @@ pub unsafe extern "C" fn ba_armature_set_bone_pose(
             }
             Some([l[0], l[1], l[2]])
         };
+        if engine::is_engine_scene(scene) {
+            return engine::with_engine(scene, |ctx| {
+                engine::spatial_render::armature_set_bone_pose(
+                    ctx,
+                    object_id,
+                    &bone,
+                    frame,
+                    q.to_array(),
+                    loc,
+                )
+            });
+        }
         with(&SCENES, scene, |d| {
             // If `object_id` belongs to a rigged asset with this joint, update its live pose immediately.
             for a in &mut d.film.assets {
@@ -418,6 +450,11 @@ pub unsafe extern "C" fn ba_anim_solve_fullbody_ik(
         };
         let iters = iterations.max(1);
 
+        if engine::is_engine_scene(scene) {
+            return Err(engine(
+                "ba_anim_solve_fullbody_ik requires a standalone document scene with a rigged asset; engine-backed scene IK is not yet supported",
+            ));
+        }
         with(&SCENES, scene, |d| {
             // Try solving against a rigged asset's live skeleton hierarchy if present.
             let mut solved_any = false;

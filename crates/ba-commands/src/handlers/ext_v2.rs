@@ -256,25 +256,26 @@ pub fn register(reg: &mut HandlerRegistry) {
         if registry.list().is_empty() {
             let _ = ensure_discovered(&[], ctx.state.extensions_project.as_deref());
         }
-        let scene_handle = if let Some(bs) = ctx.state.blood_scene.as_ref() {
-            bs.scene.handle()
-        } else {
-            let scene = ba_ffi::LiveScene::new()
-                .map_err(|m| CommandError::new(ErrorCode::InternalError, m))?;
-            let h = scene.handle();
-            let digest = *blake3::hash(ctx.engine.exact_save()).as_bytes();
-            ctx.state.blood_scene = Some(super::blood::BloodSceneState {
-                scene,
-                synced_engine_digest: digest,
-            });
-            h
+        let engine_cp = ctx.engine.checkpoint();
+        let deferred = ctx.engine.defer_edit_no_flush(|engine| {
+            Ok(ba_ffi::with_engine_scene(engine, |scene_handle| {
+                registry.call_op(op, scene_handle, &req)
+            }))
+        });
+        let (call_result, edited) = deferred
+            .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+        let resp = match call_result {
+            Ok(resp) => resp,
+            Err(e) => {
+                let _ = ctx.engine.restore(&engine_cp);
+                return Err(CommandError::new(ErrorCode::InvalidState, e.to_string()));
+            }
         };
-        let resp = registry
-            .call_op(op, scene_handle, &req)
-            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e.to_string()))?;
-        if let Some(bs) = ctx.state.blood_scene.as_mut() {
-            let _ = bs.scene.sync_to_engine(ctx.engine);
-            bs.synced_engine_digest = *blake3::hash(ctx.engine.exact_save()).as_bytes();
+        if (edited || ctx.engine.is_dirty())
+            && let Err(e) = ctx.engine.flush_deferred()
+        {
+            let _ = ctx.engine.restore(&engine_cp);
+            return Err(CommandError::new(ErrorCode::InternalError, e.to_string()));
         }
         ctx.state.dirty = true;
         let b3 = blake3::hash(&resp).to_hex().to_string();
@@ -333,19 +334,6 @@ pub fn register(reg: &mut HandlerRegistry) {
             })?;
         let bytes = decode_bytes_param(&p["bytes"])?;
         let b3 = write_engine_state_slot(ctx.engine, entity, slot_id, &bytes)?;
-        if let Some(bs) = ctx.state.blood_scene.as_ref() {
-            let c_ent = std::ffi::CString::new(entity).unwrap_or_default();
-            let c_slot = std::ffi::CString::new(slot_id).unwrap_or_default();
-            unsafe {
-                let _ = ba_ffi::ba_ext_state_set(
-                    bs.scene.handle(),
-                    c_ent.as_ptr(),
-                    c_slot.as_ptr(),
-                    bytes.as_ptr(),
-                    bytes.len(),
-                );
-            }
-        }
         ctx.state.dirty = true;
         Ok(json!({
             "ok": true,

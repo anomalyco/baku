@@ -11,7 +11,7 @@ use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as 
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;
 
-pub(super) const AUTO: f32 = 60.;
+pub(crate) const AUTO: f32 = 60.;
 
 pub const BA_MOD_SUBSURF: u32 = 0;
 pub const BA_MOD_BEVEL: u32 = 1;
@@ -38,7 +38,7 @@ pub struct BaModifierSpec {
 }
 
 #[derive(Clone)]
-pub(super) struct ModifierEntry {
+pub(crate) struct ModifierEntry {
     pub name: String,
     pub kind: u32,
     pub param0: f32,
@@ -49,7 +49,7 @@ pub(super) struct ModifierEntry {
     pub text: String,
 }
 
-pub(super) fn unpack(g: &Geometry) -> Triangles {
+pub(crate) fn unpack(g: &Geometry) -> Triangles {
     let mut indices = vec![];
     for f in g.face_offsets.windows(2) {
         let face = &g.corner_verts[f[0] as usize..f[1] as usize];
@@ -63,7 +63,7 @@ pub(super) fn unpack(g: &Geometry) -> Triangles {
     }
 }
 
-pub(super) fn world(d: &mut Document, id: u32) -> Result<(Triangles, Mat4)> {
+pub(crate) fn world(d: &mut Document, id: u32) -> Result<(Triangles, Mat4)> {
     let scene = if d.film.objects.bound(id)
         || d.film.objects.rigid.contains_key(&id)
         || d.film.assets.iter().any(|a| a.contains(id))
@@ -78,7 +78,7 @@ pub(super) fn world(d: &mut Document, id: u32) -> Result<(Triangles, Mat4)> {
 }
 
 // Batch queries resolve the animated scene once, then transform each mesh.
-pub(super) fn world_in(scene: &Scene, id: u32) -> Result<(Triangles, Mat4)> {
+pub(crate) fn world_in(scene: &Scene, id: u32) -> Result<(Triangles, Mat4)> {
     let obj = scene
         .meshes
         .get(id as usize)
@@ -100,7 +100,7 @@ fn pack(g: Triangles) -> Result<Geometry> {
     film::triangles(g.positions, g.indices.into_flattened())
 }
 
-fn to_bmesh(g: &Geometry) -> Result<BMesh> {
+pub(crate) fn to_bmesh(g: &Geometry) -> Result<BMesh> {
     let positions: Vec<Vec3> = g.positions.iter().map(|&p| Vec3::from(p)).collect();
     let has_uvs = g.uvs.len() == g.corner_verts.len() && !g.uvs.is_empty();
     let mut faces = Vec::with_capacity(g.face_offsets.len().saturating_sub(1));
@@ -157,7 +157,7 @@ fn to_bmesh(g: &Geometry) -> Result<BMesh> {
     })
 }
 
-fn from_bmesh(bm: &BMesh, had_uvs: bool, had_materials: bool) -> Result<Geometry> {
+pub(crate) fn from_bmesh(bm: &BMesh, had_uvs: bool, had_materials: bool) -> Result<Geometry> {
     if bm.positions.is_empty() || bm.faces.is_empty() {
         return Err(invalid("bmesh operation produced empty mesh"));
     }
@@ -194,7 +194,7 @@ fn from_bmesh(bm: &BMesh, had_uvs: bool, had_materials: bool) -> Result<Geometry
     })
 }
 
-fn to_gn_mesh(e: &GnEngine, g: &Geometry) -> Result<(GnMesh, bool)> {
+pub(crate) fn to_gn_mesh(e: &GnEngine, g: &Geometry) -> Result<(GnMesh, bool)> {
     let positions: Vec<Vec3> = g.positions.iter().map(|&p| Vec3::from(p)).collect();
     let mut topo = GnTopology::default();
     for w in g.face_offsets.windows(2) {
@@ -225,7 +225,7 @@ fn to_gn_mesh(e: &GnEngine, g: &Geometry) -> Result<(GnMesh, bool)> {
     Ok((mesh, has_uvs))
 }
 
-fn from_gn_mesh(e: &GnEngine, m: &GnMesh, keep_uvs: bool, had_materials: bool) -> Result<Geometry> {
+pub(crate) fn from_gn_mesh(e: &GnEngine, m: &GnMesh, keep_uvs: bool, had_materials: bool) -> Result<Geometry> {
     let pos_v4 = e.download(&m.positions).map_err(engine)?;
     let uv_v2 = e.download(&m.uvs).map_err(engine)?;
     let mats = e.download(&m.materials).map_err(engine)?;
@@ -256,7 +256,7 @@ fn from_gn_mesh(e: &GnEngine, m: &GnMesh, keep_uvs: bool, had_materials: bool) -
     })
 }
 
-fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -365,6 +365,17 @@ pub unsafe extern "C" fn ba_scene_rounded_box(
     segments: u32,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let name = unsafe { text(name)? };
+            let id = crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::rounded_box(ctx, &name, x, y, z, radius, segments)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let out = pointer(out)?;
         let base = unpack(&film::primitive(0, x, y, z, 0)?);
@@ -389,6 +400,23 @@ pub unsafe extern "C" fn ba_scene_profile(
     closed: u32,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let (name, out, p) = unsafe { (text(name)?, pointer(out)?, points::<2>(profile, np)?) };
+            let id = if segments == 0 {
+                let path = unsafe { points::<3>(path, nt)? };
+                crate::engine::with_engine(scene, |ctx| {
+                    crate::engine::mesh_ops::profile(ctx, &name, p, path, 0, closed != 0)
+                })?
+            } else {
+                crate::engine::with_engine(scene, |ctx| {
+                    crate::engine::mesh_ops::profile(ctx, &name, p, &[], segments, closed != 0)
+                })?
+            };
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| {
         let (name, out, p) = unsafe { (text(name)?, pointer(out)?, points::<2>(profile, np)?) };
         let g = if segments == 0 {
@@ -405,6 +433,11 @@ pub unsafe extern "C" fn ba_scene_profile(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_shading(scene: u64, id: u32, angle: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| crate::engine::mesh_ops::shading(ctx, id, angle))
+        });
+    }
     film::edit(scene, |d| {
         film::mesh(d, id)?;
         if angle == -1. {
@@ -476,6 +509,29 @@ pub extern "C" fn ba_mesh_bevel(
     profile: f32,
     affect_verts: u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            if !width.is_finite()
+                || width <= 0.0
+                || segments == 0
+                || !profile.is_finite()
+                || !(0.0..=1.0).contains(&profile)
+                || affect_verts > 1
+            {
+                return Err(invalid("invalid bevel parameters"));
+            }
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::bevel(
+                    ctx,
+                    id,
+                    width,
+                    segments,
+                    profile,
+                    affect_verts == 1,
+                )
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !width.is_finite()
             || width <= 0.0
@@ -516,6 +572,13 @@ pub extern "C" fn ba_mesh_subdivide(
     cuts: u32,
     smoothness: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::subdivide(ctx, id, cuts, smoothness)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if cuts == 0 || !smoothness.is_finite() || smoothness < 0.0 {
             return Err(invalid("invalid subdivide parameters"));
@@ -542,6 +605,13 @@ pub extern "C" fn ba_mesh_extrude(
     oz: f32,
     scale: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::extrude(ctx, id, ox, oy, oz, scale)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if ![ox, oy, oz, scale].into_iter().all(f32::is_finite) || scale <= 0.0 {
             return Err(invalid("invalid extrude parameters"));
@@ -566,6 +636,13 @@ pub extern "C" fn ba_mesh_solidify(
     thickness: f32,
     offset: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::solidify(ctx, id, thickness, offset)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !thickness.is_finite() || thickness == 0.0 || !offset.is_finite() {
             return Err(invalid("invalid solidify parameters"));
@@ -593,6 +670,13 @@ pub extern "C" fn ba_mesh_smooth_verts(
     factor: f32,
     iterations: u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::smooth_verts(ctx, id, factor, iterations)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !factor.is_finite() || !(0.0..=1.0).contains(&factor) || iterations == 0 {
             return Err(invalid("invalid smooth_verts parameters"));
@@ -612,6 +696,16 @@ pub extern "C" fn ba_mesh_smooth_verts(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_recalc_normals(scene: u64, id: u32, inside: u32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            if inside > 1 {
+                return Err(invalid("inside must be 0 or 1"));
+            }
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::recalc_normals(ctx, id, inside == 1)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if inside > 1 {
             return Err(invalid("inside must be 0 or 1"));
@@ -633,6 +727,13 @@ pub extern "C" fn ba_mesh_recalc_normals(scene: u64, id: u32, inside: u32) -> Ba
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_merge_by_distance(scene: u64, id: u32, distance: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::merge_by_distance(ctx, id, distance)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !distance.is_finite() || distance <= 0.0 {
             return Err(invalid("invalid merge distance"));
@@ -651,6 +752,13 @@ pub extern "C" fn ba_mesh_merge_by_distance(scene: u64, id: u32, distance: f32) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::remesh(ctx, id, voxel_size)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !voxel_size.is_finite() || voxel_size <= 0.0 {
             return Err(invalid("invalid remesh voxel_size"));
@@ -686,6 +794,13 @@ pub extern "C" fn ba_mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> BaStat
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_decimate(scene: u64, id: u32, ratio: f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::decimate(ctx, id, ratio)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if !ratio.is_finite() || !(0.001..=1.0).contains(&ratio) {
             return Err(invalid("decimate ratio must be in (0, 1]"));
@@ -726,6 +841,13 @@ pub extern "C" fn ba_mesh_shrinkwrap(
     target_id: u32,
     offset: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::shrinkwrap(ctx, id, target_id, offset)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if id == target_id || !offset.is_finite() {
             return Err(invalid("invalid shrinkwrap target or offset"));
@@ -748,6 +870,13 @@ pub extern "C" fn ba_mesh_array(
     oy: f32,
     oz: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::array(ctx, id, count, ox, oy, oz)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if count == 0 || ![ox, oy, oz].into_iter().all(f32::is_finite) {
             return Err(invalid("invalid array parameters"));
@@ -772,6 +901,13 @@ pub extern "C" fn ba_mesh_array(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::mirror_axes(ctx, id, axis_mask)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if axis_mask == 0 || axis_mask > 7 {
             return Err(invalid("axis_mask must be non-zero bitmask of X(1)|Y(2)|Z(4)"));
@@ -805,6 +941,15 @@ pub unsafe extern "C" fn ba_mesh_add_modifier(
     name: *const c_char,
     spec: *const BaModifierSpec,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let spec = unsafe { pointer(spec.cast_mut())?.read() };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::add_modifier(ctx, id, &name, &spec)
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::mesh(d, id)?;
         let name = unsafe { text(name)? };
@@ -853,6 +998,13 @@ pub unsafe extern "C" fn ba_mesh_add_modifier(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_mesh_clear_modifiers(scene: u64, id: u32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::clear_modifiers(ctx, id)
+            })
+        });
+    }
     film::edit(scene, |d| {
         film::mesh(d, id)?;
         d.film.modifiers.remove(&id);
@@ -873,7 +1025,7 @@ fn expand_sequence_path(pattern: &str, frame: u32) -> String {
     pattern.to_owned()
 }
 
-pub(super) fn evaluate_modifiers(
+pub(crate) fn evaluate_modifiers(
     scene: &mut Scene,
     frame: u32,
     modifiers: &HashMap<u32, Vec<ModifierEntry>>,
@@ -1095,6 +1247,14 @@ pub unsafe extern "C" fn ba_scene_modify(
     y: f32,
     n: u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let op = unsafe { text(op)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::modify(ctx, id, &op, x, y, n)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let op = unsafe { text(op)? };
         if !(x.is_finite() && y.is_finite()) {
@@ -1126,6 +1286,14 @@ pub unsafe extern "C" fn ba_scene_boolean(
     other: u32,
     op: *const c_char,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let op = unsafe { text(op)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::boolean(ctx, id, other, &op)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if id == other {
             return Err(invalid("self boolean"));
@@ -1152,6 +1320,16 @@ pub unsafe extern "C" fn ba_scene_boolean(
 /// out points to one writable float.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_clearance(scene: u64, a: u32, b: u32, out: *mut f32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let gap = crate::engine::with_engine(scene, |ctx| {
+                crate::engine::spatial_render::clearance(ctx, a, b)
+            })?;
+            unsafe { out.write(gap) };
+            Ok(())
+        });
+    }
     boundary(|| {
         with(&SCENES, scene, |d| {
             let gap = model::clearance(&world(d, a)?.0, &world(d, b)?.0);
@@ -1163,6 +1341,11 @@ pub unsafe extern "C" fn ba_scene_clearance(scene: u64, a: u32, b: u32, out: *mu
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_lint(scene: u64) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, crate::engine::scene_ops::lint)
+        });
+    }
     boundary(|| {
         with(&SCENES, scene, |d| {
             if d.scene.meshes.is_empty() && d.film.liquids.is_empty() && d.film.smoke.is_empty() {

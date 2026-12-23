@@ -313,7 +313,8 @@ impl HandlerRegistry {
             return Ok(val);
         }
         if cmd == "script.run_blood" {
-            let clean_params = admitted.params.clone();
+            let mut clean_params = admitted.params.clone();
+            expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
             let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
             let mut ctx = CommandContext {
                 engine,
@@ -502,6 +503,11 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("script.run", "path"),
     ("script.run", "post.save"),
     ("script.run", "root"),
+    ("script.run_blood", "cwd"),
+    ("script.run_blood", "path"),
+    ("script.run_blood", "plugin"),
+    ("script.run_blood", "render"),
+    ("script.run_blood", "root"),
     ("session.open", "path"),
     ("session.save", "path"),
     ("spatial.lasso", "cam_meta"),

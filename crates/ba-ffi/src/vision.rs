@@ -190,6 +190,42 @@ pub unsafe extern "C" fn ba_scene_views(
                 ));
             }
         };
+        if engine::is_engine_scene(scene) {
+            let targets = ids.to_vec();
+            let (frames, glare) = engine::with_engine(scene, |ctx| {
+                let glare = ctx
+                    .map
+                    .glare
+                    .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
+                let (frames, _views) = engine::spatial_render::prepare_views_frames(
+                    ctx,
+                    &preset,
+                    f.width,
+                    f.height,
+                    f.samples,
+                    frame,
+                    &targets,
+                    steps,
+                )?;
+                Ok((frames, glare))
+            })?;
+            let columns = if f.columns == 0 {
+                u32::try_from(ba_imaging::auto_cols(frames.len()))
+                    .map_err(|_| invalid("view count overflow"))?
+            } else {
+                f.columns
+            };
+            return engine::spatial_render::render_frames_to_png(
+                frames,
+                glare,
+                f.width,
+                f.height,
+                f.samples,
+                columns,
+                &device,
+                &path,
+            );
+        }
         let mut tiles = vec![];
         with(&SCENES, scene, |d| {
             let pts = spatial::points(d, ids, frame)?;
@@ -511,6 +547,32 @@ image_diff!(ba_visual_diff, true);
 type Triangle = [[u32; 3]; 3];
 // Count triangles from the exact snapshot supplied to Cycles. A multiset
 // cancels unchanged geometry even across object/index reordering and seams.
+fn collect_triangles(
+    g: &ba_scene_graph::Scene,
+    triangles: &mut HashMap<Triangle, i64>,
+    sign: i64,
+) {
+    for entity in g.entities.values() {
+        let Some(mesh) = g.meshes.get(&entity.geometry) else {
+            continue;
+        };
+        let rows = entity.transform.as_chunks::<4>().0;
+        let vertices: Vec<_> = mesh
+            .positions
+            .iter()
+            .map(|&p| {
+                let p = Vec3::from(p).extend(1.);
+                std::array::from_fn(|i| (p.dot(rows[i].into()) + 0.).to_bits())
+            })
+            .collect();
+        for tri in &mesh.indices {
+            let mut key = tri.map(|v| vertices[v as usize]);
+            key.sort_unstable();
+            *triangles.entry(key).or_default() += sign;
+        }
+    }
+}
+
 fn snapshot(
     scene: u64,
     frame: u32,
@@ -519,35 +581,27 @@ fn snapshot(
     triangles: &mut HashMap<Triangle, i64>,
     sign: i64,
 ) -> Result<RgbaImage> {
-    let snap = with(&SCENES, scene, |d| {
-        d.export_snapshot_configured(
-            frame,
-            [cfg.width, cfg.height, cfg.samples],
-            cfg.interval()?,
-            |g| {
-                for entity in g.entities.values() {
-                    let Some(mesh) = g.meshes.get(&entity.geometry) else {
-                        continue;
-                    };
-                    let rows = entity.transform.as_chunks::<4>().0;
-                    let vertices: Vec<_> = mesh
-                        .positions
-                        .iter()
-                        .map(|&p| {
-                            let p = Vec3::from(p).extend(1.);
-                            std::array::from_fn(|i| (p.dot(rows[i].into()) + 0.).to_bits())
-                        })
-                        .collect();
-                    for tri in &mesh.indices {
-                        let mut key = tri.map(|v| vertices[v as usize]);
-                        key.sort_unstable();
-                        *triangles.entry(key).or_default() += sign;
-                    }
-                }
-                Ok(())
-            },
-        )
-    })?;
+    let interval = cfg.interval()?;
+    let snap = if engine::is_engine_scene(scene) {
+        let snapshot = engine::with_engine(scene, |ctx| {
+            engine::spatial_render::snapshot_at_frame(ctx, frame)
+        })?;
+        let graph = ba_core::scene::rebuild(&snapshot).map_err(engine)?;
+        collect_triangles(&graph, triangles, sign);
+        snapshot.as_ref().clone()
+    } else {
+        with(&SCENES, scene, |d| {
+            d.export_snapshot_configured(
+                frame,
+                [cfg.width, cfg.height, cfg.samples],
+                interval,
+                |g| {
+                    collect_triangles(&*g, triangles, sign);
+                    Ok(())
+                },
+            )
+        })?
+    };
     worker::render_snapshot(snap, cfg.width, cfg.height, cfg.samples, device)
 }
 

@@ -19,6 +19,35 @@ description: Author, light, simulate and visually verify 3D films in Blood 0.0.2
 3. **Edit one thing, then diff.** Render before and after with the same camera and settings. Open `baku.visual_diff("before.png","after.png","diff.png")?`'s sheet and check the heatmap against the intended edit. Check `baku.image_stats("after.png")?` for blank or clipped frames. Use `visual_diff_scenes` for a 3D change box. [Read the metrics](references/diagnosis.md).
 4. **Iterate on texture without temporary image files.** Upload `s.image_from_rgba8` or `s.image_from_rgba32f`, then `mat.map_image`. For photos, rectify with `texture_extract`, remove uneven light with `texture_delight`, then `texture_project` onto a named UV layer. [Texture recipes](references/materials.md).
 
+## One Blood API, two runtimes
+
+Write `use baku` once; the same source runs in both runtimes:
+
+- **Warm `ba run *.blood`** executes in-place against the live `NativeEngine` — zero scene conversion, zero full-scene reload, and resident GPU fluids/cloth/hair stay solved. Each run is transactional: atomic `checkpoint()`, edits staged via `defer_edit_no_flush`, then one incremental `flush_deferred()`; the `EvalCache` + `delta_arena` fast path is preserved and `BaHostApi` ABI v3 exposes 246 slots. Any compile or runtime error restores the checkpoint.
+- **Standalone compiled `baku-lib` binaries** use the exact same `use baku` API: `Scene.new()` for an empty scene, `Scene.open_blend(path)` for a stock Blender 5.3 `.blend`, and `Scene.open_native(path)` to open huge production `.blend` files directly in the native engine without import or reconstruction.
+
+```blood
+use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let steel = s.object("Steel")?
+    let _ = steel.move_by(0.0, 0.0, 0.1)?
+    let lamp = s.find_light("Key")?
+    let _ = lamp.set_energy(260.0)?.look_at(0.0, 0.0, 0.45)?
+    s.save_blend_current("shot.blend")?
+}
+```
+
+## Direct scene, object, material, light & camera API (zero `bpy`)
+
+- **Scene queries:** `s.scene_info()`, `s.object(name)`, `s.find_object(name)`, `s.objects(pattern)`, `s.selected()`, `s.select(...)`, `s.collection(name)`, `s.collections()`, `s.materials()`, `s.lights()`, `s.cameras()`, `s.current_frame()`, `s.frame_range(start, end)`, `s.fps(n)`, `s.save_blend_current(path)`, `s.clearance(a, b)`.
+- **Object inspection & transforms:** `o.name()`, `o.kind()`, `o.bounds()`, `o.pos()`, `o.rotation()`, `o.scale_vec()`, `o.move_by(...)`, `o.rotate_by(...)`, `o.scale_uniform(...)`, `o.place_on(target)`, `o.align_to(...)`, `o.parent_obj()`, `o.unparent()`, `o.children()`, `o.duplicate(name)`, `o.instance(name)`, `o.delete()`, `o.hide()`, `o.show()`, `o.is_hidden()`, `o.material_slots()`, `o.modifiers()`, `o.shape_keys()`, `o.attributes()`.
+- **Modeling & shape keys:** `o.join([others])`, `o.set_modifier_param(mod, param, val)`, `o.remove_modifier(mod)`, `o.apply_modifiers()`, `o.set_shape_key(name, val)`, `o.key_shape_key_named(name, frame, val)`.
+- **In-place material tweaks (no node-graph rebuild):** `m.name()`, `m.set_base_color(...)`, `m.set_roughness(...)`, `m.set_metallic(...)`, `m.set_emission(...)`, `m.set_ior(...)`, `m.set_subsurface(...)`, and the other Principled parameter setters/getters. `MatGraph` look helpers: `g.make_grime(...)`, `g.make_worn_metal(...)`, `g.make_glass(...)`, `g.make_emissive(...)`, `g.make_weathering(...)`, `g.make_parallax_window(...)`.
+- **Direct light handles:** `s.find_light(name)` / `s.add_light(...)` with `at`, `look_at`, `energy`, `color`, `temperature`, `spread`, `shadow`, `key_energy`, `as_obj`.
+- **Direct camera handles:** `s.camera(name)` / `s.active_camera()` / `s.add_camera(name, cfg)` with `at`, `look_at`, `lens`, `dof`, `shift`, `activate`, `frame_object`, `as_obj`.
+- **Master asset linking & overrides:** `s.link_asset(blend_path, name, make_override)`.
+
 ## Film Workbench (Zero Bash Loops, Zero External ffmpeg)
 
 Wire any standalone Blood film program to `baku.workbench(cfg) { s => try build(s) }` (see [`examples/workbench_demo.blood`](examples/workbench_demo.blood)) to get the full Blood-Motion-style CLI out of the box:
@@ -32,7 +61,7 @@ Wire any standalone Blood film program to `baku.workbench(cfg) { s => try build(
 ./workbench_demo --blend scene.blend --at 1.0s                         # Stock Blender 5.3 .blend snapshot
 ```
 
-Programmatic APIs (also available in `ba run *.blood` via `BaHostApi`):
+Programmatic APIs (also available in `ba run *.blood` via `BaHostApi` ABI v3):
 - `s.render_sequence(film, "frames/", baku.SequenceOptions { start_frame: 1, end_frame: 48, format: baku.BA_SEQ_PNG, overwrite: false })?` — warm persistent Cycles worker across every frame (supports PNG/EXR, sparse frames, resume).
 - `baku.encode_sequence("frames/", "frame_%04d.png", 1, 48, 1, baku.VideoOptions { fps_num: 24, preset: baku.BA_VIDEO_MASTER, audio: [baku.AudioTrack { path: "mix.wav" }] }, "out.mp4")?` — native `ba-edit` H.264 (`preview`/`master`/`social`) or ProRes 422 HQ (`prores`).
 - `s.render_video(film, "out.mp4", baku.RenderVideoOptions { start_frame: 1, end_frame: 48, preset: baku.BA_VIDEO_PREVIEW })?` — warm sequence render + native encode in one call.
@@ -64,6 +93,13 @@ Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood`
 
 Try `"$bb" run shader_decal --at f11 --still wet.png --samples 192` from the checkout root for the procedural gauge and jet. `"$bb" run diagnostics --at f7 --still flag-shot.png` also writes a UV bake, a multilayer EXR and AO/clay frames. Both examples default to OptiX.
 
+## Psychoscript retirement (`ba script` deprecated)
+
+`ba script` is deprecated. Use `ba run *.blood` as the scripting and modeling interface for both scratch scenes and multi-GB live `.blend` sessions.
+
+- Before: `ba script edit.psy` with `bpy`/Psychoscript helpers → After: `pub fn run(s: baku.Scene)` in `edit.blood`, run with `ba run edit.blood --session s01`.
+- Before: `bpy`/Psychoscript scene mutation → After: typed `use baku` calls (`o.move_by(...)`, `m.set_roughness(...)`, `s.select(...)`, `s.add_camera(...)`, `s.link_asset(...)`).
+
 ## Native GPU liquids & blood optics
 
 - **ALWAYS leave `material: .None` on `baku.Fluid` for blood/liquids** — NEVER hand-code flat opaque `Pbr` materials for blood! With `material: .None`, `ArterialBlood` / `ThickBlood` automatically build the full multi-node Cycles blood shader graph: dual-BSDF `RANDOM_WALK` hemoglobin subsurface + mirror-wet clear film, 2-octave micro-ripple normal bump, dark oxblood heterogeneity swirl (`rgb_ramp`), true Beer–Lambert volume absorption (deep claret-black pools with vivid crimson thin rims), and translucent ruby splash droplets.
@@ -71,7 +107,7 @@ Try `"$bb" run shader_decal --at f11 --still wet.png --samples 192` from the che
 
 ## Full Baku Subsystem APIs (Zero Workarounds)
 
-- **In-Place Mesh Update (`Obj.update_mesh`):** `obj.update_mesh(xyz, normals, indices)?` updates vertex positions, optional normals (empty = recompute), and optional triangle indices (empty = keep topology/UVs) in-place while preserving `id`, material, parent, transforms, and keyframes. Removing a mesh frees its name for immediate reuse via `s.mesh(...)` / `s.find_mesh(...)`.
+- **In-Place Mesh Update (`Obj.update_mesh`):** `obj.update_mesh(xyz, normals, indices)?` updates vertex positions, optional normals (empty = recompute), and optional triangle indices (empty = keep topology/UVs) in-place while preserving `id`, material, parent, transforms, and keyframes. Removing a mesh frees its name for immediate reuse via `s.mesh(...)`.
 - **Full BMesh Modeling & Non-Destructive Modifier Stack:**
   `obj.bevel_ex(width, segs, profile, affect_verts)?`, `.subdivide(cuts, smoothness)?`, `.extrude(offset, scale)?`, `.solidify(thickness, offset)?`, `.boolean_op(.Diff, cutter)?`, `.smooth_verts(factor, iters)?`, `.recalc_normals(inside)?`, `.merge_by_distance(dist)?`, `.remesh(voxel_size)?`, `.decimate(ratio)?`, `.shrinkwrap(target, offset)?`, `.array(count, offset)?`, `.mirror_axes(BA_AXIS_X | BA_AXIS_Y)?`.
   Stack modifiers with `obj.add_modifier("Sub", ModifierSpec { kind: .Subsurf, count: 2 })?` (`Subsurf`, `Bevel`, `Solidify`, `Displace`, `Shrinkwrap`, `DataTransfer`, `Armature`, `Mask`, `MeshSequenceCache`), plus `obj.attribute(name, .Edge, ...)`, `obj.vertex_group(name, weights)?`, `obj.creases(vals)?`, `obj.sharp_edges(pairs)?`.

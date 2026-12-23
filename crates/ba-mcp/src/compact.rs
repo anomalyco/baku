@@ -97,6 +97,7 @@ pub fn definitions() -> Vec<Value> {
                 "properties": {
                     "code": {"type": "string"},
                     "path": {"type": "string"},
+                    "blood": {"type": "boolean"},
                     "in": {"type": ["string", "array"]},
                     "session": {"type": "string"},
                     "root": {"type": "string"},
@@ -416,9 +417,18 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
         }
     }
 
+    let is_blood = args.get("blood").and_then(Value::as_bool) == Some(true)
+        || path.is_some_and(|p| p.ends_with(".blood"))
+        || args
+            .get("save_script")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.ends_with(".blood"));
     let mut cli = Vec::new();
     push_runtime(&mut cli, runtime_dir, args.get("session").and_then(Value::as_str));
     cli.push("run".into());
+    if is_blood {
+        cli.push("--blood".into());
+    }
     if let Some(p) = path {
         cli.push(p.to_owned());
     } else if code.is_some() {
@@ -516,30 +526,34 @@ fn handle_run(args: &Value, exec: &CliExec, runtime_dir: Option<&Path>) -> Value
     if out.exit == 0 && attach {
         let base = root.as_deref().unwrap_or_else(|| Path::new("."));
         let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-        let mut extra: Vec<&str> = Vec::new();
+        let mut extra: Vec<String> = Vec::new();
         for ptr in ["/artifacts/render/path", "/artifacts/contact_sheet/path"] {
             if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str) {
-                extra.push(s);
+                extra.push(s.to_owned());
             }
         }
-        if extra.is_empty()
-            && let Some(s) = parsed.pointer("/artifacts/sequence/files/0").and_then(Value::as_str)
+        if let Some(files) = parsed
+            .pointer("/artifacts/sequence/files")
+            .and_then(Value::as_array)
         {
-            extra.push(s);
+            for s in files.iter().filter_map(Value::as_str) {
+                extra.push(s.to_owned());
+            }
         }
         if extra.is_empty()
             && let Some(r) = args.get("render").and_then(Value::as_str).filter(|s| !s.is_empty())
         {
-            extra.push(r);
+            extra.push(r.to_owned());
         }
         let temp_str = temp_png.as_ref().map(|p| p.display().to_string());
         if extra.is_empty()
             && let Some(ref ts) = temp_str
         {
-            extra.push(ts.as_str());
+            extra.push(ts.clone());
         }
+        let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
         let exempt_dir = temp_guard.as_ref().map(|g| g.0.as_path());
-        attach_result_images(&parsed, &extra, base, exempt_dir, &mut content);
+        attach_result_images(&parsed, &extra_refs, base, exempt_dir, &mut content);
     }
     json!({"content": content, "isError": out.exit != 0})
 }

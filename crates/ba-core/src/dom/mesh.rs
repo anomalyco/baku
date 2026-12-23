@@ -846,6 +846,17 @@ impl NativeEngine {
         self.replace_geometry_on(mesh, geometry, false)
     }
 
+    /// Detach shape keys from a copied mesh without deleting the shared Key
+    /// data-block (deep object copies do not clone the separate Key ID).
+    pub fn mesh_detach_shape_keys(&mut self, h: Handle) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        if self.value(mesh)?.ptr("key") == 0 {
+            return Ok(());
+        }
+        let mesh_key = mesh.key;
+        self.edit(move |e| e.ptr(mesh_key, "key", 0))
+    }
+
     /// Replace a mesh's geometry, dropping old custom attributes whose domain
     /// counts change (used by callers such as `object.join` that immediately
     /// rewrite merged attributes for the new topology).

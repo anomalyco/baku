@@ -42,7 +42,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
         symbols: [\n\
             \"ba_hotload_*\",\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
-            \"ba_light_*\", \"ba_anim_*\",\n\
+            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_armature_set_bone_pose\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
@@ -558,6 +558,31 @@ pub fn compile_or_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_script_with_new_direct_scene_apis_keeps_line_numbers() {
+        let delta = concat!(
+            "use baku\n",
+            "\n",
+            "pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {\n",
+            "    let steel = s.object(\"Steel\")?\n",
+            "    let _ = steel.set_metallic(0.96)?.set_roughness(0.14)?\n",
+            "    let key = s.find_light(\"Key\")?\n",
+            "    let _ = key.set_energy(260.0)?.look_at(0.0, 0.0, 0.45)?.set_temperature(3400.0)?\n",
+            "    let ped = s.object(\"Pedestal\")?\n",
+            "    let _ = ped.rotate_by(0.0, 0.0, 0.35)?\n",
+            "    s.save_blend_current(\"shot.blend\")?\n",
+            "}\n",
+        );
+        let (ns, prepared) = prepare_user_source(delta);
+        assert_eq!(ns, "ba_script");
+        assert_eq!(prepared.lines().count(), delta.lines().count());
+        assert!(prepared.contains("namespace ba_script // use baku"));
+        assert!(prepared.contains("steel.set_metallic(0.96)?.set_roughness(0.14)?"));
+        assert!(prepared.contains("key.set_energy(260.0)?.look_at(0.0, 0.0, 0.45)?.set_temperature(3400.0)?"));
+        assert!(prepared.contains("ped.rotate_by(0.0, 0.0, 0.35)?"));
+        assert!(prepared.contains("s.save_blend_current(\"shot.blend\")?"));
+    }
 
     #[test]
     fn line_numbers_stay_exact_across_use_baku_and_bare_scripts() {

@@ -272,6 +272,17 @@ pub unsafe extern "C" fn ba_shader_node_add(
     ty: *const c_char,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let ty = unsafe { text(ty)? };
+            let id = crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_node_add(ctx, mat, &ty)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| unsafe {
         pointer(out)?.write(add(graph(d, mat)?, &text(ty)?)?);
         Ok(())
@@ -279,7 +290,7 @@ pub unsafe extern "C" fn ba_shader_node_add(
 }
 
 macro_rules! setter {
-    ($name:ident,$t:ty,$convert:expr) => {
+    ($name:ident,$t:ty,$value:ty,$convert:expr,$to_value:expr,$engine:ident) => {
         /// # Safety
         /// See baku.h. Socket name and any pointer value must be readable.
         #[unsafe(no_mangle)]
@@ -290,32 +301,93 @@ macro_rules! setter {
             name: *const c_char,
             value: $t,
         ) -> BaStatus {
+            if crate::engine::is_engine_scene(scene) {
+                return boundary(|| {
+                    let key = unsafe { text(name)? };
+                    let value: $value = ($convert)(value)?;
+                    crate::engine::with_engine(scene, |ctx| {
+                        crate::engine::shader_ops::$engine(ctx, mat, id, &key, value)
+                    })
+                });
+            }
             film::edit(scene, |d| {
                 let key = unsafe { text(name)? };
-                let value: Result<Value> = ($convert)(value);
-                set(graph(d, mat)?, id, &key, value?)
+                let value: $value = ($convert)(value)?;
+                let value: Value = ($to_value)(value);
+                set(graph(d, mat)?, id, &key, value)
             })
         }
     };
 }
-setter!(ba_shader_set_float, f32, |x: f32| x
-    .is_finite()
-    .then_some(Value::F32(x))
-    .ok_or_else(|| invalid("nonfinite float")));
-setter!(ba_shader_set_int, i32, |x| Ok(Value::I32(x)));
-setter!(ba_shader_set_bool, u32, |x| (x <= 1)
-    .then_some(Value::Bool(x == 1))
-    .ok_or_else(|| invalid("expected boolean")));
-setter!(ba_shader_set_vec, *const f32, |p: *const f32| {
-    let v = unsafe { pointer(p.cast_mut().cast::<[f32; 3]>())?.read() };
-    v.into_iter()
-        .all(f32::is_finite)
-        .then_some(Value::F3(v))
-        .ok_or_else(|| invalid("nonfinite vector"))
-});
-setter!(ba_shader_set_str, *const c_char, |p| Ok(Value::Str(
-    unsafe { text(p)? }
-)));
+setter!(
+    ba_shader_set_float,
+    f32,
+    f32,
+    |x: f32| x
+        .is_finite()
+        .then_some(x)
+        .ok_or_else(|| invalid("nonfinite float")),
+    Value::F32,
+    shader_set_float
+);
+setter!(
+    ba_shader_set_int,
+    i32,
+    i32,
+    |x: i32| -> Result<i32> { Ok(x) },
+    Value::I32,
+    shader_set_int
+);
+setter!(
+    ba_shader_set_bool,
+    u32,
+    bool,
+    |x: u32| (x <= 1)
+        .then_some(x == 1)
+        .ok_or_else(|| invalid("expected boolean")),
+    Value::Bool,
+    shader_set_bool
+);
+setter!(
+    ba_shader_set_vec,
+    *const f32,
+    [f32; 3],
+    |p: *const f32| {
+        let v = unsafe { pointer(p.cast_mut().cast::<[f32; 3]>())?.read() };
+        v.into_iter()
+            .all(f32::is_finite)
+            .then_some(v)
+            .ok_or_else(|| invalid("nonfinite vector"))
+    },
+    Value::F3,
+    shader_set_vec
+);
+
+/// # Safety
+/// See baku.h. Socket name and string value must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_set_str(
+    scene: u64,
+    mat: u32,
+    id: u32,
+    name: *const c_char,
+    value: *const c_char,
+) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let key = unsafe { text(name)? };
+            let value = unsafe { text(value)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_set_str(ctx, mat, id, &key, &value)
+            })
+        });
+    }
+    film::edit(scene, |d| {
+        let key = unsafe { text(name)? };
+        let value = Value::Str(unsafe { text(value)? });
+        set(graph(d, mat)?, id, &key, value)
+    })
+}
 
 /// # Safety
 /// path is a readable UTF-8 C string.
@@ -326,6 +398,14 @@ pub unsafe extern "C" fn ba_shader_set_image(
     id: u32,
     path: *const c_char,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let path = unsafe { text(path)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_set_image(ctx, mat, id, &path)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let ty = node(graph(d, mat)?, id)?.ty;
         let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
@@ -385,6 +465,15 @@ pub unsafe extern "C" fn ba_shader_set_ramp(
     rgba: *const f32,
     count: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let pos = unsafe { slice(pos, count)? };
+            let rgba = unsafe { slice(rgba.cast::<[f32; 4]>(), count)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_set_ramp(ctx, mat, id, pos, rgba)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let data = unsafe { ramp(slice(pos, count)?, slice(rgba.cast(), count)?)? };
         if matches!(
@@ -412,6 +501,15 @@ pub unsafe extern "C" fn ba_shader_link(
     dst: u32,
     input: *const c_char,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = unsafe { text(out)? };
+            let input = unsafe { text(input)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_link(ctx, mat, src, &out, dst, &input)
+            })
+        });
+    }
     film::edit(scene, |d| unsafe {
         link(graph(d, mat)?, src, &text(out)?, dst, &text(input)?)
     })
@@ -427,6 +525,15 @@ pub unsafe extern "C" fn ba_shader_output(
     src: u32,
     out: *const c_char,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let slot = unsafe { text(slot)? };
+            let out = unsafe { text(out)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_output(ctx, mat, &slot, src, &out)
+            })
+        });
+    }
     unsafe { ba_shader_link(scene, mat, src, out, 0, slot) }
 }
 

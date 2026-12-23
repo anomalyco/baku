@@ -87,6 +87,12 @@ pub fn clearance_exact(a: Obj, b: Obj) -> Clearance needs { Baku } fails { BaErr
     expect_ok(Baku.exact(a.scene.handle,a.id,b.id,mut result))?
     result
 }
+/// Welded-BVH surface clearance between two objects in this scene.
+pub fn Scene.clearance(s: Scene, a: Obj, b: Obj) -> Clearance needs { Baku } fails { BaError } {
+    same(s, a.scene)?
+    same(s, b.scene)?
+    clearance_exact(a, b)?
+}
 pub fn Scene.overlaps(s: Scene, targets: [Obj]) -> Vec<Overlap> needs { Baku } fails { BaError } {
     let ids = selected(s,targets)?
     let n = std.ffi.CSize.from_u64(0)

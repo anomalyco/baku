@@ -47,7 +47,7 @@ fn count(w: u32, h: u32) -> Result<usize> {
         .ok_or_else(|| invalid("image size overflow"))
 }
 macro_rules! upload {
-    ($func:ident,$t:ty,$make:expr) => {
+    ($func:ident,$engine_fn:path,$t:ty,$make:expr) => {
         /// # Safety
         /// rgba contains width * height * 4 components; strings and output as in baku.h.
         #[unsafe(no_mangle)]
@@ -61,6 +61,24 @@ macro_rules! upload {
             alpha: *const c_char,
             out: *mut u32,
         ) -> BaStatus {
+            if crate::engine::is_engine_scene(scene) {
+                return boundary(|| {
+                    let out = pointer(out)?;
+                    let data = unsafe { slice(rgba, count(w, h)?)? };
+                    let name = unsafe { text(name)? };
+                    let space = unsafe { text(space)? };
+                    let alpha = unsafe { text(alpha)? };
+                    let id = crate::engine::with_engine(scene, |ctx| {
+                        let existing = ctx.engine.items(ba_core::dom::Kind::Image);
+                        for image in existing {
+                            ctx.intern_image(image);
+                        }
+                        $engine_fn(ctx, &name, w, h, data, &space, &alpha)
+                    })?;
+                    unsafe { out.write(id) };
+                    Ok(())
+                });
+            }
             film::edit(scene, |d| unsafe {
                 let out = pointer(out)?;
                 let data = slice(rgba, count(w, h)?)?;
@@ -79,15 +97,25 @@ macro_rules! upload {
         }
     };
 }
-upload!(ba_image_from_rgba8, u8, |w, h, data: &[u8]| Ok(
-    Pixels::Byte(RgbaImage::from_raw(w, h, data.to_vec()).unwrap())
-));
-upload!(ba_image_from_rgba32f, f32, |w, h, data: &[f32]| {
-    if !data.iter().all(|v| v.is_finite()) {
-        return Err(invalid("nonfinite pixel"));
+upload!(
+    ba_image_from_rgba8,
+    crate::engine::shader_ops::image_from_rgba8,
+    u8,
+    |w, h, data: &[u8]| Ok(Pixels::Byte(
+        RgbaImage::from_raw(w, h, data.to_vec()).unwrap()
+    ))
+);
+upload!(
+    ba_image_from_rgba32f,
+    crate::engine::shader_ops::image_from_rgba32f,
+    f32,
+    |w, h, data: &[f32]| {
+        if !data.iter().all(|v| v.is_finite()) {
+            return Err(invalid("nonfinite pixel"));
+        }
+        Ok(Pixels::Float(w, h, data.to_vec()))
     }
-    Ok(Pixels::Float(w, h, data.to_vec()))
-});
+);
 
 /// # Safety
 /// See baku.h for string and output lifetimes.
@@ -99,6 +127,23 @@ pub unsafe extern "C" fn ba_image_load(
     alpha: *const c_char,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let out = pointer(out)?;
+            let path = unsafe { text(path)? };
+            let space = unsafe { text(space)? };
+            let alpha = unsafe { text(alpha)? };
+            let id = crate::engine::with_engine(scene, |ctx| {
+                let existing = ctx.engine.items(ba_core::dom::Kind::Image);
+                for image in existing {
+                    ctx.intern_image(image);
+                }
+                crate::engine::shader_ops::image_load(ctx, &path, &space, &alpha)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     film::edit(scene, |d| unsafe {
         let name = path_text(path)?;
         let mut img = image::ImageReader::open(&name)
@@ -141,6 +186,13 @@ pub unsafe extern "C" fn ba_image_udim(
     alpha: *const c_char,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            Err(engine(
+                "UDIM images are not supported on direct engine scenes",
+            ))
+        });
+    }
     film::edit(scene, |d| unsafe {
         let mut tiles: Vec<_> = slice(tiles, n)?.iter().map(|&[t, id]| (t, id)).collect();
         tiles.sort_unstable();
@@ -261,6 +313,13 @@ fn bind(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_shader_set_image_id(scene: u64, mat: u32, node: u32, id: u32) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::shader_set_image_id(ctx, mat, node, id)
+            })
+        });
+    }
     film::edit(scene, |d| bind(d, mat, id, Some(node), 0, 1.))
 }
 #[unsafe(no_mangle)]
@@ -271,6 +330,13 @@ pub extern "C" fn ba_scene_map_image(
     id: u32,
     strength: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::shader_ops::scene_map_image(ctx, mat, channel, id, strength)
+            })
+        });
+    }
     film::edit(scene, |d| {
         if channel > 4 || !strength.is_finite() || strength < 0. {
             return Err(invalid("map channel or strength"));
@@ -317,6 +383,15 @@ pub unsafe extern "C" fn ba_mesh_set_uv_named(
     uv: *const f32,
     corners: usize,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let uv = unsafe { slice(uv.cast::<[f32; 2]>(), corners)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::set_uv_named(ctx, id, &name, uv)
+            })
+        });
+    }
     film::edit(scene, |d| unsafe {
         if film::mesh(d, id)?.geometry.corner_verts.len() != corners {
             return Err(invalid("UV count"));
@@ -392,6 +467,15 @@ pub unsafe extern "C" fn ba_mesh_uv_unwrap(
     method: *const c_char,
     margin: f32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let method = unsafe { text(method)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::mesh_ops::uv_unwrap(ctx, id, &name, &method, margin)
+            })
+        });
+    }
     film::edit(scene, |d| unsafe {
         let uv = unwrap(&film::mesh(d, id)?.geometry, &text(method)?, margin)?;
         set_uv(d, id, text(name)?, uv)
@@ -420,6 +504,13 @@ fn albedo(d: &mut Document, img: RgbaImage, out: NonNull<u32>) -> Result {
 /// path is a writable PNG destination named by a UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_image_save_png(scene: u64, id: u32, path: *const c_char) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            Err(engine(
+                "image export is not supported on direct engine scenes",
+            ))
+        });
+    }
     boundary(|| {
         with(&SCENES, scene, |d| {
             photo(image(d, id)?)?
@@ -438,6 +529,13 @@ pub unsafe extern "C" fn ba_texture_delight(
     specular: f32,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            Err(engine(
+                "texture delight is not supported on direct engine scenes",
+            ))
+        });
+    }
     film::edit(scene, |d| {
         let mut p = photo(image(d, id)?)?;
         if !(0.0..=1.).contains(&strength) || !(0.0..=1.).contains(&specular) {
@@ -464,6 +562,13 @@ pub unsafe extern "C" fn ba_texture_extract(
     h: u32,
     out: *mut u32,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            Err(engine(
+                "texture extraction is not supported on direct engine scenes",
+            ))
+        });
+    }
     film::edit(scene, |d| {
         let region = Region::Quad(unsafe { pointer(quad.cast_mut().cast())?.read() });
         let (p, _) = cpu::extract_pixels(&photo(image(d, id)?)?, region, (w, h)).map_err(engine)?;
@@ -496,6 +601,13 @@ pub unsafe extern "C" fn ba_texture_project(
     out: *mut u32,
     coverage: *mut f64,
 ) -> BaStatus {
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            Err(engine(
+                "texture projection is not supported on direct engine scenes",
+            ))
+        });
+    }
     film::edit(scene, |d| unsafe {
         let coverage = pointer(coverage)?;
         let name = text(name)?;

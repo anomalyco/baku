@@ -360,6 +360,25 @@ struct SequenceJob<'a> {
     progress_user_data: *mut c_void,
 }
 
+fn render_snapshot_for(scene: u64, frame: u32, cfg: &BaFilm) -> Result<ba_scene_graph::Snapshot> {
+    if engine::is_engine_scene(scene) {
+        let _ = cfg.interval()?;
+        let snapshot = engine::with_engine(scene, |ctx| {
+            engine::spatial_render::snapshot_at_frame(ctx, frame)
+        })?;
+        Ok(snapshot.as_ref().clone())
+    } else {
+        with(&SCENES, scene, |d| {
+            d.export_snapshot_configured(
+                frame,
+                [cfg.width, cfg.height, cfg.samples],
+                cfg.interval()?,
+                |_| Ok(()),
+            )
+        })
+    }
+}
+
 fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
     let SequenceJob {
         scene,
@@ -403,14 +422,7 @@ fn render_sequence_inner(job: SequenceJob<'_>) -> Result<Vec<PathBuf>> {
         let elapsed_ms = if resumed {
             0.0
         } else {
-            let snapshot = with(&SCENES, scene, |d| {
-                d.export_snapshot_configured(
-                    frame,
-                    [cfg.width, cfg.height, cfg.samples],
-                    cfg.interval()?,
-                    |_| Ok(()),
-                )
-            })?;
+            let snapshot = render_snapshot_for(scene, frame, &cfg)?;
             let rendered = if worker::has_live_hook() {
                 worker::render_snapshot_full(
                     snapshot,
@@ -665,6 +677,36 @@ pub unsafe extern "C" fn ba_scene_render_beats(
                 out.push((m.frame, lbl));
             }
             out
+        } else if engine::is_engine_scene(scene) {
+            engine::with_engine(scene, |ctx| {
+                let scene_h = ctx.engine.active_scene().map_err(engine::shim_err)?;
+                let value = ctx.engine.value(scene_h).map_err(engine::shim_err)?;
+                let mut out = Vec::new();
+                for marker in value.list("timeline_markers") {
+                    let raw_frame = marker.int("frame");
+                    if raw_frame < 0 {
+                        continue;
+                    }
+                    let frame = u32::try_from(raw_frame)
+                        .map_err(|_| invalid("beat frame out of range"))?;
+                    let name = marker.string("name").to_owned();
+                    out.push((
+                        frame,
+                        if name.is_empty() {
+                            format!("F{frame:03}")
+                        } else {
+                            name
+                        },
+                    ));
+                }
+                if out.is_empty() {
+                    return Err(invalid(
+                        "no beats provided and no beats registered via ba_scene_beat",
+                    ));
+                }
+                out.sort_by_key(|(frame, _)| *frame);
+                Ok(out)
+            })?
         } else {
             with(&SCENES, scene, |d| {
                 if d.film.beats.is_empty() {
@@ -686,14 +728,7 @@ pub unsafe extern "C" fn ba_scene_render_beats(
         let mut warm: Option<worker::WarmCycles> = None;
 
         for (idx, (frame, label)) in marks.iter().enumerate() {
-            let snapshot = with(&SCENES, scene, |d| {
-                d.export_snapshot_configured(
-                    *frame,
-                    [cfg.width, cfg.height, cfg.samples],
-                    cfg.interval()?,
-                    |_| Ok(()),
-                )
-            })?;
+            let snapshot = render_snapshot_for(scene, *frame, &cfg)?;
             let rendered = if worker::has_live_hook() {
                 worker::render_snapshot_full(
                     snapshot,

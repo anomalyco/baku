@@ -34,6 +34,10 @@ priv fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let wrap = paint(s)?
     let body = s.material("Textile",baku.Pbr { roughness: 0.63 })?.map_image(0,wrap,1.0)?
     let shell = s.rounded_box("Shell",0.152,0.05,0.074,0.008,5)?.at(0.0,0.0,0.042)?.uv_unwrap("UVMap","box",0.0)?.mat(body)?
+    let shell_bounds = shell.bounds()?
+    let shell_size = shell_bounds.size()
+    let shell_center = shell_bounds.center()
+    if shell_size[0] <= 0.0 || shell_size[1] <= 0.0 || shell_size[2] <= 0.0 || shell_center[2] <= 0.0 { fail baku.BaError { status: baku.BA_ENGINE } }
     s.rounded_box("Base",0.153,0.051,0.010,0.004,5)?.at(0.0,0.0,0.005)?.mat(metal)?
     s.rounded_box("Top",0.153,0.051,0.021,0.005,6)?.at(0.0,0.0,0.083)?.mat(metal)?
     s.rounded_box("Belt",0.153,0.051,0.003,0.001,3)?.at(0.0,0.0,0.073)?.mat(black)?

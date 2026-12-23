@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "session.ping",
     "session.shutdown",
     "script.run",
+    "script.run_blood",
     "render.frame",
     "render.contact_sheet",
     "render.sequence",

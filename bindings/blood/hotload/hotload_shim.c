@@ -633,3 +633,260 @@ BA_HIDDEN BaStatus ba_scene_import_asset(BaScene scene, const char *path, uint32
 BA_HIDDEN BaStatus ba_scene_export_asset(BaScene scene, uint32_t frame, const char *path) {
   BA_REQ_API(); return BA_TLS_HOST->scene_export_asset(scene, frame, path);
 }
+BA_HIDDEN BaStatus ba_scene_open_native(const char *path, BaScene *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_open_native(path, out);
+}
+BA_HIDDEN BaStatus ba_scene_info(BaScene scene, BaSceneInfo *out) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_info(scene, out);
+}
+BA_HIDDEN BaStatus ba_scene_get_frame(BaScene scene, int32_t *out_frame) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_get_frame(scene, out_frame);
+}
+BA_HIDDEN BaStatus ba_scene_set_frame_range(BaScene scene, int32_t start, int32_t end) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_frame_range(scene, start, end);
+}
+BA_HIDDEN BaStatus ba_scene_set_fps(BaScene scene, uint32_t fps, float fps_base) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_fps(scene, fps, fps_base);
+}
+BA_HIDDEN BaStatus ba_scene_find_object(BaScene scene, const char *name, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_find_object(scene, name, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_objects(BaScene scene, const char *pattern, uint32_t *out_ids,
+                              size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_objects(scene, pattern, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_selected(BaScene scene, uint32_t *out_ids, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_selected(scene, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_set_selected(BaScene scene, const uint32_t *ids, size_t count,
+                              uint32_t active_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_set_selected(scene, ids, count, active_id);
+}
+BA_HIDDEN BaStatus ba_scene_find_collection(BaScene scene, const char *name, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_find_collection(scene, name, out_id);
+}
+BA_HIDDEN BaStatus ba_scene_collections(BaScene scene, uint32_t *out_ids, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_collections(scene, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_collection_name(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->collection_name(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_collection_objects(BaScene scene, uint32_t id, uint32_t recursive,
+                              uint32_t *out_ids, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->collection_objects(scene, id, recursive, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_materials(BaScene scene, uint32_t *out_ids, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_materials(scene, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_lights(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_lights(scene, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_cameras(BaScene scene, uint32_t *out_ids, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_cameras(scene, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_scene_link_asset(BaScene scene, const char *blend_path, const char *name,
+                              uint32_t make_override, uint32_t *out_ids, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_link_asset(scene, blend_path, name, make_override, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_name(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_name(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_kind(BaScene scene, uint32_t id, uint32_t *out_kind) {
+  BA_REQ_API(); return BA_TLS_HOST->object_kind(scene, id, out_kind);
+}
+BA_HIDDEN BaStatus ba_object_bounds(BaScene scene, uint32_t id, uint32_t evaluated, BaBounds *out) {
+  BA_REQ_API(); return BA_TLS_HOST->object_bounds(scene, id, evaluated, out);
+}
+BA_HIDDEN BaStatus ba_object_get_pos(BaScene scene, uint32_t id, float out_xyz[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->object_get_pos(scene, id, out_xyz);
+}
+BA_HIDDEN BaStatus ba_object_get_rot(BaScene scene, uint32_t id, float out_xyz[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->object_get_rot(scene, id, out_xyz);
+}
+BA_HIDDEN BaStatus ba_object_get_scale(BaScene scene, uint32_t id, float out_xyz[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->object_get_scale(scene, id, out_xyz);
+}
+BA_HIDDEN BaStatus ba_object_move_by(BaScene scene, uint32_t id, float dx, float dy, float dz) {
+  BA_REQ_API(); return BA_TLS_HOST->object_move_by(scene, id, dx, dy, dz);
+}
+BA_HIDDEN BaStatus ba_object_rotate_by(BaScene scene, uint32_t id, float drx, float dry,
+                              float drz) {
+  BA_REQ_API(); return BA_TLS_HOST->object_rotate_by(scene, id, drx, dry, drz);
+}
+BA_HIDDEN BaStatus ba_object_get_parent(BaScene scene, uint32_t id, uint32_t *out_has_parent,
+                              uint32_t *out_parent_id) {
+  BA_REQ_API(); return BA_TLS_HOST->object_get_parent(scene, id, out_has_parent, out_parent_id);
+}
+BA_HIDDEN BaStatus ba_object_unparent(BaScene scene, uint32_t id) {
+  BA_REQ_API(); return BA_TLS_HOST->object_unparent(scene, id);
+}
+BA_HIDDEN BaStatus ba_object_children(BaScene scene, uint32_t id, uint32_t *out_ids, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_children(scene, id, out_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_duplicate(BaScene scene, uint32_t id, const char *new_name,
+                              uint32_t linked_data, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->object_duplicate(scene, id, new_name, linked_data, out_id);
+}
+BA_HIDDEN BaStatus ba_object_delete(BaScene scene, uint32_t id) {
+  BA_REQ_API(); return BA_TLS_HOST->object_delete(scene, id);
+}
+BA_HIDDEN BaStatus ba_object_set_hidden(BaScene scene, uint32_t id, uint32_t hidden) {
+  BA_REQ_API(); return BA_TLS_HOST->object_set_hidden(scene, id, hidden);
+}
+BA_HIDDEN BaStatus ba_object_is_hidden(BaScene scene, uint32_t id, uint32_t *out_hidden) {
+  BA_REQ_API(); return BA_TLS_HOST->object_is_hidden(scene, id, out_hidden);
+}
+BA_HIDDEN BaStatus ba_object_place_on(BaScene scene, uint32_t id, uint32_t target_id, float gap) {
+  BA_REQ_API(); return BA_TLS_HOST->object_place_on(scene, id, target_id, gap);
+}
+BA_HIDDEN BaStatus ba_object_align_to(BaScene scene, uint32_t id, uint32_t target_id,
+                              uint32_t axis_mask, uint32_t mode) {
+  BA_REQ_API(); return BA_TLS_HOST->object_align_to(scene, id, target_id, axis_mask, mode);
+}
+BA_HIDDEN BaStatus ba_object_material_slots(BaScene scene, uint32_t id, uint32_t *out_mat_ids,
+                              size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_material_slots(scene, id, out_mat_ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_modifiers(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_modifiers(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_shape_keys(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_shape_keys(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_object_attributes(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->object_attributes(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_mesh_join(BaScene scene, uint32_t target_id, const uint32_t *other_ids,
+                              size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_join(scene, target_id, other_ids, count);
+}
+BA_HIDDEN BaStatus ba_mesh_set_modifier_param(BaScene scene, uint32_t id, const char *mod_name,
+                              const char *param_name, float value) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_set_modifier_param(scene, id, mod_name, param_name, value);
+}
+BA_HIDDEN BaStatus ba_mesh_remove_modifier(BaScene scene, uint32_t id, const char *mod_name) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_remove_modifier(scene, id, mod_name);
+}
+BA_HIDDEN BaStatus ba_mesh_apply_modifiers(BaScene scene, uint32_t id) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_apply_modifiers(scene, id);
+}
+BA_HIDDEN BaStatus ba_mesh_set_shape_key_name(BaScene scene, uint32_t id, const char *key_name,
+                              float value) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_set_shape_key_name(scene, id, key_name, value);
+}
+BA_HIDDEN BaStatus ba_mesh_key_shape_key_name(BaScene scene, uint32_t id, const char *key_name,
+                              uint32_t frame, float value) {
+  BA_REQ_API(); return BA_TLS_HOST->mesh_key_shape_key_name(scene, id, key_name, frame, value);
+}
+BA_HIDDEN BaStatus ba_material_name(BaScene scene, uint32_t mat_id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->material_name(scene, mat_id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_material_set_float(BaScene scene, uint32_t mat_id, uint32_t param,
+                              float value) {
+  BA_REQ_API(); return BA_TLS_HOST->material_set_float(scene, mat_id, param, value);
+}
+BA_HIDDEN BaStatus ba_material_get_float(BaScene scene, uint32_t mat_id, uint32_t param,
+                              float *out_value) {
+  BA_REQ_API(); return BA_TLS_HOST->material_get_float(scene, mat_id, param, out_value);
+}
+BA_HIDDEN BaStatus ba_material_set_color(BaScene scene, uint32_t mat_id, uint32_t param, float r,
+                              float g, float b, float a) {
+  BA_REQ_API(); return BA_TLS_HOST->material_set_color(scene, mat_id, param, r, g, b, a);
+}
+BA_HIDDEN BaStatus ba_material_get_color(BaScene scene, uint32_t mat_id, uint32_t param,
+                              float out_rgba[4]) {
+  BA_REQ_API(); return BA_TLS_HOST->material_get_color(scene, mat_id, param, out_rgba);
+}
+BA_HIDDEN BaStatus ba_light_find(BaScene scene, const char *name, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->light_find(scene, name, out_id);
+}
+BA_HIDDEN BaStatus ba_light_name(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->light_name(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_light_as_object(BaScene scene, uint32_t id, uint32_t *out_obj_id) {
+  BA_REQ_API(); return BA_TLS_HOST->light_as_object(scene, id, out_obj_id);
+}
+BA_HIDDEN BaStatus ba_light_get_pos(BaScene scene, uint32_t id, float out_xyz[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->light_get_pos(scene, id, out_xyz);
+}
+BA_HIDDEN BaStatus ba_light_set_pos(BaScene scene, uint32_t id, float x, float y, float z) {
+  BA_REQ_API(); return BA_TLS_HOST->light_set_pos(scene, id, x, y, z);
+}
+BA_HIDDEN BaStatus ba_light_look_at(BaScene scene, uint32_t id, float tx, float ty, float tz) {
+  BA_REQ_API(); return BA_TLS_HOST->light_look_at(scene, id, tx, ty, tz);
+}
+BA_HIDDEN BaStatus ba_light_set_energy(BaScene scene, uint32_t id, float watts) {
+  BA_REQ_API(); return BA_TLS_HOST->light_set_energy(scene, id, watts);
+}
+BA_HIDDEN BaStatus ba_light_get_energy(BaScene scene, uint32_t id, float *out_watts) {
+  BA_REQ_API(); return BA_TLS_HOST->light_get_energy(scene, id, out_watts);
+}
+BA_HIDDEN BaStatus ba_light_set_color(BaScene scene, uint32_t id, float r, float g, float b) {
+  BA_REQ_API(); return BA_TLS_HOST->light_set_color(scene, id, r, g, b);
+}
+BA_HIDDEN BaStatus ba_light_get_color(BaScene scene, uint32_t id, float out_rgb[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->light_get_color(scene, id, out_rgb);
+}
+BA_HIDDEN BaStatus ba_light_set_temperature(BaScene scene, uint32_t id, float kelvin) {
+  BA_REQ_API(); return BA_TLS_HOST->light_set_temperature(scene, id, kelvin);
+}
+BA_HIDDEN BaStatus ba_light_set_shadow(BaScene scene, uint32_t id, uint32_t enabled) {
+  BA_REQ_API(); return BA_TLS_HOST->light_set_shadow(scene, id, enabled);
+}
+BA_HIDDEN BaStatus ba_camera_find(BaScene scene, const char *name, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_find(scene, name, out_id);
+}
+BA_HIDDEN BaStatus ba_camera_active(BaScene scene, uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_active(scene, out_id);
+}
+BA_HIDDEN BaStatus ba_camera_set_active(BaScene scene, uint32_t id) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_set_active(scene, id);
+}
+BA_HIDDEN BaStatus ba_camera_add(BaScene scene, const char *name, const BaCamera *cam,
+                              uint32_t *out_id) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_add(scene, name, cam, out_id);
+}
+BA_HIDDEN BaStatus ba_camera_name(BaScene scene, uint32_t id, uint8_t *out_buf, size_t cap,
+                              size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_name(scene, id, out_buf, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_camera_as_object(BaScene scene, uint32_t id, uint32_t *out_obj_id) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_as_object(scene, id, out_obj_id);
+}
+BA_HIDDEN BaStatus ba_camera_get_pos(BaScene scene, uint32_t id, float out_xyz[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_get_pos(scene, id, out_xyz);
+}
+BA_HIDDEN BaStatus ba_camera_set_pos(BaScene scene, uint32_t id, float x, float y, float z) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_set_pos(scene, id, x, y, z);
+}
+BA_HIDDEN BaStatus ba_camera_look_at(BaScene scene, uint32_t id, float tx, float ty, float tz) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_look_at(scene, id, tx, ty, tz);
+}
+BA_HIDDEN BaStatus ba_camera_set_lens(BaScene scene, uint32_t id, float lens_mm) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_set_lens(scene, id, lens_mm);
+}
+BA_HIDDEN BaStatus ba_camera_get_lens(BaScene scene, uint32_t id, float *out_lens_mm) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_get_lens(scene, id, out_lens_mm);
+}
+BA_HIDDEN BaStatus ba_camera_set_dof(BaScene scene, uint32_t id, float focus_m, float fstop) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_set_dof(scene, id, focus_m, fstop);
+}
+BA_HIDDEN BaStatus ba_camera_set_shift(BaScene scene, uint32_t id, float shift_x, float shift_y) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_set_shift(scene, id, shift_x, shift_y);
+}
+BA_HIDDEN BaStatus ba_camera_frame_object(BaScene scene, uint32_t cam_id, uint32_t obj_id,
+                              float margin) {
+  BA_REQ_API(); return BA_TLS_HOST->camera_frame_object(scene, cam_id, obj_id, margin);
+}

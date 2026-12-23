@@ -18,7 +18,7 @@ use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -789,6 +789,15 @@ impl McpServer {
         {
             arguments["path"] = json!(root.join(id));
         }
+        let blood_cli = command == "script.run_blood"
+            && !(arguments.get("plugin").is_some()
+                && arguments.get("code").is_none()
+                && arguments.get("path").is_none());
+        if blood_cli {
+            return Ok(self.call_script_run_blood_via_cli(&spec, &arguments));
+        }
+        let blood_base =
+            (command == "script.run_blood").then(|| blood_preview_base(&arguments));
         if self.stateless() {
             let original = &spec;
             let options = self.routing.as_ref().expect("modern router");
@@ -811,6 +820,12 @@ impl McpServer {
                     {
                         reply.value["queue_wait_ms"] = json!(
                             (ms * 1000.0 + self.queue_wait.as_secs_f64() * 1e6).round() / 1000.0
+                        );
+                    }
+                    if command == "script.run_blood" {
+                        populate_blood_previews(
+                            &mut reply.value,
+                            blood_base.as_deref().unwrap_or_else(|| Path::new(".")),
                         );
                     }
                     let mut tool =
@@ -843,9 +858,15 @@ impl McpServer {
             &mut progress_forwarder(token, self.progress.as_mut()),
         );
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
                 let build = client.daemon_build();
                 let session = self.current_session();
+                if command == "script.run_blood" {
+                    populate_blood_previews(
+                        &mut result,
+                        blood_base.as_deref().unwrap_or_else(|| Path::new(".")),
+                    );
+                }
                 let mut tool = format_tool_result(&spec, &result, !self.stateless());
                 attach_daemon_stale_notice(
                     &mut tool,
@@ -859,6 +880,284 @@ impl McpServer {
                 let error = self.job_elsewhere(&spec.name, job_id, error);
                 Ok(tool_error_result(&error, Some(&spec.name)))
             }
+        }
+    }
+
+    fn call_script_run_blood_via_cli(&self, spec: &CommandSpec, arguments: &Value) -> Value {
+        let stateless = self.stateless();
+        let session_arg = arguments.get("session").and_then(Value::as_str);
+        let error_response = |error: ClientError| -> Value {
+            if stateless {
+                crate::result::modern_error(&error, &spec.name, session_arg.unwrap_or(""))
+            } else {
+                tool_error_result(&error, Some(&spec.name))
+            }
+        };
+        let session = if stateless {
+            let Some(session) = session_arg.filter(|s| !s.is_empty()) else {
+                let error = ClientError::new(
+                    "VALIDATION_ERROR",
+                    "script_run_blood needs session. Pass the id from session_open/session_reset or call session_list.",
+                )
+                .with_hint(
+                    "Call session_list to reconnect. Use session_open or session_reset only to start over.",
+                );
+                return crate::result::modern_error(&error, &spec.name, "");
+            };
+            session.to_owned()
+        } else {
+            session_arg
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| self.sessions.as_ref().map(|s| s.current.clone()))
+                .unwrap_or_default()
+        };
+        if !session.is_empty()
+            && let Err(error) = crate::tools::check_session_name(&session)
+        {
+            return error_response(error);
+        }
+
+        let params = blood_params(arguments);
+        let has_code = params.get("code").is_some();
+        let has_path = params.get("path").is_some();
+        let has_plugin = params.get("plugin").is_some();
+        if has_code && has_path {
+            return error_response(
+                ClientError::new(
+                    "VALIDATION_ERROR",
+                    "script.run_blood accepts either code or path, not both.",
+                )
+                .with_hint("Pass code (source) or path (a .blood file), not both."),
+            );
+        }
+        if has_plugin && (has_code || has_path) {
+            return error_response(
+                ClientError::new(
+                    "VALIDATION_ERROR",
+                    "script.run_blood accepts plugin or code/path, not both.",
+                )
+                .with_hint(
+                    "Supply either plugin (pre-compiled cache path) or code/path (compiled by MCP).",
+                ),
+            );
+        }
+        if !has_code && !has_path {
+            return error_response(
+                ClientError::new(
+                    "VALIDATION_ERROR",
+                    "script.run_blood requires one of code, path or plugin.",
+                )
+                .with_hint(
+                    "Pass Blood source in code, a .blood file in path, or a pre-compiled cache path in plugin.",
+                ),
+            );
+        }
+        if let Err(invalid) = ba_spec::check(&spec.name, &params, &spec.params_schema) {
+            let error = ClientError::new(ErrorCode::ValidationError.as_str(), invalid.message)
+                .with_hint(invalid.hint)
+                .with_details(invalid.details);
+            return error_response(error);
+        }
+
+        let code = params.get("code").and_then(Value::as_str);
+        let path = params.get("path").and_then(Value::as_str);
+        let mut cli: Vec<String> = Vec::new();
+        let runtime = self
+            .routing
+            .as_ref()
+            .and_then(|r| r.runtime_dir.as_deref())
+            .or(self.compact_runtime_dir.as_deref());
+        if let Some(rt) = runtime {
+            cli.push("--runtime-dir".into());
+            cli.push(rt.display().to_string());
+        }
+        if !session.is_empty() {
+            cli.push("--session".into());
+            cli.push(session.clone());
+        }
+        cli.push("run".into());
+        cli.push("--blood".into());
+        if let Some(path) = path {
+            cli.push(path.to_owned());
+        } else {
+            cli.push("-".into());
+        }
+        if let Some(inputs) = params.get("inputs").and_then(Value::as_array) {
+            for input in inputs.iter().filter_map(Value::as_str) {
+                cli.push("--in".into());
+                cli.push(input.to_owned());
+            }
+        }
+        if let Some(root) = params
+            .get("root")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            cli.push("--root".into());
+            cli.push(root.to_owned());
+        }
+        let post = params.get("post_render").and_then(Value::as_object);
+        let post_views = post.and_then(|p| p.get("views")).and_then(Value::as_object);
+        let post_still = post.and_then(|p| p.get("still")).and_then(Value::as_object);
+        let post_seq = post
+            .and_then(|p| p.get("sequence"))
+            .and_then(Value::as_object);
+        let dims = |obj: Option<&Map<String, Value>>| -> Option<String> {
+            let obj = obj?;
+            let width = obj.get("width").and_then(Value::as_u64)?;
+            let height = obj.get("height").and_then(Value::as_u64)?;
+            Some(format!("{width}x{height}"))
+        };
+        let render = params
+            .get("render")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                post_views
+                    .and_then(|v| v.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                post_still
+                    .and_then(|s| s.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(render) = render {
+            cli.push("--render".into());
+            cli.push(render);
+        }
+        let views = params
+            .get("views")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                post_views
+                    .and_then(|v| v.get("preset"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(views) = views {
+            cli.push("--views".into());
+            cli.push(views);
+        }
+        let size = params
+            .get("size")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| dims(post_views))
+            .or_else(|| dims(post_still));
+        if let Some(size) = size {
+            cli.push("--size".into());
+            cli.push(size);
+        }
+        let spp = params
+            .get("spp")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                post_views
+                    .and_then(|v| v.get("samples"))
+                    .and_then(Value::as_u64)
+            })
+            .or_else(|| {
+                post_still
+                    .and_then(|s| s.get("samples"))
+                    .and_then(Value::as_u64)
+            });
+        if let Some(spp) = spp {
+            cli.push("--spp".into());
+            cli.push(spp.to_string());
+        }
+        let device = params
+            .get("device")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                post.and_then(|p| p.get("device"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(device) = device {
+            cli.push("--device".into());
+            cli.push(device);
+        }
+        if params.get("denoise").and_then(Value::as_bool) == Some(false) {
+            cli.push("--no-denoise".into());
+        }
+        if params.get("include_qa").and_then(Value::as_bool) == Some(false) {
+            cli.push("--no-qa".into());
+        }
+        if let Some(seq) = post_seq {
+            if let Some(out_dir) = seq
+                .get("out_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                cli.push("--out-dir".into());
+                cli.push(out_dir.to_owned());
+            }
+            if let Some(frames) = seq.get("frames").and_then(Value::as_u64) {
+                cli.push("--frames".into());
+                cli.push(frames.to_string());
+            }
+            if let (Some(width), Some(height)) = (
+                seq.get("width").and_then(Value::as_u64),
+                seq.get("height").and_then(Value::as_u64),
+            ) {
+                cli.push("--frame-size".into());
+                cli.push(format!("{width}x{height}"));
+            }
+            if let Some(samples) = seq.get("samples").and_then(Value::as_u64) {
+                cli.push("--frame-spp".into());
+                cli.push(samples.to_string());
+            }
+        }
+        let exec_cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                params
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(PathBuf::from);
+        let base = blood_preview_base(&params);
+        let exec = &self.exec;
+        let out = match exec(&cli, code, exec_cwd.as_deref()) {
+            Ok(out) => out,
+            Err(error) => return error_response(ClientError::new("EXEC_ERROR", error)),
+        };
+        if out.exit != 0 {
+            return error_response(blood_cli_error(&out));
+        }
+        let stdout = out.stdout.trim();
+        let mut value = match serde_json::from_str::<Value>(stdout) {
+            Ok(value) => normalize_blood_result(value),
+            Err(error) => {
+                let message = if stdout.is_empty() {
+                    format!("ba run --blood produced no JSON output: {error}")
+                } else {
+                    format!(
+                        "ba run --blood produced invalid JSON output ({error}): {}",
+                        &stdout[..stdout.len().min(512)]
+                    )
+                };
+                return error_response(ClientError::new("EXEC_ERROR", message));
+            }
+        };
+        populate_blood_previews(&mut value, &base);
+        if stateless {
+            crate::result::modern_result(spec, &value, &session)
+        } else {
+            format_tool_result(spec, &value, !self.stateless())
         }
     }
 
@@ -1244,6 +1543,201 @@ impl McpServer {
         )
         .with_details(json!({"command": command, "suggestions": suggestions}))
     }
+}
+
+fn blood_params(arguments: &Value) -> Value {
+    let mut params = match arguments {
+        Value::Object(_) => arguments.clone(),
+        _ => json!({}),
+    };
+    if let Some(obj) = params.as_object_mut() {
+        obj.remove("session");
+    }
+    params
+}
+
+fn blood_preview_base(arguments: &Value) -> PathBuf {
+    let server_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = arguments
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { server_cwd.join(p) })
+        .unwrap_or_else(|| server_cwd.clone());
+    arguments
+        .get("root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+        .unwrap_or(cwd)
+}
+
+fn resolve_preview_path(raw: &str, base: &Path) -> String {
+    if raw.starts_with("//") {
+        return raw.to_owned();
+    }
+    let expanded = ba_protocol::platform::expand_home(raw);
+    if expanded.is_absolute() {
+        expanded.display().to_string()
+    } else {
+        base.join(expanded).display().to_string()
+    }
+}
+
+fn populate_blood_previews(value: &mut Value, base: &Path) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(existing) = obj.get("previews").and_then(Value::as_array) {
+        for path in existing.iter().filter_map(Value::as_str) {
+            let resolved = resolve_preview_path(path, base);
+            if !paths.contains(&resolved) {
+                paths.push(resolved);
+            }
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(artifacts) = obj.get("artifacts") {
+        for pointer in ["/render/path", "/contact_sheet/path"] {
+            if let Some(path) = artifacts.pointer(pointer).and_then(Value::as_str) {
+                candidates.push(path.to_owned());
+            }
+        }
+        if let Some(files) = artifacts.pointer("/sequence/files").and_then(Value::as_array) {
+            candidates.extend(files.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+    }
+
+    for raw in candidates {
+        let resolved = resolve_preview_path(&raw, base);
+        if !paths.contains(&resolved) {
+            paths.push(resolved);
+        }
+    }
+    if !paths.is_empty() {
+        obj.insert(
+            "previews".into(),
+            Value::Array(paths.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn normalize_blood_result(raw: Value) -> Value {
+    let mut out = match raw {
+        Value::Object(_) => raw,
+        other => json!({"ok": true, "result": other}),
+    };
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    let top = Value::Object(obj.clone());
+    let blood = top.get("blood").cloned().unwrap_or(Value::Null);
+    let elapsed = top.get("elapsed_ms").cloned().unwrap_or(Value::Null);
+    let num = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64);
+    let dlopen = top
+        .get("dlopen_exec_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| num(&blood, "dlopen_exec_ms"))
+        .or_else(|| num(&elapsed, "script"));
+    let sync = top
+        .get("sync_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| num(&blood, "sync_ms"))
+        .or_else(|| num(&elapsed, "sync"));
+    let flush = top
+        .get("flush_ms")
+        .and_then(Value::as_f64)
+        .or(sync);
+    let render = top
+        .get("render_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| num(&elapsed, "render"));
+    let worker_render = top.get("worker_render_ms").and_then(Value::as_f64);
+    let compile = top
+        .get("compile_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| num(&blood, "compile_ms"))
+        .or_else(|| num(&elapsed, "compile"));
+    let cache_hit = top
+        .get("cache_hit")
+        .and_then(Value::as_bool)
+        .or_else(|| blood.get("cache_hit").and_then(Value::as_bool));
+    let worker_pid = top
+        .get("worker_pid")
+        .cloned()
+        .or_else(|| blood.get("worker_pid").cloned());
+    let backend = top
+        .get("backend")
+        .and_then(Value::as_str)
+        .or_else(|| blood.get("backend").and_then(Value::as_str))
+        .map(str::to_owned);
+    let ok = top.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    obj.insert("ok".into(), json!(ok));
+    if let Some(backend) = backend {
+        obj.insert("backend".into(), json!(backend));
+    }
+    if let Some(value) = dlopen {
+        obj.insert("dlopen_exec_ms".into(), json!(value));
+    }
+    if let Some(value) = sync {
+        obj.insert("sync_ms".into(), json!(value));
+    }
+    if let Some(value) = flush {
+        obj.insert("flush_ms".into(), json!(value));
+    }
+    if let Some(value) = render {
+        obj.insert("render_ms".into(), json!(value));
+    }
+    if let Some(value) = worker_render {
+        obj.insert("worker_render_ms".into(), json!(value));
+    }
+    if let Some(value) = worker_pid {
+        obj.insert("worker_pid".into(), value);
+    }
+    if let Some(value) = compile {
+        obj.insert("compile_ms".into(), json!(value));
+    }
+    if let Some(value) = cache_hit {
+        obj.insert("cache_hit".into(), json!(value));
+    }
+    if !obj.get("artifacts").is_some_and(Value::is_object) {
+        obj.insert("artifacts".into(), json!({}));
+    }
+    out
+}
+
+fn blood_cli_error(out: &crate::compact::CliOutput) -> ClientError {
+    let raw = if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else {
+        out.stdout.trim()
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(raw)
+        && let Some(error) = value.get("error")
+    {
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("EXEC_ERROR");
+        let message = error.get("message").and_then(Value::as_str).unwrap_or(raw);
+        let mut client = ClientError::new(code, message);
+        if let Some(hint) = error.get("fix_hint").and_then(Value::as_str) {
+            client = client.with_hint(hint);
+        }
+        if let Some(details) = error.get("details") {
+            client = client.with_details(details.clone());
+        }
+        return client;
+    }
+    let message = if raw.is_empty() {
+        format!("ba run --blood exited with status {}", out.exit)
+    } else {
+        raw.to_owned()
+    };
+    ClientError::new("EXEC_ERROR", message)
 }
 
 fn ext_error_to_client(err: &ba_ext::ExtError) -> ClientError {

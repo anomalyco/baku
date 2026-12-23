@@ -180,6 +180,14 @@ pub unsafe extern "C" fn ba_scene_set_color_config(
     scene: u64,
     cfg: *const BaColorConfig,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let c = unsafe { pointer(cfg.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::spatial_render::color_config(ctx, &c)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         let view = unsafe { text(c.view_transform)? };
@@ -213,6 +221,14 @@ pub unsafe extern "C" fn ba_scene_set_color_config(
 /// cfg points to an initialized BaGlareConfig.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_set_glare(scene: u64, cfg: *const BaGlareConfig) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let c = unsafe { pointer(cfg.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::spatial_render::glare(ctx, &c)
+            })
+        });
+    }
     film::edit(scene, |d| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         if c.enabled > 1
@@ -296,55 +312,125 @@ fn job(
     if transparent_film {
         command.arg("--transparent-film");
     }
-    let (desc, data) = with(&SCENES, scene, |d| {
-        let shutter = if let Some((id, margin, filter)) = bake {
-            if film::mesh(d, id)?.geometry.uvs.is_empty() {
-                return Err(invalid("bake target has no UVs"));
-            }
-            let hex: String = scene::id(3, id as usize)
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect();
-            command.args([
-                "--bake-object",
-                &hex,
-                "--bake-type",
-                &pass,
-                "--bake-margin",
-                &margin.to_string(),
-            ]);
-            if !filter.is_empty() {
-                command.args(["--bake-pass-filter", &filter]);
-            }
-            Some([0.; 2])
-        } else {
-            if diagnostic.is_none() {
-                command.args(["--aovs", &pass]);
-                if pass.split(',').any(|p| p == "holdout")
-                    && let Some(id) = d
-                        .film
-                        .objects
-                        .holdouts()
-                        .find(|i| !d.film.hidden.contains(i))
-                {
-                    let hex: String = scene::id(3, id as usize)
-                        .iter()
-                        .map(|v| format!("{v:02x}"))
-                        .collect();
-                    command.args(["--holdout-object", &hex]);
+    let (desc, data) = if engine::is_engine_scene(scene) {
+        engine::with_engine(scene, |ctx| {
+            let snapshot = engine::spatial_render::snapshot_at_frame(ctx, frame)?;
+            let mut graph = ba_core::scene::rebuild(&snapshot).map_err(engine)?;
+            let shutter = if let Some((id, margin, filter)) = &bake {
+                let (obj, mesh) = ctx.resolve_mesh_object(*id)?;
+                let geo = ctx.engine.mesh_geometry(mesh).map_err(engine::shim_err)?;
+                if geo.uvs.is_empty() {
+                    return Err(invalid("bake target has no UVs"));
                 }
+                let name = ctx.object_name_str(obj);
+                let entity = ctx
+                    .engine
+                    .object_entity_id(&name)
+                    .unwrap_or_else(|| scene::id(3, *id as usize));
+                let hex: String = entity.iter().map(|v| format!("{v:02x}")).collect();
+                command.args([
+                    "--bake-object",
+                    &hex,
+                    "--bake-type",
+                    &pass,
+                    "--bake-margin",
+                    &margin.to_string(),
+                ]);
+                if !filter.is_empty() {
+                    command.args(["--bake-pass-filter", filter]);
+                }
+                [0.; 2]
+            } else {
+                if diagnostic.is_none() {
+                    command.args(["--aovs", &pass]);
+                    if pass.split(',').any(|p| p == "holdout") {
+                        let mut holdout = None;
+                        for obj in ctx.engine.items(ba_core::dom::Kind::Object) {
+                            if ctx
+                                .engine
+                                .get_json(obj, "is_holdout")
+                                .ok()
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
+                            {
+                                holdout = Some(obj);
+                                break;
+                            }
+                        }
+                        if let Some(obj) = holdout {
+                            let name = ctx.object_name_str(obj);
+                            if let Some(entity) = ctx.engine.object_entity_id(&name) {
+                                let hex: String =
+                                    entity.iter().map(|v| format!("{v:02x}")).collect();
+                                command.args(["--holdout-object", &hex]);
+                            }
+                        }
+                    }
+                }
+                cfg.interval()?.unwrap_or([0.; 2])
+            };
+            graph.frame = i32::try_from(frame).map_err(|_| invalid("frame outside scene range"))?;
+            graph.render.width = cfg.width;
+            graph.render.height = cfg.height;
+            graph.render.samples = cfg.samples;
+            graph.render.shutter = shutter;
+            if let Some(pass) = diagnostic {
+                override_materials(&mut graph, pass).map_err(engine)?;
             }
-            cfg.interval()?
-        };
-        d.export_with(
-            frame,
-            cfg.width,
-            cfg.height,
-            cfg.samples,
-            shutter,
-            diagnostic,
-        )
-    })?;
+            let built = graph.build().map_err(engine)?;
+            scene::encode_snapshot(&built).map_err(engine)
+        })?
+    } else {
+        with(&SCENES, scene, |d| {
+            let shutter = if let Some((id, margin, filter)) = bake {
+                if film::mesh(d, id)?.geometry.uvs.is_empty() {
+                    return Err(invalid("bake target has no UVs"));
+                }
+                let hex: String = scene::id(3, id as usize)
+                    .iter()
+                    .map(|v| format!("{v:02x}"))
+                    .collect();
+                command.args([
+                    "--bake-object",
+                    &hex,
+                    "--bake-type",
+                    &pass,
+                    "--bake-margin",
+                    &margin.to_string(),
+                ]);
+                if !filter.is_empty() {
+                    command.args(["--bake-pass-filter", &filter]);
+                }
+                Some([0.; 2])
+            } else {
+                if diagnostic.is_none() {
+                    command.args(["--aovs", &pass]);
+                    if pass.split(',').any(|p| p == "holdout")
+                        && let Some(id) = d
+                            .film
+                            .objects
+                            .holdouts()
+                            .find(|i| !d.film.hidden.contains(i))
+                    {
+                        let hex: String = scene::id(3, id as usize)
+                            .iter()
+                            .map(|v| format!("{v:02x}"))
+                            .collect();
+                        command.args(["--holdout-object", &hex]);
+                    }
+                }
+                Some(cfg.interval()?.unwrap_or([0.; 2]))
+            };
+            d.export_with(
+                frame,
+                cfg.width,
+                cfg.height,
+                cfg.samples,
+                shutter,
+                diagnostic,
+            )
+        })?
+    };
     let dir = worker::scratch()?;
     let file = dir.path().join("scene.bsg");
     let arena = dir.path().join("scene.bin");
@@ -549,6 +635,11 @@ pub unsafe extern "C" fn ba_scene_bake_selected(
     out_path: *const c_char,
 ) -> BaStatus {
     boundary(|| unsafe {
+        if engine::is_engine_scene(scene) {
+            return Err(engine(
+                "ba_scene_bake_selected requires a standalone document scene: GPU selected-to-active baking is not supported on engine-backed scenes yet",
+            ));
+        }
         let c = pointer(cfg.cast_mut())?.read();
         let path = PathBuf::from(path_text(out_path)?);
         let map = match c.map_kind {

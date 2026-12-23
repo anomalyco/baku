@@ -977,7 +977,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
     obstacles: *const BaObstacle,
     obstacle_count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    boundary(|| {
         let cfg = unsafe { pointer(domain_cfg.cast_mut())?.read() };
         let preset = LiquidPreset::parse(&unsafe { text(preset)? })
             .ok_or_else(|| invalid("liquid preset"))?;
@@ -998,7 +998,20 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 std::slice::from_raw_parts(pointer(obstacles.cast_mut())?.as_ptr(), obstacle_count)
             }
         };
-
+        let mut refs = Vec::new();
+        for em in emitters {
+            if em.scene == scene
+                && matches!(em.kind, BA_EMITTER_MESH_VOLUME | BA_EMITTER_MESH_SURFACE)
+            {
+                refs.push(em.id);
+            }
+        }
+        for collider in obstacles {
+            if collider.scene == scene && collider.scene != 0 {
+                refs.push(collider.id);
+            }
+        }
+        dynamics::edit_document(scene, &refs, |d, map| {
         let mut domain = DomainConfig {
             resolution: cfg.grid,
             domain_min: cfg.min,
@@ -1119,7 +1132,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 if em.scene != scene {
                     return Err(bad_handle());
                 }
-                let (g, _) = model::world(d, em.id)?;
+                let (g, _) = model::world(d, map.get(&em.id).copied().unwrap_or(em.id))?;
                 let boxes = mesh_volume_boxes(&g.positions, &g.indices)?;
                 for (si, (bmin, bmax)) in boxes.into_iter().enumerate() {
                     let emitter = LiquidEmitter {
@@ -1201,7 +1214,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                     if em.scene != scene {
                         return Err(bad_handle());
                     }
-                    let (g, _) = model::world(d, em.id)?;
+                    let (g, _) = model::world(d, map.get(&em.id).copied().unwrap_or(em.id))?;
                     (
                         LiquidEmitterShape::MeshSurface {
                             vertices: g.positions,
@@ -1263,7 +1276,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 if c.scene != scene {
                     return Err(bad_handle());
                 }
-                let (g, _) = model::world(d, c.id)?;
+                let (g, _) = model::world(d, map.get(&c.id).copied().unwrap_or(c.id))?;
                 ColliderShape::TriangleMesh(TriangleMeshData {
                     vertices: g.positions,
                     triangles: g.indices,
@@ -1318,6 +1331,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 local_cache: BTreeMap::new(),
             },
         )
+        })
     })
 }
 
@@ -1352,7 +1366,7 @@ pub unsafe extern "C" fn ba_scene_weather(
     puddle: *const c_char,
     surface: *const c_char,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    dynamics::edit_scene(scene, &[], |d, _| {
         let r = unsafe { pointer(rain.cast_mut())?.read() };
         let preset =
             LiquidPreset::parse(&unsafe { text(preset)? }).ok_or_else(|| invalid("rain look"))?;
@@ -1489,7 +1503,7 @@ pub unsafe extern "C" fn ba_scene_sequence(
     material: u32,
     directory: *const c_char,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    dynamics::edit_scene(scene, &[], |d, _| {
         let path = fs::canonicalize(unsafe { path_text(directory)? }).map_err(io)?;
         let seq = Sequence::open(&path).map_err(engine)?;
         if !seq.layers.contains_key(&Layer::Liquid) && !seq.layers.contains_key(&Layer::Spray) {

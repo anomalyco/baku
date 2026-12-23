@@ -3,11 +3,11 @@
 //! Security & transactional invariants:
 //! 1. Only shared libraries inside the canonical `<runtime>/blood-cache/<64-hex>.<dll>` directory
 //!    are accepted.
-//! 2. `ctx.engine.checkpoint()` and `live_scene.checkpoint()` are captured before execution.
-//! 3. `ba_blood_entry(&BA_HOST_API, live_scene_handle)` runs inside `catch_unwind` with a RAII
+//! 2. `ctx.engine.checkpoint()` and `overlay.checkpoint()` are captured before execution.
+//! 3. `ba_blood_entry(&BA_HOST_API, engine_scene_handle)` runs inside `catch_unwind` with a RAII
 //!    `dlclose` guard and Blood's `blood_thread_enter` / `blood_thread_leave` TLS lifecycle hooks.
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
-//!    atomically restores both `live_scene` and `ctx.engine` and surfaces `ba_last_error()`.
+//!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
 
 use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::{
@@ -15,7 +15,7 @@ use ba_core::{
     cycles_live::{LiveConfig, LiveRenderer},
     dom::NativeEngine,
 };
-use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus, LiveScene};
+use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use serde_json::{Map, Value, json};
@@ -31,8 +31,7 @@ use std::{
 pub const BLOOD_CACHE_SUBDIR: &str = "blood-cache";
 
 pub struct BloodSceneState {
-    pub scene: LiveScene,
-    pub synced_engine_digest: [u8; 32],
+    pub overlay: ba_ffi::EngineOverlay,
 }
 
 pub struct BloodRenderer {
@@ -66,10 +65,25 @@ impl BloodRenderer {
         device: &str,
         denoise: bool,
     ) -> anyhow::Result<ba_core::cycles_live::LiveFrame> {
+        self.render_live_frame_opts(snapshot, width, height, samples, device, denoise, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_live_frame_opts(
+        &mut self,
+        snapshot: Arc<ba_scene_graph::Snapshot>,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        denoise: bool,
+        need_linear: bool,
+    ) -> anyhow::Result<ba_core::cycles_live::LiveFrame> {
         let target = samples.max(1);
         let cfg = LiveConfig::new(PathBuf::new(), width, height, vec![target])
             .with_device(device)
-            .with_denoise(denoise);
+            .with_denoise(denoise)
+            .with_linear(need_linear);
         let compatible = self
             .live
             .as_ref()
@@ -77,12 +91,13 @@ impl BloodRenderer {
         if !compatible {
             self.live = Some(LiveRenderer::start_idle(&self.store, cfg)?);
         }
-        let request_id = self.live.as_ref().unwrap().submit_render(
+        let request_id = self.live.as_ref().unwrap().submit_render_with_linear(
             snapshot,
             width,
             height,
             vec![target],
             denoise,
+            need_linear,
         )?;
         let started = Instant::now();
         let timeout = Duration::from_secs(600);
@@ -130,7 +145,8 @@ impl BloodRenderer {
         device: &str,
         denoise: bool,
     ) -> anyhow::Result<image::RgbaImage> {
-        let frame = self.render_live_frame(snapshot, width, height, samples, device, denoise)?;
+        let frame =
+            self.render_live_frame_opts(snapshot, width, height, samples, device, denoise, false)?;
         image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
             .ok_or_else(|| anyhow::anyhow!("malformed RGBA8 buffer from live Cycles worker"))
     }
@@ -201,14 +217,36 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
     let plugin = obj
         .get("plugin")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            CommandError::new(
+        .filter(|s| !s.trim().is_empty());
+    let has_code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let has_path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if plugin.is_none() {
+        if has_code || has_path {
+            return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                "script.run_blood requires non-empty string 'plugin'",
+                "script.run_blood does not compile Blood source on the daemon: CLI/MCP compiles 'code' or 'path' into a trusted <runtime>/blood-cache/<blake3>.<dll> plugin and passes 'plugin'.",
             )
-        })?;
-    let _ = plugin;
+            .with_hint(
+                "Run `ba run --blood` or call the MCP script.run_blood tool with code/path; raw daemon RPC must pass a pre-compiled plugin inside blood-cache.",
+            ));
+        }
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "script.run_blood requires non-empty string 'plugin'",
+        ));
+    }
+    if has_code || has_path {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "script.run_blood accepts either 'plugin' or 'code'/'path', not both",
+        ));
+    }
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
@@ -219,6 +257,7 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
                 | "post_render"
                 | "background"
                 | "job_name"
+                | "include_qa"
         ) {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
@@ -346,7 +385,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
 
     let call = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `BA_HOST_API` is static and `@repr(C)`-matched to `BaHostApi`; `scene_handle`
-        // is a valid `LiveScene` handle protected against `ba_scene_free`.
+        // is a valid borrowed engine scene handle while the host context is active.
         let status = unsafe { entry(&BA_HOST_API, scene_handle) };
         let trapped = cdylib_trap.map_or(0, |f| unsafe { f() });
         let trap_code = if trapped != 0 {
@@ -410,8 +449,47 @@ fn strip_factory_cube(engine: &mut NativeEngine) {
     }
 }
 
-fn engine_digest(engine: &NativeEngine) -> [u8; 32] {
-    *blake3::hash(engine.exact_save()).as_bytes()
+fn collect_previews(artifacts: &Map<String, Value>) -> Vec<String> {
+    let mut previews: Vec<String> = Vec::new();
+    let mut push = |path: &str| {
+        if !path.is_empty() && !previews.iter().any(|p| p == path) {
+            previews.push(path.to_owned());
+        }
+    };
+    if let Some(path) = artifacts
+        .get("render")
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+    {
+        push(path);
+    }
+    if let Some(path) = artifacts
+        .get("contact_sheet")
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+    {
+        push(path);
+    }
+    if let Some(files) = artifacts
+        .get("sequence")
+        .and_then(|v| v.get("files"))
+        .and_then(Value::as_array)
+    {
+        for path in files.iter().filter_map(Value::as_str) {
+            push(path);
+        }
+    }
+    previews
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
 }
 
 pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -450,6 +528,11 @@ pub fn handle_with_runtime(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let include_qa = params
+        .get("include_qa")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let was_dirty = ctx.state.dirty;
     let user_populated =
         ctx.state.dirty || !ctx.engine.file_path().is_empty() || ctx.state.command_count > 0;
@@ -458,104 +541,57 @@ pub fn handle_with_runtime(
     // restores the session bit-for-bit on failure even on the very first run!
     let engine_cp = ctx.engine.checkpoint();
 
-    let had_blood_scene = ctx.state.blood_scene.is_some();
-    if let Some(state) = ctx.state.blood_scene.as_mut() {
-        let cur_digest = engine_digest(ctx.engine);
-        if state.synced_engine_digest != cur_digest {
-            state
-                .scene
-                .sync_from_engine(ctx.engine)
-                .map_err(|m| CommandError::new(ErrorCode::InternalError, m))?;
-            state.synced_engine_digest = cur_digest;
-        }
-    } else {
-        if !user_populated {
-            strip_factory_cube(ctx.engine);
-        }
-        let scene = LiveScene::new().map_err(|m| CommandError::new(ErrorCode::InternalError, m))?;
-        if user_populated {
-            scene
-                .sync_from_engine(ctx.engine)
-                .map_err(|m| CommandError::new(ErrorCode::InternalError, m))?;
-        }
-        let digest = engine_digest(ctx.engine);
+    let had_state = ctx.state.blood_scene.is_some();
+    if ctx.state.blood_scene.is_none() {
         ctx.state.blood_scene = Some(BloodSceneState {
-            scene,
-            synced_engine_digest: digest,
+            overlay: ba_ffi::EngineOverlay::default(),
         });
     }
-
-    let live_cp = ctx
+    let overlay_cp = ctx
         .state
         .blood_scene
         .as_ref()
-        .unwrap()
-        .scene
-        .checkpoint()
-        .map_err(|m| CommandError::new(ErrorCode::InternalError, m))?;
+        .expect("blood scene state initialized above")
+        .overlay
+        .checkpoint();
 
-    let rollback = |ctx: &mut CommandContext<'_>, live_cp: Option<ba_ffi::LiveCheckpoint>| {
-        if !had_blood_scene {
-            ctx.state.blood_scene = None;
-        } else if let (Some(bs), Some(cp)) = (ctx.state.blood_scene.as_ref(), live_cp) {
-            let _ = bs.scene.restore(cp);
-        }
-        let _ = ctx.engine.restore(&engine_cp);
-        ctx.state.dirty = was_dirty;
-        crate::set_dirty_override(Some(was_dirty));
-    };
-
-    let _ = ctx.state.blood_scene.as_ref().unwrap().scene.clear_edited();
-    let scene_handle = ctx.state.blood_scene.as_ref().unwrap().scene.handle();
-
-    // Optional `--in` asset imports execute inside the checkpointed transaction.
-    if let Some(inputs) = params.get("inputs").and_then(Value::as_array) {
-        for item in inputs {
-            let Some(inp) = item.as_str() else {
-                continue;
-            };
-            let lower = inp.to_ascii_lowercase();
-            let kind = if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                1u32
-            } else {
-                0u32
-            };
-            let Ok(c_inp) = CString::new(inp) else {
-                rollback(ctx, Some(live_cp));
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    "input path contains NUL",
-                ));
-            };
-            let mut asset_id = 0u32;
-            let st = ba_ffi::with_host_context(
-                cwd.clone(),
-                None::<
-                    &mut fn(
-                        Arc<ba_scene_graph::Snapshot>,
-                        u32,
-                        u32,
-                        u32,
-                        &str,
-                    ) -> anyhow::Result<image::RgbaImage>,
-                >,
-                || unsafe { ba_ffi::ba_scene_import(scene_handle, c_inp.as_ptr(), kind, &mut asset_id) },
-            );
-            if st != BaStatus::Ok {
-                let msg = ba_ffi::last_error_string();
-                rollback(ctx, Some(live_cp));
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!("failed to import '{inp}': {msg}"),
-                )
-                .with_details(json!({ "rolled_back": true })));
-            }
-        }
+    if !had_state && !user_populated {
+        strip_factory_cube(ctx.engine);
     }
 
+    let start_doc_gen = ctx.engine.doc_generation();
+    let start_authored_rev = ctx.engine.authored_rev();
+    let start_frame = ctx.engine.frame();
+
+    let rollback = |ctx: &mut CommandContext<'_>| -> Option<String> {
+        if !had_state {
+            ctx.state.blood_scene = None;
+        } else if let Some(bs) = ctx.state.blood_scene.as_mut() {
+            bs.overlay.restore(&overlay_cp);
+        }
+        let restore_err = ctx.engine.restore(&engine_cp).err().map(|e| e.to_string());
+        ctx.state.dirty = was_dirty;
+        crate::set_dirty_override(Some(was_dirty));
+        restore_err
+    };
+    let rollback_details = |restore_err: Option<String>| -> Value {
+        let mut details = json!({ "rolled_back": restore_err.is_none() });
+        if let Some(err) = restore_err {
+            details["restore_error"] = json!(err);
+        }
+        details
+    };
+
     let t_exec = Instant::now();
-    let renderer = &mut ctx.state.blood_renderer;
-    let outcome = {
+    let deferred = catch_unwind(AssertUnwindSafe(|| {
+        let engine = &mut *ctx.engine;
+        let state = &mut *ctx.state;
+        let overlay = &mut state
+            .blood_scene
+            .as_mut()
+            .expect("blood scene state initialized above")
+            .overlay;
+        let renderer = &mut state.blood_renderer;
         let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
                         w: u32,
                         h: u32,
@@ -572,23 +608,88 @@ pub fn handle_with_runtime(
                 elapsed_ms: frame.elapsed_ms,
             })
         };
-        ba_ffi::with_host_context_full(cwd.clone(), Some(&mut hook), || {
-            dlopen_and_invoke(&plugin_path, scene_handle)
+        engine.defer_edit_no_flush(|eng| {
+            Ok(ba_ffi::with_host_context_full(
+                cwd.clone(),
+                Some(&mut hook),
+                || {
+                    ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
+                        // Optional `--in` asset imports execute inside the checkpointed transaction.
+                        if let Some(inputs) = params.get("inputs").and_then(Value::as_array) {
+                            for item in inputs {
+                                let Some(inp) = item.as_str() else {
+                                    continue;
+                                };
+                                let lower = inp.to_ascii_lowercase();
+                                let kind = if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                                    1u32
+                                } else {
+                                    0u32
+                                };
+                                let Ok(c_inp) = CString::new(inp) else {
+                                    return Err(CommandError::new(
+                                        ErrorCode::ValidationError,
+                                        "input path contains NUL",
+                                    ));
+                                };
+                                let mut asset_id = 0u32;
+                                let st = unsafe {
+                                    ba_ffi::ba_scene_import(
+                                        scene_handle,
+                                        c_inp.as_ptr(),
+                                        kind,
+                                        &mut asset_id,
+                                    )
+                                };
+                                if st != BaStatus::Ok {
+                                    let msg = ba_ffi::last_error_string();
+                                    return Err(CommandError::new(
+                                        ErrorCode::ValidationError,
+                                        format!("failed to import '{inp}': {msg}"),
+                                    ));
+                                }
+                            }
+                        }
+                        dlopen_and_invoke(&plugin_path, scene_handle)
+                    })
+                },
+            ))
         })
+    }));
+    let (attempt, ffi_edited) = match deferred {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            let restore_err = rollback(ctx);
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!("failed to stage Blood edits on NativeEngine: {err}"),
+            )
+            .with_details(rollback_details(restore_err)));
+        }
+        Err(payload) => {
+            let restore_err = rollback(ctx);
+            ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
+            let message = panic_payload_message(payload.as_ref());
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!("Blood script host panicked: {message}"),
+            )
+            .with_details(rollback_details(restore_err)));
+        }
     };
     let dlopen_exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
-    let outcome = match outcome {
+    let outcome = match attempt {
         Ok(o) => o,
         Err(mut err) => {
-            rollback(ctx, Some(live_cp));
-            err.details = Some(json!({ "rolled_back": true }));
+            let restore_err = rollback(ctx);
+            err.details = Some(rollback_details(restore_err));
             return Err(err);
         }
     };
 
     if outcome.panicked || outcome.trapped != 0 || outcome.status != BaStatus::Ok as i32 {
-        rollback(ctx, Some(live_cp));
+        let restore_err = rollback(ctx);
         ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
         let msg = if outcome.trapped != 0 {
             let detail = if outcome.trap_msg.is_empty() {
@@ -608,55 +709,42 @@ pub fn handle_with_runtime(
                 )
             }
         };
-        return Err(CommandError::new(ErrorCode::ScriptError, msg).with_details(json!({
-            "rolled_back": true,
-            "status": outcome.status,
-            "status_name": status_name(outcome.status),
-            "trapped": outcome.trapped != 0,
-            "trap_code": outcome.trap_code,
-            "ba_last_error": outcome.ffi_error,
-        })));
+        let mut details = rollback_details(restore_err);
+        details["status"] = json!(outcome.status);
+        details["status_name"] = json!(status_name(outcome.status));
+        details["trapped"] = json!(outcome.trapped != 0);
+        details["trap_code"] = json!(outcome.trap_code);
+        details["ba_last_error"] = json!(outcome.ffi_error);
+        return Err(CommandError::new(ErrorCode::ScriptError, msg).with_details(details));
     }
 
-    // Script succeeded: commit in-memory sync into `ctx.engine` when the scene was edited!
-    let scene_edited = ctx
-        .state
-        .blood_scene
-        .as_ref()
-        .unwrap()
-        .scene
-        .take_edited()
-        .unwrap_or(true);
+    // Script succeeded: flush the single incremental evaluation pass preserving EvalCache.
+    let edited = ffi_edited
+        || ctx.engine.doc_generation() != start_doc_gen
+        || ctx.engine.authored_rev() != start_authored_rev
+        || ctx.engine.frame() != start_frame;
     let t_sync = Instant::now();
-    if scene_edited || !had_blood_scene {
-        if let Err(sync_err) = ctx
-            .state
-            .blood_scene
-            .as_ref()
-            .unwrap()
-            .scene
-            .sync_to_engine(ctx.engine)
-        {
-            rollback(ctx, Some(live_cp));
-            return Err(CommandError::new(
-                ErrorCode::InternalError,
-                format!("failed to synchronize live Blood scene to NativeEngine: {sync_err}"),
-            )
-            .with_details(json!({ "rolled_back": true })));
-        }
-        let new_digest = engine_digest(ctx.engine);
-        ctx.state.blood_scene.as_mut().unwrap().synced_engine_digest = new_digest;
-        if scene_edited {
-            ctx.state.dirty = true;
-            ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
-            ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
-        }
+    if (edited || ctx.engine.is_dirty())
+        && let Err(flush_err) = ctx.engine.flush_deferred()
+    {
+        let restore_err = rollback(ctx);
+        return Err(CommandError::new(
+            ErrorCode::InternalError,
+            format!("failed to flush deferred Blood edits into NativeEngine: {flush_err}"),
+        )
+        .with_details(rollback_details(restore_err)));
+    }
+    if edited {
+        ctx.state.dirty = true;
+        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+        ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
     }
     let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
     crate::set_dirty_override(Some(ctx.state.dirty));
 
     // Optional post-render steps (`--views`, `--render`, `--frames`) on the warm LiveRenderer!
     let mut artifacts = Map::new();
+    let mut worker_render_ms = 0.0f64;
     let t_render = Instant::now();
     if let Some(post) = params.get("post_render").and_then(Value::as_object) {
         let req_device = post
@@ -665,208 +753,231 @@ pub fn handle_with_runtime(
             .unwrap_or("CPU");
         let resolved_device = ba_ffi::normalize_render_device(req_device)
             .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?;
-        let live_scene = &ctx.state.blood_scene.as_ref().unwrap().scene;
-        let renderer = &mut ctx.state.blood_renderer;
-        let default_frame = live_scene.current_frame().unwrap_or(0);
-
-        if let Some(views) = post.get("views").and_then(Value::as_object) {
-            let preset = views
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("four_angles");
-            let out_path = PathBuf::from(
-                views
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("contact_sheet.png"),
-            );
-            let width = views.get("width").and_then(Value::as_u64).unwrap_or(480) as u32;
-            let height = views.get("height").and_then(Value::as_u64).unwrap_or(480) as u32;
-            let samples = views.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-            let columns = views.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let frame = views
-                .get("frame")
-                .and_then(Value::as_u64)
-                .map_or(default_frame, |f| f as u32);
-            let rulers = views
-                .get("rulers")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let steps = views.get("steps").and_then(Value::as_u64).unwrap_or(12) as u32;
-            let targets: Vec<String> = views
-                .get("targets")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
-                            w: u32,
-                            h: u32,
-                            spp: u32,
-                            dev: &str|
-             -> anyhow::Result<image::RgbaImage> {
-                renderer.render_snapshot(snap, w, h, spp, dev, denoise)
-            };
-            ba_ffi::with_host_context(cwd.clone(), Some(&mut hook), || {
-                live_scene.render_views(
-                    preset,
-                    width,
-                    height,
-                    samples,
-                    columns,
-                    &resolved_device,
-                    frame,
-                    rulers,
-                    steps,
-                    &targets,
-                    &out_path,
-                )
+        let default_frame = ctx.engine.frame().max(0) as u32;
+        let engine = &mut *ctx.engine;
+        let state = &mut *ctx.state;
+        let overlay = &mut state
+            .blood_scene
+            .as_mut()
+            .expect("blood scene state initialized above")
+            .overlay;
+        let renderer = &mut state.blood_renderer;
+        let mut worker_ms_acc = 0.0f64;
+        let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
+                        w: u32,
+                        h: u32,
+                        spp: u32,
+                        dev: &str,
+                        _frame_denoise: bool|
+         -> anyhow::Result<ba_ffi::RenderedFrame> {
+            let frame = renderer.render_live_frame_opts(snap, w, h, spp, dev, denoise, false)?;
+            worker_ms_acc += frame.elapsed_ms;
+            Ok(ba_ffi::RenderedFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.rgba8,
+                linear: frame.linear,
+                elapsed_ms: frame.elapsed_ms,
             })
-            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+        };
+        ba_ffi::with_host_context_full(
+            cwd.clone(),
+            Some(&mut hook),
+            || -> Result<(), CommandError> {
+                if let Some(views) = post.get("views").and_then(Value::as_object) {
+                    let preset = views
+                        .get("preset")
+                        .and_then(Value::as_str)
+                        .unwrap_or("four_angles");
+                    let out_path = PathBuf::from(
+                        views
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("contact_sheet.png"),
+                    );
+                    let width = views.get("width").and_then(Value::as_u64).unwrap_or(480) as u32;
+                    let height = views.get("height").and_then(Value::as_u64).unwrap_or(480) as u32;
+                    let samples = views.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                    let columns = views.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let frame = views
+                        .get("frame")
+                        .and_then(Value::as_u64)
+                        .map_or(default_frame, |f| f as u32);
+                    let rulers = views
+                        .get("rulers")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let steps = views.get("steps").and_then(Value::as_u64).unwrap_or(12) as u32;
+                    let targets: Vec<String> = views
+                        .get("targets")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
 
-            let stats = ba_imaging::compute_image_stats(&out_path).ok();
-            let (cw, ch) = stats
-                .as_ref()
-                .map_or((width * 2, height * 2), |s| (s.width, s.height));
-            let tiles = match preset {
-                "four_angles" => 4,
-                "six_angles" => 6,
-                "turntable" => steps,
-                _ => 4,
-            };
-            artifacts.insert(
-                "contact_sheet".into(),
-                json!({
-                    "path": out_path,
-                    "width": cw,
-                    "height": ch,
-                    "views": preset,
-                    "rulers": rulers,
-                    "frame": frame,
-                    "tiles": tiles,
-                    "spp": samples,
-                    "device": resolved_device,
-                    "denoise": denoise,
-                    "is_blank": stats.as_ref().map(|s| s.is_blank),
-                    "mean_luma": stats.as_ref().map(|s| s.mean_luma),
-                    "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
-                }),
-            );
-        } else if let Some(still) = post.get("still").and_then(Value::as_object) {
-            let out_path = PathBuf::from(
-                still
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("render.png"),
-            );
-            let width = still.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
-            let height = still.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
-            let samples = still.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-            let frame = still
-                .get("frame")
-                .and_then(Value::as_u64)
-                .map_or(default_frame, |f| f as u32);
-            let t_still = Instant::now();
-            let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
-                            w: u32,
-                            h: u32,
-                            spp: u32,
-                            dev: &str|
-             -> anyhow::Result<image::RgbaImage> {
-                renderer.render_snapshot(snap, w, h, spp, dev, denoise)
-            };
-            ba_ffi::with_host_context(cwd.clone(), Some(&mut hook), || {
-                live_scene.render_still(width, height, samples, &resolved_device, frame, &out_path)
-            })
-            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-            let still_ms = (t_still.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-            let stats = ba_imaging::compute_image_stats(&out_path).ok();
-            artifacts.insert(
-                "render".into(),
-                json!({
-                    "path": out_path,
-                    "width": width,
-                    "height": height,
-                    "samples": samples,
-                    "frame": frame,
-                    "device": resolved_device,
-                    "denoise": denoise,
-                    "render_ms": still_ms,
-                    "is_blank": stats.as_ref().map(|s| s.is_blank),
-                    "mean_luma": stats.as_ref().map(|s| s.mean_luma),
-                    "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
-                }),
-            );
-        }
+                    ba_ffi::engine_render_views(
+                        engine,
+                        overlay,
+                        preset,
+                        width,
+                        height,
+                        samples,
+                        columns,
+                        &resolved_device,
+                        frame,
+                        rulers,
+                        steps,
+                        &targets,
+                        &out_path,
+                    )
+                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
 
-        if let Some(seq) = post.get("sequence").and_then(Value::as_object) {
-            let out_dir = PathBuf::from(
-                seq.get("out_dir")
-                    .and_then(Value::as_str)
-                    .unwrap_or("frames"),
-            );
-            fs::create_dir_all(&out_dir).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::InternalError,
-                    format!("creating '{}': {e}", out_dir.display()),
-                )
-            })?;
-            let count = seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
-            let width = seq.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
-            let height = seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
-            let samples = seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
-            let mut files = Vec::with_capacity(count as usize);
-            let mut hook = |snap: Arc<ba_scene_graph::Snapshot>,
-                            w: u32,
-                            h: u32,
-                            spp: u32,
-                            dev: &str|
-             -> anyhow::Result<image::RgbaImage> {
-                renderer.render_snapshot(snap, w, h, spp, dev, denoise)
-            };
-            ba_ffi::with_host_context(cwd.clone(), Some(&mut hook), || -> Result<(), String> {
-                for f in 0..count {
-                    let fp = out_dir.join(format!("frame_{:04}.png", f + 1));
-                    live_scene.render_still(width, height, samples, &resolved_device, f, &fp)?;
-                    files.push(fp);
+                    let stats = ba_imaging::compute_image_stats(&out_path).ok();
+                    let (cw, ch) = stats
+                        .as_ref()
+                        .map_or((width * 2, height * 2), |s| (s.width, s.height));
+                    let tiles = match preset {
+                        "four_angles" => 4,
+                        "six_angles" => 6,
+                        "turntable" => steps,
+                        _ => 4,
+                    };
+                    artifacts.insert(
+                        "contact_sheet".into(),
+                        json!({
+                            "path": out_path,
+                            "width": cw,
+                            "height": ch,
+                            "views": preset,
+                            "rulers": rulers,
+                            "frame": frame,
+                            "tiles": tiles,
+                            "spp": samples,
+                            "device": resolved_device,
+                            "denoise": denoise,
+                            "is_blank": stats.as_ref().map(|s| s.is_blank),
+                            "mean_luma": stats.as_ref().map(|s| s.mean_luma),
+                            "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
+                        }),
+                    );
+                } else if let Some(still) = post.get("still").and_then(Value::as_object) {
+                    let out_path = PathBuf::from(
+                        still
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("render.png"),
+                    );
+                    let width = still.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
+                    let height = still.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
+                    let samples = still.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                    let frame = still
+                        .get("frame")
+                        .and_then(Value::as_u64)
+                        .map_or(default_frame, |f| f as u32);
+                    let t_still = Instant::now();
+                    ba_ffi::engine_render_still(
+                        engine,
+                        overlay,
+                        width,
+                        height,
+                        samples,
+                        &resolved_device,
+                        frame,
+                        &out_path,
+                    )
+                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                    let still_ms =
+                        (t_still.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    let stats = ba_imaging::compute_image_stats(&out_path).ok();
+                    artifacts.insert(
+                        "render".into(),
+                        json!({
+                            "path": out_path,
+                            "width": width,
+                            "height": height,
+                            "samples": samples,
+                            "frame": frame,
+                            "device": resolved_device,
+                            "denoise": denoise,
+                            "render_ms": still_ms,
+                            "is_blank": stats.as_ref().map(|s| s.is_blank),
+                            "mean_luma": stats.as_ref().map(|s| s.mean_luma),
+                            "clipped_pct": stats.as_ref().map(|s| s.clipped_pct),
+                        }),
+                    );
+                }
+
+                if let Some(seq) = post.get("sequence").and_then(Value::as_object) {
+                    let out_dir = PathBuf::from(
+                        seq.get("out_dir")
+                            .and_then(Value::as_str)
+                            .unwrap_or("frames"),
+                    );
+                    fs::create_dir_all(&out_dir).map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::InternalError,
+                            format!("creating '{}': {e}", out_dir.display()),
+                        )
+                    })?;
+                    let count = seq.get("frames").and_then(Value::as_u64).unwrap_or(1) as u32;
+                    let width = seq.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
+                    let height = seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
+                    let samples = seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
+                    let mut files = Vec::with_capacity(count as usize);
+                    for f in 0..count {
+                        let fp = out_dir.join(format!("frame_{:04}.png", f + 1));
+                        ba_ffi::engine_render_still(
+                            engine,
+                            overlay,
+                            width,
+                            height,
+                            samples,
+                            &resolved_device,
+                            f,
+                            &fp,
+                        )
+                        .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                        files.push(fp);
+                    }
+                    artifacts.insert(
+                        "sequence".into(),
+                        json!({
+                            "out_dir": out_dir,
+                            "frames": count,
+                            "files": files,
+                        }),
+                    );
                 }
                 Ok(())
-            })
-            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-            artifacts.insert(
-                "sequence".into(),
-                json!({
-                    "out_dir": out_dir,
-                    "frames": count,
-                    "files": files,
-                }),
-            );
-        }
+            },
+        )?;
+        worker_render_ms = worker_ms_acc;
     }
     let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
-    let qa = ctx
-        .state
-        .blood_scene
-        .as_ref()
-        .unwrap()
-        .scene
-        .qa_summary()
-        .unwrap_or(Value::Null);
+    let qa = if include_qa {
+        ba_ffi::engine_qa_summary(ctx.engine)
+    } else {
+        Value::Null
+    };
     let worker_pid = ctx.state.blood_renderer.worker_pid();
+    let previews = collect_previews(&artifacts);
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
 
     Ok(json!({
         "ok": true,
+        "backend": "direct-engine",
         "dlopen_exec_ms": round2(dlopen_exec_ms),
         "sync_ms": round2(sync_ms),
+        "flush_ms": round2(sync_ms),
         "render_ms": round2(render_ms),
+        "worker_render_ms": round2(worker_render_ms),
         "worker_pid": worker_pid,
         "artifacts": artifacts,
+        "previews": previews,
         "qa": qa,
     }))
 }

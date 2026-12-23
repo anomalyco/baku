@@ -55,6 +55,11 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "an RNA struct/operator id, not a filesystem path",
     ),
     ("script.run", "code", "JavaScript source text, not a file"),
+    (
+        "script.run_blood",
+        "code",
+        "Blood source text, not a file; CLI/MCP compiles it to a blood-cache plugin",
+    ),
     ("script.run", "post.log.path", "a confined script fs path"),
     (
         "config.set",
@@ -142,7 +147,7 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 57, "the 57-command registry");
+    assert_eq!(specs.all().len(), 58, "the 58-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {

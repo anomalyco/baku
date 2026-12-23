@@ -5,8 +5,86 @@ namespace baku
 @derive(Copy) pub struct Obj { pub scene: Scene, pub id: u32 }
 @derive(Copy) pub struct Mat { pub scene: Scene, pub id: u32 }
 
+@derive(Copy, Eq) pub enum ObjectKind {
+    Unknown,
+    Mesh,
+    Curve,
+    Light,
+    Camera,
+    Empty,
+    Armature,
+    Text,
+    Volume,
+    Curves,
+    PointCloud,
+    Lattice,
+    Speaker,
+    LightProbe,
+}
+priv fn object_kind_from_u32(v: u32) -> ObjectKind {
+    if v == BA_OBJ_MESH { .Mesh }
+    else if v == BA_OBJ_CURVE { .Curve }
+    else if v == BA_OBJ_LIGHT { .Light }
+    else if v == BA_OBJ_CAMERA { .Camera }
+    else if v == BA_OBJ_EMPTY { .Empty }
+    else if v == BA_OBJ_ARMATURE { .Armature }
+    else if v == BA_OBJ_TEXT { .Text }
+    else if v == BA_OBJ_VOLUME { .Volume }
+    else if v == BA_OBJ_CURVES { .Curves }
+    else if v == BA_OBJ_POINTCLOUD { .PointCloud }
+    else if v == BA_OBJ_LATTICE { .Lattice }
+    else if v == BA_OBJ_SPEAKER { .Speaker }
+    else if v == BA_OBJ_LIGHTPROBE { .LightProbe }
+    else { .Unknown }
+}
+
+@derive(Copy, Eq) pub enum AlignMode { Center, Min, Max, MinToMax, MaxToMin }
+priv fn align_mode_to_u32(m: AlignMode) -> u32 {
+    match m {
+        .Center => BA_ALIGN_CENTER,
+        .Min => BA_ALIGN_MIN,
+        .Max => BA_ALIGN_MAX,
+        .MinToMax => BA_ALIGN_MIN_TO_MAX,
+        .MaxToMin => BA_ALIGN_MAX_TO_MIN,
+    }
+}
+
+@derive(Copy) pub struct Bounds { pub min: [f32; 3], pub max: [f32; 3] }
+pub fn Bounds.size(b: Bounds) -> [f32; 3] {
+    [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]]
+}
+pub fn Bounds.center(b: Bounds) -> [f32; 3] {
+    [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5]
+}
+
+@derive(Copy) pub struct Collection { pub scene: Scene, pub id: u32 }
+@derive(Copy) pub struct Cam { pub scene: Scene, pub id: u32 }
+pub struct SceneInfo {
+    pub object_count: u32
+    pub mesh_count: u32
+    pub material_count: u32
+    pub light_count: u32
+    pub camera_count: u32
+    pub collection_count: u32
+    pub frame_current: i32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub fps: u32
+    pub fps_base: f32
+    pub active_camera: Option<Cam>
+    pub bounds: Option<Bounds>
+    pub total_vertices: u64
+    pub total_faces: u64
+    pub is_engine_backed: bool
+}
+
 pub fn Scene.new() -> Scene needs { Baku } fails { BaError } {
     Scene { handle: scene_new()? }
+}
+/// Open a `.blend` directly in the native engine (no import/reconstruction).
+pub fn Scene.open_native(path: str) -> Scene needs { Baku } fails { BaError } {
+    let handle = provide { std.mem.Arena } { scene_open_native(cstr(path)?)? }
+    Scene { handle }
 }
 pub fn Scene.close(s: Scene) needs { Baku } fails { BaError } {
     scene_free(s.handle)?
@@ -19,6 +97,264 @@ priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BaError } {
 }
 priv fn same(a: Scene, b: Scene) fails { BaError } {
     if a.handle != b.handle { fail BaError { status: BA_INVALID_HANDLE } }
+}
+
+/// Run a buffer-protocol call with a growing byte buffer until it fits.
+priv fn fetch_str(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> str needs { Baku } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let n = 0u64
+    let st = call(mut buf, mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u8)
+        expect_ok(call(mut buf, mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    read_utf8_from_buf(buf, n)?
+}
+/// Run a buffer-protocol call returning a NUL-separated string list.
+priv fn fetch_nul_list(call: |mut Vec<u8>, mut u64| -> i32 from { call }) -> Vec<str> needs { Baku } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n = 0u64
+    let st = call(mut buf, mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u8)
+        expect_ok(call(mut buf, mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    split_nul_strings(buf, n)?
+}
+/// Run a buffer-protocol call returning a u32 list.
+priv fn fetch_u32_list(call: |mut Vec<u32>, mut u64| -> i32 from { call }) -> Vec<u32> needs { Baku } fails { BaError } {
+    let buf: Vec<u32> = Vec.filled(64u64, 0u32)
+    let n = 0u64
+    let st = call(mut buf, mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u32)
+        expect_ok(call(mut buf, mut n))?
+    } else {
+        expect_ok(st)?
+    }
+    buf.truncate(n)
+    buf
+}
+
+/// Scene statistics, timeline state, bounds and active camera.
+pub fn Scene.scene_info(s: Scene) -> SceneInfo needs { Baku } fails { BaError } {
+    let raw = BaSceneInfo {}
+    expect_ok(Baku.scene_info(s.handle, mut raw))?
+    let active: Option<Cam> = if raw.has_active_camera != 0u32 {
+        Option.Some { value: Cam { scene: s, id: raw.active_camera_id } }
+    } else {
+        Option.None
+    }
+    let bounds: Option<Bounds> = if raw.has_bounds != 0u32 {
+        Option.Some { value: Bounds { min: raw.bounds_min, max: raw.bounds_max } }
+    } else {
+        Option.None
+    }
+    SceneInfo {
+        object_count: raw.object_count,
+        mesh_count: raw.mesh_count,
+        material_count: raw.material_count,
+        light_count: raw.light_count,
+        camera_count: raw.camera_count,
+        collection_count: raw.collection_count,
+        frame_current: raw.frame_current,
+        frame_start: raw.frame_start,
+        frame_end: raw.frame_end,
+        fps: raw.fps,
+        fps_base: raw.fps_base,
+        active_camera: active,
+        bounds,
+        total_vertices: raw.total_vertices,
+        total_faces: raw.total_faces,
+        is_engine_backed: raw.is_engine_backed != 0u32,
+    }
+}
+pub fn Scene.current_frame(s: Scene) -> i32 needs { Baku } fails { BaError } {
+    let frame = 0i32
+    expect_ok(Baku.scene_get_frame(s.handle, mut frame))?
+    frame
+}
+pub fn Scene.frame_range(s: Scene, start: i32, end: i32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.scene_set_frame_range(s.handle, start, end))?
+}
+pub fn Scene.fps(s: Scene, fps: u32) needs { Baku } fails { BaError } {
+    s.fps_ex(fps, 1.0f32)?
+}
+pub fn Scene.fps_ex(s: Scene, fps: u32, fps_base: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.scene_set_fps(s.handle, fps, fps_base))?
+}
+pub fn Scene.save_blend_current(s: Scene, path: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
+}
+pub fn Scene.object(s: Scene, name: str) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.scene_find_object(s.handle, cstr(name)?, mut id))? }
+    Obj { scene: s, id }
+}
+pub fn Scene.find_object(s: Scene, name: str) -> Option<Obj> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.scene_find_object(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: Obj { scene: s, id } }
+}
+pub fn Scene.objects(s: Scene, pattern: str) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids = provide { std.mem.Arena } {
+        let pat = cstr(pattern)?
+        fetch_u32_list { (mut buf, mut n) -> i32 => {
+            let view: [u32] = std.Vec.view_of_mut(mut buf)
+            Baku.scene_objects(s.handle, pat, mut view, mut n)
+        } }?
+    }
+    let out: Vec<Obj> = []
+    for id in ids { out.push(Obj { scene: s, id }) }
+    out
+}
+pub fn Scene.selected(s: Scene) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.scene_selected(s.handle, mut view, mut n)
+    } }?
+    let out: Vec<Obj> = []
+    for id in ids { out.push(Obj { scene: s, id }) }
+    out
+}
+pub fn Scene.select(s: Scene, objs: [Obj], active: Option<Obj>) needs { Baku } fails { BaError } {
+    let ids: Vec<u32> = []
+    for o in objs {
+        same(s, o.scene)?
+        ids.push(o.id)
+    }
+    let active_id = BA_INVALID_ID
+    if active is .Some(a) {
+        same(s, a.scene)?
+        active_id = a.id
+    }
+    expect_ok(Baku.scene_set_selected(s.handle, ids, active_id))?
+}
+pub fn Scene.collection(s: Scene, name: str) -> Collection needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.scene_find_collection(s.handle, cstr(name)?, mut id))? }
+    Collection { scene: s, id }
+}
+pub fn Scene.find_collection(s: Scene, name: str) -> Option<Collection> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.scene_find_collection(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: Collection { scene: s, id } }
+}
+pub fn Scene.collections(s: Scene) -> Vec<Collection> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.scene_collections(s.handle, mut view, mut n)
+    } }?
+    let out: Vec<Collection> = []
+    for id in ids { out.push(Collection { scene: s, id }) }
+    out
+}
+pub fn Collection.name(c: Collection) -> str needs { Baku } fails { BaError } {
+    fetch_str { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.collection_name(c.scene.handle, c.id, mut view, mut n)
+    } }?
+}
+pub fn Collection.objects(c: Collection) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.collection_objects(c.scene.handle, c.id, 0u32, mut view, mut n)
+    } }?
+    let out: Vec<Obj> = []
+    for id in ids { out.push(Obj { scene: c.scene, id }) }
+    out
+}
+pub fn Collection.all_objects(c: Collection) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.collection_objects(c.scene.handle, c.id, 1u32, mut view, mut n)
+    } }?
+    let out: Vec<Obj> = []
+    for id in ids { out.push(Obj { scene: c.scene, id }) }
+    out
+}
+pub fn Scene.materials(s: Scene) -> Vec<Mat> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.scene_materials(s.handle, mut view, mut n)
+    } }?
+    let out: Vec<Mat> = []
+    for id in ids { out.push(Mat { scene: s, id }) }
+    out
+}
+pub fn Scene.try_material(s: Scene, name: str) -> Option<Mat> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.find_material(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: Mat { scene: s, id } }
+}
+pub fn Scene.lights(s: Scene) -> Vec<LightHandle> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.scene_lights(s.handle, mut view, mut n)
+    } }?
+    let out: Vec<LightHandle> = []
+    for id in ids { out.push(LightHandle { scene: s, id }) }
+    out
+}
+pub fn Scene.find_light(s: Scene, name: str) -> LightHandle needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.light_find(s.handle, cstr(name)?, mut id))? }
+    LightHandle { scene: s, id }
+}
+pub fn Scene.try_light(s: Scene, name: str) -> Option<LightHandle> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.light_find(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: LightHandle { scene: s, id } }
+}
+pub fn Scene.add_light(s: Scene, l: Light) -> LightHandle needs { Baku } fails { BaError } {
+    s.light(l)?
+}
+pub fn Scene.cameras(s: Scene) -> Vec<Cam> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.scene_cameras(s.handle, mut view, mut n)
+    } }?
+    let out: Vec<Cam> = []
+    for id in ids { out.push(Cam { scene: s, id }) }
+    out
+}
+pub fn Scene.camera(s: Scene, name: str) -> Cam needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.camera_find(s.handle, cstr(name)?, mut id))? }
+    Cam { scene: s, id }
+}
+pub fn Scene.find_camera(s: Scene, name: str) -> Option<Cam> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.camera_find(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: Cam { scene: s, id } }
+}
+pub fn Scene.active_camera(s: Scene) -> Cam needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.camera_active(s.handle, mut id))?
+    Cam { scene: s, id }
+}
+pub fn Scene.add_camera(s: Scene, name: str, cfg: Camera) -> Cam needs { Baku } fails { BaError } {
+    let id = 0u32
+    let cams: [Camera; 1] = [cfg]
+    provide { std.mem.Arena } { expect_ok(Baku.camera_add(s.handle, cstr(name)?, cams, mut id))? }
+    Cam { scene: s, id }
 }
 
 priv fn shape(s: Scene, name: str, kind: u32, a: f32, b: f32, c: f32, n: u32) -> Obj needs { Baku } fails { BaError } {
@@ -276,6 +612,57 @@ pub fn Camera.interval(c: Camera, start: f32, end: f32) -> Camera {
 }
 pub fn Camera.glide(c: Camera) -> Camera { Camera { continuous: 1, ..c } }
 
+pub fn Cam.name(c: Cam) -> str needs { Baku } fails { BaError } {
+    fetch_str { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.camera_name(c.scene.handle, c.id, mut view, mut n)
+    } }?
+}
+pub fn Cam.as_obj(c: Cam) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.camera_as_object(c.scene.handle, c.id, mut id))?
+    Obj { scene: c.scene, id }
+}
+pub fn Cam.pos(c: Cam) -> [f32; 3] needs { Baku } fails { BaError } {
+    let xyz: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.camera_get_pos(c.scene.handle, c.id, mut xyz))?
+    xyz
+}
+pub fn Cam.at(c: Cam, x: f32, y: f32, z: f32) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_pos(c.scene.handle, c.id, x, y, z))?
+    c
+}
+pub fn Cam.look_at(c: Cam, tx: f32, ty: f32, tz: f32) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_look_at(c.scene.handle, c.id, tx, ty, tz))?
+    c
+}
+pub fn Cam.lens(c: Cam, mm: f32) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_lens(c.scene.handle, c.id, mm))?
+    c
+}
+pub fn Cam.get_lens(c: Cam) -> f32 needs { Baku } fails { BaError } {
+    let mm = 0.0f32
+    expect_ok(Baku.camera_get_lens(c.scene.handle, c.id, mut mm))?
+    mm
+}
+pub fn Cam.dof(c: Cam, focus_m: f32, fstop: f32) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_dof(c.scene.handle, c.id, focus_m, fstop))?
+    c
+}
+pub fn Cam.shift(c: Cam, sx: f32, sy: f32) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_shift(c.scene.handle, c.id, sx, sy))?
+    c
+}
+pub fn Cam.activate(c: Cam) -> Cam needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_active(c.scene.handle, c.id))?
+    c
+}
+pub fn Cam.frame_object(c: Cam, o: Obj, margin: f32) -> Cam needs { Baku } fails { BaError } {
+    same(c.scene, o.scene)?
+    expect_ok(Baku.camera_frame_object(c.scene.handle, c.id, o.id, margin))?
+    c
+}
+
 pub struct Shot { pub frame: u32, pub name: str, pub camera: Camera }
 pub struct Beat { pub frame: u32, pub name: str }
 pub fn Scene.shot(s: Scene, shot: Shot) needs { Baku } fails { BaError } {
@@ -340,6 +727,56 @@ pub fn LightHandle.ray_visibility(l: LightHandle, mask: u32) -> LightHandle need
 }
 pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
     expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
+    l
+}
+pub fn LightHandle.name(l: LightHandle) -> str needs { Baku } fails { BaError } {
+    fetch_str { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.light_name(l.scene.handle, l.id, mut view, mut n)
+    } }?
+}
+pub fn LightHandle.as_obj(l: LightHandle) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.light_as_object(l.scene.handle, l.id, mut id))?
+    Obj { scene: l.scene, id }
+}
+pub fn LightHandle.pos(l: LightHandle) -> [f32; 3] needs { Baku } fails { BaError } {
+    let xyz: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.light_get_pos(l.scene.handle, l.id, mut xyz))?
+    xyz
+}
+pub fn LightHandle.at(l: LightHandle, x: f32, y: f32, z: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_pos(l.scene.handle, l.id, x, y, z))?
+    l
+}
+pub fn LightHandle.look_at(l: LightHandle, tx: f32, ty: f32, tz: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_look_at(l.scene.handle, l.id, tx, ty, tz))?
+    l
+}
+pub fn LightHandle.energy(l: LightHandle, watts: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_energy(l.scene.handle, l.id, watts))?
+    l
+}
+pub fn LightHandle.get_energy(l: LightHandle) -> f32 needs { Baku } fails { BaError } {
+    let watts = 0.0f32
+    expect_ok(Baku.light_get_energy(l.scene.handle, l.id, mut watts))?
+    watts
+}
+pub fn LightHandle.color(l: LightHandle, r: f32, g: f32, b: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_color(l.scene.handle, l.id, r, g, b))?
+    l
+}
+pub fn LightHandle.get_color(l: LightHandle) -> [f32; 3] needs { Baku } fails { BaError } {
+    let rgb: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.light_get_color(l.scene.handle, l.id, mut rgb))?
+    rgb
+}
+pub fn LightHandle.temperature(l: LightHandle, kelvin: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_temperature(l.scene.handle, l.id, kelvin))?
+    l
+}
+pub fn LightHandle.shadow(l: LightHandle, enabled: bool) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_shadow(l.scene.handle, l.id, if enabled { 1u32 } else { 0u32 }))?
     l
 }
 
@@ -428,7 +865,7 @@ pub fn Scene.light_count(s: Scene) -> u32 needs { Baku } fails { BaError } {
     count
 }
 pub fn Obj.hide(o: Obj) needs { Baku } fails { BaError } {
-    expect_ok(Baku.remove_mesh(o.scene.handle, o.id))?
+    expect_ok(Baku.object_set_hidden(o.scene.handle, o.id, 1u32))?
 }
 pub fn Scene.remove_mesh(s: Scene, o: Obj) needs { Baku } fails { BaError } {
     same(s, o.scene)?

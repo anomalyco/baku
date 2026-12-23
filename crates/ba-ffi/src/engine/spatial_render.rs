@@ -1,0 +1,1559 @@
+//! Spatial queries, direct render snapshot preparation, asset I/O, extension state
+//! and armature pose helpers shared by the direct-engine C ABI.
+use super::EngineCtx;
+use crate::passes::{BaColorConfig, BaGlareConfig, apply_glare_rgba8};
+use crate::spatial::{BaClearance, BaOverlap, BaSegment};
+use crate::{BaStatus, Failure, Result, invalid};
+use ba_core::dom::eval::{EvaluatedMesh, evaluated_mesh, evaluated_meshes};
+use ba_core::dom::geom::solid::{self, Solid, Welder};
+use ba_core::dom::{Handle, Kind, NativeEngine};
+use ba_scene_graph::{Id, Snapshot};
+use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3};
+use image::{Rgb, RgbImage};
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+const ASSET_COUNT_KEY: &str = "ba_asset_count";
+
+fn engine_err(e: impl std::fmt::Display) -> Failure {
+    (BaStatus::Engine, format!("{e:#}"))
+}
+fn io_err(e: std::io::Error) -> Failure {
+    (BaStatus::Io, e.to_string())
+}
+fn dom<T>(r: ba_core::dom::Result<T>) -> Result<T> {
+    r.map_err(super::shim_err)
+}
+fn anyhow_err(e: anyhow::Error) -> Failure {
+    engine_err(e)
+}
+
+// ---------------------------------------------------------------------------
+// Evaluated world-space geometry helpers
+// ---------------------------------------------------------------------------
+
+/// Transform a local point through a BSG1 affine (row-major 3x4).
+fn affine_point(a: &[f32; 12], p: [f32; 3]) -> [f64; 3] {
+    let x = f64::from(p[0]);
+    let y = f64::from(p[1]);
+    let z = f64::from(p[2]);
+    let f = |v: f32| f64::from(v);
+    [
+        f(a[0]) * x + f(a[1]) * y + f(a[2]) * z + f(a[3]),
+        f(a[4]) * x + f(a[5]) * y + f(a[6]) * z + f(a[7]),
+        f(a[8]) * x + f(a[9]) * y + f(a[10]) * z + f(a[11]),
+    ]
+}
+
+fn affine_det(a: &[f32; 12]) -> f64 {
+    let f = |v: f32| f64::from(v);
+    let (m00, m01, m02) = (f(a[0]), f(a[1]), f(a[2]));
+    let (m10, m11, m12) = (f(a[4]), f(a[5]), f(a[6]));
+    let (m20, m21, m22) = (f(a[8]), f(a[9]), f(a[10]));
+    m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20)
+}
+
+fn affine_mat4(a: &[f32; 12]) -> Mat4 {
+    Mat4::from_cols_array(&[
+        a[0], a[4], a[8], 0.0, a[1], a[5], a[9], 0.0, a[2], a[6], a[10], 0.0, a[3], a[7], a[11],
+        1.0,
+    ])
+}
+
+fn object_hidden(ctx: &EngineCtx<'_>, obj: Handle) -> bool {
+    let flag = |key: &str| {
+        ctx.engine
+            .get_json(obj, key)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    flag("hide_viewport") || flag("hide_render")
+}
+
+fn eval_mesh_for(ctx: &EngineCtx<'_>, obj: Handle, snapshot: &Snapshot) -> Result<EvaluatedMesh> {
+    let name = ctx.object_name_str(obj);
+    match ctx.engine.object_entity_id(&name) {
+        Some(entity) => evaluated_mesh(snapshot, entity).map_err(super::shim_err),
+        None => ba_core::dom::eval::evaluated_mesh_named(snapshot, &name).map_err(super::shim_err),
+    }
+}
+
+fn world_triangles_for(
+    ctx: &EngineCtx<'_>,
+    obj: Handle,
+    snapshot: &Snapshot,
+) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
+    let em = eval_mesh_for(ctx, obj, snapshot)?;
+    let positions = em
+        .positions
+        .iter()
+        .map(|&p| DVec3::from_array(affine_point(&em.transform, p)))
+        .collect();
+    let mut triangles = em.triangles;
+    if affine_det(&em.transform) < 0.0 {
+        for tri in &mut triangles {
+            tri.swap(0, 1);
+        }
+    }
+    Ok((positions, triangles))
+}
+
+fn world_solid_handle(ctx: &EngineCtx<'_>, obj: Handle, snapshot: &Snapshot) -> Result<Solid> {
+    let (positions, triangles) = world_triangles_for(ctx, obj, snapshot)?;
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| p.to_array()).collect();
+    let mut welder = Welder::default();
+    if !welder.add(&points, &triangles) {
+        return Err(invalid("bad mesh indices"));
+    }
+    welder
+        .finish()
+        .and_then(Solid::new)
+        .ok_or_else(|| invalid("no measurable surface"))
+}
+
+fn measure_pair(a: &Solid, b: &Solid) -> BaClearance {
+    let (signed_distance, p, q, hit) = solid::measure(a, b);
+    BaClearance {
+        signed_distance,
+        surface_distance: p.distance(q),
+        p_a: p.to_array(),
+        p_b: q.to_array(),
+        intersects: hit.into(),
+    }
+}
+
+fn aabb_gap(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> f32 {
+    let a0 = Vec3::from_array(a_min);
+    let a1 = Vec3::from_array(a_max);
+    let b0 = Vec3::from_array(b_min);
+    let b1 = Vec3::from_array(b_max);
+    let sep = (a0 - b1).max(b0 - a1);
+    let outside = sep.max(Vec3::ZERO);
+    if outside.length_squared() > 0.0 {
+        outside.length()
+    } else {
+        sep.max_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spatial queries
+// ---------------------------------------------------------------------------
+
+pub(crate) fn clearance(ctx: &mut EngineCtx<'_>, a: u32, b: u32) -> Result<f32> {
+    let (a_obj, _) = ctx.resolve_mesh_object(a)?;
+    let (b_obj, _) = ctx.resolve_mesh_object(b)?;
+    let a_bounds = ctx.world_bounds(a_obj, true)?;
+    let b_bounds = ctx.world_bounds(b_obj, true)?;
+    Ok(aabb_gap(
+        a_bounds.min,
+        a_bounds.max,
+        b_bounds.min,
+        b_bounds.max,
+    ))
+}
+
+pub(crate) fn clearance_exact(ctx: &mut EngineCtx<'_>, a: u32, b: u32) -> Result<BaClearance> {
+    let (a_obj, _) = ctx.resolve_mesh_object(a)?;
+    let (b_obj, _) = ctx.resolve_mesh_object(b)?;
+    let snapshot = ctx.engine.snapshot();
+    let a_solid = world_solid_handle(ctx, a_obj, &snapshot)?;
+    let b_solid = world_solid_handle(ctx, b_obj, &snapshot)?;
+    Ok(measure_pair(&a_solid, &b_solid))
+}
+
+pub(crate) fn overlaps(ctx: &mut EngineCtx<'_>, ids: &[u32]) -> Result<Vec<BaOverlap>> {
+    let mut selected: Vec<(u32, Handle)> = Vec::new();
+    let mut seen = HashSet::new();
+    if ids.is_empty() {
+        for obj in ctx.engine.items(Kind::Object) {
+            let is_mesh = ctx
+                .engine
+                .get_json(obj, "type")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .is_some_and(|t| t == "MESH");
+            if !is_mesh || object_hidden(ctx, obj) {
+                continue;
+            }
+            let id = ctx.intern_object(obj);
+            selected.push((id, obj));
+        }
+    } else {
+        for &id in ids {
+            if !seen.insert(id) {
+                return Err(invalid("unknown, hidden or duplicate target"));
+            }
+            let (obj, _) = ctx.resolve_mesh_object(id)?;
+            if object_hidden(ctx, obj) {
+                return Err(invalid("unknown, hidden or duplicate target"));
+            }
+            selected.push((id, obj));
+        }
+    }
+    let snapshot = ctx.engine.snapshot();
+    let solids = selected
+        .iter()
+        .map(|&(_, obj)| world_solid_handle(ctx, obj, &snapshot))
+        .collect::<Result<Vec<_>>>()?;
+    let mut pairs = Vec::new();
+    for (i, a) in solids.iter().enumerate() {
+        for (j, b) in solids.iter().enumerate().skip(i + 1) {
+            if !a.bounds_overlap(b) {
+                continue;
+            }
+            let contact = measure_pair(a, b);
+            if contact.intersects != 0 {
+                pairs.push(BaOverlap {
+                    a: selected[i].0,
+                    b: selected[j].0,
+                    contact,
+                });
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+pub(crate) fn section(
+    ctx: &mut EngineCtx<'_>,
+    id: u32,
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> Result<Vec<BaSegment>> {
+    let origin = DVec3::from_array(origin);
+    let normal = DVec3::from_array(normal)
+        .try_normalize()
+        .filter(|_| origin.is_finite())
+        .ok_or_else(|| invalid("invalid section plane"))?;
+    let (obj, _) = ctx.resolve_mesh_object(id)?;
+    let snapshot = ctx.engine.snapshot();
+    let (positions, triangles) = world_triangles_for(ctx, obj, &snapshot)?;
+    let mut segments = Vec::new();
+    let mut seen = HashSet::new();
+    for face in triangles {
+        let p = [
+            positions[face[0] as usize],
+            positions[face[1] as usize],
+            positions[face[2] as usize],
+        ];
+        let s = p.map(|p| (p - origin).dot(normal));
+        if s == [0.0; 3] {
+            continue;
+        }
+        let mut ends = Vec::with_capacity(2);
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            if s[i] == 0.0 {
+                ends.push(p[i]);
+            }
+            if s[i] * s[j] < 0.0 {
+                let (a, b) = if face[i] < face[j] { (i, j) } else { (j, i) };
+                ends.push(p[a].lerp(p[b], s[a] / (s[a] - s[b])));
+            }
+        }
+        if let [a, b] = ends.as_slice()
+            && a != b
+        {
+            let mut key = [a.to_array(), b.to_array()].map(|p| p.map(f64::to_bits));
+            key.sort_unstable();
+            if seen.insert(key) {
+                segments.push(BaSegment {
+                    a: a.to_array(),
+                    b: b.to_array(),
+                });
+            }
+        }
+    }
+    Ok(segments)
+}
+
+// ---------------------------------------------------------------------------
+// Render settings (color / glare) and frame snapshots
+// ---------------------------------------------------------------------------
+
+pub(crate) fn snapshot_at_frame(ctx: &mut EngineCtx<'_>, frame: u32) -> Result<Arc<Snapshot>> {
+    ctx.snapshot_for_render(Some(frame))
+}
+
+pub(crate) fn color_config(ctx: &mut EngineCtx<'_>, cfg: &BaColorConfig) -> Result {
+    let view = unsafe { super::optional_cstr(cfg.view_transform)? }
+        .ok_or_else(|| invalid("view_transform is required"))?
+        .to_owned();
+    if !matches!(
+        view.as_str(),
+        "AgX" | "Filmic" | "Khronos PBR Neutral" | "ACES" | "Standard" | "Raw" | "False Color"
+    ) {
+        return Err(invalid(
+            "unsupported OCIO view transform (expected AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw, or False Color)",
+        ));
+    }
+    let look = unsafe { super::optional_cstr(cfg.look)? }
+        .filter(|s| !s.is_empty() && *s != "None")
+        .unwrap_or("")
+        .to_owned();
+    if !cfg.exposure.is_finite() || !cfg.gamma.is_finite() || cfg.gamma <= 0.0 {
+        return Err(invalid("exposure must be finite and gamma must be > 0"));
+    }
+    let doc = ctx.overlay.ensure_doc();
+    doc.film.color_config = Some(crate::passes::ColorSettings {
+        view_transform: view,
+        look,
+        exposure: cfg.exposure,
+        gamma: cfg.gamma,
+    });
+    ctx.mark_edited();
+    Ok(())
+}
+
+pub(crate) fn glare(ctx: &mut EngineCtx<'_>, cfg: &BaGlareConfig) -> Result {
+    if cfg.enabled > 1
+        || ![cfg.threshold, cfg.mix, cfg.intensity]
+            .into_iter()
+            .chain(cfg.tint)
+            .all(f32::is_finite)
+        || cfg.threshold < 0.0
+        || cfg.intensity < 0.0
+        || !(-1.0..=1.0).contains(&cfg.mix)
+        || cfg.tint.iter().any(|&v| v < 0.0)
+    {
+        return Err(invalid("invalid glare parameters"));
+    }
+    let value = if cfg.enabled != 0 { Some(*cfg) } else { None };
+    ctx.map.glare = value;
+    if ctx.borrowed {
+        ctx.overlay.ensure_doc().film.glare = value;
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+fn marker_label(ctx: &EngineCtx<'_>, frame: u32) -> Option<String> {
+    let scene = ctx.engine.active_scene().ok()?;
+    let value = ctx.engine.value(scene).ok()?;
+    let f = i64::from(frame);
+    for marker in value.list("timeline_markers") {
+        if marker.int("frame") == f {
+            let name = marker.string("name");
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn prepare_render_frames(
+    ctx: &mut EngineCtx<'_>,
+    frames: &[u32],
+) -> Result<(Vec<(Arc<Snapshot>, String)>, Option<BaGlareConfig>)> {
+    if frames.is_empty() {
+        return Err(invalid("invalid device or frame list"));
+    }
+    let glare_cfg = ctx
+        .map
+        .glare
+        .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
+    let checkpoint = ctx.engine.checkpoint();
+    let outcome = (|| -> Result<Vec<(Arc<Snapshot>, String)>> {
+        let mut snapshots = Vec::with_capacity(frames.len());
+        for &frame in frames {
+            let snapshot = ctx.snapshot_for_render(Some(frame))?;
+            let mut label = format!("F{frame:03}");
+            if let Some(name) = marker_label(ctx, frame) {
+                label.push_str("  ");
+                label.push_str(&name);
+            }
+            snapshots.push((snapshot, label));
+        }
+        Ok(snapshots)
+    })();
+    let restored = dom(ctx.engine.restore(&checkpoint));
+    match outcome {
+        Ok(snapshots) => {
+            restored?;
+            Ok((snapshots, glare_cfg))
+        }
+        Err(err) => {
+            let _ = restored;
+            Err(err)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View snapshots + render-to-PNG
+// ---------------------------------------------------------------------------
+
+struct GridSpec {
+    center: Vec3,
+    back: Vec3,
+    span: f32,
+}
+
+struct PreparedViews {
+    frames: Vec<(Arc<Snapshot>, String)>,
+    grids: Vec<Option<GridSpec>>,
+    views: u32,
+}
+
+fn collect_view_points(
+    ctx: &EngineCtx<'_>,
+    snapshot: &Snapshot,
+    targets: &[u32],
+    selected: &mut HashSet<Id>,
+) -> Result<Vec<Vec3>> {
+    let mut points = Vec::new();
+    if targets.is_empty() {
+        for em in evaluated_meshes(snapshot).map_err(super::shim_err)? {
+            if em.visibility == 0 {
+                continue;
+            }
+            let matrix = affine_mat4(&em.transform);
+            for &p in &em.positions {
+                points.push(matrix.transform_point3(Vec3::from_array(p)));
+            }
+        }
+    } else {
+        let mut seen = HashSet::new();
+        for &id in targets {
+            if !seen.insert(id) {
+                return Err(invalid("unknown, hidden or duplicate target"));
+            }
+            let (obj, _) = ctx.resolve_mesh_object(id)?;
+            if object_hidden(ctx, obj) {
+                return Err(invalid("unknown, hidden or duplicate target"));
+            }
+            let em = eval_mesh_for(ctx, obj, snapshot)?;
+            selected.insert(em.entity);
+            let matrix = affine_mat4(&em.transform);
+            for &p in &em.positions {
+                points.push(matrix.transform_point3(Vec3::from_array(p)));
+            }
+        }
+    }
+    if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
+        return Err(invalid("empty or invalid target"));
+    }
+    Ok(points)
+}
+
+fn configure_view_snapshot(
+    snapshot: Arc<Snapshot>,
+    selected: &HashSet<Id>,
+) -> Result<Arc<Snapshot>> {
+    let mut scene = ba_core::scene::rebuild(&snapshot).map_err(anyhow_err)?;
+    let light_ids: HashSet<Id> = scene.lights.keys().copied().collect();
+    let camera_id = scene.render.camera;
+    let isolate = !selected.is_empty();
+    for (id, entity) in &mut scene.entities {
+        if light_ids.contains(id) {
+            entity.visibility &= !1;
+        } else if isolate && !selected.contains(id) && *id != camera_id {
+            entity.visibility = 0;
+        }
+    }
+    scene.build().map(Arc::new).map_err(engine_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_views_impl(
+    ctx: &mut EngineCtx<'_>,
+    preset: &str,
+    width: u32,
+    height: u32,
+    _samples: u32,
+    frame: u32,
+    targets: &[u32],
+    steps: u32,
+    rulers: bool,
+) -> Result<PreparedViews> {
+    if width == 0 || height == 0 {
+        return Err(invalid("invalid rulers or dimensions"));
+    }
+    let is_orbit = matches!(preset, "turntable" | "orbit");
+    let views = match preset {
+        "four_angles" => 4u32,
+        "six_angles" => 6u32,
+        "turntable" if steps > 0 => steps,
+        "orbit" => steps.max(8),
+        "ortho3" => 3u32,
+        _ => {
+            return Err(invalid(
+                "expected four_angles, six_angles, turntable with steps, orbit or ortho3",
+            ));
+        }
+    };
+    let checkpoint = ctx.engine.checkpoint();
+    let outcome = (|| -> Result<PreparedViews> {
+        let target_snapshot = ctx.snapshot_for_render(Some(frame))?;
+        let mut selected = HashSet::new();
+        let points = collect_view_points(ctx, &target_snapshot, targets, &mut selected)?;
+        let (lo, hi) = crate::spatial::bounds(&points);
+        let center = (lo + hi) * 0.5;
+        let size = (hi - lo).max_element();
+        if size <= 0.0 {
+            return Err(invalid("point target"));
+        }
+        let dims = Vec2::new(width as f32, height as f32);
+        let span =
+            size * dims.max_element() / dims.min_element() / if rulers { 0.72 } else { 0.86 };
+        let orbit_radius = if is_orbit {
+            let mut radius = 0f32;
+            for i in 0..views {
+                let az = std::f32::consts::TAU * i as f32 / views as f32;
+                let cam = crate::spatial::fit(
+                    &points,
+                    crate::spatial::orbit(az, 0.32),
+                    0.83,
+                    55.0,
+                    dims,
+                )?;
+                radius = radius.max(Vec3::from(cam.eye).distance(center));
+            }
+            Some(radius)
+        } else {
+            None
+        };
+
+        let cam_data = dom(ctx.engine.create(Kind::Camera, "BakuViewCamera"))?;
+        let cam_obj = dom(ctx.engine.create_object("BakuViewCamera", Some(cam_data)))?;
+        let scene = dom(ctx.engine.active_scene())?;
+        dom(ctx.engine.set_ptr(scene, "camera", Some(cam_obj)))?;
+        dom(ctx.engine.set_json(cam_data, "dof.use_dof", json!(false)))?;
+        dom(ctx.engine.set_json(cam_data, "shift_x", json!(0.0)))?;
+        dom(ctx.engine.set_json(cam_data, "shift_y", json!(0.0)))?;
+        dom(ctx.engine.set_json(cam_obj, "rotation_mode", json!("XYZ")))?;
+
+        let mut frames = Vec::with_capacity(views as usize);
+        let mut grids = Vec::with_capacity(views as usize);
+        for i in 0..views {
+            let (back, title, ortho) = if is_orbit {
+                let az = std::f32::consts::TAU * i as f32 / views as f32;
+                (
+                    crate::spatial::orbit(az, 0.32),
+                    format!("{:.1} deg", az.to_degrees()),
+                    false,
+                )
+            } else if preset == "four_angles" && i == 3 {
+                (
+                    crate::spatial::orbit(0.69, 0.48),
+                    "Three-quarter".to_owned(),
+                    false,
+                )
+            } else {
+                let (dir, name, axes) = [
+                    (-Vec3::Y, "Front", "X, Z"),
+                    (Vec3::X, "Right", "Y, Z"),
+                    (Vec3::Z, "Top", "X, Y"),
+                    (Vec3::Y, "Back", "X, Z"),
+                    (-Vec3::X, "Left", "Y, Z"),
+                    (-Vec3::Z, "Bottom", "X, Y"),
+                ][i as usize];
+                (
+                    dir,
+                    if rulers {
+                        format!("{name}   ({axes} m)")
+                    } else {
+                        name.to_owned()
+                    },
+                    true,
+                )
+            };
+            let mut camera = crate::spatial::fit(&points, back, 0.83, 55.0, dims)?;
+            if ortho {
+                camera.eye = (center + back * (size * 2.0 + 1.0)).to_array();
+            } else if let Some(radius) = orbit_radius {
+                camera.eye = (center + back * radius).to_array();
+            }
+            let pose = crate::film::aim(camera.eye, camera.target)?;
+            dom(ctx
+                .engine
+                .set_json(cam_obj, "location", json!(pose.location)))?;
+            dom(ctx
+                .engine
+                .set_json(cam_obj, "rotation_euler", json!(pose.rotation)))?;
+            dom(ctx
+                .engine
+                .set_json(cam_obj, "scale", json!([1.0, 1.0, 1.0])))?;
+            dom(ctx.engine.set_json(cam_data, "lens", json!(camera.lens_mm)))?;
+            dom(ctx.engine.set_json(
+                cam_data,
+                "type",
+                json!(if ortho { "ORTHO" } else { "PERSP" }),
+            ))?;
+            if ortho {
+                dom(ctx.engine.set_json(cam_data, "ortho_scale", json!(span)))?;
+            }
+            let distance = Vec3::from_array(camera.eye).distance(Vec3::from_array(camera.target));
+            let near = (distance * f32::EPSILON.sqrt() * 0.25).clamp(1e-7, 0.1);
+            let far = (distance * 4.0).max(100.0);
+            dom(ctx.engine.set_json(cam_data, "clip_start", json!(near)))?;
+            dom(ctx.engine.set_json(cam_data, "clip_end", json!(far)))?;
+
+            let snapshot = ctx.snapshot_for_render(Some(frame))?;
+            let snapshot = configure_view_snapshot(snapshot, &selected)?;
+            frames.push((snapshot, title));
+            grids.push(if ortho && rulers {
+                Some(GridSpec { center, back, span })
+            } else {
+                None
+            });
+        }
+        Ok(PreparedViews {
+            frames,
+            grids,
+            views,
+        })
+    })();
+    let restored = dom(ctx.engine.restore(&checkpoint));
+    match outcome {
+        Ok(prepared) => {
+            restored?;
+            Ok(prepared)
+        }
+        Err(err) => {
+            let _ = restored;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn prepare_views_frames(
+    ctx: &mut EngineCtx<'_>,
+    preset: &str,
+    width: u32,
+    height: u32,
+    samples: u32,
+    frame: u32,
+    targets: &[u32],
+    steps: u32,
+) -> Result<(Vec<(Arc<Snapshot>, String)>, u32)> {
+    let prepared = prepare_views_impl(
+        ctx, preset, width, height, samples, frame, targets, steps, false,
+    )?;
+    Ok((prepared.frames, prepared.views))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frames_to_png(
+    snapshots: Vec<(Arc<Snapshot>, String)>,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    out_png: &str,
+) -> Result {
+    if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
+        return Err(invalid("invalid device or frame list"));
+    }
+    let device = crate::worker::normalize_device(device)?;
+    let path = Path::new(out_png);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+    }
+    let dir = if columns > 0 {
+        Some(crate::worker::scratch()?)
+    } else {
+        None
+    };
+    let mut tiles = Vec::new();
+    for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
+        let mut img = crate::worker::render_snapshot(
+            snapshot.as_ref().clone(),
+            width,
+            height,
+            samples,
+            &device,
+        )?;
+        if let Some(cfg) = glare {
+            apply_glare_rgba8(&mut img, cfg);
+        }
+        if columns == 0 {
+            img.save_with_format(path, image::ImageFormat::Png)
+                .map_err(engine_err)?;
+            return Ok(());
+        }
+        let dir = dir.as_ref().expect("scratch directory for contact sheet");
+        let tile = dir.path().join(format!("{i}.png"));
+        img.save_with_format(&tile, image::ImageFormat::Png)
+            .map_err(engine_err)?;
+        tiles.push(ba_imaging::ContactSheetTile::with_label(tile, label));
+    }
+    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, path).map_err(engine_err)?;
+    Ok(())
+}
+
+// ---- Rulers overlay for orthographic inspection views ----
+
+fn draw_label(img: &mut RgbImage, text: &str, left: i32, top: i32, scale: i32) {
+    for y in top - 3..top + 7 * scale + 3 {
+        for x in left - 3..left + text.len() as i32 * 6 * scale + 2 {
+            if let Some(p) = img.get_pixel_mut_checked(x as u32, y as u32) {
+                *p = Rgb([23, 37, 50]);
+            }
+        }
+    }
+    for (i, ch) in text.chars().enumerate() {
+        let Some(bits) = ba_imaging::glyph(ch) else {
+            continue;
+        };
+        for y in 0..7 * scale {
+            for x in 0..6 * scale {
+                let px = left + i as i32 * 6 * scale + x;
+                let py = top + y;
+                if let Some(p) = img.get_pixel_mut_checked(px as u32, py as u32) {
+                    *p = if x < 5 * scale
+                        && bits[(y / scale) as usize] & (1 << (4 - x / scale)) != 0
+                    {
+                        Rgb([204, 239, 255])
+                    } else {
+                        Rgb([23, 37, 50])
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_grid(img: &mut RgbImage, center: Vec3, back: Vec3, span: f32) {
+    let (u, v) = crate::spatial::basis(back);
+    let (w, h) = img.dimensions();
+    let scale = (w.min(h) / 254).max(1) as i32;
+    let ppm = w.max(h) as f64 / span as f64;
+    let wanted = 46.0 * f64::from(scale) / ppm;
+    let unit = 10f64.powf(wanted.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .map(|s| s * unit)
+        .find(|s| *s >= wanted)
+        .unwrap_or(10.0 * unit);
+    let decimals = (1.0 - step.log10().floor()).max(0.0) as usize;
+    let mut labels = Vec::new();
+    for (axis, length, cross, horizontal) in [(u, w, h, true), (-v, h, w, false)] {
+        let idx = axis.abs().max_position();
+        let mid = f64::from(center[idx]);
+        let sign = axis[idx].signum() as f64;
+        let pitch = step / 5.0;
+        let first = (mid / pitch).round();
+        let r = (f64::from(length) * 0.5 / (ppm * pitch)).ceil() as i64 + 1;
+        for i in -r..=r {
+            let tick = first + i as f64;
+            let value = tick * pitch;
+            let pos = (f64::from(length) * 0.5 + (value - mid) * sign * ppm).round() as i32;
+            if !(0..length as i32).contains(&pos) {
+                continue;
+            }
+            let major = tick % 5.0 == 0.0;
+            for j in 0..cross {
+                let (x, y) = if horizontal {
+                    (pos as u32, j)
+                } else {
+                    (j, pos as u32)
+                };
+                let pixel = img.get_pixel_mut(x, y);
+                let amount = if j < if major { 10 } else { 5 } {
+                    0.95
+                } else if tick == 0.0 {
+                    0.55
+                } else if major {
+                    0.29
+                } else {
+                    0.10
+                };
+                let ink = if tick == 0.0 {
+                    [247.0, 152.0, 70.0]
+                } else if pixel[1] > 145 {
+                    [15.0, 53.0, 75.0]
+                } else {
+                    [146.0, 219.0, 246.0]
+                };
+                for k in 0..3 {
+                    pixel[k] = (pixel[k] as f32 * (1.0 - amount) + ink[k] * amount) as u8;
+                }
+            }
+            if major {
+                let text = if value == 0.0 {
+                    "0".to_string()
+                } else {
+                    let s = format!("{value:.decimals$}");
+                    if decimals > 0 {
+                        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+                    } else {
+                        s
+                    }
+                };
+                let width = text.len() as i32 * 6 * scale;
+                let (x, y) = if horizontal {
+                    (pos - width / 2, 12)
+                } else {
+                    (12, pos - 3 * scale)
+                };
+                if x >= 0
+                    && x + width < w as i32
+                    && y >= 0
+                    && y + 7 * scale < h as i32
+                    && (horizontal || y > 14 + 7 * scale)
+                {
+                    labels.push((text, x, y));
+                }
+            }
+        }
+    }
+    for (text, x, y) in labels {
+        draw_label(img, &text, x, y, scale);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_still_direct(
+    engine: &mut NativeEngine,
+    overlay: &mut super::EngineOverlay,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+    frame: u32,
+    out_png: &Path,
+) -> std::result::Result<f64, String> {
+    let started = std::time::Instant::now();
+    let out = out_png.to_string_lossy().into_owned();
+    let (prepared, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
+        super::with_engine(scene, |ctx| prepare_render_frames(ctx, &[frame]))
+    });
+    let (snapshots, glare_cfg) = prepared.map_err(|(_, msg)| msg)?;
+    render_frames_to_png(
+        snapshots, glare_cfg, width, height, samples, 0, device, &out,
+    )
+    .map_err(|(_, msg)| msg)?;
+    Ok(started.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn render_ruler_views(
+    prepared: PreparedViews,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    out_png: &Path,
+) -> std::result::Result<(), String> {
+    let device = crate::worker::normalize_device(device).map_err(|(_, m)| m)?;
+    if prepared.frames.is_empty() || columns == 0 {
+        return Err("invalid device or view list".into());
+    }
+    if let Some(parent) = out_png.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let dir = crate::worker::scratch().map_err(|(_, m)| m)?;
+    let mut tiles = Vec::with_capacity(prepared.frames.len());
+    for (i, ((snapshot, label), grid)) in
+        prepared.frames.into_iter().zip(prepared.grids).enumerate()
+    {
+        let img = crate::worker::render_snapshot(
+            snapshot.as_ref().clone(),
+            width,
+            height,
+            samples,
+            &device,
+        )
+        .map_err(|(_, m)| m)?;
+        let mut rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+        if let Some(spec) = grid {
+            draw_grid(&mut rgb, spec.center, spec.back, spec.span);
+        }
+        let tile = dir.path().join(format!("{i}.png"));
+        rgb.save_with_format(&tile, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        tiles.push(ba_imaging::ContactSheetTile::with_label(tile, label));
+    }
+    ba_imaging::compose_contact_sheet(&tiles, columns as usize, 4, 0, out_png)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_views_direct(
+    engine: &mut NativeEngine,
+    overlay: &mut super::EngineOverlay,
+    preset: &str,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    frame: u32,
+    rulers: bool,
+    steps: u32,
+    targets: &[String],
+    out_png: &Path,
+) -> std::result::Result<(), String> {
+    let (prepared, _) = super::with_engine_scene_overlay(engine, overlay, |scene| {
+        super::with_engine(scene, |ctx| -> Result<PreparedViews> {
+            let mut target_ids = Vec::with_capacity(targets.len());
+            for name in targets {
+                let obj = dom(ctx.engine.find(Kind::Object, name))?;
+                target_ids.push(ctx.intern_object(obj));
+            }
+            prepare_views_impl(
+                ctx,
+                preset,
+                width,
+                height,
+                samples,
+                frame,
+                &target_ids,
+                steps,
+                rulers,
+            )
+        })
+    });
+    let prepared = prepared.map_err(|(_, msg)| msg)?;
+    if rulers {
+        return render_ruler_views(prepared, width, height, samples, columns, device, out_png);
+    }
+    let out = out_png.to_string_lossy().into_owned();
+    render_frames_to_png(
+        prepared.frames,
+        None,
+        width,
+        height,
+        samples,
+        columns,
+        device,
+        &out,
+    )
+    .map_err(|(_, msg)| msg)
+}
+
+// ---------------------------------------------------------------------------
+// Asset I/O, linking, state slots and armature pose
+// ---------------------------------------------------------------------------
+
+fn scene_asset_meta_count(ctx: &EngineCtx<'_>) -> u64 {
+    let Ok(scene) = ctx.engine.active_scene() else {
+        return 0;
+    };
+    ctx.engine
+        .idprop_get(scene, ASSET_COUNT_KEY)
+        .ok()
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+}
+
+fn set_asset_count(ctx: &mut EngineCtx<'_>, count: u64) -> Result {
+    let scene = dom(ctx.engine.active_scene())?;
+    dom(ctx.engine.idprop_set(scene, ASSET_COUNT_KEY, json!(count)))
+}
+
+fn names_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_names")
+}
+fn base_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_base")
+}
+fn pose_key(asset_id: u32) -> String {
+    format!("ba_asset_{asset_id}_pose")
+}
+
+fn extract_mesh_names(path: &Path) -> Vec<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Mesh".into());
+    match ext.as_str() {
+        "blend" => {
+            let Ok(bytes) = std::fs::read(path) else {
+                return Vec::new();
+            };
+            let Ok(file) = ba_blend::Blend::parse(&bytes) else {
+                return Vec::new();
+            };
+            file.objects()
+                .filter(|o| o.visible && o.kind == "MESH")
+                .filter(|o| file.mesh(o.data).is_ok_and(|m| m.face_count() > 0))
+                .map(|o| o.name)
+                .collect()
+        }
+        "glb" | "gltf" => {
+            let Ok(file) = gltf::Gltf::open(path) else {
+                return Vec::new();
+            };
+            let Some(main) = file.default_scene().or_else(|| file.scenes().next()) else {
+                return Vec::new();
+            };
+            let mut names = Vec::new();
+            let mut stack: Vec<_> = main.nodes().collect();
+            while let Some(node) = stack.pop() {
+                stack.extend(node.children());
+                let Some(mesh) = node.mesh() else {
+                    continue;
+                };
+                for p in mesh.primitives() {
+                    let base = node.name().or(mesh.name()).unwrap_or("Mesh");
+                    names.push(if p.index() == 0 {
+                        base.to_owned()
+                    } else {
+                        format!("{base}.{}", p.index())
+                    });
+                }
+            }
+            names
+        }
+        "obj" => {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = text
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim_start();
+                    rest.strip_prefix("o ")
+                        .or_else(|| rest.strip_prefix("g "))
+                        .map(|s| s.trim().to_owned())
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if names.is_empty() {
+                names.push(stem);
+            }
+            names
+        }
+        _ => vec![stem],
+    }
+}
+
+fn store_imported_asset_meta(ctx: &mut EngineCtx<'_>, asset_id: u32, path: &Path) -> Result {
+    let scene = dom(ctx.engine.active_scene())?;
+    let mut names = extract_mesh_names(path);
+    let mut bases = Vec::new();
+    let mut handles = Vec::new();
+    let mut count = 0usize;
+    for i in 0usize.. {
+        let generated = format!("Asset.{asset_id}.Mesh.{i}");
+        let Ok(obj) = ctx.engine.find(Kind::Object, &generated) else {
+            break;
+        };
+        count = i + 1;
+        handles.push(obj);
+        let loc = ctx
+            .engine
+            .get_json(obj, "location")
+            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
+        let rot = ctx
+            .engine
+            .get_json(obj, "rotation_euler")
+            .unwrap_or_else(|_| json!([0.0, 0.0, 0.0]));
+        let scale = ctx
+            .engine
+            .get_json(obj, "scale")
+            .unwrap_or_else(|_| json!([1.0, 1.0, 1.0]));
+        bases.push(json!([loc, rot, scale]));
+    }
+    if names.len() < count {
+        for i in names.len()..count {
+            names.push(format!("Asset.{asset_id}.Mesh.{i}"));
+        }
+    }
+    let entries: Vec<(String, u32)> = names
+        .iter()
+        .cloned()
+        .zip(handles)
+        .map(|(name, handle)| (name, ctx.intern_object(handle)))
+        .collect();
+    let slot = asset_id as usize;
+    if ctx.map.assets.len() <= slot {
+        ctx.map.assets.resize(slot + 1, Vec::new());
+    }
+    ctx.map.assets[slot] = entries;
+    dom(ctx
+        .engine
+        .idprop_set(scene, &names_key(asset_id), json!(names)))?;
+    dom(ctx
+        .engine
+        .idprop_set(scene, &base_key(asset_id), json!(bases)))?;
+    dom(ctx.engine.idprop_set(
+        scene,
+        &pose_key(asset_id),
+        json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+    ))?;
+    let total = scene_asset_meta_count(ctx).max(u64::from(asset_id) + 1);
+    set_asset_count(ctx, total)?;
+    Ok(())
+}
+
+fn legacy_import_asset(ctx: &mut EngineCtx<'_>, path: &str, kind: Option<u32>) -> Result<u32> {
+    let resolved = std::fs::canonicalize(path).map_err(io_err)?;
+    if let Some(kind) = kind
+        && kind > 3
+    {
+        return Err(invalid("import format"));
+    }
+    let import = crate::asset::import_source(&resolved, kind).map_err(engine_err)?;
+    import
+        .validate_for_install(kind.is_some_and(|kind| kind >= 2))
+        .map_err(engine_err)?;
+    let count = scene_asset_meta_count(ctx);
+    let asset_id = u32::try_from(count).map_err(|_| invalid("asset index overflow"))?;
+
+    let nonnegative = |value: f32| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let mut material_handles = Vec::with_capacity(import.materials.len());
+    for (i, shader) in import.materials.into_iter().enumerate() {
+        let name = format!("Asset.{asset_id}.Mat.{i}");
+        let material = crate::film::BaMaterial {
+            rgb: [
+                nonnegative(shader.base_color[0]),
+                nonnegative(shader.base_color[1]),
+                nonnegative(shader.base_color[2]),
+            ],
+            metallic: nonnegative(shader.metallic),
+            roughness: nonnegative(shader.roughness),
+            emission: [
+                nonnegative(shader.emission_color[0]),
+                nonnegative(shader.emission_color[1]),
+                nonnegative(shader.emission_color[2]),
+            ],
+            strength: nonnegative(shader.emission_strength),
+            transmission: nonnegative(shader.transmission),
+            bump: nonnegative(shader.bump_strength),
+            noise_scale: nonnegative(shader.noise_scale),
+        };
+        let id = super::shader_ops::create_material(ctx, &name, &material)?;
+        let handle = ctx.resolve_material(id)?;
+        material_handles.push(handle);
+    }
+
+    for (i, obj) in import.objects.into_iter().enumerate() {
+        let mesh_name = format!("Asset.{asset_id}.Mesh.{i}");
+        let mesh_h = dom(ctx.engine.create(Kind::Mesh, &mesh_name))?;
+        dom(ctx.engine.clear_materials(mesh_h))?;
+        let mut geometry = super::mesh_ops::writer_geo_to_dom(&obj.geometry);
+        let mut slot_remap: std::collections::HashMap<i32, i32> =
+            std::collections::HashMap::new();
+        let mut next_slot = 0i32;
+        let mut face_slots = Vec::with_capacity(geometry.material_indices.len());
+        for &mat_idx in &geometry.material_indices {
+            if let Some(&mat_h) = material_handles.get(mat_idx.max(0) as usize) {
+                let slot = match slot_remap.get(&mat_idx) {
+                    Some(&slot) => slot,
+                    None => {
+                        dom(ctx.engine.append_material(mesh_h, mat_h))?;
+                        let slot = next_slot;
+                        next_slot += 1;
+                        slot_remap.insert(mat_idx, slot);
+                        slot
+                    }
+                };
+                face_slots.push(slot);
+            } else {
+                face_slots.push(0);
+            }
+        }
+        let face_count = geometry.face_offsets.len().saturating_sub(1);
+        geometry.sharp_face = vec![false; face_count];
+        geometry.material_indices = if next_slot > 0 {
+            face_slots
+        } else {
+            Vec::new()
+        };
+        dom(ctx.engine.mesh_replace(mesh_h, &geometry))?;
+        let object = match dom(ctx.engine.create_object(&mesh_name, Some(mesh_h))) {
+            Ok(object) => object,
+            Err(error) => {
+                let _ = ctx.engine.remove(mesh_h);
+                return Err(error);
+            }
+        };
+        dom(ctx
+            .engine
+            .set_vec(object, "location", &obj.transform.location))?;
+        dom(ctx
+            .engine
+            .set_vec(object, "rotation_euler", &obj.transform.rotation))?;
+        dom(ctx.engine.set_vec(object, "scale", &obj.transform.scale))?;
+    }
+
+    store_imported_asset_meta(ctx, asset_id, &resolved)?;
+    ctx.mark_edited();
+    Ok(asset_id)
+}
+
+pub(crate) fn import_blend_or_glb(ctx: &mut EngineCtx<'_>, path: &str, kind: u32) -> Result<u32> {
+    if kind > 3 {
+        return Err(invalid("import format"));
+    }
+    legacy_import_asset(ctx, path, Some(kind))
+}
+
+pub(crate) fn import_asset(ctx: &mut EngineCtx<'_>, path: &str) -> Result<u32> {
+    legacy_import_asset(ctx, path, None)
+}
+
+pub(crate) fn export_asset(ctx: &mut EngineCtx<'_>, frame: u32, path: &str) -> Result {
+    dom(ctx.engine.flush_deferred())?;
+    let live = crate::host::LiveScene::new().map_err(engine_err)?;
+    live.sync_from_engine(&*ctx.engine).map_err(engine_err)?;
+    live.set_frame(frame).map_err(engine_err)?;
+    let eval_scene = crate::with(&crate::SCENES, live.handle(), |d| {
+        let mut snapshot = d.film.sample(&d.scene, frame)?.scene.into_owned();
+        let mut idx = 0u32;
+        snapshot.meshes.retain(|_| {
+            let keep = !d.film.hidden.contains(&idx);
+            idx += 1;
+            keep
+        });
+        Ok(snapshot)
+    })?;
+    crate::asset::export_writer_scene(&eval_scene, Path::new(path)).map_err(engine_err)
+}
+
+pub(crate) fn asset_part(ctx: &mut EngineCtx<'_>, asset_id: u32, name: &str) -> Result<u32> {
+    if let Some(entries) = ctx.map.assets.get(asset_id as usize)
+        && let Some(&(_, id)) = entries.iter().find(|(entry, _)| entry == name)
+    {
+        ctx.resolve_mesh_object(id)?;
+        return Ok(id);
+    }
+    let scene = dom(ctx.engine.active_scene())?;
+    let mut index = None;
+    if let Ok(value) = ctx.engine.idprop_get(scene, &names_key(asset_id))
+        && let Some(list) = value.as_array()
+    {
+        index = list.iter().position(|v| v.as_str() == Some(name));
+    }
+    let candidates = match index {
+        Some(i) => vec![format!("Asset.{asset_id}.Mesh.{i}")],
+        None => vec![name.to_owned(), format!("Asset.{asset_id}.Mesh.{name}")],
+    };
+    let obj = candidates
+        .iter()
+        .find_map(|candidate| ctx.engine.find(Kind::Object, candidate).ok())
+        .ok_or_else(|| invalid("unknown asset mesh"))?;
+    let id = ctx.intern_object(obj);
+    ctx.resolve_mesh_object(id)?;
+    Ok(id)
+}
+
+fn vec3_from_json(v: &serde_json::Value, default: [f32; 3]) -> [f32; 3] {
+    let Some(arr) = v.as_array().filter(|a| a.len() == 3) else {
+        return default;
+    };
+    let mut out = default;
+    for (slot, item) in out.iter_mut().zip(arr) {
+        *slot = item.as_f64().unwrap_or(f64::from(*slot)) as f32;
+    }
+    out
+}
+
+fn mat4_from_trs(loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Mat4 {
+    let rotation = Quat::from_euler(EulerRot::ZYX, rot[2], rot[1], rot[0]);
+    Mat4::from_scale_rotation_translation(Vec3::from_array(scale), rotation, Vec3::from_array(loc))
+}
+
+fn apply_asset_placement(ctx: &mut EngineCtx<'_>, asset_id: u32) -> Result {
+    let scene = dom(ctx.engine.active_scene())?;
+    let pose = ctx
+        .engine
+        .idprop_get(scene, &pose_key(asset_id))
+        .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
+    let Some(parts) = pose.as_array().filter(|a| a.len() == 3) else {
+        return Ok(());
+    };
+    let loc = vec3_from_json(&parts[0], [0.0; 3]);
+    let rot = vec3_from_json(&parts[1], [0.0; 3]);
+    let scale = vec3_from_json(&parts[2], [1.0; 3]);
+    let placement = mat4_from_trs(loc, rot, scale);
+    let bases = ctx
+        .engine
+        .idprop_get(scene, &base_key(asset_id))
+        .unwrap_or_else(|_| json!([]));
+    let Some(bases) = bases.as_array() else {
+        return Ok(());
+    };
+    for (i, base) in bases.iter().enumerate() {
+        let Some(parts) = base.as_array().filter(|a| a.len() == 3) else {
+            continue;
+        };
+        let base_loc = vec3_from_json(&parts[0], [0.0; 3]);
+        let base_rot = vec3_from_json(&parts[1], [0.0; 3]);
+        let base_scale = vec3_from_json(&parts[2], [1.0; 3]);
+        let combined = placement * mat4_from_trs(base_loc, base_rot, base_scale);
+        let (scale, rotation, translation) = combined.to_scale_rotation_translation();
+        let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+        let generated = format!("Asset.{asset_id}.Mesh.{i}");
+        if let Ok(obj) = ctx.engine.find(Kind::Object, &generated) {
+            dom(ctx
+                .engine
+                .set_json(obj, "location", json!(translation.to_array())))?;
+            dom(ctx.engine.set_json(obj, "rotation_euler", json!([x, y, z])))?;
+            dom(ctx.engine.set_json(obj, "scale", json!(scale.to_array())))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn asset_pose(
+    ctx: &mut EngineCtx<'_>,
+    asset_id: u32,
+    channel: u32,
+    name: &str,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> Result {
+    let v = [x, y, z];
+    if !v.into_iter().all(f32::is_finite) {
+        return Err(invalid("nonfinite pose"));
+    }
+    match channel {
+        0..=2 => {
+            if channel == 2 && v.contains(&0.0) {
+                return Err(invalid("invalid pose channel or scale"));
+            }
+            let scene = dom(ctx.engine.active_scene())?;
+            let mut pose = ctx
+                .engine
+                .idprop_get(scene, &pose_key(asset_id))
+                .unwrap_or_else(|_| json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]));
+            if let Some(parts) = pose.as_array_mut().filter(|a| a.len() == 3) {
+                parts[channel as usize] = json!(v);
+            } else {
+                pose = json!([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
+                if let Some(parts) = pose.as_array_mut() {
+                    parts[channel as usize] = json!(v);
+                }
+            }
+            dom(ctx.engine.idprop_set(scene, &pose_key(asset_id), pose))?;
+            apply_asset_placement(ctx, asset_id)?;
+        }
+        3 => {
+            if name.is_empty() {
+                return Err(invalid("unknown joint"));
+            }
+            let scene = dom(ctx.engine.active_scene())?;
+            let key = format!("ba_asset_{asset_id}_joints");
+            let mut joints = ctx
+                .engine
+                .idprop_get(scene, &key)
+                .unwrap_or_else(|_| json!({}));
+            if !joints.is_object() {
+                joints = json!({});
+            }
+            if let Some(map) = joints.as_object_mut() {
+                map.insert(name.to_owned(), json!(v));
+            }
+            dom(ctx.engine.idprop_set(scene, &key, joints))?;
+        }
+        _ => return Err(invalid("invalid pose channel or scale")),
+    }
+    ctx.mark_edited();
+    Ok(())
+}
+
+pub(crate) fn link_asset(
+    ctx: &mut EngineCtx<'_>,
+    blend_path: &str,
+    name: &str,
+    make_override: bool,
+) -> Result<Vec<u32>> {
+    let bytes = std::fs::read(blend_path).map_err(io_err)?;
+    let source = ba_blend::Blend::parse(&bytes).map_err(engine_err)?;
+    let entries = ba_blend::linker::inspect(&source, false);
+    let mut objects = Vec::new();
+    let mut collections = Vec::new();
+    for entry in &entries {
+        if entry.name != name {
+            continue;
+        }
+        match entry.code.trim_end_matches('\0') {
+            "OB" => objects.push(entry.old),
+            "GR" => collections.push(entry.old),
+            _ => {}
+        }
+    }
+    let roots: Vec<u64> = if !objects.is_empty() {
+        objects
+    } else if !collections.is_empty() {
+        collections
+    } else {
+        return Err(invalid("asset name not found in library"));
+    };
+    if !ctx.engine.file_path().is_empty() {
+        let current = std::path::Path::new(&ctx.engine.file_path()).to_path_buf();
+        let candidate = std::path::Path::new(blend_path);
+        if let (Ok(a), Ok(b)) = (
+            std::fs::canonicalize(current),
+            std::fs::canonicalize(candidate),
+        ) && a == b
+        {
+            return Err(invalid("cannot link the current file as its own library"));
+        }
+    }
+    let mode = if make_override {
+        ba_blend::linker::Mode::Override
+    } else {
+        ba_blend::linker::Mode::Link
+    };
+    let handles = dom(ctx.engine.load_ids(&source, blend_path, &roots, mode))?;
+    let scene_h = dom(ctx.engine.active_scene())?;
+    let master = dom(ctx.engine.ptr(scene_h, "master_collection"))?
+        .ok_or_else(|| invalid("scene has no master collection"))?;
+    let mut out_objects = Vec::new();
+    for handle in handles {
+        match dom(ctx.engine.kind(handle))? {
+            Kind::Object => {
+                let linked = dom(ctx.engine.collection_items(master, "objects"))?.contains(&handle);
+                if !linked {
+                    dom(ctx.engine.link_object(master, handle))?;
+                }
+                out_objects.push(handle);
+            }
+            Kind::Collection => {
+                let linked = dom(ctx.engine.collection_items(master, "children"))?.contains(&handle);
+                if !linked {
+                    dom(ctx.engine.link_child(master, handle))?;
+                }
+                for child in dom(ctx.engine.collection_items(handle, "all_objects"))? {
+                    if dom(ctx.engine.kind(child))? == Kind::Object {
+                        out_objects.push(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    for handle in out_objects {
+        let id = ctx.intern_object(handle);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ctx.mark_edited();
+    Ok(ids)
+}
+
+pub(crate) fn ext_state_get(
+    ctx: &mut EngineCtx<'_>,
+    entity: &str,
+    slot_id: &str,
+) -> Result<Option<Vec<u8>>> {
+    if slot_id.is_empty() {
+        return Err(invalid("empty string"));
+    }
+    let scene = dom(ctx.engine.active_scene())?;
+    let target = if entity.is_empty() {
+        scene
+    } else {
+        ctx.engine.find(Kind::Object, entity).unwrap_or(scene)
+    };
+    let key = crate::host::ext_state_idprop_key(slot_id);
+    match ctx.engine.idprop_get_bytes(target, &key) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.code == ba_core::dom::BA_ERR_NOT_FOUND => Ok(None),
+        Err(e) => Err(super::shim_err(e)),
+    }
+}
+
+pub(crate) fn ext_state_set(
+    ctx: &mut EngineCtx<'_>,
+    entity: &str,
+    slot_id: &str,
+    bytes: &[u8],
+) -> Result {
+    if slot_id.is_empty() {
+        return Err(invalid("empty string"));
+    }
+    match crate::ext::native_ext_registry().validate_state(slot_id, bytes) {
+        Ok(()) => {}
+        Err(ba_ext::native_v2::NativeExtError::NotFound { .. }) => {}
+        Err(err) => return Err(engine_err(err)),
+    }
+    let scene = dom(ctx.engine.active_scene())?;
+    let target = if entity.is_empty() {
+        scene
+    } else {
+        ctx.engine.find(Kind::Object, entity).unwrap_or(scene)
+    };
+    let key = crate::host::ext_state_idprop_key(slot_id);
+    dom(ctx.engine.idprop_set_bytes(target, &key, bytes))?;
+    ctx.mark_edited();
+    Ok(())
+}
+
+fn escape_path_name(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub(crate) fn armature_set_bone_pose(
+    ctx: &mut EngineCtx<'_>,
+    obj_id: u32,
+    bone_name: &str,
+    frame: u32,
+    quat_xyzw: [f32; 4],
+    loc_xyz: Option<[f32; 3]>,
+) -> Result {
+    if bone_name.is_empty() {
+        return Err(invalid("bone_name must not be empty"));
+    }
+    if !quat_xyzw.into_iter().all(f32::is_finite) {
+        return Err(invalid("non-finite bone quaternion"));
+    }
+    if let Some(loc) = loc_xyz
+        && !loc.into_iter().all(f32::is_finite)
+    {
+        return Err(invalid("non-finite bone location"));
+    }
+    let raw = Quat::from_xyzw(quat_xyzw[0], quat_xyzw[1], quat_xyzw[2], quat_xyzw[3]);
+    let q = if raw.length_squared() > 1e-12 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let obj = ctx.resolve_object(obj_id)?;
+    let is_armature = ctx
+        .engine
+        .value(obj)
+        .ok()
+        .and_then(|v| v.follow("data").map(|d| d.ty() == "bArmature"))
+        .unwrap_or(false);
+    if !is_armature {
+        return Err(invalid("expected an armature object"));
+    }
+    let _ = dom(ctx.engine.ensure_object_pose(obj))?;
+    let base = format!("pose.bones[\"{}\"]", escape_path_name(bone_name));
+    let rot_path = format!("{base}.rotation_quaternion");
+    dom(ctx
+        .engine
+        .set_json(obj, &format!("{base}.rotation_mode"), json!("QUATERNION")))?;
+    dom(ctx.engine.set_json(obj, &rot_path, json!(q.to_array())))?;
+    dom(ctx
+        .engine
+        .keyframe_insert(obj, &rot_path, -1, Some(f64::from(frame))))?;
+    if let Some(loc) = loc_xyz {
+        let loc_path = format!("{base}.location");
+        dom(ctx.engine.set_json(obj, &loc_path, json!(loc)))?;
+        dom(ctx
+            .engine
+            .keyframe_insert(obj, &loc_path, -1, Some(f64::from(frame))))?;
+    }
+    ctx.mark_edited();
+    Ok(())
+}

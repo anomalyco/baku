@@ -262,7 +262,10 @@ pub(crate) enum PathUse {
 pub(crate) fn path_use(cmd: &str, key: &str) -> Option<PathUse> {
     use PathUse::{Adapter, Read, Session, Write};
     Some(match (cmd, key) {
-        ("config.set" | "script.run" | "session.open" | "session.save", _) => Session,
+        (
+            "config.set" | "script.run" | "script.run_blood" | "session.open" | "session.save",
+            _,
+        ) => Session,
         ("bake.maps", _) => Adapter,
         _ if crate::native_assets_ops::handler(cmd).is_some() => Adapter,
         ("camera.fit", "reference" | "render") => Read,

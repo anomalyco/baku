@@ -27,6 +27,12 @@ pub unsafe extern "C" fn ba_scene_find_mesh(
     out: *mut u32,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let name = unsafe { text(name)? };
+            let id = engine::with_engine(scene, |ctx| engine::scene_ops::find_mesh(ctx, &name))?;
+            unsafe { pointer(out)?.write(id) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| unsafe {
             let name = text(name)?;
             let id = d
@@ -88,6 +94,13 @@ pub unsafe extern "C" fn ba_spatial_clearance_exact(
     out: *mut BaClearance,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let clearance = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::clearance_exact(ctx, a, b)
+            })?;
+            unsafe { pointer(out)?.write(clearance) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| unsafe {
             let sample = d.film.geometry(&d.scene, d.film.frame)?;
             pointer(out)?.write(measure(&solid(&sample, a)?, &solid(&sample, b)?));
@@ -102,7 +115,7 @@ pub struct BaOverlap {
     pub b: u32,
     pub contact: BaClearance,
 }
-unsafe fn output<T: Copy>(values: &[T], out: *mut T, cap: usize, n: *mut usize) -> Result {
+pub(crate) unsafe fn output<T: Copy>(values: &[T], out: *mut T, cap: usize, n: *mut usize) -> Result {
     unsafe {
         pointer(n)?.write(values.len());
         if out.is_null() && cap == 0 {
@@ -132,6 +145,13 @@ pub unsafe extern "C" fn ba_spatial_overlaps(
     n: *mut usize,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let requested = unsafe { slice(ids, count)? };
+            let pairs = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::overlaps(ctx, requested)
+            })?;
+            return unsafe { output(&pairs, out, cap, n) };
+        }
         with(&SCENES, scene, |d| unsafe {
             let ids = selection(d, slice(ids, count)?)?;
             let sample = d.film.geometry(&d.scene, d.film.frame)?;
@@ -179,6 +199,14 @@ pub unsafe extern "C" fn ba_spatial_section(
     n: *mut usize,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let origin = unsafe { pointer(origin.cast_mut().cast::<[f64; 3]>())?.read() };
+            let normal = unsafe { pointer(normal.cast_mut().cast::<[f64; 3]>())?.read() };
+            let segments = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::section(ctx, id, origin, normal)
+            })?;
+            return unsafe { output(&segments, out, cap, n) };
+        }
         with(&SCENES, scene, |d| unsafe {
             let origin = DVec3::from_array(pointer(origin.cast_mut().cast())?.read());
             let normal = DVec3::from_array(pointer(normal.cast_mut().cast())?.read())
@@ -332,6 +360,14 @@ pub unsafe extern "C" fn ba_camera_fit(
     out: *mut BaCamera,
 ) -> BaStatus {
     boundary(|| {
+        if engine::is_engine_scene(scene) {
+            let targets = unsafe { slice(ids, n)? };
+            let camera = engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_fit(ctx, targets, w, h, az, el, fill, lens)
+            })?;
+            unsafe { pointer(out)?.write(camera) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| unsafe {
             let p = points(d, slice(ids, n)?, d.film.frame)?;
             pointer(out)?.write(fit(

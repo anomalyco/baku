@@ -1,0 +1,2110 @@
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    mesh::MeshGeometry,
+};
+use ba_ffi::*;
+use std::collections::HashSet;
+use std::ffi::CString;
+
+fn ok(status: BaStatus, what: &str) {
+    assert_eq!(
+        status,
+        BaStatus::Ok,
+        "{what}: {}",
+        ba_ffi::last_error_string()
+    );
+}
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * b.abs().max(1.0)
+}
+
+fn assert_vec3(actual: [f32; 3], expected: [f32; 3]) {
+    for axis in 0..3 {
+        assert!(
+            approx(actual[axis], expected[axis]),
+            "component {axis}: expected {expected:?}, got {actual:?}"
+        );
+    }
+}
+
+fn assert_vec4(actual: [f32; 4], expected: [f32; 4]) {
+    for axis in 0..4 {
+        assert!(
+            approx(actual[axis], expected[axis]),
+            "component {axis}: expected {expected:?}, got {actual:?}"
+        );
+    }
+}
+
+fn assert_bounds(bounds: BaBounds, min: [f32; 3], max: [f32; 3]) {
+    assert_vec3(bounds.min, min);
+    assert_vec3(bounds.max, max);
+}
+
+fn parse_nul_list(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&byte| byte == 0)
+        .filter(|item| !item.is_empty())
+        .map(|item| String::from_utf8(item.to_vec()).unwrap())
+        .collect()
+}
+
+fn json_vec3(value: serde_json::Value) -> [f32; 3] {
+    let array = value.as_array().expect("expected JSON array");
+    assert_eq!(array.len(), 3);
+    array
+        .iter()
+        .map(|item| item.as_f64().expect("expected number") as f32)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+fn json_vec4(value: serde_json::Value) -> [f32; 4] {
+    let array = value.as_array().expect("expected JSON array");
+    assert_eq!(array.len(), 4);
+    array
+        .iter()
+        .map(|item| item.as_f64().expect("expected number") as f32)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+fn read_name(what: &str, call: impl FnOnce(*mut u8, usize, *mut usize) -> BaStatus) -> String {
+    let mut buffer = [0u8; 256];
+    let mut length = 0usize;
+    ok(call(buffer.as_mut_ptr(), buffer.len(), &mut length), what);
+    String::from_utf8(buffer[..length].to_vec()).unwrap()
+}
+
+fn read_nul_names(
+    what: &str,
+    call: impl FnOnce(*mut u8, usize, *mut usize) -> BaStatus,
+) -> Vec<String> {
+    let mut buffer = [0u8; 1024];
+    let mut length = 0usize;
+    ok(call(buffer.as_mut_ptr(), buffer.len(), &mut length), what);
+    parse_nul_list(&buffer[..length])
+}
+
+fn scene_info(scene: u64) -> BaSceneInfo {
+    let mut info = BaSceneInfo::default();
+    ok(unsafe { ba_scene_info(scene, &mut info) }, "scene_info");
+    info
+}
+
+fn find_id(scene: u64, name: &str) -> u32 {
+    let name = CString::new(name).unwrap();
+    let mut id = 0u32;
+    ok(
+        unsafe { ba_scene_find_object(scene, name.as_ptr(), &mut id) },
+        "scene_find_object",
+    );
+    id
+}
+
+fn find_status(scene: u64, name: &str) -> BaStatus {
+    let name = CString::new(name).unwrap();
+    let mut id = 0u32;
+    unsafe { ba_scene_find_object(scene, name.as_ptr(), &mut id) }
+}
+
+fn list_objects(scene: u64, pattern: &str) -> Vec<u32> {
+    let pattern = CString::new(pattern).unwrap();
+    let mut buffer = vec![0u32; 4096];
+    let mut length = 0usize;
+    ok(
+        unsafe {
+            ba_scene_objects(
+                scene,
+                pattern.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut length,
+            )
+        },
+        "scene_objects",
+    );
+    buffer.truncate(length);
+    buffer
+}
+
+fn list_selected(scene: u64) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_scene_selected(scene, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "scene_selected",
+    );
+    buffer[..length].to_vec()
+}
+
+fn list_collections(scene: u64) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_scene_collections(scene, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "scene_collections",
+    );
+    buffer[..length].to_vec()
+}
+
+fn list_collection_objects(scene: u64, id: u32, recursive: u32) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe {
+            ba_collection_objects(
+                scene,
+                id,
+                recursive,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut length,
+            )
+        },
+        "collection_objects",
+    );
+    buffer[..length].to_vec()
+}
+
+fn list_materials(scene: u64) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_scene_materials(scene, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "scene_materials",
+    );
+    buffer[..length].to_vec()
+}
+
+fn list_lights(scene: u64) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_scene_lights(scene, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "scene_lights",
+    );
+    buffer[..length].to_vec()
+}
+
+fn list_cameras(scene: u64) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_scene_cameras(scene, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "scene_cameras",
+    );
+    buffer[..length].to_vec()
+}
+
+fn object_name(scene: u64, id: u32) -> String {
+    read_name("object_name", |out, cap, len| unsafe {
+        ba_object_name(scene, id, out, cap, len)
+    })
+}
+
+fn collection_name(scene: u64, id: u32) -> String {
+    read_name("collection_name", |out, cap, len| unsafe {
+        ba_collection_name(scene, id, out, cap, len)
+    })
+}
+
+fn material_name(scene: u64, id: u32) -> String {
+    read_name("material_name", |out, cap, len| unsafe {
+        ba_material_name(scene, id, out, cap, len)
+    })
+}
+
+fn light_name(scene: u64, id: u32) -> String {
+    read_name("light_name", |out, cap, len| unsafe {
+        ba_light_name(scene, id, out, cap, len)
+    })
+}
+
+fn camera_name(scene: u64, id: u32) -> String {
+    read_name("camera_name", |out, cap, len| unsafe {
+        ba_camera_name(scene, id, out, cap, len)
+    })
+}
+
+fn object_kind(scene: u64, id: u32) -> u32 {
+    let mut kind = 0u32;
+    ok(
+        unsafe { ba_object_kind(scene, id, &mut kind) },
+        "object_kind",
+    );
+    kind
+}
+
+fn object_bounds(scene: u64, id: u32, evaluated: bool) -> BaBounds {
+    let mut bounds = BaBounds::default();
+    ok(
+        unsafe { ba_object_bounds(scene, id, u32::from(evaluated), &mut bounds) },
+        "object_bounds",
+    );
+    bounds
+}
+
+fn object_pos(scene: u64, id: u32) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    ok(
+        unsafe { ba_object_get_pos(scene, id, xyz.as_mut_ptr()) },
+        "object_get_pos",
+    );
+    xyz
+}
+
+fn object_rot(scene: u64, id: u32) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    ok(
+        unsafe { ba_object_get_rot(scene, id, xyz.as_mut_ptr()) },
+        "object_get_rot",
+    );
+    xyz
+}
+
+fn object_scale(scene: u64, id: u32) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    ok(
+        unsafe { ba_object_get_scale(scene, id, xyz.as_mut_ptr()) },
+        "object_get_scale",
+    );
+    xyz
+}
+
+fn object_children(scene: u64, id: u32) -> Vec<u32> {
+    let mut buffer = [0u32; 64];
+    let mut length = 0usize;
+    ok(
+        unsafe { ba_object_children(scene, id, buffer.as_mut_ptr(), buffer.len(), &mut length) },
+        "object_children",
+    );
+    buffer[..length].to_vec()
+}
+
+fn object_material_slots(scene: u64, id: u32) -> Vec<u32> {
+    let mut buffer = [0u32; 16];
+    let mut length = 0usize;
+    ok(
+        unsafe {
+            ba_object_material_slots(scene, id, buffer.as_mut_ptr(), buffer.len(), &mut length)
+        },
+        "object_material_slots",
+    );
+    buffer[..length].to_vec()
+}
+
+fn object_modifiers(scene: u64, id: u32) -> Vec<String> {
+    read_nul_names("object_modifiers", |out, cap, len| unsafe {
+        ba_object_modifiers(scene, id, out, cap, len)
+    })
+}
+
+fn object_shape_keys(scene: u64, id: u32) -> Vec<String> {
+    read_nul_names("object_shape_keys", |out, cap, len| unsafe {
+        ba_object_shape_keys(scene, id, out, cap, len)
+    })
+}
+
+fn object_attributes(scene: u64, id: u32) -> Vec<String> {
+    read_nul_names("object_attributes", |out, cap, len| unsafe {
+        ba_object_attributes(scene, id, out, cap, len)
+    })
+}
+
+fn object_hidden(scene: u64, id: u32) -> u32 {
+    let mut hidden = 0u32;
+    ok(
+        unsafe { ba_object_is_hidden(scene, id, &mut hidden) },
+        "object_is_hidden",
+    );
+    hidden
+}
+
+fn material_float(scene: u64, id: u32, param: u32) -> f32 {
+    let mut value = 0.0f32;
+    ok(
+        unsafe { ba_material_get_float(scene, id, param, &mut value) },
+        "material_get_float",
+    );
+    value
+}
+
+fn material_color(scene: u64, id: u32, param: u32) -> [f32; 4] {
+    let mut rgba = [0.0f32; 4];
+    ok(
+        unsafe { ba_material_get_color(scene, id, param, rgba.as_mut_ptr()) },
+        "material_get_color",
+    );
+    rgba
+}
+
+fn light_pos(scene: u64, id: u32) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    ok(
+        unsafe { ba_light_get_pos(scene, id, xyz.as_mut_ptr()) },
+        "light_get_pos",
+    );
+    xyz
+}
+
+fn light_color(scene: u64, id: u32) -> [f32; 3] {
+    let mut rgb = [0.0f32; 3];
+    ok(
+        unsafe { ba_light_get_color(scene, id, rgb.as_mut_ptr()) },
+        "light_get_color",
+    );
+    rgb
+}
+
+fn light_energy(scene: u64, id: u32) -> f32 {
+    let mut watts = 0.0f32;
+    ok(
+        unsafe { ba_light_get_energy(scene, id, &mut watts) },
+        "light_get_energy",
+    );
+    watts
+}
+
+fn camera_pos(scene: u64, id: u32) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    ok(
+        unsafe { ba_camera_get_pos(scene, id, xyz.as_mut_ptr()) },
+        "camera_get_pos",
+    );
+    xyz
+}
+
+fn camera_lens(scene: u64, id: u32) -> f32 {
+    let mut lens = 0.0f32;
+    ok(
+        unsafe { ba_camera_get_lens(scene, id, &mut lens) },
+        "camera_get_lens",
+    );
+    lens
+}
+
+fn scene_frame(scene: u64) -> i32 {
+    let mut frame = 0i32;
+    ok(
+        unsafe { ba_scene_get_frame(scene, &mut frame) },
+        "scene_get_frame",
+    );
+    frame
+}
+
+fn cube_geometry() -> MeshGeometry {
+    let positions = vec![
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let faces = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    let corner_verts = faces.iter().flatten().copied().collect();
+    let face_offsets = (0..=faces.len() as i32).map(|i| i * 4).collect();
+    MeshGeometry {
+        positions,
+        edges: Vec::new(),
+        face_offsets,
+        corner_verts,
+        uvs: Vec::new(),
+        material_indices: Vec::new(),
+        sharp_face: Vec::new(),
+        sharp_edge: Vec::new(),
+    }
+}
+
+fn plane_geometry() -> MeshGeometry {
+    MeshGeometry {
+        positions: vec![
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ],
+        edges: Vec::new(),
+        face_offsets: vec![0, 4],
+        corner_verts: vec![0, 1, 2, 3],
+        uvs: Vec::new(),
+        material_indices: Vec::new(),
+        sharp_face: Vec::new(),
+        sharp_edge: Vec::new(),
+    }
+}
+
+fn merge_geometry() -> MeshGeometry {
+    MeshGeometry {
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ],
+        edges: Vec::new(),
+        face_offsets: vec![0, 3, 6],
+        corner_verts: vec![0, 1, 2, 3, 4, 5],
+        uvs: Vec::new(),
+        material_indices: Vec::new(),
+        sharp_face: Vec::new(),
+        sharp_edge: Vec::new(),
+    }
+}
+
+fn grid_geometry(nx: usize, ny: usize) -> MeshGeometry {
+    let mut positions = Vec::new();
+    for y in 0..=ny {
+        for x in 0..=nx {
+            positions.push([x as f32 / nx as f32 - 0.5, y as f32 / ny as f32 - 0.5, 0.0]);
+        }
+    }
+    let mut corner_verts = Vec::new();
+    let mut face_offsets = vec![0i32];
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = y * (nx + 1) + x;
+            let a = i as i32;
+            let b = (i + 1) as i32;
+            let c = (i + nx + 2) as i32;
+            let d = (i + nx + 1) as i32;
+            corner_verts.extend([a, b, c, d]);
+            face_offsets.push(corner_verts.len() as i32);
+        }
+    }
+    MeshGeometry {
+        positions,
+        edges: Vec::new(),
+        face_offsets,
+        corner_verts,
+        uvs: Vec::new(),
+        material_indices: Vec::new(),
+        sharp_face: Vec::new(),
+        sharp_edge: Vec::new(),
+    }
+}
+
+fn create_mesh_object(engine: &mut NativeEngine, name: &str, geometry: &MeshGeometry) -> Handle {
+    let mesh = engine.create(Kind::Mesh, &format!("{name}_Mesh")).unwrap();
+    engine.mesh_replace(mesh, geometry).unwrap();
+    engine.create_object(name, Some(mesh)).unwrap()
+}
+
+fn build_layered_material(engine: &mut NativeEngine, name: &str) -> Handle {
+    let material = engine.create(Kind::Material, name).unwrap();
+    engine.enable_nodes(material).unwrap();
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let bsdf = engine.find_node(tree, "Principled BSDF").unwrap();
+
+    let noise = engine
+        .create_node(tree, "ShaderNodeTexNoise", "Noise Texture")
+        .unwrap();
+    let noise_scale = engine
+        .create_input_socket(noise, "NodeSocketFloat", "Scale", "Scale")
+        .unwrap();
+    engine.set_socket_float(noise_scale, 4.0).unwrap();
+    let noise_fac = engine
+        .create_output_socket(noise, "NodeSocketFloat", "Fac", "Factor")
+        .unwrap();
+
+    let bump = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
+    let bump_strength = engine
+        .create_input_socket(bump, "NodeSocketFloat", "Strength", "Strength")
+        .unwrap();
+    engine.set_socket_float(bump_strength, 0.35).unwrap();
+    let bump_height = engine
+        .create_input_socket(bump, "NodeSocketFloat", "Height", "Height")
+        .unwrap();
+    let _bump_normal = engine
+        .create_input_socket(bump, "NodeSocketVector", "Normal", "Normal")
+        .unwrap();
+    let bump_normal_out = engine
+        .create_output_socket(bump, "NodeSocketVector", "Normal", "Normal")
+        .unwrap();
+
+    engine
+        .create_link(tree, noise, noise_fac, bump, bump_height)
+        .unwrap();
+    let bsdf_normal = engine.find_socket(bsdf, "Normal").unwrap();
+    engine
+        .create_link(tree, bump, bump_normal_out, bsdf, bsdf_normal)
+        .unwrap();
+    material
+}
+
+fn socket_float(engine: &NativeEngine, material: Handle, node_name: &str, socket: &str) -> f32 {
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let node = engine.find_node(tree, node_name).unwrap();
+    let socket = engine.find_socket(node, socket).unwrap();
+    engine
+        .get_json(socket, "default_value")
+        .unwrap()
+        .as_f64()
+        .unwrap() as f32
+}
+
+fn socket_color(
+    engine: &NativeEngine,
+    material: Handle,
+    node_name: &str,
+    socket: &str,
+) -> [f32; 4] {
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    let node = engine.find_node(tree, node_name).unwrap();
+    let socket = engine.find_socket(node, socket).unwrap();
+    json_vec4(engine.get_json(socket, "default_value").unwrap())
+}
+
+#[test]
+fn direct_engine_queries_and_inplace_mutations_preserve_existing_scene() {
+    let mut engine = NativeEngine::new().unwrap();
+    let scene = engine.active_scene().unwrap();
+    let master = engine.ptr(scene, "master_collection").unwrap().unwrap();
+    let collection = engine.create(Kind::Collection, "Props").unwrap();
+    engine.link_child(master, collection).unwrap();
+    let material = build_layered_material(&mut engine, "Layered");
+
+    let cube = cube_geometry();
+    let prop_a = create_mesh_object(&mut engine, "Prop_A", &cube);
+    engine.append_material(prop_a, material).unwrap();
+    engine.link_object(collection, prop_a).unwrap();
+    engine.shape_key_add(prop_a, "Smile", false).unwrap();
+    let modifier = engine.create_modifier(prop_a, "BEVEL", "Bevel").unwrap();
+    engine
+        .set_json(modifier, "width", serde_json::json!(0.05))
+        .unwrap();
+    engine
+        .set_json(modifier, "segments", serde_json::json!(2))
+        .unwrap();
+    let prop_a_mesh = engine.ptr(prop_a, "data").unwrap().unwrap();
+    let wear = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+    engine
+        .mesh_attribute_set(
+            prop_a_mesh,
+            "wear",
+            MeshAttributeDomain::Point,
+            MeshAttributeType::Float,
+            MeshAttributeValues::Floats(&wear),
+        )
+        .unwrap();
+
+    let prop_b = create_mesh_object(&mut engine, "Prop_B", &cube);
+    engine
+        .set_json(prop_b, "hide_viewport", serde_json::json!(true))
+        .unwrap();
+    engine
+        .set_json(prop_b, "hide_render", serde_json::json!(true))
+        .unwrap();
+
+    let prop_c = create_mesh_object(&mut engine, "Prop_C", &cube);
+    engine
+        .set_vec(prop_c, "location", &[4.0, 0.0, 0.0])
+        .unwrap();
+    let _prop_child = create_mesh_object(&mut engine, "Prop_Child", &cube);
+
+    let light_data = engine.create(Kind::Light, "Key_Lamp").unwrap();
+    let light_obj = engine.create_object("Key_Lamp", Some(light_data)).unwrap();
+    engine
+        .set_vec(light_obj, "location", &[2.0, -3.0, 6.0])
+        .unwrap();
+    engine
+        .set_json(light_data, "energy", serde_json::json!(500.0))
+        .unwrap();
+    engine
+        .set_json(light_data, "color", serde_json::json!([1.0, 0.95, 0.9]))
+        .unwrap();
+
+    let cam_data_hero = engine.create(Kind::Camera, "Cam_Hero").unwrap();
+    let cam_hero = engine
+        .create_object("Cam_Hero", Some(cam_data_hero))
+        .unwrap();
+    engine
+        .set_vec(cam_hero, "location", &[0.0, -6.0, 2.0])
+        .unwrap();
+    engine.set_f64(cam_data_hero, "lens", 50.0).unwrap();
+    let cam_data_alt = engine.create(Kind::Camera, "Cam_Alt").unwrap();
+    let cam_alt = engine.create_object("Cam_Alt", Some(cam_data_alt)).unwrap();
+    engine
+        .set_vec(cam_alt, "location", &[-3.0, -5.0, 1.5])
+        .unwrap();
+    engine.set_f64(cam_data_alt, "lens", 35.0).unwrap();
+    engine.set_ptr(scene, "camera", Some(cam_hero)).unwrap();
+
+    engine.flush_deferred().unwrap();
+
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    assert_eq!(engine.nodes(tree).unwrap().len(), 4);
+    assert_eq!(engine.links(tree).unwrap().len(), 3);
+
+    let saved_state = [0x00u8, 0x11, 0x22, 0x33, 0x80, 0x7f, 0xfe, 0xff];
+    let state_slot = CString::new("baku.direct.test.v1").unwrap();
+    let state_entity = CString::new("").unwrap();
+
+    let mut edited_flag = false;
+    engine
+        .defer_edit_no_flush(|engine| {
+            let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
+                assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::InvalidHandle);
+
+                let info = scene_info(s);
+                assert_eq!(info.is_engine_backed, 1);
+                assert_eq!(info.object_count, 7);
+                assert_eq!(info.mesh_count, 4);
+                assert_eq!(info.material_count, 1);
+                assert_eq!(info.light_count, 1);
+                assert_eq!(info.camera_count, 2);
+                // The embedded master collection is not a top-level Kind::Collection.
+                assert_eq!(info.collection_count, 1);
+                assert_eq!(info.frame_start, 1);
+                assert_eq!(info.frame_end, 250);
+                assert_eq!(info.fps, 24);
+                assert!(approx(info.fps_base, 1.0));
+                assert_eq!(info.has_active_camera, 1);
+                assert_eq!(info.has_bounds, 1);
+                assert_vec3(info.bounds_min, [-1.0, -1.0, -1.0]);
+                assert_vec3(info.bounds_max, [5.0, 1.0, 1.0]);
+                assert_eq!(info.total_vertices, 32);
+                assert_eq!(info.total_faces, 24);
+
+                let prop_a_id = find_id(s, "Prop_A");
+                let prop_b_id = find_id(s, "Prop_B");
+                let prop_c_id = find_id(s, "Prop_C");
+                let prop_child_id = find_id(s, "Prop_Child");
+                assert_ne!(find_status(s, "No_Such_Object"), BaStatus::Ok);
+
+                let all = list_objects(s, "");
+                assert_eq!(all.len(), 7);
+                for id in [prop_a_id, prop_b_id, prop_c_id, prop_child_id] {
+                    assert!(all.contains(&id));
+                }
+                let prefix = list_objects(s, "Prop_");
+                let glob = list_objects(s, "Prop_*");
+                assert_eq!(
+                    prefix.into_iter().collect::<HashSet<_>>(),
+                    HashSet::from([prop_a_id, prop_b_id, prop_c_id, prop_child_id])
+                );
+                assert_eq!(
+                    glob.into_iter().collect::<HashSet<_>>(),
+                    HashSet::from([prop_a_id, prop_b_id, prop_c_id, prop_child_id])
+                );
+
+                // Verify clearing selection before setting a custom pair (create_object may select new objects).
+                ok(
+                    unsafe { ba_scene_set_selected(s, std::ptr::null(), 0, BA_INVALID_ID) },
+                    "scene_set_selected clear",
+                );
+                assert!(list_selected(s).is_empty());
+                let selection = [prop_a_id, prop_c_id];
+                ok(
+                    unsafe {
+                        ba_scene_set_selected(s, selection.as_ptr(), selection.len(), prop_a_id)
+                    },
+                    "scene_set_selected",
+                );
+                assert_eq!(
+                    list_selected(s).into_iter().collect::<HashSet<_>>(),
+                    HashSet::from([prop_a_id, prop_c_id])
+                );
+
+                let collections = list_collections(s);
+                // Excludes the embedded scene master collection (matches bpy.data.collections).
+                assert_eq!(collections.len(), 1);
+                let mut coll_id = 0u32;
+                let c_props = CString::new("Props").unwrap();
+                ok(
+                    unsafe { ba_scene_find_collection(s, c_props.as_ptr(), &mut coll_id) },
+                    "scene_find_collection",
+                );
+                assert!(collections.contains(&coll_id));
+                assert_eq!(collection_name(s, coll_id), "Props");
+                assert_eq!(list_collection_objects(s, coll_id, 0), vec![prop_a_id]);
+                assert_eq!(list_collection_objects(s, coll_id, 1), vec![prop_a_id]);
+
+                let materials = list_materials(s);
+                assert_eq!(materials.len(), 1);
+                let material_id = materials[0];
+                assert_eq!(material_name(s, material_id), "Layered");
+
+                let lights = list_lights(s);
+                assert_eq!(lights.len(), 1);
+                let light_id = lights[0];
+                let mut found_light = 0u32;
+                let c_lamp = CString::new("Key_Lamp").unwrap();
+                ok(
+                    unsafe { ba_light_find(s, c_lamp.as_ptr(), &mut found_light) },
+                    "light_find",
+                );
+                assert_eq!(found_light, light_id);
+                assert_eq!(light_name(s, light_id), "Key_Lamp");
+                let mut light_object_id = 0u32;
+                ok(
+                    unsafe { ba_light_as_object(s, light_id, &mut light_object_id) },
+                    "light_as_object",
+                );
+                assert_eq!(object_name(s, light_object_id), "Key_Lamp");
+                assert_eq!(object_kind(s, light_object_id), BA_OBJ_LIGHT);
+
+                let cameras = list_cameras(s);
+                assert_eq!(cameras.len(), 2);
+                let mut hero_id = 0u32;
+                let mut alt_id = 0u32;
+                let c_hero = CString::new("Cam_Hero").unwrap();
+                let c_alt = CString::new("Cam_Alt").unwrap();
+                ok(
+                    unsafe { ba_camera_find(s, c_hero.as_ptr(), &mut hero_id) },
+                    "camera_find hero",
+                );
+                ok(
+                    unsafe { ba_camera_find(s, c_alt.as_ptr(), &mut alt_id) },
+                    "camera_find alt",
+                );
+                assert_ne!(hero_id, alt_id);
+                assert!(cameras.contains(&hero_id));
+                assert!(cameras.contains(&alt_id));
+                assert_eq!(info.active_camera_id, hero_id);
+                assert_eq!(camera_name(s, hero_id), "Cam_Hero");
+                let mut active_camera = 0u32;
+                ok(
+                    unsafe { ba_camera_active(s, &mut active_camera) },
+                    "camera_active",
+                );
+                assert_eq!(active_camera, hero_id);
+                ok(ba_camera_set_active(s, alt_id), "camera_set_active alt");
+                ok(
+                    unsafe { ba_camera_active(s, &mut active_camera) },
+                    "camera_active alt",
+                );
+                assert_eq!(active_camera, alt_id);
+                ok(ba_camera_set_active(s, hero_id), "camera_set_active hero");
+                ok(
+                    unsafe { ba_camera_active(s, &mut active_camera) },
+                    "camera_active hero",
+                );
+                assert_eq!(active_camera, hero_id);
+                let mut camera_object_id = 0u32;
+                ok(
+                    unsafe { ba_camera_as_object(s, hero_id, &mut camera_object_id) },
+                    "camera_as_object",
+                );
+                assert_eq!(object_name(s, camera_object_id), "Cam_Hero");
+                assert_eq!(object_kind(s, camera_object_id), BA_OBJ_CAMERA);
+
+                assert_eq!(object_name(s, prop_a_id), "Prop_A");
+                assert_eq!(object_kind(s, prop_a_id), BA_OBJ_MESH);
+                assert_bounds(
+                    object_bounds(s, prop_a_id, false),
+                    [-1.0, -1.0, -1.0],
+                    [1.0, 1.0, 1.0],
+                );
+                let evaluated_bounds = object_bounds(s, prop_a_id, true);
+                assert!(evaluated_bounds.min[0] <= evaluated_bounds.max[0]);
+                assert_vec3(object_pos(s, prop_a_id), [0.0, 0.0, 0.0]);
+                assert_vec3(object_rot(s, prop_a_id), [0.0, 0.0, 0.0]);
+                assert_vec3(object_scale(s, prop_a_id), [1.0, 1.0, 1.0]);
+
+                assert_vec3(object_pos(s, prop_c_id), [4.0, 0.0, 0.0]);
+                ok(ba_object_move_by(s, prop_c_id, 1.0, 2.0, 3.0), "move_by");
+                assert_vec3(object_pos(s, prop_c_id), [5.0, 2.0, 3.0]);
+                ok(
+                    ba_object_rotate_by(s, prop_c_id, 0.0, 0.0, 0.5),
+                    "rotate_by",
+                );
+                assert_vec3(object_rot(s, prop_c_id), [0.0, 0.0, 0.5]);
+                ok(
+                    ba_scene_pose(s, prop_c_id, 0, 0, 4.0, 0.0, 0.0),
+                    "scene_pose location",
+                );
+                assert_vec3(object_pos(s, prop_c_id), [4.0, 0.0, 0.0]);
+                ok(
+                    ba_scene_pose(s, prop_c_id, 1, 0, 0.0, 0.0, 0.0),
+                    "scene_pose rotation",
+                );
+                assert_vec3(object_rot(s, prop_c_id), [0.0, 0.0, 0.0]);
+                ok(
+                    ba_scene_pose(s, prop_c_id, 2, 0, 2.0, 1.0, 1.0),
+                    "scene_pose scale",
+                );
+                assert_vec3(object_scale(s, prop_c_id), [2.0, 1.0, 1.0]);
+                ok(
+                    ba_scene_pose(s, prop_c_id, 2, 0, 1.0, 1.0, 1.0),
+                    "scene_pose scale reset",
+                );
+
+                ok(ba_scene_parent(s, prop_child_id, prop_a_id), "scene_parent");
+                let mut has_parent = 0u32;
+                let mut parent_id = 0u32;
+                ok(
+                    unsafe {
+                        ba_object_get_parent(s, prop_child_id, &mut has_parent, &mut parent_id)
+                    },
+                    "object_get_parent",
+                );
+                assert_eq!(has_parent, 1);
+                assert_eq!(parent_id, prop_a_id);
+                assert_eq!(object_children(s, prop_a_id), vec![prop_child_id]);
+                ok(ba_object_unparent(s, prop_child_id), "object_unparent");
+                ok(
+                    unsafe {
+                        ba_object_get_parent(s, prop_child_id, &mut has_parent, &mut parent_id)
+                    },
+                    "object_get_parent unparented",
+                );
+                assert_eq!(has_parent, 0);
+                assert!(object_children(s, prop_a_id).is_empty());
+
+                let mut dup_id = BA_INVALID_ID;
+                let mut inst_id = BA_INVALID_ID;
+                let c_dup = CString::new("Prop_Dup").unwrap();
+                let c_inst = CString::new("Prop_Inst").unwrap();
+                ok(
+                    unsafe { ba_object_duplicate(s, prop_a_id, c_dup.as_ptr(), 0, &mut dup_id) },
+                    "object_duplicate deep",
+                );
+                ok(
+                    unsafe { ba_object_duplicate(s, prop_a_id, c_inst.as_ptr(), 1, &mut inst_id) },
+                    "object_duplicate linked",
+                );
+                assert_ne!(dup_id, prop_a_id);
+                assert_ne!(inst_id, prop_a_id);
+                assert_ne!(dup_id, inst_id);
+                assert_eq!(object_name(s, dup_id), "Prop_Dup");
+                assert_eq!(object_name(s, inst_id), "Prop_Inst");
+                ok(ba_mesh_solidify(s, dup_id, 0.1, 0.0), "solidify duplicate");
+
+                let mut delete_id = BA_INVALID_ID;
+                let c_delete = CString::new("Prop_Delete").unwrap();
+                ok(
+                    unsafe {
+                        ba_object_duplicate(s, prop_c_id, c_delete.as_ptr(), 0, &mut delete_id)
+                    },
+                    "object_duplicate temp",
+                );
+                ok(ba_object_delete(s, delete_id), "object_delete");
+                assert_ne!(find_status(s, "Prop_Delete"), BaStatus::Ok);
+
+                assert_eq!(object_hidden(s, prop_b_id), 1);
+                ok(ba_object_set_hidden(s, prop_b_id, 0), "object_set_hidden 0");
+                assert_eq!(object_hidden(s, prop_b_id), 0);
+                ok(ba_object_set_hidden(s, prop_b_id, 1), "object_set_hidden 1");
+                assert_eq!(object_hidden(s, prop_b_id), 1);
+
+                ok(
+                    ba_object_place_on(s, prop_c_id, prop_a_id, 0.5),
+                    "object_place_on",
+                );
+                assert_vec3(object_pos(s, prop_c_id), [4.0, 0.0, 2.5]);
+                assert_bounds(
+                    object_bounds(s, prop_c_id, false),
+                    [3.0, -1.0, 1.5],
+                    [5.0, 1.0, 3.5],
+                );
+                ok(
+                    ba_object_align_to(s, prop_c_id, prop_a_id, 1, BA_ALIGN_CENTER),
+                    "object_align_to",
+                );
+                assert_vec3(object_pos(s, prop_c_id), [0.0, 0.0, 2.5]);
+                ok(
+                    ba_scene_pose(s, prop_c_id, 0, 0, 4.0, 0.0, 0.0),
+                    "scene_pose restore",
+                );
+                assert_vec3(object_pos(s, prop_c_id), [4.0, 0.0, 0.0]);
+
+                assert_eq!(object_material_slots(s, prop_a_id), vec![material_id]);
+                assert_eq!(object_modifiers(s, prop_a_id), vec!["Bevel".to_owned()]);
+                assert_eq!(object_shape_keys(s, prop_a_id), vec!["Smile".to_owned()]);
+                assert!(object_attributes(s, prop_a_id).contains(&"wear".to_owned()));
+                assert!(object_modifiers(s, prop_b_id).is_empty());
+                assert!(object_shape_keys(s, prop_b_id).is_empty());
+
+                ok(
+                    ba_material_set_float(s, material_id, BA_MAT_ROUGHNESS, 0.17),
+                    "material_set_float",
+                );
+                assert!(approx(
+                    material_float(s, material_id, BA_MAT_ROUGHNESS),
+                    0.17
+                ));
+                ok(
+                    ba_material_set_color(s, material_id, BA_MAT_BASE_COLOR, 0.2, 0.4, 0.6, 0.8),
+                    "material_set_color",
+                );
+                assert_vec4(
+                    material_color(s, material_id, BA_MAT_BASE_COLOR),
+                    [0.2, 0.4, 0.6, 0.8],
+                );
+
+                assert_vec3(light_pos(s, light_id), [2.0, -3.0, 6.0]);
+                ok(
+                    ba_light_set_pos(s, light_id, 1.0, -2.0, 5.0),
+                    "light_set_pos",
+                );
+                assert_vec3(light_pos(s, light_id), [1.0, -2.0, 5.0]);
+                ok(
+                    ba_light_look_at(s, light_id, 0.0, 0.0, 0.0),
+                    "light_look_at",
+                );
+                ok(ba_light_set_energy(s, light_id, 321.0), "light_set_energy");
+                assert!(approx(light_energy(s, light_id), 321.0));
+                ok(
+                    ba_light_set_color(s, light_id, 0.3, 0.6, 0.9),
+                    "light_set_color",
+                );
+                assert_vec3(light_color(s, light_id), [0.3, 0.6, 0.9]);
+                ok(
+                    ba_light_set_temperature(s, light_id, 5600.0),
+                    "light_set_temperature",
+                );
+                ok(ba_light_set_spread(s, light_id, 0.75), "light_set_spread");
+                ok(ba_light_set_shadow(s, light_id, 1), "light_set_shadow");
+                ok(
+                    ba_light_key_energy(s, light_id, 12, 777.0),
+                    "light_key_energy",
+                );
+
+                assert_vec3(camera_pos(s, hero_id), [0.0, -6.0, 2.0]);
+                ok(
+                    ba_camera_set_pos(s, hero_id, 1.0, -5.0, 2.5),
+                    "camera_set_pos",
+                );
+                assert_vec3(camera_pos(s, hero_id), [1.0, -5.0, 2.5]);
+                ok(
+                    ba_camera_look_at(s, hero_id, 0.0, 0.0, 0.0),
+                    "camera_look_at",
+                );
+                ok(ba_camera_set_lens(s, hero_id, 85.0), "camera_set_lens");
+                assert!(approx(camera_lens(s, hero_id), 85.0));
+                ok(ba_camera_set_dof(s, hero_id, 4.5, 2.0), "camera_set_dof");
+                ok(
+                    ba_camera_set_shift(s, hero_id, 0.1, -0.05),
+                    "camera_set_shift",
+                );
+                ok(
+                    ba_camera_frame_object(s, hero_id, prop_a_id, 1.5),
+                    "camera_frame_object",
+                );
+
+                ok(ba_scene_set_frame_range(s, 10, 120), "set_frame_range");
+                ok(ba_scene_set_fps(s, 30, 1.001), "set_fps");
+                ok(ba_scene_frame(s, 42), "scene_frame");
+                assert_eq!(scene_frame(s), 42);
+                let updated = scene_info(s);
+                assert_eq!(updated.frame_current, 42);
+                assert_eq!(updated.frame_start, 10);
+                assert_eq!(updated.frame_end, 120);
+                assert_eq!(updated.fps, 30);
+                assert!(approx(updated.fps_base, 1.001));
+
+                ok(
+                    unsafe {
+                        ba_ext_state_set(
+                            s,
+                            state_entity.as_ptr(),
+                            state_slot.as_ptr(),
+                            saved_state.as_ptr(),
+                            saved_state.len(),
+                        )
+                    },
+                    "ext_state_set",
+                );
+                let mut state_out = [0u8; 16];
+                let mut state_len = 0usize;
+                ok(
+                    unsafe {
+                        ba_ext_state_get(
+                            s,
+                            state_entity.as_ptr(),
+                            state_slot.as_ptr(),
+                            state_out.as_mut_ptr(),
+                            state_out.len(),
+                            &mut state_len,
+                        )
+                    },
+                    "ext_state_get",
+                );
+                assert_eq!(state_len, saved_state.len());
+                assert_eq!(&state_out[..state_len], &saved_state);
+            });
+            edited_flag = edited;
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited_flag);
+    engine.flush_deferred().unwrap();
+
+    let material_h = engine.find(Kind::Material, "Layered").unwrap();
+    let tree = engine.node_tree(material_h).unwrap().unwrap();
+    assert_eq!(engine.nodes(tree).unwrap().len(), 4);
+    assert_eq!(engine.links(tree).unwrap().len(), 3);
+    engine.find_node(tree, "Noise Texture").unwrap();
+    engine.find_node(tree, "Bump").unwrap();
+    assert!(approx(
+        socket_float(&engine, material_h, "Principled BSDF", "Roughness"),
+        0.17
+    ));
+    assert_vec4(
+        socket_color(&engine, material_h, "Principled BSDF", "Base Color"),
+        [0.2, 0.4, 0.6, 0.8],
+    );
+
+    let hidden_h = engine.find(Kind::Object, "Prop_B").unwrap();
+    assert_eq!(
+        engine.get_json(hidden_h, "hide_viewport").unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        engine.get_json(hidden_h, "hide_render").unwrap(),
+        serde_json::json!(true)
+    );
+
+    let prop_a_h = engine.find(Kind::Object, "Prop_A").unwrap();
+    let source_mesh_h = engine.ptr(prop_a_h, "data").unwrap().unwrap();
+    let source_geometry = engine.mesh_geometry(source_mesh_h).unwrap();
+    assert_eq!(source_geometry.positions.len(), 8);
+    assert_eq!(source_geometry.face_offsets.len() - 1, 6);
+    let dup_h = engine.find(Kind::Object, "Prop_Dup").unwrap();
+    let inst_h = engine.find(Kind::Object, "Prop_Inst").unwrap();
+    let dup_mesh_h = engine.ptr(dup_h, "data").unwrap().unwrap();
+    let inst_mesh_h = engine.ptr(inst_h, "data").unwrap().unwrap();
+    assert_ne!(dup_mesh_h.old(), source_mesh_h.old());
+    assert_eq!(inst_mesh_h.old(), source_mesh_h.old());
+    let dup_geometry = engine.mesh_geometry(dup_mesh_h).unwrap();
+    assert!(
+        dup_geometry.positions.len() != source_geometry.positions.len()
+            || dup_geometry.face_offsets.len() != source_geometry.face_offsets.len(),
+        "deep duplicate mutation must not touch the source mesh"
+    );
+    let prop_c_h = engine.find(Kind::Object, "Prop_C").unwrap();
+    let prop_c_mesh_h = engine.ptr(prop_c_h, "data").unwrap().unwrap();
+    let prop_c_geometry = engine.mesh_geometry(prop_c_mesh_h).unwrap();
+    assert_eq!(prop_c_geometry.positions.len(), 8);
+    assert_eq!(prop_c_geometry.face_offsets.len() - 1, 6);
+    assert_vec3(
+        json_vec3(engine.get_json(prop_c_h, "location").unwrap()),
+        [4.0, 0.0, 0.0],
+    );
+
+    let light_h = engine.find(Kind::Object, "Key_Lamp").unwrap();
+    let light_data_h = engine.ptr(light_h, "data").unwrap().unwrap();
+    assert!(approx(
+        engine
+            .get_json(light_data_h, "spread")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        0.75
+    ));
+    assert!(approx(
+        engine
+            .get_json(light_data_h, "temperature")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        5600.0
+    ));
+    assert_eq!(
+        engine.get_json(light_data_h, "use_shadow").unwrap(),
+        serde_json::json!(true)
+    );
+    assert!(
+        !engine.items(Kind::Action).is_empty(),
+        "light_key_energy should create an animation action"
+    );
+
+    let camera_h = engine.find(Kind::Object, "Cam_Hero").unwrap();
+    let camera_data_h = engine.ptr(camera_h, "data").unwrap().unwrap();
+    assert_eq!(
+        engine.get_json(camera_data_h, "dof.use_dof").unwrap(),
+        serde_json::json!(true)
+    );
+    assert!(approx(
+        engine
+            .get_json(camera_data_h, "dof.focus_distance")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        4.5
+    ));
+    assert!(approx(
+        engine
+            .get_json(camera_data_h, "dof.aperture_fstop")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        2.0
+    ));
+    let aperture_ratio = engine
+        .get_json(camera_data_h, "dof.aperture_ratio")
+        .unwrap()
+        .as_f64()
+        .unwrap();
+    assert!(
+        aperture_ratio >= 0.01,
+        "aperture_ratio must remain >= 0.01, got {aperture_ratio}"
+    );
+    assert!(approx(
+        engine
+            .get_json(camera_data_h, "shift_x")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        0.1
+    ));
+    assert!(approx(
+        engine
+            .get_json(camera_data_h, "shift_y")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        -0.05
+    ));
+
+    let scene_h = engine.active_scene().unwrap();
+    let key = ba_ffi::host::ext_state_idprop_key("baku.direct.test.v1");
+    let persisted = engine.idprop_get_bytes(scene_h, &key).unwrap();
+    assert_eq!(persisted.as_slice(), saved_state.as_slice());
+}
+
+#[test]
+fn direct_engine_mesh_ops_modifiers_and_shape_keys() {
+    let mut engine = NativeEngine::new().unwrap();
+    let cube = cube_geometry();
+    let bevel_box = create_mesh_object(&mut engine, "BevelBox", &cube);
+    let subdiv_box = create_mesh_object(&mut engine, "SubdivBox", &cube);
+    let extrude_plane = create_mesh_object(&mut engine, "ExtrudePlane", &plane_geometry());
+    let solidify_plane = create_mesh_object(&mut engine, "SolidifyPlane", &plane_geometry());
+    let smooth_box = create_mesh_object(&mut engine, "SmoothBox", &cube);
+    let merge_mesh = create_mesh_object(&mut engine, "MergeMesh", &merge_geometry());
+    let decimate_mesh = create_mesh_object(&mut engine, "DecimateMesh", &grid_geometry(16, 16));
+    let join_target = create_mesh_object(&mut engine, "JoinTarget", &cube);
+    let join_other = create_mesh_object(&mut engine, "JoinOther", &cube);
+    engine
+        .set_vec(join_other, "location", &[3.0, 0.0, 0.0])
+        .unwrap();
+    let update_mesh = create_mesh_object(&mut engine, "UpdateMesh", &cube);
+    let mod_mesh = create_mesh_object(&mut engine, "ModMesh", &cube);
+    let shape_mesh = create_mesh_object(&mut engine, "ShapeMesh", &cube);
+    let shape_key = engine.shape_key_add(shape_mesh, "Smile", false).unwrap();
+    let shifted: Vec<f32> = cube
+        .positions
+        .iter()
+        .flat_map(|point| [point[0], point[1], point[2] + 0.5])
+        .collect();
+    engine
+        .key_block_set_points_flat(shape_key, &shifted)
+        .unwrap();
+    let _ = bevel_box;
+    let _ = subdiv_box;
+    let _ = extrude_plane;
+    let _ = solidify_plane;
+    let _ = smooth_box;
+    let _ = merge_mesh;
+    let _ = decimate_mesh;
+    let _ = join_target;
+    let _ = join_other;
+    let _ = update_mesh;
+    let _ = mod_mesh;
+    let _ = shape_mesh;
+    engine.flush_deferred().unwrap();
+
+    let mut new_positions: Vec<f32> = Vec::new();
+    for (index, point) in cube.positions.iter().enumerate() {
+        let mut point = *point;
+        if index == 0 {
+            point[2] += 1.0;
+        }
+        new_positions.extend(point);
+    }
+
+    let mut edited_flag = false;
+    engine
+        .defer_edit_no_flush(|engine| {
+            let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
+                let bevel_id = find_id(s, "BevelBox");
+                let subdiv_id = find_id(s, "SubdivBox");
+                let extrude_id = find_id(s, "ExtrudePlane");
+                let solidify_id = find_id(s, "SolidifyPlane");
+                let smooth_id = find_id(s, "SmoothBox");
+                let merge_id = find_id(s, "MergeMesh");
+                let decimate_id = find_id(s, "DecimateMesh");
+                let join_target_id = find_id(s, "JoinTarget");
+                let join_other_id = find_id(s, "JoinOther");
+                let update_id = find_id(s, "UpdateMesh");
+                let mod_id = find_id(s, "ModMesh");
+                let shape_id = find_id(s, "ShapeMesh");
+
+                ok(ba_mesh_bevel(s, bevel_id, 0.1, 2, 0.5, 0), "mesh_bevel");
+                ok(ba_mesh_subdivide(s, subdiv_id, 1, 0.25), "mesh_subdivide");
+                ok(
+                    ba_mesh_extrude(s, extrude_id, 0.0, 0.0, 0.5, 0.9),
+                    "mesh_extrude",
+                );
+                ok(ba_mesh_solidify(s, solidify_id, 0.1, 0.0), "mesh_solidify");
+                ok(
+                    ba_mesh_smooth_verts(s, smooth_id, 0.5, 2),
+                    "mesh_smooth_verts",
+                );
+                ok(
+                    ba_mesh_recalc_normals(s, smooth_id, 0),
+                    "mesh_recalc_normals",
+                );
+                ok(
+                    ba_mesh_merge_by_distance(s, merge_id, 0.01),
+                    "mesh_merge_by_distance",
+                );
+                ok(ba_mesh_decimate(s, decimate_id, 0.25), "mesh_decimate");
+                let others = [join_other_id];
+                ok(
+                    unsafe { ba_mesh_join(s, join_target_id, others.as_ptr(), others.len()) },
+                    "mesh_join",
+                );
+                assert_ne!(find_status(s, "JoinOther"), BaStatus::Ok);
+                ok(
+                    unsafe {
+                        ba_scene_update_mesh(
+                            s,
+                            update_id,
+                            new_positions.as_ptr(),
+                            new_positions.len(),
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                        )
+                    },
+                    "scene_update_mesh",
+                );
+
+                let subsurf = BaModifierSpec {
+                    kind: BA_MOD_SUBSURF,
+                    param0: 0.0,
+                    param1: 0.0,
+                    param2: 0.0,
+                    param3: 0.0,
+                    count: 1,
+                    flags: 0,
+                    target_id: BA_INVALID_ID,
+                    text: std::ptr::null(),
+                };
+                let c_sub = CString::new("Sub").unwrap();
+                ok(
+                    unsafe { ba_mesh_add_modifier(s, mod_id, c_sub.as_ptr(), &subsurf) },
+                    "mesh_add_modifier subsurf",
+                );
+                let bevel_spec = BaModifierSpec {
+                    kind: BA_MOD_BEVEL,
+                    param0: 0.05,
+                    param1: 0.5,
+                    param2: 0.0,
+                    param3: 0.0,
+                    count: 2,
+                    flags: 0,
+                    target_id: BA_INVALID_ID,
+                    text: std::ptr::null(),
+                };
+                let c_bevel_mod = CString::new("BevelMod").unwrap();
+                ok(
+                    unsafe { ba_mesh_add_modifier(s, mod_id, c_bevel_mod.as_ptr(), &bevel_spec) },
+                    "mesh_add_modifier bevel",
+                );
+                let c_levels = CString::new("levels").unwrap();
+                ok(
+                    unsafe {
+                        ba_mesh_set_modifier_param(
+                            s,
+                            mod_id,
+                            c_sub.as_ptr(),
+                            c_levels.as_ptr(),
+                            2.0,
+                        )
+                    },
+                    "mesh_set_modifier_param levels",
+                );
+                let c_width = CString::new("width").unwrap();
+                ok(
+                    unsafe {
+                        ba_mesh_set_modifier_param(
+                            s,
+                            mod_id,
+                            c_bevel_mod.as_ptr(),
+                            c_width.as_ptr(),
+                            0.1,
+                        )
+                    },
+                    "mesh_set_modifier_param width",
+                );
+                assert_eq!(
+                    object_modifiers(s, mod_id),
+                    vec!["Sub".to_owned(), "BevelMod".to_owned()]
+                );
+                ok(
+                    unsafe { ba_mesh_remove_modifier(s, mod_id, c_bevel_mod.as_ptr()) },
+                    "mesh_remove_modifier",
+                );
+                assert_eq!(object_modifiers(s, mod_id), vec!["Sub".to_owned()]);
+                ok(
+                    unsafe { ba_mesh_apply_modifiers(s, mod_id) },
+                    "mesh_apply_modifiers",
+                );
+                assert!(object_modifiers(s, mod_id).is_empty());
+
+                let c_smile = CString::new("Smile").unwrap();
+                ok(
+                    unsafe { ba_mesh_set_shape_key_name(s, shape_id, c_smile.as_ptr(), 0.75) },
+                    "mesh_set_shape_key_name",
+                );
+                ok(
+                    unsafe { ba_mesh_key_shape_key_name(s, shape_id, c_smile.as_ptr(), 5, 0.25) },
+                    "mesh_key_shape_key_name",
+                );
+            });
+            edited_flag = edited;
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited_flag);
+    engine.flush_deferred().unwrap();
+
+    let face_count = |engine: &NativeEngine, name: &str| -> usize {
+        let object = engine.find(Kind::Object, name).unwrap();
+        let mesh = engine.ptr(object, "data").unwrap().unwrap();
+        engine.mesh_geometry(mesh).unwrap().face_offsets.len() - 1
+    };
+    let vertex_count = |engine: &NativeEngine, name: &str| -> usize {
+        let object = engine.find(Kind::Object, name).unwrap();
+        let mesh = engine.ptr(object, "data").unwrap().unwrap();
+        engine.mesh_geometry(mesh).unwrap().positions.len()
+    };
+
+    assert!(face_count(&engine, "BevelBox") > 6);
+    assert!(face_count(&engine, "SubdivBox") > 6);
+    assert!(face_count(&engine, "ExtrudePlane") > 1);
+    assert!(vertex_count(&engine, "ExtrudePlane") > 4);
+    assert!(face_count(&engine, "SolidifyPlane") > 1);
+    assert!(vertex_count(&engine, "SolidifyPlane") > 4);
+    assert_eq!(vertex_count(&engine, "SmoothBox"), 8);
+    assert!(vertex_count(&engine, "MergeMesh") < 6);
+    assert!(face_count(&engine, "DecimateMesh") < 256);
+    assert_eq!(face_count(&engine, "JoinTarget"), 12);
+    assert!(engine.find(Kind::Object, "JoinOther").is_err());
+
+    let update_object = engine.find(Kind::Object, "UpdateMesh").unwrap();
+    let update_mesh_h = engine.ptr(update_object, "data").unwrap().unwrap();
+    let updated_geometry = engine.mesh_geometry(update_mesh_h).unwrap();
+    assert_eq!(updated_geometry.positions.len(), 8);
+    assert_eq!(updated_geometry.corner_verts.len(), 24);
+    assert_eq!(updated_geometry.face_offsets.len() - 1, 6);
+    assert!(approx(updated_geometry.positions[0][2], 0.0));
+
+    let mod_object = engine.find(Kind::Object, "ModMesh").unwrap();
+    assert!(
+        engine.modifiers(mod_object).unwrap().is_empty(),
+        "apply_modifiers should consume the stack"
+    );
+    assert!(face_count(&engine, "ModMesh") > 6);
+
+    let shape_object = engine.find(Kind::Object, "ShapeMesh").unwrap();
+    let shape_mesh_h = engine.ptr(shape_object, "data").unwrap().unwrap();
+    let key_h = engine.ptr(shape_mesh_h, "key").unwrap().unwrap();
+    let blocks = engine.collection_items(key_h, "block").unwrap();
+    let mut smile_value = None;
+    for block in blocks {
+        if engine.value(block).unwrap().string("name") == "Smile" {
+            smile_value = Some(engine.get_json(block, "value").unwrap().as_f64().unwrap() as f32);
+        }
+    }
+    assert!(approx(smile_value.expect("Smile shape key block"), 0.75));
+    assert!(!engine.items(Kind::Action).is_empty());
+    let actions: Vec<_> = engine.document().actions().collect();
+    assert_eq!(actions.len(), 1);
+    let curves: Vec<_> = actions[0].all_fcurves().collect();
+    assert_eq!(curves.len(), 1);
+    assert_eq!(curves[0].rna_path, "key_blocks[\"Smile\"].value");
+    assert_eq!(curves[0].keyframes.len(), 1);
+    assert_eq!(curves[0].keyframes[0].frame, 5.0);
+    assert!(approx(curves[0].keyframes[0].value, 0.25));
+    engine.frame_set(5).unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(engine.frame(), 5);
+    engine.evaluate_current().unwrap();
+}
+
+#[test]
+fn direct_engine_link_asset_with_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let blend_path = temp.path().join("master_crate.blend");
+    let c_path = CString::new(blend_path.to_str().unwrap()).unwrap();
+
+    let mut document_scene = 0u64;
+    unsafe {
+        ok(ba_scene_new(&mut document_scene), "scene_new");
+        let mut crate_id = 0u32;
+        ok(
+            ba_scene_primitive(
+                document_scene,
+                c"MasterCrate".as_ptr(),
+                0,
+                1.0,
+                1.0,
+                1.0,
+                0,
+                &mut crate_id,
+            ),
+            "primitive MasterCrate",
+        );
+        ok(
+            ba_scene_save_blend(document_scene, c_path.as_ptr()),
+            "save MasterCrate blend",
+        );
+        ok(ba_scene_free(document_scene), "free document scene");
+    }
+
+    let mut engine = NativeEngine::new().unwrap();
+    let mut out_ids = [0u32; 8];
+    let mut out_len = 0usize;
+    let mut edited_flag = false;
+    engine
+        .defer_edit_no_flush(|engine| {
+            let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
+                ok(
+                    unsafe {
+                        ba_scene_link_asset(
+                            s,
+                            c_path.as_ptr(),
+                            c"MasterCrate".as_ptr(),
+                            1,
+                            out_ids.as_mut_ptr(),
+                            out_ids.len(),
+                            &mut out_len,
+                        )
+                    },
+                    "scene_link_asset",
+                );
+                assert_eq!(out_len, 1);
+                let id = out_ids[0];
+                assert_ne!(id, BA_INVALID_ID);
+                assert_eq!(object_name(s, id), "MasterCrate");
+                assert_eq!(object_kind(s, id), BA_OBJ_MESH);
+                assert_eq!(find_id(s, "MasterCrate"), id);
+            });
+            edited_flag = edited;
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited_flag);
+    engine.flush_deferred().unwrap();
+
+    let object = engine.find(Kind::Object, "MasterCrate").unwrap();
+    let mesh = engine.ptr(object, "data").unwrap().unwrap();
+    let geometry = engine.mesh_geometry(mesh).unwrap();
+    assert!(!geometry.positions.is_empty());
+    assert!(geometry.face_offsets.len() > 1);
+}
+
+#[test]
+fn direct_engine_atomic_rollback_is_byte_identical() {
+    let mut engine = NativeEngine::new().unwrap();
+    let cube = cube_geometry();
+    for index in 0..5 {
+        create_mesh_object(&mut engine, &format!("Roll_{index}"), &cube);
+    }
+    build_layered_material(&mut engine, "Roll_Mat_A");
+    build_layered_material(&mut engine, "Roll_Mat_B");
+    for index in 0..2 {
+        let name = format!("Roll_Light_{index}");
+        let data = engine.create(Kind::Light, &name).unwrap();
+        let object = engine.create_object(&name, Some(data)).unwrap();
+        engine
+            .set_vec(object, "location", &[index as f32, 0.0, 3.0])
+            .unwrap();
+        engine
+            .set_json(
+                data,
+                "energy",
+                serde_json::json!(100.0 * (index as f32 + 1.0)),
+            )
+            .unwrap();
+    }
+    engine.flush_deferred().unwrap();
+
+    let before = engine.exact_save().to_vec();
+    let checkpoint = engine.checkpoint();
+
+    let mut edited_flag = false;
+    engine
+        .defer_edit_no_flush(|engine| {
+            let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
+                let mut ids = [0u32; 5];
+                for (slot, index) in (0..5).enumerate() {
+                    ids[slot] = find_id(s, &format!("Roll_{index}"));
+                }
+                ok(ba_object_move_by(s, ids[0], 1.0, 2.0, 3.0), "move Roll_0");
+                ok(ba_object_set_hidden(s, ids[1], 1), "hide Roll_1");
+                ok(
+                    ba_object_rotate_by(s, ids[2], 0.0, 0.0, 0.25),
+                    "rotate Roll_2",
+                );
+                ok(ba_object_delete(s, ids[3]), "delete Roll_3");
+                let mut dup = BA_INVALID_ID;
+                let c_dup = CString::new("Roll_Dup").unwrap();
+                ok(
+                    unsafe { ba_object_duplicate(s, ids[4], c_dup.as_ptr(), 0, &mut dup) },
+                    "duplicate Roll_4",
+                );
+                let materials = list_materials(s);
+                assert_eq!(materials.len(), 2);
+                ok(
+                    ba_material_set_float(s, materials[0], BA_MAT_ROUGHNESS, 0.11),
+                    "material roughness",
+                );
+                let lights = list_lights(s);
+                assert_eq!(lights.len(), 2);
+                ok(ba_light_set_energy(s, lights[0], 42.0), "light energy");
+                ok(ba_scene_frame(s, 33), "scene frame");
+            });
+            edited_flag = edited;
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited_flag);
+
+    engine.restore(&checkpoint).unwrap();
+    assert_eq!(engine.exact_save(), before.as_slice());
+    assert!(engine.find(Kind::Object, "Roll_3").is_ok());
+    assert!(engine.find(Kind::Object, "Roll_Dup").is_err());
+}
+
+#[test]
+fn direct_engine_synthetic_1000_object_scene_delta_and_rollback() {
+    let mut engine = NativeEngine::new().unwrap();
+    let shared_mesh = engine.create(Kind::Mesh, "SharedMesh").unwrap();
+    engine.mesh_replace(shared_mesh, &cube_geometry()).unwrap();
+    for index in 0..1000 {
+        let name = format!("Item_{index:04}");
+        engine.create_object(&name, Some(shared_mesh)).unwrap();
+    }
+    for index in 0..5 {
+        let material = engine
+            .create(Kind::Material, &format!("Syn_Mat_{index}"))
+            .unwrap();
+        engine.enable_nodes(material).unwrap();
+    }
+    for index in 0..3 {
+        let name = format!("Syn_Light_{index}");
+        let data = engine.create(Kind::Light, &name).unwrap();
+        engine.create_object(&name, Some(data)).unwrap();
+        engine
+            .set_json(
+                data,
+                "energy",
+                serde_json::json!(100.0 * (index as f32 + 1.0)),
+            )
+            .unwrap();
+    }
+    engine.flush_deferred().unwrap();
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |s| {
+        let info = scene_info(s);
+        assert_eq!(info.is_engine_backed, 1);
+        assert!(
+            info.object_count >= 1000,
+            "object_count {}",
+            info.object_count
+        );
+        assert_eq!(info.material_count, 5);
+        assert_eq!(info.light_count, 3);
+        let matching = list_objects(s, "Item_09*");
+        assert_eq!(matching.len(), 100);
+        let mut seen = HashSet::new();
+        for id in matching {
+            let name = object_name(s, id);
+            assert!(name.starts_with("Item_09"), "unexpected {name}");
+            assert!(seen.insert(name));
+        }
+    });
+
+    let before = engine.exact_save().to_vec();
+    let checkpoint = engine.checkpoint();
+
+    let mut edited_flag = false;
+    engine
+        .defer_edit_no_flush(|engine| {
+            let ((), edited) = ba_ffi::with_engine_scene(engine, |s| {
+                let target = find_id(s, "Item_0500");
+                ok(
+                    ba_object_move_by(s, target, 10.0, 0.0, 0.0),
+                    "move Item_0500",
+                );
+                let materials = list_materials(s);
+                assert_eq!(materials.len(), 5);
+                ok(
+                    ba_material_set_float(s, materials[0], BA_MAT_ROUGHNESS, 0.25),
+                    "synthetic material roughness",
+                );
+                let mut light_id = 0u32;
+                let c_light = CString::new("Syn_Light_0").unwrap();
+                ok(
+                    unsafe { ba_light_find(s, c_light.as_ptr(), &mut light_id) },
+                    "find synthetic light",
+                );
+                ok(
+                    ba_light_set_energy(s, light_id, 999.0),
+                    "synthetic light energy",
+                );
+                ok(ba_scene_frame(s, 77), "synthetic frame");
+            });
+            edited_flag = edited;
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited_flag);
+    engine.flush_deferred().unwrap();
+
+    let shared_h = engine
+        .ptr(engine.find(Kind::Object, "Item_0000").unwrap(), "data")
+        .unwrap()
+        .unwrap();
+    let mut untouched = 0usize;
+    for object in engine.items(Kind::Object) {
+        let name = engine.value(object).unwrap().id_name().to_owned();
+        if !name.starts_with("Item_") {
+            continue;
+        }
+        let location = json_vec3(engine.get_json(object, "location").unwrap());
+        if name == "Item_0500" {
+            assert_vec3(location, [10.0, 0.0, 0.0]);
+        } else {
+            assert_vec3(location, [0.0, 0.0, 0.0]);
+            let data = engine.ptr(object, "data").unwrap().unwrap();
+            assert_eq!(data.old(), shared_h.old());
+            untouched += 1;
+        }
+    }
+    assert_eq!(untouched, 999);
+    assert_eq!(engine.frame(), 77);
+
+    let untouched_material = engine.find(Kind::Material, "Syn_Mat_1").unwrap();
+    assert!(approx(
+        socket_float(&engine, untouched_material, "Principled BSDF", "Roughness"),
+        0.5
+    ));
+    let untouched_light = engine.find(Kind::Object, "Syn_Light_1").unwrap();
+    let untouched_light_data = engine.ptr(untouched_light, "data").unwrap().unwrap();
+    assert!(approx(
+        engine
+            .get_json(untouched_light_data, "energy")
+            .unwrap()
+            .as_f64()
+            .unwrap() as f32,
+        200.0
+    ));
+
+    engine.restore(&checkpoint).unwrap();
+    assert_eq!(engine.exact_save(), before.as_slice());
+}
+
+#[test]
+fn standalone_document_fallback_and_open_native_parity() {
+    let mut scene = 0u64;
+    unsafe {
+        ok(ba_scene_new(&mut scene), "scene_new");
+    }
+
+    let mut prop_a = 0u32;
+    let mut prop_b = 0u32;
+    unsafe {
+        ok(
+            ba_scene_primitive(scene, c"Prop_A".as_ptr(), 0, 1.0, 1.0, 1.0, 0, &mut prop_a),
+            "primitive Prop_A",
+        );
+        ok(
+            ba_scene_primitive(scene, c"Prop_B".as_ptr(), 1, 2.0, 2.0, 0.0, 0, &mut prop_b),
+            "primitive Prop_B",
+        );
+    }
+    let pbr = BaPbr {
+        base_color: [0.2, 0.4, 0.6],
+        roughness: 0.35,
+        ior: 1.5,
+        ..Default::default()
+    };
+    let mut material_id = 0u32;
+    unsafe {
+        ok(
+            ba_scene_pbr(scene, c"Lacquer".as_ptr(), &pbr, &mut material_id),
+            "scene_pbr Lacquer",
+        );
+    }
+    ok(ba_scene_assign(scene, prop_a, material_id), "scene_assign");
+
+    let lamp = BaLight {
+        kind: 4,
+        eye: [2.0, -3.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        rgb: [1.0, 0.9, 0.8],
+        energy: 500.0,
+        size: 1.0,
+        kelvin: 0.0,
+        angle: 1.0,
+        blend: 0.25,
+    };
+    let mut light_id = 0u32;
+    unsafe {
+        ok(
+            ba_scene_add_light(scene, &lamp, &mut light_id),
+            "scene_add_light",
+        );
+    }
+
+    let camera = BaCamera {
+        eye: [0.0, -5.0, 2.0],
+        target: [0.0, 0.0, 0.0],
+        lens_mm: 50.0,
+        focus_m: 0.0,
+        fstop: 0.0,
+        shutter: 0.0,
+        shutter_open: 0.0,
+        shutter_close: 0.0,
+        continuous: 0,
+    };
+    let mut camera_id = 0u32;
+    unsafe {
+        ok(
+            ba_camera_add(scene, c"Cam_Main".as_ptr(), &camera, &mut camera_id),
+            "camera_add",
+        );
+    }
+
+    let info = scene_info(scene);
+    assert_eq!(info.is_engine_backed, 0);
+    assert_eq!(info.object_count, 4);
+    assert_eq!(info.mesh_count, 2);
+    assert_eq!(info.material_count, 1);
+    assert_eq!(info.light_count, 1);
+    assert_eq!(info.camera_count, 1);
+    assert_eq!(info.collection_count, 1);
+    assert_eq!(info.has_bounds, 1);
+    assert_vec3(info.bounds_min, [-1.0, -1.0, -0.5]);
+    assert_vec3(info.bounds_max, [1.0, 1.0, 0.5]);
+
+    let c_prop_a = CString::new("Prop_A").unwrap();
+    let mut found = 0u32;
+    unsafe {
+        ok(
+            ba_scene_find_object(scene, c_prop_a.as_ptr(), &mut found),
+            "fallback find object",
+        );
+    }
+    assert_eq!(found, prop_a);
+    let all = list_objects(scene, "");
+    assert_eq!(all.len(), 4);
+    assert!(all.contains(&prop_a));
+    assert!(all.contains(&prop_b));
+    let prop_only = list_objects(scene, "Prop_*");
+    assert_eq!(
+        prop_only.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([prop_a, prop_b])
+    );
+
+    assert_eq!(object_name(scene, prop_a), "Prop_A");
+    assert_eq!(object_kind(scene, prop_a), BA_OBJ_MESH);
+    assert_bounds(
+        object_bounds(scene, prop_a, false),
+        [-0.5, -0.5, -0.5],
+        [0.5, 0.5, 0.5],
+    );
+    assert_vec3(object_pos(scene, prop_a), [0.0, 0.0, 0.0]);
+    assert_vec3(object_rot(scene, prop_a), [0.0, 0.0, 0.0]);
+    assert_vec3(object_scale(scene, prop_a), [1.0, 1.0, 1.0]);
+    ok(
+        ba_object_move_by(scene, prop_a, 1.0, 2.0, 3.0),
+        "fallback move_by",
+    );
+    assert_vec3(object_pos(scene, prop_a), [1.0, 2.0, 3.0]);
+    ok(
+        ba_object_rotate_by(scene, prop_a, 0.0, 0.0, 0.5),
+        "fallback rotate_by",
+    );
+    assert_vec3(object_rot(scene, prop_a), [0.0, 0.0, 0.5]);
+
+    ok(ba_scene_parent(scene, prop_b, prop_a), "fallback parent");
+    let mut has_parent = 0u32;
+    let mut parent_id = 0u32;
+    unsafe {
+        ok(
+            ba_object_get_parent(scene, prop_b, &mut has_parent, &mut parent_id),
+            "fallback get_parent",
+        );
+    }
+    assert_eq!(has_parent, 1);
+    assert_eq!(parent_id, prop_a);
+    assert_eq!(object_children(scene, prop_a), vec![prop_b]);
+    ok(ba_object_unparent(scene, prop_b), "fallback unparent");
+    unsafe {
+        ok(
+            ba_object_get_parent(scene, prop_b, &mut has_parent, &mut parent_id),
+            "fallback get_parent cleared",
+        );
+    }
+    assert_eq!(has_parent, 0);
+
+    ok(ba_object_set_hidden(scene, prop_b, 1), "fallback hide");
+    assert_eq!(object_hidden(scene, prop_b), 1);
+    ok(ba_object_set_hidden(scene, prop_b, 0), "fallback unhide");
+    assert_eq!(object_hidden(scene, prop_b), 0);
+
+    let c_copy = CString::new("Prop_Copy").unwrap();
+    let mut copy_id = 0u32;
+    unsafe {
+        ok(
+            ba_object_duplicate(scene, prop_a, c_copy.as_ptr(), 0, &mut copy_id),
+            "fallback duplicate",
+        );
+    }
+    assert_ne!(copy_id, prop_a);
+    assert_eq!(object_name(scene, copy_id), "Prop_Copy");
+    assert_eq!(object_kind(scene, copy_id), BA_OBJ_MESH);
+    ok(ba_object_delete(scene, copy_id), "fallback delete");
+    assert_ne!(
+        unsafe {
+            let mut missing = 0u32;
+            ba_scene_find_object(scene, c_copy.as_ptr(), &mut missing)
+        },
+        BaStatus::Ok
+    );
+
+    assert_eq!(object_material_slots(scene, prop_a), vec![material_id]);
+    assert!(object_modifiers(scene, prop_a).is_empty());
+    assert!(object_shape_keys(scene, prop_a).is_empty());
+    assert!(object_attributes(scene, prop_a).is_empty());
+
+    assert_eq!(material_name(scene, material_id), "Lacquer");
+    ok(
+        ba_material_set_float(scene, material_id, BA_MAT_ROUGHNESS, 0.2),
+        "fallback material set float",
+    );
+    assert!(approx(
+        material_float(scene, material_id, BA_MAT_ROUGHNESS),
+        0.2
+    ));
+    ok(
+        ba_material_set_color(scene, material_id, BA_MAT_BASE_COLOR, 0.1, 0.2, 0.3, 0.4),
+        "fallback material set color",
+    );
+    assert_vec4(
+        material_color(scene, material_id, BA_MAT_BASE_COLOR),
+        [0.1, 0.2, 0.3, 0.4],
+    );
+
+    assert_eq!(list_lights(scene), vec![light_id]);
+    let lamp_name = light_name(scene, light_id);
+    assert_eq!(lamp_name, "Light");
+    let c_lamp = CString::new(lamp_name).unwrap();
+    let mut found_light = 0u32;
+    unsafe {
+        ok(
+            ba_light_find(scene, c_lamp.as_ptr(), &mut found_light),
+            "fallback light_find",
+        );
+    }
+    assert_eq!(found_light, light_id);
+    let mut light_object_id = 0u32;
+    unsafe {
+        ok(
+            ba_light_as_object(scene, light_id, &mut light_object_id),
+            "fallback light_as_object",
+        );
+    }
+    assert_ne!(light_object_id, light_id);
+    assert_eq!(object_name(scene, light_object_id), "Light");
+    assert_eq!(object_kind(scene, light_object_id), BA_OBJ_LIGHT);
+    assert_vec3(light_pos(scene, light_id), [2.0, -3.0, 5.0]);
+    ok(
+        ba_light_set_pos(scene, light_id, 4.0, 5.0, 6.0),
+        "fallback light_set_pos",
+    );
+    assert_vec3(light_pos(scene, light_id), [4.0, 5.0, 6.0]);
+    ok(
+        ba_light_look_at(scene, light_id, 0.0, 1.0, 0.0),
+        "fallback light_look_at",
+    );
+    ok(
+        ba_light_set_energy(scene, light_id, 750.0),
+        "fallback light_set_energy",
+    );
+    assert!(approx(light_energy(scene, light_id), 750.0));
+    ok(
+        ba_light_set_color(scene, light_id, 0.25, 0.5, 0.75),
+        "fallback light_set_color",
+    );
+    assert_vec3(light_color(scene, light_id), [0.25, 0.5, 0.75]);
+    ok(
+        ba_light_set_temperature(scene, light_id, 4800.0),
+        "fallback light_set_temperature",
+    );
+    ok(
+        ba_light_set_shadow(scene, light_id, 1),
+        "fallback light_set_shadow",
+    );
+
+    assert_eq!(list_cameras(scene), vec![camera_id]);
+    assert_eq!(camera_name(scene, camera_id), "Cam_Main");
+    let c_cam = CString::new("Cam_Main").unwrap();
+    let mut found_camera = 0u32;
+    unsafe {
+        ok(
+            ba_camera_find(scene, c_cam.as_ptr(), &mut found_camera),
+            "fallback camera_find",
+        );
+    }
+    assert_eq!(found_camera, camera_id);
+    let mut camera_object_id = 0u32;
+    unsafe {
+        ok(
+            ba_camera_as_object(scene, camera_id, &mut camera_object_id),
+            "fallback camera_as_object",
+        );
+    }
+    assert_ne!(camera_object_id, camera_id);
+    assert_eq!(object_kind(scene, camera_object_id), BA_OBJ_CAMERA);
+    ok(
+        ba_camera_set_active(scene, camera_id),
+        "fallback camera_set_active",
+    );
+    let mut active_camera = 0u32;
+    unsafe {
+        ok(
+            ba_camera_active(scene, &mut active_camera),
+            "fallback camera_active",
+        );
+    }
+    assert_eq!(active_camera, camera_id);
+    assert_vec3(camera_pos(scene, camera_id), [0.0, -5.0, 2.0]);
+    ok(
+        ba_camera_set_pos(scene, camera_id, 1.0, -4.0, 3.0),
+        "fallback camera_set_pos",
+    );
+    assert_vec3(camera_pos(scene, camera_id), [1.0, -4.0, 3.0]);
+    ok(
+        ba_camera_look_at(scene, camera_id, 0.0, 0.0, 0.0),
+        "fallback camera_look_at",
+    );
+    ok(
+        ba_camera_set_lens(scene, camera_id, 35.0),
+        "fallback camera_set_lens",
+    );
+    assert!(approx(camera_lens(scene, camera_id), 35.0));
+    ok(
+        ba_camera_set_dof(scene, camera_id, 3.0, 2.8),
+        "fallback camera_set_dof",
+    );
+    ok(
+        ba_camera_set_shift(scene, camera_id, 0.1, -0.05),
+        "fallback camera_set_shift",
+    );
+    ok(
+        ba_camera_frame_object(scene, camera_id, prop_a, 1.2),
+        "fallback camera_frame_object",
+    );
+
+    ok(
+        ba_scene_set_frame_range(scene, 5, 60),
+        "fallback set_frame_range",
+    );
+    ok(ba_scene_set_fps(scene, 30, 1.0), "fallback set_fps");
+    ok(ba_scene_frame(scene, 12), "fallback scene_frame");
+    assert_eq!(scene_frame(scene), 12);
+    let updated = scene_info(scene);
+    assert_eq!(updated.frame_current, 12);
+    assert_eq!(updated.frame_start, 5);
+    assert_eq!(updated.frame_end, 60);
+    assert_eq!(updated.fps, 30);
+    assert!(approx(updated.fps_base, 1.0));
+    ok(unsafe { ba_scene_free(scene) }, "fallback scene_free");
+
+    let mut source = NativeEngine::new().unwrap();
+    let material = build_layered_material(&mut source, "OpenLayered");
+    let mesh = source.create(Kind::Mesh, "OpenMesh").unwrap();
+    source.mesh_replace(mesh, &cube_geometry()).unwrap();
+    let object = source.create_object("OpenMesh", Some(mesh)).unwrap();
+    source.append_material(object, material).unwrap();
+    for index in 0..2 {
+        let name = format!("OpenLight_{index}");
+        let data = source.create(Kind::Light, &name).unwrap();
+        let light_object = source.create_object(&name, Some(data)).unwrap();
+        source
+            .set_vec(light_object, "location", &[index as f32, 0.0, 3.0])
+            .unwrap();
+        source
+            .set_json(data, "energy", serde_json::json!(200.0))
+            .unwrap();
+    }
+    source.flush_deferred().unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let blend_path = temp.path().join("opened.blend");
+    std::fs::write(&blend_path, source.exact_save()).unwrap();
+    let reopened = NativeEngine::open(&blend_path).unwrap();
+    let reopened_material = reopened.find(Kind::Material, "OpenLayered").unwrap();
+    let reopened_tree = reopened.node_tree(reopened_material).unwrap().unwrap();
+    assert_eq!(reopened.nodes(reopened_tree).unwrap().len(), 4);
+    assert_eq!(reopened.links(reopened_tree).unwrap().len(), 3);
+
+    let c_path = CString::new(blend_path.to_str().unwrap()).unwrap();
+    let mut native_scene = 0u64;
+    unsafe {
+        ok(
+            ba_scene_open_native(c_path.as_ptr(), &mut native_scene),
+            "scene_open_native",
+        );
+    }
+    let native_info = scene_info(native_scene);
+    assert_eq!(native_info.is_engine_backed, 1);
+    assert_eq!(native_info.object_count, 3);
+    assert_eq!(native_info.mesh_count, 1);
+    assert_eq!(native_info.material_count, 1);
+    assert_eq!(native_info.light_count, 2);
+    assert_eq!(native_info.camera_count, 0);
+    // No user collections exist; the master collection is not top-level.
+    assert_eq!(native_info.collection_count, 0);
+    assert_eq!(native_info.has_active_camera, 0);
+    assert_eq!(native_info.active_camera_id, BA_INVALID_ID);
+    assert_eq!(list_lights(native_scene).len(), 2);
+    let materials = list_materials(native_scene);
+    assert_eq!(materials.len(), 1);
+    assert_eq!(material_name(native_scene, materials[0]), "OpenLayered");
+    ok(
+        unsafe { ba_scene_free(native_scene) },
+        "free opened native scene",
+    );
+    assert_eq!(
+        unsafe { ba_scene_free(native_scene) },
+        BaStatus::InvalidHandle
+    );
+}
+
+#[test]
+fn host_api_v3_layout_and_size() {
+    let api = unsafe { &*ba_ffi::ba_host_api() };
+    assert_eq!(BA_HOST_ABI_VERSION, 3);
+    assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
+    assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
+    assert_eq!(
+        std::mem::size_of::<BaHostApi>(),
+        8 + 246 * std::mem::size_of::<usize>()
+    );
+}

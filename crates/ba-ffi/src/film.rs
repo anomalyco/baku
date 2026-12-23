@@ -888,6 +888,17 @@ pub unsafe extern "C" fn ba_scene_primitive(
     segments: u32,
     out: *mut u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let out = pointer(out)?;
+            let id = engine::with_engine(scene, |ctx| {
+                engine::mesh_ops::primitive(ctx, &name, kind, a, b, c, segments)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     edit(scene, |d| {
         let name = unsafe { text(name)? };
         let out = pointer(out)?;
@@ -940,6 +951,16 @@ pub unsafe extern "C" fn ba_scene_uv(
     uv: *const f32,
     corners: usize,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            pointer(uv.cast_mut())?;
+            let data = unsafe { slice(uv.cast::<[f32; 2]>(), corners)? };
+            if !data.iter().flatten().all(|x| x.is_finite()) {
+                return Err(invalid("non-finite UV"));
+            }
+            engine::with_engine(scene, |ctx| engine::mesh_ops::set_uv(ctx, id, data))
+        });
+    }
     edit(scene, |d| {
         let geo = &mut mesh(d, id)?.geometry;
         if corners != geo.corner_verts.len() {
@@ -966,6 +987,13 @@ pub extern "C" fn ba_scene_pose(
     y: f32,
     z: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::object_ops::set_pose(ctx, id, channel, frame, x, y, z)
+            })
+        });
+    }
     edit(scene, |d| {
         let v = [x, y, z];
         if !v.into_iter().all(f32::is_finite) {
@@ -993,6 +1021,11 @@ pub extern "C" fn ba_scene_pose(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_parent(scene: u64, child: u32, parent: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| engine::object_ops::set_parent(ctx, child, parent))
+        });
+    }
     edit(scene, |d| {
         mesh(d, child)?;
         mesh(d, parent)?;
@@ -1018,6 +1051,13 @@ pub extern "C" fn ba_anim_set_interpolation(
     channel: u32,
     mode: u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::object_ops::anim_set_interpolation(ctx, id, channel, mode)
+            })
+        });
+    }
     edit(scene, |d| {
         if mode > BA_INTERP_STEP || channel > 6 {
             return Err(invalid("interpolation mode (0..=2) or channel (0..=6) out of range"));
@@ -1051,6 +1091,21 @@ pub extern "C" fn ba_object_add_constraint(
     track_axis: u32,
     up_axis: u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::object_ops::add_constraint(
+                    ctx,
+                    id,
+                    kind,
+                    target_id,
+                    influence,
+                    track_axis,
+                    up_axis,
+                )
+            })
+        });
+    }
     edit(scene, |d| {
         mesh(d, id)?;
         mesh(d, target_id)?;
@@ -1080,6 +1135,11 @@ pub extern "C" fn ba_object_add_constraint(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_object_clear_constraints(scene: u64, id: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| engine::object_ops::clear_constraints(ctx, id))
+        });
+    }
     edit(scene, |d| {
         mesh(d, id)?;
         d.film.constraints.remove(&id);
@@ -1113,6 +1173,18 @@ pub unsafe extern "C" fn ba_scene_material(
     mat: *const BaMaterial,
     out: *mut u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let m = unsafe { pointer(mat.cast_mut())?.read() };
+            let out = pointer(out)?;
+            let id = engine::with_engine(scene, |ctx| {
+                engine::shader_ops::create_material(ctx, &name, &m)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     edit(scene, |d| {
         let name = unsafe { text(name)? };
         let m = unsafe { pointer(mat.cast_mut())?.read() };
@@ -1155,6 +1227,13 @@ pub(super) fn check_material(d: &Document, mat: u32) -> Result {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_assign(scene: u64, id: u32, mat: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::object_ops::assign_material(ctx, id, mat)
+            })
+        });
+    }
     edit(scene, |d| {
         check_material(d, mat)?;
         let geo = &mut mesh(d, id)?.geometry;
@@ -1167,6 +1246,14 @@ pub extern "C" fn ba_scene_assign(scene: u64, id: u32, mat: u32) -> BaStatus {
 /// path is a NUL-terminated UTF-8 path.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_texture(scene: u64, mat: u32, path: *const c_char) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let path = unsafe { text(path)? };
+            engine::with_engine(scene, |ctx| {
+                engine::shader_ops::scene_texture(ctx, mat, &path)
+            })
+        });
+    }
     edit(scene, |d| {
         check_material(d, mat)?;
         let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
@@ -1176,6 +1263,13 @@ pub unsafe extern "C" fn ba_scene_texture(scene: u64, mat: u32, path: *const c_c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_sky(scene: u64, r: f32, g: f32, b: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::scene_ops::world_sky_color(ctx, r, g, b)
+            })
+        });
+    }
     edit(scene, |d| {
         if !nonnegative([r, g, b]) {
             return Err(invalid("invalid sky radiance"));
@@ -1196,6 +1290,13 @@ pub extern "C" fn ba_scene_atmosphere(
     aerosol: f32,
     strength: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::scene_ops::world_atmosphere(ctx, elevation, rotation, aerosol, strength)
+            })
+        });
+    }
     edit(scene, |d| {
         if !elevation.is_finite() || !rotation.is_finite() || !nonnegative([aerosol, strength]) {
             return Err(invalid("invalid sky parameters"));
@@ -1211,6 +1312,12 @@ pub extern "C" fn ba_scene_atmosphere(
 /// cfg points to an initialized BaWorldFog.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_world_fog(scene: u64, cfg: *const BaWorldFog) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let c = unsafe { pointer(cfg.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| engine::scene_ops::world_fog(ctx, &c))
+        });
+    }
     edit(scene, |d| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         if !nonnegative([c.density, c.emission_strength, c.start_m, c.falloff_m])
@@ -1229,6 +1336,12 @@ pub unsafe extern "C" fn ba_scene_world_fog(scene: u64, cfg: *const BaWorldFog) 
 /// cfg points to an initialized BaWorldSky.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_world_sky(scene: u64, cfg: *const BaWorldSky) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let c = unsafe { pointer(cfg.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| engine::scene_ops::world_sky(ctx, &c))
+        });
+    }
     edit(scene, |d| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         if !c.elevation.is_finite()
@@ -1263,6 +1376,19 @@ pub unsafe extern "C" fn ba_scene_world_hdri_ex(
     rotation: f32,
     tint_rgb: *const f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let tint = if !tint_rgb.is_null() {
+                unsafe { pointer(tint_rgb.cast_mut().cast::<[f32; 3]>())?.read() }
+            } else {
+                [1.0; 3]
+            };
+            let path = unsafe { path_text(path)? };
+            engine::with_engine(scene, |ctx| {
+                engine::scene_ops::world_hdri(ctx, &path, strength, rotation, tint)
+            })
+        });
+    }
     edit(scene, |d| {
         let tint = if !tint_rgb.is_null() {
             unsafe { pointer(tint_rgb.cast_mut().cast::<[f32; 3]>())?.read() }
@@ -1367,6 +1493,15 @@ pub unsafe extern "C" fn ba_scene_shot(
     name: *const c_char,
     camera: *const BaCamera,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            let c = unsafe { pointer(camera.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::shot(ctx, frame, &name, &c)
+            })
+        });
+    }
     edit(scene, |d| {
         let name = unsafe { text(name)? };
         let c = unsafe { pointer(camera.cast_mut())?.read() };
@@ -1387,6 +1522,12 @@ pub unsafe extern "C" fn ba_scene_shot(
 /// cfg points to an initialized BaCameraEx.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_camera_set_ex(scene: u64, cfg: *const BaCameraEx) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let c = unsafe { pointer(cfg.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| engine::light_cam::camera_set_ex(ctx, &c))
+        });
+    }
     edit(scene, |d| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         if c.projection > 1
@@ -1420,6 +1561,13 @@ pub unsafe extern "C" fn ba_scene_camera_set_ex(scene: u64, cfg: *const BaCamera
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_key_loc(ctx, frame, x, y, z)
+            })
+        });
+    }
     edit(scene, |d| {
         let v = [x, y, z];
         if !v.into_iter().all(f32::is_finite) {
@@ -1438,6 +1586,13 @@ pub extern "C" fn ba_camera_key_target(
     y: f32,
     z: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_key_target(ctx, frame, x, y, z)
+            })
+        });
+    }
     edit(scene, |d| {
         let v = [x, y, z];
         if !v.into_iter().all(f32::is_finite) {
@@ -1450,6 +1605,13 @@ pub extern "C" fn ba_camera_key_target(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_camera_key_lens(scene: u64, frame: u32, lens_mm: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_key_lens(ctx, frame, lens_mm)
+            })
+        });
+    }
     edit(scene, |d| {
         if !lens_mm.is_finite() || lens_mm <= 0.0 {
             return Err(invalid("camera lens_mm must be positive"));
@@ -1466,6 +1628,13 @@ pub extern "C" fn ba_camera_key_dof(
     focus_m: f32,
     fstop: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_key_dof(ctx, frame, focus_m, fstop)
+            })
+        });
+    }
     edit(scene, |d| {
         if !nonnegative([focus_m, fstop]) || (focus_m == 0.0) != (fstop == 0.0) {
             return Err(invalid("invalid camera DOF keyframe"));
@@ -1477,6 +1646,13 @@ pub extern "C" fn ba_camera_key_dof(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_camera_set_shutter(scene: u64, shutter: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::camera_set_shutter(ctx, shutter)
+            })
+        });
+    }
     edit(scene, |d| {
         if !shutter.is_finite() || shutter < 0.0 {
             return Err(invalid("camera shutter must be non-negative"));
@@ -1490,6 +1666,12 @@ pub extern "C" fn ba_camera_set_shutter(scene: u64, shutter: f32) -> BaStatus {
 /// name is a NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_beat(scene: u64, frame: u32, name: *const c_char) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let name = unsafe { text(name)? };
+            engine::with_engine(scene, |ctx| engine::scene_ops::beat(ctx, frame, &name))
+        });
+    }
     edit(scene, |d| {
         d.film.beats.insert(frame, unsafe { text(name)? });
         Ok(())
@@ -1526,6 +1708,14 @@ fn push_light(d: &mut Document, raw: BaLight) -> Result<u32> {
 /// light points to one initialized BaLight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_light(scene: u64, light: *const BaLight) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let raw = unsafe { pointer(light.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::add_light(ctx, &raw).map(|_| ())
+            })
+        });
+    }
     edit(scene, |d| {
         let raw = unsafe { pointer(light.cast_mut())?.read() };
         push_light(d, raw)?;
@@ -1541,6 +1731,17 @@ pub unsafe extern "C" fn ba_scene_add_light(
     light: *const BaLight,
     out_id: *mut u32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let raw = unsafe { pointer(light.cast_mut())?.read() };
+            let out = pointer(out_id)?;
+            let id = engine::with_engine(scene, |ctx| {
+                engine::light_cam::add_light(ctx, &raw)
+            })?;
+            unsafe { out.write(id) };
+            Ok(())
+        });
+    }
     edit(scene, |d| {
         let raw = unsafe { pointer(light.cast_mut())?.read() };
         let out = pointer(out_id)?;
@@ -1552,6 +1753,13 @@ pub unsafe extern "C" fn ba_scene_add_light(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_light_key_energy(scene: u64, id: u32, frame: u32, watts: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_key_energy(ctx, id, frame, watts)
+            })
+        });
+    }
     edit(scene, |d| {
         if (id as usize) >= d.film.lights.len() || !watts.is_finite() || watts < 0.0 {
             return Err(invalid("invalid light id or negative energy"));
@@ -1575,6 +1783,13 @@ pub extern "C" fn ba_light_key_color(
     g: f32,
     b: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_key_color(ctx, id, frame, r, g, b)
+            })
+        });
+    }
     edit(scene, |d| {
         if (id as usize) >= d.film.lights.len() || !nonnegative([r, g, b]) {
             return Err(invalid("invalid light id or color"));
@@ -1596,6 +1811,13 @@ pub extern "C" fn ba_light_key_temperature(
     frame: u32,
     kelvin: f32,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_key_temperature(ctx, id, frame, kelvin)
+            })
+        });
+    }
     edit(scene, |d| {
         if (id as usize) >= d.film.lights.len() || !kelvin.is_finite() || kelvin <= 0.0 {
             return Err(invalid("invalid light id or temperature"));
@@ -1612,6 +1834,13 @@ pub extern "C" fn ba_light_key_temperature(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_light_set_spread(scene: u64, id: u32, radians: f32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_set_spread(ctx, id, radians)
+            })
+        });
+    }
     edit(scene, |d| {
         if (id as usize) >= d.film.lights.len()
             || !radians.is_finite()
@@ -1626,6 +1855,13 @@ pub extern "C" fn ba_light_set_spread(scene: u64, id: u32, radians: f32) -> BaSt
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_set_visibility(ctx, id, mask)
+            })
+        });
+    }
     edit(scene, |d| {
         if (id as usize) >= d.film.lights.len() || mask > 63 {
             return Err(invalid("invalid light id or ray visibility mask (0..=63)"));
@@ -1637,6 +1873,11 @@ pub extern "C" fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> BaS
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_frame(scene: u64, frame: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| engine::scene_ops::set_frame(ctx, frame))
+        });
+    }
     boundary(|| {
         with(&SCENES, scene, |d| {
             if d.film.frame != frame {
@@ -1691,6 +1932,21 @@ pub unsafe extern "C" fn ba_scene_render(
         }
         let frames =
             unsafe { std::slice::from_raw_parts(pointer(frames.cast_mut())?.as_ptr(), count) };
+        if engine::is_engine_scene(scene) {
+            let (snapshots, glare_cfg) = engine::with_engine(scene, |ctx| {
+                engine::spatial_render::prepare_render_frames(ctx, frames)
+            })?;
+            return engine::spatial_render::render_frames_to_png(
+                snapshots,
+                glare_cfg,
+                cfg.width,
+                cfg.height,
+                cfg.samples,
+                cfg.columns,
+                &device,
+                &path,
+            );
+        }
         if let Some(parent) = Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(io)?;
         }
@@ -1778,6 +2034,13 @@ pub unsafe extern "C" fn ba_scene_find_material(
     boundary(|| {
         let name = unsafe { text(name)? };
         let out = pointer(out)?;
+        if engine::is_engine_scene(scene) {
+            let id = engine::with_engine(scene, |ctx| {
+                engine::shader_ops::find_material(ctx, &name)
+            })?;
+            unsafe { out.write(id) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| {
             let id = d
                 .scene
@@ -1799,6 +2062,14 @@ pub unsafe extern "C" fn ba_scene_set_pbr(
     material: u32,
     spec: *const BaPbr,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let p = unsafe { pointer(spec.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::shader_ops::set_pbr(ctx, material, &p)
+            })
+        });
+    }
     edit(scene, |d| {
         check_material(d, material)?;
         let p = unsafe { pointer(spec.cast_mut())?.read() };
@@ -1815,6 +2086,11 @@ pub unsafe extern "C" fn ba_scene_set_pbr(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_clear_lights(scene: u64) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, engine::light_cam::clear_lights)
+        });
+    }
     edit(scene, |d| {
         d.film.lights.clear();
         d.film.light_tracks.clear();
@@ -1831,6 +2107,14 @@ pub unsafe extern "C" fn ba_scene_set_light(
     index: u32,
     light: *const BaLight,
 ) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let raw = unsafe { pointer(light.cast_mut())?.read() };
+            engine::with_engine(scene, |ctx| {
+                engine::light_cam::set_light(ctx, index, &raw)
+            })
+        });
+    }
     edit(scene, |d| {
         let raw = unsafe { pointer(light.cast_mut())?.read() };
         let (pose, l) = parse_light(raw)?;
@@ -1858,6 +2142,13 @@ pub unsafe extern "C" fn ba_scene_set_light(
 pub unsafe extern "C" fn ba_scene_light_count(scene: u64, count: *mut u32) -> BaStatus {
     boundary(|| {
         let count = pointer(count)?;
+        if engine::is_engine_scene(scene) {
+            let total = engine::with_engine(scene, |ctx| {
+                engine::light_cam::light_count(ctx)
+            })?;
+            unsafe { count.write(total) };
+            return Ok(());
+        }
         with(&SCENES, scene, |d| {
             unsafe { count.write(d.film.lights.len() as u32) };
             Ok(())
@@ -1867,6 +2158,11 @@ pub unsafe extern "C" fn ba_scene_light_count(scene: u64, count: *mut u32) -> Ba
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_remove_mesh(scene: u64, id: u32) -> BaStatus {
+    if engine::is_engine_scene(scene) {
+        return boundary(|| {
+            engine::with_engine(scene, |ctx| engine::object_ops::delete(ctx, id))
+        });
+    }
     edit(scene, |d| {
         mesh(d, id)?;
         d.film.hidden.insert(id);

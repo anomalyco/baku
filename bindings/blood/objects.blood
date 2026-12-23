@@ -260,3 +260,170 @@ pub fn Obj.bake_selected(o: Obj, frame: u32, cfg: BakeConfig, out_path: str) nee
         expect_ok(Baku.bake_selected(o.scene.handle, frame, raw, cstr(out_path)?))?
     }
 }
+
+/// Read an object's name.
+pub fn Obj.name(o: Obj) -> str needs { Baku } fails { BaError } {
+    fetch_str { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.object_name(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+/// Object handle kind (mesh, curve, light, camera, empty, armature, ...).
+pub fn Obj.kind(o: Obj) -> ObjectKind needs { Baku } fails { BaError } {
+    let kind = 0u32
+    expect_ok(Baku.object_kind(o.scene.handle, o.id, mut kind))?
+    object_kind_from_u32(kind)
+}
+priv fn read_bounds(o: Obj, evaluated: u32) -> Bounds needs { Baku } fails { BaError } {
+    let raw = BaBounds {}
+    expect_ok(Baku.object_bounds(o.scene.handle, o.id, evaluated, mut raw))?
+    Bounds { min: raw.min, max: raw.max }
+}
+/// World-space bounds without forcing full modifier evaluation.
+pub fn Obj.bounds(o: Obj) -> Bounds needs { Baku } fails { BaError } {
+    read_bounds(o, 0u32)?
+}
+/// Evaluated world-space bounds (includes modifiers and shape keys).
+pub fn Obj.bounds_evaluated(o: Obj) -> Bounds needs { Baku } fails { BaError } {
+    read_bounds(o, 1u32)?
+}
+pub fn Obj.pos(o: Obj) -> [f32; 3] needs { Baku } fails { BaError } {
+    let xyz: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.object_get_pos(o.scene.handle, o.id, mut xyz))?
+    xyz
+}
+pub fn Obj.rotation(o: Obj) -> [f32; 3] needs { Baku } fails { BaError } {
+    let xyz: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.object_get_rot(o.scene.handle, o.id, mut xyz))?
+    xyz
+}
+pub fn Obj.scale_vec(o: Obj) -> [f32; 3] needs { Baku } fails { BaError } {
+    let xyz: [f32; 3] = [0.0, 0.0, 0.0]
+    expect_ok(Baku.object_get_scale(o.scene.handle, o.id, mut xyz))?
+    xyz
+}
+/// Translate in world space while preserving rotation, scale and parent.
+pub fn Obj.move_by(o: Obj, dx: f32, dy: f32, dz: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_move_by(o.scene.handle, o.id, dx, dy, dz))?
+    o
+}
+pub fn Obj.rotate_by(o: Obj, drx: f32, dry: f32, drz: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_rotate_by(o.scene.handle, o.id, drx, dry, drz))?
+    o
+}
+pub fn Obj.scale_uniform(o: Obj, factor: f32) -> Obj needs { Baku } fails { BaError } {
+    let s = o.scale_vec()?
+    o.scale(s[0] * factor, s[1] * factor, s[2] * factor)?
+}
+pub fn Obj.place_on(o: Obj, target: Obj) -> Obj needs { Baku } fails { BaError } {
+    o.place_on_gap(target, 0.0f32)?
+}
+pub fn Obj.place_on_gap(o: Obj, target: Obj, gap: f32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.object_place_on(o.scene.handle, o.id, target.id, gap))?
+    o
+}
+pub fn Obj.align_to(o: Obj, target: Obj, axis_mask: u32, mode: AlignMode) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.object_align_to(o.scene.handle, o.id, target.id, axis_mask, align_mode_to_u32(mode)))?
+    o
+}
+pub fn Obj.parent_obj(o: Obj) -> Option<Obj> needs { Baku } fails { BaError } {
+    let has_parent = 0u32
+    let parent_id = 0u32
+    expect_ok(Baku.object_get_parent(o.scene.handle, o.id, mut has_parent, mut parent_id))?
+    if has_parent != 0u32 {
+        Option.Some { value: Obj { scene: o.scene, id: parent_id } }
+    } else {
+        Option.None
+    }
+}
+pub fn Obj.unparent(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_unparent(o.scene.handle, o.id))?
+    o
+}
+pub fn Obj.children(o: Obj) -> Vec<Obj> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.object_children(o.scene.handle, o.id, mut view, mut n)
+    } }?
+    let out: Vec<Obj> = []
+    for id in ids { out.push(Obj { scene: o.scene, id }) }
+    out
+}
+priv fn clone_object(o: Obj, new_name: str, linked_data: u32) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.object_duplicate(o.scene.handle, o.id, cstr(new_name)?, linked_data, mut id))?
+    }
+    Obj { scene: o.scene, id }
+}
+/// Duplicate with an independent object and datablock copy.
+pub fn Obj.duplicate(o: Obj, new_name: str) -> Obj needs { Baku } fails { BaError } {
+    clone_object(o, new_name, 0u32)?
+}
+/// Duplicate as a linked instance sharing the original datablock.
+pub fn Obj.instance(o: Obj, new_name: str) -> Obj needs { Baku } fails { BaError } {
+    clone_object(o, new_name, 1u32)?
+}
+pub fn Obj.delete(o: Obj) needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_delete(o.scene.handle, o.id))?
+}
+pub fn Obj.show(o: Obj) needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_set_hidden(o.scene.handle, o.id, 0u32))?
+}
+pub fn Obj.set_hidden(o: Obj, hidden: bool) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_set_hidden(o.scene.handle, o.id, if hidden { 1u32 } else { 0u32 }))?
+    o
+}
+pub fn Obj.is_hidden(o: Obj) -> bool needs { Baku } fails { BaError } {
+    let hidden = 0u32
+    expect_ok(Baku.object_is_hidden(o.scene.handle, o.id, mut hidden))?
+    hidden != 0u32
+}
+pub fn Obj.material_slots(o: Obj) -> Vec<Option<Mat>> needs { Baku } fails { BaError } {
+    let ids = fetch_u32_list { (mut buf, mut n) -> i32 => {
+        let view: [u32] = std.Vec.view_of_mut(mut buf)
+        Baku.object_material_slots(o.scene.handle, o.id, mut view, mut n)
+    } }?
+    let out: Vec<Option<Mat>> = []
+    for id in ids {
+        let slot: Option<Mat> = if id == BA_INVALID_ID {
+            Option.None
+        } else {
+            Option.Some { value: Mat { scene: o.scene, id } }
+        }
+        out.push(slot)
+    }
+    out
+}
+pub fn Obj.modifiers(o: Obj) -> Vec<str> needs { Baku } fails { BaError } {
+    fetch_nul_list { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.object_modifiers(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+pub fn Obj.shape_keys(o: Obj) -> Vec<str> needs { Baku } fails { BaError } {
+    fetch_nul_list { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.object_shape_keys(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+pub fn Obj.attributes(o: Obj) -> Vec<str> needs { Baku } fails { BaError } {
+    fetch_nul_list { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.object_attributes(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+pub fn Obj.set_shape_key(o: Obj, name: str, value: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_set_shape_key_name(o.scene.handle, o.id, cstr(name)?, value))?
+    }
+    o
+}
+pub fn Obj.key_shape_key_named(o: Obj, name: str, frame: u32, value: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_key_shape_key_name(o.scene.handle, o.id, cstr(name)?, frame, value))?
+    }
+    o
+}

@@ -30,6 +30,68 @@ pub struct BaColliderConfig {
     pub thickness: f32,
 }
 
+fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
+    let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
+    if let Some(&mapped) = ctx.overlay.obj_map.get(&obj) {
+        return Ok(mapped);
+    }
+    let dom_geo = ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?;
+    let geometry = engine::mesh_ops::dom_to_writer_geo(&dom_geo);
+    let matrix = ctx.world_matrix(obj);
+    let transform = scene::transform_from_mat4(matrix).map_err(engine)?;
+    let name = ctx.object_name_str(obj);
+    let mapped;
+    {
+        let doc = ctx.overlay.ensure_doc();
+        mapped = u32::try_from(doc.scene.meshes.len())
+            .map_err(|_| invalid("too many overlay meshes"))?;
+        doc.film.smooth.insert(mapped, model::AUTO);
+        doc.scene.meshes.push(MeshObject {
+            name,
+            geometry,
+            transform,
+        });
+        doc.edited = true;
+    }
+    ctx.overlay.obj_map.insert(obj, mapped);
+    Ok(mapped)
+}
+
+pub(super) fn edit_document(
+    scene: u64,
+    refs: &[u32],
+    f: impl FnOnce(&mut Document, &std::collections::HashMap<u32, u32>) -> Result,
+) -> Result {
+    if engine::is_engine_scene(scene) {
+        engine::with_engine(scene, |ctx| {
+            let mut map = std::collections::HashMap::new();
+            for &id in refs {
+                let local = ensure_overlay_mesh(ctx, id)?;
+                map.insert(id, local);
+            }
+            let doc = ctx.overlay.ensure_doc();
+            f(doc, &map)?;
+            doc.edited = true;
+            ctx.mark_edited();
+            Ok(())
+        })
+    } else {
+        with(&SCENES, scene, |doc| {
+            f(doc, &std::collections::HashMap::new())?;
+            doc.edited = true;
+            Ok(())
+        })
+    }
+}
+
+pub(super) fn edit_scene(
+    scene: u64,
+    refs: &[u32],
+    f: impl FnOnce(&mut Document, &std::collections::HashMap<u32, u32>) -> Result,
+) -> BaStatus {
+    boundary(|| edit_document(scene, refs, f))
+}
+
 pub(super) fn combine_force_fields(
     fields: &[BaForceField],
     base_gravity: [f32; 3],
@@ -84,7 +146,7 @@ pub unsafe extern "C" fn ba_scene_add_force_field(
     scene: u64,
     cfg: *const BaForceField,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    edit_scene(scene, &[], |d, _| {
         let f = unsafe { pointer(cfg.cast_mut())?.read() };
         if f.kind > BA_FORCE_VORTEX
             || ![f.strength, f.noise_scale, f.falloff]
@@ -102,7 +164,7 @@ pub unsafe extern "C" fn ba_scene_add_force_field(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ba_scene_clear_force_fields(scene: u64) -> BaStatus {
-    film::edit(scene, |d| {
+    edit_scene(scene, &[], |d, _| {
         d.film.force_fields.clear();
         Ok(())
     })
@@ -170,15 +232,21 @@ pub unsafe extern "C" fn ba_scene_cloth(
     colliders: *const u32,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| unsafe {
-        deform(
-            d,
-            id,
-            *pointer(cfg.cast_mut())?.as_ref(),
-            slice(pins, n)?,
-            slice(colliders, count)?,
-            None,
-        )
+    boundary(|| {
+        let c = unsafe { *pointer(cfg.cast_mut())?.as_ref() };
+        let pins = unsafe { slice(pins, n)? };
+        let colliders = unsafe { slice(colliders, count)? };
+        let mut refs = Vec::with_capacity(1 + colliders.len());
+        refs.push(id);
+        refs.extend_from_slice(colliders);
+        edit_document(scene, &refs, |d, map| {
+            let local_id = map.get(&id).copied().unwrap_or(id);
+            let local_colliders: Vec<u32> = colliders
+                .iter()
+                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
+                .collect();
+            deform(d, local_id, c, pins, &local_colliders, None)
+        })
     })
 }
 
@@ -207,15 +275,22 @@ pub unsafe extern "C" fn ba_scene_soft_body(
     colliders: *const u32,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| unsafe {
-        deform(
-            d,
-            id,
-            pointer(cfg.cast_mut())?.read(),
-            slice(pins, n)?,
-            slice(colliders, count)?,
-            Some(pointer(solid.cast_mut())?.read()),
-        )
+    boundary(|| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let solid = unsafe { pointer(solid.cast_mut())?.read() };
+        let pins = unsafe { slice(pins, n)? };
+        let colliders = unsafe { slice(colliders, count)? };
+        let mut refs = Vec::with_capacity(1 + colliders.len());
+        refs.push(id);
+        refs.extend_from_slice(colliders);
+        edit_document(scene, &refs, |d, map| {
+            let local_id = map.get(&id).copied().unwrap_or(id);
+            let local_colliders: Vec<u32> = colliders
+                .iter()
+                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
+                .collect();
+            deform(d, local_id, c, pins, &local_colliders, Some(solid))
+        })
     })
 }
 
@@ -374,11 +449,13 @@ pub unsafe extern "C" fn ba_scene_rigid(
     bodies: *const BaBody,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    boundary(|| {
         let (c, specs) = unsafe { (pointer(cfg.cast_mut())?.read(), slice(bodies, count)?) };
         if specs.is_empty() || c.frames == 0 {
             return Err(invalid("rigid bake needs bodies and frames"));
         }
+        let refs: Vec<u32> = specs.iter().map(|body| body.id).collect();
+        edit_document(scene, &refs, |d, map| {
         let settings = rigid::Settings {
             frames: c.frames,
             fps: c.fps,
@@ -394,9 +471,11 @@ pub unsafe extern "C" fn ba_scene_rigid(
             if b.scene != scene {
                 return Err(bad_handle());
             }
+            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
             if !ids.insert(b.id)
                 || b.mass != 0.
-                    && (d.film.has_tracks(b.id) || d.film.objects.cloth.contains_key(&b.id))
+                    && (d.film.has_tracks(local_id)
+                        || d.film.objects.cloth.contains_key(&local_id))
             {
                 return Err(invalid(
                     "dynamic bodies require distinct unparented meshes without pose keys",
@@ -404,7 +483,7 @@ pub unsafe extern "C" fn ba_scene_rigid(
             }
             let o = s
                 .meshes
-                .get(b.id as usize)
+                .get(local_id as usize)
                 .ok_or_else(|| invalid("rigid mesh"))?;
             let shape = match b.shape {
                 0 => rigid::Shape::Box {
@@ -451,16 +530,17 @@ pub unsafe extern "C" fn ba_scene_rigid(
                 keyframes: vec![],
             });
         }
-        if specs
-            .iter()
-            .any(|b| b.mass == 0. && d.film.has_tracks(b.id))
-        {
+        if specs.iter().any(|b| {
+            let local_id = map.get(&b.id).copied().unwrap_or(b.id);
+            b.mass == 0. && d.film.has_tracks(local_id)
+        }) {
             for f in 0..c.frames {
                 let s = d.film.geometry(&d.scene, f)?;
                 for (b, body) in specs.iter().zip(&mut bodies) {
-                    if b.mass == 0. && d.film.has_tracks(b.id) {
+                    let local_id = map.get(&b.id).copied().unwrap_or(b.id);
+                    if b.mass == 0. && d.film.has_tracks(local_id) {
                         body.keyframes
-                            .push(pose(&s.meshes[b.id as usize].transform))
+                            .push(pose(&s.meshes[local_id as usize].transform))
                     }
                 }
             }
@@ -470,13 +550,15 @@ pub unsafe extern "C" fn ba_scene_rigid(
         let frames = rigid::solve(&gpu.device, &gpu.queue, &bodies, settings).map_err(engine)?;
         for (index, b) in specs.iter().enumerate() {
             if b.mass > 0. {
+                let local_id = map.get(&b.id).copied().unwrap_or(b.id);
                 d.film
                     .objects
                     .rigid
-                    .insert(b.id, frames.iter().map(|f| f[index]).collect());
+                    .insert(local_id, frames.iter().map(|f| f[index]).collect());
             }
         }
         Ok(())
+        })
     })
 }
 
@@ -519,17 +601,19 @@ pub unsafe extern "C" fn ba_scene_hair(
     spheres: *const f32,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    boundary(|| {
         let c = unsafe { pointer(cfg.cast_mut())?.read() };
         let spheres = unsafe { slice(spheres.cast::<[f32; 4]>(), count)? };
         if c.frames == 0 || c.elastic > 1 {
             return Err(invalid("hair frames or elasticity"));
         }
+        edit_document(scene, &[id], |d, map| {
+        let local_id = map.get(&id).copied().unwrap_or(id);
         let curves = d
             .film
             .objects
             .curves
-            .get(&id)
+            .get(&local_id)
             .ok_or_else(|| invalid("hair needs a curves object"))?;
         let mut rods = vec![];
         for w in curves.offsets.windows(2) {
@@ -578,7 +662,7 @@ pub unsafe extern "C" fn ba_scene_hair(
         let mut solver = None;
         for frame in 0..c.frames {
             let s = d.film.geometry(&d.scene, frame)?;
-            let transform = &s.meshes[id as usize].transform;
+            let transform = &s.meshes[local_id as usize].transform;
             if transform.scale.iter().any(|x| (x - 1.).abs() > 1e-5) {
                 return Err(invalid("hair dynamics require unit world scale"));
             }
@@ -612,8 +696,9 @@ pub unsafe extern "C" fn ba_scene_hair(
                 );
             }
         }
-        d.film.objects.curves.get_mut(&id).unwrap().frames = frames;
+        d.film.objects.curves.get_mut(&local_id).unwrap().frames = frames;
         Ok(())
+        })
     })
 }
 
@@ -628,21 +713,35 @@ pub unsafe extern "C" fn ba_scene_cloth_vgroup(
     colliders: *const u32,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| unsafe {
-        let c = *pointer(cfg.cast_mut())?.as_ref();
-        let cols = slice(colliders, count)?;
-        let pins = if !pin_group.is_null() && *pin_group != 0 {
-            let group = text(pin_group)?;
-            d.film
-                .objects
-                .vertex_groups
-                .get(&(id, group))
-                .cloned()
-                .ok_or_else(|| invalid("unknown pin vertex group"))?
+    boundary(|| {
+        let c = unsafe { *pointer(cfg.cast_mut())?.as_ref() };
+        let cols = unsafe { slice(colliders, count)? };
+        let group = if !pin_group.is_null() && unsafe { *pin_group } != 0 {
+            Some(unsafe { text(pin_group)? })
         } else {
-            Vec::new()
+            None
         };
-        deform(d, id, c, &pins, cols, None)
+        let mut refs = Vec::with_capacity(1 + cols.len());
+        refs.push(id);
+        refs.extend_from_slice(cols);
+        edit_document(scene, &refs, |d, map| {
+            let local_id = map.get(&id).copied().unwrap_or(id);
+            let local_cols: Vec<u32> = cols
+                .iter()
+                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
+                .collect();
+            let pins = if let Some(group) = &group {
+                d.film
+                    .objects
+                    .vertex_groups
+                    .get(&(local_id, group.clone()))
+                    .cloned()
+                    .ok_or_else(|| invalid("unknown pin vertex group"))?
+            } else {
+                Vec::new()
+            };
+            deform(d, local_id, c, &pins, &local_cols, None)
+        })
     })
 }
 
@@ -658,10 +757,10 @@ pub unsafe extern "C" fn ba_scene_cloth_ex(
     colliders: *const BaColliderConfig,
     collider_count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| unsafe {
-        let mut c = *pointer(cfg.cast_mut())?.as_ref();
-        let pin_slice = slice(pins, pin_count)?;
-        let col_specs = slice(colliders, collider_count)?;
+    boundary(|| {
+        let mut c = unsafe { *pointer(cfg.cast_mut())?.as_ref() };
+        let pin_slice = unsafe { slice(pins, pin_count)? };
+        let col_specs = unsafe { slice(colliders, collider_count)? };
         let mut col_ids = Vec::with_capacity(col_specs.len());
         let mut max_fric = c.friction;
         let mut max_sticky = 0.0f32;
@@ -683,7 +782,17 @@ pub unsafe extern "C" fn ba_scene_cloth_ex(
         c.friction = max_fric.min(1.0);
         c.damping = (c.damping + max_sticky * 0.5).min(10.0);
         c.thickness = max_thick;
-        deform(d, id, c, pin_slice, &col_ids, None)
+        let mut refs = Vec::with_capacity(1 + col_ids.len());
+        refs.push(id);
+        refs.extend_from_slice(&col_ids);
+        edit_document(scene, &refs, |d, map| {
+            let local_id = map.get(&id).copied().unwrap_or(id);
+            let local_cols: Vec<u32> = col_ids
+                .iter()
+                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
+                .collect();
+            deform(d, local_id, c, pin_slice, &local_cols, None)
+        })
     })
 }
 
@@ -699,22 +808,36 @@ pub unsafe extern "C" fn ba_scene_soft_body_vgroup(
     colliders: *const u32,
     count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| unsafe {
-        let c = pointer(cfg.cast_mut())?.read();
-        let s = pointer(solid.cast_mut())?.read();
-        let cols = slice(colliders, count)?;
-        let pins = if !pin_group.is_null() && *pin_group != 0 {
-            let group = text(pin_group)?;
-            d.film
-                .objects
-                .vertex_groups
-                .get(&(id, group))
-                .cloned()
-                .ok_or_else(|| invalid("unknown pin vertex group"))?
+    boundary(|| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let s = unsafe { pointer(solid.cast_mut())?.read() };
+        let cols = unsafe { slice(colliders, count)? };
+        let group = if !pin_group.is_null() && unsafe { *pin_group } != 0 {
+            Some(unsafe { text(pin_group)? })
         } else {
-            Vec::new()
+            None
         };
-        deform(d, id, c, &pins, cols, Some(s))
+        let mut refs = Vec::with_capacity(1 + cols.len());
+        refs.push(id);
+        refs.extend_from_slice(cols);
+        edit_document(scene, &refs, |d, map| {
+            let local_id = map.get(&id).copied().unwrap_or(id);
+            let local_cols: Vec<u32> = cols
+                .iter()
+                .map(|collider| map.get(collider).copied().unwrap_or(*collider))
+                .collect();
+            let pins = if let Some(group) = &group {
+                d.film
+                    .objects
+                    .vertex_groups
+                    .get(&(local_id, group.clone()))
+                    .cloned()
+                    .ok_or_else(|| invalid("unknown pin vertex group"))?
+            } else {
+                Vec::new()
+            };
+            deform(d, local_id, c, &pins, &local_cols, Some(s))
+        })
     })
 }
 
@@ -730,13 +853,18 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
     collider_meshes: *const u32,
     mesh_count: usize,
 ) -> BaStatus {
-    film::edit(scene, |d| {
+    boundary(|| {
         let mut c = unsafe { pointer(cfg.cast_mut())?.read() };
         let explicit_spheres = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
         let col_meshes = unsafe { slice(collider_meshes, mesh_count)? };
         if c.frames == 0 || c.elastic > 1 {
             return Err(invalid("hair frames or elasticity"));
         }
+        let mut refs = Vec::with_capacity(1 + col_meshes.len());
+        refs.push(id);
+        refs.extend_from_slice(col_meshes);
+        edit_document(scene, &refs, |d, map| {
+        let local_id = map.get(&id).copied().unwrap_or(id);
         let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
         c.gravity = gravity;
         c.wind = wind;
@@ -744,7 +872,8 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
         let mut all_spheres = explicit_spheres.to_vec();
         let s0 = d.film.geometry(&d.scene, 0)?;
         for &mid in col_meshes {
-            let (tri, _) = model::world_in(&s0, mid)?;
+            let local_mid = map.get(&mid).copied().unwrap_or(mid);
+            let (tri, _) = model::world_in(&s0, local_mid)?;
             if tri.positions.is_empty() {
                 continue;
             }
@@ -762,7 +891,7 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
             .film
             .objects
             .curves
-            .get(&id)
+            .get(&local_id)
             .ok_or_else(|| invalid("hair needs a curves object"))?;
         let mut rods = vec![];
         for w in curves.offsets.windows(2) {
@@ -811,7 +940,7 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
         let mut solver = None;
         for frame in 0..c.frames {
             let s = d.film.geometry(&d.scene, frame)?;
-            let transform = &s.meshes[id as usize].transform;
+            let transform = &s.meshes[local_id as usize].transform;
             if transform.scale.iter().any(|x| (x - 1.).abs() > 1e-5) {
                 return Err(invalid("hair dynamics require unit world scale"));
             }
@@ -847,7 +976,8 @@ pub unsafe extern "C" fn ba_scene_hair_ex(
                 );
             }
         }
-        d.film.objects.curves.get_mut(&id).unwrap().frames = frames;
+        d.film.objects.curves.get_mut(&local_id).unwrap().frames = frames;
         Ok(())
+        })
     })
 }

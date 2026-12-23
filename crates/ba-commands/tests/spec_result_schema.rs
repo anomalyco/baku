@@ -55,6 +55,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "render.contact_sheet",
     "render.frame",
     "render.sequence",
+    "script.run_blood",
     "session.open",
     "session.save",
     "session.shutdown",

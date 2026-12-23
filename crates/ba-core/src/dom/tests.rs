@@ -500,3 +500,38 @@ fn field_edits_preserve_live_handles_and_publish_only_valid_candidates() -> Resu
     assert!(sub.try_recv().is_none());
     Ok(())
 }
+
+#[test]
+fn lamp_spread_and_temperature_and_is_dirty_work() -> Result<()> {
+    let mut engine = factory()?;
+    let light = engine.create(Kind::Light, "Key")?;
+    assert!(!engine.is_dirty());
+    engine.defer_edit_no_flush(|engine| {
+        engine.set_json(light, "spread", serde_json::json!(1.25))?;
+        engine.set_json(light, "temperature", serde_json::json!(3200.0))?;
+        engine.set_json(light, "use_temperature", serde_json::json!(true))?;
+        assert!(engine.is_dirty());
+        Ok(())
+    })?;
+    assert!(engine.is_dirty());
+    assert_eq!(engine.get_json(light, "spread")?, serde_json::json!(1.25));
+    assert_eq!(
+        engine.get_json(light, "temperature")?,
+        serde_json::json!(3200.0)
+    );
+    assert_eq!(
+        engine.get_json(light, "use_temperature")?,
+        serde_json::json!(true)
+    );
+    let data = engine
+        .document()
+        .lights()
+        .find(|light| light.name == "Key")
+        .ok_or_else(|| ShimError::missing("Key light"))?;
+    assert!((data.area_spread - 1.25).abs() < 1e-6);
+    assert!((data.temperature - 3200.0).abs() < 1e-3);
+    assert!(data.use_temperature);
+    engine.flush_deferred()?;
+    assert!(!engine.is_dirty());
+    Ok(())
+}
