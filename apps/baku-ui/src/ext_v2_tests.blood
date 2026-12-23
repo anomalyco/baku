@@ -1,8 +1,8 @@
 namespace baku
 
-// Self-contained native C test extension (generic parametric box) + in-process dlopen,
-// eval/panel/overlay/op tests, <1ms eval benchmark, BPN2 UI rendering, BOV1 overlay,
-// and instant Pose <-> Extension mode switching tests.
+// Self-contained native C test extension (generic parametric box) matching canonical
+// ba_ext_v2.h ABI + in-process dlopen, eval/panel/overlay/op/blend tests, <1ms eval
+// benchmark, BPN2 UI rendering, BOV1 overlay, and instant Pose <-> Extension switching.
 
 fn parametric_box_c_source() -> str {
     let lines: Vec<str> = [
@@ -11,29 +11,15 @@ fn parametric_box_c_source() -> str {
         "#include <stdint.h>",
         "#include <stdlib.h>",
         "#include <string.h>",
-        "typedef struct { uint8_t *ptr; size_t len; size_t cap; } BaExtBuf;",
-        "typedef void (*BaExtFreeBufFn)(uint8_t*, size_t, size_t);",
-        "typedef struct { const char *name; const char *doc; uint32_t req_tag; uint32_t resp_tag; uint32_t flags;",
-        "  int32_t (*call)(void*, const uint8_t*, size_t, BaExtBuf*); } BaExtOpDesc;",
-        "typedef struct { const char *slot_id; uint32_t magic; uint32_t version; uint32_t byte_size; uint8_t blendable; uint8_t _p[3];",
-        "  int32_t (*default_state)(void*, BaExtBuf*); int32_t (*validate_state)(void*, const uint8_t*, size_t); } BaExtStateSlotDesc;",
-        "typedef struct { const char *eval_id; const char *slot_id; uint32_t flags; uint32_t _p;",
-        "  int32_t (*eval)(void*, const uint8_t*, size_t, float, const uint8_t*, size_t, BaExtBuf*); } BaExtEvaluatorDesc;",
-        "typedef struct { const char *panel_id; const char *title; const char *slot_id; uint32_t flags; uint32_t _p;",
-        "  int32_t (*build_panel)(void*, const uint8_t*, size_t, BaExtBuf*); } BaExtPanelDesc;",
-        "typedef struct { const char *overlay_id; const char *slot_id; uint32_t flags; uint32_t _p;",
-        "  int32_t (*build_overlay)(void*, const uint8_t*, size_t, float, BaExtBuf*);",
-        "  int32_t (*handle_event)(void*, const uint8_t*, size_t, const uint8_t*, size_t, BaExtBuf*); } BaExtOverlayDesc;",
-        "typedef struct { uint32_t abi_version; uint32_t struct_size; const char *ext_id; const char *version; const char *name; const char *summary;",
-        "  void *ctx; void (*shutdown)(void*); BaExtFreeBufFn free_buf;",
-        "  const BaExtOpDesc *ops; size_t op_count; const BaExtStateSlotDesc *slots; size_t slot_count;",
-        "  const BaExtEvaluatorDesc *evaluators; size_t eval_count; const BaExtPanelDesc *panels; size_t panel_count;",
-        "  const BaExtOverlayDesc *overlays; size_t overlay_count; } BaExtDescriptor;",
-        "static void box_free(uint8_t *p, size_t l, size_t c) { (void)l; (void)c; free(p); }",
-        "typedef struct { uint8_t *p; size_t n; size_t c; } W;",
+        "#include \"ba_ext_v2.h\"",
+        "typedef struct { BaExtBuffer *buf; int err; } W;",
         "static void wr(W *w, const void *src, size_t k) {",
-        "  if (w->n + k > w->c) { size_t nc = w->c ? w->c * 2 : 512; while (nc < w->n + k) nc *= 2; w->p = (uint8_t*)realloc(w->p, nc); w->c = nc; }",
-        "  memcpy(w->p + w->n, src, k); w->n += k;",
+        "  if (w->err) return;",
+        "  if (w->buf->len + k > w->buf->cap) {",
+        "    if (w->buf->reserve(w->buf, w->buf->len + k) != BA_EXT_OK) { w->err = 1; return; }",
+        "  }",
+        "  if (k) memcpy(w->buf->ptr + w->buf->len, src, k);",
+        "  w->buf->len += k;",
         "}",
         "static void wu8(W *w, uint8_t v) { wr(w, &v, 1); }",
         "static void wu16(W *w, uint16_t v) { wr(w, &v, 2); }",
@@ -43,28 +29,38 @@ fn parametric_box_c_source() -> str {
         "static void wf32(W *w, float v) { wr(w, &v, 4); }",
         "static void wstr(W *w, const char *s) { uint32_t n = (uint32_t)strlen(s); wu32(w, n); if (n) wr(w, s, n); }",
         "static float rf32(const uint8_t *p, size_t o) { float v = 0.0f; memcpy(&v, p + o, 4); return v; }",
-        "static int32_t box_default(void *ctx, BaExtBuf *out) {",
+        "static int32_t box_default(void *ctx, BaExtBuffer *out) {",
         "  (void)ctx; float d[6] = {1.0f, 1.2f, 0.8f, 0.0f, 0.25f, 0.5f};",
-        "  uint8_t *p = (uint8_t*)malloc(24); memcpy(p, d, 24);",
-        "  out->ptr = p; out->len = 24; out->cap = 24; return 0;",
+        "  if (out->reserve(out, 24) != BA_EXT_OK) return BA_EXT_ERR_ENGINE;",
+        "  memcpy(out->ptr, d, 24); out->len = 24; return BA_EXT_OK;",
         "}",
         "static int32_t box_validate(void *ctx, const uint8_t *p, size_t n) {",
-        "  (void)ctx; if (!p || n < 24) return -1;",
+        "  (void)ctx; if (!p || n < 24) return BA_EXT_ERR_VALIDATION;",
         "  float sx = rf32(p,0), sy = rf32(p,4), sz = rf32(p,8);",
-        "  return (sx > 0.01f && sy > 0.01f && sz > 0.01f) ? 0 : -1;",
+        "  return (sx > 0.01f && sy > 0.01f && sz > 0.01f) ? BA_EXT_OK : BA_EXT_ERR_VALIDATION;",
         "}",
-        "static int32_t box_reset_op(void *ctx, const uint8_t *req, size_t rlen, BaExtBuf *out) {",
-        "  (void)req; (void)rlen; return box_default(ctx, out);",
+        "static int32_t box_blend(void *ctx, const uint8_t *a, size_t alen, const uint8_t *b, size_t blen, float t, BaExtBuffer *out) {",
+        "  (void)ctx; if (!a || !b || alen < 24 || blen < 24) return BA_EXT_ERR_INVALID_ARG;",
+        "  if (out->reserve(out, 24) != BA_EXT_OK) return BA_EXT_ERR_ENGINE;",
+        "  for (int i = 0; i < 6; i++) {",
+        "    float va = rf32(a, (size_t)i * 4), vb = rf32(b, (size_t)i * 4);",
+        "    float vc = va + (vb - va) * t;",
+        "    memcpy(out->ptr + (size_t)i * 4, &vc, 4);",
+        "  }",
+        "  out->len = 24; return BA_EXT_OK;",
         "}",
-        "static int32_t box_eval(void *ctx, const uint8_t *sp, size_t slen, float frame, const uint8_t *inp, size_t ilen, BaExtBuf *out) {",
+        "static int32_t box_reset_op(void *ctx, uint64_t scene_handle, const uint8_t *req, size_t rlen, BaExtBuffer *out) {",
+        "  (void)scene_handle; (void)req; (void)rlen; return box_default(ctx, out);",
+        "}",
+        "static int32_t box_eval(void *ctx, const uint8_t *sp, size_t slen, float frame, const uint8_t *inp, size_t ilen, BaExtBuffer *out) {",
         "  (void)ctx; (void)inp; (void)ilen;",
         "  float sx = (sp && slen >= 12) ? rf32(sp, 0) : 1.0f;",
         "  float sy = (sp && slen >= 12) ? rf32(sp, 4) : 1.0f;",
         "  float sz = (sp && slen >= 12) ? rf32(sp, 8) : 1.0f;",
-        "  float hx = sx * 0.5f, hy = sy * 0.5f, hz = sz * 0.5f;",
+        "  float hx = sx * 0.5f, hy = sy * 0.5f;",
         "  float bob = 0.02f * sinf(frame * 0.1f);",
-        "  W w = {0};",
-        "  wu32(&w, 0x32564542u); wu16(&w, 2); wu16(&w, 0); wu64(&w, 12000u);",
+        "  out->len = 0; W w = { out, 0 };",
+        "  wu32(&w, BA_EXT_MAGIC_EVAL_V2); wu16(&w, 2); wu16(&w, 0); wu64(&w, 12000u);",
         "  wu16(&w, 1); wu16(&w, 1); wu32(&w, 0); wu32(&w, 0);",
         "  wstr(&w, \"parametric_box\"); wu32(&w, 8); wu32(&w, 12);",
         "  wu8(&w, 0); wu8(&w, 0); wu8(&w, 0);",
@@ -79,70 +75,70 @@ fn parametric_box_c_source() -> str {
         "  wf32(&w, 0.0f); wf32(&w, 0.0f); wf32(&w, sz + bob);",
         "  float m[12] = {1,0,0,0, 0,1,0,0, 0,0,1,bob};",
         "  for (int i = 0; i < 12; i++) wf32(&w, m[i]);",
-        "  out->ptr = w.p; out->len = w.n; out->cap = w.c; return 0;",
+        "  return w.err ? BA_EXT_ERR_ENGINE : BA_EXT_OK;",
         "}",
-        "static int32_t box_panel(void *ctx, const uint8_t *sp, size_t slen, BaExtBuf *out) {",
+        "static int32_t box_panel(void *ctx, const uint8_t *sp, size_t slen, BaExtBuffer *out) {",
         "  (void)ctx;",
         "  float sx = (sp && slen >= 24) ? rf32(sp, 0) : 1.0f;",
         "  float bx = (sp && slen >= 24) ? rf32(sp, 16) : 0.25f;",
         "  float by = (sp && slen >= 24) ? rf32(sp, 20) : 0.5f;",
-        "  W w = {0};",
-        "  wu32(&w, 0x324E5042u); wu16(&w, 2); wu16(&w, 0);",
+        "  out->len = 0; W w = { out, 0 };",
+        "  wu32(&w, BA_EXT_MAGIC_PANEL_V2); wu16(&w, 2); wu16(&w, 0);",
         "  wstr(&w, \"box.panel\"); wstr(&w, \"Box Shape\"); wstr(&w, \"box.params/1\");",
         "  wu16(&w, 2); wstr(&w, \"Size\"); wstr(&w, \"Blend\");",
         "  wu16(&w, 2);",
         "  wstr(&w, \"sec.size\"); wstr(&w, \"Dimensions\"); wu8(&w, 1); wu8(&w, 0); wu16(&w, 3);",
-        "  wu8(&w, 0); wstr(&w, \"width\"); wstr(&w, \"Width\"); wu8(&w, 1); wu32(&w, 0); wu32(&w, 1); wstr(&w, \"\");",
+        "  wu8(&w, BA_PANEL_CTRL_SLIDER_F32); wstr(&w, \"width\"); wstr(&w, \"Width\"); wu8(&w, BA_PANEL_BIND_SLOT_OFFSET); wu32(&w, 0); wu32(&w, 1); wstr(&w, \"\");",
         "  wf32(&w, 0.2f); wf32(&w, 4.0f); wf32(&w, 0.05f); wf32(&w, 1.0f); wf32(&w, sx); wstr(&w, \"m\");",
-        "  wu8(&w, 3); wstr(&w, \"cap\"); wstr(&w, \"Cap Top\"); wu8(&w, 1); wu32(&w, 12); wu32(&w, 2); wstr(&w, \"\");",
+        "  wu8(&w, BA_PANEL_CTRL_TOGGLE); wstr(&w, \"cap\"); wstr(&w, \"Cap Top\"); wu8(&w, BA_PANEL_BIND_SLOT_OFFSET); wu32(&w, 12); wu32(&w, 2); wstr(&w, \"\");",
         "  wu8(&w, 1); wu8(&w, 1); wu32(&w, 1);",
-        "  wu8(&w, 7); wstr(&w, \"reset\"); wstr(&w, \"Reset Box\"); wu8(&w, 2); wu32(&w, 0); wu32(&w, 0); wstr(&w, \"box.reset\");",
+        "  wu8(&w, BA_PANEL_CTRL_ACTION_BTN); wstr(&w, \"reset\"); wstr(&w, \"Reset Box\"); wu8(&w, BA_PANEL_BIND_OP_CALL); wu32(&w, 0); wu32(&w, 0); wstr(&w, \"box.reset\");",
         "  wu32(&w, 0);",
         "  wstr(&w, \"sec.blend\"); wstr(&w, \"Blend Space\"); wu8(&w, 1); wu8(&w, 1); wu16(&w, 2);",
-        "  wu8(&w, 5); wstr(&w, \"pad\"); wstr(&w, \"Taper XY\"); wu8(&w, 1); wu32(&w, 16); wu32(&w, 3); wstr(&w, \"\");",
+        "  wu8(&w, BA_PANEL_CTRL_BLEND_PAD_2D); wstr(&w, \"pad\"); wstr(&w, \"Taper XY\"); wu8(&w, BA_PANEL_BIND_SLOT_OFFSET); wu32(&w, 16); wu32(&w, 3); wstr(&w, \"\");",
         "  wf32(&w, bx); wf32(&w, by); wf32(&w, -1.0f); wf32(&w, 1.0f); wf32(&w, -1.0f); wf32(&w, 1.0f);",
-        "  wu8(&w, 6); wstr(&w, \"tri\"); wstr(&w, \"Profile Mix\"); wu8(&w, 0); wu32(&w, 0); wu32(&w, 4); wstr(&w, \"\");",
+        "  wu8(&w, BA_PANEL_CTRL_BLEND_TRI_3); wstr(&w, \"tri\"); wstr(&w, \"Profile Mix\"); wu8(&w, BA_PANEL_BIND_PARAM_ID); wu32(&w, 0); wu32(&w, 4); wstr(&w, \"\");",
         "  wf32(&w, 0.5f); wf32(&w, 0.3f); wf32(&w, 0.2f); wstr(&w, \"Sharp\"); wstr(&w, \"Soft\"); wstr(&w, \"Flat\");",
         "  wu8(&w, 0); wu8(&w, 2); wstr(&w, \"All\"); wstr(&w, \"Edge\");",
-        "  out->ptr = w.p; out->len = w.n; out->cap = w.c; return 0;",
+        "  return w.err ? BA_EXT_ERR_ENGINE : BA_EXT_OK;",
         "}",
-        "static int32_t box_overlay(void *ctx, const uint8_t *sp, size_t slen, float frame, BaExtBuf *out) {",
+        "static int32_t box_overlay(void *ctx, const uint8_t *sp, size_t slen, float frame, BaExtBuffer *out) {",
         "  (void)ctx; (void)frame;",
         "  float sx = (sp && slen >= 12) ? rf32(sp, 0) : 1.0f;",
         "  float sz = (sp && slen >= 12) ? rf32(sp, 8) : 0.8f;",
-        "  W w = {0};",
-        "  wu32(&w, 0x31564F42u); wu16(&w, 1); wu16(&w, 0); wstr(&w, \"box.overlay\"); wu32(&w, 2);",
-        "  wu8(&w, 4); wu32(&w, 1); wu32(&w, 0xe5484dffu); wf32(&w, 7.0f); wstr(&w, \"width_handle\"); wu32(&w, 1);",
+        "  out->len = 0; W w = { out, 0 };",
+        "  wu32(&w, BA_EXT_MAGIC_OVERLAY_V1); wu16(&w, 1); wu16(&w, 0); wstr(&w, \"box.overlay\"); wu32(&w, 2);",
+        "  wu8(&w, BA_OVERLAY_PRIM_HANDLE); wu32(&w, 1); wu32(&w, 0xe5484dffu); wf32(&w, 7.0f); wstr(&w, \"width_handle\"); wu32(&w, 1);",
         "  wf32(&w, sx * 0.5f); wf32(&w, 0.0f); wf32(&w, sz * 0.5f);",
-        "  wu8(&w, 1); wu32(&w, 0); wu32(&w, 0xe8a849ffu); wf32(&w, 2.0f); wstr(&w, \"axis\"); wu32(&w, 2);",
+        "  wu8(&w, BA_OVERLAY_PRIM_SEGMENT); wu32(&w, 0); wu32(&w, 0xe8a849ffu); wf32(&w, 2.0f); wstr(&w, \"axis\"); wu32(&w, 2);",
         "  wf32(&w, 0.0f); wf32(&w, 0.0f); wf32(&w, sz * 0.5f);",
         "  wf32(&w, sx * 0.5f); wf32(&w, 0.0f); wf32(&w, sz * 0.5f);",
-        "  out->ptr = w.p; out->len = w.n; out->cap = w.c; return 0;",
+        "  return w.err ? BA_EXT_ERR_ENGINE : BA_EXT_OK;",
         "}",
-        "static int32_t box_overlay_event(void *ctx, const uint8_t *sp, size_t slen, const uint8_t *ep, size_t elen, BaExtBuf *out) {",
-        "  (void)ctx; if (!sp || slen < 24 || !ep || elen < 40) return -1;",
-        "  uint32_t magic = 0; memcpy(&magic, ep, 4); if (magic != 0x31455642u) return -1;",
+        "static int32_t box_overlay_event(void *ctx, const uint8_t *sp, size_t slen, const uint8_t *ep, size_t elen, BaExtBuffer *out) {",
+        "  (void)ctx; if (!sp || slen < 24 || !ep || elen < 40) return BA_EXT_ERR_INVALID_ARG;",
+        "  uint32_t magic = 0; memcpy(&magic, ep, 4); if (magic != BA_EXT_MAGIC_OVERLAY_EVT_V1) return BA_EXT_ERR_VALIDATION;",
         "  float pos_x = rf32(ep, 12);",
-        "  uint8_t *next = (uint8_t*)malloc(slen); memcpy(next, sp, slen);",
+        "  if (out->reserve(out, slen) != BA_EXT_OK) return BA_EXT_ERR_ENGINE;",
+        "  memcpy(out->ptr, sp, slen);",
         "  float nw = fabsf(pos_x) * 2.0f; if (nw < 0.2f) nw = 0.2f; if (nw > 4.0f) nw = 4.0f;",
-        "  memcpy(next, &nw, 4);",
-        "  out->ptr = next; out->len = slen; out->cap = slen; return 0;",
+        "  memcpy(out->ptr, &nw, 4); out->len = slen; return BA_EXT_OK;",
         "}",
-        "static const BaExtOpDesc g_ops[] = { { \"box.reset\", \"Reset box\", 0, 0, 0, box_reset_op } };",
-        "static const BaExtStateSlotDesc g_slots[] = { { \"box.params/1\", 0x31584F42u, 1, 24, 1, {0,0,0}, box_default, box_validate } };",
-        "static const BaExtEvaluatorDesc g_evals[] = { { \"box.eval\", \"box.params/1\", 1, 0, box_eval } };",
+        "static const BaExtOpDesc g_ops[] = { { \"box.reset\", \"Reset box\", 0, 0, BA_EXT_OP_DETERMINISTIC, 0, box_reset_op } };",
+        "static const BaExtStateSlotDesc g_slots[] = { { \"box.params/1\", 0x31584F42u, 1, 24, 0, box_default, box_validate, box_blend } };",
+        "static const BaExtEvaluatorDesc g_evals[] = { { \"box.eval\", \"box.params/1\", BA_EXT_EVAL_OUTPUTS_MESH | BA_EXT_EVAL_OUTPUTS_BONES, 0, box_eval } };",
         "static const BaExtPanelDesc g_panels[] = { { \"box.panel\", \"Box Shape\", \"box.params/1\", 0, 0, box_panel } };",
         "static const BaExtOverlayDesc g_ovs[] = { { \"box.overlay\", \"box.params/1\", 0, 0, box_overlay, box_overlay_event } };",
         "static const BaExtDescriptor g_desc = {",
-        "  2u, (uint32_t)sizeof(BaExtDescriptor), \"ext.test.box\", \"2.0.0\", \"Parametric Box\", \"Test v2 extension\",",
-        "  NULL, NULL, box_free, g_ops, 1, g_slots, 1, g_evals, 1, g_panels, 1, g_ovs, 1",
+        "  BA_EXT_ABI_VERSION, (uint32_t)sizeof(BaExtDescriptor), \"ext.test.box\", \"2.0.0\", \"Parametric Box\", \"Test v2 extension\",",
+        "  NULL, NULL, g_ops, 1, g_slots, 1, g_evals, 1, g_panels, 1, g_ovs, 1",
         "};",
         "const BaExtDescriptor *ba_ext_init(const void *host_api) { (void)host_api; return &g_desc; }",
     ]
     std.text.join(lines, "\n")
 }
 
-test "native ba-ext v2 dlopen (parametric box) load, eval (<1ms), build_panel, build_overlay, overlay_event, and eval cache" {
+test "native ba-ext v2 dlopen (parametric box) load, eval (<1ms), build_panel, build_overlay, overlay_event, blend_state, and eval cache" {
     provide { NativeExtV2, std.sys.Host } {
         let dir = "target/ext-v2-test-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
@@ -152,7 +148,7 @@ test "native ba-ext v2 dlopen (parametric box) load, eval (<1ms), build_panel, b
         assert (try std.sys.Fs.write_atomic(src_path, parametric_box_c_source())).is_ok()
 
         let cmd = std.sys.command("cc")
-        for a in ["-O2", "-shared", "-fPIC", "-o", lib_path.clone(), src_path.clone(), "-lm"] {
+        for a in ["-O2", "-shared", "-fPIC", "-Isrc", "-o", lib_path.clone(), src_path.clone(), "-lm"] {
             std.sys.arg(mut cmd, a)
         }
         let compile: Option<std.sys.Output> = try std.sys.Process.run(cmd)
@@ -165,6 +161,7 @@ test "native ba-ext v2 dlopen (parametric box) load, eval (<1ms), build_panel, b
         assert host.loaded[0].meta.ext_id == "ext.test.box"
         assert host.loaded[0].meta.evaluators.len() == 1 && host.loaded[0].meta.panels.len() == 1
         assert host.loaded[0].meta.overlays.len() == 1 && host.loaded[0].meta.slots.len() == 1
+        assert host.loaded[0].meta.slots[0].blendable == 1
 
         // default_state & validate_state
         let .Some(state) = host.default_state("box.params/1") else { assert false; return }
@@ -190,6 +187,11 @@ test "native ba-ext v2 dlopen (parametric box) load, eval (<1ms), build_panel, b
         let .Some(updated_state) = host.overlay_event("box.overlay", state.view_of(), evt_b.view_of()) else { assert false; return }
         assert updated_state.len() == 24
         assert std.f32.abs(baku_client.read_float(updated_state.view_of(), 0) - 2.5f32) < 0.001
+
+        // blend_state (midpoint between width=1.0 and width=2.5 -> 1.75)
+        let .Some(blended) = host.blend_state("box.params/1", state.view_of(), updated_state.view_of(), 0.5) else { assert false; return }
+        assert blended.len() == 24
+        assert std.f32.abs(baku_client.read_float(blended.view_of(), 0) - 1.75f32) < 0.001
 
         // call_op
         let .Some(reset_bytes) = host.call_op("box.reset", []) else { assert false; return }
@@ -248,21 +250,21 @@ test "BPN2 generic panel rendering, BlendTriangle3 barycentric clamping, BOV1 ov
                 baku_client.PanelV2Section {
                     id: "s0", title: "Params", collapsible: 1, tab_index: 0,
                     controls: [
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_SLIDER_F32, id: "a", label: "Height", bind_kind: 1, byte_offset: 0, f32_min: 0.5, f32_max: 2.5, f32_step: 0.05, f32_value: 1.5, unit: "m" },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_SLIDER_I32, id: "b", label: "Steps", bind_kind: 1, byte_offset: 4, i32_min: 1, i32_max: 10, i32_step: 1, i32_value: 3 },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_DROPDOWN, id: "c", label: "Style", bind_kind: 1, byte_offset: 8, u32_value: 1, options: [baku_client.PanelV2Option { val: 0, id: "a", label: "A" }, baku_client.PanelV2Option { val: 1, id: "b", label: "B" }] },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_TOGGLE, id: "d", label: "Active", bind_kind: 1, byte_offset: 12, toggle_value: 1, bit_mask: 1 },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_BITMASK, id: "e", label: "Mask", bind_kind: 1, byte_offset: 16, u32_value: 3, bits: [baku_client.PanelV2Bit { bit: 0, id: "x", label: "X" }, baku_client.PanelV2Bit { bit: 1, id: "y", label: "Y" }] },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_ACTION_BUTTON, id: "f", label: "Apply", op_name: "demo.apply", payload: [1u8] },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_GROUP, id: "g", label: "Info", collapsed: 0 },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_READOUT, id: "h", label: "Status", text: "Ready" },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_SLIDER_F32, id: "a", label: "Height", bind_kind: 0, byte_offset: 0, f32_min: 0.5, f32_max: 2.5, f32_step: 0.05, f32_value: 1.5, unit: "m" },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_SLIDER_I32, id: "b", label: "Steps", bind_kind: 0, byte_offset: 4, i32_min: 1, i32_max: 10, i32_step: 1, i32_value: 3 },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_DROPDOWN, id: "c", label: "Style", bind_kind: 0, byte_offset: 8, u32_value: 1, options: [baku_client.PanelV2Option { val: 0, id: "a", label: "A" }, baku_client.PanelV2Option { val: 1, id: "b", label: "B" }] },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_TOGGLE, id: "d", label: "Active", bind_kind: 0, byte_offset: 12, toggle_value: 1, bit_mask: 1 },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_BITMASK, id: "e", label: "Mask", bind_kind: 0, byte_offset: 16, u32_value: 3, bits: [baku_client.PanelV2Bit { bit: 0, id: "x", label: "X" }, baku_client.PanelV2Bit { bit: 1, id: "y", label: "Y" }] },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_ACTION_BUTTON, id: "f", label: "Apply", bind_kind: 2, op_name: "demo.apply", payload: [1u8] },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_GROUP, id: "g", label: "Info", bind_kind: 1, collapsed: 0 },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_READOUT, id: "h", label: "Status", bind_kind: 1, text: "Ready" },
                     ],
                 },
                 baku_client.PanelV2Section {
                     id: "s1", title: "Blends", collapsible: 1, tab_index: 1,
                     controls: [
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_BLEND_PAD_2D, id: "pad", label: "Pad", bind_kind: 1, byte_offset: 20, pad_x: 0.1, pad_y: -0.2, pad_min_x: -1.0, pad_max_x: 1.0, pad_min_y: -1.0, pad_max_y: 1.0 },
-                        baku_client.PanelV2Control { kind: baku_client.CTRL_BLEND_TRIANGLE_3, id: "tri", label: "Tri", bind_kind: 1, byte_offset: 28, tri_w0: 0.5, tri_w1: 0.25, tri_w2: 0.25, tri_c0: "A", tri_c1: "B", tri_c2: "C", tri_regions: ["R0", "R1"] },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_BLEND_PAD_2D, id: "pad", label: "Pad", bind_kind: 0, byte_offset: 20, pad_x: 0.1, pad_y: -0.2, pad_min_x: -1.0, pad_max_x: 1.0, pad_min_y: -1.0, pad_max_y: 1.0 },
+                        baku_client.PanelV2Control { kind: baku_client.CTRL_BLEND_TRIANGLE_3, id: "tri", label: "Tri", bind_kind: 0, byte_offset: 28, tri_w0: 0.5, tri_w1: 0.25, tri_w2: 0.25, tri_c0: "A", tri_c1: "B", tri_c2: "C", tri_regions: ["R0", "R1"] },
                     ],
                 },
             ],

@@ -453,17 +453,17 @@ test "ext_v2 BLV2, BPN2 (all 10 controls), BOV1, BEV2, BVE1 packed binary codecs
                 controls: [
                     PanelV2Control {
                         kind: CTRL_SLIDER_F32, id: "width", label: "Width",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 0, param_id: 1, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 0, param_id: 1, op_name: "",
                         f32_min: 0.1, f32_max: 5.0, f32_step: 0.05, f32_default: 1.0, f32_value: 1.75, unit: "m",
                     },
                     PanelV2Control {
                         kind: CTRL_SLIDER_I32, id: "subdiv", label: "Subdivisions",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 4, param_id: 2, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 4, param_id: 2, op_name: "",
                         i32_min: -4, i32_max: 16, i32_step: 1, i32_default: 2, i32_value: 4, unit: "",
                     },
                     PanelV2Control {
                         kind: CTRL_DROPDOWN, id: "profile", label: "Profile",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 8, param_id: 3, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 8, param_id: 3, op_name: "",
                         u32_value: 1, u32_default: 0,
                         options: [
                             PanelV2Option { val: 0, id: "box", label: "Box" },
@@ -472,12 +472,12 @@ test "ext_v2 BLV2, BPN2 (all 10 controls), BOV1, BEV2, BVE1 packed binary codecs
                     },
                     PanelV2Control {
                         kind: CTRL_TOGGLE, id: "mirror", label: "Mirror X",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 12, param_id: 4, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 12, param_id: 4, op_name: "",
                         toggle_value: 1, toggle_default: 0, bit_mask: 2,
                     },
                     PanelV2Control {
                         kind: CTRL_BITMASK, id: "flags", label: "Parts",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 16, param_id: 5, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 16, param_id: 5, op_name: "",
                         u32_value: 5, u32_default: 1,
                         bits: [
                             PanelV2Bit { bit: 0, id: "cap", label: "Cap" },
@@ -486,29 +486,29 @@ test "ext_v2 BLV2, BPN2 (all 10 controls), BOV1, BEV2, BVE1 packed binary codecs
                     },
                     PanelV2Control {
                         kind: CTRL_BLEND_PAD_2D, id: "bias", label: "Bias XY",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 20, param_id: 6, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 20, param_id: 6, op_name: "",
                         pad_x: 0.25, pad_y: -0.5, pad_min_x: -1.0, pad_max_x: 1.0, pad_min_y: -1.0, pad_max_y: 1.0,
                     },
                     PanelV2Control {
                         kind: CTRL_BLEND_TRIANGLE_3, id: "tri", label: "Mix",
-                        bind_kind: BIND_STATE_OFFSET, byte_offset: 28, param_id: 7, op_name: "",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 28, param_id: 7, op_name: "",
                         tri_w0: 0.5, tri_w1: 0.3, tri_w2: 0.2,
                         tri_c0: "Alpha", tri_c1: "Beta", tri_c2: "Gamma",
                         tri_region_idx: 1, tri_regions: ["Global", "Detail"],
                     },
                     PanelV2Control {
                         kind: CTRL_ACTION_BUTTON, id: "reset", label: "Reset",
-                        bind_kind: BIND_OP_PARAM, byte_offset: 0, param_id: 0, op_name: "ext.reset",
+                        bind_kind: BIND_OP_CALL, byte_offset: 0, param_id: 0, op_name: "ext.reset",
                         payload: [1u8, 2u8, 3u8],
                     },
                     PanelV2Control {
                         kind: CTRL_GROUP, id: "grp.adv", label: "Advanced",
-                        bind_kind: BIND_NONE, byte_offset: 0, param_id: 0, op_name: "",
+                        bind_kind: BIND_PARAM_ID, byte_offset: 0, param_id: 0, op_name: "",
                         collapsed: 1,
                     },
                     PanelV2Control {
                         kind: CTRL_READOUT, id: "stats", label: "Tris",
-                        bind_kind: BIND_NONE, byte_offset: 0, param_id: 0, op_name: "",
+                        bind_kind: BIND_PARAM_ID, byte_offset: 0, param_id: 0, op_name: "",
                         text: "128 tris",
                     },
                 ],

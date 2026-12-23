@@ -15,6 +15,7 @@ pub extern service NativeExtV2 {
     fn overlay_event(handle: i64, overlay_idx: u32, slot_bytes: [u8], evt_bytes: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_overlay_event"
     fn default_state(handle: i64, slot_idx: u32, mut out: [u8]) -> i64 = "baku_ui_ext_default_state"
     fn validate_state(handle: i64, slot_idx: u32, slot_bytes: [u8]) -> i32 = "baku_ui_ext_validate_state"
+    fn blend_state(handle: i64, slot_idx: u32, a: [u8], b: [u8], t: f32, mut out: [u8]) -> i64 = "baku_ui_ext_blend_state"
     fn call_op(handle: i64, op_idx: u32, req: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_call_op"
 }
 
@@ -236,7 +237,15 @@ pub fn ExtNativeV2Host.default_state(host: ExtNativeV2Host, slot_id: str) -> Opt
 pub fn ExtNativeV2Host.validate_state(host: ExtNativeV2Host, slot_id: str, slot_bytes: [u8]) -> bool
     needs { NativeExtV2 } {
     let .Some((handle, slot_idx)) = host.find_slot(slot_id) else { return false }
-    NativeExtV2.validate_state(handle, slot_idx, slot_bytes) != 0
+    NativeExtV2.validate_state(handle, slot_idx, slot_bytes) == 0
+}
+
+pub fn ExtNativeV2Host.blend_state(host: ExtNativeV2Host, slot_id: str, a: [u8], b: [u8], t: f32) -> Option<Vec<u8>>
+    needs { NativeExtV2 } {
+    let .Some((handle, slot_idx)) = host.find_slot(slot_id) else { return .None }
+    let buf = Vec.filled(16384, 0u8)
+    let rc = NativeExtV2.blend_state(handle, slot_idx, a, b, t, mut buf)
+    finish_native_buf(handle, rc, move buf)
 }
 
 pub fn ExtNativeV2Host.call_op(host: ExtNativeV2Host, op_name: str, req_bytes: [u8]) -> Option<Vec<u8>>

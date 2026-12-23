@@ -30,9 +30,9 @@ pub const CTRL_ACTION_BUTTON: u8 = 7
 pub const CTRL_GROUP: u8 = 8
 pub const CTRL_READOUT: u8 = 9
 
-pub const BIND_NONE: u8 = 0
-pub const BIND_STATE_OFFSET: u8 = 1
-pub const BIND_OP_PARAM: u8 = 2
+pub const BIND_SLOT_OFFSET: u8 = 0
+pub const BIND_PARAM_ID: u8 = 1
+pub const BIND_OP_CALL: u8 = 2
 
 pub const PRIM_POINT: u8 = 0
 pub const PRIM_SEGMENT: u8 = 1
@@ -655,7 +655,7 @@ fn read_u32_le_vec(src: Vec<u8>, off: u64) -> u32 {
 
 // Directly patch a binary state slot buffer using a BPN2 control's byte_offset binding.
 pub fn apply_panel_v2_edit_to_state(c: PanelV2Control, mut state: Vec<u8>) -> bool {
-    if c.bind_kind != BIND_STATE_OFFSET { return false }
+    if c.bind_kind != BIND_SLOT_OFFSET { return false }
     let off = c.byte_offset.to_u64()
     match c.kind {
         CTRL_SLIDER_F32 => write_u32_le_vec(mut state, off, std.f32.to_bits(c.f32_value))

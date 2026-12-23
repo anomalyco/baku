@@ -474,7 +474,7 @@ fn patch_v2_control_state(mut e: Extensions, entity: str, slot_id: str, ctrl: ba
     } else {
         Vec.filled(v2_slot_size_for(e, slot_id), 0u8)
     }
-    if ctrl.bind_kind == baku_client.BIND_STATE_OFFSET {
+    if ctrl.bind_kind == baku_client.BIND_SLOT_OFFSET {
         let need = ctrl.byte_offset.to_u64() + 16
         while state.len() < need { state.push(0u8) }
         if baku_client.apply_panel_v2_edit_to_state(ctrl, mut state) {
