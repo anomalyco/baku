@@ -238,7 +238,7 @@ pub unsafe extern "C" fn ba_shader_set_image(
 }
 
 // Arbitrary stop list -> the worker's canonical 257-sample RGBA LUT.
-fn ramp(pos: &[f32], rgba: &[[f32; 4]]) -> Result<Vec<u8>> {
+pub(super) fn ramp(pos: &[f32], rgba: &[[f32; 4]]) -> Result<Vec<u8>> {
     if pos.is_empty()
         || pos.iter().any(|x| !(0.0..=1.).contains(x))
         || pos.windows(2).any(|w| w[0] > w[1])

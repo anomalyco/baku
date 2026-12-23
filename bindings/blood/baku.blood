@@ -201,7 +201,9 @@ pub extern service Baku {
     fn beat(scene: u64, frame: u32, name: std.ffi.CStr) -> i32 = "ba_scene_beat";
     fn light(scene: u64, @ptr lamp: [Light]) -> i32 = "ba_scene_light";
     fn fluid(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet], @ptr look: [BeerLambert],
-             obstacles: [FluidCollider], particles: u32, jitter: f32) -> i32 = "ba_scene_fluid";
+             obstacles: [BaCollider], particles: u32, jitter: f32) -> i32 = "ba_scene_fluid";
+    fn liquid(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr domain: [BaLiquidDomain],
+              @ptr look: [BeerLambert], emitters: [FluidEmitter], obstacles: [FluidCollider]) -> i32 = "ba_scene_liquid";
     fn weather(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr rain: [BaRain], @ptr look: [BeerLambert],
                @ptr weather: [BaWeather], pool: std.ffi.CStr, surface: std.ffi.CStr) -> i32 = "ba_scene_weather";
     fn smoke(scene: u64, @ptr cfg: [VdbSmoke], mut id: u32) -> i32 = "ba_scene_smoke";
