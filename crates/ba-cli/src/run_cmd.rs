@@ -1,11 +1,11 @@
 //! Single-command transactional `ba run <script|->` workflow.
-//! Runs strictly on `ba-core` + `ba-cycles-worker` (never ba-daemon),
-//! emits inline QA, denoises with OIDN by default, and composites multi-angle
-//! contact sheets in pure Rust.
+//! Supports both confined Psychoscript JS (`scene.js`) and warm-session hot-loaded
+//! Blood 0.0.19 (`scene.blood` via `dlopen` + `BaHostApi` vtable on `ba-daemon`).
 
-use crate::{error::CliError, native, output, session};
+use crate::{blood_compile, client, error::CliError, native, output, session};
 use anyhow::{Context, Result, bail, ensure};
 use ba_cli::args::Globals;
+use ba_protocol::Request;
 use image::{GenericImage, ImageBuffer, Rgba, RgbaImage};
 use serde_json::{Map, Value, json};
 use std::{
@@ -17,12 +17,18 @@ use std::{
 
 struct Opts {
     script: String,
+    blood: bool,
     inputs: Vec<PathBuf>,
     root: Option<PathBuf>,
     params: Map<String, Value>,
     render: Option<PathBuf>,
     preview: bool,
     views: Option<String>,
+    rulers: bool,
+    at_frame: Option<u32>,
+    targets: Vec<String>,
+    steps: u32,
+    columns: u32,
     size: Option<(u32, u32)>,
     spp: Option<u32>,
     device: String,
@@ -47,15 +53,28 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
+fn parse_frame_arg(s: &str) -> Result<u32> {
+    let digits = s.strip_prefix('f').or_else(|| s.strip_prefix('F')).unwrap_or(s);
+    digits
+        .parse::<u32>()
+        .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
+}
+
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {
         script: String::new(),
+        blood: false,
         inputs: Vec::new(),
         root: None,
         params: Map::new(),
         render: None,
         preview: false,
         views: None,
+        rulers: false,
+        at_frame: None,
+        targets: Vec::new(),
+        steps: 12,
+        columns: 0,
         size: None,
         spp: None,
         device: "CPU".into(),
@@ -79,6 +98,22 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
         };
         match a {
             "-h" | "--help" => bail!("{}", crate::shape_guide::lookup("run").unwrap_or_default()),
+            "--blood" => opts.blood = true,
+            "--rulers" => opts.rulers = true,
+            "--at" | "--frame" => opts.at_frame = Some(parse_frame_arg(&next(&mut i, a)?)?),
+            "--target" => opts.targets.push(next(&mut i, "--target")?),
+            "--steps" => {
+                let v = next(&mut i, "--steps")?;
+                let n: u32 = v.parse().context("error[BA404]: --steps expects a positive integer")?;
+                ensure!(n > 0, "error[BA404]: --steps must be positive");
+                opts.steps = n;
+            }
+            "--columns" => {
+                let v = next(&mut i, "--columns")?;
+                let n: u32 = v.parse().context("error[BA404]: --columns expects a positive integer")?;
+                ensure!(n > 0, "error[BA404]: --columns must be positive");
+                opts.columns = n;
+            }
             "--in" | "--open" => opts.inputs.push(PathBuf::from(next(&mut i, a)?)),
             "--root" => opts.root = Some(PathBuf::from(next(&mut i, "--root")?)),
             "--set" => {
@@ -86,20 +121,26 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
                 let (k, v) = kv
                     .split_once('=')
                     .context("error[BA404]: --set expects key=value")?;
-                let parsed = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_owned()));
+                let parsed =
+                    serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_owned()));
                 opts.params.insert(k.to_owned(), parsed);
             }
-            "--render" => opts.render = Some(PathBuf::from(next(&mut i, "--render")?)),
+            "--render" | "--sheet" | "--still" => {
+                opts.render = Some(PathBuf::from(next(&mut i, a)?))
+            }
             "--preview" => opts.preview = true,
             "--views" => opts.views = Some(next(&mut i, "--views")?),
             "--size" => opts.size = Some(parse_size(&next(&mut i, "--size")?)?),
-            "--spp" => {
-                let v = next(&mut i, "--spp")?;
+            "--spp" | "--samples" => {
+                let v = next(&mut i, a)?;
                 opts.spp = Some(v.parse().context("error[BA404]: --spp expects an integer")?);
             }
             "--device" => {
                 let d = next(&mut i, "--device")?.to_ascii_uppercase();
-                ensure!(matches!(d.as_str(), "CPU" | "GPU" | "AUTO"), "error[BA404]: --device expects CPU, GPU, or AUTO");
+                ensure!(
+                    matches!(d.as_str(), "CPU" | "GPU" | "AUTO" | "OPTIX" | "METAL"),
+                    "error[BA404]: --device expects CPU, GPU, AUTO, OPTIX, or METAL"
+                );
                 opts.device = d;
             }
             "--denoise" => opts.denoise = true,
@@ -113,16 +154,22 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
             "--frame-size" => opts.frame_size = Some(parse_size(&next(&mut i, "--frame-size")?)?),
             "--frame-spp" => {
                 let v = next(&mut i, "--frame-spp")?;
-                opts.frame_spp = Some(v.parse().context("error[BA404]: --frame-spp expects an integer")?);
+                opts.frame_spp =
+                    Some(v.parse().context("error[BA404]: --frame-spp expects an integer")?);
             }
             "--out-dir" => opts.out_dir = Some(PathBuf::from(next(&mut i, "--out-dir")?)),
             "--no-qa" => opts.qa = false,
             "--qa" | "--strict" | "--json" => {}
             other if other != "-" && other.starts_with('-') => {
-                bail!("error[BA404]: unknown flag '{other}' for `ba run`\n  help: run `ba guide run` for valid flags");
+                bail!(
+                    "error[BA404]: unknown flag '{other}' for `ba run`\n  help: run `ba guide run` for valid flags"
+                );
             }
             pos => {
-                ensure!(opts.script.is_empty(), "error[BA404]: unexpected extra argument '{pos}'");
+                ensure!(
+                    opts.script.is_empty(),
+                    "error[BA404]: unexpected extra argument '{pos}'"
+                );
                 opts.script = pos.to_owned();
             }
         }
@@ -130,7 +177,7 @@ fn parse_opts(args: &[String]) -> Result<Opts> {
     }
     ensure!(
         !opts.script.is_empty() || !opts.inputs.is_empty(),
-        "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.js --render hero.png"
+        "error[BA404]: missing script path (or `-` for stdin / `--in file.blend`)\n  fix:  ba run scene.blood --render hero.png"
     );
     Ok(opts)
 }
@@ -139,10 +186,32 @@ type ViewSpec = (&'static str, f64, f64);
 
 fn view_angles(preset: &str) -> Result<(usize, Vec<ViewSpec>)> {
     match preset.to_ascii_lowercase().as_str() {
-        "four_angles" | "4" => Ok((2, vec![("hero", 32., 20.), ("front", 0., 8.), ("right", 90., 8.), ("top_iso", 45., 48.)])),
-        "orbit" | "8" => Ok((4, vec![("0", 0., 18.), ("45", 45., 18.), ("90", 90., 18.), ("135", 135., 18.), ("180", 180., 18.), ("225", 225., 18.), ("270", 270., 18.), ("315", 315., 18.)])),
+        "four_angles" | "4" => Ok((
+            2,
+            vec![
+                ("hero", 32., 20.),
+                ("front", 0., 8.),
+                ("right", 90., 8.),
+                ("top_iso", 45., 48.),
+            ],
+        )),
+        "orbit" | "8" => Ok((
+            4,
+            vec![
+                ("0", 0., 18.),
+                ("45", 45., 18.),
+                ("90", 90., 18.),
+                ("135", 135., 18.),
+                ("180", 180., 18.),
+                ("225", 225., 18.),
+                ("270", 270., 18.),
+                ("315", 315., 18.),
+            ],
+        )),
         "ortho3" | "3" => Ok((3, vec![("front", 0., 0.), ("right", 90., 0.), ("top", 0., 88.)])),
-        other => bail!("error[BA404]: unknown --views preset '{other}'\n  help: use four_angles, orbit, or ortho3\n  fix:  --views four_angles"),
+        other => bail!(
+            "error[BA404]: unknown --views preset '{other}'\n  help: use four_angles, orbit, or ortho3\n  fix:  --views four_angles"
+        ),
     }
 }
 
@@ -155,7 +224,11 @@ pub(crate) fn compose_sheet(tiles: &[PathBuf], cols: usize, out: &Path) -> Resul
     let ch = rows as u32 * th + gutter * (rows as u32 - 1);
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(cw, ch, Rgba([18, 20, 24, 255]));
     for (idx, path) in tiles.iter().enumerate() {
-        let img = if idx == 0 { first.clone() } else { image::open(path)?.to_rgba8() };
+        let img = if idx == 0 {
+            first.clone()
+        } else {
+            image::open(path)?.to_rgba8()
+        };
         let r = (idx / cols) as u32;
         let c = (idx % cols) as u32;
         canvas.copy_from(&img, c * (tw + gutter), r * (th + gutter))?;
@@ -179,10 +252,15 @@ pub(crate) fn render_custom_sheet(
     device: &str,
     denoise: bool,
 ) -> Result<Value> {
-    ensure!(!scripts.is_empty(), "error[BA301]: contact sheet requires at least one tile");
+    ensure!(
+        !scripts.is_empty(),
+        "error[BA301]: contact sheet requires at least one tile"
+    );
     struct StopTile(PathBuf);
     impl Drop for StopTile {
-        fn drop(&mut self) { native::run_stop(&self.0); }
+        fn drop(&mut self) {
+            native::run_stop(&self.0);
+        }
     }
     let tile_tmp = tempfile::Builder::new().prefix("baku-sheet-").tempdir()?;
     let view_dir = tile_tmp.path().join("session");
@@ -190,7 +268,11 @@ pub(crate) fn render_custom_sheet(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if entry.file_type()?.is_file() && name != "renderer.json" && name != "writer.lock" && name != "routing.lock" {
+        if entry.file_type()?.is_file()
+            && name != "renderer.json"
+            && name != "writer.lock"
+            && name != "routing.lock"
+        {
             fs::copy(entry.path(), view_dir.join(name))?;
         }
     }
@@ -198,9 +280,16 @@ pub(crate) fn render_custom_sheet(
     let (tw, th) = tile_size;
     let mut tile_paths = Vec::with_capacity(scripts.len());
     for (idx, code) in scripts.iter().enumerate() {
-        native::run_script(&view_dir, &json!({ "code": format!("ba.shape._setRes({tw},{th});{code}"), "root": root }))?;
+        native::run_script(
+            &view_dir,
+            &json!({ "code": format!("ba.shape._setRes({tw},{th});{code}"), "root": root }),
+        )?;
         let tp = tile_tmp.path().join(format!("tile_{idx}.png"));
-        native::run_render(&view_dir, "render.frame", &json!({ "path": tp, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }))?;
+        native::run_render(
+            &view_dir,
+            "render.frame",
+            &json!({ "path": tp, "width": tw, "height": th, "samples": spp, "device": device, "denoise": denoise }),
+        )?;
         tile_paths.push(tp);
     }
     let (cw, ch) = compose_sheet(&tile_paths, cols.max(1).min(tile_paths.len()), out_path)?;
@@ -272,8 +361,312 @@ pub(crate) fn render_contact_sheet(
     }))
 }
 
-fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
-    let opts = parse_opts(args)?;
+fn abs_path(cwd: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn daemon_exchange(
+    globals: &Globals,
+    cmd: &str,
+    params: Value,
+) -> std::result::Result<Value, CliError> {
+    let start = session::Start::for_command(cmd, globals.no_start);
+    let mut resolved = session::resolve_for_call(globals, start)?;
+    if globals.socket.is_none() {
+        session::check_protocol(globals, &resolved)?;
+    }
+    let can_start = globals.socket.is_none() && start.can_start();
+    let mut conn = match client::Client::connect(&resolved.socket_path) {
+        Ok(c) => c,
+        Err(_) if can_start => {
+            let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+            let mut fresh = session::ensure_session_slow(&paths, &globals.session_name())?;
+            if let Some(tok) = &globals.token {
+                fresh.token = Some(tok.clone());
+            }
+            let c = client::Client::connect(&fresh.socket_path)?;
+            resolved = fresh;
+            c
+        }
+        Err(e) => return Err(e),
+    };
+    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
+    let req = Request {
+        id: Some("cli-blood".into()),
+        cmd: cmd.to_owned(),
+        params,
+        token: resolved.token.clone(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: ext_dir,
+    };
+    let resp = conn.exchange(&req).map_err(|e| e.into_error())?;
+    if resp.ok {
+        Ok(resp.result.unwrap_or(Value::Null))
+    } else if let Some(err) = resp.error {
+        let mut ce = CliError::new(err.code.as_str(), err.message);
+        if let Some(hint) = err.fix_hint {
+            ce = ce.with_hint(hint);
+        }
+        if let Some(details) = err.details {
+            ce = ce.with_details(details);
+        }
+        Err(ce)
+    } else {
+        Err(CliError::internal("daemon returned error without body"))
+    }
+}
+
+fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliError> {
+    let t_all = Instant::now();
+    let cwd = std::env::current_dir().map_err(|e| CliError::internal(e.to_string()))?;
+
+    let (source, display_name) = if opts.script.is_empty() {
+        (
+            "use baku\npub fn run(s: baku.Scene) {\n    let _ = s\n}\n".to_owned(),
+            "<empty>".to_owned(),
+        )
+    } else if opts.script == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::validation(format!("cannot read stdin: {e}")))?;
+        (buf, "<stdin>".to_owned())
+    } else {
+        let p = PathBuf::from(&opts.script);
+        let text = fs::read_to_string(&p).map_err(|e| {
+            CliError::not_found(format!("cannot read Blood script '{}': {e}", p.display()))
+        })?;
+        (text, opts.script.clone())
+    };
+
+    let runtime_root = session::runtime_root(globals);
+    let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(ce) = err.downcast_ref::<blood_compile::BloodCompileError>() {
+                return Err(CliError::new("BLOOD_COMPILE_ERROR", ce.diagnostics.clone()));
+            }
+            return Err(CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}")));
+        }
+    };
+
+    let work_cwd = opts
+        .root
+        .as_deref()
+        .map(|r| abs_path(&cwd, r))
+        .unwrap_or_else(|| cwd.clone());
+    let abs_inputs: Vec<String> = opts
+        .inputs
+        .iter()
+        .map(|inp| abs_path(&cwd, inp).display().to_string())
+        .collect();
+
+    let spp = opts.spp.unwrap_or(if opts.preview { 8 } else { 32 });
+    let (w, h) = opts
+        .size
+        .unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
+    let abs_render = opts.render.as_deref().map(|p| abs_path(&cwd, p));
+    let abs_out_dir = opts.out_dir.as_deref().map(|p| abs_path(&cwd, p));
+    let abs_glb = opts.out_glb.as_deref().map(|p| abs_path(&cwd, p));
+    let abs_blend = opts.save_blend.as_deref().map(|p| abs_path(&cwd, p));
+
+    let mut post_render = Map::new();
+    if opts.views.is_some() || abs_render.is_some() || opts.frames.is_some() {
+        post_render.insert("device".into(), json!(opts.device));
+        if let Some(ref preset) = opts.views {
+            let (tw, th) = opts
+                .size
+                .unwrap_or(if opts.preview { (320, 320) } else { (480, 480) });
+            let out_sheet = abs_render
+                .clone()
+                .unwrap_or_else(|| cwd.join("contact_sheet.png"));
+            let mut vmap = Map::new();
+            vmap.insert("preset".into(), json!(preset));
+            vmap.insert("path".into(), json!(out_sheet));
+            vmap.insert("width".into(), json!(tw));
+            vmap.insert("height".into(), json!(th));
+            vmap.insert("samples".into(), json!(spp));
+            vmap.insert("columns".into(), json!(opts.columns));
+            vmap.insert("rulers".into(), json!(opts.rulers));
+            vmap.insert("steps".into(), json!(opts.steps));
+            vmap.insert("targets".into(), json!(opts.targets));
+            if let Some(f) = opts.at_frame {
+                vmap.insert("frame".into(), json!(f));
+            }
+            post_render.insert("views".into(), Value::Object(vmap));
+        } else if let Some(ref still_path) = abs_render {
+            let mut smap = Map::new();
+            smap.insert("path".into(), json!(still_path));
+            smap.insert("width".into(), json!(w));
+            smap.insert("height".into(), json!(h));
+            smap.insert("samples".into(), json!(spp));
+            if let Some(f) = opts.at_frame {
+                smap.insert("frame".into(), json!(f));
+            }
+            post_render.insert("still".into(), Value::Object(smap));
+        }
+        if let Some(frames) = opts.frames {
+            let (fw, fh) = opts.frame_size.unwrap_or((w, h));
+            let fspp = opts.frame_spp.unwrap_or(spp);
+            let out_dir = abs_out_dir.unwrap_or_else(|| cwd.join("frames"));
+            post_render.insert(
+                "sequence".into(),
+                json!({
+                    "out_dir": out_dir,
+                    "frames": frames,
+                    "width": fw,
+                    "height": fh,
+                    "samples": fspp,
+                }),
+            );
+        }
+    }
+
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), json!(compiled.plugin_path));
+    req_params.insert("cwd".into(), json!(work_cwd));
+    req_params.insert("denoise".into(), json!(opts.denoise));
+    if !abs_inputs.is_empty() {
+        req_params.insert("inputs".into(), json!(abs_inputs));
+    }
+    if !post_render.is_empty() {
+        req_params.insert("post_render".into(), Value::Object(post_render));
+    }
+    let req_value = Value::Object(req_params);
+
+    let use_daemon = globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    if use_daemon {
+        let session_name = globals.session_name();
+        if globals.socket.is_none() {
+            native::handoff_core_session_to_daemon(
+                globals,
+                &session_name,
+                "Blood hot-load requires warm ba-daemon",
+            )?;
+        }
+        let mut daemon_res = daemon_exchange(globals, "script.run_blood", req_value)?;
+        let t_export = Instant::now();
+        if let Some(ref glb) = abs_glb {
+            daemon_exchange(globals, "export.glb", json!({ "path": glb }))?;
+            let bytes = fs::metadata(glb).map(|m| m.len()).unwrap_or(0);
+            daemon_res["artifacts"]["glb"] = json!({ "path": glb, "bytes": bytes });
+        }
+        if let Some(ref blend) = abs_blend {
+            daemon_exchange(globals, "session.save", json!({ "path": blend }))?;
+            let bytes = fs::metadata(blend).map(|m| m.len()).unwrap_or(0);
+            daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
+        }
+        let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
+        let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
+        let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
+        let render_ms = daemon_res["render_ms"].as_f64().unwrap_or(0.0);
+        let mut env = json!({
+            "ok": true,
+            "schema": "baku.run/1",
+            "engine": "ba-daemon",
+            "language": "blood",
+            "session": session_name,
+            "libbaku_loaded": false,
+            "blood": {
+                "cache_hit": compiled.cache_hit,
+                "artifact_hash": compiled.artifact_hash,
+                "plugin": compiled.plugin_path,
+                "compile_ms": compiled.compile_ms,
+                "dlopen_exec_ms": dlopen_exec_ms,
+                "sync_ms": sync_ms,
+                "worker_pid": daemon_res["worker_pid"],
+            },
+            "elapsed_ms": {
+                "compile": compiled.compile_ms,
+                "script": dlopen_exec_ms,
+                "sync": sync_ms,
+                "render": render_ms,
+                "export": export_ms,
+                "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
+            },
+            "artifacts": daemon_res["artifacts"],
+        });
+        if opts.qa && !daemon_res["qa"].is_null() {
+            env["qa"] = daemon_res["qa"].take();
+        }
+        Ok(env)
+    } else {
+        let slot_already_held =
+            std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
+        let needs_gpu = opts.device != "CPU"
+            || source.contains(".blood_jet(")
+            || source.contains(".jet(")
+            || source.contains(".blood_rain(")
+            || source.contains(".rain(")
+            || source.contains(".vdb_smoke(")
+            || source.contains(".cloth(")
+            || source.contains(".soft_body(")
+            || source.contains(".hair(")
+            || source.contains(".rigid(");
+        let _gpu_guard = if needs_gpu && !slot_already_held {
+            crate::gpu_cmd::acquire(globals, "ba-run-blood")?
+        } else {
+            None
+        };
+        let mut res = ba_commands::handlers::blood::execute_ephemeral(
+            globals.runtime_dir.as_deref(),
+            &req_value,
+            abs_glb.as_deref(),
+            abs_blend.as_deref(),
+        )
+        .map_err(|e| {
+            let mut ce = CliError::new(e.code.as_str(), e.message);
+            if let Some(h) = e.fix_hint {
+                ce = ce.with_hint(h);
+            }
+            if let Some(d) = e.details {
+                ce = ce.with_details(d);
+            }
+            ce
+        })?;
+        let dlopen_exec_ms = res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
+        let sync_ms = res["sync_ms"].as_f64().unwrap_or(0.0);
+        let render_ms = res["render_ms"].as_f64().unwrap_or(0.0);
+        let export_ms = res["export_ms"].as_f64().unwrap_or(0.0);
+        let mut env = json!({
+            "ok": true,
+            "schema": "baku.run/1",
+            "engine": "ba-core",
+            "language": "blood",
+            "libbaku_loaded": false,
+            "blood": {
+                "cache_hit": compiled.cache_hit,
+                "artifact_hash": compiled.artifact_hash,
+                "plugin": compiled.plugin_path,
+                "compile_ms": compiled.compile_ms,
+                "dlopen_exec_ms": dlopen_exec_ms,
+                "sync_ms": sync_ms,
+                "worker_pid": res["worker_pid"],
+            },
+            "elapsed_ms": {
+                "compile": compiled.compile_ms,
+                "script": dlopen_exec_ms,
+                "sync": sync_ms,
+                "render": render_ms,
+                "export": export_ms,
+                "total": round2(t_all.elapsed().as_secs_f64() * 1000.0),
+            },
+            "artifacts": res["artifacts"],
+        });
+        if opts.qa && !res["qa"].is_null() {
+            env["qa"] = res["qa"].take();
+        }
+        Ok(env)
+    }
+}
+
+fn exec_js(globals: &Globals, opts: Opts) -> Result<Value> {
     let t_all = Instant::now();
     struct StopOnDrop(Option<PathBuf>);
     impl Drop for StopOnDrop {
@@ -320,9 +713,15 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
     let root = opts.root.unwrap_or(default_root);
     let cwd = std::env::current_dir()?;
     for inp in &opts.inputs {
-        let abs = if inp.is_absolute() { inp.clone() } else { cwd.join(inp) };
+        let abs = if inp.is_absolute() {
+            inp.clone()
+        } else {
+            cwd.join(inp)
+        };
         let import_root = explicit_root.clone().unwrap_or_else(|| {
-            abs.parent().map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())
+            abs.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| cwd.clone())
         });
         let quoted = serde_json::to_string(&abs.display().to_string())?;
         native::run_script(
@@ -342,7 +741,8 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         || code.contains("fluid.solve")
         || code.contains("rigid.solve")
         || code.contains("physics(");
-    let needs_gpu_render = opts.device != "CPU" && (opts.views.is_some() || opts.render.is_some() || opts.frames.is_some());
+    let needs_gpu_render = opts.device != "CPU"
+        && (opts.views.is_some() || opts.render.is_some() || opts.frames.is_some());
     let mut gpu_admission = if uses_gpu_physics && !slot_already_held {
         crate::gpu_cmd::acquire(globals, "ba-run-physics")
             .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
@@ -351,7 +751,9 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
     };
     let mut gpu_wait_ms = crate::gpu_cmd::wait_ms(&gpu_admission);
 
-    let (rw, rh) = opts.size.unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
+    let (rw, rh) = opts
+        .size
+        .unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
     let mut wrapped = format!("ba.shape._setRes({rw},{rh});\n");
     wrapped.push_str(&code);
     let t_script = Instant::now();
@@ -365,7 +767,11 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
     )?;
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
     if globals.has_explicit_session() && !code.trim().is_empty() {
-        crate::macro_cmd::record_native_journal(globals, "script.run", &json!({ "code": &code, "params": &opts.params }));
+        crate::macro_cmd::record_native_journal(
+            globals,
+            "script.run",
+            &json!({ "code": &code, "params": &opts.params }),
+        );
     }
     if !needs_gpu_render {
         gpu_admission = None;
@@ -375,7 +781,9 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         gpu_wait_ms += crate::gpu_cmd::wait_ms(&gpu_admission);
     }
 
-    let (w, h) = opts.size.unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
+    let (w, h) = opts
+        .size
+        .unwrap_or(if opts.preview { (400, 400) } else { (960, 960) });
     let spp = opts.spp.unwrap_or(if opts.preview { 8 } else { 32 });
     let mut artifacts = Map::new();
 
@@ -454,9 +862,15 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
             rendered.push(fp);
         }
         if animated {
-            let _ = native::run_script(&dir, &json!({ "code": "ba.shape._evalFrame(1);", "root": root }));
+            let _ = native::run_script(
+                &dir,
+                &json!({ "code": "ba.shape._evalFrame(1);", "root": root }),
+            );
         }
-        artifacts.insert("sequence".into(), json!({ "out_dir": out_dir, "frames": frames, "animated": animated, "files": rendered }));
+        artifacts.insert(
+            "sequence".into(),
+            json!({ "out_dir": out_dir, "frames": frames, "animated": animated, "files": rendered }),
+        );
     }
     let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
     drop(gpu_admission);
@@ -498,17 +912,40 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
 }
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
-    match exec(globals, args) {
-        Ok(val) => {
-            output::print_json(&val, globals.pretty);
-            0
-        }
+    let opts = match parse_opts(args) {
+        Ok(o) => o,
         Err(err) => {
             let msg = format!("{err:#}");
             if msg.starts_with("ba run") {
                 output::print_text(&msg);
                 return 0;
             }
+            let e = CliError::new("SHAPE_ERROR", msg);
+            output::print_error(&e, globals.pretty);
+            return e.exit;
+        }
+    };
+
+    if opts.blood || opts.script.ends_with(".blood") {
+        return match exec_blood(globals, opts) {
+            Ok(val) => {
+                output::print_json(&val, globals.pretty);
+                0
+            }
+            Err(e) => {
+                output::print_error(&e, globals.pretty);
+                e.exit
+            }
+        };
+    }
+
+    match exec_js(globals, opts) {
+        Ok(val) => {
+            output::print_json(&val, globals.pretty);
+            0
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
             let e = CliError::new("SHAPE_ERROR", msg);
             output::print_error(&e, globals.pretty);
             e.exit

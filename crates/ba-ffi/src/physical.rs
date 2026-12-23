@@ -245,7 +245,7 @@ pub unsafe extern "C" fn ba_scene_map(
             return Err(invalid("map channel or strength"));
         }
         let key = mat as usize;
-        let bytes = fs::read(unsafe { text(path)? }).map_err(io)?;
+        let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
         let hash = d
             .textures
             .assets
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn ba_scene_hdri(
         if !(rotation.is_finite() && strength.is_finite() && strength >= 0.) {
             return Err(invalid("invalid environment"));
         }
-        let bytes = fs::read(unsafe { text(path)? }).map_err(io)?;
+        let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
         let hash = d
             .textures
             .assets

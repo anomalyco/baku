@@ -5,13 +5,15 @@ use ba_scene_graph::shader::Value;
 use glam::{Vec2, Vec3};
 use image::RgbaImage;
 
+#[derive(Clone)]
 pub(super) struct Image {
-    name: String,
-    space: String,
-    alpha: String,
-    pixels: Pixels,
+    pub(super) name: String,
+    pub(super) space: String,
+    pub(super) alpha: String,
+    pub(super) pixels: Pixels,
 }
-enum Pixels {
+#[derive(Clone)]
+pub(super) enum Pixels {
     Byte(RgbaImage),
     Float(u32, u32, Vec<f32>),
     Tiles(Vec<(u32, u32)>),
@@ -98,7 +100,7 @@ pub unsafe extern "C" fn ba_image_load(
     out: *mut u32,
 ) -> BaStatus {
     film::edit(scene, |d| unsafe {
-        let name = text(path)?;
+        let name = path_text(path)?;
         let mut img = image::ImageReader::open(&name)
             .map_err(io)?
             .with_guessed_format()
@@ -421,7 +423,7 @@ pub unsafe extern "C" fn ba_image_save_png(scene: u64, id: u32, path: *const c_c
     boundary(|| {
         with(&SCENES, scene, |d| {
             photo(image(d, id)?)?
-                .save_with_format(unsafe { text(path)? }, image::ImageFormat::Png)
+                .save_with_format(unsafe { path_text(path)? }, image::ImageFormat::Png)
                 .map_err(engine)
         })
     })

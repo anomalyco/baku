@@ -1,0 +1,1506 @@
+//! In-process `BaHostApi` vtable and live `NativeEngine`-synchronized `BaScene` host.
+//!
+//! Hot-loaded `.blood` shared libraries receive `(&BA_HOST_API, live_scene.handle())`
+//! in `ba_blood_entry`, executing directly against the warm daemon's in-memory scene
+//! with O(1) atomic checkpoint/rollback and zero-spawn warm Cycles rendering.
+
+use super::*;
+use ba_blend::{
+    scene::{LightType, ObjectType},
+    writer::{MeshObject, Shader},
+};
+use ba_core::dom::{Handle, Kind, NativeEngine, Result as DomResult, mesh::MeshGeometry};
+use glam::{Mat4, Vec3};
+use serde_json::{Value as JsonValue, json};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::{CStr, CString, c_char},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub const BA_HOST_ABI_VERSION: u32 = 1;
+
+pub type BaBloodEntryFn = unsafe extern "C" fn(*const BaHostApi, u64) -> i32;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BaHostApi {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub last_error: extern "C" fn() -> *const c_char,
+    pub scene_new: unsafe extern "C" fn(*mut u64) -> BaStatus,
+    pub scene_open_blend: unsafe extern "C" fn(*const c_char, *mut u64) -> BaStatus,
+    pub scene_save_blend: unsafe extern "C" fn(u64, *const c_char) -> BaStatus,
+    pub scene_free: unsafe extern "C" fn(u64) -> BaStatus,
+    pub scene_add_mesh: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_set_transform: unsafe extern "C" fn(u64, u32, *const f32) -> BaStatus,
+    pub scene_export_bsg1:
+        unsafe extern "C" fn(u64, *const c_char, *const c_char, u32, u32, u32) -> BaStatus,
+    pub geonodes_eval: unsafe extern "C" fn(u64, u32, *const f32, u32) -> BaStatus,
+    pub anim_eval_frame: unsafe extern "C" fn(u64, *const c_char, f32) -> BaStatus,
+    pub scene_primitive:
+        unsafe extern "C" fn(u64, *const c_char, u32, f32, f32, f32, u32, *mut u32) -> BaStatus,
+    pub scene_rounded_box:
+        unsafe extern "C" fn(u64, *const c_char, f32, f32, f32, f32, u32, *mut u32) -> BaStatus,
+    pub scene_shading: extern "C" fn(u64, u32, f32) -> BaStatus,
+    pub scene_profile: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const f32,
+        usize,
+        *const f32,
+        usize,
+        u32,
+        u32,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_modify: unsafe extern "C" fn(u64, u32, *const c_char, f32, f32, u32) -> BaStatus,
+    pub scene_boolean: unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub scene_clearance: unsafe extern "C" fn(u64, u32, u32, *mut f32) -> BaStatus,
+    pub scene_lint: extern "C" fn(u64) -> BaStatus,
+    pub scene_blank: unsafe extern "C" fn(*const c_char, *mut u32) -> BaStatus,
+    pub scene_import: unsafe extern "C" fn(u64, *const c_char, u32, *mut u32) -> BaStatus,
+    pub scene_part: unsafe extern "C" fn(u64, u32, *const c_char, *mut u32) -> BaStatus,
+    pub scene_asset_pose:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char, f32, f32, f32) -> BaStatus,
+    pub scene_motion: unsafe extern "C" fn(u64, u32, *const c_char, u32) -> BaStatus,
+    pub scene_uv: unsafe extern "C" fn(u64, u32, *const f32, usize) -> BaStatus,
+    pub scene_pose: extern "C" fn(u64, u32, u32, u32, f32, f32, f32) -> BaStatus,
+    pub scene_parent: extern "C" fn(u64, u32, u32) -> BaStatus,
+    pub scene_material:
+        unsafe extern "C" fn(u64, *const c_char, *const BaMaterial, *mut u32) -> BaStatus,
+    pub scene_assign: extern "C" fn(u64, u32, u32) -> BaStatus,
+    pub scene_texture: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub scene_pbr: unsafe extern "C" fn(u64, *const c_char, *const BaPbr, *mut u32) -> BaStatus,
+    pub scene_map: unsafe extern "C" fn(u64, u32, u32, *const c_char, f32) -> BaStatus,
+    pub scene_uv_scale: extern "C" fn(u64, u32, f32, f32) -> BaStatus,
+    pub shader_node_add: unsafe extern "C" fn(u64, u32, *const c_char, *mut u32) -> BaStatus,
+    pub shader_set_float: unsafe extern "C" fn(u64, u32, u32, *const c_char, f32) -> BaStatus,
+    pub shader_set_int: unsafe extern "C" fn(u64, u32, u32, *const c_char, i32) -> BaStatus,
+    pub shader_set_vec:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char, *const f32) -> BaStatus,
+    pub shader_set_str:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char, *const c_char) -> BaStatus,
+    pub shader_set_bool: unsafe extern "C" fn(u64, u32, u32, *const c_char, u32) -> BaStatus,
+    pub shader_set_image: unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub shader_set_ramp:
+        unsafe extern "C" fn(u64, u32, u32, *const f32, *const f32, usize) -> BaStatus,
+    pub shader_link:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char, u32, *const c_char) -> BaStatus,
+    pub shader_output:
+        unsafe extern "C" fn(u64, u32, *const c_char, u32, *const c_char) -> BaStatus,
+    pub scene_decal:
+        unsafe extern "C" fn(u64, u32, *const c_char, *const BaDecal, *mut u32) -> BaStatus,
+    pub mesh_set_attribute:
+        unsafe extern "C" fn(u64, u32, *const c_char, u32, u32, *const f32, usize) -> BaStatus,
+    pub mesh_add_shape_key:
+        unsafe extern "C" fn(u64, u32, *const c_char, *const f32, usize, *mut u32) -> BaStatus,
+    pub mesh_set_shape_key: extern "C" fn(u64, u32, u32, f32) -> BaStatus,
+    pub mesh_key_shape_key: extern "C" fn(u64, u32, u32, u32, f32) -> BaStatus,
+    pub object_set_visibility: extern "C" fn(u64, u32, u32, u32, u32) -> BaStatus,
+    pub scene_curves: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_cloth: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const BaCloth,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+    ) -> BaStatus,
+    pub scene_soft_body: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const BaCloth,
+        *const BaSoftBody,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+    ) -> BaStatus,
+    pub scene_hair:
+        unsafe extern "C" fn(u64, u32, *const BaHair, *const f32, usize) -> BaStatus,
+    pub scene_rigid:
+        unsafe extern "C" fn(u64, *const BaRigid, *const BaBody, usize) -> BaStatus,
+    pub scene_hdri: unsafe extern "C" fn(u64, *const c_char, f32, f32) -> BaStatus,
+    pub scene_sky: extern "C" fn(u64, f32, f32, f32) -> BaStatus,
+    pub scene_atmosphere: extern "C" fn(u64, f32, f32, f32, f32) -> BaStatus,
+    pub scene_shot: unsafe extern "C" fn(u64, u32, *const c_char, *const BaCamera) -> BaStatus,
+    pub scene_beat: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub scene_light: unsafe extern "C" fn(u64, *const BaLight) -> BaStatus,
+    pub scene_jet: unsafe extern "C" fn(u64, *const c_char, u32, *const BaJet) -> BaStatus,
+    pub scene_rain: unsafe extern "C" fn(u64, u32, *const BaRain) -> BaStatus,
+    pub scene_fluid: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const BaJet,
+        *const BaLiquidLook,
+        *const BaCollider,
+        usize,
+        u32,
+        f32,
+    ) -> BaStatus,
+    pub scene_weather: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const BaRain,
+        *const BaLiquidLook,
+        *const BaWeather,
+        *const c_char,
+        *const c_char,
+    ) -> BaStatus,
+    pub scene_smoke: unsafe extern "C" fn(u64, *const BaSmoke, *mut u32) -> BaStatus,
+    pub scene_vdb: unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub scene_sequence: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub scene_frame: extern "C" fn(u64, u32) -> BaStatus,
+    pub scene_render: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        *const u32,
+        usize,
+        *const c_char,
+    ) -> BaStatus,
+    pub scene_bake: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        u32,
+        u32,
+        *const c_char,
+        u32,
+        *const c_char,
+        *const c_char,
+    ) -> BaStatus,
+    pub scene_render_aovs: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        u32,
+        *const c_char,
+        *const c_char,
+    ) -> BaStatus,
+    pub fluid_create: unsafe extern "C" fn(*const BaWakeConfig, *mut u64) -> BaStatus,
+    pub fluid_step_ns: unsafe extern "C" fn(u64, u64) -> BaStatus,
+    pub fluid_read_mask:
+        unsafe extern "C" fn(u64, u32, *mut f32, usize, *mut usize) -> BaStatus,
+    pub fluid_free: unsafe extern "C" fn(u64) -> BaStatus,
+    pub render_bsg1: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> BaStatus,
+    pub render_bsg1_with_options: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const BaRenderOptions,
+    ) -> BaStatus,
+    pub image_from_rgba8: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        u32,
+        *const u8,
+        *const c_char,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub image_from_rgba32f: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        u32,
+        *const f32,
+        *const c_char,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub image_load: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub image_save_png: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub image_udim: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const [u32; 2],
+        usize,
+        *const c_char,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub shader_set_image_id: extern "C" fn(u64, u32, u32, u32) -> BaStatus,
+    pub scene_map_image: extern "C" fn(u64, u32, u32, u32, f32) -> BaStatus,
+    pub mesh_set_uv_named:
+        unsafe extern "C" fn(u64, u32, *const c_char, *const f32, usize) -> BaStatus,
+    pub mesh_uv_unwrap:
+        unsafe extern "C" fn(u64, u32, *const c_char, *const c_char, f32) -> BaStatus,
+    pub texture_extract:
+        unsafe extern "C" fn(u64, u32, *const f64, u32, u32, *mut u32) -> BaStatus,
+    pub texture_delight: unsafe extern "C" fn(u64, u32, f32, f32, *mut u32) -> BaStatus,
+    pub texture_project: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        *const BaPhoto,
+        usize,
+        u32,
+        u32,
+        *mut u32,
+        *mut f64,
+    ) -> BaStatus,
+    pub scene_find_mesh: unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
+    pub scene_views: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        u32,
+        *const c_char,
+        *const u32,
+        usize,
+        u32,
+        u32,
+        *const c_char,
+    ) -> BaStatus,
+    pub camera_fit: unsafe extern "C" fn(
+        u64,
+        *const u32,
+        usize,
+        u32,
+        u32,
+        f32,
+        f32,
+        f32,
+        f32,
+        *mut BaCamera,
+    ) -> BaStatus,
+    pub camera_project:
+        unsafe extern "C" fn(*const BaCamera, u32, u32, *const f32, u32, *mut f32) -> BaStatus,
+    pub spatial_clearance_exact:
+        unsafe extern "C" fn(u64, u32, u32, *mut BaClearance) -> BaStatus,
+    pub spatial_overlaps: unsafe extern "C" fn(
+        u64,
+        *const u32,
+        usize,
+        *mut BaOverlap,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub spatial_section: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const f64,
+        *const f64,
+        *mut BaSegment,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub image_stats: unsafe extern "C" fn(*const c_char, *mut BaImageStats) -> BaStatus,
+    pub image_diff:
+        unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut BaDiff) -> BaStatus,
+    pub visual_diff:
+        unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut BaDiff) -> BaStatus,
+    pub visual_diff_scenes: unsafe extern "C" fn(
+        u64,
+        u32,
+        u64,
+        u32,
+        *const BaFilm,
+        *const c_char,
+        *const c_char,
+        *mut BaDiff,
+    ) -> BaStatus,
+    pub scene_find_material: unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
+    pub scene_set_pbr: unsafe extern "C" fn(u64, u32, *const BaPbr) -> BaStatus,
+    pub scene_clear_lights: extern "C" fn(u64) -> BaStatus,
+    pub scene_set_light: unsafe extern "C" fn(u64, u32, *const BaLight) -> BaStatus,
+    pub scene_light_count: unsafe extern "C" fn(u64, *mut u32) -> BaStatus,
+    pub scene_remove_mesh: extern "C" fn(u64, u32) -> BaStatus,
+}
+
+pub static BA_HOST_API: BaHostApi = BaHostApi {
+    abi_version: BA_HOST_ABI_VERSION,
+    struct_size: size_of::<BaHostApi>() as u32,
+    last_error: ba_last_error,
+    scene_new: ba_scene_new,
+    scene_open_blend: ba_scene_open_blend,
+    scene_save_blend: ba_scene_save_blend,
+    scene_free: ba_scene_free,
+    scene_add_mesh: ba_scene_add_mesh,
+    scene_set_transform: ba_scene_set_transform,
+    scene_export_bsg1: ba_scene_export_bsg1,
+    geonodes_eval: ba_geonodes_eval,
+    anim_eval_frame: ba_anim_eval_frame,
+    scene_primitive: ba_scene_primitive,
+    scene_rounded_box: ba_scene_rounded_box,
+    scene_shading: ba_scene_shading,
+    scene_profile: ba_scene_profile,
+    scene_modify: ba_scene_modify,
+    scene_boolean: ba_scene_boolean,
+    scene_clearance: ba_scene_clearance,
+    scene_lint: ba_scene_lint,
+    scene_blank: ba_scene_blank,
+    scene_import: ba_scene_import,
+    scene_part: ba_scene_part,
+    scene_asset_pose: ba_scene_asset_pose,
+    scene_motion: ba_scene_motion,
+    scene_uv: ba_scene_uv,
+    scene_pose: ba_scene_pose,
+    scene_parent: ba_scene_parent,
+    scene_material: ba_scene_material,
+    scene_assign: ba_scene_assign,
+    scene_texture: ba_scene_texture,
+    scene_pbr: ba_scene_pbr,
+    scene_map: ba_scene_map,
+    scene_uv_scale: ba_scene_uv_scale,
+    shader_node_add: ba_shader_node_add,
+    shader_set_float: ba_shader_set_float,
+    shader_set_int: ba_shader_set_int,
+    shader_set_vec: ba_shader_set_vec,
+    shader_set_str: ba_shader_set_str,
+    shader_set_bool: ba_shader_set_bool,
+    shader_set_image: ba_shader_set_image,
+    shader_set_ramp: ba_shader_set_ramp,
+    shader_link: ba_shader_link,
+    shader_output: ba_shader_output,
+    scene_decal: ba_scene_decal,
+    mesh_set_attribute: ba_mesh_set_attribute,
+    mesh_add_shape_key: ba_mesh_add_shape_key,
+    mesh_set_shape_key: ba_mesh_set_shape_key,
+    mesh_key_shape_key: ba_mesh_key_shape_key,
+    object_set_visibility: ba_object_set_visibility,
+    scene_curves: ba_scene_curves,
+    scene_cloth: ba_scene_cloth,
+    scene_soft_body: ba_scene_soft_body,
+    scene_hair: ba_scene_hair,
+    scene_rigid: ba_scene_rigid,
+    scene_hdri: ba_scene_hdri,
+    scene_sky: ba_scene_sky,
+    scene_atmosphere: ba_scene_atmosphere,
+    scene_shot: ba_scene_shot,
+    scene_beat: ba_scene_beat,
+    scene_light: ba_scene_light,
+    scene_jet: ba_scene_jet,
+    scene_rain: ba_scene_rain,
+    scene_fluid: ba_scene_fluid,
+    scene_weather: ba_scene_weather,
+    scene_smoke: ba_scene_smoke,
+    scene_vdb: ba_scene_vdb,
+    scene_sequence: ba_scene_sequence,
+    scene_frame: ba_scene_frame,
+    scene_render: ba_scene_render,
+    scene_bake: ba_scene_bake,
+    scene_render_aovs: ba_scene_render_aovs,
+    fluid_create: ba_fluid_create,
+    fluid_step_ns: ba_fluid_step_ns,
+    fluid_read_mask: ba_fluid_read_mask,
+    fluid_free: ba_fluid_free,
+    render_bsg1: ba_render_bsg1,
+    render_bsg1_with_options: ba_render_bsg1_with_options,
+    image_from_rgba8: ba_image_from_rgba8,
+    image_from_rgba32f: ba_image_from_rgba32f,
+    image_load: ba_image_load,
+    image_save_png: ba_image_save_png,
+    image_udim: ba_image_udim,
+    shader_set_image_id: ba_shader_set_image_id,
+    scene_map_image: ba_scene_map_image,
+    mesh_set_uv_named: ba_mesh_set_uv_named,
+    mesh_uv_unwrap: ba_mesh_uv_unwrap,
+    texture_extract: ba_texture_extract,
+    texture_delight: ba_texture_delight,
+    texture_project: ba_texture_project,
+    scene_find_mesh: ba_scene_find_mesh,
+    scene_views: ba_scene_views,
+    camera_fit: ba_camera_fit,
+    camera_project: ba_camera_project,
+    spatial_clearance_exact: ba_spatial_clearance_exact,
+    spatial_overlaps: ba_spatial_overlaps,
+    spatial_section: ba_spatial_section,
+    image_stats: ba_image_stats,
+    image_diff: ba_image_diff,
+    visual_diff: ba_visual_diff,
+    visual_diff_scenes: ba_visual_diff_scenes,
+    scene_find_material: ba_scene_find_material,
+    scene_set_pbr: ba_scene_set_pbr,
+    scene_clear_lights: ba_scene_clear_lights,
+    scene_set_light: ba_scene_set_light,
+    scene_light_count: ba_scene_light_count,
+    scene_remove_mesh: ba_scene_remove_mesh,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_host_api() -> *const BaHostApi {
+    &BA_HOST_API
+}
+
+pub fn clear_last_error() {
+    let _ = ERROR.try_with(|e| e.replace(CString::default()));
+}
+
+pub fn last_error_string() -> String {
+    // SAFETY: `ba_last_error()` always returns a valid NUL-terminated string on this thread.
+    unsafe { CStr::from_ptr(ba_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn normalize_render_device(device: &str) -> std::result::Result<String, String> {
+    worker::normalize_device(device).map_err(|(_, msg)| msg)
+}
+
+pub fn with_host_context<F, T>(
+    base_dir: Option<PathBuf>,
+    live_render: Option<&mut F>,
+    f: impl FnOnce() -> T,
+) -> T
+where
+    F: FnMut(Arc<ba_scene_graph::Snapshot>, u32, u32, u32, &str) -> anyhow::Result<image::RgbaImage>,
+{
+    struct DirGuard(Option<PathBuf>);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            let _ = BASE_DIR.try_with(|slot| slot.replace(prev));
+        }
+    }
+    let prev_dir = BASE_DIR
+        .try_with(|slot| slot.replace(base_dir))
+        .unwrap_or(None);
+    let _dir_guard = DirGuard(prev_dir);
+    worker::with_live_render(live_render, f)
+}
+
+#[derive(Clone)]
+pub struct LiveCheckpoint {
+    doc: Document,
+    mesh_digests: HashMap<String, [u8; 32]>,
+}
+
+pub struct LiveScene {
+    handle: u64,
+    mesh_digests: Mutex<HashMap<String, [u8; 32]>>,
+}
+
+impl Drop for LiveScene {
+    fn drop(&mut self) {
+        let _ = remove(&SCENES, self.handle);
+    }
+}
+
+impl LiveScene {
+    pub fn new() -> std::result::Result<Self, String> {
+        let handle = insert(
+            &SCENES,
+            Document {
+                live_borrowed: true,
+                ..Document::default()
+            },
+        )
+        .map_err(|(_, msg)| msg)?;
+        Ok(Self {
+            handle,
+            mesh_digests: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn handle(&self) -> u64 {
+        self.handle
+    }
+
+    pub fn clear_edited(&self) -> std::result::Result<(), String> {
+        with(&SCENES, self.handle, |doc| {
+            doc.edited = false;
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    pub fn take_edited(&self) -> std::result::Result<bool, String> {
+        with(&SCENES, self.handle, |doc| {
+            let was = doc.edited;
+            doc.edited = false;
+            Ok(was)
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    pub fn checkpoint(&self) -> std::result::Result<LiveCheckpoint, String> {
+        let mesh_digests = self
+            .mesh_digests
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        with(&SCENES, self.handle, |doc| {
+            Ok(LiveCheckpoint {
+                doc: doc.clone(),
+                mesh_digests,
+            })
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    pub fn restore(&self, cp: LiveCheckpoint) -> std::result::Result<(), String> {
+        if let Ok(mut g) = self.mesh_digests.lock() {
+            *g = cp.mesh_digests;
+        }
+        with(&SCENES, self.handle, |doc| {
+            let mut restored = cp.doc;
+            restored.live_borrowed = true;
+            *doc = restored;
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    pub fn current_frame(&self) -> std::result::Result<u32, String> {
+        with(&SCENES, self.handle, |doc| Ok(doc.film.frame)).map_err(|(_, msg)| msg)
+    }
+
+    pub fn set_frame(&self, frame: u32) -> std::result::Result<(), String> {
+        with(&SCENES, self.handle, |doc| {
+            doc.film.frame = frame;
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    /// Populate this `LiveScene` directly from an in-memory `NativeEngine` document
+    /// (without touching disk or rejecting multi-light / rich-shader scenes).
+    pub fn sync_from_engine(&self, engine: &NativeEngine) -> std::result::Result<(), String> {
+        let blend = engine.document();
+        let file_path = engine.file_path();
+        let base_dir = Path::new(&file_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let mut next = Document {
+            live_borrowed: true,
+            ..Document::default()
+        };
+        next.film.frame = engine.frame().max(0) as u32;
+
+        let active_world = blend
+            .ids("SC")
+            .next()
+            .map(|sc| sc.ptr("world"))
+            .unwrap_or(0);
+        let worlds: Vec<_> = blend.worlds().collect();
+        if let Some(world) = worlds
+            .iter()
+            .find(|w| w.old == active_world)
+            .or_else(|| worlds.first())
+            && let Ok(rgb) = scene::world_radiance(blend, world)
+            && rgb.iter().all(|v| v.is_finite() && *v >= 0.)
+        {
+            next.scene.world_color = rgb;
+        }
+
+        let mut mat_map = HashMap::new();
+        let mut graph_scratch = ba_scene_graph::Scene::default();
+        for material in blend.materials() {
+            if material.name.is_empty()
+                || next.scene.materials.iter().any(|m| m.name == material.name)
+            {
+                continue;
+            }
+            let idx = next.scene.materials.len();
+            if let Ok(mat_graph) =
+                ba_core::blend_bridge::material_graph(blend, &material, &mut graph_scratch, base_dir)
+            {
+                for value in mat_graph.nodes.values().flat_map(|n| n.params.values()) {
+                    if let ba_scene_graph::shader::Value::Array(hash) = value
+                        && let Some(bytes) = graph_scratch.resources.bytes(*hash)
+                    {
+                        next.textures
+                            .arrays
+                            .entry(*hash)
+                            .or_insert_with(|| bytes.to_vec());
+                    }
+                }
+                next.textures.graphs.insert(idx, mat_graph);
+            }
+            next.scene.materials.push(Shader {
+                name: material.name.clone(),
+                base_color: material.base_color,
+                roughness: material.roughness.clamp(0., 1.),
+                metallic: material.metallic.clamp(0., 1.),
+                bump_strength: 0.,
+                ..Default::default()
+            });
+            mat_map.insert(material.old, idx);
+        }
+        for (k, v) in graph_scratch.assets.0 {
+            next.textures.assets.0.entry(k).or_insert(v);
+        }
+
+        let meshes: HashMap<u64, _> = blend
+            .meshes()
+            .filter_map(|m| m.ok().map(|mesh| (mesh.old, mesh)))
+            .collect();
+        let cameras: HashMap<u64, _> = blend.cameras().map(|c| (c.old, c)).collect();
+        let lights: HashMap<u64, _> = blend.lights().map(|l| (l.old, l)).collect();
+        let active_cam_ptr = blend
+            .ids("SC")
+            .next()
+            .map(|sc| sc.ptr("camera"))
+            .unwrap_or(0);
+
+        for object in blend.objects() {
+            if !object.visible {
+                continue;
+            }
+            match object.ty {
+                ObjectType::Mesh => {
+                    if object.name.is_empty()
+                        || matches!(object.name.as_str(), "Camera" | "Light")
+                        || next.scene.meshes.iter().any(|m| m.name == object.name)
+                    {
+                        continue;
+                    }
+                    let Some(mesh) = meshes.get(&object.data) else {
+                        continue;
+                    };
+                    if mesh.face_count() == 0 {
+                        continue;
+                    }
+                    let Ok(geometry) = scene::import_geometry(
+                        blend,
+                        &object,
+                        mesh,
+                        &mat_map,
+                        &next.scene.materials,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(transform) = scene::transform_from_blend_matrix(object.matrix_world)
+                    else {
+                        continue;
+                    };
+                    let id = next.scene.meshes.len() as u32;
+                    next.film.smooth.insert(id, model::AUTO);
+                    next.scene.meshes.push(MeshObject {
+                        name: object.name,
+                        transform,
+                        geometry,
+                    });
+                }
+                ObjectType::Camera => {
+                    if active_cam_ptr != 0 && object.old != active_cam_ptr {
+                        continue;
+                    }
+                    if let Some(cam) = cameras.get(&object.data)
+                        && let Ok(transform) =
+                            scene::transform_from_blend_matrix(object.matrix_world)
+                    {
+                        next.scene.camera = transform;
+                        if cam.lens.is_finite() && cam.lens > 0. {
+                            next.scene.lens = cam.lens;
+                        }
+                    }
+                }
+                ObjectType::Light => {
+                    let Some(data) = lights.get(&object.data) else {
+                        continue;
+                    };
+                    let Ok(pose) = scene::transform_from_blend_matrix(object.matrix_world) else {
+                        continue;
+                    };
+                    let kind = match data.ty {
+                        LightType::Point | LightType::Other(_) => 1,
+                        LightType::Sun => 2,
+                        LightType::Spot => 3,
+                        LightType::Area => 4,
+                    };
+                    let forward = scene::mat4_from_transform(&pose)
+                        .map(|m| -m.z_axis.truncate())
+                        .unwrap_or(Vec3::NEG_Z);
+                    let eye = pose.location;
+                    let target = (Vec3::from(eye) + forward).to_array();
+                    let light_size = match data.ty {
+                        LightType::Sun => data.sun_angle.clamp(0., std::f32::consts::PI),
+                        LightType::Area => data.area_size.max(0.01),
+                        LightType::Point | LightType::Spot | LightType::Other(_) => {
+                            data.radius.max(0.)
+                        }
+                    };
+                    let lamp = BaLight {
+                        kind,
+                        eye,
+                        target,
+                        rgb: data.color.map(|c| c.max(0.)),
+                        energy: data.energy.max(0.),
+                        size: light_size,
+                        kelvin: 0.,
+                        angle: data.spot_size.clamp(0.01, std::f32::consts::PI),
+                        blend: data.spot_blend.clamp(0., 1.),
+                    };
+                    if next.film.lights.is_empty() {
+                        next.scene.light = pose.clone();
+                        next.scene.light_color = lamp.rgb;
+                        next.scene.energy = lamp.energy;
+                    }
+                    next.film.lights.push((pose, lamp));
+                }
+                _ => {}
+            }
+        }
+
+        if let Ok(mut g) = self.mesh_digests.lock() {
+            g.clear();
+        }
+        with(&SCENES, self.handle, |doc| {
+            *doc = next;
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    /// Synchronize the live scene state into the warm daemon's in-memory `NativeEngine`
+    /// inside an atomic `engine.transaction(...)` (zero disk writes).
+    pub fn sync_to_engine(&self, engine: &mut NativeEngine) -> std::result::Result<(), String> {
+        let (frame, sampled_meshes, materials, mat_graphs, lights, cam_pose, cam_spec, world_rgb, beats) =
+            with(&SCENES, self.handle, |doc| {
+                let frame = doc.film.frame;
+                let sample = doc.film.sample(&doc.scene, frame)?;
+                let mut visible_meshes = Vec::new();
+                for (idx, m) in sample.scene.meshes.iter().enumerate() {
+                    if doc.film.hidden.contains(&(idx as u32)) {
+                        continue;
+                    }
+                    let smooth = doc.film.smooth.contains_key(&(idx as u32)) || idx >= doc.scene.meshes.len();
+                    visible_meshes.push((m.clone(), smooth));
+                }
+                let cam_shot = doc
+                    .film
+                    .shots
+                    .range(..=frame)
+                    .next_back()
+                    .map(|(_, (_, _, spec))| *spec);
+                let (cam_pose, cam_spec) = match cam_shot {
+                    Some(spec) => {
+                        let pose = doc
+                            .film
+                            .camera_at(frame, frame as f64)
+                            .unwrap_or_else(|| sample.scene.camera.clone());
+                        (pose, Some(spec))
+                    }
+                    None => (sample.scene.camera.clone(), None),
+                };
+                Ok((
+                    frame,
+                    visible_meshes,
+                    sample.scene.materials.clone(),
+                    doc.textures.graphs.clone(),
+                    doc.film.lights.clone(),
+                    cam_pose,
+                    cam_spec,
+                    sample.scene.world_color,
+                    doc.film.beats.clone(),
+                ))
+            })
+            .map_err(|(_, msg)| msg)?;
+
+        engine
+            .transaction(|eng| {
+                eng.frame_set(i32::try_from(frame).unwrap_or(i32::MAX))?;
+
+                // 1. Materials
+                let mut mat_handles = Vec::with_capacity(materials.len());
+                for (idx, shader) in materials.iter().enumerate() {
+                    let safe_name = truncate_id_name(eng, &shader.name, "Material");
+                    let mat_h = match eng.find(Kind::Material, &safe_name) {
+                        Ok(h) => h,
+                        Err(_) => eng.create(Kind::Material, &safe_name)?,
+                    };
+                    sync_material_nodes(eng, mat_h, shader, mat_graphs.get(&idx))?;
+                    mat_handles.push(mat_h);
+                }
+
+                // 2. Remove stale MESH / LIGHT objects not in current visible set
+                let wanted_meshes: HashSet<String> = sampled_meshes
+                    .iter()
+                    .map(|(m, _)| truncate_id_name(eng, &m.name, "Mesh"))
+                    .collect();
+                let wanted_lights: HashSet<String> = (0..lights.len())
+                    .map(|i| format!("BaLight.{i}"))
+                    .collect();
+
+                for obj_h in eng.items(Kind::Object) {
+                    let Ok(obj_name) = eng.value(obj_h).map(|v| v.id_name().to_owned()) else {
+                        continue;
+                    };
+                    let obj_ty = eng
+                        .get_json(obj_h, "type")
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    match obj_ty.as_str() {
+                        "MESH" if !wanted_meshes.contains(&obj_name) => {
+                            let data_h = eng.ptr(obj_h, "data").ok().flatten();
+                            let _ = eng.remove(obj_h);
+                            if let Some(d) = data_h {
+                                let _ = eng.remove(d);
+                            }
+                        }
+                        "LIGHT" if !wanted_lights.contains(&obj_name) => {
+                            let data_h = eng.ptr(obj_h, "data").ok().flatten();
+                            let _ = eng.remove(obj_h);
+                            if let Some(d) = data_h {
+                                let _ = eng.remove(d);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut prev_digests = self
+                    .mesh_digests
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                prev_digests.retain(|k, _| wanted_meshes.contains(k));
+
+                // 3. Upsert visible meshes (skipping geometry upload when unchanged!)
+                for (mesh_obj, smooth) in &sampled_meshes {
+                    let safe_name = truncate_id_name(eng, &mesh_obj.name, "Mesh");
+                    let g_digest = mesh_geometry_digest(&mesh_obj.geometry, *smooth);
+                    let mut existed = false;
+                    let (obj_h, mesh_h) = match eng.find(Kind::Object, &safe_name) {
+                        Ok(existing)
+                            if eng
+                                .get_json(existing, "type")
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .as_deref()
+                                == Some("MESH") =>
+                        {
+                            let mh = match eng.ptr(existing, "data")? {
+                                Some(d) => {
+                                    existed = true;
+                                    d
+                                }
+                                None => {
+                                    let d = eng.create(Kind::Mesh, &safe_name)?;
+                                    eng.set_ptr(existing, "data", Some(d))?;
+                                    d
+                                }
+                            };
+                            (existing, mh)
+                        }
+                        _ => {
+                            let d = eng.create(Kind::Mesh, &safe_name)?;
+                            let o = eng.create_object(&safe_name, Some(d))?;
+                            (o, d)
+                        }
+                    };
+
+                    if !existed || prev_digests.get(&safe_name) != Some(&g_digest) {
+                        eng.clear_materials(mesh_h)?;
+                        let mut slot_remap: HashMap<i32, i32> = HashMap::new();
+                        let mut next_slot = 0i32;
+                        let mut face_slots =
+                            Vec::with_capacity(mesh_obj.geometry.material_indices.len());
+                        for &mat_idx in &mesh_obj.geometry.material_indices {
+                            if let Some(&mat_h) = mat_handles.get(mat_idx.max(0) as usize) {
+                                let slot = match slot_remap.get(&mat_idx) {
+                                    Some(&s) => s,
+                                    None => {
+                                        eng.append_material(mesh_h, mat_h)?;
+                                        let s = next_slot;
+                                        next_slot += 1;
+                                        slot_remap.insert(mat_idx, s);
+                                        s
+                                    }
+                                };
+                                face_slots.push(slot);
+                            } else {
+                                face_slots.push(0);
+                            }
+                        }
+
+                        let face_count = mesh_obj.geometry.face_offsets.len().saturating_sub(1);
+                        let sharp_face = vec![!*smooth; face_count];
+                        eng.mesh_replace(
+                            mesh_h,
+                            &MeshGeometry {
+                                positions: mesh_obj.geometry.positions.clone(),
+                                edges: Vec::new(),
+                                face_offsets: mesh_obj.geometry.face_offsets.clone(),
+                                corner_verts: mesh_obj.geometry.corner_verts.clone(),
+                                uvs: mesh_obj.geometry.uvs.clone(),
+                                material_indices: if next_slot > 0 { face_slots } else { Vec::new() },
+                                sharp_face,
+                                sharp_edge: Vec::new(),
+                            },
+                        )?;
+                        prev_digests.insert(safe_name, g_digest);
+                    }
+                    eng.set_vec(obj_h, "location", &mesh_obj.transform.location)?;
+                    eng.set_vec(obj_h, "rotation_euler", &mesh_obj.transform.rotation)?;
+                    eng.set_vec(obj_h, "scale", &mesh_obj.transform.scale)?;
+                }
+                if let Ok(mut guard) = self.mesh_digests.lock() {
+                    *guard = prev_digests;
+                }
+
+                // 4. Upsert lights
+                for (i, (pose, lamp)) in lights.iter().enumerate() {
+                    let lname = format!("BaLight.{i}");
+                    let (obj_h, light_h) = match eng.find(Kind::Object, &lname) {
+                        Ok(existing) => {
+                            let lh = match eng.ptr(existing, "data")? {
+                                Some(d) => d,
+                                None => {
+                                    let d = eng.create(Kind::Light, &lname)?;
+                                    eng.set_ptr(existing, "data", Some(d))?;
+                                    d
+                                }
+                            };
+                            (existing, lh)
+                        }
+                        Err(_) => {
+                            let d = eng.create(Kind::Light, &lname)?;
+                            let o = eng.create_object(&lname, Some(d))?;
+                            (o, d)
+                        }
+                    };
+                    let kind_str = match lamp.kind {
+                        2 => "SUN",
+                        3 => "SPOT",
+                        4 => "AREA",
+                        _ => "POINT",
+                    };
+                    let _ = eng.set_json(light_h, "type", json!(kind_str));
+                    let _ = eng.set_vec(light_h, "color", &lamp.rgb);
+                    let _ = eng.set_f64(light_h, "energy", f64::from(lamp.energy));
+                    match lamp.kind {
+                        2 => {
+                            let _ = eng.set_f64(light_h, "angle", f64::from(lamp.size));
+                        }
+                        3 => {
+                            let _ = eng.set_f64(light_h, "shadow_soft_size", f64::from(lamp.size));
+                            let _ = eng.set_f64(light_h, "spot_size", f64::from(lamp.angle));
+                            let _ = eng.set_f64(light_h, "spot_blend", f64::from(lamp.blend));
+                        }
+                        4 => {
+                            let _ = eng.set_f64(light_h, "size", f64::from(lamp.size));
+                        }
+                        _ => {
+                            let _ = eng.set_f64(light_h, "shadow_soft_size", f64::from(lamp.size));
+                        }
+                    }
+                    eng.set_vec(obj_h, "location", &pose.location)?;
+                    eng.set_vec(obj_h, "rotation_euler", &pose.rotation)?;
+                    eng.set_vec(obj_h, "scale", &[1., 1., 1.])?;
+                }
+
+                // 5. Upsert active Camera
+                let scene_h = eng.active_scene()?;
+                let (cam_obj, cam_data) = match eng.ptr(scene_h, "camera")? {
+                    Some(obj) => {
+                        let cd = match eng.ptr(obj, "data")? {
+                            Some(d) => d,
+                            None => {
+                                let d = eng.create(Kind::Camera, "Camera")?;
+                                eng.set_ptr(obj, "data", Some(d))?;
+                                d
+                            }
+                        };
+                        (obj, cd)
+                    }
+                    None => {
+                        let d = eng.create(Kind::Camera, "Camera")?;
+                        let o = eng.create_object("Camera", Some(d))?;
+                        eng.set_ptr(scene_h, "camera", Some(o))?;
+                        (o, d)
+                    }
+                };
+                eng.set_vec(cam_obj, "location", &cam_pose.location)?;
+                eng.set_vec(cam_obj, "rotation_euler", &cam_pose.rotation)?;
+                eng.set_vec(cam_obj, "scale", &[1., 1., 1.])?;
+                let lens: f32 = cam_spec.map_or(50.0_f32, |c| c.lens_mm);
+                let _ = eng.set_f64(cam_data, "lens", f64::from(lens.max(1.0_f32)));
+                if let Some(c) = cam_spec {
+                    let use_dof = c.focus_m > 0. && c.fstop > 0.;
+                    let _ = eng.set_bool(cam_data, "dof.use_dof", use_dof);
+                    if use_dof {
+                        let _ = eng.set_f64(cam_data, "dof.focus_distance", f64::from(c.focus_m));
+                        let _ = eng.set_f64(cam_data, "dof.aperture_fstop", f64::from(c.fstop));
+                    }
+                }
+
+                // 6. World radiance & timeline beat markers
+                if let Ok(Some(world_h)) = eng.ptr(scene_h, "world") {
+                    let _ = eng.set_vec(world_h, "color", &world_rgb);
+                    if eng.enable_world_nodes(world_h).is_ok()
+                        && let Ok(Some(tree)) = eng.node_tree(world_h)
+                    {
+                        for node in eng.nodes(tree).unwrap_or_default() {
+                            if eng
+                                .value(node)
+                                .is_ok_and(|v| v.string("idname") == "ShaderNodeBackground")
+                                && let Ok(sock) = eng.find_socket(node, "Color")
+                            {
+                                let _ = eng.set_socket_color(
+                                    sock,
+                                    [world_rgb[0], world_rgb[1], world_rgb[2], 1.0],
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !beats.is_empty() {
+                    let _ = eng.timeline_markers_clear(scene_h);
+                    for (&f, label) in &beats {
+                        let _ = eng.timeline_marker_new(
+                            scene_h,
+                            &truncate_id_name(eng, label, "Beat"),
+                            i32::try_from(f).unwrap_or(i32::MAX),
+                        );
+                    }
+                }
+
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn qa_summary(&self) -> std::result::Result<JsonValue, String> {
+        with(&SCENES, self.handle, |doc| {
+            let frame = doc.film.frame;
+            let sample = doc.film.sample(&doc.scene, frame)?;
+            let mut mesh_count = 0usize;
+            let mut vertex_count = 0usize;
+            let mut triangle_count = 0usize;
+            let mut lo = Vec3::MAX;
+            let mut hi = Vec3::MIN;
+            for (idx, m) in sample.scene.meshes.iter().enumerate() {
+                if doc.film.hidden.contains(&(idx as u32)) {
+                    continue;
+                }
+                mesh_count += 1;
+                vertex_count += m.geometry.positions.len();
+                for w in m.geometry.face_offsets.windows(2) {
+                    let corners = (w[1] - w[0]).max(0) as usize;
+                    triangle_count += corners.saturating_sub(2);
+                }
+                let mat = scene::mat4_from_transform(&m.transform).unwrap_or(Mat4::IDENTITY);
+                for &p in &m.geometry.positions {
+                    let wp = mat.transform_point3(Vec3::from(p));
+                    if wp.is_finite() {
+                        lo = lo.min(wp);
+                        hi = hi.max(wp);
+                    }
+                }
+            }
+            let bounds = if mesh_count > 0 && lo.is_finite() && hi.is_finite() {
+                json!({
+                    "min": lo.to_array(),
+                    "max": hi.to_array(),
+                    "size": (hi - lo).to_array(),
+                })
+            } else {
+                JsonValue::Null
+            };
+            Ok(json!({
+                "frame": frame,
+                "meshes": mesh_count,
+                "vertices": vertex_count,
+                "triangles": triangle_count,
+                "materials": sample.scene.materials.len(),
+                "lights": doc.film.lights.len(),
+                "shots": doc.film.shots.len(),
+                "fluid_sources": doc.film.liquids.len(),
+                "smoke_sources": doc.film.smoke.len(),
+                "assets": doc.film.assets.len(),
+                "bounds": bounds,
+            }))
+        })
+        .map_err(|(_, msg)| msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_views(
+        &self,
+        preset: &str,
+        width: u32,
+        height: u32,
+        samples: u32,
+        columns: u32,
+        device: &str,
+        frame: u32,
+        rulers: bool,
+        steps: u32,
+        targets: &[String],
+        out_png: &Path,
+    ) -> std::result::Result<(), String> {
+        let mut target_ids = Vec::with_capacity(targets.len());
+        for name in targets {
+            let cname = CString::new(name.as_str()).map_err(|_| "NUL in target name".to_owned())?;
+            let mut id = 0u32;
+            // SAFETY: valid CString and writable u32 output.
+            let st = unsafe { ba_scene_find_mesh(self.handle, cname.as_ptr(), &mut id) };
+            if st != BaStatus::Ok {
+                return Err(format!("target '{name}': {}", last_error_string()));
+            }
+            target_ids.push(id);
+        }
+        let film = BaFilm {
+            width,
+            height,
+            samples,
+            columns,
+            shutter: 0.0,
+        };
+        let c_dev = CString::new(device).map_err(|_| "NUL in device".to_owned())?;
+        let c_preset = CString::new(preset).map_err(|_| "NUL in views preset".to_owned())?;
+        let c_png = CString::new(out_png.to_string_lossy().as_bytes())
+            .map_err(|_| "NUL in output path".to_owned())?;
+        // SAFETY: all pointers and slices remain valid for this synchronous call.
+        let st = unsafe {
+            ba_scene_views(
+                self.handle,
+                &film,
+                c_dev.as_ptr(),
+                frame,
+                c_preset.as_ptr(),
+                target_ids.as_ptr(),
+                target_ids.len(),
+                u32::from(rulers),
+                steps,
+                c_png.as_ptr(),
+            )
+        };
+        if st != BaStatus::Ok {
+            return Err(last_error_string());
+        }
+        Ok(())
+    }
+
+    pub fn render_still(
+        &self,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        frame: u32,
+        out_png: &Path,
+    ) -> std::result::Result<(), String> {
+        let film = BaFilm {
+            width,
+            height,
+            samples,
+            columns: 0,
+            shutter: 0.0,
+        };
+        let c_dev = CString::new(device).map_err(|_| "NUL in device".to_owned())?;
+        let c_png = CString::new(out_png.to_string_lossy().as_bytes())
+            .map_err(|_| "NUL in output path".to_owned())?;
+        let frames = [frame];
+        // SAFETY: pointers and 1-element frame array are valid for this synchronous call.
+        let st = unsafe {
+            ba_scene_render(
+                self.handle,
+                &film,
+                c_dev.as_ptr(),
+                frames.as_ptr(),
+                1,
+                c_png.as_ptr(),
+            )
+        };
+        if st != BaStatus::Ok {
+            return Err(last_error_string());
+        }
+        Ok(())
+    }
+}
+
+fn mesh_geometry_digest(g: &ba_blend::writer::Geometry, smooth: bool) -> [u8; 32] {
+    let mut payload = Vec::with_capacity(
+        g.positions.len() * 12
+            + g.corner_verts.len() * 4
+            + g.face_offsets.len() * 4
+            + g.uvs.len() * 8
+            + g.material_indices.len() * 4
+            + 32,
+    );
+    payload.push(u8::from(smooth));
+    for n in [
+        g.positions.len(),
+        g.corner_verts.len(),
+        g.face_offsets.len(),
+        g.uvs.len(),
+        g.material_indices.len(),
+    ] {
+        payload.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    for p in &g.positions {
+        for c in p {
+            payload.extend_from_slice(&c.to_bits().to_le_bytes());
+        }
+    }
+    for &v in &g.corner_verts {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    for &o in &g.face_offsets {
+        payload.extend_from_slice(&o.to_le_bytes());
+    }
+    for uv in &g.uvs {
+        for c in uv {
+            payload.extend_from_slice(&c.to_bits().to_le_bytes());
+        }
+    }
+    for &m in &g.material_indices {
+        payload.extend_from_slice(&m.to_le_bytes());
+    }
+    ba_scene_graph::wire::slab_hash(13, 1, 1, payload.len() as u64, &payload)
+}
+
+fn truncate_id_name(engine: &NativeEngine, name: &str, fallback: &str) -> String {
+    let dna = engine.document().dna();
+    let limit = dna
+        .find("ID")
+        .and_then(|id| dna.field(id, "name"))
+        .map_or(63, |field| field.size.saturating_sub(3));
+    let mut out: String = name.chars().filter(|c| *c != '\0').collect();
+    while out.len() > limit {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str(fallback);
+    }
+    out
+}
+
+fn sync_material_nodes(
+    engine: &mut NativeEngine,
+    mat_h: Handle,
+    shader: &Shader,
+    mat_graph: Option<&ba_scene_graph::MaterialGraph>,
+) -> DomResult<()> {
+    engine.enable_nodes(mat_h)?;
+    let Some(tree) = engine.node_tree(mat_h)? else {
+        return Ok(());
+    };
+    let Some(bsdf) = engine.nodes(tree)?.into_iter().find(|&n| {
+        engine
+            .value(n)
+            .is_ok_and(|v| v.string("idname") == "ShaderNodeBsdfPrincipled")
+    }) else {
+        return Ok(());
+    };
+
+    let mut base_color = shader.base_color;
+    let mut metallic = shader.metallic;
+    let mut roughness = shader.roughness;
+    let mut transmission = shader.transmission;
+    let mut emission_color = shader.emission_color;
+    let mut emission_strength = shader.emission_strength;
+    let mut ior = 1.5f32;
+    let mut coat = 0.0f32;
+
+    if let Some(g) = mat_graph
+        && let Some(node) = g.nodes.get(&1)
+        && node.ty == "principled_bsdf"
+    {
+        use ba_scene_graph::shader::Value as Sv;
+        if let Some(Sv::F3([r, gr, b])) = node.params.get("base_color") {
+            base_color = [*r, *gr, *b, 1.0];
+        }
+        if let Some(Sv::F32(v)) = node.params.get("metallic") {
+            metallic = *v;
+        }
+        if let Some(Sv::F32(v)) = node.params.get("roughness") {
+            roughness = *v;
+        }
+        if let Some(Sv::F32(v)) = node.params.get("transmission") {
+            transmission = *v;
+        }
+        if let Some(Sv::F3(rgb)) = node.params.get("emission_color") {
+            emission_color = *rgb;
+        }
+        if let Some(Sv::F32(v)) = node.params.get("emission_strength") {
+            emission_strength = *v;
+        }
+        if let Some(Sv::F32(v)) = node.params.get("ior") {
+            ior = *v;
+        }
+        if let Some(Sv::F32(v)) = node.params.get("coat") {
+            coat = *v;
+        }
+    }
+
+    if let Ok(sock) = engine.find_socket(bsdf, "Base Color") {
+        let _ = engine.set_socket_color(sock, base_color.map(|c| c.clamp(0., 1.)));
+    }
+    for (label, val) in [
+        ("Metallic", metallic.clamp(0., 1.)),
+        ("Roughness", roughness.clamp(0., 1.)),
+        ("IOR", ior.max(1.0)),
+        ("Transmission Weight", transmission.clamp(0., 1.)),
+        ("Coat Weight", coat.clamp(0., 1.)),
+        ("Emission Strength", emission_strength.max(0.)),
+    ] {
+        if let Ok(sock) = engine.find_socket(bsdf, label) {
+            let _ = engine.set_socket_float(sock, val);
+        }
+    }
+    if let Ok(sock) = engine.find_socket(bsdf, "Emission Color") {
+        let _ = engine.set_socket_color(
+            sock,
+            [
+                emission_color[0].max(0.),
+                emission_color[1].max(0.),
+                emission_color[2].max(0.),
+                1.0,
+            ],
+        );
+    }
+    Ok(())
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_api_vtable_covers_all_105_symbols_and_protects_live_scene() {
+        let api = unsafe { &*ba_host_api() };
+        assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
+        assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
+        // 8-byte header (abi_version + struct_size) + 105 function pointers.
+        assert_eq!(
+            size_of::<BaHostApi>(),
+            8 + 105 * size_of::<usize>(),
+            "BaHostApi field count drifted from baku.h"
+        );
+
+        let live = LiveScene::new().unwrap();
+        let h = live.handle();
+        // Borrowed host scene cannot be freed by user plugin code.
+        assert_eq!(unsafe { (api.scene_free)(h) }, BaStatus::InvalidHandle);
+
+        let mut box_id = 0u32;
+        assert_eq!(
+            unsafe { (api.scene_primitive)(h, c"Pedestal".as_ptr(), 0, 2.0, 2.0, 1.0, 0, &mut box_id) },
+            BaStatus::Ok
+        );
+        let cp = live.checkpoint().unwrap();
+
+        // Mutate and add another mesh + light, then rollback atomically.
+        let mut extra_id = 0u32;
+        assert_eq!(
+            unsafe { (api.scene_primitive)(h, c"Rogue".as_ptr(), 0, 1.0, 1.0, 1.0, 0, &mut extra_id) },
+            BaStatus::Ok
+        );
+        live.restore(cp).unwrap();
+
+        let mut lookup = 0u32;
+        assert_eq!(
+            unsafe { (api.scene_find_mesh)(h, c"Pedestal".as_ptr(), &mut lookup) },
+            BaStatus::Ok
+        );
+        assert_eq!(lookup, box_id);
+        assert_ne!(
+            unsafe { (api.scene_find_mesh)(h, c"Rogue".as_ptr(), &mut lookup) },
+            BaStatus::Ok
+        );
+    }
+
+    #[test]
+    fn live_scene_syncs_in_memory_with_native_engine() {
+        let mut eng = NativeEngine::new().unwrap();
+        let live = LiveScene::new().unwrap();
+        let h = live.handle();
+        unsafe {
+            let mut m_id = 0u32;
+            let pbr = BaPbr {
+                base_color: [0.8, 0.2, 0.1],
+                metallic: 0.9,
+                roughness: 0.25,
+                ior: 1.5,
+                specular: 0.5,
+                ..Default::default()
+            };
+            assert_eq!(ba_scene_pbr(h, c"Copper".as_ptr(), &pbr, &mut m_id), BaStatus::Ok);
+            let mut b_id = 0u32;
+            assert_eq!(
+                ba_scene_primitive(h, c"Anvil".as_ptr(), 0, 1.2, 0.6, 0.8, 0, &mut b_id),
+                BaStatus::Ok
+            );
+            assert_eq!(ba_scene_assign(h, b_id, m_id), BaStatus::Ok);
+            let lamp = BaLight {
+                kind: 4,
+                eye: [1.5, -2.0, 2.5],
+                target: [0.0, 0.0, 0.4],
+                rgb: [1.0, 0.95, 0.9],
+                energy: 140.0,
+                size: 1.2,
+                kelvin: 0.0,
+                angle: 1.0,
+                blend: 0.25,
+            };
+            assert_eq!(ba_scene_light(h, &lamp), BaStatus::Ok);
+        }
+
+        live.sync_to_engine(&mut eng).unwrap();
+        assert!(eng.find(Kind::Object, "Anvil").is_ok());
+        assert!(eng.find(Kind::Material, "Copper").is_ok());
+        assert!(eng.find(Kind::Object, "BaLight.0").is_ok());
+
+        // Round-trip back into a fresh LiveScene from NativeEngine in memory.
+        let live2 = LiveScene::new().unwrap();
+        live2.sync_from_engine(&eng).unwrap();
+        let mut found = 0u32;
+        assert_eq!(
+            unsafe { ba_scene_find_mesh(live2.handle(), c"Anvil".as_ptr(), &mut found) },
+            BaStatus::Ok
+        );
+        let mut mat_found = 0u32;
+        assert_eq!(
+            unsafe { ba_scene_find_material(live2.handle(), c"Copper".as_ptr(), &mut mat_found) },
+            BaStatus::Ok
+        );
+        let mut lcount = 0u32;
+        assert_eq!(
+            unsafe { ba_scene_light_count(live2.handle(), &mut lcount) },
+            BaStatus::Ok
+        );
+        assert_eq!(lcount, 1);
+    }
+}

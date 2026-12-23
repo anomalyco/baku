@@ -7,6 +7,7 @@
 //!   * job passthrough aliases
 //!   * mcp stdio handoff
 
+mod blood_compile;
 mod changelog;
 mod client;
 mod diff_cmd;

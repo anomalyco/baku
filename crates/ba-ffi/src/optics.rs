@@ -267,13 +267,7 @@ mod tests {
 
     #[test]
     fn native_layers_separate_closed_volume_open_receiver_and_weighted_rain() {
-        let mut d = Document {
-            scene: Scene::default(),
-            film: Default::default(),
-            textures: Default::default(),
-            source: None,
-            edited: false,
-        };
+        let mut d = Document::default();
         let look = liquid_material_preset(LiquidPreset::ArterialBlood);
         let jet = Layers::resolve(&mut d, u32::MAX, &look, None).unwrap();
         assert_ne!(jet.body, jet.spray);

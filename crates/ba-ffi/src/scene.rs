@@ -46,7 +46,7 @@ const EPSILON: f32 = 1e-6;
 
 // The writer does not encode image nodes. Retain their bytes and links
 // across pose changes so a render never reopens a mutable external file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Textures {
     pub images: Vec<super::texture::Image>,
     pub attributes: HashMap<usize, Vec<Vec<u8>>>,
@@ -80,14 +80,16 @@ impl Textures {
     }
 }
 
-struct TextureLink {
-    material: usize,
-    inlet: &'static str,
-    hash: ba_scene_graph::H,
-    space: &'static str,
-    uv: Option<usize>,
+#[derive(Clone)]
+pub(crate) struct TextureLink {
+    pub(crate) material: usize,
+    pub(crate) inlet: &'static str,
+    pub(crate) hash: ba_scene_graph::H,
+    pub(crate) space: &'static str,
+    pub(crate) uv: Option<usize>,
 }
 
+#[derive(Clone)]
 struct UvNode {
     material: usize,
     uv_map: String,
@@ -95,6 +97,7 @@ struct UvNode {
     binding: UvBinding,
 }
 
+#[derive(Clone)]
 enum UvBinding {
     TextureCoordinate,
     Attribute,
@@ -295,7 +298,7 @@ pub fn import_with_textures(
 
 // For node worlds, the viewport swatch is not the rendered background.
 // The writer has a constant unit-strength background: fold strength into RGB.
-fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
+pub(super) fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[f32; 3]> {
     let Some(tree) = blend.get(world.old).and_then(|w| w.follow("nodetree")) else {
         return Ok(world.color);
     };
@@ -1346,6 +1349,7 @@ fn string_hash(scene: &mut ba_scene_graph::Scene, text: &str, what: &str) -> Res
 /// The descriptor is the canonical BSG1 v1 table and the arena packs the
 /// snapshot's slabs in descriptor order with 64-byte alignment and zero
 /// padding, including a full 64-byte allocation for empty slabs.
+#[cfg(test)]
 pub(crate) fn export_frame(
     scene: &Scene,
     textures: &Textures,
@@ -1354,6 +1358,18 @@ pub(crate) fn export_frame(
     samples: u32,
     configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    let snapshot = export_snapshot(scene, textures, width, height, samples, configure)?;
+    encode_snapshot(&snapshot)
+}
+
+pub(crate) fn export_snapshot(
+    scene: &Scene,
+    textures: &Textures,
+    width: u32,
+    height: u32,
+    samples: u32,
+    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
+) -> Result<Snapshot> {
     let mut graph = build_graph(scene, width, height, samples)?;
     graph.assets.clone_from(&textures.assets);
     for bytes in textures.arrays.values() {
@@ -1501,8 +1517,7 @@ pub(crate) fn export_frame(
             inlet: link.inlet,
         });
     }
-    let snapshot = graph.build().context("invalid BSG1 scene")?;
-    encode_snapshot(&snapshot)
+    graph.build().context("invalid BSG1 scene")
 }
 
 fn build_graph(
@@ -1669,7 +1684,7 @@ fn build_graph(
     Ok(graph)
 }
 
-fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     let descriptor = snapshot.descriptor();
     let mut arena = Vec::new();
     for slab in snapshot.slabs() {

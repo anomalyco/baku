@@ -222,7 +222,7 @@ pub unsafe extern "C" fn ba_shader_set_image(
 ) -> BaStatus {
     film::edit(scene, |d| {
         let ty = node(graph(d, mat)?, id)?.ty;
-        let bytes = fs::read(unsafe { text(path)? }).map_err(io)?;
+        let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
         let (key, data) = match ty {
             "ies_light" => ("ies", [b"BAIES001".as_slice(), &bytes].concat()),
             "image_texture" | "environment_texture" => ("filename", bytes),

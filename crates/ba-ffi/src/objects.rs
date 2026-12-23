@@ -4,12 +4,14 @@ use ba_scene_graph::{Attribute, MaterialGraph, shader::Value};
 use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub(super) struct Strands {
     pub rest: Vec<[f32; 3]>,
     pub offsets: Vec<u32>,
     pub radii: Vec<f32>,
     pub frames: Vec<Vec<[f32; 3]>>,
 }
+#[derive(Clone)]
 pub(super) struct Morph {
     name: String,
     delta: Vec<[f32; 3]>,
@@ -17,7 +19,7 @@ pub(super) struct Morph {
     keys: BTreeMap<u32, f32>,
 }
 type AttributeData = (bool, Vec<[f32; 4]>);
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Objects {
     pub shapes: HashMap<u32, Vec<Morph>>,
     pub attrs: BTreeMap<(u32, String), AttributeData>,
@@ -544,7 +546,7 @@ pub unsafe extern "C" fn ba_scene_decal(
 ) -> BaStatus {
     film::edit(scene, |d| {
         let out = pointer(out)?;
-        let (path, c) = unsafe { (text(path)?, pointer(cfg.cast_mut())?.read()) };
+        let (path, c) = unsafe { (path_text(path)?, pointer(cfg.cast_mut())?.read()) };
         let bytes = fs::read(path).map_err(io)?;
         let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()

@@ -1951,7 +1951,7 @@ impl LiveRenderer {
         Self::start_with_viewport(store, config, Viewport::default())
     }
 
-    pub(crate) fn start_idle(store: &SceneStore, config: LiveConfig) -> Result<Self> {
+    pub fn start_idle(store: &SceneStore, config: LiveConfig) -> Result<Self> {
         Self::start_inner(store, config, Viewport::default(), true)
     }
 

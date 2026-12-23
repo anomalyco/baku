@@ -42,6 +42,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 anyhow.workspace = true
 sha2.workspace = true
+blake3 = "1"
 tempfile.workspace = true
 ed25519-dalek = { version = "3", features = ["pem"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }

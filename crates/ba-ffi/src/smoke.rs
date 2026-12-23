@@ -117,7 +117,7 @@ pub unsafe extern "C" fn ba_scene_smoke(
         })
         .map_err(engine)?;
         unsafe { out.write(d.film.smoke.len() as u32) };
-        d.film.smoke.push(Smoke { sim, cfg: c });
+        d.film.smoke.push(Arc::new(Mutex::new(Smoke { sim, cfg: c })));
         Ok(())
     })
 }
@@ -136,9 +136,10 @@ pub unsafe extern "C" fn ba_scene_vdb(
             let smoke = d
                 .film
                 .smoke
-                .get_mut(id as usize)
+                .get(id as usize)
                 .ok_or_else(|| invalid("smoke index"))?;
-            fs::write(unsafe { text(path)? }, smoke.sample(frame).map_err(engine)?).map_err(io)
+            let mut guard = smoke.lock().map_err(|_| engine("smoke lock poisoned"))?;
+            fs::write(unsafe { path_text(path)? }, guard.sample(frame).map_err(engine)?).map_err(io)
         })
     })
 }

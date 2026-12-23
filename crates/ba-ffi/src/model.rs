@@ -253,7 +253,7 @@ pub extern "C" fn ba_scene_lint(scene: u64) -> BaStatus {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_blank(path: *const c_char, out: *mut u32) -> BaStatus {
     boundary(|| {
-        let path = unsafe { text(path)? };
+        let path = unsafe { path_text(path)? };
         let stats = ba_imaging::compute_image_stats(std::path::Path::new(&path)).map_err(engine)?;
         unsafe { pointer(out)?.write(u32::from(stats.is_blank)) };
         Ok(())
