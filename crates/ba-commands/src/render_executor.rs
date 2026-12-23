@@ -25,6 +25,8 @@ pub enum Scene {
         revision: u64,
         digest: u64,
         routing: Vec<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_path: Option<PathBuf>,
     },
 }
 
@@ -310,6 +312,8 @@ fn dispatch_timed(
             phases.stage = Some(since(started));
             let routing = routing(ctx.engine);
             let revision = ctx.engine.snapshot().revision();
+            let doc_path_str = ctx.engine.file_path();
+            let document_path = (!doc_path_str.is_empty()).then(|| PathBuf::from(doc_path_str));
             loop {
                 if retry_index > 0 {
                     executor.reserve(ctx.config)?;
@@ -320,6 +324,7 @@ fn dispatch_timed(
                         revision,
                         digest,
                         routing: routing.clone(),
+                        document_path: document_path.clone(),
                     },
                     active_tile_cap,
                 ));

@@ -486,6 +486,7 @@ fn render(
             revision: 1,
             digest: 0,
             routing: vec![],
+            document_path: None,
         },
         scratch: std::env::temp_dir(),
         config: BaConfig {
@@ -768,6 +769,7 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                         revision: 1,
                         digest: 0,
                         routing: vec![],
+                        document_path: None,
                     },
                     scratch: root.clone(),
                     config: BaConfig {

@@ -1700,10 +1700,22 @@ impl NativeEngine {
         Ok(count)
     }
     pub fn file_open_copy(&mut self, path: impl AsRef<Path>) -> Result<i32> {
+        self.file_open_copy_with_home(path, None)
+    }
+    pub fn file_open_copy_with_home(
+        &mut self,
+        path: impl AsRef<Path>,
+        document_path: Option<&Path>,
+    ) -> Result<i32> {
         let raw = std::fs::read(path)?;
         let bytes = strip_fluid_trailer(&raw);
-        // A session without a path takes the one the copy recorded.
-        let mut home = self.doc.path.clone();
+        // Prefer the authoring session's live document path (for resolving //
+        // relative caches/textures when a .blend was moved between directories
+        // or machines), falling back to self.doc.path or GLOB.filename.
+        let mut home = document_path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.doc.path.clone());
         if home.as_os_str().is_empty() {
             let copy = Blend::from_reader(bytes, usize::MAX)?;
             if let Some(global) = copy.ids("GLOB").next() {

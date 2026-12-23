@@ -744,6 +744,7 @@ impl Replica {
                 revision,
                 digest,
                 routing: expected,
+                document_path,
             } => {
                 self.revision = None;
                 let path = dir.join(".render.blend");
@@ -755,7 +756,9 @@ impl Replica {
                         json!(format!("{got:016x}")),
                     ));
                 }
-                self.engine.file_open_copy(&path).map_err(failure)?;
+                self.engine
+                    .file_open_copy_with_home(&path, document_path.as_deref())
+                    .map_err(failure)?;
                 verify_routing(&expected, &routing(&self.engine))?;
                 crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
@@ -1341,6 +1344,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
                 revision: 1,
                 digest: 0,
                 routing: vec![],
+                document_path: None,
             },
             scratch: "scratch".into(),
             config: BaConfig {

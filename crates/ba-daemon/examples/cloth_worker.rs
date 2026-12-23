@@ -96,6 +96,7 @@ return true;
                 revision: 1,
                 routing: ba_commands::render_executor::routing(engine),
                 digest,
+                document_path: None,
             },
             scratch: scratch.path().to_owned(),
             metal_tile_cap: None,
