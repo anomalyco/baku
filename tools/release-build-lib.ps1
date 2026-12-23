@@ -27,7 +27,7 @@ $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
-$bindings = 'baku.blood', '', 'package.blood', 'smoke.blood'
+$bindings = 'baku.blood', 'package.blood', 'smoke.blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
 # As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
