@@ -176,6 +176,9 @@ impl HandlerRegistry {
         if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
             return Some(crate::native_core_ops::spatial::visual_diff::handle);
         }
+        if cmd == "script.run_blood" {
+            return Some(crate::handlers::blood::handle);
+        }
         self.handlers.get(cmd).copied()
     }
 
@@ -204,6 +207,15 @@ impl HandlerRegistry {
     ) -> Result<Admitted, CommandError> {
         if matches!(cmd, "spatial.visual_diff" | "diff.visual") {
             let clean = crate::native_core_ops::spatial::visual_diff::validate(params)?;
+            let (_, params) = handlers::jobs::extract_job_options(&clean);
+            return Ok(Admitted {
+                cmd: cmd.to_string(),
+                params,
+                queued_at: None,
+            });
+        }
+        if cmd == "script.run_blood" {
+            let clean = crate::handlers::blood::validate(params)?;
             let (_, params) = handlers::jobs::extract_job_options(&clean);
             return Ok(Admitted {
                 cmd: cmd.to_string(),
@@ -273,6 +285,23 @@ impl HandlerRegistry {
                 registered_commands: &self.names,
             };
             let val = crate::native_core_ops::spatial::visual_diff::handle(&mut ctx, &clean_params)?;
+            ctx.state.command_count += 1;
+            return Ok(val);
+        }
+        if cmd == "script.run_blood" {
+            let clean_params = admitted.params.clone();
+            let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
+            let mut ctx = CommandContext {
+                engine,
+                state,
+                config,
+                registry: specs,
+                registered_commands: &self.names,
+            };
+            let val = handlers::gpu::run_command(gpu, || {
+                crate::handlers::blood::handle(&mut ctx, &clean_params)
+            })?;
+            let _ = take_dirty_override();
             ctx.state.command_count += 1;
             return Ok(val);
         }

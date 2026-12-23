@@ -883,6 +883,14 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
 /// "ba script FILE|-": script.run with the program read from FILE or stdin; other flags
 /// pass through (--params, --timeout_ms, ...). Without a positional it is plain script.run.
 fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
+    let is_blood = rest.iter().any(|t| t == "--blood")
+        || rest
+            .iter()
+            .find(|t| *t == "-" || !t.starts_with('-'))
+            .is_some_and(|s| s.ends_with(".blood"));
+    if is_blood {
+        return Ok(Invocation::RunScript(rest));
+    }
     let mut args = Vec::with_capacity(rest.len() + 1);
     let mut source = None;
     let mut tokens = rest.into_iter().peekable();

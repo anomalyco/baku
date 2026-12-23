@@ -267,3 +267,33 @@ pub fn Scene.save_blend(s: Scene, path: str, frame: u32) needs { Baku } fails { 
     s.frame(frame)?
     provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
 }
+
+pub fn Scene.find_material(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.find_material(s.handle, cstr(name)?, mut id))? }
+    Mat { scene: s, id }
+}
+pub fn Mat.update(m: Mat, spec: Pbr) -> Mat needs { Baku } fails { BaError } {
+    let specs: [Pbr; 1] = [spec.clone()]
+    expect_ok(Baku.set_pbr(m.scene.handle, m.id, specs))?
+    m
+}
+pub fn Scene.clear_lights(s: Scene) needs { Baku } fails { BaError } {
+    expect_ok(Baku.clear_lights(s.handle))?
+}
+pub fn Scene.set_light(s: Scene, index: u32, l: Light) needs { Baku } fails { BaError } {
+    let lamps: [Light; 1] = [l]
+    expect_ok(Baku.set_light(s.handle, index, lamps))?
+}
+pub fn Scene.light_count(s: Scene) -> u32 needs { Baku } fails { BaError } {
+    let count = 0u32
+    expect_ok(Baku.light_count(s.handle, mut count))?
+    count
+}
+pub fn Obj.hide(o: Obj) needs { Baku } fails { BaError } {
+    expect_ok(Baku.remove_mesh(o.scene.handle, o.id))?
+}
+pub fn Scene.remove_mesh(s: Scene, o: Obj) needs { Baku } fails { BaError } {
+    same(s, o.scene)?
+    expect_ok(Baku.remove_mesh(s.handle, o.id))?
+}

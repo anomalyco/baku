@@ -115,6 +115,12 @@ impl CommandHost for SessionCommands<'_> {
     }
 
     fn admit(&self, cmd: &str, params: &Value) -> Result<(), CommandError> {
+        if cmd == "script.run_blood" {
+            return Err(CommandError::new(
+                ErrorCode::UnknownCommand,
+                "Unknown command 'script.run_blood'",
+            ));
+        }
         let mut params = params.clone();
         canonicalize(cmd, &mut params)?;
         HandlerRegistry::shared()
@@ -128,6 +134,12 @@ impl CommandHost for SessionCommands<'_> {
         cmd: &str,
         mut params: Value,
     ) -> Result<Value, CommandError> {
+        if cmd == "script.run_blood" {
+            return Err(CommandError::new(
+                ErrorCode::UnknownCommand,
+                "Unknown command 'script.run_blood'",
+            ));
+        }
         let warnings = canonicalize(cmd, &mut params)?;
         // What the program wrote through D, C and bulk since the last command is the
         // session's to save, whatever this command leaves the flag at.

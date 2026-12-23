@@ -16,12 +16,12 @@ struct Player {
     targets: Vec<usize>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Asset {
     first: usize,
     names: Vec<String>,
     placement: Transform,
-    rigs: Vec<Player>,
+    rigs: Arc<Mutex<Vec<Player>>>,
     glb: Option<glb::Skeleton>,
     pose: HashMap<String, Quat>,
     clip: Option<(u32, BmotClip)>,
@@ -31,10 +31,13 @@ impl Asset {
     pub fn contains(&self, id: u32) -> bool {
         (self.first..self.first + self.names.len()).contains(&(id as usize))
     }
+    fn has_rigs(&self) -> bool {
+        self.rigs.lock().is_ok_and(|r| !r.is_empty())
+    }
     fn joint(&self, name: &str) -> bool {
         self.rigs
-            .iter()
-            .any(|p| p.rig.rig().pose().names().contains_key(name))
+            .lock()
+            .is_ok_and(|rigs| rigs.iter().any(|p| p.rig.rig().pose().names().contains_key(name)))
             || self.glb.as_ref().is_some_and(|g| g.joint(name))
     }
     pub fn sample(&mut self, scene: &mut Scene, frame: u32) -> anyhow::Result<()> {
@@ -60,7 +63,11 @@ impl Asset {
                 Mat4::from_translation(Vec3::from(clip.root_pos[f]) - Vec3::from(clip.root_pos[0]));
         }
         rotations.extend(self.pose.iter().map(|(k, &q)| (k.as_str(), q)));
-        for p in &mut self.rigs {
+        let mut rigs = self
+            .rigs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("rig table poisoned"))?;
+        for p in rigs.iter_mut() {
             let rig = p.rig.rig();
             let local: Vec<_> = rotations
                 .iter()
@@ -165,11 +172,15 @@ impl Import {
             let rig =
                 Rig::read(&file, &o.name, &names).with_context(|| format!("binding {}", o.name))?;
             let engine = Engine::auto();
-            out.asset.rigs.push(Player {
-                rig: AnimatedRig::prepare(&engine, rig)?,
-                engine,
-                targets,
-            });
+            out.asset
+                .rigs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("rig table poisoned"))?
+                .push(Player {
+                    rig: AnimatedRig::prepare(&engine, rig)?,
+                    engine,
+                    targets,
+                });
         }
         ensure!(skins.is_empty(), "unresolved armature");
         Ok(out)
@@ -179,7 +190,7 @@ impl Import {
         ensure!(!self.objects.is_empty(), "no visible mesh");
         ensure!(
             !require_rig
-                || !self.asset.rigs.is_empty()
+                || self.asset.has_rigs()
                 || self.asset.glb.as_ref().is_some_and(|g| g.rigged()),
             "no bound skin"
         );
@@ -257,7 +268,7 @@ pub unsafe extern "C" fn ba_scene_import(
 ) -> BaStatus {
     film::edit(scene, |d| {
         let out = pointer(out)?;
-        let path = fs::canonicalize(unsafe { text(path)? }).map_err(io)?;
+        let path = fs::canonicalize(unsafe { path_text(path)? }).map_err(io)?;
         let data = match kind {
             0 | 2 => Import::blend(&path),
             1 | 3 => Import::glb(&path),
@@ -347,7 +358,7 @@ pub unsafe extern "C" fn ba_scene_motion(
 ) -> BaStatus {
     film::edit(scene, |d| {
         let a = asset(d, id)?;
-        let clip = BmotClip::read_from_file(unsafe { text(path)? }).map_err(engine)?;
+        let clip = BmotClip::read_from_file(unsafe { path_text(path)? }).map_err(engine)?;
         if clip.frame_count() == 0 || !clip.joint_names.iter().all(|s| a.joint(s)) {
             return Err(invalid("motion must target this rig's joint names"));
         }
