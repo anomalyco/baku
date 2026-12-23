@@ -371,22 +371,23 @@ pub const CYCLES_WORKER_EXE: &str = if cfg!(windows) {
     "ba-cycles-worker"
 };
 
+/// Resolved standalone Cycles worker executable and OCIO color-management runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CyclesRuntime {
+    /// Canonical path to the Cycles worker executable (may have a custom filename
+    /// when configured via `BA_CORE_CYCLES_WORKER` / `BA_CYCLES_WORKER` / `BA_CCL_WORKER`).
+    pub worker: PathBuf,
+    /// Canonical path to `config.ocio`.
+    pub ocio_config: PathBuf,
+    /// Runtime directory holding `colormanagement/config.ocio` (or the parent directory
+    /// of a standalone `OCIO` file).
+    pub runtime_dir: PathBuf,
+}
+
 fn is_cycles_runtime_dir(dir: &Path) -> bool {
     let worker = dir.join(CYCLES_WORKER_EXE);
     let ocio = dir.join("colormanagement").join("config.ocio");
-    if !ocio.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&worker)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        worker.is_file()
-    }
+    ocio.is_file() && ba_core::cycles_live::is_executable_file(&worker)
 }
 
 const CYCLES_WORKER_ENV_VARS: [&str; 3] =
@@ -404,88 +405,202 @@ fn bundled_cycles_dirs(exe: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn validate_worker_path(worker: &Path) -> Option<PathBuf> {
-    let resolved = std::fs::canonicalize(worker).ok()?;
-    let meta = std::fs::metadata(&resolved).ok()?;
-    if !meta.is_file() {
+fn ocio_config_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let ocio = dir.join("colormanagement").join("config.ocio");
+    if !ocio.is_file() {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return None;
-        }
-    }
-    let parent = resolved.parent()?;
-    is_cycles_runtime_dir(parent).then(|| parent.to_path_buf())
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let ocio_canon = std::fs::canonicalize(&ocio).unwrap_or(ocio);
+    Some((dir_canon, ocio_canon))
+}
+
+fn validate_worker_path(worker: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(worker).ok()?;
+    ba_core::cycles_live::is_executable_file(&resolved).then_some(resolved)
+}
+
+fn find_worker_on_path(path_var: Option<std::ffi::OsString>, name: &Path) -> Option<PathBuf> {
+    std::env::split_paths(&path_var?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| ba_core::cycles_live::is_executable_file(candidate))
 }
 
 fn home_cycles_dir(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let home = var("HOME").or_else(|| var("USERPROFILE"))?;
-    Some(
+    (!home.is_empty()).then(|| {
         PathBuf::from(home)
             .join(".local")
             .join("share")
             .join("baku")
             .join("current")
             .join("lib")
-            .join("cycles"),
-    )
+            .join("cycles")
+    })
 }
 
-fn cycles_runtime_dir_with(
+fn resolve_ocio_fallback(
+    bundled: &[PathBuf],
+    var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    discover: impl FnOnce() -> Result<PathBuf, String>,
+) -> Option<(PathBuf, PathBuf)> {
+    if let Some(value) = var("OCIO").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(value);
+        if let Ok(ocio_canon) = std::fs::canonicalize(&path)
+            && ocio_canon.is_file()
+        {
+            let runtime_dir = ocio_canon
+                .parent()
+                .and_then(|parent| {
+                    (parent.file_name() == Some(std::ffi::OsStr::new("colormanagement")))
+                        .then(|| parent.parent())
+                        .flatten()
+                })
+                .or_else(|| ocio_canon.parent())
+                .map(Path::to_path_buf)?;
+            return Some((runtime_dir, ocio_canon));
+        }
+    }
+    for dir in bundled {
+        if let Some(found) = ocio_config_in_dir(dir) {
+            return Some(found);
+        }
+    }
+    if let Ok(installed_worker) = discover()
+        && let Ok(resolved) = std::fs::canonicalize(&installed_worker)
+        && let Some(parent) = resolved.parent()
+        && let Some(found) = ocio_config_in_dir(parent)
+    {
+        return Some(found);
+    }
+    if let Some(home_dir) = home_cycles_dir(var)
+        && let Some(found) = ocio_config_in_dir(&home_dir)
+    {
+        return Some(found);
+    }
+    None
+}
+
+fn cycles_runtime_with(
+    bundled: &[PathBuf],
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
     discover: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<PathBuf, String> {
+) -> Result<CyclesRuntime, String> {
     for key in CYCLES_WORKER_ENV_VARS {
         if let Some(value) = var(key)
             && !value.is_empty()
         {
-            let path = PathBuf::from(value);
-            return validate_worker_path(&path).ok_or_else(|| {
+            let raw = PathBuf::from(value);
+            let candidate = if raw.components().count() == 1 && !raw.exists() {
+                find_worker_on_path(var("PATH"), &raw).unwrap_or_else(|| raw.clone())
+            } else {
+                raw.clone()
+            };
+            let worker = validate_worker_path(&candidate).ok_or_else(|| {
                 format!(
-                    "{key} points to '{}', which is not a valid Cycles runtime (expected executable {CYCLES_WORKER_EXE} and colormanagement/config.ocio)",
-                    path.display()
+                    "{key} points to '{}', which does not exist or is not an executable file",
+                    raw.display()
                 )
+            })?;
+            if let Some(parent) = worker.parent()
+                && let Some((runtime_dir, ocio_config)) = ocio_config_in_dir(parent)
+            {
+                return Ok(CyclesRuntime {
+                    worker,
+                    ocio_config,
+                    runtime_dir,
+                });
+            }
+            let (runtime_dir, ocio_config) =
+                resolve_ocio_fallback(bundled, &var, discover).ok_or_else(|| {
+                    format!(
+                        "{key} points to '{}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)",
+                        raw.display()
+                    )
+                })?;
+            return Ok(CyclesRuntime {
+                worker,
+                ocio_config,
+                runtime_dir,
             });
         }
     }
-    if let Ok(worker) = discover() {
-        return validate_worker_path(&worker).ok_or_else(|| {
+    if let Ok(discovered) = discover() {
+        let worker = validate_worker_path(&discovered).ok_or_else(|| {
             format!(
-                "discovered Cycles worker at '{}', but its directory is missing executable {CYCLES_WORKER_EXE} or colormanagement/config.ocio",
-                worker.display()
+                "discovered Cycles worker at '{}', which does not exist or is not an executable file",
+                discovered.display()
             )
-        });
+        })?;
+        let Some(parent) = worker.parent() else {
+            return Err(format!(
+                "discovered Cycles worker at '{}' has no parent directory",
+                discovered.display()
+            ));
+        };
+        if let Some((runtime_dir, ocio_config)) = ocio_config_in_dir(parent) {
+            return Ok(CyclesRuntime {
+                worker,
+                ocio_config,
+                runtime_dir,
+            });
+        }
+        return Err(format!(
+            "discovered Cycles worker at '{}', but its directory is missing colormanagement/config.ocio",
+            discovered.display()
+        ));
     }
     if let Some(home_dir) = home_cycles_dir(&var)
         && is_cycles_runtime_dir(&home_dir)
     {
-        return Ok(std::fs::canonicalize(&home_dir).unwrap_or(home_dir));
+        let runtime_dir = std::fs::canonicalize(&home_dir).unwrap_or(home_dir);
+        let worker = std::fs::canonicalize(runtime_dir.join(CYCLES_WORKER_EXE))
+            .unwrap_or_else(|_| runtime_dir.join(CYCLES_WORKER_EXE));
+        let ocio_config = runtime_dir.join("colormanagement").join("config.ocio");
+        return Ok(CyclesRuntime {
+            worker,
+            ocio_config,
+            runtime_dir,
+        });
     }
     Err(format!(
         "Cycles runtime directory not found (expected {CYCLES_WORKER_EXE} and colormanagement/config.ocio); set BA_CYCLES_WORKER"
     ))
 }
 
-/// Locate the `lib/cycles` directory holding `ba-cycles-worker[.exe]` and
-/// `colormanagement/config.ocio`.
+#[cfg(test)]
+fn cycles_runtime_dir_with(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    discover: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    cycles_runtime_with(&[], var, discover).map(|rt| rt.runtime_dir)
+}
+
+/// Locate the Cycles worker executable and OCIO color-management runtime.
 ///
 /// Matches `ba_core::cycles_live` environment precedence (`BA_CORE_CYCLES_WORKER`,
-/// `BA_CYCLES_WORKER`, `BA_CCL_WORKER`), fails closed when an explicit override is
-/// invalid, delegates standard discovery (bundled install dirs, `PATH`, and ancestor
-/// `lib/cycles`, `cycles`, and `build/ba-cycles-worker/package`) to
-/// `ba_core::cycles_live::discover_worker`, and falls back to
-/// `~/.local/share/baku/current/lib/cycles` only when nothing earlier matched.
-pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
+/// `BA_CYCLES_WORKER`, `BA_CCL_WORKER`), accepts any executable file path for an
+/// explicit override (failing closed if missing or non-executable), reuses `OCIO`
+/// or the installed/bundled `lib/cycles/colormanagement/config.ocio` when no OCIO
+/// config is colocated beside a custom worker binary, delegates standard discovery
+/// (bundled install dirs, `PATH`, and ancestor `lib/cycles`, `cycles`, and
+/// `build/ba-cycles-worker/package`) to `ba_core::cycles_live::discover_installed_worker`,
+/// and falls back to `~/.local/share/baku/current/lib/cycles` only when nothing earlier matched.
+pub fn cycles_runtime() -> Result<CyclesRuntime, String> {
     let bundled = std::env::current_exe()
         .map(|exe| bundled_cycles_dirs(&exe))
         .unwrap_or_default();
-    cycles_runtime_dir_with(
+    cycles_runtime_with(
+        &bundled,
         |key| std::env::var_os(key),
-        || ba_core::cycles_live::discover_worker(&bundled).map_err(|e| e.to_string()),
+        || ba_core::cycles_live::discover_installed_worker(&bundled).map_err(|e| e.to_string()),
     )
+}
+
+/// Locate the `lib/cycles` directory holding `colormanagement/config.ocio` for the
+/// active Cycles worker runtime.
+pub fn cycles_runtime_dir() -> Result<PathBuf, String> {
+    cycles_runtime().map(|rt| rt.runtime_dir)
 }
 
 /// The author and its render worker run in separate processes;
@@ -1059,6 +1174,131 @@ mod tests {
                 canon_prefix.join("bin")
             ]
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_worker_path_accepts_any_executable_and_reuses_fallback_ocio() {
+        let root = std::env::temp_dir().join(format!(
+            "ba-cycles-custom-worker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let custom_dir = root.join("custom-bin");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_worker = custom_dir.join("alt-cycles-worker");
+        std::fs::write(&custom_worker, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custom_worker, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let canon_custom = std::fs::canonicalize(&custom_worker).unwrap();
+
+        let bundled_dir = make_runtime(&root, "bundled-lib-cycles");
+        let pkg_dir = make_runtime(&root, "pkg-lib-cycles");
+        let ocio_root = root.join("explicit-ocio");
+        let ocio_file = ocio_root.join("colormanagement").join("config.ocio");
+        std::fs::create_dir_all(ocio_file.parent().unwrap()).unwrap();
+        std::fs::write(&ocio_file, b"ocio-env").unwrap();
+        let canon_ocio_root = std::fs::canonicalize(&ocio_root).unwrap();
+        let canon_ocio_file = std::fs::canonicalize(&ocio_file).unwrap();
+
+        let env = |pairs: &[(&str, PathBuf)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.as_os_str().to_os_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // 1. Custom worker without colocated OCIO reuses OCIO env var.
+        let rt = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[
+                ("BA_CYCLES_WORKER", custom_worker.clone()),
+                ("OCIO", ocio_file.clone()),
+            ]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_custom);
+        assert_eq!(rt.ocio_config, canon_ocio_file);
+        assert_eq!(rt.runtime_dir, canon_ocio_root);
+
+        // 2. Custom worker without colocated OCIO or OCIO env var reuses bundled lib/cycles OCIO.
+        let rt = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[("BA_CYCLES_WORKER", custom_worker.clone())]),
+            || Err("not found".into()),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_custom);
+        assert_eq!(
+            rt.ocio_config,
+            bundled_dir.join("colormanagement").join("config.ocio")
+        );
+        assert_eq!(rt.runtime_dir, bundled_dir);
+
+        // 3. Custom worker without colocated OCIO, OCIO env var, or bundled dir reuses discovered OCIO.
+        let rt = cycles_runtime_with(
+            &[],
+            env(&[("BA_CCL_WORKER", custom_worker.clone())]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_custom);
+        assert_eq!(
+            rt.ocio_config,
+            pkg_dir.join("colormanagement").join("config.ocio")
+        );
+        assert_eq!(rt.runtime_dir, pkg_dir);
+
+        // 4. Custom worker with no OCIO anywhere fails closed.
+        let err = cycles_runtime_with(
+            &[],
+            env(&[("BA_CYCLES_WORKER", custom_worker.clone())]),
+            || Err("not found".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("BA_CYCLES_WORKER"), "{err}");
+        assert!(err.contains("config.ocio"), "{err}");
+
+        // 5. Non-executable custom worker fails closed even when OCIO and bundled runtime exist.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = custom_dir.join("non-exec-worker");
+            std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = cycles_runtime_with(
+                std::slice::from_ref(&bundled_dir),
+                env(&[
+                    ("BA_CYCLES_WORKER", non_exec),
+                    ("OCIO", ocio_file.clone()),
+                ]),
+                || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+            )
+            .unwrap_err();
+            assert!(err.contains("BA_CYCLES_WORKER"), "{err}");
+        }
+
+        // 6. Custom worker with colocated colormanagement/config.ocio uses its own dir directly.
+        let colocated_ocio = custom_dir.join("colormanagement").join("config.ocio");
+        std::fs::create_dir_all(colocated_ocio.parent().unwrap()).unwrap();
+        std::fs::write(&colocated_ocio, b"ocio-colocated").unwrap();
+        assert_eq!(validate_worker_path(&custom_worker), Some(canon_custom.clone()));
+        let rt = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[("BA_CORE_CYCLES_WORKER", custom_worker.clone())]),
+            || Ok(pkg_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_custom);
+        assert_eq!(rt.ocio_config, std::fs::canonicalize(&colocated_ocio).unwrap());
+        assert_eq!(rt.runtime_dir, std::fs::canonicalize(&custom_dir).unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
     }

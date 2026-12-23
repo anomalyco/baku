@@ -1129,8 +1129,8 @@ pub fn serve() -> Result<(), String> {
         if watcher.lost() {
             return Err(failure("author exited during admission"));
         }
-        let runtime = crate::cycles_runtime_dir().map_err(gpu_unavailable)?;
-        let worker = runtime.join(crate::CYCLES_WORKER_EXE);
+        let runtime = crate::cycles_runtime().map_err(gpu_unavailable)?;
+        let worker = runtime.worker;
         let probe = probe_worker_for_device(&worker, &cfg.cycles_device)?;
         let mut engine = NativeEngine::init_default(true).map_err(failure)?;
         let active_device = if cfg.cycles_device.trim().eq_ignore_ascii_case("CPU") {

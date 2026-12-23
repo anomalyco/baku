@@ -115,10 +115,25 @@ pub fn executable_name() -> &'static str {
 
 const WORKER_VARIABLES: [&str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"];
 
+/// Return `true` if `path` resolves to an existing regular file with execute
+/// permission (any execute bit on Unix; regular file on non-Unix).
+pub fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn find_in_path(path: Option<OsString>, name: &Path) -> Option<PathBuf> {
     std::env::split_paths(&path?)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
 }
 
 fn discovery_candidates() -> Vec<PathBuf> {
@@ -157,6 +172,32 @@ fn discovery_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+fn discover_installed(
+    bundled: &[PathBuf],
+    var: &impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let name = executable_name();
+    // The worker a caller ships matches it; one on PATH may be older.
+    if let Some(found) = bundled
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+    {
+        return Ok(found);
+    }
+    if let Some(found) = find_in_path(var("PATH"), Path::new(name)) {
+        return Ok(found);
+    }
+    if let Some(found) = candidates()
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+    {
+        return Ok(found);
+    }
+    bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+}
+
 fn discover(
     bundled: &[PathBuf],
     var: impl Fn(&str) -> Option<OsString>,
@@ -166,34 +207,29 @@ fn discover(
         if let Some(value) = var(key)
             && !value.is_empty()
         {
-            return Ok(PathBuf::from(value));
+            let raw = PathBuf::from(value);
+            let resolved = if raw.components().count() == 1 && !raw.exists() {
+                find_in_path(var("PATH"), &raw).unwrap_or_else(|| raw.clone())
+            } else {
+                raw.clone()
+            };
+            if !is_executable_file(&resolved) {
+                bail!(
+                    "{key} points to '{}', which does not exist or is not an executable file",
+                    raw.display()
+                );
+            }
+            return Ok(resolved);
         }
     }
-    let name = executable_name();
-    // The worker a caller ships matches it; one on PATH may be older.
-    if let Some(found) = bundled
-        .iter()
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-    {
-        return Ok(found);
-    }
-    if let Some(found) = find_in_path(var("PATH"), Path::new(name)) {
-        return Ok(found);
-    }
-    if let Some(found) = candidates()
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-    {
-        return Ok(found);
-    }
-    bail!("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path");
+    discover_installed(bundled, &var, candidates)
 }
 
 /// Locate the worker as an empty [`LiveConfig::binary`] does:
-/// `BA_CORE_CYCLES_WORKER` or `BA_CYCLES_WORKER`, then `PATH`, then
-/// `lib/cycles`, `cycles` and build-package locations around the running
-/// executable and the working directory.
+/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER` (accepting
+/// any executable file path and failing closed if missing or non-executable),
+/// then `bundled`, `PATH`, and `lib/cycles`, `cycles` and build-package
+/// locations around the running executable and the working directory.
 ///
 /// A caller that ships its own worker passes the absolute directories that
 /// may hold it in `bundled`. They are searched after the environment
@@ -202,17 +238,121 @@ pub fn discover_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
     discover(bundled, |key| std::env::var_os(key), discovery_candidates)
 }
 
+/// Locate an installed/bundled standard Cycles worker without consulting
+/// `BA_CORE_CYCLES_WORKER`, `BA_CYCLES_WORKER` or `BA_CCL_WORKER`.
+pub fn discover_installed_worker(bundled: &[PathBuf]) -> Result<PathBuf> {
+    discover_installed(bundled, &|key| std::env::var_os(key), discovery_candidates)
+}
+
+fn ocio_in_dir(dir: &Path) -> Option<PathBuf> {
+    let ocio = dir.join("colormanagement").join("config.ocio");
+    ocio.is_file().then_some(ocio)
+}
+
+fn home_cycles_dir(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = var("HOME").or_else(|| var("USERPROFILE"))?;
+    (!home.is_empty()).then(|| {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("baku")
+            .join("current")
+            .join("lib")
+            .join("cycles")
+    })
+}
+
+fn bundled_dirs_from_exe() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(prefix.join("lib").join("cycles"));
+        }
+        dirs.push(exe_dir.to_path_buf());
+    }
+    dirs
+}
+
+fn resolve_ocio_with(
+    worker: &Path,
+    bundled: &[PathBuf],
+    var: impl Fn(&str) -> Option<OsString>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let worker_resolved = fs::canonicalize(worker).unwrap_or_else(|_| worker.to_path_buf());
+    if let Some(parent) = worker_resolved.parent()
+        && let Some(ocio) = ocio_in_dir(parent)
+    {
+        return Some(ocio);
+    }
+    if let Some(ocio) = var("OCIO").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ocio);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    for dir in bundled {
+        if let Some(ocio) = ocio_in_dir(dir) {
+            return Some(ocio);
+        }
+    }
+    let candidate_list = candidates();
+    if let Ok(installed) = discover_installed(bundled, &var, || candidate_list.clone()) {
+        let installed = fs::canonicalize(&installed).unwrap_or(installed);
+        if let Some(parent) = installed.parent()
+            && let Some(ocio) = ocio_in_dir(parent)
+        {
+            return Some(ocio);
+        }
+    }
+    for candidate in &candidate_list {
+        if let Some(parent) = candidate.parent()
+            && let Some(ocio) = ocio_in_dir(parent)
+        {
+            return Some(ocio);
+        }
+    }
+    if let Some(home_dir) = home_cycles_dir(&var)
+        && let Some(ocio) = ocio_in_dir(&home_dir)
+    {
+        return Some(ocio);
+    }
+    None
+}
+
+/// Locate `colormanagement/config.ocio` for `worker`: first colocated beside
+/// `worker`, then the `OCIO` environment variable, then bundled/installed
+/// `lib/cycles/colormanagement/config.ocio`.
+pub fn resolve_ocio_config(worker: &Path, bundled: &[PathBuf]) -> Option<PathBuf> {
+    resolve_ocio_with(
+        worker,
+        bundled,
+        |key| std::env::var_os(key),
+        discovery_candidates,
+    )
+}
+
 pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         return discover_worker(&[]);
     }
-    if requested.components().count() == 1
-        && !requested.exists()
-        && let Some(found) = find_in_path(std::env::var_os("PATH"), requested)
-    {
-        return Ok(found);
+    let resolved = if requested.components().count() == 1 && !requested.exists() {
+        find_in_path(std::env::var_os("PATH"), requested)
+            .unwrap_or_else(|| requested.to_path_buf())
+    } else {
+        requested.to_path_buf()
+    };
+    if !is_executable_file(&resolved) {
+        bail!(
+            "Cycles worker '{}' does not exist or is not an executable file",
+            requested.display()
+        );
     }
-    Ok(requested.to_path_buf())
+    Ok(resolved)
 }
 
 fn validate_shape(width: u32, height: u32, samples: &[u32]) -> Result<()> {
@@ -547,6 +687,12 @@ impl WorkerProc {
             .arg(&config.device);
         if config.denoise {
             command.arg("--oidn");
+        }
+        if std::env::var_os("OCIO").is_none_or(|v| v.is_empty()) {
+            let bundled = bundled_dirs_from_exe();
+            if let Some(ocio) = resolve_ocio_config(&config.binary, &bundled) {
+                command.env("OCIO", ocio);
+            }
         }
         command
             .env("TMPDIR", scratch.path())
@@ -2777,6 +2923,11 @@ mod discovery_tests {
     fn touch(path: &Path) -> Result<()> {
         fs::create_dir_all(path.parent().context("worker path has no parent")?)?;
         fs::write(path, b"")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
     }
 
@@ -2789,19 +2940,124 @@ mod discovery_tests {
     fn environment_overrides_precede_a_bundled_worker() -> Result<()> {
         let sdk = tempfile::tempdir()?;
         touch(&sdk.path().join(executable_name()))?;
+        let custom = tempfile::tempdir()?;
+        let core_worker = custom.path().join("custom-core-cycles-worker");
+        let cycles_worker = custom.path().join("custom-cycles-worker");
+        let ccl_worker = custom.path().join("custom-ccl-worker");
+        touch(&core_worker)?;
+        touch(&cycles_worker)?;
+        touch(&ccl_worker)?;
         let bundled = [sdk.path().to_path_buf()];
         let var = |key: &str| match key {
-            "BA_CORE_CYCLES_WORKER" => Some(OsString::from("core-worker")),
-            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            "BA_CORE_CYCLES_WORKER" => Some(core_worker.as_os_str().to_owned()),
+            "BA_CYCLES_WORKER" => Some(cycles_worker.as_os_str().to_owned()),
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
             _ => None,
         };
-        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("core-worker"));
+        assert_eq!(discover(&bundled, var, Vec::new)?, core_worker);
         let var = |key: &str| match key {
             "BA_CORE_CYCLES_WORKER" => Some(OsString::new()),
-            "BA_CYCLES_WORKER" => Some(OsString::from("worker")),
+            "BA_CYCLES_WORKER" => Some(cycles_worker.as_os_str().to_owned()),
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
             _ => None,
         };
-        assert_eq!(discover(&bundled, var, Vec::new)?, Path::new("worker"));
+        assert_eq!(discover(&bundled, var, Vec::new)?, cycles_worker);
+        let var = |key: &str| match key {
+            "BA_CCL_WORKER" => Some(ccl_worker.as_os_str().to_owned()),
+            _ => None,
+        };
+        assert_eq!(discover(&bundled, var, Vec::new)?, ccl_worker);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_env_worker_fails_closed_when_missing_or_non_executable() -> Result<()> {
+        let sdk = tempfile::tempdir()?;
+        touch(&sdk.path().join(executable_name()))?;
+        let custom = tempfile::tempdir()?;
+        let missing = custom.path().join("missing-custom-worker");
+        let fallback = custom.path().join("fallback-worker");
+        touch(&fallback)?;
+        let bundled = [sdk.path().to_path_buf()];
+
+        // Missing explicit override fails closed; never falls through to lower env or bundled.
+        let err = discover(
+            &bundled,
+            |key| match key {
+                "BA_CORE_CYCLES_WORKER" => Some(missing.as_os_str().to_owned()),
+                "BA_CYCLES_WORKER" => Some(fallback.as_os_str().to_owned()),
+                _ => None,
+            },
+            Vec::new,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("BA_CORE_CYCLES_WORKER"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = custom.path().join("non-exec-custom-worker");
+            fs::write(&non_exec, b"#!/bin/sh\n")?;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+            let err = discover(
+                &bundled,
+                |key| match key {
+                    "BA_CYCLES_WORKER" => Some(non_exec.as_os_str().to_owned()),
+                    _ => None,
+                },
+                Vec::new,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BA_CYCLES_WORKER"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_ocio_falls_back_from_colocated_to_env_and_bundled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let custom_worker = root.path().join("custom/alt-cycles-worker");
+        touch(&custom_worker)?;
+        let env_ocio = root.path().join("env-ocio/config.ocio");
+        fs::create_dir_all(env_ocio.parent().unwrap())?;
+        fs::write(&env_ocio, b"ocio-env")?;
+        let bundled_dir = root.path().join("bundled/lib/cycles");
+        let bundled_ocio = bundled_dir.join("colormanagement/config.ocio");
+        fs::create_dir_all(bundled_ocio.parent().unwrap())?;
+        fs::write(&bundled_ocio, b"ocio-bundled")?;
+
+        // Without colocated OCIO, OCIO env var takes precedence over bundled.
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |key| (key == "OCIO").then(|| env_ocio.as_os_str().to_owned()),
+            Vec::new,
+        );
+        assert_eq!(found, Some(env_ocio.clone()));
+
+        // Without colocated OCIO or OCIO env var, bundled lib/cycles OCIO is reused.
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |_| None,
+            Vec::new,
+        );
+        assert_eq!(found, Some(bundled_ocio.clone()));
+
+        // When colocated beside the custom worker, colocated OCIO wins.
+        let colocated = custom_worker
+            .parent()
+            .unwrap()
+            .join("colormanagement/config.ocio");
+        fs::create_dir_all(colocated.parent().unwrap())?;
+        fs::write(&colocated, b"ocio-colocated")?;
+        let found = resolve_ocio_with(
+            &custom_worker,
+            std::slice::from_ref(&bundled_dir),
+            |key| (key == "OCIO").then(|| env_ocio.as_os_str().to_owned()),
+            Vec::new,
+        );
+        assert_eq!(found, Some(fs::canonicalize(&colocated)?));
         Ok(())
     }
 

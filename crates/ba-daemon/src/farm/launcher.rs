@@ -151,8 +151,8 @@ pub(super) fn mixed_gpu_abi_for_ocio(ocio: &Path) -> Result<Hash> {
 /// to admit and schedule cloud GPU workers (`OptiX`, `CUDA`, `Metal`).
 pub(super) fn mixed_gpu_abi() -> Result<Hash> {
     ensure!(known_release(), "unknown release identity");
-    let runtime = cycles_runtime_dir()?;
-    mixed_gpu_abi_for_ocio(&runtime.join("colormanagement").join("config.ocio"))
+    let runtime = crate::cycles_runtime().map_err(anyhow::Error::msg)?;
+    mixed_gpu_abi_for_ocio(&runtime.ocio_config)
 }
 
 /// Common source, exact shim and colour resources bind the preview ABI.
@@ -160,9 +160,9 @@ pub(super) fn mixed_gpu_abi() -> Result<Hash> {
 /// Different native profiles require a common release and a paired-frame
 /// comparison on this scene before a worker can receive a production lease.
 pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
-    let runtime = cycles_runtime_dir()?;
-    let worker = runtime.join(crate::CYCLES_WORKER_EXE);
-    let ocio = runtime.join("colormanagement").join("config.ocio");
+    let runtime = crate::cycles_runtime().map_err(anyhow::Error::msg)?;
+    let worker = runtime.worker;
+    let ocio = runtime.ocio_config;
     let mut h = base_abi_hasher(&ocio)?;
     if mixed {
         ensure!(known_release(), "unknown release identity");
@@ -262,11 +262,8 @@ pub(super) fn metal_cache_key() -> Result<Hash> {
     let mut hash = Sha256::new();
     apple_profile(&mut hash)?;
     hash.update(env!("BA_FARM_COMMIT"));
-    let runtime = cycles_runtime_dir()?;
-    for path in [
-        runtime.join(crate::CYCLES_WORKER_EXE),
-        runtime.join("colormanagement").join("config.ocio"),
-    ] {
+    let runtime = crate::cycles_runtime().map_err(anyhow::Error::msg)?;
+    for path in [runtime.worker, runtime.ocio_config] {
         let meta = fs::metadata(path)?;
         hash.update(meta.len().to_le_bytes());
         hash.update(

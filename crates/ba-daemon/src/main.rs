@@ -333,7 +333,7 @@ fn configure_cache(
 /// Populate `BA_CYCLES_WORKER` and `OCIO` from the discovered `lib/cycles` runtime
 /// when the caller did not set them (e.g. a relocated install started with a clean env).
 fn seed_cycles_env() {
-    let Ok(dir) = ba_daemon::cycles_runtime_dir() else {
+    let Ok(runtime) = ba_daemon::cycles_runtime() else {
         return;
     };
     let need_worker = ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"]
@@ -343,10 +343,10 @@ fn seed_cycles_env() {
     // SAFETY: called once at single-threaded process startup before any worker thread exists.
     unsafe {
         if need_worker {
-            std::env::set_var("BA_CYCLES_WORKER", dir.join(ba_daemon::CYCLES_WORKER_EXE));
+            std::env::set_var("BA_CYCLES_WORKER", &runtime.worker);
         }
         if need_ocio {
-            std::env::set_var("OCIO", dir.join("colormanagement").join("config.ocio"));
+            std::env::set_var("OCIO", &runtime.ocio_config);
         }
     }
 }
