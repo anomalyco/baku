@@ -2015,18 +2015,66 @@ fn discard_socket(path: &Path) {
     let _ = transport::remove_endpoint(path);
 }
 
+/// Mark every inherited file descriptor above stdio (>= 3) close-on-exec so a
+/// long-lived detached daemon never holds a caller's flock handles or extra pipes.
+/// Uses FD_CLOEXEC rather than close(2) so Rust's internal CLOEXEC exec-error pipe
+/// stays intact until execve(2) succeeds.
+#[cfg(unix)]
+fn cloexec_inherited_fds() {
+    #[cfg(target_os = "linux")]
+    {
+        // close_range(3, ~0u, CLOSE_RANGE_CLOEXEC) is O(1) and async-signal-safe.
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: async-signal-safe raw syscall on Linux 5.11+; falls back on ENOSYS/EINVAL.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    // Fallback for macOS / pre-5.11 Linux: mark open fds >= 3 FD_CLOEXEC up to soft RLIMIT_NOFILE.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and fcntl are async-signal-safe POSIX calls.
+    let max_fd: libc::c_int = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+        && limit.rlim_cur > 3
+    {
+        limit.rlim_cur.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int
+    } else {
+        1024
+    };
+    for fd in 3..max_fd {
+        // SAFETY: fcntl(F_GETFD/F_SETFD) ignores EBADF cleanly for closed slots.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 /// Start the daemon detached from the supervisor: in its own session on Unix, in no console and
 /// its own process group on Windows, so it outlives the CLI and a Ctrl+C on the terminal.
 #[cfg(unix)]
 fn detach(command: &mut Command) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
 
-    // SAFETY: setsid(2) is async-signal-safe and the only action in the child before exec.
+    // SAFETY: setsid(2), close_range(2)/getrlimit(2)/fcntl(2) are async-signal-safe.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            cloexec_inherited_fds();
             Ok(())
         });
     }
@@ -2183,5 +2231,67 @@ mod tests {
             "SIGTERM, then SIGKILL"
         };
         assert!(action.contains(how), "{action}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_does_not_inherit_caller_flock_fd() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("gpu.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file");
+        let raw_fd = lock_file.as_raw_fd();
+
+        // Simulate a shell wrapper like `flock /tmp/gpu.lock ba ...` where the lock fd
+        // does NOT have FD_CLOEXEC set.
+        unsafe {
+            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+            assert_ne!(flags, -1, "F_GETFD failed");
+            assert_eq!(
+                libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0,
+                "clearing FD_CLOEXEC failed"
+            );
+            assert_eq!(
+                libc::flock(raw_fd, libc::LOCK_EX | libc::LOCK_NB),
+                0,
+                "initial flock failed"
+            );
+        }
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detach(&mut cmd).expect("detach");
+        let mut child = cmd.spawn().expect("spawn detached sleep");
+
+        // Release parent lock while detached child is still alive.
+        drop(lock_file);
+
+        // If the child leaked the lock fd, a non-blocking exclusive flock here would EWOULDBLOCK!
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open probe");
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let err = std::io::Error::last_os_error();
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            rc, 0,
+            "detached child inherited caller flock fd (err: {err})"
+        );
     }
 }

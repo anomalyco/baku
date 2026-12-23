@@ -76,6 +76,8 @@ fn main() {
         }
         return;
     }
+    #[cfg(unix)]
+    close_inherited_non_stdio_fds();
     ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
     let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     if let Some(notice) = ba_daemon::renamed_env_notice(names) {
@@ -375,4 +377,35 @@ fn trim_shader_cache(
         );
     }
     Ok(())
+}
+
+/// Close any inherited file descriptors above stdio (>= 3) when launching a long-lived
+/// daemon directly under a caller holding locks (such as `flock`).
+#[cfg(unix)]
+fn close_inherited_non_stdio_fds() {
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let fd_dir = "/dev/fd";
+
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        let mut to_close: Vec<libc::c_int> = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<libc::c_int>().ok())
+                && fd >= 3
+            {
+                to_close.push(fd);
+            }
+        }
+        // `entries` was already dropped when `flatten()` completed, closing its directory fd.
+        for fd in to_close {
+            // SAFETY: closing inherited non-stdio fds at process startup before threads/runtime exist.
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
 }

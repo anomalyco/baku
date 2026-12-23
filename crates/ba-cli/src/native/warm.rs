@@ -77,11 +77,40 @@ fn start(dir: &Path, binary: &Path) -> Result<transport::Stream> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and this runs before exec.
+        // SAFETY: setsid and close_range/getrlimit/fcntl are async-signal-safe before exec.
         unsafe {
             spawn.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3 as libc::c_uint,
+                        libc::c_uint::MAX,
+                        CLOSE_RANGE_CLOEXEC,
+                    ) == 0
+                    {
+                        return Ok(());
+                    }
+                }
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let max_fd: libc::c_int =
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur > 3 {
+                        limit.rlim_cur.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int
+                    } else {
+                        1024
+                    };
+                for fd in 3..max_fd {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
                 }
                 Ok(())
             });
