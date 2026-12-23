@@ -781,7 +781,7 @@ BaStatus ba_scene_light_count(BaScene scene, uint32_t *count);
 BaStatus ba_scene_remove_mesh(BaScene scene, uint32_t mesh);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
-#define BA_HOST_ABI_VERSION 1u
+#define BA_HOST_ABI_VERSION 2u
 
 typedef struct BaHostApi {
   uint32_t abi_version;
@@ -932,7 +932,49 @@ typedef struct BaHostApi {
   BaStatus (*scene_set_light)(BaScene scene, uint32_t index, const BaLight *light);
   BaStatus (*scene_light_count)(BaScene scene, uint32_t *count);
   BaStatus (*scene_remove_mesh)(BaScene scene, uint32_t mesh);
+  BaStatus (*ext_discover)(const char *search_dirs_opt, uint32_t *out_count);
+  BaStatus (*ext_load)(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len);
+  BaStatus (*ext_call)(BaScene scene, const char *op_name, const uint8_t *req_ptr, size_t req_len,
+                       uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+  BaStatus (*ext_state_get)(BaScene scene, const char *entity_name, const char *slot_id,
+                            uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+  BaStatus (*ext_state_set)(BaScene scene, const char *entity_name, const char *slot_id,
+                            const uint8_t *bytes_ptr, size_t bytes_len);
+  BaStatus (*ext_eval)(const char *eval_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                       const uint8_t *inputs_ptr, size_t inputs_len,
+                       uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+  BaStatus (*ext_panel)(const char *panel_id, const uint8_t *slot_ptr, size_t slot_len,
+                        uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+  BaStatus (*ext_overlay)(const char *overlay_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                          uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+  BaStatus (*armature_set_bone_pose)(BaScene scene, uint32_t object_id, const char *bone_name, uint32_t frame,
+                                     const float quat_xyzw[4], const float loc_xyz_opt[3]);
+  BaStatus (*anim_solve_fullbody_ik)(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
+                                     uint32_t chain_len, const float target_xyz[3],
+                                     const float pole_xyz_opt[3], uint32_t iterations);
 } BaHostApi;
+
+/* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
+BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count);
+BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len);
+BaStatus ba_ext_call(BaScene scene, const char *op_name, const uint8_t *req_ptr, size_t req_len,
+                     uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+BaStatus ba_ext_state_get(BaScene scene, const char *entity_name, const char *slot_id,
+                          uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+BaStatus ba_ext_state_set(BaScene scene, const char *entity_name, const char *slot_id,
+                          const uint8_t *bytes_ptr, size_t bytes_len);
+BaStatus ba_ext_eval(const char *eval_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                     const uint8_t *inputs_ptr, size_t inputs_len,
+                     uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+BaStatus ba_ext_panel(const char *panel_id, const uint8_t *slot_ptr, size_t slot_len,
+                      uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+BaStatus ba_ext_overlay(const char *overlay_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                        uint8_t *out_ptr, size_t out_cap, size_t *out_len);
+BaStatus ba_armature_set_bone_pose(BaScene scene, uint32_t object_id, const char *bone_name, uint32_t frame,
+                                   const float quat_xyzw[4], const float loc_xyz_opt[3]);
+BaStatus ba_anim_solve_fullbody_ik(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
+                                   uint32_t chain_len, const float target_xyz[3],
+                                   const float pole_xyz_opt[3], uint32_t iterations);
 
 const BaHostApi *ba_host_api(void);
 typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);

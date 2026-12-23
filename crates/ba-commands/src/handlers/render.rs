@@ -2536,6 +2536,7 @@ const MAX_LABEL_CHARS: usize = 200;
 
 /// Compose decoded contact-sheet tiles (top-down RGBA) into one PNG via ba-imaging, which
 /// owns the 5x7 pixel font, label strips and the title header.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compose_tiles(
     tiles: &[(i32, RgbaImage)],
@@ -2548,6 +2549,37 @@ fn compose_tiles(
     label_position: ba_imaging::LabelPosition,
     title: Option<&str>,
     alpha: bool,
+    out: &Path,
+) -> Result<ba_imaging::ContactSheetInfo, CommandError> {
+    compose_tiles_with_layout(
+        tiles,
+        labels,
+        tile_width,
+        tile_height,
+        cols,
+        gutter,
+        label_scale,
+        label_position,
+        title,
+        alpha,
+        false,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_tiles_with_layout(
+    tiles: &[(i32, RgbaImage)],
+    labels: &[Option<String>],
+    tile_width: u32,
+    tile_height: u32,
+    cols: u32,
+    gutter: u32,
+    label_scale: u32,
+    label_position: ba_imaging::LabelPosition,
+    title: Option<&str>,
+    alpha: bool,
+    hero_top: bool,
     out: &Path,
 ) -> Result<ba_imaging::ContactSheetInfo, CommandError> {
     if tiles.is_empty() {
@@ -2606,6 +2638,7 @@ fn compose_tiles(
         title: title.map(str::to_string),
         label_position,
         alpha,
+        hero_top,
         ..ba_imaging::ContactSheetOptions::default()
     };
     ba_imaging::compose_contact_sheet_rgb8(rgb_tiles, &options, out).map_err(|e| {
@@ -4280,7 +4313,8 @@ fn handle_contact_sheet_scene(
         Some(images) => images,
         None => frames.iter().copied().zip(rendered).collect(),
     };
-    let info = compose_tiles(
+    let hero_top = params.get("layout").and_then(Value::as_str) == Some("hero_top");
+    let info = compose_tiles_with_layout(
         &tiles,
         &labels,
         tile_width,
@@ -4291,6 +4325,7 @@ fn handle_contact_sheet_scene(
         label_position,
         title,
         get_bool(params, "alpha")?.unwrap_or(false),
+        hero_top,
         &out,
     )?;
     let (sheet_w_out, sheet_h_out, png_len, sheet_cells) =
@@ -5302,6 +5337,7 @@ fn contact_sheet_from_images(
             alpha,
         });
     }
+    let hero_top = params.get("layout").and_then(Value::as_str) == Some("hero_top");
     let options = ba_imaging::ContactSheetOptions {
         cols: cols as usize,
         border: gutter,
@@ -5311,6 +5347,7 @@ fn contact_sheet_from_images(
         title: title.map(str::to_string),
         label_position,
         alpha,
+        hero_top,
         ..ba_imaging::ContactSheetOptions::default()
     };
     let info = ba_imaging::compose_contact_sheet_rgb8(tiles, &options, &out).map_err(|e| {

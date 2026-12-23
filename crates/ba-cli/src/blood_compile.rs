@@ -21,6 +21,8 @@ const HOTLOAD_BLOOD: &str = include_str!("../../../bindings/blood/hotload/hotloa
 
 const SDK_BLOOD_FILES: &[(&str, &str)] = &[
     ("baku.blood", include_str!("../../../bindings/blood/baku.blood")),
+    ("ba_ext.blood", include_str!("../../../bindings/blood/ba_ext.blood")),
+    ("bmot.blood", include_str!("../../../bindings/blood/bmot.blood")),
     ("film.blood", include_str!("../../../bindings/blood/film.blood")),
     ("model.blood", include_str!("../../../bindings/blood/model.blood")),
     ("assets.blood", include_str!("../../../bindings/blood/assets.blood")),
@@ -41,7 +43,8 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
             \"ba_hotload_*\",\n\
             \"ba_scene_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
-            \"ba_last_error\",\n\
+            \"ba_ext_*\", \"ba_armature_set_bone_pose\", \"ba_anim_solve_fullbody_ik\",\n\
+            \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
             \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\
             \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n\
@@ -183,7 +186,12 @@ fn verify_blood_version(blood_bin: &Path) -> Result<()> {
 
 /// Transform ergonomic Blood scripts (`use baku` and/or omitted `namespace`) into a
 /// valid package file while preserving 100% exact 1-based line numbers for diagnostics.
+#[cfg(test)]
 pub fn prepare_user_source(source: &str) -> (String, String) {
+    prepare_user_source_with_exts(source, &[])
+}
+
+pub fn prepare_user_source_with_exts(source: &str, ext_pkgs: &[String]) -> (String, String) {
     let mut existing_ns: Option<String> = None;
     let lines: Vec<&str> = source.split('\n').collect();
 
@@ -215,12 +223,16 @@ pub fn prepare_user_source(source: &str) -> (String, String) {
         let cr = raw.ends_with('\r');
         let line = if cr { &raw[..raw.len() - 1] } else { *raw };
         let trimmed = line.trim();
-        let is_use_baku = trimmed == "use baku"
-            || trimmed == "use baku;"
-            || trimmed.starts_with("use baku ")
-            || trimmed.starts_with("use baku;//")
-            || trimmed.starts_with("use baku //");
-        let rewritten = if is_use_baku {
+        let is_use_pkg = |pkg: &str| -> bool {
+            let prefix = format!("use {pkg}");
+            trimmed == prefix
+                || trimmed == format!("{prefix};")
+                || trimmed.starts_with(&format!("{prefix} "))
+                || trimmed.starts_with(&format!("{prefix};//"))
+                || trimmed.starts_with(&format!("{prefix} //"))
+        };
+        let is_use_known = is_use_pkg("baku") || ext_pkgs.iter().any(|p| is_use_pkg(p));
+        let rewritten = if is_use_known {
             if !injected_ns {
                 injected_ns = true;
                 format!("namespace {target_ns} // {trimmed}")
@@ -252,7 +264,7 @@ fn generate_entry_trampoline(namespace: &str) -> String {
         "namespace {namespace}\n\n\
          @export(\"ba_blood_entry\")\n\
          pub fn ba_blood_entry(api: u64, scene: u64) -> i32 {{\n\
-             provide {{ baku.Baku, baku.Hotload, std.sys.Host }} {{\n\
+             provide {{ baku.Baku, baku.BakuExt, baku.Hotload, std.sys.Host }} {{\n\
                  let status = try {{\n\
                      baku.hotload_begin(api)?\n\
                      run(baku.Scene {{ handle: scene }})?\n\
@@ -267,9 +279,80 @@ fn generate_entry_trampoline(namespace: &str) -> String {
     )
 }
 
-fn ensure_workspace_staged(ws_dir: &Path, sdk_hex: &str) -> Result<()> {
+fn discover_blood_ext_packages() -> Vec<ba_ext::native_v2::BloodPackageSpec> {
+    let cwd = std::env::current_dir().ok();
+    let (manifests, _errors) = ba_ext::native_v2::discover_manifests(&[], cwd.as_deref());
+    let mut pkgs: Vec<_> = manifests
+        .into_iter()
+        .filter_map(|m| m.blood_package)
+        .collect();
+    pkgs.sort_by(|a, b| a.package_name.cmp(&b.package_name));
+    pkgs.dedup_by(|a, b| a.package_name == b.package_name);
+    pkgs
+}
+
+fn copy_blood_pkg_files(src: &Path, dst: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(src)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            copy_blood_pkg_files(&path, &dst.join(name), hasher)?;
+        } else if path.is_file() {
+            let bytes = fs::read(&path)?;
+            hasher.update(name_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+            fs::write(dst.join(name), &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn hash_blood_pkg_dir(src: &Path, hasher: &mut blake3::Hasher) {
+    let Ok(rd) = fs::read_dir(src) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            hash_blood_pkg_dir(&path, hasher);
+        } else if path.is_file()
+            && let Ok(bytes) = fs::read(&path)
+        {
+            hasher.update(name_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
+    }
+}
+
+fn ensure_workspace_staged(
+    ws_dir: &Path,
+    combined_sdk_hex: &str,
+    ext_pkgs: &[ba_ext::native_v2::BloodPackageSpec],
+) -> Result<()> {
     let stamp_file = ws_dir.join(".sdk-hash");
-    if fs::read_to_string(&stamp_file).ok().as_deref() == Some(sdk_hex)
+    if fs::read_to_string(&stamp_file).ok().as_deref() == Some(combined_sdk_hex)
         && ws_dir.join("baku/package.blood").is_file()
         && ws_dir.join("ba_script/package.blood").is_file()
     {
@@ -281,7 +364,28 @@ fn ensure_workspace_staged(ws_dir: &Path, sdk_hex: &str) -> Result<()> {
     fs::create_dir_all(&inc_dir)?;
     fs::create_dir_all(&script_dir)?;
 
-    fs::write(ws_dir.join("workspace.blood"), WORKSPACE_MANIFEST)?;
+    let mut members = vec![r#""baku""#.to_owned(), r#""ba_script""#.to_owned()];
+    let mut deps = vec![r#"Dep { name: "baku", allow_ffi: true }"#.to_owned()];
+    let mut dummy_hasher = blake3::Hasher::new();
+    for pkg in ext_pkgs {
+        let dst = ws_dir.join(&pkg.package_name);
+        if dst.exists() {
+            let _ = fs::remove_dir_all(&dst);
+        }
+        copy_blood_pkg_files(&pkg.package_dir, &dst, &mut dummy_hasher)?;
+        members.push(format!(r#""{}""#, pkg.package_name));
+        deps.push(format!(
+            r#"Dep {{ name: "{}", allow_ffi: true }}"#,
+            pkg.package_name
+        ));
+    }
+    let ws_manifest = format!("Workspace {{ members: [{}] }}\n", members.join(", "));
+    let script_manifest = format!(
+        "Package {{\n    name: \"ba_script\"\n    deps: [{}]\n    ffi: .Some {{ value: Ffi {{\n        symbols: [\"ba_blood_entry\"]\n    }} }}\n}}\n",
+        deps.join(", ")
+    );
+
+    fs::write(ws_dir.join("workspace.blood"), ws_manifest)?;
     fs::write(baku_dir.join("package.blood"), BAKU_PACKAGE_MANIFEST)?;
     fs::write(inc_dir.join("baku.h"), BAKU_H)?;
     fs::write(baku_dir.join("hotload_shim.c"), HOTLOAD_SHIM_C)?;
@@ -289,8 +393,8 @@ fn ensure_workspace_staged(ws_dir: &Path, sdk_hex: &str) -> Result<()> {
     for (name, content) in SDK_BLOOD_FILES {
         fs::write(baku_dir.join(name), content)?;
     }
-    fs::write(script_dir.join("package.blood"), SCRIPT_PACKAGE_MANIFEST)?;
-    fs::write(&stamp_file, sdk_hex)?;
+    fs::write(script_dir.join("package.blood"), script_manifest)?;
+    fs::write(&stamp_file, combined_sdk_hex)?;
     Ok(())
 }
 
@@ -314,14 +418,25 @@ pub fn compile_or_cached(
     let t0 = Instant::now();
     let blood_bin = discover_blood()?;
     let (bin_size, bin_mtime) = binary_stamp(&blood_bin);
-    let sdk_hex = sdk_hash_hex();
+    let base_sdk_hex = sdk_hash_hex();
+    let ext_pkgs = discover_blood_ext_packages();
+    let ext_pkg_names: Vec<String> = ext_pkgs.iter().map(|p| p.package_name.clone()).collect();
+    let mut sdk_hasher = blake3::Hasher::new();
+    sdk_hasher.update(base_sdk_hex.as_bytes());
+    for pkg in &ext_pkgs {
+        sdk_hasher.update(b"\0ext:");
+        sdk_hasher.update(pkg.package_name.as_bytes());
+        sdk_hasher.update(b"\0");
+        hash_blood_pkg_dir(&pkg.package_dir, &mut sdk_hasher);
+    }
+    let combined_sdk_hex = sdk_hasher.finalize().to_hex().to_string();
 
-    let (ns, prepared_source) = prepare_user_source(source);
+    let (ns, prepared_source) = prepare_user_source_with_exts(source, &ext_pkg_names);
     let entry_source = generate_entry_trampoline(&ns);
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"baku-blood-artifact/v1\0");
-    hasher.update(sdk_hex.as_bytes());
+    hasher.update(combined_sdk_hex.as_bytes());
     hasher.update(&bin_size.to_le_bytes());
     hasher.update(&bin_mtime.to_le_bytes());
     hasher.update(prepared_source.as_bytes());
@@ -372,7 +487,7 @@ pub fn compile_or_cached(
     }
 
     let ws_dir = cache_dir.join("workspace");
-    ensure_workspace_staged(&ws_dir, sdk_hex)?;
+    ensure_workspace_staged(&ws_dir, &combined_sdk_hex, &ext_pkgs)?;
     let script_dir = ws_dir.join("ba_script");
     fs::write(script_dir.join("user_script.blood"), &prepared_source)?;
     fs::write(script_dir.join("__ba_entry.blood"), &entry_source)?;

@@ -191,6 +191,9 @@ pub struct ContactSheetOptions {
     /// An RGBA sheet: tiles keep their alpha, gutters, margins and empty cells are transparent,
     /// label and title plates stay opaque. Off: an RGB sheet on the background colour.
     pub alpha: bool,
+    /// When true and there are >= 2 tiles, place tile 0 as a full-width hero panel on top
+    /// and lay out the remaining tiles in rows underneath.
+    pub hero_top: bool,
 }
 
 impl Default for ContactSheetOptions {
@@ -208,6 +211,7 @@ impl Default for ContactSheetOptions {
             title: None,
             label_position: LabelPosition::default(),
             alpha: false,
+            hero_top: false,
         }
     }
 }
@@ -479,6 +483,9 @@ fn compose_canvas(
         }
     }
 
+    if options.hero_top && frames.len() >= 2 {
+        return compose_canvas_hero_top(frames, alphas, texts, options, cell_w, cell_h);
+    }
     let cols = if options.cols == 0 {
         auto_cols(frames.len())
     } else {
@@ -578,6 +585,159 @@ fn compose_canvas(
     }
 
     Ok((canvas, cols, rows, cells))
+}
+
+/// Hero-top layout: tile 0 spans the full canvas width on top (preserving aspect ratio),
+/// and the remaining tiles form a uniform grid underneath.
+fn compose_canvas_hero_top(
+    frames: &[RgbImage],
+    alphas: &[Option<GrayImage>],
+    texts: &[TileText],
+    options: &ContactSheetOptions,
+    cell_w: u32,
+    cell_h: u32,
+) -> Result<(Canvas, usize, usize, Vec<CellInfo>), String> {
+    let rest_count = frames.len() - 1;
+    let cols = if options.cols == 0 {
+        rest_count.clamp(1, 4)
+    } else {
+        options.cols.min(rest_count).max(1)
+    };
+    let grid_rows = rest_count.div_ceil(cols);
+    let label_scale = if options.label_scale == 0 {
+        auto_label_scale(cell_w, cell_h)
+    } else {
+        options.label_scale
+    };
+    let title = options.title.as_deref().map(str::trim).unwrap_or("");
+    let header = title_strip_height(Some(title), label_scale) as u64;
+    let draw_labels = options.draw_labels && options.label_position != LabelPosition::None;
+    let band = if draw_labels {
+        label_band_height(options.label_position, label_scale)
+    } else {
+        0
+    };
+    let border = options.border as u64;
+    let width = cols as u64 * cell_w as u64 + (cols as u64 + 1) * border;
+    let hero_span_w = (width.saturating_sub(2 * border)) as u32;
+    let hero = &frames[0];
+    let hero_h = ((hero.height() as u64 * hero_span_w as u64) / hero.width().max(1) as u64)
+        .max(1)
+        .min(cell_h as u64 * 2) as u32;
+    let hero_w = ((hero.width() as u64 * hero_h as u64) / hero.height().max(1) as u64)
+        .clamp(1, hero_span_w as u64) as u32;
+    let hero_resized = if hero_w == hero.width() && hero_h == hero.height() {
+        hero.clone()
+    } else {
+        image::imageops::resize(hero, hero_w, hero_h, image::imageops::FilterType::Triangle)
+    };
+    let height = header
+        + border
+        + band as u64
+        + hero_h as u64
+        + border
+        + grid_rows as u64 * (band as u64 + cell_h as u64 + border);
+    if width == 0 || height == 0 {
+        return Err("contact sheet has an empty size".to_string());
+    }
+    if width * height > options.max_pixels {
+        return Err(format!(
+            "contact sheet would be {width}x{height} ({} pixels), above the {} pixel safety limit",
+            width * height,
+            options.max_pixels
+        ));
+    }
+    let (width, height) = (width as u32, height as u32);
+    let mut canvas = Canvas {
+        rgb: RgbImage::from_pixel(width, height, Rgb(options.background)),
+        alpha: options.alpha.then(|| GrayImage::new(width, height)),
+    };
+    let header = header as u32;
+    if header > 0 {
+        draw_title(
+            &mut canvas,
+            header,
+            title,
+            label_scale,
+            options.label_color,
+            options.label_plate,
+        );
+    }
+    let mut cells = Vec::with_capacity(frames.len());
+    let hero_band_y = header + border as u32;
+    let hero_y = hero_band_y + band;
+    let hero_x = border as u32 + (hero_span_w.saturating_sub(hero_w)) / 2;
+    image::imageops::replace(&mut canvas.rgb, &hero_resized, hero_x as i64, hero_y as i64);
+    if let Some(sheet_alpha) = &mut canvas.alpha {
+        let opaque = GrayImage::from_pixel(hero_w, hero_h, Luma([255]));
+        image::imageops::replace(sheet_alpha, &opaque, hero_x as i64, hero_y as i64);
+    }
+    cells.push(CellInfo {
+        rect: [hero_x, hero_y, hero_w, hero_h],
+        luma: crate::stats::tile_luma(&hero_resized),
+    });
+    if draw_labels {
+        let label_cell = if band > 0 {
+            (border as u32, hero_band_y, hero_span_w, band)
+        } else {
+            (hero_x, hero_y, hero_w, hero_h)
+        };
+        draw_label(
+            &mut canvas,
+            label_cell,
+            &texts[0],
+            label_scale,
+            options.label_color,
+            options.label_plate,
+        );
+    }
+    let grid_top = hero_y + hero_h + border as u32;
+    for (idx, ((text, frame), alpha)) in texts[1..]
+        .iter()
+        .zip(&frames[1..])
+        .zip(&alphas[1..])
+        .enumerate()
+    {
+        let row = idx / cols;
+        let col = idx % cols;
+        let cell_x = border as u32 + col as u32 * (cell_w + border as u32);
+        let band_y = grid_top + row as u32 * (band + cell_h + border as u32);
+        let cell_y = band_y + band;
+        let px = cell_x + (cell_w - frame.width()) / 2;
+        let py = cell_y + (cell_h - frame.height()) / 2;
+        image::imageops::replace(&mut canvas.rgb, frame, px as i64, py as i64);
+        if let Some(sheet_alpha) = &mut canvas.alpha {
+            let opaque;
+            let tile_alpha = match alpha {
+                Some(alpha) => alpha,
+                None => {
+                    opaque = GrayImage::from_pixel(frame.width(), frame.height(), Luma([255]));
+                    &opaque
+                }
+            };
+            image::imageops::replace(sheet_alpha, tile_alpha, px as i64, py as i64);
+        }
+        cells.push(CellInfo {
+            rect: [px, py, frame.width(), frame.height()],
+            luma: crate::stats::tile_luma(frame),
+        });
+        if draw_labels {
+            let label_cell = if band > 0 {
+                (cell_x, band_y, cell_w, band)
+            } else {
+                (cell_x, cell_y, cell_w, cell_h)
+            };
+            draw_label(
+                &mut canvas,
+                label_cell,
+                text,
+                label_scale,
+                options.label_color,
+                options.label_plate,
+            );
+        }
+    }
+    Ok((canvas, cols, grid_rows + 1, cells))
 }
 
 /// Fill an axis-aligned rectangle, clipped to the canvas and to an optional

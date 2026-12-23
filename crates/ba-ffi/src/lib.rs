@@ -6,10 +6,11 @@
 mod asset;
 mod dynamics;
 mod eval;
+pub mod ext;
 pub mod farm;
 mod film;
 mod fluid;
-mod host;
+pub mod host;
 mod liquid;
 mod model;
 mod motion;
@@ -26,6 +27,7 @@ mod vision;
 mod worker;
 pub use asset::*;
 pub use dynamics::*;
+pub use ext::*;
 pub use farm::*;
 pub use film::*;
 pub use fluid::*;
@@ -217,12 +219,16 @@ unsafe fn path_text(p: *const c_char) -> Result<String> {
     Ok(resolve_host_path(unsafe { text(p) }?))
 }
 
+type BonePoseMap = std::collections::BTreeMap<(u32, String, u32), ([f32; 4], Option<[f32; 3]>)>;
+
 #[derive(Clone, Default)]
 struct Document {
     film: film::Timeline,
     scene: Scene,
     textures: scene::Textures,
     source: Option<Vec<u8>>,
+    ext_states: std::collections::BTreeMap<(String, String), Vec<u8>>,
+    bone_poses: BonePoseMap,
     edited: bool,
     live_borrowed: bool,
 }
@@ -264,6 +270,8 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
                 scene,
                 textures,
                 source: Some(bytes),
+                ext_states: Default::default(),
+                bone_poses: Default::default(),
                 edited: false,
                 live_borrowed: false,
             },

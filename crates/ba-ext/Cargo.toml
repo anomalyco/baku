@@ -17,9 +17,11 @@ blake3.workspace = true
 http = "1"
 sha2.workspace = true
 flate2.workspace = true
+libloading = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml = "0.9"
 unicode-normalization.workspace = true
 
 [build-dependencies]

@@ -10,7 +10,7 @@ use super::rna::{command_thrown, not_serving};
 use super::scope::with_run;
 use ba_ext::{ExtError, ExtErrorCode, Registry};
 use ba_protocol::{CommandError, ErrorCode};
-use psychoscript::{HostFunction, HostValue};
+use psychoscript::{HostFunction, HostValue, TypedArray, TypedKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -217,6 +217,192 @@ pub(super) fn object(registry: Registry, unbound_lockfile: Option<PathBuf>) -> H
         ("validate", validate),
         ("check_plan", check_plan),
         ("asset", asset),
+    ])
+}
+
+/// Generic native `ba-ext` v2 bindings exposed to Psychoscript as `ba.ext`:
+/// - `ba.ext.list()` -> metadata array of loaded native v2 extensions
+/// - `ba.ext.discover(dirs?)` -> discovers & loads native v2 extensions
+/// - `ba.ext.load(path)` -> loads a native v2 extension manifest or library
+/// - `ba.ext.call(op, Uint8Array) -> Uint8Array` (raw binary payload, zero JSON!)
+/// - `ba.ext.getState(entity, slotId) -> Uint8Array | null` (raw binary state slot, zero JSON!)
+/// - `ba.ext.setState(entity, slotId, Uint8Array)` (validates & writes raw binary state slot!)
+pub(super) fn native_ext_object(project: Option<PathBuf>) -> HostValue {
+    let extract_bytes = |arg: Option<&HostValue>, op_name: &str| -> Result<Vec<u8>, HostValue> {
+        match arg {
+            None | Some(HostValue::Undefined | HostValue::Null) => Ok(Vec::new()),
+            Some(HostValue::Bytes(b)) => Ok(b.clone()),
+            Some(HostValue::TypedArray(arr)) => Ok(arr.with_bytes(|b| b.to_vec())),
+            Some(HostValue::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(HostValue::Number(n)) = item.as_ref() else {
+                        return Err(command_thrown(
+                            op_name,
+                            &CommandError::new(
+                                ErrorCode::ValidationError,
+                                "expected Uint8Array or array of bytes (0..=255)",
+                            ),
+                        ));
+                    };
+                    if !n.is_finite() || *n < 0.0 || *n > 255.0 {
+                        return Err(command_thrown(
+                            op_name,
+                            &CommandError::new(
+                                ErrorCode::ValidationError,
+                                "byte value out of range 0..=255",
+                            ),
+                        ));
+                    }
+                    out.push(*n as u8);
+                }
+                Ok(out)
+            }
+            other => Err(command_thrown(
+                op_name,
+                &CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("expected Uint8Array for binary payload, got {:?}", other),
+                ),
+            )),
+        }
+    };
+
+    let proj_list = project.clone();
+    let list = function("ba.ext.list", move |_args| {
+        let reg = ba_ffi::ext::native_ext_registry();
+        if reg.list().is_empty() {
+            let _ = crate::handlers::ext_v2::ensure_discovered(&[], proj_list.as_deref());
+        }
+        let items: Vec<Value> = reg
+            .list()
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i.ext_id,
+                    "version": i.version,
+                    "name": i.name,
+                    "summary": i.summary,
+                    "ops": i.ops.iter().map(|o| &o.name).collect::<Vec<_>>(),
+                    "state_slots": i.state_slots.iter().map(|s| &s.slot_id).collect::<Vec<_>>(),
+                    "evaluators": i.evaluators.iter().map(|e| &e.eval_id).collect::<Vec<_>>(),
+                    "panels": i.panels.iter().map(|p| &p.panel_id).collect::<Vec<_>>(),
+                    "overlays": i.overlays.iter().map(|o| &o.overlay_id).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(HostValue::from_json(&Value::Array(items)))
+    });
+
+    let proj_disc = project.clone();
+    let discover = function("ba.ext.discover", move |args| {
+        let mut extra = Vec::new();
+        if let Some(HostValue::String(s)) = args.first() {
+            let raw = s.to_string_lossy();
+            if !raw.is_empty() {
+                extra.push(PathBuf::from(raw.into_owned()));
+            }
+        }
+        let exts = crate::handlers::ext_v2::ensure_discovered(&extra, proj_disc.as_deref())
+            .map_err(|e| command_thrown("ba.ext.discover", &e))?;
+        Ok(HostValue::from(exts.len() as f64))
+    });
+
+    let load = function("ba.ext.load", move |args| {
+        let path = text(args, 0);
+        if path.is_empty() {
+            return Err(command_thrown(
+                "ba.ext.load",
+                &CommandError::new(ErrorCode::ValidationError, "ba.ext.load requires a path"),
+            ));
+        }
+        let reg = ba_ffi::ext::native_ext_registry();
+        let host_api = ba_ffi::ba_host_api().cast();
+        let info = unsafe { reg.load_path(Path::new(&path), host_api) }.map_err(|e| {
+            command_thrown(
+                "ba.ext.load",
+                &CommandError::new(ErrorCode::InvalidState, e.to_string()),
+            )
+        })?;
+        Ok(HostValue::from(info.ext_id))
+    });
+
+    let proj_call = project;
+    let call = function("ba.ext.call", move |args| {
+        let op = text(args, 0);
+        if op.is_empty() {
+            return Err(command_thrown(
+                "ba.ext.call",
+                &CommandError::new(ErrorCode::ValidationError, "ba.ext.call requires op name"),
+            ));
+        }
+        let req = extract_bytes(args.get(1), "ba.ext.call")?;
+        let reg = ba_ffi::ext::native_ext_registry();
+        if reg.list().is_empty() {
+            let _ = crate::handlers::ext_v2::ensure_discovered(&[], proj_call.as_deref());
+        }
+        let resp = reg.call_op(&op, 0, &req).map_err(|e| {
+            command_thrown(
+                "ba.ext.call",
+                &CommandError::new(ErrorCode::InvalidState, e.to_string()),
+            )
+        })?;
+        Ok(HostValue::TypedArray(
+            TypedArray::new(TypedKind::U8, resp).expect("u8 bytes"),
+        ))
+    });
+
+    let get_state = function("ba.ext.getState", move |args| {
+        let entity = text(args, 0);
+        let slot_id = text(args, 1);
+        if slot_id.is_empty() {
+            return Err(command_thrown(
+                "ba.ext.getState",
+                &CommandError::new(ErrorCode::ValidationError, "slotId must not be empty"),
+            ));
+        }
+        let found = with_run(|run| {
+            crate::handlers::ext_v2::read_engine_state_slot(run.engine, &entity, &slot_id)
+        })
+        .ok_or_else(|| not_serving("ba.ext.getState"))?
+        .map_err(|e| command_thrown("ba.ext.getState", &e))?;
+        match found {
+            Some(bytes) => Ok(HostValue::TypedArray(
+                TypedArray::new(TypedKind::U8, bytes).expect("u8 bytes"),
+            )),
+            None => Ok(HostValue::Null),
+        }
+    });
+
+    let set_state = function("ba.ext.setState", move |args| {
+        let entity = text(args, 0);
+        let slot_id = text(args, 1);
+        if slot_id.is_empty() {
+            return Err(command_thrown(
+                "ba.ext.setState",
+                &CommandError::new(ErrorCode::ValidationError, "slotId must not be empty"),
+            ));
+        }
+        let bytes = extract_bytes(args.get(2), "ba.ext.setState")?;
+        let hash = with_run(|run| {
+            crate::handlers::ext_v2::write_engine_state_slot(
+                run.engine, &entity, &slot_id, &bytes,
+            )
+        })
+        .ok_or_else(|| not_serving("ba.ext.setState"))?
+        .map_err(|e| command_thrown("ba.ext.setState", &e))?;
+        Ok(HostValue::from(
+            blake3::Hash::from_bytes(hash).to_hex().to_string(),
+        ))
+    });
+
+    HostValue::object([
+        ("list", list),
+        ("discover", discover),
+        ("load", load),
+        ("call", call),
+        ("getState", get_state),
+        ("setState", set_state),
     ])
 }
 

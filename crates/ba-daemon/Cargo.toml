@@ -24,6 +24,8 @@ ba-blend = { path = "../ba-blend" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-ext = { path = "../ba-ext" }
+ba-ffi = { path = "../ba-ffi" }
+blake3.workspace = true
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-commands = { path = "../ba-commands" }

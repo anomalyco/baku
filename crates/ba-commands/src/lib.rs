@@ -223,6 +223,14 @@ impl HandlerRegistry {
                 queued_at: None,
             });
         }
+        if crate::handlers::ext_v2::is_ext_v2_command(cmd) {
+            let (_, params) = handlers::jobs::extract_job_options(params);
+            return Ok(Admitted {
+                cmd: cmd.to_string(),
+                params,
+                queued_at: None,
+            });
+        }
         let spec = specs.get(cmd).ok_or_else(|| {
             unknown_command(cmd)
                 .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
@@ -285,6 +293,22 @@ impl HandlerRegistry {
                 registered_commands: &self.names,
             };
             let val = crate::native_core_ops::spatial::visual_diff::handle(&mut ctx, &clean_params)?;
+            ctx.state.command_count += 1;
+            return Ok(val);
+        }
+        if crate::handlers::ext_v2::is_ext_v2_command(cmd) {
+            let clean_params = admitted.params.clone();
+            let handler = self.handlers.get(cmd).copied().ok_or_else(|| {
+                CommandError::new(ErrorCode::UnknownCommand, format!("Unknown command '{cmd}'"))
+            })?;
+            let mut ctx = CommandContext {
+                engine,
+                state,
+                config,
+                registry: specs,
+                registered_commands: &self.names,
+            };
+            let val = handler(&mut ctx, &clean_params)?;
             ctx.state.command_count += 1;
             return Ok(val);
         }

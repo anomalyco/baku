@@ -19,7 +19,19 @@ use std::{
     sync::Arc,
 };
 
-pub const BA_HOST_ABI_VERSION: u32 = 1;
+pub const BA_HOST_ABI_VERSION: u32 = 2;
+
+/// Canonical Blender IDProperty key for a generic `ba-ext` v2 binary state slot.
+/// Fits Blender's 63-byte IDProperty name limit with collision-free BLAKE3 fallback.
+pub fn ext_state_idprop_key(slot_id: &str) -> String {
+    let direct = format!("ba_ext:{slot_id}");
+    if direct.len() <= 63 {
+        direct
+    } else {
+        let h = blake3::hash(slot_id.as_bytes()).to_hex();
+        format!("ba_ext_h:{}", &h[..40])
+    }
+}
 
 pub type BaBloodEntryFn = unsafe extern "C" fn(*const BaHostApi, u64) -> i32;
 
@@ -347,6 +359,78 @@ pub struct BaHostApi {
     pub scene_set_light: unsafe extern "C" fn(u64, u32, *const BaLight) -> BaStatus,
     pub scene_light_count: unsafe extern "C" fn(u64, *mut u32) -> BaStatus,
     pub scene_remove_mesh: extern "C" fn(u64, u32) -> BaStatus,
+    pub ext_discover: unsafe extern "C" fn(*const c_char, *mut u32) -> BaStatus,
+    pub ext_load: unsafe extern "C" fn(*const c_char, *mut u8, usize, *mut usize) -> BaStatus,
+    pub ext_call: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub ext_state_get: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub ext_state_set: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *const u8,
+        usize,
+    ) -> BaStatus,
+    pub ext_eval: unsafe extern "C" fn(
+        *const c_char,
+        *const u8,
+        usize,
+        f32,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub ext_panel: unsafe extern "C" fn(
+        *const c_char,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub ext_overlay: unsafe extern "C" fn(
+        *const c_char,
+        *const u8,
+        usize,
+        f32,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub armature_set_bone_pose: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+    ) -> BaStatus,
+    pub anim_solve_fullbody_ik: unsafe extern "C" fn(
+        u64,
+        u32,
+        u32,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        u32,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -457,6 +541,16 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_set_light: ba_scene_set_light,
     scene_light_count: ba_scene_light_count,
     scene_remove_mesh: ba_scene_remove_mesh,
+    ext_discover: ba_ext_discover,
+    ext_load: ba_ext_load,
+    ext_call: ba_ext_call,
+    ext_state_get: ba_ext_state_get,
+    ext_state_set: ba_ext_state_set,
+    ext_eval: ba_ext_eval,
+    ext_panel: ba_ext_panel,
+    ext_overlay: ba_ext_overlay,
+    armature_set_bone_pose: ba_armature_set_bone_pose,
+    anim_solve_fullbody_ik: ba_anim_solve_fullbody_ik,
 };
 
 #[unsafe(no_mangle)]
@@ -790,7 +884,18 @@ impl LiveScene {
     /// Synchronize the live scene state into the warm daemon's in-memory `NativeEngine`
     /// inside an atomic `engine.transaction(...)` (zero disk writes).
     pub fn sync_to_engine(&self, engine: &mut NativeEngine) -> std::result::Result<(), String> {
-        let (frame, sampled_meshes, materials, mat_graphs, lights, cam_pose, cam_spec, world_rgb, beats) =
+        let (
+            frame,
+            sampled_meshes,
+            materials,
+            mat_graphs,
+            lights,
+            cam_pose,
+            cam_spec,
+            world_rgb,
+            beats,
+            ext_states,
+        ) =
             with(&SCENES, self.handle, |doc| {
                 let frame = doc.film.frame;
                 let sample = doc.film.sample(&doc.scene, frame)?;
@@ -828,12 +933,14 @@ impl LiveScene {
                     cam_spec,
                     sample.scene.world_color,
                     doc.film.beats.clone(),
+                    doc.ext_states.clone(),
                 ))
             })
             .map_err(|(_, msg)| msg)?;
 
         engine
             .transaction(|eng| {
+                eng.defer_evaluation(|eng| {
                 eng.frame_set(i32::try_from(frame).unwrap_or(i32::MAX))?;
 
                 // 1. Materials
@@ -1093,7 +1200,19 @@ impl LiveScene {
                     }
                 }
 
+                // 7. Persist generic binary extension state_slots into NativeEngine IDProperties
+                for ((entity, slot_id), raw_bytes) in &ext_states {
+                    let target_h = if entity.is_empty() {
+                        scene_h
+                    } else {
+                        eng.find(Kind::Object, entity).unwrap_or(scene_h)
+                    };
+                    let key = ext_state_idprop_key(slot_id);
+                    eng.idprop_set_bytes(target_h, &key, raw_bytes)?;
+                }
+
                 Ok(())
+                })
             })
             .map_err(|e| e.to_string())
     }
@@ -1403,10 +1522,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 105 function pointers.
+        // 8-byte header (abi_version + struct_size) + 115 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 105 * size_of::<usize>(),
+            8 + 115 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -424,7 +424,7 @@ fn abs_path(cwd: &Path, p: &Path) -> PathBuf {
     }
 }
 
-fn daemon_exchange(
+pub(crate) fn daemon_exchange(
     globals: &Globals,
     cmd: &str,
     params: Value,

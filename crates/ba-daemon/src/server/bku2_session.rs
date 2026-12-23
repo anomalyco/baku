@@ -3163,7 +3163,7 @@ fn json_to_binval(v: &Value) -> io::Result<BinVal> {
 // Connection-Level Priority Writer & Multiplexed Session Loop
 // ============================================================================
 
-struct SharedWriter {
+pub(crate) struct SharedWriter {
     sched: Mutex<PriorityScheduler>,
     wake: Condvar,
     closed: AtomicBool,
@@ -3178,7 +3178,11 @@ impl SharedWriter {
         })
     }
 
-    fn enqueue(&self, frame: &Frame) -> io::Result<()> {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enqueue(&self, frame: &Frame) -> io::Result<()> {
         let mut g = self.sched.lock().unwrap_or_else(|e| e.into_inner());
         g.enqueue(frame)?;
         self.wake.notify_one();
@@ -3421,6 +3425,12 @@ pub(crate) fn serve_direct(
                         break;
                     }
                 }
+                Frame::Ephemeral(ep)
+                    if matches!(ep.kind, EphemeralKind::ExtState | EphemeralKind::ExtOverlay) =>
+                {
+                    handlers::session::mark_work();
+                    handle_client_ext_ephemeral(ep, shared, tx);
+                }
                 Frame::State(_) | Frame::BlobData(_) | Frame::Ephemeral(_) | Frame::Reply(_) => {
                     // Server does not accept server-to-client frames from client.
                     break;
@@ -3530,6 +3540,16 @@ fn handle_control(
                     },
                 );
             }
+            if topic == Topic::ExtState {
+                let mut ext_subs = shared
+                    .bku2_ext_subs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let weak = Arc::downgrade(out);
+                if !ext_subs.iter().any(|w| std::sync::Weak::ptr_eq(w, &weak)) {
+                    ext_subs.push(weak);
+                }
+            }
             // Push immediate initial snapshot for this topic!
             let _ = push_topic_snapshot(topic, &subject, base_rev, 0, conn, out, shared, tx);
             conn.subs_wake.notify_all();
@@ -3537,6 +3557,14 @@ fn handle_control(
         Control::Unsubscribe { topic, .. } => {
             let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
             subs.remove(&topic);
+            if topic == Topic::ExtState {
+                let weak = Arc::downgrade(out);
+                let mut ext_subs = shared
+                    .bku2_ext_subs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                ext_subs.retain(|w| !std::sync::Weak::ptr_eq(w, &weak));
+            }
         }
         Control::Cancel { req_id } => {
             conn.cancelled_reqs
@@ -4578,10 +4606,129 @@ fn execute_action(
                 }
             }
         }
+        ActionCall::ExtV2List
+        | ActionCall::ExtStateGet { .. }
+        | ActionCall::ExtStateSet { .. }
+        | ActionCall::ExtOpCall { .. }
+        | ActionCall::ExtPanelV2 { .. }
+        | ActionCall::ExtOverlayV2 { .. } => {
+            action_span.set_label("ext_v2");
+            let op = match call {
+                ActionCall::ExtV2List => super::bku2_ext::ExtV2Rpc::List,
+                ActionCall::ExtStateGet { entity, slot_id } => {
+                    super::bku2_ext::ExtV2Rpc::StateGet { entity, slot_id }
+                }
+                ActionCall::ExtStateSet {
+                    entity,
+                    slot_id,
+                    bytes,
+                } => super::bku2_ext::ExtV2Rpc::StateSet {
+                    entity,
+                    slot_id,
+                    bytes,
+                    ephemeral: false,
+                },
+                ActionCall::ExtOpCall { op_name, req } => {
+                    super::bku2_ext::ExtV2Rpc::OpCall { op_name, req }
+                }
+                ActionCall::ExtPanelV2 { panel_id, entity } => {
+                    super::bku2_ext::ExtV2Rpc::PanelV2 { panel_id, entity }
+                }
+                ActionCall::ExtOverlayV2 {
+                    overlay_id,
+                    entity,
+                    frame,
+                    event,
+                } => super::bku2_ext::ExtV2Rpc::OverlayV2 {
+                    overlay_id,
+                    entity,
+                    frame,
+                    event,
+                },
+                _ => unreachable!(),
+            };
+            let (rtx, rrx) = mpsc::channel();
+            if tx.send(ActorMsg::ExtV2 { op, reply: rtx }).is_err() {
+                action_span.add_flags(FLAG_ERROR);
+                Reply::err(
+                    action.seq,
+                    action.trace_id,
+                    cur_rev(),
+                    "DAEMON_STOPPING",
+                    "daemon actor closed",
+                )
+            } else {
+                match rrx.recv() {
+                    Ok(Ok(rep)) => {
+                        if let Some(entry) = rep.state_broadcast {
+                            super::bku2_ext::broadcast_ext_state(shared, rep.rev, entry);
+                        }
+                        action_span.set_bytes(rep.value.len() as u32);
+                        Reply::ok(action.seq, action.trace_id, rep.rev, Some(rep.value))
+                    }
+                    Ok(Err((code, msg))) => {
+                        action_span.add_flags(FLAG_ERROR);
+                        Reply::err(action.seq, action.trace_id, cur_rev(), code, msg)
+                    }
+                    Err(_) => {
+                        action_span.add_flags(FLAG_ERROR);
+                        Reply::err(
+                            action.seq,
+                            action.trace_id,
+                            cur_rev(),
+                            "INTERNAL_ERROR",
+                            "actor dropped reply",
+                        )
+                    }
+                }
+            }
+        }
     };
 
     drop(action_span);
     finalize_idempotency(action, conn, reply)
+}
+
+fn handle_client_ext_ephemeral(
+    ep: Ephemeral,
+    shared: &Arc<Shared>,
+    tx: &Sender<ActorMsg>,
+) {
+    let EphemeralPayload::Inline(data) = ep.payload else {
+        return;
+    };
+    let op = match ep.kind {
+        EphemeralKind::ExtState => {
+            let Ok((entity, slot_id)) = bku2::decode_ephem_ext_state_meta(&ep.meta) else {
+                return;
+            };
+            super::bku2_ext::ExtV2Rpc::StateSet {
+                entity,
+                slot_id,
+                bytes: data,
+                ephemeral: true,
+            }
+        }
+        EphemeralKind::ExtOverlay => {
+            let Ok((overlay_id, entity)) = bku2::decode_ephem_ext_state_meta(&ep.meta) else {
+                return;
+            };
+            super::bku2_ext::ExtV2Rpc::OverlayV2 {
+                overlay_id,
+                entity,
+                frame: 0.0,
+                event: data,
+            }
+        }
+        _ => return,
+    };
+    let (rtx, rrx) = mpsc::channel();
+    if tx.send(ActorMsg::ExtV2 { op, reply: rtx }).is_ok()
+        && let Ok(Ok(rep)) = rrx.recv()
+        && let Some(entry) = rep.state_broadcast
+    {
+        super::bku2_ext::broadcast_ext_state(shared, rep.rev, entry);
+    }
 }
 
 fn finalize_idempotency(action: &Action, conn: &ConnState, reply: Reply) -> Reply {

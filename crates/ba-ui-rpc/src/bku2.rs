@@ -276,6 +276,7 @@ pub enum Topic {
     FarmWatch = 6,
     EditSession = 7,
     Logs = 8,
+    ExtState = 9,
 }
 
 impl Topic {
@@ -293,6 +294,7 @@ impl Topic {
             6 => Some(Self::FarmWatch),
             7 => Some(Self::EditSession),
             8 => Some(Self::Logs),
+            9 => Some(Self::ExtState),
             _ => None,
         }
     }
@@ -360,7 +362,7 @@ impl BlobKind {
     }
 }
 
-/// Ephemeral unhashed stream payload kinds (`1..=4`).
+/// Ephemeral unhashed stream payload kinds (`1..=6`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EphemeralKind {
@@ -368,6 +370,8 @@ pub enum EphemeralKind {
     CyclesProgressive = 2,
     FarmWatchDelta = 3,
     LogTail = 4,
+    ExtState = 5,
+    ExtOverlay = 6,
 }
 
 impl EphemeralKind {
@@ -381,12 +385,14 @@ impl EphemeralKind {
             2 => Some(Self::CyclesProgressive),
             3 => Some(Self::FarmWatchDelta),
             4 => Some(Self::LogTail),
+            5 => Some(Self::ExtState),
+            6 => Some(Self::ExtOverlay),
             _ => None,
         }
     }
 }
 
-/// `Action.op` (`u16`) operation discriminants (`1..=13`).
+/// `Action.op` (`u16`) operation discriminants (`1..=19`).
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionOp {
@@ -403,6 +409,12 @@ pub enum ActionOp {
     CyclesPreview = 11,
     PerfDump = 12,
     SessionList = 13,
+    ExtStateGet = 14,
+    ExtStateSet = 15,
+    ExtOpCall = 16,
+    ExtPanelV2 = 17,
+    ExtOverlayV2 = 18,
+    ExtV2List = 19,
 }
 
 impl ActionOp {
@@ -425,6 +437,12 @@ impl ActionOp {
             11 => Some(Self::CyclesPreview),
             12 => Some(Self::PerfDump),
             13 => Some(Self::SessionList),
+            14 => Some(Self::ExtStateGet),
+            15 => Some(Self::ExtStateSet),
+            16 => Some(Self::ExtOpCall),
+            17 => Some(Self::ExtPanelV2),
+            18 => Some(Self::ExtOverlayV2),
+            19 => Some(Self::ExtV2List),
             _ => None,
         }
     }
@@ -438,6 +456,8 @@ impl ActionOp {
                 | Self::DragHandle
                 | Self::ClipSelect
                 | Self::AnimKeysEdit
+                | Self::ExtStateSet
+                | Self::ExtOpCall
         )
     }
 }
@@ -1295,6 +1315,30 @@ pub enum ActionCall {
     },
     PerfDump,
     SessionList,
+    ExtStateGet {
+        entity: String,
+        slot_id: String,
+    },
+    ExtStateSet {
+        entity: String,
+        slot_id: String,
+        bytes: Vec<u8>,
+    },
+    ExtOpCall {
+        op_name: String,
+        req: Vec<u8>,
+    },
+    ExtPanelV2 {
+        panel_id: String,
+        entity: String,
+    },
+    ExtOverlayV2 {
+        overlay_id: String,
+        entity: String,
+        frame: f32,
+        event: Vec<u8>,
+    },
+    ExtV2List,
 }
 
 impl ActionCall {
@@ -1313,6 +1357,12 @@ impl ActionCall {
             Self::CyclesPreview { .. } => ActionOp::CyclesPreview,
             Self::PerfDump => ActionOp::PerfDump,
             Self::SessionList => ActionOp::SessionList,
+            Self::ExtStateGet { .. } => ActionOp::ExtStateGet,
+            Self::ExtStateSet { .. } => ActionOp::ExtStateSet,
+            Self::ExtOpCall { .. } => ActionOp::ExtOpCall,
+            Self::ExtPanelV2 { .. } => ActionOp::ExtPanelV2,
+            Self::ExtOverlayV2 { .. } => ActionOp::ExtOverlayV2,
+            Self::ExtV2List => ActionOp::ExtV2List,
         }
     }
 
@@ -1320,7 +1370,7 @@ impl ActionCall {
         let mut e = BufEnc::default();
         match self {
             Self::SetFrame { frame } => e.i32(*frame),
-            Self::ExtList | Self::PerfDump | Self::SessionList => {}
+            Self::ExtList | Self::PerfDump | Self::SessionList | Self::ExtV2List => {}
             Self::ExtPanel { ext_id, selection } | Self::ExtOverlay { ext_id, selection } => {
                 e.str(ext_id)?;
                 e.count(selection.len())?;
@@ -1389,6 +1439,38 @@ impl ActionCall {
                 e.u32(*height);
                 e.u16(*max_spp);
                 e.option(camera, |e, c| e.str(c))?;
+            }
+            Self::ExtStateGet { entity, slot_id } => {
+                e.str(entity)?;
+                e.str(slot_id)?;
+            }
+            Self::ExtStateSet {
+                entity,
+                slot_id,
+                bytes,
+            } => {
+                e.str(entity)?;
+                e.str(slot_id)?;
+                e.raw_bytes(bytes)?;
+            }
+            Self::ExtOpCall { op_name, req } => {
+                e.str(op_name)?;
+                e.raw_bytes(req)?;
+            }
+            Self::ExtPanelV2 { panel_id, entity } => {
+                e.str(panel_id)?;
+                e.str(entity)?;
+            }
+            Self::ExtOverlayV2 {
+                overlay_id,
+                entity,
+                frame,
+                event,
+            } => {
+                e.str(overlay_id)?;
+                e.str(entity)?;
+                e.f32(*frame)?;
+                e.raw_bytes(event)?;
             }
         }
         Ok(e.bytes)
@@ -1473,6 +1555,30 @@ impl ActionCall {
             },
             ActionOp::PerfDump => Self::PerfDump,
             ActionOp::SessionList => Self::SessionList,
+            ActionOp::ExtStateGet => Self::ExtStateGet {
+                entity: d.str()?,
+                slot_id: d.str()?,
+            },
+            ActionOp::ExtStateSet => Self::ExtStateSet {
+                entity: d.str()?,
+                slot_id: d.str()?,
+                bytes: d.bytes()?,
+            },
+            ActionOp::ExtOpCall => Self::ExtOpCall {
+                op_name: d.str()?,
+                req: d.bytes()?,
+            },
+            ActionOp::ExtPanelV2 => Self::ExtPanelV2 {
+                panel_id: d.str()?,
+                entity: d.str()?,
+            },
+            ActionOp::ExtOverlayV2 => Self::ExtOverlayV2 {
+                overlay_id: d.str()?,
+                entity: d.str()?,
+                frame: d.f32()?,
+                event: d.bytes()?,
+            },
+            ActionOp::ExtV2List => Self::ExtV2List,
         };
         d.finish()?;
         Ok(out)
@@ -1578,13 +1684,16 @@ impl Frame {
                 Topic::Scene
                 | Topic::StudioPanel
                 | Topic::StudioOverlay
-                | Topic::AnimTimeline => PRIO_INTERACTIVE,
+                | Topic::AnimTimeline
+                | Topic::ExtState => PRIO_INTERACTIVE,
                 Topic::CyclesLive | Topic::FarmWatch | Topic::EditSession | Topic::Logs => {
                     PRIO_OUTPUT
                 }
             },
             Self::Ephemeral(e) => match e.kind {
-                EphemeralKind::LiveBonePose => PRIO_INTERACTIVE,
+                EphemeralKind::LiveBonePose
+                | EphemeralKind::ExtState
+                | EphemeralKind::ExtOverlay => PRIO_INTERACTIVE,
                 EphemeralKind::CyclesProgressive
                 | EphemeralKind::FarmWatchDelta
                 | EphemeralKind::LogTail => PRIO_OUTPUT,
@@ -2723,4 +2832,210 @@ impl PoolSlotRing {
         entry.in_flight = false;
         Ok(())
     }
+}
+// =============================================================================
+// Generic `ba-ext` v2 Binary Body Codecs (Zero JSON, Zero Domain Hardcoding)
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtStateSyncEntry {
+    pub entity: String,
+    pub slot_id: String,
+    pub blake3: [u8; 32],
+    pub bytes: Vec<u8>,
+}
+
+fn push_ext_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn push_ext_str(out: &mut Vec<u8>, s: &str) {
+    push_ext_bytes(out, s.as_bytes());
+}
+
+pub fn encode_ext_state_sync(entries: &[ExtStateSyncEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        push_ext_str(&mut out, &e.entity);
+        push_ext_str(&mut out, &e.slot_id);
+        out.extend_from_slice(&e.blake3);
+        push_ext_bytes(&mut out, &e.bytes);
+    }
+    out
+}
+
+pub fn decode_ext_state_sync(body: &[u8]) -> io::Result<Vec<ExtStateSyncEntry>> {
+    let mut d = BufDec::new(body);
+    let count = d.count()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entity = d.str()?;
+        let slot_id = d.str()?;
+        let blake3 = d.hash()?;
+        let bytes = d.bytes()?;
+        out.push(ExtStateSyncEntry {
+            entity,
+            slot_id,
+            blake3,
+            bytes,
+        });
+    }
+    d.finish()?;
+    Ok(out)
+}
+
+pub fn encode_ext_state_get_args(entity: &str, slot_id: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_ext_str(&mut out, entity);
+    push_ext_str(&mut out, slot_id);
+    out
+}
+
+pub fn decode_ext_state_get_args(args: &[u8]) -> io::Result<(String, String)> {
+    let mut d = BufDec::new(args);
+    let entity = d.str()?;
+    let slot_id = d.str()?;
+    d.finish()?;
+    Ok((entity, slot_id))
+}
+
+pub fn encode_ext_state_get_reply(found: bool, blake3: [u8; 32], bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(37 + bytes.len());
+    out.push(u8::from(found));
+    out.extend_from_slice(&blake3);
+    push_ext_bytes(&mut out, bytes);
+    out
+}
+
+pub fn decode_ext_state_get_reply(val: &[u8]) -> io::Result<(bool, [u8; 32], Vec<u8>)> {
+    let mut d = BufDec::new(val);
+    let found = d.u8()? != 0;
+    let blake3 = d.hash()?;
+    let bytes = d.bytes()?;
+    d.finish()?;
+    Ok((found, blake3, bytes))
+}
+
+pub fn encode_ext_state_set_args(entity: &str, slot_id: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_ext_str(&mut out, entity);
+    push_ext_str(&mut out, slot_id);
+    push_ext_bytes(&mut out, bytes);
+    out
+}
+
+pub fn decode_ext_state_set_args(args: &[u8]) -> io::Result<(String, String, Vec<u8>)> {
+    let mut d = BufDec::new(args);
+    let entity = d.str()?;
+    let slot_id = d.str()?;
+    let bytes = d.bytes()?;
+    d.finish()?;
+    Ok((entity, slot_id, bytes))
+}
+
+pub fn encode_ext_state_set_reply(blake3: [u8; 32], len: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&blake3);
+    out.extend_from_slice(&len.to_le_bytes());
+    out
+}
+
+pub fn decode_ext_state_set_reply(val: &[u8]) -> io::Result<([u8; 32], u32)> {
+    let mut d = BufDec::new(val);
+    let blake3 = d.hash()?;
+    let len = d.u32()?;
+    d.finish()?;
+    Ok((blake3, len))
+}
+
+pub fn encode_ext_op_call_args(op_name: &str, req: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_ext_str(&mut out, op_name);
+    push_ext_bytes(&mut out, req);
+    out
+}
+
+pub fn decode_ext_op_call_args(args: &[u8]) -> io::Result<(String, Vec<u8>)> {
+    let mut d = BufDec::new(args);
+    let op_name = d.str()?;
+    let req = d.bytes()?;
+    d.finish()?;
+    Ok((op_name, req))
+}
+
+pub fn encode_ext_op_call_reply(resp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + resp.len());
+    push_ext_bytes(&mut out, resp);
+    out
+}
+
+pub fn decode_ext_op_call_reply(val: &[u8]) -> io::Result<Vec<u8>> {
+    let mut d = BufDec::new(val);
+    let resp = d.bytes()?;
+    d.finish()?;
+    Ok(resp)
+}
+
+pub fn encode_ext_panel_v2_args(panel_id: &str, entity: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_ext_str(&mut out, panel_id);
+    push_ext_str(&mut out, entity);
+    out
+}
+
+pub fn decode_ext_panel_v2_args(args: &[u8]) -> io::Result<(String, String)> {
+    let mut d = BufDec::new(args);
+    let panel_id = d.str()?;
+    let entity = d.str()?;
+    d.finish()?;
+    Ok((panel_id, entity))
+}
+
+pub fn encode_ext_overlay_v2_args(
+    overlay_id: &str,
+    entity: &str,
+    frame: f32,
+    event: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_ext_str(&mut out, overlay_id);
+    push_ext_str(&mut out, entity);
+    out.extend_from_slice(&frame.to_le_bytes());
+    push_ext_bytes(&mut out, event);
+    out
+}
+
+pub fn decode_ext_overlay_v2_args(args: &[u8]) -> io::Result<(String, String, f32, Vec<u8>)> {
+    let mut d = BufDec::new(args);
+    let overlay_id = d.str()?;
+    let entity = d.str()?;
+    let frame = d.f32()?;
+    let event = d.bytes()?;
+    d.finish()?;
+    Ok((overlay_id, entity, frame, event))
+}
+
+pub fn encode_ext_overlay_v2_reply(bov1: &[u8], updated_state: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + bov1.len() + updated_state.len());
+    push_ext_bytes(&mut out, bov1);
+    push_ext_bytes(&mut out, updated_state);
+    out
+}
+
+pub fn decode_ext_overlay_v2_reply(val: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut d = BufDec::new(val);
+    let bov1 = d.bytes()?;
+    let updated_state = d.bytes()?;
+    d.finish()?;
+    Ok((bov1, updated_state))
+}
+
+pub fn encode_ephem_ext_state_meta(entity: &str, slot_id: &str) -> Vec<u8> {
+    encode_ext_state_get_args(entity, slot_id)
+}
+
+pub fn decode_ephem_ext_state_meta(meta: &[u8]) -> io::Result<(String, String)> {
+    decode_ext_state_get_args(meta)
 }

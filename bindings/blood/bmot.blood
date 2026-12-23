@@ -1,0 +1,100 @@
+namespace baku
+
+// Pure-Blood `.bmot` v1 binary motion writer matching `ba-anim` / `baku_client` byte-for-byte.
+// Layout: 128-byte header ("BMOT" + version=1 + flags + fps + counts + rig_kind + 64B zero + 32B BLAKE3)
+// followed by parent indices (i16 LE, 4B padded), rest offsets (f32x3 LE), joint names (u16 len + utf8),
+// blendshape names, 16-byte alignment padding, root_pos (f32x3 * frames), joint_rot (f32x4 * frames * joints),
+// optional foot_contacts (f32x4 * frames), optional blendshapes, optional key_author (u8 * frames).
+
+pub const BMOT_HEADER_BYTES: u64 = 128
+pub const BMOT_VERSION: u32 = 1
+pub const BMOT_FLAG_CONTACTS: u32 = 1
+pub const BMOT_FLAG_AUTHOR: u32 = 2
+pub const BMOT_FLAG_LOOPING: u32 = 4
+
+pub struct BmotClipV1 {
+    pub fps: f32 = 24.0
+    pub rig_kind: u32 = 0
+    pub looping: bool = false
+    pub frame_count: u64 = 0
+    pub joint_names: Vec<str> = []
+    pub parent_indices: Vec<i32> = []
+    pub rest_offsets: Vec<f32> = []
+    pub blendshape_names: Vec<str> = []
+    pub root_pos: Vec<f32> = []
+    pub joint_rot: Vec<f32> = []
+    pub foot_contacts: Vec<f32> = []
+    pub blendshapes: Vec<f32> = []
+    pub key_author: Vec<u8> = []
+}
+
+pub fn encode_bmot_v1(c: BmotClipV1) -> Option<Vec<u8>> {
+    let frames = c.frame_count
+    let joints = c.joint_names.len()
+    let shapes = c.blendshape_names.len()
+    if frames == 0 || joints == 0 || !std.f32.is_finite(c.fps) || c.fps <= 0.0 { return .None }
+    if c.parent_indices.len() != joints || c.rest_offsets.len() != joints * 3 { return .None }
+    if c.root_pos.len() != frames * 3 || c.joint_rot.len() != frames * joints * 4 { return .None }
+    let flags = (if c.foot_contacts.len() == frames * 4 { BMOT_FLAG_CONTACTS } else { 0u32 }) |
+        (if c.key_author.len() == frames { BMOT_FLAG_AUTHOR } else { 0u32 }) |
+        (if c.looping { BMOT_FLAG_LOOPING } else { 0u32 })
+
+    let payload = std.bytes.Bytes.new()
+    for p in c.parent_indices {
+        let u: u16 = if p < 0 { (65536 + p).to_u16() } else { p.to_u16() }
+        payload.push_u16_le(u)
+    }
+    while payload.len() % 4 != 0 { payload.push_byte(0u8) }
+    for v in c.rest_offsets { payload.push_u32_le(std.f32.to_bits(v)) }
+    for s in c.joint_names {
+        if s.len == 0 || s.len > 65535 { return .None }
+        payload.push_u16_le(s.len.to_u16())
+        payload.push_str(s)
+    }
+    for s in c.blendshape_names {
+        if s.len == 0 || s.len > 65535 { return .None }
+        payload.push_u16_le(s.len.to_u16())
+        payload.push_str(s)
+    }
+    while (BMOT_HEADER_BYTES + payload.len()) % 16 != 0 { payload.push_byte(0u8) }
+    for v in c.root_pos { payload.push_u32_le(std.f32.to_bits(v)) }
+    for v in c.joint_rot { payload.push_u32_le(std.f32.to_bits(v)) }
+    if (flags & BMOT_FLAG_CONTACTS) != 0 {
+        for v in c.foot_contacts { payload.push_u32_le(std.f32.to_bits(v)) }
+    }
+    if shapes > 0 {
+        if c.blendshapes.len() != frames * shapes { return .None }
+        for v in c.blendshapes { payload.push_u32_le(std.f32.to_bits(v)) }
+    }
+    if (flags & BMOT_FLAG_AUTHOR) != 0 {
+        for a in c.key_author { payload.push_byte(a) }
+    }
+
+    let digest = std.hash.blake3(payload.view_of())
+    let out = std.bytes.Bytes.with_capacity(BMOT_HEADER_BYTES + payload.len())
+    out.push_str("BMOT")
+    out.push_u32_le(BMOT_VERSION)
+    out.push_u32_le(flags)
+    out.push_u32_le(std.f32.to_bits(c.fps))
+    out.push_u32_le(frames.to_u32())
+    out.push_u32_le(joints.to_u32())
+    out.push_u32_le(shapes.to_u32())
+    out.push_u32_le(c.rig_kind)
+    out.push_bytes([0u8; 64])
+    out.push_bytes(digest)
+    out.push_bytes(payload.view_of())
+
+    let vec = Vec.with_capacity<u8>(out.len())
+    vec.push_bytes(out.view_of())
+    .Some(vec)
+}
+
+pub fn write_bmot_v1(path: str, c: BmotClipV1) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = encode_bmot_v1(c) else { return false }
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
