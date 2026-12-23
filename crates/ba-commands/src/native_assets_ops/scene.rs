@@ -460,6 +460,7 @@ pub fn collect(
     let mut model = Model::default();
     let mut names = Vec::new();
     let mut materials: HashMap<u64, usize> = HashMap::new();
+    let mut skins_by_arm: HashMap<u64, usize> = HashMap::new();
     for em in engine.evaluated_meshes()? {
         let exportable = em.visibility != 0 || em.flags & AUTHORED_HIDDEN != 0;
         if !exportable || wanted.as_ref().is_some_and(|w| !w.contains(&em.name)) {
@@ -496,6 +497,165 @@ pub fn collect(
                 }),
             };
             mesh.slots.push(index);
+        }
+        if let Some(obj) = object
+            && let Ok(Some(mesh_data)) = engine.ptr(obj, "data")
+            && let Ok(authored_mesh) = engine.mesh_read(obj)
+        {
+            // Collect extra UV layers (index 1+) and vertex colors when topology matches
+            if mesh.corners.len() == authored_mesh.corner_verts.len() {
+                for uv_layer in authored_mesh.uv_maps.iter().skip(1) {
+                    if uv_layer.values.len() == mesh.corners.len() {
+                        mesh.extra_uvs
+                            .push((uv_layer.name.clone(), uv_layer.values.to_vec()));
+                    }
+                }
+                for col_layer in &authored_mesh.colors {
+                    if col_layer.values.len() == mesh.corners.len() {
+                        mesh.colors
+                            .push((col_layer.name.clone(), col_layer.values.to_vec()));
+                    } else if col_layer.values.len() == authored_mesh.positions.len() {
+                        let expanded: Vec<[f32; 4]> = mesh
+                            .corners
+                            .iter()
+                            .map(|&v| {
+                                col_layer
+                                    .values
+                                    .get(v as usize)
+                                    .copied()
+                                    .unwrap_or([1.0; 4])
+                            })
+                            .collect();
+                        mesh.colors.push((col_layer.name.clone(), expanded));
+                    }
+                }
+            }
+            // Collect Shape Keys (Morph Targets) when vertex count matches
+            if let Some((basis_pts, keys)) = super::gltf_rig::read_shape_keys(engine, mesh_data)
+                && basis_pts.len() == mesh.positions.len()
+            {
+                // Restore Basis rest positions so blend shapes are relative to Basis!
+                mesh.positions = basis_pts.clone();
+                for (kname, kpts, curval) in keys {
+                    if kpts.len() == basis_pts.len() {
+                        let deltas: Vec<[f32; 3]> = basis_pts
+                            .iter()
+                            .zip(&kpts)
+                            .map(|(b, k)| [k[0] - b[0], k[1] - b[1], k[2] - b[2]])
+                            .collect();
+                        mesh.morph_targets.push(super::model::MorphTarget {
+                            name: kname,
+                            deltas,
+                            default_weight: curval,
+                        });
+                    }
+                }
+            }
+            // Collect Armature skin & vertex weights
+            let arm_obj = engine.modifiers(obj).ok().and_then(|mods| {
+                mods.into_iter().find_map(|m| {
+                    if engine.modifier_kind(m).ok()? == "ARMATURE" {
+                        engine.ptr(m, "object").ok().flatten()
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(arm_obj) = arm_obj
+                && mesh.positions.len() == authored_mesh.positions.len()
+                && let Ok(Some(arm_data)) = engine.ptr(arm_obj, "data")
+                && let Ok(bones) = engine.bones(arm_data)
+                && !bones.is_empty()
+            {
+                let arm_old = arm_obj.old();
+                let skin_idx = if let Some(&idx) = skins_by_arm.get(&arm_old) {
+                    idx
+                } else {
+                    let mut bone_handles = Vec::new();
+                    let mut bone_meta = Vec::new();
+                    for b in bones {
+                        if let Ok((head, tail, _, _, _, parent)) = engine.edit_bone_info(b) {
+                            let bname = engine
+                                .value(b)
+                                .map(|v| v.string("name").to_owned())
+                                .unwrap_or_else(|_| "Bone".into());
+                            bone_handles.push(b);
+                            bone_meta.push((bname, head, tail, parent));
+                        }
+                    }
+                    let arm_name = engine
+                        .value(arm_obj)
+                        .map(|v| v.id_name().to_owned())
+                        .unwrap_or_else(|_| "Armature".into());
+                    // Transform armature-space head/tail to world space using armature object TRS
+                    let loc = engine
+                        .get_json(arm_obj, "location")
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<[f32; 3]>(v).ok())
+                        .unwrap_or([0.0; 3]);
+                    let rot = engine
+                        .get_json(arm_obj, "rotation_euler")
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<[f32; 3]>(v).ok())
+                        .unwrap_or([0.0; 3]);
+                    let scl = engine
+                        .get_json(arm_obj, "scale")
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<[f32; 3]>(v).ok())
+                        .unwrap_or([1.0; 3]);
+                    let arm_mat = Mat4::from_scale_rotation_translation(
+                        Vec3::from_array(scl),
+                        glam::Quat::from_euler(EulerRot::ZYX, rot[2], rot[1], rot[0]),
+                        Vec3::from_array(loc),
+                    );
+                    let joints: Vec<super::model::Joint> = bone_meta
+                        .iter()
+                        .map(|(bname, head, tail, parent)| {
+                            let p_idx = parent.and_then(|ph| {
+                                bone_handles.iter().position(|&bh| bh.old() == ph.old())
+                            });
+                            super::model::Joint {
+                                name: bname.clone(),
+                                head: arm_mat.transform_point3(Vec3::from_array(*head)).to_array(),
+                                tail: arm_mat.transform_point3(Vec3::from_array(*tail)).to_array(),
+                                parent: p_idx,
+                            }
+                        })
+                        .collect();
+                    let idx = model.skins.len();
+                    model.skins.push(Skin {
+                        name: arm_name,
+                        joints,
+                    });
+                    skins_by_arm.insert(arm_old, idx);
+                    idx
+                };
+                // Restore un-deformed rest mesh positions so skin deformer binds cleanly
+                mesh.positions = authored_mesh.positions.clone();
+                let mut weights: Vec<Vec<(u32, f32)>> = vec![Vec::new(); mesh.positions.len()];
+                let joint_names: HashMap<&str, u32> = model.skins[skin_idx]
+                    .joints
+                    .iter()
+                    .enumerate()
+                    .map(|(ji, j)| (j.name.as_str(), ji as u32))
+                    .collect();
+                if let Ok(vg_names) = engine.mesh_vertex_group_names(obj) {
+                    for vg in vg_names {
+                        let Some(&jid) = joint_names.get(vg.as_str()) else {
+                            continue;
+                        };
+                        if let Ok(w_list) = engine.mesh_vertex_group_weights(obj, &vg) {
+                            for (vi, w) in w_list.into_iter().enumerate() {
+                                if vi < weights.len() && w.is_finite() && w > 0.0 {
+                                    weights[vi].push((jid, w));
+                                }
+                            }
+                        }
+                    }
+                }
+                mesh.skin = Some(skin_idx);
+                mesh.weights = weights;
+            }
         }
         names.push(em.name.clone());
         model.meshes.push(mesh);
@@ -677,10 +837,115 @@ pub fn collect_motions(
             });
         }
     }
-    let moving = !motions.is_empty();
+    // Also sample skeletal bone poses and morph target weights across span!
+    let mut bone_motions = Vec::new();
+    let mut morph_motions = Vec::new();
+    if !model.skins.is_empty() || model.meshes.iter().any(|m| !m.morph_targets.is_empty()) {
+        let checkpoint = engine.checkpoint();
+        let frame_count = (span.1 - span.0 + 1).max(0) as usize;
+        // Map skin index -> armature object handle
+        let arm_objs: Vec<Option<Handle>> = model
+            .skins
+            .iter()
+            .map(|s| engine.find(Kind::Object, &s.name).ok())
+            .collect();
+        let mut bone_series: Vec<Vec<Vec<[f32; 12]>>> = model
+            .skins
+            .iter()
+            .map(|s| vec![Vec::with_capacity(frame_count); s.joints.len()])
+            .collect();
+        let mesh_datas: Vec<Option<Handle>> = mesh_names
+            .iter()
+            .map(|n| engine.find(Kind::Object, n).ok().and_then(|o| engine.ptr(o, "data").ok().flatten()))
+            .collect();
+        let mut morph_series: Vec<Vec<Vec<f32>>> = model
+            .meshes
+            .iter()
+            .map(|m| vec![Vec::with_capacity(frame_count); m.morph_targets.len()])
+            .collect();
+
+        let sampled: Result<(), CommandError> = (span.0..=span.1).try_for_each(|f| {
+            let fi = i32::try_from(f).map_err(|_| {
+                CommandError::new(ErrorCode::ValidationError, "frame out of range")
+            })?;
+            engine.frame_set(fi)?;
+            for (si, arm_opt) in arm_objs.iter().enumerate() {
+                if let Some(arm_obj) = arm_opt
+                    && let Ok(pose) = engine.evaluated_bone_matrices(*arm_obj)
+                {
+                    let by_name: HashMap<String, Mat4> = pose
+                        .bones
+                        .into_iter()
+                        .map(|eb| (eb.name, pose.world * eb.matrix))
+                        .collect();
+                    for (ji, j) in model.skins[si].joints.iter().enumerate() {
+                        if let Some(&m) = by_name.get(&j.name) {
+                            bone_series[si][ji].push(super::model::rows(m));
+                        }
+                    }
+                }
+            }
+            for (mi, mesh) in model.meshes.iter().enumerate() {
+                if mesh.morph_targets.is_empty() {
+                    continue;
+                }
+                if let Some(data_h) = mesh_datas.get(mi).copied().flatten() {
+                    let tnames: Vec<String> = mesh.morph_targets.iter().map(|t| t.name.clone()).collect();
+                    let w = super::gltf_rig::sample_morph_weights_at(engine, data_h, &tnames, f as f64);
+                    for (ti, val) in w.into_iter().enumerate() {
+                        morph_series[mi][ti].push(val);
+                    }
+                }
+            }
+            Ok(())
+        });
+        let _ = engine.restore(&checkpoint);
+        sampled?;
+
+        for (si, joints) in bone_series.into_iter().enumerate() {
+            for (ji, transforms) in joints.into_iter().enumerate() {
+                if transforms.len() == frame_count && frame_count >= 2 {
+                    let still = transforms.windows(2).all(|p| {
+                        p[0].iter()
+                            .zip(p[1])
+                            .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(1.0))
+                    });
+                    if !still {
+                        bone_motions.push(super::model::BoneMotion {
+                            animation: 0,
+                            skin: si,
+                            joint: ji,
+                            first_frame,
+                            transforms,
+                        });
+                    }
+                }
+            }
+        }
+        for (mi, targets) in morph_series.into_iter().enumerate() {
+            for (ti, weights) in targets.into_iter().enumerate() {
+                if weights.len() == frame_count && frame_count >= 2 {
+                    let still = weights.windows(2).all(|p| (p[0] - p[1]).abs() <= 1e-5);
+                    if !still {
+                        morph_motions.push(super::model::MorphMotion {
+                            animation: 0,
+                            mesh: mi,
+                            target: ti,
+                            first_frame,
+                            weights,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let moving = !motions.is_empty() || !bone_motions.is_empty() || !morph_motions.is_empty();
     if moving {
         model.animations = vec!["Animation".to_owned()];
         model.motions = motions;
+        model.bone_motions = bone_motions;
+        model.morph_motions = morph_motions;
     }
     Ok(moving)
 }
@@ -697,62 +962,104 @@ pub struct Built {
     pub warnings: Vec<String>,
 }
 
-/// Location, XYZ Euler rotation and scale, when they reproduce the matrix.
+/// Location, XYZ Euler rotation and scale, when they reproduce the matrix
+/// (including mirrored transforms where determinant < 0).
 fn decompose(m: Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
     // In doubles: a scale of 1e20 has a determinant no float holds.
     let m = m.as_dmat4();
-    if !m.is_finite() || m.determinant() <= 0. {
+    let det = m.determinant();
+    if !m.is_finite() || !det.is_finite() || det.abs() < 1e-18 {
         return None;
     }
     // Rotation and scale reproduce the matrix only when its axes are perpendicular.
     let axes = [m.x_axis, m.y_axis, m.z_axis].map(|axis| axis.truncate());
-    if axes.iter().any(|axis| axis.length() < 1e-12) {
+    let lens = axes.map(|a| a.length());
+    if lens.iter().any(|&l| !l.is_finite() || l < 1e-12) {
         return None;
     }
     for (a, b) in [(0, 1), (1, 2), (0, 2)] {
-        if axes[a].dot(axes[b]).abs() > 1e-5 * axes[a].length() * axes[b].length() {
+        if axes[a].dot(axes[b]).abs() > 1e-5 * lens[a] * lens[b] {
             return None;
         }
     }
-    let (scale, rotation, translation) = m.to_scale_rotation_translation();
-    let (z, y, x) = rotation.normalize().to_euler(EulerRot::ZYX);
-    let (location, rotation, scale) = (
-        translation.as_vec3().to_array(),
-        [x as f32, y as f32, z as f32],
-        scale.as_vec3().to_array(),
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    let rot_mat = glam::DMat3::from_cols(
+        axes[0] * (sign / lens[0]),
+        axes[1] * (sign / lens[1]),
+        axes[2] * (sign / lens[2]),
     );
-    // What a float cannot hold, or holds as nothing, is baked instead.
-    let usable = location.iter().chain(&rotation).all(|v| v.is_finite())
-        && scale.iter().all(|v| v.is_finite() && *v > 0.);
-    usable.then_some((location, rotation, scale))
+    let rotation = glam::DQuat::from_mat3(&rot_mat).normalize();
+    let (z, y, x) = rotation.to_euler(EulerRot::ZYX);
+    let translation = m.w_axis.truncate();
+    let scale = [
+        (lens[0] * sign) as f32,
+        (lens[1] * sign) as f32,
+        (lens[2] * sign) as f32,
+    ];
+    let location = translation.as_vec3().to_array();
+    let rot_euler = [x as f32, y as f32, z as f32];
+    let usable = location.iter().chain(&rot_euler).all(|v| v.is_finite())
+        && scale.iter().all(|v| v.is_finite() && v.abs() > 0.);
+    usable.then_some((location, rot_euler, scale))
 }
 
-/// One vertex per distinct position; corners keep their own normals and UVs.
+/// One vertex per distinct (position, skin-weights) pair; corners keep their own normals and UVs.
+/// Never merges coincident vertices that belong to different skin joints/weights!
 fn weld(mesh: &mut Mesh) {
-    let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+    type WeldKey = ([u32; 3], Vec<(u32, u32)>);
+    let mut seen: HashMap<WeldKey, u32> = HashMap::new();
     let mut positions = Vec::new();
+    let has_weights = mesh.weights.len() == mesh.positions.len();
     let remap: Vec<u32> = mesh
         .positions
         .iter()
-        .map(|p| {
-            let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
-            *seen.entry(key).or_insert_with(|| {
+        .enumerate()
+        .map(|(idx, p)| {
+            let pos_key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
+            let mut w_key = if has_weights {
+                mesh.weights[idx]
+                    .iter()
+                    .map(|&(j, w)| (j, (w * 10000.0).round() as u32))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            w_key.sort_unstable();
+            *seen.entry((pos_key, w_key)).or_insert_with(|| {
                 positions.push(*p);
                 positions.len() as u32 - 1
             })
         })
         .collect();
-    // Welded vertices are held as the first of them was.
-    if !mesh.weights.is_empty() {
-        let mut weights = vec![None; positions.len()];
+    let new_len = positions.len();
+    if has_weights {
+        let mut weights = vec![None; new_len];
         for (old, held) in std::mem::take(&mut mesh.weights).into_iter().enumerate() {
             weights[remap[old] as usize].get_or_insert(held);
         }
         mesh.weights = weights.into_iter().map(Option::unwrap_or_default).collect();
     }
+    for target in &mut mesh.morph_targets {
+        if target.deltas.len() == remap.len() {
+            let mut new_deltas = vec![[0.0; 3]; new_len];
+            let mut filled = vec![false; new_len];
+            for (old, delta) in target.deltas.iter().enumerate() {
+                let dst = remap[old] as usize;
+                if !filled[dst] {
+                    new_deltas[dst] = *delta;
+                    filled[dst] = true;
+                }
+            }
+            target.deltas = new_deltas;
+        }
+    }
     mesh.positions = positions;
     for corner in &mut mesh.corners {
         *corner = remap[*corner as usize];
+    }
+    for edge in &mut mesh.edges {
+        edge[0] = remap[edge[0] as usize];
+        edge[1] = remap[edge[1] as usize];
     }
 }
 
@@ -933,18 +1240,110 @@ fn image_node(
 /// Wire the material's images into its Principled BSDF the way Blender's glTF
 /// importer lays them out: base colour, metallic-roughness through Separate
 /// Color, the normal map through Normal Map, and emission.
+/// Wire UVMap (for texCoord > 0) and/or ShaderNodeMapping (for KHR_texture_transform)
+/// into an Image Texture node's Vector input.
+fn wire_uv_and_transform(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    tex_node: Handle,
+    slot_key: &str,
+    material: &Material,
+    loc: [f32; 2],
+) -> DomResult<()> {
+    let tc = material.tex_coords.get(slot_key).copied().unwrap_or(0);
+    let tr = material.uv_transforms.get(slot_key).copied();
+    if tc == 0 && tr.is_none() {
+        return Ok(());
+    }
+    let vec_in = engine.find_socket(tex_node, "Vector")?;
+    let (mut src_node, mut src_out) = if tc > 0 {
+        let uv_node =
+            engine.create_node_at(tree, "ShaderNodeUVMap", "UV Map", [loc[0] - 450., loc[1]])?;
+        let uv_out = engine.create_output_socket(uv_node, "NodeSocketVector", "UV", "UV")?;
+        let uv_name = format!("UVMap.{tc:03}");
+        let _ = engine.set_json(uv_node, "uv_map", json!(uv_name));
+        (uv_node, uv_out)
+    } else {
+        let coord = engine.create_node_at(
+            tree,
+            "ShaderNodeTexCoord",
+            "Texture Coordinate",
+            [loc[0] - 450., loc[1]],
+        )?;
+        let uv_out = engine.create_output_socket(coord, "NodeSocketVector", "UV", "UV")?;
+        (coord, uv_out)
+    };
+    if let Some(tr) = tr {
+        let map = engine.create_node_at(
+            tree,
+            "ShaderNodeMapping",
+            "Mapping",
+            [loc[0] - 220., loc[1]],
+        )?;
+        let v_in = engine.create_input_socket(map, "NodeSocketVector", "Vector", "Vector")?;
+        let loc_in = engine.create_input_socket(map, "NodeSocketVector", "Location", "Location")?;
+        let rot_in = engine.create_input_socket(map, "NodeSocketVector", "Rotation", "Rotation")?;
+        let scl_in = engine.create_input_socket(map, "NodeSocketVector", "Scale", "Scale")?;
+        let v_out = engine.create_output_socket(map, "NodeSocketVector", "Vector", "Vector")?;
+        // Convert glTF top-left UV transform back into Blender bottom-left UV Mapping.
+        let (sin, cos) = tr.rotation.sin_cos();
+        let bl_off = [
+            tr.offset[0] + tr.scale[1] * sin,
+            1.0 - tr.offset[1] - tr.scale[1] * cos,
+            0.0,
+        ];
+        engine.set_socket_vector(loc_in, bl_off)?;
+        engine.set_socket_vector(rot_in, [0.0, 0.0, tr.rotation])?;
+        engine.set_socket_vector(scl_in, [tr.scale[0], tr.scale[1], 1.0])?;
+        engine.create_link(tree, src_node, src_out, map, v_in)?;
+        src_node = map;
+        src_out = v_out;
+    }
+    engine.create_link(tree, src_node, src_out, tex_node, vec_in)?;
+    Ok(())
+}
+
+/// Resolve an image for a Non-Color data role without mutating an sRGB image's colorspace.
+fn resolve_non_color_image(
+    engine: &mut NativeEngine,
+    tex_index: usize,
+    images: &[Handle],
+    srgb_used: &HashSet<usize>,
+    non_color_clones: &mut HashMap<usize, Handle>,
+    model_textures: &[super::model::Texture],
+) -> DomResult<Option<Handle>> {
+    let Some(&base) = images.get(tex_index) else {
+        return Ok(None);
+    };
+    if srgb_used.contains(&tex_index) {
+        if let Some(&cloned) = non_color_clones.get(&tex_index) {
+            return Ok(Some(cloned));
+        }
+        let tex = &model_textures[tex_index];
+        let clone_name = id_name(engine, &format!("{}_NonColor", tex.name), "Image_NonColor");
+        let cloned = engine.create_packed_image(&clone_name, "", &tex.bytes)?;
+        engine.set_json(cloned, "colorspace_settings.name", json!("Non-Color"))?;
+        non_color_clones.insert(tex_index, cloned);
+        return Ok(Some(cloned));
+    }
+    engine.set_json(base, "colorspace_settings.name", json!("Non-Color"))?;
+    Ok(Some(base))
+}
+
+/// Wire the material's images into its Principled BSDF (and glTF Settings / Volume nodes).
+#[allow(clippy::too_many_arguments)]
 fn wire_textures(
     engine: &mut NativeEngine,
     tree: Handle,
     principled: Handle,
     material: &Material,
     images: &[Handle],
+    model_textures: &[super::model::Texture],
+    srgb_used: &HashSet<usize>,
+    non_color_clones: &mut HashMap<usize, Handle>,
     warnings: &mut Vec<String>,
 ) -> DomResult<()> {
-    let image = |index: Option<usize>| index.and_then(|index| images.get(index).copied());
-    let data = |engine: &mut NativeEngine, image: Handle| {
-        engine.set_json(image, "colorspace_settings.name", json!("Non-Color"))
-    };
+    let srgb_image = |index: Option<usize>| index.and_then(|index| images.get(index).copied());
     let link = |engine: &mut NativeEngine, from: [Handle; 2], to: Handle, input: &str| {
         let socket = engine.find_socket(to, input)?;
         engine
@@ -957,19 +1356,48 @@ fn wire_textures(
             material.name
         ));
     };
-    if let Some(base) = image(material.texture) {
+    if let Some(base) = srgb_image(material.texture) {
         let [node, color, alpha] = image_node(engine, tree, base, [-300., 300.])?;
+        wire_uv_and_transform(engine, tree, node, "base_color", material, [-300., 300.])?;
         link(engine, [node, color], principled, "Base Color")?;
         if material.alpha_texture {
-            link(engine, [node, alpha], principled, "Alpha")?;
+            if material.alpha_mode == "MASK" {
+                let math = engine.create_node_at(tree, "ShaderNodeMath", "Alpha Cutoff", [-100., 220.])?;
+                let _ = engine.set_json(math, "operation", json!("GREATER_THAN"));
+                let v0 = engine.create_input_socket(math, "NodeSocketFloat", "Value", "Value")?;
+                let v1 = engine.create_input_socket(math, "NodeSocketFloat", "Value", "Value_001")?;
+                let out = engine.create_output_socket(math, "NodeSocketFloat", "Value", "Value")?;
+                engine.set_socket_float(v1, material.alpha_cutoff.clamp(0.0, 1.0))?;
+                engine.create_link(tree, node, alpha, math, v0)?;
+                link(engine, [math, out], principled, "Alpha")?;
+            } else {
+                link(engine, [node, alpha], principled, "Alpha")?;
+            }
         }
         if material.base_color != [1.; 4] {
             scaled("base colour", warnings);
         }
     }
-    if let Some(packed) = image(material.metallic_roughness_texture) {
-        data(engine, packed)?;
+    let mut mr_separate: Option<(Handle, Handle, usize)> = None;
+    if let Some(packed_idx) = material.metallic_roughness_texture
+        && let Some(packed) = resolve_non_color_image(
+            engine,
+            packed_idx,
+            images,
+            srgb_used,
+            non_color_clones,
+            model_textures,
+        )?
+    {
         let [node, color, _] = image_node(engine, tree, packed, [-600., 0.])?;
+        wire_uv_and_transform(
+            engine,
+            tree,
+            node,
+            "metallic_roughness",
+            material,
+            [-600., 0.],
+        )?;
         let separate = engine.create_node_at(
             tree,
             "ShaderNodeSeparateColor",
@@ -985,13 +1413,95 @@ fn wire_textures(
         engine.create_link(tree, node, color, separate, input)?;
         link(engine, [separate, channels[1]], principled, "Roughness")?;
         link(engine, [separate, channels[2]], principled, "Metallic")?;
+        mr_separate = Some((separate, channels[0], packed_idx));
         if material.metallic != 1. || material.roughness != 1. {
             scaled("metallic or roughness", warnings);
         }
     }
-    if let Some(normal) = image(material.normal_texture) {
-        data(engine, normal)?;
+    // Standalone roughness / metallic / alpha textures (OBJ .mtl / FBX)
+    if material.metallic_roughness_texture.is_none() {
+        if let Some(r_idx) = material.roughness_texture
+            && let Some(r_img) = resolve_non_color_image(
+                engine,
+                r_idx,
+                images,
+                srgb_used,
+                non_color_clones,
+                model_textures,
+            )?
+        {
+            let [node, color, _] = image_node(engine, tree, r_img, [-300., 80.])?;
+            link(engine, [node, color], principled, "Roughness")?;
+        }
+        if let Some(m_idx) = material.metallic_texture
+            && let Some(m_img) = resolve_non_color_image(
+                engine,
+                m_idx,
+                images,
+                srgb_used,
+                non_color_clones,
+                model_textures,
+            )?
+        {
+            let [node, color, _] = image_node(engine, tree, m_img, [-300., -40.])?;
+            link(engine, [node, color], principled, "Metallic")?;
+        }
+    }
+    if let Some(a_idx) = material.alpha_map_texture
+        && let Some(a_img) = resolve_non_color_image(
+            engine,
+            a_idx,
+            images,
+            srgb_used,
+            non_color_clones,
+            model_textures,
+        )?
+    {
+        let [node, color, _] = image_node(engine, tree, a_img, [-300., 180.])?;
+        link(engine, [node, color], principled, "Alpha")?;
+    }
+    // Occlusion texture via glTF Settings node group (matching stock Blender glTF importer)
+    if let Some(occ_idx) = material.occlusion_texture {
+        let gltf_group = engine
+            .items(Kind::ShaderNodeTree)
+            .into_iter()
+            .find(|&t| engine.value(t).is_ok_and(|v| v.id_name() == "glTF Settings"))
+            .map(Ok)
+            .unwrap_or_else(|| engine.create_node_group("glTF Settings", "ShaderNodeTree"))?;
+        let group_node =
+            engine.create_node_at(tree, "ShaderNodeGroup", "glTF Settings", [100., -450.])?;
+        let _ = engine.set_ptr(group_node, "node_tree", Some(gltf_group));
+        let occ_in =
+            engine.create_input_socket(group_node, "NodeSocketFloat", "Occlusion", "Occlusion")?;
+        if let Some((sep, red_ch, packed_idx)) = mr_separate
+            && packed_idx == occ_idx
+        {
+            engine.create_link(tree, sep, red_ch, group_node, occ_in)?;
+        } else if let Some(occ_img) = resolve_non_color_image(
+            engine,
+            occ_idx,
+            images,
+            srgb_used,
+            non_color_clones,
+            model_textures,
+        )? {
+            let [node, color, _] = image_node(engine, tree, occ_img, [-300., -450.])?;
+            wire_uv_and_transform(engine, tree, node, "occlusion", material, [-300., -450.])?;
+            engine.create_link(tree, node, color, group_node, occ_in)?;
+        }
+    }
+    if let Some(norm_idx) = material.normal_texture
+        && let Some(normal) = resolve_non_color_image(
+            engine,
+            norm_idx,
+            images,
+            srgb_used,
+            non_color_clones,
+            model_textures,
+        )?
+    {
         let [node, color, _] = image_node(engine, tree, normal, [-600., -300.])?;
+        wire_uv_and_transform(engine, tree, node, "normal", material, [-600., -300.])?;
         let map =
             engine.create_node_at(tree, "ShaderNodeNormalMap", "Normal Map", [-300., -300.])?;
         let strength =
@@ -1008,13 +1518,54 @@ fn wire_textures(
         engine.set_socket_color(input, [0.5, 0.5, 1., 1.])?;
         engine.create_link(tree, node, color, map, input)?;
         link(engine, [map, output], principled, "Normal")?;
+    } else if let Some(bump_idx) = material.bump_texture
+        && let Some(bump_img) = resolve_non_color_image(
+            engine,
+            bump_idx,
+            images,
+            srgb_used,
+            non_color_clones,
+            model_textures,
+        )?
+    {
+        let [node, color, _] = image_node(engine, tree, bump_img, [-600., -300.])?;
+        let bump = engine.create_node_at(tree, "ShaderNodeBump", "Bump", [-300., -300.])?;
+        let height = engine.create_input_socket(bump, "NodeSocketFloat", "Height", "Height")?;
+        let output = engine.create_output_socket(bump, "NodeSocketVector", "Normal", "Normal")?;
+        engine.create_link(tree, node, color, bump, height)?;
+        link(engine, [bump, output], principled, "Normal")?;
     }
-    if let Some(emissive) = image(material.emissive_texture) {
+    if let Some(emissive) = srgb_image(material.emissive_texture) {
         let [node, color, _] = image_node(engine, tree, emissive, [-300., -600.])?;
+        wire_uv_and_transform(engine, tree, node, "emissive", material, [-300., -600.])?;
         link(engine, [node, color], principled, "Emission Color")?;
         let [r, g, b] = material.emissive;
         if r != g || g != b {
             scaled("emissive", warnings);
+        }
+    }
+    // KHR_materials_* extension textures
+    for (opt_idx, slot_key, bsdf_in, is_srgb, y) in [
+        (material.clearcoat_texture, "clearcoat", "Coat Weight", false, -750.),
+        (material.clearcoat_roughness_texture, "clearcoat_roughness", "Coat Roughness", false, -850.),
+        (material.transmission_texture, "transmission", "Transmission Weight", false, -950.),
+        (material.sheen_color_texture, "sheen_color", "Sheen Tint", true, -1050.),
+        (material.sheen_roughness_texture, "sheen_roughness", "Sheen Roughness", false, -1150.),
+        (material.specular_texture, "specular", "Specular IOR Level", false, -1250.),
+        (material.specular_color_texture, "specular_color", "Specular Tint", true, -1350.),
+    ] {
+        let Some(idx) = opt_idx else { continue };
+        let img = if is_srgb {
+            srgb_image(Some(idx))
+        } else {
+            resolve_non_color_image(engine, idx, images, srgb_used, non_color_clones, model_textures)?
+        };
+        if let Some(img) = img
+            && let Ok(sock) = engine.find_socket(principled, bsdf_in)
+        {
+            let [node, color, _] = image_node(engine, tree, img, [-300., y])?;
+            wire_uv_and_transform(engine, tree, node, slot_key, material, [-300., y])?;
+            engine.create_link(tree, node, color, principled, sock)?;
         }
     }
     Ok(())
@@ -1024,9 +1575,33 @@ fn create_material(
     engine: &mut NativeEngine,
     material: &Material,
     images: &[Handle],
+    model_textures: &[super::model::Texture],
+    srgb_used: &HashSet<usize>,
+    non_color_clones: &mut HashMap<usize, Handle>,
     warnings: &mut Vec<String>,
 ) -> DomResult<Handle> {
     let handle = engine.create(Kind::Material, &id_name(engine, &material.name, "Material"))?;
+    if engine
+        .set_json(handle, "use_backface_culling", json!(!material.double_sided))
+        .is_err()
+    {
+        let _ = engine.idprop_set(handle, "gltf_double_sided", json!(material.double_sided));
+    }
+    let bl_blend = match material.alpha_mode.as_str() {
+        "MASK" => "CLIP",
+        "BLEND" => "BLEND",
+        _ => "OPAQUE",
+    };
+    if engine.set_json(handle, "blend_method", json!(bl_blend)).is_err() {
+        let _ = engine.idprop_set(handle, "gltf_alpha_mode", json!(material.alpha_mode));
+    }
+    if material.alpha_mode == "MASK"
+        && engine
+            .set_json(handle, "alpha_threshold", json!(material.alpha_cutoff))
+            .is_err()
+    {
+        let _ = engine.idprop_set(handle, "gltf_alpha_cutoff", json!(material.alpha_cutoff));
+    }
     engine.enable_nodes(handle)?;
     let tree = engine
         .node_tree(handle)?
@@ -1063,7 +1638,124 @@ fn create_material(
             strength.max(1.),
         )?;
     }
-    wire_textures(engine, tree, node, material, images, warnings)?;
+    // Apply KHR_materials_* scalar/color parameters onto Principled BSDF
+    let set_opt_f = |engine: &mut NativeEngine, names: &[&str], val: Option<f32>| {
+        if let Some(v) = val
+            && v.is_finite()
+        {
+            for &n in names {
+                if let Ok(sock) = engine.find_socket(node, n) {
+                    let _ = engine.set_socket_float(sock, v);
+                    break;
+                }
+            }
+        }
+    };
+    set_opt_f(engine, &["IOR"], material.ior);
+    set_opt_f(engine, &["Coat Weight", "Clearcoat"], material.clearcoat_factor);
+    set_opt_f(
+        engine,
+        &["Coat Roughness", "Clearcoat Roughness"],
+        material.clearcoat_roughness,
+    );
+    set_opt_f(
+        engine,
+        &["Transmission Weight", "Transmission"],
+        material.transmission_factor,
+    );
+    if let Some(sc) = material.sheen_color {
+        let peak = sc.iter().copied().fold(0.0_f32, f32::max);
+        if peak > 0.0 {
+            set_opt_f(engine, &["Sheen Weight", "Sheen"], Some(peak.clamp(0.0, 1.0)));
+            if let Ok(sock) = engine.find_socket(node, "Sheen Tint") {
+                let norm = sc.map(|c| (c / peak).clamp(0.0, 1.0));
+                let _ = engine.set_socket_color(sock, [norm[0], norm[1], norm[2], 1.0]);
+            }
+        }
+    }
+    set_opt_f(engine, &["Sheen Roughness"], material.sheen_roughness);
+    set_opt_f(
+        engine,
+        &["Specular IOR Level", "Specular"],
+        material.specular_factor.map(|f| (f * 0.5).clamp(0.0, 1.0)),
+    );
+    if let Some(sc) = material.specular_color
+        && let Ok(sock) = engine.find_socket(node, "Specular Tint")
+    {
+        let _ = engine.set_socket_color(sock, [sc[0], sc[1], sc[2], 1.0]);
+    }
+    set_opt_f(engine, &["Anisotropic"], material.anisotropy_strength);
+    set_opt_f(
+        engine,
+        &["Anisotropic Rotation"],
+        material.anisotropy_rotation.map(|r| r / std::f32::consts::TAU),
+    );
+    set_opt_f(engine, &["Dispersion"], material.dispersion);
+
+    // KHR_materials_volume -> ShaderNodeVolumeAbsorption wired to Material Output Volume
+    if (material.volume_attenuation_distance.is_some() || material.volume_attenuation_color.is_some())
+        && let Some(mat_out) = engine.nodes(tree)?.into_iter().find(|&n| {
+            engine
+                .value(n)
+                .is_ok_and(|v| v.string("idname") == "ShaderNodeOutputMaterial")
+        })
+        && let Ok(vol_in) = engine.find_socket(mat_out, "Volume")
+    {
+        let vol = engine.create_node_at(
+            tree,
+            "ShaderNodeVolumeAbsorption",
+            "Volume Absorption",
+            [100., -200.],
+        )?;
+        let c_in = engine.create_input_socket(vol, "NodeSocketColor", "Color", "Color")?;
+        let d_in = engine.create_input_socket(vol, "NodeSocketFloat", "Density", "Density")?;
+        let v_out = engine.create_output_socket(vol, "NodeSocketShader", "Volume", "Volume")?;
+        let c = material.volume_attenuation_color.unwrap_or([1.0, 1.0, 1.0]);
+        engine.set_socket_color(c_in, [c[0], c[1], c[2], 1.0])?;
+        let dist = material.volume_attenuation_distance.unwrap_or(1.0).max(1e-6);
+        engine.set_socket_float(d_in, 1.0 / dist)?;
+        engine.create_link(tree, vol, v_out, mat_out, vol_in)?;
+    }
+
+    // KHR_materials_unlit -> wire Background shader to Material Output Surface
+    if material.unlit
+        && let Some(mat_out) = engine.nodes(tree)?.into_iter().find(|&n| {
+            engine
+                .value(n)
+                .is_ok_and(|v| v.string("idname") == "ShaderNodeOutputMaterial")
+        })
+        && let Ok(surf_in) = engine.find_socket(mat_out, "Surface")
+    {
+        let bg = engine.create_node_at(tree, "ShaderNodeBackground", "Background", [100., 250.])?;
+        let c_in = engine.create_input_socket(bg, "NodeSocketColor", "Color", "Color")?;
+        let s_in = engine.create_input_socket(bg, "NodeSocketFloat", "Strength", "Strength")?;
+        let b_out = engine.create_output_socket(bg, "NodeSocketShader", "Background", "Background")?;
+        engine.set_socket_color(c_in, color)?;
+        engine.set_socket_float(s_in, 1.0)?;
+        if let Some(base) = material.texture.and_then(|i| images.get(i).copied()) {
+            let [img_n, img_c, _] = image_node(engine, tree, base, [-200., 250.])?;
+            engine.create_link(tree, img_n, img_c, bg, c_in)?;
+        }
+        // Remove existing link to Surface and connect Background
+        for link_h in engine.links(tree)? {
+            if engine.value(link_h).is_ok_and(|v| v.ptr("tosock") == surf_in.old()) {
+                let _ = engine.remove_link(tree, link_h);
+            }
+        }
+        engine.create_link(tree, bg, b_out, mat_out, surf_in)?;
+    }
+
+    wire_textures(
+        engine,
+        tree,
+        node,
+        material,
+        images,
+        model_textures,
+        srgb_used,
+        non_color_clones,
+        warnings,
+    )?;
     Ok(handle)
 }
 
@@ -1087,14 +1779,33 @@ pub fn build(
             images.push(name_of(engine, handle)?);
             image_handles.push(handle);
         }
+        // Track which textures are sampled in sRGB color roles so a shared Non-Color
+        // data role (metallicRoughness / normal / occlusion) clones its own Image instead
+        // of mutating the sRGB Image datablock to "Non-Color".
+        let mut srgb_used: HashSet<usize> = HashSet::new();
+        for mat in &model.materials {
+            for idx in [mat.texture, mat.emissive_texture, mat.sheen_color_texture, mat.specular_color_texture]
+                .into_iter()
+                .flatten()
+            {
+                srgb_used.insert(idx);
+            }
+        }
+        let mut non_color_clones: HashMap<usize, Handle> = HashMap::new();
         let mut materials = Vec::with_capacity(model.materials.len());
         for material in &model.materials {
             materials.push(create_material(
                 engine,
                 material,
                 &image_handles,
+                &model.textures,
+                &srgb_used,
+                &mut non_color_clones,
                 &mut built.warnings,
             )?);
+        }
+        for cloned in non_color_clones.values() {
+            images.push(name_of(engine, *cloned)?);
         }
         let mut objects = Vec::new();
         let mut meshes = Vec::new();
@@ -1133,10 +1844,11 @@ pub fn build(
                 let (Some(filler), material) = (filler, slot.map(|index| materials[index])) else {
                     break;
                 };
+                let allow_merge = options.merge_material_slots && mesh.variant_materials.is_empty();
                 let position = used
                     .iter()
                     .position(|&other| other == material)
-                    .filter(|_| options.merge_material_slots);
+                    .filter(|_| allow_merge);
                 slot_map.push(match position {
                     Some(position) => position as i32,
                     None => {
@@ -1159,11 +1871,19 @@ pub fn build(
                     .collect()
             };
             let skin_weights = std::mem::take(&mut mesh.weights);
+            let extra_uvs = std::mem::take(&mut mesh.extra_uvs);
+            let colors = std::mem::take(&mut mesh.colors);
+            let custom_attrs = std::mem::take(&mut mesh.custom_attrs);
+            let morph_targets = std::mem::take(&mut mesh.morph_targets);
+            let variant_materials = std::mem::take(&mut mesh.variant_materials);
+            let base_positions = mesh.positions.clone();
+            let corner_count = mesh.corners.len();
+            let edges: Vec<[i32; 2]> = mesh.edges.iter().map(|&[a, b]| [a as i32, b as i32]).collect();
             engine.mesh_replace(
                 data,
                 &MeshGeometry {
                     positions: mesh.positions,
-                    edges: Vec::new(),
+                    edges,
                     face_offsets: mesh.face_offsets.iter().map(|&o| o as i32).collect(),
                     corner_verts: mesh.corners.iter().map(|&v| v as i32).collect(),
                     uvs: mesh.uvs,
@@ -1172,6 +1892,98 @@ pub fn build(
                     sharp_edge,
                 },
             )?;
+            use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+            // Write secondary UV layers (TEXCOORD_1+)
+            for (uv_name, uv_vals) in extra_uvs {
+                if uv_vals.len() == corner_count && corner_count > 0 {
+                    let flat: Vec<f32> = uv_vals.into_iter().flatten().collect();
+                    let _ = engine.mesh_attribute_set(
+                        data,
+                        &uv_name,
+                        MeshAttributeDomain::Corner,
+                        MeshAttributeType::Float2,
+                        MeshAttributeValues::Floats(&flat),
+                    );
+                }
+            }
+            // Write vertex colors (COLOR_0+)
+            for (col_name, col_vals) in colors {
+                if col_vals.len() == corner_count && corner_count > 0 {
+                    let flat: Vec<f32> = col_vals.into_iter().flatten().collect();
+                    let _ = engine.mesh_attribute_set(
+                        data,
+                        &col_name,
+                        MeshAttributeDomain::Corner,
+                        MeshAttributeType::FloatColor,
+                        MeshAttributeValues::Floats(&flat),
+                    );
+                }
+            }
+            // Write custom attributes (_...)
+            for (attr_name, width, vals) in custom_attrs {
+                let dtype = match width {
+                    1 => MeshAttributeType::Float,
+                    2 => MeshAttributeType::Float2,
+                    3 => MeshAttributeType::FloatVector,
+                    4 => MeshAttributeType::FloatColor,
+                    _ => continue,
+                };
+                if vals.len() == corner_count * width && corner_count > 0 {
+                    let _ = engine.mesh_attribute_set(
+                        data,
+                        &attr_name,
+                        MeshAttributeDomain::Corner,
+                        dtype,
+                        MeshAttributeValues::Floats(&vals),
+                    );
+                }
+            }
+            // Write exact split corner normals when present
+            if !mesh.normals.is_empty() && mesh.normals.len() == corner_count {
+                let flat: Vec<f32> = mesh.normals.iter().flatten().copied().collect();
+                let _ = engine.mesh_attribute_set(
+                    data,
+                    "custom_normal",
+                    MeshAttributeDomain::Corner,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(&flat),
+                );
+            }
+            // Build Blender Shape Keys for morph targets (Basis + relative targets)
+            if !morph_targets.is_empty() {
+                let _ = engine.shape_key_add(object, "Basis", false)?;
+                for target in &morph_targets {
+                    if target.deltas.len() == base_positions.len() {
+                        let kb = engine.shape_key_add(object, &target.name, false)?;
+                        let mut deformed = Vec::with_capacity(base_positions.len() * 3);
+                        for (p, d) in base_positions.iter().zip(&target.deltas) {
+                            deformed.push(p[0] + d[0]);
+                            deformed.push(p[1] + d[1]);
+                            deformed.push(p[2] + d[2]);
+                        }
+                        engine.key_block_set_points_flat(kb, &deformed)?;
+                        let _ = engine.set_json(kb, "value", json!(target.default_weight));
+                    }
+                }
+            }
+            // Store KHR_materials_variants metadata on the mesh datablock so it round-trips
+            if !variant_materials.is_empty() {
+                let mut vmap = serde_json::Map::new();
+                for (vname, slots) in &variant_materials {
+                    let mat_names: Vec<Value> = slots
+                        .iter()
+                        .map(|opt| match opt.and_then(|i| materials.get(i)) {
+                            Some(&mh) => engine
+                                .value(mh)
+                                .map(|v| json!(v.id_name()))
+                                .unwrap_or(Value::Null),
+                            None => Value::Null,
+                        })
+                        .collect();
+                    vmap.insert(vname.clone(), Value::Array(mat_names));
+                }
+                let _ = engine.idprop_set(data, "gltf2_variants", Value::Object(vmap));
+            }
             engine.set_vec(object, "location", &location)?;
             engine.set_vec(object, "rotation_euler", &rotation)?;
             engine.set_vec(object, "scale", &scale)?;
@@ -1278,11 +2090,13 @@ pub fn build(
                     json!((1. - inner.max(0.) / outer).clamp(0., 1.)),
                 )?;
             }
-            if light.range.is_some() {
-                built.warnings.push(format!(
-                    "light '{}': its range is not imported; the light falls off without a cutoff",
-                    light.name
-                ));
+            if let Some(range) = light.range
+                && range.is_finite()
+                && range > 0.0
+                && (engine.set_json(data, "use_custom_distance", json!(true)).is_err()
+                    || engine.set_json(data, "cutoff_distance", json!(range)).is_err())
+            {
+                let _ = engine.idprop_set(data, "gltf_light_range", json!(range));
             }
             let object = engine.create_object(&name, Some(data))?;
             place(engine, object, &light.transform, &mut built.warnings)?;
@@ -1353,6 +2167,197 @@ pub fn build(
                 engine.set_json(action, "use_fake_user", json!(true))?;
             }
         }
+        // Skeletal bone animations -> PoseBone location / rotation_quaternion / scale FCurves!
+        if !model.bone_motions.is_empty() {
+            // Group bone motions by (animation, skin)
+            let mut by_anim_skin: BTreeMap<(usize, usize), Vec<&super::model::BoneMotion>> =
+                BTreeMap::new();
+            for bm in &model.bone_motions {
+                by_anim_skin
+                    .entry((bm.animation, bm.skin))
+                    .or_default()
+                    .push(bm);
+            }
+            for ((anim_idx, skin_idx), motions) in by_anim_skin {
+                let Some((arm_obj, bone_names)) = rigs.get(skin_idx) else {
+                    continue;
+                };
+                let Some(skin) = model.skins.get(skin_idx) else {
+                    continue;
+                };
+                let _ = engine.ensure_object_pose(*arm_obj);
+                // Compute rest bone matrices in armature space (head -> tail along +Y).
+                let rest_mats: Vec<Mat4> = skin
+                    .joints
+                    .iter()
+                    .map(|j| {
+                        let h = Vec3::from_array(j.head);
+                        let t = Vec3::from_array(j.tail);
+                        let y = (t - h).normalize_or_zero();
+                        let y = if y.length_squared() < 1e-8 { Vec3::Y } else { y };
+                        let ref_axis = if y.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                        let x = y.cross(ref_axis).normalize_or_zero();
+                        let z = x.cross(y).normalize_or_zero();
+                        Mat4::from_cols(
+                            x.extend(0.0),
+                            y.extend(0.0),
+                            z.extend(0.0),
+                            h.extend(1.0),
+                        )
+                    })
+                    .collect();
+                // Lookup animated world matrices per (joint, frame_offset)
+                let mut anim_world: HashMap<usize, (&super::model::BoneMotion, Vec<Mat4>)> =
+                    HashMap::new();
+                for bm in &motions {
+                    let mats: Vec<Mat4> = bm.transforms.iter().map(matrix).collect();
+                    anim_world.insert(bm.joint, (*bm, mats));
+                }
+                let bound = engine.bound_action(*arm_obj)?;
+                playing.entry(*arm_obj).or_insert(bound);
+                if bound.is_some() {
+                    engine.bind_action(*arm_obj, None)?;
+                }
+                for bm in &motions {
+                    let Some(bone_name) = bone_names.get(bm.joint) else {
+                        continue;
+                    };
+                    let parent_idx = skin.joints.get(bm.joint).and_then(|j| j.parent);
+                    let rest_bone = rest_mats[bm.joint];
+                    let rest_parent = parent_idx.map_or(Mat4::IDENTITY, |p| rest_mats[p]);
+                    let rest_local = rest_parent.inverse() * rest_bone;
+                    let rest_local_inv = rest_local.inverse();
+
+                    let mut locs = Vec::with_capacity(bm.transforms.len());
+                    let mut rots = Vec::with_capacity(bm.transforms.len());
+                    let mut scls = Vec::with_capacity(bm.transforms.len());
+                    let mut prev_q: Option<glam::Quat> = None;
+                    for (fi, w_arr) in bm.transforms.iter().enumerate() {
+                        let frame = f64::from(bm.first_frame) + fi as f64;
+                        let w_mat = matrix(w_arr);
+                        let parent_w = parent_idx.map_or(Mat4::IDENTITY, |p| {
+                            anim_world
+                                .get(&p)
+                                .and_then(|(_, pm)| pm.get(fi).copied())
+                                .unwrap_or(rest_mats[p])
+                        });
+                        // Blender pose basis = rest_local^-1 * parent_world^-1 * bone_world
+                        let local = parent_w.inverse() * w_mat;
+                        let basis = rest_local_inv * local;
+                        let (scale, mut quat, trans) = basis.to_scale_rotation_translation();
+                        if !quat.is_finite() {
+                            quat = glam::Quat::IDENTITY;
+                        } else {
+                            quat = quat.normalize();
+                        }
+                        if let Some(pq) = prev_q
+                            && quat.dot(pq) < 0.0
+                        {
+                            quat = -quat;
+                        }
+                        prev_q = Some(quat);
+                        locs.push((frame, trans.to_array().to_vec()));
+                        // Blender rotation_quaternion is [w, x, y, z]
+                        rots.push((frame, vec![quat.w, quat.x, quat.y, quat.z]));
+                        scls.push((frame, scale.to_array().to_vec()));
+                    }
+                    let escaped = bone_name.replace('"', r#"\""#);
+                    let _ = engine.keyframes_insert(
+                        *arm_obj,
+                        &format!(r#"pose.bones["{escaped}"].location"#),
+                        &locs,
+                    );
+                    let _ = engine.keyframes_insert(
+                        *arm_obj,
+                        &format!(r#"pose.bones["{escaped}"].rotation_quaternion"#),
+                        &rots,
+                    );
+                    let _ = engine.keyframes_insert(
+                        *arm_obj,
+                        &format!(r#"pose.bones["{escaped}"].scale"#),
+                        &scls,
+                    );
+                }
+                if let Some((action, slot)) = engine.bound_action(*arm_obj)? {
+                    let label = model
+                        .animations
+                        .get(anim_idx)
+                        .map_or("Animation", String::as_str);
+                    let arm_name = name_of(engine, *arm_obj)?;
+                    let title = id_name(engine, &format!("{label}_{arm_name}"), "Action");
+                    engine.set_json(action, "name", json!(title))?;
+                    if anim_idx == 0 {
+                        playing.insert(*arm_obj, Some((action, slot)));
+                    } else {
+                        engine.set_json(action, "use_fake_user", json!(true))?;
+                    }
+                }
+            }
+        }
+
+        // Morph target weight animations -> Key datablock key_blocks["<name>"].value FCurves!
+        if !model.morph_motions.is_empty() {
+            let mut by_anim_mesh: BTreeMap<(usize, usize), Vec<&super::model::MorphMotion>> =
+                BTreeMap::new();
+            for mm in &model.morph_motions {
+                by_anim_mesh
+                    .entry((mm.animation, mm.mesh))
+                    .or_default()
+                    .push(mm);
+            }
+            for ((anim_idx, mesh_idx), motions) in by_anim_mesh {
+                let Some(&mesh_obj) = mesh_objects.get(mesh_idx) else {
+                    continue;
+                };
+                let Some(mesh_data) = engine.ptr(mesh_obj, "data")? else {
+                    continue;
+                };
+                let Some(key_handle) = engine.ptr(mesh_data, "key")? else {
+                    continue;
+                };
+                let bound = engine.bound_action(key_handle)?;
+                playing.entry(key_handle).or_insert(bound);
+                if bound.is_some() {
+                    engine.bind_action(key_handle, None)?;
+                }
+                for mm in &motions {
+                    let Some(target) = model
+                        .meshes
+                        .get(mesh_idx)
+                        .and_then(|m| m.morph_targets.get(mm.target))
+                    else {
+                        continue;
+                    };
+                    let keys: Vec<(f64, Vec<f32>)> = mm
+                        .weights
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, &w)| (f64::from(mm.first_frame) + fi as f64, vec![w]))
+                        .collect();
+                    let escaped = target.name.replace('"', r#"\""#);
+                    let _ = engine.keyframes_insert(
+                        key_handle,
+                        &format!(r#"key_blocks["{escaped}"].value"#),
+                        &keys,
+                    );
+                }
+                if let Some((action, slot)) = engine.bound_action(key_handle)? {
+                    let label = model
+                        .animations
+                        .get(anim_idx)
+                        .map_or("Animation", String::as_str);
+                    let mname = name_of(engine, mesh_obj)?;
+                    let title = id_name(engine, &format!("{label}_{mname}_Key"), "Action");
+                    engine.set_json(action, "name", json!(title))?;
+                    if anim_idx == 0 {
+                        playing.insert(key_handle, Some((action, slot)));
+                    } else {
+                        engine.set_json(action, "use_fake_user", json!(true))?;
+                    }
+                }
+            }
+        }
+
         for (object, action) in playing {
             if engine.bound_action(object)? != action {
                 engine.bind_action(object, action)?;

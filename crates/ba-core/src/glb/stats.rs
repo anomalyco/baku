@@ -53,9 +53,12 @@ impl Stats {
                 .max((b - c).length_squared());
             self.degenerate += usize::from(ab.cross(ac).length() <= 64. * f64::EPSILON * scale);
             let [a, b, c] = tri.map(|i| ids[i as usize]);
-            for (x, y) in [(a, b), (b, c), (c, a)] {
-                if x != y {
-                    *edges.entry([x.min(y), x.max(y)]).or_default() += 1;
+            // A collapsed triangle (u, u, v) traverses the same edge twice; count each face once per distinct non-self edge.
+            let mut sides = [(a, b), (b, c), (c, a)].map(|(x, y)| [x.min(y), x.max(y)]);
+            sides.sort_unstable();
+            for (i, &side) in sides.iter().enumerate() {
+                if side[0] != side[1] && (i == 0 || sides[i - 1] != side) {
+                    *edges.entry(side).or_default() += 1;
                 }
             }
             self.triangles += 1;
@@ -70,5 +73,25 @@ impl Stats {
             "triangles":self.triangles,"degenerate_tris":self.degenerate,"non_manifold_edges":self.non_manifold,
             "bounds_yup":{"min":self.min.to_array(),"max":self.max.to_array(),
                 "size":(self.max.as_dvec3()-self.min.as_dvec3()).to_array()}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn collapsed_triangle_does_not_double_count_edge() {
+        let mut stats = Stats::default();
+        let mut weld = Weld::default();
+        // A single collapsed triangle (0, 0, 1) touches edge [0, 1] once (open boundary = 1),
+        // NOT twice (which would falsely report 0 non-manifold edges!).
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        stats.primitive(&mut weld, &positions, &[0, 0, 1]);
+        stats.node(weld);
+        let report = stats.report(Path::new("test.glb"), 0);
+        assert_eq!(report["degenerate_tris"], json!(1));
+        assert_eq!(report["non_manifold_edges"], json!(1));
     }
 }

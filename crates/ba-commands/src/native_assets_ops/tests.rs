@@ -197,12 +197,9 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = factory();
     for (file, extra) in [
-        ("a.usd", json!({})),
-        ("a.usda", json!({})),
         ("a.usdc", json!({})),
         ("a.usdz", json!({})),
         ("a.abc", json!({})),
-        ("a.obj", json!({"frame_start": 1, "frame_end": 4})),
     ] {
         let path = dir.path().join(file);
         let mut params = extra;
@@ -246,7 +243,7 @@ fn unsupported_requests_fail_closed_and_write_nothing() {
         assert!(error.message.contains(needle), "{}", error.message);
         assert!(!path.exists(), "{file}");
     }
-    for file in ["a.usd", "a.usdz", "a.abc"] {
+    for file in ["a.usdc", "a.usdz", "a.abc"] {
         let path = dir.path().join(file);
         std::fs::write(&path, b"x").unwrap();
         let before = engine.exact_save().to_vec();
@@ -1733,9 +1730,11 @@ fn third_review_regressions() {
     };
     assert_eq!(faces(&mut engine, true), (12, 12));
     assert_eq!(faces(&mut engine, false), (6, 12));
-    let refused = json!({"path": text(&dir.path().join("cube.glb")), "apply_modifiers": false});
-    let error = run(&mut engine, "asset.export", refused).unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidState);
+    let unapplied_glb =
+        json!({"path": text(&dir.path().join("cube.glb")), "apply_modifiers": false});
+    let exported_unapplied = run(&mut engine, "asset.export", unapplied_glb).unwrap();
+    assert_eq!(exported_unapplied["apply_modifiers"], json!(false));
+    assert_eq!(exported_unapplied["gltf"]["triangles"], json!(12));
     // `//` is the open document's directory for every path a command takes.
     engine
         .file_set_filepath(Some(&text(&dir.path().join("scene.blend"))))
@@ -2243,9 +2242,15 @@ fn gltf_cameras_and_lights_are_imported_and_round_trip() {
     };
     assert_eq!(sorted("cameras"), ["Hero", "Plan"]);
     assert_eq!(sorted("lights"), ["Bulb", "Key", "Sun"]);
-    let warnings = imported["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].as_str().unwrap().contains("range"));
+    assert!(imported.get("warnings").is_none());
+    let bulb_light = engine.find(Kind::Light, "Bulb").unwrap();
+    let range = engine
+        .get_json(bulb_light, "cutoff_distance")
+        .ok()
+        .or_else(|| engine.idprop_get(bulb_light, "gltf_light_range").ok())
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert!((range - 9.0).abs() < 1e-4, "expected range 9.0, got {range}");
     let number = |engine: &NativeEngine, kind: Kind, name: &str, key: &str| {
         let data = engine.find(kind, name).unwrap();
         engine.get_json(data, key).unwrap().as_f64().unwrap()
@@ -3054,19 +3059,19 @@ fn gltf_skin_is_imported_as_an_armature_with_weights() {
     let geometry = engine.mesh_geometry(strip).unwrap();
     let heights: Vec<f32> = geometry.positions.iter().map(|p| p[2]).collect();
     assert_eq!(heights, [0., 0., 2., 2.]);
-    // Exported, the mesh is written in its pose and the result says the skin is not.
+    // Exported, the skin, armature joints, inverseBindMatrices and weights round-trip!
     let out = dir.path().join("out.glb");
     let exported = run(&mut engine, "asset.export", json!({"path": text(&out)})).unwrap();
-    let warnings = exported["warnings"].as_array().unwrap();
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("skin")),
-        "{warnings:?}"
+        exported.get("warnings").is_none(),
+        "unexpected warnings: {:?}",
+        exported.get("warnings")
     );
     let read = gltf::read(&std::fs::read(&out).unwrap(), &|_| Err("no files".into())).unwrap();
     assert_eq!(read.triangle_count(), 2);
-    assert!(read.skins.is_empty());
+    assert_eq!(read.skins.len(), 1, "exported GLB must carry its skin");
+    assert_eq!(read.skins[0].joints.len(), 2);
+    assert_eq!(read.meshes[0].skin, Some(0));
     let top = read.meshes[0]
         .positions
         .iter()
@@ -3220,7 +3225,7 @@ fn fbx_skinned_mesh_is_read_at_its_bind_pose_not_where_its_node_went() {
     assert!(near(joints[0].head, [0., 0., 0.]) && near(joints[1].head, [0., 0., 1.]));
     // A skinned mesh is placed by its joints: its node's animation is not its motion.
     assert!(read.motions.is_empty(), "{:?}", read.motions);
-    assert!(read.warnings.iter().any(|w| w.contains("bone animation")));
+    assert!(read.bone_motions.is_empty(), "{:?}", read.bone_motions);
     // Imported, mesh and rig stand together at the origin.
     let mut engine = NativeEngine::new().unwrap();
     let imported = run(&mut engine, "asset.import", json!({"path": text(&path)})).unwrap();

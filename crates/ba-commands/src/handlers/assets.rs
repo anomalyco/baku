@@ -61,7 +61,7 @@ pub(super) fn confined_source(path: &Path) -> Option<Result<PathBuf, CommandErro
 }
 
 /// Where the files a command replaces are kept for a rollback.
-pub(super) enum Journal<'a> {
+pub(crate) enum Journal<'a> {
     /// The session's journal, keeping at most this many bytes
     /// (config.file_rollback_max_bytes).
     Session(&'a mut SessionState, u64),
@@ -108,7 +108,7 @@ impl Journal<'_> {
 }
 
 /// The session as a native command's file authority.
-pub(super) struct SessionFiles<'a> {
+pub(crate) struct SessionFiles<'a> {
     journal: Journal<'a>,
     /// The roots of the program that made the call, when it has any.
     roots: Option<&'a Jail>,
@@ -116,7 +116,7 @@ pub(super) struct SessionFiles<'a> {
 }
 
 impl<'a> SessionFiles<'a> {
-    pub(super) fn new(journal: Journal<'a>, roots: Option<&'a Jail>) -> Self {
+    pub(crate) fn new(journal: Journal<'a>, roots: Option<&'a Jail>) -> Self {
         Self {
             journal,
             roots: roots.filter(|jail| has_roots(jail)),

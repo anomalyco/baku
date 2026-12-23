@@ -1,15 +1,15 @@
 //! "asset.import": a glTF, OBJ, STL or FBX file as new editable objects.
 use super::{
-    NativeContext, elapsed_ms, failed, fbx, flag, gltf, invalid, library, obj, required_text,
+    NativeContext, elapsed_ms, failed, fbx, flag, gltf, invalid, library, obj, ply, required_text,
     scene::{self, BuildOptions},
-    stl,
+    stl, usd,
 };
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl or .fbx";
+const EXTENSIONS: &str = ".glb, .gltf, .obj, .stl, .ply, .fbx, .usd or .usda";
 
 /// A resource a file names beside itself: a file in the asset's directory or
 /// below it, also after every link on the way is followed.
@@ -48,13 +48,13 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "glb" | "gltf" | "obj" | "stl" | "fbx" => {}
-        "usd" | "usda" | "usdc" | "usdz" | "abc" => {
+        "glb" | "gltf" | "obj" | "stl" | "ply" | "fbx" | "usd" | "usda" => {}
+        "usdc" | "usdz" | "abc" => {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
                 format!(
                     "{} import is not available: this build has no native reader for .{extension}",
-                    if extension == "abc" { "Alembic" } else { "USD" }
+                    if extension == "abc" { "Alembic" } else { "Binary USD" }
                 ),
             )
             .with_hint(format!("Convert the file to {EXTENSIONS} first.")));
@@ -103,7 +103,9 @@ pub fn asset_import(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value
         "glb" | "gltf" => gltf::read_at(&bytes, &load, fps),
         "obj" => obj::read(&bytes, &stem, &|relative| load(relative).ok()),
         "stl" => stl::read(&bytes, &stem),
-        _ => fbx::read_at(&bytes, f64::from(fps)),
+        "ply" => ply::read(&bytes, &stem),
+        "usd" | "usda" => usd::read(&bytes),
+        _ => fbx::read_at_with(&bytes, f64::from(fps), &|relative| load(relative).ok()),
     }
     .map_err(|e| {
         failed(format!("Cannot import '{}': {e}", path.display()))

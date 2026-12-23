@@ -5,11 +5,16 @@
 //! native writer is refused by name instead of being handed to an operator.
 //! Results follow the `ba-spec` result schemas of the commands in [`HANDLERS`].
 pub mod animation;
+pub mod bvh;
+pub mod svg;
+pub mod uv_layout;
 pub mod draco;
 pub mod export;
 pub mod fbx;
 pub mod files;
 pub mod gltf;
+pub(crate) mod gltf_decode;
+pub(crate) mod gltf_rig;
 pub mod image;
 pub mod import;
 pub mod ktx2;
@@ -17,10 +22,14 @@ pub mod library;
 pub mod meshopt;
 pub mod model;
 pub mod obj;
+pub mod ply;
+pub mod usd;
 pub mod scene;
 pub mod stl;
 pub mod texture;
 
+#[cfg(test)]
+mod p0_parity_tests;
 #[cfg(test)]
 mod tests;
 

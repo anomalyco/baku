@@ -34,6 +34,41 @@ pub fn write(model: &Model) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// ASCII STL of every mesh in world space. Polygons are fanned.
+pub fn write_ascii(model: &Model, solid_name: &str) -> Result<Vec<u8>, String> {
+    use std::fmt::Write as _;
+    let clean = solid_name
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect::<String>();
+    let name = if clean.trim().is_empty() {
+        "Baku".to_owned()
+    } else {
+        clean.trim().to_owned()
+    };
+    let mut out = format!("solid {name}\n");
+    for source in &model.meshes {
+        let mut mesh = source.clone();
+        mesh.bake();
+        for face in mesh.faces() {
+            let ring = &mesh.corners[face];
+            for i in 1..ring.len().saturating_sub(1) {
+                let [a, b, c] = [ring[0], ring[i], ring[i + 1]]
+                    .map(|v| Vec3::from_array(mesh.positions[v as usize]));
+                let n = (b - a).cross(c - a).normalize_or_zero();
+                let _ = writeln!(out, "  facet normal {:e} {:e} {:e}", n.x, n.y, n.z);
+                out.push_str("    outer loop\n");
+                for v in [a, b, c] {
+                    let _ = writeln!(out, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z);
+                }
+                out.push_str("    endloop\n  endfacet\n");
+            }
+        }
+    }
+    let _ = writeln!(out, "endsolid {name}");
+    Ok(out.into_bytes())
+}
+
 struct Soup {
     mesh: Mesh,
     seen: HashMap<[u32; 3], u32>,

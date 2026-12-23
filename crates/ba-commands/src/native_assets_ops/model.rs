@@ -3,8 +3,27 @@
 //! Coordinates are Blender's: right-handed, Z up, metres. Normals and UVs are
 //! per face corner, so a format's own seams survive; UV v points up.
 use glam::{DMat3, Mat4, Vec3};
+use std::collections::BTreeMap;
 
 pub const IDENTITY: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+
+/// UV transform (KHR_texture_transform) on a material texture slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
@@ -19,10 +38,52 @@ pub struct Material {
     pub alpha_texture: bool,
     /// The image holding roughness in green and metallic in blue.
     pub metallic_roughness_texture: Option<usize>,
+    /// Standalone roughness / metallic / bump / alpha maps (OBJ .mtl / FBX).
+    pub roughness_texture: Option<usize>,
+    pub metallic_texture: Option<usize>,
+    pub bump_texture: Option<usize>,
+    pub alpha_map_texture: Option<usize>,
     /// The tangent-space normal map and how strongly it bends the normal.
     pub normal_texture: Option<usize>,
     pub normal_scale: f32,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
     pub emissive_texture: Option<usize>,
+    pub alpha_mode: String,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    /// Per-slot KHR_texture_transform keyed by slot name ("base_color", "normal", etc.).
+    pub uv_transforms: BTreeMap<String, UvTransform>,
+    /// Per-slot TEXCOORD_n index keyed by slot name.
+    pub tex_coords: BTreeMap<String, u32>,
+    /// KHR_materials_* extensions
+    pub unlit: bool,
+    pub ior: Option<f32>,
+    pub clearcoat_factor: Option<f32>,
+    pub clearcoat_roughness: Option<f32>,
+    pub clearcoat_texture: Option<usize>,
+    pub clearcoat_roughness_texture: Option<usize>,
+    pub clearcoat_normal_texture: Option<usize>,
+    pub transmission_factor: Option<f32>,
+    pub transmission_texture: Option<usize>,
+    pub sheen_color: Option<[f32; 3]>,
+    pub sheen_roughness: Option<f32>,
+    pub sheen_color_texture: Option<usize>,
+    pub sheen_roughness_texture: Option<usize>,
+    pub specular_factor: Option<f32>,
+    pub specular_color: Option<[f32; 3]>,
+    pub specular_texture: Option<usize>,
+    pub specular_color_texture: Option<usize>,
+    pub volume_thickness: Option<f32>,
+    pub volume_attenuation_distance: Option<f32>,
+    pub volume_attenuation_color: Option<[f32; 3]>,
+    pub anisotropy_strength: Option<f32>,
+    pub anisotropy_rotation: Option<f32>,
+    pub iridescence_factor: Option<f32>,
+    pub iridescence_ior: Option<f32>,
+    pub iridescence_thickness_min: Option<f32>,
+    pub iridescence_thickness_max: Option<f32>,
+    pub dispersion: Option<f32>,
 }
 
 impl Material {
@@ -36,9 +97,47 @@ impl Material {
             texture: None,
             alpha_texture: false,
             metallic_roughness_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            bump_texture: None,
+            alpha_map_texture: None,
             normal_texture: None,
             normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
             emissive_texture: None,
+            alpha_mode: "OPAQUE".into(),
+            alpha_cutoff: 0.5,
+            double_sided: true,
+            uv_transforms: BTreeMap::new(),
+            tex_coords: BTreeMap::new(),
+            unlit: false,
+            ior: None,
+            clearcoat_factor: None,
+            clearcoat_roughness: None,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
+            transmission_factor: None,
+            transmission_texture: None,
+            sheen_color: None,
+            sheen_roughness: None,
+            sheen_color_texture: None,
+            sheen_roughness_texture: None,
+            specular_factor: None,
+            specular_color: None,
+            specular_texture: None,
+            specular_color_texture: None,
+            volume_thickness: None,
+            volume_attenuation_distance: None,
+            volume_attenuation_color: None,
+            anisotropy_strength: None,
+            anisotropy_rotation: None,
+            iridescence_factor: None,
+            iridescence_ior: None,
+            iridescence_thickness_min: None,
+            iridescence_thickness_max: None,
+            dispersion: None,
         }
     }
 
@@ -47,8 +146,21 @@ impl Material {
         [
             self.texture,
             self.metallic_roughness_texture,
+            self.roughness_texture,
+            self.metallic_texture,
+            self.bump_texture,
+            self.alpha_map_texture,
             self.normal_texture,
+            self.occlusion_texture,
             self.emissive_texture,
+            self.clearcoat_texture,
+            self.clearcoat_roughness_texture,
+            self.clearcoat_normal_texture,
+            self.transmission_texture,
+            self.sheen_color_texture,
+            self.sheen_roughness_texture,
+            self.specular_texture,
+            self.specular_color_texture,
         ]
         .into_iter()
         .flatten()
@@ -62,12 +174,23 @@ pub struct Texture {
     pub bytes: Vec<u8>,
 }
 
+/// A relative shape key / morph target: per-position delta vectors and default weight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphTarget {
+    pub name: String,
+    /// One [dx, dy, dz] displacement per mesh position.
+    pub deltas: Vec<[f32; 3]>,
+    pub default_weight: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
     pub name: String,
     /// Object to world, three rows of four.
     pub transform: [f32; 12],
     pub positions: Vec<[f32; 3]>,
+    /// Explicit loose/line edges (for glTF LINES/LINE_LOOP/LINE_STRIP).
+    pub edges: Vec<[u32; 2]>,
     /// One more entry than faces; empty for a mesh without faces.
     pub face_offsets: Vec<u32>,
     pub corners: Vec<u32>,
@@ -75,6 +198,12 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     /// Per corner, or empty.
     pub uvs: Vec<[f32; 2]>,
+    /// Additional UV sets (TEXCOORD_1+) per corner: (name, values).
+    pub extra_uvs: Vec<(String, Vec<[f32; 2]>)>,
+    /// Vertex color attributes (COLOR_0+) per corner: (name, RGBA).
+    pub colors: Vec<(String, Vec<[f32; 4]>)>,
+    /// Custom per-corner float attributes (_ATTR): (name, width, flattened floats).
+    pub custom_attrs: Vec<(String, usize, Vec<f32>)>,
     /// Slot per face, or empty when every face uses slot 0.
     pub face_slots: Vec<u32>,
     /// Index into [`Model::materials`] per slot.
@@ -84,6 +213,10 @@ pub struct Mesh {
     /// Per position, the joints that hold it and by how much; empty for a
     /// mesh without a skin.
     pub weights: Weights,
+    /// Relative morph targets / shape keys.
+    pub morph_targets: Vec<MorphTarget>,
+    /// KHR_materials_variants per-variant slot material overrides: (variant_name, slots).
+    pub variant_materials: Vec<(String, Vec<Option<usize>>)>,
 }
 
 impl Mesh {
@@ -92,14 +225,20 @@ impl Mesh {
             name: name.into(),
             transform: IDENTITY,
             positions: Vec::new(),
+            edges: Vec::new(),
             face_offsets: Vec::new(),
             corners: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),
+            extra_uvs: Vec::new(),
+            colors: Vec::new(),
+            custom_attrs: Vec::new(),
             face_slots: Vec::new(),
             slots: Vec::new(),
             skin: None,
             weights: Vec::new(),
+            morph_targets: Vec::new(),
+            variant_materials: Vec::new(),
         }
     }
 
@@ -160,6 +299,11 @@ impl Mesh {
         for p in &mut self.positions {
             *p = m.transform_point3(Vec3::from_array(*p)).to_array();
         }
+        for target in &mut self.morph_targets {
+            for d in &mut target.deltas {
+                *d = m.transform_vector3(Vec3::from_array(*d)).to_array();
+            }
+        }
         // Normals follow the cofactor matrix: the inverse transpose without its
         // division, so a millimetre scale does not underflow.
         let linear = DMat3::from_mat4(m.as_dmat4());
@@ -185,6 +329,16 @@ impl Mesh {
                     }
                     if !self.uvs.is_empty() {
                         self.uvs[start..end].reverse();
+                    }
+                    for (_, uvs) in &mut self.extra_uvs {
+                        if uvs.len() == self.corners.len() {
+                            uvs[start..end].reverse();
+                        }
+                    }
+                    for (_, cols) in &mut self.colors {
+                        if cols.len() == self.corners.len() {
+                            cols[start..end].reverse();
+                        }
                     }
                 }
             }
@@ -308,9 +462,17 @@ impl Mesh {
         }
         kept.transform = self.transform;
         kept.positions = std::mem::take(&mut self.positions);
+        kept.edges = std::mem::take(&mut self.edges);
         kept.slots = std::mem::take(&mut self.slots);
         kept.skin = self.skin;
         kept.weights = std::mem::take(&mut self.weights);
+        kept.morph_targets = std::mem::take(&mut self.morph_targets);
+        kept.variant_materials = std::mem::take(&mut self.variant_materials);
+        if dropped == 0 {
+            kept.extra_uvs = std::mem::take(&mut self.extra_uvs);
+            kept.colors = std::mem::take(&mut self.colors);
+            kept.custom_attrs = std::mem::take(&mut self.custom_attrs);
+        }
         *self = kept;
         Ok(dropped)
     }
@@ -400,6 +562,27 @@ pub struct Motion {
     pub transforms: Vec<[f32; 12]>,
 }
 
+/// One bone's pose animation over whole frames from `first_frame` on.
+/// `transforms` are world-space bone matrices in Blender Z-up coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneMotion {
+    pub animation: usize,
+    pub skin: usize,
+    pub joint: usize,
+    pub first_frame: i32,
+    pub transforms: Vec<[f32; 12]>,
+}
+
+/// One morph target's weight animation over whole frames from `first_frame` on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphMotion {
+    pub animation: usize,
+    pub mesh: usize,
+    pub target: usize,
+    pub first_frame: i32,
+    pub weights: Vec<f32>,
+}
+
 /// Three rows of four from a column-major matrix.
 pub fn rows(m: Mat4) -> [f32; 12] {
     let c = m.to_cols_array();
@@ -425,6 +608,9 @@ pub struct Model {
     /// one the objects play.
     pub animations: Vec<String>,
     pub motions: Vec<Motion>,
+    pub bone_motions: Vec<BoneMotion>,
+    pub morph_motions: Vec<MorphMotion>,
+    pub variants: Vec<String>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub warnings: Vec<String>,

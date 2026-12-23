@@ -3,8 +3,8 @@
 use super::{
     ktx2,
     model::{
-        Camera, Joint, Light, LightKind, Material, Mesh, Model, Motion, Projection, Skin, Target,
-        Texture, rows, y_up_to_z_up,
+        BoneMotion, Camera, Joint, Light, LightKind, Material, Mesh, Model, MorphMotion,
+        MorphTarget, Motion, Projection, Skin, Target, Texture, UvTransform, rows, y_up_to_z_up,
     },
 };
 use ba_imaging::texture_cap::{TextureUse, cap_texture};
@@ -13,13 +13,7 @@ use glam::Mat4;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Required extensions a file stays readable without: its core data is whole.
-const OPTIONAL: &[&str] = &[
-    "KHR_texture_basisu",
-    "EXT_texture_webp",
-    "KHR_texture_transform",
-    "KHR_lights_punctual",
-];
+use super::gltf_decode::{self, SUPPORTED_REQUIRED_EXTENSIONS};
 
 pub struct Container {
     pub json: Value,
@@ -307,58 +301,49 @@ fn decode(
 ) -> Result<Model, String> {
     let Container { mut json, bin } = container(bytes)?;
     let mut model = Model::default();
+    let used: Vec<String> = json["extensionsUsed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect();
     let required: Vec<String> = json["extensionsRequired"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|name| name.as_str().map(str::to_owned))
         .collect();
-    if let Some(name) = required
-        .iter()
-        .find(|name| !OPTIONAL.contains(&name.as_str()) && !name.starts_with("KHR_materials_"))
-    {
-        return Err(format!(
-            "the file requires {name}, which the native reader does not decode; re-export it without that extension"
-        ));
+    for name in &required {
+        if !used.iter().any(|u| u == name) {
+            return Err(format!(
+                "required extension {name} is not listed in extensionsUsed"
+            ));
+        }
+        if !SUPPORTED_REQUIRED_EXTENSIONS.contains(&name.as_str()) {
+            return Err(format!(
+                "the file requires {name}, which the native reader does not decode; re-export it without that extension"
+            ));
+        }
     }
+    // Expand Draco, Meshopt, KHR_mesh_quantization and strip KHR_animation_pointer channels
+    // before handing the document to `gltf::Document::from_json`.
+    let (buffers, _pointer_channels) = gltf_decode::expand(&mut json, bin, load)?;
     // The validator refuses required extensions it does not know by name.
     if let Some(root) = json.as_object_mut() {
         root.remove("extensionsRequired");
     }
     // The validator indexes what a primitive names before it has checked it.
     check_primitives(&json)?;
+    check_ranges(
+        &json,
+        &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )?;
     let root: gltf::json::Root =
         serde_json::from_value(json.clone()).map_err(|e| format!("invalid glTF: {e}"))?;
     let validated = std::panic::catch_unwind(|| gltf::Document::from_json(root));
     let document = validated
         .map_err(|_| "invalid glTF: the document does not validate".to_string())?
         .map_err(|e| format!("invalid glTF: {e}"))?;
-
-    let mut bin = bin;
-    let mut buffers = Vec::new();
-    for buffer in document.buffers() {
-        let data = match buffer.source() {
-            // Only the first buffer may be the GLB's binary chunk.
-            gltf::buffer::Source::Bin => (buffer.index() == 0)
-                .then(|| bin.take())
-                .flatten()
-                .ok_or_else(|| format!("buffer {} has no data", buffer.index()))?,
-            gltf::buffer::Source::Uri(uri) => {
-                resource(uri, load).map_err(|e| format!("buffer {}: {e}", buffer.index()))?
-            }
-        };
-        if data.len() < buffer.length() {
-            return Err(format!(
-                "buffer {} is shorter than it declares",
-                buffer.index()
-            ));
-        }
-        buffers.push(data);
-    }
-    check_ranges(
-        &json,
-        &buffers.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-    )?;
 
     // Images, by file index; None when the image could not be decoded.
     let mut images: Vec<Option<usize>> = Vec::new();
@@ -418,10 +403,63 @@ fn decode(
             .find_map(|image| images.get(image as usize).copied().flatten())
     };
 
+    // Parse KHR_materials_variants root variant names if present.
+    if let Some(vars) = json["extensions"]["KHR_materials_variants"]["variants"].as_array() {
+        for (vi, v) in vars.iter().enumerate() {
+            let name = v["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Variant_{vi}"));
+            model.variants.push(name);
+        }
+    }
+
+    let parse_tex_info = |info_val: &Value,
+                          slot_key: &str,
+                          uv_transforms: &mut BTreeMap<String, UvTransform>,
+                          tex_coords: &mut BTreeMap<String, u32>|
+     -> Option<usize> {
+        let tex_idx = info_val["index"].as_u64()? as usize;
+        let tc = info_val["texCoord"].as_u64().unwrap_or(0) as u32;
+        if tc > 0 {
+            tex_coords.insert(slot_key.to_owned(), tc);
+        }
+        if let Some(xt) = info_val["extensions"]["KHR_texture_transform"].as_object() {
+            let mut tr = UvTransform::default();
+            if let Some(off) = xt.get("offset").and_then(Value::as_array)
+                && off.len() >= 2
+            {
+                tr.offset = [
+                    off[0].as_f64().unwrap_or(0.0) as f32,
+                    off[1].as_f64().unwrap_or(0.0) as f32,
+                ];
+            }
+            if let Some(rot) = xt.get("rotation").and_then(Value::as_f64) {
+                tr.rotation = rot as f32;
+            }
+            if let Some(sc) = xt.get("scale").and_then(Value::as_array)
+                && sc.len() >= 2
+            {
+                tr.scale = [
+                    sc[0].as_f64().unwrap_or(1.0) as f32,
+                    sc[1].as_f64().unwrap_or(1.0) as f32,
+                ];
+            }
+            if let Some(ov_tc) = xt.get("texCoord").and_then(Value::as_u64) {
+                tex_coords.insert(slot_key.to_owned(), ov_tc as u32);
+            }
+            uv_transforms.insert(slot_key.to_owned(), tr);
+        }
+        texture_image(tex_idx)
+    };
+
     for (index, material) in document.materials().enumerate() {
         let Some(material_index) = material.index() else {
             continue;
         };
+        let mat_json = &json["materials"][material_index];
+        let exts = &mat_json["extensions"];
         let pbr = material.pbr_metallic_roughness();
         let mut out = Material::named(
             material
@@ -432,56 +470,241 @@ fn decode(
         out.base_color = pbr.base_color_factor();
         out.metallic = pbr.metallic_factor();
         out.roughness = pbr.roughness_factor();
-        let strength = json["materials"][material_index]["extensions"]
-            ["KHR_materials_emissive_strength"]["emissiveStrength"]
+        out.double_sided = material.double_sided();
+        out.alpha_mode = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => "OPAQUE".into(),
+            gltf::material::AlphaMode::Mask => "MASK".into(),
+            gltf::material::AlphaMode::Blend => "BLEND".into(),
+        };
+        out.alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
+        out.alpha_texture = material.alpha_mode() != gltf::material::AlphaMode::Opaque;
+
+        let strength = exts["KHR_materials_emissive_strength"]["emissiveStrength"]
             .as_f64()
             .unwrap_or(1.0) as f32;
         out.emissive = material.emissive_factor().map(|c| c * strength);
-        out.texture = pbr
-            .base_color_texture()
-            .and_then(|info| texture_image(info.texture().index()));
-        out.alpha_texture = material.alpha_mode() != gltf::material::AlphaMode::Opaque;
-        out.metallic_roughness_texture = pbr
-            .metallic_roughness_texture()
-            .and_then(|info| texture_image(info.texture().index()));
+
+        out.texture = parse_tex_info(
+            &mat_json["pbrMetallicRoughness"]["baseColorTexture"],
+            "base_color",
+            &mut out.uv_transforms,
+            &mut out.tex_coords,
+        );
+        out.metallic_roughness_texture = parse_tex_info(
+            &mat_json["pbrMetallicRoughness"]["metallicRoughnessTexture"],
+            "metallic_roughness",
+            &mut out.uv_transforms,
+            &mut out.tex_coords,
+        );
         if let Some(normal) = material.normal_texture() {
-            out.normal_texture = texture_image(normal.texture().index());
+            out.normal_texture = parse_tex_info(
+                &mat_json["normalTexture"],
+                "normal",
+                &mut out.uv_transforms,
+                &mut out.tex_coords,
+            );
             out.normal_scale = normal.scale();
         }
-        out.emissive_texture = material
-            .emissive_texture()
-            .and_then(|info| texture_image(info.texture().index()));
-        // Only the first UV set is read: a texture on another would be mapped wrongly.
-        let slots = [
-            (
-                "base colour",
-                pbr.base_color_texture().map(|t| t.tex_coord()),
-            ),
-            (
-                "metallic-roughness",
-                pbr.metallic_roughness_texture().map(|t| t.tex_coord()),
-            ),
-            ("normal", material.normal_texture().map(|t| t.tex_coord())),
-            (
-                "emissive",
-                material.emissive_texture().map(|t| t.tex_coord()),
-            ),
-        ];
-        for (what, set) in slots {
-            if set.is_some_and(|set| set != 0) {
-                model.warnings.push(format!(
-                    "material '{}': the {what} texture uses UV set {}, which is not imported; it is mapped by the first",
-                    out.name,
-                    set.unwrap_or_default()
-                ));
+        if let Some(occ) = material.occlusion_texture() {
+            out.occlusion_texture = parse_tex_info(
+                &mat_json["occlusionTexture"],
+                "occlusion",
+                &mut out.uv_transforms,
+                &mut out.tex_coords,
+            );
+            out.occlusion_strength = occ.strength();
+        }
+        out.emissive_texture = parse_tex_info(
+            &mat_json["emissiveTexture"],
+            "emissive",
+            &mut out.uv_transforms,
+            &mut out.tex_coords,
+        );
+
+        // KHR_materials_unlit
+        if exts["KHR_materials_unlit"].is_object() {
+            out.unlit = true;
+        }
+        // KHR_materials_pbrSpecularGlossiness (map diffuse/glossiness to metallic-roughness)
+        if let Some(sg) = exts["KHR_materials_pbrSpecularGlossiness"].as_object() {
+            if let Some(df) = sg.get("diffuseFactor").and_then(Value::as_array)
+                && df.len() == 4
+            {
+                out.base_color = [
+                    df[0].as_f64().unwrap_or(1.0) as f32,
+                    df[1].as_f64().unwrap_or(1.0) as f32,
+                    df[2].as_f64().unwrap_or(1.0) as f32,
+                    df[3].as_f64().unwrap_or(1.0) as f32,
+                ];
+            }
+            if let Some(dt) = sg.get("diffuseTexture") {
+                out.texture = parse_tex_info(dt, "base_color", &mut out.uv_transforms, &mut out.tex_coords);
+            }
+            if let Some(gloss) = sg.get("glossinessFactor").and_then(Value::as_f64) {
+                out.roughness = (1.0 - gloss as f32).clamp(0.0, 1.0);
+            }
+            if let Some(sf) = sg.get("specularFactor").and_then(Value::as_array)
+                && sf.len() >= 3
+            {
+                out.specular_color = Some([
+                    sf[0].as_f64().unwrap_or(1.0) as f32,
+                    sf[1].as_f64().unwrap_or(1.0) as f32,
+                    sf[2].as_f64().unwrap_or(1.0) as f32,
+                ]);
             }
         }
-        if material.occlusion_texture().is_some() {
-            model.warnings.push(format!(
-                "material '{}': the occlusion texture is not connected: Principled BSDF has no occlusion input",
-                out.name
-            ));
+        // KHR_materials_ior
+        if let Some(ior) = exts["KHR_materials_ior"]["ior"].as_f64() {
+            out.ior = Some(ior as f32);
         }
+        // KHR_materials_clearcoat
+        if let Some(cc) = exts["KHR_materials_clearcoat"].as_object() {
+            out.clearcoat_factor = Some(
+                cc.get("clearcoatFactor")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+            );
+            out.clearcoat_roughness = Some(
+                cc.get("clearcoatRoughnessFactor")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+            );
+            if let Some(t) = cc.get("clearcoatTexture") {
+                out.clearcoat_texture =
+                    parse_tex_info(t, "clearcoat", &mut out.uv_transforms, &mut out.tex_coords);
+            }
+            if let Some(t) = cc.get("clearcoatRoughnessTexture") {
+                out.clearcoat_roughness_texture = parse_tex_info(
+                    t,
+                    "clearcoat_roughness",
+                    &mut out.uv_transforms,
+                    &mut out.tex_coords,
+                );
+            }
+            if let Some(t) = cc.get("clearcoatNormalTexture") {
+                out.clearcoat_normal_texture = parse_tex_info(
+                    t,
+                    "clearcoat_normal",
+                    &mut out.uv_transforms,
+                    &mut out.tex_coords,
+                );
+            }
+        }
+        // KHR_materials_transmission
+        if let Some(tr) = exts["KHR_materials_transmission"].as_object() {
+            out.transmission_factor = Some(
+                tr.get("transmissionFactor")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+            );
+            if let Some(t) = tr.get("transmissionTexture") {
+                out.transmission_texture =
+                    parse_tex_info(t, "transmission", &mut out.uv_transforms, &mut out.tex_coords);
+            }
+        }
+        // KHR_materials_sheen
+        if let Some(sh) = exts["KHR_materials_sheen"].as_object() {
+            if let Some(sc) = sh.get("sheenColorFactor").and_then(Value::as_array)
+                && sc.len() >= 3
+            {
+                out.sheen_color = Some([
+                    sc[0].as_f64().unwrap_or(0.0) as f32,
+                    sc[1].as_f64().unwrap_or(0.0) as f32,
+                    sc[2].as_f64().unwrap_or(0.0) as f32,
+                ]);
+            }
+            out.sheen_roughness = Some(
+                sh.get("sheenRoughnessFactor")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+            );
+            if let Some(t) = sh.get("sheenColorTexture") {
+                out.sheen_color_texture =
+                    parse_tex_info(t, "sheen_color", &mut out.uv_transforms, &mut out.tex_coords);
+            }
+            if let Some(t) = sh.get("sheenRoughnessTexture") {
+                out.sheen_roughness_texture = parse_tex_info(
+                    t,
+                    "sheen_roughness",
+                    &mut out.uv_transforms,
+                    &mut out.tex_coords,
+                );
+            }
+        }
+        // KHR_materials_specular
+        if let Some(sp) = exts["KHR_materials_specular"].as_object() {
+            if let Some(f) = sp.get("specularFactor").and_then(Value::as_f64) {
+                out.specular_factor = Some(f as f32);
+            }
+            if let Some(sc) = sp.get("specularColorFactor").and_then(Value::as_array)
+                && sc.len() >= 3
+            {
+                out.specular_color = Some([
+                    sc[0].as_f64().unwrap_or(1.0) as f32,
+                    sc[1].as_f64().unwrap_or(1.0) as f32,
+                    sc[2].as_f64().unwrap_or(1.0) as f32,
+                ]);
+            }
+            if let Some(t) = sp.get("specularTexture") {
+                out.specular_texture =
+                    parse_tex_info(t, "specular", &mut out.uv_transforms, &mut out.tex_coords);
+            }
+            if let Some(t) = sp.get("specularColorTexture") {
+                out.specular_color_texture = parse_tex_info(
+                    t,
+                    "specular_color",
+                    &mut out.uv_transforms,
+                    &mut out.tex_coords,
+                );
+            }
+        }
+        // KHR_materials_volume
+        if let Some(vol) = exts["KHR_materials_volume"].as_object() {
+            if let Some(t) = vol.get("thicknessFactor").and_then(Value::as_f64) {
+                out.volume_thickness = Some(t as f32);
+            }
+            if let Some(d) = vol.get("attenuationDistance").and_then(Value::as_f64) {
+                out.volume_attenuation_distance = Some(d as f32);
+            }
+            if let Some(c) = vol.get("attenuationColor").and_then(Value::as_array)
+                && c.len() >= 3
+            {
+                out.volume_attenuation_color = Some([
+                    c[0].as_f64().unwrap_or(1.0) as f32,
+                    c[1].as_f64().unwrap_or(1.0) as f32,
+                    c[2].as_f64().unwrap_or(1.0) as f32,
+                ]);
+            }
+        }
+        // KHR_materials_anisotropy
+        if let Some(an) = exts["KHR_materials_anisotropy"].as_object() {
+            if let Some(s) = an.get("anisotropyStrength").and_then(Value::as_f64) {
+                out.anisotropy_strength = Some(s as f32);
+            }
+            if let Some(r) = an.get("anisotropyRotation").and_then(Value::as_f64) {
+                out.anisotropy_rotation = Some(r as f32);
+            }
+        }
+        // KHR_materials_iridescence
+        if let Some(ir) = exts["KHR_materials_iridescence"].as_object() {
+            if let Some(f) = ir.get("iridescenceFactor").and_then(Value::as_f64) {
+                out.iridescence_factor = Some(f as f32);
+            }
+            if let Some(ior) = ir.get("iridescenceIor").and_then(Value::as_f64) {
+                out.iridescence_ior = Some(ior as f32);
+            }
+            if let Some(min) = ir.get("iridescenceThicknessMinimum").and_then(Value::as_f64) {
+                out.iridescence_thickness_min = Some(min as f32);
+            }
+            if let Some(max) = ir.get("iridescenceThicknessMaximum").and_then(Value::as_f64) {
+                out.iridescence_thickness_max = Some(max as f32);
+            }
+        }
+        // KHR_materials_dispersion
+        if let Some(d) = exts["KHR_materials_dispersion"]["dispersion"].as_f64() {
+            out.dispersion = Some(d as f32);
+        }
+
         model.materials.push(out);
     }
 
@@ -525,7 +748,10 @@ fn decode(
     }
     // The model's skin of each glTF skin read so far, with its bound matrices.
     let mut skins_read: Vec<(usize, usize, Vec<Mat4>)> = Vec::new();
-    let mut jointed = BTreeSet::new();
+    // (node_idx, model_skin_idx, joint_idx) for skeletal bone animation import.
+    let mut skin_joints: Vec<(usize, usize, usize)> = Vec::new();
+    // (node_idx, model_mesh_idx) for morph target weight animation import.
+    let mut morphed_nodes: Vec<(usize, usize)> = Vec::new();
     // The node each object came from, for the animation to find it by.
     let mut placed: Vec<(usize, Target)> = Vec::new();
     let up = y_up_to_z_up();
@@ -609,9 +835,12 @@ fn decode(
                     Some(known) => known,
                     None => {
                         let (read, bound) = read_skin(&skin, &buffers, &rest, &parents)?;
-                        jointed.extend(skin.joints().map(|joint| joint.index()));
+                        let model_skin_idx = model.skins.len();
+                        for (j_idx, joint) in skin.joints().enumerate() {
+                            skin_joints.push((joint.index(), model_skin_idx, j_idx));
+                        }
                         model.skins.push(read);
-                        skins_read.push((skin.index(), model.skins.len() - 1, bound));
+                        skins_read.push((skin.index(), model_skin_idx, bound));
                         skins_read.len() - 1
                     }
                 })
@@ -631,7 +860,86 @@ fn decode(
         // Faces whose primitive carried no normals, and whether any carried UVs.
         let mut unlit = Vec::new();
         let mut any_uvs = false;
-        for primitive in source.primitives() {
+        // Discover max extra UV sets, color sets, morph target counts across primitives of this mesh.
+        let max_uv_sets = source
+            .primitives()
+            .flat_map(|p| p.attributes())
+            .filter_map(|(sem, _)| match sem {
+                gltf::Semantic::TexCoords(set) => Some(set as usize),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let color_sets: BTreeSet<u32> = source
+            .primitives()
+            .flat_map(|p| p.attributes())
+            .filter_map(|(sem, _)| match sem {
+                gltf::Semantic::Colors(set) => Some(set),
+                _ => None,
+            })
+            .collect();
+        let color_set_list: Vec<u32> = color_sets.into_iter().collect();
+        let custom_attr_names: BTreeSet<String> = source
+            .primitives()
+            .flat_map(|p| p.attributes())
+            .filter_map(|(sem, _)| match sem {
+                gltf::Semantic::Extras(name) if name.starts_with('_') => Some(name),
+                _ => None,
+            })
+            .collect();
+        let custom_attr_list: Vec<String> = custom_attr_names.into_iter().collect();
+        let mut extra_uv_bufs: Vec<Vec<[f32; 2]>> = vec![Vec::new(); max_uv_sets];
+        let mut color_bufs: Vec<Vec<[f32; 4]>> = vec![Vec::new(); color_set_list.len()];
+        let mut custom_bufs: Vec<(String, usize, Vec<f32>)> = Vec::new();
+        for cname in &custom_attr_list {
+            let width = source
+                .primitives()
+                .find_map(|p| {
+                    p.get(&gltf::Semantic::Extras(cname.clone())).map(|acc| {
+                        match acc.dimensions() {
+                            gltf::accessor::Dimensions::Scalar => 1,
+                            gltf::accessor::Dimensions::Vec2 => 2,
+                            gltf::accessor::Dimensions::Vec3 => 3,
+                            gltf::accessor::Dimensions::Vec4 => 4,
+                            _ => 1,
+                        }
+                    })
+                })
+                .unwrap_or(1);
+            custom_bufs.push((cname.clone(), width, Vec::new()));
+        }
+
+        // Discover morph target count & names from mesh.extras.targetNames + mesh/node weights.
+        let morph_count = source
+            .primitives()
+            .map(|p| p.morph_targets().len())
+            .max()
+            .unwrap_or(0);
+        let mesh_json = &json["meshes"][source.index()];
+        let target_names: Vec<String> = mesh_json["extras"]["targetNames"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        v.as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Key_{i}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_weights: Vec<f32> = node
+            .weights()
+            .or_else(|| source.weights())
+            .map(|w| w.to_vec())
+            .unwrap_or_default();
+        let mut morph_deltas: Vec<Vec<[f32; 3]>> = vec![Vec::new(); morph_count];
+        // Per-variant slot mapping for KHR_materials_variants.
+        let mut variant_slots: BTreeMap<usize, Vec<Option<usize>>> = BTreeMap::new();
+
+        for (prim_idx, primitive) in source.primitives().enumerate() {
             let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
             let Some(positions) = reader.read_positions() else {
                 continue;
@@ -640,41 +948,65 @@ fn decode(
             let too_many = || format!("mesh '{}' has more vertices than it can index", mesh.name);
             let base = u32::try_from(mesh.positions.len()).map_err(|_| too_many())?;
             let mut positions: Vec<[f32; 3]> = positions.collect();
+            let vert_count = positions.len();
             let mut normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
+            let mut vertex_blends: Vec<Mat4> = Vec::new();
             if let Some(skin) = skin {
-                // A skinned vertex is written where the rest pose holds it.
+                // Read ALL JOINTS_n / WEIGHTS_n sets (0, 1, 2, ...), not only set 0!
                 let bound = &skins_read[skin].2;
-                let joints: Vec<[u16; 4]> = reader
-                    .read_joints(0)
-                    .map(|joints| joints.into_u16().collect())
-                    .unwrap_or_default();
-                let weights: Vec<[f32; 4]> = reader
-                    .read_weights(0)
-                    .map(|weights| weights.into_f32().collect())
-                    .unwrap_or_default();
-                if joints.len() != positions.len() || weights.len() != positions.len() {
+                type WeightSet = (Vec<[u16; 4]>, Vec<[f32; 4]>);
+                let mut sets: Vec<WeightSet> = Vec::new();
+                for set in 0u32.. {
+                    let Some(j_iter) = reader.read_joints(set) else {
+                        break;
+                    };
+                    let Some(w_iter) = reader.read_weights(set) else {
+                        break;
+                    };
+                    let j: Vec<[u16; 4]> = j_iter.into_u16().collect();
+                    let w: Vec<[f32; 4]> = w_iter.into_f32().collect();
+                    if j.len() != vert_count || w.len() != vert_count {
+                        return Err(format!(
+                            "mesh '{}' has a vertex without joints or weights in set {set}",
+                            mesh.name
+                        ));
+                    }
+                    sets.push((j, w));
+                }
+                if sets.is_empty() {
                     return Err(format!(
                         "mesh '{}' has a vertex without joints or weights",
                         mesh.name
                     ));
                 }
-                for (vertex, (joints, weights)) in joints.iter().zip(&weights).enumerate() {
-                    let mut held = Vec::new();
+                vertex_blends.reserve(vert_count);
+                for vertex in 0..vert_count {
+                    let mut held: Vec<(u32, f32)> = Vec::new();
                     let mut blend = Mat4::ZERO;
-                    let mut total = 0.;
-                    for (&joint, &weight) in joints.iter().zip(weights) {
-                        if !(weight.is_finite() && weight > 0.) {
-                            continue;
+                    let mut total = 0.0_f32;
+                    for (joints_set, weights_set) in &sets {
+                        for (&joint, &weight) in
+                            joints_set[vertex].iter().zip(&weights_set[vertex])
+                        {
+                            if !(weight.is_finite() && weight > 0.) {
+                                continue;
+                            }
+                            let matrix = bound.get(joint as usize).ok_or_else(|| {
+                                format!(
+                                    "mesh '{}' names joint {joint}, which its skin has not got",
+                                    mesh.name
+                                )
+                            })?;
+                            blend += *matrix * weight;
+                            total += weight;
+                            if let Some((_, existing)) =
+                                held.iter_mut().find(|(j, _)| *j == u32::from(joint))
+                            {
+                                *existing += weight;
+                            } else {
+                                held.push((u32::from(joint), weight));
+                            }
                         }
-                        let matrix = bound.get(joint as usize).ok_or_else(|| {
-                            format!(
-                                "mesh '{}' names joint {joint}, which its skin has not got",
-                                mesh.name
-                            )
-                        })?;
-                        blend += *matrix * weight;
-                        total += weight;
-                        held.push((u32::from(joint), weight));
                     }
                     let blend = if total > 0. {
                         for (_, weight) in &mut held {
@@ -693,14 +1025,62 @@ fn decode(
                             .normalize_or_zero()
                             .to_array();
                     }
+                    vertex_blends.push(blend);
                     mesh.weights.push(held);
                 }
             }
+            // Read morph target position deltas for this primitive (transformed into bind pose if skinned).
+            if morph_count > 0 {
+                let mut prim_targets: Vec<Option<Vec<[f32; 3]>>> = reader
+                    .read_morph_targets()
+                    .map(|(pos, _, _)| pos.map(Iterator::collect))
+                    .collect();
+                prim_targets.resize(morph_count, None);
+                for (t_idx, deltas) in prim_targets.into_iter().enumerate() {
+                    if let Some(mut d) = deltas {
+                        if d.len() == vert_count {
+                            if !vertex_blends.is_empty() {
+                                for (v, delta) in d.iter_mut().enumerate() {
+                                    *delta = vertex_blends[v]
+                                        .transform_vector3((*delta).into())
+                                        .to_array();
+                                }
+                            }
+                            morph_deltas[t_idx].extend(d);
+                        } else {
+                            morph_deltas[t_idx].extend(std::iter::repeat_n([0.0; 3], vert_count));
+                        }
+                    } else {
+                        morph_deltas[t_idx].extend(std::iter::repeat_n([0.0; 3], vert_count));
+                    }
+                }
+            }
+
             mesh.positions.extend(positions);
             let count = u32::try_from(mesh.positions.len()).map_err(|_| too_many())? - base;
             let uvs: Option<Vec<[f32; 2]>> = reader
                 .read_tex_coords(0)
                 .map(|uvs| uvs.into_f32().collect());
+            let prim_extra_uvs: Vec<Option<Vec<[f32; 2]>>> = (1..=max_uv_sets)
+                .map(|set| {
+                    reader
+                        .read_tex_coords(set as u32)
+                        .map(|u| u.into_f32().collect())
+                })
+                .collect();
+            let prim_colors: Vec<Option<Vec<[f32; 4]>>> = color_set_list
+                .iter()
+                .map(|&set| reader.read_colors(set).map(|c| c.into_rgba_f32().collect()))
+                .collect();
+            // Read custom _... float attributes directly from buffers using accessor layout.
+            let prim_customs: Vec<Option<Vec<f32>>> = custom_bufs
+                .iter()
+                .map(|(cname, width, _)| {
+                    let acc = primitive.get(&gltf::Semantic::Extras(cname.clone()))?;
+                    read_accessor_floats(&acc, &buffers, *width)
+                })
+                .collect();
+
             let indices: Vec<u32> = match reader.read_indices() {
                 Some(indices) => indices.into_u32().collect(),
                 None => (0..count).collect(),
@@ -729,13 +1109,59 @@ fn decode(
                     .skip(1)
                     .map(|t| [indices[0], t[0], t[1]])
                     .collect(),
-                _ => {
+                gltf::mesh::Mode::Lines => {
+                    for pair in indices.as_chunks::<2>().0 {
+                        if pair[0] != pair[1] {
+                            mesh.edges.push([pair[0] + base, pair[1] + base]);
+                        }
+                    }
+                    Vec::new()
+                }
+                gltf::mesh::Mode::LineStrip => {
+                    for pair in indices.windows(2) {
+                        if pair[0] != pair[1] {
+                            mesh.edges.push([pair[0] + base, pair[1] + base]);
+                        }
+                    }
+                    Vec::new()
+                }
+                gltf::mesh::Mode::LineLoop => {
+                    for pair in indices.windows(2) {
+                        if pair[0] != pair[1] {
+                            mesh.edges.push([pair[0] + base, pair[1] + base]);
+                        }
+                    }
+                    if indices.len() >= 2 && indices[0] != indices[indices.len() - 1] {
+                        mesh.edges
+                            .push([indices[indices.len() - 1] + base, indices[0] + base]);
+                    }
+                    Vec::new()
+                }
+                gltf::mesh::Mode::Points => {
                     loose += 1;
                     Vec::new()
                 }
             };
             let slot = mesh.slots.len() as u32;
             mesh.slots.push(primitive.material().index());
+            // Parse KHR_materials_variants per-primitive mappings
+            if let Some(mappings) = mesh_json["primitives"][prim_idx]["extensions"]
+                ["KHR_materials_variants"]["mappings"]
+                .as_array()
+            {
+                for mapping in mappings {
+                    let mat_opt = mapping["material"].as_u64().map(|m| m as usize);
+                    for v_val in mapping["variants"].as_array().into_iter().flatten() {
+                        if let Some(vi) = v_val.as_u64() {
+                            let entry = variant_slots.entry(vi as usize).or_default();
+                            if entry.len() <= slot as usize {
+                                entry.resize(slot as usize + 1, None);
+                            }
+                            entry[slot as usize] = mat_opt;
+                        }
+                    }
+                }
+            }
             any_uvs |= uvs.is_some();
             for triangle in triangles {
                 if normals.is_none() {
@@ -750,9 +1176,86 @@ fn decode(
                     // glTF's v axis points down.
                     mesh.uvs
                         .push(uv.map(|uv| [uv[0], 1.0 - uv[1]]).unwrap_or_default());
+                    for (ei, e_uv) in prim_extra_uvs.iter().enumerate() {
+                        let v = e_uv
+                            .as_ref()
+                            .and_then(|u| u.get(i as usize))
+                            .map(|u| [u[0], 1.0 - u[1]])
+                            .unwrap_or_default();
+                        extra_uv_bufs[ei].push(v);
+                    }
+                    for (ci, c_arr) in prim_colors.iter().enumerate() {
+                        let c = c_arr
+                            .as_ref()
+                            .and_then(|arr| arr.get(i as usize))
+                            .copied()
+                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                        color_bufs[ci].push(c);
+                    }
+                    for (ai, c_vals) in prim_customs.iter().enumerate() {
+                        let w = custom_bufs[ai].1;
+                        if let Some(vals) = c_vals
+                            && let Some(slice) = vals.get(i as usize * w..(i as usize + 1) * w)
+                        {
+                            custom_bufs[ai].2.extend_from_slice(slice);
+                        } else {
+                            custom_bufs[ai].2.extend(std::iter::repeat_n(0.0, w));
+                        }
+                    }
                 }
             }
         }
+        // Attach secondary UVs, vertex colors, custom attributes, morph targets, and variants.
+        for (ei, buf) in extra_uv_bufs.into_iter().enumerate() {
+            if !buf.is_empty() && buf.len() == mesh.corners.len() {
+                mesh.extra_uvs
+                    .push((format!("UVMap.{:03}", ei + 1), buf));
+            }
+        }
+        for (ci, buf) in color_bufs.into_iter().enumerate() {
+            if !buf.is_empty() && buf.len() == mesh.corners.len() {
+                let name = if ci == 0 {
+                    "Color".to_owned()
+                } else {
+                    format!("Color.{ci:03}")
+                };
+                mesh.colors.push((name, buf));
+            }
+        }
+        for (cname, width, buf) in custom_bufs {
+            if !buf.is_empty() && buf.len() == mesh.corners.len() * width {
+                mesh.custom_attrs.push((cname, width, buf));
+            }
+        }
+        for (ti, deltas) in morph_deltas.into_iter().enumerate() {
+            if deltas.len() == mesh.positions.len() {
+                let tname = target_names
+                    .get(ti)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Key_{ti}"));
+                let w = default_weights.get(ti).copied().unwrap_or(0.0);
+                mesh.morph_targets.push(MorphTarget {
+                    name: tname,
+                    deltas,
+                    default_weight: w,
+                });
+            }
+        }
+        for (vi, mut slots) in variant_slots {
+            slots.resize(mesh.slots.len(), None);
+            for (si, slot_mat) in slots.iter_mut().enumerate() {
+                if slot_mat.is_none() {
+                    *slot_mat = mesh.slots[si];
+                }
+            }
+            let vname = model
+                .variants
+                .get(vi)
+                .cloned()
+                .unwrap_or_else(|| format!("Variant_{vi}"));
+            mesh.variant_materials.push((vname, slots));
+        }
+
         // A primitive without normals is flat; one without UVs maps to the origin.
         if unlit.len() == mesh.face_count() {
             mesh.normals.clear();
@@ -774,32 +1277,48 @@ fn decode(
             continue;
         }
         mesh.apply(up);
-        match skin {
-            // Its vertices are already in the world: the joints place it, not its node.
-            Some(skin) => mesh.skin = Some(skins_read[skin].1),
-            None => {
-                mesh.set_matrix(up * world * up.transpose());
-                placed.push((node.index(), Target::Mesh(model.meshes.len())));
+
+        // Handle EXT_mesh_gpu_instancing: emit one mesh instance per GPU instance TRS!
+        let gpu_instances = read_gpu_instances(&json["nodes"][node.index()], &json, &buffers)?;
+        if !gpu_instances.is_empty() {
+            let base_name = mesh.name.clone();
+            for (inst_idx, inst_local) in gpu_instances.into_iter().enumerate() {
+                let mut copy = mesh.clone();
+                copy.name = format!("{base_name}_{inst_idx}");
+                let inst_world = world * inst_local;
+                copy.set_matrix(up * inst_world * up.transpose());
+                model.meshes.push(copy);
             }
+        } else {
+            let model_mesh_idx = model.meshes.len();
+            if !mesh.morph_targets.is_empty() {
+                morphed_nodes.push((node.index(), model_mesh_idx));
+            }
+            match skin {
+                // Its vertices are already in the world: the joints place it, not its node.
+                Some(skin) => mesh.skin = Some(skins_read[skin].1),
+                None => {
+                    mesh.set_matrix(up * world * up.transpose());
+                    placed.push((node.index(), Target::Mesh(model_mesh_idx)));
+                }
+            }
+            model.meshes.push(mesh);
         }
-        model.meshes.push(mesh);
     }
     for animation in document.animations() {
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
         }
-        let moved = animation
-            .channels()
-            .filter(|channel| jointed.contains(&channel.target().node().index()))
-            .count();
-        if moved > 0 {
-            model.warnings.push(format!(
-                "animation {}: {moved} channel(s) move skin joints and are not imported; skinned meshes keep their rest pose",
-                animation.index()
-            ));
-        }
         bake(
-            &document, &animation, &buffers, &placed, &roots, fps, &mut model,
+            &document,
+            &animation,
+            &buffers,
+            &placed,
+            &skin_joints,
+            &morphed_nodes,
+            &roots,
+            fps,
+            &mut model,
         )?;
     }
     for (count, what) in [
@@ -873,7 +1392,13 @@ pub fn measure(json: &Value, bin: &[u8], total_bytes: u64) -> Result<Value, Stri
             .as_u64()
             .and_then(|m| instances.get_mut(m as usize))
         {
-            *slot += 1;
+            let inst_count = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"]
+                .as_object()
+                .and_then(|attrs| attrs.values().next())
+                .map(count)
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            *slot += inst_count;
         }
         stack.extend(
             node["children"]
@@ -1134,13 +1659,226 @@ impl Curve {
     }
 }
 
-/// Bake the animation into each placed object's world transform at whole
-/// frames. A frame is its number of frame times after time zero.
+fn read_accessor_floats(
+    acc: &gltf::Accessor<'_>,
+    buffers: &[Vec<u8>],
+    width: usize,
+) -> Option<Vec<f32>> {
+    let view = acc.view()?;
+    let buf = buffers.get(view.buffer().index())?;
+    let start = view.offset() + acc.offset();
+    let comp_sz = acc.data_type().size();
+    let elem_sz = comp_sz * width;
+    let stride = view.stride().unwrap_or(elem_sz);
+    let count = acc.count();
+    let normalized = acc.normalized();
+    let mut out = Vec::with_capacity(count * width);
+    for i in 0..count {
+        let base = start + i * stride;
+        if base + elem_sz > buf.len() {
+            return None;
+        }
+        for c in 0..width {
+            let s = base + c * comp_sz;
+            let raw = match acc.data_type() {
+                gltf::accessor::DataType::I8 => f32::from(buf[s] as i8),
+                gltf::accessor::DataType::U8 => f32::from(buf[s]),
+                gltf::accessor::DataType::I16 => {
+                    f32::from(i16::from_le_bytes([buf[s], buf[s + 1]]))
+                }
+                gltf::accessor::DataType::U16 => {
+                    f32::from(u16::from_le_bytes([buf[s], buf[s + 1]]))
+                }
+                gltf::accessor::DataType::U32 => {
+                    u32::from_le_bytes([buf[s], buf[s + 1], buf[s + 2], buf[s + 3]]) as f32
+                }
+                gltf::accessor::DataType::F32 => {
+                    f32::from_le_bytes([buf[s], buf[s + 1], buf[s + 2], buf[s + 3]])
+                }
+            };
+            let v = if normalized {
+                match acc.data_type() {
+                    gltf::accessor::DataType::I8 => (raw / 127.0).max(-1.0),
+                    gltf::accessor::DataType::U8 => raw / 255.0,
+                    gltf::accessor::DataType::I16 => (raw / 32767.0).max(-1.0),
+                    gltf::accessor::DataType::U16 => raw / 65535.0,
+                    _ => raw,
+                }
+            } else {
+                raw
+            };
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+/// Read EXT_mesh_gpu_instancing TRS transforms for a node, if present.
+fn read_gpu_instances(
+    node_json: &Value,
+    root: &Value,
+    buffers: &[Vec<u8>],
+) -> Result<Vec<Mat4>, String> {
+    let Some(attrs) = node_json["extensions"]["EXT_mesh_gpu_instancing"]["attributes"].as_object()
+    else {
+        return Ok(Vec::new());
+    };
+    let read_acc = |key: &str, width: usize| -> Result<Option<Vec<f32>>, String> {
+        let Some(idx) = attrs.get(key).and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let acc = &root["accessors"][idx as usize];
+        let count = acc["count"].as_u64().unwrap_or(0) as usize;
+        let view_idx = acc["bufferView"]
+            .as_u64()
+            .ok_or_else(|| format!("EXT_mesh_gpu_instancing {key} missing bufferView"))?
+            as usize;
+        let view = &root["bufferViews"][view_idx];
+        let buf = buffers
+            .get(view["buffer"].as_u64().unwrap_or(0) as usize)
+            .ok_or("EXT_mesh_gpu_instancing missing buffer")?;
+        let base = view["byteOffset"].as_u64().unwrap_or(0) as usize
+            + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let comp = acc["componentType"].as_u64().unwrap_or(5126);
+        let csz = match comp {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            _ => 4,
+        };
+        let esz = width * csz;
+        let stride = view["byteStride"].as_u64().unwrap_or(esz as u64) as usize;
+        let norm = acc["normalized"].as_bool().unwrap_or(false);
+        let mut out = Vec::with_capacity(count * width);
+        for i in 0..count {
+            let off = base + i * stride;
+            if off + esz > buf.len() {
+                return Err("EXT_mesh_gpu_instancing accessor out of bounds".into());
+            }
+            for c in 0..width {
+                let s = off + c * csz;
+                let raw = match comp {
+                    5120 => f32::from(buf[s] as i8),
+                    5121 => f32::from(buf[s]),
+                    5122 => f32::from(i16::from_le_bytes([buf[s], buf[s + 1]])),
+                    5123 => f32::from(u16::from_le_bytes([buf[s], buf[s + 1]])),
+                    _ => f32::from_le_bytes([buf[s], buf[s + 1], buf[s + 2], buf[s + 3]]),
+                };
+                let val = if norm {
+                    match comp {
+                        5120 => (raw / 127.0).max(-1.0),
+                        5121 => raw / 255.0,
+                        5122 => (raw / 32767.0).max(-1.0),
+                        5123 => raw / 65535.0,
+                        _ => raw,
+                    }
+                } else {
+                    raw
+                };
+                out.push(val);
+            }
+        }
+        Ok(Some(out))
+    };
+    let trans = read_acc("TRANSLATION", 3)?;
+    let rots = read_acc("ROTATION", 4)?;
+    let scales = read_acc("SCALE", 3)?;
+    let count = trans
+        .as_ref()
+        .map(|v| v.len() / 3)
+        .or_else(|| rots.as_ref().map(|v| v.len() / 4))
+        .or_else(|| scales.as_ref().map(|v| v.len() / 3))
+        .unwrap_or(0);
+    let mut mats = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = trans
+            .as_ref()
+            .map(|v| glam::Vec3::new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]))
+            .unwrap_or(glam::Vec3::ZERO);
+        let r = rots
+            .as_ref()
+            .map(|v| {
+                glam::Quat::from_xyzw(v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3])
+                    .normalize()
+            })
+            .unwrap_or(glam::Quat::IDENTITY);
+        let s = scales
+            .as_ref()
+            .map(|v| glam::Vec3::new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]))
+            .unwrap_or(glam::Vec3::ONE);
+        mats.push(Mat4::from_scale_rotation_translation(s, r, t));
+    }
+    Ok(mats)
+}
+
+/// One morph weight animation curve for a node.
+struct MorphCurve {
+    node: usize,
+    target_count: usize,
+    interpolation: gltf::animation::Interpolation,
+    times: Vec<f32>,
+    values: Vec<f32>,
+}
+
+impl MorphCurve {
+    fn sample(&self, time: f32, target: usize) -> f32 {
+        use gltf::animation::Interpolation;
+        let k = self.target_count;
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let value = |key: usize| {
+            let stride = if cubic { 3 * k } else { k };
+            let off = if cubic {
+                key * stride + k + target
+            } else {
+                key * stride + target
+            };
+            self.values.get(off).copied().unwrap_or(0.0)
+        };
+        let last = self.times.len() - 1;
+        if time <= self.times[0] {
+            return value(0);
+        }
+        if time >= self.times[last] {
+            return value(last);
+        }
+        let next = self.times.partition_point(|at| *at <= time).clamp(1, last);
+        let (t0, t1) = (self.times[next - 1], self.times[next]);
+        let span = t1 - t0;
+        let s = if span > 0. { (time - t0) / span } else { 0. };
+        let (a, b) = (value(next - 1), value(next));
+        match self.interpolation {
+            Interpolation::Step => a,
+            Interpolation::Linear => a + (b - a) * s,
+            Interpolation::CubicSpline => {
+                let out = self
+                    .values
+                    .get((next - 1) * 3 * k + 2 * k + target)
+                    .copied()
+                    .unwrap_or(0.0);
+                let into = self
+                    .values
+                    .get(next * 3 * k + target)
+                    .copied()
+                    .unwrap_or(0.0);
+                let (s2, s3) = (s * s, s * s * s);
+                (2. * s3 - 3. * s2 + 1.) * a
+                    + (s3 - 2. * s2 + s) * span * out
+                    + (-2. * s3 + 3. * s2) * b
+                    + (s3 - s2) * span * into
+            }
+        }
+    }
+}
+
+/// Bake the animation into each placed object's world transform, skin joint poses,
+/// and morph target weights at whole frames. A frame is its number of frame times after time zero.
+#[allow(clippy::too_many_arguments)]
 fn bake(
     document: &gltf::Document,
     animation: &gltf::Animation<'_>,
     buffers: &[Vec<u8>],
     placed: &[(usize, Target)],
+    skin_joints: &[(usize, usize, usize)],
+    morphed_nodes: &[(usize, usize)],
     roots: &[usize],
     fps: f32,
     model: &mut Model,
@@ -1154,22 +1892,11 @@ fn bake(
     let index = model.animations.len();
     model.animations.push(label.clone());
     let mut curves = Vec::new();
-    let mut morphs = 0usize;
+    let mut morph_curves = Vec::new();
     for channel in animation.channels() {
         let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
         let bad = || format!("{label}: channel {} has no readable keys", channel.index());
         let times: Vec<f32> = reader.read_inputs().ok_or_else(bad)?.collect();
-        let pad = |v: [f32; 3]| [v[0], v[1], v[2], 0.];
-        let values: Vec<[f32; 4]> = match reader.read_outputs().ok_or_else(bad)? {
-            ReadOutputs::Translations(values) | ReadOutputs::Scales(values) => {
-                values.map(pad).collect()
-            }
-            ReadOutputs::Rotations(values) => values.into_f32().collect(),
-            ReadOutputs::MorphTargetWeights(_) => {
-                morphs += 1;
-                continue;
-            }
-        };
         let interpolation = channel.sampler().interpolation();
         let per_key = if interpolation == gltf::animation::Interpolation::CubicSpline {
             3
@@ -1177,117 +1904,208 @@ fn bake(
             1
         };
         let rising = times.windows(2).all(|pair| pair[0] <= pair[1]);
-        if times.is_empty()
-            || !rising
-            || values.len() != times.len() * per_key
-            || times.iter().any(|t| !t.is_finite())
-            || values.iter().flatten().any(|v| !v.is_finite())
-        {
+        if times.is_empty() || !rising || times.iter().any(|t| !t.is_finite()) {
             return Err(bad());
         }
-        curves.push(Curve {
-            node: channel.target().node().index(),
-            property: channel.target().property(),
-            interpolation,
-            times,
-            values,
-        });
+        let pad = |v: [f32; 3]| [v[0], v[1], v[2], 0.];
+        match reader.read_outputs().ok_or_else(bad)? {
+            ReadOutputs::Translations(values) | ReadOutputs::Scales(values) => {
+                let values: Vec<[f32; 4]> = values.map(pad).collect();
+                if values.len() != times.len() * per_key
+                    || values.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(bad());
+                }
+                curves.push(Curve {
+                    node: channel.target().node().index(),
+                    property: channel.target().property(),
+                    interpolation,
+                    times,
+                    values,
+                });
+            }
+            ReadOutputs::Rotations(values) => {
+                let values: Vec<[f32; 4]> = values.into_f32().collect();
+                if values.len() != times.len() * per_key
+                    || values.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(bad());
+                }
+                curves.push(Curve {
+                    node: channel.target().node().index(),
+                    property: channel.target().property(),
+                    interpolation,
+                    times,
+                    values,
+                });
+            }
+            ReadOutputs::MorphTargetWeights(values) => {
+                let values: Vec<f32> = values.into_f32().collect();
+                let denom = times.len() * per_key;
+                if denom == 0 || !values.len().is_multiple_of(denom) || values.is_empty() {
+                    return Err(bad());
+                }
+                let target_count = values.len() / denom;
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(bad());
+                }
+                morph_curves.push(MorphCurve {
+                    node: channel.target().node().index(),
+                    target_count,
+                    interpolation,
+                    times,
+                    values,
+                });
+            }
+        }
     }
-    if morphs > 0 {
-        model.warnings.push(format!(
-            "{label}: {morphs} morph target channel(s) not imported"
-        ));
-    }
-    if curves.is_empty() {
+    if curves.is_empty() && morph_curves.is_empty() {
         return Ok(());
-    }
-    // Parents before children, from the scene's roots.
-    let nodes: Vec<gltf::Node<'_>> = document.nodes().collect();
-    let mut order = Vec::new();
-    let mut stack: Vec<(usize, Option<usize>)> = roots.iter().map(|&root| (root, None)).collect();
-    while let Some((node, parent)) = stack.pop() {
-        order.push((node, parent));
-        stack.extend(
-            nodes[node]
-                .children()
-                .map(|child| (child.index(), Some(node))),
-        );
-    }
-    let mut moving = vec![false; nodes.len()];
-    for curve in &curves {
-        moving[curve.node] = true;
-    }
-    for &(node, parent) in &order {
-        moving[node] |= parent.is_some_and(|parent| moving[parent]);
     }
     let start = curves
         .iter()
         .map(|t| t.times[0])
+        .chain(morph_curves.iter().map(|m| m.times[0]))
         .fold(f32::INFINITY, f32::min);
     let end = curves
         .iter()
         .map(|t| t.times[t.times.len() - 1])
+        .chain(morph_curves.iter().map(|m| m.times[m.times.len() - 1]))
         .fold(f32::NEG_INFINITY, f32::max);
     let first = (f64::from(start) * f64::from(fps) + 1e-3).floor() as i64;
     let last = ((f64::from(end) * f64::from(fps) - 1e-3).ceil() as i64).max(first);
     let first_frame =
         i32::try_from(first).map_err(|_| format!("{label}: it starts outside the frame range"))?;
     i32::try_from(last).map_err(|_| format!("{label}: it ends outside the frame range"))?;
-    let rest: Vec<_> = nodes
-        .iter()
-        .map(|node| node.transform().decomposed())
-        .collect();
-    let up = y_up_to_z_up();
-    let mut motions: Vec<Motion> = placed
-        .iter()
-        .filter(|(node, _)| moving[*node])
-        .map(|(_, target)| Motion {
-            animation: index,
-            target: *target,
-            first_frame,
-            transforms: Vec::new(),
-        })
-        .collect();
-    let mut world = vec![Mat4::IDENTITY; nodes.len()];
-    for frame in first..=last {
-        let time = (frame as f64 / f64::from(fps)) as f32;
-        let mut local = rest.clone();
+
+    if !curves.is_empty() {
+        // Parents before children, from the scene's roots.
+        let nodes: Vec<gltf::Node<'_>> = document.nodes().collect();
+        let mut order = Vec::new();
+        let mut stack: Vec<(usize, Option<usize>)> =
+            roots.iter().map(|&root| (root, None)).collect();
+        while let Some((node, parent)) = stack.pop() {
+            order.push((node, parent));
+            stack.extend(
+                nodes[node]
+                    .children()
+                    .map(|child| (child.index(), Some(node))),
+            );
+        }
+        let mut moving = vec![false; nodes.len()];
         for curve in &curves {
-            let value = curve.sample(time);
-            let (translation, rotation, scale) = &mut local[curve.node];
-            match curve.property {
-                Property::Translation => translation.copy_from_slice(&value[..3]),
-                Property::Rotation => *rotation = value,
-                Property::Scale => scale.copy_from_slice(&value[..3]),
-                Property::MorphTargetWeights => {}
-            }
+            moving[curve.node] = true;
         }
         for &(node, parent) in &order {
-            let (translation, rotation, scale) = local[node];
-            let matrix = Mat4::from_scale_rotation_translation(
-                scale.into(),
-                glam::Quat::from_array(rotation),
-                translation.into(),
-            );
-            world[node] = parent.map_or(matrix, |parent| world[parent] * matrix);
+            moving[node] |= parent.is_some_and(|parent| moving[parent]);
         }
-        let mut motion = motions.iter_mut();
-        for (node, target) in placed.iter().filter(|(node, _)| moving[*node]) {
-            let world = world[*node];
-            if !world.is_finite() {
-                return Err(format!("{label}: node {node} has a non-finite transform"));
+        let rest: Vec<_> = nodes
+            .iter()
+            .map(|node| node.transform().decomposed())
+            .collect();
+        let up = y_up_to_z_up();
+        let mut motions: Vec<Motion> = placed
+            .iter()
+            .filter(|(node, _)| moving[*node])
+            .map(|(_, target)| Motion {
+                animation: index,
+                target: *target,
+                first_frame,
+                transforms: Vec::new(),
+            })
+            .collect();
+        let moving_joints: Vec<(usize, usize, usize)> = skin_joints
+            .iter()
+            .copied()
+            .filter(|(node, _, _)| moving[*node])
+            .collect();
+        let mut bone_motions: Vec<BoneMotion> = moving_joints
+            .iter()
+            .map(|&(_, skin, joint)| BoneMotion {
+                animation: index,
+                skin,
+                joint,
+                first_frame,
+                transforms: Vec::new(),
+            })
+            .collect();
+        let mut world = vec![Mat4::IDENTITY; nodes.len()];
+        for frame in first..=last {
+            let time = (frame as f64 / f64::from(fps)) as f32;
+            let mut local = rest.clone();
+            for curve in &curves {
+                let value = curve.sample(time);
+                let (translation, rotation, scale) = &mut local[curve.node];
+                match curve.property {
+                    Property::Translation => translation.copy_from_slice(&value[..3]),
+                    Property::Rotation => *rotation = value,
+                    Property::Scale => scale.copy_from_slice(&value[..3]),
+                    Property::MorphTargetWeights => {}
+                }
             }
-            // A mesh's vertices were turned Z up; a camera or light keeps its axes.
-            let transform = match target {
-                Target::Mesh(_) => up * world * up.transpose(),
-                Target::Camera(_) | Target::Light(_) => up * world,
-            };
-            if let Some(motion) = motion.next() {
-                motion.transforms.push(rows(transform));
+            for &(node, parent) in &order {
+                let (translation, rotation, scale) = local[node];
+                let matrix = Mat4::from_scale_rotation_translation(
+                    scale.into(),
+                    glam::Quat::from_array(rotation),
+                    translation.into(),
+                );
+                world[node] = parent.map_or(matrix, |parent| world[parent] * matrix);
+            }
+            let mut motion = motions.iter_mut();
+            for (node, target) in placed.iter().filter(|(node, _)| moving[*node]) {
+                let world = world[*node];
+                if !world.is_finite() {
+                    return Err(format!("{label}: node {node} has a non-finite transform"));
+                }
+                let transform = match target {
+                    Target::Mesh(_) => up * world * up.transpose(),
+                    Target::Camera(_) | Target::Light(_) => up * world,
+                };
+                if let Some(motion) = motion.next() {
+                    motion.transforms.push(rows(transform));
+                }
+            }
+            for (bm, &(node, _, _)) in bone_motions.iter_mut().zip(&moving_joints) {
+                let w = world[node];
+                if !w.is_finite() {
+                    return Err(format!(
+                        "{label}: joint node {node} has a non-finite transform"
+                    ));
+                }
+                bm.transforms.push(rows(up * w));
+            }
+        }
+        model.motions.extend(motions);
+        model.bone_motions.extend(bone_motions);
+    }
+
+    for mc in &morph_curves {
+        for &(node_idx, mesh_idx) in morphed_nodes {
+            if node_idx != mc.node {
+                continue;
+            }
+            let max_targets = model
+                .meshes
+                .get(mesh_idx)
+                .map_or(0, |m| m.morph_targets.len())
+                .min(mc.target_count);
+            for target_idx in 0..max_targets {
+                let mut weights = Vec::with_capacity((last - first + 1) as usize);
+                for frame in first..=last {
+                    let time = (frame as f64 / f64::from(fps)) as f32;
+                    weights.push(mc.sample(time, target_idx));
+                }
+                model.morph_motions.push(MorphMotion {
+                    animation: index,
+                    mesh: mesh_idx,
+                    target: target_idx,
+                    first_frame,
+                    weights,
+                });
             }
         }
     }
-    model.motions.extend(motions);
     Ok(())
 }
 /// A GLB file of the document and its binary chunk.
@@ -1396,8 +2214,13 @@ pub fn cap_textures(json: &mut Value, bin: &mut Vec<u8>, max_edge: u32) -> Resul
         };
         let bytes = view_bytes(json, bin, view as usize)?;
         if ktx2::is_ktx2(&bytes) {
+            let header = ktx2::header(&bytes).map_err(|e| format!("image '{name}': {e}"))?;
+            if header.width.max(header.height.max(1)) <= max_edge {
+                continue;
+            }
             return Err(format!(
-                "image '{name}' is KTX2, which max_texture_edge cannot resize after encoding"
+                "image '{name}' is KTX2 ({}x{}), which max_texture_edge ({max_edge}) cannot resize after encoding",
+                header.width, header.height
             ));
         }
         let usage = uses.get(&index).copied().unwrap_or(TextureUse::Data);

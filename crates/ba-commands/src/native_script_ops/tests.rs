@@ -643,8 +643,12 @@ fn operators_run_natively_or_in_bl_ops() {
         ),
         ("bpy.ops.wm.save_mainfile();", "is not available"),
         (
+            "bpy.ops.cycles.denoise_animation();",
+            "its body (the render commands) is not bound to this host yet.",
+        ),
+        (
             "bpy.ops.import_anim.bvh({filepath: '/a.bvh'});",
-            "its body (native_assets_ops::bvh::import) is not bound to this host yet. Build",
+            "Cannot read '/a.bvh'",
         ),
         (
             "bpy.ops.object.select_all({action: 'ALL'});",

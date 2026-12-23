@@ -45,6 +45,8 @@ pub struct Written {
     pub obj: Vec<u8>,
     /// The material library, when any mesh has a material.
     pub mtl: Option<Vec<u8>>,
+    /// Sidecar texture files referenced by the .mtl (filename, bytes).
+    pub textures: Vec<(String, Vec<u8>)>,
 }
 
 /// World-space geometry of every mesh; `mtl_name` is the library's file name.
@@ -106,6 +108,33 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
         vt0 += mesh.uvs.len();
         vn0 += mesh.normals.len();
     }
+    let mut textures: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut tex_names: HashMap<usize, String> = HashMap::new();
+    let mut register_tex = |idx: usize| -> Option<String> {
+        if let Some(existing) = tex_names.get(&idx) {
+            return Some(existing.clone());
+        }
+        let tex = model.textures.get(idx)?;
+        let ext = match image::guess_format(&tex.bytes) {
+            Ok(image::ImageFormat::Jpeg) => "jpg",
+            Ok(image::ImageFormat::WebP) => "webp",
+            _ => "png",
+        };
+        let clean = line_name(&tex.name).replace(['/', '\\', ' '], "_");
+        let fname = if clean.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+            clean
+        } else {
+            format!("{clean}.{ext}")
+        };
+        let unique = if textures.iter().any(|(n, _)| n == &fname) {
+            format!("{idx}_{fname}")
+        } else {
+            fname
+        };
+        textures.push((unique.clone(), tex.bytes.clone()));
+        tex_names.insert(idx, unique.clone());
+        Some(unique)
+    };
     let mtl = used.then(|| {
         let mut text = String::from("# Baku MTL\n");
         for material in &model.materials {
@@ -118,12 +147,50 @@ pub fn write(model: &Model, mtl_name: &str) -> Written {
                 material.roughness,
                 material.metallic
             );
+            if let Some(idx) = material.texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Kd {file}");
+                if material.alpha_texture {
+                    let _ = writeln!(text, "map_d {file}");
+                }
+            }
+            if let Some(idx) = material.normal_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Bump -bm {} {file}", material.normal_scale);
+            } else if let Some(idx) = material.bump_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Bump {file}");
+            }
+            if let Some(idx) = material.emissive_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Ke {file}");
+            }
+            if let Some(idx) = material.roughness_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Pr {file}");
+            }
+            if let Some(idx) = material.metallic_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_Pm {file}");
+            }
+            if let Some(idx) = material.alpha_map_texture
+                && let Some(file) = register_tex(idx)
+            {
+                let _ = writeln!(text, "map_d {file}");
+            }
         }
         text.into_bytes()
     });
     Written {
         obj: out.into_bytes(),
         mtl,
+        textures,
     }
 }
 
@@ -256,22 +323,28 @@ fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8
                     model.materials[index].metallic = v;
                 }
             }
-            "map_Kd" => {
+            "map_Kd" | "map_Bump" | "bump" | "norm" | "map_Ke" | "map_Pr" | "map_Pm" | "map_d" => {
                 // Options and their arguments precede the file name, which may hold spaces.
                 let mut words = rest;
+                let mut bump_scale: Option<f32> = None;
                 while let Some(option) = words
                     .split_whitespace()
                     .next()
                     .filter(|w| w.starts_with('-'))
                 {
-                    // Up to three numbers follow -s, -o and -t and two -mm; the
-                    // other options take one word.
                     let numbers = match option {
                         "-s" | "-o" | "-t" => 3,
                         "-mm" => 2,
+                        "-bm" => 1,
                         _ => 0,
                     };
                     words = skip_word(words);
+                    if option == "-bm" {
+                        bump_scale = words
+                            .split_whitespace()
+                            .next()
+                            .and_then(|w| w.parse::<f32>().ok());
+                    }
                     if numbers == 0 {
                         words = skip_word(words);
                     }
@@ -308,7 +381,31 @@ fn parse_mtl(text: &str, model: &mut Model, load: &dyn Fn(&str) -> Option<Vec<u8
                         "texture '{file}' not imported: not a readable PNG, JPEG or WebP"
                     ));
                 }
-                model.materials[index].texture = texture;
+                match key {
+                    "map_Kd" => model.materials[index].texture = texture,
+                    "norm" => {
+                        model.materials[index].normal_texture = texture;
+                        if let Some(bm) = bump_scale {
+                            model.materials[index].normal_scale = bm;
+                        }
+                    }
+                    "map_Bump" | "bump" => {
+                        model.materials[index].normal_texture = texture;
+                        if let Some(bm) = bump_scale {
+                            model.materials[index].normal_scale = bm;
+                        }
+                    }
+                    "map_Ke" => {
+                        model.materials[index].emissive_texture = texture;
+                        if texture.is_some() && model.materials[index].emissive == [0.0; 3] {
+                            model.materials[index].emissive = [1.0; 3];
+                        }
+                    }
+                    "map_Pr" => model.materials[index].roughness_texture = texture,
+                    "map_Pm" => model.materials[index].metallic_texture = texture,
+                    "map_d" => model.materials[index].alpha_map_texture = texture,
+                    _ => {}
+                }
             }
             _ => {}
         }

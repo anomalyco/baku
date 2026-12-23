@@ -43,14 +43,35 @@ impl TextureTransform {
     }
 }
 
-/// What the authored document knows of one glTF texture: encoded PNG or JPEG
-/// bytes, the UV set it reads and an optional KHR_texture_transform.
+/// glTF 2.0 texture sampler parameters (filter & wrap modes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SamplerNote {
+    pub mag_filter: Option<u32>,
+    pub min_filter: Option<u32>,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+
+impl Default for SamplerNote {
+    fn default() -> Self {
+        Self {
+            mag_filter: Some(9729), // LINEAR
+            min_filter: Some(9987), // LINEAR_MIPMAP_LINEAR
+            wrap_s: 10497,          // REPEAT
+            wrap_t: 10497,          // REPEAT
+        }
+    }
+}
+
+/// What the authored document knows of one glTF texture: encoded PNG, JPEG, WebP or KTX2
+/// bytes, the UV set it reads, optional sampler and optional KHR_texture_transform.
 #[derive(Clone, Debug, Default)]
 pub struct TextureNote {
     pub bytes: Option<Arc<[u8]>>,
     /// Index of the mesh's TEXCOORD_n set (0 when omitted).
     pub tex_coord: u32,
     pub transform: Option<TextureTransform>,
+    pub sampler: Option<SamplerNote>,
     /// Normal map strength/scale.
     pub scale: Option<f32>,
     /// Occlusion strength.
@@ -91,6 +112,33 @@ pub struct MaterialNote {
     pub sheen_roughness_factor: Option<f32>,
     pub sheen_color_texture: Option<TextureNote>,
     pub sheen_roughness_texture: Option<TextureNote>,
+    /// KHR_materials_unlit
+    pub unlit: bool,
+    /// KHR_materials_ior
+    pub ior: Option<f32>,
+    /// KHR_materials_specular
+    pub specular_factor: Option<f32>,
+    pub specular_color_factor: Option<[f32; 3]>,
+    pub specular_texture: Option<TextureNote>,
+    pub specular_color_texture: Option<TextureNote>,
+    /// KHR_materials_volume
+    pub volume_thickness_factor: Option<f32>,
+    pub volume_thickness_texture: Option<TextureNote>,
+    pub volume_attenuation_distance: Option<f32>,
+    pub volume_attenuation_color: Option<[f32; 3]>,
+    /// KHR_materials_anisotropy
+    pub anisotropy_strength: Option<f32>,
+    pub anisotropy_rotation: Option<f32>,
+    pub anisotropy_texture: Option<TextureNote>,
+    /// KHR_materials_iridescence
+    pub iridescence_factor: Option<f32>,
+    pub iridescence_ior: Option<f32>,
+    pub iridescence_thickness_min: Option<f32>,
+    pub iridescence_thickness_max: Option<f32>,
+    pub iridescence_texture: Option<TextureNote>,
+    pub iridescence_thickness_texture: Option<TextureNote>,
+    /// KHR_materials_dispersion
+    pub dispersion: Option<f32>,
     pub alpha_mode: Option<String>,
     pub alpha_cutoff: Option<f32>,
     pub double_sided: Option<bool>,
@@ -111,6 +159,12 @@ impl MaterialNote {
             &self.transmission_texture,
             &self.sheen_color_texture,
             &self.sheen_roughness_texture,
+            &self.specular_texture,
+            &self.specular_color_texture,
+            &self.volume_thickness_texture,
+            &self.anisotropy_texture,
+            &self.iridescence_texture,
+            &self.iridescence_thickness_texture,
         ]
         .into_iter()
         .flatten()
@@ -205,31 +259,96 @@ impl Document {
         Ok(self.images.len() - 1)
     }
 
-    /// A noted image, written once however many materials sample it.
-    fn noted_image(&mut self, bytes: &[u8]) -> Result<Option<usize>> {
-        let hash = *blake3::hash(bytes).as_bytes();
-        if let Some(&i) = self.image_ids.get(&hash) {
-            return Ok(Some(i));
-        }
-        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
+    fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some("image/png")
         } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
+            Some("image/jpeg")
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            Some("image/webp")
+        } else if bytes.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+            Some("image/ktx2")
         } else {
+            None
+        }
+    }
+
+    /// A noted image, written once however many materials sample it.
+    fn noted_image(&mut self, bytes: &[u8]) -> Result<Option<(usize, &'static str)>> {
+        let Some(mime) = Self::detect_mime(bytes) else {
             return Ok(None);
         };
+        let hash = *blake3::hash(bytes).as_bytes();
+        if let Some(&i) = self.image_ids.get(&hash) {
+            return Ok(Some((i, mime)));
+        }
         let index = self.embed(bytes, mime)?;
         self.image_ids.insert(hash, index);
-        Ok(Some(index))
+        Ok(Some((index, mime)))
+    }
+
+    fn sampler_index(&mut self, sampler: SamplerNote) -> usize {
+        if let Some(&idx) = self.sampler_ids.get(&sampler) {
+            return idx;
+        }
+        let mut obj = Map::new();
+        if let Some(mag) = sampler.mag_filter {
+            obj.insert("magFilter".into(), json!(mag));
+        }
+        if let Some(min) = sampler.min_filter {
+            obj.insert("minFilter".into(), json!(min));
+        }
+        obj.insert("wrapS".into(), json!(sampler.wrap_s));
+        obj.insert("wrapT".into(), json!(sampler.wrap_t));
+        let idx = self.samplers.len();
+        self.samplers.push(Json::Object(obj));
+        self.sampler_ids.insert(sampler, idx);
+        idx
+    }
+
+    pub(super) fn texture_for(&mut self, image_idx: usize, mime: &str, sampler: Option<SamplerNote>) -> usize {
+        let sampler_idx = sampler.map(|s| self.sampler_index(s));
+        let key = (image_idx, sampler_idx);
+        if let Some(&tex_idx) = self.texture_ids.get(&key) {
+            return tex_idx;
+        }
+        let mut tex = Map::new();
+        match mime {
+            "image/webp" => {
+                tex.insert(
+                    "extensions".into(),
+                    json!({"EXT_texture_webp": {"source": image_idx}}),
+                );
+                self.extensions_used.insert("EXT_texture_webp".into());
+            }
+            "image/ktx2" => {
+                tex.insert(
+                    "extensions".into(),
+                    json!({"KHR_texture_basisu": {"source": image_idx}}),
+                );
+                self.extensions_used.insert("KHR_texture_basisu".into());
+            }
+            _ => {
+                tex.insert("source".into(), json!(image_idx));
+            }
+        }
+        if let Some(s) = sampler_idx {
+            tex.insert("sampler".into(), json!(s));
+        }
+        let tex_idx = self.textures.len();
+        self.textures.push(Json::Object(tex));
+        self.texture_ids.insert(key, tex_idx);
+        tex_idx
     }
 
     fn texture_info(&mut self, note: &TextureNote) -> Result<Option<Json>> {
         let Some(bytes) = &note.bytes else {
             return Ok(None);
         };
-        let Some(index) = self.noted_image(bytes)? else {
+        let Some((image_idx, mime)) = self.noted_image(bytes)? else {
             return Ok(None);
         };
+        let index = self.texture_for(image_idx, mime, note.sampler);
         let mut info = json!({"index": index});
         if note.tex_coord != 0 {
             info["texCoord"] = json!(note.tex_coord);
@@ -310,7 +429,8 @@ impl Document {
                 && let Some((hash, uses_alpha)) = graph_image
                 && let Some(index) = self.image(scene, hash)?
             {
-                pbr["baseColorTexture"] = json!({"index": index});
+                let tex_idx = self.texture_for(index, "image/png", None);
+                pbr["baseColorTexture"] = json!({"index": tex_idx});
                 color = [1.; 3];
                 linked_alpha = uses_alpha;
             }
@@ -564,6 +684,253 @@ impl Document {
                 .or_insert_with(|| json!({}));
             extensions["KHR_materials_sheen"] = ext;
             self.extensions_used.insert("KHR_materials_sheen".into());
+        }
+
+        // KHR_materials_unlit
+        if note.unlit {
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_unlit"] = json!({});
+            self.extensions_used.insert("KHR_materials_unlit".into());
+        }
+
+        // KHR_materials_ior
+        if let Some(ior) = note.ior
+            && ior.is_finite()
+            && (ior - 1.5).abs() > 1e-4
+        {
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_ior"] = json!({"ior": ior.max(1.0)});
+            self.extensions_used.insert("KHR_materials_ior".into());
+        }
+
+        // KHR_materials_specular
+        let spec_tex = if uv {
+            note.specular_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let spec_col_tex = if uv {
+            note.specular_color_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let has_specular = note
+            .specular_factor
+            .is_some_and(|v| v.is_finite() && (v - 1.0).abs() > 1e-4)
+            || note
+                .specular_color_factor
+                .is_some_and(|c| c.iter().any(|&v| (v - 1.0).abs() > 1e-4))
+            || spec_tex.is_some()
+            || spec_col_tex.is_some();
+        if has_specular {
+            let mut ext = Map::new();
+            if let Some(f) = note.specular_factor
+                && f.is_finite()
+                && (f - 1.0).abs() > 1e-4
+            {
+                ext.insert("specularFactor".into(), json!(unit(f)));
+            }
+            if let Some(c) = note.specular_color_factor
+                && c.iter().all(|v| v.is_finite())
+                && c.iter().any(|&v| (v - 1.0).abs() > 1e-4)
+            {
+                ext.insert("specularColorFactor".into(), json!(c.map(|v| v.max(0.0))));
+            }
+            if let Some(info) = spec_tex {
+                ext.insert("specularTexture".into(), info);
+            }
+            if let Some(info) = spec_col_tex {
+                ext.insert("specularColorTexture".into(), info);
+            }
+            if !ext.is_empty() {
+                let extensions = material
+                    .as_object_mut()
+                    .expect("material object")
+                    .entry("extensions")
+                    .or_insert_with(|| json!({}));
+                extensions["KHR_materials_specular"] = Json::Object(ext);
+                self.extensions_used.insert("KHR_materials_specular".into());
+            }
+        }
+
+        // KHR_materials_volume
+        let vol_thick_tex = if uv {
+            note.volume_thickness_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let has_volume = note.volume_thickness_factor.is_some_and(|v| v > 0.0)
+            || vol_thick_tex.is_some()
+            || note.volume_attenuation_distance.is_some_and(|v| v.is_finite() && v > 0.0)
+            || note
+                .volume_attenuation_color
+                .is_some_and(|c| c.iter().any(|&v| (v - 1.0).abs() > 1e-4));
+        if has_volume {
+            let mut ext = Map::new();
+            if let Some(t) = note.volume_thickness_factor
+                && t.is_finite()
+                && t > 0.0
+            {
+                ext.insert("thicknessFactor".into(), json!(t));
+            }
+            if let Some(info) = vol_thick_tex {
+                ext.insert("thicknessTexture".into(), info);
+            }
+            if let Some(d) = note.volume_attenuation_distance
+                && d.is_finite()
+                && d > 0.0
+            {
+                ext.insert("attenuationDistance".into(), json!(d));
+            }
+            if let Some(c) = note.volume_attenuation_color
+                && c.iter().all(|v| v.is_finite())
+                && c.iter().any(|&v| (v - 1.0).abs() > 1e-4)
+            {
+                ext.insert("attenuationColor".into(), json!(c.map(unit)));
+            }
+            if !ext.is_empty() {
+                let extensions = material
+                    .as_object_mut()
+                    .expect("material object")
+                    .entry("extensions")
+                    .or_insert_with(|| json!({}));
+                extensions["KHR_materials_volume"] = Json::Object(ext);
+                self.extensions_used.insert("KHR_materials_volume".into());
+            }
+        }
+
+        // KHR_materials_anisotropy
+        let aniso_tex = if uv {
+            note.anisotropy_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if note.anisotropy_strength.is_some_and(|v| v > 0.0) || aniso_tex.is_some() {
+            let mut ext = Map::new();
+            if let Some(s) = note.anisotropy_strength
+                && s.is_finite()
+            {
+                ext.insert("anisotropyStrength".into(), json!(unit(s)));
+            }
+            if let Some(r) = note.anisotropy_rotation
+                && r.is_finite()
+                && r != 0.0
+            {
+                ext.insert("anisotropyRotation".into(), json!(r));
+            }
+            if let Some(info) = aniso_tex {
+                ext.insert("anisotropyTexture".into(), info);
+            }
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_anisotropy"] = Json::Object(ext);
+            self.extensions_used
+                .insert("KHR_materials_anisotropy".into());
+        }
+
+        // KHR_materials_iridescence
+        let irid_tex = if uv {
+            note.iridescence_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let irid_thick_tex = if uv {
+            note.iridescence_thickness_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if note.iridescence_factor.is_some_and(|v| v > 0.0) || irid_tex.is_some() {
+            let mut ext = Map::new();
+            if let Some(f) = note.iridescence_factor
+                && f.is_finite()
+            {
+                ext.insert("iridescenceFactor".into(), json!(unit(f)));
+            }
+            if let Some(ior) = note.iridescence_ior
+                && ior.is_finite()
+            {
+                ext.insert("iridescenceIor".into(), json!(ior.max(1.0)));
+            }
+            if let Some(min) = note.iridescence_thickness_min
+                && min.is_finite()
+            {
+                ext.insert("iridescenceThicknessMinimum".into(), json!(min.max(0.0)));
+            }
+            if let Some(max) = note.iridescence_thickness_max
+                && max.is_finite()
+            {
+                ext.insert("iridescenceThicknessMaximum".into(), json!(max.max(0.0)));
+            }
+            if let Some(info) = irid_tex {
+                ext.insert("iridescenceTexture".into(), info);
+            }
+            if let Some(info) = irid_thick_tex {
+                ext.insert("iridescenceThicknessTexture".into(), info);
+            }
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_iridescence"] = Json::Object(ext);
+            self.extensions_used
+                .insert("KHR_materials_iridescence".into());
+        }
+
+        // KHR_materials_dispersion
+        if let Some(disp) = note.dispersion
+            && disp.is_finite()
+            && disp > 0.0
+        {
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_dispersion"] = json!({"dispersion": disp});
+            self.extensions_used
+                .insert("KHR_materials_dispersion".into());
         }
 
         if !note.name.is_empty() {

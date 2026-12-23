@@ -107,6 +107,13 @@ fn append_light(
     }
     transform(&mut node, entity.transform, y_up)?;
     if let Some(mut definition) = light_definition(light)? {
+        if let Some(range) = note.and_then(|n| n.light_range)
+            && range.is_finite()
+            && range > 0.0
+            && matches!(light.kind, 1 | 3)
+        {
+            definition["range"] = json!(range);
+        }
         if let Some(name) = &name {
             definition["name"] = json!(name);
         }

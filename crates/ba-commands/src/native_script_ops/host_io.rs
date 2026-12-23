@@ -56,25 +56,29 @@ const fn bound(
 
 /// Every host-dispatched operator of the `bl_ops` table. To serve one, set its `bound`.
 pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
-    unbound(
+    bound(
         "import_anim.bvh",
         "native_assets_ops::bvh::import",
         "Build the armature and its keys with D and keyframe_insert.",
+        crate::native_assets_ops::bvh::import,
     ),
-    unbound(
+    bound(
         "export_anim.bvh",
         "native_assets_ops::bvh::export",
         "Write the file with fs.write from the armature's bones and keys.",
+        crate::native_assets_ops::bvh::export,
     ),
-    unbound(
+    bound(
         "import_curve.svg",
         "native_assets_ops::svg::import",
         "Read the file with fs.read and build the curves with D.",
+        crate::native_assets_ops::svg::import,
     ),
-    unbound(
+    bound(
         "uv.export_layout",
         "native_assets_ops::uv_layout::export",
         "Read the UV map with bulk.mesh_read and write the layout with fs.write.",
+        crate::native_assets_ops::uv_layout::export,
     ),
     bound(
         "import_scene.fbx",
@@ -99,6 +103,66 @@ pub(super) const HOST_IO_BINDINGS: &[Binding] = &[
         "asset.export",
         "Call ba.export.glb with the file's path.",
         crate::handlers::asset_operators::export_scene_gltf,
+    ),
+    bound(
+        "wm.ply_import",
+        "asset.import",
+        "Call ba.asset.import with the .ply path.",
+        crate::handlers::asset_operators::wm_ply_import,
+    ),
+    bound(
+        "wm.ply_export",
+        "asset.export",
+        "Call ba.asset.export with the .ply path.",
+        crate::handlers::asset_operators::wm_ply_export,
+    ),
+    bound(
+        "wm.obj_import",
+        "asset.import",
+        "Call ba.asset.import with the .obj path.",
+        crate::handlers::asset_operators::wm_obj_import,
+    ),
+    bound(
+        "wm.obj_export",
+        "asset.export",
+        "Call ba.asset.export with the .obj path.",
+        crate::handlers::asset_operators::wm_obj_export,
+    ),
+    bound(
+        "wm.stl_import",
+        "asset.import",
+        "Call ba.asset.import with the .stl path.",
+        crate::handlers::asset_operators::wm_stl_import,
+    ),
+    bound(
+        "wm.stl_export",
+        "asset.export",
+        "Call ba.asset.export with the .stl path.",
+        crate::handlers::asset_operators::wm_stl_export,
+    ),
+    bound(
+        "wm.fbx_import",
+        "asset.import",
+        "Call ba.asset.import with the .fbx path.",
+        crate::handlers::asset_operators::wm_fbx_import,
+    ),
+    bound(
+        "wm.fbx_export",
+        "asset.export",
+        "Call ba.asset.export with the .fbx path.",
+        crate::handlers::asset_operators::wm_fbx_export,
+    ),
+    bound(
+        "wm.usd_import",
+        "asset.import",
+        "Call ba.asset.import with the .usd/.usda path.",
+        crate::handlers::asset_operators::wm_usd_import,
+    ),
+    bound(
+        "wm.usd_export",
+        "asset.export",
+        "Call ba.asset.export with the .usd/.usda path.",
+        crate::handlers::asset_operators::wm_usd_export,
     ),
     bound(
         "object.bake",

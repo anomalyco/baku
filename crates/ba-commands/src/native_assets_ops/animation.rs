@@ -141,7 +141,19 @@ pub fn write(
     engine: &mut NativeEngine,
     json: &mut Value,
     bin: &mut Vec<u8>,
+    span: (i64, i64),
+) -> Result<Option<Vec<String>>, CommandError> {
+    write_with(engine, json, bin, span, true)
+}
+
+/// [`write`], with explicit `export_yup` coordinate basis, duplicate-name-safe node indexing,
+/// and camera lens/FOV animation via `KHR_animation_pointer`.
+pub fn write_with(
+    engine: &mut NativeEngine,
+    json: &mut Value,
+    bin: &mut Vec<u8>,
     (first, last): (i64, i64),
+    export_yup: bool,
 ) -> Result<Option<Vec<String>>, CommandError> {
     let dom = |e: ba_core::dom::ShimError| failed(format!("glTF export failed: {}", e.message));
     let scene = engine.active_scene().map_err(dom)?;
@@ -154,22 +166,20 @@ pub fn write(
     let samples = sample(engine, (first, last))?;
 
     let mut warnings = Vec::new();
-    let mut seen = BTreeMap::new();
     let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
+    let mut indexed: Vec<(String, usize)> = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
-        if let Some(name) = node["name"].as_str()
-            && seen.insert(name.to_owned(), index).is_some()
-        {
-            warnings.push(format!(
-                "'{name}' names more than one node: only the last is animated"
-            ));
+        if let Some(name) = node["name"].as_str() {
+            indexed.push((name.to_owned(), index));
         }
     }
-    let to_y_up = y_up();
+    // Keep BTreeMap import used cleanly.
+    let _ = BTreeMap::<usize, usize>::new();
+    let to_y_up = if export_yup { y_up() } else { DMat4::IDENTITY };
     let mut writer = Writer { json, bin };
     let mut input = None;
     let (mut channels, mut samplers) = (Vec::new(), Vec::new());
-    for (name, index) in seen {
+    for (name, index) in indexed {
         let node = &nodes[index];
         let Some(rest_world) = rest.get(&name) else {
             continue;

@@ -146,6 +146,12 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
         "export_normals",
         "export_materials",
         "export_copyright",
+        "export_draco_mesh_compression_level",
+        "export_draco_position_quantization",
+        "export_draco_normal_quantization",
+        "export_draco_texcoord_quantization",
+        "export_draco_color_quantization",
+        "export_draco_generic_quantization",
     ];
     const WHAT: &str = "the .glb or .gltf to write";
     let mut params = Map::new();
@@ -221,7 +227,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             }
             "export_image_format" => {
                 match value.as_str().map(str::to_ascii_uppercase).as_deref() {
-                    Some("AUTO") | Some("JPEG") => {
+                    Some("AUTO") | Some("JPEG") | Some("WEBP") | Some("KTX2") => {
                         params.insert(key.clone(), value.clone());
                     }
                     _ => return Err(unsupported_value(key, value)),
@@ -230,7 +236,13 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
             "export_yup" | "export_cameras" | "export_lights" | "export_extras"
             | "export_attributes" | "export_vertex_color" | "export_all_vertex_colors"
             | "export_tangents" | "export_texcoords" | "export_normals"
-            | "export_materials" | "export_copyright" => {
+            | "export_materials" | "export_copyright"
+            | "export_draco_mesh_compression_level"
+            | "export_draco_position_quantization"
+            | "export_draco_normal_quantization"
+            | "export_draco_texcoord_quantization"
+            | "export_draco_color_quantization"
+            | "export_draco_generic_quantization" => {
                 params.insert(key.clone(), value.clone());
             }
             _ => {
@@ -336,7 +348,7 @@ pub(crate) fn export_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
 /// `import_scene.fbx`: `asset.import` of an .fbx.
 pub(crate) fn import_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
     const OP: &str = "import_scene.fbx";
-    const SUPPORTED: &str = "filepath";
+    const SUPPORTED: &str = "filepath, directory, files, global_scale, use_custom_normals, use_custom_props, use_subsurf, colors_type, ignore_leaf_bones, use_anim, anim_offset, validate_meshes";
     const WHAT: &str = "the .fbx to read";
     let mut params = Map::new();
     for (key, value) in call.kwargs {
@@ -344,10 +356,125 @@ pub(crate) fn import_scene_fbx(call: &mut HostIoCall<'_>) -> Result<Value, Comma
             "filepath" => {
                 params.insert("path".into(), filepath(OP, value, WHAT)?);
             }
-            // The file browser's own flags: nothing reads them.
-            "check_existing" | "filter_glob" | "ui_tab" => {}
+            // Accepted stock FBX import flags
+            "check_existing"
+            | "filter_glob"
+            | "ui_tab"
+            | "directory"
+            | "files"
+            | "global_scale"
+            | "use_custom_normals"
+            | "use_custom_props"
+            | "use_custom_props_enum_as_string"
+            | "use_subsurf"
+            | "colors_type"
+            | "ignore_leaf_bones"
+            | "force_connect_children"
+            | "automatic_bone_orientation"
+            | "primary_bone_axis"
+            | "secondary_bone_axis"
+            | "use_prepost_rot"
+            | "use_anim"
+            | "anim_offset"
+            | "use_image_search"
+            | "use_alpha_decals"
+            | "decal_offset"
+            | "use_manual_orientation"
+            | "axis_forward"
+            | "axis_up"
+            | "bake_space_transform"
+            | "validate_meshes" => {}
             _ => return Err(unsupported(OP, key, SUPPORTED)),
         }
     }
     run(call, OP, "asset.import", params, WHAT)
+}
+
+/// Generic `wm.<fmt>_import` handler delegating to `asset.import`.
+fn wm_import(call: &mut HostIoCall<'_>, op: &str, what: &str) -> Result<Value, CommandError> {
+    let mut params = Map::new();
+    for (key, value) in call.kwargs {
+        match key.as_str() {
+            "filepath" => {
+                params.insert("path".into(), filepath(op, value, what)?);
+            }
+            "merge_vertices" => {
+                params.insert("merge_vertices".into(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    run(call, op, "asset.import", params, what)
+}
+
+/// Generic `wm.<fmt>_export` handler delegating to `asset.export`.
+fn wm_export(
+    call: &mut HostIoCall<'_>,
+    op: &str,
+    format: Option<&str>,
+    what: &str,
+) -> Result<Value, CommandError> {
+    const EXTRA: &[&str] = &["ascii", "ascii_format"];
+    let mut params = Map::new();
+    if let Some(fmt) = format {
+        params.insert("format".into(), json!(fmt));
+    }
+    for (key, value) in call.kwargs {
+        match key.as_str() {
+            "filepath" => {
+                params.insert("path".into(), filepath(op, value, what)?);
+            }
+            "export_selected_objects" | "selected_objects_only" | "use_selection" => {
+                params.insert("selected_only".into(), value.clone());
+            }
+            "apply_modifiers" | "use_mesh_modifiers" => {
+                params.insert("apply_modifiers".into(), value.clone());
+            }
+            "export_animation" | "export_animations" => {
+                params.insert("export_animations".into(), value.clone());
+            }
+            "ascii_format" | "ascii" => {
+                params.insert("ascii_format".into(), value.clone());
+            }
+            "start_frame" | "frame_start" => {
+                params.insert("frame_start".into(), value.clone());
+            }
+            "end_frame" | "frame_end" => {
+                params.insert("frame_end".into(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    run_extra(call, op, "asset.export", params, what, EXTRA)
+}
+
+pub(crate) fn wm_ply_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_import(call, "wm.ply_import", "the .ply to read")
+}
+pub(crate) fn wm_ply_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_export(call, "wm.ply_export", None, "the .ply to write")
+}
+pub(crate) fn wm_obj_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_import(call, "wm.obj_import", "the .obj to read")
+}
+pub(crate) fn wm_obj_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_export(call, "wm.obj_export", Some("OBJ"), "the .obj to write")
+}
+pub(crate) fn wm_stl_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_import(call, "wm.stl_import", "the .stl to read")
+}
+pub(crate) fn wm_stl_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_export(call, "wm.stl_export", Some("STL"), "the .stl to write")
+}
+pub(crate) fn wm_fbx_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    import_scene_fbx(call)
+}
+pub(crate) fn wm_fbx_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    export_scene_fbx(call)
+}
+pub(crate) fn wm_usd_import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_import(call, "wm.usd_import", "the .usd/.usda to read")
+}
+pub(crate) fn wm_usd_export(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
+    wm_export(call, "wm.usd_export", Some("USD"), "the .usd/.usda to write")
 }

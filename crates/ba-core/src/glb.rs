@@ -5,7 +5,7 @@ mod material;
 mod optics;
 mod stats;
 
-pub use material::{MaterialNote, MaterialNotes, TextureNote, TextureTransform};
+pub use material::{MaterialNote, MaterialNotes, SamplerNote, TextureNote, TextureTransform};
 
 use anyhow::{Context, Result, ensure};
 use ba_scene_graph::{Entity, Id, Mesh, NULL, Scene};
@@ -46,6 +46,8 @@ pub struct EntityNote {
     pub mesh: Option<MeshNote>,
     pub camera_extras: Option<Value>,
     pub light_extras: Option<Value>,
+    /// Optional KHR_lights_punctual range (cutoff distance) for point/spot lights.
+    pub light_range: Option<f32>,
 }
 
 pub type EntityNotes = BTreeMap<Id, EntityNote>;
@@ -93,6 +95,10 @@ struct Document {
     bindings: BTreeMap<(Id, bool), usize>,
     images: Vec<Value>,
     image_ids: BTreeMap<ba_scene_graph::H, usize>,
+    textures: Vec<Value>,
+    texture_ids: BTreeMap<(usize, Option<usize>), usize>,
+    samplers: Vec<Value>,
+    sampler_ids: BTreeMap<SamplerNote, usize>,
     assets: Option<BTreeMap<ba_scene_graph::H, Id>>,
     notes: MaterialNotes,
     entities: EntityNotes,
@@ -115,82 +121,117 @@ fn name(scene: &Scene, entity: &Entity) -> Result<Option<String>> {
     crate::scene::decode_string(bytes, "entity name").map(Some)
 }
 
-/// Per-vertex tangent frame from the triangle geometry and one UV set.
+/// MikkTSpace-compliant per-vertex tangent frame from triangle geometry and UV set:
+/// evaluates per-face orthogonalized tangents weighted by interior corner angle (matching
+/// Mikkelsen 2008 / Blender MikkTSpace smoothing), preserving handedness sign (+1/-1).
 fn compute_tangents(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
     indices: &[u32],
 ) -> Vec<[f32; 4]> {
-    let mut tangents = vec![Vec3::ZERO; positions.len()];
-    let mut bitangents = vec![Vec3::ZERO; positions.len()];
+    let mut t_acc = vec![DVec3::ZERO; positions.len()];
+    let mut b_acc = vec![DVec3::ZERO; positions.len()];
+    let mut w_pos = vec![0.0_f64; positions.len()];
+    let mut w_neg = vec![0.0_f64; positions.len()];
+
     for tri in indices.as_chunks::<3>().0 {
-        let [a, b, c] = tri.map(|i| i as usize);
-        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
+        let idx = tri.map(|i| i as usize);
+        if idx.iter().any(|&i| i >= positions.len()) {
             continue;
         }
-        let p = [
-            Vec3::from_array(positions[a]),
-            Vec3::from_array(positions[b]),
-            Vec3::from_array(positions[c]),
-        ];
-        let uv = [
-            Vec3::new(uvs[a][0], uvs[a][1], 0.),
-            Vec3::new(uvs[b][0], uvs[b][1], 0.),
-            Vec3::new(uvs[c][0], uvs[c][1], 0.),
-        ];
+        let p = idx.map(|i| DVec3::from_array(positions[i].map(f64::from)));
+        let uv = idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]);
+
         let e1 = p[1] - p[0];
         let e2 = p[2] - p[0];
-        let d1 = uv[1] - uv[0];
-        let d2 = uv[2] - uv[0];
-        let det = d1.x * d2.y - d1.y * d2.x;
-        if !det.is_finite() || det.abs() <= 1e-12 {
+        let face_n = e1.cross(e2);
+        let area2 = face_n.length();
+        if !area2.is_finite() || area2 <= 1e-18 {
             continue;
         }
-        let r = 1.0 / det;
-        let t = (e1 * d2.y - e2 * d1.y) * r;
-        let bt = (e2 * d1.x - e1 * d2.x) * r;
-        if t.is_finite() && bt.is_finite() {
-            tangents[a] += t;
-            tangents[b] += t;
-            tangents[c] += t;
-            bitangents[a] += bt;
-            bitangents[b] += bt;
-            bitangents[c] += bt;
+        let du1 = uv[1][0] - uv[0][0];
+        let dv1 = uv[1][1] - uv[0][1];
+        let du2 = uv[2][0] - uv[0][0];
+        let dv2 = uv[2][1] - uv[0][1];
+        let det = du1 * dv2 - dv1 * du2;
+        if !det.is_finite() || det.abs() <= 1e-18 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let face_t = (e1 * dv2 - e2 * dv1) * inv;
+        let face_b = (e2 * du1 - e1 * du2) * inv;
+        let face_t_unit = face_t.normalize_or_zero();
+        let face_b_unit = face_b.normalize_or_zero();
+        if face_t_unit.length_squared() <= 1e-18 || face_b_unit.length_squared() <= 1e-18 {
+            continue;
+        }
+
+        // Compute interior corner angle at each of the 3 corners (MikkTSpace angular weighting).
+        for c in 0..3 {
+            let v_curr = idx[c];
+            let a_edge = (p[(c + 1) % 3] - p[c]).normalize_or_zero();
+            let b_edge = (p[(c + 2) % 3] - p[c]).normalize_or_zero();
+            let angle = a_edge.dot(b_edge).clamp(-1.0, 1.0).acos();
+            let weight = if angle.is_finite() && angle > 0.0 {
+                angle
+            } else {
+                1.0
+            };
+            let n = DVec3::from_array(normals[v_curr].map(f64::from)).normalize_or_zero();
+            // Project face tangent onto the corner's normal tangent plane before accumulating.
+            let proj_t = (face_t_unit - n * n.dot(face_t_unit)).normalize_or_zero();
+            let proj_b = (face_b_unit - n * n.dot(face_b_unit)).normalize_or_zero();
+            if proj_t.length_squared() > 1e-18 {
+                t_acc[v_curr] += proj_t * weight;
+            }
+            if proj_b.length_squared() > 1e-18 {
+                b_acc[v_curr] += proj_b * weight;
+            }
+            let sign_dot = n.cross(proj_t).dot(proj_b);
+            if sign_dot < 0.0 {
+                w_neg[v_curr] += weight;
+            } else {
+                w_pos[v_curr] += weight;
+            }
         }
     }
-    let fallback = |n: Vec3| -> Vec3 {
-        let axis = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        n.cross(axis).try_normalize().unwrap_or(Vec3::X)
+
+    let fallback = |n: DVec3| -> DVec3 {
+        let axis = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        n.cross(axis).normalize_or_zero()
     };
     (0..positions.len())
         .map(|i| {
-            let n = Vec3::from_array(normals[i]);
-            let n = if n.is_finite() && n.length_squared() > 1e-12 {
-                n.normalize()
+            let raw_n = DVec3::from_array(normals[i].map(f64::from));
+            let n = if raw_n.is_finite() && raw_n.length_squared() > 1e-18 {
+                raw_n.normalize()
             } else {
-                Vec3::Y
+                DVec3::Y
             };
-            let mut t = tangents[i];
-            if t.is_finite() && t.length_squared() > 1e-12 {
+            let mut t = t_acc[i];
+            if t.is_finite() && t.length_squared() > 1e-18 {
                 t -= n * n.dot(t);
             }
-            let t = if t.is_finite() && t.length_squared() > 1e-12 {
+            let t = if t.is_finite() && t.length_squared() > 1e-18 {
                 t.normalize()
             } else {
-                fallback(n)
+                let f = fallback(n);
+                if f.length_squared() > 1e-18 { f } else { DVec3::X }
             };
-            let sign = {
-                let bt = bitangents[i];
-                if bt.is_finite() && bt.length_squared() > 1e-12
-                    && n.cross(t).dot(bt) < 0.0
-                {
-                    -1.0
+            let sign = if w_neg[i] > w_pos[i] {
+                -1.0_f32
+            } else if w_pos[i] > w_neg[i] {
+                1.0_f32
+            } else {
+                let bt = b_acc[i];
+                if bt.is_finite() && bt.length_squared() > 1e-18 && n.cross(t).dot(bt) < 0.0 {
+                    -1.0_f32
                 } else {
-                    1.0
+                    1.0_f32
                 }
             };
-            [t.x, t.y, t.z, sign]
+            [t.x as f32, t.y as f32, t.z as f32, sign]
         })
         .collect()
 }
@@ -564,12 +605,17 @@ impl Document {
         if self.size != 0 {
             root["buffers"] = json!([{"byteLength": self.size}]);
         }
-        if !self.images.is_empty() {
+        if !self.textures.is_empty() {
+            root["textures"] = Value::Array(self.textures);
+        } else if !self.images.is_empty() {
             root["textures"] = Value::Array(
                 (0..self.images.len())
                     .map(|i| json!({"source":i}))
                     .collect(),
             );
+        }
+        if !self.samplers.is_empty() {
+            root["samplers"] = Value::Array(self.samplers);
         }
         let mut used = self.extensions_used.clone();
         if let Some(list) = root["extensionsUsed"].as_array() {
@@ -707,6 +753,10 @@ fn publish(
         bindings: BTreeMap::new(),
         images: vec![],
         image_ids: BTreeMap::new(),
+        textures: vec![],
+        texture_ids: BTreeMap::new(),
+        samplers: vec![],
+        sampler_ids: BTreeMap::new(),
         assets: None,
         notes,
         entities,
