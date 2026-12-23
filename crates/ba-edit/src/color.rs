@@ -47,6 +47,46 @@ pub fn to_yuv(image: &image::RgbImage, hdr: bool) -> Result<[Vec<u8>; 3]> {
     })
 }
 
+/// Encode a display-referred sRGB plate to 10-bit BT.709 limited-range planar 4:2:2
+/// (`yuv422p10le`), used by ProRes 422 HQ encoding.
+pub fn to_yuv422p10(image: &image::RgbImage) -> Result<[Vec<u8>; 3]> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    if w == 0 || h == 0 {
+        bail!("empty frame: {w}x{h}");
+    }
+    if !w.is_multiple_of(2) {
+        bail!("4:2:2 needs even width, got {w}x{h}");
+    }
+    let l = LUTS.get_or_init(Luts::new);
+    let rgb = image.as_raw();
+    let cw = w / 2;
+    let cb_scale = 896.0 / (2.0 * (1.0 - KB_709));
+    let cr_scale = 896.0 / (2.0 * (1.0 - KR_709));
+    let mut y = vec![0u8; w * h * 2];
+    let mut cb = vec![0u8; cw * h * 2];
+    let mut cr = vec![0u8; cw * h * 2];
+    for row in 0..h {
+        for bx in 0..cw {
+            let (mut sb, mut sr) = (0.0f32, 0.0f32);
+            for dx in 0..2 {
+                let col = bx * 2 + dx;
+                let p = (row * w + col) * 3;
+                let r = l.oetf_709[rgb[p] as usize];
+                let g = l.oetf_709[rgb[p + 1] as usize];
+                let b = l.oetf_709[rgb[p + 2] as usize];
+                let yy = KR_709 * r + KG_709 * g + KB_709 * b;
+                put10(&mut y, row * w + col, q10(64.0 + 876.0 * yy, 64.0, 940.0));
+                sb += b - yy;
+                sr += r - yy;
+            }
+            let i = row * cw + bx;
+            put10(&mut cb, i, q10(512.0 + 0.5 * cb_scale * sb, 64.0, 960.0));
+            put10(&mut cr, i, q10(512.0 + 0.5 * cr_scale * sr, 64.0, 960.0));
+        }
+    }
+    Ok([y, cb, cr])
+}
+
 /// Decode planar 4:2:0 back to a display-referred sRGB plate; `size` is `[w, h]`.
 pub fn to_rgb(size: [u32; 2], planes: [&[u8]; 3], hdr: bool) -> Result<RgbImage> {
     let (w, h) = (size[0] as usize, size[1] as usize);

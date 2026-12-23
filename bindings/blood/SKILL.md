@@ -19,6 +19,25 @@ description: Author, light, simulate and visually verify 3D films in Blood 0.0.1
 3. **Edit one thing, then diff.** Render before and after with the same camera and settings. Open `baku.visual_diff("before.png","after.png","diff.png")?`'s sheet and check the heatmap against the intended edit. Check `baku.image_stats("after.png")?` for blank or clipped frames. Use `visual_diff_scenes` for a 3D change box. [Read the metrics](references/diagnosis.md).
 4. **Iterate on texture without temporary image files.** Upload `s.image_from_rgba8` or `s.image_from_rgba32f`, then `mat.map_image`. For photos, rectify with `texture_extract`, remove uneven light with `texture_delight`, then `texture_project` onto a named UV layer. [Texture recipes](references/materials.md).
 
+## Film Workbench (Zero Bash Loops, Zero External ffmpeg)
+
+Wire any standalone Blood film program to `baku.workbench(cfg) { s => try build(s) }` (see [`examples/workbench_demo.blood`](examples/workbench_demo.blood)) to get the full Blood-Motion-style CLI out of the box:
+
+```sh
+./workbench_demo --verify                                              # Fast CPU lint, camera & overlap QA (0 renders)
+./workbench_demo --still hero.png --at 0.5s                            # Single still (--at 48 | f48 | 2.5s | 500ms)
+./workbench_demo --beats out_beats/ --layout hero_top                  # Warm-worker beat stills + labeled contact_sheet.png
+./workbench_demo --render out.mp4 --preset preview --frames 1..24      # Warm sequence + native ba-edit H.264/ProRes encode
+./workbench_demo --render master.mov --preset prores --audio mix.wav   # ProRes 422 HQ MOV + multi-track WAV mix
+./workbench_demo --blend scene.blend --at 1.0s                         # Stock Blender 5.3 .blend snapshot
+```
+
+Programmatic APIs (also available in `ba run *.blood` via `BaHostApi`):
+- `s.render_sequence(film, "frames/", baku.SequenceOptions { start_frame: 1, end_frame: 48, format: baku.BA_SEQ_PNG, overwrite: false })?` — warm persistent Cycles worker across every frame (supports PNG/EXR, sparse frames, resume).
+- `baku.encode_sequence("frames/", "frame_%04d.png", 1, 48, 1, baku.VideoOptions { fps_num: 24, preset: baku.BA_VIDEO_MASTER, audio: [baku.AudioTrack { path: "mix.wav" }] }, "out.mp4")?` — native `ba-edit` H.264 (`preview`/`master`/`social`) or ProRes 422 HQ (`prores`).
+- `s.render_video(film, "out.mp4", baku.RenderVideoOptions { start_frame: 1, end_frame: 48, preset: baku.BA_VIDEO_PREVIEW })?` — warm sequence render + native encode in one call.
+- `s.beats(film, "out_beats/", marks, baku.BeatsOptions { layout: baku.BA_SHEET_HERO_TOP, title: "Pass 1" })?` (or `s.beats_auto(...)`) — beat stills + labeled contact sheet in one call.
+
 ## First run
 
 From a source checkout or extracted SDK on Linux, use Blood **0.0.19** and the bundled Cycles worker. A source build also needs Rust and Clang. Live solvers need a compute GPU even for CPU rendering.

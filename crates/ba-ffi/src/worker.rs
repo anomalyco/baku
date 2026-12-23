@@ -222,6 +222,17 @@ pub(super) fn png(
     Ok(())
 }
 
+/// Owned output of one Cycles frame from the persistent warm worker:
+/// both display-referred AgX RGBA8 (for PNG/contact sheets) and scene-linear
+/// RGBA32F (for EXR), plus render wall time in milliseconds.
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+    pub linear: Vec<[f32; 4]>,
+    pub elapsed_ms: f64,
+}
+
 #[derive(Copy, Clone)]
 struct ErasedLiveHook(*mut ());
 
@@ -234,10 +245,180 @@ type LiveTrampoline = unsafe fn(
     &str,
 ) -> anyhow::Result<image::RgbaImage>;
 
+type LiveFullTrampoline = unsafe fn(
+    ErasedLiveHook,
+    std::sync::Arc<ba_scene_graph::Snapshot>,
+    u32,
+    u32,
+    u32,
+    &str,
+    bool,
+) -> anyhow::Result<RenderedFrame>;
+
 type LiveHookSlot = Option<(ErasedLiveHook, LiveTrampoline)>;
+type LiveFullHookSlot = Option<(ErasedLiveHook, LiveFullTrampoline)>;
 
 thread_local! {
     static LIVE_HOOK: std::cell::Cell<LiveHookSlot> = const { std::cell::Cell::new(None) };
+    static LIVE_FULL_HOOK: std::cell::Cell<LiveFullHookSlot> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn has_live_hook() -> bool {
+    LIVE_FULL_HOOK.with(|s| s.get().is_some()) || LIVE_HOOK.with(|s| s.get().is_some())
+}
+
+pub(crate) fn register_edit_lib_dirs() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        if let Some(library) = module_path() {
+            #[cfg(unix)]
+            let library = std::fs::canonicalize(&library).unwrap_or(library);
+            if let Some(dir) = library.parent() {
+                ba_edit::codec::sys::register_lib_dir(dir.join("edit"));
+                if let Some(prefix) = dir.parent() {
+                    ba_edit::codec::sys::register_lib_dir(prefix.join("lib").join("edit"));
+                }
+            }
+        }
+    });
+}
+
+/// Scoped persistent warm Cycles worker for multi-frame sequences and beat sheets.
+/// Spawns one `ba-cycles-worker --serve` process on first frame, reuses it across
+/// all subsequent frames with zero respawn, and shuts it down cleanly on drop.
+pub(crate) struct WarmCycles {
+    store: ba_core::SceneStore,
+    live: Option<ba_core::cycles_live::LiveRenderer>,
+}
+
+impl WarmCycles {
+    pub(crate) fn new() -> Self {
+        let snap = ba_scene_graph::Scene::default()
+            .build()
+            .expect("empty BSG1 snapshot");
+        Self {
+            store: ba_core::SceneStore::new(snap),
+            live: None,
+        }
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        denoise: bool,
+    ) -> Result<RenderedFrame> {
+        use ba_core::cycles_live::{LiveConfig, LiveRenderer};
+        use std::time::{Duration, Instant};
+
+        let target = samples.max(1);
+        let binary = resolve(None)?;
+        let cfg = LiveConfig::new(binary, width, height, vec![target])
+            .with_device(device)
+            .with_denoise(denoise);
+        let compatible = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.is_compatible(&cfg).unwrap_or(false));
+        if !compatible {
+            self.live = Some(LiveRenderer::start_idle(&self.store, cfg).map_err(crate::engine)?);
+        }
+        let request_id = self
+            .live
+            .as_ref()
+            .unwrap()
+            .submit_render(snapshot, width, height, vec![target], denoise)
+            .map_err(crate::engine)?;
+        let started = Instant::now();
+        let timeout = Duration::from_secs(600);
+        let res = {
+            let live = self.live.as_ref().unwrap();
+            loop {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break Err(anyhow::anyhow!("warm Cycles worker timed out"));
+                }
+                match live.recv_request_timeout(request_id, left.min(Duration::from_millis(100))) {
+                    Ok(frame) => {
+                        if frame.samples_done >= target {
+                            break Ok(frame);
+                        }
+                    }
+                    Err(e) if e.to_string() == "timed out waiting for live frame" => continue,
+                    Err(e) => break Err(e),
+                }
+            }
+        };
+        match res {
+            Ok(frame) => Ok(RenderedFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.rgba8,
+                linear: frame.linear,
+                elapsed_ms: frame.elapsed_ms,
+            }),
+            Err(err) => {
+                self.live.take();
+                Err(crate::engine(err))
+            }
+        }
+    }
+}
+
+pub(crate) fn with_live_render_full<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
+where
+    F: FnMut(
+        std::sync::Arc<ba_scene_graph::Snapshot>,
+        u32,
+        u32,
+        u32,
+        &str,
+        bool,
+    ) -> anyhow::Result<RenderedFrame>,
+{
+    unsafe fn trampoline<F>(
+        erased: ErasedLiveHook,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        w: u32,
+        h: u32,
+        spp: u32,
+        device: &str,
+        denoise: bool,
+    ) -> anyhow::Result<RenderedFrame>
+    where
+        F: FnMut(
+            std::sync::Arc<ba_scene_graph::Snapshot>,
+            u32,
+            u32,
+            u32,
+            &str,
+            bool,
+        ) -> anyhow::Result<RenderedFrame>,
+    {
+        // SAFETY: `erased` points to a live `&mut F` guarded on this thread's stack until `Guard::drop`.
+        let cb = unsafe { &mut *erased.0.cast::<F>() };
+        cb(snapshot, w, h, spp, device, denoise)
+    }
+
+    struct Guard(LiveFullHookSlot);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LIVE_FULL_HOOK.try_with(|slot| slot.set(self.0));
+        }
+    }
+
+    let next: LiveFullHookSlot = hook.map(|cb| {
+        (
+            ErasedLiveHook((cb as *mut F).cast::<()>()),
+            trampoline::<F> as LiveFullTrampoline,
+        )
+    });
+    let prev = LIVE_FULL_HOOK.with(|slot| slot.replace(next));
+    let _guard = Guard(prev);
+    f()
 }
 
 pub(crate) fn with_live_render<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
@@ -347,6 +528,79 @@ pub(crate) fn normalize_device(raw: &str) -> Result<String> {
     }
 }
 
+pub(super) fn render_snapshot_full(
+    snapshot: ba_scene_graph::Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+    denoise: bool,
+) -> Result<RenderedFrame> {
+    let device = normalize_device(device)?;
+    if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render_full`.
+        return unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+                denoise,
+            )
+        }
+        .map_err(crate::engine);
+    }
+    if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
+        let t0 = std::time::Instant::now();
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
+        let img = unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+            )
+        }
+        .map_err(crate::engine)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (w, h) = img.dimensions();
+        let rgba8 = img.into_raw();
+        let linear = rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                [
+                    p[0] as f32 / 255.0,
+                    p[1] as f32 / 255.0,
+                    p[2] as f32 / 255.0,
+                    p[3] as f32 / 255.0,
+                ]
+            })
+            .collect();
+        return Ok(RenderedFrame {
+            width: w,
+            height: h,
+            rgba8,
+            linear,
+            elapsed_ms,
+        });
+    }
+    let mut warm = WarmCycles::new();
+    warm.render(
+        std::sync::Arc::new(snapshot),
+        width,
+        height,
+        samples,
+        &device,
+        denoise,
+    )
+}
+
 pub(super) fn render_snapshot(
     snapshot: ba_scene_graph::Snapshot,
     width: u32,
@@ -355,6 +609,23 @@ pub(super) fn render_snapshot(
     device: &str,
 ) -> Result<image::RgbaImage> {
     let device = normalize_device(device)?;
+    if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render_full`.
+        let frame = unsafe {
+            call(
+                erased,
+                std::sync::Arc::new(snapshot),
+                width,
+                height,
+                samples,
+                &device,
+                false,
+            )
+        }
+        .map_err(crate::engine)?;
+        return image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
+            .ok_or_else(|| crate::engine("malformed RGBA8 framebuffer from live Cycles worker"));
+    }
     if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
         // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
         return unsafe { call(erased, std::sync::Arc::new(snapshot), width, height, samples, &device) }

@@ -19,6 +19,8 @@ ba-imaging = { path = "../ba-imaging" }
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 tempfile.workspace = true
 ba-core = { path = "../ba-core", default-features = false }
+ba-edit = { path = "../ba-edit" }
+exr.workspace = true
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
 ba-ext = { path = "../ba-ext" }

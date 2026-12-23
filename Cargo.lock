@@ -520,6 +520,7 @@ dependencies = [
  "ba-blend",
  "ba-cloth-gpu",
  "ba-core",
+ "ba-edit",
  "ba-ext",
  "ba-farm",
  "ba-fluid-gpu",

@@ -780,6 +780,126 @@ BaStatus ba_scene_set_light(BaScene scene, uint32_t index, const BaLight *light)
 BaStatus ba_scene_light_count(BaScene scene, uint32_t *count);
 BaStatus ba_scene_remove_mesh(BaScene scene, uint32_t mesh);
 
+/* Film workbench: warm sequence render, native ba-edit video/audio encoding,
+ * and single-call beat stills + labeled contact sheets. */
+enum {
+  BA_SEQ_PNG = 0,
+  BA_SEQ_EXR = 1,
+};
+
+enum {
+  BA_VIDEO_PREVIEW = 0,
+  BA_VIDEO_MASTER  = 1,
+  BA_VIDEO_SOCIAL  = 2,
+  BA_VIDEO_PRORES  = 3,
+};
+
+enum {
+  BA_SHEET_GRID     = 0,
+  BA_SHEET_HERO_TOP = 1,
+};
+
+/* Optional progress callback invoked after each rendered or resumed frame.
+ * Return 0 to continue, non-zero to cancel cleanly. */
+typedef int32_t (*BaProgressFn)(
+    uint32_t frame_index,
+    uint32_t total_frames,
+    uint32_t frame_number,
+    double elapsed_ms,
+    const char *path,
+    void *user_data);
+
+typedef struct {
+  uint32_t start_frame;
+  uint32_t end_frame;
+  uint32_t step;          /* 0 defaults to 1 */
+  uint32_t format;        /* BA_SEQ_PNG (0) or BA_SEQ_EXR (1) */
+  uint32_t overwrite;     /* 0 = resume (skip existing non-empty), 1 = overwrite */
+  uint32_t denoise;       /* 0 = raw Cycles, 1 = OpenImageDenoise */
+  uint32_t log_progress;  /* 0 = quiet, 1 = print progress lines to stderr */
+} BaSequenceOptions;
+
+typedef struct {
+  const char *path;
+  double start_seconds;
+  float gain_db;
+} BaAudioTrack;
+
+typedef struct {
+  uint32_t fps_num;       /* 0 defaults to 24 */
+  uint32_t fps_den;       /* 0 defaults to 1 */
+  uint32_t preset;        /* BA_VIDEO_PREVIEW..BA_VIDEO_PRORES */
+  uint32_t crf;           /* 0 = preset default, or 1..=51 */
+} BaVideoOptions;
+
+typedef struct {
+  uint32_t frame;
+  const char *label;      /* nullable/empty -> auto "F%03u" */
+} BaBeatMark;
+
+typedef struct {
+  uint32_t layout;        /* BA_SHEET_GRID (0) or BA_SHEET_HERO_TOP (1) */
+  uint32_t columns;       /* 0 = auto */
+  uint32_t denoise;       /* 0 = raw Cycles, 1 = OpenImageDenoise */
+  uint32_t log_progress;  /* 0 = quiet, 1 = print progress lines to stderr */
+  const char *title;      /* nullable optional contact-sheet header title */
+} BaBeatsOptions;
+
+BaStatus ba_scene_render_sequence(
+    BaScene scene,
+    const BaFilm *film,
+    const char *device,
+    const char *out_dir,
+    const char *pattern,
+    const uint32_t *sparse_frames,
+    size_t sparse_count,
+    const BaSequenceOptions *options,
+    BaProgressFn progress_cb,
+    void *progress_user_data);
+
+BaStatus ba_edit_encode_video(
+    const char *const *frame_paths,
+    size_t frame_count,
+    const BaAudioTrack *audio_tracks,
+    size_t audio_count,
+    const BaVideoOptions *options,
+    const char *out_path);
+
+BaStatus ba_edit_encode_sequence(
+    const char *frames_dir,
+    const char *pattern,
+    uint32_t start_frame,
+    uint32_t end_frame,
+    uint32_t step,
+    const BaAudioTrack *audio_tracks,
+    size_t audio_count,
+    const BaVideoOptions *options,
+    const char *out_path);
+
+BaStatus ba_scene_render_video(
+    BaScene scene,
+    const BaFilm *film,
+    const char *device,
+    const char *keep_frames_dir,
+    const BaSequenceOptions *seq_options,
+    const BaAudioTrack *audio_tracks,
+    size_t audio_count,
+    const BaVideoOptions *video_options,
+    const char *out_path,
+    BaProgressFn progress_cb,
+    void *progress_user_data);
+
+BaStatus ba_scene_render_beats(
+    BaScene scene,
+    const BaFilm *film,
+    const char *device,
+    const char *out_dir,
+    const BaBeatMark *beats,
+    size_t beat_count,
+    const BaBeatsOptions *options,
+    BaProgressFn progress_cb,
+    void *progress_user_data);
+
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 2u
 
@@ -952,6 +1072,27 @@ typedef struct BaHostApi {
   BaStatus (*anim_solve_fullbody_ik)(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
                                      uint32_t chain_len, const float target_xyz[3],
                                      const float pole_xyz_opt[3], uint32_t iterations);
+  BaStatus (*scene_render_sequence)(BaScene scene, const BaFilm *film, const char *device,
+                                    const char *out_dir, const char *pattern,
+                                    const uint32_t *sparse_frames, size_t sparse_count,
+                                    const BaSequenceOptions *options,
+                                    BaProgressFn progress_cb, void *progress_user_data);
+  BaStatus (*edit_encode_video)(const char *const *frame_paths, size_t frame_count,
+                                const BaAudioTrack *audio_tracks, size_t audio_count,
+                                const BaVideoOptions *options, const char *out_path);
+  BaStatus (*edit_encode_sequence)(const char *frames_dir, const char *pattern,
+                                   uint32_t start_frame, uint32_t end_frame, uint32_t step,
+                                   const BaAudioTrack *audio_tracks, size_t audio_count,
+                                   const BaVideoOptions *options, const char *out_path);
+  BaStatus (*scene_render_video)(BaScene scene, const BaFilm *film, const char *device,
+                                 const char *keep_frames_dir, const BaSequenceOptions *seq_options,
+                                 const BaAudioTrack *audio_tracks, size_t audio_count,
+                                 const BaVideoOptions *video_options, const char *out_path,
+                                 BaProgressFn progress_cb, void *progress_user_data);
+  BaStatus (*scene_render_beats)(BaScene scene, const BaFilm *film, const char *device,
+                                 const char *out_dir, const BaBeatMark *beats, size_t beat_count,
+                                 const BaBeatsOptions *options,
+                                 BaProgressFn progress_cb, void *progress_user_data);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

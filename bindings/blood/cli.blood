@@ -1,6 +1,21 @@
 namespace baku
 
-priv const USAGE: str = "film --still PATH --at f8 | --sheet PATH --frames 0,4,8 | --views four_angles|six_angles|turntable [--rulers] [--sheet PATH] [--target NAME] [--steps N] | --save PATH [--at f8] [--device OPTIX|METAL|CPU] [--samples N] [--columns N] [--size WxH]"
+priv const USAGE: str = "film --still PATH --at f8 | --sheet PATH --frames 0,4,8 | --views four_angles|six_angles|turntable [--rulers] [--sheet PATH] [--target NAME] [--steps N] | --save PATH [--at f8] [--device OPTIX|METAL|CPU|GPU|AUTO] [--samples N] [--columns N] [--size WxH]"
+
+priv const WORKBENCH_USAGE: str = "workbench:\n  --verify                                    Build scene, lint, camera & overlap QA (0 Cycles renders)\n  --still <out.png> [--at <frame|fN|Ns|Nms>]  Render one still frame (e.g. --at 48, --at 2.5s)\n  --beats <dir> [--layout grid|hero_top]      Render beat stills + labeled contact_sheet.png\n  --render|-o <out.mp4|.mov>                  Warm sequence render + native ba-edit encode\n      [--preset preview|master|social|prores] [--frames start..end] [--step N]\n      [--fps N] [--samples N] [--size WxH] [--device OPTIX|METAL|CPU|GPU|AUTO]\n      [--audio path.wav[@offset_s]] [--keep-frames <dir>] [--exr] [--resume] [--denoise]\n  --blend <out.blend> [--at <frame|seconds>]  Save stock Blender 5.3 .blend snapshot\n  --views four_angles|six_angles|turntable [--rulers] [--sheet PATH] [--target NAME] [--steps N]"
+
+/// Film workbench configuration passed to `baku.workbench(...)`.
+pub struct Workbench {
+    pub film: Film = Film {}
+    pub fps: u32 = 24u32
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 48u32
+    pub beats: Vec<BeatMark> = []
+    pub beat_layout: u32 = BA_SHEET_GRID
+    pub beat_columns: u32 = 0u32
+    pub audio: Vec<AudioTrack> = []
+    pub title: str = ""
+}
 
 priv struct Request {
     film: Film
@@ -15,6 +30,37 @@ priv struct Request {
     steps: u32 = 12
     targets: Vec<str> = []
 }
+
+priv struct WorkbenchRequest {
+    film: Film
+    fps: u32 = 24u32
+    verify: bool = false
+    still: str = ""
+    at_raw: str = ""
+    beats_dir: str = ""
+    beat_layout: u32 = BA_SHEET_GRID
+    beat_columns: u32 = 0u32
+    render_out: str = ""
+    preset_raw: str = ""
+    frames_raw: str = ""
+    start_frame: u32 = 1u32
+    end_frame: u32 = 48u32
+    step: u32 = 1u32
+    audio: Vec<AudioTrack> = []
+    keep_frames: str = ""
+    use_exr: bool = false
+    resume: bool = false
+    denoise: bool = false
+    blend_out: str = ""
+    views: str = ""
+    sheet: str = ""
+    sheet_frames: Vec<u32> = []
+    rulers: bool = false
+    steps: u32 = 12u32
+    targets: Vec<str> = []
+    columns: u32 = 0u32
+}
+
 @derive(Copy) priv struct Usage {}
 
 priv fn number(s: str) -> u32 fails { Usage } {
@@ -22,10 +68,88 @@ priv fn number(s: str) -> u32 fails { Usage } {
     if n > 4294967295 { fail Usage {} }
     n.to_u32()
 }
+
 priv fn frame(s: str) -> u32 fails { Usage } {
-    if s.starts_with("f") { return number(s[1..s.len()])? }
+    let t = s.trim()
+    if t.starts_with("f") || t.starts_with("F") {
+        return number(t[1..t.len()])?
+    }
+    number(t)?
+}
+
+/// Parse a Blood-Motion-style timestamp into an integer frame index at `fps`:
+/// `48`, `f48`, `F48`, `2.5s`, or `1500ms`.
+priv fn parse_at_frame(raw: str, fps: u32) -> u32 fails { Usage } {
+    let s = raw.trim()
+    if s.is_empty() { return 0u32 }
+    if s.starts_with("f") || s.starts_with("F") {
+        return number(s[1..s.len()])?
+    }
+    if s.ends_with("ms") {
+        let num = s[0..(s.len() - 2)]
+        let v = try { std.num.parse_f64(num)? } catch { _ => fail Usage {} }
+        if !std.f64.is_finite(v) || v < 0.0 { fail Usage {} }
+        let f = (v * fps.to_f64() / 1000.0) + 0.5
+        if f > 4294967295.0 { fail Usage {} }
+        return f.to_u32()
+    }
+    if s.ends_with("s") {
+        let num = s[0..(s.len() - 1)]
+        let v = try { std.num.parse_f64(num)? } catch { _ => fail Usage {} }
+        if !std.f64.is_finite(v) || v < 0.0 { fail Usage {} }
+        let f = (v * fps.to_f64()) + 0.5
+        if f > 4294967295.0 { fail Usage {} }
+        return f.to_u32()
+    }
     number(s)?
 }
+
+/// Parse a frame range `start..end`, `start..=end`, `f1..f12`, or single `N`.
+priv fn parse_frame_range(raw: str) -> (u32, u32) fails { Usage } {
+    let s = raw.trim()
+    if s.is_empty() { fail Usage {} }
+    let eq_parts = s.split("..=")
+    if eq_parts.len() == 2 {
+        let a = frame(eq_parts[0])?
+        let b = frame(eq_parts[1])?
+        if b < a { fail Usage {} }
+        return (a, b)
+    }
+    let dot_parts = s.split("..")
+    if dot_parts.len() == 2 {
+        let a = frame(dot_parts[0])?
+        let b = frame(dot_parts[1])?
+        if b < a { fail Usage {} }
+        return (a, b)
+    }
+    let single = frame(s)?
+    (single, single)
+}
+
+/// Parse `--audio path.wav` or `--audio path.wav@1.5s`.
+priv fn parse_audio_arg(raw: str) -> AudioTrack fails { Usage } {
+    let parts = raw.split("@")
+    if parts.len() == 1 {
+        return AudioTrack { path: raw.clone(), start_seconds: 0.0, gain_db: 0.0 }
+    }
+    if parts.len() != 2 || parts[0].is_empty() { fail Usage {} }
+    let time_raw = parts[1].trim()
+    let secs = if time_raw.ends_with("ms") {
+        let v = try { std.num.parse_f64(time_raw[0..(time_raw.len() - 2)])? } catch { _ => fail Usage {} }
+        v / 1000.0
+    } else if time_raw.ends_with("s") {
+        try { std.num.parse_f64(time_raw[0..(time_raw.len() - 1)])? } catch { _ => fail Usage {} }
+    } else {
+        try { std.num.parse_f64(time_raw)? } catch { _ => fail Usage {} }
+    }
+    if !std.f64.is_finite(secs) { fail Usage {} }
+    AudioTrack { path: parts[0].clone(), start_seconds: secs, gain_db: 0.0 }
+}
+
+priv fn valid_device(dev: str) -> bool {
+    dev == "OPTIX" || dev == "METAL" || dev == "CPU" || dev == "GPU" || dev == "AUTO"
+}
+
 priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
     let r = Request { film: film.clone() }
     let i = 0u64
@@ -78,7 +202,108 @@ priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
     if !r.still.is_empty() && (r.still == r.sheet || r.still == r.save) { fail Usage {} }
     if !r.sheet.is_empty() && r.sheet == r.save { fail Usage {} }
     if r.film.samples == 0 || r.film.width == 0 || r.film.height == 0 { fail Usage {} }
-    if r.film.device != "OPTIX" && r.film.device != "METAL" && r.film.device != "CPU" { fail Usage {} }
+    if !valid_device(r.film.device) { fail Usage {} }
+    r
+}
+
+priv fn parse_workbench(cfg: Workbench, args: Vec<str>) -> WorkbenchRequest fails { Usage } {
+    let r = WorkbenchRequest {
+        film: cfg.film.clone(),
+        fps: cfg.fps,
+        beat_layout: cfg.beat_layout,
+        beat_columns: cfg.beat_columns,
+        start_frame: cfg.start_frame,
+        end_frame: cfg.end_frame,
+        audio: cfg.audio.clone(),
+    }
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        match flag {
+            "--verify" => { r.verify = true; i = i + 1; continue }
+            "--rulers" => { r.rulers = true; i = i + 1; continue }
+            "--exr" => { r.use_exr = true; i = i + 1; continue }
+            "--resume" => { r.resume = true; i = i + 1; continue }
+            "--denoise" => { r.denoise = true; i = i + 1; continue }
+            _ => {}
+        }
+        if i + 1 >= args.len() { fail Usage {} }
+        let arg = args[i + 1]
+        if arg.is_empty() || arg.starts_with("--") { fail Usage {} }
+        match flag {
+            "--still" => r.still = arg.clone(),
+            "--at" => r.at_raw = arg.clone(),
+            "--beats" => r.beats_dir = arg.clone(),
+            "--layout" => {
+                r.beat_layout = try { layout_from_name(arg)? } catch { BaError { .. } => fail Usage {} }
+            }
+            "--render" | "-o" => r.render_out = arg.clone(),
+            "--preset" => r.preset_raw = arg.clone(),
+            "--frames" => r.frames_raw = arg.clone(),
+            "--step" => {
+                r.step = number(arg)?
+                if r.step == 0 { fail Usage {} }
+            }
+            "--fps" => {
+                r.fps = number(arg)?
+                if r.fps == 0 { fail Usage {} }
+            }
+            "--samples" => r.film.samples = number(arg)?,
+            "--size" => {
+                let dims = arg.split("x")
+                if dims.len() != 2 { fail Usage {} }
+                r.film.width = number(dims[0])?
+                r.film.height = number(dims[1])?
+            }
+            "--device" => r.film.device = arg.clone(),
+            "--audio" => r.audio.push(parse_audio_arg(arg)?),
+            "--keep-frames" => r.keep_frames = arg.clone(),
+            "--blend" | "--save" => r.blend_out = arg.clone(),
+            "--views" => r.views = arg.clone(),
+            "--sheet" => r.sheet = arg.clone(),
+            "--steps" => r.steps = number(arg)?,
+            "--target" => r.targets.push(arg.clone()),
+            "--columns" => {
+                r.columns = number(arg)?
+                r.beat_columns = r.columns
+                if r.columns == 0 { fail Usage {} }
+            }
+            _ => fail Usage {}
+        }
+        i = i + 2
+    }
+
+    if r.fps == 0 || r.film.samples == 0 || r.film.width == 0 || r.film.height == 0 { fail Usage {} }
+    if !valid_device(r.film.device) { fail Usage {} }
+
+    if !r.frames_raw.is_empty() {
+        if !r.sheet.is_empty() && r.render_out.is_empty() {
+            for part in r.frames_raw.split(",") { r.sheet_frames.push(frame(part.trim())?) }
+        } else {
+            let range = parse_frame_range(r.frames_raw)?
+            r.start_frame = range.0
+            r.end_frame = range.1
+        }
+    }
+
+    if !r.preset_raw.is_empty() {
+        let _ = try { preset_from_name(r.preset_raw)? } catch { BaError { .. } => fail Usage {} }
+    }
+
+    if !r.views.is_empty() {
+        if r.views != "four_angles" && r.views != "six_angles" && r.views != "turntable" { fail Usage {} }
+        if r.steps == 0 { fail Usage {} }
+        if r.sheet.is_empty() { r.sheet = "views.png" }
+    }
+
+    let has_action = r.verify
+        || !r.still.is_empty()
+        || !r.beats_dir.is_empty()
+        || !r.render_out.is_empty()
+        || !r.blend_out.is_empty()
+        || !r.views.is_empty()
+        || !r.sheet.is_empty()
+    if !has_action { fail Usage {} }
     r
 }
 
@@ -91,7 +316,7 @@ priv fn report(status: i32) -> u8 needs { Baku, std.sys.Stdio } {
 /// Wire once at main. The native message must be read before close clears it.
 pub fn run_cli(film: Film, build: Scene -> Result<(), BaError>) -> u8 needs { Baku, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(USAGE); return 0 }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.eprintln(USAGE); return 0 }
     let request = try { parse(film, args)? } catch {
         Usage {} => { std.sys.Stdio.eprintln(USAGE); return 2 }
     }
@@ -109,6 +334,122 @@ pub fn run_cli(film: Film, build: Scene -> Result<(), BaError>) -> u8 needs { Ba
         }
         if !request.still.is_empty() { s.render(request.film, request.still, request.at)? }
         if !request.save.is_empty() { s.save_blend(request.save, request.at)? }
+        0u8
+    } catch { BaError { status } => report(status) }
+    try { s.close()? } catch { BaError { status } => return report(status) }
+    code
+}
+
+/// Blood-Motion-inspired film workbench entrypoint.
+/// Gives any standalone Blood film program `--verify`, `--still --at`, `--beats`,
+/// `--render` (warm sequence + native `ba-edit` encode), `--blend`, and `--views`
+/// with zero bash loops or external ffmpeg scripts.
+pub fn workbench(cfg: Workbench, build: Scene -> Result<(), BaError>) -> u8 needs { Baku, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
+        std.sys.Stdio.eprintln(WORKBENCH_USAGE)
+        return 0
+    }
+    let req = try { parse_workbench(cfg, args)? } catch {
+        Usage {} => { std.sys.Stdio.eprintln(WORKBENCH_USAGE); return 2 }
+    }
+    let at_frame = try {
+        if req.at_raw.is_empty() { req.start_frame } else { parse_at_frame(req.at_raw, req.fps)? }
+    } catch {
+        Usage {} => { std.sys.Stdio.eprintln(WORKBENCH_USAGE); return 2 }
+    }
+
+    let s = try { Scene.new()? } catch { BaError { status } => return report(status) }
+    let code = try {
+        if build(s) is .Err(e) { fail e }
+
+        if req.verify {
+            // Fast CPU pre-render verification: scene lint, beat frames, camera framing & overlap QA.
+            s.frame(req.start_frame)?
+            s.lint()?
+            let empty_objs: Vec<Obj> = []
+            let fit_cam = s.camera_fit(empty_objs, req.film, 0.4, 0.35, 0.75, 50.0)?
+            let proj = fit_cam.project(req.film, fit_cam.target)?
+            if proj[2] <= 0.0 {
+                fail BaError { status: BA_ENGINE }
+            }
+            let overlaps = s.overlaps(empty_objs)?
+            let checked_beats = 0u64
+            for b in cfg.beats {
+                s.frame(b.frame)?
+                s.lint()?
+                checked_beats = checked_beats + 1u64
+            }
+            s.frame(req.end_frame)?
+            s.lint()?
+            let ov_count = overlaps.len()
+            let lights = s.light_count()?
+            std.sys.Stdio.eprintln(
+                "VERIFY OK: frames=${req.start_frame}..=${req.end_frame} fps=${req.fps} beats=$checked_beats lights=$lights overlaps=$ov_count (0 Cycles renders)"
+            )
+        }
+
+        if !req.views.is_empty() {
+            let objects: Vec<Obj> = []
+            for name in req.targets { objects.push(s.find_mesh(name)?) }
+            let options = Views { targets: objects, frame: at_frame, columns: req.columns, rulers: req.rulers, steps: req.steps }
+            s.views(req.views, req.film, req.sheet, options)?
+        } else if !req.sheet.is_empty() {
+            let cols = if req.columns == 0 { 3u32 } else { req.columns }
+            let sheet = ContactSheet { frames: req.sheet_frames.clone(), columns: cols }
+            s.contact_sheet(req.film, req.sheet, sheet)?
+        }
+
+        if !req.still.is_empty() {
+            s.render(req.film, req.still, at_frame)?
+        }
+
+        if !req.beats_dir.is_empty() {
+            let marks = if cfg.beats.len() > 0 {
+                cfg.beats.clone()
+            } else {
+                auto_beats(req.start_frame, req.end_frame, 6u32)?
+            }
+            let bopts = BeatsOptions {
+                layout: req.beat_layout,
+                columns: req.beat_columns,
+                denoise: req.denoise,
+                log_progress: true,
+                title: cfg.title.clone(),
+            }
+            s.beats(req.film, req.beats_dir, marks, bopts)?
+        }
+
+        if !req.render_out.is_empty() {
+            let preset = if !req.preset_raw.is_empty() {
+                preset_from_name(req.preset_raw)?
+            } else if req.render_out.ends_with(".mov") {
+                BA_VIDEO_PRORES
+            } else {
+                BA_VIDEO_PREVIEW
+            }
+            let ropts = RenderVideoOptions {
+                start_frame: req.start_frame,
+                end_frame: req.end_frame,
+                step: req.step,
+                fps_num: req.fps,
+                fps_den: 1u32,
+                preset,
+                crf: 0u32,
+                audio: req.audio.clone(),
+                keep_frames: req.keep_frames.clone(),
+                format: if req.use_exr { BA_SEQ_EXR } else { BA_SEQ_PNG },
+                overwrite: !req.resume,
+                denoise: req.denoise,
+                log_progress: true,
+            }
+            s.render_video(req.film, req.render_out, ropts)?
+        }
+
+        if !req.blend_out.is_empty() {
+            s.save_blend(req.blend_out, at_frame)?
+        }
+
         0u8
     } catch { BaError { status } => report(status) }
     try { s.close()? } catch { BaError { status } => return report(status) }

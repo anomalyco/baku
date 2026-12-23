@@ -250,24 +250,66 @@ api! {
     avformat_close_input(*mut *mut Format);
 }
 
+static EXTRA_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Register an additional absolute directory (such as `lib/edit` beside `libba_ffi`)
+/// to search when `BAKU_EDIT_LIB_DIR` is not explicitly set.
+pub fn register_lib_dir(dir: PathBuf) {
+    if !dir.is_absolute() {
+        return;
+    }
+    if let Ok(mut guard) = EXTRA_DIRS.lock()
+        && !guard.contains(&dir)
+    {
+        guard.push(dir);
+    }
+}
+
 pub fn get() -> Result<&'static Av> {
     static LIB: OnceLock<Av> = OnceLock::new();
     if let Some(av) = LIB.get() {
         return Ok(av);
     }
-    let base = match std::env::var_os("BAKU_EDIT_LIB_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        // On macOS current_exe can name the installer's symlink.
-        None => std::env::current_exe()?
-            .canonicalize()
-            .context("resolve installed executable")?
-            .parent()
-            .and_then(|bin| bin.parent())
-            .context("missing installation prefix")?
-            .join("lib/edit"),
-    };
-    ensure!(base.is_absolute(), "BAKU_EDIT_LIB_DIR must be absolute");
-    let av = Av::open(base.join(libloading::library_filename("ba_media")))?;
+    let lib_name = libloading::library_filename("ba_media");
+    if let Some(dir) = std::env::var_os("BAKU_EDIT_LIB_DIR") {
+        let base = PathBuf::from(dir);
+        ensure!(base.is_absolute(), "BAKU_EDIT_LIB_DIR must be absolute");
+        let av = Av::open(base.join(lib_name))?;
+        return Ok(LIB.get_or_init(|| av));
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize())
+        && let Some(prefix) = exe.parent().and_then(|bin| bin.parent())
+    {
+        candidates.push(prefix.join("lib/edit"));
+    }
+    if let Ok(guard) = EXTRA_DIRS.lock() {
+        for dir in guard.iter() {
+            if !candidates.contains(dir) {
+                candidates.push(dir.clone());
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let installed = PathBuf::from(home).join(".local/share/baku/current/lib/edit");
+        if !candidates.contains(&installed) {
+            candidates.push(installed);
+        }
+    }
+    if let Some(found) = candidates
+        .iter()
+        .map(|d| d.join(&lib_name))
+        .find(|p| p.is_file())
+    {
+        let av = Av::open(found)?;
+        return Ok(LIB.get_or_init(|| av));
+    }
+    let primary = candidates
+        .into_iter()
+        .next()
+        .context("missing installation prefix")?
+        .join(&lib_name);
+    let av = Av::open(primary)?;
     Ok(LIB.get_or_init(|| av))
 }
 
