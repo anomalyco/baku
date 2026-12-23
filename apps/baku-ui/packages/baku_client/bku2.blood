@@ -455,12 +455,15 @@ pub const TOPIC_CYCLES_LIVE: u8 = 5
 pub const TOPIC_FARM_WATCH: u8 = 6
 pub const TOPIC_EDIT_SESSION: u8 = 7
 pub const TOPIC_LOGS: u8 = 8
+pub const TOPIC_EXT_STATE: u8 = 9
 
 pub const BLOB_ENC_RAW: u8 = 0
 pub const BLOB_ENC_QOI: u8 = 1
 
 pub const EPHEM_LIVE_BONE_POSE: u8 = 1
 pub const EPHEM_CYCLES_PROGRESSIVE: u8 = 2
+pub const EPHEM_EXT_STATE: u8 = 3
+pub const EPHEM_EXT_OVERLAY: u8 = 4
 
 pub const RASTER_FMT_RAW_RGBA8: u8 = 0
 pub const RASTER_FMT_QOI: u8 = 1
@@ -478,6 +481,12 @@ pub const ACT_SCENE_LINT: u16 = 10
 pub const ACT_CYCLES_PREVIEW: u16 = 11
 pub const ACT_PERF_DUMP: u16 = 12
 pub const ACT_SESSION_LIST: u16 = 13
+pub const ACT_EXT_STATE_GET: u16 = 14
+pub const ACT_EXT_STATE_SET: u16 = 15
+pub const ACT_EXT_OP_CALL: u16 = 16
+pub const ACT_EXT_PANEL_V2: u16 = 17
+pub const ACT_EXT_OVERLAY_V2: u16 = 18
+pub const ACT_EXT_V2_LIST: u16 = 19
 
 pub const DRAG_PHASE_START: u8 = 0
 pub const DRAG_PHASE_MOVE: u8 = 1
@@ -1483,6 +1492,194 @@ pub fn args_cycles_preview(width: u32, height: u32, samples: u16, camera: str) -
     let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
 }
 
+// ---- Generic ba-ext v2 BKU2 frames, actions, and replies ----
+
+pub struct ExtStateEntry {
+    pub entity: str = ""
+    pub slot_id: str = ""
+    pub blake3: [u8; 32] = [0u8; 32]
+    pub bytes: Vec<u8> = []
+}
+
+pub fn ext_state_key(entity: str, slot_id: str) -> str {
+    "$entity\0$slot_id"
+}
+
+pub fn encode_ext_state_sync(entries: Vec<ExtStateEntry>) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(entries.len().to_u32())
+    for e in entries {
+        if (try wire_string(mut b, e.entity)).is_err() || (try wire_string(mut b, e.slot_id)).is_err() { return .None }
+        b.push_bytes(e.blake3)
+        b.push_u32_le(e.bytes.len().to_u32())
+        b.push_bytes(e.bytes.view_of())
+    }
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn decode_ext_state_sync(body: [u8]) -> Option<Vec<ExtStateEntry>> {
+    let r = BinReader { data: body }
+    let .Ok(count) = try r.u32() else { return .None }
+    if count > 65536 { return .None }
+    let out = Vec.with_capacity<ExtStateEntry>(count.to_u64())
+    for _i in 0..count.to_u64() {
+        let .Ok(entity) = try r.string() else { return .None }
+        let .Ok(slot_id) = try r.string() else { return .None }
+        let .Ok(h_at) = try r.take(32) else { return .None }
+        let hash = [0u8; 32]
+        for k in 0..32u64 { hash[k] = body[h_at + k] }
+        let .Ok(blen) = try r.u32() else { return .None }
+        let .Ok(bytes) = try r.blob(blen.to_u64()) else { return .None }
+        out.push(ExtStateEntry { entity, slot_id, blake3: hash, bytes })
+    }
+    if r.at != body.len { return .None }
+    .Some(move out)
+}
+
+pub fn encode_ephem_ext_state_meta(entity: str, slot_id: str) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    if (try wire_string(mut b, entity)).is_err() || (try wire_string(mut b, slot_id)).is_err() { return .None }
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn decode_ephem_ext_state_meta(meta: [u8]) -> Option<(str, str)> {
+    let r = BinReader { data: meta }
+    let .Ok(entity) = try r.string() else { return .None }
+    let .Ok(slot_id) = try r.string() else { return .None }
+    if r.at != meta.len { return .None }
+    .Some((entity, slot_id))
+}
+
+pub fn encode_ephem_ext_overlay_meta(overlay_id: str, entity: str) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    if (try wire_string(mut b, overlay_id)).is_err() || (try wire_string(mut b, entity)).is_err() { return .None }
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn decode_ephem_ext_overlay_meta(meta: [u8]) -> Option<(str, str)> {
+    let r = BinReader { data: meta }
+    let .Ok(overlay_id) = try r.string() else { return .None }
+    let .Ok(entity) = try r.string() else { return .None }
+    if r.at != meta.len { return .None }
+    .Some((overlay_id, entity))
+}
+
+pub fn args_ext_state_get(entity: str, slot_id: str) -> Option<Vec<u8>> {
+    encode_ephem_ext_state_meta(entity, slot_id)
+}
+
+pub fn args_ext_state_set(entity: str, slot_id: str, bytes: [u8]) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.with_capacity(16 + entity.len + slot_id.len + bytes.len)
+    if (try wire_string(mut b, entity)).is_err() || (try wire_string(mut b, slot_id)).is_err() { return .None }
+    b.push_u32_le(bytes.len.to_u32())
+    b.push_bytes(bytes)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn args_ext_op_call(op_name: str, req: [u8]) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.with_capacity(8 + op_name.len + req.len)
+    if (try wire_string(mut b, op_name)).is_err() { return .None }
+    b.push_u32_le(req.len.to_u32())
+    b.push_bytes(req)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn args_ext_panel_v2(panel_id: str, entity: str) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    if (try wire_string(mut b, panel_id)).is_err() || (try wire_string(mut b, entity)).is_err() { return .None }
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn args_ext_overlay_v2(overlay_id: str, entity: str, frame: f32, event_bytes: [u8]) -> Option<Vec<u8>> {
+    if !std.f32.is_finite(frame) { return .None }
+    let b = std.bytes.Bytes.with_capacity(16 + overlay_id.len + entity.len + event_bytes.len)
+    if (try wire_string(mut b, overlay_id)).is_err() || (try wire_string(mut b, entity)).is_err() { return .None }
+    b.push_u32_le(std.f32.to_bits(frame))
+    b.push_u32_le(event_bytes.len.to_u32())
+    b.push_bytes(event_bytes)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); .Some(out)
+}
+
+pub fn args_ext_v2_list() -> Vec<u8> { [] }
+
+pub struct ExtStateGetReply {
+    pub found: bool = false
+    pub blake3: [u8; 32] = [0u8; 32]
+    pub bytes: Vec<u8> = []
+}
+
+pub fn decode_reply_ext_state_get(val: [u8]) -> Option<ExtStateGetReply> {
+    let r = BinReader { data: val }
+    let .Ok(found_u8) = try r.u8() else { return .None }
+    if found_u8 > 1 { return .None }
+    let .Ok(h_at) = try r.take(32) else { return .None }
+    let hash = [0u8; 32]
+    for k in 0..32u64 { hash[k] = val[h_at + k] }
+    let .Ok(blen) = try r.u32() else { return .None }
+    let .Ok(bytes) = try r.blob(blen.to_u64()) else { return .None }
+    if r.at != val.len { return .None }
+    .Some(ExtStateGetReply { found: found_u8 != 0, blake3: hash, bytes })
+}
+
+pub fn encode_reply_ext_state_get(found: bool, blake3: [u8; 32], bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(37 + bytes.len)
+    b.push_byte(if found { 1u8 } else { 0u8 })
+    b.push_bytes(blake3)
+    b.push_u32_le(bytes.len.to_u32())
+    b.push_bytes(bytes)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); out
+}
+
+pub fn decode_reply_ext_state_set(val: [u8]) -> Option<([u8; 32], u32)> {
+    if val.len != 36 { return .None }
+    let hash = [0u8; 32]
+    for k in 0..32u64 { hash[k] = val[k] }
+    let blen = std.bytes.load_u32_le(val, 32)
+    .Some((hash, blen))
+}
+
+pub fn encode_reply_ext_state_set(blake3: [u8; 32], bytes_len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(36)
+    b.push_bytes(blake3)
+    b.push_u32_le(bytes_len)
+    let out = Vec.with_capacity<u8>(36); out.push_bytes(b.view_of()); out
+}
+
+pub fn decode_reply_ext_op_call(val: [u8]) -> Option<Vec<u8>> {
+    let r = BinReader { data: val }
+    let .Ok(rlen) = try r.u32() else { return .None }
+    let .Ok(resp) = try r.blob(rlen.to_u64()) else { return .None }
+    if r.at != val.len { return .None }
+    .Some(move resp)
+}
+
+pub fn encode_reply_ext_op_call(resp: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + resp.len)
+    b.push_u32_le(resp.len.to_u32())
+    b.push_bytes(resp)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); out
+}
+
+pub fn decode_reply_ext_overlay_v2(val: [u8]) -> Option<(OverlayV1, Vec<u8>)> {
+    let r = BinReader { data: val }
+    let .Ok(bov1_len) = try r.u32() else { return .None }
+    let .Ok(bov1_bytes) = try r.blob(bov1_len.to_u64()) else { return .None }
+    let .Ok(upd_len) = try r.u32() else { return .None }
+    let .Ok(upd_bytes) = try r.blob(upd_len.to_u64()) else { return .None }
+    if r.at != val.len { return .None }
+    let .Some(ov) = decode_bov1(bov1_bytes.view_of()) else { return .None }
+    .Some((move ov, move upd_bytes))
+}
+
+pub fn encode_reply_ext_overlay_v2(bov1_bytes: [u8], updated_state: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + bov1_bytes.len + updated_state.len)
+    b.push_u32_le(bov1_bytes.len.to_u32())
+    b.push_bytes(bov1_bytes)
+    b.push_u32_le(updated_state.len.to_u32())
+    b.push_bytes(updated_state)
+    let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b.view_of()); out
+}
+
 pub struct Bku2ReplyFrame {
     pub seq: u64 = 0
     pub trace_id: u64 = 0
@@ -1948,6 +2145,15 @@ pub enum Bku2Event {
     InvokeCompleted { ext_id: str, selection: str, rev: u64 }
     ActionError { op: u16, code: str, message: str }
     ActionValue { op: u16, rev: u64, value: Vec<u8> }
+    ExtStateSync { entries: Vec<ExtStateEntry> }
+    ExtStateEphemeral { entity: str, slot_id: str, bytes: Vec<u8> }
+    ExtOverlayEphemeral { overlay_id: str, entity: str, event: Bve1Event }
+    ExtV2List { exts: Vec<ExtV2Meta> }
+    ExtPanelV2 { panel: PanelV2 }
+    ExtOverlayV2 { overlay: OverlayV1, updated_state: Vec<u8> }
+    ExtStateGet { entity: str, slot_id: str, found: bool, blake3: [u8; 32], bytes: Vec<u8> }
+    ExtStateSet { entity: str, slot_id: str, blake3: [u8; 32], bytes_len: u32 }
+    ExtOpCall { op_name: str, resp: Vec<u8> }
 }
 
 pub struct Bku2Client {
@@ -1966,6 +2172,9 @@ pub struct Bku2Client {
     pub get_blobs_sent: u64 = 0
     pub blobs: std.Map<MeshKey, Vec<u8>> = std.Map.new<MeshKey, Vec<u8>>()
     pub in_flight_blobs: std.Set<MeshKey> = std.Set.new<MeshKey>()
+    pub failed_blobs: std.Set<MeshKey> = std.Set.new<MeshKey>()
+    pub ext_states: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    pub ext_v2_list: Vec<ExtV2Meta> = []
     pub slab_cache: BsgSlabCache = BsgSlabCache {}
     pub bmot_cache: BmotCache = BmotCache {}
     pub active_bmot: SlotHandle = SlotHandle {}
@@ -1987,13 +2196,14 @@ pub struct Bku2Client {
 }
 
 // Non-destructive disconnect: closes only transport sockets and transient in-flight state
-// while keeping resident BSG1 blobs/slabs, skin bindings, and .bmot LRU clips live while Offline.
+// while keeping resident BSG1 blobs/slabs, skin bindings, ext_states, and .bmot LRU clips live while Offline.
 pub fn Bku2Client.drop_socket(mut cl: Bku2Client) needs { SceneSocket, std.sys.Net } {
     cl.direct.close()
     cl.broker_watch.close()
     cl.broker_control.close()
     cl.active = false
     cl.in_flight_blobs.clear()
+    cl.failed_blobs.clear()
     cl.pending_scene = .None
     cl.pending_actions.clear()
     cl.subscribed_scene = false
@@ -2006,6 +2216,8 @@ pub fn Bku2Client.close(mut cl: Bku2Client) needs { SceneSocket, std.sys.Net } {
     cl.use_broker = false
     cl.retry_at_ns = 0
     cl.blobs.clear()
+    cl.ext_states.clear()
+    cl.ext_v2_list.clear()
     cl.slab_cache = BsgSlabCache {}
     cl.mesh_records.clear()
     cl.skin_records.clear()
@@ -2113,7 +2325,7 @@ pub fn Bku2Client.send_action(mut cl: Bku2Client, topic: u8, op: u16, coalesce_k
     let lane = if prio == PRIO_CRITICAL { 0u8 } else { 1u8 }
     let payload = encode_bku2_action(Bku2ActionFrame { seq, trace_id, topic, coalesce_key, op, args: args.clone() })
     let total_bytes = (payload.len() + 12).to_u32()
-    let is_write = op == ACT_SET_FRAME || op == ACT_EXT_INVOKE || op == ACT_DRAG_HANDLE || op == ACT_CLIP_SELECT || op == ACT_ANIM_KEYS_EDIT
+    let is_write = op == ACT_SET_FRAME || op == ACT_EXT_INVOKE || op == ACT_DRAG_HANDLE || op == ACT_CLIP_SELECT || op == ACT_ANIM_KEYS_EDIT || op == ACT_EXT_STATE_SET || op == ACT_EXT_OP_CALL || op == ACT_EXT_OVERLAY_V2
     let ok = if cl.use_broker && is_write && cl.broker_control.raw >= 0 {
         let _ = cl.broker_control.queue_frame(FRAME_ACTION, prio, lane, payload.view_of())
         cl.broker_control.flush_tx()
@@ -2135,13 +2347,114 @@ pub fn Bku2Client.send_action(mut cl: Bku2Client, topic: u8, op: u16, coalesce_k
     (seq, trace_id)
 }
 
+pub fn Bku2Client.send_ephemeral(mut cl: Bku2Client, topic: u8, key: u32, kind: u8, meta: [u8], data: [u8],
+    on_control_lane: bool, mut perf: PerfRing, now_ns: u64) -> u64
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let seq = cl.next_seq
+    cl.next_seq += 1
+    let trace_id = perf.next_trace_id()
+    let payload = encode_bku2_ephemeral_inline(topic, key, seq, 0, trace_id, kind, meta, data)
+    let total_bytes = (payload.len() + 12).to_u32()
+    let ok = if cl.use_broker && on_control_lane && cl.broker_control.raw >= 0 {
+        let _ = cl.broker_control.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, payload.view_of())
+        cl.broker_control.flush_tx()
+    } else if cl.use_broker {
+        let _ = cl.broker_watch.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, payload.view_of())
+        cl.broker_watch.flush_tx()
+    } else {
+        let _ = cl.direct.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, payload.view_of())
+        cl.direct.flush_tx()
+    }
+    if !ok { return 0 }
+    let end_ns = std.sys.Clock.now()
+    perf.record(PERF_UI_BKU2_TX, trace_id, seq, now_ns, end_ns, total_bytes, 0, FRAME_EPHEMERAL.to_u32(), kind.to_u32(), "ephemeral")
+    seq
+}
+
+pub fn Bku2Client.send_ext_state_ephemeral(mut cl: Bku2Client, entity: str, slot_id: str, data: [u8],
+    mut perf: PerfRing, now_ns: u64) -> u64
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(meta) = encode_ephem_ext_state_meta(entity, slot_id) else { return 0 }
+    let copy_vec = Vec.with_capacity<u8>(data.len)
+    copy_vec.push_bytes(data)
+    cl.ext_states.insert(ext_state_key(entity, slot_id), move copy_vec)
+    cl.send_ephemeral(TOPIC_EXT_STATE, 0x65787374u32, EPHEM_EXT_STATE, meta.view_of(), data, true, mut perf, now_ns)
+}
+
+pub fn Bku2Client.send_ext_overlay_ephemeral(mut cl: Bku2Client, overlay_id: str, entity: str, ev: Bve1Event,
+    mut perf: PerfRing, now_ns: u64) -> u64
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(meta) = encode_ephem_ext_overlay_meta(overlay_id, entity) else { return 0 }
+    let .Some(data) = encode_bve1(ev) else { return 0 }
+    cl.send_ephemeral(TOPIC_STUDIO_OVERLAY, 0x65786f76u32, EPHEM_EXT_OVERLAY, meta.view_of(), data.view_of(), true, mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_v2_list(mut cl: Bku2Client, mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    cl.send_action(TOPIC_EXT_STATE, ACT_EXT_V2_LIST, 0, args_ext_v2_list(), "", "", "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_panel_v2(mut cl: Bku2Client, panel_id: str, entity: str, mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = args_ext_panel_v2(panel_id, entity) else { return (0, 0) }
+    cl.send_action(TOPIC_STUDIO_PANEL, ACT_EXT_PANEL_V2, 0, args, panel_id, entity, "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_state_get(mut cl: Bku2Client, entity: str, slot_id: str, mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = args_ext_state_get(entity, slot_id) else { return (0, 0) }
+    cl.send_action(TOPIC_EXT_STATE, ACT_EXT_STATE_GET, 0, args, slot_id, entity, "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_state_set(mut cl: Bku2Client, entity: str, slot_id: str, bytes: [u8], mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = args_ext_state_set(entity, slot_id, bytes) else { return (0, 0) }
+    let copy_vec = Vec.with_capacity<u8>(bytes.len)
+    copy_vec.push_bytes(bytes)
+    cl.ext_states.insert(ext_state_key(entity, slot_id), move copy_vec)
+    cl.send_action(TOPIC_EXT_STATE, ACT_EXT_STATE_SET, 0, args, slot_id, entity, "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_op_call(mut cl: Bku2Client, op_name: str, req: [u8], mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = args_ext_op_call(op_name, req) else { return (0, 0) }
+    cl.send_action(TOPIC_EXT_STATE, ACT_EXT_OP_CALL, 0, args, op_name, "", "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.request_ext_overlay_v2(mut cl: Bku2Client, overlay_id: str, entity: str, frame: f32, event_bytes: [u8],
+    mut perf: PerfRing, now_ns: u64) -> (u64, u64)
+    needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let .Some(args) = args_ext_overlay_v2(overlay_id, entity, frame, event_bytes) else { return (0, 0) }
+    cl.send_action(TOPIC_STUDIO_OVERLAY, ACT_EXT_OVERLAY_V2, 0, args, overlay_id, entity, "", "", mut perf, now_ns)
+}
+
+pub fn Bku2Client.active_clip_pinned_hashes(cl: Bku2Client) -> std.Set<MeshKey> {
+    let pinned = std.Set.new<MeshKey>()
+    if cl.bmot_cache.valid(cl.active_bmot) {
+        let _ = pinned.insert(cl.bmot_cache.entries[cl.active_bmot.index.to_u64()].hash)
+    }
+    if cl.active_clip != "" {
+        for ch in cl.clip_chunks {
+            if ch.clip == cl.active_clip {
+                let _ = pinned.insert(ch.bmot_hash)
+            }
+        }
+    }
+    pinned
+}
+
 pub fn Bku2Client.request_missing_blobs(mut cl: Bku2Client, items: Vec<Bku2BlobGetItem>, prio: u8, mut perf: PerfRing, now_ns: u64) -> u32
     needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
-    if items.len() == 0 { return 0 }
+    let filtered: Vec<Bku2BlobGetItem> = []
+    for it in items {
+        if cl.in_flight_blobs.contains(it.hash) || cl.failed_blobs.contains(it.hash) { continue }
+        filtered.push(it)
+    }
+    if filtered.len() == 0 { return 0 }
     let req_id = cl.next_blob_req
     cl.next_blob_req += 1
-    for it in items { let _ = cl.in_flight_blobs.insert(it.hash) }
-    let payload = encode_bku2_get_blobs(req_id, prio, items)
+    for it in filtered { let _ = cl.in_flight_blobs.insert(it.hash) }
+    let payload = encode_bku2_get_blobs(req_id, prio, filtered)
     let total_bytes = (payload.len() + 12).to_u32()
     let ok = if cl.use_broker {
         let _ = cl.broker_watch.queue_frame(FRAME_GET_BLOBS, prio, 2, payload.view_of())
@@ -2163,7 +2476,14 @@ pub fn Bku2Client.merge_clip_chunks(mut cl: Bku2Client, incoming: Vec<ClipChunkR
         let updated = false
         for i in 0..cl.clip_chunks.len() {
             if cl.clip_chunks[i].clip == ch.clip && cl.clip_chunks[i].first_frame == ch.first_frame {
+                if cl.clip_chunks[i].frame_count == ch.frame_count &&
+                   cl.clip_chunks[i].bmot_hash == ch.bmot_hash &&
+                   cl.clip_chunks[i].byte_len == ch.byte_len {
+                    updated = true
+                    break
+                }
                 cl.clip_chunks[i] = ch.clone()
+                let _ = cl.failed_blobs.remove(ch.bmot_hash)
                 updated = true
                 break
             }
@@ -2276,11 +2596,23 @@ pub fn Bku2Client.compute_frame_palette(mut cl: Bku2Client, bmot_h: SlotHandle, 
 pub fn Bku2Client.ingest_blob(mut cl: Bku2Client, hash: MeshKey, kind: u8, move data: Vec<u8>, mut perf: PerfRing) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
     let _ = cl.in_flight_blobs.remove(hash)
+    if data.len() == 0 {
+        let _ = cl.failed_blobs.insert(hash)
+        return false
+    }
     let is_bmot = kind == BLOB_KIND_BMOT || (data.len() >= 4 && data[0] == 66 && data[1] == 77 && data[2] == 79 && data[3] == 84)
+    if !is_bmot {
+        for ch in cl.clip_chunks {
+            if ch.bmot_hash == hash { is_bmot = true; break }
+        }
+    }
     if is_bmot {
         let dec_start = std.sys.Clock.now()
         let byte_len = data.len().to_u32()
-        if cl.bmot_cache.decode_and_store(hash, data.view_of(), cl.active_bmot) is .Some(bh) {
+        let pinned = cl.active_clip_pinned_hashes()
+        let _ = pinned.insert(hash)
+        if cl.bmot_cache.decode_and_store_keeping(hash, data.view_of(), pinned) is .Some(bh) {
+            let _ = cl.failed_blobs.remove(hash)
             let dec_end = std.sys.Clock.now()
             let fc = cl.bmot_cache.entries[bh.index.to_u64()].clip.frame_count.to_u32()
             let jc = cl.bmot_cache.entries[bh.index.to_u64()].clip.joint_count.to_u32()
@@ -2295,8 +2627,10 @@ pub fn Bku2Client.ingest_blob(mut cl: Bku2Client, hash: MeshKey, kind: u8, move 
             }
             return true
         }
+        let _ = cl.failed_blobs.insert(hash)
         return false
     }
+    let _ = cl.failed_blobs.remove(hash)
     cl.blobs.insert(hash, move data)
     true
 }
@@ -2305,8 +2639,10 @@ pub fn Bku2Client.subscribe_scene_and_list(mut cl: Bku2Client, target: str, mut 
     needs { SceneSocket, std.sys.Fs, std.sys.Clock } {
     if cl.subscribed_scene { return }
     let subj = if cl.use_broker { target.clone() } else { session_of(target) }
-    let _ = cl.send_control(.Subscribe { topic: TOPIC_SCENE, subject: subj, max_hz: 120, base_rev: 0 }, false, mut perf, now_ns)
+    let _ = cl.send_control(.Subscribe { topic: TOPIC_SCENE, subject: subj.clone(), max_hz: 120, base_rev: 0 }, false, mut perf, now_ns)
+    let _ = cl.send_control(.Subscribe { topic: TOPIC_EXT_STATE, subject: subj, max_hz: 120, base_rev: 0 }, false, mut perf, now_ns)
     let _ = cl.send_action(TOPIC_STUDIO_PANEL, ACT_EXT_LIST, 0, [], "", "", "", "", mut perf, now_ns)
+    let _ = cl.request_ext_v2_list(mut perf, now_ns)
     cl.subscribed_scene = true
 }
 
@@ -2437,6 +2773,14 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                                     out_events.push(.Timeline { timeline: move tl, chunks })
                                 }
                             }
+                            TOPIC_EXT_STATE => {
+                                if decode_ext_state_sync(st.body.view_of()) is .Some(entries) {
+                                    for e in entries {
+                                        cl.ext_states.insert(ext_state_key(e.entity, e.slot_id), e.bytes.clone())
+                                    }
+                                    out_events.push(.ExtStateSync { entries: move entries })
+                                }
+                            }
                             _ => ()
                         }
                     }
@@ -2452,6 +2796,7 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                         }
                     } else {
                         let _ = cl.in_flight_blobs.remove(bd.hash)
+                        let _ = cl.failed_blobs.insert(bd.hash)
                     }
                 }
             }
@@ -2486,6 +2831,17 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                                 })
                             }
                         }
+                    } else if eph.kind == EPHEM_EXT_STATE {
+                        if decode_ephem_ext_state_meta(eph.meta.view_of()) is .Some((entity, slot_id)) {
+                            cl.ext_states.insert(ext_state_key(entity, slot_id), ephem_bytes.clone())
+                            out_events.push(.ExtStateEphemeral { entity, slot_id, bytes: move ephem_bytes })
+                        }
+                    } else if eph.kind == EPHEM_EXT_OVERLAY && ephem_bytes.len() > 0 {
+                        if decode_ephem_ext_overlay_meta(eph.meta.view_of()) is .Some((overlay_id, entity)) {
+                            if decode_bve1(ephem_bytes.view_of()) is .Some(bve) {
+                                out_events.push(.ExtOverlayEphemeral { overlay_id, entity, event: bve })
+                            }
+                        }
                     }
                 } else if fr.scm_fd >= 0 {
                     let _ = SceneSocket.close_fd(fr.scm_fd)
@@ -2513,7 +2869,7 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                             out_events.push(.ActionError { op: pa.op, code: rep.error_code, message: rep.error_message })
                         } else {
                             if pa.op == ACT_EXT_INVOKE && pa.ext_id != "" {
-                                out_events.push(.InvokeCompleted { ext_id: pa.ext_id, selection: pa.selection, rev: rep.rev })
+                                out_events.push(.InvokeCompleted { ext_id: pa.ext_id.clone(), selection: pa.selection.clone(), rev: rep.rev })
                             }
                             if rep.has_value {
                                 let val = rep.value.view_of()
@@ -2547,6 +2903,45 @@ pub fn Bku2Client.poll_events(mut cl: Bku2Client, allow_anomaly_flush: bool, mut
                                             out_events.push(.CyclesRaster { width: cw, height: ch, rgba, complete: true })
                                         } else {
                                             out_events.push(.CyclesInvalid { message: "Invalid BKU2 QOI preview" })
+                                        }
+                                    }
+                                    ACT_EXT_V2_LIST => {
+                                        if decode_blv2(val) is .Some(exts) {
+                                            cl.ext_v2_list = exts.clone()
+                                            out_events.push(.ExtV2List { exts: move exts })
+                                        }
+                                    }
+                                    ACT_EXT_PANEL_V2 => {
+                                        if decode_bpn2(val) is .Some(panel) {
+                                            out_events.push(.ExtPanelV2 { panel: move panel })
+                                        }
+                                    }
+                                    ACT_EXT_OVERLAY_V2 => {
+                                        if decode_reply_ext_overlay_v2(val) is .Some((ov, upd)) {
+                                            out_events.push(.ExtOverlayV2 { overlay: move ov, updated_state: move upd })
+                                        }
+                                    }
+                                    ACT_EXT_STATE_GET => {
+                                        if decode_reply_ext_state_get(val) is .Some(sg) {
+                                            if sg.found {
+                                                cl.ext_states.insert(ext_state_key(pa.selection, pa.ext_id), sg.bytes.clone())
+                                            }
+                                            out_events.push(.ExtStateGet {
+                                                entity: pa.selection.clone(), slot_id: pa.ext_id.clone(),
+                                                found: sg.found, blake3: sg.blake3, bytes: move sg.bytes,
+                                            })
+                                        }
+                                    }
+                                    ACT_EXT_STATE_SET => {
+                                        if decode_reply_ext_state_set(val) is .Some((hash, blen)) {
+                                            out_events.push(.ExtStateSet {
+                                                entity: pa.selection.clone(), slot_id: pa.ext_id.clone(), blake3: hash, bytes_len: blen,
+                                            })
+                                        }
+                                    }
+                                    ACT_EXT_OP_CALL => {
+                                        if decode_reply_ext_op_call(val) is .Some(resp) {
+                                            out_events.push(.ExtOpCall { op_name: pa.ext_id.clone(), resp: move resp })
                                         }
                                     }
                                     _ => out_events.push(.ActionValue { op: pa.op, rev: rep.rev, value: rep.value })

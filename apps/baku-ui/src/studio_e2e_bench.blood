@@ -24,7 +24,7 @@ fn pace_until_ns(target_ns: u64) needs { std.sys.Clock } {
 }
 
 fn bench_pump_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, timeout_ms: i32) -> bool
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
     let raw = link.bku2.primary_fd()
     if raw >= 0 && timeout_ms > 0 {
         let fds = [baku_client.PollFd { fd: raw, events: baku_client.POLLIN, revents: 0 }]
@@ -41,7 +41,7 @@ fn bench_pump_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, 
 // Headless E2E interaction benchmark (--e2e-studio-bench).
 // Uses SurfaceMode.Headless(.Scale1x) exclusively: never opens a visible window.
 pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> u8
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
             engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
     if !engine.HAS_SCENE || s.live.session == "" {
         std.sys.Stdio.eprintln("E2E benchmark requires Metal scene support and --session <name>.")

@@ -20,6 +20,7 @@ struct SceneLink {
     retry_at: u64 = 0
     lint_at: u64 = 0
     bku2: baku_client.Bku2Client = baku_client.Bku2Client {}
+    ext_v2: ExtNativeV2Host = ExtNativeV2Host {}
     perf: baku_client.PerfRing = baku_client.PerfRing {}
     disabled: bool = false
     wait_ns: u64 = 0
@@ -41,7 +42,8 @@ fn SceneLink.socket_ready(link: SceneLink) -> bool needs { baku_client.SceneSock
     baku_client.SceneSocket.poll_fds(mut fds, count, 0) > 0
 }
 
-fn SceneLink.close(mut link: SceneLink) needs { baku_client.SceneSocket, std.sys.Net } {
+fn SceneLink.close(mut link: SceneLink) needs { baku_client.SceneSocket, NativeExtV2, std.sys.Net } {
+    link.ext_v2.unload_all()
     link.bku2.close()
     link.transfer.close()
     link.transfer = baku_client.Rpc {}
@@ -59,7 +61,7 @@ fn SceneLink.close(mut link: SceneLink) needs { baku_client.SceneSocket, std.sys
     link.lint_at = 0
 }
 
-fn connect(mut s: Studio, mut link: SceneLink) needs { baku_client.SceneSocket, std.sys.Net } {
+fn connect(mut s: Studio, mut link: SceneLink) needs { baku_client.SceneSocket, NativeExtV2, std.sys.Net } {
     link.close()
     if s.vp.session != "" && !s.desk.detached {
         s.object = ""
@@ -302,16 +304,16 @@ fn bku2_try_assemble_scene(mut cl: baku_client.Bku2Client, mut s: Studio, mut li
                 }
             } else {
                 all_meshes_ready = false
-                if !has_p && !cl.in_flight_blobs.contains(m.pos_hash) {
+                if !has_p && !cl.in_flight_blobs.contains(m.pos_hash) && !cl.failed_blobs.contains(m.pos_hash) {
                     missing.push(baku_client.Bku2BlobGetItem { hash: m.pos_hash, offset: 0, len: m.pos_len.to_u64() })
                 }
-                if !has_n && !cl.in_flight_blobs.contains(m.norm_hash) {
+                if !has_n && !cl.in_flight_blobs.contains(m.norm_hash) && !cl.failed_blobs.contains(m.norm_hash) {
                     missing.push(baku_client.Bku2BlobGetItem { hash: m.norm_hash, offset: 0, len: m.norm_len.to_u64() })
                 }
-                if !has_i && !cl.in_flight_blobs.contains(m.idx_hash) {
+                if !has_i && !cl.in_flight_blobs.contains(m.idx_hash) && !cl.failed_blobs.contains(m.idx_hash) {
                     missing.push(baku_client.Bku2BlobGetItem { hash: m.idx_hash, offset: 0, len: m.idx_len.to_u64() })
                 }
-                if !has_e && !cl.in_flight_blobs.contains(m.edge_hash) {
+                if !has_e && !cl.in_flight_blobs.contains(m.edge_hash) && !cl.failed_blobs.contains(m.edge_hash) {
                     missing.push(baku_client.Bku2BlobGetItem { hash: m.edge_hash, offset: 0, len: m.edge_len.to_u64() })
                 }
             }
@@ -356,7 +358,7 @@ fn bku2_try_assemble_scene(mut cl: baku_client.Bku2Client, mut s: Studio, mut li
             if mesh_idx >= link.state.meshes.len() || !link.state.meshes[mesh_idx].alive { continue }
             let gpu_slot = link.state.meshes[mesh_idx].slot
             if !cl.blobs.contains(sk.skin_hash) {
-                if !cl.in_flight_blobs.contains(sk.skin_hash) {
+                if !cl.in_flight_blobs.contains(sk.skin_hash) && !cl.failed_blobs.contains(sk.skin_hash) {
                     skin_missing.push(baku_client.Bku2BlobGetItem { hash: sk.skin_hash, offset: 0, len: sk.skin_len.to_u64() })
                 }
                 continue
@@ -422,7 +424,7 @@ fn bku2_try_assemble_scene(mut cl: baku_client.Bku2Client, mut s: Studio, mut li
             if ch.clip != cl.active_clip { continue }
             if (try cl.bmot_cache.by_hash.get(ch.bmot_hash)) is .Ok(bh) && cl.bmot_cache.valid(bh) {
                 active_ready = true
-            } else if !cl.in_flight_blobs.contains(ch.bmot_hash) {
+            } else if !cl.in_flight_blobs.contains(ch.bmot_hash) && !cl.failed_blobs.contains(ch.bmot_hash) {
                 bmot_missing.push(baku_client.Bku2BlobGetItem { hash: ch.bmot_hash, offset: 0, len: ch.byte_len.to_u64() })
             }
         }
@@ -452,7 +454,7 @@ fn bku2_try_assemble_scene(mut cl: baku_client.Bku2Client, mut s: Studio, mut li
 }
 
 pub fn bku2_poll(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, mut perf: baku_client.PerfRing) -> bool
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
     let now_ns = std.sys.Clock.now()
     if !cl.ensure_connected(link.root, s.vp.session, link.registration, now_ns) { return false }
     cl.subscribe_scene_and_list(s.vp.session, mut perf, now_ns)
@@ -582,6 +584,90 @@ pub fn bku2_poll(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneL
                 else if message != "" { s.vp.ext.error = short(message, 72) }
             }
             .ActionValue { .. } => ()
+            .ExtV2List { exts } => {
+                s.vp.ext.v2_exts = exts.clone()
+                let entity = active_v2_entity(s)
+                for ex in exts {
+                    if ex.library_path != "" {
+                        let _ = link.ext_v2.load(ex.library_path)
+                    }
+                    for sl in ex.slots {
+                        let skey = baku_client.ext_state_key(entity, sl.slot_id)
+                        if !s.vp.ext.v2_states.contains(skey) {
+                            if link.ext_v2.default_state(sl.slot_id) is .Some(def_bytes) {
+                                s.vp.ext.v2_states.insert(skey, move def_bytes)
+                            }
+                        }
+                    }
+                    for pn in ex.panels {
+                        let skey = baku_client.ext_state_key(entity, pn.slot_id)
+                        let st_bytes = if (try s.vp.ext.v2_states.get(skey)) is .Ok(b) { b.clone() } else { [] }
+                        if link.ext_v2.build_panel(pn.panel_id, st_bytes.view_of()) is .Some(local_p) {
+                            cache_v2_panel(mut s.vp.ext, move local_p)
+                        } else {
+                            let _ = cl.request_ext_panel_v2(pn.panel_id, entity, mut perf, std.sys.Clock.now())
+                        }
+                    }
+                    for ov in ex.overlays {
+                        if s.vp.ext.v2_overlay_id == "" { s.vp.ext.v2_overlay_id = ov.overlay_id.clone() }
+                        let skey = baku_client.ext_state_key(entity, ov.slot_id)
+                        let st_bytes = if (try s.vp.ext.v2_states.get(skey)) is .Ok(b) { b.clone() } else { [] }
+                        if link.ext_v2.build_overlay(ov.overlay_id, st_bytes.view_of(), s.vp.time.shown.to_f32()) is .Some(local_ov) {
+                            s.vp.ext.v2_overlay = move local_ov
+                        }
+                    }
+                }
+                changed = true
+            }
+            .ExtStateSync { entries } => {
+                for entry in entries {
+                    let skey = baku_client.ext_state_key(entry.entity, entry.slot_id)
+                    s.vp.ext.v2_states.insert(skey, entry.bytes.clone())
+                    for ex in s.vp.ext.v2_exts {
+                        for pn in ex.panels {
+                            if pn.slot_id == entry.slot_id {
+                                if link.ext_v2.build_panel(pn.panel_id, entry.bytes.view_of()) is .Some(lp) {
+                                    cache_v2_panel(mut s.vp.ext, move lp)
+                                }
+                            }
+                        }
+                    }
+                }
+                s.vp.ext.v2_eval_dirty = true
+                changed = true
+            }
+            .ExtStateEphemeral { entity, slot_id, bytes } => {
+                s.vp.ext.v2_states.insert(baku_client.ext_state_key(entity, slot_id), bytes.clone())
+                s.vp.ext.v2_eval_dirty = true
+                changed = true
+            }
+            .ExtOverlayEphemeral { .. } => {
+                changed = true
+            }
+            .ExtPanelV2 { panel } => {
+                cache_v2_panel(mut s.vp.ext, panel.clone())
+                changed = true
+            }
+            .ExtOverlayV2 { overlay, updated_state } => {
+                s.vp.ext.v2_overlay = overlay.clone()
+                if updated_state.len() > 0 && s.vp.ext.v2_active_panel != "" {
+                    if (try s.vp.ext.v2_panels.get(s.vp.ext.v2_active_panel)) is .Ok(vp2) && vp2.slot_id != "" {
+                        s.vp.ext.v2_states.insert(baku_client.ext_state_key(active_v2_entity(s), vp2.slot_id), updated_state.clone())
+                        s.vp.ext.v2_eval_dirty = true
+                    }
+                }
+                changed = true
+            }
+            .ExtStateGet { entity, slot_id, found, bytes, .. } => {
+                if found {
+                    s.vp.ext.v2_states.insert(baku_client.ext_state_key(entity, slot_id), bytes.clone())
+                    s.vp.ext.v2_eval_dirty = true
+                    changed = true
+                }
+            }
+            .ExtStateSet { .. } | .ExtOpCall { .. } => {
+                changed = true
+            }
         }
     }
 
@@ -624,6 +710,64 @@ pub fn bku2_poll(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneL
         } else if q.cmd == "anim.keys.edit" {
             if baku_client.args_anim_keys_edit(q.operation, q.input) is .Some(eargs) {
                 let _ = cl.send_action(baku_client.TOPIC_ANIM_TIMELINE, baku_client.ACT_ANIM_KEYS_EDIT, 0, eargs, q.id, q.selection, "", "", mut perf, now_ns)
+            }
+        }
+    }
+
+    // Flush generic ba-ext v2 binary state deltas, op calls, overlay drags, and local evaluation
+    while s.vp.ext.v2_pending_ephem.len() > 0 {
+        let .Ok(req) = try s.vp.ext.v2_pending_ephem.remove(0) else { break }
+        let _ = cl.send_ext_state_ephemeral(req.entity, req.slot_id, req.bytes.view_of(), mut perf, std.sys.Clock.now())
+        changed = true
+    }
+    while s.vp.ext.v2_pending_commit.len() > 0 {
+        let .Ok(req) = try s.vp.ext.v2_pending_commit.remove(0) else { break }
+        let _ = cl.request_ext_state_set(req.entity, req.slot_id, req.bytes.view_of(), mut perf, std.sys.Clock.now())
+        changed = true
+    }
+    while s.vp.ext.v2_pending_ops.len() > 0 {
+        let .Ok(op_req) = try s.vp.ext.v2_pending_ops.remove(0) else { break }
+        let _ = link.ext_v2.call_op(op_req.op_name, op_req.req.view_of())
+        let _ = cl.request_ext_op_call(op_req.op_name, op_req.req.view_of(), mut perf, std.sys.Clock.now())
+        changed = true
+    }
+    while s.vp.ext.v2_pending_overlay_evts.len() > 0 {
+        let .Ok(ov_req) = try s.vp.ext.v2_pending_overlay_evts.remove(0) else { break }
+        let _ = cl.send_ext_overlay_ephemeral(ov_req.overlay_id, ov_req.entity, ov_req.event, mut perf, std.sys.Clock.now())
+        if baku_client.encode_bve1(ov_req.event) is .Some(evt_b) {
+            let slot_id = ""
+            for ex in s.vp.ext.v2_exts {
+                for ov in ex.overlays {
+                    if ov.overlay_id == ov_req.overlay_id { slot_id = ov.slot_id.clone(); break }
+                }
+            }
+            if slot_id != "" {
+                let skey = baku_client.ext_state_key(ov_req.entity, slot_id)
+                let cur_state = if (try s.vp.ext.v2_states.get(skey.clone())) is .Ok(st) { st.clone() } else { [] }
+                if link.ext_v2.overlay_event(ov_req.overlay_id, cur_state.view_of(), evt_b.view_of()) is .Some(upd) && upd.len() > 0 {
+                    s.vp.ext.v2_states.insert(skey, upd.clone())
+                    s.vp.ext.v2_eval_dirty = true
+                    if link.ext_v2.build_overlay(ov_req.overlay_id, upd.view_of(), ov_req.event.frame) is .Some(new_ov) {
+                        s.vp.ext.v2_overlay = move new_ov
+                    }
+                }
+            }
+        }
+        changed = true
+    }
+    if s.vp.ext.v2_eval_dirty {
+        s.vp.ext.v2_eval_dirty = false
+        let entity = active_v2_entity(s)
+        let frame = s.vp.time.shown.to_f32()
+        for ex in s.vp.ext.v2_exts {
+            for ev in ex.evaluators {
+                let skey = baku_client.ext_state_key(entity, ev.slot_id)
+                if (try s.vp.ext.v2_states.get(skey)) is .Ok(st_bytes) {
+                    if link.ext_v2.eval(ev.eval_id, st_bytes.view_of(), frame, []) is .Some(out) {
+                        s.vp.ext.v2_last_eval = .Some(move out)
+                        changed = true
+                    }
+                }
             }
         }
     }

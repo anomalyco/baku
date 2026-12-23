@@ -11,7 +11,10 @@ Package {
         Dep { name: "image", allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["baku_panel_*", "baku_decode_pair", "baku_ref_video_*", "pthread_create", "pthread_join", "baku_edit_entry"]
+        symbols: ["baku_panel_*", "baku_decode_pair", "baku_ref_video_*", "baku_ui_ext_*", "pthread_create", "pthread_join", "baku_edit_entry"]
+        common: Link {
+            c_sources: ["ext_native_v2.c"]
+        }
         macos: Link {
             c_sources: ["open_panel.m", "plate_decode.m", "ref_video.m"]
             c_flags: ["-fobjc-arc"]

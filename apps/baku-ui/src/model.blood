@@ -7,6 +7,7 @@ pub enum Msg {
     View { action: str }, CameraView { name: str }, Shade { i: u64 }
     Transport { action: str }, Search { change: ui.FieldChange }, Filter { kind:u64 }, Branch { i:u64 }, Entity { i:u64 },
     Panel { action:str, i:u64, choice:u64 }, Anim { action:str, i:u64, choice:u64 },
+    PanelV2 { action:str, sec:u64, ctrl:u64, choice:u64 }, PanelV2Mode { panel_id:str }, PanelV2Tab { tab:u8 },
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     CompareView { mode: CompareMode }, CompareTake { i: u64 }, PinB, Swap, PickB
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
@@ -181,6 +182,21 @@ impl ui.App<Msg> for Studio {
             }
             .Panel { action,i,choice } => panel_click(mut s.vp,action,i,choice)
             .Anim { action,i,choice } => studio_action(mut s,action,i,choice)
+            .PanelV2 { action,sec,ctrl,choice } => {
+                if s.vp.ext.v2_entity == "" { s.vp.ext.v2_entity = active_v2_entity(s) }
+                panel_v2_click(mut s.vp,action,sec,ctrl,choice)
+            }
+            .PanelV2Mode { panel_id } => {
+                s.vp.ext.v2_entity = active_v2_entity(s)
+                switch_v2_panel(mut s.vp.ext,panel_id)
+                s.event = "panel_v2_mode"
+            }
+            .PanelV2Tab { tab } => {
+                s.vp.ext.v2_active_tab = tab
+                s.vp.ext.v2_menu_sec = NONE
+                s.vp.ext.v2_menu_ctrl = NONE
+                s.event = "panel_v2_tab"
+            }
             .Play => {
                 if !s.playing && s.frame + 1 == s.project.total { seek(mut s, 0) }
                 s.playing = !s.playing
@@ -222,7 +238,9 @@ impl ui.App<Msg> for Studio {
                     let target_id = if i - FIRST_EXTENSION < s.vp.ext.tabs.len() {
                         s.vp.ext.tabs[i - FIRST_EXTENSION].id.clone()
                     } else { "" }
-                    if !panel_loaded_for(s.vp.ext, target_id) { s.vp.ext.reload = true }
+                    if !panel_loaded_for(s.vp.ext, target_id) && !s.vp.ext.v2_panels.contains(target_id) {
+                        s.vp.ext.reload = true
+                    }
                 }
             }
             .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }

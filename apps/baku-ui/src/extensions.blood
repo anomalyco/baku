@@ -12,6 +12,30 @@ struct Extensions {
     overlay_op: str = "", overlay: baku_client.OverlayPage = baku_client.OverlayPage {}, overlay_reload: bool = false
     keys_reload: bool = false, frame: i64 = -2147483648, grab: HandleGrab = HandleGrab {}
     live_frame: i64 = -2147483648, live_pos: Vec<[f32; 3]> = []
+    // Generic ba-ext v2 state (zero domain hardcoding)
+    v2_exts: Vec<baku_client.ExtV2Meta> = []
+    v2_panels: std.Map<str, baku_client.PanelV2> = std.Map.new<str, baku_client.PanelV2>()
+    v2_panel_order: Vec<str> = []
+    v2_states: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    v2_active_panel: str = ""
+    v2_active_tab: u8 = 0
+    v2_entity: str = ""
+    v2_folded: Vec<str> = []
+    v2_menu_sec: u64 = NONE, v2_menu_ctrl: u64 = NONE
+    v2_drag_sec: u64 = NONE, v2_drag_ctrl: u64 = NONE
+    v2_drag_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 1.0, 1.0)
+    v2_overlay_id: str = ""
+    v2_overlay: baku_client.OverlayV1 = baku_client.OverlayV1 {}
+    v2_overlay_grab_hit: u32 = 0
+    v2_overlay_grab_x: f32 = 0.0, v2_overlay_grab_y: f32 = 0.0
+    v2_overlay_grab_pos: [f32; 3] = [0.0f32; 3]
+    v2_overlay_hover_hit: u32 = 0
+    v2_pending_ephem: Vec<ExtV2StateSyncReq> = []
+    v2_pending_commit: Vec<ExtV2StateSyncReq> = []
+    v2_pending_ops: Vec<ExtV2OpReq> = []
+    v2_pending_overlay_evts: Vec<ExtV2OverlayEvtReq> = []
+    v2_eval_dirty: bool = false
+    v2_last_eval: Option<baku_client.EvalOutputV2> = .None
 }
 
 fn deny_control(mut vp: SceneView) {
@@ -342,4 +366,297 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
     s.vp.ext.loading = q.cmd == "ext.panel"
     link.sent = move q
     true
+}
+struct ExtV2StateSyncReq {
+    entity: str = ""
+    slot_id: str = ""
+    bytes: Vec<u8> = []
+}
+
+struct ExtV2OpReq {
+    op_name: str = ""
+    req: Vec<u8> = []
+}
+
+struct ExtV2OverlayEvtReq {
+    overlay_id: str = ""
+    entity: str = ""
+    event: baku_client.Bve1Event = baku_client.Bve1Event {}
+}
+
+fn active_v2_entity(s: Studio) -> str {
+    if s.object != "" && !s.object.starts_with("handle:") { return s.object.clone() }
+    if s.vp.anim.tracks.len() > 0 && s.vp.anim.tracks[0].actor != "" { return s.vp.anim.tracks[0].actor.clone() }
+    "default"
+}
+
+fn active_v2_entity_vp(vp: SceneView) -> str {
+    if vp.anim.tracks.len() > 0 && vp.anim.tracks[0].actor != "" { return vp.anim.tracks[0].actor.clone() }
+    "default"
+}
+
+fn v2_available_panels(e: Extensions) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen = std.Set.new<str>()
+    for ex in e.v2_exts {
+        for p in ex.panels {
+            if p.panel_id != "" && seen.insert(p.panel_id.clone()) {
+                out.push((p.panel_id.clone(), if p.title != "" { p.title.clone() } else { p.panel_id.clone() }))
+            }
+        }
+    }
+    for pid in e.v2_panel_order {
+        if pid != "" && seen.insert(pid.clone()) {
+            let title = if (try e.v2_panels.get(pid.clone())) is .Ok(p) && p.title != "" { p.title.clone() } else { pid.clone() }
+            out.push((pid.clone(), title))
+        }
+    }
+    out
+}
+
+fn cache_v2_panel(mut e: Extensions, move panel: baku_client.PanelV2) {
+    let pid = panel.panel_id.clone()
+    if pid == "" { return }
+    if !e.v2_panel_order.contains(pid) { e.v2_panel_order.push(pid.clone()) }
+    e.v2_panels.insert(pid, move panel)
+}
+
+// Instant mode/panel switch (< 0.5 ms): uses cached BPN2 & local binary state slot with 0 RPCs!
+fn switch_v2_panel(mut e: Extensions, panel_id: str) {
+    if e.v2_active_panel == panel_id { return }
+    e.v2_active_panel = panel_id.clone()
+    e.v2_active_tab = 0
+    e.v2_menu_sec = NONE
+    e.v2_menu_ctrl = NONE
+    e.v2_drag_sec = NONE
+    e.v2_drag_ctrl = NONE
+    e.error = ""
+}
+
+fn queue_v2_state_sync(mut e: Extensions, entity: str, slot_id: str, bytes: Vec<u8>, commit: bool) {
+    if slot_id == "" { return }
+    e.v2_states.insert(baku_client.ext_state_key(entity, slot_id), bytes.clone())
+    e.v2_eval_dirty = true
+    if commit {
+        // Coalesce pending commits for the same (entity, slot_id)
+        for i in 0..e.v2_pending_commit.len() {
+            if e.v2_pending_commit[i].entity == entity && e.v2_pending_commit[i].slot_id == slot_id {
+                e.v2_pending_commit[i].bytes = bytes.clone()
+                return
+            }
+        }
+        e.v2_pending_commit.push(ExtV2StateSyncReq { entity: entity.clone(), slot_id: slot_id.clone(), bytes: bytes.clone() })
+    } else {
+        for i in 0..e.v2_pending_ephem.len() {
+            if e.v2_pending_ephem[i].entity == entity && e.v2_pending_ephem[i].slot_id == slot_id {
+                e.v2_pending_ephem[i].bytes = bytes.clone()
+                return
+            }
+        }
+        e.v2_pending_ephem.push(ExtV2StateSyncReq { entity: entity.clone(), slot_id: slot_id.clone(), bytes: bytes.clone() })
+    }
+}
+
+fn v2_slot_size_for(e: Extensions, slot_id: str) -> u64 {
+    for ex in e.v2_exts {
+        for sl in ex.slots {
+            if sl.slot_id == slot_id && sl.byte_size > 0 { return sl.byte_size.to_u64() }
+        }
+    }
+    256u64
+}
+
+fn patch_v2_control_state(mut e: Extensions, entity: str, slot_id: str, ctrl: baku_client.PanelV2Control, commit: bool) {
+    if slot_id == "" { return }
+    let key = baku_client.ext_state_key(entity, slot_id)
+    let state = if (try e.v2_states.get(key)) is .Ok(existing) {
+        existing.clone()
+    } else {
+        Vec.filled(v2_slot_size_for(e, slot_id), 0u8)
+    }
+    if ctrl.bind_kind == baku_client.BIND_STATE_OFFSET {
+        let need = ctrl.byte_offset.to_u64() + 16
+        while state.len() < need { state.push(0u8) }
+        if baku_client.apply_panel_v2_edit_to_state(ctrl, mut state) {
+            queue_v2_state_sync(mut e, entity, slot_id, state, commit)
+        }
+    } else if ctrl.op_name != "" && commit {
+        let req = Vec.with_capacity<u8>(8)
+        let b = std.bytes.Bytes.with_capacity(8)
+        b.push_u32_le(ctrl.param_id)
+        match ctrl.kind {
+            baku_client.CTRL_SLIDER_F32 => b.push_u32_le(std.f32.to_bits(ctrl.f32_value))
+            baku_client.CTRL_SLIDER_I32 => {
+                let u: u32 = if ctrl.i32_value < 0 { (4294967296i64 + ctrl.i32_value.to_i64()).to_u32() } else { ctrl.i32_value.to_u32() }
+                b.push_u32_le(u)
+            }
+            baku_client.CTRL_DROPDOWN | baku_client.CTRL_BITMASK => b.push_u32_le(ctrl.u32_value)
+            baku_client.CTRL_TOGGLE => b.push_u32_le(ctrl.toggle_value.to_u32())
+            _ => ()
+        }
+        req.push_bytes(b.view_of())
+        e.v2_pending_ops.push(ExtV2OpReq { op_name: ctrl.op_name.clone(), req })
+    }
+}
+
+fn panel_v2_click(mut vp: SceneView, action: str, sec: u64, ctrl: u64, choice: u64) {
+    let pid = vp.ext.v2_active_panel.clone()
+    if pid == "" { return }
+    let .Ok(panel) = try vp.ext.v2_panels.get(pid.clone()) else { return }
+    let p = panel.clone()
+    if action == "fold" {
+        if sec >= p.sections.len() || p.sections[sec].collapsible == 0 { return }
+        let sid = p.sections[sec].id.clone()
+        for j in 0..vp.ext.v2_folded.len() {
+            if vp.ext.v2_folded[j] == sid { let _ = try vp.ext.v2_folded.remove(j); return }
+        }
+        vp.ext.v2_folded.push(sid)
+        return
+    }
+    if sec >= p.sections.len() || ctrl >= p.sections[sec].controls.len() { return }
+    if action == "group" {
+        p.sections[sec].controls[ctrl].collapsed = if p.sections[sec].controls[ctrl].collapsed != 0 { 0u8 } else { 1u8 }
+        vp.ext.v2_panels.insert(pid, move p)
+        return
+    }
+    if action == "menu" {
+        if vp.ext.v2_menu_sec == sec && vp.ext.v2_menu_ctrl == ctrl {
+            vp.ext.v2_menu_sec = NONE
+            vp.ext.v2_menu_ctrl = NONE
+        } else {
+            vp.ext.v2_menu_sec = sec
+            vp.ext.v2_menu_ctrl = ctrl
+        }
+        return
+    }
+    if vp.read_only { return }
+    let entity = if vp.ext.v2_entity != "" { vp.ext.v2_entity.clone() } else { active_v2_entity_vp(vp) }
+    let slot_id = p.slot_id.clone()
+    let c = p.sections[sec].controls[ctrl].clone()
+    match action {
+        "toggle" => {
+            c.toggle_value = if c.toggle_value != 0 { 0u8 } else { 1u8 }
+            p.sections[sec].controls[ctrl] = c.clone()
+            vp.ext.v2_panels.insert(pid, move p)
+            patch_v2_control_state(mut vp.ext, entity, slot_id, c, true)
+        }
+        "dropdown" => {
+            if choice < c.options.len() {
+                c.u32_value = c.options[choice].val
+                p.sections[sec].controls[ctrl] = c.clone()
+                vp.ext.v2_panels.insert(pid, move p)
+                vp.ext.v2_menu_sec = NONE
+                vp.ext.v2_menu_ctrl = NONE
+                patch_v2_control_state(mut vp.ext, entity, slot_id, c, true)
+            }
+        }
+        "bit" => {
+            if choice < c.bits.len() {
+                let bit_shift = c.bits[choice].bit.to_u32()
+                if bit_shift < 32 {
+                    c.u32_value = c.u32_value ^ (1u32 << bit_shift)
+                    p.sections[sec].controls[ctrl] = c.clone()
+                    vp.ext.v2_panels.insert(pid, move p)
+                    patch_v2_control_state(mut vp.ext, entity, slot_id, c, true)
+                }
+            }
+        }
+        "step_i32" => {
+            let step = std.num.max(1i32, c.i32_step)
+            let next = if choice == 1 { c.i32_value + step } else { c.i32_value - step }
+            c.i32_value = std.num.clamp(next, c.i32_min, c.i32_max)
+            p.sections[sec].controls[ctrl] = c.clone()
+            vp.ext.v2_panels.insert(pid, move p)
+            patch_v2_control_state(mut vp.ext, entity, slot_id, c, true)
+        }
+        "tri_region" => {
+            if choice < c.tri_regions.len() {
+                c.tri_region_idx = choice.to_u8()
+                p.sections[sec].controls[ctrl] = c.clone()
+                vp.ext.v2_panels.insert(pid, move p)
+                patch_v2_control_state(mut vp.ext, entity, slot_id, c, true)
+            }
+        }
+        "action" => {
+            if c.op_name != "" {
+                vp.ext.v2_pending_ops.push(ExtV2OpReq { op_name: c.op_name.clone(), req: c.payload.clone() })
+            }
+        }
+        _ => ()
+    }
+}
+
+// Compute clamped barycentric coordinates (w0, w1, w2) for pointer (px, py) inside
+// an equilateral triangle embedded in rect r (top vertex = 0, bottom-left = 1, bottom-right = 2).
+pub fn triangle_barycentric_clamped(px: f32, py: f32, r: ui.Rect) -> (f32, f32, f32) {
+    let pad = 12.0f32
+    let x0 = r.x + r.w * 0.5
+    let y0 = r.y + pad
+    let x1 = r.x + pad
+    let y1 = r.y + r.h - pad
+    let x2 = r.x + r.w - pad
+    let y2 = r.y + r.h - pad
+    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if std.f32.abs(denom) < 0.0001 { return (0.333333f32, 0.333333f32, 0.333334f32) }
+    let w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / denom
+    let w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / denom
+    let w2 = 1.0f32 - w0 - w1
+    // Project onto the probability simplex { w_i >= 0, w0 + w1 + w2 = 1 }
+    if w0 < 0.0 { w0 = 0.0 }
+    if w1 < 0.0 { w1 = 0.0 }
+    if w2 < 0.0 { w2 = 0.0 }
+    let sum = w0 + w1 + w2
+    if sum <= 0.00001 { return (0.333333f32, 0.333333f32, 0.333334f32) }
+    (w0 / sum, w1 / sum, w2 / sum)
+}
+
+fn panel_v2_drag(mut e: Extensions, x: f32, y: f32, commit: bool) {
+    let pid = e.v2_active_panel.clone()
+    let sec = e.v2_drag_sec
+    let ctrl = e.v2_drag_ctrl
+    if pid == "" || sec == NONE || ctrl == NONE { return }
+    let .Ok(panel) = try e.v2_panels.get(pid.clone()) else { return }
+    let p = panel.clone()
+    if sec >= p.sections.len() || ctrl >= p.sections[sec].controls.len() { return }
+    let c = p.sections[sec].controls[ctrl].clone()
+    let r = e.v2_drag_rect
+    match c.kind {
+        baku_client.CTRL_SLIDER_F32 => {
+            let track_w = std.f32.max(1.0, r.w - 12.0)
+            let f = std.num.clamp((x - (r.x + 6.0)) / track_w, 0.0f32, 1.0f32)
+            let span = c.f32_max - c.f32_min
+            let raw = c.f32_min + f * span
+            let snapped = if c.f32_step > 0.000001 {
+                c.f32_min + std.f32.round((raw - c.f32_min) / c.f32_step) * c.f32_step
+            } else { raw }
+            c.f32_value = std.num.clamp(snapped, c.f32_min, c.f32_max)
+        }
+        baku_client.CTRL_SLIDER_I32 => {
+            let track_w = std.f32.max(1.0, r.w - 12.0)
+            let f = std.num.clamp((x - (r.x + 6.0)) / track_w, 0.0f32, 1.0f32)
+            let span = (c.i32_max - c.i32_min).to_f32()
+            let step = std.num.max(1i32, c.i32_step).to_f32()
+            let n = std.f32.round((f * span) / step) * step
+            c.i32_value = std.num.clamp(c.i32_min + n.to_i32(), c.i32_min, c.i32_max)
+        }
+        baku_client.CTRL_BLEND_PAD_2D => {
+            let pad = 8.0f32
+            let fx = std.num.clamp((x - (r.x + pad)) / std.f32.max(1.0, r.w - 2.0 * pad), 0.0f32, 1.0f32)
+            let fy = std.num.clamp(1.0f32 - (y - (r.y + pad)) / std.f32.max(1.0, r.h - 2.0 * pad), 0.0f32, 1.0f32)
+            c.pad_x = c.pad_min_x + fx * (c.pad_max_x - c.pad_min_x)
+            c.pad_y = c.pad_min_y + fy * (c.pad_max_y - c.pad_min_y)
+        }
+        baku_client.CTRL_BLEND_TRIANGLE_3 => {
+            let (w0, w1, w2) = triangle_barycentric_clamped(x, y, r)
+            c.tri_w0 = w0
+            c.tri_w1 = w1
+            c.tri_w2 = w2
+        }
+        _ => return
+    }
+    let entity = if e.v2_entity != "" { e.v2_entity.clone() } else { "default" }
+    let slot_id = p.slot_id.clone()
+    p.sections[sec].controls[ctrl] = c.clone()
+    e.v2_panels.insert(pid, move p)
+    patch_v2_control_state(mut e, entity, slot_id, c, commit)
 }

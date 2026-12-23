@@ -706,13 +706,13 @@ pub fn BmotCache.evict_handle(mut c: BmotCache, h: SlotHandle) -> bool {
     true
 }
 
-fn BmotCache.evict_cold(mut c: BmotCache, needed: u64, pinned: SlotHandle) {
+pub fn BmotCache.evict_cold_keeping(mut c: BmotCache, needed: u64, pinned_set: std.Set<MeshKey>) {
     while c.live_bytes + needed > c.budget {
         let victim = NONE
         let oldest = NONE
         for i in 0..c.entries.len() {
             if !c.entries[i].alive { continue }
-            if c.valid(pinned) && i == pinned.index.to_u64() { continue }
+            if pinned_set.contains(c.entries[i].hash) { continue }
             if c.entries[i].used < oldest {
                 oldest = c.entries[i].used
                 victim = i
@@ -724,13 +724,19 @@ fn BmotCache.evict_cold(mut c: BmotCache, needed: u64, pinned: SlotHandle) {
     }
 }
 
-pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u8], pinned: SlotHandle) -> Option<SlotHandle> {
+fn BmotCache.evict_cold(mut c: BmotCache, needed: u64, pinned: SlotHandle) {
+    let pinned_set = std.Set.new<MeshKey>()
+    if c.valid(pinned) { let _ = pinned_set.insert(c.entries[pinned.index.to_u64()].hash) }
+    c.evict_cold_keeping(needed, pinned_set)
+}
+
+pub fn BmotCache.decode_and_store_keeping(mut c: BmotCache, hash: MeshKey, raw_bytes: [u8], pinned_set: std.Set<MeshKey>) -> Option<SlotHandle> {
     if c.lookup(hash) is .Some(existing) { return .Some(existing) }
     let .Some(clip) = decode_bmot_v1(raw_bytes) else { return .None }
     let rest_head = evaluate_bmot_rest_heads(clip)
     let arm_palettes = evaluate_bmot_arm_palettes(clip)
     let cost = raw_bytes.len + (arm_palettes.len() + rest_head.len()) * 4
-    c.evict_cold(cost, pinned)
+    c.evict_cold_keeping(cost, pinned_set)
 
     let slot_u32 = if c.free_slots.len() > 0 { c.free_slots.pop() ?? c.entries.len().to_u32() } else { c.entries.len().to_u32() }
     let slot = slot_u32.to_u64()
@@ -754,6 +760,14 @@ pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u
     c.decodes += 1
     .Some(handle)
 }
+
+pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u8], pinned: SlotHandle) -> Option<SlotHandle> {
+    let pinned_set = std.Set.new<MeshKey>()
+    if c.valid(pinned) { let _ = pinned_set.insert(c.entries[pinned.index.to_u64()].hash) }
+    c.decode_and_store_keeping(hash, raw_bytes, pinned_set)
+}
+
+
 
 fn rig_mapping_signature(bone_names: Vec<str>, rig_world: [f32; 16]) -> u64 {
     let h = 14695981039346656037u64

@@ -1234,22 +1234,22 @@ fn studio_fixture() -> Studio needs { std.sys.Fs } {
     s.vp.rig = engine.Rig { y:0.9,distance:3.4,yaw:0.35,pitch:0.12 }
     s.vp.time = SceneTime { start:0,end:120,fps:60.0,shown:51,frame:51 }
     s.vp.ext.listed = true
-    s.vp.ext.tabs = [baku_client.PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"figure.walk",
+    s.vp.ext.tabs = [baku_client.PanelTab { id:"ext.studio",title:"Anim Studio",icon:"figure.walk",
         actions:["set_mode","set_view","set_drawer_tab","clip_new","clip_select","clip_duplicate","clip_delete","clip_rename",
             "set_pose","set_param","reset_pose","drag_handle","select_handle"],
         overlay_op:"overlay_state",drag_op:"drag_handle",select_op:"select_handle" }]
     s.tab = FIRST_EXTENSION
-    panel_target(mut s.vp.ext,"baku.humanoid",s.object)
+    panel_target(mut s.vp.ext,"ext.studio",s.object)
     let reply = baku_client.Rpc { page:demo_studio_page() }
-    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.panel",id:"baku.humanoid",selection:s.object.clone() },mut reply,"")
+    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.panel",id:"ext.studio",selection:s.object.clone() },mut reply,"")
     let shapes = baku_client.Rpc { overlay:demo_overlay() }
-    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.overlay",id:"baku.humanoid",selection:s.object.clone() },mut shapes,"")
+    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.overlay",id:"ext.studio",selection:s.object.clone() },mut shapes,"")
     let keys = baku_client.Rpc { timeline:baku_client.AnimTimeline { active_clip:"new-clip-2",loaded:true,reload:false,tracks:[
         baku_client.AnimTrack { actor:"Hero female shinobi",clip:"new-clip-2",length:120,fps:60.0,looping:true,
             keys:[baku_client.AnimKey { frame:0,author:1 },baku_client.AnimKey { frame:51 },baku_client.AnimKey { frame:90,ease_in:3 }],
             sparkline:[0.0f32,0.1,0.3,0.6,0.9,1.0,0.7,0.4,0.2,0.1,0.05,0.0] },
         baku_client.AnimTrack { actor:"Left hand",clip:"new-clip-2",length:120,fps:60.0,looping:false,keys:[baku_client.AnimKey { frame:30,author:1 }] }] } }
-    extension_reply(mut s.vp,baku_client.Query { cmd:"anim.keys.list",id:"baku.humanoid" },mut keys,"")
+    extension_reply(mut s.vp,baku_client.Query { cmd:"anim.keys.list",id:"ext.studio" },mut keys,"")
     s.vp.ext.reload = false; s.vp.ext.overlay_reload = false; s.vp.ext.keys_reload = false
     s
 }
@@ -1275,7 +1275,7 @@ test "Anim Studio HUD is full bleed with floating cards and a keyframe timeline 
             let w = studio_frame(s,size[0],size[1])
             let canvas = centre(w,"baku.viewport.3d")
             assert std.f32.abs(canvas.w-size[0]) < 0.6 && std.f32.abs(canvas.h-viewer_height(s,size[1])) < 0.6
-            assert ax_id(w,"baku.inspector.ext.baku.humanoid").is_none()
+            assert ax_id(w,"baku.inspector.ext.ext.studio").is_none()
             for id in ["baku.studio.tool.pull","baku.studio.tool.frame","baku.studio.exit","baku.studio.drawer.tab.clips",
                 "baku.studio.group.grp-0","baku.panel.control.shinobi-new-2","baku.panel.duplicate.shinobi-new-2","baku.panel.delete.shinobi-new-2",
                 "baku.panel.segment.pin.0","baku.panel.step.reach.1","baku.panel.step.offset.3","baku.studio.reference.mute",
@@ -1332,7 +1332,7 @@ test "Anim Studio toolbar, drawer, inspector, keys and shortcuts dispatch declar
         s.vp.ext.queue.clear()
         assert press(mut w,mut s,"baku.studio.key.add")
         let set = s.vp.ext.queue[0]
-        assert set.cmd == "anim.keys.edit" && set.operation == "anim.keys.set" && set.id == "baku.humanoid"
+        assert set.cmd == "anim.keys.edit" && set.operation == "anim.keys.set" && set.id == "ext.studio"
         assert set.input.member("frame") == baku_client.WireValue.Int { value:51 } && set.input.member("actor").text() == "Hero female shinobi"
         assert set.input.member("author").text() == "animator" && set.input.member("ease_in").text() == "auto"
         assert press(mut w,mut s,"baku.studio.key.ease_in")
@@ -1470,14 +1470,14 @@ test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enter
         fresh.live.session = "studio"
         fresh.vp = SceneView { session:"studio",version:1 }
         let meta = baku_client.Rpc { tabs:[baku_client.PanelTab { id:"plain",title:"Plain",icon:"",actions:[] },
-            baku_client.PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
+            baku_client.PanelTab { id:"ext.studio",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
         extension_reply(mut fresh.vp,baku_client.Query { cmd:"ext.list" },mut meta,"")
         apply_want_studio(mut fresh)
         assert fresh.tab == 0 && extension_target(fresh) == ""
         // With --studio (want_studio = true), ext.list enters the studio tab once and clears want_studio.
         fresh.want_studio = true
         apply_want_studio(mut fresh)
-        assert !fresh.want_studio && fresh.tab == FIRST_EXTENSION+1 && extension_target(fresh) == "baku.humanoid"
+        assert !fresh.want_studio && fresh.tab == FIRST_EXTENSION+1 && extension_target(fresh) == "ext.studio"
         // Returning to Scene (tab == 0) stays in Scene even if apply_want_studio runs again.
         fresh.tab = 0
         apply_want_studio(mut fresh)

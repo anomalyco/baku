@@ -193,7 +193,7 @@ test "BKU1 ext.overlay, anim.keys.list and anim.keys.edit requests are byte exac
 fn studio_list_body(drag: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_u32_le(2)
-    bk_str(mut b,"baku.humanoid"); bk_str(mut b,"1.0.0"); bk_str(mut b,"Studio character rig")
+    bk_str(mut b,"ext.studio"); bk_str(mut b,"1.0.0"); bk_str(mut b,"Studio character rig")
     b.push_u32_le(4)
     for op in ["panel_state","overlay_state","drag_handle","select_handle"] { bk_str(mut b,op) }
     b.push_byte(1)
@@ -213,7 +213,7 @@ test "BKU1 0x87 PanelSpec carries overlay, drag and select operations and reject
     let ok = reply_fixture(135,studio_list_body("drag_handle").view_of())
     assert ok.inspect() == 1 && ok.tabs.len() == 2
     let t = ok.tabs[0]
-    assert t.id == "baku.humanoid" && t.title == "Anim Studio" && t.icon == "figure.walk"
+    assert t.id == "ext.studio" && t.title == "Anim Studio" && t.icon == "figure.walk"
     assert t.overlay_op == "overlay_state" && t.drag_op == "drag_handle" && t.select_op == "select_handle"
     assert ok.tabs[1].overlay_op == "" && ok.tabs[1].drag_op == "" && ok.tabs[1].actions.len() == 0
     // A drag operation outside the declared actions drops just that extension.

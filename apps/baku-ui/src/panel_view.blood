@@ -169,6 +169,12 @@ fn extension_panel(s: Studio, mut v: ui.View<Msg>) {
         width:26.0,height:26.0,tone:Tone.Ghost },.Panel { action:"refresh",i:0,choice:0 })
     v.end(move header)
     if e.error != "" { label(mut v,"error",short(e.error,39),0.0,24.0,12.0,MEDIUM,Role.Warn.ink()) }
+    if e.v2_active_panel != "" {
+        if (try e.v2_panels.get(e.v2_active_panel)) is .Ok(vp2) {
+            panel_v2_body(s, mut v, vp2, INNER)
+            return
+        }
+    }
     if e.id != tab.id || e.page.sections.len() == 0 {
         label(mut v,"empty",if e.loading || e.reload || e.id != tab.id { "Loading controls…" } else { "No controls for this selection" },0.0,26.0,12.0,MEDIUM,MUTED)
         return
@@ -206,6 +212,7 @@ fn extension_panel(s: Studio, mut v: ui.View<Msg>) {
 // Resolve the displayed track, including scroll displacement. A drag owns
 // the pointer through release, even when it leaves the inspector.
 fn parameter_input(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
+    if panel_v2_input(mut s, w, input) { return true }
     if s.tab < FIRST_EXTENSION || s.vp.read_only || s.vp.offline || s.desk.panel != 0 { return false }
     match input {
         .Down { x,y } => {
@@ -234,6 +241,383 @@ fn parameter_input(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
             return true
         }
         .Cancel => { s.vp.ext.drag = NONE }
+        _ => ()
+    }
+    false
+}
+// ---- Generic BPN2 (baku.panel/2) declarative binary panel renderer ----
+// Blood UI palette only (#080808-#1b1b1d, #e5484d, #f6f1e4, #e8a849, #46c97f).
+// Zero domain-specific hardcoding.
+
+@derive(Copy)
+struct BlendPadInk { fx: f32, fy: f32, dim: bool }
+
+fn paint_blend_pad_2d(p: BlendPadInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let pad = 8.0f32
+    let inner_w = std.f32.max(1.0, w - 2.0 * pad)
+    let inner_h = std.f32.max(1.0, h - 2.0 * pad)
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x3a3835) }
+    let mid_x = pad + inner_w * 0.5
+    let mid_y = pad + inner_h * 0.5
+    c.line(ui.canvas.Pt.new(pad, mid_y), ui.canvas.Pt.new(w - pad, mid_y), grid)
+    c.line(ui.canvas.Pt.new(mid_x, pad), ui.canvas.Pt.new(mid_x, h - pad), grid)
+    let px = pad + std.num.clamp(p.fx, 0.0f32, 1.0f32) * inner_w
+    let py = pad + (1.0f32 - std.num.clamp(p.fy, 0.0f32, 1.0f32)) * inner_h
+    let guide = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(232, 168, 73, 0.42) }
+    c.line(ui.canvas.Pt.new(px, pad), ui.canvas.Pt.new(px, h - pad), guide)
+    c.line(ui.canvas.Pt.new(pad, py), ui.canvas.Pt.new(w - pad, py), guide)
+    let dot_ink = rgb(if p.dim { FAINT } else { ACCENT })
+    c.arc(ui.canvas.Pt.new(px, py), 5.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 5.0, ink: dot_ink })
+    c.arc(ui.canvas.Pt.new(px, py), 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.2, ink: rgb(TEXT) })
+    c
+}
+
+@derive(Copy)
+struct BlendTriInk { w0: f32, w1: f32, w2: f32, dim: bool }
+
+fn paint_blend_triangle_3(t: BlendTriInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let pad = 12.0f32
+    let p0 = ui.canvas.Pt.new(w * 0.5, pad)
+    let p1 = ui.canvas.Pt.new(pad, h - pad)
+    let p2 = ui.canvas.Pt.new(w - pad, h - pad)
+    // Subtle obsidian interior fill
+    c.tri_solid(p0, p1, p2, ui.Color.srgb(22, 22, 24, 0.96), 0u32)
+    // Inner barycentric grid lines at 1/3 and 2/3
+    let sub = ui.canvas.StrokeStyle { width: 0.9, ink: ui.Color.srgb(134, 128, 120, 0.25) }
+    for step in 1..3u64 {
+        let a = step.to_f32() / 3.0f32
+        let b = 1.0f32 - a
+        c.line(ui.canvas.Pt.new(p0.x*a + p1.x*b, p0.y*a + p1.y*b), ui.canvas.Pt.new(p0.x*a + p2.x*b, p0.y*a + p2.y*b), sub)
+        c.line(ui.canvas.Pt.new(p1.x*a + p0.x*b, p1.y*a + p0.y*b), ui.canvas.Pt.new(p1.x*a + p2.x*b, p1.y*a + p2.y*b), sub)
+        c.line(ui.canvas.Pt.new(p2.x*a + p0.x*b, p2.y*a + p0.y*b), ui.canvas.Pt.new(p2.x*a + p1.x*b, p2.y*a + p1.y*b), sub)
+    }
+    // Triangle border
+    let edge_st = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(0x3a3835), caps: ui.CAP_ROUND }
+    c.line(p0, p1, edge_st)
+    c.line(p1, p2, edge_st)
+    c.line(p2, p0, edge_st)
+    // Corner markers in Blood palette: crimson (top), amber (bottom-left), emerald (bottom-right)
+    c.arc(p0, 3.2, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.2, ink: rgb(ACCENT) })
+    c.arc(p1, 3.2, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.2, ink: rgb(0xe8a849u32) })
+    c.arc(p2, 3.2, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.2, ink: rgb(0x46c97fu32) })
+    // Clamped barycentric handle
+    let sum = std.f32.max(0.0001f32, t.w0 + t.w1 + t.w2)
+    let b0 = t.w0 / sum; let b1 = t.w1 / sum; let b2 = t.w2 / sum
+    let px = p0.x * b0 + p1.x * b1 + p2.x * b2
+    let py = p0.y * b0 + p1.y * b1 + p2.y * b2
+    let pt = ui.canvas.Pt.new(px, py)
+    let ray = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(229, 72, 77, 0.35) }
+    c.line(p0, pt, ray); c.line(p1, pt, ray); c.line(p2, pt, ray)
+    c.arc(pt, 5.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 5.5, ink: rgb(if t.dim { FAINT } else { ACCENT }) })
+    c.arc(pt, 2.2, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.2, ink: rgb(TEXT) })
+    c
+}
+
+fn panel_v2_rail(mut v: ui.View<Msg>, sec: u64, ctrl: u64, fraction: f32, dim: bool, width: f32) {
+    let box = open_stack(mut v, "v2rail$sec-$ctrl", .Fill, .Fixed(24.0))
+    ax(mut v, "panelv2.rail.$sec.$ctrl", "Adjust value", "$fraction")
+    put_canvas(mut v, "bar", ui.Size { w: width, h: 24.0 },
+        RailInk { fraction: std.num.clamp(fraction, 0.0f32, 1.0f32), color: ACCENT, dim }, paint_parameter)
+    v.decorative()
+    v.end(move box)
+}
+
+fn panel_v2_control_height(c: baku_client.PanelV2Control, menu: bool) -> f32 {
+    match c.kind {
+        baku_client.CTRL_SLIDER_F32 => 53.0
+        baku_client.CTRL_SLIDER_I32 => 53.0
+        baku_client.CTRL_DROPDOWN => 29.0 + (if menu { 26.0 * c.options.len().to_f32() } else { 0.0f32 })
+        baku_client.CTRL_TOGGLE => 29.0
+        baku_client.CTRL_BITMASK => {
+            let rows = (c.bits.len() + 2) / 3
+            26.0 + rows.to_f32() * 26.0
+        }
+        baku_client.CTRL_BLEND_PAD_2D => 128.0
+        baku_client.CTRL_BLEND_TRIANGLE_3 => 168.0 + (if c.tri_regions.len() > 0 { 28.0f32 } else { 0.0f32 })
+        baku_client.CTRL_ACTION_BUTTON => 30.0
+        baku_client.CTRL_GROUP => 26.0
+        baku_client.CTRL_READOUT => 24.0
+        _ => 26.0
+    }
+}
+
+fn panel_v2_control(s: Studio, mut v: ui.View<Msg>, sec: u64, ci: u64, c: baku_client.PanelV2Control, width: f32) {
+    let k = s.kit
+    let dim = s.vp.read_only
+    let ink = if dim { MUTED } else { TEXT }
+    let narrow = width < 280.0
+    let caption = header_name(c.label, if narrow { 14u64 } else { 22u64 })
+    let key = "panelv2.control.${c.id}"
+    let expanded = s.vp.ext.v2_menu_sec == sec && s.vp.ext.v2_menu_ctrl == ci
+
+    match c.kind {
+        baku_client.CTRL_SLIDER_F32 => {
+            let row = open_aligned(mut v, "v2sf$ci", .Fill, .Fixed(26.0), 6.0, .Center)
+            ax(mut v, key, c.label, "${c.f32_value}")
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            let unit = if c.unit == "" { "" } else { " ${short(c.unit, 6)}" }
+            let step_f = if c.f32_step > 0.00001 { c.f32_step.to_f64() } else { 0.01 }
+            word(mut v, "val", "${panel_number(c.f32_value.to_f64(), step_f)}$unit", 11.5, MONO, MUTED)
+            v.end(move row)
+            let span = std.f32.max(0.00001f32, c.f32_max - c.f32_min)
+            panel_v2_rail(mut v, sec, ci, (c.f32_value - c.f32_min) / span, dim, width)
+        }
+        baku_client.CTRL_SLIDER_I32 => {
+            let row = open_aligned(mut v, "v2si$ci", .Fill, .Fixed(26.0), 4.0, .Center)
+            ax(mut v, key, c.label, "${c.i32_value}")
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            button(mut v, k, Btn { key: "panelv2.step.${c.id}.0", label: "Decrease ${c.label}", symbol: "minus",
+                icon_only: true, width: 20.0, height: 20.0, tone: Tone.Neutral, ground: CARD, dim },
+                .PanelV2 { action: "step_i32", sec, ctrl: ci, choice: 0 })
+            let unit = if c.unit == "" { "" } else { " ${short(c.unit, 4)}" }
+            label_at(mut v, "val", "${c.i32_value}$unit", 46.0, 20.0, 11.5, MONO, TEXT, .Center)
+            button(mut v, k, Btn { key: "panelv2.step.${c.id}.1", label: "Increase ${c.label}", symbol: "plus",
+                icon_only: true, width: 20.0, height: 20.0, tone: Tone.Neutral, ground: CARD, dim },
+                .PanelV2 { action: "step_i32", sec, ctrl: ci, choice: 1 })
+            v.end(move row)
+            let span = std.f32.max(1.0f32, (c.i32_max - c.i32_min).to_f32())
+            panel_v2_rail(mut v, sec, ci, (c.i32_value - c.i32_min).to_f32() / span, dim, width)
+        }
+        baku_client.CTRL_DROPDOWN => {
+            let cur_lbl = "${c.u32_value}"
+            for opt in c.options {
+                if opt.val == c.u32_value { cur_lbl = opt.label.clone(); break }
+            }
+            let cell = open_stack(mut v, "v2dd$ci", .Fill, .Fixed(29.0))
+            hit(mut v, k, key, c.label, "value=$cur_lbl", false, CARD, R_SM,
+                .PanelV2 { action: "menu", sec, ctrl: ci, choice: 0 })
+            let row = open_aligned(mut v, "line", .Fill, .Fill, 6.0, .Center)
+            v.decorative()
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            word(mut v, "choice", header_name(cur_lbl, if narrow { 10u64 } else { 15u64 }), 11.5, MEDIUM, MUTED)
+            word(mut v, "expand", if expanded { "▴" } else { "▾" }, 13.0, MEDIUM, MUTED)
+            v.end(move row)
+            v.end(move cell)
+            if expanded {
+                for oi in 0..c.options.len() {
+                    let opt = c.options[oi]
+                    button(mut v, k, Btn { key: "panelv2.opt.${c.id}.$oi", label: opt.label.clone(),
+                        shown: header_name(opt.label, if narrow { 22u64 } else { 27u64 }), fill: true,
+                        selected: opt.val == c.u32_value, ground: CARD, tone: Tone.Ghost, height: 25.0 },
+                        .PanelV2 { action: "dropdown", sec, ctrl: ci, choice: oi })
+                }
+            }
+        }
+        baku_client.CTRL_TOGGLE => {
+            let on = c.toggle_value != 0
+            let cell = open_stack(mut v, "v2tg$ci", .Fill, .Fixed(29.0))
+            hit(mut v, k, key, c.label, "on=$on", false, CARD, R_SM,
+                .PanelV2 { action: "toggle", sec, ctrl: ci, choice: 0 })
+            let row = open_aligned(mut v, "line", .Fill, .Fill, 6.0, .Center)
+            v.decorative()
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            let toggle = open_aligned(mut v, "toggle", .Fixed(32.0), .Fixed(19.0), 0.0, .Center)
+            apply_style(mut v, ui.Style { corners: .Capsule,
+                bg: .Some(rgb(if on && !dim { ACCENT_CRIMSON } else { 0x3a3835 })),
+                pad: ui.Insets.xy(3.0, 0.0) })
+            if on { v.spacer("left", .Fill, .Fill) }
+            block(mut v, "knob", .Fixed(13.0), .Fixed(13.0), if on && !dim { TEXT } else { ink }, 6.5)
+            v.end(move toggle)
+            v.end(move row)
+            v.end(move cell)
+        }
+        baku_client.CTRL_BITMASK => {
+            let head = open_aligned(mut v, "v2bmh$ci", .Fill, .Fixed(24.0), 6.0, .Center)
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            word(mut v, "mask", "0x${c.u32_value}", 10.5, MONO, MUTED)
+            v.end(move head)
+            for bi in 0..c.bits.len() {
+                if bi % 3 != 0 { continue }
+                let row = open_row(mut v, "v2bmr$ci-$bi", .Fill, .Fixed(25.0), 3.0)
+                for bj in bi..bi + 3 {
+                    if bj >= c.bits.len() { v.spacer("pad$bj", .Fill, .Fill); continue }
+                    let bt = c.bits[bj]
+                    let active = bt.bit < 32 && ((c.u32_value & (1u32 << bt.bit.to_u32())) != 0)
+                    button(mut v, k, Btn { key: "panelv2.bit.${c.id}.$bj", label: bt.label.clone(),
+                        shown: short(bt.label, 9), fill: true, height: 23.0, selected: active,
+                        tint: if active { Role.Ok.signal() } else { 0u32 }, ground: CARD, dim },
+                        .PanelV2 { action: "bit", sec, ctrl: ci, choice: bj })
+                }
+                v.end(move row)
+            }
+        }
+        baku_client.CTRL_BLEND_PAD_2D => {
+            let head = open_aligned(mut v, "v2padh$ci", .Fill, .Fixed(22.0), 6.0, .Center)
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            word(mut v, "xy", "${std.text.fmt_f64_fixed(c.pad_x.to_f64(), 2)}, ${std.text.fmt_f64_fixed(c.pad_y.to_f64(), 2)}", 11.0, MONO, MUTED)
+            v.end(move head)
+            let sx = std.f32.max(0.00001f32, c.pad_max_x - c.pad_min_x)
+            let sy = std.f32.max(0.00001f32, c.pad_max_y - c.pad_min_y)
+            let fx = (c.pad_x - c.pad_min_x) / sx
+            let fy = (c.pad_y - c.pad_min_y) / sy
+            let pad_box = open_stack(mut v, "v2pad$sec-$ci", .Fill, .Fixed(104.0))
+            apply_style(mut v, ui.Style { bg: .Some(rgb(DEEP)), radius: R_SM, border_w: k.hair, border: .Some(rgb(0x3a3835)) })
+            ax(mut v, "panelv2.pad.$sec.$ci", c.label, "${c.pad_x},${c.pad_y}")
+            put_canvas(mut v, "pad_cv", ui.Size { w: width, h: 104.0 }, BlendPadInk { fx, fy, dim }, paint_blend_pad_2d)
+            v.decorative()
+            v.end(move pad_box)
+        }
+        baku_client.CTRL_BLEND_TRIANGLE_3 => {
+            let head = open_aligned(mut v, "v2trih$ci", .Fill, .Fixed(22.0), 6.0, .Center)
+            word(mut v, "name", caption, 12.0, MEDIUM, ink)
+            v.spacer("push", .Fill, .Fill)
+            word(mut v, "w", "${std.text.fmt_f64_fixed(c.tri_w0.to_f64(), 2)}/${std.text.fmt_f64_fixed(c.tri_w1.to_f64(), 2)}/${std.text.fmt_f64_fixed(c.tri_w2.to_f64(), 2)}", 10.5, MONO, MUTED)
+            v.end(move head)
+            if c.tri_regions.len() > 0 {
+                let rrow = open_row(mut v, "v2trireg$ci", .Fill, .Fixed(24.0), 3.0)
+                let rn = std.num.min(c.tri_regions.len(), 4u64)
+                for ri in 0..rn {
+                    let sel = c.tri_region_idx.to_u64() == ri
+                    button(mut v, k, Btn { key: "panelv2.trireg.${c.id}.$ri", label: c.tri_regions[ri].clone(),
+                        shown: short(c.tri_regions[ri], 8), fill: true, height: 22.0, selected: sel, ground: CARD, dim },
+                        .PanelV2 { action: "tri_region", sec, ctrl: ci, choice: ri })
+                }
+                v.end(move rrow)
+            }
+            let top_lbl = open_row(mut v, "v2tric0$ci", .Fill, .Fixed(16.0), 0.0)
+            v.spacer("l", .Fill, .Fill)
+            word(mut v, "c0", short(c.tri_c0, 14), 10.5, MEDIUM, ACCENT_SOFT)
+            v.spacer("r", .Fill, .Fill)
+            v.end(move top_lbl)
+            let tri_box = open_stack(mut v, "v2tri$sec-$ci", .Fill, .Fixed(112.0))
+            apply_style(mut v, ui.Style { bg: .Some(rgb(DEEP)), radius: R_SM, border_w: k.hair, border: .Some(rgb(0x3a3835)) })
+            ax(mut v, "panelv2.tri.$sec.$ci", c.label, "${c.tri_w0},${c.tri_w1},${c.tri_w2}")
+            put_canvas(mut v, "tri_cv", ui.Size { w: width, h: 112.0 },
+                BlendTriInk { w0: c.tri_w0, w1: c.tri_w1, w2: c.tri_w2, dim }, paint_blend_triangle_3)
+            v.decorative()
+            v.end(move tri_box)
+            let bot_lbl = open_row(mut v, "v2tric12$ci", .Fill, .Fixed(16.0), 4.0)
+            word(mut v, "c1", short(c.tri_c1, 12), 10.5, MEDIUM, Role.Warn.ink())
+            v.spacer("mid", .Fill, .Fill)
+            word(mut v, "c2", short(c.tri_c2, 12), 10.5, MEDIUM, Role.Ok.ink())
+            v.end(move bot_lbl)
+        }
+        baku_client.CTRL_ACTION_BUTTON => {
+            button(mut v, k, Btn { key, label: c.label.clone(),
+                shown: header_name(c.label, if narrow { 24u64 } else { 30u64 }),
+                fill: true, height: 28.0, ground: CARD, dim },
+                .PanelV2 { action: "action", sec, ctrl: ci, choice: 0 })
+        }
+        baku_client.CTRL_GROUP => {
+            let open = c.collapsed == 0
+            let cell = open_stack(mut v, "v2grp$ci", .Fill, .Fixed(24.0))
+            hit(mut v, k, key, c.label, "open=$open", false, CARD, R_SM,
+                .PanelV2 { action: "group", sec, ctrl: ci, choice: 0 })
+            let row = open_aligned(mut v, "line", .Fill, .Fill, 6.0, .Center)
+            v.decorative()
+            word(mut v, "arr", disclosure(open), 12.0, MEDIUM, MUTED)
+            word(mut v, "lbl", header_name(c.label, 24), 11.5, BOLD, MUTED)
+            v.end(move row)
+            v.end(move cell)
+        }
+        baku_client.CTRL_READOUT => {
+            let row = open_aligned(mut v, "v2ro$ci", .Fill, .Fixed(22.0), 6.0, .Center)
+            ax(mut v, key, c.label, c.text)
+            word(mut v, "name", caption, 11.5, MEDIUM, MUTED)
+            v.spacer("push", .Fill, .Fill)
+            word(mut v, "text", header_name(c.text, if narrow { 14u64 } else { 20u64 }), 11.5, MONO, TEXT)
+            v.end(move row)
+        }
+        _ => ()
+    }
+}
+
+fn panel_v2_body(s: Studio, mut v: ui.View<Msg>, panel: baku_client.PanelV2, width: f32) {
+    let k = s.kit
+    let e = s.vp.ext
+    if panel.tabs.len() > 1 {
+        let tn = std.num.min(panel.tabs.len(), 5u64)
+        let row = open_row(mut v, "v2tabs", .Fill, .Fixed(26.0), 3.0)
+        for ti in 0..tn {
+            let active = e.v2_active_tab.to_u64() == ti
+            button(mut v, k, Btn { key: "panelv2.tab.$ti", label: panel.tabs[ti].clone(),
+                shown: short(panel.tabs[ti], 10), fill: true, height: 24.0, selected: active, ground: CARD },
+                .PanelV2Tab { tab: ti.to_u8() })
+        }
+        v.end(move row)
+    }
+    let scroll = open_scroll(mut v, "v2scroll.${panel.panel_id}", .Fill, .Fill, 6.0)
+    for si in 0..panel.sections.len() {
+        let sec = panel.sections[si]
+        if panel.tabs.len() > 1 && sec.tab_index != e.v2_active_tab { continue }
+        let open = sec.collapsible == 0 || !e.v2_folded.contains(sec.id)
+        let box = open_col(mut v, "v2sec$si", .Fill, .Hug, 2.0)
+        card(mut v, k)
+        apply_pad(mut v, ui.Insets.xy(8.0, 6.0))
+        let heading = open_stack(mut v, "head", .Fill, .Fixed(26.0))
+        if sec.collapsible != 0 {
+            hit(mut v, k, "panelv2.section.${sec.id}", sec.title, "expanded=$open", false, CARD, R_SM,
+                .PanelV2 { action: "fold", sec: si, ctrl: 0, choice: 0 })
+        }
+        let line = open_aligned(mut v, "title", .Fill, .Fill, 6.0, .Center)
+        v.decorative()
+        if sec.collapsible != 0 { word(mut v, "arrow", disclosure(open), 13.0, MEDIUM, MUTED) }
+        word(mut v, "text", header_name(sec.title, 26), 12.5, BOLD, TEXT)
+        v.end(move line)
+        v.end(move heading)
+        if open {
+            for ci in 0..sec.controls.len() {
+                let grp = open_col(mut v, "v2ctrl$ci", .Fill, .Hug, 0.0)
+                panel_v2_control(s, mut v, si, ci, sec.controls[ci], width - 16.0)
+                v.end(move grp)
+            }
+        }
+        v.end(move box)
+    }
+    v.spacer("end", .Fill, .Fixed(8.0))
+    v.end(move scroll)
+}
+
+fn panel_v2_input(mut s: Studio, w: ui.Scene<Msg>, input: ui.Input) -> bool {
+    if s.vp.ext.v2_active_panel == "" || s.vp.read_only || s.desk.panel != 0 { return false }
+    match input {
+        .Down { x, y } => {
+            let bytes = w.a11y.curr.bytes.view_of()
+            for node in w.a11y.curr.nodes {
+                let info = std.text.from_utf8_slice(bytes[node.value_at.to_u64()..(node.value_at + node.value_len).to_u64()]) ?? ""
+                let is_v2 = info.starts_with("baku.panelv2.rail.") || info.starts_with("baku.panelv2.pad.") || info.starts_with("baku.panelv2.tri.")
+                if !is_v2 { continue }
+                let .Some(ix) = w.slab.v.decl.find(node.id) else { continue }
+                let r = w.slab.shown.presented[ix.to_u64()]
+                if x < r.x || x >= r.right() || y < r.y || y >= r.bottom() { continue }
+                let parts = info.split("\t")[0].split(".")
+                if parts.len() != 5 { continue }
+                s.vp.ext.v2_entity = active_v2_entity(s)
+                s.vp.ext.v2_drag_sec = std.num.parse_u64(parts[3]) ?? NONE
+                s.vp.ext.v2_drag_ctrl = std.num.parse_u64(parts[4]) ?? NONE
+                s.vp.ext.v2_drag_rect = r
+                panel_v2_drag(mut s.vp.ext, x, y, false)
+                return true
+            }
+        }
+        .Move { x, y } => {
+            if s.vp.ext.v2_drag_sec == NONE { return false }
+            panel_v2_drag(mut s.vp.ext, x, y, false)
+            return true
+        }
+        .Up { x, y } => {
+            if s.vp.ext.v2_drag_sec == NONE { return false }
+            panel_v2_drag(mut s.vp.ext, x, y, true)
+            s.vp.ext.v2_drag_sec = NONE
+            s.vp.ext.v2_drag_ctrl = NONE
+            return true
+        }
+        .Cancel => {
+            if s.vp.ext.v2_drag_sec == NONE { return false }
+            s.vp.ext.v2_drag_sec = NONE
+            s.vp.ext.v2_drag_ctrl = NONE
+            return true
+        }
         _ => ()
     }
     false

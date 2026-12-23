@@ -323,6 +323,7 @@ fn pick_handle(mut s: Studio, i: u64) {
 // camera: the selected handle's gizmo, then any joint dot.
 fn overlay_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h: f32, hud: bool) -> bool {
     if !studio_mode(s) { return false }
+    if bov1_overlay_input(mut s, input, left, top, w, h, hud) { return true }
     if s.vp.offline {
         if input is .Down { x, y } && !hud && x >= left && y >= top && x < left+w && y < top+h {
             if handle_at(s, w, h, x-left, y-top) != NONE {
@@ -671,5 +672,258 @@ fn overlay_layer(s: Studio, mut v: ui.View<Msg>, w: f32, h: f32) {
             v.decorative()
         }
     }
+    if s.vp.ext.v2_overlay.prims.len() > 0 {
+        put_canvas(mut v, "bov1", size, bov1_ink(s, w, h), paint_bov1)
+        v.decorative()
+    }
     v.end(move layer)
+}
+// ---- Generic BOV1 (baku.overlay/1) primitive renderer & BVE1 pointer handler ----
+// Renders Point (0), Segment (1), Ring (2), Spline (3), Handle (4) without any
+// domain-specific assumptions, and forwards drags via packed BVE1 events.
+
+struct Bov1Ink {
+    lines: u64 = 0
+    seg: [f32; 640] = [0.0f32; 640]
+    seg_rgba: [u32; 160] = [0u32; 160]
+    seg_w: [f32; 160] = [1.5f32; 160]
+    dots: u64 = 0
+    dx: [f32; 64] = [0.0f32; 64]
+    dy: [f32; 64] = [0.0f32; 64]
+    dr: [f32; 64] = [5.0f32; 64]
+    dot_rgba: [u32; 64] = [0u32; 64]
+    dot_flags: [u8; 64] = [0u8; 64] // 1=handle, 2=active/grabbed, 4=hovered
+}
+
+fn rgba_color(rgba: u32, fallback_alpha: f32) -> ui.Color {
+    let r = ((rgba >> 24) & 255u32).to_u8()
+    let g = ((rgba >> 16) & 255u32).to_u8()
+    let b = ((rgba >> 8) & 255u32).to_u8()
+    let a = (rgba & 255u32).to_f32() / 255.0f32
+    ui.Color.srgb(r, g, b, if a > 0.001 { a } else { fallback_alpha })
+}
+
+fn paint_bov1(k: Bov1Ink, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    for i in 0..k.lines {
+        c.line(
+            ui.canvas.Pt.new(k.seg[4*i], k.seg[4*i + 1]),
+            ui.canvas.Pt.new(k.seg[4*i + 2], k.seg[4*i + 3]),
+            ui.canvas.StrokeStyle { width: k.seg_w[i], ink: rgba_color(k.seg_rgba[i], 0.9), caps: ui.CAP_ROUND },
+        )
+    }
+    for i in 0..k.dots {
+        let pt = ui.canvas.Pt.new(k.dx[i], k.dy[i])
+        let r = k.dr[i]
+        let ink = rgba_color(k.dot_rgba[i], 1.0)
+        c.arc(pt, r * 0.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: r, ink })
+        if (k.dot_flags[i] & 1u8) != 0 {
+            c.arc(pt, r, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.2, ink: rgb(TEXT) })
+        }
+        if (k.dot_flags[i] & 2u8) != 0 {
+            c.arc(pt, r + 4.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(ACCENT) })
+        } else if (k.dot_flags[i] & 4u8) != 0 {
+            c.arc(pt, r + 3.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.5, ink: rgb(0xe8a849u32) })
+        }
+    }
+    c
+}
+
+fn bov1_push_seg(mut k: Bov1Ink, ax: f32, ay: f32, bx: f32, by: f32, rgba: u32, width: f32) {
+    if k.lines >= 160 { return }
+    k.seg[4*k.lines] = ax
+    k.seg[4*k.lines + 1] = ay
+    k.seg[4*k.lines + 2] = bx
+    k.seg[4*k.lines + 3] = by
+    k.seg_rgba[k.lines] = rgba
+    k.seg_w[k.lines] = std.num.clamp(width, 0.8f32, 8.0f32)
+    k.lines += 1
+}
+
+fn bov1_ink(s: Studio, w: f32, h: f32) -> Bov1Ink {
+    let k = Bov1Ink {}
+    let ov = s.vp.ext.v2_overlay
+    for prim in ov.prims {
+        let npts = prim.points.len() / 3
+        if npts == 0 { continue }
+        match prim.kind {
+            baku_client.PRIM_POINT | baku_client.PRIM_HANDLE => {
+                for pi in 0..npts {
+                    if k.dots >= 64 { break }
+                    let p = studio_project(s, w, h, [prim.points[3*pi], prim.points[3*pi + 1], prim.points[3*pi + 2]])
+                    if p.len() != 3 { continue }
+                    let is_h = prim.kind == baku_client.PRIM_HANDLE || prim.hit_id != 0
+                    let is_grab = prim.hit_id != 0 && prim.hit_id == s.vp.ext.v2_overlay_grab_hit
+                    let is_hov = prim.hit_id != 0 && prim.hit_id == s.vp.ext.v2_overlay_hover_hit
+                    k.dx[k.dots] = p[0]; k.dy[k.dots] = p[1]
+                    k.dr[k.dots] = std.num.clamp(if prim.size > 0.5 { prim.size } else { 5.0f32 }, 2.0f32, 24.0f32)
+                    k.dot_rgba[k.dots] = if prim.color_rgba != 0 { prim.color_rgba } else { 0xe5484dff }
+                    k.dot_flags[k.dots] = (if is_h { 1u8 } else { 0u8 }) | (if is_grab { 2u8 } else { 0u8 }) | (if is_hov { 4u8 } else { 0u8 })
+                    k.dots += 1
+                }
+            }
+            baku_client.PRIM_SEGMENT => {
+                let pi = 0u64
+                while pi + 1 < npts {
+                    let a = studio_project(s, w, h, [prim.points[3*pi], prim.points[3*pi + 1], prim.points[3*pi + 2]])
+                    let b = studio_project(s, w, h, [prim.points[3*(pi + 1)], prim.points[3*(pi + 1) + 1], prim.points[3*(pi + 1) + 2]])
+                    if a.len() == 3 && b.len() == 3 {
+                        bov1_push_seg(mut k, a[0], a[1], b[0], b[1], prim.color_rgba, if prim.size > 0.1 { prim.size } else { 1.8f32 })
+                    }
+                    pi += 2
+                }
+            }
+            baku_client.PRIM_SPLINE => {
+                for pi in 0..(npts - 1) {
+                    let a = studio_project(s, w, h, [prim.points[3*pi], prim.points[3*pi + 1], prim.points[3*pi + 2]])
+                    let b = studio_project(s, w, h, [prim.points[3*(pi + 1)], prim.points[3*(pi + 1) + 1], prim.points[3*(pi + 1) + 2]])
+                    if a.len() == 3 && b.len() == 3 {
+                        bov1_push_seg(mut k, a[0], a[1], b[0], b[1], prim.color_rgba, if prim.size > 0.1 { prim.size } else { 1.8f32 })
+                    }
+                }
+            }
+            baku_client.PRIM_RING => {
+                if npts >= 3 {
+                    for pi in 0..npts {
+                        let nxt = (pi + 1) % npts
+                        let a = studio_project(s, w, h, [prim.points[3*pi], prim.points[3*pi + 1], prim.points[3*pi + 2]])
+                        let b = studio_project(s, w, h, [prim.points[3*nxt], prim.points[3*nxt + 1], prim.points[3*nxt + 2]])
+                        if a.len() == 3 && b.len() == 3 {
+                            bov1_push_seg(mut k, a[0], a[1], b[0], b[1], prim.color_rgba, 1.6f32)
+                        }
+                    }
+                } else {
+                    let ctr = [prim.points[0], prim.points[1], prim.points[2]]
+                    let rad = if prim.size > 0.001 { prim.size } else { 0.15f32 }
+                    let steps = 16u64
+                    for si in 0..steps {
+                        let a0 = si.to_f32() * 6.2831853 / steps.to_f32()
+                        let a1 = ((si + 1) % steps).to_f32() * 6.2831853 / steps.to_f32()
+                        let pa = studio_project(s, w, h, [ctr[0] + rad * std.f32.cos(a0), ctr[1] + rad * std.f32.sin(a0), ctr[2]])
+                        let pb = studio_project(s, w, h, [ctr[0] + rad * std.f32.cos(a1), ctr[1] + rad * std.f32.sin(a1), ctr[2]])
+                        if pa.len() == 3 && pb.len() == 3 {
+                            bov1_push_seg(mut k, pa[0], pa[1], pb[0], pb[1], prim.color_rgba, 1.6f32)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    k
+}
+
+fn bov1_hit_at(s: Studio, w: f32, h: f32, x: f32, y: f32) -> (u32, [f32; 3]) {
+    let best_id = 0u32
+    let best_pos = [0.0f32; 3]
+    let best_depth = 2.0f32
+    for prim in s.vp.ext.v2_overlay.prims {
+        if prim.hit_id == 0 || prim.points.len() < 3 { continue }
+        let pos = [prim.points[0], prim.points[1], prim.points[2]]
+        let p = studio_project(s, w, h, pos)
+        if p.len() != 3 { continue }
+        let dx = p[0] - x
+        let dy = p[1] - y
+        let r = std.num.clamp(if prim.size > 0.5 { prim.size } else { 6.0f32 }, 4.0f32, 24.0f32) + 5.0
+        if dx*dx + dy*dy <= r*r && p[2] < best_depth {
+            best_depth = p[2]
+            best_id = prim.hit_id
+            best_pos = pos
+        }
+    }
+    (best_id, best_pos)
+}
+
+fn bov1_drag_world(s: Studio, w: f32, h: f32, origin: [f32; 3], x0: f32, y0: f32, x1: f32, y1: f32) -> ([f32; 3], [f32; 3]) {
+    let g = gizmo_at(s, w, h, origin, baku_client.GIZMO_TRANSLATE)
+    if !g.valid { return (origin, [0.0f32; 3]) }
+    let best = 0.0f32
+    let normal = 3u64
+    for k in 0..3u64 {
+        let u = (k + 1) % 3
+        let v = (k + 2) % 3
+        if !g.tip_ok[u] || !g.tip_ok[v] { continue }
+        let det = std.f32.abs((g.tips[3*u] - g.ox) * (g.tips[3*v + 1] - g.oy) - (g.tips[3*u + 1] - g.oy) * (g.tips[3*v] - g.ox))
+        if det > best { best = det; normal = k }
+    }
+    if normal > 2 { return (origin, [0.0f32; 3]) }
+    let u = (normal + 1) % 3
+    let v = (normal + 2) % 3
+    let ax = g.tips[3*u] - g.ox; let ay = g.tips[3*u + 1] - g.oy
+    let bx = g.tips[3*v] - g.ox; let by = g.tips[3*v + 1] - g.oy
+    let det = ax * by - ay * bx
+    if std.f32.abs(det) < 1.0 { return (origin, [0.0f32; 3]) }
+    let dx = x1 - x0; let dy = y1 - y0
+    let du = (dx * by - dy * bx) / det * g.length
+    let dv = (ax * dy - ay * dx) / det * g.length
+    let delta = [0.0f32; 3]
+    delta[u] = du; delta[v] = dv
+    let pos = [origin[0] + delta[0], origin[1] + delta[1], origin[2] + delta[2]]
+    (pos, delta)
+}
+
+fn bov1_overlay_input(mut s: Studio, input: ui.Input, left: f32, top: f32, w: f32, h: f32, hud: bool) -> bool {
+    if s.vp.ext.v2_overlay.prims.len() == 0 || s.vp.read_only { return false }
+    let ov_id = if s.vp.ext.v2_overlay.overlay_id != "" { s.vp.ext.v2_overlay.overlay_id.clone() } else { s.vp.ext.v2_overlay_id.clone() }
+    if ov_id == "" { return false }
+    let entity = active_v2_entity(s)
+    let frame = s.vp.time.shown.to_f32()
+    match input {
+        .Down { x, y } => {
+            if hud || x < left || y < top || x >= left + w || y >= top + h { return false }
+            let px = x - left; let py = y - top
+            let (hit_id, pos) = bov1_hit_at(s, w, h, px, py)
+            if hit_id == 0 { return false }
+            s.vp.ext.v2_overlay_grab_hit = hit_id
+            s.vp.ext.v2_overlay_grab_x = px
+            s.vp.ext.v2_overlay_grab_y = py
+            s.vp.ext.v2_overlay_grab_pos = pos
+            s.vp.ext.v2_overlay_hover_hit = hit_id
+            s.vp.held = false
+            s.vp.ext.v2_pending_overlay_evts.push(ExtV2OverlayEvtReq {
+                overlay_id: ov_id, entity,
+                event: baku_client.Bve1Event { phase: baku_client.BVE1_PHASE_START, hit_id, pos, delta: [0.0f32; 3], frame },
+            })
+            return true
+        }
+        .Move { x, y } => {
+            let px = x - left; let py = y - top
+            if s.vp.ext.v2_overlay_grab_hit == 0 {
+                if hud || s.vp.held { return false }
+                let (hid, _) = bov1_hit_at(s, w, h, px, py)
+                if hid == s.vp.ext.v2_overlay_hover_hit { return false }
+                s.vp.ext.v2_overlay_hover_hit = hid
+                return true
+            }
+            let (pos, delta) = bov1_drag_world(s, w, h, s.vp.ext.v2_overlay_grab_pos, s.vp.ext.v2_overlay_grab_x, s.vp.ext.v2_overlay_grab_y, px, py)
+            s.vp.ext.v2_pending_overlay_evts.push(ExtV2OverlayEvtReq {
+                overlay_id: ov_id, entity,
+                event: baku_client.Bve1Event { phase: baku_client.BVE1_PHASE_MOVE, hit_id: s.vp.ext.v2_overlay_grab_hit, pos, delta, frame },
+            })
+            return true
+        }
+        .Up { x, y } => {
+            if s.vp.ext.v2_overlay_grab_hit == 0 { return false }
+            let px = x - left; let py = y - top
+            let (pos, delta) = bov1_drag_world(s, w, h, s.vp.ext.v2_overlay_grab_pos, s.vp.ext.v2_overlay_grab_x, s.vp.ext.v2_overlay_grab_y, px, py)
+            let hit_id = s.vp.ext.v2_overlay_grab_hit
+            s.vp.ext.v2_overlay_grab_hit = 0
+            s.vp.ext.v2_pending_overlay_evts.push(ExtV2OverlayEvtReq {
+                overlay_id: ov_id, entity,
+                event: baku_client.Bve1Event { phase: baku_client.BVE1_PHASE_END, hit_id, pos, delta, frame },
+            })
+            return true
+        }
+        .Cancel => {
+            if s.vp.ext.v2_overlay_grab_hit == 0 { return false }
+            let hit_id = s.vp.ext.v2_overlay_grab_hit
+            s.vp.ext.v2_overlay_grab_hit = 0
+            s.vp.ext.v2_pending_overlay_evts.push(ExtV2OverlayEvtReq {
+                overlay_id: ov_id, entity,
+                event: baku_client.Bve1Event { phase: baku_client.BVE1_PHASE_CANCEL, hit_id, pos: s.vp.ext.v2_overlay_grab_pos, delta: [0.0f32; 3], frame },
+            })
+            return true
+        }
+        _ => ()
+    }
+    false
 }

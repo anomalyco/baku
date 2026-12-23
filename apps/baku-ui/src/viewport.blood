@@ -611,7 +611,7 @@ fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
 // pack, then for the extension pages the frame shows, before binding a
 // single completed surface. The link stays open for --press round trips.
 fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, frame: i64) -> bool
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
     connect(mut s,mut link)
     if !live_view(s) { return false }
     let deadline = std.sys.Clock.now()+120000000000
@@ -704,7 +704,7 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
 }
 
 fn settle_studio_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, deadline: u64) -> bool
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, engine.gpu.Dawn, ui.WindowHost } {
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, engine.gpu.Dawn, ui.WindowHost } {
     let quiet = 0u64
     while std.sys.Clock.now() < deadline {
         let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
@@ -772,7 +772,7 @@ fn capture_present(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.Window) ->
     true
 }
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
-    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
+    needs { baku_client.SceneSocket, NativeExtV2, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }
     let changed = false
     if !link.disabled && link.bku2.enabled && !link.bku2.fallback_bku1 {

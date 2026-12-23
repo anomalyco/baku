@@ -24,8 +24,15 @@ const ANIMATOR_TEXT: u32 = 0xf48b8f
 const AGENT_INK: u32 = 0xe8a849
 const AGENT_TEXT: u32 = 0xf5c678
 
+fn studio_v2_active(s: Studio) -> bool {
+    s.vp.ext.v2_active_panel != "" && s.vp.ext.v2_panels.contains(s.vp.ext.v2_active_panel)
+}
+
 fn studio_mode(s: Studio) -> bool {
-    live_view(s) && s.desk.panel == 0 && s.vp.ext.id != "" && s.vp.ext.id == extension_target(s) && s.vp.ext.page.is_studio()
+    live_view(s) && s.desk.panel == 0 && (
+        (s.vp.ext.id != "" && s.vp.ext.id == extension_target(s) && s.vp.ext.page.is_studio()) ||
+        studio_v2_active(s)
+    )
 }
 
 fn studio_timeline(s: Studio) -> bool {
@@ -100,7 +107,9 @@ fn toolbar_width(page: baku_client.PanelPage, count: u64, notes: bool) -> f32 {
 
 fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let page = s.vp.ext.page
-    let room = width-24.0
+    let v2_panels = v2_available_panels(s.vp.ext)
+    let v2_reserve = if v2_panels.len() > 0 { 86.0f32 + v2_panels.len().to_f32() * 92.0 } else { 0.0f32 }
+    let room = std.f32.max(120.0f32, width - 24.0 - v2_reserve)
     let count = std.num.min(page.toolbar.len(),MAX_STUDIO_TOOLS)
     let notes = toolbar_width(page,count,true) <= room
     while count > 0 && toolbar_width(page,count,notes) > room { count -= 1 }
@@ -108,6 +117,20 @@ fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
     v.spacer("left", .Fill, .Fill)
     let pill = open_aligned(mut v, "studio-toolbar", .Hug, .Fixed(TOOLBAR_H), 2.0, .Center)
     studio_card(mut v,s.kit,4.0)
+    if v2_panels.len() > 0 {
+        let in_pose = s.vp.ext.v2_active_panel == ""
+        studio_pill(mut v,s.kit,"studio.v2mode.pose","Pose mode","active=$in_pose","Pose","",in_pose,0.0,28.0,.PanelV2Mode { panel_id:"" })
+        for pi in 0..std.num.min(v2_panels.len(), 4u64) {
+            let (pid, ptitle) = v2_panels[pi]
+            let is_cur = s.vp.ext.v2_active_panel == pid
+            studio_pill(mut v,s.kit,"studio.v2mode.$pid",ptitle.clone(),"active=$is_cur",short(ptitle,12),"",is_cur,0.0,28.0,.PanelV2Mode { panel_id:pid.clone() })
+        }
+        if count > 0 {
+            v.spacer("v2-gap", .Fixed(4.0), .Fill)
+            block(mut v, "v2-divider", .Fixed(1.0), .Fixed(18.0), BORDER_INK, 0.0)
+            v.spacer("v2-after", .Fixed(4.0), .Fill)
+        }
+    }
     for i in 0..count {
         let item = page.toolbar[i]
         if i > 0 && item.group != page.toolbar[i-1].group {
@@ -307,10 +330,42 @@ fn inspector_height(s: Studio) -> f32 {
     h
 }
 
+fn panel_v2_inspector_height(e: Extensions, panel: baku_client.PanelV2) -> f32 {
+    let h = 2.0 * CARD_PAD + 34.0 + (if panel.tabs.len() > 1 { 32.0f32 } else { 0.0f32 })
+    for si in 0..panel.sections.len() {
+        let sec = panel.sections[si]
+        if panel.tabs.len() > 1 && sec.tab_index != e.v2_active_tab { continue }
+        h += 42.0
+        let open = sec.collapsible == 0 || !e.v2_folded.contains(sec.id)
+        if open {
+            for ci in 0..sec.controls.len() {
+                let menu = e.v2_menu_sec == si && e.v2_menu_ctrl == ci
+                h += panel_v2_control_height(sec.controls[ci], menu) + 4.0
+            }
+        }
+    }
+    h
+}
+
 fn studio_inspector(s: Studio, mut v: ui.View<Msg>, room: f32) {
     let k = s.kit
-    let ins = s.vp.ext.page.inspector
     let inner = INSPECTOR_W-2.0*CARD_PAD
+    if studio_v2_active(s) {
+        if (try s.vp.ext.v2_panels.get(s.vp.ext.v2_active_panel)) is .Ok(vp2) {
+            let h = std.num.min(room, panel_v2_inspector_height(s.vp.ext, vp2))
+            let card = open_col(mut v, "studio-inspector", .Fixed(INSPECTOR_W), .Fixed(h), 4.0)
+            studio_card(mut v, k, CARD_PAD)
+            let head = open_aligned(mut v, "head", .Fill, .Fixed(28.0), 6.0, .Center)
+            word(mut v, "title", header_name(vp2.title, 22), 14.0, BOLD, TEXT)
+            v.spacer("push", .Fill, .Fill)
+            if vp2.slot_id != "" { chip(mut v, k, "slot", short(vp2.slot_id, 10), Role.Muted, GLASS) }
+            v.end(move head)
+            panel_v2_body(s, mut v, vp2, inner)
+            v.end(move card)
+            return
+        }
+    }
+    let ins = s.vp.ext.page.inspector
     let card = open_col(mut v, "studio-inspector", .Fixed(INSPECTOR_W), .Fixed(std.num.min(room,inspector_height(s))), 2.0)
     studio_card(mut v,k,CARD_PAD)
     let head = open_aligned(mut v, "head", .Fill, .Fixed(28.0), 6.0, .Center)
@@ -414,7 +469,7 @@ fn studio_hud(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     let room = std.f32.max(60.0,height-CARD_Y-12.0)
     let top = open_col(mut v, "toolbar-layer", .Fill, .Fill, 0.0)
     apply_pad(mut v, ui.Insets { left:12.0,top:TOOLBAR_Y,right:12.0,bottom:0.0 })
-    if page.toolbar.len() > 0 { studio_toolbar(s,mut v,width) }
+    if page.toolbar.len() > 0 || v2_available_panels(s.vp.ext).len() > 0 { studio_toolbar(s,mut v,width) }
     v.spacer("clear", .Fill, .Fill)
     if s.status != "" || s.vp.ext.error != "" {
         let row = open_row(mut v, "notice-row", .Fill, .Fixed(26.0), 0.0)
@@ -434,7 +489,7 @@ fn studio_hud(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
         studio_drawer(s,mut v,room)
         v.end(move layer)
     }
-    if page.has_inspector {
+    if page.has_inspector || studio_v2_active(s) {
         let layer = open_col(mut v, "inspector-layer", .Fill, .Fill, 0.0)
         apply_pad(mut v, ui.Insets { left:std.f32.max(0.0,width-INSPECTOR_W-12.0),top:CARD_Y,right:0.0,bottom:0.0 })
         studio_inspector(s,mut v,room)

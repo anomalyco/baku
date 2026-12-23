@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { EditThreads, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
+    provide { EditThreads, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, NativeExtV2, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
         let args = std.os.args()
         // Keep the pthread callback reachable on the native linker.
         if false { let _ = edit_entry(0) }
@@ -61,7 +61,7 @@ fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
     false
 }
 
-fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
+fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, NativeExtV2, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")

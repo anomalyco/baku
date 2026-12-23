@@ -159,8 +159,19 @@ pub fn studio_budget(e: Extensions) -> u64 {
     let page = e.page
     let options = 0u64
     for c in page.controls { options += c.options.len() }
+    let v2_nodes = 0u64
+    if e.v2_active_panel != "" {
+        if (try e.v2_panels.get(e.v2_active_panel)) is .Ok(vp2) {
+            v2_nodes += 256 + vp2.tabs.len() * 12 + vp2.sections.len() * 16
+            for sec in vp2.sections {
+                for c in sec.controls {
+                    v2_nodes += 28 + c.options.len() * 10 + c.bits.len() * 10 + c.tri_regions.len() * 10
+                }
+            }
+        }
+    }
     1024 + page.sections.len()*8 + page.controls.len()*24 + options*9 + page.toolbar.len()*12 +
-        page.drawer.groups.len()*12 + page.drawer.tabs.len()*9 + e.tabs.len()*9
+        page.drawer.groups.len()*12 + page.drawer.tabs.len()*9 + e.tabs.len()*9 + v2_nodes
 }
 
 pub fn workspace(s: Studio, mut v: ui.View<Msg>) {

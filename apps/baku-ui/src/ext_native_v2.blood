@@ -1,0 +1,248 @@
+namespace baku
+
+// In-process generic ba-ext v2 native extension host + blake3/frame eval cache.
+// Zero domain-specific hardcoding. Zero JSON.
+
+pub extern service NativeExtV2 {
+    fn load(path: [u8]) -> i64 = "baku_ui_ext_load"
+    fn unload(handle: i64) -> i32 = "baku_ui_ext_unload"
+    fn pending_len(handle: i64) -> u64 = "baku_ui_ext_pending_len"
+    fn take_pending(handle: i64, mut out: [u8]) -> i64 = "baku_ui_ext_take_pending"
+    fn describe_blv2(handle: i64, mut out: [u8]) -> i64 = "baku_ui_ext_describe_blv2"
+    fn eval(handle: i64, eval_idx: u32, slot_bytes: [u8], frame: f32, inputs: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_eval"
+    fn build_panel(handle: i64, panel_idx: u32, slot_bytes: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_build_panel"
+    fn build_overlay(handle: i64, overlay_idx: u32, slot_bytes: [u8], frame: f32, mut out: [u8]) -> i64 = "baku_ui_ext_build_overlay"
+    fn overlay_event(handle: i64, overlay_idx: u32, slot_bytes: [u8], evt_bytes: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_overlay_event"
+    fn default_state(handle: i64, slot_idx: u32, mut out: [u8]) -> i64 = "baku_ui_ext_default_state"
+    fn validate_state(handle: i64, slot_idx: u32, slot_bytes: [u8]) -> i32 = "baku_ui_ext_validate_state"
+    fn call_op(handle: i64, op_idx: u32, req: [u8], mut out: [u8]) -> i64 = "baku_ui_ext_call_op"
+}
+
+fn finish_native_buf(handle: i64, rc: i64, move initial: Vec<u8>) -> Option<Vec<u8>> needs { NativeExtV2 } {
+    if rc >= 0 {
+        let n = rc.to_u64()
+        let out = Vec.with_capacity<u8>(n)
+        if n > 0 { out.push_bytes(initial.view_of()[0 .. n]) }
+        return .Some(move out)
+    }
+    if rc == -2 {
+        let need = NativeExtV2.pending_len(handle)
+        if need == 0 || need > baku_client.SNAPSHOT_LIMIT { return .None }
+        let big = Vec.filled(need, 0u8)
+        let got = NativeExtV2.take_pending(handle, mut big)
+        if got != need.to_i64() { return .None }
+        return .Some(move big)
+    }
+    .None
+}
+
+@derive(std.Eq)
+struct EvalCacheKey {
+    eval_id: str = ""
+    state_hash: baku_client.MeshKey = baku_client.MeshKey {}
+    frame_q: i64 = 0
+}
+
+impl std.Hash for EvalCacheKey {
+    fn hash(k: Self) -> u64 {
+        let h = k.state_hash.a ^ k.state_hash.b ^ k.state_hash.c ^ k.state_hash.d ^ k.frame_q.to_u64()
+        for i in 0..k.eval_id.len { h = std.u64.wrapping_mul(h ^ k.eval_id.byte(i).to_u64(), 1099511628211) }
+        h
+    }
+}
+
+pub struct LoadedExtV2 {
+    pub handle: i64 = 0
+    pub path: str = ""
+    pub meta: baku_client.ExtV2Meta = baku_client.ExtV2Meta {}
+}
+
+pub struct ExtNativeV2Host {
+    pub loaded: Vec<LoadedExtV2> = []
+    eval_cache: std.Map<EvalCacheKey, baku_client.EvalOutputV2> = std.Map.new<EvalCacheKey, baku_client.EvalOutputV2>()
+    eval_order: Vec<EvalCacheKey> = []
+    pub eval_cache_limit: u64 = 64
+    pub eval_cache_hits: u64 = 0
+    pub eval_cache_misses: u64 = 0
+}
+
+pub fn ExtNativeV2Host.load(mut host: ExtNativeV2Host, path: str) -> Option<u64> needs { NativeExtV2 } {
+    if path == "" { return .None }
+    for i in 0..host.loaded.len() {
+        if host.loaded[i].path == path && host.loaded[i].handle > 0 { return .Some(i) }
+    }
+    let path_b = std.bytes.of_str(path)
+    let handle = NativeExtV2.load(path_b.view_of())
+    if handle <= 0 { return .None }
+    let buf = Vec.filled(16384, 0u8)
+    let rc = NativeExtV2.describe_blv2(handle, mut buf)
+    let .Some(blv2) = finish_native_buf(handle, rc, move buf) else {
+        let _ = NativeExtV2.unload(handle)
+        return .None
+    }
+    let .Some(exts) = baku_client.decode_blv2(blv2.view_of()) else {
+        let _ = NativeExtV2.unload(handle)
+        return .None
+    }
+    if exts.len() == 0 {
+        let _ = NativeExtV2.unload(handle)
+        return .None
+    }
+    let idx = host.loaded.len()
+    host.loaded.push(LoadedExtV2 { handle, path: path.clone(), meta: exts[0].clone() })
+    .Some(idx)
+}
+
+pub fn ExtNativeV2Host.unload_all(mut host: ExtNativeV2Host) needs { NativeExtV2 } {
+    for item in host.loaded {
+        if item.handle > 0 { let _ = NativeExtV2.unload(item.handle) }
+    }
+    host.loaded.clear()
+    host.eval_cache.clear()
+    host.eval_order.clear()
+}
+
+pub fn ExtNativeV2Host.find_eval(host: ExtNativeV2Host, eval_id: str) -> Option<(i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.evaluators.len() {
+            if item.meta.evaluators[i].eval_id == eval_id {
+                return .Some((item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.find_eval_for_slot(host: ExtNativeV2Host, slot_id: str) -> Option<(str, i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.evaluators.len() {
+            if item.meta.evaluators[i].slot_id == slot_id {
+                return .Some((item.meta.evaluators[i].eval_id.clone(), item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.find_panel(host: ExtNativeV2Host, panel_id: str) -> Option<(i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.panels.len() {
+            if item.meta.panels[i].panel_id == panel_id {
+                return .Some((item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.find_overlay(host: ExtNativeV2Host, overlay_id: str) -> Option<(i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.overlays.len() {
+            if item.meta.overlays[i].overlay_id == overlay_id {
+                return .Some((item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.find_slot(host: ExtNativeV2Host, slot_id: str) -> Option<(i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.slots.len() {
+            if item.meta.slots[i].slot_id == slot_id {
+                return .Some((item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.find_op(host: ExtNativeV2Host, op_name: str) -> Option<(i64, u32)> {
+    for item in host.loaded {
+        for i in 0..item.meta.ops.len() {
+            if item.meta.ops[i].name == op_name {
+                return .Some((item.handle, i.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExtNativeV2Host.eval(mut host: ExtNativeV2Host, eval_id: str, slot_bytes: [u8], frame: f32, inputs: [u8]) -> Option<baku_client.EvalOutputV2>
+    needs { NativeExtV2 } {
+    let .Some((handle, eval_idx)) = host.find_eval(eval_id) else { return .None }
+    let key = EvalCacheKey {
+        eval_id: eval_id.clone(),
+        state_hash: baku_client.mesh_key(std.hash.blake3(slot_bytes)),
+        frame_q: std.f32.round(frame * 100.0).to_i64(),
+    }
+    if inputs.len == 0 {
+        if (try host.eval_cache.get(key.clone())) is .Ok(cached) {
+            host.eval_cache_hits += 1
+            return .Some(cached.clone())
+        }
+    }
+    host.eval_cache_misses += 1
+    let buf = Vec.filled(262144, 0u8)
+    let rc = NativeExtV2.eval(handle, eval_idx, slot_bytes, frame, inputs, mut buf)
+    let .Some(bev2_bytes) = finish_native_buf(handle, rc, move buf) else { return .None }
+    let .Some(decoded) = baku_client.decode_bev2(bev2_bytes.view_of()) else { return .None }
+    if inputs.len == 0 && host.eval_cache_limit > 0 {
+        while host.eval_order.len() >= host.eval_cache_limit {
+            if (try host.eval_order.remove(0)) is .Ok(old_k) {
+                let _ = host.eval_cache.remove(old_k)
+            } else { break }
+        }
+        host.eval_cache.insert(key.clone(), decoded.clone())
+        host.eval_order.push(key)
+    }
+    .Some(move decoded)
+}
+
+pub fn ExtNativeV2Host.build_panel(host: ExtNativeV2Host, panel_id: str, slot_bytes: [u8]) -> Option<baku_client.PanelV2>
+    needs { NativeExtV2 } {
+    let .Some((handle, panel_idx)) = host.find_panel(panel_id) else { return .None }
+    let buf = Vec.filled(65536, 0u8)
+    let rc = NativeExtV2.build_panel(handle, panel_idx, slot_bytes, mut buf)
+    let .Some(bpn2_bytes) = finish_native_buf(handle, rc, move buf) else { return .None }
+    baku_client.decode_bpn2(bpn2_bytes.view_of())
+}
+
+pub fn ExtNativeV2Host.build_overlay(host: ExtNativeV2Host, overlay_id: str, slot_bytes: [u8], frame: f32) -> Option<baku_client.OverlayV1>
+    needs { NativeExtV2 } {
+    let .Some((handle, ov_idx)) = host.find_overlay(overlay_id) else { return .None }
+    let buf = Vec.filled(65536, 0u8)
+    let rc = NativeExtV2.build_overlay(handle, ov_idx, slot_bytes, frame, mut buf)
+    let .Some(bov1_bytes) = finish_native_buf(handle, rc, move buf) else { return .None }
+    baku_client.decode_bov1(bov1_bytes.view_of())
+}
+
+pub fn ExtNativeV2Host.overlay_event(host: ExtNativeV2Host, overlay_id: str, slot_bytes: [u8], evt_bytes: [u8]) -> Option<Vec<u8>>
+    needs { NativeExtV2 } {
+    let .Some((handle, ov_idx)) = host.find_overlay(overlay_id) else { return .None }
+    let buf = Vec.filled(65536, 0u8)
+    let rc = NativeExtV2.overlay_event(handle, ov_idx, slot_bytes, evt_bytes, mut buf)
+    finish_native_buf(handle, rc, move buf)
+}
+
+pub fn ExtNativeV2Host.default_state(host: ExtNativeV2Host, slot_id: str) -> Option<Vec<u8>>
+    needs { NativeExtV2 } {
+    let .Some((handle, slot_idx)) = host.find_slot(slot_id) else { return .None }
+    let buf = Vec.filled(16384, 0u8)
+    let rc = NativeExtV2.default_state(handle, slot_idx, mut buf)
+    finish_native_buf(handle, rc, move buf)
+}
+
+pub fn ExtNativeV2Host.validate_state(host: ExtNativeV2Host, slot_id: str, slot_bytes: [u8]) -> bool
+    needs { NativeExtV2 } {
+    let .Some((handle, slot_idx)) = host.find_slot(slot_id) else { return false }
+    NativeExtV2.validate_state(handle, slot_idx, slot_bytes) != 0
+}
+
+pub fn ExtNativeV2Host.call_op(host: ExtNativeV2Host, op_name: str, req_bytes: [u8]) -> Option<Vec<u8>>
+    needs { NativeExtV2 } {
+    let .Some((handle, op_idx)) = host.find_op(op_name) else { return .None }
+    let buf = Vec.filled(65536, 0u8)
+    let rc = NativeExtV2.call_op(handle, op_idx, req_bytes, mut buf)
+    finish_native_buf(handle, rc, move buf)
+}
