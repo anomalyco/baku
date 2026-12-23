@@ -9,6 +9,7 @@
 
 pub mod cache;
 mod split;
+pub mod usd;
 
 use crate::{Blend, Dna, Error, Result, Value};
 

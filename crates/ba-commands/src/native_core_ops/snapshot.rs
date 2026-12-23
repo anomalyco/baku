@@ -388,6 +388,8 @@ fn restore_to(
     let objects = engine.file_open_copy(&path).map_err(|e| {
         shim(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
     })?;
+    engine.stop_renderer();
+    crate::render_executor::reset();
     // A copy of a scene without a file reports the path it recorded; the session keeps its own
     // (empty when it has none).
     engine

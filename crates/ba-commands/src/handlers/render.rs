@@ -105,11 +105,17 @@ fn cancelled_render() -> CommandError {
     CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
 }
 
-/// Append the engine's current lowering warnings, keeping each distinct message once.
+/// Append the engine's current lowering warnings (including cache and Python script
+/// warnings), keeping each distinct message once.
 fn extend_engine_warnings(engine: &NativeEngine, warnings: &mut Vec<String>) {
     for warning in engine.warnings() {
         if !warnings.iter().any(|seen| seen == warning) {
             warnings.push(warning.clone());
+        }
+    }
+    for warning in crate::native_core_ops::session::open::scene_python_script_warnings(engine) {
+        if !warnings.iter().any(|seen| seen == &warning) {
+            warnings.push(warning);
         }
     }
 }

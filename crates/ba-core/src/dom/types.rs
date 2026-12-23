@@ -58,6 +58,7 @@ kinds! {
     Text=>("TX","Text"),
     Font=>("VF","VFont"),
     Volume=>("VO","Volume"),
+    CacheFile=>("CF","CacheFile"),
     Curves=>("CV","Curves"),
     ShapeKey=>("KE","Key"),
     KeyBlock=>("","KeyBlock"),

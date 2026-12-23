@@ -135,7 +135,6 @@ pub fn tick() {
     });
 }
 
-#[allow(dead_code)]
 pub(crate) fn reset() {
     EXECUTOR.with_borrow_mut(|executor| {
         if let Some(executor) = executor {

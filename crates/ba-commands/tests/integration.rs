@@ -330,6 +330,9 @@ mod save_leaves_depsgraph_evaluated;
 #[path = "save_matches_stock.rs"]
 mod save_matches_stock;
 #[cfg(feature = "script")]
+#[path = "session_open_id_us_mesh_seq_cache.rs"]
+mod session_open_id_us_mesh_seq_cache;
+#[cfg(feature = "script")]
 #[path = "scene_overview.rs"]
 mod scene_overview;
 #[cfg(feature = "script")]

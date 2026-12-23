@@ -68,6 +68,67 @@ fn object_count(engine: &NativeEngine) -> usize {
     engine.document().ids("OB").count()
 }
 
+fn looks_like_python_text(name: &str, body: &str) -> bool {
+    if name.ends_with(".py") {
+        return true;
+    }
+    body.contains("bpy.app.handlers")
+        || body.contains("import bpy")
+        || body.contains("from bpy ")
+        || body.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("def ")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("from ")
+        })
+}
+
+/// Warnings for Python auto-execute scripts (`use_module`) or `bpy.app.handlers`
+/// text datablocks that Baku cannot execute (no CPython interpreter).
+pub(crate) fn scene_python_script_warnings(engine: &NativeEngine) -> Vec<String> {
+    let mut out = Vec::new();
+    for handle in engine.items(ba_core::dom::Kind::Text) {
+        let Ok(value) = engine.value(handle) else {
+            continue;
+        };
+        let name = value.id_name().to_owned();
+        let use_module = value.int("flags") & TXT_ISSCRIPT != 0;
+        let body = engine.text_string(handle).unwrap_or_default();
+        let has_handlers = body.contains("bpy.app.handlers");
+        if has_handlers {
+            out.push(format!(
+                "Text datablock '{name}' references bpy.app.handlers: Baku has no CPython interpreter and does not execute Python frame/render handlers; scripted animation will not update across frames."
+            ));
+        } else if use_module && looks_like_python_text(&name, &body) {
+            out.push(format!(
+                "Text datablock '{name}' is marked Register (use_module) with Python source: Baku has no CPython interpreter and will not auto-execute Python scripts."
+            ));
+        }
+    }
+    out
+}
+
+/// Warnings surfaced on `session.open` for unsupported/missing mesh caches and
+/// Python auto-execute / `bpy.app.handlers` text blocks.
+fn scene_open_warnings(engine: &NativeEngine) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for warning in engine.warnings() {
+        if (warning.contains("MESH_SEQUENCE_CACHE")
+            || warning.contains("MESH_CACHE")
+            || warning.contains("unresolved saved cache"))
+            && !warnings.iter().any(|seen| seen == warning)
+        {
+            warnings.push(warning.clone());
+        }
+    }
+    for warning in scene_python_script_warnings(engine) {
+        if !warnings.iter().any(|seen| seen == &warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
 /// The names of the Text blocks the file registers (use_module), in datablock order. Two blocks
 /// with one name cannot be told apart, so none is run.
 fn registered_blocks(engine: &NativeEngine) -> Result<Vec<String>, String> {
@@ -162,6 +223,10 @@ fn open_with(
     let objects = ctx.engine.file_open(&file).map_err(shim)?;
     ctx.state.dirty = false;
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
+    let open_warnings = scene_open_warnings(ctx.engine);
+    if !open_warnings.is_empty() {
+        result["warnings"] = json!(open_warnings);
+    }
     source::attach(&mut result, report);
     let old_access = std::mem::replace(&mut ctx.state.access, access);
     let old_source = ctx.state.loaded_source.take();
@@ -171,7 +236,9 @@ fn open_with(
     source::loaded(ctx, &result);
     let Some(prior) = prior else {
         // A plain open: the file is loaded, nothing ran, and the session is clean whatever the
-        // one it replaced was.
+        // one it replaced was. Retire any warm out-of-process renderer so stale Cycles scene,
+        // shader, mesh, and attribute state cannot survive across documents.
+        crate::render_executor::reset();
         crate::set_dirty_override(Some(false));
         return Ok(result);
     };
@@ -179,6 +246,7 @@ fn open_with(
         Ok(ran) => {
             // From the live scene after the blocks, not from what the open returned: a block may
             // have added objects, or saved the file under another path.
+            crate::render_executor::reset();
             let filepath = ctx.engine.file_path();
             let dirty = ctx.state.dirty;
             result["scripts_ran"] = json!(ran);
@@ -199,6 +267,8 @@ fn open_with(
                 ctx.state.loaded_source = old_source;
                 ctx.state.metal_tile_cap = old_metal_tile_cap;
                 ctx.state.inputs = old_inputs;
+            } else {
+                crate::render_executor::reset();
             }
             Err(error)
         }

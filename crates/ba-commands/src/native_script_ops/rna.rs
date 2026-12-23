@@ -1854,6 +1854,18 @@ fn mesh_attribute_new(args: Vec<HostValue>) -> Host {
         Ok(HostValue::from(name))
     })
 }
+
+/// `Mesh.attributes.remove(attribute)` (and `color_attributes` / `vertex_colors` / `uv_layers`):
+/// removes a custom attribute from the mesh by name.
+fn mesh_attribute_remove(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let name = text(&args, 1)?;
+        run.touched = true;
+        run.engine.mesh_attribute_remove(handle, &name)?;
+        Ok(HostValue::Undefined)
+    })
+}
 /// A driver's expression by its F-curve: read, or written when a second argument is given.
 /// Null for a curve that is not a driver's.
 fn driver_expression(args: Vec<HostValue>) -> Host {
@@ -5954,6 +5966,7 @@ pub(super) fn functions() -> HostValue {
         ("uid", session_uid),
         ("attrs", mesh_attributes),
         ("attrnew", mesh_attribute_new),
+        ("attrrem", mesh_attribute_remove),
         ("pydata", mesh_from_pydata),
         ("meshnewfromobject", mesh_new_from_object),
         ("warn", warn),

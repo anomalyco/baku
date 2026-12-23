@@ -318,7 +318,17 @@ function __attribute_list(mesh, what, pick, make) {
   __method(list, "get", function (k, d) { const found = typeof k === "number" ? list[k < 0 ? names.length + k : k] : list[names.indexOf(String(k))]; return found === undefined ? (d === undefined ? null : d) : found; });
   for (const a of list) { if (!(a.name in list)) { __hidden(list, a.name, a); } }
   __method(list, "new", function (...args) { const made = make(...args); return __attribute(mesh, __host.attrs(mesh.__h).find((row) => row[0] === made)); });
-  __method(list, "remove", function () { throw __err(Error, "Mesh." + what + ".remove: this engine removes no attribute yet", "RNA_ERROR"); });
+  __method(list, "remove", function (attribute) {
+    let name;
+    if (typeof attribute === "string") {
+      name = attribute;
+    } else if (attribute !== null && typeof attribute === "object" && typeof attribute.name === "string") {
+      name = attribute.name;
+    } else {
+      throw __err(TypeError, "Mesh." + what + ".remove(attribute): expected an Attribute or attribute name", "RNA_TYPE");
+    }
+    __host.attrrem(mesh.__h, name);
+  });
   return list;
 }
 const __COLOR_TYPES = ["FLOAT_COLOR", "BYTE_COLOR"];
@@ -372,6 +382,17 @@ function __mesh_members(p) {
       const [name, do_init] = __attr_args("uv_layers", args, ["name", "do_init"]);
       const made = __host.attrnew(mesh.__h, __attr_name("uv_layers", name, "UVMap"), "FLOAT2", "CORNER", do_init === undefined || do_init === null ? true : !!do_init);
       return mesh.uv_layers.get(made);
+    });
+    __method(layers, "remove", function (layer) {
+      let name;
+      if (typeof layer === "string") {
+        name = layer;
+      } else if (layer !== null && typeof layer === "object" && typeof layer.name === "string") {
+        name = layer.name;
+      } else {
+        throw __err(TypeError, "Mesh.uv_layers.remove(layer): expected a MeshUVLoopLayer or layer name", "RNA_TYPE");
+      }
+      __host.attrrem(mesh.__h, name);
     });
     return layers;
   });

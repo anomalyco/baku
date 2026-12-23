@@ -999,6 +999,9 @@ fn init_modifier_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<()
         .find(|spec| spec.id == kind_id)
         .map_or("", |spec| spec.ty);
     match kind_id {
+        52 => {
+            int_if(e, key, ty, "read_flag", 1 | 2 | 4 | 8 | 16)?;
+        }
         1 => {
             e.int(key, "subdivType", 0)?;
             e.int(key, "levels", 1)?;

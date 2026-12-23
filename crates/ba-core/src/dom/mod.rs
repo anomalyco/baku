@@ -44,6 +44,7 @@ mod reset;
 mod rna;
 pub use rna::{RnaRef, RnaValue};
 mod types;
+mod users;
 
 use crate::{SceneStore, cycles_live::LiveRenderer};
 use ba_blend::{Blend, Compression, Value};
@@ -416,6 +417,7 @@ struct Document {
     doc_generation: u64,
     lifetimes: Arc<HashMap<Key, u64>>,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
+    users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     dirty_images: Arc<HashSet<u64>>,
     ephemeral_packed: Arc<HashSet<u64>>,
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
@@ -482,12 +484,15 @@ impl Document {
     ) -> Result<Arc<crate::blend_bridge::BlendSidecar>> {
         let source = cached.blend();
         let blend = Blend::from_bytes_with_dna(source.as_bytes().to_vec(), source.dna_arc())?;
-        Ok(Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
-            blend,
-            cached.namespace(),
-            cached.document_id(),
-            Arc::clone(cached.original()),
-        )))
+        Ok(Arc::new(
+            crate::blend_bridge::BlendSidecar::from_parts(
+                blend,
+                cached.namespace(),
+                cached.document_id(),
+                Arc::clone(cached.original()),
+            )
+            .with_original(Arc::clone(cached.original()), cached.warnings().to_vec()),
+        ))
     }
     fn parse_with_identity(
         bytes: &[u8],
@@ -632,6 +637,7 @@ impl Document {
             doc_generation: fresh,
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(std::sync::OnceLock::new()),
+            users_cache: Arc::new(std::sync::OnceLock::new()),
             dirty_images: previous
                 .map(|d| Arc::clone(&d.dirty_images))
                 .unwrap_or_default(),
@@ -646,12 +652,19 @@ impl Document {
         };
         doc.apply_stacks_only()?;
         doc.object_ids = Arc::new(std::sync::OnceLock::new());
+        doc.users_cache = Arc::new(std::sync::OnceLock::new());
         Ok(doc)
     }
     fn blend(&self) -> &Blend<'static> {
         self.authored
             .as_deref()
             .unwrap_or_else(|| self.file.blend())
+    }
+    pub(super) fn id_users(&self, old: u64) -> i64 {
+        let map = self
+            .users_cache
+            .get_or_init(|| users::compute_id_users(self.blend()));
+        map.get(&old).copied().unwrap_or(0)
     }
     fn frame(&self) -> i32 {
         if let Some(f) = self.pending_frame {
@@ -796,6 +809,7 @@ impl Document {
             generation: previous.generation,
             lifetimes,
             object_ids: Arc::new(OnceLock::new()),
+            users_cache: Arc::new(OnceLock::new()),
             dirty_images: Arc::clone(&previous.dirty_images),
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
             eval_cache: Arc::clone(&previous.eval_cache),
@@ -839,6 +853,7 @@ impl Document {
             generation: previous.generation,
             lifetimes: Arc::new(lifetimes),
             object_ids: Arc::new(OnceLock::new()),
+            users_cache: Arc::new(OnceLock::new()),
             dirty_images: Arc::clone(&previous.dirty_images),
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
             eval_cache: Arc::clone(&previous.eval_cache),
@@ -857,6 +872,7 @@ impl Document {
         doc.dirty = false;
         doc.evaluated = None;
         doc.object_ids = Arc::new(OnceLock::new());
+        doc.users_cache = Arc::new(OnceLock::new());
         if let Some(patched) = eval::compute_channel_patches(self.file.blend())? {
             let (sampled, graph) = eval::lower_in_memory(
                 &patched,
@@ -1658,7 +1674,8 @@ impl NativeEngine {
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {
         let next = Self::from_bytes(&spec.encode()?)?;
         // A reset replaces the entire scene; drop any prior persistent worker
-        // so stale Cycles scene/shader/mesh state cannot leak across documents.
+        // and clear cached lowering state so nothing leaks across documents.
+        self.doc.eval_cache.clear();
         self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())
     }
@@ -1675,7 +1692,9 @@ impl NativeEngine {
         let next = Self::open(path)?;
         let count = next.document().ids("OB").count() as i32;
         // Opening a different .blend replaces the scene; drop any prior
-        // persistent Cycles worker so stale scene/attribute state never leaks.
+        // persistent Cycles worker and clear cached lowering state so stale
+        // scene/attribute state never leaks.
+        self.doc.eval_cache.clear();
         self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())?;
         Ok(count)

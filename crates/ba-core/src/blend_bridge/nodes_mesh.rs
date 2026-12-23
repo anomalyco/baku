@@ -1404,6 +1404,8 @@ pub(crate) struct NodesContext<'a> {
     pub skins: &'a HashMap<u64, Vec<[f32; 3]>>,
     pub worlds: &'a HashMap<u64, Mat4>,
     pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
+    pub cache_meshes:
+        Option<&'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
     pub active: RefCell<Vec<u64>>,
     pub(super) target_cache: std::cell::RefCell<
         std::collections::HashMap<u64, Option<std::sync::Arc<ba_blend::mesh::Mesh>>>,
@@ -1422,9 +1424,18 @@ impl<'a> NodesContext<'a> {
             skins,
             worlds,
             poses,
+            cache_meshes: None,
             active: Default::default(),
             target_cache: Default::default(),
         }
+    }
+
+    pub(in crate::blend_bridge) fn with_cache_meshes(
+        mut self,
+        cache_meshes: &'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>,
+    ) -> Self {
+        self.cache_meshes = Some(cache_meshes);
+        self
     }
 }
 

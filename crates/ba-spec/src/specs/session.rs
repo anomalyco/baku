@@ -231,7 +231,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object_count": {"type": "integer", "description": "Objects in Main (bpy.data.objects), the count a plain open reports; with run_scripts it is read after the blocks ran, so an object one added is counted."},
                     "dirty": {"type": "boolean", "description": "Whether the opened session has unsaved edits. false for a plain open; with run_scripts, the live flag after the blocks, so a block that changed the scene reports true."},
                     "filepath": {"type": ["string", "null"], "description": "With run_scripts: the .blend the session is on after the blocks (a block may have saved it under another path), or null when it is a scene with no file. A plain open omits it; path is the file that was opened."},
-                    "scripts_ran": {"type": "array", "items": {"type": "string"}, "description": "Present with run_scripts: the text blocks run, in order."}
+                    "scripts_ran": {"type": "array", "items": {"type": "string"}, "description": "Present with run_scripts: the text blocks run, in order."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Present when the opened file has unsupported/missing mesh caches or Python auto-execute / bpy.app.handlers text blocks that Baku cannot run."}
                 },
                 "required": ["path", "object_count"]
             }),

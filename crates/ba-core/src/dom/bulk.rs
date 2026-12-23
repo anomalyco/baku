@@ -3275,6 +3275,178 @@ impl NativeEngine {
             )
         })
     }
+
+    /// Removes the named attribute from a mesh, matching Blender 5.3's
+    /// `Mesh.attributes.remove(attribute)`. Required geometry attributes
+    /// (`position`, `.edge_verts`, `.corner_vert`, `.corner_edge`) cannot be removed.
+    pub fn mesh_attribute_remove(&mut self, h: Handle, name: &str) -> Result<()> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(ShimError::value("expected an attribute name"));
+        }
+        if matches!(
+            name,
+            "position" | ".edge_verts" | ".corner_vert" | ".corner_edge"
+        ) {
+            return Err(ShimError::invalid(
+                "Attribute is required and cannot be removed",
+            ));
+        }
+        let (mesh_old, remove_index, listed, superseded, next_color, next_uv) = {
+            let (mesh, _) = self.mesh_and_object(h)?;
+            if mesh.field("attribute_storage").is_none() {
+                return Err(ShimError::unsupported(
+                    "mesh predates attribute storage: save it with a current Blender first",
+                ));
+            }
+            let counts = mesh_counts(mesh)?;
+            let known = collect_attrs(mesh, &counts)?;
+            let listed = usize::try_from(mesh.int("attribute_storage.dna_attributes_num"))
+                .map_err(|_| ShimError::invalid("negative attribute count"))?;
+            let mut target = None;
+            let mut kept = HashSet::new();
+            let mut next_color: Option<String> = None;
+            let mut next_uv: Option<String> = None;
+            for (index, attr) in mesh
+                .array("attribute_storage.dna_attributes")
+                .take(listed)
+                .enumerate()
+            {
+                let attr_name = attr.string("name");
+                let info = known.iter().find(|info| info.index == index);
+                let values_old = info.map_or(0, |info| info.values_old);
+                let refs = [attr.ptr("name"), attr.ptr("data"), values_old];
+                if target.is_none() && attr_name == name {
+                    target = Some((index, refs));
+                } else {
+                    kept.extend(refs);
+                    if let Some(info) = info {
+                        let is_color = (info.data_type == MeshAttributeType::FloatColor.code()
+                            || info.data_type == MeshAttributeType::ByteColor.code())
+                            && (info.domain == MeshAttributeDomain::Point.code()
+                                || info.domain == MeshAttributeDomain::Corner.code());
+                        if is_color && next_color.is_none() {
+                            next_color = Some(attr_name.to_owned());
+                        }
+                        if info.data_type == MeshAttributeType::Float2.code()
+                            && info.domain == MeshAttributeDomain::Corner.code()
+                            && next_uv.is_none()
+                        {
+                            next_uv = Some(attr_name.to_owned());
+                        }
+                    }
+                }
+            }
+            let Some((remove_index, refs)) = target else {
+                return Err(ShimError::missing(format!(
+                    "Attribute '{name}' not found on mesh"
+                )));
+            };
+            let superseded: Vec<u64> = refs
+                .into_iter()
+                .filter(|old| *old != 0 && !kept.contains(old) && mesh.block(*old).is_some())
+                .collect();
+            (
+                mesh.old(),
+                remove_index,
+                listed,
+                superseded,
+                next_color,
+                next_uv,
+            )
+        };
+        let mesh_handle = self.handle(Key::id(mesh_old))?;
+        self.writable(h)?;
+        self.writable(mesh_handle)?;
+        let removed_name = name.to_owned();
+        self.edit(move |e| {
+            let mesh_key = Key::id(mesh_old);
+            let attrs_old = e.value(mesh_key)?.ptr("attribute_storage.dna_attributes");
+            if attrs_old == 0 {
+                return Err(ShimError::value("mesh has no attribute table"));
+            }
+            let (attr_size, _) = struct_layout_of(e.file.dna(), "Attribute", "name")?;
+            let total_bytes = listed
+                .checked_mul(attr_size)
+                .ok_or_else(|| ShimError::range("attribute table too large"))?;
+            let old_key = Key::data(mesh_old, attrs_old);
+            let old_table = e.bytes(old_key)?.to_vec();
+            if old_table.len() < total_bytes {
+                return Err(ShimError::value("truncated attribute table"));
+            }
+            let remaining = listed - 1;
+            if remaining == 0 {
+                e.ptr(mesh_key, "attribute_storage.dna_attributes", 0)?;
+                e.int(mesh_key, "attribute_storage.dna_attributes_num", 0)?;
+            } else {
+                let table = e.add(mesh_old, "Attribute", remaining)?;
+                let before = remove_index * attr_size;
+                let after = (remove_index + 1) * attr_size;
+                {
+                    let dst = e.bytes_mut(table)?;
+                    if dst.len() < remaining * attr_size {
+                        return Err(ShimError::value("truncated Attribute table"));
+                    }
+                    dst[..before].copy_from_slice(&old_table[..before]);
+                    dst[before..remaining * attr_size]
+                        .copy_from_slice(&old_table[after..total_bytes]);
+                }
+                e.ptr(mesh_key, "attribute_storage.dna_attributes", table.old)?;
+                e.int(
+                    mesh_key,
+                    "attribute_storage.dna_attributes_num",
+                    i64::try_from(remaining)
+                        .map_err(|_| ShimError::range("too many attributes"))?,
+                )?;
+            }
+            if e.bytes(old_key).is_ok() {
+                e.delete(old_key)?;
+            }
+            for old in &superseded {
+                let key = Key::data(mesh_old, *old);
+                if e.bytes(key).is_ok() {
+                    e.delete(key)?;
+                }
+            }
+            // Clear or reassign active/default color or UV name pointers if they
+            // pointed to the removed attribute.
+            for (field, replacement) in [
+                ("active_color_attribute", next_color.as_deref()),
+                ("default_color_attribute", next_color.as_deref()),
+                ("active_uv_map_attribute", next_uv.as_deref()),
+                ("default_uv_map_attribute", next_uv.as_deref()),
+            ] {
+                let current = {
+                    let mesh = e.value(mesh_key)?;
+                    if mesh.field(field).is_none() {
+                        continue;
+                    }
+                    let ptr = mesh.ptr(field);
+                    if ptr == 0 {
+                        None
+                    } else {
+                        Some((ptr, mesh.string(field).to_owned()))
+                    }
+                };
+                if let Some((old_ptr, current_name)) = current
+                    && current_name == removed_name
+                {
+                    let new_ptr = if let Some(rep) = replacement {
+                        let mut bytes = rep.as_bytes().to_vec();
+                        bytes.push(0);
+                        e.raw(mesh_old, &bytes)?.old
+                    } else {
+                        0
+                    };
+                    e.ptr(mesh_key, field, new_ptr)?;
+                    let prev_key = Key::data(mesh_old, old_ptr);
+                    if old_ptr != 0 && e.bytes(prev_key).is_ok() {
+                        let _ = e.delete(prev_key);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
     /// Vertex group names on a mesh/object, in group-index order.
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
         let (mesh, object) = self.mesh_and_object(h)?;

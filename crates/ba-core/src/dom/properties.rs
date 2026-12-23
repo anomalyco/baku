@@ -784,6 +784,15 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         }
         ("MirrorModifierData", "merge_threshold") => Number("tolerance", 0., MAX),
         ("MirrorModifierData", "bisect_threshold") => Number("bisect_threshold", 0., MAX),
+        ("MeshSeqCacheModifierData", "object_path") => Text("object_path"),
+        ("MeshSeqCacheModifierData", "use_vertex_interpolation") => Bit("read_flag", 1 << 4),
+        ("MeshSeqCacheModifierData", "velocity_scale") => Number("velocity_scale", -MAX, MAX),
+        ("CacheFile", "filepath") => Text("filepath"),
+        ("CacheFile", "is_sequence") => Bit("is_sequence", 1),
+        ("CacheFile", "override_frame") => Bit("override_frame", 1),
+        ("CacheFile", "frame") => Number("frame", -MAX, MAX),
+        ("CacheFile", "frame_offset") => Number("frame_offset", -MAX, MAX),
+        ("CacheFile", "scale") => Number("scale", 0.0, MAX),
         ("DisplaceModifierData", "strength") => Number("strength", -MAX, MAX),
         ("DisplaceModifierData", "mid_level") => Number("midlevel", -MAX, MAX),
         ("DisplaceModifierData", "direction") => Enum(
@@ -1852,7 +1861,7 @@ impl NativeEngine {
             (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
             (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
             (_, "name") => return Ok(json!(v.string(name_path(v)))),
-            (_, "users") => return Ok(json!(v.int("id.us"))),
+            (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
             (_, "use_fake_user") => return Ok(json!(v.int("id.flag") & 512 != 0)),
             (Kind::Object, "type") => {
                 return Ok(json!(

@@ -1408,6 +1408,8 @@ fn scene_pose(
         skins,
         poses,
         linked,
+        cache_meshes,
+        ..
     } = rigs::evaluate(blend, dir, &objects, frame);
     let mut probe = Scene::default();
     for object in &objects {
@@ -1447,7 +1449,7 @@ fn scene_pose(
     (
         hash_worlds(&worlds, &probe.entities, &objects, namespace),
         hash_skins(&skins, &poses),
-        !linked.is_empty(),
+        !linked.is_empty() || !cache_meshes.is_empty(),
     )
 }
 
@@ -1979,7 +1981,10 @@ fn lower_impl(
         skins,
         poses,
         linked,
+        cache_meshes,
+        cache_warnings,
     } = rigs::evaluate(blend, dir, &objects, frame);
+    warnings.extend(cache_warnings);
     // Resolve instance bindings first. Decode one source mesh at a time,
     // sharing its polygon buffers across all object material overrides.
     let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();
@@ -2103,7 +2108,8 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes_context =
+        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;

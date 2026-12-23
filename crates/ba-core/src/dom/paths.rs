@@ -461,6 +461,7 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
                 kinds(OBJECT_KINDS)
             }
             "node_group" => kinds(NODE_TREE_KINDS),
+            "cache_file" => Some((TargetCheck::Kinds(&[Kind::CacheFile]), false)),
             _ => None,
         },
         _ if ty == "bConstraint" => match key {

@@ -27,11 +27,48 @@ fn raw_generic_name(name: &str) -> &str {
     name.strip_prefix(ATTR).unwrap_or(name)
 }
 
+fn generic_attribute_to_rgba(attribute: &ba_blend::mesh::GenericAttribute) -> (MeshDomain, Vec<[f32; 4]>) {
+    let values = match &attribute.values {
+        AttributeValues::Bool(values) => values
+            .iter()
+            .map(|&value| {
+                let f = if value { 1.0 } else { 0.0 };
+                [f, f, f, 1.0]
+            })
+            .collect(),
+        AttributeValues::Int(values) => values
+            .iter()
+            .map(|&value| {
+                let f = value as f32;
+                [f, f, f, 1.0]
+            })
+            .collect(),
+        AttributeValues::Float(values) => values
+            .iter()
+            .map(|&value| [value, value, value, 1.0])
+            .collect(),
+        AttributeValues::Vector(values) => values
+            .iter()
+            .map(|&[x, y, z]| [x, y, z, 1.0])
+            .collect(),
+    };
+    (attribute.domain, values)
+}
+
 fn attribute_values(
     file: &Blend<'_>,
     mesh: &Mesh,
     name: &str,
+    extra_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
 ) -> Option<(MeshDomain, Vec<[f32; 4]>)> {
+    if let Some(extra) = extra_generic
+        && let Some(attribute) = extra.iter().find(|attribute| attribute.name == name)
+    {
+        return Some(generic_attribute_to_rgba(attribute));
+    }
+    if let Some(color) = mesh.colors.iter().find(|color| color.name == name) {
+        return Some((color.domain, color.values.clone()));
+    }
     if let Ok((attributes, _)) = file.generic_attributes(mesh)
         && let Some(attribute) = attributes.into_iter().find(|attribute| attribute.name == name)
     {
@@ -353,7 +390,7 @@ pub(super) fn stage(file: &Blend<'_>, m: &Material, graph: &mut MaterialGraph, s
             let mut generic_domain = None;
             let mut staged_name = None;
             if is_generic {
-                let Some((domain, values)) = attribute_values(file, &mesh, label) else {
+                let Some((domain, values)) = attribute_values(file, &mesh, label, None) else {
                     continue;
                 };
                 let expected = match domain {
@@ -663,7 +700,16 @@ fn evaluate_attribute_mesh(
     remaining: &mut usize,
     warnings: &mut Vec<String>,
 ) -> Option<EvaluatedMesh> {
-    let mut mesh = load_base_mesh(file, object, source_id, evaluated_meshes)?;
+    let cached_entry = nodes_context
+        .cache_meshes
+        .and_then(|map| map.get(&object.old));
+    let mut mesh = if let Some(staged) = cached_entry {
+        let mut m = staged.mesh.clone();
+        m.old = source_id;
+        m
+    } else {
+        load_base_mesh(file, object, source_id, evaluated_meshes)?
+    };
     if let EvalVariant::Uv(uv_name) = variant {
         let map = mesh.uv_map(uv_name)?;
         mesh.uvs = map.values.clone();
@@ -673,7 +719,8 @@ fn evaluate_attribute_mesh(
     }
     if matches!(variant, EvalVariant::Base) {
         for raw_name in generic_names {
-            let Some((domain, values)) = attribute_values(file, &mesh, raw_name) else {
+            let extra_generic = cached_entry.map(|s| s.generic_attributes.as_slice());
+            let Some((domain, values)) = attribute_values(file, &mesh, raw_name, extra_generic) else {
                 continue;
             };
             let expected = match domain {
@@ -925,15 +972,30 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 } else if is_pointiness {
                     (EvalVariant::Base, None)
                 } else {
-                    let Some(mut source_mesh) =
+                    let cached_entry = nodes_context
+                        .cache_meshes
+                        .and_then(|map| map.get(&o.old));
+                    let Some(mut source_mesh) = (if let Some(staged) = cached_entry {
+                        let mut m = staged.mesh.clone();
+                        m.old = source_id;
+                        Some(m)
+                    } else {
                         load_base_mesh(file, o, source_id, &evaluated_meshes)
-                    else {
+                    }) else {
                         continue;
                     };
-                    if !apply_shape_keys(file, o, &mut source_mesh, skins, frame) {
+                    if cached_entry.is_none()
+                        && !apply_shape_keys(file, o, &mut source_mesh, skins, frame)
+                    {
                         continue;
                     }
-                    let Some(values) = attribute_values(file, &source_mesh, raw_generic_name(name)) else {
+                    let extra_generic = cached_entry.map(|s| s.generic_attributes.as_slice());
+                    let Some(values) = attribute_values(
+                        file,
+                        &source_mesh,
+                        raw_generic_name(name),
+                        extra_generic,
+                    ) else {
                         continue;
                     };
                     (EvalVariant::Base, Some((source_mesh, values)))

@@ -6,8 +6,9 @@
 use ba_blend::{
     Blend, Value,
     mesh::{
-        Mesh,
+        GenericAttribute, Mesh,
         cache::{self, MeshCacheFormat, PointCacheKind},
+        usd,
     },
     scene::Object,
 };
@@ -15,6 +16,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const PTCACHE_EXTERNAL: i64 = 1 << 9;
+
+/// Full per-frame evaluated mesh from a topology-changing cache (e.g. USD
+/// `MESH_SEQUENCE_CACHE`), together with any non-color generic primvars.
+#[derive(Clone, Debug)]
+pub(in crate::blend_bridge) struct StagedCache {
+    pub mesh: Mesh,
+    pub generic_attributes: Vec<GenericAttribute>,
+}
 
 pub(super) fn is_cache_modifier(kind: &str) -> bool {
     matches!(
@@ -83,6 +92,60 @@ fn hex_name(name: &str) -> String {
     out
 }
 
+/// Resolve a `CacheFile.filepath` against the document directory (for `//...`
+/// Blender-relative paths) or as an absolute path on disk.
+fn resolve_cache_file_path(raw: &str, dir: &Path) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rel) = raw.strip_prefix("//") {
+        let candidate = dir.join(rel);
+        return candidate.is_file().then_some(candidate);
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let candidate = dir.join(path);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Substitute an integer frame number into a file-sequence path such as
+/// `sim_####.usd` or `sim_0001.usd`.
+fn substitute_sequence_frame(raw: &str, frame: i32) -> String {
+    let Some(slash) = raw.rfind(['/', '\\']).map(|i| i + 1).or(Some(0)) else {
+        return raw.to_owned();
+    };
+    let (prefix, filename) = raw.split_at(slash);
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (filename, String::new()),
+    };
+    if let Some(hash_end) = stem.rfind('#') {
+        let hash_start = stem[..=hash_end]
+            .rfind(|c| c != '#')
+            .map_or(0, |i| i + 1);
+        let width = hash_end - hash_start + 1;
+        return format!(
+            "{prefix}{}{frame:0width$}{}{ext}",
+            &stem[..hash_start],
+            &stem[hash_end + 1..]
+        );
+    }
+    if let Some(digit_end) = stem.rfind(|c: char| c.is_ascii_digit()) {
+        let digit_start = stem[..=digit_end]
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1);
+        let width = digit_end - digit_start + 1;
+        return format!(
+            "{prefix}{}{frame:0width$}{}{ext}",
+            &stem[..digit_start],
+            &stem[digit_end + 1..]
+        );
+    }
+    raw.to_owned()
+}
+
 /// Stage leading cache deformations alongside saved-frame armature
 /// samples. The document directory is available here, before mesh users
 /// share cages. Never resolve paths relative to the process working directory.
@@ -92,6 +155,8 @@ pub(in crate::blend_bridge) fn stage(
     objects: &[Object],
     frame: f32,
     positions: &mut HashMap<u64, Vec<[f32; 3]>>,
+    cache_meshes: &mut HashMap<u64, StagedCache>,
+    warnings: &mut Vec<String>,
 ) {
     if !objects.iter().any(|o| {
         o.modifiers
@@ -123,6 +188,26 @@ pub(in crate::blend_bridge) fn stage(
         let Some(raw) = file.get(object.data).filter(|x| x.ty() == "Mesh") else {
             continue;
         };
+        let Some(value) = file.get(m.old) else {
+            continue;
+        };
+        if m.kind == "MESH_SEQUENCE_CACHE" {
+            match stage_sequence_cache(object, &m.name, value, file, dir, frame, fps) {
+                SeqCacheOutcome::FullMesh(staged) => {
+                    cache_meshes.insert(object.old, *staged);
+                }
+                SeqCacheOutcome::Positions(pts) => {
+                    if pts.iter().flatten().all(|c| c.is_finite()) {
+                        positions.insert(object.old, pts);
+                    }
+                }
+                SeqCacheOutcome::Warn(msg) => {
+                    warnings.push(msg);
+                }
+                SeqCacheOutcome::Disabled => {}
+            }
+            continue;
+        }
         let cost = raw
             .int("verts_num")
             .max(raw.int("totvert"))
@@ -131,9 +216,6 @@ pub(in crate::blend_bridge) fn stage(
         if cost <= 0 {
             continue;
         }
-        let Some(value) = file.get(m.old) else {
-            continue;
-        };
         let Ok(mesh) = file.mesh(object.data) else {
             continue;
         };
@@ -153,7 +235,6 @@ pub(in crate::blend_bridge) fn stage(
                 Some(points)
             }),
             "MESH_CACHE" => mesh_cache_positions(value, &mesh, dir, frame, fps),
-            "MESH_SEQUENCE_CACHE" => sequence_cache_positions(value, &mesh, dir, frame, fps),
             _ => None,
         };
         if let Some(sample) = sample
@@ -161,6 +242,12 @@ pub(in crate::blend_bridge) fn stage(
             && sample.iter().flatten().all(|c| c.is_finite())
         {
             positions.insert(object.old, sample);
+        } else if m.kind == "MESH_CACHE" {
+            let raw_path = c_string(value, "filepath");
+            warnings.push(format!(
+                "Object '{}': MESH_CACHE '{}' could not load cache file '{}' — geometry will hold authored mesh",
+                object.name, m.name, raw_path
+            ));
         }
     }
 }
@@ -492,50 +579,156 @@ fn mesh_cache_positions(
     Some(positions)
 }
 
-fn sequence_cache_positions(
+enum SeqCacheOutcome {
+    FullMesh(Box<StagedCache>),
+    Positions(Vec<[f32; 3]>),
+    Warn(String),
+    Disabled,
+}
+
+fn is_usd_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("usd")
+                || ext.eq_ignore_ascii_case("usda")
+                || ext.eq_ignore_ascii_case("usdc")
+        })
+}
+
+fn stage_sequence_cache(
+    object: &Object,
+    mod_name: &str,
     value: Value<'_>,
-    mesh: &Mesh,
+    file: &Blend<'_>,
     dir: &Path,
     frame: f64,
     fps: f64,
-) -> Option<Vec<[f32; 3]>> {
+) -> SeqCacheOutcome {
     if value.ty() != "MeshSeqCacheModifierData" {
-        return None;
+        return SeqCacheOutcome::Disabled;
     }
     let read_flag = value.int("read_flag");
+    // read_flag bit 0 (MOD_MESHSEQ_READ_VERT) = 1. When read_flag == 0, default to reading verts
+    // only if explicitly set; Blender initializes read_flag with VERT|POLY|UV|COLOR.
     if read_flag & 1 == 0 {
-        return None;
+        return SeqCacheOutcome::Disabled;
     }
-    let cache_file = value.follow("cache_file")?;
-    // Older files serialize CACHEFILE_TYPE_INVALID (0) and let
-    // Blender infer the reader from the relative path at load time.
-    let path = resolve_path(&c_string(cache_file, "filepath"), dir)?;
-    if cache_file.int("type") != 1
-        && !(cache_file.int("type") == 0 && path.extension()?.eq_ignore_ascii_case("abc"))
-    {
-        return None;
-    }
-    let object_path = c_string(value, "object_path");
-    if object_path.is_empty() {
-        return None;
+    let Some(cache_file) = value.follow("cache_file") else {
+        return SeqCacheOutcome::Warn(format!(
+            "Object '{}': MESH_SEQUENCE_CACHE '{}' has no CacheFile assigned — geometry will hold authored mesh",
+            object.name, mod_name
+        ));
+    };
+    let raw_filepath = c_string(cache_file, "filepath");
+    if raw_filepath.is_empty() {
+        return SeqCacheOutcome::Warn(format!(
+            "Object '{}': MESH_SEQUENCE_CACHE '{}' has an empty CacheFile filepath — geometry will hold authored mesh",
+            object.name, mod_name
+        ));
     }
     let sequence = cache_file.int("is_sequence") != 0;
     let cache_frame = if cache_file.int("override_frame") != 0 {
         f64::from(cache_file.float("frame"))
     } else {
-        frame
+        frame - f64::from(cache_file.float("frame_offset"))
     };
-    let time = if sequence {
-        cache_frame
-    } else if fps > 0.0 {
-        cache_frame / fps - f64::from(cache_file.float("frame_offset")) / fps
+    let effective_filepath = if sequence {
+        substitute_sequence_frame(&raw_filepath, cache_frame.round() as i32)
     } else {
-        return None;
+        raw_filepath.clone()
     };
-    let data = cache::read_file_bounded(&path)?;
+    let Some(path) = resolve_cache_file_path(&effective_filepath, dir)
+        .or_else(|| resolve_cache_file_path(&raw_filepath, dir))
+    else {
+        return SeqCacheOutcome::Warn(format!(
+            "Object '{}': MESH_SEQUENCE_CACHE '{}' references missing cache file '{}' — geometry will hold authored mesh",
+            object.name, mod_name, effective_filepath
+        ));
+    };
+
+    let cf_type = cache_file.int("type");
+    let object_path = c_string(value, "object_path");
     let interpolate = read_flag & (1 << 4) != 0;
-    let positions = cache::alembic_positions(&data, &object_path, time, interpolate)?;
-    (positions.len() == mesh.positions.len()).then_some(positions)
+
+    // USD cache (CACHEFILE_TYPE_USD == 2, or inferred from .usd/.usda/.usdc extension).
+    if cf_type == 2 || (cf_type == 0 && is_usd_extension(&path)) {
+        let Some(data) = cache::read_file_bounded(&path) else {
+            return SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' could not read USD cache '{}' — geometry will hold authored mesh",
+                object.name,
+                mod_name,
+                path.display()
+            ));
+        };
+        let scale = cache_file.float("scale");
+        return match usd::read_usd_mesh(&data, &object_path, cache_frame, interpolate, scale) {
+            Ok(usd_frame) => SeqCacheOutcome::FullMesh(Box::new(StagedCache {
+                mesh: usd_frame.mesh,
+                generic_attributes: usd_frame.generic_attributes,
+            })),
+            Err(err) => SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' failed to evaluate USD '{}': {err} — geometry will hold authored mesh",
+                object.name,
+                mod_name,
+                path.display()
+            )),
+        };
+    }
+
+    // Alembic cache (CACHEFILE_TYPE_ALEMBIC == 1, or inferred from .abc extension).
+    if cf_type == 1
+        || (cf_type == 0
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("abc")))
+    {
+        if object_path.is_empty() {
+            return SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') has empty object_path — geometry will hold authored mesh",
+                object.name,
+                mod_name,
+                path.display()
+            ));
+        }
+        let time = if sequence {
+            cache_frame
+        } else if fps > 0.0 {
+            cache_frame / fps
+        } else {
+            return SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' has invalid scene FPS",
+                object.name, mod_name
+            ));
+        };
+        let Ok(mesh) = file.mesh(object.data) else {
+            return SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') cannot evaluate without a base mesh",
+                object.name,
+                mod_name,
+                path.display()
+            ));
+        };
+        if let Some(data) = cache::read_file_bounded(&path)
+            && let Some(positions) = cache::alembic_positions(&data, &object_path, time, interpolate)
+            && positions.len() == mesh.positions.len()
+        {
+            return SeqCacheOutcome::Positions(positions);
+        }
+        return SeqCacheOutcome::Warn(format!(
+            "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') is unsupported or topology-changing (only fixed-topology Alembic Ogawa and native USD .usd/.usda/.usdc caches are supported) — geometry will hold authored mesh",
+            object.name,
+            mod_name,
+            path.display()
+        ));
+    }
+
+    SeqCacheOutcome::Warn(format!(
+        "Object '{}': MESH_SEQUENCE_CACHE '{}' uses unsupported cache format '{}' — geometry will hold authored mesh",
+        object.name,
+        mod_name,
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -548,8 +741,10 @@ mod tests {
         let objects: Vec<_> = file.objects().collect();
         let owner = objects.iter().find(|o| o.name == "Falling cloth").unwrap();
         let mut samples = HashMap::new();
+        let mut cache_meshes = HashMap::new();
+        let mut warnings = Vec::new();
         for (frame, z) in [(1., 0.), (4., -0.04536128), (2., -0.0057955)] {
-            stage(&file, Path::new("."), &objects, frame, &mut samples);
+            stage(&file, Path::new("."), &objects, frame, &mut samples, &mut cache_meshes, &mut warnings);
             let points = &samples[&owner.old];
             assert_eq!(points.len(), 25);
             assert!((points[0][2] - z).abs() < 1e-6);

@@ -198,7 +198,22 @@ impl<'a> Edit<'a> {
         let len = self.file.dna().structure(sdna).unwrap().size;
         let key = self.insert(None, tag, sdna, 1, len)?;
         self.string(key, "id.name", &format!("{code}{name}"))?;
-        self.int(key, "id.us", 1)?;
+        // Match Blender 5.3 starting user counts: Scenes start at 1, Texts
+        // start with a fake user (id.flag |= 512, us = 1), and newly created
+        // unlinked datablocks (meshes, objects, materials, cameras, lights,
+        // collections, etc.) start at 0 until referenced.
+        match kind {
+            Kind::Scene => {
+                self.int(key, "id.us", 1)?;
+            }
+            Kind::Text => {
+                self.int(key, "id.flag", 512)?;
+                self.int(key, "id.us", 1)?;
+            }
+            _ => {
+                self.int(key, "id.us", 0)?;
+            }
+        }
         Ok(key)
     }
 

@@ -26,11 +26,21 @@ pub(super) struct Sample {
     pub skins: HashMap<u64, Vec<[f32; 3]>>,
     pub poses: HashMap<u64, Pose>,
     pub linked: BTreeMap<u64, Mesh>,
+    pub cache_meshes: HashMap<u64, super::eval::cache_geometry::StagedCache>,
+    pub cache_warnings: Vec<String>,
 }
 
 pub(super) fn evaluate(file: &Blend<'_>, dir: &Path, objects: &[Object], frame: f32) -> Sample {
     let mut sample = evaluate_pose(file, dir, objects, frame);
-    super::eval::cache_geometry::stage(file, dir, objects, frame, &mut sample.skins);
+    super::eval::cache_geometry::stage(
+        file,
+        dir,
+        objects,
+        frame,
+        &mut sample.skins,
+        &mut sample.cache_meshes,
+        &mut sample.cache_warnings,
+    );
     sample
 }
 

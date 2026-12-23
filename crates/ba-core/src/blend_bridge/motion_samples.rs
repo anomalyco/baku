@@ -100,6 +100,7 @@ fn sample_frame(
         skins,
         poses,
         linked,
+        ..
     } = rigs::evaluate_pose(file, dir, &objects, frame);
     let mut scene = Scene::default();
     for object in &objects {
