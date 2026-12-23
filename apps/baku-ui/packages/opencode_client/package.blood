@@ -1,11 +1,11 @@
 Package {
     name: "opencode_client"
-    caps: [.Net, .Random, .Clock, .Env]
+    caps: [.Net, .Random, .Fs, .Clock, .Env, .Process, .Scheduler]
     test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Tty, .Scheduler]
     deps: [
-        Dep { name: "http", caps: [.Net] }
-        Dep { name: "tls" }
-        Dep { name: "tls.io" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
     ]
     ffi: .Some { value: Ffi {} }
 }

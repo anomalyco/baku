@@ -355,7 +355,7 @@ pub fn note_field(mut v: ui.View<Msg>, k: Kit, key: str, label: str, f: ui.TextF
         bg: .Some(rgb(fill)), border_w: k.hair, border: .Some(rgb(mix(ground, WHITE, 0.11)))
         color: .Some(rgb(if f.value == "" { MUTED } else { TEXT }))
     })
-    v.text_field_styled(key, label, f, st, send)
+    v.text_field(key, label, f, ui.FieldSpec { style: st }, |move c| send(move c))
 }
 /// A pill in miniature, for an address part or a count: sixteen points tall.
 pub fn chip(mut v: ui.View<Msg>, k: Kit, key: str, t: str, role: Role, ground: u32) {

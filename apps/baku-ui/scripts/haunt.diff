@@ -38,7 +38,8 @@
      }
 --- a/pkg/ui/mac/shell_mac.m
 +++ b/pkg/ui/mac/shell_mac.m
-@@ -2776 +2776,22 @@
+@@ -2925,3 +2925,24 @@
+                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
 -                    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
 +                    if (dst->metal_view &&
 +                        (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseDragged || t == NSEventTypeOtherMouseUp) && e.buttonNumber == 2) {
@@ -62,7 +63,9 @@
 +                            });
 +                        }
 +                    } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
-@@ -2931 +2952,12 @@
+                         if (t == NSEventTypeMouseMoved) {
+@@ -3080,3 +3101,14 @@
+                         }
                      } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
 +                        bool on_sib = has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow));
 +                        if (dst->metal_view && !on_sib) {

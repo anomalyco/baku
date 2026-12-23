@@ -276,7 +276,7 @@ fn shrink(path: str, steps: Vec<Action>, fault: u64, issue: str) -> Vec<Action> 
 }
 
 test "M-UI-1 100 seeded traces of 25 transitions on real ba stores" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio } {
         let path = "target/tear-state-${std.sys.Clock.wall().ns}"
         for seed in 1..101u64 {
             let steps = trace(seed)
@@ -293,7 +293,7 @@ test "M-UI-1 100 seeded traces of 25 transitions on real ba stores" {
 }
 
 test "M-UI-1 both mutants shrink to a single causal action and pass without injection" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio } {
         let path = "target/tear-mutant-${std.sys.Clock.wall().ns}"
         for fault in 1..3u64 {
             let steps = trace(42)
@@ -306,7 +306,7 @@ test "M-UI-1 both mutants shrink to a single causal action and pass without inje
     }
 }
 
-@budget(max_heap_allocs = 0)
+@budget(max_heap_allocs: 0)
 fn warm_frames(mut w: ui.Scene<Msg>, mut s: Studio, mut sh: ui.FakeShell, at: ui.Rect) {
     for i in 0..32u64 {
         w.input(mut s, .Move { x: if i % 2 == 0 { at.x } else { 1.0 }, y: at.y })

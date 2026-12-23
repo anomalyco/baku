@@ -1,11 +1,11 @@
 Package {
     name: "baku"
     entry: "baku.main"
-    caps: [.Net, .Random, .Fs, .Clock, .Env, .Process, .Stdio]
+    caps: [.Net, .Random, .Fs, .Clock, .Env, .Process, .Stdio, .Scheduler]
     deps: [
         Dep { name: "baku_client", caps: [.Net, .Fs, .Clock, .Env], allow_ffi: true }
-        Dep { name: "opencode_client", caps: [.Net, .Random, .Clock, .Env], allow_ffi: true }
-        Dep { name: "http", caps: [.Net] }
+        Dep { name: "opencode_client", caps: [.Net, .Random, .Fs, .Clock, .Env, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "engine", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "image", allow_ffi: true }

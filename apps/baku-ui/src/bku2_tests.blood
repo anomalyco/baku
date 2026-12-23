@@ -652,7 +652,7 @@ test "QOI v1.0 official byte vectors: RUN/62-cap, INDEX, wrap-around DIFF, LUMA,
 }
 
 test "QOI 1080p (1920x1080) lossless encode/decode round-trip and --qoi-roundtrip CLI parity" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let w = 1920u32
         let h = 1080u32
         let n = w.to_u64() * h.to_u64()

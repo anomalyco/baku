@@ -29,7 +29,7 @@ test "open take signed handles, rational clock and ordered plates" {
 }
 
 test "Hex context keeps selection, exact time, active samples and pins; atomic snapshot and two JSONL events" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let s = sample()
         s.scene = true
         s.object = "Roof"
@@ -248,7 +248,7 @@ test "ba export maps shot keys to active picks and exact plate provenance" {
 }
 
 test "farm progress and job cancellation never cross sessions" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let path = "target/farm-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all("$path/sessions")).is_ok()
         assert (try std.sys.Fs.write_atomic("$path/status.json", "{\"snapshot\":{\"jobs\":[{\"job\":\"job-3\",\"session\":\"edit\",\"stage\":\"render\",\"verified\":12,\"total\":99}]}}")).is_ok()
@@ -495,7 +495,7 @@ fn wav(bits: u64, format: u64, samples: [i64]) -> Vec<u8> {
 }
 
 test "a cue's waveform is its WAV's own peaks at any word length, and nothing at all when unreadable" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let dir = "target/wav-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         // 1920 frames: silence, then a full-scale burst, then a quiet negative tail.
@@ -838,7 +838,7 @@ test "3D viewport Lasso toggles via L key, toolbar pill and Escape, passing audi
 }
 
 test "3D viewport freehand lasso drag raycasts exact 3D mesh coordinates, updates HUD badge, and writes PNG crop and JSON artifacts" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, engine.gpu.Dawn } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, engine.gpu.Dawn } {
         let out_root = "target/lasso-hit-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
         let s = sample()
@@ -984,7 +984,7 @@ test "3D viewport freehand lasso drag raycasts exact 3D mesh coordinates, update
 }
 
 test "3D viewport empty-sky lasso drag and long decimated freehand loops handle misses and MAX_LASSO_PTS cleanly" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let out_root = "target/lasso-miss-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
         let s = sample()
@@ -1043,7 +1043,7 @@ test "3D viewport empty-sky lasso drag and long decimated freehand loops handle 
 }
 
 test "3D viewport lasso ranks multi-object silhouettes and resolves authored perspective and orthographic cameras" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, engine.gpu.Dawn } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, engine.gpu.Dawn } {
         let out_root = "target/lasso-gate-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(out_root)).is_ok()
         let s = sample()
@@ -1600,7 +1600,7 @@ test "real pointer coordinates and keyboard shortcuts drive every Anim Studio co
     }
 }
 test "playback emit clears event with zero ui-context.json disk writes; explicit user events still publish" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess, ui.WindowHost } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, ui.WindowHost } {
         let dir = "target/no-playback-io-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         let s = sample()

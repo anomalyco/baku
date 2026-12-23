@@ -361,7 +361,7 @@ fn history(dir: str, seed: u64, limit: u64) -> str needs { std.sys.Fs, std.sys.P
 }
 
 test "P-UI-3 real revision histories, undo, redo, drift and compare" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
         let path = "target/tear-history-${std.sys.Clock.wall().ns}"
         for seed in 1..301u64 {
             let issue = history(path, seed, 6)
@@ -557,7 +557,7 @@ fn rapid(home: str, seed: u64, count: u64) -> str needs { std.sys.Fs } {
 }
 
 test "P-UI-5 AX identity, atomic rapid writes and lossless ScrawlBundle replay" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let home = "target/tear-rapid-${std.sys.Clock.wall().ns}"
         for seed in 1..17u64 {
             let issue = rapid(home, seed, 16)
@@ -575,7 +575,7 @@ test "P-UI-5 AX identity, atomic rapid writes and lossless ScrawlBundle replay" 
 }
 
 test "P-UI-5 corrupt, truncated, empty and missing media remain honest" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let dir = "target/tear-corrupt-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all("$dir/farm")).is_ok()
         let json = "{\"schema\":\"baku.edit/1\",\"clips\":[{\"id\":\"a\",\"shot\":\"a\",\"at\":[0,5]}]}"
@@ -631,7 +631,7 @@ test "Tear regressions: subframe anchor, narrow header, dense audio and muted ty
 }
 
 test "Tear regressions: pin after undo, stale displayed job and repeated pre-paint clicks" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = "target/tear-drift-${std.sys.Clock.wall().ns}"
         assert history(dir, 1, 5) == ""
         assert (try std.sys.Fs.remove_tree(dir)).is_ok()
@@ -1676,7 +1676,7 @@ test "P-UI-17 Compare a live take, a pin and a neighbor across scrubs and resize
 }
 
 test "P-UI-17 Compare Pick B applies exactly one revision through ba" {
-    provide { std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
         let path = "target/tear-compare-${std.sys.Clock.wall().ns}"
         assert init_edit(path)
         let s = Studio { project:load(path) }
