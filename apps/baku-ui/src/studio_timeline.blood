@@ -14,7 +14,7 @@ pub const MAX_SPARK: u64 = 96
 pub const MAX_LANES: u64 = 4
 const SPARK_INK: u32 = 0xb8a996
 
-fn anim_active(t: AnimTimeline) -> u64 {
+fn anim_active(t: baku_client.AnimTimeline) -> u64 {
     for i in 0..t.tracks.len() { if t.tracks[i].clip == t.active_clip { return i } }
     if t.tracks.len() > 0 { 0 } else { NONE }
 }
@@ -114,7 +114,7 @@ fn paint_lane(l: LaneInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     c
 }
 
-fn lane_ink(s: Studio, t: AnimTrack, active: bool, view: LaneView, w: f32, h: f32) -> LaneInk {
+fn lane_ink(s: Studio, t: baku_client.AnimTrack, active: bool, view: LaneView, w: f32, h: f32) -> LaneInk {
     let l = LaneInk { active }
     let shown = s.vp.time.shown
     if shown >= view.left && shown <= view.left+view.span { l.play = lane_x(view,shown,w) }
@@ -184,8 +184,8 @@ fn timeline_controls(s: Studio, mut v: ui.View<Msg>, width: f32) {
         height:26.0,tone:Tone.Neutral,dim:!edit,value:"frame=${t.shown}" },.Anim { action:"key_add",i:0,choice:0 })
     button(mut v,k,Btn { key:"studio.key.delete",label:"Delete key",shown:"Delete",symbol:"xmark",icon_only:narrow,width:if narrow { 28.0 } else { 0.0 },
         height:26.0,tone:Tone.Neutral,dim:!edit || !here,value:"frame=${t.shown} key=$here" },.Anim { action:"key_delete",i:0,choice:0 })
-    let ein = ease_name(s.vp.anim.ease_in)
-    let eout = ease_name(s.vp.anim.ease_out)
+    let ein = baku_client.ease_name(s.vp.anim.ease_in)
+    let eout = baku_client.ease_name(s.vp.anim.ease_out)
     studio_pill(mut v,k,"studio.key.ease_in","Ease in $ein","ease=${ein.lower()}",if narrow { "In" } else { "In: $ein" },
         if narrow { short(ein,1) } else { "" },false,if narrow { 42.0 } else { 88.0 },26.0,.Anim { action:"ease_in",i:0,choice:0 })
     studio_pill(mut v,k,"studio.key.ease_out","Ease out $eout","ease=${eout.lower()}",if narrow { "Out" } else { "Out: $eout" },

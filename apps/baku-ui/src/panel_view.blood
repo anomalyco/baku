@@ -30,7 +30,7 @@ fn inspector_tabs(s: Studio, mut v: ui.View<Msg>) {
     v.end(move strip)
 }
 
-fn panel_text(value: WireValue) -> str {
+fn panel_text(value: baku_client.WireValue) -> str {
     if value is .Null { return "—" }
     if value is .List { items } {
         let words: Vec<str> = []
@@ -40,10 +40,10 @@ fn panel_text(value: WireValue) -> str {
     value.text()
 }
 
-fn panel_color(value: WireValue) -> u32 {
+fn panel_color(value: baku_client.WireValue) -> u32 {
     let rgb = 0u32
     for i in 0..3u64 {
-        let channel = std.num.clamp(number_value(value.at(i)),0.0,1.0)
+        let channel = std.num.clamp(baku_client.number_value(value.at(i)),0.0,1.0)
         rgb = (rgb<<8) | (channel*255.0+0.5).to_u32()
     }
     rgb
@@ -110,7 +110,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
     match c.kind {
         "slider" => {
             let unit = if c.unit == "" { "" } else { " ${short(c.unit,6)}" }
-            word(mut v,"number","${panel_number(number_value(c.value),c.step)}$unit",11.5,MONO,MUTED)
+            word(mut v,"number","${panel_number(baku_client.number_value(c.value),c.step)}$unit",11.5,MONO,MUTED)
         }
         "toggle" => {
             let on = display == "true"
@@ -136,7 +136,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
     v.end(move row)
     v.end(move cell)
     if c.kind == "slider" {
-        parameter_rail(mut v,i,0,(number_value(c.value)-c.low)/(c.high-c.low),ACCENT,dim,width)
+        parameter_rail(mut v,i,0,(baku_client.number_value(c.value)-c.low)/(c.high-c.low),ACCENT,dim,width)
     } else if c.kind == "select" && expanded {
         for j in 0..c.options.len() {
             let option = c.options[j]
@@ -146,7 +146,7 @@ fn parameter(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
         }
     } else if c.kind == "color" && expanded {
         for j in 0..3u64 {
-            let f = number_value(c.value.at(j))
+            let f = baku_client.number_value(c.value.at(j))
             let color = [0xf48b8fu32,0x8de8b8,0xd4c9b8][j]
             let title = ["Red","Green","Blue"][j]
             label(mut v,"channel$j","$title  ${std.text.fmt_f64_fixed(f,3)}",0.0,18.0,11.0,MONO,color)

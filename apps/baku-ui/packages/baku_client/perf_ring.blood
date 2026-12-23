@@ -1,4 +1,4 @@
-namespace baku
+namespace baku_client
 
 // 64-byte BPRF v1 Batch Header + 64-byte PerfSpan binary flight recorder.
 // Pre-allocated 65,536-entry (4 MiB) ring buffer, zero JSON anywhere.
@@ -25,7 +25,7 @@ pub const PERF_FLAG_COALESCED: u8 = 0x08
 pub const PERF_FLAG_REGION_FD: u8 = 0x10
 pub const PERF_FLAG_POOL_SLOT: u8 = 0x20
 
-// Exact UI span kinds
+// Exact UI/client span kinds
 pub const PERF_UI_FRAME: u16 = 0x0101
 pub const PERF_UI_MODE_SWITCH: u16 = 0x0102
 pub const PERF_UI_CLIP_SELECT: u16 = 0x0103
@@ -378,82 +378,4 @@ pub fn PerfRing.count_kind(p: PerfRing, kind: u16) -> u64 {
         if std.bytes.load_u16_le(raw, off + 32) == kind { count += 1 }
     }
     count
-}
-
-test "BPRF v1 64-byte batch header and 64-byte PerfSpan match exact byte offsets, wrap cleanly, and auto-dump 5s anomaly windows" {
-    provide { std.sys.SystemFs, std.sys.SystemClock } {
-        let dir = "target/perf-ring-${std.sys.Clock.wall().ns}"
-        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
-        let ring = PerfRing {}
-        ring.init(dir, "studio-demo", 4242u32, 1000000000u64, true)
-        ring.anomaly_cooldown_ns = 0
-        assert ring.ring.len() == 4194304
-        assert ring.file_path() == "$dir/logs/perf-ui-studio-demo-4242.bperf"
-
-        // Record an older span at t=1.0s (outside the 5s window before t=8.0s) and two recent spans at t=7.0s and t=8.0s.
-        ring.push_span(PerfSpan {
-            trace_id: 11, req_id: 22, start_mono_ns: 1000000000, dur_us: 450, bytes: 128,
-            kind: PERF_UI_MODE_SWITCH, flags: 0, arg0: (0u32 << 8) | 1u32, arg1: 0, aux: perf_aux("Edit->Scene")
-        }, 1700000000000000000, 1000450000)
-
-        ring.push_span(PerfSpan {
-            trace_id: 33, req_id: 44, start_mono_ns: 7000000000, dur_us: 320, bytes: 0,
-            kind: PERF_UI_CLIP_SELECT, flags: PERF_FLAG_CACHE_HIT, arg0: 0, arg1: 0, aux: perf_aux("fight-stance")
-        }, 1700000006000000000, 7000320000)
-
-        // Frame > 33_000 us triggers anomaly_frame_33ms (trigger = 2) dumping only the last 5s (t >= 3.05s -> 2 spans).
-        ring.push_span(PerfSpan {
-            trace_id: 55, req_id: 0, start_mono_ns: 8000000000, dur_us: 35000, bytes: 0,
-            kind: PERF_UI_FRAME, flags: 0, arg0: 12, arg1: 0, aux: perf_aux("frame")
-        }, 1700000007000000000, 8035000000)
-
-        assert ring.anomaly_dumps == 1
-        let .Ok(raw_anom) = try std.sys.Fs.read(ring.file_path()) else { assert false; return }
-        assert raw_anom.len() == 64 + 2 * 64
-        let hb = raw_anom.view_of()
-        assert hb[0] == 66 && hb[1] == 80 && hb[2] == 82 && hb[3] == 70
-        assert std.bytes.load_u32_le(hb, 4) == 1
-        assert hb[8] == 1 && hb[9] == PERF_TRIG_ANOMALY_FRAME_33MS
-        assert std.bytes.load_u16_le(hb, 10) == 0
-        assert std.bytes.load_u32_le(hb, 12) == 4242
-        assert std.bytes.load_u64_le(hb, 16) == 1700000007000000000
-        assert std.bytes.load_u64_le(hb, 24) == 1000000000
-        assert std.bytes.load_u64_le(hb, 32) == 2
-        assert std.bytes.load_u64_le(hb, 40) == 0
-        assert (std.text.from_utf8_slice(hb[48..59]) ?? "") == "studio-demo" && hb[59] == 0
-
-        // Verify exact 64-byte PerfSpan offsets on the second span (at byte 128..192).
-        assert std.bytes.load_u64_le(hb, 128 + 0) == 55
-        assert std.bytes.load_u64_le(hb, 128 + 8) == 0
-        assert std.bytes.load_u64_le(hb, 128 + 16) == 8000000000
-        assert std.bytes.load_u32_le(hb, 128 + 24) == 35000
-        assert std.bytes.load_u32_le(hb, 128 + 28) == 0
-        assert std.bytes.load_u16_le(hb, 128 + 32) == PERF_UI_FRAME
-        assert hb[128 + 34] == 1
-        assert hb[128 + 35] == PERF_FLAG_ANOMALY
-        assert std.bytes.load_u32_le(hb, 128 + 36) == 12
-        assert std.bytes.load_u32_le(hb, 128 + 40) == 0
-        assert (std.text.from_utf8_slice(hb[128 + 44 .. 128 + 49]) ?? "") == "frame" && hb[128 + 49] == 0
-
-        // Explicit dump appends a batch with all 3 buffered spans; subsequent shutdown does not write an empty duplicate.
-        assert ring.flush(PERF_TRIG_EXPLICIT, 1700000008000000000, 9000000000)
-        assert ring.flush(PERF_TRIG_SHUTDOWN, 1700000009000000000, 9500000000)
-        let .Ok(all_bytes) = try std.sys.Fs.read(ring.file_path()) else { assert false; return }
-        let .Some(batches) = decode_bperf_batches(all_bytes.view_of()) else { assert false; return }
-        assert batches.len() == 2
-        assert batches[0].header.trigger == PERF_TRIG_ANOMALY_FRAME_33MS && batches[0].spans.len() == 2
-        assert batches[1].header.trigger == PERF_TRIG_EXPLICIT && batches[1].spans.len() == 3
-        assert perf_aux_str(batches[1].spans[0].aux) == "Edit->Scene"
-        assert perf_aux_str(batches[1].spans[1].aux) == "fight-stance" && (batches[1].spans[1].flags & PERF_FLAG_CACHE_HIT) != 0
-
-        // Verify 65,536-entry ring wrap and dropped_spans accounting without disk I/O.
-        let mem_ring = PerfRing {}
-        mem_ring.init("", "wrap", 1u32, 0, false)
-        for k in 0..65540u64 {
-            mem_ring.push_span(PerfSpan { trace_id: k, kind: PERF_UI_PLAYBACK_FRAME, arg0: k.to_u32() }, 0, k * 1000)
-        }
-        assert mem_ring.write_seq == 65540 && mem_ring.dropped_spans == 4 && mem_ring.flushed_seq == 4
-
-        assert (try std.sys.Fs.remove_tree(dir)).is_ok()
-    }
 }

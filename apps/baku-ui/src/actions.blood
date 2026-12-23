@@ -21,7 +21,7 @@ pub fn arguments(s: Studio, nonce: str) -> Vec<str> {
         }
         "build" => ["edit", "build", "--project", root, "--rev", rev]
         "cancel" => ["--no-start", "--session", session, "job.cancel", "--job_id", s.live.job.clone()]
-        "lint" => if machine_of(session) != "local" { [] } else { ["--no-start", "--session", session, "lint", "--frames", "${source_frame(s.project.clips[scene_index(s)], s.frame)}"] }
+        "lint" => if baku_client.machine_of(session) != "local" { [] } else { ["--no-start", "--session", session, "lint", "--frames", "${source_frame(s.project.clips[scene_index(s)], s.frame)}"] }
         "analyze" => {
             let query = std.json.object()
             query.push("wav", .Str { value: s.project.stems[s.stem].source.clone() })

@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { EditThreads, PlateDecoder, RefVideoDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
+    provide { EditThreads, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
         let args = std.os.args()
         // Keep the pthread callback reachable on the native linker.
         if false { let _ = edit_entry(0) }
@@ -14,7 +14,7 @@ pub fn main() -> u8 {
         for ai in 0..args.len() {
             if args[ai] == "--qoi-roundtrip" {
                 if ai + 2 >= args.len() { return 2 }
-                return qoi_roundtrip_cli(args[ai + 1], args[ai + 2])
+                return baku_client.qoi_roundtrip_cli(args[ai + 1], args[ai + 2])
             }
         }
         if args.contains("--rpc-bench") { return rpc_bench(args) }
@@ -61,7 +61,7 @@ fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
     false
 }
 
-fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, RefVideoDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
+fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Clock, PlateDecoder, RefVideoDecoder, baku_client.SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -78,7 +78,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     if standalone {
         let name = first(session,"Studio")
         if !engine.HAS_SCENE && session != "" { std.sys.Stdio.eprintln("Supply a session name and build with the Metal scene adapter."); return 2 }
-        project = Project { dir: "$home/sessions/$name", title: session_of(name), revision: 0, fps: 24.0, total: 1, clips: [Clip { shot: session_of(name), end: 1, source: 1 }] }
+        project = Project { dir: "$home/sessions/$name", title: baku_client.session_of(name), revision: 0, fps: 24.0, total: 1, clips: [Clip { shot: baku_client.session_of(name), end: 1, source: 1 }] }
     }
     if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
     let output = option(args, "--screenshot", "")
@@ -105,7 +105,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     s.desk.assets = option(args,"--assets",std.os.env("BAKU_ASSETS") ?? ".")
     s.desk.hosts = option(args,"--hosts",std.os.env("BAKU_HOSTS") ?? "")
     s.desk.runtime = runtime.clone()
-    if machine_of(session) != "local" { s.desk.hosts.push(",${machine_of(session)}") }
+    if baku_client.machine_of(session) != "local" { s.desk.hosts.push(",${baku_client.machine_of(session)}") }
     if standalone && session == "" { panel_toggle(mut s,WORKSPACES) }
     let direct = option(args,"--remote-project","")
     s.directory.peer = option(args,"--peer","")
@@ -225,8 +225,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
                 s.vp.time.frame = want_f
                 s.vp.time.shown = want_f
                 if link.bku2.active {
-                    let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
-                    let _ = bku2_c.show_frame(link.state, mut s.vp, want_f)
+                    let bku2_c = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+                    let _ = bku2_show_frame(mut bku2_c, link.state, mut s.vp, want_f)
                     link.bku2 = move bku2_c
                 }
                 if !ok_settle || !capture_present(mut s,mut gpu,mut sh) {
@@ -312,8 +312,8 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             disconnect(mut s, mut link, std.sys.Clock.now())
             let off_clip = option(args, "--offline-clip", "")
             if off_clip != "" {
-                let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
-                let _ = bku2_c.select_clip_offline(mut s, link.state, off_clip)
+                let bku2_c = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+                let _ = bku2_select_clip_offline(mut bku2_c, mut s, link.state, off_clip)
                 link.bku2 = move bku2_c
             }
             let off_frame = option(args, "--offline-frame", "")
@@ -459,7 +459,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             if next_mode != prev_mode {
                 let ev_t1 = std.sys.Clock.now()
                 let rpcs_d = (link.bku2.rpcs_sent - prev_rpcs).to_u32()
-                link.perf.record(PERF_UI_MODE_SWITCH, 0, 0, ev_t0, ev_t1, 0, 0,
+                link.perf.record(baku_client.PERF_UI_MODE_SWITCH, 0, 0, ev_t0, ev_t1, 0, 0,
                     (prev_mode << 8) | next_mode, rpcs_d, "${top_mode_name(prev_mode)}->${top_mode_name(next_mode)}")
             }
             if s.event == "session" { session = s.live.session.clone(); next_poll = 0 }
@@ -593,7 +593,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         if !(update is .Idle) {
             let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame())
             let frame_t1 = std.sys.Clock.now()
-            link.perf.record(PERF_UI_FRAME, 0, 0, frame_t0, frame_t1, 0, 0, iterations.to_u32(), 0, "frame")
+            link.perf.record(baku_client.PERF_UI_FRAME, 0, 0, frame_t0, frame_t1, 0, 0, iterations.to_u32(), 0, "frame")
         }
         if link.measure {
             link.flush_ns += std.sys.Clock.now()-flush_start
@@ -629,7 +629,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         continue(client)
     }
     let shutdown_wall = if std.sys.Clock.wall().ns > 0 { std.sys.Clock.wall().ns.to_u64() } else { 0u64 }
-    let _ = link.perf.flush(PERF_TRIG_SHUTDOWN, shutdown_wall, std.sys.Clock.now())
+    let _ = link.perf.flush(baku_client.PERF_TRIG_SHUTDOWN, shutdown_wall, std.sys.Clock.now())
     link.close()
     plates.close(mut s,mut sh)
     ref_video_close(mut s,mut sh)

@@ -1,38 +1,54 @@
 namespace baku
 
+const CYCLES_PREVIEW_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 3 }
+
 // The readers are nonblocking and independent. A preview or a lint
 // sweep never takes ownership of the persistent subscription socket.
 struct SceneLink {
-    registration: Registration = Registration {}
-    root: str, watch: Rpc = Rpc {}, preview: Rpc = Rpc {}, lint: Rpc = Rpc {}
-    seek: Rpc = Rpc {}, panels: Rpc = Rpc {}, sent: Query = Query {}
-    pack: PlaybackPack = PlaybackPack {}, transfer: Rpc = Rpc {}
+    registration: baku_client.Registration = baku_client.Registration {}
+    root: str
+    watch: baku_client.Rpc = baku_client.Rpc {}
+    preview: baku_client.Rpc = baku_client.Rpc {}
+    lint: baku_client.Rpc = baku_client.Rpc {}
+    seek: baku_client.Rpc = baku_client.Rpc {}
+    panels: baku_client.Rpc = baku_client.Rpc {}
+    sent: baku_client.Query = baku_client.Query {}
+    pack: PlaybackPack = PlaybackPack {}
+    transfer: baku_client.Rpc = baku_client.Rpc {}
     cache: FrameCache = FrameCache {}
-    state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
-    bku2: Bku2Client = Bku2Client {}, perf: PerfRing = PerfRing {}
-    disabled: bool = false, wait_ns: u64 = 0, flush_ns: u64 = 0
-    trace: bool = false, measure: bool = false, apply_ns: u64 = 0, draw_ns: u64 = 0
+    state: DeltaState = DeltaState {}
+    retry_at: u64 = 0
+    lint_at: u64 = 0
+    bku2: baku_client.Bku2Client = baku_client.Bku2Client {}
+    perf: baku_client.PerfRing = baku_client.PerfRing {}
+    disabled: bool = false
+    wait_ns: u64 = 0
+    flush_ns: u64 = 0
+    trace: bool = false
+    measure: bool = false
+    apply_ns: u64 = 0
+    draw_ns: u64 = 0
 }
 
-fn SceneLink.socket_ready(link: SceneLink) -> bool needs { SceneSocket } {
-    let fds: Vec<PollFd> = []
+fn SceneLink.socket_ready(link: SceneLink) -> bool needs { baku_client.SceneSocket } {
+    let fds: Vec<baku_client.PollFd> = []
     for raw in [link.bku2.primary_fd(), link.bku2.secondary_fd(), link.watch.raw, link.transfer.raw,
         link.panels.raw, link.seek.raw, link.preview.raw, link.lint.raw] {
-        if raw >= 0 { fds.push(PollFd { fd: raw, events: POLLIN, revents: 0 }) }
+        if raw >= 0 { fds.push(baku_client.PollFd { fd: raw, events: baku_client.POLLIN, revents: 0 }) }
     }
     if fds.len() == 0 { return false }
     let count = fds.len().to_u32()
-    SceneSocket.poll_fds(mut fds, count, 0) > 0
+    baku_client.SceneSocket.poll_fds(mut fds, count, 0) > 0
 }
 
-fn SceneLink.close(mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
+fn SceneLink.close(mut link: SceneLink) needs { baku_client.SceneSocket, std.sys.Net } {
     link.bku2.close()
     link.transfer.close()
-    link.transfer = Rpc {}
+    link.transfer = baku_client.Rpc {}
     link.pack = PlaybackPack {}
     link.seek.close()
     link.panels.close()
-    link.sent = Query {}
+    link.sent = baku_client.Query {}
     link.watch.close()
     link.preview.close()
     link.lint.close()
@@ -43,7 +59,7 @@ fn SceneLink.close(mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
     link.lint_at = 0
 }
 
-fn connect(mut s: Studio, mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
+fn connect(mut s: Studio, mut link: SceneLink) needs { baku_client.SceneSocket, std.sys.Net } {
     link.close()
     if s.vp.session != "" && !s.desk.detached {
         s.object = ""
@@ -53,25 +69,22 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { SceneSocket, std.sys.Net 
         s.details.clear()
     }
     if s.tab >= 4 { s.tab = 0 }
-    // The reference clip belongs to the window, not the session.
     let reference = s.vp.ref_video.clone()
     reference.shown = -2147483648
-    s.vp = SceneView { ref_video:reference }
+    s.vp = SceneView { ref_video: reference }
     if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
-    // Only attaching to a live session replaces the film transport.
-    // Switching between plate views preserves its playback state.
     s.playing = false
     s.status = ""
     s.vp.session = s.live.session.clone()
 }
 
-fn SceneLink.drop_transport(mut link: SceneLink) needs { SceneSocket, std.sys.Net } {
+fn SceneLink.drop_transport(mut link: SceneLink) needs { baku_client.SceneSocket, std.sys.Net } {
     link.bku2.drop_socket()
     link.transfer.close()
-    link.transfer = Rpc {}
+    link.transfer = baku_client.Rpc {}
     link.seek.close()
     link.panels.close()
-    link.sent = Query {}
+    link.sent = baku_client.Query {}
     link.watch.close()
     link.preview.close()
     link.lint.close()
@@ -79,9 +92,8 @@ fn SceneLink.drop_transport(mut link: SceneLink) needs { SceneSocket, std.sys.Ne
     link.lint_at = 0
 }
 
-fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { SceneSocket, std.sys.Net } {
+fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { baku_client.SceneSocket, std.sys.Net } {
     let why = link.watch.error.clone()
-    // Drop only dead sockets; preserve GPU meshes, skinning palette, resident .bmot clips, and Studio HUD!
     link.drop_transport()
     link.retry_at = now + 500000000
     s.vp.ext.queue.clear()
@@ -107,30 +119,543 @@ fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { SceneSocket,
     s.vp.offline = true
 }
 
+fn rig_world_of(state: DeltaState, rig_name: str, fallback_bind: [f32; 16]) -> [f32; 16] {
+    if (try state.names.get(rig_name)) is .Ok(inst_idx) && inst_idx < state.instances.len() {
+        let w = state.instances[inst_idx].world
+        if w.len() == 16 {
+            let out = [0.0f32; 16]
+            for col in 0..4u64 {
+                out[col * 4 + 0] = w[col * 4 + 0]
+                out[col * 4 + 1] = -w[col * 4 + 2]
+                out[col * 4 + 2] = w[col * 4 + 1]
+                out[col * 4 + 3] = w[col * 4 + 3]
+            }
+            return out
+        }
+    }
+    fallback_bind
+}
+
+fn bku2_bind_skins_to_packet(mut cl: baku_client.Bku2Client, state: DeltaState, mut vp: SceneView) {
+    if cl.applied_layout == cl.skin_layout_rev && vp.packet.packed { return }
+    vp.packet = state.packet.clone()
+    vp.packet.drivers.clear()
+    for binding in cl.uploaded_skins {
+        for pi in 0..vp.packet.parts.len() {
+            if vp.packet.parts[pi].name == binding.object_name {
+                vp.packet.parts[pi].skin = binding.gpu_skin_id
+                vp.packet.parts[pi].bone_base = binding.bone_base
+                if !vp.packet.drivers.contains(pi) { vp.packet.drivers.push(pi) }
+            }
+        }
+    }
+    cl.layout_serial += 1
+    vp.packet.layout = cl.layout_serial
+    vp.packet.packed = true
+    cl.applied_layout = cl.skin_layout_rev
+}
+
+fn bku2_update_live_overlay_handles(cl: baku_client.Bku2Client, mut vp: SceneView, bmot_h: baku_client.SlotHandle, row: u64, frame: i64) {
+    if vp.ext.grab.active || cl.uploaded_skins.len() == 0 || vp.ext.overlay.handles.len() == 0 || !cl.bmot_cache.valid(bmot_h) {
+        vp.ext.live_frame = -2147483648
+        return
+    }
+    if !cl.bmot_cache.project_overlay_handles(bmot_h, row, cl.uploaded_skins[0].bone_names, vp.ext.overlay.handles, mut vp.ext.live_pos) {
+        vp.ext.live_frame = -2147483648
+        return
+    }
+    vp.ext.live_frame = frame
+}
+
+pub fn bku2_show_frame(mut cl: baku_client.Bku2Client, state: DeltaState, mut vp: SceneView, frame: i64) -> bool {
+    if state.revision == 0 { return false }
+    let .Some((bmot_h, row)) = cl.resolve_clip_frame(frame) else { return false }
+    bku2_bind_skins_to_packet(mut cl, state, mut vp)
+    if !cl.compute_frame_palette(bmot_h, row, mut vp.packet.palette) { return false }
+    cl.live_pose_active = false
+    vp.packet.frame = frame
+    vp.packet.packed = true
+    bku2_update_live_overlay_handles(cl, mut vp, bmot_h, row, frame)
+    vp.dirty = true
+    true
+}
+
+pub fn bku2_select_clip_offline(mut cl: baku_client.Bku2Client, mut s: Studio, state: DeltaState, clip: str) -> bool {
+    if clip == "" { return false }
+    let (warm_handle, known_chunk) = cl.find_clip_chunk(clip)
+    let .Some(wh) = warm_handle else {
+        s.status = "Offline — reconnect daemon to load '$clip'"
+        return false
+    }
+    cl.active_clip = clip.clone()
+    cl.active_bmot = wh
+    s.vp.anim.active_clip = clip.clone()
+    baku_client.mark_clip_controls_selected(mut s.vp.ext.page, clip)
+    s.vp.time.ready = cl.ready_ranges()
+    if known_chunk is .Some(kc) && kc.frame_count > 0 {
+        s.vp.time.start = kc.first_frame.to_i64()
+        s.vp.time.end = kc.first_frame.to_i64() + kc.frame_count.to_i64() - 1
+    }
+    let target_f = if known_chunk is .Some(kc) { kc.first_frame.to_i64() } else { s.vp.time.start }
+    s.vp.time.frame = target_f
+    s.vp.time.shown = target_f
+    s.vp.time.pending = false
+    let _ = bku2_show_frame(mut cl, state, mut s.vp, target_f)
+    s.status = "Playing cached '$clip' locally (Offline)"
+    true
+}
+
+pub fn bku2_select_clip(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneLink, ext_id: str, actor: str, clip: str,
+    mut perf: baku_client.PerfRing) -> bool needs { baku_client.SceneSocket, std.sys.Fs, std.sys.Clock } {
+    if clip == "" { return false }
+    let start_ns = std.sys.Clock.now()
+    let (warm_handle, known_chunk) = cl.find_clip_chunk(clip)
+    if warm_handle is .Some(wh) {
+        let _ = cl.bmot_cache.lookup(cl.bmot_cache.entries[wh.index.to_u64()].hash)
+        cl.active_clip = clip.clone()
+        cl.active_bmot = wh
+        s.vp.anim.active_clip = clip.clone()
+        baku_client.mark_clip_controls_selected(mut s.vp.ext.page, clip)
+        s.vp.time.ready = cl.ready_ranges()
+        let target_f = if known_chunk is .Some(kc) { kc.first_frame.to_i64() } else { s.vp.time.start }
+        s.vp.time.frame = target_f
+        s.vp.time.shown = target_f
+        s.vp.time.pending = false
+        let _ = bku2_show_frame(mut cl, link.state, mut s.vp, target_f)
+        let switched_ns = std.sys.Clock.now()
+        let trace_id = perf.next_trace_id()
+        perf.record(baku_client.PERF_UI_CLIP_SELECT, trace_id, 0, start_ns, switched_ns,
+            0, baku_client.PERF_FLAG_CACHE_HIT, 0, 0, clip)
+        if baku_client.args_clip_select(first(ext_id, s.vp.ext.id), actor, clip) is .Some(args) {
+            let _ = cl.send_action(baku_client.TOPIC_ANIM_TIMELINE, baku_client.ACT_CLIP_SELECT, 7, args,
+                first(ext_id, s.vp.ext.id), s.object, clip, "", mut perf, switched_ns)
+        }
+        return true
+    }
+
+    cl.active_clip = clip.clone()
+    s.vp.anim.active_clip = clip.clone()
+    baku_client.mark_clip_controls_selected(mut s.vp.ext.page, clip)
+    let .Some(args) = baku_client.args_clip_select(first(ext_id, s.vp.ext.id), actor, clip) else { return false }
+    let (seq, trace_id) = cl.send_action(baku_client.TOPIC_ANIM_TIMELINE, baku_client.ACT_CLIP_SELECT, 7, args,
+        first(ext_id, s.vp.ext.id), s.object, clip, "", mut perf, start_ns)
+    if seq == 0 { return false }
+    let rpcs = 1u32
+    if known_chunk is .Some(kc) && !cl.in_flight_blobs.contains(kc.bmot_hash) {
+        rpcs += cl.request_missing_blobs([baku_client.Bku2BlobGetItem { hash: kc.bmot_hash, offset: 0, len: kc.byte_len.to_u64() }],
+            baku_client.PRIO_CRITICAL, mut perf, std.sys.Clock.now())
+    }
+    cl.cold_clip = baku_client.ColdClipTimer {
+        active: true,
+        clip: clip.clone(),
+        trace_id,
+        start_ns,
+        rpcs_issued: rpcs,
+        blob_bytes: 0,
+    }
+    true
+}
+
+pub fn bku2_send_drag_handle(mut cl: baku_client.Bku2Client, mut s: Studio, handle_id: str, phase: u8, mode: u8,
+    pos: [f32; 3], rot: [f32; 4], mut perf: baku_client.PerfRing) -> (u64, u64)
+    needs { baku_client.SceneSocket, std.sys.Fs, std.sys.Clock } {
+    let ext_id = first(s.vp.ext.id, extension_target(s))
+    let .Some(args) = baku_client.args_drag_handle(ext_id, handle_id, phase, mode, pos, rot) else { return (0, 0) }
+    let ckey = if phase == baku_client.DRAG_PHASE_MOVE { 0x64726167u32 } else { 0u32 }
+    cl.send_action(baku_client.TOPIC_STUDIO_OVERLAY, baku_client.ACT_DRAG_HANDLE, ckey, args,
+        ext_id, s.object, cl.active_clip, handle_id, mut perf, std.sys.Clock.now())
+}
+
+fn bku2_try_assemble_scene(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut perf: baku_client.PerfRing) -> bool
+    needs { baku_client.SceneSocket, engine.gpu.Dawn, std.sys.Fs, std.sys.Clock } {
+    let progressed = false
+
+    if cl.pending_scene is .Some(sc) {
+        let missing: Vec<baku_client.Bku2BlobGetItem> = []
+        let all_meshes_ready = true
+        for m in sc.mesh_records {
+            if (try link.state.handles.get(m.mesh_hash)) is .Ok(eh) && link.state.valid_handle(eh) {
+                continue
+            }
+            if m.triangles == 0 {
+                let _ = link.state.insert_bsg_mesh(m.mesh_hash, 0, 0, [], [], [], [], mut gpu)
+                continue
+            }
+            let has_p = cl.blobs.contains(m.pos_hash)
+            let has_n = cl.blobs.contains(m.norm_hash)
+            let has_i = cl.blobs.contains(m.idx_hash)
+            let has_e = cl.blobs.contains(m.edge_hash)
+            if has_p && has_n && has_i && has_e {
+                let up_start = std.sys.Clock.now()
+                let pb = cl.blobs.get(m.pos_hash) ?? []
+                let nb = cl.blobs.get(m.norm_hash) ?? []
+                let ib = cl.blobs.get(m.idx_hash) ?? []
+                let eb = cl.blobs.get(m.edge_hash) ?? []
+                if link.state.insert_bsg_mesh(m.mesh_hash, m.vertices.to_u64(), m.triangles.to_u64(),
+                    pb.view_of(), nb.view_of(), ib.view_of(), eb.view_of(), mut gpu).is_some() {
+                    let up_end = std.sys.Clock.now()
+                    let up_bytes = m.pos_len + m.norm_len + m.idx_len + m.edge_len
+                    perf.record(baku_client.PERF_UI_GPU_UPLOAD, 0, 0, up_start, up_end, up_bytes, 0, m.vertices, m.triangles, "mesh_rest")
+                    progressed = true
+                } else {
+                    all_meshes_ready = false
+                }
+            } else {
+                all_meshes_ready = false
+                if !has_p && !cl.in_flight_blobs.contains(m.pos_hash) {
+                    missing.push(baku_client.Bku2BlobGetItem { hash: m.pos_hash, offset: 0, len: m.pos_len.to_u64() })
+                }
+                if !has_n && !cl.in_flight_blobs.contains(m.norm_hash) {
+                    missing.push(baku_client.Bku2BlobGetItem { hash: m.norm_hash, offset: 0, len: m.norm_len.to_u64() })
+                }
+                if !has_i && !cl.in_flight_blobs.contains(m.idx_hash) {
+                    missing.push(baku_client.Bku2BlobGetItem { hash: m.idx_hash, offset: 0, len: m.idx_len.to_u64() })
+                }
+                if !has_e && !cl.in_flight_blobs.contains(m.edge_hash) {
+                    missing.push(baku_client.Bku2BlobGetItem { hash: m.edge_hash, offset: 0, len: m.edge_len.to_u64() })
+                }
+            }
+        }
+        if missing.len() > 0 {
+            let _ = cl.request_missing_blobs(missing, baku_client.PRIO_HIGH, mut perf, std.sys.Clock.now())
+        }
+        if all_meshes_ready {
+            let prev_palette = s.vp.packet.palette.clone()
+            let had_skins = cl.uploaded_skins.len() > 0 && prev_palette.len() > 0
+            sc.delta.revision = link.state.revision + 1
+            if instance_delta(mut link.state, sc.delta) {
+                publish_delta(mut s, mut link, sc.delta)
+                cl.applied_layout = 0
+                if had_skins {
+                    bku2_bind_skins_to_packet(mut cl, link.state, mut s.vp)
+                    s.vp.packet.palette = move prev_palette
+                    s.vp.dirty = true
+                }
+                progressed = true
+            }
+            cl.pending_scene = .None
+        }
+    }
+
+    if link.state.revision > 0 && cl.skin_records.len() > 0 {
+        let skin_missing: Vec<baku_client.Bku2BlobGetItem> = []
+        let bone_base_cursor = 0u64
+        for b in cl.uploaded_skins { bone_base_cursor = std.num.max(bone_base_cursor, b.bone_base + b.bone_names.len() + 1) }
+
+        for sk in cl.skin_records {
+            let already = false
+            for i in 0..cl.uploaded_skins.len() {
+                if cl.uploaded_skins[i].object_name == sk.object_name && cl.uploaded_skins[i].skin_hash == sk.skin_hash {
+                    cl.uploaded_skins[i].rig_world = rig_world_of(link.state, sk.rig_name, [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0])
+                    already = true
+                    break
+                }
+            }
+            if already { continue }
+            let .Ok(mesh_idx) = try link.state.hashes.get(sk.mesh_hash) else { continue }
+            if mesh_idx >= link.state.meshes.len() || !link.state.meshes[mesh_idx].alive { continue }
+            let gpu_slot = link.state.meshes[mesh_idx].slot
+            if !cl.blobs.contains(sk.skin_hash) {
+                if !cl.in_flight_blobs.contains(sk.skin_hash) {
+                    skin_missing.push(baku_client.Bku2BlobGetItem { hash: sk.skin_hash, offset: 0, len: sk.skin_len.to_u64() })
+                }
+                continue
+            }
+            let skin_bytes = cl.blobs.get(sk.skin_hash) ?? []
+            let mesh_pos: Vec<u8> = []
+            let mesh_norm: Vec<u8> = []
+            if sk.skin_len.to_u64() == sk.vertices.to_u64() * 24 {
+                for mr in cl.mesh_records {
+                    if mr.mesh_hash == sk.mesh_hash {
+                        mesh_pos = cl.blobs.get(mr.pos_hash) ?? []
+                        mesh_norm = cl.blobs.get(mr.norm_hash) ?? []
+                        break
+                    }
+                }
+            }
+            let up_start = std.sys.Clock.now()
+            let gpu_skin_id = gpu.store_bsg_skin(gpu_slot, sk.vertices.to_u64(), sk.bone_names.len(), sk.mesh_to_rig,
+                skin_bytes.view_of(), mesh_pos.view_of(), mesh_norm.view_of())
+            if gpu_skin_id > 0 {
+                let up_end = std.sys.Clock.now()
+                perf.record(baku_client.PERF_UI_GPU_UPLOAD, 0, 0, up_start, up_end, sk.skin_len, 0, sk.vertices, sk.bone_names.len().to_u32(), "skin_weights")
+                let base_for_rig = NONE
+                for existing in cl.uploaded_skins {
+                    if existing.rig_name == sk.rig_name && existing.bone_names == sk.bone_names {
+                        base_for_rig = existing.bone_base
+                        break
+                    }
+                }
+                let chosen_base = if base_for_rig != NONE { base_for_rig } else {
+                    let b = bone_base_cursor
+                    bone_base_cursor += sk.bone_names.len() + 1
+                    b
+                }
+                cl.uploaded_skins.push(baku_client.Bku2SkinBinding {
+                    object_name: sk.object_name.clone(),
+                    rig_name: sk.rig_name.clone(),
+                    mesh_hash: sk.mesh_hash,
+                    skin_hash: sk.skin_hash,
+                    bone_names: sk.bone_names.clone(),
+                    gpu_skin_id,
+                    bone_base: chosen_base,
+                    vertices: sk.vertices.to_u64(),
+                    rig_world: rig_world_of(link.state, sk.rig_name, [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0]),
+                })
+                cl.skin_layout_rev += 1
+                cl.applied_layout = 0
+                progressed = true
+            }
+        }
+        if skin_missing.len() > 0 {
+            let _ = cl.request_missing_blobs(skin_missing, baku_client.PRIO_HIGH, mut perf, std.sys.Clock.now())
+        }
+    }
+
+    if cl.active_clip == "" && cl.clip_chunks.len() > 0 {
+        cl.active_clip = cl.clip_chunks[0].clip.clone()
+    }
+    if cl.active_clip != "" {
+        let bmot_missing: Vec<baku_client.Bku2BlobGetItem> = []
+        let active_ready = false
+        for ch in cl.clip_chunks {
+            if ch.clip != cl.active_clip { continue }
+            if (try cl.bmot_cache.by_hash.get(ch.bmot_hash)) is .Ok(bh) && cl.bmot_cache.valid(bh) {
+                active_ready = true
+            } else if !cl.in_flight_blobs.contains(ch.bmot_hash) {
+                bmot_missing.push(baku_client.Bku2BlobGetItem { hash: ch.bmot_hash, offset: 0, len: ch.byte_len.to_u64() })
+            }
+        }
+        if bmot_missing.len() > 0 {
+            let sent = cl.request_missing_blobs(bmot_missing, baku_client.PRIO_HIGH, mut perf, std.sys.Clock.now())
+            if cl.cold_clip.active && cl.cold_clip.clip == cl.active_clip {
+                cl.cold_clip.rpcs_issued += sent
+            }
+        }
+        if active_ready {
+            s.vp.time.ready = cl.ready_ranges()
+            if cl.cold_clip.active && cl.cold_clip.clip == cl.active_clip {
+                let done_ns = std.sys.Clock.now()
+                perf.record(baku_client.PERF_UI_CLIP_SELECT, cl.cold_clip.trace_id, 0, cl.cold_clip.start_ns, done_ns,
+                    cl.cold_clip.blob_bytes, 0, cl.cold_clip.blob_bytes, cl.cold_clip.rpcs_issued, cl.cold_clip.clip)
+                cl.cold_clip = baku_client.ColdClipTimer {}
+            }
+            if (!s.vp.packet.packed || cl.applied_layout != cl.skin_layout_rev) && link.state.revision > 0 && !cl.live_pose_active {
+                let target_f = std.num.clamp(s.vp.time.frame, s.vp.time.start, s.vp.time.end)
+                if bku2_show_frame(mut cl, link.state, mut s.vp, target_f) {
+                    progressed = true
+                }
+            }
+        }
+    }
+    progressed
+}
+
+pub fn bku2_poll(mut cl: baku_client.Bku2Client, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, mut perf: baku_client.PerfRing) -> bool
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
+    let now_ns = std.sys.Clock.now()
+    if !cl.ensure_connected(link.root, s.vp.session, link.registration, now_ns) { return false }
+    cl.subscribe_scene_and_list(s.vp.session, mut perf, now_ns)
+
+    let events: Vec<baku_client.Bku2Event> = []
+    if !cl.poll_events(s.vp.version > 0, mut events, mut perf, now_ns) {
+        return false
+    }
+
+    let changed = false
+    for ev in events {
+        match ev {
+            .Welcomed => {
+                let was_offline = s.vp.offline
+                s.vp.offline = false
+                if was_offline {
+                    s.status = ""
+                    s.vp.ext.error = ""
+                    s.event = "scene_reconnect"
+                    changed = true
+                }
+            }
+            .SceneUpdated | .BlobsIngested => {
+                changed = true
+            }
+            .Tabs { tabs } => {
+                s.vp.ext.tabs = tabs.clone()
+                s.vp.ext.listed = true
+                apply_want_studio(mut s)
+                let studio_idx = studio_extension_tab(s)
+                if studio_idx != NONE {
+                    let st_id = s.vp.ext.tabs[studio_idx - FIRST_EXTENSION].id.clone()
+                    if s.vp.ext.id == "" {
+                        panel_target(mut s.vp.ext, st_id, s.object)
+                        s.vp.ext.reload = false
+                        s.vp.ext.overlay_reload = false
+                        s.vp.ext.keys_reload = false
+                    }
+                    cl.subscribe_studio(st_id, s.object, mut perf, std.sys.Clock.now())
+                }
+                changed = true
+            }
+            .Panel { page } => {
+                s.vp.ext.page = page.clone()
+                s.vp.ext.loading = false
+                s.vp.ext.reload = false
+                changed = true
+            }
+            .Overlay { overlay } => {
+                if !s.vp.ext.grab.active {
+                    s.vp.ext.overlay = overlay.clone()
+                    s.vp.ext.overlay_reload = false
+                    cl.base_overlay_frame = s.vp.packet.frame
+                    s.vp.ext.frame = s.vp.packet.frame
+                    s.vp.ext.live_frame = -2147483648
+                    s.vp.ext.live_pos.clear()
+                    if s.vp.packet.packed && !cl.live_pose_active && cl.bmot_cache.valid(cl.active_bmot) {
+                        let _ = bku2_show_frame(mut cl, link.state, mut s.vp, s.vp.packet.frame)
+                    }
+                    changed = true
+                }
+            }
+            .Timeline { timeline, .. } => {
+                let next_tl = timeline.clone()
+                next_tl.ease_in = s.vp.anim.ease_in
+                next_tl.ease_out = s.vp.anim.ease_out
+                next_tl.zoom = s.vp.anim.zoom
+                s.vp.anim = move next_tl
+                s.vp.ext.keys_reload = false
+                changed = true
+            }
+            .LiveBonePose { pose } => {
+                bku2_bind_skins_to_packet(mut cl, link.state, mut s.vp)
+                s.vp.packet.palette = pose.palette.clone()
+                s.vp.packet.frame = pose.frame
+                s.vp.packet.packed = true
+                s.vp.dirty = true
+                if s.vp.ext.grab.active && s.vp.ext.grab.handle < s.vp.ext.overlay.handles.len() {
+                    let grabbed_id = s.vp.ext.overlay.handles[s.vp.ext.grab.handle].id.clone()
+                    let grabbed_pos = s.vp.ext.overlay.handles[s.vp.ext.grab.handle].pos
+                    let grabbed_rot = s.vp.ext.overlay.handles[s.vp.ext.grab.handle].rot
+                    s.vp.ext.overlay = pose.overlay.clone()
+                    for hi in 0..s.vp.ext.overlay.handles.len() {
+                        if s.vp.ext.overlay.handles[hi].id == grabbed_id {
+                            s.vp.ext.grab.handle = hi
+                            s.vp.ext.overlay.handles[hi].pos = grabbed_pos
+                            s.vp.ext.overlay.handles[hi].rot = grabbed_rot
+                            break
+                        }
+                    }
+                } else {
+                    s.vp.ext.overlay = pose.overlay.clone()
+                }
+                s.vp.ext.live_frame = -2147483648
+                s.vp.ext.live_pos.clear()
+                changed = true
+            }
+            .CyclesRaster { width, height, rgba, complete } => {
+                if sh.upload_external(CYCLES_PREVIEW_SLOT, rgba.view_of(), width.to_u64(), height.to_u64(), .Rgba8) {
+                    s.vp.preview = ViewportSurface {
+                        image: ui.ImageId.external(CYCLES_PREVIEW_SLOT),
+                        aspect: width.to_f32() / height.to_f32(),
+                    }
+                    s.vp.cycles = true
+                    if complete { s.event = "preview_complete" }
+                    changed = true
+                }
+            }
+            .CyclesInvalid { message } => {
+                s.vp.cycles = false
+                s.status = message.clone()
+                changed = true
+            }
+            .InvokeCompleted { ext_id, selection, .. } => {
+                let cur_sel = if s.object != "" { s.object.clone() } else { selection.clone() }
+                if baku_client.args_ext_target(ext_id, cur_sel) is .Some(pargs) {
+                    let rx_now = std.sys.Clock.now()
+                    let _ = cl.send_action(baku_client.TOPIC_STUDIO_PANEL, baku_client.ACT_EXT_PANEL, 0, pargs.clone(), ext_id, cur_sel, "", "", mut perf, rx_now)
+                    if !s.vp.ext.grab.active {
+                        let _ = cl.send_action(baku_client.TOPIC_STUDIO_OVERLAY, baku_client.ACT_EXT_OVERLAY, 0, pargs, ext_id, cur_sel, "", "", mut perf, rx_now)
+                    }
+                }
+                changed = true
+            }
+            .ActionError { code, message, .. } => {
+                if code == "PERMISSION_DENIED" { deny_control(mut s.vp) }
+                else if message != "" { s.vp.ext.error = short(message, 72) }
+            }
+            .ActionValue { .. } => ()
+        }
+    }
+
+    while s.vp.ext.queue.len() > 0 {
+        if (s.vp.ext.drag != NONE || s.vp.ext.grab.active) && now_ns < s.vp.ext.next_write { break }
+        s.vp.ext.next_write = now_ns + (if s.vp.ext.grab.active { 20000000u64 } else { 40000000u64 })
+        let .Ok(q) = try s.vp.ext.queue.remove(0) else { break }
+        if q.cmd == "ext.invoke" {
+            if q.operation == "clip_select" {
+                let actor = q.input.member("actor").text()
+                let clip = first(q.input.member("clip").text(), q.input.member("name").text())
+                if bku2_select_clip(mut cl, mut s, mut link, q.id, actor, clip, mut perf) { changed = true }
+            } else if q.operation == studio_drag_op(s.vp.ext) && q.operation != "" {
+                let hid = first(q.input.member("id").text(), q.input.member("handle").text())
+                let ph_str = q.input.member("phase").text()
+                let ph = if ph_str == "start" { baku_client.DRAG_PHASE_START } else if ph_str == "end" { baku_client.DRAG_PHASE_END }
+                    else if ph_str == "cancel" { baku_client.DRAG_PHASE_CANCEL } else { baku_client.DRAG_PHASE_MOVE }
+                let md_str = q.input.member("mode").text()
+                let md = if md_str == "rotate" { baku_client.DRAG_MODE_ROTATE } else if md_str == "translate" { baku_client.DRAG_MODE_TRANSLATE } else { baku_client.DRAG_MODE_PULL }
+                let pos = [
+                    baku_client.number_value(q.input.member("pos").at(0)).to_f32(),
+                    baku_client.number_value(q.input.member("pos").at(1)).to_f32(),
+                    baku_client.number_value(q.input.member("pos").at(2)).to_f32(),
+                ]
+                let rot_v = q.input.member("rot")
+                let rot = if rot_v.is_null() {
+                    [0.0f32, 0.0, 0.0, 1.0]
+                } else {
+                    [
+                        baku_client.number_value(rot_v.at(0)).to_f32(),
+                        baku_client.number_value(rot_v.at(1)).to_f32(),
+                        baku_client.number_value(rot_v.at(2)).to_f32(),
+                        baku_client.number_value(rot_v.at(3)).to_f32(),
+                    ]
+                }
+                let _ = bku2_send_drag_handle(mut cl, mut s, hid, ph, md, pos, rot, mut perf)
+            } else if baku_client.args_ext_invoke(q.id, q.operation, q.input) is .Some(iargs) {
+                let _ = cl.send_action(baku_client.TOPIC_STUDIO_PANEL, baku_client.ACT_EXT_INVOKE, 0, iargs, q.id, q.selection, "", "", mut perf, now_ns)
+            }
+        } else if q.cmd == "anim.keys.edit" {
+            if baku_client.args_anim_keys_edit(q.operation, q.input) is .Some(eargs) {
+                let _ = cl.send_action(baku_client.TOPIC_ANIM_TIMELINE, baku_client.ACT_ANIM_KEYS_EDIT, 0, eargs, q.id, q.selection, "", "", mut perf, now_ns)
+            }
+        }
+    }
+
+    if bku2_try_assemble_scene(mut cl, mut s, mut link, mut gpu, mut perf) { changed = true }
+    changed
+}
+
 fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
     let now = std.sys.Clock.now()
     if now < link.retry_at { return false }
     if link.watch.raw < 0 { link.registration = s.live.registration(s.vp.session) }
-    if link.watch.raw < 0 && !link.watch.open(link.root,s.vp.session,link.registration,"session.watch") {
-        disconnect(mut s,mut link,now)
+    if link.watch.raw < 0 && !link.watch.open(link.root, s.vp.session, link.registration, "session.watch") {
+        disconnect(mut s, mut link, now)
         return true
     }
-    let prior = link.watch.rx.len()/16777216
+    let prior = link.watch.rx.len() / 16777216
     let status = link.watch.poll()
-    if link.trace && link.watch.rx.len()/16777216 > prior {
+    if link.trace && link.watch.rx.len() / 16777216 > prior {
         std.sys.Stdio.eprintln("Receiving ${link.watch.rx.len()} of ${link.watch.total} bytes")
     }
     if status == 0 { return false }
     if status < 0 {
         if link.trace { std.sys.Stdio.eprintln("Watch closed: ${link.watch.error}") }
-        disconnect(mut s,mut link,now)
+        disconnect(mut s, mut link, now)
         return true
     }
-    if !accept_frame(mut link.state,link.watch,mut gpu) {
+    if !accept_frame(mut link.state, link.watch, mut gpu) {
         if link.trace { std.sys.Stdio.eprintln("Rejected mesh bank at ${link.state.meshes.len()}") }
         link.watch.error = "Incomplete scene update. Reconnecting…"
-        disconnect(mut s,mut link,now)
+        disconnect(mut s, mut link, now)
         return true
     }
     if link.trace {
@@ -139,27 +664,25 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     let header = link.watch.delta
     if header.structural() || link.pack.revision != header.scene_revision ||
         (header.geometry() && link.state.packet.objects != s.vp.packet.objects) {
-        pack_reset(mut link,mut s.vp,mut gpu)
+        pack_reset(mut link, mut s.vp, mut gpu)
         link.pack.revision = header.scene_revision
         link.pack.unavailable = link.disabled
     }
-    publish_delta(mut s,mut link,header)
+    publish_delta(mut s, mut link, header)
     link.watch.advance()
     link.lint.close()
-    // Lint shares the daemon scene thread. Run only on explicit request;
-    // an automatic sweep would block seeking and animation playback.
     link.lint_at = 0
     true
 }
 
 fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.Window) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     if !s.vp.cycles { link.preview.close(); return false }
     if s.vp.requested {
         if s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0 { return false }
         s.vp.requested = false
         let camera = if s.vp.rig.gate { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
-        if !link.preview.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.preview",camera }) {
+        if !link.preview.request(link.root, s.vp.session, link.registration, baku_client.Query { cmd: "scene.preview", camera }) {
             leave_render(mut s.vp)
             s.status = "Scene preview unavailable"
             return true
@@ -169,13 +692,13 @@ fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.Window) -> bool
     if status == 0 { return false }
     if status > 0 && link.preview.size > 0 {
         let data = link.preview.rx.view_of()
-        if (try image.decode(data[link.preview.offset..link.preview.offset+link.preview.size],image.Caps {})) is .Ok(frame) {
-            s.vp.preview = upload_plate(frame,mut sh,3)
+        if (try image.decode(data[link.preview.offset .. link.preview.offset + link.preview.size], image.Caps {})) is .Ok(frame) {
+            s.vp.preview = upload_plate(frame, mut sh, 3)
         }
     }
     if s.vp.preview.image.is_none() {
         s.vp.cycles = false
-        s.status = first(link.preview.error,"Scene preview unavailable")
+        s.status = first(link.preview.error, "Scene preview unavailable")
     }
     link.preview.close()
     s.event = "preview_complete"
@@ -183,22 +706,21 @@ fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.Window) -> bool
 }
 
 fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
-    // The broker intentionally exposes only observation and preview.
-    if s.vp.offline || machine_of(s.vp.session) != "local" || s.vp.version == 0 { return false }
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if s.vp.offline || baku_client.machine_of(s.vp.session) != "local" || s.vp.version == 0 { return false }
     if s.vp.refresh {
         link.lint_at = 1
         s.vp.refresh = false
     }
     if link.lint_at != 0 && std.sys.Clock.now() >= link.lint_at {
         link.lint_at = 0
-        let _ = link.lint.open(link.root,s.vp.session,link.registration,"scene.lint")
+        let _ = link.lint.open(link.root, s.vp.session, link.registration, "scene.lint")
     }
     if link.lint.raw < 0 { return false }
     let status = link.lint.poll()
     if status == 0 { return false }
     link.lint.close()
-    if status < 0 { s.status = first(link.lint.error,"Lint unavailable"); return true }
+    if status < 0 { s.status = first(link.lint.error, "Lint unavailable"); return true }
     s.findings.clear()
     s.details.clear()
     s.finding = NONE
@@ -207,17 +729,17 @@ fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
     s.vp.packet.zones.clear()
     if s.vp.shading == 3 { s.vp.dirty = true }
     for hit in link.lint.findings {
-        let title = std.text.join(hit.objects," / ")
-        let what = first(hit.message,hit.code)
+        let title = std.text.join(hit.objects, " / ")
+        let what = first(hit.message, hit.code)
         s.findings.push("${hit.severity}  ·  $what  ·  $title")
         s.details.push(hit.code.clone())
         if hit.triangle < 0 || hit.objects.len() == 0 { continue }
         for part in s.vp.packet.parts {
-            if part.name == hit.objects[0] { gpu.mark_triangle(part,hit.triangle.to_u64(),mut s.vp.packet.zones) }
+            if part.name == hit.objects[0] { gpu.mark_triangle(part, hit.triangle.to_u64(), mut s.vp.packet.zones) }
         }
     }
     let name = s.object.clone()
-    choose_object(mut s,name)
+    choose_object(mut s, name)
     s.event = "scene_lint"
     true
 }

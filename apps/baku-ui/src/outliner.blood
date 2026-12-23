@@ -1,13 +1,8 @@
 namespace baku
 
-struct EntityNode {
-    name: str, kind: str, parent: str = "", collection: str = "", prefix: str = ""
-    kids: Vec<u64> = [], owner: u64 = NONE, matches: u64 = 0, depth: u64 = 0
-}
-
 struct Outliner {
     search: ui.TextField = ui.TextField {}, filter: u64 = 0
-    nodes: Vec<EntityNode> = [], roots: Vec<u64> = [], rows: Vec<u64> = []
+    nodes: Vec<baku_client.EntityNode> = [], roots: Vec<u64> = [], rows: Vec<u64> = []
     counts: Vec<u64> = [0u64,0,0,0,0,0], toggled: Vec<str> = []
     offset: u64 = 0, epoch: u64 = 0
 }
@@ -44,7 +39,7 @@ fn entity_ink(kind: str, active: bool) -> u32 {
 fn group_id(mut tree: Outliner, mut ids: std.Map<str,u64>, name: str, prefix: str) -> u64 {
     if ids.get_cloned_str(name) is .Some(n) { return n }
     let n = tree.nodes.len()
-    tree.nodes.push(EntityNode { name:name.clone(),kind:"GROUP",prefix:prefix.clone() })
+    tree.nodes.push(baku_client.EntityNode { name:name.clone(),kind:"GROUP",prefix:prefix.clone() })
     tree.roots.push(n)
     ids.insert(name.clone(),n)
     n
@@ -108,7 +103,7 @@ fn toggle_tree(mut t: Outliner, i: u64) {
 
 // Build once per inventory. The dedicated camera, light and armature
 // groups stay easy to find even when they belong to several collections.
-fn build_tree(mut t: Outliner, move nodes: Vec<EntityNode>) {
+fn build_tree(mut t: Outliner, move nodes: Vec<baku_client.EntityNode>) {
     t.nodes = move nodes
     t.roots.clear()
     let total = t.nodes.len()
@@ -162,11 +157,11 @@ fn build_tree(mut t: Outliner, move nodes: Vec<EntityNode>) {
     filter_tree(mut t,true)
 }
 
-fn watch_entities(mut t: Outliner, p: engine.Packet, doc: SceneDelta) {
+fn watch_entities(mut t: Outliner, p: engine.Packet, doc: baku_client.SceneDelta) {
     if doc.has_tree { build_tree(mut t,doc.tree.clone()); return }
-    let nodes: Vec<EntityNode> = []
-    for name in p.objects { nodes.push(EntityNode { name:name.clone(),kind:"MESH" }) }
-    for cam in p.cameras { nodes.push(EntityNode { name:cam.name.clone(),kind:"CAMERA" }) }
+    let nodes: Vec<baku_client.EntityNode> = []
+    for name in p.objects { nodes.push(baku_client.EntityNode { name:name.clone(),kind:"MESH" }) }
+    for cam in p.cameras { nodes.push(baku_client.EntityNode { name:cam.name.clone(),kind:"CAMERA" }) }
     build_tree(mut t,move nodes)
 }
 

@@ -1,61 +1,5 @@
 namespace baku
 
-// Coordinates, sizes and offsets follow the pack producer. Everything in
-// the binary section is little endian; matrix columns are consecutive.
-const CHUNK_FRAMES: i64 = 96
-const TRACK_BUDGET: u64 = 536870912
-
-struct PackOffsets {
-    transforms: u64, visibility: u64, camera_lenses: u64, bone_palettes: u64
-    skin_joints: u64, skin_weights: u64, rest_positions: u64, rest_normals: u64, bytes: u64
-}
-struct TrackInfo { name: str, index: u64 }
-@derive(std.Eq)
-struct BonesInfo { name: str, bone_count: u64, bone_names: Vec<str> }
-struct SkinInfo {
-    object_name: str, mesh_hash: MeshKey, armature_index: u64, vertex_count: u64, mesh_to_armature: Vec<f32>
-    joints_offset: u64, weights_offset: u64, positions_offset: u64, normals_offset: u64
-}
-struct PackHeader {
-    scene_revision: u64, frame_start: i64, frame_end: i64, frame_count: u64
-    fps: f64, include_skin: bool, binary_bytes: u64, offsets: PackOffsets
-    animated_objects: Vec<TrackInfo>, animated_cameras: Vec<TrackInfo>
-    armatures: Vec<BonesInfo>, skinned_meshes: Vec<SkinInfo>
-}
-
-fn checked_layout(h: PackHeader) -> bool {
-    if h.frame_start < -1048574 || h.frame_end > 1048574 ||
-        h.frame_end < h.frame_start || h.frame_count != (h.frame_end-h.frame_start+1).to_u64() ||
-        h.frame_count > 4096 || h.binary_bytes > SNAPSHOT_LIMIT || h.fps <= 0.0 { return false }
-    let a = h.offsets
-    let n = h.animated_objects.len()
-    let c = h.animated_cameras.len()
-    if n > 32768 || c > n || a.transforms != 0 || a.visibility != h.frame_count*n*64 ||
-        a.camera_lenses != ((a.visibility+h.frame_count*n+3)/4)*4 ||
-        a.bone_palettes != a.camera_lenses+h.frame_count*c*8 { return false }
-    for i in 0..n { if h.animated_objects[i].index != i { return false } }
-    for cam in h.animated_cameras {
-        if cam.index >= n || h.animated_objects[cam.index].name != cam.name { return false }
-    }
-    let bones = 0u64
-    for arm in h.armatures {
-        if arm.bone_count > 65535 || arm.bone_count != arm.bone_names.len() { return false }
-        bones += arm.bone_count
-    }
-    if a.skin_joints != a.bone_palettes+h.frame_count*bones*64 { return false }
-    let vertices = 0u64
-    for skin in h.skinned_meshes {
-        if !h.include_skin || skin.mesh_to_armature.len() != 16 || skin.armature_index >= h.armatures.len() || skin.vertex_count > SNAPSHOT_LIMIT/48 ||
-            skin.joints_offset != a.skin_joints+8*vertices || skin.weights_offset != a.skin_weights+16*vertices ||
-            skin.positions_offset != a.rest_positions+12*vertices || skin.normals_offset != a.rest_normals+12*vertices { return false }
-        vertices += skin.vertex_count
-    }
-    a.skin_weights == a.skin_joints+8*vertices && a.rest_positions == a.skin_weights+16*vertices &&
-        a.rest_normals == a.rest_positions+12*vertices && a.bytes == a.rest_normals+12*vertices && a.bytes == h.binary_bytes
-}
-
-@derive(Copy)
-struct ReadyRange { first: i64, last: i64 }
 @derive(Copy)
 struct PartTrack { part: u64, track: u64, mesh: u64 }
 @derive(Copy)
@@ -76,7 +20,7 @@ struct PlaybackPack {
     revision: u64 = 0, unavailable: bool = false, layout: u64 = 0, current: u64 = NONE
     wanted: i64 = 0, last: i64 = 0, loading: bool = false, uploading: bool = false, uploaded: u64 = 0
     limited: bool = false, tick: u64 = 0, memory: u64 = 0, requests: u64 = 0, played: u64 = 0
-    chunk: MotionChunk = MotionChunk {}, skeleton: Vec<BonesInfo> = []
+    chunk: MotionChunk = MotionChunk {}, skeleton: Vec<baku_client.BonesInfo> = []
 }
 
 fn PlaybackPack.find(pack: PlaybackPack, frame: i64) -> u64 {
@@ -86,68 +30,63 @@ fn PlaybackPack.find(pack: PlaybackPack, frame: i64) -> u64 {
     NONE
 }
 
-fn PlaybackPack.next(pack: PlaybackPack, t: SceneTime) -> Option<ReadyRange> {
+fn PlaybackPack.next(pack: PlaybackPack, t: SceneTime) -> Option<baku_client.ReadyRange> {
     let start = t.start
     if t.pending && pack.find(t.frame) == NONE {
-        start = t.start+((t.frame-t.start)/CHUNK_FRAMES)*CHUNK_FRAMES
+        start = t.start + ((t.frame - t.start) / baku_client.CHUNK_FRAMES) * baku_client.CHUNK_FRAMES
     } else {
-        if pack.limited || pack.memory >= TRACK_BUDGET { return .None }
-        while start <= t.end && pack.find(start) != NONE { start += CHUNK_FRAMES }
+        if pack.limited || pack.memory >= baku_client.TRACK_BUDGET { return .None }
+        while start <= t.end && pack.find(start) != NONE { start += baku_client.CHUNK_FRAMES }
     }
     if start > t.end { return .None }
-    .Some(ReadyRange { first:start,last:std.num.min(t.end,start+CHUNK_FRAMES-1) })
+    .Some(baku_client.ReadyRange { first: start, last: std.num.min(t.end, start + baku_client.CHUNK_FRAMES - 1) })
 }
 
-// Tracks are relative to the watch snapshot, not to the previous row.
-// A prop may have moved before this chunk and hold for the entire range.
-// Classify it once so that it can join the cached color/depth pass.
-fn held_track(h: PackHeader, data: [u8], index: u64) -> bool {
-    let start = index*64
-    let first = data[start..start+64]
-    let visible = data[h.offsets.visibility+index]
+fn held_track(h: baku_client.PackHeader, data: [u8], index: u64) -> bool {
+    let start = index * 64
+    let first = data[start .. start + 64]
+    let visible = data[h.offsets.visibility + index]
     for row in 1..h.frame_count {
-        let i = index+row*h.animated_objects.len()
-        if data[h.offsets.visibility+i] != visible ||
-            !std.bytes.eq(first,data[i*64..i*64+64]) { return false }
+        let i = index + row * h.animated_objects.len()
+        if data[h.offsets.visibility + i] != visible ||
+            !std.bytes.eq(first, data[i * 64 .. i * 64 + 64]) { return false }
     }
     true
 }
 
-fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: PackHeader, data: [u8]) -> bool {
-    if !checked_layout(h) || h.binary_bytes != data.len || h.scene_revision != pack.revision ||
+fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: baku_client.PackHeader, data: [u8]) -> bool {
+    if !baku_client.checked_layout(h) || h.binary_bytes != data.len || h.scene_revision != pack.revision ||
         h.frame_start != pack.wanted || h.frame_end != pack.last || h.include_skin != (pack.chunks.len() == 0) { return false }
     if !h.include_skin && h.armatures != pack.skeleton { return false }
-    let chunk = MotionChunk { first:h.frame_start,last:h.frame_end,stride:h.animated_objects.len(),
-        visibility:h.offsets.visibility,lenses:h.offsets.camera_lenses,bones:h.offsets.bone_palettes }
-    let parts = std.Map.new<str,u64>()
-    for i in 0..state.packet.parts.len() { parts.insert(state.packet.parts[i].name.clone(),i) }
-    let objects = std.Map.new<str,u64>()
+    let chunk = MotionChunk { first: h.frame_start, last: h.frame_end, stride: h.animated_objects.len(),
+        visibility: h.offsets.visibility, lenses: h.offsets.camera_lenses, bones: h.offsets.bone_palettes }
+    let parts = std.Map.new<str, u64>()
+    for i in 0..state.packet.parts.len() { parts.insert(state.packet.parts[i].name.clone(), i) }
+    let objects = std.Map.new<str, u64>()
     for obj in h.animated_objects {
-        objects.insert(obj.name.clone(),obj.index)
+        objects.insert(obj.name.clone(), obj.index)
         let part = parts.get(obj.name) ?? continue
         let inst = state.names.get(obj.name) ?? return false
         let mesh = state.hashes.get(state.instances[inst].hash) ?? return false
-        let entry = PartTrack { part,track:obj.index,mesh }
-        if held_track(h,data,obj.index) { chunk.fixed.push(entry) }
+        let entry = PartTrack { part, track: obj.index, mesh }
+        if held_track(h, data, obj.index) { chunk.fixed.push(entry) }
         else { chunk.tracks.push(entry) }
     }
     for i in 0..h.animated_cameras.len() {
         let entry = h.animated_cameras[i]
-        let index = camera_choice(state.packet,entry.name)
+        let index = camera_choice(state.packet, entry.name)
         if index == 0 { continue }
-        let cam = state.packet.cameras[index-1]
-        let sensor = 2.0*std.f32.tan(cam.pose[9]*0.5)*cam.lens
-        chunk.cameras.push(CameraTrack { camera:index-1,track:entry.index,lens:i,sensor })
+        let cam = state.packet.cameras[index - 1]
+        let sensor = 2.0 * std.f32.tan(cam.pose[9] * 0.5) * cam.lens
+        chunk.cameras.push(CameraTrack { camera: index - 1, track: entry.index, lens: i, sensor })
     }
     let bases: Vec<u64> = []
     let total = 0u64
     for rig in h.armatures {
         let track = objects.get(rig.name) ?? return false
-        chunk.rigs.push(RigTrack { track,count:rig.bone_count })
+        chunk.rigs.push(RigTrack { track, count: rig.bone_count })
         bases.push(total)
-        // Joint == bone_count is the rigid fallback for unweighted
-        // vertices. Append this armature's own world matrix to its palette.
-        total += rig.bone_count+1
+        total += rig.bone_count + 1
     }
     if h.include_skin {
         pack.skeleton = h.armatures.clone()
@@ -157,14 +96,14 @@ fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: PackHeader, data:
             let mesh = state.hashes.get(skin.mesh_hash) ?? return false
             let slot = state.meshes[mesh].slot
             if slot != state.packet.parts[part].slot { return false }
-            let source = engine.SkinSource { slot,vertices:skin.vertex_count,positions:skin.positions_offset,
-                normals:skin.normals_offset,joints:skin.joints_offset,weights:skin.weights_offset,
-                bone_count:h.armatures[skin.armature_index].bone_count }
+            let source = engine.SkinSource { slot, vertices: skin.vertex_count, positions: skin.positions_offset,
+                normals: skin.normals_offset, joints: skin.joints_offset, weights: skin.weights_offset,
+                bone_count: h.armatures[skin.armature_index].bone_count }
             for i in 0..16u64 { source.to_rig[i] = skin.mesh_to_armature[i] }
-            pack.skins.push(SkinBinding { part,base:bases[skin.armature_index],source })
+            pack.skins.push(SkinBinding { part, base: bases[skin.armature_index], source })
         }
     }
-    chunk.bytes.push_bytes(data[0..h.offsets.skin_joints])
+    chunk.bytes.push_bytes(data[0 .. h.offsets.skin_joints])
     pack.chunk = move chunk
     pack.uploading = true
     if !h.include_skin { pack.uploaded = pack.skins.len() }
@@ -173,7 +112,7 @@ fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: PackHeader, data:
 
 fn finish_chunk(mut pack: PlaybackPack, mut t: SceneTime) {
     let size = pack.chunk.bytes.len()
-    while pack.memory+size > TRACK_BUDGET && pack.chunks.len() > 0 {
+    while pack.memory + size > baku_client.TRACK_BUDGET && pack.chunks.len() > 0 {
         let oldest = 0u64
         for i in 1..pack.chunks.len() {
             if pack.chunks[i].used < pack.chunks[oldest].used { oldest = i }
@@ -191,14 +130,13 @@ fn finish_chunk(mut pack: PlaybackPack, mut t: SceneTime) {
     pack.uploading = false
     pack.loading = false
     t.ready.clear()
-    // Merge adjacent ranges even after a priority scrub loads them out of order.
     for chunk in pack.chunks {
-        let range = ReadyRange { first:chunk.first,last:chunk.last }
+        let range = baku_client.ReadyRange { first: chunk.first, last: chunk.last }
         let i = 0u64
         while i < t.ready.len() {
-            if t.ready[i].last+1 == range.first || range.last+1 == t.ready[i].first {
-                range.first = std.num.min(range.first,t.ready[i].first)
-                range.last = std.num.max(range.last,t.ready[i].last)
+            if t.ready[i].last + 1 == range.first || range.last + 1 == t.ready[i].first {
+                range.first = std.num.min(range.first, t.ready[i].first)
+                range.last = std.num.max(range.last, t.ready[i].last)
                 let _ = try t.ready.swap_remove(i)
             } else { i += 1 }
         }
@@ -207,78 +145,76 @@ fn finish_chunk(mut pack: PlaybackPack, mut t: SceneTime) {
 }
 
 fn packed_matrix(data: [u8], at: u64, mut m: Vec<f32>)
-    requires data.len >= 64 && at <= data.len-64 && m.len() >= 16 {
+    requires data.len >= 64 && at <= data.len - 64 && m.len() >= 16 {
     for i in 0..4u64 {
-        let col = std.simd.f32x4.to_array(std.simd.f32x4.load(data,at+16*i))
-        m[i*4] = col[0]; m[i*4+1] = col[2]
-        m[i*4+2] = -col[1]; m[i*4+3] = col[3]
+        let col = std.simd.f32x4.to_array(std.simd.f32x4.load(data, at + 16 * i))
+        m[i * 4] = col[0]; m[i * 4 + 1] = col[2]
+        m[i * 4 + 2] = -col[1]; m[i * 4 + 3] = col[3]
     }
 }
 
 fn animate_cameras(mut p: engine.Packet, chunk: MotionChunk, row: u64, bytes: [u8]) {
     for cam in chunk.cameras {
         let n = cam.camera
-        let at = (row*chunk.stride+cam.track)*64
-        let offset = chunk.lenses+row*(chunk.bones-chunk.lenses)/(chunk.last-chunk.first+1).to_u64()+cam.lens*8
-        let lens = read_float(bytes,offset)
+        let at = (row * chunk.stride + cam.track) * 64
+        let offset = chunk.lenses + row * (chunk.bones - chunk.lenses) / (chunk.last - chunk.first + 1).to_u64() + cam.lens * 8
+        let lens = baku_client.read_float(bytes, offset)
         let pose = p.cameras[n].pose.clone()
-        pose[0] = read_float(bytes,at+48); pose[1] = read_float(bytes,at+56); pose[2] = -read_float(bytes,at+52)
-        pose[3] = pose[0]-read_float(bytes,at+32); pose[4] = pose[1]-read_float(bytes,at+40); pose[5] = pose[2]+read_float(bytes,at+36)
-        pose[6] = read_float(bytes,at+16); pose[7] = read_float(bytes,at+24); pose[8] = -read_float(bytes,at+20)
-        if p.cameras[n].ortho > 0.0 { p.cameras[n].ortho = read_float(bytes,offset+4)/std.f32.max(1.0,p.cameras[n].aspect) }
-        else if lens > 0.0 { pose[9] = 2.0*std.f32.atan(cam.sensor/(2.0*lens)) }
+        pose[0] = baku_client.read_float(bytes, at + 48); pose[1] = baku_client.read_float(bytes, at + 56); pose[2] = -baku_client.read_float(bytes, at + 52)
+        pose[3] = pose[0] - baku_client.read_float(bytes, at + 32); pose[4] = pose[1] - baku_client.read_float(bytes, at + 40); pose[5] = pose[2] + baku_client.read_float(bytes, at + 36)
+        pose[6] = baku_client.read_float(bytes, at + 16); pose[7] = baku_client.read_float(bytes, at + 24); pose[8] = -baku_client.read_float(bytes, at + 20)
+        if p.cameras[n].ortho > 0.0 { p.cameras[n].ortho = baku_client.read_float(bytes, offset + 4) / std.f32.max(1.0, p.cameras[n].aspect) }
+        else if lens > 0.0 { pose[9] = 2.0 * std.f32.atan(cam.sensor / (2.0 * lens)) }
         p.cameras[n].lens = lens
         if p.cameras[n].name == p.camera { p.lens = lens; p.pose = pose.clone() }
         p.cameras[n].pose = move pose
     }
 }
 
-// Exact transformed AABB using the absolute linear part. No corner arrays,
-// heap growth, or name lookup in the per-frame path.
 fn motion_bounds(mut b: Vec<f32>, local: Vec<f32>, m: Vec<f32>) {
-    let x = 0.5*(local[0]+local[3])
-    let y = 0.5*(local[1]+local[4])
-    let z = 0.5*(local[2]+local[5])
-    let dx = 0.5*(local[3]-local[0])
-    let dy = 0.5*(local[4]-local[1])
-    let dz = 0.5*(local[5]-local[2])
+    let x = 0.5 * (local[0] + local[3])
+    let y = 0.5 * (local[1] + local[4])
+    let z = 0.5 * (local[2] + local[5])
+    let dx = 0.5 * (local[3] - local[0])
+    let dy = 0.5 * (local[4] - local[1])
+    let dz = 0.5 * (local[5] - local[2])
     for i in 0..3u64 {
-        let mid = m[i]*x+m[i+4]*y+m[i+8]*z+m[i+12]
-        let half = std.f32.abs(m[i])*dx+std.f32.abs(m[i+4])*dy+std.f32.abs(m[i+8])*dz
-        b[i] = mid-half; b[i+3] = mid+half
+        let mid = m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12]
+        let half = std.f32.abs(m[i]) * dx + std.f32.abs(m[i + 4]) * dy + std.f32.abs(m[i + 8]) * dz
+        b[i] = mid - half; b[i + 3] = mid + half
     }
 }
 
 fn apply_tracks(mut p: engine.Packet, state: DeltaState, chunk: MotionChunk, tracks: Vec<PartTrack>, row: u64) {
     let bytes = chunk.bytes.view_of()
     for entry in tracks {
-        let idx = row*chunk.stride+entry.track
+        let idx = row * chunk.stride + entry.track
         let j = entry.part
-        p.parts[j].visible = bytes[chunk.visibility+idx] != 0
-        packed_matrix(bytes,idx*64,mut p.parts[j].world)
-        motion_bounds(mut p.parts[j].bounds,state.meshes[entry.mesh].bounds,p.parts[j].world)
+        p.parts[j].visible = bytes[chunk.visibility + idx] != 0
+        packed_matrix(bytes, idx * 64, mut p.parts[j].world)
+        motion_bounds(mut p.parts[j].bounds, state.meshes[entry.mesh].bounds, p.parts[j].world)
     }
 }
 
 fn animate_chunk(mut p: engine.Packet, state: DeltaState, chunk: MotionChunk, frame: i64) {
     let bytes = chunk.bytes.view_of()
-    let row = (frame-chunk.first).to_u64()
-    apply_tracks(mut p,state,chunk,chunk.tracks,row)
-    animate_cameras(mut p,chunk,row,bytes)
-    let per_frame = (chunk.bytes.len()-chunk.bones)/(chunk.last-chunk.first+1).to_u64()
-    let floats = per_frame/4+16*chunk.rigs.len()
-    if p.palette.len() != floats { p.palette = Vec.filled(floats,0.0f32) }
+    let row = (frame - chunk.first).to_u64()
+    apply_tracks(mut p, state, chunk, chunk.tracks, row)
+    animate_cameras(mut p, chunk, row, bytes)
+    let per_frame = (chunk.bytes.len() - chunk.bones) / (chunk.last - chunk.first + 1).to_u64()
+    let floats = per_frame / 4 + 16 * chunk.rigs.len()
+    if p.palette.len() != floats { p.palette = Vec.filled(floats, 0.0f32) }
     let dst = 0u64
-    let at = chunk.bones+row*per_frame
+    let at = chunk.bones + row * per_frame
     for rig in chunk.rigs {
-        for i in 0..rig.count*4 {
-            let col = std.simd.f32x4.to_array(std.simd.f32x4.load(bytes,at+16*i))
-            p.palette[dst] = col[0]; p.palette[dst+1] = col[1]; p.palette[dst+2] = col[2]; p.palette[dst+3] = col[3]
+        for i in 0..rig.count * 4 {
+            let col = std.simd.f32x4.to_array(std.simd.f32x4.load(bytes, at + 16 * i))
+            p.palette[dst] = col[0]; p.palette[dst + 1] = col[1]; p.palette[dst + 2] = col[2]; p.palette[dst + 3] = col[3]
             dst += 4
         }
-        at += rig.count*64
-        let root = (row*chunk.stride+rig.track)*64
-        for i in 0..16u64 { p.palette[dst+i] = read_float(bytes,root+4*i) }
+        at += rig.count * 64
+        let root = (row * chunk.stride + rig.track) * 64
+        for i in 0..16u64 { p.palette[dst + i] = baku_client.read_float(bytes, root + 4 * i) }
         dst += 16
     }
     p.frame = frame
@@ -289,14 +225,12 @@ fn PlaybackPack.show(mut pack: PlaybackPack, state: DeltaState, mut vp: SceneVie
     let at = pack.find(frame)
     if at == NONE { return false }
     if pack.current != at || !vp.packet.packed {
-        // Rebase omitted and held tracks, including a jump from a legacy
-        // pose or an evicted chunk. Keep the resident geometry by slot.
         vp.packet = state.packet.clone()
-        apply_tracks(mut vp.packet,state,pack.chunks[at],pack.chunks[at].fixed,0)
+        apply_tracks(mut vp.packet, state, pack.chunks[at], pack.chunks[at].fixed, 0)
         for entry in pack.chunks[at].tracks { vp.packet.drivers.push(entry.part) }
         for i in 0..pack.skins.len() {
             let skin = pack.skins[i]
-            vp.packet.parts[skin.part].skin = i+1
+            vp.packet.parts[skin.part].skin = i + 1
             vp.packet.parts[skin.part].bone_base = skin.base
         }
         pack.current = at
@@ -306,61 +240,31 @@ fn PlaybackPack.show(mut pack: PlaybackPack, state: DeltaState, mut vp: SceneVie
     pack.tick += 1
     pack.played += 1
     pack.chunks[at].used = pack.tick
-    animate_chunk(mut vp.packet,state,pack.chunks[at],frame)
-    update_live_handles(pack,state,mut vp,at,frame)
+    animate_chunk(mut vp.packet, state, pack.chunks[at], frame)
+    update_live_handles(pack, state, mut vp, at, frame)
     vp.dirty = true
     true
 }
 
-fn handle_bone_index(names: Vec<str>, id: str) -> u64 {
-    for i in 0..names.len() { if names[i] == id { return i } }
-    let candidates: [str] = match id {
-        "pelvis" => ["root","hips","pelvis"]
-        "spine" => ["c_spine1","c_spine0","spine"]
-        "chest" => ["c_spine3","c_spine2","chest"]
-        "neck" => ["c_neck","neck"]
-        "head" => ["c_head","head"]
-        "l_shoulder" => ["l_uparm","l_upperarm","upperarm_l","l_arm"]
-        "l_elbow" => ["l_lowarm","l_forearm","lowerarm_l","forearm_l"]
-        "l_wrist" => ["l_wrist","l_hand","hand_l"]
-        "l_hip" => ["l_upleg","l_thigh","thigh_l","l_leg"]
-        "l_knee" => ["l_lowleg","l_shin","shin_l","calf_l"]
-        "l_ankle" => ["l_foot","l_ankle","foot_l"]
-        "l_toe" => ["l_ball","l_toe","ball_l","toe_l"]
-        "r_shoulder" => ["r_uparm","r_upperarm","upperarm_r","r_arm"]
-        "r_elbow" => ["r_lowarm","r_forearm","lowerarm_r","forearm_r"]
-        "r_wrist" => ["r_wrist","r_hand","hand_r"]
-        "r_hip" => ["r_upleg","r_thigh","thigh_r","r_leg"]
-        "r_knee" => ["r_lowleg","r_shin","shin_r","calf_r"]
-        "r_ankle" => ["r_foot","r_ankle","foot_r"]
-        "r_toe" => ["r_ball","r_toe","ball_r","toe_r"]
-        _ => []
-    }
-    for c in candidates {
-        for i in 0..names.len() { if names[i] == c { return i } }
-    }
-    NONE
-}
-
-fn read_bone_mat(chunk: MotionChunk, row: u64, bone_idx: u64) -> [f32;16] {
+fn read_bone_mat(chunk: MotionChunk, row: u64, bone_idx: u64) -> [f32; 16] {
     let bytes = chunk.bytes.view_of()
-    let per_frame = (bytes.len-chunk.bones)/(chunk.last-chunk.first+1).to_u64()
-    let at = chunk.bones+row*per_frame+bone_idx*64
+    let per_frame = (bytes.len - chunk.bones) / (chunk.last - chunk.first + 1).to_u64()
+    let at = chunk.bones + row * per_frame + bone_idx * 64
     let m = [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0]
-    if at+64 <= bytes.len {
-        for i in 0..16u64 { m[i] = read_float(bytes,at+4*i) }
+    if at + 64 <= bytes.len {
+        for i in 0..16u64 { m[i] = baku_client.read_float(bytes, at + 4 * i) }
     }
     m
 }
 
-fn transform_between_palettes(s0: [f32;16], s1: [f32;16], p: [f32;3]) -> [f32;3] {
+fn transform_between_palettes(s0: [f32; 16], s1: [f32; 16], p: [f32; 3]) -> [f32; 3] {
     let c0x = s0[0]; let c0y = s0[1]; let c0z = s0[2]
     let c1x = s0[4]; let c1y = s0[5]; let c1z = s0[6]
     let c2x = s0[8]; let c2y = s0[9]; let c2z = s0[10]
     let r0x = c1y*c2z-c1z*c2y; let r0y = c1z*c2x-c1x*c2z; let r0z = c1x*c2y-c1y*c2x
     let det = c0x*r0x+c0y*r0y+c0z*r0z
     if std.f32.abs(det) < 1.0e-10 { return p }
-    let inv = 1.0/det
+    let inv = 1.0 / det
     let r1x = c2y*c0z-c2z*c0y; let r1y = c2z*c0x-c2x*c0z; let r1z = c2x*c0y-c2y*c0x
     let r2x = c0y*c1z-c0z*c1y; let r2y = c0z*c1x-c0x*c1z; let r2z = c0x*c1y-c0y*c1x
     let qx = p[0]-s0[12]; let qy = p[1]-s0[13]; let qz = p[2]-s0[14]
@@ -388,17 +292,17 @@ fn update_live_handles(pack: PlaybackPack, state: DeltaState, mut vp: SceneView,
         return
     }
     let names = pack.skeleton[0].bone_names
-    let base_row = (base_frame-pack.chunks[base_idx].first).to_u64()
-    let cur_row = (frame-pack.chunks[cur_idx].first).to_u64()
+    let base_row = (base_frame - pack.chunks[base_idx].first).to_u64()
+    let cur_row = (frame - pack.chunks[cur_idx].first).to_u64()
     vp.ext.live_pos.clear()
     for h in vp.ext.overlay.handles {
-        let bi = handle_bone_index(names,h.id)
+        let bi = baku_client.handle_bone_index(names, h.id)
         if bi == NONE || bi >= pack.chunks[base_idx].rigs[0].count {
             vp.ext.live_pos.push(h.pos)
         } else {
-            let s0 = read_bone_mat(pack.chunks[base_idx],base_row,bi)
-            let s1 = read_bone_mat(pack.chunks[cur_idx],cur_row,bi)
-            vp.ext.live_pos.push(transform_between_palettes(s0,s1,h.pos))
+            let s0 = read_bone_mat(pack.chunks[base_idx], base_row, bi)
+            let s1 = read_bone_mat(pack.chunks[cur_idx], cur_row, bi)
+            vp.ext.live_pos.push(transform_between_palettes(s0, s1, h.pos))
         }
     }
     vp.ext.live_frame = frame
@@ -407,37 +311,33 @@ fn update_live_handles(pack: PlaybackPack, state: DeltaState, mut vp: SceneView,
 fn pack_reset(mut link: SceneLink, mut vp: SceneView, mut gpu: engine.Monitor)
     needs { std.sys.Net, engine.gpu.Dawn } {
     link.transfer.close()
-    link.transfer = Rpc {}
+    link.transfer = baku_client.Rpc {}
     gpu.clear_skin()
     link.pack = PlaybackPack {}
     vp.time.ready.clear()
 }
 
 fn poll_pack(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
     if link.pack.unavailable || s.vp.offline || link.state.revision == 0 { return false }
     if link.pack.loading && !link.pack.uploading && (s.vp.requested || s.vp.ext.queue.len() > 0 || link.seek.raw >= 0) {
         link.transfer.close()
-        link.transfer = Rpc {}
+        link.transfer = baku_client.Rpc {}
         link.pack.loading = false
         return false
     }
-    // A released scrub outside the current range takes priority over
-    // speculative loading. Closing this one stream cancels its sampling.
     if link.pack.loading && !link.pack.uploading && s.vp.time.pending && !s.vp.time.dragging &&
         link.pack.find(s.vp.time.frame) == NONE && (s.vp.time.frame < link.pack.wanted || s.vp.time.frame > link.pack.last) {
         link.transfer.close()
-        link.transfer = Rpc {}
+        link.transfer = baku_client.Rpc {}
         link.pack.loading = false
     }
     if !link.pack.loading {
-        // One speculative read per chunk, independent of presentation.
-        // No network work is started inside the timed playback loop.
         if link.measure || link.preview.raw >= 0 || (link.panels.raw >= 0 && link.sent.cmd == "ext.invoke") || link.seek.raw >= 0 || s.vp.time.waiting || s.vp.requested || s.vp.ext.queue.len() > 0 { return false }
         if s.vp.time.dragging { return false }
         let .Some(next) = link.pack.next(s.vp.time) else { return false }
-        let q = Query { cmd:"scene.playback_pack",frame:next.first,last:next.last,skin:link.pack.chunks.len() == 0 }
-        if !link.transfer.request(link.root,s.vp.session,link.registration,q) {
+        let q = baku_client.Query { cmd: "scene.playback_pack", frame: next.first, last: next.last, skin: link.pack.chunks.len() == 0 }
+        if !link.transfer.request(link.root, s.vp.session, link.registration, q) {
             link.pack.unavailable = true
             return false
         }
@@ -455,25 +355,23 @@ fn poll_pack(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> boo
         if status == 1 {
             if link.transfer.pack_header is .Some(h) {
                 let data = link.transfer.rx.view_of()
-                ok = prepare_chunk(mut link.pack,link.state,h,data[link.transfer.offset..link.transfer.offset+link.transfer.size])
+                ok = prepare_chunk(mut link.pack, link.state, h, data[link.transfer.offset .. link.transfer.offset + link.transfer.size])
             }
         }
         if !ok {
             if link.trace { std.sys.Stdio.eprintln("Pack unavailable at ${link.pack.wanted}: ${link.transfer.error}") }
-            link.transfer = Rpc {}
+            link.transfer = baku_client.Rpc {}
             link.pack.loading = false
             link.pack.unavailable = true
             return true
         }
     }
-    // Skin data is resident for the subscription. Budget the one-time
-    // interleave/upload separately from nonblocking socket reads.
-    let until = std.sys.Clock.now()+2500000
+    let until = std.sys.Clock.now() + 2500000
     while link.pack.uploaded < link.pack.skins.len() {
         let skin = link.pack.skins[link.pack.uploaded]
         let data = link.transfer.rx.view_of()
-        if !gpu.store_skin(skin.source,data[link.transfer.offset..link.transfer.offset+link.transfer.size]) {
-            pack_reset(mut link,mut s.vp,mut gpu)
+        if !gpu.store_skin(skin.source, data[link.transfer.offset .. link.transfer.offset + link.transfer.size]) {
+            pack_reset(mut link, mut s.vp, mut gpu)
             link.pack.unavailable = true
             return true
         }
@@ -483,7 +381,7 @@ fn poll_pack(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> boo
     if link.trace {
         std.sys.Stdio.eprintln("Ready ${link.pack.wanted}..${link.pack.last} tracks=${link.pack.chunk.stride} moving=${link.pack.chunk.tracks.len()} held=${link.pack.chunk.fixed.len()} rigs=${link.pack.chunk.rigs.len()} skins=${link.pack.skins.len()} bytes=${link.transfer.size}")
     }
-    finish_chunk(mut link.pack,mut s.vp.time)
-    link.transfer = Rpc {}
+    finish_chunk(mut link.pack, mut s.vp.time)
+    link.transfer = baku_client.Rpc {}
     true
 }

@@ -108,7 +108,7 @@ fn gizmo_shape(s: Studio, w: f32, h: f32, i: u64) -> GizmoShape {
 
 fn gizmo_at(s: Studio, w: f32, h: f32, pos: [f32;3], kind: u8) -> GizmoShape {
     let g = GizmoShape {}
-    if kind == GIZMO_NONE || kind > GIZMO_ROTATE { return g }
+    if kind == baku_client.GIZMO_NONE || kind > baku_client.GIZMO_ROTATE { return g }
     let o = studio_project(s,w,h,pos)
     if o.len() != 3 { return g }
     g.ox = o[0]; g.oy = o[1]; g.depth = o[2]; g.kind = kind
@@ -123,7 +123,7 @@ fn gizmo_at(s: Studio, w: f32, h: f32, pos: [f32;3], kind: u8) -> GizmoShape {
         let t = studio_project(s,w,h,offset(pos,k,g.length))
         if t.len() == 3 { g.tips[3*k] = t[0]; g.tips[3*k+1] = t[1]; g.tips[3*k+2] = t[2]; g.tip_ok[k] = true }
     }
-    if g.kind == GIZMO_ROTATE {
+    if g.kind == baku_client.GIZMO_ROTATE {
         let radius = g.length*0.85
         for k in 0..3u64 {
             let u = (k+1)%3
@@ -160,7 +160,7 @@ fn gizmo_part(g: GizmoShape, x: f32, y: f32) -> u64 {
     if !g.valid { return 0 }
     let best = 0u64
     let nearest = PICK_PT
-    if g.kind == GIZMO_TRANSLATE {
+    if g.kind == baku_client.GIZMO_TRANSLATE {
         for k in 0..3u64 {
             let u = (k+1)%3
             let v = (k+2)%3
@@ -181,7 +181,7 @@ fn gizmo_part(g: GizmoShape, x: f32, y: f32) -> u64 {
             let d = segment_distance(x,y,g.ox,g.oy,g.tips[3*k],g.tips[3*k+1])
             if d < nearest { nearest = d; best = 1+k }
         }
-    } else if g.kind == GIZMO_ROTATE {
+    } else if g.kind == baku_client.GIZMO_ROTATE {
         for k in 0..3u64 {
             for j in 0..RING_STEPS {
                 let a = k*(RING_STEPS+1)+j
@@ -233,7 +233,7 @@ fn drag_pose(s: Studio, w: f32, h: f32, x: f32, y: f32) -> (bool,[f32;3],[f32;4]
     if grab.handle >= s.vp.ext.overlay.handles.len() { return (false,pos,rot) }
     // Measure from where the drag began; a dot without a gizmo still has axes.
     let kind = s.vp.ext.overlay.handles[grab.handle].gizmo
-    let g = gizmo_at(s,w,h,grab.pos,if kind == GIZMO_NONE { GIZMO_TRANSLATE } else { kind })
+    let g = gizmo_at(s,w,h,grab.pos,if kind == baku_client.GIZMO_NONE { baku_client.GIZMO_TRANSLATE } else { kind })
     if !g.valid { return (false,pos,rot) }
     let dx = x-grab.x
     let dy = y-grab.y
@@ -282,8 +282,8 @@ fn drag_pose(s: Studio, w: f32, h: f32, x: f32, y: f32) -> (bool,[f32;3],[f32;4]
     (true,pos,rot)
 }
 
-fn float_list(values: [f32]) -> WireValue {
-    let items: Vec<WireValue> = []
+fn float_list(values: [f32]) -> baku_client.WireValue {
+    let items: Vec<baku_client.WireValue> = []
     for x in values { items.push(.Number { value:x.to_f64() }) }
     .List { items }
 }
@@ -294,7 +294,7 @@ fn send_drag(mut e: Extensions, phase: str) {
     let tab_drag = studio_drag_op(e)
     if tab_drag == "" || e.grab.handle >= e.overlay.handles.len() { return }
     let h = e.overlay.handles[e.grab.handle]
-    let input = WireValue.Object { keys:["id","mode","phase","pos","rot"],items:[.Str { value:h.id.clone() },
+    let input = baku_client.WireValue.Object { keys:["id","mode","phase","pos","rot"],items:[.Str { value:h.id.clone() },
         .Str { value:grab_mode(e.grab.part) },.Str { value:phase.clone() },float_list(h.pos),float_list(h.rot)] }
     drag_query(mut e,tab_drag,input)
 }
@@ -605,7 +605,7 @@ fn paint_gizmo(k: GizmoInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
     let g = k.g
     if !g.valid { return c }
     let o = ui.canvas.Pt.new(g.ox,g.oy)
-    if g.kind == GIZMO_TRANSLATE {
+    if g.kind == baku_client.GIZMO_TRANSLATE {
         for n in 0..3u64 {
             let u = (n+1)%3
             let v = (n+2)%3
@@ -634,7 +634,7 @@ fn paint_gizmo(k: GizmoInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
                 ui.canvas.Pt.new(tip.x+uy*4.8,tip.y-ux*4.8),ink,0u32)
         }
         c.arc(o,3.0,0.0,6.2832,ui.canvas.StrokeStyle { width:6.0,ink:rgb(TEXT) })
-    } else if g.kind == GIZMO_ROTATE {
+    } else if g.kind == baku_client.GIZMO_ROTATE {
         for n in 0..3u64 {
             let ink = rgb(if k.hot == 7+n { SELECT_INK } else { AXIS_INK[n] })
             let st = ui.canvas.StrokeStyle { width:if k.hot == 7+n { 3.2 } else { 2.0 },ink,caps:ui.CAP_ROUND }

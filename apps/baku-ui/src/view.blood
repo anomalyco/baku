@@ -127,7 +127,7 @@ fn header(s: Studio, mut v: ui.View<Msg>, width: f32) {
     let small = if compact { 34.0f32 } else { 0.0f32 }
     button(mut v,k,Btn { key:"director",label:"Director",value:"OpenCode · Cmd L",symbol:"bubble.left",
         selected:s.desk.panel == DIRECTOR,icon_only:compact,width:small },.Drawer { panel:DIRECTOR })
-    if s.live.session != "" && machine_of(s.live.session) == "local" {
+    if s.live.session != "" && baku_client.machine_of(s.live.session) == "local" {
         button(mut v,k,Btn { key:"action.lint",label:"Lint",value:"session=${s.live.session}",symbol:"checkmark.seal",tone:Tone.Ghost,icon_only:compact,width:small },.Lint)
     }
     button(mut v,k,Btn { key:"action.flag_retake",label:"Flag Retake",value:monitor_value(s),symbol:"flag.fill",icon_only:compact,width:small },.Flag)

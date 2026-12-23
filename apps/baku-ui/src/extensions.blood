@@ -2,60 +2,18 @@ namespace baku
 
 const FIRST_EXTENSION: u64 = 4
 
-struct PanelTab {
-    id: str, title: str, icon: str, actions: Vec<str>
-    overlay_op: str = "", drag_op: str = "", select_op: str = ""
-}
-struct PanelSection { id: str, title: str, collapsible: bool, start: u64, end: u64 }
-struct PanelChoice { value: str, label: str, shortcut: str = "" }
-struct PanelControl {
-    id: str, label: str, kind: str, op: str, param: str, unit: str = ""
-    value: WireValue = .Null, options: Vec<PanelChoice> = []
-    low: f64 = 0.0, high: f64 = 1.0, step: f64 = 0.01
-    shortcut: str = "", param_x: str = "", param_y: str = "", axis_x: str = "X", axis_y: str = "Z"
-    vec2_val: Vec<f64> = [], badge_text: str = "", badge_tone: str = ""
-    selected: bool = false, looping: bool = false, tag: str = ""
-    rename_op: str = "", duplicate_op: str = "", delete_op: str = "", extra_input: WireValue = .Null
-}
-
-struct ToolbarItem {
-    id: str, label: str, shortcut: str = "", icon: str = "", active: bool = false
-    tone: str = "", group: u8 = 0, op: str = "", input: WireValue = .Null
-}
-struct DrawerGroup {
-    id: str, title: str, action_label: str = "", action_op: str = "", action_input: WireValue = .Null
-    start: u64 = 0, end: u64 = 0
-}
-struct StudioDrawer { tab: str = "", tab_op: str = "", tabs: Vec<PanelChoice> = [], groups: Vec<DrawerGroup> = [] }
-struct StudioInspector { title: str = "", subtitle: str = "", badge: str = "", badge_tone: str = "", sections: Vec<PanelSection> = [] }
-
-// Drawer groups and inspector sections index `controls` like the plain
-// sections do; a studio page is any page with HUD chrome.
-struct PanelPage {
-    sections: Vec<PanelSection> = [], controls: Vec<PanelControl> = []
-    toolbar: Vec<ToolbarItem> = []
-    has_drawer: bool = false, drawer: StudioDrawer = StudioDrawer {}
-    has_inspector: bool = false, inspector: StudioInspector = StudioInspector {}
-}
-
-fn PanelPage.is_studio(p: PanelPage) -> bool { p.toolbar.len() > 0 || p.has_drawer || p.has_inspector }
-
 struct Extensions {
-    tabs: Vec<PanelTab> = [], listed: bool = false
-    id: str = "", selection: str = "", page: PanelPage = PanelPage {}
+    tabs: Vec<baku_client.PanelTab> = [], listed: bool = false
+    id: str = "", selection: str = "", page: baku_client.PanelPage = baku_client.PanelPage {}
     folded: Vec<str> = [], menu: u64 = NONE, error: str = ""
     reload: bool = false, loading: bool = false
-    queue: Vec<Query> = [], drag: u64 = NONE, channel: u64 = 0
+    queue: Vec<baku_client.Query> = [], drag: u64 = NONE, channel: u64 = 0
     left: f32 = 0.0, width: f32 = 1.0, next_write: u64 = 0
-    // The active tab's overlay operation, its last reply and the session
-    // frame it was read at. A handle drag owns the overlay until it ends.
-    overlay_op: str = "", overlay: OverlayPage = OverlayPage {}, overlay_reload: bool = false
+    overlay_op: str = "", overlay: baku_client.OverlayPage = baku_client.OverlayPage {}, overlay_reload: bool = false
     keys_reload: bool = false, frame: i64 = -2147483648, grab: HandleGrab = HandleGrab {}
-    live_frame: i64 = -2147483648, live_pos: Vec<[f32;3]> = []
+    live_frame: i64 = -2147483648, live_pos: Vec<[f32; 3]> = []
 }
 
-// Transport authority lives on the session. Once the destination declines
-// control, keep inspecting it without repeatedly sending doomed writes.
 fn deny_control(mut vp: SceneView) {
     vp.read_only = true
     vp.time.playing = false
@@ -72,23 +30,9 @@ fn deny_control(mut vp: SceneView) {
     vp.ext.keys_reload = vp.ext.overlay_op != ""
 }
 
-fn declared(tab: PanelTab, op: str) -> bool { op == "" || tab.actions.contains(op) }
-
-fn declared_panel(tab: PanelTab, page: PanelPage) -> bool {
-    for control in page.controls {
-        if control.kind == "readonly" || control.kind == "badge" { continue }
-        if !tab.actions.contains(control.op) || !declared(tab,control.rename_op) ||
-            !declared(tab,control.duplicate_op) || !declared(tab,control.delete_op) { return false }
-    }
-    for item in page.toolbar { if !tab.actions.contains(item.op) { return false } }
-    if !declared(tab,page.drawer.tab_op) { return false }
-    for group in page.drawer.groups { if !declared(tab,group.action_op) { return false } }
-    true
-}
-
 fn extension_index(s: Studio) -> u64 {
-    if !live_view(s) || s.tab < FIRST_EXTENSION || s.tab-FIRST_EXTENSION >= s.vp.ext.tabs.len() { return NONE }
-    s.tab-FIRST_EXTENSION
+    if !live_view(s) || s.tab < FIRST_EXTENSION || s.tab - FIRST_EXTENSION >= s.vp.ext.tabs.len() { return NONE }
+    s.tab - FIRST_EXTENSION
 }
 
 fn extension_target(s: Studio) -> str {
@@ -96,14 +40,12 @@ fn extension_target(s: Studio) -> str {
     if i == NONE { "" } else { s.vp.ext.tabs[i].id.clone() }
 }
 
-// A studio page survives a selection change until its successor arrives, so
-// the HUD never collapses to the sidebar for a frame.
 fn panel_target(mut e: Extensions, id: str, selection: str) {
     if e.id == id && e.selection == selection { return }
     let keep = e.id == id && e.page.is_studio()
     if e.id != id {
         e.folded.clear()
-        e.overlay = OverlayPage {}
+        e.overlay = baku_client.OverlayPage {}
         e.live_frame = -2147483648
         e.live_pos.clear()
         e.grab = HandleGrab {}
@@ -114,7 +56,7 @@ fn panel_target(mut e: Extensions, id: str, selection: str) {
     e.id = id.clone()
     e.selection = selection.clone()
     if !keep {
-        e.page = PanelPage {}
+        e.page = baku_client.PanelPage {}
         e.menu = NONE
         e.drag = NONE
     }
@@ -123,80 +65,63 @@ fn panel_target(mut e: Extensions, id: str, selection: str) {
     e.error = ""
 }
 
-fn with_member(v: WireValue, key: str, value: WireValue) -> WireValue {
-    let names: Vec<str> = []
-    let values: Vec<WireValue> = []
-    if v is .Object { keys,items } {
-        for j in 0..keys.len() {
-            if keys[j] != key { names.push(keys[j].clone()); values.push(items[j].clone()) }
-        }
-    }
-    names.push(key.clone())
-    values.push(value.clone())
-    .Object { keys:names,items:values }
-}
-
-// Coalesce just the tail of the same drag. Preserve discrete actions and
-// ordering across controls, tabs and selection changes.
-fn queue_query(mut e: Extensions, move q: Query, merge: bool) -> bool {
+fn queue_query(mut e: Extensions, move q: baku_client.Query, merge: bool) -> bool {
     let n = e.queue.len()
-    if merge && n > 0 { e.queue[n-1] = move q }
+    if merge && n > 0 { e.queue[n - 1] = move q }
     else if n < 32 { e.queue.push(move q) }
     else { e.error = "Waiting for edits to finish"; return false }
     e.error = ""
     true
 }
 
-fn ext_invoke(mut e: Extensions, op: str, input: WireValue) -> bool {
+fn ext_invoke(mut e: Extensions, op: str, input: baku_client.WireValue) -> bool {
     if e.id == "" || op == "" || !(input is .Object { .. }) { return false }
-    queue_query(mut e,Query { cmd:"ext.invoke",id:e.id.clone(),selection:e.selection.clone(),operation:op.clone(),input:input.clone() },false)
+    queue_query(mut e, baku_client.Query { cmd: "ext.invoke", id: e.id.clone(), selection: e.selection.clone(), operation: op.clone(), input: input.clone() }, false)
 }
 
-// A drag's moves replace the queued move of the same handle; its start and
-// end phases always reach the extension.
-fn drag_query(mut e: Extensions, op: str, input: WireValue) {
+fn drag_query(mut e: Extensions, op: str, input: baku_client.WireValue) {
     if e.id == "" || op == "" { return }
     let n = e.queue.len()
-    let merge = input.member("phase").text() == "move" && n > 0 && e.queue[n-1].cmd == "ext.invoke" &&
-        e.queue[n-1].operation == op && e.queue[n-1].id == e.id && e.queue[n-1].selection == e.selection &&
-        e.queue[n-1].input.member("phase").text() == "move" && e.queue[n-1].input.member("id") == input.member("id")
-    let _ = queue_query(mut e,Query { cmd:"ext.invoke",id:e.id.clone(),selection:e.selection.clone(),operation:op.clone(),input:input.clone() },merge)
+    let merge = input.member("phase").text() == "move" && n > 0 && e.queue[n - 1].cmd == "ext.invoke" &&
+        e.queue[n - 1].operation == op && e.queue[n - 1].id == e.id && e.queue[n - 1].selection == e.selection &&
+        e.queue[n - 1].input.member("phase").text() == "move" && e.queue[n - 1].input.member("id") == input.member("id")
+    let _ = queue_query(mut e, baku_client.Query { cmd: "ext.invoke", id: e.id.clone(), selection: e.selection.clone(), operation: op.clone(), input: input.clone() }, merge)
 }
 
-fn keys_edit(mut e: Extensions, operation: str, input: WireValue) -> bool {
-    if e.id == "" || e.overlay_op == "" || !keys_operation(operation) { return false }
-    queue_query(mut e,Query { cmd:"anim.keys.edit",id:e.id.clone(),selection:e.selection.clone(),operation:operation.clone(),input:input.clone() },false)
+fn keys_edit(mut e: Extensions, operation: str, input: baku_client.WireValue) -> bool {
+    if e.id == "" || e.overlay_op == "" || !baku_client.keys_operation(operation) { return false }
+    queue_query(mut e, baku_client.Query { cmd: "anim.keys.edit", id: e.id.clone(), selection: e.selection.clone(), operation: operation.clone(), input: input.clone() }, false)
 }
 
-fn panel_set(mut e: Extensions, i: u64, value: WireValue) {
+fn panel_set(mut e: Extensions, i: u64, value: baku_client.WireValue) {
     if e.id == "" || i >= e.page.controls.len() { return }
     let c = e.page.controls[i]
     if c.kind == "readonly" || c.kind == "badge" || c.op == "" { return }
     let discrete = c.kind == "button" || c.kind == "clip_row"
     if !discrete && value == c.value { return }
-    let input: WireValue = match c.kind {
+    let input: baku_client.WireValue = match c.kind {
         "button" => c.value.clone()
         "clip_row" => c.extra_input.clone()
-        "segmented" => with_member(c.extra_input,c.param,value)
-        "vec2" => with_member(with_member(.Object { keys:[],items:[] },c.param_x,value.at(0)),c.param_y,value.at(1))
-        _ => .Object { keys:[c.param.clone()],items:[value.clone()] }
+        "segmented" => baku_client.with_member(c.extra_input, c.param, value)
+        "vec2" => baku_client.with_member(baku_client.with_member(.Object { keys: [], items: [] }, c.param_x, value.at(0)), c.param_y, value.at(1))
+        _ => .Object { keys: [c.param.clone()], items: [value.clone()] }
     }
     let key = if c.kind == "vec2" { c.param_x.clone() } else { c.param.clone() }
     let continuous = c.kind == "slider" || c.kind == "color" || c.kind == "number" || c.kind == "vec2"
     let n = e.queue.len()
-    let merge = continuous && n > 0 && e.queue[n-1].cmd == "ext.invoke" && e.queue[n-1].id == e.id &&
-        e.queue[n-1].selection == e.selection && e.queue[n-1].operation == c.op && !e.queue[n-1].input.member(key).is_null()
+    let merge = continuous && n > 0 && e.queue[n - 1].cmd == "ext.invoke" && e.queue[n - 1].id == e.id &&
+        e.queue[n - 1].selection == e.selection && e.queue[n - 1].operation == c.op && !e.queue[n - 1].input.member(key).is_null()
     let pair = c.kind == "vec2"
-    if !queue_query(mut e,Query { cmd:"ext.invoke",id:e.id.clone(),selection:e.selection.clone(),operation:c.op.clone(),input },merge) { return }
+    if !queue_query(mut e, baku_client.Query { cmd: "ext.invoke", id: e.id.clone(), selection: e.selection.clone(), operation: c.op.clone(), input }, merge) { return }
     if !discrete {
         e.page.controls[i].value = value.clone()
-        if pair { e.page.controls[i].vec2_val = [number_value(value.at(0)),number_value(value.at(1))] }
+        if pair { e.page.controls[i].vec2_val = [baku_client.number_value(value.at(0)), baku_client.number_value(value.at(1))] }
     }
 }
 
-fn stepped(c: PanelControl, value: f64, up: bool) -> f64 {
-    let n = std.f64.round((value-c.low)/c.step)+(if up { 1.0 } else { -1.0 })
-    std.num.clamp(c.low+n*c.step,c.low,c.high)
+fn stepped(c: baku_client.PanelControl, value: f64, up: bool) -> f64 {
+    let n = std.f64.round((value - c.low) / c.step) + (if up { 1.0 } else { -1.0 })
+    std.num.clamp(c.low + n * c.step, c.low, c.high)
 }
 
 fn panel_click(mut vp: SceneView, action: str, i: u64, choice: u64) {
@@ -224,22 +149,22 @@ fn panel_click(mut vp: SceneView, action: str, i: u64, choice: u64) {
     if action == "menu" { vp.ext.menu = if vp.ext.menu == i { NONE } else { i }; return }
     vp.ext.menu = NONE
     match c.kind {
-        "button" => panel_set(mut vp.ext,i,.Null)
-        "toggle" => panel_set(mut vp.ext,i,.Bool { value:!(c.value == WireValue.Bool { value:true }) })
+        "button" => panel_set(mut vp.ext, i, .Null)
+        "toggle" => panel_set(mut vp.ext, i, .Bool { value: !(c.value == baku_client.WireValue.Bool { value: true }) })
         "select" | "segmented" => {
-            if choice < c.options.len() { panel_set(mut vp.ext,i,.Str { value:c.options[choice].value.clone() }) }
+            if choice < c.options.len() { panel_set(mut vp.ext, i, .Str { value: c.options[choice].value.clone() }) }
         }
-        "number" | "slider" => panel_set(mut vp.ext,i,.Number { value:stepped(c,number_value(c.value),choice == 1) })
+        "number" | "slider" => panel_set(mut vp.ext, i, .Number { value: stepped(c, baku_client.number_value(c.value), choice == 1) })
         "vec2" => {
             if c.vec2_val.len() != 2 || choice > 3 { return }
-            let x = if choice < 2 { stepped(c,c.vec2_val[0],choice == 1) } else { c.vec2_val[0] }
-            let y = if choice >= 2 { stepped(c,c.vec2_val[1],choice == 3) } else { c.vec2_val[1] }
-            panel_set(mut vp.ext,i,.List { items:[.Number { value:x },.Number { value:y }] })
+            let x = if choice < 2 { stepped(c, c.vec2_val[0], choice == 1) } else { c.vec2_val[0] }
+            let y = if choice >= 2 { stepped(c, c.vec2_val[1], choice == 3) } else { c.vec2_val[1] }
+            panel_set(mut vp.ext, i, .List { items: [.Number { value: x }, .Number { value: y }] })
         }
         "clip_row" => {
             let op = match choice { 1 => c.duplicate_op.clone(), 2 => c.delete_op.clone(), _ => c.op.clone() }
             if choice == 0 && c.selected { return }
-            let _ = ext_invoke(mut vp.ext,op,c.extra_input)
+            let _ = ext_invoke(mut vp.ext, op, c.extra_input)
         }
         _ => ()
     }
@@ -248,30 +173,29 @@ fn panel_click(mut vp: SceneView, action: str, i: u64, choice: u64) {
 fn panel_slide(mut e: Extensions, x: f32) {
     let i = e.drag
     if i >= e.page.controls.len() || e.width <= 0.0 { return }
-    let f = std.num.clamp(((x-e.left)/e.width).to_f64(),0.0,1.0)
+    let f = std.num.clamp(((x - e.left) / e.width).to_f64(), 0.0, 1.0)
     let c = e.page.controls[i]
     if c.kind == "slider" {
-        let n = std.f64.round(f*(c.high-c.low)/c.step)
-        let amount = std.num.clamp(c.low+n*c.step,c.low,c.high)
-        panel_set(mut e,i,.Number { value:amount })
+        let n = std.f64.round(f * (c.high - c.low) / c.step)
+        let amount = std.num.clamp(c.low + n * c.step, c.low, c.high)
+        panel_set(mut e, i, .Number { value: amount })
     } else if c.kind == "color" && e.channel < 3 {
         let .List { items } = c.value else { return }
         let rgb = items.clone()
         if rgb.len() != 3 { return }
-        rgb[e.channel] = .Number { value:std.f64.round(f*255.0)/255.0 }
-        panel_set(mut e,i,.List { items:move rgb })
+        rgb[e.channel] = .Number { value: std.f64.round(f * 255.0) / 255.0 }
+        panel_set(mut e, i, .List { items: move rgb })
     }
 }
 
-// A write changes the pose, the panel and possibly the keys behind them.
 fn refresh_studio(mut e: Extensions) {
     e.reload = true
     if e.overlay_op != "" { e.overlay_reload = true; e.keys_reload = true }
 }
 
-fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
+fn extension_reply(mut vp: SceneView, sent: baku_client.Query, mut reply: baku_client.Rpc, error: str) {
     vp.ext.loading = false
-    if error == "PERMISSION_DENIED" && control_method(sent.cmd) { deny_control(mut vp); return }
+    if error == "PERMISSION_DENIED" && baku_client.control_method(sent.cmd) { deny_control(mut vp); return }
     if sent.cmd == "ext.list" {
         vp.ext.tabs = move reply.tabs
         reply.tabs = []
@@ -281,7 +205,7 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
     let keyed = sent.cmd == "anim.keys.list" || sent.cmd == "anim.keys.edit"
     if vp.ext.id != sent.id || (!keyed && vp.ext.selection != sent.selection) { return }
     if error != "" {
-        vp.ext.error = short(error,72)
+        vp.ext.error = short(error, 72)
         if sent.cmd == "ext.invoke" || sent.cmd == "anim.keys.edit" { refresh_studio(mut vp.ext) }
         if sent.cmd == "anim.keys.list" { vp.anim.loaded = true; vp.anim.reload = false }
         return
@@ -295,7 +219,7 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
         "ext.overlay" => {
             if !vp.ext.grab.active {
                 vp.ext.overlay = move reply.overlay
-                reply.overlay = OverlayPage {}
+                reply.overlay = baku_client.OverlayPage {}
                 vp.ext.frame = vp.time.frame
                 vp.ext.live_frame = -2147483648
                 vp.ext.live_pos.clear()
@@ -304,7 +228,7 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
         }
         "anim.keys.list" => {
             let t = move reply.timeline
-            reply.timeline = AnimTimeline {}
+            reply.timeline = baku_client.AnimTimeline {}
             t.ease_in = vp.anim.ease_in
             t.ease_out = vp.anim.ease_out
             t.zoom = vp.anim.zoom
@@ -316,41 +240,39 @@ fn extension_reply(mut vp: SceneView, sent: Query, mut reply: Rpc, error: str) {
     if vp.ext.queue.len() > 0 || vp.ext.drag != NONE { vp.ext.reload = true; return }
     for tab in vp.ext.tabs {
         if tab.id != sent.id { continue }
-        if declared_panel(tab,reply.page) { vp.ext.page = move reply.page; reply.page = PanelPage {} }
+        if baku_client.declared_panel(tab, reply.page) { vp.ext.page = move reply.page; reply.page = baku_client.PanelPage {} }
         else { vp.ext.error = "Invalid panel response" }
         return
     }
 }
 
-// Writes first, a live handle drag at up to 50 Hz and everything else at
-// 25 Hz; then the panel, the overlay read from it and the keys beneath.
-fn next_extension(mut e: Extensions, now: u64) -> Query {
-    if !e.listed { return Query { cmd:"ext.list" } }
+fn next_extension(mut e: Extensions, now: u64) -> baku_client.Query {
+    if !e.listed { return baku_client.Query { cmd: "ext.list" } }
     if e.queue.len() > 0 {
-        if (e.drag != NONE || e.grab.active) && now < e.next_write { return Query {} }
-        e.next_write = now+(if e.grab.active { 20000000u64 } else { 40000000u64 })
-        return e.queue.remove(0) ?? Query {}
+        if (e.drag != NONE || e.grab.active) && now < e.next_write { return baku_client.Query {} }
+        e.next_write = now + (if e.grab.active { 20000000u64 } else { 40000000u64 })
+        return e.queue.remove(0) ?? baku_client.Query {}
     }
-    if e.id == "" || e.drag != NONE || e.grab.active { return Query {} }
+    if e.id == "" || e.drag != NONE || e.grab.active { return baku_client.Query {} }
     if e.reload {
         e.reload = false
-        return Query { cmd:"ext.panel",id:e.id.clone(),selection:e.selection.clone() }
+        return baku_client.Query { cmd: "ext.panel", id: e.id.clone(), selection: e.selection.clone() }
     }
     if e.overlay_reload && e.overlay_op != "" {
         e.overlay_reload = false
-        return Query { cmd:"ext.overlay",id:e.id.clone(),selection:e.selection.clone() }
+        return baku_client.Query { cmd: "ext.overlay", id: e.id.clone(), selection: e.selection.clone() }
     }
     if e.keys_reload && e.overlay_op != "" {
         e.keys_reload = false
-        return Query { cmd:"anim.keys.list",id:e.id.clone(),selection:e.selection.clone() }
+        return baku_client.Query { cmd: "anim.keys.list", id: e.id.clone(), selection: e.selection.clone() }
     }
-    Query {}
+    baku_client.Query {}
 }
 
 fn studio_extension_tab(s: Studio) -> u64 {
     if !s.scene && s.live.session == "" { return NONE }
     for i in 0..s.vp.ext.tabs.len() {
-        if s.vp.ext.tabs[i].overlay_op != "" { return FIRST_EXTENSION+i }
+        if s.vp.ext.tabs[i].overlay_op != "" { return FIRST_EXTENSION + i }
     }
     NONE
 }
@@ -359,7 +281,6 @@ fn panel_loaded_for(e: Extensions, id: str) -> bool {
     id != "" && e.id == id && (e.page.is_studio() || e.page.sections.len() > 0 || e.page.controls.len() > 0)
 }
 
-// Enter the studio overlay tab once only when explicitly requested via `--studio`.
 fn apply_want_studio(mut s: Studio) {
     if !s.want_studio { return }
     let ext = studio_extension_tab(s)
@@ -371,17 +292,16 @@ fn apply_want_studio(mut s: Studio) {
 }
 
 fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     if s.vp.offline || link.watch.raw < 0 { return false }
     let moving = s.vp.time.playing || s.vp.time.dragging
     let id = extension_target(s)
     let changed = false
     if id != "" && (s.vp.ext.id != id || s.vp.ext.selection != s.object) {
-        if s.vp.ext.id != id { s.vp.anim = AnimTimeline {} }
-        panel_target(mut s.vp.ext,id,s.object)
+        if s.vp.ext.id != id { s.vp.anim = baku_client.AnimTimeline {} }
+        panel_target(mut s.vp.ext, id, s.object)
         changed = true
     }
-    // A seek, or the host moving its own frame, refreshes the overlay once settled.
     if !moving && id != "" && s.vp.ext.overlay_op != "" && link.state.packet.frame != s.vp.ext.frame {
         s.vp.ext.frame = link.state.packet.frame
         s.vp.ext.overlay_reload = true
@@ -390,22 +310,22 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
         let status = link.panels.poll()
         if status == 0 { return changed }
         link.panels.close()
-        let why = if status < 0 { first(link.panels.error,"Panel unavailable") } else { "" }
+        let why = if status < 0 { first(link.panels.error, "Panel unavailable") } else { "" }
         let wrote = link.sent.cmd == "ext.invoke" || link.sent.cmd == "anim.keys.edit"
         if wrote && status > 0 { link.cache.invalidate() }
         let listing = link.sent.cmd == "ext.list"
         let was_overlay = link.sent.cmd == "ext.overlay"
-        extension_reply(mut s.vp,link.sent,mut link.panels,why)
+        extension_reply(mut s.vp, link.sent, mut link.panels, why)
         if was_overlay && why == "" && s.vp.packet.packed {
             let chunk_at = link.pack.find(s.vp.packet.frame)
-            if chunk_at != NONE { update_live_handles(link.pack,link.state,mut s.vp,chunk_at,s.vp.packet.frame) }
+            if chunk_at != NONE { update_live_handles(link.pack, link.state, mut s.vp, chunk_at, s.vp.packet.frame) }
         }
         if listing && why == "" {
             apply_want_studio(mut s)
             let after_id = extension_target(s)
             if after_id != "" && (s.vp.ext.id != after_id || s.vp.ext.selection != s.object) {
-                if s.vp.ext.id != after_id { s.vp.anim = AnimTimeline {} }
-                panel_target(mut s.vp.ext,after_id,s.object)
+                if s.vp.ext.id != after_id { s.vp.anim = baku_client.AnimTimeline {} }
+                panel_target(mut s.vp.ext, after_id, s.object)
             }
         }
         changed = true
@@ -413,10 +333,10 @@ fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
     if s.vp.ext.listed && id == "" && s.vp.ext.queue.len() == 0 { return changed }
     if moving && s.vp.ext.listed && s.vp.ext.queue.len() == 0 { return changed }
     if s.vp.ext.queue.len() > 0 && (s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0) { return changed }
-    let q = next_extension(mut s.vp.ext,std.sys.Clock.now())
+    let q = next_extension(mut s.vp.ext, std.sys.Clock.now())
     if q.cmd == "" { return changed }
-    if !link.panels.request(link.root,s.vp.session,link.registration,q) {
-        extension_reply(mut s.vp,q,mut link.panels,"Panel service unavailable")
+    if !link.panels.request(link.root, s.vp.session, link.registration, q) {
+        extension_reply(mut s.vp, q, mut link.panels, "Panel service unavailable")
         return true
     }
     s.vp.ext.loading = q.cmd == "ext.panel"

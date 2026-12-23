@@ -1111,7 +1111,7 @@ fn lasso_parse_f32_vec(j: std.json.Value) -> Vec<f32> {
 pub fn lasso_live_sync(mut s: Studio, sh: ui.Window) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
     if !s.vp.lasso.has_result { return }
     let frame = if live_view(s) { s.vp.packet.frame } else { s.frame.to_i64() }
-    if s.allow_daemon_lasso && s.live.session != "" && machine_of(s.live.session) == "local" {
+    if s.allow_daemon_lasso && s.live.session != "" && baku_client.machine_of(s.live.session) == "local" {
         let poly_json: Vec<Vec<f32>> = []
         for pt in s.vp.lasso.points {
             poly_json.push([lasso_round3(pt.u), lasso_round3(pt.v)])
@@ -1140,7 +1140,7 @@ pub fn lasso_live_sync(mut s: Studio, sh: ui.Window) needs { std.sys.Fs, std.sys
             frame
         }
         let cmd = std.sys.command("ba")
-        for arg in ["--no-start", "--session", session_of(s.live.session), "spatial.lasso", "--json", std.json.encode(payload)] {
+        for arg in ["--no-start", "--session", baku_client.session_of(s.live.session), "spatial.lasso", "--json", std.json.encode(payload)] {
             std.sys.arg(mut cmd, arg)
         }
         let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)

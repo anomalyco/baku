@@ -1,0 +1,12 @@
+Package {
+    name: "baku_client"
+    caps: [.Net, .Fs, .Clock, .Env]
+    test_caps: [.Net, .Fs, .Clock, .Env, .Stdio, .Process]
+    deps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["baku_poll_fds", "baku_scm_*", "connect"]
+        common: Link {
+            c_sources: ["bku2_scm.c"]
+        }
+    } }
+}

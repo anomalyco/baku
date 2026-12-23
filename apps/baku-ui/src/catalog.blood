@@ -5,11 +5,11 @@ struct Catalog {
     rows: Vec<Destination> = [], error: str = "", session: str = "", film: str = ""
 }
 
-fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let rpc = Rpc {}
+fn list_live(mut out: Catalog, runtime: str, peer: str) needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let rpc = baku_client.Rpc {}
     defer rpc.close()
     let address = if peer == "" { "" } else { "$peer:" }
-    let connected = rpc.open(runtime,address,Registration {},"session.list")
+    let connected = rpc.open(runtime,address,baku_client.Registration {},"session.list")
     // A direct session also answers session.list, without a running broker.
     if !connected && peer == "" {
         let registry = live(runtime,"$runtime/farm/status.json","")
@@ -145,7 +145,7 @@ fn open_asset(mut out: Catalog, req: WorkspaceRequest) needs { std.sys.Fs, std.s
     remember(req.home,path)
 }
 
-fn open_worker(box: str) -> u8 needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+fn open_worker(box: str) -> u8 needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let req = std.json.decode<WorkspaceRequest>(std.sys.Fs.read_text("$box/request") ?? "") ?? return 1
     let out = Catalog {}
     if req.kind == "catalog" {

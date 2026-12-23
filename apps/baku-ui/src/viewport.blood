@@ -21,7 +21,7 @@ pub struct SceneView {
     session: str = ""
     cycles: bool = false, requested: bool = false, refresh: bool = false
     menu: bool = false, read_only: bool = false, ext: Extensions = Extensions {}
-    anim: AnimTimeline = AnimTimeline {}, ref_video: RefVideo = RefVideo {}
+    anim: baku_client.AnimTimeline = baku_client.AnimTimeline {}, ref_video: RefVideo = RefVideo {}
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
     lasso: LassoState = LassoState {}
@@ -611,7 +611,7 @@ fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
 // pack, then for the extension pages the frame shows, before binding a
 // single completed surface. The link stays open for --press round trips.
 fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, frame: i64) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
     connect(mut s,mut link)
     if !live_view(s) { return false }
     let deadline = std.sys.Clock.now()+120000000000
@@ -619,9 +619,9 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
         link.registration = s.live.registration(s.vp.session)
         let posed = false
         while std.sys.Clock.now() < deadline && !posed {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let _ = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let _ = bku2_poll(mut bku2, mut s, mut link, mut gpu, mut sh, mut perf)
             let is_active = bku2.active
             let fell_back = bku2.fallback_bku1
             let skins_done = bku2.skin_records.len() == 0 || bku2.uploaded_skins.len() >= bku2.skin_records.len()
@@ -631,7 +631,7 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
                     s.vp.time.frame = frame
                     s.vp.time.shown = frame
                     posed = true
-                } else if bku2.show_frame(link.state, mut s.vp, frame) {
+                } else if bku2_show_frame(mut bku2, link.state, mut s.vp, frame) {
                     s.vp.time.frame = frame
                     s.vp.time.shown = frame
                     posed = true
@@ -651,8 +651,8 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
             s.vp.rig.yaw = if studio_mode(s) { 0.68f32 } else { 0.0f32 }
             s.vp.rig.pitch = if studio_mode(s) { 0.16f32 } else { 0.10f32 }
             sync_orbit_goal(mut s.vp)
-            let bku2_f = move link.bku2; link.bku2 = Bku2Client {}
-            let _ = bku2_f.show_frame(link.state, mut s.vp, s.vp.time.frame)
+            let bku2_f = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let _ = bku2_show_frame(mut bku2_f, link.state, mut s.vp, s.vp.time.frame)
             link.bku2 = move bku2_f
             if link.trace { std.sys.Stdio.eprintln("Captured BKU2 frame=$frame skins=${link.bku2.uploaded_skins.len()} shared=${gpu.shared} studio=${studio_mode(s)}") }
             return capture_present(mut s,mut gpu,mut sh)
@@ -673,7 +673,7 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
                 if link.seek.raw < 0 && !s.vp.time.waiting {
                     s.vp.time.sent = frame
                     s.vp.time.waiting = true
-                    let _ = link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame })
+                    let _ = link.seek.request(link.root,s.vp.session,link.registration,baku_client.Query { cmd:"scene.set_frame",frame })
                 }
                 if link.seek.raw >= 0 {
                     let st = link.seek.poll()
@@ -704,18 +704,18 @@ fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mu
 }
 
 fn settle_studio_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, deadline: u64) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, engine.gpu.Dawn, ui.WindowHost } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, engine.gpu.Dawn, ui.WindowHost } {
     let quiet = 0u64
     while std.sys.Clock.now() < deadline {
-        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-        let perf = move link.perf; link.perf = PerfRing {}
-        let _ = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+        let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+        let perf = move link.perf; link.perf = baku_client.PerfRing {}
+        let _ = bku2_poll(mut bku2, mut s, mut link, mut gpu, mut sh, mut perf)
         let is_active = bku2.active
         let idle = is_active && s.vp.ext.listed && s.vp.ext.queue.len() == 0 && bku2.pending_actions.len() == 0 &&
             bku2.in_flight_blobs.len() == 0 && !bku2.cold_clip.active &&
             (extension_target(s) == "" || s.vp.ext.page.is_studio() || s.vp.ext.page.sections.len() > 0)
         if idle && bku2.active_clip != "" {
-            let _ = bku2.show_frame(link.state, mut s.vp, s.vp.time.frame)
+            let _ = bku2_show_frame(mut bku2, link.state, mut s.vp, s.vp.time.frame)
         }
         link.bku2 = move bku2
         link.perf = move perf
@@ -742,7 +742,7 @@ fn studio_idle(s: Studio, link: SceneLink) -> bool {
 // Pump the watch, seeks and extension calls until nothing is in flight,
 // then a little longer for the scene delta an edit sends after its reply.
 fn settle_studio(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, deadline: u64) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
     let quiet = 0u64
     while std.sys.Clock.now() < deadline {
         let _ = watch_scene(mut s,mut link,mut gpu)
@@ -772,16 +772,16 @@ fn capture_present(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.Window) ->
     true
 }
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }
     let changed = false
     if !link.disabled && link.bku2.enabled && !link.bku2.fallback_bku1 {
         let now = std.sys.Clock.now()
         if now >= link.retry_at {
             if link.bku2.primary_fd() < 0 { link.registration = s.live.registration(s.vp.session) }
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let bku2_changed = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let bku2_changed = bku2_poll(mut bku2, mut s, mut link, mut gpu, mut sh, mut perf)
             let is_active = bku2.active
             let fell_back = bku2.fallback_bku1
             link.bku2 = move bku2
@@ -792,19 +792,19 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
                 if s.vp.requested && s.vp.cycles {
                     s.vp.requested = false
                     let cam = if s.vp.rig.gate { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
-                    let bku2_p = move link.bku2; link.bku2 = Bku2Client {}
-                    let perf_p = move link.perf; link.perf = PerfRing {}
-                    if args_cycles_preview(PREVIEW_WIDTH.to_u32(), PREVIEW_HEIGHT.to_u32(), 16, cam) is .Some(pargs) {
-                        let _ = bku2_p.send_action(TOPIC_CYCLES_LIVE, ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf_p, std.sys.Clock.now())
+                    let bku2_p = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+                    let perf_p = move link.perf; link.perf = baku_client.PerfRing {}
+                    if baku_client.args_cycles_preview(baku_client.PREVIEW_WIDTH.to_u32(), baku_client.PREVIEW_HEIGHT.to_u32(), 16, cam) is .Some(pargs) {
+                        let _ = bku2_p.send_action(baku_client.TOPIC_CYCLES_LIVE, baku_client.ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf_p, std.sys.Clock.now())
                     }
                     link.bku2 = move bku2_p
                     link.perf = move perf_p
                 }
                 if s.vp.refresh {
                     s.vp.refresh = false
-                    let bku2_l = move link.bku2; link.bku2 = Bku2Client {}
-                    let perf_l = move link.perf; link.perf = PerfRing {}
-                    let _ = bku2_l.send_action(TOPIC_SCENE, ACT_SCENE_LINT, 10, args_scene_lint(true, 20, false), "", "", "", "", mut perf_l, std.sys.Clock.now())
+                    let bku2_l = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+                    let perf_l = move link.perf; link.perf = baku_client.PerfRing {}
+                    let _ = bku2_l.send_action(baku_client.TOPIC_SCENE, baku_client.ACT_SCENE_LINT, 10, baku_client.args_scene_lint(true, 20, false), "", "", "", "", mut perf_l, std.sys.Clock.now())
                     link.bku2 = move bku2_l
                     link.perf = move perf_l
                 }
@@ -828,8 +828,8 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
             let .Ok(q) = try s.vp.ext.queue.remove(0) else { break }
             if q.cmd == "ext.invoke" && q.operation == "clip_select" {
                 let clip = first(q.input.member("clip").text(), q.input.member("name").text())
-                let bku2_off = move link.bku2; link.bku2 = Bku2Client {}
-                if bku2_off.select_clip_offline(mut s, link.state, clip) { changed = true }
+                let bku2_off = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+                if bku2_select_clip_offline(mut bku2_off, mut s, link.state, clip) { changed = true }
                 link.bku2 = move bku2_off
             }
         }

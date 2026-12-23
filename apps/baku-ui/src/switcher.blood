@@ -23,16 +23,6 @@ fn toggle_branch(mut desk: Workspace, key: str) {
     desk.toggled.push(key.clone())
 }
 
-fn machine_of(address: str) -> str {
-    let pieces = address.split(":")
-    if pieces.len() > 1 { pieces[0].clone() } else { "local" }
-}
-
-fn session_of(address: str) -> str {
-    let pieces = address.split(":")
-    pieces[pieces.len()-1].clone()
-}
-
 fn panel_toggle(mut s: Studio, panel: u64) {
     s.armed = 0
     s.vp.held = false
@@ -54,8 +44,8 @@ fn select_session(mut s: Studio, address: str) {
     s.live.session = address.clone()
     if s.desk.standalone {
         s.project.dir = "${s.desk.home}/sessions/$address"
-        s.project.title = session_of(address)
-        s.project.clips[0].shot = session_of(address)
+        s.project.title = baku_client.session_of(address)
+        s.project.clips[0].shot = baku_client.session_of(address)
     }
     s.event = "session"
 }
@@ -212,7 +202,7 @@ fn destination(s: Studio, mut v: ui.View<Msg>, i: u64) -> bool {
     let limit = if session { 22u64 } else if film { 20u64 } else { 31u64 }
     word(mut v,"name",header_name(display,limit),if nested { 12.0 } else { 12.5 },MEDIUM,if nested { MUTED } else { TEXT })
     v.spacer("gap",.Fill,.Fill)
-    if session { chip(mut v,s.kit,"host",short(machine_of(item.path),10),if selected { Role.Accent } else { Role.Muted },BASE) }
+    if session { chip(mut v,s.kit,"host",short(baku_client.machine_of(item.path),10),if selected { Role.Accent } else { Role.Muted },BASE) }
     if film { chip(mut v,s.kit,"host","Local",Role.Muted,BASE) }
     v.end(move line)
     if details { label(mut v,"details","  ${short(item.detail,45)}",0.0,21.0,11.0,MEDIUM,MUTED) }

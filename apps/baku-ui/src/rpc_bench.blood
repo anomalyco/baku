@@ -3,13 +3,13 @@ namespace baku
 // Replay a captured reply through the same nonblocking frame inspector.
 // Include envelope, tables, mesh descriptors and typed field decoding.
 // Exclude network, BLAKE3 over geometry, scene adoption and GPU upload.
-fn decode_cost(mut r: Rpc, label: str, samples: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+fn decode_cost(mut r: baku_client.Rpc, label: str, samples: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let elapsed = 0u64
     let bytes = r.total
     let metadata = r.offset
     for i in 0..samples+1 {
         r.offset = 0; r.size = 0; r.total = 0
-        r.delta = SceneDelta {}; r.pack_header = .None
+        r.delta = baku_client.SceneDelta {}; r.pack_header = .None
         let before = std.sys.Clock.now()
         if r.inspect() != 1 { return false }
         let ns = std.sys.Clock.now()-before
@@ -21,7 +21,7 @@ fn decode_cost(mut r: Rpc, label: str, samples: u64) -> bool needs { std.sys.Clo
     true
 }
 
-fn receive_rpc(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+fn receive_rpc(mut r: baku_client.Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let deadline = std.sys.Clock.now()+150000000000
     while std.sys.Clock.now() < deadline {
         let status = r.poll()
@@ -34,13 +34,13 @@ fn receive_rpc(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.S
 
 // Explicit benchmark only, on an idle local test session. Restore the
 // original pose before replaying the delta or sampling a playback chunk.
-fn rpc_bench(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
+fn rpc_bench(args: Vec<str>) -> u8 needs { baku_client.SceneSocket, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let root = std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
     let target = option(args,"--session","")
-    if target == "" || machine_of(target) != "local" { return 1 }
+    if target == "" || baku_client.machine_of(target) != "local" { return 1 }
     let reg = live(root,"$root/farm/status.json",target).registration(target)
-    let r = Rpc {}
-    let q = Rpc {}
+    let r = baku_client.Rpc {}
+    let q = baku_client.Rpc {}
     defer r.close()
     defer q.close()
     if !r.open(root,target,reg,"session.watch") || !receive_rpc(mut r) { return 2 }
@@ -52,12 +52,12 @@ fn rpc_bench(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, std.sys.Clo
     let frame = if original == start { std.num.min(start+15,end) } else { start }
     std.sys.Stdio.eprintln("entities=${r.delta.tree.len()} meshes=${r.delta.meshes.len()} frame=$original target=$frame")
     r.advance()
-    if !q.request(root,target,reg,Query { cmd:"scene.set_frame",frame }) { return 5 }
+    if !q.request(root,target,reg,baku_client.Query { cmd:"scene.set_frame",frame }) { return 5 }
     let observed = receive_rpc(mut q) && receive_rpc(mut r) && r.delta.frame == .Some(frame)
     r.close()
-    if !q.request(root,target,reg,Query { cmd:"scene.set_frame",frame:original }) || !receive_rpc(mut q) { return 6 }
+    if !q.request(root,target,reg,baku_client.Query { cmd:"scene.set_frame",frame:original }) || !receive_rpc(mut q) { return 6 }
     if !observed || !decode_cost(mut r,"delta",101) { return 7 }
-    let pack = Query { cmd:"scene.playback_pack",frame:start,last:std.num.min(start+CHUNK_FRAMES-1,end),skin:true }
+    let pack = baku_client.Query { cmd:"scene.playback_pack",frame:start,last:std.num.min(start+baku_client.CHUNK_FRAMES-1,end),skin:true }
     if !q.request(root,target,reg,pack) || !receive_rpc(mut q) { return 8 }
     if !decode_cost(mut q,"pack",101) { return 9 }
     0

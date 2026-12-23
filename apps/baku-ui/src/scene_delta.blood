@@ -1,49 +1,12 @@
 namespace baku
 
-const MESH_LRU_BUDGET: u64 = 536870912
-
-// The wire cache is per subscription, including meshes whose final instance
-// was removed. A transform references the mesh hash, never an object index.
-// Keep every digest bit for equality, including embedded zeroes.
-@derive(Copy, std.Eq)
-struct MeshKey { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
-
-impl std.Hash for MeshKey {
-    fn hash(k: Self) -> u64 { k.a ^ k.b ^ k.c ^ k.d }
-}
-
-fn mesh_key(b: [u8]) -> MeshKey requires b.len >= 32 {
-    MeshKey { a:std.bytes.load_u64_le(b,0),b:std.bytes.load_u64_le(b,8),
-        c:std.bytes.load_u64_le(b,16),d:std.bytes.load_u64_le(b,24) }
-}
-
-@derive(Copy)
-struct MeshDesc { hash: MeshKey, bytes: u64, at: u64 }
-struct ObjectPatch {
-    name: str, hash: Option<MeshKey> = .None, visible: Option<bool> = .None
-    world: Vec<f32> = [], color: Vec<f32> = []
-}
-struct SceneDelta {
-    revision: u64 = 0, scene_revision: u64 = 0
-    frame: Option<i64> = .None, start: Option<i64> = .None, end: Option<i64> = .None, fps: Option<f64> = .None
-    blend: Option<str> = .None, has_camera: bool = false, has_cameras: bool = false
-    camera: Option<engine.SceneCamera> = .None, cameras: Vec<engine.SceneCamera> = []
-    has_tree: bool = false, tree: Vec<EntityNode> = []
-    objects: Vec<ObjectPatch> = [], removed: Vec<str> = [], meshes: Vec<MeshDesc> = []
-}
-
-fn SceneDelta.geometry(d: SceneDelta) -> bool { d.objects.len() > 0 || d.removed.len() > 0 }
-fn SceneDelta.structural(d: SceneDelta) -> bool {
-    d.revision == 1 || d.frame.is_none() || d.has_tree || d.blend.is_some() ||
-        d.start.is_some() || d.end.is_some() || d.fps.is_some()
-}
-
+// GPU mesh bank and scene delta applicator backed by baku_client wire/slab primitives.
 struct MeshInfo {
     bounds: Vec<f32>
     count: u64
     slot: u64
-    hash: MeshKey = MeshKey {}
-    handle: engine.SlotHandle = engine.SlotHandle {}
+    hash: baku_client.MeshKey = baku_client.MeshKey {}
+    handle: baku_client.SlotHandle = baku_client.SlotHandle {}
     gpu_handle: engine.SlotHandle = engine.SlotHandle {}
     bytes: u64 = 0
     used: u64 = 0
@@ -52,73 +15,55 @@ struct MeshInfo {
     has_gpu: bool = false
 }
 
-struct Instance { name: str, hash: MeshKey = MeshKey {}, visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
+struct Instance {
+    name: str
+    hash: baku_client.MeshKey = baku_client.MeshKey {}
+    visible: bool = true
+    world: Vec<f32> = []
+    color: Vec<f32> = []
+}
 
 struct DeltaState {
-    streamed_cameras: bool = false, streamed_tree: bool = false
-    revision: u64 = 0, bytes: u64 = 0, meshes: Vec<MeshInfo> = []
-    hashes: std.Map<MeshKey,u64> = std.Map.new<MeshKey,u64>()
-    handles: std.Map<MeshKey,engine.SlotHandle> = std.Map.new<MeshKey,engine.SlotHandle>()
-    free_meshes: Vec<u32> = [], lru_tick: u64 = 0
-    mesh_bytes: u64 = 0, mesh_budget: u64 = MESH_LRU_BUDGET
-    instances: Vec<Instance> = [], names: std.Map<str,u64> = std.Map.new<str,u64>()
+    streamed_cameras: bool = false
+    streamed_tree: bool = false
+    revision: u64 = 0
+    bytes: u64 = 0
+    meshes: Vec<MeshInfo> = []
+    hashes: std.Map<baku_client.MeshKey, u64> = std.Map.new<baku_client.MeshKey, u64>()
+    handles: std.Map<baku_client.MeshKey, baku_client.SlotHandle> = std.Map.new<baku_client.MeshKey, baku_client.SlotHandle>()
+    free_meshes: Vec<u32> = []
+    lru_tick: u64 = 0
+    mesh_bytes: u64 = 0
+    mesh_budget: u64 = baku_client.MESH_LRU_BUDGET
+    instances: Vec<Instance> = []
+    names: std.Map<str, u64> = std.Map.new<str, u64>()
     packet: engine.Packet = engine.Packet {}
 }
 
-@inline fn read_float(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b,at)) }
-
-fn include_point(mut bounds: Vec<f32>, x: f32, y: f32, z: f32) {
-    if bounds.len() == 0 { bounds = [x,y,z,x,y,z]; return }
-    bounds[0] = std.f32.min(bounds[0],x); bounds[3] = std.f32.max(bounds[3],x)
-    bounds[1] = std.f32.min(bounds[1],y); bounds[4] = std.f32.max(bounds[4],y)
-    bounds[2] = std.f32.min(bounds[2],z); bounds[5] = std.f32.max(bounds[5],z)
-}
-
-fn validate_mesh_slabs(v: u64, t: u64, pos: [u8], norm: [u8], idx: [u8], edge: [u8]) -> Option<Vec<f32>> {
-    if pos.len != 12 * v || norm.len != 12 * v || idx.len != 12 * t || edge.len != t { return .None }
-    if 8 + 24 * v + 13 * t > MESH_LIMIT { return .None }
-    let bounds: Vec<f32> = []
-    for i in 0..v {
-        let at = 12 * i
-        let x = read_float(pos, at)
-        let y = read_float(pos, at + 4)
-        let z = read_float(pos, at + 8)
-        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) { return .None }
-        for k in 0..3u64 {
-            if !std.f32.is_finite(read_float(norm, at + k * 4)) { return .None }
-        }
-        include_point(mut bounds, x, y, z)
-    }
-    for i in 0..t*3 {
-        if std.bytes.load_u32_le(idx, 4 * i).to_u64() >= v { return .None }
-    }
-    .Some(bounds)
-}
-
 fn mesh_info(b: [u8], slot: u64) -> Option<MeshInfo> {
-    if b.len < 8 || b.len > MESH_LIMIT { return .None }
-    let v = std.bytes.load_u32_le(b,0).to_u64()
-    let t = std.bytes.load_u32_le(b,4).to_u64()
-    if b.len != 8+24*v+13*t { return .None }
-    let .Some(bounds) = validate_mesh_slabs(v, t, b[8..8+12*v], b[8+12*v..8+24*v], b[8+24*v..8+24*v+12*t], b[8+24*v+12*t..8+24*v+13*t]) else {
+    if b.len < 8 || b.len > baku_client.MESH_LIMIT { return .None }
+    let v = std.bytes.load_u32_le(b, 0).to_u64()
+    let t = std.bytes.load_u32_le(b, 4).to_u64()
+    if b.len != 8 + 24 * v + 13 * t { return .None }
+    let .Some(bounds) = baku_client.validate_mesh_slabs(v, t, b[8..8+12*v], b[8+12*v..8+24*v], b[8+24*v..8+24*v+12*t], b[8+24*v+12*t..8+24*v+13*t]) else {
         return .None
     }
-    .Some(MeshInfo { bounds, count:t*3, slot })
+    .Some(MeshInfo { bounds, count: t * 3, slot })
 }
 
-fn DeltaState.valid_handle(d: DeltaState, h: engine.SlotHandle) -> bool {
+fn DeltaState.valid_handle(d: DeltaState, h: baku_client.SlotHandle) -> bool {
     let idx = h.index.to_u64()
     idx < d.meshes.len() && d.meshes[idx].alive && d.meshes[idx].gen == h.gen
 }
 
-fn DeltaState.is_mesh_referenced(d: DeltaState, hash: MeshKey) -> bool {
+fn DeltaState.is_mesh_referenced(d: DeltaState, hash: baku_client.MeshKey) -> bool {
     for item in d.instances {
         if item.hash == hash { return true }
     }
     false
 }
 
-fn DeltaState.evict_handle(mut d: DeltaState, h: engine.SlotHandle, mut gpu: engine.Monitor) -> bool needs { engine.gpu.Dawn } {
+fn DeltaState.evict_handle(mut d: DeltaState, h: baku_client.SlotHandle, mut gpu: engine.Monitor) -> bool needs { engine.gpu.Dawn } {
     if !d.valid_handle(h) { return false }
     let idx = h.index.to_u64()
     let entry = d.meshes[idx]
@@ -135,7 +80,7 @@ fn DeltaState.evict_handle(mut d: DeltaState, h: engine.SlotHandle, mut gpu: eng
     d.meshes[idx].alive = false
     d.meshes[idx].has_gpu = false
     d.meshes[idx].gen = next_gen
-    d.meshes[idx].handle = engine.SlotHandle { index: h.index, gen: next_gen }
+    d.meshes[idx].handle = baku_client.SlotHandle { index: h.index, gen: next_gen }
     d.free_meshes.push(h.index)
     true
 }
@@ -157,15 +102,15 @@ fn DeltaState.evict_cold_meshes(mut d: DeltaState, needed: u64, mut gpu: engine.
     }
 }
 
-fn DeltaState.insert_bsg_mesh(mut d: DeltaState, hash: MeshKey, v: u64, t: u64, pos: [u8], norm: [u8], idx: [u8], edge: [u8],
-    mut gpu: engine.Monitor) -> Option<engine.SlotHandle> needs { engine.gpu.Dawn } {
+fn DeltaState.insert_bsg_mesh(mut d: DeltaState, hash: baku_client.MeshKey, v: u64, t: u64, pos: [u8], norm: [u8], idx: [u8], edge: [u8],
+    mut gpu: engine.Monitor) -> Option<baku_client.SlotHandle> needs { engine.gpu.Dawn } {
     if (try d.handles.get(hash)) is .Ok(existing) && d.valid_handle(existing) {
         d.lru_tick += 1
         d.meshes[existing.index.to_u64()].used = d.lru_tick
         return .Some(existing)
     }
     if d.meshes.len() >= 65536 && d.free_meshes.len() == 0 { return .None }
-    let .Some(bounds) = validate_mesh_slabs(v, t, pos, norm, idx, edge) else { return .None }
+    let .Some(bounds) = baku_client.validate_mesh_slabs(v, t, pos, norm, idx, edge) else { return .None }
     let cost = if t > 0 { v * 36 + t * 25 } else { 0u64 }
     if cost > 0 { d.evict_cold_meshes(cost, mut gpu) }
     let gpu_handle = if t > 0 {
@@ -179,7 +124,7 @@ fn DeltaState.insert_bsg_mesh(mut d: DeltaState, hash: MeshKey, v: u64, t: u64, 
         d.meshes.push(MeshInfo { bounds: [], count: 0, slot: 0, alive: false })
     }
     let gen = if d.meshes[entry_idx].gen == 0 { 1u32 } else { d.meshes[entry_idx].gen }
-    let handle = engine.SlotHandle { index: entry_u32, gen }
+    let handle = baku_client.SlotHandle { index: entry_u32, gen }
     d.lru_tick += 1
     d.meshes[entry_idx] = MeshInfo {
         bounds,
@@ -200,29 +145,19 @@ fn DeltaState.insert_bsg_mesh(mut d: DeltaState, hash: MeshKey, v: u64, t: u64, 
     .Some(handle)
 }
 
-// Blender column-major world transform, converted once to +Y up and -Z forward.
-fn world_matrix(move m: Vec<f32>) -> Vec<f32> {
-    for i in 0..4u64 {
-        let y = m[4*i+1]
-        m[4*i+1] = m[4*i+2]
-        m[4*i+2] = -y
-    }
-    m
-}
-
 fn transform_bounds(local: Vec<f32>, m: Vec<f32>) -> Vec<f32> {
     let b: Vec<f32> = []
     for j in 0..8u64 {
-        let x = local[(j%2)*3]
-        let y = local[1+((j/2)%2)*3]
-        let z = local[2+(j/4)*3]
-        include_point(mut b,m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14])
+        let x = local[(j % 2) * 3]
+        let y = local[1 + ((j / 2) % 2) * 3]
+        let z = local[2 + (j / 4) * 3]
+        baku_client.include_point(mut b, m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13], m[2]*x+m[6]*y+m[10]*z+m[14])
     }
     b
 }
 
-fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
-    if doc.revision != d.revision+1 { return false }
+fn instance_delta(mut d: DeltaState, doc: baku_client.SceneDelta) -> bool {
+    if doc.revision != d.revision + 1 { return false }
     if doc.frame is .Some(n) { d.packet.frame = n }
     if doc.has_camera {
         d.packet.camera = ""
@@ -238,7 +173,8 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
     }
     if doc.has_cameras {
         d.streamed_cameras = true
-        d.packet.cameras = doc.cameras.clone()
+        d.packet.cameras.clear()
+        for cam in doc.cameras { d.packet.cameras.push(to_engine_camera(cam)) }
     }
     if doc.blend is .Some(path) { d.packet.blend = path.clone() }
     if !doc.geometry() { d.revision += 1; return true }
@@ -252,7 +188,7 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
     let compact = doc.removed.len() == 0 && d.instances.len() == d.packet.parts.len()
     if !compact {
         d.names.clear()
-        for i in 0..d.instances.len() { d.names.insert(d.instances[i].name.clone(),i) }
+        for i in 0..d.instances.len() { d.names.insert(d.instances[i].name.clone(), i) }
     }
     for item in doc.objects {
         let name = item.name
@@ -260,8 +196,8 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
         let i = d.names.get(name) ?? d.instances.len()
         if i == d.instances.len() {
             if i >= 32768 { return false }
-            d.instances.push(Instance { name:name.clone() })
-            d.names.insert(name.clone(),i)
+            d.instances.push(Instance { name: name.clone() })
+            d.names.insert(name.clone(), i)
             compact = false
         }
         if item.visible is .Some(visible) { d.instances[i].visible = visible }
@@ -279,7 +215,7 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
             if mesh.count == 0 { compact = false; continue }
             if inst.world.len() != 16 || inst.color.len() != 3 { return false }
             d.packet.parts[i].world = inst.world.clone()
-            d.packet.parts[i].bounds = transform_bounds(mesh.bounds,inst.world)
+            d.packet.parts[i].bounds = transform_bounds(mesh.bounds, inst.world)
             d.packet.parts[i].slot = mesh.slot
             d.packet.parts[i].count = mesh.count
             if item.color.len() > 0 { d.packet.parts[i].color = inst.color.clone() }
@@ -289,8 +225,8 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
         d.packet.bounds.clear()
         for part in d.packet.parts {
             let b = part.bounds
-            include_point(mut d.packet.bounds,b[0],b[1],b[2])
-            include_point(mut d.packet.bounds,b[3],b[4],b[5])
+            baku_client.include_point(mut d.packet.bounds, b[0], b[1], b[2])
+            baku_client.include_point(mut d.packet.bounds, b[3], b[4], b[5])
         }
         d.revision += 1
         return true
@@ -307,38 +243,38 @@ fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
         let mesh = d.meshes[idx]
         if mesh.count == 0 { continue }
         if item.world.len() != 16 || item.color.len() != 3 { return false }
-        let b = transform_bounds(mesh.bounds,item.world)
-        include_point(mut d.packet.bounds,b[0],b[1],b[2])
-        include_point(mut d.packet.bounds,b[3],b[4],b[5])
-        d.packet.parts.push(engine.Part { name:item.name.clone(), color:item.color.clone(), bounds:b,
-            count:mesh.count, slot:mesh.slot, world:item.world.clone() })
+        let b = transform_bounds(mesh.bounds, item.world)
+        baku_client.include_point(mut d.packet.bounds, b[0], b[1], b[2])
+        baku_client.include_point(mut d.packet.bounds, b[3], b[4], b[5])
+        d.packet.parts.push(engine.Part { name: item.name.clone(), color: item.color.clone(), bounds: b,
+            count: mesh.count, slot: mesh.slot, world: item.world.clone() })
         d.packet.objects.push(item.name.clone())
     }
     d.revision += 1
     true
 }
 
-fn accept_frame(mut d: DeltaState, r: Rpc, mut gpu: engine.Monitor) -> bool needs { engine.gpu.Dawn } {
+fn accept_frame(mut d: DeltaState, r: baku_client.Rpc, mut gpu: engine.Monitor) -> bool needs { engine.gpu.Dawn } {
     let payload = r.rx.view_of()
-    if r.size > SNAPSHOT_LIMIT || r.op != OP_DELTA { return false }
-    if r.delta.meshes.len() == 0 && d.revision > 0 { return instance_delta(mut d,r.delta) }
-    let inserted: Vec<engine.SlotHandle> = []
+    if r.size > baku_client.SNAPSHOT_LIMIT || r.op != baku_client.OP_DELTA { return false }
+    if r.delta.meshes.len() == 0 && d.revision > 0 { return instance_delta(mut d, r.delta) }
+    let inserted: Vec<baku_client.SlotHandle> = []
     for desc in r.delta.meshes {
         let offset = desc.at
         let hash = desc.hash
         let n = desc.bytes
-        if d.hashes.contains(hash) || offset > payload.len || n > payload.len-offset || n < 8 {
+        if d.hashes.contains(hash) || offset > payload.len || n > payload.len - offset || n < 8 {
             for h in inserted { let _ = d.evict_handle(h, mut gpu) }
             return false
         }
-        let part = payload[offset..offset+n]
-        if mesh_key(std.hash.blake3(part)) != hash {
+        let part = payload[offset .. offset + n]
+        if baku_client.mesh_key(std.hash.blake3(part)) != hash {
             for h in inserted { let _ = d.evict_handle(h, mut gpu) }
             return false
         }
         let v = std.bytes.load_u32_le(part, 0).to_u64()
         let t = std.bytes.load_u32_le(part, 4).to_u64()
-        if n != 8 + 24*v + 13*t {
+        if n != 8 + 24 * v + 13 * t {
             for h in inserted { let _ = d.evict_handle(h, mut gpu) }
             return false
         }
@@ -350,10 +286,10 @@ fn accept_frame(mut d: DeltaState, r: Rpc, mut gpu: engine.Monitor) -> bool need
         }
         inserted.push(handle)
     }
-    if !instance_delta(mut d,r.delta) {
+    if !instance_delta(mut d, r.delta) {
         for h in inserted { let _ = d.evict_handle(h, mut gpu) }
         return false
     }
-    d.bytes += r.offset+r.size
+    d.bytes += r.offset + r.size
     true
 }

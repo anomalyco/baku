@@ -16,9 +16,9 @@ fn make_96f_bmot(frames: u64, wave_phase: f32) -> Vec<u8> {
         // Joint 2: l_wrist swing
         let hw = 0.35 * std.f32.sin(t * 1.5)
         joint_rot.push(std.f32.sin(hw)); joint_rot.push(0.0); joint_rot.push(0.0); joint_rot.push(std.f32.cos(hw))
-        authors.push(if f % 24 == 0 { KEY_AUTHOR_ANIMATOR } else { KEY_AUTHOR_AGENT })
+        authors.push(if f % 24 == 0 { baku_client.KEY_AUTHOR_ANIMATOR } else { baku_client.KEY_AUTHOR_AGENT })
     }
-    encode_bmot_v1(BmotClip {
+    baku_client.encode_bmot_v1(baku_client.BmotClip {
         fps: 60.0,
         rig_kind: 0,
         looping: true,
@@ -34,8 +34,8 @@ fn make_96f_bmot(frames: u64, wave_phase: f32) -> Vec<u8> {
     }) ?? []
 }
 
-fn build_test_scene_body(mesh_hash: MeshKey, pos_h: MeshKey, norm_h: MeshKey, idx_h: MeshKey, edge_h: MeshKey,
-    skin_h: MeshKey, fight_h: MeshKey, fight_len: u32, wave_h: MeshKey, wave_len: u32) -> Vec<u8> {
+fn build_test_scene_body(mesh_hash: baku_client.MeshKey, pos_h: baku_client.MeshKey, norm_h: baku_client.MeshKey, idx_h: baku_client.MeshKey, edge_h: baku_client.MeshKey,
+    skin_h: baku_client.MeshKey, fight_h: baku_client.MeshKey, fight_len: u32, wave_h: baku_client.MeshKey, wave_len: u32) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     // 0x83 Delta with 0 inline meshes: Hero mesh + Rig armature + ShotCamera
     b.push_u64_le(1) // scene_revision
@@ -65,7 +65,7 @@ fn build_test_scene_body(mesh_hash: MeshKey, pos_h: MeshKey, norm_h: MeshKey, id
     // Hero: flags = 1(matrix) | 2(hash) | 4(color) | 8(visible) = 15
     b.push_u32_le(1); b.push_byte(15)
     for m in id_mat { bk_f32(mut b, m) }
-    push_mesh_key(mut b, mesh_hash)
+    baku_client.push_mesh_key(mut b, mesh_hash)
     for c in [0.72f32, 0.65, 0.60, 1.0] { bk_f32(mut b, c) }
     // Rig: flags = 1(matrix) = 1 (not visible as mesh)
     b.push_u32_le(2); b.push_byte(1)
@@ -76,33 +76,33 @@ fn build_test_scene_body(mesh_hash: MeshKey, pos_h: MeshKey, norm_h: MeshKey, id
 
     // BsgMeshRef (1 record: 4 vertices, 2 triangles)
     b.push_u32_le(1)
-    push_mesh_key(mut b, mesh_hash)
+    baku_client.push_mesh_key(mut b, mesh_hash)
     b.push_u32_le(4); b.push_u32_le(2)
-    push_mesh_key(mut b, pos_h); b.push_u32_le(48)
-    push_mesh_key(mut b, norm_h); b.push_u32_le(48)
-    push_mesh_key(mut b, idx_h); b.push_u32_le(24)
-    push_mesh_key(mut b, MeshKey {}); b.push_u32_le(0)
-    push_mesh_key(mut b, edge_h); b.push_u32_le(2)
+    baku_client.push_mesh_key(mut b, pos_h); b.push_u32_le(48)
+    baku_client.push_mesh_key(mut b, norm_h); b.push_u32_le(48)
+    baku_client.push_mesh_key(mut b, idx_h); b.push_u32_le(24)
+    baku_client.push_mesh_key(mut b, baku_client.MeshKey {}); b.push_u32_le(0)
+    baku_client.push_mesh_key(mut b, edge_h); b.push_u32_le(2)
 
     // BsgSkinRef (1 record for Hero -> Rig with 3 bones)
     b.push_u32_le(1)
     bk_str(mut b, "Hero")
     bk_str(mut b, "Rig")
-    push_mesh_key(mut b, mesh_hash)
+    baku_client.push_mesh_key(mut b, mesh_hash)
     b.push_u32_le(3)
     bk_str(mut b, "pelvis"); bk_str(mut b, "chest"); bk_str(mut b, "l_wrist")
     b.push_u32_le(4)
     for m in id_mat { bk_f32(mut b, m) }
     for m in id_mat { bk_f32(mut b, m) }
     b.push_byte(0)
-    push_mesh_key(mut b, skin_h)
+    baku_client.push_mesh_key(mut b, skin_h)
     b.push_u32_le(4 * 48)
 
     // active_clip + 2 ClipChunkRefs (fight-stance + wave)
     bk_str(mut b, "fight-stance")
     b.push_u32_le(2)
-    bk_str(mut b, "fight-stance"); b.push_u32_le(1); b.push_u16_le(96); push_mesh_key(mut b, fight_h); b.push_u32_le(fight_len)
-    bk_str(mut b, "wave");         b.push_u32_le(1); b.push_u16_le(96); push_mesh_key(mut b, wave_h);  b.push_u32_le(wave_len)
+    bk_str(mut b, "fight-stance"); b.push_u32_le(1); b.push_u16_le(96); baku_client.push_mesh_key(mut b, fight_h); b.push_u32_le(fight_len)
+    bk_str(mut b, "wave");         b.push_u32_le(1); b.push_u16_le(96); baku_client.push_mesh_key(mut b, wave_h);  b.push_u32_le(wave_len)
 
     let out = Vec.with_capacity<u8>(b.len())
     out.push_bytes(b.view_of())
@@ -110,30 +110,30 @@ fn build_test_scene_body(mesh_hash: MeshKey, pos_h: MeshKey, norm_h: MeshKey, id
 }
 
 test "BKU2 12-byte priority chunk header, all 8 frame codecs, and multi-stream interleaved reassembly round-trip byte-for-byte" {
-    provide { SceneSocket } {
+    provide { baku_client.SceneSocket } {
         // 1. Hello (1)
-        let hello_bytes = encode_bku2_hello(Bku2Hello {
-            proto: BKU2_PROTO,
-            schema_hash: bku2_schema_bytes(),
-            caps: BKU2_ALL_CAPS,
-            inline_limit: BKU2_INLINE_LIMIT,
-            credit_bytes: BKU2_INITIAL_CREDIT,
+        let hello_bytes = baku_client.encode_bku2_hello(baku_client.Bku2Hello {
+            proto: baku_client.BKU2_PROTO,
+            schema_hash: baku_client.bku2_schema_bytes(),
+            caps: baku_client.BKU2_ALL_CAPS,
+            inline_limit: baku_client.BKU2_INLINE_LIMIT,
+            credit_bytes: baku_client.BKU2_INITIAL_CREDIT,
             auth_cap: [116u8, 111, 107],
         })
-        let .Some(hello) = decode_bku2_hello(hello_bytes.view_of()) else { assert false; return }
+        let .Some(hello) = baku_client.decode_bku2_hello(hello_bytes.view_of()) else { assert false; return }
         assert hello.proto == 2 && hello.caps == 0x0f && hello.inline_limit == 32768 && hello.auth_cap.len() == 3
 
         // 2. Control (2) all 5 ops
         for op_idx in 0..5u64 {
-            let ctrl: Bku2Control = match op_idx {
-                0 => .Subscribe { topic: TOPIC_SCENE, subject: "studio-demo", max_hz: 120, base_rev: 7 }
-                1 => .Unsubscribe { topic: TOPIC_STUDIO_OVERLAY, subject: "baku.humanoid" }
+            let ctrl: baku_client.Bku2Control = match op_idx {
+                0 => .Subscribe { topic: baku_client.TOPIC_SCENE, subject: "studio-demo", max_hz: 120, base_rev: 7 }
+                1 => .Unsubscribe { topic: baku_client.TOPIC_STUDIO_OVERLAY, subject: "baku.humanoid" }
                 2 => .Cancel { req_id: 99 }
                 3 => .Release { pool: 4, slot: 2, gen: 11 }
                 _ => .Credit { bytes: 16777216 }
             }
-            let .Some(cb) = encode_bku2_control(ctrl) else { assert false; return }
-            let .Some(dec) = decode_bku2_control(cb.view_of()) else { assert false; return }
+            let .Some(cb) = baku_client.encode_bku2_control(ctrl) else { assert false; return }
+            let .Some(dec) = baku_client.decode_bku2_control(cb.view_of()) else { assert false; return }
             match dec {
                 .Subscribe { topic, subject, max_hz, base_rev } => assert op_idx == 0 && topic == 1 && subject == "studio-demo" && max_hz == 120 && base_rev == 7
                 .Unsubscribe { topic, subject } => assert op_idx == 1 && topic == 3 && subject == "baku.humanoid"
@@ -144,116 +144,116 @@ test "BKU2 12-byte priority chunk header, all 8 frame codecs, and multi-stream i
         }
 
         // 3. State (3) + GetBlobs (4) + BlobData (5) + Ephemeral (6) + Action (7) + Reply (8)
-        let k1 = MeshKey { a: 11, b: 22, c: 33, d: 44 }
-        let st_bytes = encode_bku2_state(Bku2StateFrame {
-            topic: TOPIC_STUDIO_OVERLAY, rev: 5, base_rev: 4, acked_seq: 9, trace_id: 77, actor_role: 1, superseded: 0,
+        let k1 = baku_client.MeshKey { a: 11, b: 22, c: 33, d: 44 }
+        let st_bytes = baku_client.encode_bku2_state(baku_client.Bku2StateFrame {
+            topic: baku_client.TOPIC_STUDIO_OVERLAY, rev: 5, base_rev: 4, acked_seq: 9, trace_id: 77, actor_role: 1, superseded: 0,
             body: {
                 let ov = overlay_body(0x46c97f, 7.0, 1, false)
                 let v = Vec.with_capacity<u8>(ov.len()); v.push_bytes(ov.view_of()); v
             },
-            refs: [Bku2BlobRef { hash: k1, kind: BLOB_KIND_BMOT, len: 4096, prio: PRIO_HIGH }],
-            inline: [Bku2InlineBlob { hash: k1, kind: 1, data: [1u8, 2, 3, 4] }],
+            refs: [baku_client.Bku2BlobRef { hash: k1, kind: baku_client.BLOB_KIND_BMOT, len: 4096, prio: baku_client.PRIO_HIGH }],
+            inline: [baku_client.Bku2InlineBlob { hash: k1, kind: 1, data: [1u8, 2, 3, 4] }],
         })
-        let .Some(st_dec) = decode_bku2_state(st_bytes.view_of()) else { assert false; return }
+        let .Some(st_dec) = baku_client.decode_bku2_state(st_bytes.view_of()) else { assert false; return }
         assert st_dec.topic == 3 && st_dec.rev == 5 && st_dec.acked_seq == 9 && st_dec.trace_id == 77
         assert st_dec.refs.len() == 1 && st_dec.refs[0].kind == 7 && st_dec.inline[0].data.len() == 4
-        assert decode_bku2_overlay_body(st_dec.body.view_of()).is_some()
+        assert baku_client.decode_bku2_overlay_body(st_dec.body.view_of()).is_some()
 
-        let gb = encode_bku2_get_blobs(42, PRIO_HIGH, [Bku2BlobGetItem { hash: k1, offset: 0, len: 4096 }])
-        let .Some((g_id, g_prio, g_items)) = decode_bku2_get_blobs(gb.view_of()) else { assert false; return }
-        assert g_id == 42 && g_prio == PRIO_HIGH && g_items.len() == 1 && g_items[0].hash == k1 && g_items[0].len == 4096
+        let gb = baku_client.encode_bku2_get_blobs(42, baku_client.PRIO_HIGH, [baku_client.Bku2BlobGetItem { hash: k1, offset: 0, len: 4096 }])
+        let .Some((g_id, g_prio, g_items)) = baku_client.decode_bku2_get_blobs(gb.view_of()) else { assert false; return }
+        assert g_id == 42 && g_prio == baku_client.PRIO_HIGH && g_items.len() == 1 && g_items[0].hash == k1 && g_items[0].len == 4096
 
-        let bdi = encode_bku2_blob_data_inline(42, k1, 0, 3, [9u8, 8, 7])
-        let .Some(bdi_dec) = decode_bku2_blob_data(bdi.view_of(), -1) else { assert false; return }
+        let bdi = baku_client.encode_bku2_blob_data_inline(42, k1, 0, 3, [9u8, 8, 7])
+        let .Some(bdi_dec) = baku_client.decode_bku2_blob_data(bdi.view_of(), -1) else { assert false; return }
         assert bdi_dec.req_id == 42 && bdi_dec.payload_tag == 0 && bdi_dec.data == [9u8, 8, 7]
 
         // Action (7) all ops including DragHandle & ClipSelect + Reply (8)
-        let .Some(d_args) = args_drag_handle("baku.humanoid", "l_wrist", DRAG_PHASE_MOVE, DRAG_MODE_TRANSLATE, [0.2f32, -0.1, 1.3], [0.0f32, 0.0, 0.0, 1.0]) else { assert false; return }
-        let act_bytes = encode_bku2_action(Bku2ActionFrame {
-            seq: 17, trace_id: 888, topic: TOPIC_STUDIO_OVERLAY, coalesce_key: 55,
-            has_idempotency: true, idempotency_key: [1u8; 16], op: ACT_DRAG_HANDLE, args: d_args
+        let .Some(d_args) = baku_client.args_drag_handle("baku.humanoid", "l_wrist", baku_client.DRAG_PHASE_MOVE, baku_client.DRAG_MODE_TRANSLATE, [0.2f32, -0.1, 1.3], [0.0f32, 0.0, 0.0, 1.0]) else { assert false; return }
+        let act_bytes = baku_client.encode_bku2_action(baku_client.Bku2ActionFrame {
+            seq: 17, trace_id: 888, topic: baku_client.TOPIC_STUDIO_OVERLAY, coalesce_key: 55,
+            has_idempotency: true, idempotency_key: [1u8; 16], op: baku_client.ACT_DRAG_HANDLE, args: d_args
         })
-        let .Some(act_dec) = decode_bku2_action(act_bytes.view_of()) else { assert false; return }
-        assert act_dec.seq == 17 && act_dec.trace_id == 888 && act_dec.op == ACT_DRAG_HANDLE && act_dec.has_idempotency
+        let .Some(act_dec) = baku_client.decode_bku2_action(act_bytes.view_of()) else { assert false; return }
+        assert act_dec.seq == 17 && act_dec.trace_id == 888 && act_dec.op == baku_client.ACT_DRAG_HANDLE && act_dec.has_idempotency
 
-        let .Some(rep_bytes) = encode_bku2_reply(Bku2ReplyFrame {
+        let .Some(rep_bytes) = baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame {
             seq: 17, trace_id: 888, rev: 12, status: 1, has_error: true, error_code: "BUSY", error_message: "Solver busy", has_value: false
         }) else { assert false; return }
-        let .Some(rep_dec) = decode_bku2_reply(rep_bytes.view_of()) else { assert false; return }
+        let .Some(rep_dec) = baku_client.decode_bku2_reply(rep_bytes.view_of()) else { assert false; return }
         assert rep_dec.seq == 17 && rep_dec.status == 1 && rep_dec.error_code == "BUSY"
 
         // 4. Multi-chunk priority-interleaved stream reassembly over real AF_UNIX socketpair!
         let pair = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair) == 1
-        let conn = Bku2Conn { raw: pair[0], magic_checked: true, welcomed: true }
+        assert baku_client.SceneSocket.socketpair_unix(mut pair) == 1
+        let conn = baku_client.Bku2Conn { raw: pair[0], magic_checked: true, welcomed: true }
         let wire = std.bytes.Bytes.new()
         // Stream 10 (prio 40, lane 2): FIRST chunk "ABCD", then preempted by Stream 11 (prio 100, lane 0) "HI!", then Stream 10 LAST "EFGH".
-        encode_chunk_header(mut wire, Bku2ChunkHeader { frame_kind: FRAME_REPLY, prio: PRIO_MEDIUM, chunk_flags: CHUNK_FIRST, lane: 2, stream_id: 10, chunk_len: 4 })
+        baku_client.encode_chunk_header(mut wire, baku_client.Bku2ChunkHeader { frame_kind: baku_client.FRAME_REPLY, prio: baku_client.PRIO_MEDIUM, chunk_flags: baku_client.CHUNK_FIRST, lane: 2, stream_id: 10, chunk_len: 4 })
         wire.push_str("ABCD")
-        encode_chunk_header(mut wire, Bku2ChunkHeader { frame_kind: FRAME_EPHEMERAL, prio: PRIO_CRITICAL, chunk_flags: CHUNK_FIRST | CHUNK_LAST, lane: 0, stream_id: 11, chunk_len: 3 })
+        baku_client.encode_chunk_header(mut wire, baku_client.Bku2ChunkHeader { frame_kind: baku_client.FRAME_EPHEMERAL, prio: baku_client.PRIO_CRITICAL, chunk_flags: baku_client.CHUNK_FIRST | baku_client.CHUNK_LAST, lane: 0, stream_id: 11, chunk_len: 3 })
         wire.push_str("HI!")
-        encode_chunk_header(mut wire, Bku2ChunkHeader { frame_kind: FRAME_REPLY, prio: PRIO_MEDIUM, chunk_flags: CHUNK_LAST, lane: 2, stream_id: 10, chunk_len: 4 })
+        baku_client.encode_chunk_header(mut wire, baku_client.Bku2ChunkHeader { frame_kind: baku_client.FRAME_REPLY, prio: baku_client.PRIO_MEDIUM, chunk_flags: baku_client.CHUNK_LAST, lane: 2, stream_id: 10, chunk_len: 4 })
         wire.push_str("EFGH")
-        assert SceneSocket.send_scm(pair[1], wire.view_of(), -1) == wire.len().to_i64()
+        assert baku_client.SceneSocket.send_scm(pair[1], wire.view_of(), -1) == wire.len().to_i64()
 
-        let out_frames: Vec<Bku2RawFrame> = []
+        let out_frames: Vec<baku_client.Bku2RawFrame> = []
         assert conn.pump_rx(mut out_frames, 1000)
         assert out_frames.len() == 2
         // High-priority preempting stream 11 arrives BEFORE multi-chunk stream 10 finishes!
-        assert out_frames[0].stream_id == 11 && out_frames[0].frame_kind == FRAME_EPHEMERAL && (std.text.from_utf8_slice(out_frames[0].payload.view_of()) ?? "") == "HI!"
-        assert out_frames[1].stream_id == 10 && out_frames[1].frame_kind == FRAME_REPLY && (std.text.from_utf8_slice(out_frames[1].payload.view_of()) ?? "") == "ABCDEFGH"
+        assert out_frames[0].stream_id == 11 && out_frames[0].frame_kind == baku_client.FRAME_EPHEMERAL && (std.text.from_utf8_slice(out_frames[0].payload.view_of()) ?? "") == "HI!"
+        assert out_frames[1].stream_id == 10 && out_frames[1].frame_kind == baku_client.FRAME_REPLY && (std.text.from_utf8_slice(out_frames[1].payload.view_of()) ?? "") == "ABCDEFGH"
 
-        let _ = SceneSocket.close_fd(pair[0])
-        let _ = SceneSocket.close_fd(pair[1])
+        let _ = baku_client.SceneSocket.close_fd(pair[0])
+        let _ = baku_client.SceneSocket.close_fd(pair[1])
     }
 }
 
 test "BKU2 SCM_RIGHTS mmap RegionFd and Ephemeral PoolSlot deliver zero-copy slices and emit Control::Release" {
-    provide { SceneSocket, std.sys.Host } {
+    provide { baku_client.SceneSocket, std.sys.Host } {
         let pair = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair) == 1
+        assert baku_client.SceneSocket.socketpair_unix(mut pair) == 1
 
         // 1. BlobData::RegionFd with non-zero slice_offset inside an mmap region passed over SCM_RIGHTS.
         let region_bytes = Vec.filled(512, 0xeeu8)
         for i in 0..64u64 { region_bytes[128 + i] = (i + 10).to_u8() }
-        let mem_fd = SceneSocket.mem_fd_from_bytes(region_bytes.view_of())
+        let mem_fd = baku_client.SceneSocket.mem_fd_from_bytes(region_bytes.view_of())
         assert mem_fd >= 0
-        let hash = MeshKey { a: 0xdeadbeef, b: 2, c: 3, d: 4 }
-        let bd_payload = encode_bku2_blob_data_region(7, hash, 0, 64, 512, 128, 64)
+        let hash = baku_client.MeshKey { a: 0xdeadbeef, b: 2, c: 3, d: 4 }
+        let bd_payload = baku_client.encode_bku2_blob_data_region(7, hash, 0, 64, 512, 128, 64)
         let chunk = std.bytes.Bytes.new()
         chunk.push_str("BKU2")
-        frame_into_chunks(mut chunk, FRAME_BLOB_DATA, PRIO_HIGH, 2, 1, bd_payload.view_of(), true)
-        assert SceneSocket.send_scm(pair[1], chunk.view_of(), mem_fd) == chunk.len().to_i64()
-        let _ = SceneSocket.close_fd(mem_fd)
+        baku_client.frame_into_chunks(mut chunk, baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, 1, bd_payload.view_of(), true)
+        assert baku_client.SceneSocket.send_scm(pair[1], chunk.view_of(), mem_fd) == chunk.len().to_i64()
+        let _ = baku_client.SceneSocket.close_fd(mem_fd)
 
-        let conn = Bku2Conn { raw: pair[0] }
-        let frames: Vec<Bku2RawFrame> = []
+        let conn = baku_client.Bku2Conn { raw: pair[0] }
+        let frames: Vec<baku_client.Bku2RawFrame> = []
         assert conn.pump_rx(mut frames, 2000) && frames.len() == 1 && frames[0].scm_fd >= 0
-        let .Some(bd) = decode_bku2_blob_data(frames[0].payload.view_of(), frames[0].scm_fd) else { assert false; return }
+        let .Some(bd) = baku_client.decode_bku2_blob_data(frames[0].payload.view_of(), frames[0].scm_fd) else { assert false; return }
         assert bd.payload_tag == 1 && bd.data.len() == 64 && bd.data[0] == 10 && bd.data[63] == 73
 
         // 2. Ephemeral::PoolSlot passed over SCM_RIGHTS reads slot bytes and queues Control::Release { pool: 9, slot: 0, gen: 3 }.
         let pool_data = Vec.filled(256, 0x5au8)
         for i in 0..32u64 { pool_data[i] = (200 + i).to_u8() }
-        let pool_fd = SceneSocket.mem_fd_from_bytes(pool_data.view_of())
+        let pool_fd = baku_client.SceneSocket.mem_fd_from_bytes(pool_data.view_of())
         assert pool_fd >= 0
-        let eph_payload = encode_bku2_ephemeral_pool(TOPIC_STUDIO_OVERLAY, 1, 5, 4, 1234, EPHEM_LIVE_BONE_POSE, [1u8, 2], 9, 0, 3, 32)
+        let eph_payload = baku_client.encode_bku2_ephemeral_pool(baku_client.TOPIC_STUDIO_OVERLAY, 1, 5, 4, 1234, baku_client.EPHEM_LIVE_BONE_POSE, [1u8, 2], 9, 0, 3, 32)
         let eph_chunk = std.bytes.Bytes.new()
-        frame_into_chunks(mut eph_chunk, FRAME_EPHEMERAL, PRIO_CRITICAL, 0, 2, eph_payload.view_of(), true)
-        assert SceneSocket.send_scm(pair[1], eph_chunk.view_of(), pool_fd) == eph_chunk.len().to_i64()
-        let _ = SceneSocket.close_fd(pool_fd)
+        baku_client.frame_into_chunks(mut eph_chunk, baku_client.FRAME_EPHEMERAL, baku_client.PRIO_CRITICAL, 0, 2, eph_payload.view_of(), true)
+        assert baku_client.SceneSocket.send_scm(pair[1], eph_chunk.view_of(), pool_fd) == eph_chunk.len().to_i64()
+        let _ = baku_client.SceneSocket.close_fd(pool_fd)
 
         frames.clear()
         assert conn.pump_rx(mut frames, 3000) && frames.len() == 1 && frames[0].scm_fd >= 0
-        let .Some(eph) = decode_bku2_ephemeral(frames[0].payload.view_of()) else { assert false; return }
+        let .Some(eph) = baku_client.decode_bku2_ephemeral(frames[0].payload.view_of()) else { assert false; return }
         let .Some(slot_bytes) = conn.read_pool_slot(eph.pool, eph.slot, eph.gen, eph.byte_len, frames[0].scm_fd) else { assert false; return }
         assert slot_bytes.len() == 32 && slot_bytes[0] == 200 && slot_bytes[31] == 231
 
         // Verify server side receives Control::Release { pool: 9, slot: 0, gen: 3 }!
-        let srv = Bku2Conn { raw: pair[1], magic_checked: true, welcomed: true }
-        let srv_frames: Vec<Bku2RawFrame> = []
-        assert srv.pump_rx(mut srv_frames, 4000) && srv_frames.len() == 1 && srv_frames[0].frame_kind == FRAME_CONTROL
-        let .Some(ctrl) = decode_bku2_control(srv_frames[0].payload.view_of()) else { assert false; return }
+        let srv = baku_client.Bku2Conn { raw: pair[1], magic_checked: true, welcomed: true }
+        let srv_frames: Vec<baku_client.Bku2RawFrame> = []
+        assert srv.pump_rx(mut srv_frames, 4000) && srv_frames.len() == 1 && srv_frames[0].frame_kind == baku_client.FRAME_CONTROL
+        let .Some(ctrl) = baku_client.decode_bku2_control(srv_frames[0].payload.view_of()) else { assert false; return }
         match ctrl {
             .Release { pool, slot, gen } => assert pool == 9 && slot == 0 && gen == 3
             _ => assert false
@@ -265,7 +265,7 @@ test "BKU2 SCM_RIGHTS mmap RegionFd and Ephemeral PoolSlot deliver zero-copy sli
 }
 
 test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect, zero-RPC mode switches, Metal playback, LiveBonePose IK drag, and .bperf flush" {
-    provide { SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
+    provide { baku_client.SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
         let rt_dir = "target/bku2-e2e-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(rt_dir)).is_ok()
 
@@ -303,18 +303,18 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         let wave_bmot = make_96f_bmot(96, 1.57)
         assert fight_bmot.len() > 128 && wave_bmot.len() > 128
 
-        let mesh_h = MeshKey { a: 0x1001, b: 1, c: 1, d: 1 }
-        let pos_h  = mesh_key(std.hash.blake3(pos_b.view_of()))
-        let norm_h = mesh_key(std.hash.blake3(norm_b.view_of()))
-        let idx_h  = mesh_key(std.hash.blake3(idx_b.view_of()))
-        let edge_h = mesh_key(std.hash.blake3(edge_b))
-        let skin_h = mesh_key(std.hash.blake3(skin_b.view_of()))
-        let fight_h = mesh_key(std.hash.blake3(fight_bmot.view_of()))
-        let wave_h  = mesh_key(std.hash.blake3(wave_bmot.view_of()))
+        let mesh_h = baku_client.MeshKey { a: 0x1001, b: 1, c: 1, d: 1 }
+        let pos_h  = baku_client.mesh_key(std.hash.blake3(pos_b.view_of()))
+        let norm_h = baku_client.mesh_key(std.hash.blake3(norm_b.view_of()))
+        let idx_h  = baku_client.mesh_key(std.hash.blake3(idx_b.view_of()))
+        let edge_h = baku_client.mesh_key(std.hash.blake3(edge_b))
+        let skin_h = baku_client.mesh_key(std.hash.blake3(skin_b.view_of()))
+        let fight_h = baku_client.mesh_key(std.hash.blake3(fight_bmot.view_of()))
+        let wave_h  = baku_client.mesh_key(std.hash.blake3(wave_bmot.view_of()))
 
         // Pair client <-> in-process BKU2 server over real AF_UNIX socketpair.
         let pair = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair) == 1
+        assert baku_client.SceneSocket.socketpair_unix(mut pair) == 1
         let s = sample()
         s.scene = true
         s.want_studio = false
@@ -327,10 +327,10 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         link.bku2.active = true
         let _ = link.bku2.direct.flush_tx()
 
-        let srv = Bku2Conn { raw: pair[1] }
-        let srv_hello = encode_bku2_hello(Bku2Hello { proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(), caps: BKU2_ALL_CAPS })
+        let srv = baku_client.Bku2Conn { raw: pair[1] }
+        let srv_hello = baku_client.encode_bku2_hello(baku_client.Bku2Hello { proto: baku_client.BKU2_PROTO, schema_hash: baku_client.bku2_schema_bytes(), caps: baku_client.BKU2_ALL_CAPS })
         srv.tx.push_str("BKU2")
-        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_HELLO, baku_client.PRIO_CRITICAL, 0, srv_hello.view_of())
 
         // Server pushes initial State(Scene) + answers ExtList/Panel/Overlay/Timeline & GetBlobs!
         let scene_body = build_test_scene_body(mesh_h, pos_h, norm_h, idx_h, edge_h, skin_h,
@@ -339,67 +339,67 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         let norm_vec = Vec.with_capacity<u8>(norm_b.len()); norm_vec.push_bytes(norm_b.view_of())
         let idx_vec = Vec.with_capacity<u8>(idx_b.len()); idx_vec.push_bytes(idx_b.view_of())
         let edge_vec = Vec.with_capacity<u8>(2); edge_vec.push_bytes(edge_b)
-        let st_scene = encode_bku2_state(Bku2StateFrame {
-            topic: TOPIC_SCENE, rev: 1, base_rev: 0,
+        let st_scene = baku_client.encode_bku2_state(baku_client.Bku2StateFrame {
+            topic: baku_client.TOPIC_SCENE, rev: 1, base_rev: 0,
             body: scene_body,
             refs: [
-                Bku2BlobRef { hash: skin_h, kind: 6, len: skin_b.len(), prio: PRIO_HIGH },
-                Bku2BlobRef { hash: fight_h, kind: BLOB_KIND_BMOT, len: fight_bmot.len(), prio: PRIO_HIGH },
-                Bku2BlobRef { hash: wave_h, kind: BLOB_KIND_BMOT, len: wave_bmot.len(), prio: PRIO_MEDIUM },
+                baku_client.Bku2BlobRef { hash: skin_h, kind: 6, len: skin_b.len(), prio: baku_client.PRIO_HIGH },
+                baku_client.Bku2BlobRef { hash: fight_h, kind: baku_client.BLOB_KIND_BMOT, len: fight_bmot.len(), prio: baku_client.PRIO_HIGH },
+                baku_client.Bku2BlobRef { hash: wave_h, kind: baku_client.BLOB_KIND_BMOT, len: wave_bmot.len(), prio: baku_client.PRIO_MEDIUM },
             ],
             inline: [
-                Bku2InlineBlob { hash: pos_h, kind: 1, data: pos_vec },
-                Bku2InlineBlob { hash: norm_h, kind: 2, data: norm_vec },
-                Bku2InlineBlob { hash: idx_h, kind: 3, data: idx_vec },
-                Bku2InlineBlob { hash: edge_h, kind: 5, data: edge_vec },
+                baku_client.Bku2InlineBlob { hash: pos_h, kind: 1, data: pos_vec },
+                baku_client.Bku2InlineBlob { hash: norm_h, kind: 2, data: norm_vec },
+                baku_client.Bku2InlineBlob { hash: idx_h, kind: 3, data: idx_vec },
+                baku_client.Bku2InlineBlob { hash: edge_h, kind: 5, data: edge_vec },
             ],
         })
-        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, st_scene.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_STATE, baku_client.PRIO_HIGH, 1, st_scene.view_of())
         assert srv.flush_tx()
 
         // Pump initial handshake + requests/replies between client and server.
-        let srv_in: Vec<Bku2RawFrame> = []
+        let srv_in: Vec<baku_client.Bku2RawFrame> = []
         for round in 0..8u64 {
             let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
             srv_in.clear()
             let _ = srv.pump_rx(mut srv_in, std.sys.Clock.now())
             for req in srv_in {
-                if req.frame_kind == FRAME_ACTION {
-                    if decode_bku2_action(req.payload.view_of()) is .Some(act) {
+                if req.frame_kind == baku_client.FRAME_ACTION {
+                    if baku_client.decode_bku2_action(req.payload.view_of()) is .Some(act) {
                         let val_bytes: Vec<u8> = []
-                        if act.op == ACT_EXT_LIST {
+                        if act.op == baku_client.ACT_EXT_LIST {
                             let lb = studio_list_body("drag_handle")
                             val_bytes.push_bytes(lb.view_of())
-                        } else if act.op == ACT_EXT_PANEL {
+                        } else if act.op == baku_client.ACT_EXT_PANEL {
                             let pb = studio_panel_body()
                             val_bytes.push_bytes(pb.view_of())
-                        } else if act.op == ACT_EXT_OVERLAY {
+                        } else if act.op == baku_client.ACT_EXT_OVERLAY {
                             let ob = overlay_body(0x46c97f, 7.0, 1, false)
                             val_bytes.push_bytes(ob.view_of())
-                        } else if act.op == ACT_ANIM_KEYS_LIST {
+                        } else if act.op == baku_client.ACT_ANIM_KEYS_LIST {
                             let kb = std.bytes.Bytes.new()
                             bk_str(mut kb, "fight-stance")
                             kb.push_u32_le(1)
                             bk_str(mut kb, "Shinobi"); bk_str(mut kb, "fight-stance"); kb.push_u32_le(96); bk_f32(mut kb, 60.0); kb.push_byte(1)
                             kb.push_u32_le(2)
-                            kb.push_u32_le(1); kb.push_byte(KEY_AUTHOR_ANIMATOR); kb.push_byte(0); kb.push_byte(0)
-                            kb.push_u32_le(48); kb.push_byte(KEY_AUTHOR_AGENT); kb.push_byte(1); kb.push_byte(1)
+                            kb.push_u32_le(1); kb.push_byte(baku_client.KEY_AUTHOR_ANIMATOR); kb.push_byte(0); kb.push_byte(0)
+                            kb.push_u32_le(48); kb.push_byte(baku_client.KEY_AUTHOR_AGENT); kb.push_byte(1); kb.push_byte(1)
                             kb.push_u32_le(0)
                             val_bytes.push_bytes(kb.view_of())
                         }
-                        if encode_bku2_reply(Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 1, status: 0, has_value: val_bytes.len() > 0, value: val_bytes }) is .Some(rb) {
-                            let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rb.view_of())
+                        if baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 1, status: 0, has_value: val_bytes.len() > 0, value: val_bytes }) is .Some(rb) {
+                            let _ = srv.queue_frame(baku_client.FRAME_REPLY, baku_client.PRIO_HIGH, 1, rb.view_of())
                         }
                     }
-                } else if req.frame_kind == FRAME_GET_BLOBS {
-                    if decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
+                } else if req.frame_kind == baku_client.FRAME_GET_BLOBS {
+                    if baku_client.decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
                         for it in items {
                             if it.hash == skin_h {
-                                let bd = encode_bku2_blob_data_inline(rid, skin_h, 0, skin_b.len(), skin_b.view_of())
-                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                                let bd = baku_client.encode_bku2_blob_data_inline(rid, skin_h, 0, skin_b.len(), skin_b.view_of())
+                                let _ = srv.queue_frame(baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, bd.view_of())
                             } else if it.hash == fight_h {
-                                let bd = encode_bku2_blob_data_inline(rid, fight_h, 0, fight_bmot.len(), fight_bmot.view_of())
-                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                                let bd = baku_client.encode_bku2_blob_data_inline(rid, fight_h, 0, fight_bmot.len(), fight_bmot.view_of())
+                                let _ = srv.queue_frame(baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, bd.view_of())
                             }
                         }
                     }
@@ -436,9 +436,9 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
             let mt1 = std.sys.Clock.now()
             let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), mu, false)
             let to_m = current_top_mode(s)
-            link.perf.record(PERF_UI_MODE_SWITCH, 0, 0, mt0, mt1, 0, 0, (from_m << 8) | to_m, 0, "${top_mode_name(from_m)}->${top_mode_name(to_m)}")
+            link.perf.record(baku_client.PERF_UI_MODE_SWITCH, 0, 0, mt0, mt1, 0, 0, (from_m << 8) | to_m, 0, "${top_mode_name(from_m)}->${top_mode_name(to_m)}")
             // Under multi-process test runner load allow OS scheduler jitter up to 5 ms; solo bench enforces < 2 ms.
-            assert ns_to_us_u32(mt1 - mt0) < 5000
+            assert baku_client.ns_to_us_u32(mt1 - mt0) < 5000
         }
         assert link.bku2.rpcs_sent == rpcs_m0
 
@@ -447,29 +447,29 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         assert studio_mode(s)
         let cold0 = std.sys.Clock.now()
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            assert bku2.select_clip(mut s, mut link, "baku.humanoid", "Shinobi", "wave", mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            assert bku2_select_clip(mut bku2, mut s, mut link, "baku.humanoid", "Shinobi", "wave", mut perf)
             link.bku2 = move bku2; link.perf = move perf
         }
         srv_in.clear()
         let _ = srv.pump_rx(mut srv_in, std.sys.Clock.now())
         for req in srv_in {
-            if req.frame_kind == FRAME_GET_BLOBS {
-                if decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
+            if req.frame_kind == baku_client.FRAME_GET_BLOBS {
+                if baku_client.decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
                     assert items.len() == 1 && items[0].hash == wave_h
-                    let wave_fd = SceneSocket.mem_fd_from_bytes(wave_bmot.view_of())
+                    let wave_fd = baku_client.SceneSocket.mem_fd_from_bytes(wave_bmot.view_of())
                     assert wave_fd >= 0
-                    let bd = encode_bku2_blob_data_region(rid, wave_h, 0, wave_bmot.len(), wave_bmot.len(), 0, wave_bmot.len())
+                    let bd = baku_client.encode_bku2_blob_data_region(rid, wave_h, 0, wave_bmot.len(), wave_bmot.len(), 0, wave_bmot.len())
                     let raw_chunk = std.bytes.Bytes.new()
-                    frame_into_chunks(mut raw_chunk, FRAME_BLOB_DATA, PRIO_CRITICAL, 0, 77, bd.view_of(), true)
-                    assert SceneSocket.send_scm(pair[1], raw_chunk.view_of(), wave_fd) == raw_chunk.len().to_i64()
-                    let _ = SceneSocket.close_fd(wave_fd)
+                    baku_client.frame_into_chunks(mut raw_chunk, baku_client.FRAME_BLOB_DATA, baku_client.PRIO_CRITICAL, 0, 77, bd.view_of(), true)
+                    assert baku_client.SceneSocket.send_scm(pair[1], raw_chunk.view_of(), wave_fd) == raw_chunk.len().to_i64()
+                    let _ = baku_client.SceneSocket.close_fd(wave_fd)
                 }
-            } else if req.frame_kind == FRAME_ACTION {
-                if decode_bku2_action(req.payload.view_of()) is .Some(act) {
-                    if encode_bku2_reply(Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 2, status: 0 }) is .Some(rb) {
-                        let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rb.view_of())
+            } else if req.frame_kind == baku_client.FRAME_ACTION {
+                if baku_client.decode_bku2_action(req.payload.view_of()) is .Some(act) {
+                    if baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 2, status: 0 }) is .Some(rb) {
+                        let _ = srv.queue_frame(baku_client.FRAME_REPLY, baku_client.PRIO_HIGH, 1, rb.view_of())
                         let _ = srv.flush_tx()
                     }
                 }
@@ -477,19 +477,19 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         }
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
         let cold1 = std.sys.Clock.now()
-        assert !link.bku2.cold_clip.active && link.bku2.active_clip == "wave" && ns_to_us_u32(cold1 - cold0) < 15000
+        assert !link.bku2.cold_clip.active && link.bku2.active_clip == "wave" && baku_client.ns_to_us_u32(cold1 - cold0) < 15000
 
         // Warm ClipSelect("fight-stance") -> 0 GetBlobs, < 1 ms!
         let gb_before = link.bku2.get_blobs_sent
         let warm0 = std.sys.Clock.now()
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            assert bku2.select_clip(mut s, mut link, "baku.humanoid", "Shinobi", "fight-stance", mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            assert bku2_select_clip(mut bku2, mut s, mut link, "baku.humanoid", "Shinobi", "fight-stance", mut perf)
             link.bku2 = move bku2; link.perf = move perf
         }
         let warm1 = std.sys.Clock.now()
-        assert link.bku2.get_blobs_sent == gb_before && ns_to_us_u32(warm1 - warm0) < 1000
+        assert link.bku2.get_blobs_sent == gb_before && baku_client.ns_to_us_u32(warm1 - warm0) < 1000
         // Drain async Action(ClipSelect) notification on server.
         srv_in.clear(); let _ = srv.pump_rx(mut srv_in, std.sys.Clock.now())
 
@@ -497,7 +497,7 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         let _ = size_pane(mut s.vp, 1440.0, 900.0, viewer_width(s, 1440.0), viewer_height(s, 900.0), sh.pixel_size())
         let rpcs_p0 = link.bku2.rpcs_sent
         for pf in 1..17i64 {
-            assert link.bku2.show_frame(link.state, mut s.vp, pf)
+            assert bku2_show_frame(mut link.bku2, link.state, mut s.vp, pf)
             assert present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h)
             s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: s.vp.pixel_w.to_f32() / s.vp.pixel_h.to_f32() }
             s.vp.time.shown = pf
@@ -512,9 +512,9 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         let drag_seq = 0u64
         let drag_trace = 0u64
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let (sq, tr) = bku2.send_drag_handle(mut s, "l_wrist", DRAG_PHASE_MOVE, DRAG_MODE_TRANSLATE, [0.30f32, -0.18, 1.35], [0.0f32, 0.0, 0.0, 1.0], mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let (sq, tr) = bku2_send_drag_handle(mut bku2, mut s, "l_wrist", baku_client.DRAG_PHASE_MOVE, baku_client.DRAG_MODE_TRANSLATE, [0.30f32, -0.18, 1.35], [0.0f32, 0.0, 0.0, 1.0], mut perf)
             drag_seq = sq; drag_trace = tr
             link.bku2 = move bku2; link.perf = move perf
         }
@@ -535,25 +535,25 @@ test "headless E2E BKU2 pipeline: BSG1 slabs, 96f .bmot LRU cold/warm ClipSelect
         let ov_b = overlay_body(0x46c97f, 7.0, 1, false)
         pose_data.push_u32_le(ov_b.len().to_u32())
         pose_data.push_bytes(ov_b.view_of())
-        let eph_b = encode_bku2_ephemeral_inline(TOPIC_STUDIO_OVERLAY, 1, 1, drag_seq, drag_trace, EPHEM_LIVE_BONE_POSE, meta.view_of(), pose_data.view_of())
-        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_CRITICAL, 0, eph_b.view_of())
+        let eph_b = baku_client.encode_bku2_ephemeral_inline(baku_client.TOPIC_STUDIO_OVERLAY, 1, 1, drag_seq, drag_trace, baku_client.EPHEM_LIVE_BONE_POSE, meta.view_of(), pose_data.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_EPHEMERAL, baku_client.PRIO_CRITICAL, 0, eph_b.view_of())
         let _ = srv.flush_tx()
 
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
         let drag_t1 = std.sys.Clock.now()
-        assert ns_to_us_u32(drag_t1 - drag_t0) < 10000
+        assert baku_client.ns_to_us_u32(drag_t1 - drag_t0) < 10000
         assert std.f32.abs(s.vp.packet.palette[2 * 16 + 12] - 0.06) < 0.0001
 
         // Flush .bperf and verify all recorded span kinds!
-        assert link.perf.flush(PERF_TRIG_EXPLICIT, 1700000000000000000, std.sys.Clock.now())
+        assert link.perf.flush(baku_client.PERF_TRIG_EXPLICIT, 1700000000000000000, std.sys.Clock.now())
         let .Ok(bperf_raw) = try std.sys.Fs.read(link.perf.file_path()) else { assert false; return }
-        let .Some(batches) = decode_bperf_batches(bperf_raw.view_of()) else { assert false; return }
+        let .Some(batches) = baku_client.decode_bperf_batches(bperf_raw.view_of()) else { assert false; return }
         assert batches.len() == 1 && batches[0].spans.len() > 10
-        assert link.perf.count_kind(PERF_UI_MODE_SWITCH) == 4
-        assert link.perf.count_kind(PERF_UI_CLIP_SELECT) == 2
-        assert link.perf.count_kind(PERF_UI_DRAG_HANDLE) == 1
-        assert link.perf.count_kind(PERF_UI_BMOT_DECODE) == 2
-        assert link.perf.count_kind(PERF_UI_GPU_UPLOAD) >= 2
+        assert link.perf.count_kind(baku_client.PERF_UI_MODE_SWITCH) == 4
+        assert link.perf.count_kind(baku_client.PERF_UI_CLIP_SELECT) == 2
+        assert link.perf.count_kind(baku_client.PERF_UI_DRAG_HANDLE) == 1
+        assert link.perf.count_kind(baku_client.PERF_UI_BMOT_DECODE) == 2
+        assert link.perf.count_kind(baku_client.PERF_UI_GPU_UPLOAD) >= 2
 
         srv.close()
         link.close()
@@ -568,12 +568,12 @@ test "BmotCache generational LRU evicts coldest non-pinned .bmot chunk, incremen
     let raw_b = make_96f_bmot(16, 0.5)
     let raw_c = make_96f_bmot(16, 1.0)
     assert raw_a.len() > 128 && raw_b.len() > 128 && raw_c.len() > 128
-    let ha = mesh_key(std.hash.blake3(raw_a.view_of()))
-    let hb = mesh_key(std.hash.blake3(raw_b.view_of()))
-    let hc = mesh_key(std.hash.blake3(raw_c.view_of()))
+    let ha = baku_client.mesh_key(std.hash.blake3(raw_a.view_of()))
+    let hb = baku_client.mesh_key(std.hash.blake3(raw_b.view_of()))
+    let hc = baku_client.mesh_key(std.hash.blake3(raw_c.view_of()))
 
-    let cache = BmotCache { budget: 1000000 }
-    let .Some(sa) = cache.decode_and_store(ha, raw_a.view_of(), engine.SlotHandle {}) else { assert false; return }
+    let cache = baku_client.BmotCache { budget: 1000000 }
+    let .Some(sa) = cache.decode_and_store(ha, raw_a.view_of(), baku_client.SlotHandle {}) else { assert false; return }
     let cost_one = cache.live_bytes
     // Tighten budget so at most 2 decoded clips fit at once.
     cache.budget = cost_one * 2 + 16
@@ -599,7 +599,7 @@ test "QOI v1.0 official byte vectors: RUN/62-cap, INDEX, wrap-around DIFF, LUMA,
         254,   1, 255, 255, // 6: matches index[45] -> INDEX 0x2d
         0,     0,   0,   0, // 7: matches zero-init index[0] -> INDEX 0x00
     ]
-    let .Some(qoi) = qoi_encode_rgba8(8, 1, px.view_of(), QOI_SRGB) else { assert false; return }
+    let .Some(qoi) = baku_client.qoi_encode_rgba8(8, 1, px.view_of(), baku_client.QOI_SRGB) else { assert false; return }
     let expected: [u8; 37] = [
         0x71u8, 0x6f, 0x69, 0x66, // "qoif"
         0x00, 0x00, 0x00, 0x08,   // width = 8 BE
@@ -615,32 +615,32 @@ test "QOI v1.0 official byte vectors: RUN/62-cap, INDEX, wrap-around DIFF, LUMA,
         0, 0, 0, 0, 0, 0, 0, 1,   // 8-byte end marker
     ]
     assert std.bytes.eq(qoi.view_of(), expected)
-    let .Some(dec) = qoi_decode_rgba8(qoi.view_of()) else { assert false; return }
+    let .Some(dec) = baku_client.qoi_decode_rgba8(qoi.view_of()) else { assert false; return }
     assert dec.w == 8 && dec.h == 1 && dec.channels == 4 && dec.colorspace == 0
     assert dec.pixels == px
 
     // 65 identical [0,0,0,255] pixels must split at run=62 (0xfd, never 0xfe!) + run=3 (0xc2).
     let run65 = Vec.filled(65 * 4, 0u8)
     for i in 0..65u64 { run65[i * 4 + 3] = 255 }
-    let .Some(q65) = qoi_encode_rgba8(65, 1, run65.view_of(), QOI_LINEAR) else { assert false; return }
-    assert q65.len() == 14 + 2 + 8 && q65[13] == QOI_LINEAR && q65[14] == 0xfdu8 && q65[15] == 0xc2u8
-    let .Some(d65) = qoi_decode_rgba8(q65.view_of()) else { assert false; return }
-    assert d65.colorspace == QOI_LINEAR && d65.pixels == run65
+    let .Some(q65) = baku_client.qoi_encode_rgba8(65, 1, run65.view_of(), baku_client.QOI_LINEAR) else { assert false; return }
+    assert q65.len() == 14 + 2 + 8 && q65[13] == baku_client.QOI_LINEAR && q65[14] == 0xfdu8 && q65[15] == 0xc2u8
+    let .Some(d65) = baku_client.qoi_decode_rgba8(q65.view_of()) else { assert false; return }
+    assert d65.colorspace == baku_client.QOI_LINEAR && d65.pixels == run65
 
     // 3-channel RGB QOI header expands cleanly to 4-byte RGBA8 with alpha=255.
     let q3 = qoi.clone()
     q3[12] = 3u8
-    let .Some(d3) = qoi_decode_rgba8(q3.view_of()) else { assert false; return }
+    let .Some(d3) = baku_client.qoi_decode_rgba8(q3.view_of()) else { assert false; return }
     assert d3.channels == 3 && d3.pixels == px
 
     // Corrupt / malformed inputs must fail-closed.
-    assert qoi_encode_rgba8(0, 1, [], 0).is_none()
-    assert qoi_encode_rgba8(1, 1, [0u8, 0, 0], 0).is_none()
-    assert qoi_encode_rgba8(1, 1, [0u8, 0, 0, 255], 2).is_none()
+    assert baku_client.qoi_encode_rgba8(0, 1, [], 0).is_none()
+    assert baku_client.qoi_encode_rgba8(1, 1, [0u8, 0, 0], 0).is_none()
+    assert baku_client.qoi_encode_rgba8(1, 1, [0u8, 0, 0, 255], 2).is_none()
     for bad_idx in [0u64, 7, 11, 12, 13, 36] {
         let broken = qoi.clone()
         broken[bad_idx] = if bad_idx == 7 || bad_idx == 11 { 0u8 } else { 99u8 }
-        assert qoi_decode_rgba8(broken.view_of()).is_none()
+        assert baku_client.qoi_decode_rgba8(broken.view_of()).is_none()
     }
     // Run overflowing total pixel count (run=10 on 1x1 image) must fail-closed.
     let over_run: [u8; 23] = [
@@ -648,7 +648,7 @@ test "QOI v1.0 official byte vectors: RUN/62-cap, INDEX, wrap-around DIFF, LUMA,
         0xc9,
         0, 0, 0, 0, 0, 0, 0, 1,
     ]
-    assert qoi_decode_rgba8(over_run).is_none()
+    assert baku_client.qoi_decode_rgba8(over_run).is_none()
 }
 
 test "QOI 1080p (1920x1080) lossless encode/decode round-trip and --qoi-roundtrip CLI parity" {
@@ -680,9 +680,9 @@ test "QOI 1080p (1920x1080) lossless encode/decode round-trip and --qoi-roundtri
         }
 
         let t0 = std.sys.Clock.now()
-        let .Some(encoded) = qoi_encode_rgba8(w, h, rgba.view_of(), QOI_SRGB) else { assert false; return }
+        let .Some(encoded) = baku_client.qoi_encode_rgba8(w, h, rgba.view_of(), baku_client.QOI_SRGB) else { assert false; return }
         let t1 = std.sys.Clock.now()
-        let .Some(decoded) = qoi_decode_rgba8(encoded.view_of()) else { assert false; return }
+        let .Some(decoded) = baku_client.qoi_decode_rgba8(encoded.view_of()) else { assert false; return }
         let t2 = std.sys.Clock.now()
 
         let enc_ms = (t1 - t0).to_f64() / 1000000.0
@@ -696,7 +696,7 @@ test "QOI 1080p (1920x1080) lossless encode/decode round-trip and --qoi-roundtri
         let dir = "target/qoi-cli-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
         assert (try std.sys.Fs.write("$dir/in.qoi", encoded)).is_ok()
-        assert qoi_roundtrip_cli("$dir/in.qoi", "$dir/out.qoi") == 0
+        assert baku_client.qoi_roundtrip_cli("$dir/in.qoi", "$dir/out.qoi") == 0
         let .Ok(out_qoi) = try std.sys.Fs.read("$dir/out.qoi") else { assert false; return }
         let .Ok(out_rgba) = try std.sys.Fs.read("$dir/out.qoi.rgba") else { assert false; return }
         assert std.bytes.eq(out_qoi.view_of(), encoded.view_of())
@@ -706,7 +706,7 @@ test "QOI 1080p (1920x1080) lossless encode/decode round-trip and --qoi-roundtri
 }
 
 test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_RGBA8), and strict PNG rejection" {
-    provide { SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    provide { baku_client.SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
         let w = 16u32
         let h = 12u32
         let pixels = Vec.filled((w * h * 4).to_u64(), 0u8)
@@ -716,19 +716,19 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
             pixels[i*4+2] = ((i * 47) & 255).to_u8()
             pixels[i*4+3] = 255
         }
-        let .Some(qoi_bytes) = qoi_encode_rgba8(w, h, pixels.view_of(), QOI_SRGB) else { assert false; return }
+        let .Some(qoi_bytes) = baku_client.qoi_encode_rgba8(w, h, pixels.view_of(), baku_client.QOI_SRGB) else { assert false; return }
 
         // 1. BlobData with BLOB_ENC_QOI (inline + RegionFd) decodes straight to RGBA8; unknown encoding=2 fails closed.
-        let b_hash = mesh_key(std.hash.blake3(qoi_bytes.view_of()))
-        let .Some(bd_qoi_wire) = encode_bku2_blob_data_qoi(88, b_hash, w, h, pixels.view_of(), QOI_SRGB) else { assert false; return }
-        let .Some(bd_dec) = decode_bku2_blob_data(bd_qoi_wire.view_of(), -1) else { assert false; return }
-        assert bd_dec.encoding == BLOB_ENC_QOI && bd_dec.qoi_w == w && bd_dec.qoi_h == h
+        let b_hash = baku_client.mesh_key(std.hash.blake3(qoi_bytes.view_of()))
+        let .Some(bd_qoi_wire) = baku_client.encode_bku2_blob_data_qoi(88, b_hash, w, h, pixels.view_of(), baku_client.QOI_SRGB) else { assert false; return }
+        let .Some(bd_dec) = baku_client.decode_bku2_blob_data(bd_qoi_wire.view_of(), -1) else { assert false; return }
+        assert bd_dec.encoding == baku_client.BLOB_ENC_QOI && bd_dec.qoi_w == w && bd_dec.qoi_h == h
         assert std.bytes.eq(bd_dec.data.view_of(), pixels.view_of())
 
         let bad_enc = Vec.with_capacity<u8>(bd_qoi_wire.len())
         bad_enc.push_bytes(bd_qoi_wire.view_of())
         bad_enc[56] = 2u8
-        assert decode_bku2_blob_data(bad_enc.view_of(), -1).is_none()
+        assert baku_client.decode_bku2_blob_data(bad_enc.view_of(), -1).is_none()
 
         // 2. End-to-end Bku2Client Ephemeral(CyclesProgressive) QOI inline + 3-slot PoolSlot RAW_RGBA8 + Reply(ACT_CYCLES_PREVIEW) PNG rejection!
         let sh = ui.Window.open(640.0, 480.0, "Baku QOI Cycles Test", .Dark, .Headless { scale: .Scale1x })
@@ -736,7 +736,7 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
         let gpu = engine.Monitor { shared: true }
 
         let pair = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair) == 1
+        assert baku_client.SceneSocket.socketpair_unix(mut pair) == 1
         let s = sample()
         s.scene = true
         s.live.session = "qoi-test"
@@ -747,15 +747,15 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
         link.bku2.subscribed_scene = true
         let _ = link.bku2.direct.flush_tx()
 
-        let srv = Bku2Conn { raw: pair[1] }
-        let srv_hello = encode_bku2_hello(Bku2Hello { proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(), caps: BKU2_ALL_CAPS })
+        let srv = baku_client.Bku2Conn { raw: pair[1] }
+        let srv_hello = baku_client.encode_bku2_hello(baku_client.Bku2Hello { proto: baku_client.BKU2_PROTO, schema_hash: baku_client.bku2_schema_bytes(), caps: baku_client.BKU2_ALL_CAPS })
         srv.tx.push_str("BKU2")
-        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_HELLO, baku_client.PRIO_CRITICAL, 0, srv_hello.view_of())
 
         // 2a. Ephemeral(CyclesProgressive, RASTER_FMT_QOI) inline
-        let cmeta_qoi = encode_cycles_progressive_meta(Bku2CyclesProgressiveMeta { spp: 4, max_spp: 16, width: w, height: h, format: RASTER_FMT_QOI })
-        let eph_qoi = encode_bku2_ephemeral_inline(TOPIC_CYCLES_LIVE, 1, 1, 0, 101, EPHEM_CYCLES_PROGRESSIVE, cmeta_qoi.view_of(), qoi_bytes.view_of())
-        let _ = srv.queue_frame(FRAME_EPHEMERAL, PRIO_HIGH, 1, eph_qoi.view_of())
+        let cmeta_qoi = baku_client.encode_cycles_progressive_meta(baku_client.Bku2CyclesProgressiveMeta { spp: 4, max_spp: 16, width: w, height: h, format: baku_client.RASTER_FMT_QOI })
+        let eph_qoi = baku_client.encode_bku2_ephemeral_inline(baku_client.TOPIC_CYCLES_LIVE, 1, 1, 0, 101, baku_client.EPHEM_CYCLES_PROGRESSIVE, cmeta_qoi.view_of(), qoi_bytes.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_EPHEMERAL, baku_client.PRIO_HIGH, 1, eph_qoi.view_of())
         assert srv.flush_tx()
 
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
@@ -765,24 +765,24 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
         let slot_stride = (w * h * 4).to_u64()
         let pool_3slots = Vec.filled(slot_stride * 3, 0u8)
         for k in 0..slot_stride { pool_3slots[slot_stride + k] = pixels[k] }
-        let pool_fd = SceneSocket.mem_fd_from_bytes(pool_3slots.view_of())
+        let pool_fd = baku_client.SceneSocket.mem_fd_from_bytes(pool_3slots.view_of())
         assert pool_fd >= 0
-        let cmeta_raw = encode_cycles_progressive_meta(Bku2CyclesProgressiveMeta { spp: 16, max_spp: 16, width: w, height: h, format: RASTER_FMT_RAW_RGBA8 })
-        let eph_pool = encode_bku2_ephemeral_pool(TOPIC_CYCLES_LIVE, 1, 2, 0, 102, EPHEM_CYCLES_PROGRESSIVE, cmeta_raw.view_of(), 5, 1, 7, slot_stride.to_u32())
+        let cmeta_raw = baku_client.encode_cycles_progressive_meta(baku_client.Bku2CyclesProgressiveMeta { spp: 16, max_spp: 16, width: w, height: h, format: baku_client.RASTER_FMT_RAW_RGBA8 })
+        let eph_pool = baku_client.encode_bku2_ephemeral_pool(baku_client.TOPIC_CYCLES_LIVE, 1, 2, 0, 102, baku_client.EPHEM_CYCLES_PROGRESSIVE, cmeta_raw.view_of(), 5, 1, 7, slot_stride.to_u32())
         let pool_wire = std.bytes.Bytes.new()
-        frame_into_chunks(mut pool_wire, FRAME_EPHEMERAL, PRIO_HIGH, 1, 55, eph_pool.view_of(), true)
-        assert SceneSocket.send_scm(pair[1], pool_wire.view_of(), pool_fd) == pool_wire.len().to_i64()
-        let _ = SceneSocket.close_fd(pool_fd)
+        baku_client.frame_into_chunks(mut pool_wire, baku_client.FRAME_EPHEMERAL, baku_client.PRIO_HIGH, 1, 55, eph_pool.view_of(), true)
+        assert baku_client.SceneSocket.send_scm(pair[1], pool_wire.view_of(), pool_fd) == pool_wire.len().to_i64()
+        let _ = baku_client.SceneSocket.close_fd(pool_fd)
 
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
         assert s.vp.cycles && s.event == "preview_complete"
 
-        let srv_in: Vec<Bku2RawFrame> = []
+        let srv_in: Vec<baku_client.Bku2RawFrame> = []
         assert srv.pump_rx(mut srv_in, 2000)
         let saw_release = false
         for rf in srv_in {
-            if rf.frame_kind == FRAME_CONTROL {
-                if decode_bku2_control(rf.payload.view_of()) is .Some(ctrl) {
+            if rf.frame_kind == baku_client.FRAME_CONTROL {
+                if baku_client.decode_bku2_control(rf.payload.view_of()) is .Some(ctrl) {
                     if ctrl is .Release { pool, slot, gen } {
                         if pool == 5 && slot == 1 && gen == 7 { saw_release = true }
                     }
@@ -793,23 +793,23 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
 
         // 2c. ACT_CYCLES_PREVIEW Reply MUST reject PNG bytes and accept QOI bytes!
         let .Ok(png_bytes) = try image.png_encode(image.Image { w, h, pixels: pixels.clone() }) else { assert false; return }
-        assert decode_bku2_cycles_reply_value(png_bytes.view_of()).is_none()
+        assert baku_client.decode_bku2_cycles_reply_value(png_bytes.view_of()).is_none()
         let prefixed_png = Vec.with_capacity<u8>(1 + png_bytes.len())
         prefixed_png.push(0u8); prefixed_png.push_bytes(png_bytes.view_of())
-        assert decode_bku2_cycles_reply_value(prefixed_png.view_of()).is_none()
+        assert baku_client.decode_bku2_cycles_reply_value(prefixed_png.view_of()).is_none()
 
         let preview_seq = 0u64
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let .Some(pargs) = args_cycles_preview(w, h, 8, "") else { assert false; return }
-            let (sq, _) = bku2.send_action(TOPIC_CYCLES_LIVE, ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf, 3000)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let .Some(pargs) = baku_client.args_cycles_preview(w, h, 8, "") else { assert false; return }
+            let (sq, _) = bku2.send_action(baku_client.TOPIC_CYCLES_LIVE, baku_client.ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf, 3000)
             preview_seq = sq
             link.bku2 = move bku2; link.perf = move perf
         }
         assert preview_seq > 0
-        if encode_bku2_reply(Bku2ReplyFrame { seq: preview_seq, trace_id: 1, rev: 1, status: 0, has_value: true, value: png_bytes }) is .Some(bad_rep) {
-            let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, bad_rep.view_of())
+        if baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame { seq: preview_seq, trace_id: 1, rev: 1, status: 0, has_value: true, value: png_bytes }) is .Some(bad_rep) {
+            let _ = srv.queue_frame(baku_client.FRAME_REPLY, baku_client.PRIO_HIGH, 1, bad_rep.view_of())
             let _ = srv.flush_tx()
         }
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
@@ -818,16 +818,16 @@ test "BKU2 QOI BlobData, Ephemeral CyclesProgressive (QOI + 3-slot PoolSlot RAW_
         // Now send a valid QOI ACT_CYCLES_PREVIEW Reply and verify it succeeds!
         let qoi_seq = 0u64
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let .Some(pargs) = args_cycles_preview(w, h, 8, "") else { assert false; return }
-            let (sq, _) = bku2.send_action(TOPIC_CYCLES_LIVE, ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf, 4000)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let .Some(pargs) = baku_client.args_cycles_preview(w, h, 8, "") else { assert false; return }
+            let (sq, _) = bku2.send_action(baku_client.TOPIC_CYCLES_LIVE, baku_client.ACT_CYCLES_PREVIEW, 11, pargs, "", "", "", "", mut perf, 4000)
             qoi_seq = sq
             link.bku2 = move bku2; link.perf = move perf
         }
         s.event = ""
-        if encode_bku2_reply(Bku2ReplyFrame { seq: qoi_seq, trace_id: 2, rev: 2, status: 0, has_value: true, value: qoi_bytes }) is .Some(ok_rep) {
-            let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, ok_rep.view_of())
+        if baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame { seq: qoi_seq, trace_id: 2, rev: 2, status: 0, has_value: true, value: qoi_bytes }) is .Some(ok_rep) {
+            let _ = srv.queue_frame(baku_client.FRAME_REPLY, baku_client.PRIO_HIGH, 1, ok_rep.view_of())
             let _ = srv.flush_tx()
         }
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
@@ -902,7 +902,7 @@ test "OrbitControls camera: zero-jump StudioCamera handoff, ~pi turntable sensit
 }
 
 test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot playback & cached clip switch, auto-reconnects, and Farm shows local host Ready" {
-    provide { SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    provide { baku_client.SceneSocket, std.os.Libc, std.sys.Host, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
         let rt_dir = "target/bku2-offline-${std.sys.Clock.wall().ns}"
         assert (try std.sys.Fs.make_dir_all(rt_dir)).is_ok()
         let sh = ui.Window.open(1440.0, 900.0, "Baku Offline Verify", .Dark, .Headless { scale: .Scale1x })
@@ -933,17 +933,17 @@ test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot pla
         }
         let fight_bmot = make_96f_bmot(96, 0.0)
         let wave_bmot = make_96f_bmot(96, 1.57)
-        let mesh_h = MeshKey { a: 0x2002, b: 2, c: 2, d: 2 }
-        let pos_h  = mesh_key(std.hash.blake3(pos_b.view_of()))
-        let norm_h = mesh_key(std.hash.blake3(norm_b.view_of()))
-        let idx_h  = mesh_key(std.hash.blake3(idx_b.view_of()))
-        let edge_h = mesh_key(std.hash.blake3(edge_b))
-        let skin_h = mesh_key(std.hash.blake3(skin_b.view_of()))
-        let fight_h = mesh_key(std.hash.blake3(fight_bmot.view_of()))
-        let wave_h  = mesh_key(std.hash.blake3(wave_bmot.view_of()))
+        let mesh_h = baku_client.MeshKey { a: 0x2002, b: 2, c: 2, d: 2 }
+        let pos_h  = baku_client.mesh_key(std.hash.blake3(pos_b.view_of()))
+        let norm_h = baku_client.mesh_key(std.hash.blake3(norm_b.view_of()))
+        let idx_h  = baku_client.mesh_key(std.hash.blake3(idx_b.view_of()))
+        let edge_h = baku_client.mesh_key(std.hash.blake3(edge_b))
+        let skin_h = baku_client.mesh_key(std.hash.blake3(skin_b.view_of()))
+        let fight_h = baku_client.mesh_key(std.hash.blake3(fight_bmot.view_of()))
+        let wave_h  = baku_client.mesh_key(std.hash.blake3(wave_bmot.view_of()))
 
         let pair = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair) == 1
+        assert baku_client.SceneSocket.socketpair_unix(mut pair) == 1
         let s = sample()
         s.live = lv
         s.scene = true
@@ -955,10 +955,10 @@ test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot pla
         link.bku2.active = true
         let _ = link.bku2.direct.flush_tx()
 
-        let srv = Bku2Conn { raw: pair[1] }
-        let srv_hello = encode_bku2_hello(Bku2Hello { proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(), caps: BKU2_ALL_CAPS })
+        let srv = baku_client.Bku2Conn { raw: pair[1] }
+        let srv_hello = baku_client.encode_bku2_hello(baku_client.Bku2Hello { proto: baku_client.BKU2_PROTO, schema_hash: baku_client.bku2_schema_bytes(), caps: baku_client.BKU2_ALL_CAPS })
         srv.tx.push_str("BKU2")
-        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_HELLO, baku_client.PRIO_CRITICAL, 0, srv_hello.view_of())
 
         let scene_body = build_test_scene_body(mesh_h, pos_h, norm_h, idx_h, edge_h, skin_h,
             fight_h, fight_bmot.len().to_u32(), wave_h, wave_bmot.len().to_u32())
@@ -966,59 +966,59 @@ test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot pla
         let norm_vec = Vec.with_capacity<u8>(norm_b.len()); norm_vec.push_bytes(norm_b.view_of())
         let idx_vec = Vec.with_capacity<u8>(idx_b.len()); idx_vec.push_bytes(idx_b.view_of())
         let edge_vec = Vec.with_capacity<u8>(2); edge_vec.push_bytes(edge_b)
-        let st_scene = encode_bku2_state(Bku2StateFrame {
-            topic: TOPIC_SCENE, rev: 1, base_rev: 0,
+        let st_scene = baku_client.encode_bku2_state(baku_client.Bku2StateFrame {
+            topic: baku_client.TOPIC_SCENE, rev: 1, base_rev: 0,
             body: scene_body,
             refs: [
-                Bku2BlobRef { hash: skin_h, kind: 6, len: skin_b.len(), prio: PRIO_HIGH },
-                Bku2BlobRef { hash: fight_h, kind: BLOB_KIND_BMOT, len: fight_bmot.len(), prio: PRIO_HIGH },
-                Bku2BlobRef { hash: wave_h, kind: BLOB_KIND_BMOT, len: wave_bmot.len(), prio: PRIO_MEDIUM },
+                baku_client.Bku2BlobRef { hash: skin_h, kind: 6, len: skin_b.len(), prio: baku_client.PRIO_HIGH },
+                baku_client.Bku2BlobRef { hash: fight_h, kind: baku_client.BLOB_KIND_BMOT, len: fight_bmot.len(), prio: baku_client.PRIO_HIGH },
+                baku_client.Bku2BlobRef { hash: wave_h, kind: baku_client.BLOB_KIND_BMOT, len: wave_bmot.len(), prio: baku_client.PRIO_MEDIUM },
             ],
             inline: [
-                Bku2InlineBlob { hash: pos_h, kind: 1, data: pos_vec },
-                Bku2InlineBlob { hash: norm_h, kind: 2, data: norm_vec },
-                Bku2InlineBlob { hash: idx_h, kind: 3, data: idx_vec },
-                Bku2InlineBlob { hash: edge_h, kind: 5, data: edge_vec },
+                baku_client.Bku2InlineBlob { hash: pos_h, kind: 1, data: pos_vec },
+                baku_client.Bku2InlineBlob { hash: norm_h, kind: 2, data: norm_vec },
+                baku_client.Bku2InlineBlob { hash: idx_h, kind: 3, data: idx_vec },
+                baku_client.Bku2InlineBlob { hash: edge_h, kind: 5, data: edge_vec },
             ],
         })
-        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, st_scene.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_STATE, baku_client.PRIO_HIGH, 1, st_scene.view_of())
         // Also inline wave_h so both clips are cached in BmotCache before disconnect!
-        let wave_bd = encode_bku2_blob_data_inline(1, wave_h, 0, wave_bmot.len(), wave_bmot.view_of())
-        let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, wave_bd.view_of())
+        let wave_bd = baku_client.encode_bku2_blob_data_inline(1, wave_h, 0, wave_bmot.len(), wave_bmot.view_of())
+        let _ = srv.queue_frame(baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, wave_bd.view_of())
         assert srv.flush_tx()
 
-        let srv_in: Vec<Bku2RawFrame> = []
+        let srv_in: Vec<baku_client.Bku2RawFrame> = []
         for _round in 0..8u64 {
             let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
             srv_in.clear()
             let _ = srv.pump_rx(mut srv_in, std.sys.Clock.now())
             for req in srv_in {
-                if req.frame_kind == FRAME_ACTION {
-                    if decode_bku2_action(req.payload.view_of()) is .Some(act) {
+                if req.frame_kind == baku_client.FRAME_ACTION {
+                    if baku_client.decode_bku2_action(req.payload.view_of()) is .Some(act) {
                         let val_bytes: Vec<u8> = []
-                        if act.op == ACT_EXT_LIST {
+                        if act.op == baku_client.ACT_EXT_LIST {
                             let lb = studio_list_body("drag_handle")
                             val_bytes.push_bytes(lb.view_of())
-                        } else if act.op == ACT_EXT_PANEL {
+                        } else if act.op == baku_client.ACT_EXT_PANEL {
                             let pb = studio_panel_body()
                             val_bytes.push_bytes(pb.view_of())
-                        } else if act.op == ACT_EXT_OVERLAY {
+                        } else if act.op == baku_client.ACT_EXT_OVERLAY {
                             let ob = overlay_body(0x46c97f, 7.0, 1, false)
                             val_bytes.push_bytes(ob.view_of())
                         }
-                        if encode_bku2_reply(Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 1, status: 0, has_value: val_bytes.len() > 0, value: val_bytes }) is .Some(rb) {
-                            let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rb.view_of())
+                        if baku_client.encode_bku2_reply(baku_client.Bku2ReplyFrame { seq: act.seq, trace_id: act.trace_id, rev: 1, status: 0, has_value: val_bytes.len() > 0, value: val_bytes }) is .Some(rb) {
+                            let _ = srv.queue_frame(baku_client.FRAME_REPLY, baku_client.PRIO_HIGH, 1, rb.view_of())
                         }
                     }
-                } else if req.frame_kind == FRAME_GET_BLOBS {
-                    if decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
+                } else if req.frame_kind == baku_client.FRAME_GET_BLOBS {
+                    if baku_client.decode_bku2_get_blobs(req.payload.view_of()) is .Some((rid, _, items)) {
                         for it in items {
                             if it.hash == skin_h {
-                                let bd = encode_bku2_blob_data_inline(rid, skin_h, 0, skin_b.len(), skin_b.view_of())
-                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                                let bd = baku_client.encode_bku2_blob_data_inline(rid, skin_h, 0, skin_b.len(), skin_b.view_of())
+                                let _ = srv.queue_frame(baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, bd.view_of())
                             } else if it.hash == fight_h {
-                                let bd = encode_bku2_blob_data_inline(rid, fight_h, 0, fight_bmot.len(), fight_bmot.view_of())
-                                let _ = srv.queue_frame(FRAME_BLOB_DATA, PRIO_HIGH, 2, bd.view_of())
+                                let bd = baku_client.encode_bku2_blob_data_inline(rid, fight_h, 0, fight_bmot.len(), fight_bmot.view_of())
+                                let _ = srv.queue_frame(baku_client.FRAME_BLOB_DATA, baku_client.PRIO_HIGH, 2, bd.view_of())
                             }
                         }
                     }
@@ -1049,21 +1049,21 @@ test "Offline disconnect preserves GPU-skinned pose, runs 60 FPS local .bmot pla
 
         // Cached clip switch while Offline MUST switch to "wave" with 0 RPCs!
         {
-            let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
-            assert bku2_c.select_clip_offline(mut s, link.state, "wave")
+            let bku2_c = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            assert bku2_select_clip_offline(mut bku2_c, mut s, link.state, "wave")
             link.bku2 = move bku2_c
         }
         assert link.bku2.active_clip == "wave" && s.vp.packet.parts[0].skin == skin_before
 
         // Auto-reconnect on fresh socketpair clears Offline cleanly without fallback_bku1!
         let pair2 = [-1i32, -1]
-        assert SceneSocket.socketpair_unix(mut pair2) == 1
+        assert baku_client.SceneSocket.socketpair_unix(mut pair2) == 1
         link.bku2.direct.attach_fd(pair2[0], [116u8, 111, 107], [], std.sys.Clock.now())
         link.bku2.active = true
         let _ = link.bku2.direct.flush_tx()
-        let srv2 = Bku2Conn { raw: pair2[1] }
+        let srv2 = baku_client.Bku2Conn { raw: pair2[1] }
         srv2.tx.push_str("BKU2")
-        let _ = srv2.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        let _ = srv2.queue_frame(baku_client.FRAME_HELLO, baku_client.PRIO_CRITICAL, 0, srv_hello.view_of())
         assert srv2.flush_tx()
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 0)
         assert !s.vp.offline && link.bku2.active

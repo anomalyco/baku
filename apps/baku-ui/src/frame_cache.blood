@@ -106,7 +106,7 @@ fn FrameCache.replay(mut cache: FrameCache, mut vp: SceneView, frame: i64) -> bo
 }
 
 // Watch outliner arrays are complete replacements, not object patches.
-fn publish_delta(mut s: Studio, mut link: SceneLink, doc: SceneDelta) {
+fn publish_delta(mut s: Studio, mut link: SceneLink, doc: baku_client.SceneDelta) {
     let tree = doc.has_tree
     let geometry = doc.geometry()
     let layout = doc.revision == 1 || tree || doc.blend.is_some() || (geometry && link.state.packet.objects != s.vp.packet.objects)

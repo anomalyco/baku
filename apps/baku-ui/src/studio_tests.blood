@@ -1117,11 +1117,11 @@ test "3D viewport lasso ranks multi-object silhouettes and resolves authored per
         assert (try std.sys.Fs.remove_tree(out_root)).is_ok()
     }
 }
-fn studio_ctl(id: str, label: str, kind: str, op: str, param: str) -> PanelControl {
-    PanelControl { id:id.clone(),label:label.clone(),kind:kind.clone(),op:op.clone(),param:param.clone() }
+fn studio_ctl(id: str, label: str, kind: str, op: str, param: str) -> baku_client.PanelControl {
+    baku_client.PanelControl { id:id.clone(),label:label.clone(),kind:kind.clone(),op:op.clone(),param:param.clone() }
 }
 
-fn clip_ctl(id: str, label: str, selected: bool, looping: bool, tag: str) -> PanelControl {
+fn clip_ctl(id: str, label: str, selected: bool, looping: bool, tag: str) -> baku_client.PanelControl {
     let c = studio_ctl(id,label,"clip_row","clip_select","")
     c.selected = selected; c.looping = looping; c.tag = tag.clone()
     c.extra_input = .Object { keys:["clip"],items:[.Str { value:label.clone() }] }
@@ -1130,9 +1130,9 @@ fn clip_ctl(id: str, label: str, selected: bool, looping: bool, tag: str) -> Pan
     c
 }
 
-fn segment_ctl(id: str, label: str, param: str, value: str, options: [str], shortcuts: [str]) -> PanelControl {
+fn segment_ctl(id: str, label: str, param: str, value: str, options: [str], shortcuts: [str]) -> baku_client.PanelControl {
     let c = studio_ctl(id,label,"segmented","set_pose",param)
-    for i in 0..options.len { c.options.push(PanelChoice { value:options[i].lower(),label:options[i].clone(),shortcut:shortcuts[i].clone() }) }
+    for i in 0..options.len { c.options.push(baku_client.PanelChoice { value:options[i].lower(),label:options[i].clone(),shortcut:shortcuts[i].clone() }) }
     c.value = .Str { value:value.clone() }
     c.extra_input = .Object { keys:[],items:[] }
     c
@@ -1140,18 +1140,18 @@ fn segment_ctl(id: str, label: str, param: str, value: str, options: [str], shor
 
 // A page shaped like the studio character rig's: ten tools in four
 // groups, four actor groups of clips and an inspector with every kind.
-fn demo_studio_page() -> PanelPage {
-    let p = PanelPage {}
+fn demo_studio_page() -> baku_client.PanelPage {
+    let p = baku_client.PanelPage {}
     let tools = [["pull","Pull","W"],["rotate","Rotate","E"],["balance","Balance","B"],["joints","Joints","H"],["front","Front",""],
         ["side","Side",""],["three_quarter","3/4",""],["back","Back",""],["top","Top",""],["frame","Frame","F"]]
     let groups = [1u8,1,2,2,3,3,3,3,3,4]
     for i in 0..tools.len {
         let t = tools[i]
-        p.toolbar.push(ToolbarItem { id:t[0].clone(),label:t[1].clone(),shortcut:t[2].clone(),active:i == 0,tone:if i == 0 { "primary" } else { "ghost" },
+        p.toolbar.push(baku_client.ToolbarItem { id:t[0].clone(),label:t[1].clone(),shortcut:t[2].clone(),active:i == 0,tone:if i == 0 { "primary" } else { "ghost" },
             group:groups[i],op:if i < 4 { "set_mode" } else { "set_view" },input:.Object { keys:["mode"],items:[.Str { value:t[0].clone() }] } })
     }
     p.has_drawer = true
-    p.drawer = StudioDrawer { tab:"clips",tab_op:"set_drawer_tab",tabs:[PanelChoice { value:"clips",label:"Clips" },PanelChoice { value:"sequences",label:"Sequences" }] }
+    p.drawer = baku_client.StudioDrawer { tab:"clips",tab_op:"set_drawer_tab",tabs:[baku_client.PanelChoice { value:"clips",label:"Clips" },baku_client.PanelChoice { value:"sequences",label:"Sequences" }] }
     let actors = ["Manny","Quinn","Hero female shinobi","Hero female body"]
     let rows = [["0","manny-jab","jab","Quinn"],["1","quinn-cross","cross",""],["1","quinn-fight","fight-stance","loop"],["1","quinn-idle","idle","loop"],
         ["1","quinn-jab","jab","Manny"],["2","shinobi-new","new-clip",""],["2","shinobi-new-2","new-clip-2","selected"]]
@@ -1162,11 +1162,11 @@ fn demo_studio_page() -> PanelPage {
             let tag = if r[3] == "loop" || r[3] == "selected" { "" } else { r[3].clone() }
             p.controls.push(clip_ctl(r[1],r[2],r[3] == "selected",r[3] == "loop",tag))
         }
-        p.drawer.groups.push(DrawerGroup { id:"grp-$a",title:actors[a].clone(),action_label:"+ New",action_op:"clip_new",
+        p.drawer.groups.push(baku_client.DrawerGroup { id:"grp-$a",title:actors[a].clone(),action_label:"+ New",action_op:"clip_new",
             action_input:.Object { keys:["actor"],items:[.Str { value:actors[a].clone() }] },start,end:p.controls.len() })
     }
     p.has_inspector = true
-    p.inspector = StudioInspector { title:"Left wrist",subtitle:"Hero female shinobi",badge:"Animator",badge_tone:"animator" }
+    p.inspector = baku_client.StudioInspector { title:"Left wrist",subtitle:"Hero female shinobi",badge:"Animator",badge_tone:"animator" }
     let pin = p.controls.len()
     p.controls.push(segment_ctl("pin","Pin","pin","off",["Off","Floor"],["P",""]))
     let hands = p.controls.len()
@@ -1191,7 +1191,7 @@ fn demo_studio_page() -> PanelPage {
     p.controls.push(toggle)
     let select = studio_ctl("space","Space","select","set_param","space")
     select.value = .Str { value:"world" }
-    select.options = [PanelChoice { value:"world",label:"World" },PanelChoice { value:"local",label:"Local" }]
+    select.options = [baku_client.PanelChoice { value:"world",label:"World" },baku_client.PanelChoice { value:"local",label:"Local" }]
     p.controls.push(select)
     let color = studio_ctl("tint","Tint","color","set_param","rgb")
     color.value = .List { items:[.Number { value:0.2 },.Number { value:0.5 },.Number { value:0.9 }] }
@@ -1202,25 +1202,25 @@ fn demo_studio_page() -> PanelPage {
     let joint = studio_ctl("joint","Joint","readonly","","")
     joint.value = .Str { value:"l_wrist" }
     p.controls.push(joint)
-    p.inspector.sections = [PanelSection { id:"pin-card",title:"Pin",collapsible:false,start:pin,end:hands },
-        PanelSection { id:"hands",title:"Hands",collapsible:false,start:hands,end:motion },
-        PanelSection { id:"motion",title:"Motion",collapsible:true,start:motion,end:p.controls.len() }]
+    p.inspector.sections = [baku_client.PanelSection { id:"pin-card",title:"Pin",collapsible:false,start:pin,end:hands },
+        baku_client.PanelSection { id:"hands",title:"Hands",collapsible:false,start:hands,end:motion },
+        baku_client.PanelSection { id:"motion",title:"Motion",collapsible:true,start:motion,end:p.controls.len() }]
     p
 }
 
-fn demo_overlay() -> OverlayPage {
-    let o = OverlayPage { studio_floor:true }
+fn demo_overlay() -> baku_client.OverlayPage {
+    let o = baku_client.OverlayPage { studio_floor:true }
     let joints = [["head","Head"],["chest","Chest"],["pelvis","Pelvis"],["l_wrist","Left wrist"],["r_wrist","Right wrist"],
         ["l_knee","Left knee"],["r_knee","Right knee"],["l_ankle","Left ankle"],["r_ankle","Right ankle"]]
     let at = [[0.0f32,0.02,1.62],[0.0f32,0.0,1.3],[0.0f32,0.0,0.95],[0.24f32,-0.18,1.28],[-0.24f32,-0.1,1.1],
         [0.1f32,0.0,0.5],[-0.1f32,0.0,0.5],[0.1f32,0.0,0.08],[-0.1f32,0.0,0.08]]
     let colors = [0xf5c542u32,0xf5c542,0xf5c542,0x46c97f,0xe5484d,0x46c97f,0xe5484d,0x46c97f,0xe5484d]
     for i in 0..joints.len {
-        o.handles.push(OverlayHandle { id:joints[i][0].clone(),label:joints[i][1].clone(),pos:at[i],color:colors[i],
-            radius:if i < 3 { 8.0 } else { 6.5 },pinned:i == 2 || i >= 7,selected:i == 3,gizmo:if i == 3 { GIZMO_TRANSLATE } else { GIZMO_NONE } })
+        o.handles.push(baku_client.OverlayHandle { id:joints[i][0].clone(),label:joints[i][1].clone(),pos:at[i],color:colors[i],
+            radius:if i < 3 { 8.0 } else { 6.5 },pinned:i == 2 || i >= 7,selected:i == 3,gizmo:if i == 3 { baku_client.GIZMO_TRANSLATE } else { baku_client.GIZMO_NONE } })
     }
     for pair in [[0u64,1],[1,2],[1,3],[1,4],[2,5],[2,6],[5,7],[6,8]] {
-        o.bones.push(OverlayBone { a:at[pair[0]],b:at[pair[1]] })
+        o.bones.push(baku_client.OverlayBone { a:at[pair[0]],b:at[pair[1]] })
     }
     o
 }
@@ -1234,22 +1234,22 @@ fn studio_fixture() -> Studio needs { std.sys.Fs } {
     s.vp.rig = engine.Rig { y:0.9,distance:3.4,yaw:0.35,pitch:0.12 }
     s.vp.time = SceneTime { start:0,end:120,fps:60.0,shown:51,frame:51 }
     s.vp.ext.listed = true
-    s.vp.ext.tabs = [PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"figure.walk",
+    s.vp.ext.tabs = [baku_client.PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"figure.walk",
         actions:["set_mode","set_view","set_drawer_tab","clip_new","clip_select","clip_duplicate","clip_delete","clip_rename",
             "set_pose","set_param","reset_pose","drag_handle","select_handle"],
         overlay_op:"overlay_state",drag_op:"drag_handle",select_op:"select_handle" }]
     s.tab = FIRST_EXTENSION
     panel_target(mut s.vp.ext,"baku.humanoid",s.object)
-    let reply = Rpc { page:demo_studio_page() }
-    extension_reply(mut s.vp,Query { cmd:"ext.panel",id:"baku.humanoid",selection:s.object.clone() },mut reply,"")
-    let shapes = Rpc { overlay:demo_overlay() }
-    extension_reply(mut s.vp,Query { cmd:"ext.overlay",id:"baku.humanoid",selection:s.object.clone() },mut shapes,"")
-    let keys = Rpc { timeline:AnimTimeline { active_clip:"new-clip-2",loaded:true,reload:false,tracks:[
-        AnimTrack { actor:"Hero female shinobi",clip:"new-clip-2",length:120,fps:60.0,looping:true,
-            keys:[AnimKey { frame:0,author:1 },AnimKey { frame:51 },AnimKey { frame:90,ease_in:3 }],
+    let reply = baku_client.Rpc { page:demo_studio_page() }
+    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.panel",id:"baku.humanoid",selection:s.object.clone() },mut reply,"")
+    let shapes = baku_client.Rpc { overlay:demo_overlay() }
+    extension_reply(mut s.vp,baku_client.Query { cmd:"ext.overlay",id:"baku.humanoid",selection:s.object.clone() },mut shapes,"")
+    let keys = baku_client.Rpc { timeline:baku_client.AnimTimeline { active_clip:"new-clip-2",loaded:true,reload:false,tracks:[
+        baku_client.AnimTrack { actor:"Hero female shinobi",clip:"new-clip-2",length:120,fps:60.0,looping:true,
+            keys:[baku_client.AnimKey { frame:0,author:1 },baku_client.AnimKey { frame:51 },baku_client.AnimKey { frame:90,ease_in:3 }],
             sparkline:[0.0f32,0.1,0.3,0.6,0.9,1.0,0.7,0.4,0.2,0.1,0.05,0.0] },
-        AnimTrack { actor:"Left hand",clip:"new-clip-2",length:120,fps:60.0,looping:false,keys:[AnimKey { frame:30,author:1 }] }] } }
-    extension_reply(mut s.vp,Query { cmd:"anim.keys.list",id:"baku.humanoid" },mut keys,"")
+        baku_client.AnimTrack { actor:"Left hand",clip:"new-clip-2",length:120,fps:60.0,looping:false,keys:[baku_client.AnimKey { frame:30,author:1 }] }] } }
+    extension_reply(mut s.vp,baku_client.Query { cmd:"anim.keys.list",id:"baku.humanoid" },mut keys,"")
     s.vp.ext.reload = false; s.vp.ext.overlay_reload = false; s.vp.ext.keys_reload = false
     s
 }
@@ -1323,23 +1323,23 @@ test "Anim Studio toolbar, drawer, inspector, keys and shortcuts dispatch declar
         assert press(mut w,mut s,"baku.panel.segment.hand-left.1")
         assert s.vp.ext.queue[7].operation == "set_pose" && s.vp.ext.queue[7].input.member("left").text() == "fist"
         assert press(mut w,mut s,"baku.panel.step.reach.1")
-        assert number_value(s.vp.ext.queue[8].input.member("reach")) > 0.54
+        assert baku_client.number_value(s.vp.ext.queue[8].input.member("reach")) > 0.54
         assert press(mut w,mut s,"baku.panel.step.reach.1")
-        assert s.vp.ext.queue.len() == 9 && number_value(s.vp.ext.queue[8].input.member("reach")) > 0.59
+        assert s.vp.ext.queue.len() == 9 && baku_client.number_value(s.vp.ext.queue[8].input.member("reach")) > 0.59
         assert press(mut w,mut s,"baku.panel.step.offset.3")
         let pair = s.vp.ext.queue[9].input
-        assert number_value(pair.member("x")) == 0.1 && number_value(pair.member("z")) > -0.16
+        assert baku_client.number_value(pair.member("x")) == 0.1 && baku_client.number_value(pair.member("z")) > -0.16
         s.vp.ext.queue.clear()
         assert press(mut w,mut s,"baku.studio.key.add")
         let set = s.vp.ext.queue[0]
         assert set.cmd == "anim.keys.edit" && set.operation == "anim.keys.set" && set.id == "baku.humanoid"
-        assert set.input.member("frame") == WireValue.Int { value:51 } && set.input.member("actor").text() == "Hero female shinobi"
+        assert set.input.member("frame") == baku_client.WireValue.Int { value:51 } && set.input.member("actor").text() == "Hero female shinobi"
         assert set.input.member("author").text() == "animator" && set.input.member("ease_in").text() == "auto"
         assert press(mut w,mut s,"baku.studio.key.ease_in")
         assert s.vp.anim.ease_in == 1 && s.vp.ext.queue[1].input.member("ease_in").text() == "linear"
         assert press(mut w,mut s,"baku.studio.key.delete") && s.vp.ext.queue[2].operation == "anim.keys.delete"
         assert press(mut w,mut s,"baku.studio.length.decrease") && s.vp.anim.tracks[0].length == 119
-        assert s.vp.ext.queue[3].operation == "anim.clip.set_length" && s.vp.ext.queue[3].input.member("length") == WireValue.Int { value:119 }
+        assert s.vp.ext.queue[3].operation == "anim.clip.set_length" && s.vp.ext.queue[3].input.member("length") == baku_client.WireValue.Int { value:119 }
         assert press(mut w,mut s,"baku.studio.loop") && !s.vp.anim.tracks[0].looping && s.vp.ext.queue[4].operation == "anim.clip.set_loop"
         assert press(mut w,mut s,"baku.studio.track.add") && s.vp.ext.queue[5].operation == "anim.track.add"
         assert press(mut w,mut s,"baku.studio.zoom.in") && s.vp.anim.zoom == 2.0
@@ -1347,7 +1347,7 @@ test "Anim Studio toolbar, drawer, inspector, keys and shortcuts dispatch declar
         assert press(mut w,mut s,"baku.studio.mute") && s.vp.ref_video.muted
         for q in s.vp.ext.queue {
             let b = std.bytes.Bytes.new()
-            assert (encode_query(mut b,q,"studio","t") ?? 0) == 142
+            assert (baku_client.encode_query(mut b,q,"studio","t") ?? 0) == 142
         }
         // Letter keys reach the declared shortcut: W the Pull tool, P the pin's other option.
         s.vp.ext.queue.clear()
@@ -1411,9 +1411,9 @@ test "joint overlay projects Blender Z-up handles, selects dots and drags the gi
         assert s.vp.ext.queue.len() == 3
         assert s.vp.ext.queue[0].input.member("phase").text() == "start" && s.vp.ext.queue[1].input.member("phase").text() == "move"
         assert s.vp.ext.queue[2].input.member("phase").text() == "end" && s.vp.ext.queue[2].input.member("mode").text() == "translate"
-        assert number_value(s.vp.ext.queue[2].input.member("pos").at(0)) > before[0].to_f64()
+        assert baku_client.number_value(s.vp.ext.queue[2].input.member("pos").at(0)) > before[0].to_f64()
         // A rotate gizmo turns about one axis and keeps a unit quaternion.
-        s.vp.ext.overlay.handles[3].gizmo = GIZMO_ROTATE
+        s.vp.ext.overlay.handles[3].gizmo = baku_client.GIZMO_ROTATE
         s.vp.ext.queue.clear()
         let ring = gizmo_shape(s,pane_w,pane_h,3)
         let hit = 0u64
@@ -1469,9 +1469,9 @@ test "keyframe lanes scrub the scene clock and snap to a diamond; ext.list enter
         fresh.scene = true
         fresh.live.session = "studio"
         fresh.vp = SceneView { session:"studio",version:1 }
-        let meta = Rpc { tabs:[PanelTab { id:"plain",title:"Plain",icon:"",actions:[] },
-            PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
-        extension_reply(mut fresh.vp,Query { cmd:"ext.list" },mut meta,"")
+        let meta = baku_client.Rpc { tabs:[baku_client.PanelTab { id:"plain",title:"Plain",icon:"",actions:[] },
+            baku_client.PanelTab { id:"baku.humanoid",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
+        extension_reply(mut fresh.vp,baku_client.Query { cmd:"ext.list" },mut meta,"")
         apply_want_studio(mut fresh)
         assert fresh.tab == 0 && extension_target(fresh) == ""
         // With --studio (want_studio = true), ext.list enters the studio tab once and clears want_studio.
@@ -1507,10 +1507,10 @@ fn click_control_xy(mut w: ui.Scene<Msg>, mut s: Studio, gpu: engine.Monitor, id
 }
 
 test "real pointer coordinates and keyboard shortcuts drive every Anim Studio control, mode switch, card guard, and zero-RPC live bone overlay" {
-    provide { SceneSocket, std.sys.Host, std.os.Libc } {
+    provide { baku_client.SceneSocket, std.sys.Host, std.os.Libc } {
         let s = studio_fixture()
         s.desk.standalone = true
-        s.vp.time.ready = [ReadyRange { first:1, last:120 }]
+        s.vp.time.ready = [baku_client.ReadyRange { first:1, last:120 }]
         let gpu = engine.Monitor { shared:false }
         let w = studio_frame(s, 1440.0, 900.0)
 
@@ -1622,7 +1622,7 @@ test "playback emit clears event with zero ui-context.json disk writes; explicit
 }
 
 test "zero-teardown mode switching preserves SceneView, Studio panel cache and Farm layout with zero RPCs" {
-    provide { SceneSocket, std.sys.Host, std.os.Libc } {
+    provide { baku_client.SceneSocket, std.sys.Host, std.os.Libc } {
         let s = studio_fixture()
         let link = SceneLink { root: "/tmp/nonexistent-baku-rt" }
         link.watch.raw = 1
@@ -1671,9 +1671,9 @@ test "DeltaState generational LRU evicts cold unreferenced meshes without gpu.re
         let _ = pos; let _ = norm
 
         // Each 4v/2t mesh has cost 4*36 + 2*25 = 194 bytes; budget 350 fits 1 unreferenced + 1 active before evicting.
-        let k_active = MeshKey { a: 101 }
-        let k_cold1 = MeshKey { a: 202 }
-        let k_cold2 = MeshKey { a: 303 }
+        let k_active = baku_client.MeshKey { a: 101 }
+        let k_cold1 = baku_client.MeshKey { a: 202 }
+        let k_cold2 = baku_client.MeshKey { a: 303 }
 
         let .Some(h_active) = d.insert_bsg_mesh(k_active, 4, 2, p_bytes.view_of(), n_bytes.view_of(), i_bytes.view_of(), edges, mut gpu) else { assert false; return }
         d.instances.push(Instance { name: "Hero", hash: k_active, visible: true })

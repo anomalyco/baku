@@ -8,7 +8,7 @@ scripts/blood --version
 ba --version
 mkdir -p target
 scripts/fixture.sh
-tests=(src/studio_tests.blood src/binary_tests.blood src/edit_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood)
+tests=(packages/baku_client src/studio_tests.blood src/binary_tests.blood src/bku2_tests.blood src/edit_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood)
 if [[ -f deps/engine/src/metal.blood ]]; then tests+=(deps/engine/src/metal.blood deps/engine/src/motion.blood); fi
 scripts/blood test "${tests[@]}" \
     --engine native --timeout 900 --show-output

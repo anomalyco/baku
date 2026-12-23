@@ -78,8 +78,8 @@ test "P-UI-18 BKU1 all edit opcodes, little-endian fixture and torn/malformed bo
             for cut in 0..frame.rx.len() {
                 let b = frame.rx.view_of()[0..cut]
                 assert (try decode_edit(b,q)).is_err()
-                if cut >= ENVELOPE {
-                    let partial = reply_fixture(op+128,b[ENVELOPE..cut])
+                if cut >= baku_client.ENVELOPE {
+                    let partial = reply_fixture(op+128,b[baku_client.ENVELOPE..cut])
                     assert (try decode_edit(partial.rx.view_of(),q)).is_err()
                 }
             }

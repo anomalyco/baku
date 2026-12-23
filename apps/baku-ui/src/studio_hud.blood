@@ -84,12 +84,12 @@ fn tone_pill(mut v: ui.View<Msg>, k: Kit, key: str, text: str, tone: str) {
     v.end(move group)
 }
 
-fn tool_cost(item: ToolbarItem, notes: bool) -> f32 {
+fn tool_cost(item: baku_client.ToolbarItem, notes: bool) -> f32 {
     let label = std.num.min(item.label.len,14u64).to_f32()*7.4+20.0
     label+(if notes && item.shortcut != "" { std.num.min(item.shortcut.len,3u64).to_f32()*6.6+5.0 } else { 0.0f32 })+2.0
 }
 
-fn toolbar_width(page: PanelPage, count: u64, notes: bool) -> f32 {
+fn toolbar_width(page: baku_client.PanelPage, count: u64, notes: bool) -> f32 {
     let w = 16.0f32+78.0
     for i in 0..count {
         w += tool_cost(page.toolbar[i],notes)
@@ -128,7 +128,7 @@ fn studio_toolbar(s: Studio, mut v: ui.View<Msg>, width: f32) {
     v.end(move line)
 }
 
-fn control_height(c: PanelControl, menu: bool) -> f32 {
+fn control_height(c: baku_client.PanelControl, menu: bool) -> f32 {
     match c.kind {
         "clip_row" => 26.0
         "segmented" | "number" => 28.0
@@ -210,7 +210,7 @@ fn studio_control(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
             v.spacer("push", .Fill, .Fill)
             stepper(mut v,k,c,i,0,dim)
             let unit = if c.unit == "" { "" } else { " ${short(c.unit,4)}" }
-            label_at(mut v, "value", short("${panel_number(number_value(c.value),c.step)}$unit",10), 68.0, 22.0, 11.5, MONO, TEXT, .Center)
+            label_at(mut v, "value", short("${panel_number(baku_client.number_value(c.value),c.step)}$unit",10), 68.0, 22.0, 11.5, MONO, TEXT, .Center)
             stepper(mut v,k,c,i,1,dim)
             v.end(move row)
         }
@@ -249,7 +249,7 @@ fn studio_control(s: Studio, mut v: ui.View<Msg>, i: u64, width: f32) {
 }
 
 // choice: 0 decrease, 1 increase; a pair adds 2 for its second axis.
-fn stepper(mut v: ui.View<Msg>, k: Kit, c: PanelControl, i: u64, choice: u64, dim: bool) {
+fn stepper(mut v: ui.View<Msg>, k: Kit, c: baku_client.PanelControl, i: u64, choice: u64, dim: bool) {
     let up = choice%2 == 1
     let axis = if c.kind == "vec2" { if choice < 2 { ".${c.axis_x}" } else { ".${c.axis_y}" } } else { "" }
     button(mut v,k,Btn { key:"panel.step.${c.id}.$choice",label:"${if up { "Increase" } else { "Decrease" }} ${c.label}$axis",
@@ -443,7 +443,7 @@ fn studio_hud(s: Studio, mut v: ui.View<Msg>, width: f32, height: f32) {
     if s.vp.ref_video.visible { reference_pip(s,mut v,width,height) }
 }
 
-fn camera_preset(mut s: Studio, item: ToolbarItem) -> bool {
+fn camera_preset(mut s: Studio, item: baku_client.ToolbarItem) -> bool {
     let raw = first(item.input.member("preset").text(),first(item.input.member("view").text(),item.id.clone()))
     let key = if raw.starts_with("tool-cam-") { raw[9..raw.len].clone() }
         else if raw.starts_with("cam-") { raw[4..raw.len].clone() }
@@ -479,9 +479,9 @@ fn camera_preset(mut s: Studio, item: ToolbarItem) -> bool {
 
 fn active_track(s: Studio) -> u64 { anim_active(s.vp.anim) }
 
-fn keys_input(s: Studio, extra: [str], values: [WireValue]) -> WireValue {
+fn keys_input(s: Studio, extra: [str], values: [baku_client.WireValue]) -> baku_client.WireValue {
     let names: Vec<str> = []
-    let items: Vec<WireValue> = []
+    let items: Vec<baku_client.WireValue> = []
     let t = active_track(s)
     if t != NONE {
         names.push("actor"); items.push(.Str { value:s.vp.anim.tracks[t].actor.clone() })
@@ -499,7 +499,7 @@ fn key_at(s: Studio) -> u64 {
     NONE
 }
 
-fn ease_word(ease: u8) -> str { ease_name(ease).lower() }
+fn ease_word(ease: u8) -> str { baku_client.ease_name(ease).lower() }
 
 fn set_key(mut s: Studio) {
     let frame = s.vp.time.shown

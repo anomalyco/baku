@@ -24,15 +24,15 @@ fn pace_until_ns(target_ns: u64) needs { std.sys.Clock } {
 }
 
 fn bench_pump_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.Window, timeout_ms: i32) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, engine.gpu.Dawn, ui.WindowHost } {
     let raw = link.bku2.primary_fd()
     if raw >= 0 && timeout_ms > 0 {
-        let fds = [PollFd { fd: raw, events: POLLIN, revents: 0 }]
-        let _ = SceneSocket.poll_fds(mut fds, 1, timeout_ms)
+        let fds = [baku_client.PollFd { fd: raw, events: baku_client.POLLIN, revents: 0 }]
+        let _ = baku_client.SceneSocket.poll_fds(mut fds, 1, timeout_ms)
     }
-    let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-    let perf = move link.perf; link.perf = PerfRing {}
-    let changed = bku2.poll(mut s, mut link, mut gpu, mut sh, mut perf)
+    let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+    let perf = move link.perf; link.perf = baku_client.PerfRing {}
+    let changed = bku2_poll(mut bku2, mut s, mut link, mut gpu, mut sh, mut perf)
     link.bku2 = move bku2
     link.perf = move perf
     changed
@@ -41,7 +41,7 @@ fn bench_pump_bku2(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, 
 // Headless E2E interaction benchmark (--e2e-studio-bench).
 // Uses SurfaceMode.Headless(.Scale1x) exclusively: never opens a visible window.
 pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> u8
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
             engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, RefVideoDecoder } {
     if !engine.HAS_SCENE || s.live.session == "" {
         std.sys.Stdio.eprintln("E2E benchmark requires Metal scene support and --session <name>.")
@@ -151,8 +151,8 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
         let to_mode = current_top_mode(s)
         let rpcs_delta = (link.bku2.rpcs_sent - rpcs_before).to_u32()
         let label = "${top_mode_name(from_mode)}->${top_mode_name(to_mode)}"
-        link.perf.record(PERF_UI_MODE_SWITCH, 0, 0, t0, t1, 0, 0, (from_mode << 8) | to_mode, rpcs_delta, label)
-        let dur = ns_to_us_u32(t1 - t0)
+        link.perf.record(baku_client.PERF_UI_MODE_SWITCH, 0, 0, t0, t1, 0, 0, (from_mode << 8) | to_mode, rpcs_delta, label)
+        let dur = baku_client.ns_to_us_u32(t1 - t0)
         switch_us.push(dur)
 
         if step_idx == 0 && (!s.scene || s.tab != 0 || studio_mode(s)) {
@@ -197,9 +197,9 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
 
     let cold_t0 = std.sys.Clock.now()
     {
-        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-        let perf = move link.perf; link.perf = PerfRing {}
-        let ok = bku2.select_clip(mut s, mut link, ext_id, actor, "wave", mut perf)
+        let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+        let perf = move link.perf; link.perf = baku_client.PerfRing {}
+        let ok = bku2_select_clip(mut bku2, mut s, mut link, ext_id, actor, "wave", mut perf)
         link.bku2 = move bku2
         link.perf = move perf
         if !ok {
@@ -213,7 +213,7 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
         let _ = bench_pump_bku2(mut s, mut link, mut gpu, mut sh, 1)
     }
     let cold_t1 = std.sys.Clock.now()
-    let cold_clip_us = ns_to_us_u32(cold_t1 - cold_t0)
+    let cold_clip_us = baku_client.ns_to_us_u32(cold_t1 - cold_t0)
     if link.bku2.cold_clip.active || link.bku2.active_clip != "wave" || cold_clip_us >= 15000 {
         std.sys.Stdio.eprintln("E2E benchmark failed cold ClipSelect(wave): active=${link.bku2.active_clip} pending=${link.bku2.cold_clip.active} dur_us=$cold_clip_us (limit 15000) failed=${link.bku2.direct.failed} err=${link.bku2.direct.error} ext_err=${s.vp.ext.error} pend_acts=${link.bku2.pending_actions.len()} chunks=${link.bku2.clip_chunks.len()} inflight=${link.bku2.in_flight_blobs.len()} decodes=${link.bku2.bmot_cache.decodes} get_blobs=${link.bku2.get_blobs_sent} anim_active=${s.vp.anim.active_clip}.")
         for ch in link.bku2.clip_chunks {
@@ -234,9 +234,9 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
     let get_blobs_before_warm = link.bku2.get_blobs_sent
     let warm_t0 = std.sys.Clock.now()
     {
-        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-        let perf = move link.perf; link.perf = PerfRing {}
-        let ok = bku2.select_clip(mut s, mut link, ext_id, actor, "fight-stance", mut perf)
+        let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+        let perf = move link.perf; link.perf = baku_client.PerfRing {}
+        let ok = bku2_select_clip(mut bku2, mut s, mut link, ext_id, actor, "fight-stance", mut perf)
         link.bku2 = move bku2
         link.perf = move perf
         if !ok {
@@ -246,7 +246,7 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
         }
     }
     let warm_t1 = std.sys.Clock.now()
-    let warm_clip_us = ns_to_us_u32(warm_t1 - warm_t0)
+    let warm_clip_us = baku_client.ns_to_us_u32(warm_t1 - warm_t0)
     if link.bku2.get_blobs_sent != get_blobs_before_warm || link.bku2.cold_clip.active || warm_clip_us >= 1000 {
         std.sys.Stdio.eprintln("E2E benchmark failed warm ClipSelect(fight-stance): dur_us=$warm_clip_us (limit 1000) get_blobs_delta=${link.bku2.get_blobs_sent - get_blobs_before_warm}.")
         link.close(); gpu.close(); sh.close()
@@ -258,7 +258,7 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
     s.vp.rig.fast = true
     for warm_f in 0..4u64 {
         let wf = s.vp.time.start + (warm_f % 96).to_i64()
-        let _ = link.bku2.show_frame(link.state, mut s.vp, wf)
+        let _ = bku2_show_frame(mut link.bku2, link.state, mut s.vp, wf)
         let _ = present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h)
         s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: s.vp.pixel_w.to_f32() / s.vp.pixel_h.to_f32() }
         s.vp.time.shown = wf
@@ -275,13 +275,13 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
         let f_t0 = std.sys.Clock.now()
         let frame_no = s.vp.time.start + (f_idx % 96).to_i64()
         let pose_t0 = f_t0
-        if !link.bku2.show_frame(link.state, mut s.vp, frame_no) {
+        if !bku2_show_frame(mut link.bku2, link.state, mut s.vp, frame_no) {
             std.sys.Stdio.eprintln("E2E benchmark failed .bmot pose at playback frame $frame_no.")
             link.close(); gpu.close(); sh.close()
             return 5
         }
         let pose_t1 = std.sys.Clock.now()
-        link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, pose_t0, pose_t1, 0, PERF_FLAG_CACHE_HIT, frame_no.to_u32(), 0, "fight-stance")
+        link.perf.record(baku_client.PERF_UI_PLAYBACK_FRAME, 0, 0, pose_t0, pose_t1, 0, baku_client.PERF_FLAG_CACHE_HIT, frame_no.to_u32(), 0, "fight-stance")
 
         if !present_scene(s, mut gpu, mut sh, s.vp.pixel_w, s.vp.pixel_h) {
             std.sys.Stdio.eprintln("E2E benchmark failed Metal 3D render at frame $frame_no.")
@@ -297,10 +297,10 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
         let upd = w.step_host(s, mut sh)
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), upd, false)
         let f_t1 = std.sys.Clock.now()
-        let work_us = ns_to_us_u32(f_t1 - f_t0)
+        let work_us = baku_client.ns_to_us_u32(f_t1 - f_t0)
         if work_us > 33000 { stutters += 1 }
         frame_work_us.push(work_us)
-        link.perf.record(PERF_UI_FRAME, 0, 0, f_t0, f_t1, 0, 0, f_idx.to_u32(), 0, "playback")
+        link.perf.record(baku_client.PERF_UI_FRAME, 0, 0, f_t0, f_t1, 0, 0, f_idx.to_u32(), 0, "playback")
 
         let next_tick = play_origin + ((f_idx + 1) * 1000000000) / 60
         pace_until_ns(next_tick)
@@ -325,16 +325,16 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
     // Send Start + 25 Moves at 50 Hz + End
     let drag_origin = std.sys.Clock.now()
     for step in 0..27u64 {
-        let phase = if step == 0 { DRAG_PHASE_START } else if step == 26 { DRAG_PHASE_END } else { DRAG_PHASE_MOVE }
+        let phase = if step == 0 { baku_client.DRAG_PHASE_START } else if step == 26 { baku_client.DRAG_PHASE_END } else { baku_client.DRAG_PHASE_MOVE }
         let delta_x = (if step <= 25 { step } else { 25u64 }).to_f32() * 0.004
         let delta_z = (if step <= 25 { step } else { 25u64 }).to_f32() * 0.003
         let target_pos = [base_pos[0] + delta_x, base_pos[1], base_pos[2] + delta_z]
         let send_t0 = std.sys.Clock.now()
         let sent_seq = 0u64
         {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
-            let (sq, _) = bku2.send_drag_handle(mut s, handle_id, phase, DRAG_MODE_TRANSLATE, target_pos, base_rot, mut perf)
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
+            let (sq, _) = bku2_send_drag_handle(mut bku2, mut s, handle_id, phase, baku_client.DRAG_MODE_TRANSLATE, target_pos, base_rot, mut perf)
             sent_seq = sq
             link.bku2 = move bku2
             link.perf = move perf
@@ -364,7 +364,7 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
             return 5
         }
         if step >= 1 {
-            let ack_us = ns_to_us_u32(ack_t1 - send_t0)
+            let ack_us = baku_client.ns_to_us_u32(ack_t1 - send_t0)
             drag_ack_us.push(ack_us)
             if ack_us >= 10000 {
                 std.sys.Stdio.eprintln("E2E benchmark DragHandle ack exceeded 10 ms at step=$step: ${ack_us} us.")
@@ -386,9 +386,9 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
     // 6. Send Action(PerfDump) to flush daemon .bperf, flush UI .bperf, print summary, and exit 0.
     let dump_seq = 0u64
     {
-        let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-        let perf = move link.perf; link.perf = PerfRing {}
-        let (sq, _) = bku2.send_action(TOPIC_LOGS, ACT_PERF_DUMP, 0, [], "", "", "", "", mut perf, std.sys.Clock.now())
+        let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+        let perf = move link.perf; link.perf = baku_client.PerfRing {}
+        let (sq, _) = bku2.send_action(baku_client.TOPIC_LOGS, baku_client.ACT_PERF_DUMP, 0, [], "", "", "", "", mut perf, std.sys.Clock.now())
         dump_seq = sq
         link.bku2 = move bku2
         link.perf = move perf
@@ -405,7 +405,7 @@ pub fn studio_e2e_bench(args: Vec<str>, mut s: Studio, mut link: SceneLink, mut 
 
     let wall_now = if std.sys.Clock.wall().ns > 0 { std.sys.Clock.wall().ns.to_u64() } else { 0u64 }
     let bperf_path = link.perf.file_path()
-    let flushed_ok = link.perf.flush(PERF_TRIG_EXPLICIT, wall_now, std.sys.Clock.now())
+    let flushed_ok = link.perf.flush(baku_client.PERF_TRIG_EXPLICIT, wall_now, std.sys.Clock.now())
     if !flushed_ok {
         std.sys.Stdio.eprintln("E2E benchmark failed to flush UI .bperf to $bperf_path.")
         link.close(); gpu.close(); sh.close()

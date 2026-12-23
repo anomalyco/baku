@@ -1,7 +1,7 @@
 namespace baku
 
-fn reply_fixture(op: u8, body: [u8]) -> Rpc {
-    let r = Rpc { expected:op }
+fn reply_fixture(op: u8, body: [u8]) -> baku_client.Rpc {
+    let r = baku_client.Rpc { expected:op }
     r.rx.push_byte(op); r.rx.push_byte(0); r.rx.push_u16_le(0)
     r.rx.push_u32_le(1); r.rx.push_u32_le(body.len.to_u32())
     r.rx.push_bytes(body)
@@ -10,18 +10,18 @@ fn reply_fixture(op: u8, body: [u8]) -> Rpc {
 
 test "P-UI-16 BKU1 request prefix, broker flags, signed seek and all opcode pairs" {
     let data = std.bytes.Bytes.new()
-    let seek = Query { cmd:"scene.set_frame",frame:-2 }
-    assert (encode_query(mut data,seek,"r:x","") ?? 0) == 133
+    let seek = baku_client.Query { cmd:"scene.set_frame",frame:-2 }
+    assert (baku_client.encode_query(mut data,seek,"r:x","") ?? 0) == 133
     assert std.bytes.eq(data.view_of(),[66u8,75,85,49,5,2,0,0,1,0,0,0,14,0,0,0,1,0,0,0,114,1,0,0,0,120,254,255,255,255])
-    assert (try encode_query(mut data,seek,"r:x","t")).is_err()
-    assert (try encode_query(mut data,Query { cmd:"scene.lint" },"r:x","")).is_err()
+    assert (try baku_client.encode_query(mut data,seek,"r:x","t")).is_err()
+    assert (try baku_client.encode_query(mut data,baku_client.Query { cmd:"scene.lint" },"r:x","")).is_err()
     let calls = ["session.list","session.watch","scene.snapshot","scene.preview","scene.set_frame",
         "scene.playback_pack","ext.list","ext.panel","ext.invoke","scene.lint"]
     for i in 0..calls.len() {
         data.clear()
-        let q = Query { cmd:calls[i].clone(),frame:1,last:96,skin:true,id:"a",operation:"set",selection:"A",
+        let q = baku_client.Query { cmd:calls[i].clone(),frame:1,last:96,skin:true,id:"a",operation:"set",selection:"A",
             input:.Object { keys:["n"],items:[.Number { value:2.5 }] } }
-        let reply = encode_query(mut data,q,"x","t") ?? 0
+        let reply = baku_client.encode_query(mut data,q,"x","t") ?? 0
         assert reply == [130u8,131,131,132,133,134,135,136,137,138][i]
         let b = data.view_of()
         assert b[4].to_u64() == i+1 && b[5] == 1 && b[20] == 116
@@ -35,13 +35,13 @@ test "P-UI-16 incremental frames consume one reply and reject length, id, flags 
     let png = reply_fixture(132,[0u8,11,22,33])
     let frame = png.rx.view_of()
     for cut in 0..frame.len {
-        let r = Rpc { expected:132 }
+        let r = baku_client.Rpc { expected:132 }
         r.rx.push_bytes(frame[0..cut])
         assert r.inspect() == 0
         r.rx.push_bytes(frame[cut..frame.len]); r.rx.push_bytes(idle.rx.view_of())
         assert r.inspect() == 1 && r.size == 3 && r.rx.view_of()[r.offset+2] == 33
         r.advance()
-        assert r.inspect() == 1 && r.op == OP_IDLE
+        assert r.inspect() == 1 && r.op == baku_client.OP_IDLE
         r.advance()
         assert r.inspect() == 0
     }
@@ -80,7 +80,7 @@ test "P-UI-16 mesh descriptor offsets, 32-byte identity, section flags and inter
     b.push_bytes(raw); b.push_u32_le(8); b.push_bytes([0u8;8])
     raw[31] = 254
     b.push_bytes(raw); b.push_u32_le(8); b.push_bytes([0u8;8])
-    let r = reply_fixture(OP_DELTA,b.view_of())
+    let r = reply_fixture(baku_client.OP_DELTA,b.view_of())
     assert r.inspect() == 1 && r.size == 16 && r.delta.scene_revision == 10 && r.delta.revision == 3
     assert r.delta.tree[0].name == r.delta.objects[0].name && r.delta.tree[0].collection == "Set"
     assert r.delta.objects[0].hash == .Some(r.delta.meshes[0].hash)
@@ -88,33 +88,33 @@ test "P-UI-16 mesh descriptor offsets, 32-byte identity, section flags and inter
     assert r.delta.meshes[0].at+44 == r.delta.meshes[1].at
     assert r.delta.meshes[1].at+8 == r.rx.len()
     for i in 0..b.len() {
-        let broken = reply_fixture(OP_DELTA,b.view_of()[0..i])
+        let broken = reply_fixture(baku_client.OP_DELTA,b.view_of()[0..i])
         assert broken.inspect() == -1
     }
     b.put_u32_le(reference,2)
-    let bad = reply_fixture(OP_DELTA,b.view_of())
+    let bad = reply_fixture(baku_client.OP_DELTA,b.view_of())
     assert bad.inspect() == -1
 }
 
 test "P-UI-16 nested input round trip preserves signed numbers, UTF-8 and blobs" {
     for i in 0..128u64 {
-        let input = WireValue.Object { keys:["x","色"],items:[
+        let input = baku_client.WireValue.Object { keys:["x","色"],items:[
             .Int { value:i.to_i64()-70 },
             .List { items:[.Number { value:0.25*i.to_f64() },.Bool { value:i%2 == 0 },
                 .Str { value:"灯 $i" },.Null,.Blob { bytes:[0,255,i.to_u8()] }] }] }
         let bytes = std.bytes.Bytes.new()
         let left = 262144u64
-        assert (try write_dynamic(mut bytes,input,1,mut left)).is_ok()
-        let reader = WireReader { data:bytes.view_of() }
+        assert (try baku_client.write_dynamic(mut bytes,input,1,mut left)).is_ok()
+        let reader = baku_client.WireReader { data:bytes.view_of() }
         assert (reader.dynamic(1) ?? .Null) == input && reader.at == bytes.len()
-        let cut = WireReader { data:bytes.view_of()[0..i%bytes.len()] }
+        let cut = baku_client.WireReader { data:bytes.view_of()[0..i%bytes.len()] }
         assert (try cut.dynamic(1)).is_err()
     }
-    let bad = WireReader { data:[7u8,2,0,0,0,1,0,0,0,97,0,1,0,0,0,97,0] }
+    let bad = baku_client.WireReader { data:[7u8,2,0,0,0,1,0,0,0,97,0,1,0,0,0,97,0] }
     assert (try bad.dynamic(1)).is_err()
-    let utf = WireReader { data:[4u8,1,0,0,0,255] }
+    let utf = baku_client.WireReader { data:[4u8,1,0,0,0,255] }
     assert (try utf.dynamic(1)).is_err()
-    let nan = WireReader { data:[3u8,0,0,0,0,0,0,248,127] }
+    let nan = baku_client.WireReader { data:[3u8,0,0,0,0,0,0,248,127] }
     assert (try nan.dynamic(1)).is_err()
 }
 
@@ -148,11 +148,11 @@ test "BKU1 skipped metadata still requires complete UTF-8 and consumes exactly i
     b.push_byte(9)
     b.push_u32_le(1)
     b.push_byte(255)
-    let r = WireReader { data:b.view_of() }
+    let r = baku_client.WireReader { data:b.view_of() }
     assert (try r.skip_string()).is_ok()
     assert (r.byte() ?? 0) == 9
     assert (try r.skip_string()).is_err()
-    let cut = WireReader { data:b.view_of()[0..5] }
+    let cut = baku_client.WireReader { data:b.view_of()[0..5] }
     assert (try cut.skip_string()).is_err()
 }
 fn bk_str(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len.to_u32()); b.push_str(s) }
@@ -164,16 +164,16 @@ fn bk_map(mut b: std.bytes.Bytes, key: str, value: str) {
 
 test "BKU1 ext.overlay, anim.keys.list and anim.keys.edit requests are byte exact and answer 0x8c..0x8e" {
     let data = std.bytes.Bytes.new()
-    let overlay = Query { cmd:"ext.overlay",id:"h",selection:"A" }
-    assert (encode_query(mut data,overlay,"r:x","") ?? 0) == 140
+    let overlay = baku_client.Query { cmd:"ext.overlay",id:"h",selection:"A" }
+    assert (baku_client.encode_query(mut data,overlay,"r:x","") ?? 0) == 140
     assert std.bytes.eq(data.view_of(),[66u8,75,85,49,12,2,0,0,1,0,0,0,24,0,0,0,1,0,0,0,114,1,0,0,0,120,
         1,0,0,0,104,1,0,0,0,1,0,0,0,65])
     data.clear()
-    assert (encode_query(mut data,Query { cmd:"anim.keys.list" },"r:x","") ?? 0) == 141
+    assert (baku_client.encode_query(mut data,baku_client.Query { cmd:"anim.keys.list" },"r:x","") ?? 0) == 141
     assert std.bytes.eq(data.view_of(),[66u8,75,85,49,13,2,0,0,1,0,0,0,10,0,0,0,1,0,0,0,114,1,0,0,0,120])
     data.clear()
-    let edit = Query { cmd:"anim.keys.edit",operation:"anim.clip.set_loop",input:.Object { keys:["looping"],items:[.Bool { value:true }] } }
-    assert (encode_query(mut data,edit,"r:x","") ?? 0) == 142
+    let edit = baku_client.Query { cmd:"anim.keys.edit",operation:"anim.clip.set_loop",input:.Object { keys:["looping"],items:[.Bool { value:true }] } }
+    assert (baku_client.encode_query(mut data,edit,"r:x","") ?? 0) == 142
     let b = data.view_of()
     assert b[4] == 14 && std.bytes.load_u32_le(b,12).to_u64()+16 == b.len
     let tail = std.bytes.Bytes.new()
@@ -181,13 +181,13 @@ test "BKU1 ext.overlay, anim.keys.list and anim.keys.edit requests are byte exac
     tail.push_byte(7); tail.push_u32_le(1); bk_str(mut tail,"looping"); tail.push_byte(1); tail.push_byte(1)
     assert std.bytes.eq(b[26..b.len],tail.view_of())
     for bad in ["anim.keys.nuke",""] {
-        assert (try encode_query(mut data,Query { cmd:"anim.keys.edit",operation:bad.clone(),input:.Object { keys:[],items:[] } },"r:x","")).is_err()
+        assert (try baku_client.encode_query(mut data,baku_client.Query { cmd:"anim.keys.edit",operation:bad.clone(),input:.Object { keys:[],items:[] } },"r:x","")).is_err()
     }
-    assert (try encode_query(mut data,Query { cmd:"anim.keys.edit",operation:"anim.keys.set" },"r:x","")).is_err()
-    assert (try encode_query(mut data,Query { cmd:"ext.overlay" },"r:x","")).is_err()
-    assert control_method("anim.keys.edit") && control_method("ext.invoke") && control_method("scene.set_frame")
-    assert !control_method("anim.keys.list") && !control_method("ext.overlay")
-    assert broker_path("/r","anim.keys.edit").ends_with("control.sock") && broker_path("/r","ext.overlay").ends_with("watch.sock")
+    assert (try baku_client.encode_query(mut data,baku_client.Query { cmd:"anim.keys.edit",operation:"anim.keys.set" },"r:x","")).is_err()
+    assert (try baku_client.encode_query(mut data,baku_client.Query { cmd:"ext.overlay" },"r:x","")).is_err()
+    assert baku_client.control_method("anim.keys.edit") && baku_client.control_method("ext.invoke") && baku_client.control_method("scene.set_frame")
+    assert !baku_client.control_method("anim.keys.list") && !baku_client.control_method("ext.overlay")
+    assert baku_client.broker_path("/r","anim.keys.edit").ends_with("control.sock") && baku_client.broker_path("/r","ext.overlay").ends_with("watch.sock")
 }
 
 fn studio_list_body(drag: str) -> std.bytes.Bytes {
@@ -282,12 +282,12 @@ test "BKU1 0x88 decodes all eleven controls, toolbar, drawer and inspector in co
     let seg = p.controls[6]
     assert seg.param == "mode" && seg.options.len() == 2 && seg.options[0].shortcut == "W" && seg.options[1].shortcut == ""
     assert seg.extra_input.member("side").text() == "left" && seg.value.text() == "pull"
-    assert p.controls[7].unit == "m" && number_value(p.controls[7].value) == 0.5 && p.controls[7].step == 0.25
+    assert p.controls[7].unit == "m" && baku_client.number_value(p.controls[7].value) == 0.5 && p.controls[7].step == 0.25
     let pair = p.controls[8]
     assert pair.param_x == "x" && pair.param_y == "z" && pair.axis_y == "Z" && pair.vec2_val.len() == 2
     assert pair.vec2_val[1] < -0.19 && pair.low == -1.0
     assert p.controls[9].badge_text == "Agent" && p.controls[9].badge_tone == "agent"
-    assert p.controls[10].op == "clip_select" && !p.controls[10].selected && p.controls[10].extra_input == WireValue.Object { keys:[],items:[] }
+    assert p.controls[10].op == "clip_select" && !p.controls[10].selected && p.controls[10].extra_input == baku_client.WireValue.Object { keys:[],items:[] }
     assert p.toolbar.len() == 2 && p.toolbar[0].active && p.toolbar[0].shortcut == "W" && p.toolbar[0].group == 1
     assert p.toolbar[0].input.member("mode").text() == "pull" && p.toolbar[1].icon == "camera" && p.toolbar[1].tone == "ghost"
     assert p.has_drawer && p.drawer.tab == "clips" && p.drawer.tab_op == "set_drawer_tab" && p.drawer.tabs.len() == 2
@@ -299,10 +299,10 @@ test "BKU1 0x88 decodes all eleven controls, toolbar, drawer and inspector in co
     assert row.delete_op == "clip_delete" && row.rename_op == "" && row.extra_input.member("clip").text() == "walk"
     assert p.has_inspector && p.inspector.badge == "Animator" && p.inspector.badge_tone == "animator"
     assert p.inspector.sections.len() == 1 && p.inspector.sections[0].start == 12 && p.controls[12].value.text() == "Left wrist"
-    let tab = PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["set","set_mode","clip_select","set_drawer_tab","clip_new","clip_duplicate","clip_delete"] }
-    assert declared_panel(tab,p)
+    let tab = baku_client.PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["set","set_mode","clip_select","set_drawer_tab","clip_new","clip_duplicate","clip_delete"] }
+    assert baku_client.declared_panel(tab,p)
     let _ = try tab.actions.pop()
-    assert !declared_panel(tab,p)
+    assert !baku_client.declared_panel(tab,p)
     for i in 0..body.len() {
         let cut = reply_fixture(136,body.view_of()[0..i])
         assert cut.inspect() == -1
@@ -348,7 +348,7 @@ test "BKU1 0x8c overlay keeps Blender coordinates and enforces colors, radii, gi
     let o = r.overlay
     assert o.show_joints && o.studio_floor && o.bones.len() == 1 && o.bones[0].b[2] == 1.15f32 && o.bones[0].color == 0xb0a99f
     assert o.handles.len() == 2 && o.handles[0].id == "l_wrist" && o.handles[0].pos[1] == -0.18f32 && o.handles[0].rot[3] == 1.0f32
-    assert o.handles[0].selected && o.handles[0].gizmo == GIZMO_TRANSLATE && o.handles[1].pinned && o.handles[1].label == "Pelvis"
+    assert o.handles[0].selected && o.handles[0].gizmo == baku_client.GIZMO_TRANSLATE && o.handles[1].pinned && o.handles[1].label == "Pelvis"
     for bad in [overlay_body(0x1000000,7.0,1,false),overlay_body(0x46c97f,40.0,1,false),overlay_body(0x46c97f,1.0,1,false),
         overlay_body(0x46c97f,7.0,3,false),overlay_body(0x46c97f,7.0,1,true)] {
         let broken = reply_fixture(140,bad.view_of())
@@ -377,7 +377,7 @@ test "BKU1 0x8d keys keep authorship and ease; 0x8e reports a failed edit" {
     let k = t.tracks[0]
     assert k.actor == "Shinobi" && k.length == 48 && k.fps == 24.0 && k.looping && k.sparkline.len() == 3
     assert k.keys[0].frame == 1 && k.keys[0].author == 0 && k.keys[0].ease_out == 3
-    assert k.keys[1].frame == -1 && k.keys[1].author == 1 && k.keys[1].ease_in == 1 && ease_name(k.keys[1].ease_out) == "Step"
+    assert k.keys[1].frame == -1 && k.keys[1].author == 1 && k.keys[1].ease_in == 1 && baku_client.ease_name(k.keys[1].ease_out) == "Step"
     for i in 0..b.len() {
         let cut = reply_fixture(141,b.view_of()[0..i])
         assert cut.inspect() == -1
@@ -399,7 +399,7 @@ test "BKU1 0x8d keys keep authorship and ease; 0x8e reports a failed edit" {
 test "studio scheduling: drag moves coalesce at 50 Hz, phases never merge and writes refresh panel, overlay and keys" {
     let vp = SceneView { session:"x" }
     let list = next_extension(mut vp.ext,0)
-    let meta = Rpc { tabs:[PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
+    let meta = baku_client.Rpc { tabs:[baku_client.PanelTab { id:"h",title:"Anim Studio",icon:"",actions:["drag_handle"],overlay_op:"overlay_state",drag_op:"drag_handle" }] }
     extension_reply(mut vp,list,mut meta,"")
     panel_target(mut vp.ext,"h","")
     assert vp.ext.overlay_op == "overlay_state" && vp.ext.keys_reload
@@ -410,7 +410,7 @@ test "studio scheduling: drag moves coalesce at 50 Hz, phases never merge and wr
     assert next_extension(mut vp.ext,4).cmd == ""
     vp.ext.grab.active = true
     for phase in ["start","move","move","move","end"] {
-        let input = with_member(with_member(.Object { keys:[],items:[] },"id",.Str { value:"l_wrist" }),"phase",.Str { value:phase.clone() })
+        let input = baku_client.with_member(baku_client.with_member(.Object { keys:[],items:[] },"id",.Str { value:"l_wrist" }),"phase",.Str { value:phase.clone() })
         drag_query(mut vp.ext,"drag_handle",input)
     }
     assert vp.ext.queue.len() == 3 && vp.ext.queue[1].input.member("phase").text() == "move"
@@ -422,18 +422,18 @@ test "studio scheduling: drag moves coalesce at 50 Hz, phases never merge and wr
     extension_reply(mut vp,step,mut meta,"")
     assert vp.ext.reload && vp.ext.overlay_reload && vp.ext.keys_reload
     // The drag owns the overlay: replies wait until it ends.
-    let late = Rpc { overlay:OverlayPage { handles:[OverlayHandle { id:"stale",label:"Stale" }] } }
-    extension_reply(mut vp,Query { cmd:"ext.overlay",id:"h" },mut late,"")
+    let late = baku_client.Rpc { overlay:baku_client.OverlayPage { handles:[baku_client.OverlayHandle { id:"stale",label:"Stale" }] } }
+    extension_reply(mut vp,baku_client.Query { cmd:"ext.overlay",id:"h" },mut late,"")
     assert vp.ext.overlay.handles.len() == 0
     let _ = next_extension(mut vp.ext,140000002)
     vp.ext.grab.active = false
     assert next_extension(mut vp.ext,200000000).cmd == "ext.panel"
 }
 test "canonical KeyProvenance 0=Animator and 1=Agent round-trip identically across .bmot v1 FLAG_AUTHOR, 0x8d AnimTimeline, and LaneInk diamonds" {
-    assert KEY_AUTHOR_ANIMATOR == 0u8 && KEY_AUTHOR_AGENT == 1u8
+    assert baku_client.KEY_AUTHOR_ANIMATOR == 0u8 && baku_client.KEY_AUTHOR_AGENT == 1u8
 
     // 1. .bmot v1 FLAG_AUTHOR binary round-trip: frame 0 = Animator (0), frame 1 = Agent (1), frame 2 = Animator (0).
-    let clip = BmotClip {
+    let clip = baku_client.BmotClip {
         fps: 24.0,
         rig_kind: 0,
         looping: true,
@@ -449,24 +449,24 @@ test "canonical KeyProvenance 0=Animator and 1=Agent round-trip identically acro
             0.0f32, 0.0, 0.0, 1.0,  0.0, 0.1, 0.0, 0.995,
             0.0f32, 0.0, 0.0, 1.0,  0.0, 0.2, 0.0, 0.980,
         ],
-        key_author: [KEY_AUTHOR_ANIMATOR, KEY_AUTHOR_AGENT, KEY_AUTHOR_ANIMATOR],
+        key_author: [baku_client.KEY_AUTHOR_ANIMATOR, baku_client.KEY_AUTHOR_AGENT, baku_client.KEY_AUTHOR_ANIMATOR],
     }
-    let .Some(encoded) = encode_bmot_v1(clip) else { assert false; return }
+    let .Some(encoded) = baku_client.encode_bmot_v1(clip) else { assert false; return }
     let raw = encoded.view_of()
     // Trailing 3 bytes of .bmot v1 payload are the exact FLAG_AUTHOR bytes [0, 1, 0].
     let n = raw.len
     assert raw[n - 3] == 0u8 && raw[n - 2] == 1u8 && raw[n - 1] == 0u8
-    let .Some(decoded) = decode_bmot_v1(raw) else { assert false; return }
+    let .Some(decoded) = baku_client.decode_bmot_v1(raw) else { assert false; return }
     assert decoded.key_author.len() == 3
-    assert decoded.key_author[0] == KEY_AUTHOR_ANIMATOR && decoded.key_author[1] == KEY_AUTHOR_AGENT && decoded.key_author[2] == KEY_AUTHOR_ANIMATOR
+    assert decoded.key_author[0] == baku_client.KEY_AUTHOR_ANIMATOR && decoded.key_author[1] == baku_client.KEY_AUTHOR_AGENT && decoded.key_author[2] == baku_client.KEY_AUTHOR_ANIMATOR
 
     // Corrupting an author byte to 2 (with valid payload hash) must fail-closed.
     let bad = Vec.with_capacity<u8>(n)
     bad.push_bytes(raw)
     bad[n - 2] = 2u8
-    let bad_hash = std.hash.blake3(bad.view_of()[BMOT_HEADER_BYTES..n])
+    let bad_hash = std.hash.blake3(bad.view_of()[baku_client.BMOT_HEADER_BYTES..n])
     for i in 0..32u64 { bad[96 + i] = bad_hash[i] }
-    assert decode_bmot_v1(bad.view_of()).is_none()
+    assert baku_client.decode_bmot_v1(bad.view_of()).is_none()
 
     // 2. 0x8d AnimTimeline wire reply + LaneInk diamond provenance (0 = Animator solid, 1 = Agent hollow).
     let b = std.bytes.Bytes.new()
@@ -474,13 +474,13 @@ test "canonical KeyProvenance 0=Animator and 1=Agent round-trip identically acro
     b.push_u32_le(1)
     bk_str(mut b, "Shinobi"); bk_str(mut b, "fight-stance"); b.push_u32_le(96); bk_f32(mut b, 24.0); b.push_byte(1)
     b.push_u32_le(2)
-    b.push_u32_le(1);  b.push_byte(KEY_AUTHOR_ANIMATOR); b.push_byte(0); b.push_byte(0)
-    b.push_u32_le(24); b.push_byte(KEY_AUTHOR_AGENT);    b.push_byte(1); b.push_byte(1)
+    b.push_u32_le(1);  b.push_byte(baku_client.KEY_AUTHOR_ANIMATOR); b.push_byte(0); b.push_byte(0)
+    b.push_u32_le(24); b.push_byte(baku_client.KEY_AUTHOR_AGENT);    b.push_byte(1); b.push_byte(1)
     b.push_u32_le(0)
     let r = reply_fixture(141, b.view_of())
     assert r.inspect() == 1
     let tr = r.timeline.tracks[0]
-    assert tr.keys[0].author == KEY_AUTHOR_ANIMATOR && tr.keys[1].author == KEY_AUTHOR_AGENT
+    assert tr.keys[0].author == baku_client.KEY_AUTHOR_ANIMATOR && tr.keys[1].author == baku_client.KEY_AUTHOR_AGENT
 
     let st = Studio { project: Project { dir: ".", title: "T", revision: 0, fps: 24.0, total: 1, clips: [Clip { shot: "S", end: 1, source: 1 }] } }
     st.vp.time = SceneTime { start: 1, end: 96, fps: 24.0, shown: 1, frame: 1 }

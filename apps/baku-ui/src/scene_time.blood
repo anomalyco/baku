@@ -5,13 +5,13 @@ namespace baku
 // before another is sent, and the watch remains authoritative for geometry.
 struct SceneTime {
     start: i64 = 1, end: i64 = 250, fps: f64 = 24.0
-    shown: i64 = 1, ready: Vec<ReadyRange> = []
+    shown: i64 = 1, ready: Vec<baku_client.ReadyRange> = []
     frame: i64 = 1, playing: bool = false, dragging: bool = false
     sent_at: u64 = 0
     pending: bool = false, waiting: bool = false, tick: u64 = 0, sent: i64 = 1
 }
 
-fn SceneTime.range(mut t: SceneTime, doc: SceneDelta) {
+fn SceneTime.range(mut t: SceneTime, doc: baku_client.SceneDelta) {
     let start = doc.start ?? t.start
     let end = doc.end ?? t.end
     let rate = doc.fps ?? t.fps
@@ -70,7 +70,7 @@ fn SceneTime.advance(mut t: SceneTime, now: u64) -> bool {
 }
 
 fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     if (s.vp.offline || s.vp.read_only) && s.vp.time.ready.len() == 0 { return false }
     let now = std.sys.Clock.now()
     if !s.vp.offline && (s.vp.requested || s.vp.ext.queue.len() > 0) {
@@ -93,14 +93,14 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         s.vp.time.seek(s.vp.packet.frame)
     }
     let measuring = link.measure && s.vp.time.pending
-    if !commit && s.vp.time.pending && link.bku2.show_frame(link.state, mut s.vp, s.vp.time.frame) {
+    if !commit && s.vp.time.pending && bku2_show_frame(mut link.bku2, link.state, mut s.vp, s.vp.time.frame) {
         let done_ns = std.sys.Clock.now()
         if measuring { link.apply_ns += done_ns - now }
         link.cache.local = true
         link.cache.displayed = 0
         s.vp.time.pending = false
         if s.vp.time.playing {
-            link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "bmot")
+            link.perf.record(baku_client.PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, baku_client.PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "bmot")
         } else if !s.vp.time.dragging {
             s.event = "scene_frame"
         }
@@ -112,7 +112,7 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         link.cache.displayed = 0
         s.vp.time.pending = false
         if s.vp.time.playing {
-            link.perf.record(PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "pack")
+            link.perf.record(baku_client.PERF_UI_PLAYBACK_FRAME, 0, 0, now, done_ns, 0, baku_client.PERF_FLAG_CACHE_HIT, s.vp.time.frame.to_u32(), 0, "pack")
         } else if !s.vp.time.dragging { s.event = "scene_frame" }
         changed = true
     } else if !commit && s.vp.time.pending && link.cache.replay(mut s.vp,s.vp.time.frame) {
@@ -144,11 +144,11 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         s.vp.time.pending = false
         s.vp.time.sent = s.vp.time.frame
         if link.bku2.active {
-            let bku2 = move link.bku2; link.bku2 = Bku2Client {}
-            let perf = move link.perf; link.perf = PerfRing {}
+            let bku2 = move link.bku2; link.bku2 = baku_client.Bku2Client {}
+            let perf = move link.perf; link.perf = baku_client.PerfRing {}
             let ok = false
-            if args_set_frame(s.vp.time.frame) is .Some(fargs) {
-                let (seq, _) = bku2.send_action(TOPIC_SCENE, ACT_SET_FRAME, 1, fargs, "", "", "", "", mut perf, now)
+            if baku_client.args_set_frame(s.vp.time.frame) is .Some(fargs) {
+                let (seq, _) = bku2.send_action(baku_client.TOPIC_SCENE, baku_client.ACT_SET_FRAME, 1, fargs, "", "", "", "", mut perf, now)
                 ok = seq != 0
             }
             link.bku2 = move bku2
@@ -157,7 +157,7 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
             failed = !ok
         } else {
             s.vp.time.waiting = true
-            failed = !link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame:s.vp.time.frame })
+            failed = !link.seek.request(link.root,s.vp.session,link.registration,baku_client.Query { cmd:"scene.set_frame",frame:s.vp.time.frame })
         }
     }
     if failed {

@@ -312,17 +312,13 @@ pub fn load(dir: str) -> Project needs { std.sys.Fs } {
 }
 
 pub struct Worker { id: str, name: str, cycles: str, state: str, rtt: str }
-// Discovery is a local file concern. The socket client only sees the
-// selected registration, never the on-disk document or any project data.
-struct Registration { name: str = "", socket: str = "", token: str = "" }
-
-fn Live.registration(l: Live, name: str) -> Registration {
+fn Live.registration(l: Live, name: str) -> baku_client.Registration {
     for entry in l.registrations { if entry.name == name { return entry.clone() } }
-    Registration {}
+    baku_client.Registration {}
 }
 
 pub struct Live {
-    registrations: Vec<Registration> = []
+    registrations: Vec<baku_client.Registration> = []
     workers: Vec<Worker> = [], jobs: Vec<str> = [], session: str = "", job: str = ""
     sessions: Vec<str> = [], farm: std.json.Value = std.json.Value.Null
     // The active job's verified frames of its total, and when the farm last published (Unix ms).
@@ -348,7 +344,7 @@ pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs 
         let socket = get(data, "socket_path")
         if id == "" || (socket != "" && !(std.sys.Fs.exists(socket) ?? false)) { continue }
         result.sessions.push(id.clone())
-        result.registrations.push(Registration { name:id.clone(),socket,token:get(data,"token") })
+        result.registrations.push(baku_client.Registration { name:id.clone(),socket,token:get(data,"token") })
         if result.session == "" { result.session = id.clone() }
         if id != result.session { continue }
         for job in values(field(data, "jobs")) {
@@ -389,7 +385,7 @@ fn peer_route_host(peer: std.json.Value) -> str {
 }
 
 pub fn live_with_host(runtime: str, farm_arg: str, session: str, explicit_farm: bool) -> Live
-    needs { std.sys.Fs, std.sys.Env, SceneSocket } {
+    needs { std.sys.Fs, std.sys.Env, baku_client.SceneSocket } {
     let user_home = std.os.env("HOME") ?? "."
     let xdg_data = std.os.env("XDG_DATA_HOME") ?? "$user_home/.local/share"
     let xdg_cfg = std.os.env("XDG_CONFIG_HOME") ?? "$user_home/.config"
@@ -409,7 +405,7 @@ pub fn live_with_host(runtime: str, farm_arg: str, session: str, explicit_farm: 
     let lens = [0i32, 0i32]
     let hostname = "localhost"
     let host_detail = if std.os.macos() { "macOS  ·  Apple Silicon" } else { "Linux  ·  Local GPU/CPU" }
-    if SceneSocket.host_info(mut hbuf, mut cbuf, mut lens) != 0 {
+    if baku_client.SceneSocket.host_info(mut hbuf, mut cbuf, mut lens) != 0 {
         if lens[0] > 0 {
             hostname = std.text.from_utf8_slice(hbuf.view_of()[0..lens[0].to_u64()]) ?? "localhost"
         }

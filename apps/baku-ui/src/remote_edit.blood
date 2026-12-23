@@ -71,10 +71,10 @@ fn EditStream.close(mut stream: EditStream) needs { std.sys.Net } {
 }
 
 fn EditStream.open(mut stream: EditStream, root: str)
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs } {
     let control = stream.call.op == E_APPLY || stream.call.op == E_BUILD || stream.call.op == E_STATUS
-    let path = broker_socket(root,control)
-    let .Some(address) = UnixAddress.new(path) else { return }
+    let path = baku_client.broker_socket(root,control)
+    let .Some(address) = baku_client.UnixAddress.new(path) else { return }
     let cap = std.sys.Fs.read("$path.cap") ?? return
     if cap.len() != 32 { return }
     let request = std.bytes.Bytes.new()
@@ -83,7 +83,7 @@ fn EditStream.open(mut stream: EditStream, root: str)
     let raw = std.os.Libc.socket(1,1,0) ?? return
     let fd = std.os.from_raw(raw)
     if (try std.sys.Net.set_nonblocking(fd,true)).is_err() ||
-        SceneSocket.dial(raw,address,(path.len+3).to_u32()) != 0 ||
+        baku_client.SceneSocket.dial(raw,address,(path.len+3).to_u32()) != 0 ||
         (try std.sys.Net.send(fd,request.view_of())).is_err() {
         std.sys.Net.close(move fd) ?? ()
         return
@@ -108,7 +108,7 @@ fn EditStream.poll(mut stream: EditStream) -> Option<EditResult> needs { std.sys
             }
             .Ok(size) => if size == 0 { return .Some(EditResult { call:q,code:"Offline" }) }
         }
-        if stream.total == 0 && stream.rx.len() >= ENVELOPE {
+        if stream.total == 0 && stream.rx.len() >= baku_client.ENVELOPE {
             stream.total = edit_length(stream.rx.view_of(),q.op) ?? return .Some(EditResult { call:q,code:"Invalid reply" })
         }
         if stream.total > 0 && stream.rx.len() >= stream.total {
@@ -120,7 +120,7 @@ fn EditStream.poll(mut stream: EditStream) -> Option<EditResult> needs { std.sys
 
 // Discovery multiplexes all paired peers. On the picture lanes a newer
 // request immediately closes the previous socket, even mid-response.
-fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn edit_loop(pipe: EditPipe) needs { baku_client.SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let active: Vec<EditStream> = []
     while !pipe.requests.is_closed() {
         let incoming: Option<EditCall> = if active.len() == 0 { (try pipe.requests.recv()).ok() }
@@ -142,15 +142,15 @@ fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.
             let _ = pipe.replies.send(move reply)
         }
         if active.len() > 0 {
-            let fds: Vec<PollFd> = Vec.with_capacity<PollFd>(active.len())
+            let fds: Vec<baku_client.PollFd> = Vec.with_capacity<baku_client.PollFd>(active.len())
             for k in 0..active.len() {
                 if active[k].raw >= 0 {
-                    fds.push(PollFd { fd: active[k].raw, events: POLLIN, revents: 0 })
+                    fds.push(baku_client.PollFd { fd: active[k].raw, events: baku_client.POLLIN, revents: 0 })
                 }
             }
             if fds.len() > 0 {
                 let count = fds.len().to_u32()
-                let _ = SceneSocket.poll_fds(mut fds, count, 6)
+                let _ = baku_client.SceneSocket.poll_fds(mut fds, count, 6)
             } else {
                 sleep_ns(1000000)
             }
@@ -161,7 +161,7 @@ fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.
 
 @c_fn("baku_edit_entry")
 pub fn edit_entry(box: u64) -> u64 {
-    provide { SceneSocket, std.os.Libc, std.sys.Host } {
+    provide { baku_client.SceneSocket, std.os.Libc, std.sys.Host } {
         let pipe = std.hot.box_into_inner<EditPipe>(box)
         edit_loop(pipe)
         pipe.dispose()

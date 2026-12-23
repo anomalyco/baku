@@ -1,0 +1,1229 @@
+namespace baku_client
+
+// Canonical binary codecs for baku.bin-rpc/1, WireValue, baku.panel/1,
+// baku.overlay/1, anim.keys.* (KeyAuthor), SceneDelta, and PackHeader.
+// Zero dependency on pkg/ui, deps/engine, Metal, or window/HUD state.
+pub const PREVIEW_WIDTH: u64 = 960
+pub const PREVIEW_HEIGHT: u64 = 540
+pub const HEADER_LIMIT: u64 = 4194304
+pub const MESH_LIMIT: u64 = 67108864
+pub const SNAPSHOT_LIMIT: u64 = 134217728
+
+pub const OP_ERROR: u8 = 128
+pub const OP_IDLE: u8 = 129
+pub const OP_DELTA: u8 = 131
+pub const WIRE_ID: u32 = 1
+pub const ENVELOPE: u64 = 12
+
+pub const MAX_BONES: u64 = 512
+pub const MAX_HANDLES: u64 = 256
+pub const GIZMO_NONE: u8 = 0
+pub const GIZMO_TRANSLATE: u8 = 1
+pub const GIZMO_ROTATE: u8 = 2
+
+pub const KEY_AUTHOR_ANIMATOR: u8 = 0
+pub const KEY_AUTHOR_AGENT: u8 = 1
+
+pub const CHUNK_FRAMES: i64 = 96
+pub const TRACK_BUDGET: u64 = 536870912
+
+fn bc_first(a: str, b: str) -> str {
+    if a == "" { b.clone() } else { a.clone() }
+}
+
+fn bc_short(t: view str, n: u64) -> str {
+    if t.len <= n { return t.to_owned() }
+    let i = n
+    while i > 0 && (t.byte(i) & 192u8) == 128u8 { i -= 1 }
+    "${t[0..i]}…"
+}
+
+// A reader borrows one bounded header or payload slice.
+// All lengths are checked against remaining input before indexing or allocating.
+@derive(Copy)
+pub enum WireError { Invalid }
+
+@derive(Copy)
+pub struct WireReader {
+    pub data: [u8]
+    pub at: u64 = 0
+    pub items: u64 = 262144
+    pub raw: u64 = 0
+}
+
+@inline
+pub fn WireReader.take(mut r: WireReader, n: u64) -> u64 fails { WireError } {
+    if r.at > r.data.len || r.raw > r.at || n > r.data.len - r.at || r.at - r.raw + n > HEADER_LIMIT {
+        fail WireError.Invalid
+    }
+    let start = r.at
+    r.at += n
+    start
+}
+
+@inline
+pub fn WireReader.byte(mut r: WireReader) -> u8 fails { WireError } {
+    let at = r.take(1)?
+    r.data[at]
+}
+
+pub fn WireReader.flag(mut r: WireReader) -> bool fails { WireError } {
+    let v = r.byte()?
+    if v > 1 { fail WireError.Invalid }
+    v != 0
+}
+
+@inline
+pub fn WireReader.word(mut r: WireReader) -> u64 fails { WireError } {
+    let at = r.take(4)?
+    std.bytes.load_u32_le(r.data, at).to_u64()
+}
+
+@inline
+pub fn WireReader.wide(mut r: WireReader) -> u64 fails { WireError } {
+    let at = r.take(8)?
+    std.bytes.load_u64_le(r.data, at)
+}
+
+pub fn WireReader.single(mut r: WireReader) -> f32 fails { WireError } {
+    let at = r.take(4)?
+    let v = read_float(r.data, at)
+    if !std.f32.is_finite(v) { fail WireError.Invalid }
+    v
+}
+
+pub fn WireReader.double(mut r: WireReader) -> f64 fails { WireError } {
+    let v = std.f64.from_bits(r.wide()?)
+    if !std.f64.is_finite(v) { fail WireError.Invalid }
+    v
+}
+
+pub fn WireReader.digest(mut r: WireReader) -> MeshKey fails { WireError } {
+    let at = r.take(32)?
+    mesh_key(r.data[at .. at + 32])
+}
+
+pub fn WireReader.matrix(mut r: WireReader) -> Vec<f32> fails { WireError } {
+    let at = r.take(64)?
+    let block = r.data[at .. at + 64]
+    let m = Vec.with_capacity<f32>(16)
+    for i in 0..16u64 {
+        let v = read_float(block, 4 * i)
+        if !std.f32.is_finite(v) { fail WireError.Invalid }
+        m.push(v)
+    }
+    m
+}
+
+pub fn WireReader.text(mut r: WireReader, n: u64) -> str fails { WireError } {
+    let at = r.take(n)?
+    std.text.from_utf8_slice(r.data[at .. at + n]) ?? fail WireError.Invalid
+}
+
+pub fn WireReader.count(mut r: WireReader) -> u64 fails { WireError } {
+    let n = r.word()?
+    if n > 65536 || n > r.items || n > r.data.len - r.at { fail WireError.Invalid }
+    r.items -= n
+    n
+}
+
+pub fn WireReader.signed(mut r: WireReader) -> i64 fails { WireError } {
+    let v = r.word()?
+    if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+pub fn WireReader.skip_string(mut r: WireReader) fails { WireError } {
+    let n = r.word()?
+    let at = r.take(n)?
+    if !std.bytes.is_valid_utf8(r.data[at .. at + n]) { fail WireError.Invalid }
+}
+
+pub fn WireReader.string(mut r: WireReader) -> str fails { WireError } {
+    let n = r.word()?
+    if n > HEADER_LIMIT { fail WireError.Invalid }
+    r.text(n)?
+}
+
+pub fn WireReader.optional(mut r: WireReader) -> str fails { WireError } {
+    if r.flag()? { r.string()? } else { "" }
+}
+
+pub fn WireReader.strings(mut r: WireReader) -> Vec<str> fails { WireError } {
+    let n = r.count()?
+    let table = Vec.with_capacity<str>(n)
+    for _i in 0..n { table.push(r.string()?) }
+    table
+}
+
+pub fn WireReader.sid(mut r: WireReader, table: Vec<str>) -> str fails { WireError } {
+    let ix = r.word()?
+    if ix >= table.len() { fail WireError.Invalid }
+    table[ix].clone()
+}
+
+pub fn wire_string(mut b: std.bytes.Bytes, s: str) fails { WireError } {
+    if s.len > HEADER_LIMIT || b.len() + s.len > HEADER_LIMIT + 16 { fail WireError.Invalid }
+    b.push_u32_le(s.len.to_u32())
+    b.push_str(s)
+}
+
+pub fn wire_frame(mut b: std.bytes.Bytes, frame: i64) fails { WireError } {
+    if frame < -1048574 || frame > 1048574 { fail WireError.Invalid }
+    b.push_u32_le(if frame < 0 { (4294967296 + frame).to_u32() } else { frame.to_u32() })
+}
+
+pub fn wire_count(mut b: std.bytes.Bytes, n: u64, mut left: u64) fails { WireError } {
+    if n > 65536 || n > left { fail WireError.Invalid }
+    left -= n
+    b.push_u32_le(n.to_u32())
+}
+
+// Recursive typed binary value codec for extension inputs and metadata.
+@derive(std.Eq)
+pub enum WireValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Blob { bytes: Vec<u8> }
+    Number { value: f64 }
+    Str { value: str }
+    List { items: Vec<WireValue> }
+    Object { keys: Vec<str>, items: Vec<WireValue> }
+}
+
+pub fn WireValue.member(v: WireValue, key: str) -> WireValue {
+    if v is .Object { keys, items } {
+        for i in 0..keys.len() { if keys[i] == key { return items[i].clone() } }
+    }
+    .Null
+}
+
+pub fn WireValue.at(v: WireValue, i: u64) -> WireValue {
+    if v is .List { items } { if i < items.len() { return items[i].clone() } }
+    .Null
+}
+
+pub fn WireValue.text(v: WireValue) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Number { value } => "$value"
+        _ => ""
+    }
+}
+
+pub fn number_value(v: WireValue) -> f64 {
+    match v {
+        .Number { value } => value
+        .Int { value } => value.to_f64()
+        _ => 0.0
+    }
+}
+
+pub fn WireValue.is_null(v: WireValue) -> bool { v is .Null }
+
+pub fn with_member(v: WireValue, key: str, value: WireValue) -> WireValue {
+    let names: Vec<str> = []
+    let values: Vec<WireValue> = []
+    if v is .Object { keys, items } {
+        for j in 0..keys.len() {
+            if keys[j] != key { names.push(keys[j].clone()); values.push(items[j].clone()) }
+        }
+    }
+    names.push(key.clone())
+    values.push(value.clone())
+    .Object { keys: names, items: values }
+}
+
+pub fn WireReader.dynamic(mut r: WireReader, depth: u64) -> WireValue fails { WireError } {
+    if depth > 32 { fail WireError.Invalid }
+    match r.byte()? {
+        0 => .Null
+        1 => .Bool { value: r.flag()? }
+        2 => {
+            let bits = r.wide()?
+            let v = if bits > 9223372036854775807 { -1i64 - (18446744073709551615u64 - bits).to_i64() } else { bits.to_i64() }
+            .Int { value: v }
+        }
+        3 => .Number { value: r.double()? }
+        4 => .Str { value: r.string()? }
+        5 => {
+            let n = r.word()?
+            let at = r.take(n)?
+            let bytes = Vec.with_capacity<u8>(n)
+            bytes.push_bytes(r.data[at .. at + n])
+            .Blob { bytes }
+        }
+        6 => {
+            let n = r.count()?
+            let items = Vec.with_capacity<WireValue>(n)
+            for _i in 0..n { items.push(r.dynamic(depth + 1)?) }
+            .List { items }
+        }
+        7 => {
+            let n = r.count()?
+            let keys = Vec.with_capacity<str>(n)
+            let items = Vec.with_capacity<WireValue>(n)
+            let seen = std.Set.new<str>()
+            for _i in 0..n {
+                let key = r.string()?
+                if !seen.insert(key.clone()) { fail WireError.Invalid }
+                keys.push(key)
+                items.push(r.dynamic(depth + 1)?)
+            }
+            .Object { keys, items }
+        }
+        _ => fail WireError.Invalid
+    }
+}
+
+pub fn write_dynamic(mut b: std.bytes.Bytes, v: WireValue, depth: u64, mut left: u64) fails { WireError } {
+    if depth > 32 || b.len() > HEADER_LIMIT + 16 { fail WireError.Invalid }
+    match v {
+        .Null => b.push_byte(0)
+        .Bool { value } => { b.push_byte(1); b.push_byte(if value { 1 } else { 0 }) }
+        .Int { value } => {
+            b.push_byte(2)
+            b.push_u64_le(if value < 0 { 18446744073709551615u64 - (-(value + 1)).to_u64() } else { value.to_u64() })
+        }
+        .Number { value } => {
+            if !std.f64.is_finite(value) { fail WireError.Invalid }
+            b.push_byte(3); b.push_u64_le(std.f64.to_bits(value))
+        }
+        .Str { value } => { b.push_byte(4); wire_string(mut b, value)? }
+        .Blob { bytes } => {
+            if bytes.len() > HEADER_LIMIT { fail WireError.Invalid }
+            b.push_byte(5); b.push_u32_le(bytes.len().to_u32()); b.push_bytes(bytes.view_of())
+        }
+        .List { items } => {
+            b.push_byte(6); wire_count(mut b, items.len(), mut left)?
+            for item in items { write_dynamic(mut b, item, depth + 1, mut left)? }
+        }
+        .Object { keys, items } => {
+            if keys.len() != items.len() { fail WireError.Invalid }
+            b.push_byte(7); wire_count(mut b, items.len(), mut left)?
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_unstable_by(|a, b| std.Ord.cmp(keys[a], keys[b]))
+            for i in 0..order.len() {
+                let j = order[i]
+                if i > 0 && keys[order[i - 1]] == keys[j] { fail WireError.Invalid }
+                wire_string(mut b, keys[j])?
+                write_dynamic(mut b, items[j], depth + 1, mut left)?
+            }
+        }
+    }
+}
+
+// baku.panel/1 schema and binary codec (0x87 tabs, 0x88 panel, 0x8a findings).
+pub struct PanelTab {
+    pub id: str = ""
+    pub title: str = ""
+    pub icon: str = ""
+    pub actions: Vec<str> = []
+    pub overlay_op: str = ""
+    pub drag_op: str = ""
+    pub select_op: str = ""
+}
+
+pub struct PanelSection {
+    pub id: str = ""
+    pub title: str = ""
+    pub collapsible: bool = false
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub struct PanelChoice {
+    pub value: str = ""
+    pub label: str = ""
+    pub shortcut: str = ""
+}
+
+pub struct PanelControl {
+    pub id: str = ""
+    pub label: str = ""
+    pub kind: str = ""
+    pub op: str = ""
+    pub param: str = ""
+    pub unit: str = ""
+    pub value: WireValue = .Null
+    pub options: Vec<PanelChoice> = []
+    pub low: f64 = 0.0
+    pub high: f64 = 1.0
+    pub step: f64 = 0.01
+    pub shortcut: str = ""
+    pub param_x: str = ""
+    pub param_y: str = ""
+    pub axis_x: str = "X"
+    pub axis_y: str = "Z"
+    pub vec2_val: Vec<f64> = []
+    pub badge_text: str = ""
+    pub badge_tone: str = ""
+    pub selected: bool = false
+    pub looping: bool = false
+    pub tag: str = ""
+    pub rename_op: str = ""
+    pub duplicate_op: str = ""
+    pub delete_op: str = ""
+    pub extra_input: WireValue = .Null
+}
+
+pub struct ToolbarItem {
+    pub id: str = ""
+    pub label: str = ""
+    pub shortcut: str = ""
+    pub icon: str = ""
+    pub active: bool = false
+    pub tone: str = ""
+    pub group: u8 = 0
+    pub op: str = ""
+    pub input: WireValue = .Null
+}
+
+pub struct DrawerGroup {
+    pub id: str = ""
+    pub title: str = ""
+    pub action_label: str = ""
+    pub action_op: str = ""
+    pub action_input: WireValue = .Null
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub struct StudioDrawer {
+    pub tab: str = ""
+    pub tab_op: str = ""
+    pub tabs: Vec<PanelChoice> = []
+    pub groups: Vec<DrawerGroup> = []
+}
+
+pub struct StudioInspector {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub badge: str = ""
+    pub badge_tone: str = ""
+    pub sections: Vec<PanelSection> = []
+}
+
+pub struct PanelPage {
+    pub sections: Vec<PanelSection> = []
+    pub controls: Vec<PanelControl> = []
+    pub toolbar: Vec<ToolbarItem> = []
+    pub has_drawer: bool = false
+    pub drawer: StudioDrawer = StudioDrawer {}
+    pub has_inspector: bool = false
+    pub inspector: StudioInspector = StudioInspector {}
+}
+
+pub fn PanelPage.is_studio(p: PanelPage) -> bool {
+    p.toolbar.len() > 0 || p.has_drawer || p.has_inspector
+}
+
+pub fn badge_tone(tone: str) -> bool {
+    tone == "animator" || tone == "agent" || tone == "neutral" || tone == "accent"
+}
+
+pub fn declared(tab: PanelTab, op: str) -> bool {
+    op == "" || tab.actions.contains(op)
+}
+
+pub fn declared_panel(tab: PanelTab, page: PanelPage) -> bool {
+    for control in page.controls {
+        if control.kind == "readonly" || control.kind == "badge" { continue }
+        if !tab.actions.contains(control.op) || !declared(tab, control.rename_op) ||
+            !declared(tab, control.duplicate_op) || !declared(tab, control.delete_op) { return false }
+    }
+    for item in page.toolbar { if !tab.actions.contains(item.op) { return false } }
+    if !declared(tab, page.drawer.tab_op) { return false }
+    for group in page.drawer.groups { if !declared(tab, group.action_op) { return false } }
+    true
+}
+
+pub fn mark_clip_controls_selected(mut page: PanelPage, clip_name: str) {
+    for i in 0..page.controls.len() {
+        if page.controls[i].kind != "clip_row" { continue }
+        let row_clip = bc_first(page.controls[i].extra_input.member("clip").text(), page.controls[i].label)
+        let sel = row_clip == clip_name
+        page.controls[i].selected = sel
+        page.controls[i].value = .Bool { value: sel }
+    }
+}
+
+pub fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
+    let n = r.count()?
+    let tabs: Vec<PanelTab> = []
+    let seen = std.Set.new<str>()
+    for _i in 0..n {
+        let id = r.string()?
+        r.skip_string()?
+        r.skip_string()?
+        let operations = r.strings()?
+        if !r.flag()? { continue }
+        let title = r.string()?
+        let icon = r.optional()?
+        let state = r.string()?
+        let overlay_op = r.optional()?
+        let drag_op = r.optional()?
+        let select_op = r.optional()?
+        let actions = r.strings()?
+        if id == "" || state == "" || title.trim() == "" || title.len > 48 || !seen.insert(id.clone()) { continue }
+        if (overlay_op != "" && !operations.contains(overlay_op)) || (drag_op != "" && !actions.contains(drag_op)) ||
+            (select_op != "" && !actions.contains(select_op)) { continue }
+        tabs.push(PanelTab { id, title, icon, actions, overlay_op, drag_op, select_op })
+    }
+    tabs
+}
+
+pub fn WireReader.input(mut r: WireReader) -> WireValue fails { WireError } {
+    let value = r.dynamic(1)?
+    if value is .Null { return .Object { keys: [], items: [] } }
+    if !(value is .Object { .. }) { fail WireError.Invalid }
+    value
+}
+
+fn WireReader.bounds(mut r: WireReader, mut c: PanelControl) fails { WireError } {
+    c.low = r.single()?.to_f64()
+    c.high = r.single()?.to_f64()
+    c.step = r.single()?.to_f64()
+    if c.low >= c.high || c.step <= 0.0 { fail WireError.Invalid }
+}
+
+pub fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError } {
+    let tag = r.byte()?
+    let kinds = ["slider", "toggle", "select", "color", "button", "readonly", "segmented", "number", "vec2", "badge", "clip_row"]
+    if tag > 10 { fail WireError.Invalid }
+    let id = r.string()?
+    let label = r.string()?
+    let operated = tag != 5 && tag != 9 && tag != 10
+    let named = tag < 4 || tag == 6 || tag == 7
+    let op = if operated { r.string()? } else { "" }
+    let param = if named { r.string()? } else { "" }
+    if id == "" || label == "" || (operated && op == "") || (named && param == "") { fail WireError.Invalid }
+    let c = PanelControl { id, label, kind: kinds[tag.to_u64()].clone(), op, param }
+    match tag {
+        0 | 7 => {
+            let value = r.single()?.to_f64()
+            r.bounds(mut c)?
+            c.unit = r.optional()?
+            if value < c.low || value > c.high { fail WireError.Invalid }
+            c.value = .Number { value }
+        }
+        1 => { c.value = .Bool { value: r.flag()? } }
+        2 | 6 => {
+            let current = r.string()?
+            if tag == 6 { c.extra_input = r.input()? }
+            let n = r.count()?
+            if tag == 6 && (n == 0 || n > 8) { fail WireError.Invalid }
+            let found = false
+            for _i in 0..n {
+                let value = r.string()?
+                if value == current { found = true }
+                let label = r.string()?
+                let shortcut = if tag == 6 { r.optional()? } else { "" }
+                c.options.push(PanelChoice { value, label, shortcut })
+            }
+            if !found { fail WireError.Invalid }
+            c.value = .Str { value: current }
+        }
+        3 => {
+            let items: Vec<WireValue> = []
+            for _i in 0..3u64 {
+                let value = r.single()?.to_f64()
+                if value < 0.0 || value > 1.0 { fail WireError.Invalid }
+                items.push(.Number { value })
+            }
+            c.value = .List { items }
+        }
+        4 => { c.value = r.input()? }
+        8 => {
+            c.param_x = r.string()?
+            c.param_y = r.string()?
+            c.axis_x = r.string()?
+            c.axis_y = r.string()?
+            let x = r.single()?.to_f64()
+            let y = r.single()?.to_f64()
+            r.bounds(mut c)?
+            if c.param_x == "" || c.param_y == "" || c.param_x == c.param_y { fail WireError.Invalid }
+            c.vec2_val = [x, y]
+            c.value = .List { items: [.Number { value: x }, .Number { value: y }] }
+        }
+        9 => {
+            c.badge_text = r.string()?
+            c.badge_tone = r.string()?
+            if !badge_tone(c.badge_tone) { fail WireError.Invalid }
+            c.value = .Str { value: c.badge_text.clone() }
+        }
+        10 => {
+            c.selected = r.flag()?
+            c.looping = r.flag()?
+            c.tag = r.optional()?
+            c.op = r.string()?
+            c.extra_input = r.input()?
+            c.rename_op = r.optional()?
+            c.duplicate_op = r.optional()?
+            c.delete_op = r.optional()?
+            if c.op == "" { fail WireError.Invalid }
+            c.value = .Bool { value: c.selected }
+        }
+        _ => {
+            c.value = r.dynamic(1)?
+            if (c.value is .Object { .. }) || (c.value is .List { .. }) { fail WireError.Invalid }
+        }
+    }
+    c
+}
+
+fn WireReader.controls_into(mut r: WireReader, mut page: PanelPage, mut ids: std.Set<str>) fails { WireError } {
+    let count = r.count()?
+    for _j in 0..count {
+        let c = r.control()?
+        if !ids.insert(c.id.clone()) { fail WireError.Invalid }
+        page.controls.push(c)
+    }
+}
+
+fn WireReader.sections(mut r: WireReader, mut page: PanelPage, mut ids: std.Set<str>) -> Vec<PanelSection> fails { WireError } {
+    let n = r.count()?
+    let sections: Vec<PanelSection> = []
+    for _i in 0..n {
+        let id = r.string()?
+        let title = r.string()?
+        if id == "" || title == "" || !ids.insert(id.clone()) { fail WireError.Invalid }
+        let collapsible = r.flag()?
+        let start = page.controls.len()
+        r.controls_into(mut page, mut ids)?
+        sections.push(PanelSection { id, title, collapsible, start, end: page.controls.len() })
+    }
+    sections
+}
+
+pub fn WireReader.panel(mut r: WireReader) -> PanelPage fails { WireError } {
+    let page = PanelPage {}
+    let ids = std.Set.new<str>()
+    let sections = r.sections(mut page, mut ids)?
+    page.sections = sections
+    let n = r.count()?
+    let tools = std.Set.new<str>()
+    for _i in 0..n {
+        let id = r.string()?
+        let label = r.string()?
+        let shortcut = r.optional()?
+        let icon = r.optional()?
+        let active = r.flag()?
+        let tone = r.string()?
+        let group = r.byte()?
+        let op = r.string()?
+        let input = r.input()?
+        if id == "" || label == "" || op == "" || !tools.insert(id.clone()) { fail WireError.Invalid }
+        page.toolbar.push(ToolbarItem { id, label, shortcut, icon, active, tone, group, op, input })
+    }
+    if r.flag()? {
+        page.has_drawer = true
+        page.drawer.tab = r.string()?
+        page.drawer.tab_op = r.string()?
+        let tabs = r.count()?
+        for _i in 0..tabs {
+            let value = r.string()?
+            let label = r.string()?
+            if value == "" || label == "" { fail WireError.Invalid }
+            page.drawer.tabs.push(PanelChoice { value, label })
+        }
+        if tabs > 0 && page.drawer.tab_op == "" { fail WireError.Invalid }
+        let groups = r.count()?
+        for _g in 0..groups {
+            let id = r.string()?
+            let title = r.string()?
+            let action_label = r.optional()?
+            let action_op = r.optional()?
+            let action_input = r.input()?
+            if id == "" || title == "" || !ids.insert(id.clone()) || (action_label == "") != (action_op == "") {
+                fail WireError.Invalid
+            }
+            let start = page.controls.len()
+            r.controls_into(mut page, mut ids)?
+            page.drawer.groups.push(DrawerGroup { id, title, action_label, action_op, action_input, start, end: page.controls.len() })
+        }
+    }
+    if r.flag()? {
+        page.has_inspector = true
+        page.inspector.title = r.string()?
+        page.inspector.subtitle = r.optional()?
+        page.inspector.badge = r.optional()?
+        page.inspector.badge_tone = r.optional()?
+        if page.inspector.title == "" { fail WireError.Invalid }
+        let sections = r.sections(mut page, mut ids)?
+        page.inspector.sections = sections
+    }
+    page
+}
+
+pub struct WireFinding {
+    pub severity: str = ""
+    pub code: str = ""
+    pub message: str = ""
+    pub triangle: i64 = -1
+    pub objects: Vec<str> = []
+}
+
+pub fn WireReader.findings(mut r: WireReader) -> Vec<WireFinding> fails { WireError } {
+    let _ = r.word()?
+    let _ = r.word()?
+    let table = r.strings()?
+    let count = r.count()?
+    let hits: Vec<WireFinding> = []
+    let levels = ["error", "warning", "info"]
+    for _i in 0..count {
+        let level = r.byte()?.to_u64()
+        if level >= levels.len() { fail WireError.Invalid }
+        let code = r.sid(table)?
+        let message = r.sid(table)?
+        let triangle = r.signed()?
+        if triangle < -1 { fail WireError.Invalid }
+        let n = r.count()?
+        let objects: Vec<str> = []
+        for _j in 0..n { objects.push(r.sid(table)?) }
+        hits.push(WireFinding { severity: levels[level].clone(), code, message, triangle, objects })
+    }
+    hits
+}
+
+// baku.overlay/1 and anim.keys.* (KeyAuthor) binary codecs (0x8c and 0x8d).
+// Positions stay in Blender Z-up world metres.
+pub struct OverlayBone {
+    pub a: [f32; 3] = [0.0f32; 3]
+    pub b: [f32; 3] = [0.0f32; 3]
+    pub color: u32 = 0xb0a99f
+    pub width: f32 = 1.5
+}
+
+pub struct OverlayHandle {
+    pub id: str = ""
+    pub label: str = ""
+    pub pos: [f32; 3] = [0.0f32; 3]
+    pub rot: [f32; 4] = [0.0f32, 0.0, 0.0, 1.0]
+    pub color: u32 = 0xf5c542
+    pub radius: f32 = 7.0
+    pub pinned: bool = false
+    pub selected: bool = false
+    pub gizmo: u8 = 0
+}
+
+pub struct OverlayPage {
+    pub show_joints: bool = true
+    pub studio_floor: bool = false
+    pub bones: Vec<OverlayBone> = []
+    pub handles: Vec<OverlayHandle> = []
+}
+
+// author: 0 animator, 1 agent. Ease: 0 auto, 1 linear, 2 step, 3 ease.
+pub struct AnimKey {
+    pub frame: i64 = 0
+    pub author: u8 = 0
+    pub ease_in: u8 = 0
+    pub ease_out: u8 = 0
+}
+
+pub struct AnimTrack {
+    pub actor: str = ""
+    pub clip: str = ""
+    pub length: i64 = 0
+    pub fps: f64 = 24.0
+    pub looping: bool = false
+    pub keys: Vec<AnimKey> = []
+    pub sparkline: Vec<f32> = []
+}
+
+pub struct AnimTimeline {
+    pub active_clip: str = ""
+    pub tracks: Vec<AnimTrack> = []
+    pub ease_in: u8 = 0
+    pub ease_out: u8 = 0
+    pub zoom: f32 = 1.0
+    pub loaded: bool = false
+    pub reload: bool = true
+}
+
+pub fn ease_name(ease: u8) -> str {
+    match ease { 1 => "Linear", 2 => "Step", 3 => "Ease", _ => "Auto" }
+}
+
+pub fn keys_operation(op: str) -> bool {
+    op == "anim.keys.set" || op == "anim.keys.delete" || op == "anim.track.add" ||
+        op == "anim.clip.set_length" || op == "anim.clip.set_loop"
+}
+
+fn handle_token(s: str) -> bool {
+    if s.len == 0 || s.len > 64 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !alnum && b != 95 && b != 45 && b != 46 { return false }
+    }
+    true
+}
+
+fn handle_text(s: str) -> bool {
+    if s.trim() == "" || s.len > 64 { return false }
+    for i in 0..s.len { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+pub fn WireReader.triple(mut r: WireReader) -> [f32; 3] fails { WireError } {
+    let x = r.single()?
+    let y = r.single()?
+    let z = r.single()?
+    [x, y, z]
+}
+
+pub fn WireReader.color(mut r: WireReader) -> u32 fails { WireError } {
+    let c = r.word()?
+    if c > 0xffffff { fail WireError.Invalid }
+    c.to_u32()
+}
+
+pub fn WireReader.overlay(mut r: WireReader) -> OverlayPage fails { WireError } {
+    let page = OverlayPage {}
+    page.show_joints = r.flag()?
+    page.studio_floor = r.flag()?
+    let bones = r.count()?
+    if bones > MAX_BONES { fail WireError.Invalid }
+    for _i in 0..bones {
+        let a = r.triple()?
+        let b = r.triple()?
+        let color = r.color()?
+        let width = r.single()?
+        if width < 0.25 || width > 12.0 { fail WireError.Invalid }
+        page.bones.push(OverlayBone { a, b, color, width })
+    }
+    let handles = r.count()?
+    if handles > MAX_HANDLES { fail WireError.Invalid }
+    let ids = std.Set.new<str>()
+    for _i in 0..handles {
+        let id = r.string()?
+        let label = r.string()?
+        let pos = r.triple()?
+        let qx = r.single()?
+        let qy = r.single()?
+        let qz = r.single()?
+        let qw = r.single()?
+        let color = r.color()?
+        let radius = r.single()?
+        let pinned = r.flag()?
+        let selected = r.flag()?
+        let gizmo = r.byte()?
+        if !handle_token(id) || !handle_text(label) || !ids.insert(id.clone()) || radius < 2.0 || radius > 32.0 || gizmo > 2 {
+            fail WireError.Invalid
+        }
+        page.handles.push(OverlayHandle { id, label, pos, rot: [qx, qy, qz, qw], color, radius, pinned, selected, gizmo })
+    }
+    page
+}
+
+pub fn WireReader.timeline(mut r: WireReader) -> AnimTimeline fails { WireError } {
+    let t = AnimTimeline { reload: false, loaded: true }
+    t.active_clip = r.string()?
+    let n = r.count()?
+    for _i in 0..n {
+        let actor = r.string()?
+        let clip = r.string()?
+        let length = r.signed()?
+        let fps = r.single()?.to_f64()
+        let looping = r.flag()?
+        if actor == "" || clip == "" || length < 0 || fps <= 0.0 || fps > 1000.0 { fail WireError.Invalid }
+        let track = AnimTrack { actor, clip, length, fps, looping }
+        let keys = r.count()?
+        for _j in 0..keys {
+            let frame = r.signed()?
+            let author = r.byte()?
+            let ease_in = r.byte()?
+            let ease_out = r.byte()?
+            if author > 1 || ease_in > 3 || ease_out > 3 { fail WireError.Invalid }
+            track.keys.push(AnimKey { frame, author, ease_in, ease_out })
+        }
+        let samples = r.count()?
+        for _j in 0..samples { track.sparkline.push(r.single()?) }
+        t.tracks.push(track)
+    }
+    t
+}
+
+// SceneDelta and PlaybackPack wire codecs (0x83 and 0x86 / BKU2 TOPIC_SCENE).
+pub struct CameraData {
+    pub lens: f32 = 0.0
+    pub ortho: f32 = 0.0
+    pub fit: str = "AUTO"
+    pub sensor_w: f32 = 36.0
+    pub sensor_h: f32 = 24.0
+    pub near: f32 = 0.01
+    pub far: f32 = 1000.0
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct WireCamera {
+    pub name: str = ""
+    pub lens: f32 = 0.0
+    pub aspect: f32 = 1.5
+    pub pose: Vec<f32> = []
+    pub ortho: f32 = 0.0
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+}
+
+pub fn camera_record_wire(name: str, data: CameraData, m: Vec<f32>, aspect: f32) -> Option<WireCamera> {
+    if name == "" || m.len() != 16 || aspect <= 0.0 { return .None }
+    let ortho = data.ortho
+    let lens = data.lens
+    if lens <= 0.0 && ortho <= 0.0 { return .None }
+    let vertical = data.fit == "VERTICAL" || (data.fit != "HORIZONTAL" && aspect < 1.0)
+    let sensor = if data.fit == "VERTICAL" { data.sensor_h } else { data.sensor_w }
+    let ratio = if vertical { 1.0f32 } else { aspect }
+    let fov = if ortho > 0.0 { 0.76f32 } else { 2.0 * std.f32.atan(sensor / (2.0 * lens * ratio)) }
+    let near = std.f32.max(0.0001, data.near)
+    let far = std.f32.max(near + 0.01, data.far)
+    let pose: Vec<f32> = [m[12], m[13], m[14], m[12] - m[8], m[13] - m[9], m[14] - m[10], m[4], m[5], m[6], fov, near, far]
+    .Some(WireCamera {
+        name: name.clone(),
+        lens,
+        aspect,
+        pose,
+        ortho: ortho / ratio,
+        shift_x: 2.0 * data.shift_x * ratio / aspect,
+        shift_y: 2.0 * data.shift_y * ratio,
+    })
+}
+
+pub fn world_matrix(move m: Vec<f32>) -> Vec<f32> {
+    for i in 0..4u64 {
+        let y = m[4 * i + 1]
+        m[4 * i + 1] = m[4 * i + 2]
+        m[4 * i + 2] = -y
+    }
+    m
+}
+
+pub struct EntityNode {
+    pub name: str = ""
+    pub kind: str = ""
+    pub parent: str = ""
+    pub collection: str = ""
+    pub prefix: str = ""
+    pub kids: Vec<u64> = []
+    pub owner: u64 = NONE
+    pub matches: u64 = 0
+    pub depth: u64 = 0
+}
+
+@derive(Copy)
+pub struct MeshDesc {
+    pub hash: MeshKey = MeshKey {}
+    pub bytes: u64 = 0
+    pub at: u64 = 0
+}
+
+pub struct ObjectPatch {
+    pub name: str = ""
+    pub hash: Option<MeshKey> = .None
+    pub visible: Option<bool> = .None
+    pub world: Vec<f32> = []
+    pub color: Vec<f32> = []
+}
+
+pub struct SceneDelta {
+    pub revision: u64 = 0
+    pub scene_revision: u64 = 0
+    pub frame: Option<i64> = .None
+    pub start: Option<i64> = .None
+    pub end: Option<i64> = .None
+    pub fps: Option<f64> = .None
+    pub blend: Option<str> = .None
+    pub has_camera: bool = false
+    pub has_cameras: bool = false
+    pub camera: Option<WireCamera> = .None
+    pub cameras: Vec<WireCamera> = []
+    pub has_tree: bool = false
+    pub tree: Vec<EntityNode> = []
+    pub objects: Vec<ObjectPatch> = []
+    pub removed: Vec<str> = []
+    pub meshes: Vec<MeshDesc> = []
+}
+
+pub fn SceneDelta.geometry(d: SceneDelta) -> bool { d.objects.len() > 0 || d.removed.len() > 0 }
+pub fn SceneDelta.structural(d: SceneDelta) -> bool {
+    d.revision == 1 || d.frame.is_none() || d.has_tree || d.blend.is_some() ||
+        d.start.is_some() || d.end.is_some() || d.fps.is_some()
+}
+
+pub fn WireReader.camera(mut r: WireReader, table: Vec<str>, mut active: bool) -> WireCamera fails { WireError } {
+    let name = r.sid(table)?
+    let m = world_matrix(r.matrix()?)
+    let data = CameraData { lens: r.single()?, sensor_w: r.single()?, ortho: r.single()?, near: r.single()?, far: r.single()? }
+    let flags = r.byte()?
+    if flags >= 4 { fail WireError.Invalid }
+    active = flags & 2u8 != 0
+    if flags & 1u8 == 0 { data.ortho = 0.0 }
+    camera_record_wire(name, data, m, PREVIEW_WIDTH.to_f32() / PREVIEW_HEIGHT.to_f32()) ?? fail WireError.Invalid
+}
+
+pub fn WireReader.object(mut r: WireReader, table: Vec<str>) -> ObjectPatch fails { WireError } {
+    let name = r.sid(table)?
+    let flags = r.byte()?
+    if flags >= 32 || name == "" { fail WireError.Invalid }
+    let patch = ObjectPatch { name, visible: .Some(flags & 8u8 != 0) }
+    if flags & 1u8 != 0 { patch.world = world_matrix(r.matrix()?) }
+    if flags & 2u8 != 0 { patch.hash = .Some(r.digest()?) }
+    if flags & 4u8 != 0 {
+        patch.color = [r.single()?, r.single()?, r.single()?]
+        let _ = r.single()?
+    }
+    if flags & 16u8 != 0 { let _ = r.word()? }
+    patch
+}
+
+pub fn WireReader.entity(mut r: WireReader, table: Vec<str>) -> EntityNode fails { WireError } {
+    let name = r.sid(table)?
+    let kind = r.byte()?.to_u64()
+    let label = match kind {
+        0 => "MESH", 1 => "CAMERA", 2 => "LIGHT", 3 => "ARMATURE", 4 => "CURVE",
+        5 => "CURVES", 6 => "EMPTY", 7 => "FONT", 8 => "VOLUME", 9 => "OTHER"
+        _ => fail WireError.Invalid
+    }
+    let parent = r.word()?
+    if parent != 4294967295 && parent >= table.len() { fail WireError.Invalid }
+    let collection = ""
+    let count = r.count()?
+    for i in 0..count {
+        let id = r.word()?
+        if id >= table.len() { fail WireError.Invalid }
+        if i == 0 { collection = table[id].clone() }
+    }
+    EntityNode { name, kind: label, parent: if parent == 4294967295 { "" } else { table[parent].clone() }, collection }
+}
+
+pub fn WireReader.scene(mut r: WireReader) -> SceneDelta fails { WireError } {
+    let d = SceneDelta { scene_revision: r.wide()?, revision: 1 }
+    let frame = r.signed()?
+    let start = r.signed()?
+    let end = r.signed()?
+    let fps = r.single()?
+    let camera = r.flag()?
+    let mask = r.word()?
+    if mask >= 512 { fail WireError.Invalid }
+    d.has_tree = mask & 1 != 0
+    if mask & 2 != 0 { d.frame = .Some(frame) } else if frame != 0 { fail WireError.Invalid }
+    if mask & 4 != 0 { d.start = .Some(start) } else if start != 0 { fail WireError.Invalid }
+    if mask & 8 != 0 { d.end = .Some(end) } else if end != 0 { fail WireError.Invalid }
+    if mask & 16 != 0 { d.fps = .Some(fps.to_f64()) } else if fps != 0.0 { fail WireError.Invalid }
+    d.has_camera = mask & 32 != 0
+    d.has_cameras = mask & 64 != 0
+    if camera && !d.has_camera { fail WireError.Invalid }
+    let table = r.strings()?
+    let active = false
+    if camera { d.camera = .Some(r.camera(table, mut active)?) }
+    let cams = r.count()?
+    if !d.has_cameras && cams != 0 { fail WireError.Invalid }
+    for _i in 0..cams {
+        let cam = r.camera(table, mut active)?
+        if active { d.camera = .Some(cam.clone()); d.has_camera = true }
+        d.cameras.push(cam)
+    }
+    let parts = r.count()?
+    if parts > 32768 { fail WireError.Invalid }
+    d.objects = Vec.with_capacity<ObjectPatch>(parts)
+    for _i in 0..parts { d.objects.push(r.object(table)?) }
+    let removed = r.count()?
+    for _i in 0..removed { d.removed.push(r.sid(table)?) }
+    if d.has_tree {
+        let nodes = r.count()?
+        d.tree = Vec.with_capacity<EntityNode>(nodes)
+        for _i in 0..nodes { d.tree.push(r.entity(table)?) }
+    }
+    if mask & 128 != 0 { d.blend = .Some(r.sid(table)?) }
+    if mask & 256 != 0 { d.revision = r.wide()? }
+    let meshes = r.word()?
+    if meshes > 65536 { fail WireError.Invalid }
+    for _i in 0..meshes {
+        let hash = r.digest()?
+        let n = r.word()?
+        if n < 8 || n > MESH_LIMIT || r.raw + n > SNAPSHOT_LIMIT { fail WireError.Invalid }
+        if n > r.data.len - r.at { fail WireError.Invalid }
+        let at = r.at
+        r.at += n
+        d.meshes.push(MeshDesc { hash, bytes: n, at: at + ENVELOPE })
+        r.raw += n
+    }
+    d
+}
+
+@derive(Copy, std.Eq)
+pub struct ReadyRange {
+    pub first: i64 = 0
+    pub last: i64 = 0
+}
+
+@derive(Copy, std.Eq)
+pub struct PackOffsets {
+    pub transforms: u64 = 0
+    pub visibility: u64 = 0
+    pub camera_lenses: u64 = 0
+    pub bone_palettes: u64 = 0
+    pub skin_joints: u64 = 0
+    pub skin_weights: u64 = 0
+    pub rest_positions: u64 = 0
+    pub rest_normals: u64 = 0
+    pub bytes: u64 = 0
+}
+
+pub struct TrackInfo {
+    pub name: str = ""
+    pub index: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct BonesInfo {
+    pub name: str = ""
+    pub bone_count: u64 = 0
+    pub bone_names: Vec<str> = []
+}
+
+pub struct SkinInfo {
+    pub object_name: str = ""
+    pub mesh_hash: MeshKey = MeshKey {}
+    pub armature_index: u64 = 0
+    pub vertex_count: u64 = 0
+    pub mesh_to_armature: Vec<f32> = []
+    pub joints_offset: u64 = 0
+    pub weights_offset: u64 = 0
+    pub positions_offset: u64 = 0
+    pub normals_offset: u64 = 0
+}
+
+pub struct PackHeader {
+    pub scene_revision: u64 = 0
+    pub frame_start: i64 = 0
+    pub frame_end: i64 = 0
+    pub frame_count: u64 = 0
+    pub fps: f64 = 24.0
+    pub include_skin: bool = false
+    pub binary_bytes: u64 = 0
+    pub offsets: PackOffsets = PackOffsets {}
+    pub animated_objects: Vec<TrackInfo> = []
+    pub animated_cameras: Vec<TrackInfo> = []
+    pub armatures: Vec<BonesInfo> = []
+    pub skinned_meshes: Vec<SkinInfo> = []
+}
+
+pub fn checked_layout(h: PackHeader) -> bool {
+    if h.frame_start < -1048574 || h.frame_end > 1048574 ||
+        h.frame_end < h.frame_start || h.frame_count != (h.frame_end - h.frame_start + 1).to_u64() ||
+        h.frame_count > 4096 || h.binary_bytes > SNAPSHOT_LIMIT || h.fps <= 0.0 { return false }
+    let a = h.offsets
+    let n = h.animated_objects.len()
+    let c = h.animated_cameras.len()
+    if n > 32768 || c > n || a.transforms != 0 || a.visibility != h.frame_count * n * 64 ||
+        a.camera_lenses != ((a.visibility + h.frame_count * n + 3) / 4) * 4 ||
+        a.bone_palettes != a.camera_lenses + h.frame_count * c * 8 { return false }
+    for i in 0..n { if h.animated_objects[i].index != i { return false } }
+    for cam in h.animated_cameras {
+        if cam.index >= n || h.animated_objects[cam.index].name != cam.name { return false }
+    }
+    let bones = 0u64
+    for arm in h.armatures {
+        if arm.bone_count > 65535 || arm.bone_count != arm.bone_names.len() { return false }
+        bones += arm.bone_count
+    }
+    if a.skin_joints != a.bone_palettes + h.frame_count * bones * 64 { return false }
+    let vertices = 0u64
+    for skin in h.skinned_meshes {
+        if !h.include_skin || skin.mesh_to_armature.len() != 16 || skin.armature_index >= h.armatures.len() || skin.vertex_count > SNAPSHOT_LIMIT / 48 ||
+            skin.joints_offset != a.skin_joints + 8 * vertices || skin.weights_offset != a.skin_weights + 16 * vertices ||
+            skin.positions_offset != a.rest_positions + 12 * vertices || skin.normals_offset != a.rest_normals + 12 * vertices { return false }
+        vertices += skin.vertex_count
+    }
+    a.skin_weights == a.skin_joints + 8 * vertices && a.rest_positions == a.skin_weights + 16 * vertices &&
+        a.rest_normals == a.rest_positions + 12 * vertices && a.bytes == a.rest_normals + 12 * vertices && a.bytes == h.binary_bytes
+}
+
+pub fn WireReader.pack(mut r: WireReader) -> PackHeader fails { WireError } {
+    let revision = r.wide()?
+    let start = r.signed()?
+    let end = r.signed()?
+    let fps = r.single()?
+    let frames = r.word()?
+    if frames == 0 || frames > 4096 || end - start + 1 != frames.to_i64() || fps <= 0.0 { fail WireError.Invalid }
+    let table = r.strings()?
+    let objects = r.count()?
+    if objects > 32768 { fail WireError.Invalid }
+    let tracks = Vec.with_capacity<TrackInfo>(objects)
+    for i in 0..objects { tracks.push(TrackInfo { name: r.sid(table)?, index: i }) }
+    let lenses = r.count()?
+    if lenses > objects { fail WireError.Invalid }
+    let cameras = Vec.with_capacity<TrackInfo>(lenses)
+    for _i in 0..lenses {
+        let index = r.word()?
+        if index >= objects { fail WireError.Invalid }
+        cameras.push(TrackInfo { name: tracks[index].name.clone(), index })
+    }
+    let arms = r.count()?
+    let rigs = Vec.with_capacity<BonesInfo>(arms)
+    let bones = 0u64
+    for _i in 0..arms {
+        let name = r.sid(table)?
+        let count = r.count()?
+        let names = Vec.with_capacity<str>(count)
+        for _j in 0..count { names.push(r.sid(table)?) }
+        rigs.push(BonesInfo { name, bone_count: count, bone_names: names })
+        bones += count
+    }
+    let bodies = r.count()?
+    let skins = Vec.with_capacity<SkinInfo>(bodies)
+    let vertices = 0u64
+    for _i in 0..bodies {
+        let name = r.sid(table)?
+        let hash = r.digest()?
+        let arm = r.word()?
+        let n = r.word()?
+        if arm >= arms || vertices + n > SNAPSHOT_LIMIT / 48 { fail WireError.Invalid }
+        for _j in 0..16u64 { let _ = r.single()? }
+        let bind = r.matrix()?
+        let _ = r.flag()?
+        skins.push(SkinInfo {
+            object_name: name, mesh_hash: hash, armature_index: arm, vertex_count: n, mesh_to_armature: bind,
+            joints_offset: vertices * 8, weights_offset: vertices * 16, positions_offset: vertices * 12, normals_offset: vertices * 12,
+        })
+        vertices += n
+    }
+    let skin = r.flag()?
+    while r.at % 4 != 0 { if r.byte()? != 0 { fail WireError.Invalid } }
+    let visibility = frames * objects * 64
+    let optics = (visibility + frames * objects + 3) / 4 * 4
+    let palette = optics + frames * lenses * 8
+    let joints = palette + frames * bones * 64
+    let weights = joints + vertices * 8
+    let positions = weights + vertices * 16
+    let normals = positions + vertices * 12
+    let size = normals + vertices * 12
+    if size != r.data.len - r.at || size > SNAPSHOT_LIMIT { fail WireError.Invalid }
+    for i in 0..skins.len() {
+        skins[i].joints_offset += joints
+        skins[i].weights_offset += weights
+        skins[i].positions_offset += positions
+        skins[i].normals_offset += normals
+    }
+    let offsets = PackOffsets {
+        transforms: 0, visibility, camera_lenses: optics, bone_palettes: palette, skin_joints: joints,
+        skin_weights: weights, rest_positions: positions, rest_normals: normals, bytes: size,
+    }
+    let h = PackHeader {
+        scene_revision: revision, frame_start: start, frame_end: end, frame_count: frames,
+        fps: fps.to_f64(), include_skin: skin, binary_bytes: size, offsets, animated_objects: tracks, animated_cameras: cameras,
+        armatures: rigs, skinned_meshes: skins,
+    }
+    if !checked_layout(h) { fail WireError.Invalid }
+    r.raw = size
+    r.at += size
+    h
+}

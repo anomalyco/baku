@@ -89,8 +89,8 @@ fn open_remote(mut s: Studio, address: str) {
     if s.busy != "" || s.remote.busy() || s.desk.request == "asset" {
         s.desk.error = "Wait for the current edit"; return
     }
-    let peer = machine_of(address)
-    let id = session_of(address)
+    let peer = baku_client.machine_of(address)
+    let id = baku_client.session_of(address)
     if !project_id(id) || !edit_name(peer) { s.desk.error = "Invalid project address"; return }
     s.remote.opening = address.clone()
     s.remote.opening_label = s.directory.name(if peer == "local" { "" } else { peer }, "")
@@ -182,8 +182,8 @@ fn remote_job(mut s: Studio, move job: EditJob, now: u64) {
 fn edit_complete(mut s: Studio, move reply: EditResult, now: u64) {
     let q = reply.call
     let opening = q.op == E_VIEW && q.opening
-    if opening && (q.project != session_of(s.remote.opening) ||
-        first(q.peer,"local") != machine_of(s.remote.opening)) { s.remote.pending = 0; return }
+    if opening && (q.project != baku_client.session_of(s.remote.opening) ||
+        first(q.peer,"local") != baku_client.machine_of(s.remote.opening)) { s.remote.pending = 0; return }
     if opening { s.remote.opening = "" }
     if reply.code != "" {
         if opening {
@@ -226,9 +226,9 @@ fn control_tick(mut s: Studio, lane: EditLane, now: u64) -> bool {
     let call = EditCall { op:E_VIEW,peer:s.remote.peer.clone(),project:s.remote.id.clone(),epoch:s.remote.epoch }
     if s.remote.opening != "" {
         call.opening = true
-        call.peer = machine_of(s.remote.opening)
+        call.peer = baku_client.machine_of(s.remote.opening)
         if call.peer == "local" { call.peer = "" }
-        call.project = session_of(s.remote.opening)
+        call.project = baku_client.session_of(s.remote.opening)
     } else if s.remote.id == "" { return changed }
     else if s.remote.queued is .Some(edit) {
         if s.remote.offline || !s.project.editable {

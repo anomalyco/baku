@@ -1,4 +1,4 @@
-namespace baku
+namespace baku_client
 
 // Pure-Blood lossless QOI ("qoif" v1.0) RGBA8 encoder and decoder.
 // Official spec-compliant: 14-byte big-endian header, 64-entry zero-initialized
