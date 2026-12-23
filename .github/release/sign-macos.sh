@@ -79,7 +79,7 @@ sdk="$work/sdk/$sdk_prefix"
 mkdir "$work/sdk" "$work/notarize"
 tar -xJf "$build/$sdk_archive" -C "$work/sdk"
 [ "$(ls -A "$work/sdk")" = "$sdk_prefix" ] && [ -d "$sdk" ] && [ ! -L "$sdk" ] || die "Invalid SDK prefix."
-# Exactly thirteen regular files and lib/cycles, with no links, devices or extra payload.
+# Exactly twenty-two regular files and lib/cycles, with no links, devices or extra payload.
 (cd "$sdk" && find . ! -type d -print0) > "$work/sdk-files"
 count=0
 : > "$work/sdk-macho"
@@ -114,13 +114,16 @@ while IFS= read -r -d '' file; do
     ./LICENSE | ./include/baku.h | ./lib/pkgconfig/baku.pc | \
     ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood | \
     ./bindings/blood/cli.blood | ./bindings/blood/film.blood | ./bindings/blood/film_tests.blood | \
+    ./bindings/blood/assets.blood | ./bindings/blood/fluid.blood | ./bindings/blood/model.blood | \
+    ./bindings/blood/references/characters.md | ./bindings/blood/references/diagnosis.md | ./bindings/blood/references/fluid.md | \
+    ./bindings/blood/references/geometry.md | ./bindings/blood/references/lighting.md | ./bindings/blood/references/materials.md | \
     ./bindings/blood/SKILL.md | ./bindings/blood/examples/demo_blood_rig.blood | ./bindings/blood/scripts/baku-blood)
       [[ "$(file -b "$path")" == *text* ]] || die "Unexpected code in $sdk_archive: $file" ;;
     *) die "Unexpected file in $sdk_archive: $file" ;;
   esac
   count=$((count + 1))
 done < "$work/sdk-files"
-[ "$count" = 13 ] || die "Incomplete SDK."
+[ "$count" = 22 ] || die "Incomplete SDK."
 dylib="$sdk/lib/libba_ffi.dylib"
 [[ "$(file -b "$dylib")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] &&
   [ "$(lipo -archs "$dylib")" = arm64 ] || die "Expected a thin arm64 SDK dylib."

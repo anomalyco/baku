@@ -74,6 +74,30 @@ enum { BA_BOX, BA_PLANE, BA_SPHERE, BA_CYLINDER, BA_CONE, BA_TUBE };
  * and height, tube outer radius, height and inner radius. Centered on Z. */
 BaStatus ba_scene_primitive(BaScene scene, const char *name, uint32_t kind,
                             float a, float b, float c, uint32_t segments, uint32_t *mesh_id);
+/* Curved shapes use 60 degree auto normals. -1 selects flat shading.
+ * Profile is np XY or radius/Z pairs. segments=0 sweeps along nt XYZ points;
+ * otherwise revolve about Z (path ignored, closed=1 for a hollow profile). */
+BaStatus ba_scene_rounded_box(BaScene, const char *name, float x, float y, float z,
+                              float radius, uint32_t segments, uint32_t *mesh);
+BaStatus ba_scene_shading(BaScene, uint32_t mesh, float degrees);
+BaStatus ba_scene_profile(BaScene, const char *name, const float *profile, size_t np,
+                          const float *path, size_t nt, uint32_t segments,
+                          uint32_t closed, uint32_t *out);
+/* bevel(width,0,segments), subsurf(0,0,levels), displace(height,scale,depth),
+ * x/y/z(about,0,0) mirror. A rounded box is a box with bevel. */
+BaStatus ba_scene_modify(BaScene, uint32_t mesh, const char *op, float x, float y, uint32_t n);
+/* union, difference, intersect. Hides the cutter on success. */
+BaStatus ba_scene_boolean(BaScene, uint32_t mesh, uint32_t cutter, const char *op);
+BaStatus ba_scene_clearance(BaScene, uint32_t a, uint32_t b, float *signed_aabb_gap);
+BaStatus ba_scene_lint(BaScene);
+BaStatus ba_scene_blank(const char *image, uint32_t *blank);
+/* Append visible geometry. kind: 0 blend, 1 GLB, add 2 to require a rig. */
+BaStatus ba_scene_import(BaScene, const char *path, uint32_t kind, uint32_t *asset);
+BaStatus ba_scene_part(BaScene, uint32_t asset, const char *name, uint32_t *mesh);
+/* 0 location, 1 rotation, 2 scale, 3 local bone rotation (name required). */
+BaStatus ba_scene_asset_pose(BaScene, uint32_t asset, uint32_t channel,
+                             const char *name, float x, float y, float z);
+BaStatus ba_scene_motion(BaScene, uint32_t asset, const char *bmot, uint32_t start);
 /* One (u,v) per face corner in index order. */
 BaStatus ba_scene_uv(BaScene scene, uint32_t mesh_id, const float *uv, size_t corners);
 enum { BA_LOCATION, BA_ROTATION, BA_SCALE, BA_KEY_LOCATION, BA_KEY_ROTATION };
@@ -87,6 +111,19 @@ typedef struct {
 BaStatus ba_scene_material(BaScene scene, const char *name, const BaMaterial *mat, uint32_t *id);
 BaStatus ba_scene_assign(BaScene scene, uint32_t mesh_id, uint32_t material);
 BaStatus ba_scene_texture(BaScene scene, uint32_t material, const char *path);
+typedef struct {
+  float base_color[3], metallic, roughness, ior, specular, coat, coat_roughness;
+  float transmission, sss, aniso, emission[3], emission_strength;
+  float volume_absorption_color[3], volume_absorption_density;
+  float volume_scatter_color[3], volume_scatter_density, volume_anisotropy;
+  uint32_t thin_wall;
+  float bump, noise_scale;
+} BaPbr;
+BaStatus ba_scene_pbr(BaScene, const char *name, const BaPbr *, uint32_t *material);
+enum { BA_ALBEDO, BA_TANGENT_NORMAL, BA_ROUGHNESS, BA_METALLIC, BA_EMISSION };
+BaStatus ba_scene_map(BaScene, uint32_t material, uint32_t channel, const char *path, float strength);
+BaStatus ba_scene_uv_scale(BaScene, uint32_t material, float u, float v);
+BaStatus ba_scene_hdri(BaScene, const char *path, float strength, float rotation);
 BaStatus ba_scene_sky(BaScene scene, float r, float g, float b);
 /* Multiple-scattering sky replaces the constant background for Cycles. */
 BaStatus ba_scene_atmosphere(BaScene scene, float elevation, float rotation,
@@ -122,6 +159,51 @@ typedef struct {
 } BaRain;
 /* Blood rain. Two positive radius values enable a GPU puddle receiver. */
 BaStatus ba_scene_rain(BaScene scene, uint32_t material, const BaRain *rain);
+/* UINT32_MAX keeps native per-layer optics. custom=0 inherits the preset.
+ * A scene of zero selects an analytic box; otherwise freeze mesh id in world space. */
+#define BA_NATIVE_OPTICS UINT32_MAX
+typedef struct {
+  uint32_t custom;
+  float ior, roughness, transmission, sss, base_color[3];
+  float absorption_color[3], absorption_density, scatter_color[3], scatter_density;
+  float anisotropy, coat, coat_roughness;
+} BaLiquidLook;
+typedef struct {
+  BaScene scene;
+  uint32_t id, sticky;
+  float center[3], half_extents[3];
+} BaCollider;
+BaStatus ba_scene_fluid(BaScene, const char *preset, uint32_t material,
+                        const BaJet *, const BaLiquidLook *, const BaCollider *obstacles,
+                        size_t count, uint32_t particles_per_cell, float jitter);
+typedef struct {
+  float tint[3], width, opacity, roughness, glint;
+  uint32_t show_streaks, override_optics;
+  float shutter_angle, min_mm, max_mm, gust, shear, splash, depth_mm;
+  uint32_t resolution;
+  float shape_noise, wet_rim_m;
+  uint32_t preroll, water_grid[2];
+  float water_origin[2], water_size[2], water_depth, water_z, drag;
+  uint32_t film_grid[2];
+  float film_origin[3], film_u[3], film_v[3], film_size[2], viscosity, tension;
+  float surface_origin[3], surface_u[3], surface_v[3], surface_size[2];
+  uint32_t count, sliding;
+  float mist;
+} BaWeather;
+/* A null weather pointer keeps the native rain preset. Zero grids and count
+ * disable shallow water, thin film and surface drops respectively. */
+BaStatus ba_scene_weather(BaScene, const char *preset, uint32_t material,
+                          const BaRain *, const BaLiquidLook *, const BaWeather *,
+                          const char *puddle_preset, const char *surface_preset);
+typedef struct {
+  float min[3], max[3];
+  uint32_t grid[3];
+  float fps, center[3], radius;
+  uint32_t first, last;
+  float density, temperature_k, speed, emission_rate, color[3], density_scale, anisotropy, threshold;
+} BaSmoke;
+BaStatus ba_scene_smoke(BaScene, const BaSmoke *, uint32_t *source);
+BaStatus ba_scene_vdb(BaScene, uint32_t source, uint32_t frame, const char *path);
 /* Native liquid/spray cache. Frame numbers are the cache's own numbers. */
 BaStatus ba_scene_sequence(BaScene scene, uint32_t material, const char *directory);
 BaStatus ba_scene_frame(BaScene scene, uint32_t frame);

@@ -21,6 +21,7 @@ mod ramp;
 mod settings;
 mod shader;
 mod shape;
+pub use shape::model;
 mod shape_blend;
 mod snapshot;
 mod studio;
@@ -85,9 +86,9 @@ struct Object {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Geometry {
-    positions: Vec<[f32; 3]>,
-    indices: Vec<[u32; 3]>,
+pub struct Geometry {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<[u32; 3]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

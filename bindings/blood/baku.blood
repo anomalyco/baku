@@ -57,12 +57,27 @@ pub struct BaError {
 
 /// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
 pub extern service Baku {
+    fn profile(scene: u64, name: std.ffi.CStr, @ptr ring: [f32], np: std.ffi.CSize, @ptr path: [f32], nt: std.ffi.CSize, n: u32, closed: u32, mut id: u32) -> i32 = "ba_scene_profile";
+    fn rounded_box(scene: u64, name: std.ffi.CStr, x: f32, y: f32, z: f32, r: f32, n: u32, mut id: u32) -> i32 = "ba_scene_rounded_box";
+    fn shading(scene: u64, id: u32, degrees: f32) -> i32 = "ba_scene_shading";
+    fn modify(scene: u64, id: u32, op: std.ffi.CStr, x: f32, y: f32, n: u32) -> i32 = "ba_scene_modify";
+    fn boolean(scene: u64, id: u32, other: u32, op: std.ffi.CStr) -> i32 = "ba_scene_boolean";
+    fn blank(path: std.ffi.CStr, mut value: u32) -> i32 = "ba_scene_blank";
+    fn lint(scene: u64) -> i32 = "ba_scene_lint";
+    fn clearance(scene: u64, a: u32, b: u32, mut gap: f32) -> i32 = "ba_scene_clearance";
+    fn load_asset(scene: u64, path: std.ffi.CStr, kind: u32, mut id: u32) -> i32 = "ba_scene_import";
+    fn part(scene: u64, id: u32, name: std.ffi.CStr, mut mesh: u32) -> i32 = "ba_scene_part";
+    fn asset_pose(scene: u64, id: u32, channel: u32, name: std.ffi.CStr, x: f32, y: f32, z: f32) -> i32 = "ba_scene_asset_pose";
+    fn motion(scene: u64, id: u32, path: std.ffi.CStr, start: u32) -> i32 = "ba_scene_motion";
+    fn bind_map(scene: u64, mat: u32, channel: u32, path: std.ffi.CStr, strength: f32) -> i32 = "ba_scene_map";
+    fn uv_scale(scene: u64, mat: u32, u: f32, v: f32) -> i32 = "ba_scene_uv_scale";
+    fn hdri(scene: u64, path: std.ffi.CStr, strength: f32, rotation: f32) -> i32 = "ba_scene_hdri";
     fn primitive(scene: u64, name: std.ffi.CStr, kind: u32, a: f32, b: f32, c: f32,
                  segments: u32, mut id: u32) -> i32 = "ba_scene_primitive";
     fn uv(scene: u64, id: u32, @ptr data: [f32], corners: std.ffi.CSize) -> i32 = "ba_scene_uv";
     fn pose(scene: u64, id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_scene_pose";
     fn parent(scene: u64, child: u32, parent: u32) -> i32 = "ba_scene_parent";
-    fn material(scene: u64, name: std.ffi.CStr, @ptr spec: [Pbr], mut id: u32) -> i32 = "ba_scene_material";
+    fn material(scene: u64, name: std.ffi.CStr, @ptr spec: [Pbr], mut id: u32) -> i32 = "ba_scene_pbr";
     fn assign(scene: u64, id: u32, mat: u32) -> i32 = "ba_scene_assign";
     fn texture(scene: u64, mat: u32, path: std.ffi.CStr) -> i32 = "ba_scene_texture";
     fn sky(scene: u64, r: f32, g: f32, b: f32) -> i32 = "ba_scene_sky";
@@ -70,8 +85,12 @@ pub extern service Baku {
     fn shot(scene: u64, frame: u32, name: std.ffi.CStr, @ptr cam: [Camera]) -> i32 = "ba_scene_shot";
     fn beat(scene: u64, frame: u32, name: std.ffi.CStr) -> i32 = "ba_scene_beat";
     fn light(scene: u64, @ptr lamp: [Light]) -> i32 = "ba_scene_light";
-    fn jet(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [Fluid]) -> i32 = "ba_scene_jet";
-    fn rain(scene: u64, mat: u32, @ptr rain: [Rain]) -> i32 = "ba_scene_rain";
+    fn fluid(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet], @ptr look: [BeerLambert],
+             obstacles: [FluidCollider], particles: u32, jitter: f32) -> i32 = "ba_scene_fluid";
+    fn weather(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr rain: [BaRain], @ptr look: [BeerLambert],
+               @ptr weather: [BaWeather], pool: std.ffi.CStr, surface: std.ffi.CStr) -> i32 = "ba_scene_weather";
+    fn smoke(scene: u64, @ptr cfg: [VdbSmoke], mut id: u32) -> i32 = "ba_scene_smoke";
+    fn vdb(scene: u64, id: u32, frame: u32, path: std.ffi.CStr) -> i32 = "ba_scene_vdb";
     fn sequence(scene: u64, mat: u32, directory: std.ffi.CStr) -> i32 = "ba_scene_sequence";
     fn frame(scene: u64, frame: u32) -> i32 = "ba_scene_frame";
     fn render(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frames: [u32],

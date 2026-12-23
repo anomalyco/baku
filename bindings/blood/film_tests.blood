@@ -25,3 +25,10 @@ test "frame lists preserve order including backward seeks" {
     let bad = try { parse(Film {}, ["--still","x","--at","f4294967296"])?; false } catch { Usage {} => true }
     assert bad
 }
+
+test "transfer curve and linear exposure are distinct" {
+    let middle = srgb(0.5,0.0,1.0)
+    assert middle[0] > 0.214 && middle[0] < 0.215
+    assert middle[1] == 0.0 && middle[2] == 1.0
+    assert linear(0.5,0.0,1.0)[0] == 0.5
+}
