@@ -981,8 +981,32 @@ impl NativeEngine {
             });
         }
         let field = spec.field;
+        let old_address = self.value(h)?.ptr(&field);
+        let update_object_data_users =
+            matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
         self.edit(move |e| {
             e.ptr(key_owner, &field, address)?;
+            if update_object_data_users {
+                if old_address != 0 {
+                    let old_key = Key::id(old_address);
+                    if let Ok(old_val) = e.value(old_key)
+                        && old_val.field("id.us").is_some()
+                    {
+                        let min_us = i64::from(old_val.int("id.flag") & 512 != 0);
+                        let next_us = old_val.int("id.us").saturating_sub(1).max(min_us);
+                        e.int(old_key, "id.us", next_us)?;
+                    }
+                }
+                if address != 0 {
+                    let new_key = Key::id(address);
+                    if let Ok(new_val) = e.value(new_key)
+                        && new_val.field("id.us").is_some()
+                    {
+                        let next_us = new_val.int("id.us").saturating_add(1);
+                        e.int(new_key, "id.us", next_us)?;
+                    }
+                }
+            }
             if let Some(mesh_id) = new_mesh {
                 super::shader_slots::sync_object_to_mesh(e, key_owner.old(), mesh_id)?;
             }
