@@ -992,7 +992,8 @@ impl NativeEngine {
         let old_address = self.value(h)?.ptr(&field);
         let update_object_data_users =
             matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
-        self.edit(move |e| {
+        let preserve_plan = value_ty == "Scene" && key == "camera";
+        self.edit_with_revs(false, preserve_plan, move |e| {
             e.ptr(key_owner, &field, address)?;
             if update_object_data_users {
                 if old_address != 0 {

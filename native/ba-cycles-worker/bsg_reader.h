@@ -94,11 +94,21 @@ public:
   void finish() const;
 };
 
+struct MeshColor {
+  bool corners = false;
+  Bytes data{};
+  Hash content_hash{};
+};
+struct MeshUpdateMask {
+  bool in_place = false;
+  bool normals_changed = false;
+  std::vector<std::string> changed_colors;
+};
 struct Mesh {
   uint32_t vertices, triangles;
   bool corner_normals;
   Bytes p, i, n, uv, material, flags;
-  std::map<std::string, std::pair<bool, Bytes>> colors;
+  std::map<std::string, MeshColor> colors;
   std::vector<ccl::Shader *> shaders;
   bool generated = false;
 };
@@ -134,7 +144,8 @@ struct Light {
   std::array<float, 3> rgb;
   float energy, size_x, size_y, radius, spot_angle, blend, sun_angle;
 };
-ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing, bool positions_only);
+ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing,
+                     const MeshUpdateMask &update);
 ccl::Object *sync_instance(ccl::Scene &scene, ccl::Geometry *geometry, const Instance &i,
                            ccl::Object *existing);
 void clear_shader(ccl::Scene &scene, ccl::Shader *shader);

@@ -65,12 +65,21 @@ pub(super) enum CacheOp {
     CollectionDeleted { key: Key },
 }
 
+pub(super) enum EditPayload {
+    /// Zero-copy in-place block payload overrides keyed by `block.start`.
+    /// Empty when every edited block ended up byte-identical to the source.
+    BlockOverrides(Vec<(usize, Vec<u8>)>),
+    Full {
+        bytes: Vec<u8>,
+        blocks: Vec<Block>,
+        owners: Vec<usize>,
+        old_to_new: Vec<Option<usize>>,
+        added_positions: Vec<(u64, usize)>,
+    },
+}
+
 pub(super) struct EditFinish {
-    pub bytes: Vec<u8>,
-    pub blocks: Vec<Block>,
-    pub owners: Vec<usize>,
-    pub old_to_new: Vec<Option<usize>>,
-    pub added_positions: Vec<(u64, usize)>,
+    pub payload: EditPayload,
     pub added: Vec<Key>,
     pub deleted: Vec<Key>,
     pub changed_keys: Vec<Key>,
@@ -541,10 +550,66 @@ impl<'a> Edit<'a> {
     }
 
     pub fn finish(self) -> Result<Vec<u8>> {
-        self.finish_meta().map(|finish| finish.bytes)
+        let file = self.file;
+        let finish = self.finish_meta()?;
+        match finish.payload {
+            EditPayload::Full { bytes, .. } => Ok(bytes),
+            EditPayload::BlockOverrides(patches) => {
+                if patches.is_empty() {
+                    Ok(file.as_bytes().to_vec())
+                } else {
+                    let mut out = file.as_bytes().to_vec();
+                    for (start, data) in patches {
+                        out[start..start + data.len()].copy_from_slice(&data);
+                    }
+                    Ok(out)
+                }
+            }
+        }
     }
 
     pub(super) fn finish_meta(self) -> Result<EditFinish> {
+        // Zero-copy fast path: when no blocks are added or deleted and every
+        // edited block preserves its exact byte length, emit only the tiny
+        // changed block payloads instead of copying the entire .blend buffer.
+        if self.added.is_empty() && self.deleted.is_empty() {
+            let mut patches = Vec::with_capacity(self.changed.len());
+            let mut in_place_ok = true;
+            for (&key, data) in &self.changed {
+                let block = if key.data {
+                    self.file
+                        .get(key.owner)
+                        .and_then(|owner| owner.block(key.old))
+                } else {
+                    self.file.block(key.old)
+                };
+                let Some(b) = block else {
+                    in_place_ok = false;
+                    break;
+                };
+                if b.len != data.len() {
+                    in_place_ok = false;
+                    break;
+                }
+                if self.file.payload(b) != data.as_slice() {
+                    patches.push((b.start, data.clone()));
+                }
+            }
+            if in_place_ok {
+                let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
+                let lazy_safe = self.compute_lazy_safe(&[], &[], &changed_keys);
+                let ops = self.ops.clone();
+                return Ok(EditFinish {
+                    payload: EditPayload::BlockOverrides(patches),
+                    added: Vec::new(),
+                    deleted: Vec::new(),
+                    changed_keys,
+                    ops,
+                    next_addr: self.next,
+                    lazy_safe,
+                });
+            }
+        }
         let h = self.file.header();
         let raw = self.file.as_bytes();
         let added_bytes: usize = self
@@ -686,85 +751,16 @@ impl<'a> Edit<'a> {
         let added = self.added.clone();
         let deleted: Vec<Key> = self.deleted.iter().copied().collect();
         let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
-        let lazy_safe = {
-            let allowed_added = |ty: &str| {
-                matches!(
-                    ty,
-                    "Object"
-                        | "Mesh"
-                        | "Attribute"
-                        | "AttributeArray"
-                        | "Collection"
-                        | "CollectionObject"
-                        | "Base"
-                        | "ViewLayer"
-                )
-            };
-            let allowed_existing = |ty: &str| {
-                matches!(
-                    ty,
-                    "Mesh"
-                        | "Attribute"
-                        | "AttributeArray"
-                        | "Collection"
-                        | "CollectionObject"
-                        | "Base"
-                        | "ViewLayer"
-                )
-            };
-            let owner_is_mesh = |owner: u64| {
-                self.added_blocks
-                    .get(&Key::id(owner))
-                    .and_then(|b| self.file.dna().structure(b.sdna))
-                    .is_some_and(|s| s.name == "Mesh")
-                    || self.file.get(owner).is_some_and(|v| v.ty() == "Mesh")
-            };
-            let mut safe = true;
-            let mut check = |key: Key| {
-                if !safe {
-                    return;
-                }
-                if let Some(block) = self.added_blocks.get(&key) {
-                    if key.data && block.sdna == 0 && owner_is_mesh(key.owner) {
-                        return;
-                    }
-                    let ty = self
-                        .file
-                        .dna()
-                        .structure(block.sdna)
-                        .map(|s| s.name.as_str());
-                    if !ty.is_some_and(allowed_added) {
-                        safe = false;
-                    }
-                } else if let Ok(value) = key.value(self.file) {
-                    if !allowed_existing(value.ty()) {
-                        safe = false;
-                    }
-                } else if key.data
-                    && owner_is_mesh(key.owner)
-                    && self
-                        .file
-                        .get(key.owner)
-                        .and_then(|id| id.block(key.old))
-                        .is_some_and(|b| b.sdna == 0)
-                {
-                    // Raw mesh attribute payload block being updated or deleted.
-                } else {
-                    safe = false;
-                }
-            };
-            for &key in added.iter().chain(deleted.iter()).chain(changed_keys.iter()) {
-                check(key);
-            }
-            safe
-        };
+        let lazy_safe = self.compute_lazy_safe(&added, &deleted, &changed_keys);
         let ops = self.ops.clone();
         Ok(EditFinish {
-            bytes: out,
-            blocks: new_blocks,
-            owners,
-            old_to_new,
-            added_positions,
+            payload: EditPayload::Full {
+                bytes: out,
+                blocks: new_blocks,
+                owners,
+                old_to_new,
+                added_positions,
+            },
             added,
             deleted,
             changed_keys,
@@ -772,6 +768,79 @@ impl<'a> Edit<'a> {
             next_addr: self.next,
             lazy_safe,
         })
+    }
+
+    fn compute_lazy_safe(&self, added: &[Key], deleted: &[Key], changed_keys: &[Key]) -> bool {
+        let allowed_added = |ty: &str| {
+            matches!(
+                ty,
+                "Object"
+                    | "Mesh"
+                    | "Attribute"
+                    | "AttributeArray"
+                    | "Collection"
+                    | "CollectionObject"
+                    | "Base"
+                    | "ViewLayer"
+            )
+        };
+        let allowed_existing = |ty: &str| {
+            matches!(
+                ty,
+                "Mesh"
+                    | "Attribute"
+                    | "AttributeArray"
+                    | "Collection"
+                    | "CollectionObject"
+                    | "Base"
+                    | "ViewLayer"
+            )
+        };
+        let owner_is_mesh = |owner: u64| {
+            self.added_blocks
+                .get(&Key::id(owner))
+                .and_then(|b| self.file.dna().structure(b.sdna))
+                .is_some_and(|s| s.name == "Mesh")
+                || self.file.get(owner).is_some_and(|v| v.ty() == "Mesh")
+        };
+        let mut safe = true;
+        let mut check = |key: Key| {
+            if !safe {
+                return;
+            }
+            if let Some(block) = self.added_blocks.get(&key) {
+                if key.data && block.sdna == 0 && owner_is_mesh(key.owner) {
+                    return;
+                }
+                let ty = self
+                    .file
+                    .dna()
+                    .structure(block.sdna)
+                    .map(|s| s.name.as_str());
+                if !ty.is_some_and(allowed_added) {
+                    safe = false;
+                }
+            } else if let Ok(value) = key.value(self.file) {
+                if !allowed_existing(value.ty()) {
+                    safe = false;
+                }
+            } else if key.data
+                && owner_is_mesh(key.owner)
+                && self
+                    .file
+                    .get(key.owner)
+                    .and_then(|id| id.block(key.old))
+                    .is_some_and(|b| b.sdna == 0)
+            {
+                // Raw mesh attribute payload block being updated or deleted.
+            } else {
+                safe = false;
+            }
+        };
+        for &key in added.iter().chain(deleted.iter()).chain(changed_keys.iter()) {
+            check(key);
+        }
+        safe
     }
 }
 

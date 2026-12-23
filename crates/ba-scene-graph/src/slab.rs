@@ -246,6 +246,21 @@ fn pack<T: Codec>(values: &[T]) -> Vec<u8> {
     bytes
 }
 
+/// Topology-preserving deformation patch for an existing mesh in `base`.
+/// Reuses `indices`, `uv`, `tri_material`, `tri_flags`, `slots`, and (unless
+/// overridden) `attrs` slabs directly from the base snapshot without cloning,
+/// canonicalizing, or re-hashing unchanged topology streams.
+pub struct MeshDeformPatch {
+    pub id: Id,
+    pub positions: Vec<[f32; 3]>,
+    /// Optional pre-canonicalized BLAKE3 slab hash of `positions` (avoids hashing
+    /// the position buffer twice when callers already needed it for `BAATTR02`).
+    pub positions_hash: Option<H>,
+    pub normals: Vec<[f32; 3]>,
+    pub corner_normals: bool,
+    pub attrs: Option<Vec<Attribute>>,
+}
+
 /// Incremental delta applied to an already-validated [`Snapshot`].
 /// Any unchanged mesh, material, entity page, camera, light or asset reuses its
 /// pre-hashed, pre-validated slabs directly from the base snapshot.
@@ -260,6 +275,7 @@ pub struct SnapshotPatch {
     pub entities_put: Vec<Entity>,
     pub entities_remove: Vec<Id>,
     pub meshes_put: Vec<(Id, Mesh)>,
+    pub meshes_deform_put: Vec<MeshDeformPatch>,
     pub meshes_remove: Vec<Id>,
     pub materials_put: Vec<(Id, MaterialGraph)>,
     pub materials_remove: Vec<Id>,
@@ -272,6 +288,9 @@ pub struct SnapshotPatch {
     pub render: Option<RenderSettings>,
     pub color: Option<ColorConfig>,
     pub assets_put: Vec<(Id, Vec<u8>)>,
+    /// Pre-hashed raw assets `(asset_id, slab_hash, bytes)` where `slab_hash` is
+    /// already `wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes)`.
+    pub assets_put_prehashed: Vec<(Id, H, Vec<u8>)>,
     pub assets_remove: Vec<Id>,
     /// Extra interned resource slabs referenced by new records in this patch.
     pub resources: Resources,
@@ -525,6 +544,12 @@ impl Snapshot {
             .filter(|h| !old.slabs.0.contains_key(h))
     }
 
+    /// Return the pre-computed `(positions_hash, indices_hash)` for a mesh ID.
+    pub fn mesh_stream_hashes(&self, id: Id) -> Option<(H, H)> {
+        let m = self.mesh(id)?;
+        Some((m.positions, m.indices))
+    }
+
     /// Read the `(Id, H)` directory for geometry, materials, cameras, lights, or assets.
     pub fn directory_hashes(&self, hash: H) -> Result<Directory, Error> {
         if hash == NULL {
@@ -589,10 +614,141 @@ impl Snapshot {
             }
             root.pages = r.add(17, 1, 1, pages.into_flattened())?;
         }
-        if !patch.meshes_put.is_empty() || !patch.meshes_remove.is_empty() {
+        if !patch.meshes_put.is_empty()
+            || !patch.meshes_deform_put.is_empty()
+            || !patch.meshes_remove.is_empty()
+        {
             let mut geometry = decode_directory(self.slabs.get(root.geometry))?;
             for id in patch.meshes_remove {
                 geometry.remove(&id);
+            }
+            for deform in patch.meshes_deform_put {
+                let prev_hash = *geometry.get(&deform.id).ok_or(Error::Reference)?;
+                let prev_rec = MeshRecord::decode(self.slabs.get(prev_hash))?;
+                let vertices: u32 = deform
+                    .positions
+                    .len()
+                    .try_into()
+                    .map_err(|_| Error::Size)?;
+                if vertices != prev_rec.vertices {
+                    return Err(Error::Invalid("mesh deform vertex count mismatch"));
+                }
+                let mut pos_payload = Payload::Floats(deform.positions.into_flattened());
+                let pos_len = pos_payload.bytes().len() as u64;
+                let nrm_payload = Payload::Floats(deform.normals.into_flattened());
+                let nrm_len = nrm_payload.bytes().len() as u64;
+                let (positions, normals) = if let Some(pre_h) = deform.positions_hash {
+                    // Canonicalize positions (negative zero -> +0) and hash normals in parallel.
+                    let mut nrm_slab = Slab {
+                        entry: Entry {
+                            hash: NULL,
+                            kind: 13,
+                            format: 7,
+                            stride: 12,
+                            count: nrm_len / 12,
+                            byte_len: nrm_len,
+                        },
+                        bytes: nrm_payload,
+                    };
+                    if pos_len as usize >= crate::PARALLEL_BYTES
+                        && nrm_len as usize >= crate::PARALLEL_BYTES
+                    {
+                        std::thread::scope(|scope| {
+                            let h = scope.spawn(|| {
+                                pos_payload.canonicalize();
+                            });
+                            nrm_slab.bytes.canonicalize();
+                            let e = nrm_slab.entry;
+                            nrm_slab.entry.hash = wire::slab_hash(
+                                e.kind,
+                                e.format,
+                                e.stride,
+                                e.count,
+                                nrm_slab.bytes(),
+                            );
+                            let _ = h.join();
+                        });
+                    } else {
+                        pos_payload.canonicalize();
+                        nrm_slab.bytes.canonicalize();
+                        let e = nrm_slab.entry;
+                        nrm_slab.entry.hash = wire::slab_hash(
+                            e.kind,
+                            e.format,
+                            e.stride,
+                            e.count,
+                            nrm_slab.bytes(),
+                        );
+                    }
+                    let pos_slab = Slab {
+                        entry: Entry {
+                            hash: pre_h,
+                            kind: 13,
+                            format: 7,
+                            stride: 12,
+                            count: pos_len / 12,
+                            byte_len: pos_len,
+                        },
+                        bytes: pos_payload,
+                    };
+                    (pos_slab, nrm_slab)
+                } else {
+                    let mut streams = [(7u16, pos_payload), (7u16, nrm_payload)].map(
+                        |(format, bytes)| {
+                            let stride = wire::RAW_STRIDES[usize::from(format) - 1];
+                            let byte_len = bytes.bytes().len() as u64;
+                            Slab {
+                                entry: Entry {
+                                    hash: NULL,
+                                    kind: 13,
+                                    format,
+                                    stride,
+                                    count: byte_len / u64::from(stride),
+                                    byte_len,
+                                },
+                                bytes,
+                            }
+                        },
+                    );
+                    let large = streams
+                        .iter()
+                        .filter(|s| s.bytes().len() >= crate::PARALLEL_BYTES)
+                        .count();
+                    crate::parallel(&mut streams, large, |slab| {
+                        slab.bytes.canonicalize();
+                        let e = slab.entry;
+                        slab.entry.hash =
+                            wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
+                    });
+                    let [p, n] = streams;
+                    (p, n)
+                };
+                let attrs = match deform.attrs {
+                    Some(mut attrs) if !attrs.is_empty() => r.attributes(&mut attrs)?,
+                    Some(_) => NULL,
+                    None => prev_rec.attrs,
+                };
+                let record = MeshRecord {
+                    subtype: prev_rec.subtype,
+                    flags: deform.corner_normals.into(),
+                    vertices,
+                    triangles: prev_rec.triangles,
+                    positions: r.intern(positions)?,
+                    indices: prev_rec.indices,
+                    normals: if normals.bytes().is_empty() {
+                        NULL
+                    } else {
+                        r.intern(normals)?
+                    },
+                    uv: prev_rec.uv,
+                    tri_material: prev_rec.tri_material,
+                    tri_flags: prev_rec.tri_flags,
+                    attrs,
+                    slots: prev_rec.slots,
+                    author_topology: prev_rec.author_topology,
+                    deform: prev_rec.deform,
+                };
+                geometry.insert(deform.id, r.record(4, &record)?);
             }
             for (id, mesh) in patch.meshes_put {
                 geometry.insert(id, r.mesh(mesh, crate::PARALLEL_BYTES)?);
@@ -644,13 +800,63 @@ impl Snapshot {
         if let Some(color) = patch.color {
             root.color = r.record(16, &color)?;
         }
-        if !patch.assets_put.is_empty() || !patch.assets_remove.is_empty() {
+        if !patch.assets_put.is_empty()
+            || !patch.assets_put_prehashed.is_empty()
+            || !patch.assets_remove.is_empty()
+        {
             let mut asset_dir = decode_directory(self.slabs.get(root.assets))?;
             for id in patch.assets_remove {
                 asset_dir.remove(&id);
             }
-            for (id, data) in patch.assets_put {
-                asset_dir.insert(id, r.raw(1, data)?);
+            for (id, hash, bytes) in patch.assets_put_prehashed {
+                let byte_len = bytes.len() as u64;
+                let slab = Slab {
+                    entry: Entry {
+                        hash,
+                        kind: 13,
+                        format: 1,
+                        stride: 1,
+                        count: byte_len,
+                        byte_len,
+                    },
+                    bytes: Payload::Bytes(bytes),
+                };
+                asset_dir.insert(id, r.intern(slab)?);
+            }
+            if !patch.assets_put.is_empty() {
+                let mut pending_assets: Vec<(Id, Slab)> = patch
+                    .assets_put
+                    .into_iter()
+                    .map(|(id, bytes)| {
+                        let byte_len = bytes.len() as u64;
+                        (
+                            id,
+                            Slab {
+                                entry: Entry {
+                                    hash: NULL,
+                                    kind: 13,
+                                    format: 1,
+                                    stride: 1,
+                                    count: byte_len,
+                                    byte_len,
+                                },
+                                bytes: Payload::Bytes(bytes),
+                            },
+                        )
+                    })
+                    .collect();
+                let large = pending_assets
+                    .iter()
+                    .filter(|(_, s)| s.bytes().len() >= crate::PARALLEL_BYTES)
+                    .count();
+                crate::parallel(&mut pending_assets, large, |(_, slab)| {
+                    let e = slab.entry;
+                    slab.entry.hash =
+                        wire::slab_hash(e.kind, e.format, e.stride, e.count, slab.bytes());
+                });
+                for (id, slab) in pending_assets {
+                    asset_dir.insert(id, r.intern(slab)?);
+                }
             }
             let mut assets = Vec::with_capacity(asset_dir.len() * 48);
             for (id, h) in asset_dir {
@@ -696,24 +902,62 @@ impl Snapshot {
 
     fn prune_and_validate_incremental(&mut self, base: &Snapshot) -> Result<(), Error> {
         let base_geom = base.root_record().geometry;
-        let trusted_meshes: std::collections::BTreeSet<H> = base
-            .slabs
-            .0
-            .get(&base_geom)
-            .map(|slab| {
-                slab.bytes()
-                    .as_chunks::<48>()
-                    .0
-                    .iter()
-                    .map(|row| row[16..].try_into().unwrap())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let next_geom = self.root_record().geometry;
+        let mut trusted_meshes = std::collections::HashSet::<H>::new();
+        let mut trusted_topo = validate::TrustedMeshTopo::default();
+        if let Some(base_slab) = base.slabs.0.get(&base_geom) {
+            let base_rows = base_slab.bytes().as_chunks::<48>().0;
+            trusted_meshes.reserve(base_rows.len());
+            for row in base_rows {
+                let mh: H = row[16..].try_into().unwrap();
+                trusted_meshes.insert(mh);
+            }
+            // Only decode base MeshRecords whose ID was modified in `next_geom`!
+            if next_geom != base_geom
+                && let Some(next_slab) = self.slabs.0.get(&next_geom)
+            {
+                let mut base_by_id = std::collections::HashMap::<Id, H>::new();
+                for row in next_slab.bytes().as_chunks::<48>().0 {
+                    let mh: H = row[16..].try_into().unwrap();
+                    if !trusted_meshes.contains(&mh) {
+                        if base_by_id.is_empty() {
+                            base_by_id.reserve(base_rows.len());
+                            for brow in base_rows {
+                                let bid: Id = brow[..16].try_into().unwrap();
+                                let bmh: H = brow[16..].try_into().unwrap();
+                                base_by_id.insert(bid, bmh);
+                            }
+                        }
+                        let nid: Id = row[..16].try_into().unwrap();
+                        if let Some(&old_mh) = base_by_id.get(&nid)
+                            && let Some(m_slab) = base.slabs.0.get(&old_mh)
+                            && let Ok(rec) = MeshRecord::decode(m_slab.bytes())
+                        {
+                            trusted_topo
+                                .indices_min_verts
+                                .entry(rec.indices)
+                                .and_modify(|v| *v = (*v).min(rec.vertices))
+                                .or_insert(rec.vertices);
+                            if let Some(slots_slab) = base.slabs.0.get(&rec.slots) {
+                                let slot_count = slots_slab.bytes().len() / 16;
+                                trusted_topo
+                                    .materials_min_slots
+                                    .entry(rec.tri_material)
+                                    .and_modify(|s| *s = (*s).min(slot_count))
+                                    .or_insert(slot_count);
+                            }
+                            trusted_topo.tri_flags.insert(rec.tri_flags);
+                        }
+                    }
+                }
+            }
+        }
         let live = validate::reachable_incremental(
             self.root,
             self.slabs().map(|s| (s.entry, s.bytes())),
             &base.slabs.0,
             &trusted_meshes,
+            &trusted_topo,
         )?;
         let dead: Vec<_> = self
             .slabs
@@ -945,6 +1189,7 @@ mod incremental_tests {
         let mut light_2 = base_scene.lights[&light_id].clone();
         light_2.energy = 250.0;
 
+        let mut full_deform = base_scene.clone();
         let mut full_scene = base_scene;
         full_scene.frame = 2;
         full_scene.entities.insert(ent_dyn_id, e_dyn_2.clone());
@@ -980,5 +1225,50 @@ mod incremental_tests {
             base_snap.bytes(static_base_rec.positions).unwrap().as_ptr(),
             patched.bytes(static_patched_rec.positions).unwrap().as_ptr(),
         ));
+
+        // Verify MeshDeformPatch + assets_put_prehashed produces bit-exact root hash
+        // and shares topology/UV/material/flag slab pointers with the base snapshot.
+        let mut deform_mesh = sample_mesh(11.0, mat_dyn);
+        deform_mesh.normals = vec![[0.0, 1.0, 0.0]; 3];
+        let prehashed_bytes = b"PREHASHED_ATTR".to_vec();
+        let prehashed_h =
+            wire::slab_hash(13, 1, 1, prehashed_bytes.len() as u64, &prehashed_bytes);
+        full_deform.frame = 3;
+        full_deform.meshes.insert(mesh_dyn, deform_mesh.clone());
+        full_deform.assets.0.insert(asset_dyn, prehashed_bytes.clone());
+        let expected_deform = full_deform.build().expect("expected deform build");
+        let p_bytes: Vec<u8> = deform_mesh
+            .positions
+            .iter()
+            .flatten()
+            .flat_map(|&v| (if v == 0.0 { 0.0f32 } else { v }).to_le_bytes())
+            .collect();
+        let pos_h = wire::slab_hash(13, 7, 12, deform_mesh.positions.len() as u64, &p_bytes);
+        let deform_patch = SnapshotPatch {
+            frame: Some(3),
+            meshes_deform_put: vec![MeshDeformPatch {
+                id: mesh_dyn,
+                positions: deform_mesh.positions,
+                positions_hash: Some(pos_h),
+                normals: deform_mesh.normals,
+                corner_normals: false,
+                attrs: None,
+            }],
+            assets_put_prehashed: vec![(asset_dyn, prehashed_h, prehashed_bytes)],
+            ..SnapshotPatch::default()
+        };
+        let patched_deform = base_snap
+            .patch_incremental(deform_patch)
+            .expect("deform incremental patch");
+        assert_eq!(patched_deform.root(), expected_deform.root());
+        let base_dyn_rec = base_snap.mesh(mesh_dyn).unwrap();
+        let next_dyn_rec = patched_deform.mesh(mesh_dyn).unwrap();
+        assert_eq!(base_dyn_rec.indices, next_dyn_rec.indices);
+        assert!(std::ptr::eq(
+            base_snap.bytes(base_dyn_rec.indices).unwrap().as_ptr(),
+            patched_deform.bytes(next_dyn_rec.indices).unwrap().as_ptr(),
+        ));
     }
+
+
 }

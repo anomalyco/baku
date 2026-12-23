@@ -202,15 +202,62 @@ impl IdIndex {
     }
 }
 
-pub struct Blend<'a> {
-    header: Header,
-    bytes: Cow<'a, [u8]>,
+enum BlendBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl<'a> BlendBytes<'a> {
+    fn from_cow(cow: Cow<'a, [u8]>) -> Self {
+        match cow {
+            Cow::Borrowed(b) => Self::Borrowed(b),
+            Cow::Owned(v) => Self::Shared(Arc::new(v)),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Shared(v) => v.as_slice(),
+        }
+    }
+
+    fn to_shared(&self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Borrowed(b) => Arc::new(b.to_vec()),
+            Self::Shared(v) => Arc::clone(v),
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut Vec<u8> {
+        if let Self::Borrowed(b) = *self {
+            *self = Self::Shared(Arc::new(b.to_vec()));
+        }
+        match self {
+            Self::Shared(v) => Arc::make_mut(v),
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+}
+
+struct BlockLayout {
     blocks: Vec<Block>,
     index: HashMap<u64, usize>,
     unique_data: HashMap<u64, usize>,
     // Duplicate DATA addresses are meaningful only within the owning ID.
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
+}
+
+pub struct Blend<'a> {
+    header: Header,
+    bytes: BlendBytes<'a>,
+    /// Per-block copy-on-write payload overrides keyed by `block.start`.
+    /// Lets frame seeks and channel patches share the immutable base buffer
+    /// in O(1) without copying multi-hundred-MB `.blend` files.
+    overrides: HashMap<usize, Vec<u8>>,
+    materialized: OnceLock<Vec<u8>>,
+    layout: Arc<BlockLayout>,
     dna: Arc<Dna>,
     names: Arc<NameIndex>,
     ids: Arc<IdIndex>,
@@ -238,17 +285,49 @@ impl<'a> Blend<'a> {
     /// scalar payload edits on `self` (identical length, block layout, headers,
     /// IDs, and DNA). Reuses every parsed index without rescanning block headers.
     pub fn with_in_place_bytes(&self, bytes: Vec<u8>) -> Result<Blend<'static>> {
-        if bytes.len() != self.bytes.len() {
+        if bytes.len() != self.bytes.as_slice().len() {
             return Err(Error::Invalid("in-place blend byte length mismatch"));
         }
         Ok(Blend {
             header: self.header,
-            bytes: Cow::Owned(bytes),
-            blocks: self.blocks.clone(),
-            index: self.index.clone(),
-            unique_data: self.unique_data.clone(),
-            scoped: self.scoped.clone(),
-            owners: self.owners.clone(),
+            bytes: BlendBytes::Shared(Arc::new(bytes)),
+            overrides: HashMap::new(),
+            materialized: OnceLock::new(),
+            layout: Arc::clone(&self.layout),
+            dna: Arc::clone(&self.dna),
+            names: Arc::clone(&self.names),
+            ids: Arc::clone(&self.ids),
+            evaluation: self.evaluation,
+            root_bound: self.root_bound.clone(),
+        })
+    }
+
+    /// Construct an owned `Blend<'static>` sharing the base byte buffer and
+    /// block layout in O(1), applying only per-block payload overrides keyed by
+    /// `block.start`. Each entry's byte length must match the target block's
+    /// exact length.
+    pub fn with_block_overrides(
+        &self,
+        patches: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    ) -> Result<Blend<'static>> {
+        let mut overrides = self.overrides.clone();
+        for (start, data) in patches {
+            let idx = self
+                .layout
+                .blocks
+                .binary_search_by_key(&start, |b| b.start)
+                .map_err(|_| Error::Invalid("block override offset not found"))?;
+            if self.layout.blocks[idx].len != data.len() {
+                return Err(Error::Invalid("block override length mismatch"));
+            }
+            overrides.insert(start, data);
+        }
+        Ok(Blend {
+            header: self.header,
+            bytes: BlendBytes::Shared(self.bytes.to_shared()),
+            overrides,
+            materialized: OnceLock::new(),
+            layout: Arc::clone(&self.layout),
             dna: Arc::clone(&self.dna),
             names: Arc::clone(&self.names),
             ids: Arc::clone(&self.ids),
@@ -266,7 +345,7 @@ impl<'a> Blend<'a> {
             Some(Arc::clone(&previous.names)),
             Some(Arc::clone(&previous.ids)),
             true,
-            previous.blocks.len() + 8,
+            previous.layout.blocks.len() + 8,
         )
     }
 
@@ -282,7 +361,7 @@ impl<'a> Blend<'a> {
         old_to_new: Vec<Option<usize>>,
         added: Vec<(u64, usize)>,
     ) -> Result<Self> {
-        if previous.unique_data.values().any(|i| *i == usize::MAX) {
+        if previous.layout.unique_data.values().any(|i| *i == usize::MAX) {
             return Self::from_indexed(
                 Cow::Owned(bytes),
                 Some(Arc::clone(&previous.dna)),
@@ -292,7 +371,7 @@ impl<'a> Blend<'a> {
                 blocks.len() + 8,
             );
         }
-        let mut index = previous.index.clone();
+        let mut index = previous.layout.index.clone();
         index.retain(|_, slot| {
             if let Some(new) = old_to_new.get(*slot).and_then(|value| *value) {
                 *slot = new;
@@ -302,7 +381,7 @@ impl<'a> Blend<'a> {
             }
         });
         let has_duplicate_data = false;
-        let mut unique_data = previous.unique_data.clone();
+        let mut unique_data = previous.layout.unique_data.clone();
         unique_data.retain(|_, slot| {
             if let Some(new) = old_to_new.get(*slot).and_then(|value| *value) {
                 *slot = new;
@@ -339,12 +418,16 @@ impl<'a> Blend<'a> {
         }
         Ok(Self {
             header: previous.header,
-            bytes: Cow::Owned(bytes),
-            blocks,
-            index,
-            unique_data,
-            scoped,
-            owners,
+            bytes: BlendBytes::Shared(Arc::new(bytes)),
+            overrides: HashMap::new(),
+            materialized: OnceLock::new(),
+            layout: Arc::new(BlockLayout {
+                blocks,
+                index,
+                unique_data,
+                scoped,
+                owners,
+            }),
             dna: Arc::clone(&previous.dna),
             names: Arc::clone(&previous.names),
             ids: Arc::clone(&previous.ids),
@@ -461,12 +544,16 @@ impl<'a> Blend<'a> {
         }
         Ok(Self {
             header,
-            bytes,
-            blocks,
-            index,
-            unique_data,
-            scoped,
-            owners,
+            bytes: BlendBytes::from_cow(bytes),
+            overrides: HashMap::new(),
+            materialized: OnceLock::new(),
+            layout: Arc::new(BlockLayout {
+                blocks,
+                index,
+                unique_data,
+                scoped,
+                owners,
+            }),
             dna,
             names: names.unwrap_or_default(),
             ids: ids.unwrap_or_default(),
@@ -533,29 +620,32 @@ impl<'a> Blend<'a> {
         }
     }
     pub fn blocks(&self) -> &[Block] {
-        &self.blocks
+        &self.layout.blocks
     }
     fn owner(&self, from: usize) -> Option<usize> {
-        let i = self.owners.partition_point(|&start| start <= from);
-        self.owners.get(i.checked_sub(1)?).copied()
+        let i = self.layout.owners.partition_point(|&start| start <= from);
+        self.layout.owners.get(i.checked_sub(1)?).copied()
     }
     pub(crate) fn local_data(&self, from: usize, old: u64) -> Option<&Block> {
-        let i = *self.unique_data.get(&old)?;
+        let i = *self.layout.unique_data.get(&old)?;
         let owner = self.owner(from)?;
         if i == usize::MAX {
-            return self.blocks.get(*self.scoped.get(&(owner, old))?);
+            return self
+                .layout
+                .blocks
+                .get(*self.layout.scoped.get(&(owner, old))?);
         }
-        let b = self.blocks.get(i)?;
+        let b = self.layout.blocks.get(i)?;
         (self.owner(b.start) == Some(owner)).then_some(b)
     }
     pub(crate) fn global(&self, old: u64) -> Option<&Block> {
-        self.blocks.get(*self.index.get(&old)?)
+        self.layout.blocks.get(*self.layout.index.get(&old)?)
     }
     pub(crate) fn resolve(&self, from: usize, old: u64) -> Option<&Block> {
         self.local_data(from, old)
             .or_else(|| self.global(old))
             .or_else(|| {
-                let b = self.blocks.get(*self.unique_data.get(&old)?)?;
+                let b = self.layout.blocks.get(*self.layout.unique_data.get(&old)?)?;
                 // These DATA types are also published in Blender's globmap.
                 matches!(
                     self.dna.structure(b.sdna)?.name.as_str(),
@@ -568,10 +658,17 @@ impl<'a> Blend<'a> {
     /// use Value::follow, Value::array or Value::data on the owner.
     pub fn block(&self, old: u64) -> Option<&Block> {
         self.global(old)
-            .or_else(|| self.blocks.get(*self.unique_data.get(&old)?))
+            .or_else(|| self.layout.blocks.get(*self.layout.unique_data.get(&old)?))
     }
     pub fn payload(&self, block: &Block) -> &[u8] {
+        if !self.overrides.is_empty()
+            && let Some(ov) = self.overrides.get(&block.start)
+            && ov.len() == block.len
+        {
+            return ov.as_slice();
+        }
         self.bytes
+            .as_slice()
             .get(block.start..block.start.saturating_add(block.len))
             .unwrap_or_default()
     }
@@ -586,17 +683,29 @@ impl<'a> Blend<'a> {
     /// Edit a DATA payload in the specified owning ID. Zero owner uses
     /// unscoped lookup, as in data_mut.
     pub fn data_mut_in(&mut self, owner: u64, old: u64) -> Result<&mut [u8]> {
-        let b = if owner == 0 {
-            self.block(old)
-        } else {
-            let id = self
-                .global(owner)
-                .ok_or(Error::Invalid("unknown DATA owner"))?;
-            self.local_data(id.start, old)
+        let range = {
+            let b = if owner == 0 {
+                self.block(old)
+            } else {
+                let id = self
+                    .global(owner)
+                    .ok_or(Error::Invalid("unknown DATA owner"))?;
+                self.local_data(id.start, old)
+            }
+            .ok_or(Error::Invalid("missing block"))?;
+            b.start..b.start + b.len
+        };
+        if !self.overrides.is_empty() {
+            let overrides = std::mem::take(&mut self.overrides);
+            let buf = self.bytes.make_mut();
+            for (start, data) in overrides {
+                if let Some(dst) = buf.get_mut(start..start + data.len()) {
+                    dst.copy_from_slice(&data);
+                }
+            }
+            self.materialized = OnceLock::new();
         }
-        .ok_or(Error::Invalid("missing block"))?;
-        let range = b.start..b.start + b.len;
-        Ok(&mut self.bytes.to_mut()[range])
+        Ok(&mut self.bytes.make_mut()[range])
     }
     pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {
         self.patch_in(0, old, offset, values)
@@ -617,7 +726,7 @@ impl<'a> Blend<'a> {
             return list;
         }
         let mut list = Vec::new();
-        for block in &self.blocks {
+        for block in &self.layout.blocks {
             if block.code == key {
                 list.push(block.old);
             }
@@ -647,14 +756,27 @@ impl<'a> Blend<'a> {
             .flat_map(move |b| (0..b.count).filter_map(move |i| Value::new(self, b, i)))
     }
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        if self.overrides.is_empty() {
+            return self.bytes.as_slice();
+        }
+        self.materialized
+            .get_or_init(|| {
+                let mut v = self.bytes.as_slice().to_vec();
+                for (&start, data) in &self.overrides {
+                    if let Some(dst) = v.get_mut(start..start + data.len()) {
+                        dst.copy_from_slice(data);
+                    }
+                }
+                v
+            })
+            .as_slice()
     }
     pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
-        compression::encode(&self.bytes, mode)
+        compression::encode(self.as_bytes(), mode)
     }
     pub fn write(&self, mut out: impl Write, mode: Compression) -> Result<()> {
         match mode {
-            Compression::Raw => out.write_all(&self.bytes)?,
+            Compression::Raw => out.write_all(self.as_bytes())?,
             Compression::Zstd => out.write_all(&self.to_bytes(mode)?)?,
         }
         Ok(())

@@ -132,7 +132,7 @@ pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) 
         .into()
 }
 
-pub(crate) fn slab_hasher(
+pub fn slab_hasher(
     kind: u16,
     format: u16,
     stride: u32,

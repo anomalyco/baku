@@ -22,6 +22,7 @@ mod rigs;
 mod shapes;
 mod smooth;
 mod surface;
+pub(crate) use surface::world_settings::with_denoise_use_gpu_override;
 mod textures;
 mod topology;
 
@@ -150,15 +151,19 @@ impl BlendSidecar {
     }
     pub fn object_id(&self, name: &str) -> Option<Id> {
         self.blend
-            .objects()
-            .find(|o| {
-                o.name == name
+            .ids("OB")
+            .find(|v| {
+                v.id_name() == name
                     && self
                         .original
-                        .entity(key(self.namespace, b"OB", o.old))
+                        .entity(key(self.namespace, b"OB", v.old()))
                         .is_some()
             })
-            .map(|o| key(self.namespace, b"OB", o.old))
+            .map(|v| key(self.namespace, b"OB", v.old()))
+    }
+    pub fn object_id_by_old(&self, old: u64) -> Option<Id> {
+        let id = key(self.namespace, b"OB", old);
+        self.original.entity(id).is_some().then_some(id)
     }
     pub fn material_id(&self, name: &str) -> Option<Id> {
         self.blend
@@ -580,6 +585,23 @@ impl EvalCache {
         let last = guard.last.as_ref()?;
         if last.authored_rev == Some(authored_rev) {
             return last.plan.as_ref().map(|p| p.adt_owners.clone());
+        }
+        None
+    }
+    pub(crate) fn actions_for_rev(
+        &self,
+        authored_rev: u64,
+    ) -> Option<(
+        Arc<Vec<ba_blend::rig::Action>>,
+        Arc<ba_anim::fmodifier::Stacks>,
+    )> {
+        let guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let last = guard.last.as_ref()?;
+        if last.authored_rev == Some(authored_rev) {
+            return last
+                .plan
+                .as_ref()
+                .map(|p| (Arc::clone(&p.cached_actions), Arc::clone(&p.cached_stacks)));
         }
         None
     }
@@ -2646,6 +2668,7 @@ fn lower_cached_snapshot(
         if cached.frame_bits == frame_bits
             && cached.subframe_bits == subframe_bits
             && let Some(snap) = cached.snapshot.as_ref()
+            && eval_plan::camera_and_cycles_unchanged(blend, dir, namespace, cached)
         {
             let snap = Arc::clone(snap);
             let warnings = cached.warnings.clone();

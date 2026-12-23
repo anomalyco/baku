@@ -128,25 +128,40 @@ pub fn model_image_rgba8_capped(
         },
     )?;
     let (w, h) = fitted(width, height, edge.clamp(1, MODEL_IMAGE_MAX_EDGE));
-    let img = if (w, h) == (width, height) {
-        RgbaImage::from_raw(width, height, rgba.to_vec()).expect("validated pixels")
+    let resized_img;
+    let raw_rgba: &[u8] = if (w, h) == (width, height) {
+        rgba
     } else {
-        image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+        resized_img = image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3);
+        resized_img.as_raw()
     };
-    if alpha && is_transparent(img.width(), img.height(), img.as_raw()) {
+    if alpha && is_transparent(w, h, raw_rgba) {
+        let img = if (w, h) == (width, height) {
+            RgbaImage::from_raw(w, h, rgba.to_vec()).expect("validated pixels")
+        } else {
+            image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+        };
         return png_fitted(img);
     }
-    let rgb = RgbImage::from_fn(img.width(), img.height(), |x, y| {
-        let [r, g, b, a] = img.get_pixel(x, y).0;
-        let over_black = |c: u8| {
-            if alpha {
-                ((u16::from(c) * u16::from(a) + 127) / 255) as u8
+    let pixel_count = (w as usize) * (h as usize);
+    let mut rgb_bytes = Vec::with_capacity(pixel_count * 3);
+    if alpha {
+        for &[r, g, b, a] in raw_rgba.as_chunks::<4>().0 {
+            if a == 255 {
+                rgb_bytes.extend_from_slice(&[r, g, b]);
             } else {
-                c
+                let a16 = u16::from(a);
+                rgb_bytes.push(((u16::from(r) * a16 + 127) / 255) as u8);
+                rgb_bytes.push(((u16::from(g) * a16 + 127) / 255) as u8);
+                rgb_bytes.push(((u16::from(b) * a16 + 127) / 255) as u8);
             }
-        };
-        image::Rgb([over_black(r), over_black(g), over_black(b)])
-    });
+        }
+    } else {
+        for &[r, g, b, _] in raw_rgba.as_chunks::<4>().0 {
+            rgb_bytes.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let rgb = RgbImage::from_raw(w, h, rgb_bytes).expect("validated RGB pixels");
     jpeg_fitted(rgb)
 }
 

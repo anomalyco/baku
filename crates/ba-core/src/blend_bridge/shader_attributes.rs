@@ -55,6 +55,105 @@ fn generic_attribute_to_rgba(attribute: &ba_blend::mesh::GenericAttribute) -> (M
     (attribute.domain, values)
 }
 
+pub(in crate::blend_bridge) fn encode_rgba_bytes(values: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 16);
+    for rgba in values {
+        for &v in rgba {
+            out.extend_from_slice(&super::super::geometry::color_bytes(v));
+        }
+    }
+    out
+}
+
+pub(in crate::blend_bridge) fn encode_baattr02_hashed(
+    positions_hash: ba_scene_graph::H,
+    indices_hash: ba_scene_graph::H,
+    entity_id: ba_scene_graph::Id,
+    emit_label: &str,
+    corners: bool,
+    raw_values_bytes: &[u8],
+) -> (ba_scene_graph::Id, ba_scene_graph::H, Vec<u8>) {
+    let mut data = Vec::with_capacity(
+        8 + 32 + 32 + 16 + 4 + emit_label.len() + 1 + raw_values_bytes.len(),
+    );
+    data.extend_from_slice(b"BAATTR02");
+    data.extend_from_slice(&positions_hash);
+    data.extend_from_slice(&indices_hash);
+    data.extend_from_slice(&entity_id);
+    data.extend_from_slice(&(emit_label.len() as u32).to_le_bytes());
+    data.extend_from_slice(emit_label.as_bytes());
+    data.push(u8::from(corners));
+    data.extend_from_slice(raw_values_bytes);
+    let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+    (h[..16].try_into().unwrap(), h, data)
+}
+
+pub(in crate::blend_bridge) fn encode_baattr02(
+    positions_hash: ba_scene_graph::H,
+    indices_hash: ba_scene_graph::H,
+    entity_id: ba_scene_graph::Id,
+    emit_label: &str,
+    corners: bool,
+    raw_values_bytes: &[u8],
+) -> (ba_scene_graph::Id, Vec<u8>) {
+    let (id, _, data) = encode_baattr02_hashed(
+        positions_hash,
+        indices_hash,
+        entity_id,
+        emit_label,
+        corners,
+        raw_values_bytes,
+    );
+    (id, data)
+}
+
+pub(in crate::blend_bridge) fn compute_pointiness_bytes(
+    cage: &Mesh,
+    normals: &[[f32; 3]],
+) -> Option<Vec<u8>> {
+    let values = pointiness(cage, normals)?;
+    if values.is_empty() || !values.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(encode_rgba_bytes(&values))
+}
+
+pub(in crate::blend_bridge) fn attribute_values_from_cached(
+    mesh: &Mesh,
+    name: &str,
+    extra_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
+    file_generic: Option<&[ba_blend::mesh::GenericAttribute]>,
+) -> Option<(MeshDomain, Vec<[f32; 4]>)> {
+    if let Some(extra) = extra_generic
+        && let Some(attribute) = extra.iter().find(|attribute| attribute.name == name)
+    {
+        return Some(generic_attribute_to_rgba(attribute));
+    }
+    if let Some(color) = mesh.colors.iter().find(|color| color.name == name) {
+        return Some((color.domain, color.values.clone()));
+    }
+    if let Some(attributes) = file_generic
+        && let Some(attribute) = attributes.iter().find(|attribute| attribute.name == name)
+    {
+        return Some(generic_attribute_to_rgba(attribute));
+    }
+    if let Some(layer) = mesh
+        .float2_attributes
+        .iter()
+        .find(|layer| layer.name == name)
+    {
+        return Some((
+            layer.domain,
+            layer
+                .values
+                .iter()
+                .map(|&[u, v]| [u, v, 0.0, 1.0])
+                .collect(),
+        ));
+    }
+    None
+}
+
 fn attribute_values(
     file: &Blend<'_>,
     mesh: &Mesh,
@@ -629,6 +728,9 @@ enum EvalVariant {
 struct EvaluatedMesh {
     lowered: ba_scene_graph::Mesh,
     cage: Option<Mesh>,
+    positions_hash: ba_scene_graph::H,
+    indices_hash: ba_scene_graph::H,
+    generic_domains: HashMap<String, MeshDomain>,
 }
 
 #[allow(dead_code)]
@@ -699,6 +801,7 @@ fn evaluate_attribute_mesh(
     frame: f32,
     remaining: &mut usize,
     warnings: &mut Vec<String>,
+    generic_cache: &mut HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>>,
 ) -> Option<EvaluatedMesh> {
     let cached_entry = nodes_context
         .cache_meshes
@@ -714,15 +817,23 @@ fn evaluate_attribute_mesh(
         let map = mesh.uv_map(uv_name)?;
         mesh.uvs = map.values.clone();
     }
-    if !apply_shape_keys(file, object, &mut mesh, skins, frame) {
+    if cached_entry.is_none() && !apply_shape_keys(file, object, &mut mesh, skins, frame) {
         return None;
     }
-    if matches!(variant, EvalVariant::Base) {
+    let mut generic_domains = HashMap::new();
+    if matches!(variant, EvalVariant::Base) && !generic_names.is_empty() {
+        let extra_generic = cached_entry.map(|s| s.generic_attributes.as_slice());
+        let file_generic = generic_cache
+            .entry(mesh.old)
+            .or_insert_with(|| file.generic_attributes(&mesh).map_or_else(|_| Vec::new(), |(a, _)| a))
+            .as_slice();
         for raw_name in generic_names {
-            let extra_generic = cached_entry.map(|s| s.generic_attributes.as_slice());
-            let Some((domain, values)) = attribute_values(file, &mesh, raw_name, extra_generic) else {
+            let Some((domain, values)) =
+                attribute_values_from_cached(&mesh, raw_name, extra_generic, Some(file_generic))
+            else {
                 continue;
             };
+            generic_domains.insert(raw_name.clone(), domain);
             let expected = match domain {
                 MeshDomain::Point => mesh.positions.len(),
                 MeshDomain::Corner => mesh.corner_verts.len(),
@@ -773,9 +884,28 @@ fn evaluate_attribute_mesh(
     if lowered.indices.is_empty() {
         return None;
     }
+    let p_bytes: Vec<u8> = lowered
+        .positions
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(super::super::geometry::color_bytes)
+        .collect();
+    let t_bytes: Vec<u8> = lowered
+        .indices
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let positions_hash = wire::slab_hash(13, 7, 12, lowered.positions.len() as u64, &p_bytes);
+    let indices_hash = wire::slab_hash(13, 9, 12, lowered.indices.len() as u64, &t_bytes);
     Some(EvaluatedMesh {
         lowered,
         cage: cage.or(Some(mesh)),
+        positions_hash,
+        indices_hash,
+        generic_domains,
     })
 }
 
@@ -936,6 +1066,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     let mut budget = usize::MAX;
     let mut warnings = Vec::new();
     let mut eval_cache: HashMap<(u64, EvalVariant), Option<EvaluatedMesh>> = HashMap::new();
+    let mut generic_cache: HashMap<u64, Vec<ba_blend::mesh::GenericAttribute>> = HashMap::new();
     let mut staged: HashSet<(u64, String)> = HashSet::new();
     let mut attempted: HashSet<(u64, String)> = HashSet::new();
     for plan in &mut plans {
@@ -964,41 +1095,13 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                     continue;
                 }
                 let clear_pointiness = pointiness_objects.contains(&o.old);
-                let (variant, mut generic_source) = if is_uv {
+                let variant = if is_uv {
                     let Some(uv_name) = name.strip_prefix(UV) else {
                         continue;
                     };
-                    (EvalVariant::Uv(uv_name.to_string()), None)
-                } else if is_pointiness {
-                    (EvalVariant::Base, None)
+                    EvalVariant::Uv(uv_name.to_string())
                 } else {
-                    let cached_entry = nodes_context
-                        .cache_meshes
-                        .and_then(|map| map.get(&o.old));
-                    let Some(mut source_mesh) = (if let Some(staged) = cached_entry {
-                        let mut m = staged.mesh.clone();
-                        m.old = source_id;
-                        Some(m)
-                    } else {
-                        load_base_mesh(file, o, source_id, &evaluated_meshes)
-                    }) else {
-                        continue;
-                    };
-                    if cached_entry.is_none()
-                        && !apply_shape_keys(file, o, &mut source_mesh, skins, frame)
-                    {
-                        continue;
-                    }
-                    let extra_generic = cached_entry.map(|s| s.generic_attributes.as_slice());
-                    let Some(values) = attribute_values(
-                        file,
-                        &source_mesh,
-                        raw_generic_name(name),
-                        extra_generic,
-                    ) else {
-                        continue;
-                    };
-                    (EvalVariant::Base, Some((source_mesh, values)))
+                    EvalVariant::Base
                 };
                 let cache_key = (o.old, variant.clone());
                 if !eval_cache.contains_key(&cache_key) {
@@ -1019,6 +1122,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                         frame,
                         &mut budget,
                         &mut warnings,
+                        &mut generic_cache,
                     );
                     eval_cache.insert(cache_key.clone(), evaluated);
                 }
@@ -1043,8 +1147,7 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                     pointiness(cage, &evaluated.lowered.normals)
                         .map(|values| (false, values))
                 } else {
-                    let Some((_source_mesh, (domain, _source_values))) = generic_source.take()
-                    else {
+                    let Some(&domain) = evaluated.generic_domains.get(raw_generic_name(name)) else {
                         continue;
                     };
                     let Some(evaluated_mesh) = evaluated.cage.as_ref() else {
@@ -1133,53 +1236,16 @@ pub(in crate::blend_bridge) fn stage_evaluated(
                 if values.is_empty() || !values.iter().flatten().all(|v| v.is_finite()) {
                     continue;
                 }
-                let p: Vec<_> = evaluated
-                    .lowered
-                    .positions
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .flat_map(super::super::geometry::color_bytes)
-                    .collect();
-                let t: Vec<_> = evaluated
-                    .lowered
-                    .indices
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .flat_map(u32::to_le_bytes)
-                    .collect();
-                let mut data = b"BAATTR02".to_vec();
-                data.extend(wire::slab_hash(
-                    13,
-                    7,
-                    12,
-                    evaluated.lowered.positions.len() as u64,
-                    &p,
-                ));
-                data.extend(wire::slab_hash(
-                    13,
-                    9,
-                    12,
-                    evaluated.lowered.indices.len() as u64,
-                    &t,
-                ));
-                data.extend(key(b"OB", o.old));
-                data.extend((emit_label.len() as u32).to_le_bytes());
-                data.extend(emit_label.as_bytes());
-                data.push(u8::from(corners));
-                data.extend(
-                    values
-                        .into_iter()
-                        .flatten()
-                        .flat_map(super::super::geometry::color_bytes),
+                let raw_vals = encode_rgba_bytes(&values);
+                let (asset_id, data) = encode_baattr02(
+                    evaluated.positions_hash,
+                    evaluated.indices_hash,
+                    key(b"OB", o.old),
+                    &emit_label,
+                    corners,
+                    &raw_vals,
                 );
-                let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
-                scene
-                    .assets
-                    .0
-                    .entry(h[..16].try_into().unwrap())
-                    .or_insert(data);
+                scene.assets.0.entry(asset_id).or_insert(data);
                 staged.insert(stage_key);
                 if is_generic {
                     plan.staged_generic.insert(name.clone());

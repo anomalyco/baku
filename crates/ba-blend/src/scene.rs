@@ -1490,6 +1490,12 @@ impl<'a> Blend<'a> {
         self.ids("CA").map(|v| Camera::from_value(self, v))
     }
 
+    /// Decode one camera datablock by ID address.
+    pub fn camera(&self, old: u64) -> Option<Camera> {
+        let value = self.get(old).filter(|v| v.ty() == "Camera")?;
+        Some(Camera::from_value(self, value))
+    }
+
     /// Iterate typed lights in file order.
     pub fn lights(&self) -> impl Iterator<Item = Light> + '_ {
         self.ids("LA").map(Light::from_value)

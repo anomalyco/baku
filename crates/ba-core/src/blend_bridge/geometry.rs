@@ -472,6 +472,266 @@ pub(super) fn face_normals(m: &BlendMesh, workers: usize) -> Vec<[f32; 3]> {
     result
 }
 
+/// Precomputed vertex->incident-face CSR adjacency and base triangulation for
+/// topology-preserving dynamic meshes (e.g. shape-key / deform-only animation).
+/// Every vertex's incident corners are stored in ascending polygon order so
+/// parallel angle-weighted vertex normal accumulation is bit-identical to
+/// sequential `compute_vertex_normals`.
+pub(super) struct DeformTopologyCache {
+    vertex_count: usize,
+    face_count: usize,
+    /// CSR offsets of length `vertex_count + 1`.
+    csr_offsets: Vec<u32>,
+    /// `(face_idx, prev_vert, next_vert)` per incident corner in ascending face order.
+    csr_entries: Vec<(u32, u32, u32)>,
+    /// Starting triangle index in `prev_indices` for each face (length `face_count + 1`).
+    /// Present only when every face has 3 or 4 corners and zero degenerate triangles were dropped.
+    face_tri_offsets: Option<Vec<u32>>,
+    /// Base triangulation indices from the cached snapshot.
+    prev_indices: Vec<[u32; 3]>,
+    /// True when the mesh uses smooth vertex normals (no flat faces, no sharp edges,
+    /// no custom normals) so `normals` is one normal per vertex.
+    #[allow(dead_code)]
+    pub smooth_vertex_normals: bool,
+}
+
+impl DeformTopologyCache {
+    pub(super) fn build(m: &BlendMesh, base_indices: Vec<[u32; 3]>) -> Option<Self> {
+        let vertex_count = m.positions.len();
+        let face_count = m.face_count();
+        if vertex_count == 0 || face_count == 0 || vertex_count > u32::MAX as usize {
+            return None;
+        }
+        // Only accelerate pure smooth vertex-normal meshes (no flat faces, no sharp edges, no custom normals).
+        let any_flat = (0..face_count).any(|f| !is_smooth(m, f));
+        let has_sharp_edges = m.sharp_edge.contains(&true);
+        let smooth_vertex_normals = !any_flat && !has_sharp_edges;
+        if !smooth_vertex_normals {
+            return None;
+        }
+        // Build exact-order CSR vertex->incident-face table.
+        let mut counts = vec![0u32; vertex_count];
+        for pair in m.face_offsets.windows(2) {
+            let start = usize::try_from(pair[0]).ok()?;
+            let end = usize::try_from(pair[1]).ok()?;
+            for &v in m.corner_verts.get(start..end)? {
+                let vi = usize::try_from(v).ok()?;
+                if vi >= vertex_count {
+                    return None;
+                }
+                counts[vi] += 1;
+            }
+        }
+        let mut csr_offsets = Vec::with_capacity(vertex_count + 1);
+        let mut total = 0u32;
+        for &c in &counts {
+            csr_offsets.push(total);
+            total = total.checked_add(c)?;
+        }
+        csr_offsets.push(total);
+        let mut write_pos = csr_offsets[..vertex_count].to_vec();
+        let mut csr_entries = vec![(0u32, 0u32, 0u32); total as usize];
+        for (face, pair) in m.face_offsets.windows(2).enumerate() {
+            let start = pair[0] as usize;
+            let end = pair[1] as usize;
+            let verts = &m.corner_verts[start..end];
+            let len = verts.len();
+            for (i, &v) in verts.iter().enumerate() {
+                let vi = v as usize;
+                let prev = verts[(i + len - 1) % len] as u32;
+                let next = verts[(i + 1) % len] as u32;
+                let pos = write_pos[vi] as usize;
+                write_pos[vi] += 1;
+                csr_entries[pos] = (face as u32, prev, next);
+            }
+        }
+        // Check if every face is a triangle or quad with non-degenerate vertices so
+        // per-face triangulation offsets are exact and 100% parallelizable.
+        let mut tri_offsets = Vec::with_capacity(face_count + 1);
+        let mut tri_cursor = 0u32;
+        let mut all_simple = true;
+        for pair in m.face_offsets.windows(2) {
+            let start = pair[0] as usize;
+            let end = pair[1] as usize;
+            let n = end - start;
+            tri_offsets.push(tri_cursor);
+            if n == 3 {
+                let v0 = m.corner_verts[start];
+                let v1 = m.corner_verts[start + 1];
+                let v2 = m.corner_verts[start + 2];
+                if v0 == v1 || v1 == v2 || v0 == v2 {
+                    all_simple = false;
+                    break;
+                }
+                tri_cursor = tri_cursor.checked_add(1)?;
+            } else if n == 4 {
+                let v0 = m.corner_verts[start];
+                let v1 = m.corner_verts[start + 1];
+                let v2 = m.corner_verts[start + 2];
+                let v3 = m.corner_verts[start + 3];
+                if v0 == v1 || v0 == v2 || v0 == v3 || v1 == v2 || v1 == v3 || v2 == v3 {
+                    all_simple = false;
+                    break;
+                }
+                tri_cursor = tri_cursor.checked_add(2)?;
+            } else {
+                all_simple = false;
+                break;
+            }
+        }
+        tri_offsets.push(tri_cursor);
+        let face_tri_offsets =
+            (all_simple && tri_cursor as usize == base_indices.len()).then_some(tri_offsets);
+        Some(Self {
+            vertex_count,
+            face_count,
+            csr_offsets,
+            csr_entries,
+            face_tri_offsets,
+            prev_indices: base_indices,
+            smooth_vertex_normals,
+        })
+    }
+
+    /// Attempt fast topology-preserving deformation lowering for `positions`.
+    /// Returns `Some(vertex_normals)` if every face's Blender-exact triangulation
+    /// matches `prev_indices` identically; returns `None` if any quad diagonal
+    /// flipped (caller falls back seamlessly to full `geometry::lower`).
+    pub(super) fn try_deform_normals(
+        &self,
+        m: &BlendMesh,
+        positions: &[[f32; 3]],
+    ) -> Option<Vec<[f32; 3]>> {
+        if positions.len() != self.vertex_count || m.face_count() != self.face_count {
+            return None;
+        }
+        let tri_offsets = self.face_tri_offsets.as_ref()?;
+        let workers = if self.vertex_count >= 32_768 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 16)
+        } else {
+            1
+        };
+
+        // 1) Parallel check that triangulation is bit-identical to `prev_indices`
+        //    AND compute face normals in the same pass!
+        let mut f_normals = vec![[0.0f32; 3]; self.face_count];
+        let corner_verts = m.corner_verts.as_slice();
+        let face_offsets = m.face_offsets.as_slice();
+        let prev_indices = self.prev_indices.as_slice();
+        let tri_ok = {
+            let run_chunk = |first_face: usize, out: &mut [[f32; 3]]| -> bool {
+                let mut tris = Vec::with_capacity(2);
+                for (i, fn_slot) in out.iter_mut().enumerate() {
+                    let face = first_face + i;
+                    let start = face_offsets[face] as usize;
+                    let end = face_offsets[face + 1] as usize;
+                    let verts = &corner_verts[start..end];
+                    *fn_slot = polygon_normal(positions, verts);
+                    let t0 = tri_offsets[face] as usize;
+                    if verts.len() == 3 {
+                        let expected = [verts[0] as u32, verts[1] as u32, verts[2] as u32];
+                        if prev_indices[t0] != expected {
+                            return false;
+                        }
+                    } else {
+                        tris.clear();
+                        if !corner_tris::corner_tris(
+                            4,
+                            |k| positions[verts[k] as usize],
+                            &mut tris,
+                        ) || tris.len() != 2
+                        {
+                            return false;
+                        }
+                        let e0 = [
+                            verts[tris[0][0]] as u32,
+                            verts[tris[0][1]] as u32,
+                            verts[tris[0][2]] as u32,
+                        ];
+                        let e1 = [
+                            verts[tris[1][0]] as u32,
+                            verts[tris[1][1]] as u32,
+                            verts[tris[1][2]] as u32,
+                        ];
+                        if prev_indices[t0] != e0 || prev_indices[t0 + 1] != e1 {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            if workers <= 1 {
+                run_chunk(0, &mut f_normals)
+            } else {
+                let chunk = self.face_count.div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let (first, rest) = f_normals.split_at_mut(chunk);
+                    let mut handles = Vec::with_capacity(workers);
+                    for (i, slice) in rest.chunks_mut(chunk).enumerate() {
+                        let first_face = (i + 1) * chunk;
+                        handles.push(scope.spawn(move || run_chunk(first_face, slice)));
+                    }
+                    let mut ok = run_chunk(0, first);
+                    for h in handles {
+                        ok &= h.join().unwrap_or(false);
+                    }
+                    ok
+                })
+            }
+        };
+        if !tri_ok {
+            return None;
+        }
+
+        // 2) Parallel bit-exact angle-weighted vertex normals using CSR in ascending face order!
+        let mut v_normals = vec![[0.0f32; 3]; self.vertex_count];
+        let csr_offsets = self.csr_offsets.as_slice();
+        let csr_entries = self.csr_entries.as_slice();
+        let f_normals_ref = f_normals.as_slice();
+        let run_verts = |first_v: usize, out: &mut [[f32; 3]]| {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let v = first_v + i;
+                let s = csr_offsets[v] as usize;
+                let e = csr_offsets[v + 1] as usize;
+                if s == e {
+                    let n = normalize(positions[v]);
+                    *dst = if dot(n, n) > 0. { n } else { [0., 0., 1.] };
+                    continue;
+                }
+                let p = positions[v];
+                let mut sum = [0.0f32; 3];
+                for &(face, prev_v, next_v) in &csr_entries[s..e] {
+                    let prev = positions[prev_v as usize];
+                    let next = positions[next_v as usize];
+                    let angle = corner_angle(dot(normalize(sub(prev, p)), normalize(sub(next, p))));
+                    let n = f_normals_ref[face as usize];
+                    sum[0] += n[0] * angle;
+                    sum[1] += n[1] * angle;
+                    sum[2] += n[2] * angle;
+                }
+                let n = normalize(sum);
+                *dst = if dot(n, n) > 0. { n } else { [0., 0., 1.] };
+            }
+        };
+        if workers <= 1 {
+            run_verts(0, &mut v_normals);
+        } else {
+            let chunk = self.vertex_count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let (first, rest) = v_normals.split_at_mut(chunk);
+                for (i, slice) in rest.chunks_mut(chunk).enumerate() {
+                    let first_v = (i + 1) * chunk;
+                    scope.spawn(move || run_verts(first_v, slice));
+                }
+                run_verts(0, first);
+            });
+        }
+        Some(v_normals)
+    }
+}
+
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     let mut output = lower_attributes(m, slots)?;

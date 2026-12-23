@@ -2,7 +2,27 @@
 use anyhow::Result;
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Scene, wire};
+use std::cell::Cell;
 use std::fmt::Write;
+
+thread_local! {
+    static DENOISE_USE_GPU_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub(crate) fn with_denoise_use_gpu_override<T>(
+    value: Option<bool>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DENOISE_USE_GPU_OVERRIDE.set(self.0);
+        }
+    }
+    let prev = DENOISE_USE_GPU_OVERRIDE.replace(value);
+    let _guard = Guard(prev);
+    run()
+}
 
 // Add-on settings reside in ID.system_properties (or ID.properties) in 5.x.
 // Value::list() detects malformed cyclic IDProperty lists.
@@ -380,10 +400,14 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         let n = v as u32;
         if matches!(n, 0 | 2 | 4 | 8) { n } else { 0 }
     });
-    let denoise_use_gpu = match property(cycles, "denoising_use_gpu") {
-        None => 0u8,
-        Some(0.0) => 1,
-        Some(_) => 2,
+    let denoise_use_gpu = match DENOISE_USE_GPU_OVERRIDE.get() {
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+        None => match property(cycles, "denoising_use_gpu") {
+            None => 0u8,
+            Some(0.0) => 1,
+            Some(_) => 2,
+        },
     };
     let denoiser_prefilter = property(cycles, "denoising_prefilter")
         .filter(|v| (1.0..=3.0).contains(v))

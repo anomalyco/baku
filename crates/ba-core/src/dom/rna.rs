@@ -162,7 +162,7 @@ impl NativeEngine {
         let id = self
             .doc
             .evaluated()
-            .object_id(self.value(object)?.id_name())
+            .object_id_by_old(object.old())
             .ok_or_else(|| ShimError::missing("camera outside scene"))?;
         let c = graph
             .camera(id)

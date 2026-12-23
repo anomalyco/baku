@@ -422,6 +422,9 @@ struct Document {
     ephemeral_packed: Arc<HashSet<u64>>,
     eval_cache: Arc<crate::blend_bridge::EvalCache>,
     authored_rev: u64,
+    plan_rev: u64,
+    id_table_rev: u64,
+    denoise_use_gpu_override: Option<bool>,
     cache: Arc<DomCache>,
     next_addr: u64,
     dirty: bool,
@@ -532,6 +535,8 @@ impl Document {
         reuse_cache: Option<Arc<crate::blend_bridge::EvalCache>>,
     ) -> Result<Self> {
         let authored_rev = next_authored_rev();
+        let plan_rev = authored_rev;
+        let id_table_rev = authored_rev;
         let eval_cache = reuse_cache
             .or_else(|| previous.map(|doc| Arc::clone(&doc.eval_cache)))
             .unwrap_or_default();
@@ -587,7 +592,7 @@ impl Document {
             }
         } else {
             let authored = Blend::from_reader(bytes, usize::MAX)?;
-            let patches = eval::compute_channel_patches_blend(&authored, None)?;
+            let patches = eval::compute_channel_patches_blend(&authored, None, None)?;
             let (namespace, document_id) =
                 crate::blend_bridge::derive_identity(&authored, namespace, document_id);
             match patches {
@@ -678,6 +683,9 @@ impl Document {
                 .unwrap_or_default(),
             eval_cache,
             authored_rev,
+            plan_rev,
+            id_table_rev,
+            denoise_use_gpu_override: None,
             next_addr,
             cache: Arc::new(DomCache::default()),
             dirty: false,
@@ -742,18 +750,35 @@ impl Document {
         finished: edit::EditFinish,
         previous: &Document,
         preserve_authored_rev: bool,
+        preserve_plan_rev: bool,
     ) -> Result<Document> {
-        let original = (!finished.bytes.starts_with(b"BLENDER"))
-            .then(|| Arc::<[u8]>::from(finished.bytes.as_slice()));
         let prev_blend = previous.file.blend();
-        let new_blend = Blend::from_edit_parts(
-            prev_blend,
-            finished.bytes,
-            finished.blocks,
-            finished.owners,
-            finished.old_to_new,
-            finished.added_positions,
-        )?;
+        let (original, new_blend) = match finished.payload {
+            edit::EditPayload::BlockOverrides(patches) => {
+                let new_blend = prev_blend.with_block_overrides(patches)?;
+                (None, new_blend)
+            }
+            edit::EditPayload::Full {
+                bytes,
+                blocks,
+                owners,
+                old_to_new,
+                added_positions,
+            } => {
+                let original = (!bytes.starts_with(b"BLENDER"))
+                    .then(|| Arc::<[u8]>::from(bytes.as_slice()));
+                let new_blend = Blend::from_edit_parts(
+                    prev_blend,
+                    bytes,
+                    blocks,
+                    owners,
+                    old_to_new,
+                    added_positions,
+                )?;
+                (original, new_blend)
+            }
+        };
+        let mut id_table_changed = false;
         let added: HashSet<Key> = finished.added.iter().copied().collect();
         for &key in &finished.added {
             if key.is_data() {
@@ -764,6 +789,7 @@ impl Document {
             };
             if let Some(value) = new_blend.get(key.old) {
                 new_blend.note_id_added(block.code, key.old, value.id_name());
+                id_table_changed = true;
             }
         }
         for &key in &finished.deleted {
@@ -775,6 +801,7 @@ impl Document {
             };
             if let Some(value) = prev_blend.get(key.old) {
                 new_blend.note_id_removed(block.code, key.old, value.id_name());
+                id_table_changed = true;
             }
         }
         for &key in &finished.changed_keys {
@@ -798,6 +825,7 @@ impl Document {
                 let new_name = new_value.id_name();
                 if old_name != new_name {
                     new_blend.note_id_renamed(old_block.code, old_name, new_name);
+                    id_table_changed = true;
                 }
             }
         }
@@ -855,6 +883,17 @@ impl Document {
             } else {
                 next_authored_rev()
             },
+            plan_rev: if preserve_plan_rev {
+                previous.plan_rev
+            } else {
+                next_authored_rev()
+            },
+            id_table_rev: if id_table_changed {
+                next_authored_rev()
+            } else {
+                previous.id_table_rev
+            },
+            denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::clone(&previous.cache),
             next_addr: finished.next_addr,
             dirty: true,
@@ -900,6 +939,9 @@ impl Document {
             ephemeral_packed: Arc::clone(&previous.ephemeral_packed),
             eval_cache: Arc::clone(&previous.eval_cache),
             authored_rev: next_authored_rev(),
+            plan_rev: next_authored_rev(),
+            id_table_rev: next_authored_rev(),
+            denoise_use_gpu_override: previous.denoise_use_gpu_override,
             cache: Arc::new(DomCache::default()),
             next_addr,
             dirty: true,
@@ -916,35 +958,44 @@ impl Document {
         doc.evaluated = None;
         doc.object_ids = Arc::new(OnceLock::new());
         doc.users_cache = Arc::new(OnceLock::new());
-        let adt_owners = self.eval_cache.adt_owners_for_rev(self.authored_rev);
-        if let Some(patched) =
-            eval::compute_channel_patches_blend(self.file.blend(), adt_owners.as_deref())?
-        {
-            let (sampled, graph) = eval::lower_blend_rev(
-                patched,
-                &self.path,
-                Some(self.file.namespace()),
-                Some(self.file.document_id()),
-                Some(&self.eval_cache),
-                Some(self.authored_rev),
-            )?;
-            doc.file = Arc::new(self.file.with_original_and_polygons(
-                Arc::clone(&graph),
-                sampled.warnings().to_vec(),
-                sampled.polygons_map(),
-            ));
-            doc.evaluated = Some(sampled);
-            doc.graph = graph;
-        } else {
-            let (sidecar, graph) = eval::lower_existing_sidecar_rev(
-                &self.file,
-                &self.path,
-                Some(&self.eval_cache),
-                Some(self.authored_rev),
-            )?;
-            doc.file = sidecar;
-            doc.graph = graph;
-        }
+        crate::blend_bridge::with_denoise_use_gpu_override(self.denoise_use_gpu_override, || -> Result<()> {
+            let adt_owners = self.eval_cache.adt_owners_for_rev(self.plan_rev);
+            let cached_actions = self.eval_cache.actions_for_rev(self.plan_rev);
+            let actions_ref = cached_actions
+                .as_ref()
+                .map(|(a, s)| (a.as_slice(), s.as_ref()));
+            if let Some(patched) = eval::compute_channel_patches_blend(
+                self.file.blend(),
+                adt_owners.as_deref(),
+                actions_ref,
+            )? {
+                let (sampled, graph) = eval::lower_blend_rev(
+                    patched,
+                    &self.path,
+                    Some(self.file.namespace()),
+                    Some(self.file.document_id()),
+                    Some(&self.eval_cache),
+                    Some(self.plan_rev),
+                )?;
+                doc.file = Arc::new(self.file.with_original_and_polygons(
+                    Arc::clone(&graph),
+                    sampled.warnings().to_vec(),
+                    sampled.polygons_map(),
+                ));
+                doc.evaluated = Some(sampled);
+                doc.graph = graph;
+            } else {
+                let (sidecar, graph) = eval::lower_existing_sidecar_rev(
+                    &self.file,
+                    &self.path,
+                    Some(&self.eval_cache),
+                    Some(self.plan_rev),
+                )?;
+                doc.file = sidecar;
+                doc.graph = graph;
+            }
+            Ok(())
+        })?;
         doc.apply_stacks_only()?;
         let doc = Arc::new(doc);
         if self.lazy.flushed.set(Arc::clone(&doc)).is_err() {
@@ -1023,6 +1074,7 @@ pub struct NativeEngine {
     transaction_created: Option<u64>,
     transaction_pending_link: Option<PendingLink>,
     defer_eval_depth: usize,
+    preserve_plan_rev_depth: usize,
 }
 
 struct CacheGuard {
@@ -1118,6 +1170,7 @@ impl NativeEngine {
             transaction_created: None,
             transaction_pending_link: None,
             defer_eval_depth: 0,
+            preserve_plan_rev_depth: 0,
         })
     }
     fn has_live_observers(&self) -> bool {
@@ -1354,8 +1407,16 @@ impl NativeEngine {
         }
     }
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        self.doc.clear_caches();
-        checkpoint.document.clear_caches();
+        let reset_ids = self.doc.id_table_rev != checkpoint.document.id_table_rev;
+        let reset_dom = self.doc.doc_generation != checkpoint.document.doc_generation;
+        if reset_dom {
+            self.doc.cache.reset();
+            checkpoint.document.cache.reset();
+        }
+        if reset_ids {
+            self.doc.file.blend().reset_indexes();
+            checkpoint.document.file.blend().reset_indexes();
+        }
         if !self.has_live_observers() {
             let head = if checkpoint.document.dirty {
                 &checkpoint.store_head
@@ -1461,6 +1522,7 @@ impl NativeEngine {
             transaction_created: None,
             transaction_pending_link: None,
             defer_eval_depth: 0,
+            preserve_plan_rev_depth: 0,
         };
         let result = run(&mut staged)?;
         let changed = staged.document().as_bytes() != self.document().as_bytes();
@@ -1508,11 +1570,21 @@ impl NativeEngine {
         self.publish((*flushed).clone(), (*graph).clone())
     }
     fn edit<T>(&mut self, stage: impl FnOnce(&mut Edit<'_>) -> Result<T>) -> Result<T> {
-        self.edit_with_rev(false, stage)
+        self.edit_with_revs(false, false, stage)
     }
-    fn edit_with_rev<T>(
+    pub(super) fn with_preserved_plan_rev<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.preserve_plan_rev_depth = self.preserve_plan_rev_depth.saturating_add(1);
+        let outcome = run(self);
+        self.preserve_plan_rev_depth = self.preserve_plan_rev_depth.saturating_sub(1);
+        outcome
+    }
+    fn edit_with_revs<T>(
         &mut self,
         preserve_authored_rev: bool,
+        preserve_plan_rev: bool,
         stage: impl FnOnce(&mut Edit<'_>) -> Result<T>,
     ) -> Result<T> {
         if self.transaction_pending_link.is_some() {
@@ -1537,7 +1609,11 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        if finished.bytes == self.document().as_bytes() {
+        let unchanged = match &finished.payload {
+            edit::EditPayload::BlockOverrides(patches) => patches.is_empty(),
+            edit::EditPayload::Full { bytes, .. } => bytes.as_slice() == self.document().as_bytes(),
+        };
+        if unchanged {
             return Ok(result);
         }
         let in_transaction = self.in_transaction;
@@ -1546,7 +1622,13 @@ impl NativeEngine {
         if in_transaction {
             self.transaction_edits = self.transaction_edits.saturating_add(1);
         }
-        let doc = match Document::parse_edit(finished, &self.doc, preserve_authored_rev) {
+        let preserve_plan = preserve_plan_rev || self.preserve_plan_rev_depth > 0;
+        let doc = match Document::parse_edit(
+            finished,
+            &self.doc,
+            preserve_authored_rev,
+            preserve_plan,
+        ) {
             Ok(doc) => doc,
             Err(error) => {
                 self.doc.file.blend().reset_indexes();
@@ -1565,6 +1647,31 @@ impl NativeEngine {
             }
         }
         Ok(result)
+    }
+    /// Stage DOM edits without eagerly flushing scene evaluation. The next
+    /// `snapshot()`, `defer_evaluation()`, or explicit edit flushes once.
+    pub fn defer_edit_no_flush<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.defer_eval_depth = self.defer_eval_depth.saturating_add(1);
+        let outcome = run(self);
+        self.defer_eval_depth = self.defer_eval_depth.saturating_sub(1);
+        outcome
+    }
+    /// Flush any deferred edits and publish the evaluated snapshot, returning
+    /// any evaluation error loudly instead of falling back to a prior snapshot.
+    pub fn flush_deferred(&mut self) -> Result<()> {
+        if self.doc.dirty {
+            let flushed = self.doc.flush_document()?;
+            if self.in_transaction {
+                self.doc = (*flushed).clone();
+            } else {
+                let graph = flushed.graph.clone();
+                self.publish((*flushed).clone(), (*graph).clone())?;
+            }
+        }
+        Ok(())
     }
     /// Batch a sequence of DOM edits (such as building a multi-node shader graph) and
     /// run evaluation once when the outermost batch finishes.
@@ -1594,6 +1701,17 @@ impl NativeEngine {
     pub fn authored_rev(&self) -> u64 {
         self.doc.authored_rev
     }
+    /// Set or clear an ephemeral render-time override for `cycles.denoising_use_gpu`
+    /// without mutating the authored `.blend` byte buffer (zero copy, O(1)).
+    pub fn set_denoise_use_gpu_override(&mut self, value: Option<bool>) -> Option<bool> {
+        let prev = self.doc.denoise_use_gpu_override;
+        if prev != value {
+            self.doc.denoise_use_gpu_override = value;
+            self.doc.dirty = true;
+            self.doc.lazy = Arc::new(LazyDoc::default());
+        }
+        prev
+    }
     pub fn frame_set(&mut self, frame: i32) -> Result<()> {
         self.frame_set_subframe(frame, 0.)
     }
@@ -1612,7 +1730,7 @@ impl NativeEngine {
         if self.frame() == frame && self.subframe().to_bits() == subframe.to_bits() {
             return Ok(());
         }
-        self.edit_with_rev(true, |e| {
+        self.edit_with_revs(true, true, |e| {
             e.int(scene.key, "r.cfra", frame.into())?;
             if e.value(scene.key)?.field("r.subframe").is_some() {
                 e.floats(scene.key, "r.subframe", &[subframe])?;

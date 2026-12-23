@@ -165,15 +165,55 @@ void remove_light(Scene &scene, Object *object)
   scene.delete_node(light);
 }
 
-ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool positions_only)
+ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
+                     const MeshUpdateMask &update)
 {
   auto *mesh = existing ? existing : scene.create_node<ccl::Mesh>();
   const bool parallel = !std::getenv("BA_CYCLES_SERIAL");
-  if (positions_only) {
+  if (update.in_place && existing) {
     auto *verts = mesh->get_position_for_write();
     copy_buffer(verts, m.p.data(), m.p.size(), parallel);
-    if (m.n.empty())
-      mesh->attributes.remove(ATTR_STD_VERTEX_NORMAL);
+    mesh->tag_position_modified();
+    if (update.normals_changed) {
+      const AttributeStandard std_kind =
+          m.corner_normals ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL;
+      if (m.n.empty()) {
+        mesh->attributes.remove(ATTR_STD_VERTEX_NORMAL);
+        mesh->attributes.remove(ATTR_STD_CORNER_NORMAL);
+      } else {
+        auto *attr = mesh->attributes.find(std_kind);
+        if (!attr)
+          attr = mesh->attributes.add(std_kind);
+        write_normals(attr->data_for_write<packed_normal>(), m.n, parallel);
+        attr->modified = true;
+      }
+    }
+    for (const auto &name : update.changed_colors) {
+      const auto it = m.colors.find(name);
+      if (it == m.colors.end())
+        continue;
+      const auto &[corners, data, _hash] = it->second;
+      auto *attr = mesh->attributes.find(ustring(name.c_str()));
+      if (!attr)
+        continue;
+      if (corners && name.starts_with("ba:.cycles.uv.")) {
+        require(data.size() % 16 == 0, "invalid UV attribute size");
+        auto *dst = attr->data_for_write<float2>();
+        const size_t count = data.size() / 16;
+        populate_ranges(count, sizeof(float2), parallel, [&](const auto &range) {
+          Reader r{data.subspan(range.begin() * 16, range.size() * 16)};
+          for (size_t i = range.begin(); i != range.end(); ++i) {
+            const float x = r.f32(), y = r.f32();
+            r.f32();
+            r.f32();
+            dst[i] = make_float2(x, y);
+          }
+        });
+      } else {
+        copy_buffer(attr->data_for_write<float4>(), data.data(), data.size(), parallel);
+      }
+      attr->modified = true;
+    }
     if (m.generated) {
       generated(*mesh, verts, m.vertices, parallel);
       mesh->attributes.find(ATTR_STD_GENERATED)->modified = true;
@@ -217,7 +257,7 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
     copy_buffer(uv, m.uv.data(), m.uv.size(), parallel);
   }
   for (const auto &[name, color] : m.colors) {
-    const auto &[corners, data] = color;
+    const auto &[corners, data, _content_hash] = color;
     if (corners && name.starts_with("ba:.cycles.uv.")) {
       require(data.size() % 16 == 0, "invalid UV attribute size");
       auto *attr = mesh->attributes.add(ustring(name.c_str()), TypeFloat2, ATTR_ELEMENT_CORNER);

@@ -371,7 +371,8 @@ impl NativeEngine {
         }
         Ok(self.renderer.as_ref().unwrap())
     }
-    fn render_cycles_inner<F, P>(
+    #[allow(clippy::too_many_arguments)]
+    fn render_cycles_inner<F, P, O>(
         &mut self,
         snapshot: Arc<Snapshot>,
         config: LiveConfig,
@@ -379,10 +380,12 @@ impl NativeEngine {
         started: Instant,
         mut cancelled: F,
         mut progress: P,
+        while_rendering: O,
     ) -> Result<LiveFrame>
     where
         F: FnMut() -> bool,
         P: FnMut(&LiveFrame),
+        O: FnOnce(&mut Self) -> Result<()>,
     {
         if !self.gpu && !config.device.eq_ignore_ascii_case("CPU") {
             return Err(ShimError::invalid(
@@ -400,13 +403,15 @@ impl NativeEngine {
         if !compatible {
             self.renderer = Some(LiveRenderer::start_idle(&self.store, config.clone())?);
         }
-        let request_id = self.renderer.as_ref().unwrap().submit_render(
+        let request_id = self.renderer.as_ref().unwrap().submit_render_with_linear(
             snapshot,
             config.width,
             config.height,
             config.samples.clone(),
             config.denoise,
+            config.need_linear,
         )?;
+        while_rendering(self)?;
         let cancel = self.cancel_token();
         let start = cancel.counter();
         let result: Result<LiveFrame> = {
@@ -453,7 +458,7 @@ impl NativeEngine {
     ) -> Result<LiveFrame> {
         let started = Instant::now();
         let snapshot = self.snapshot();
-        self.render_cycles_inner(snapshot, config, timeout, started, || false, progress)
+        self.render_cycles_inner(snapshot, config, timeout, started, || false, progress, |_| Ok(()))
     }
     /// Convenience wrapper around [`NativeEngine::render_cycles`] returning
     /// encoded output metadata and pixels.
@@ -536,6 +541,33 @@ impl NativeEngine {
             started,
             cancelled,
             progress,
+            |_| Ok(()),
+        )?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))
+    }
+
+    /// Submit `snapshot` to the persistent Cycles worker, immediately invoke
+    /// `while_rendering(self)` on the CPU (for example to evaluate frame N+1
+    /// while the GPU path-traces frame N), then wait for `snapshot` to finish.
+    pub fn render_cycles_snapshot_overlapping(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        config: LiveConfig,
+        timeout: Duration,
+        cancelled: impl FnMut() -> bool,
+        progress: impl FnMut(&LiveFrame),
+        while_rendering: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<RenderOutput> {
+        let started = Instant::now();
+        let frame = self.render_cycles_inner(
+            Arc::clone(&snapshot),
+            config,
+            timeout,
+            started,
+            cancelled,
+            progress,
+            while_rendering,
         )?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_live(frame, &snapshot, elapsed_ms))

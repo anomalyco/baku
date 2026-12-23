@@ -54,6 +54,10 @@ pub struct LiveConfig {
     /// Enable final-frame OpenImageDenoise (`--oidn`). Defaults to `false`
     /// to preserve raw parity for one-shot validation renders.
     pub denoise: bool,
+    /// Whether to copy the scene-linear RGBA32F buffer from worker shm.
+    /// Defaults to `true`; 8-bit sRGB PNG renders without bloom can set `false`
+    /// to skip copying ~15 MiB of unused float pixels per 720p frame.
+    pub need_linear: bool,
 }
 
 impl LiveConfig {
@@ -66,6 +70,7 @@ impl LiveConfig {
             samples,
             device: "CPU".to_owned(),
             denoise: false,
+            need_linear: true,
         }
     }
 
@@ -80,6 +85,13 @@ impl LiveConfig {
     #[must_use]
     pub fn with_denoise(mut self, denoise: bool) -> Self {
         self.denoise = denoise;
+        self
+    }
+
+    /// Enable or disable reading the scene-linear float4 pixel plane from shm.
+    #[must_use]
+    pub fn with_linear(mut self, need_linear: bool) -> Self {
+        self.need_linear = need_linear;
         self
     }
 }
@@ -459,6 +471,7 @@ enum SupervisorCmd {
         height: u32,
         samples: Vec<u32>,
         denoise: bool,
+        need_linear: bool,
     },
     Reattach(SceneStore),
 }
@@ -1412,6 +1425,7 @@ fn le_f64(bytes: &[u8], offset: usize) -> f64 {
 fn read_frame(
     notification: &Notification,
     verify_request_id: Option<u64>,
+    need_linear: bool,
 ) -> Result<Option<LiveFrame>, String> {
     let mut file = match File::open(&notification.shm_path) {
         Ok(file) => file,
@@ -1460,22 +1474,28 @@ fn read_frame(
     let mut header = [0u8; HEADER_LEN];
     let pixel_count = usize::try_from(pixels).map_err(|_| "pixel count overflow".to_owned())?;
     let mut rgba8 = vec![0; pixel_count * 4];
-    let mut linear = vec![[0.0f32; 4]; pixel_count];
     file.read_exact(&mut header)
         .and_then(|()| file.read_exact(&mut rgba8))
         .map_err(|e| format!("reading AgX frame: {e}"))?;
-    // Read directly into the final allocation, still between sequence
-    // checks. This buffer is private, never a view into a writable slot.
-    // SAFETY: [f32; 4] has no padding, all bit patterns are valid, and
-    // the exclusive byte borrow ends before the next use of linear.
-    let len = size_of_val(linear.as_slice());
-    let bytes = unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), len) };
-    file.read_exact(bytes)
-        .map_err(|e| format!("reading linear frame: {e}"))?;
-    #[cfg(target_endian = "big")]
-    for value in linear.as_flattened_mut() {
-        *value = f32::from_bits(value.to_bits().swap_bytes());
-    }
+    let linear = if need_linear {
+        let mut linear = vec![[0.0f32; 4]; pixel_count];
+        // Read directly into the final allocation, still between sequence
+        // checks. This buffer is private, never a view into a writable slot.
+        // SAFETY: [f32; 4] has no padding, all bit patterns are valid, and
+        // the exclusive byte borrow ends before the next use of linear.
+        let len = size_of_val(linear.as_slice());
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), len) };
+        file.read_exact(bytes)
+            .map_err(|e| format!("reading linear frame: {e}"))?;
+        #[cfg(target_endian = "big")]
+        for value in linear.as_flattened_mut() {
+            *value = f32::from_bits(value.to_bits().swap_bytes());
+        }
+        linear
+    } else {
+        Vec::new()
+    };
     fence(Ordering::SeqCst);
     let second = load_sequence();
     if second != first {
@@ -1514,10 +1534,11 @@ fn read_frame(
     if (elapsed_ms - notification.elapsed_ms).abs() > tolerance {
         return Err("shm elapsed_ms does not match notification".to_owned());
     }
-    if linear
-        .as_flattened()
-        .iter()
-        .fold(false, |bad, value| bad | !value.is_finite())
+    if need_linear
+        && linear
+            .as_flattened()
+            .iter()
+            .fold(false, |bad, value| bad | !value.is_finite())
     {
         return Err("shm linear framebuffer contains a non-finite value".to_owned());
     }
@@ -1537,7 +1558,8 @@ struct InFlight {
     width: u32,
     height: u32,
     samples: Vec<u32>,
-    denoise: bool,
+    _denoise: bool,
+    need_linear: bool,
     staged: Arc<StagedInput>,
 }
 
@@ -1549,6 +1571,7 @@ struct PendingRender {
     height: u32,
     samples: Vec<u32>,
     denoise: bool,
+    need_linear: bool,
 }
 
 struct Supervisor {
@@ -1677,6 +1700,7 @@ impl Supervisor {
                     height,
                     samples,
                     denoise,
+                    need_linear,
                 } => self.pending_explicit.push_back(PendingRender {
                     request_id,
                     snapshot,
@@ -1684,6 +1708,7 @@ impl Supervisor {
                     height,
                     samples,
                     denoise,
+                    need_linear,
                 }),
                 SupervisorCmd::Reattach(store) => self.reattach_store(store),
             }
@@ -1892,7 +1917,7 @@ impl Supervisor {
             self.release_staged_upto(request_id);
             return;
         }
-        let Some((orig_revision, width, height, sample_ok, last_sample, _denoise)) =
+        let Some((orig_revision, width, height, sample_ok, last_sample, need_linear)) =
             self.inflight.get(&request_id).map(|inflight| {
                 (
                     inflight.orig_revision,
@@ -1900,7 +1925,7 @@ impl Supervisor {
                     inflight.height,
                     inflight.samples.contains(&notification.samples_done),
                     *inflight.samples.last().unwrap(),
-                    inflight.denoise,
+                    inflight.need_linear,
                 )
             })
         else {
@@ -1958,7 +1983,7 @@ impl Supervisor {
             }
         }
         let verify_request_id = self.features.request_id.then_some(request_id);
-        match read_frame(&notification, verify_request_id) {
+        match read_frame(&notification, verify_request_id, need_linear) {
             Ok(None) => {}
             Ok(Some(mut frame)) => {
                 frame.revision = orig_revision;
@@ -2009,6 +2034,7 @@ impl Supervisor {
                 height: self.config.height,
                 samples: self.config.samples.clone(),
                 denoise: self.config.denoise,
+                need_linear: true,
             }
         } else {
             return;
@@ -2147,7 +2173,8 @@ impl Supervisor {
                 width: pending.width,
                 height: pending.height,
                 samples: pending.samples.clone(),
-                denoise: pending.denoise,
+                _denoise: pending.denoise,
+                need_linear: pending.need_linear,
                 staged: Arc::clone(&staged),
             },
         );
@@ -2373,6 +2400,18 @@ impl LiveRenderer {
         samples: Vec<u32>,
         denoise: bool,
     ) -> Result<u64> {
+        self.submit_render_with_linear(snapshot, width, height, samples, denoise, true)
+    }
+
+    pub fn submit_render_with_linear(
+        &self,
+        snapshot: Arc<Snapshot>,
+        width: u32,
+        height: u32,
+        samples: Vec<u32>,
+        denoise: bool,
+        need_linear: bool,
+    ) -> Result<u64> {
         if self.is_closed() {
             bail!("live Cycles renderer stopped");
         }
@@ -2385,6 +2424,7 @@ impl LiveRenderer {
             height,
             samples,
             denoise,
+            need_linear,
         });
         Ok(request_id)
     }

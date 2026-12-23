@@ -2782,6 +2782,11 @@ impl NativeEngine {
         if key == "samples" {
             return Ok(json!(cycles_int(raw).unwrap_or(4096)));
         }
+        if key == "denoising_use_gpu"
+            && let Some(ov) = self.doc.denoise_use_gpu_override
+        {
+            return Ok(json!(ov));
+        }
         if let Some(&(_, default)) = CYCLES_BOOLS.iter().find(|(name, _)| *name == key) {
             return Ok(json!(cycles_bool(raw, default)));
         }
@@ -2845,7 +2850,11 @@ impl NativeEngine {
         } else {
             value
         };
-        self.set_group_value(scene, "cycles", key, stored)
+        if key == "denoising_use_gpu" {
+            self.with_preserved_plan_rev(|eng| eng.set_group_value(scene, "cycles", key, stored))
+        } else {
+            self.set_group_value(scene, "cycles", key, stored)
+        }
     }
 
     /// What a Cycles material setting `key` is stored as, in the material's system

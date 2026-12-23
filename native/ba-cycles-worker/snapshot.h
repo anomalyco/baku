@@ -18,9 +18,11 @@
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -334,15 +336,18 @@ struct Sync {
   struct Shape {
     Hash hash{}, layout{};
     ccl::Geometry *node = nullptr;
-    uint32_t vertices = 0;
+    uint32_t vertices = 0, triangles = 0;
     bool generated = false, corner_normals = false, displaced = false;
     uint32_t subtype = 1;
     ccl::Shader *volume_shader = nullptr;
     std::vector<Hash> attributes;
     std::vector<Id> bindings;
     bool use_face_normals = false;
+    bool normals_empty = false;
     Hash imported_motion{};
     Id motion_owner{};
+    Hash indices_hash{}, normals_hash{}, uv_hash{}, material_hash{}, flags_hash{}, slots_hash{};
+    std::map<std::string, std::pair<bool, Hash>> color_hashes;
   };
   struct Actor {
     Instance pose{};
@@ -430,6 +435,42 @@ struct Sync {
   }
 };
 
+static void validate_floats_parallel(Bytes bytes, bool parallel)
+{
+  require(bytes.size() % 4 == 0, "truncated float stream");
+  const size_t count = bytes.size() / 4;
+  if (!count)
+    return;
+  auto check_range = [&](size_t begin, size_t end) {
+    bool bad = false;
+    const uint8_t *ptr = bytes.data() + begin * 4;
+    for (size_t i = begin; i < end; ++i, ptr += 4) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, ptr, 4);
+      float f = 0.0f;
+      std::memcpy(&f, &bits, 4);
+      bad |= !std::isfinite(f) || (bits == 0x80000000u);
+    }
+    return !bad;
+  };
+  if (parallel && bytes.size() >= (1u << 20)) {
+    std::atomic<bool> ok{true};
+    constexpr size_t kChunk = 1u << 16;
+    const size_t chunks = (count + kChunk - 1) / kChunk;
+    tbb::parallel_for(size_t(0), chunks, [&](size_t c) {
+      if (!ok.load(std::memory_order_relaxed))
+        return;
+      const size_t begin = c * kChunk;
+      const size_t end = std::min(begin + kChunk, count);
+      if (!check_range(begin, end))
+        ok.store(false, std::memory_order_relaxed);
+    });
+    require(ok.load(std::memory_order_relaxed), "noncanonical float");
+  } else {
+    require(check_range(0, count), "noncanonical float");
+  }
+}
+
 static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutter shutter,
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
                      Sync::Changes &changes, const ExtraAttributes &attributes,
@@ -438,25 +479,27 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                      const MotionAssetRecord *sample, Hash motion_hash,
                      const ImportedBindings &imported, const Directory &graphs)
 {
+  const bool parallel = !std::getenv("BA_CYCLES_SERIAL");
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
   require(flags <= 1 && v && t && v <= INT32_MAX && t <= INT32_MAX / 3, "unsupported mesh size or flags");
   Mesh m{};
   m.vertices = v;
   m.triangles = t;
   m.corner_normals = flags;
-  auto optional = [&](uint16_t format, size_t n) {
-    auto h = r.hash();
-    return h == Hash{} ? Bytes{} : store.stream(h, format, n).bytes;
+  auto optional_with_hash = [&](uint16_t format, size_t n, Hash &out_hash) {
+    out_hash = r.hash();
+    return out_hash == Hash{} ? Bytes{} : store.stream(out_hash, format, n).bytes;
   };
   const auto positions = r.hash(), indices_hash = r.hash();
+  Hash normals_hash{}, uv_hash{}, material_hash{}, flags_hash{};
   m.p = store.stream(positions, 7, v).bytes;
   m.i = store.stream(indices_hash, 9, t).bytes;
-  m.n = optional(7, flags ? 3 * t : v);
-  m.uv = optional(6, 3 * t);
-  m.material = optional(3, t);
-  m.flags = optional(1, t);
-  if (const auto attributes = r.hash(); attributes != Hash{}) {
-    auto table = store.get(attributes, 5, 1, 80);
+  m.n = optional_with_hash(7, flags ? 3 * t : v, normals_hash);
+  m.uv = optional_with_hash(6, 3 * t, uv_hash);
+  m.material = optional_with_hash(3, t, material_hash);
+  m.flags = optional_with_hash(1, t, flags_hash);
+  if (const auto attr_table_hash = r.hash(); attr_table_hash != Hash{}) {
+    auto table = store.get(attr_table_hash, 5, 1, 80);
     require(store.extended_registry, "unsupported mesh attributes");
     Hash previous{};
     while (!table.bytes.empty()) {
@@ -471,37 +514,70 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
       require(strings.u32() == 1, "invalid color name table");
       auto label = strings.text();
       strings.end();
-      auto colors = store.stream(table.hash(), 8, count);
+      const auto color_data_hash = table.hash();
+      auto colors = store.stream(color_data_hash, 8, count);
+      const std::string full_name = "ba:" + label;
+      const bool corners = (domain == 4);
       require(!label.empty() &&
-                  m.colors.emplace("ba:" + label, std::pair{domain == 4, colors.bytes}).second, "invalid color name");
-      while (!colors.bytes.empty())
-        colors.f32();
+                  m.colors.emplace(full_name, MeshColor{corners, colors.bytes, color_data_hash}).second,
+              "invalid color name");
+      const auto prev_c = slot.color_hashes.find(full_name);
+      const bool color_trusted = prev_c != slot.color_hashes.end() &&
+                                 prev_c->second.first == corners &&
+                                 prev_c->second.second == color_data_hash;
+      if (!color_trusted)
+        validate_floats_parallel(colors.bytes, parallel);
     }
   }
   std::vector<Hash> attribute_hashes;
+  std::vector<const ExtraAttribute *> matched_extra;
   if (!attributes.empty() || !attributes_by_id.empty()) {
+    std::set<std::string> seen_names;
     for (const auto &[id, instance] : instances) {
-      auto add = [&](const ExtraAttribute &a) {
-        if (a.positions != positions || a.indices != indices_hash || m.colors.contains(a.name))
+      auto collect = [&](const ExtraAttribute &a) {
+        if (a.positions != positions || a.indices != indices_hash || m.colors.contains(a.name) ||
+            !seen_names.insert(a.name).second)
           return;
         const size_t n = a.corners ? 3 * size_t(t) : v;
-        require(a.values.size() == n * 16,
-                "invalid auxiliary attribute count");
-        Reader values{a.values};
-        while (!values.bytes.empty())
-          values.f32();
-        m.colors.emplace(a.name, std::pair{a.corners, a.values});
+        require(a.values.size() == n * 16, "invalid auxiliary attribute count");
+        matched_extra.push_back(&a);
         attribute_hashes.push_back(a.hash);
       };
       const auto [begin_id, end_id] = attributes_by_id.equal_range(id);
       for (auto it = begin_id; it != end_id; ++it)
-        add(it->second);
+        collect(it->second);
       const auto [begin, end] = attributes.equal_range(instance.name);
       for (auto it = begin; it != end; ++it)
-        add(it->second);
+        collect(it->second);
+    }
+    // Hash & validate matched BAATTR02 value payloads in parallel (hashing ONLY a.values
+    // so static point attributes on shape-key meshes match slot.color_hashes!).
+    std::vector<Hash> extra_val_hashes(matched_extra.size());
+    auto process_extra = [&](size_t idx) {
+      const auto &a = *matched_extra[idx];
+      const Hash vh = digest(
+          {reinterpret_cast<const char *>(a.values.data()), a.values.size()});
+      extra_val_hashes[idx] = vh;
+      const auto prev_c = slot.color_hashes.find(a.name);
+      const bool trusted = prev_c != slot.color_hashes.end() &&
+                           prev_c->second.first == a.corners &&
+                           prev_c->second.second == vh;
+      if (!trusted)
+        validate_floats_parallel(a.values, false);
+    };
+    if (parallel && matched_extra.size() > 1) {
+      tbb::parallel_for(size_t(0), matched_extra.size(), process_extra);
+    } else {
+      for (size_t idx = 0; idx < matched_extra.size(); ++idx)
+        process_extra(idx);
+    }
+    for (size_t idx = 0; idx < matched_extra.size(); ++idx) {
+      const auto &a = *matched_extra[idx];
+      m.colors.emplace(a.name, MeshColor{a.corners, a.values, extra_val_hashes[idx]});
     }
   }
-  auto slots = store.get(r.hash(), 13);
+  const auto slots_hash = r.hash();
+  auto slots = store.get(slots_hash, 13);
   require(!slots.bytes.empty(), "invalid material slots");
   std::vector<Id> bindings;
   bool displaced = false;
@@ -532,6 +608,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
       if (it != imported.uv.end() && it->second.indices == indices_hash) {
         require(it->second.values.size() == size_t(t) * 24, "invalid linked UV size");
         m.uv = it->second.values;
+        uv_hash = it->second.asset;
         attribute_hashes.push_back(it->second.asset);
       }
       // With no source layer Cycles supplies its zero UV default.
@@ -542,8 +619,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
       std::none_of(instances.begin(), instances.end(), [&](const auto &user) {
         return imported.split_normals.contains(user.second.name);
       });
-  if (slot.bindings != bindings || slot.attributes != attribute_hashes ||
-      slot.use_face_normals != use_face_normals) {
+  const bool meta_changed =
+      slot.bindings != bindings || slot.use_face_normals != use_face_normals;
+  if (meta_changed || slot.attributes != attribute_hashes) {
     slot.hash = {};
     slot.layout = {};
   }
@@ -556,9 +634,10 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     sample = nullptr;
   // Rehydrate the original center and normals when a source sample
   // becomes stale, is removed, or is superseded by explicit BSG1 motion.
-  if (slot.imported_motion != Hash{} &&
-      (!sample || slot.imported_motion != motion_hash || slot.motion_owner != instances.begin()->first ||
-       slot.hash != hash)) {
+  const bool motion_reset = slot.imported_motion != Hash{} &&
+      (!sample || slot.imported_motion != motion_hash ||
+       slot.motion_owner != instances.begin()->first || slot.hash != hash);
+  if (motion_reset) {
     slot.hash = {};
     slot.layout = {};
   }
@@ -581,19 +660,29 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     }
     return;
   }
-  for (auto bytes : {m.p, m.uv, m.n}) {
-    Reader values{bytes};
-    while (!values.bytes.empty())
-      values.f32();
-  }
-  Reader indices{m.i}, materials_by_face{m.material};
-  for (uint32_t j = 0; j < t; ++j) {
-    const auto a = indices.u32(), b = indices.u32(), c = indices.u32();
-    require(a < v && b < v && c < v && a != b && b != c && a != c, "invalid triangle");
-    if (!m.material.empty())
-      require(materials_by_face.u32() < m.shaders.size(), "invalid material index");
-    if (!m.flags.empty())
-      require(m.flags[j] < 16, "unsupported triangle flags");
+  // Content-hash-gated topology trust check: skip re-validating unchanged UV / index /
+  // material / flag buffers whose exact BLAKE3 digests were already verified on `slot`.
+  const bool topo_trusted = existing != nullptr && slot.vertices == v && slot.triangles == t &&
+                            slot.indices_hash == indices_hash &&
+                            slot.material_hash == material_hash &&
+                            slot.flags_hash == flags_hash && slot.slots_hash == slots_hash &&
+                            !meta_changed && !motion_reset && !displaced && !slot.displaced;
+  validate_floats_parallel(m.p, parallel);
+  if (!(existing != nullptr && slot.uv_hash == uv_hash && !meta_changed))
+    validate_floats_parallel(m.uv, parallel);
+  if (!(existing != nullptr && slot.normals_hash == normals_hash &&
+        slot.corner_normals == m.corner_normals && !meta_changed))
+    validate_floats_parallel(m.n, parallel);
+  if (!topo_trusted) {
+    Reader indices{m.i}, materials_by_face{m.material};
+    for (uint32_t j = 0; j < t; ++j) {
+      const auto a = indices.u32(), b = indices.u32(), c = indices.u32();
+      require(a < v && b < v && c < v && a != b && b != c && a != c, "invalid triangle");
+      if (!m.material.empty())
+        require(materials_by_face.u32() < m.shaders.size(), "invalid material index");
+      if (!m.flags.empty())
+        require(m.flags[j] < 16, "unsupported triangle flags");
+    }
   }
   if (keys) {
     require(m.shaders.size() == 1 && deform == Hash{}, "unsupported strand proxy binding");
@@ -622,15 +711,54 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   // Exclude the position stream from the mesh's fixed slab references.
   const auto refs = store.entries.at(hash).payload.subspan(16 + 32);
   auto layout = digest({reinterpret_cast<const char *>(refs.data()), refs.size()});
-  const bool positions_only = slot.node && slot.vertices == v && slot.layout == layout &&
-                              slot.generated == m.generated &&
-                              slot.corner_normals == m.corner_normals;
-  auto *mesh = sync_mesh(scene, m, existing, positions_only);
+  MeshUpdateMask update{};
+  const bool can_in_place = topo_trusted && slot.uv_hash == uv_hash &&
+                            slot.generated == m.generated &&
+                            slot.corner_normals == m.corner_normals &&
+                            deform == Hash{} && !sample && slot.imported_motion == Hash{} &&
+                            m.colors.size() == slot.color_hashes.size();
+  if (can_in_place) {
+    bool schema_match = true;
+    for (const auto &[cname, mc] : m.colors) {
+      const auto it = slot.color_hashes.find(cname);
+      if (it == slot.color_hashes.end() || it->second.first != mc.corners) {
+        schema_match = false;
+        break;
+      }
+      if (it->second.second != mc.content_hash)
+        update.changed_colors.push_back(cname);
+    }
+    if (schema_match) {
+      update.in_place = true;
+      update.normals_changed =
+          (slot.normals_hash != normals_hash) || (slot.normals_empty != m.n.empty());
+    }
+  }
+  auto *mesh = sync_mesh(scene, m, existing, update);
   sync_deform(scene, mesh, store, deform, v, shutter, true);
-  slot = {hash, layout, mesh, v, m.generated, m.corner_normals, displaced};
+  std::map<std::string, std::pair<bool, Hash>> next_colors;
+  for (const auto &[cname, mc] : m.colors)
+    next_colors.emplace(cname, std::pair{mc.corners, mc.content_hash});
+  slot = {};
+  slot.hash = hash;
+  slot.layout = layout;
+  slot.node = mesh;
+  slot.vertices = v;
+  slot.triangles = t;
+  slot.generated = m.generated;
+  slot.corner_normals = m.corner_normals;
+  slot.displaced = displaced;
   slot.use_face_normals = use_face_normals;
+  slot.normals_empty = m.n.empty();
   slot.attributes = std::move(attribute_hashes);
   slot.bindings = std::move(bindings);
+  slot.indices_hash = indices_hash;
+  slot.normals_hash = normals_hash;
+  slot.uv_hash = uv_hash;
+  slot.material_hash = material_hash;
+  slot.flags_hash = flags_hash;
+  slot.slots_hash = slots_hash;
+  slot.color_hashes = std::move(next_colors);
   if (sample && MotionBinding::apply_deform(scene, mesh, sample, shutter)) {
     slot.imported_motion = motion_hash;
     slot.motion_owner = instances.begin()->first;

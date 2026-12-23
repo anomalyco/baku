@@ -146,6 +146,11 @@ fn action_values(
 }
 
 fn find_action(actions: &[Action], old: u64) -> Result<&Action> {
+    if actions.len() >= 16
+        && let Ok(idx) = actions.binary_search_by_key(&old, |a| a.old)
+    {
+        return Ok(&actions[idx]);
+    }
     actions
         .iter()
         .find(|action| action.old == old)

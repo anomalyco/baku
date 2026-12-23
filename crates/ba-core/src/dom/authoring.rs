@@ -1193,6 +1193,7 @@ impl NativeEngine {
     pub fn image_mark_painted(&mut self, image: Handle, was_unpacked: bool) {
         let old = image.old();
         self.doc.authored_rev = super::next_authored_rev();
+        self.doc.plan_rev = super::next_authored_rev();
         let mut dirty = (*self.doc.dirty_images).clone();
         dirty.insert(old);
         self.doc.dirty_images = Arc::new(dirty);
@@ -1206,6 +1207,7 @@ impl NativeEngine {
     pub fn image_clear_dirty(&mut self, image: Handle, clear_ephemeral: bool) {
         let old = image.old();
         self.doc.authored_rev = super::next_authored_rev();
+        self.doc.plan_rev = super::next_authored_rev();
         if self.doc.dirty_images.contains(&old) {
             let mut dirty = (*self.doc.dirty_images).clone();
             dirty.remove(&old);
