@@ -32,3 +32,73 @@ test "transfer curve and linear exposure are distinct" {
     assert middle[1] == 0.0 && middle[2] == 1.0
     assert linear(0.5,0.0,1.0)[0] == 0.5
 }
+
+test "MatGraph composes typed nodes, detects cycles and isolates materials" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let g = s.graph("Wear")?
+        let noise = g.node("noise_texture")?.float("scale",8.0)?.text("dimensions","3D")?.flag("use_normalize",true)?
+        let wear = g.node("color_ramp")?.ramp([0.0,0.45,1.0],[0.0,0.0,0.0,1.0, 0.6,0.25,0.1,1.0, 0.85,0.9,0.94,1.0])?.input("fac",noise,"fac")?
+        let ao = g.node("ambient_occlusion")?.int("samples",2)?.input("color",wear,"color")?
+        g.bsdf().input("base_color",ao,"color")?
+        let bad = try { noise.input("scale",wear,"color")?; false } catch { BaError { .. } => true }
+        assert bad
+        let glass = s.graph("Medium")?
+        let volume = glass.node("volume_absorption")?.vec("color",[0.3,0.4,0.8])?.float("density",0.3)?
+        glass.output("volume",volume,"volume")?
+        let wrong = try { glass.bsdf().input("roughness",noise,"fac")?; BA_OK } catch { BaError { status } => status }
+        assert wrong == BA_INVALID_HANDLE
+        let block = s.box("Steel",1.0,0.5,0.6)?.mat(g.mat)?
+        let dial = block.decal("examples/gauge.png",Decal { size_x: 0.4 })?
+        assert dial.id != block.id
+        s.lint()?
+    }
+}
+
+test "animated shape keys, custom attributes and ray flags survive a seek" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let g = s.graph("Fibre")?
+        let attr = g.node("attribute")?.text("attribute","weight")?
+        g.bsdf().input("base_color",attr,"color")?
+        let p = s.plane("Sheet",2.0,2.0)?.mat(g.mat)?.visibility(Visibility { rays: 31, shadow_catcher: true })?
+        p.attribute("weight",.Point,1,[0.0,0.5,0.75,1.0])?
+        p.attribute("ink",.Corner,3,[1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0, 1.0,1.0,1.0])?
+        p.attribute("tint",.Face,4,[0.25,0.5,0.75,1.0])?
+        let fold = p.shape_key("Fold",[-1.0,-1.0,0.0, 1.0,-1.0,0.0, 1.0,1.0,1.0, -1.0,1.0,1.0])?
+        fold.set(0.25)?.key(0,0.0)?.key(4,1.0)?
+        let stop = s.box("Stop",1.0,1.0,1.0)?.at(0.0,0.0,2.0)?.key_loc(0,0.0,0.0,2.0)?.key_loc(4,0.3,0.0,2.0)?
+        s.shot(Shot { name: "Wide", frame: 0, camera: camera(44.0).exposure(0.5) })?
+        s.shot(Shot { name: "Push", frame: 4, camera: camera(44.0).at(0.0,-3.0,1.0).interval(-0.25,0.25).glide() })?
+        s.frame(2)?
+        assert clearance(p,stop)? < 1.01
+        s.lint()?
+        s.frame(0)?
+        assert clearance(p,stop)? > 1.49
+        let hair = s.graph("Hair")?
+        hair.output("surface",hair.node("hair_bsdf")?,"BSDF")?
+        s.curves("Strand",hair.mat,[0.0,0.0,0.0, 0.0,0.0,0.2, 0.1,0.0,0.4],[0.01,0.008,0.001],[0,3])?
+        s.lint()?
+    }
+}
+
+test "bad physics and worker requests fail before submission" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let p = s.plane("Flag",1.0,1.0)?
+        let pins: [f32; 2] = [1.0,0.0]
+        let none: Vec<u32> = []
+        let cloth = try { p.cloth(Cloth { frames: 3 },pins,none)?; BA_OK } catch { BaError { status } => status }
+        assert cloth == BA_INVALID_ARGUMENT
+        let bodies: [Body; 2] = [p.body(0,[0.5,0.5,0.02],0.0),p.body(0,[0.5,0.5,0.02],1.0)]
+        let rigid = try { s.rigid(Rigid { frames: 3 },bodies)?; BA_OK } catch { BaError { status } => status }
+        assert rigid == BA_INVALID_ARGUMENT
+        let bake = try { p.bake(Film {},0,"BAD",2,"","bad.png")?; BA_OK } catch { BaError { status } => status }
+        assert bake == BA_INVALID_ARGUMENT
+        let pass = try { s.render_aovs(Film {},0,"bad","bad.exr")?; BA_OK } catch { BaError { status } => status }
+        assert pass == BA_INVALID_ARGUMENT
+    }
+}

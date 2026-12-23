@@ -31,6 +31,8 @@ Set the nozzle first. Use several cells across its radius. Frame zero is initial
 
 ## Optics and weather
 
+**Wet blood:** Prefer native Beer–Lambert optics. ArterialBlood uses roughness 0.018, clear fraction 0.92, SSS 0.08; ThickBlood uses 0.032 / 0.80 / 0.15. For fresh blood overrides aim for **roughness 0.015–0.03, transmission 0.85–0.95**. Avoid waxy `sss > 0.2` or `roughness > 0.08`. Light through the thin edges before changing absorption. Use `camera(50.0).exposure(0.35)` to integrate native jet velocities. The receiver's `wet_mask → Principled Alpha` feathers the shoreline; thin pools, films and rain sheets disable shadow rays. Inspect the entire contact edge against a midtone floor.
+
 `LiquidLook { preset: "blood" }` selects the native arterial recipe. Also try `"water"`, `"honey"` or `"oil"`. A custom `optics: .Some { value: baku.BeerLambert { … } }` sets the optical coefficients independently of the physical preset. A closed body uses Beer–Lambert absorption, scattering and the preset's subsurface response. Spray uses a separate interface. **Leave `material: .None` on both Fluid and Rain** unless deliberately replacing every layer with one `Mat`.
 
 ```blood

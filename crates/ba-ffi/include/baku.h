@@ -123,6 +123,103 @@ BaStatus ba_scene_pbr(BaScene, const char *name, const BaPbr *, uint32_t *materi
 enum { BA_ALBEDO, BA_TANGENT_NORMAL, BA_ROUGHNESS, BA_METALLIC, BA_EMISSION };
 BaStatus ba_scene_map(BaScene, uint32_t material, uint32_t channel, const char *path, float strength);
 BaStatus ba_scene_uv_scale(BaScene, uint32_t material, float u, float v);
+/* Edit a material's native graph. Its initial Principled node is 1. New
+ * nodes receive stable material-local IDs. Constants and links replace each
+ * other. Node and socket names use the case-sensitive Cycles vocabulary.
+ * Only nodes reachable from the three outputs are sent to the worker. */
+BaStatus ba_shader_node_add(BaScene, uint32_t mat, const char *type, uint32_t *node);
+BaStatus ba_shader_set_float(BaScene, uint32_t mat, uint32_t node, const char *key, float value);
+BaStatus ba_shader_set_int(BaScene, uint32_t mat, uint32_t node, const char *key, int32_t value);
+BaStatus ba_shader_set_vec(BaScene, uint32_t mat, uint32_t node, const char *key, const float xyz[3]);
+BaStatus ba_shader_set_str(BaScene, uint32_t mat, uint32_t node, const char *key, const char *value);
+BaStatus ba_shader_set_bool(BaScene, uint32_t mat, uint32_t node, const char *key, uint32_t value);
+BaStatus ba_shader_set_image(BaScene, uint32_t mat, uint32_t node, const char *path);
+/* Nondecreasing positions in [0,1], four linear floats per stop. */
+BaStatus ba_shader_set_ramp(BaScene, uint32_t mat, uint32_t node,
+                            const float *pos, const float *rgba, size_t count);
+BaStatus ba_shader_link(BaScene, uint32_t mat, uint32_t src, const char *output,
+                        uint32_t dst, const char *input);
+BaStatus ba_shader_output(BaScene, uint32_t mat, const char *slot, uint32_t src, const char *output);
+
+enum { BA_FRONT, BA_BACK, BA_LEFT, BA_RIGHT, BA_TOP, BA_BOTTOM, BA_FACE_INDEX };
+/* Axis in object space (-Y,+Y,-X,+X,+Z,-Z) or BA_FACE_INDEX+polygon.
+ * Fractional center on projected bounds, radians CCW, aspect-fit within
+ * size in metres (one zero side auto). Returns a parented overlay mesh. */
+typedef struct { uint32_t face; float at_u, at_v, size_x, size_y, rotation; } BaDecal;
+BaStatus ba_scene_decal(BaScene, uint32_t target, const char *path, const BaDecal *, uint32_t *mesh);
+enum { BA_POINT_DOMAIN, BA_CORNER_DOMAIN, BA_FACE_DOMAIN };
+/* count is the number of tuples before triangulation; components: 1, 3 or 4. */
+BaStatus ba_mesh_set_attribute(BaScene, uint32_t mesh, const char *name, uint32_t domain,
+                                uint32_t components, const float *data, size_t count);
+/* Absolute local XYZ target, one per basis point. Additive weights; setting
+ * a constant clears the key's linear animation track. */
+BaStatus ba_mesh_add_shape_key(BaScene, uint32_t mesh, const char *name,
+                                const float *xyz, size_t count, uint32_t *key);
+BaStatus ba_mesh_set_shape_key(BaScene, uint32_t mesh, uint32_t key, float weight);
+BaStatus ba_mesh_key_shape_key(BaScene, uint32_t mesh, uint32_t key, uint32_t frame, float weight);
+enum { BA_RAY_CAMERA=1, BA_RAY_DIFFUSE=2, BA_RAY_GLOSSY=4, BA_RAY_TRANSMISSION=8,
+       BA_RAY_VOLUME=16, BA_RAY_SHADOW=32, BA_RAY_ALL=63 };
+BaStatus ba_object_set_visibility(BaScene, uint32_t mesh, uint32_t rays, uint32_t holdout,
+                                  uint32_t shadow_catcher);
+/* offsets[strands+1] starts at 0 and ends at count, at least two keys per strand. */
+BaStatus ba_scene_curves(BaScene, const char *name, uint32_t mat, const float *xyz,
+                          const float *radius, size_t count, const uint32_t *offsets,
+                          size_t strands, uint32_t *mesh);
+
+/* Synchronous GPU bakes, frame zero included. Cloth: weights in [0,1],
+ * one per point. Colliders are scene mesh IDs, evaluated each frame. */
+enum { BA_COTTON_TWILL, BA_DENIM, BA_WOOL_COAT, BA_SILK, BA_LEATHER, BA_JERSEY, BA_LINEN };
+#define BA_CUSTOM_FABRIC UINT32_MAX
+typedef struct {
+  uint32_t frames;
+  float fps, gravity[3], wind[3], damping;
+  uint32_t substeps, iterations;
+  float thickness, self_distance, pin_compliance, speed_limit;
+  uint32_t budget_mb, relax_pins, fabric;
+  float kg_m2, stretch, shear, bend, drag, lift, friction;
+} BaCloth;
+BaStatus ba_scene_cloth(BaScene, uint32_t mesh, const BaCloth *, const float *pins,
+                         size_t count, const uint32_t *colliders, size_t collider_count);
+/* Volumetric XPBD: use cloth time/solver settings, pins and collider IDs.
+ * Material order: flesh, muscle, foam, silicone, jelly, firm rubber;
+ * UINT32_MAX selects the supplied SI coefficients. */
+typedef struct {
+  uint32_t resolution, material;
+  float density, young, poisson, damping, friction;
+} BaSoftBody;
+BaStatus ba_scene_soft_body(BaScene, uint32_t mesh, const BaCloth *, const BaSoftBody *,
+                             const float *pins, size_t count,
+                             const uint32_t *colliders, size_t collider_count);
+/* Optional rod dynamics on existing curves. Uniform native discretization
+ * (16/32/64/128 segments per strand); spheres are world XYZR tuples. */
+typedef struct {
+  uint32_t frames;
+  float fps;
+  uint32_t substeps, iterations;
+  float diameter, young, density, poisson, gravity[3], wind[3], tip_force[3], end_torque;
+  float viscosity, air_density, cross_drag, axial_drag, exposure, friction, kinetic, margin;
+  uint32_t elastic;
+  float coupling, pressure, pitch;
+} BaHair;
+BaStatus ba_scene_hair(BaScene, uint32_t mesh, const BaHair *, const float *spheres, size_t count);
+
+typedef struct {
+  uint32_t frames;
+  float fps, gravity[3];
+  uint32_t substeps, iterations;
+  uint64_t budget_bytes;
+} BaRigid;
+enum { BA_BODY_BOX, BA_BODY_SPHERE, BA_BODY_CAPSULE, BA_BODY_HULL, BA_BODY_MESH };
+/* half: world half extents, sphere radius, or capsule radius/half segment.
+ * Hull and mesh use the object's scaled geometry. Mass zero is kinematic. */
+typedef struct {
+  BaScene scene;
+  uint32_t id, shape;
+  float half[3], mass, velocity[3], angular_velocity[3], friction, restitution;
+  float linear_damping, angular_damping;
+} BaBody;
+BaStatus ba_scene_rigid(BaScene, const BaRigid *, const BaBody *, size_t count);
+
 BaStatus ba_scene_hdri(BaScene, const char *path, float strength, float rotation);
 BaStatus ba_scene_sky(BaScene scene, float r, float g, float b);
 /* Multiple-scattering sky replaces the constant background for Cycles. */
@@ -130,6 +227,10 @@ BaStatus ba_scene_atmosphere(BaScene scene, float elevation, float rotation,
                              float aerosol, float strength);
 typedef struct {
   float eye[3], target[3], lens_mm, focus_m, fstop;
+  /* Frame units. Zero disables. Explicit [open,close] wins over centered
+   * shutter duration. Intervals must start, end or center at frame time. */
+  float shutter, shutter_open, shutter_close;
+  uint32_t continuous; /* interpolate to this shot from previous camera */
 } BaCamera;
 /* Hard cut. Set focus_m and fstop both to zero to disable depth of field. */
 BaStatus ba_scene_shot(BaScene scene, uint32_t frame, const char *name, const BaCamera *camera);
@@ -209,11 +310,21 @@ BaStatus ba_scene_sequence(BaScene scene, uint32_t material, const char *directo
 BaStatus ba_scene_frame(BaScene scene, uint32_t frame);
 typedef struct {
   uint32_t width, height, samples, columns;
+  float shutter; /* zero inherits the camera, positive overrides duration */
 } BaFilm;
 /* columns = 0: one still. Otherwise a labeled sheet in requested order.
  * Device and worker discovery as for ba_render_bsg1 with NULL worker. */
 BaStatus ba_scene_render(BaScene scene, const BaFilm *film, const char *device,
                          const uint32_t *frames, size_t count, const char *png);
+
+/* Single frame, columns=0. Bake ignores shutter. filter is optional CSV of
+ * DIRECT,INDIRECT,COLOR. Output .png or .exr. Named AOV CSV needs EXR;
+ * standalone "ao" and "clay" are material override renders (PNG or EXR). */
+BaStatus ba_scene_bake(BaScene, const BaFilm *, const char *device, uint32_t frame,
+                        uint32_t mesh, const char *type, uint32_t margin, const char *filter,
+                        const char *out);
+BaStatus ba_scene_render_aovs(BaScene, const BaFilm *, const char *device, uint32_t frame,
+                               const char *passes, const char *out);
 
 typedef struct {
   float x_offset_m, aft_m, radius_m, immersion;

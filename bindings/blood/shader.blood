@@ -1,0 +1,61 @@
+namespace baku
+
+/// A live graph edits one material; nodes are scoped to that graph.
+@derive(Copy) pub struct MatGraph { pub mat: Mat }
+@derive(Copy) pub struct ShaderNode { pub mat: Mat, pub id: u32 }
+
+pub fn Mat.graph(m: Mat) -> MatGraph { MatGraph { mat: m } }
+pub fn Scene.graph(s: Scene, name: str) -> MatGraph needs { Baku } fails { BaError } {
+    s.material(name, Pbr {})?.graph()
+}
+pub fn MatGraph.bsdf(g: MatGraph) -> ShaderNode { ShaderNode { mat: g.mat, id: 1 } }
+pub fn MatGraph.node(g: MatGraph, kind: str) -> ShaderNode needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.shader_node(g.mat.scene.handle,g.mat.id,cstr(kind)?,mut id))? }
+    ShaderNode { mat: g.mat, id }
+}
+pub fn ShaderNode.float(n: ShaderNode, key: str, value: f32) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_float(n.mat.scene.handle,n.mat.id,n.id,cstr(key)?,value))? }
+    n
+}
+pub fn ShaderNode.int(n: ShaderNode, key: str, value: i32) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_int(n.mat.scene.handle,n.mat.id,n.id,cstr(key)?,value))? }
+    n
+}
+pub fn ShaderNode.flag(n: ShaderNode, key: str, value: bool) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_bool(n.mat.scene.handle,n.mat.id,n.id,cstr(key)?,if value { 1 } else { 0 }))? }
+    n
+}
+pub fn ShaderNode.vec(n: ShaderNode, key: str, value: [f32; 3]) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_vec(n.mat.scene.handle,n.mat.id,n.id,cstr(key)?,value))? }
+    n
+}
+pub fn ShaderNode.text(n: ShaderNode, key: str, value: str) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_str(n.mat.scene.handle,n.mat.id,n.id,cstr(key)?,cstr(value)?))? }
+    n
+}
+pub fn ShaderNode.image(n: ShaderNode, path: str) -> ShaderNode needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.shader_image(n.mat.scene.handle,n.mat.id,n.id,cstr(path)?))? }
+    n
+}
+pub fn ShaderNode.ramp(n: ShaderNode, pos: [f32], rgba: [f32]) -> ShaderNode needs { Baku } fails { BaError } {
+    if pos.len == 0 || rgba.len != pos.len * 4 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    expect_ok(Baku.shader_ramp(n.mat.scene.handle,n.mat.id,n.id,pos,rgba,std.ffi.CSize.from_u64(pos.len)))?
+    n
+}
+pub fn ShaderNode.input(n: ShaderNode, inlet: str, src: ShaderNode, outlet: str) -> ShaderNode needs { Baku } fails { BaError } {
+    same(n.mat.scene,src.mat.scene)?
+    if n.mat.id != src.mat.id { fail BaError { status: BA_INVALID_HANDLE } }
+    provide { std.mem.Arena } {
+        expect_ok(Baku.shader_link(n.mat.scene.handle,n.mat.id,src.id,cstr(outlet)?,n.id,cstr(inlet)?))?
+    }
+    n
+}
+pub fn MatGraph.output(g: MatGraph, slot: str, src: ShaderNode, outlet: str) -> MatGraph needs { Baku } fails { BaError } {
+    same(g.mat.scene,src.mat.scene)?
+    if g.mat.id != src.mat.id { fail BaError { status: BA_INVALID_HANDLE } }
+    provide { std.mem.Arena } {
+        expect_ok(Baku.shader_output(g.mat.scene.handle,g.mat.id,cstr(slot)?,src.id,cstr(outlet)?))?
+    }
+    g
+}

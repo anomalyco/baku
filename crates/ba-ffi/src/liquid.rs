@@ -72,6 +72,7 @@ pub struct BaWeather {
 pub(super) fn rain_attribute(
     graph: &mut ba_scene_graph::Scene,
     i: usize,
+    label: &str,
     weights: Vec<f32>,
 ) -> anyhow::Result<()> {
     let mesh = &graph.meshes[&scene::id(4, i)];
@@ -79,12 +80,12 @@ pub(super) fn rain_attribute(
         weights.len() == mesh.positions.len(),
         "invalid rain weights"
     );
-    let label = ".cycles.attr.rain_weight";
+    graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
     let mut data = (label.len() as u32).to_le_bytes().to_vec();
     data.extend(label.as_bytes());
     data.push(0);
     for w in weights {
-        data.extend([w, w, w, 1.].into_iter().flat_map(f32::to_le_bytes));
+        data.extend([w, w, w, 1.].into_iter().flat_map(scene::color_bytes));
     }
     scene::mesh_attribute(&mut graph.assets, mesh, i, &data)
 }
@@ -148,6 +149,11 @@ impl Source {
     ) -> anyhow::Result<()> {
         let eye = sample.scene.camera.location;
         let layers = self.layers;
+        let fps = match &self.input {
+            Input::Jet(sim) => sim.domain().unwrap().fps,
+            Input::Rain(r) => r.0.fps,
+            Input::Cache(_, seq) => seq.fps,
+        };
         let mut add = |label: &str,
                        mesh: FluidMesh,
                        material: u32,
@@ -183,7 +189,17 @@ impl Source {
                 None => vec![material as i32; geometry.face_offsets.len() - 1],
             };
             if let Some(w) = weights {
-                sample.rain.push((scene.meshes.len(), w));
+                let label = if label == "Rain" {
+                    ".cycles.attr.rain_weight"
+                } else {
+                    ".cycles.attr.wet_mask"
+                };
+                sample.rain.push((scene.meshes.len(), label, w));
+            }
+            if !mesh.velocities.is_empty() && mesh.velocities.len() == geometry.positions.len() {
+                sample
+                    .velocity
+                    .insert(scene.meshes.len(), (fps, mesh.velocities));
             }
             if mesh.normals.len() == geometry.positions.len() {
                 sample.normals.push((scene.meshes.len(), mesh.normals));
@@ -223,10 +239,22 @@ impl Source {
                         .ok_or_else(|| anyhow::anyhow!("rain frame overflow"))?,
                 )?;
                 if let Some(pool) = result.water_surface(cfg) {
-                    add("Pool", pool.mesh, layers.pool, None, None)?;
+                    let weights = pool
+                        .scalars
+                        .into_iter()
+                        .find(|(k, _)| *k == "wet_mask")
+                        .map(|(_, v)| v)
+                        .unwrap_or_else(|| vec![1.; pool.mesh.positions.len()]);
+                    add("Pool", pool.mesh, layers.pool, Some(weights), None)?;
                 }
                 if let Some(film) = result.film_surface(cfg) {
-                    add("Film", film.mesh, layers.pool, None, None)?;
+                    let weights = film
+                        .scalars
+                        .into_iter()
+                        .find(|(k, _)| *k == "wet_mask")
+                        .map(|(_, v)| v)
+                        .unwrap_or_else(|| vec![1.; film.mesh.positions.len()]);
+                    add("Film", film.mesh, layers.pool, Some(weights), None)?;
                 }
                 if let Some(mesher) = mesher {
                     let drops = mesher.mesh(&result.beads)?;

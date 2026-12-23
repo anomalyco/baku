@@ -1,0 +1,46 @@
+# Deformation, exposure and GPU dynamics
+
+## Shutter and camera travel
+
+`camera(50.0).exposure(0.5)` gives a centered 180° shutter in **frame units**. `Camera.interval(0.0,0.5)` opens on the frame; `interval(-0.5,0.0)` closes on it. BSG1 accepts centered, leading or trailing intervals. Zero disables blur. `Film { shutter: 0.25 }` overrides the shot; zero inherits it. The C fields are `BaCamera.shutter`, `shutter_open`, `shutter_close` and `BaFilm.shutter`. Zero-initialize C structs.
+
+Shots cut by default. Put `.glide()` on the destination camera to interpolate its pose from the previous shot. Baku samples camera and object transforms, fixed-topology skin/morph/cloth positions, and native liquid vertex velocities across the exposure. A cut doesn't create a camera streak. Rain ribbon length has a separate `Rain.shutter_angle` in degrees. Match simulation fps to playback fps.
+
+## Mesh data
+
+```blood
+let p = s.plane("Sheet",2.0,2.0)?
+p.attribute("wet",.Point,1,[0.0,0.5,0.7,1.0])?
+let lift = p.shape_key("Lift",[-1.0,-1.0,0.0, 1.0,-1.0,0.0, 1.0,1.0,0.3, -1.0,1.0,0.3])?
+lift.key(0,0.0)?.key(12,1.0)?
+p.visibility(baku.Visibility { rays: 31 })?
+```
+
+Attribute domain `.Point`, `.Corner` or `.Face` takes one scalar, XYZ or RGBA tuple per element **before** fan triangulation. The worker receives RGBA; scalar values replicate across RGB. Face values expand to corners so adjacent polygons can differ. Read the same name on an `attribute` node. Shape targets are absolute local positions in basis order. Relative deltas add; `lift.set(0.5)?` clears its animation. Finish topology edits first.
+
+`Visibility` defaults to rays 63, `holdout: false`, `shadow_catcher: false`. Add bits camera 1, diffuse 2, glossy 4, transmission 8, volume scatter 16, shadow 32. Use 31 for no shadow or 8 for a transmission-only card.
+
+## GPU bakes
+
+Bakes are synchronous, include frame zero, hold the last sample and support reverse seeks. Configure animated pins and collider transforms before baking. The solver enforces its numerical and adapter limits; the wrappers use caller-sized buffers.
+
+```blood
+let flag = s.plane("Flag",1.0,1.0)?.at(-1.0,0.0,1.5)?.rot(1.570796,0.0,0.0)?
+let floor = s.box("Floor",4.0,4.0,0.1)?.at(0.0,0.0,-0.05)?
+let ball = s.sphere("Ball",0.2,32)?.at(0.5,0.0,1.0)?
+let bodies: [baku.Body; 2] = [floor.body(0,[2.0,2.0,0.05],0.0),ball.body(1,[0.2,0.0,0.0],0.5)]
+s.rigid(baku.Rigid { frames: 48 },bodies)?
+flag.cloth(baku.Cloth { frames: 48, wind: [0.0,-3.0,0.0] },[0.0,0.0,1.0,1.0],[floor.id,ball.id])?
+```
+
+- Cloth: one pin weight per point. `fabric` 0–6: cotton twill, denim, wool coat, silk, leather, jersey, linen. `4294967295` uses custom mass, compliance, drag, lift and friction. Use a tessellated mesh for wrinkles.
+- `o.soft_body(clothSettings,baku.SoftBody { resolution: 8, material: 4 },pins,colliderIds)?` generates a tetrahedral cage for a closed mesh. Presets 0–5: flesh, muscle, foam, silicone, jelly, firm rubber. `4294967295` selects custom SI coefficients.
+- Rigid shape 0 box (world half extents), 1 sphere (radius), 2 capsule (radius, half segment), 3 hull, 4 triangle mesh. Mass 0 follows a static or keyed pose. Dynamic objects must be unparented and unkeyed. Velocity is m/s; angular velocity is rad/s.
+- `s.curves("Line",material,[0.0,0.0,0.0, 0.0,0.0,0.3, 0.04,0.0,0.6],[0.01,0.006,0.001],[0,3])?` creates native Cycles strand keys. Offsets begin at zero, end at total keys and delimit strands of at least two points. Radius is per point. Wire `hair_bsdf` or `principled_hair_bsdf` to `surface`.
+- For optional rod dynamics use `strands.hair(baku.Hair { frames: 48, wind: [1.0,0.0,0.0] },spheres)?`. Use unit world scale, uniform 16, 32, 64 or 128 **segments** per guide (the GPU kernel layouts), and a flat world-space XYZR sphere array. These constraints apply to simulation only. Shader geometry uses the simulated keys for the selected frame.
+
+## Bake textures and inspect the film
+
+`flag.bake(film,7,"DIFFUSE",4,"","flag.png")?` requires a UV mesh and freezes shutter motion. Types: `COMBINED`, `DIFFUSE`, `GLOSSY`, `TRANSMISSION`, `EMIT`, `NORMAL`, `AO`, `ROUGHNESS`, `SHADOW`, `UV`, `ENVIRONMENT`. Margin is pixels; the filter is empty for worker defaults or a CSV of `DIRECT,INDIRECT,COLOR`. Use a lit scene for diffuse. Output is linear EXR or 16-bit PNG.
+
+`s.render_aovs(film,7,"beauty,normal,depth,albedo","check.exr")?` requests a multilayer EXR. Other worker channels: `alpha`, `emission`, `diffuse_direct`, `glossy_direct`, `transmittance`, `holdout`. Use separate `s.render_aovs(film,7,"ao","ao.png")?` and `"clay"` calls for material overrides. These also accept EXR. Render the same frame to compare contacts against lighting. `examples/diagnostics.blood` runs the GPU solves, a bake and all three diagnostics in the caller's directory.
