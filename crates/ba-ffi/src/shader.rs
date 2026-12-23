@@ -1,0 +1,453 @@
+//! Direct editing of the material stored in the scene. Node zero is the
+//! implicit output. Unconnected work-in-progress branches stay editable.
+use super::*;
+use ba_scene_graph::{
+    MaterialGraph,
+    shader::{Link, LinkKind, Node, Value},
+};
+use std::collections::{BTreeMap, HashSet};
+
+pub(super) fn graph(d: &mut Document, mat: u32) -> Result<&mut MaterialGraph> {
+    film::check_material(d, mat)?;
+    let i = mat as usize;
+    Ok(match d.textures.graphs.entry(i) {
+        std::collections::hash_map::Entry::Occupied(g) => g.into_mut(),
+        std::collections::hash_map::Entry::Vacant(g) => {
+            g.insert(scene::material_graph(&d.scene.materials[i]).map_err(engine)?)
+        }
+    })
+}
+
+pub(super) fn reachable(g: &MaterialGraph) -> MaterialGraph {
+    let mut incoming: HashMap<u32, Vec<u32>> = HashMap::new();
+    for l in &g.links {
+        incoming.entry(l.dst).or_default().push(l.src)
+    }
+    let mut pending = vec![0];
+    let mut seen = HashSet::new();
+    while let Some(i) = pending.pop() {
+        if seen.insert(i)
+            && let Some(inputs) = incoming.get(&i)
+        {
+            pending.extend(inputs)
+        }
+    }
+    MaterialGraph {
+        nodes: g
+            .nodes
+            .iter()
+            .filter(|(id, _)| seen.contains(id))
+            .map(|(&id, n)| (id, n.clone()))
+            .collect(),
+        links: g
+            .links
+            .iter()
+            .filter(|l| seen.contains(&l.dst))
+            .cloned()
+            .collect(),
+    }
+}
+
+pub(super) fn add(g: &mut MaterialGraph, name: &str) -> Result<u32> {
+    use Value::*;
+    let ty = match name {
+        "color_ramp" => "rgb_ramp",
+        "tex_coord" => "texture_coordinate",
+        "mix_shader" => "mix_closure",
+        "add_shader" => "add_closure",
+        "volume_scatter" => "scatter_volume",
+        "volume_absorption" => "absorption_volume",
+        "bright_contrast" => "brightness_contrast",
+        n => n,
+    };
+    let mut node =
+        Node::named(ty).ok_or_else(|| invalid(&format!("unknown Cycles node: {name}")))?;
+    node.params = match ty {
+        "principled_bsdf" => {
+            MaterialGraph::principled([0.8; 3])
+                .nodes
+                .remove(&1)
+                .unwrap()
+                .params
+        }
+        "background_shader" => BTreeMap::from([("color", F3([0.8; 3])), ("strength", F32(1.))]),
+        "noise_texture" => BTreeMap::from([
+            ("detail", F32(2.)),
+            ("scale", F32(5.)),
+            ("dimensions", Enum("3D".into())),
+        ]),
+        "image_texture" | "environment_texture" => BTreeMap::from([
+            ("colorspace", Str("sRGB".into())),
+            ("alpha_type", Enum("auto".into())),
+        ]),
+        "bump" => BTreeMap::from([("height", F32(0.)), ("strength", F32(1.))]),
+        "rgb_ramp" => BTreeMap::from([("fac", F32(0.5)), ("interpolate", Bool(true))]),
+        _ => BTreeMap::new(),
+    };
+    let id = g
+        .nodes
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| invalid("node id overflow"))?;
+    g.nodes.insert(id, node);
+    Ok(id)
+}
+
+fn node(g: &MaterialGraph, id: u32) -> Result<&Node> {
+    g.nodes
+        .get(&id)
+        .ok_or_else(|| invalid("unknown shader node"))
+}
+
+pub(super) fn set(g: &mut MaterialGraph, id: u32, name: &str, v: Value) -> Result {
+    let n = node(g, id)?;
+    let (key, value) = n
+        .constant(name, v)
+        .ok_or_else(|| invalid(&format!("invalid {}.{name} parameter or value", n.ty)))?;
+    g.links.retain(|l| l.dst != id || l.inlet != key);
+    g.nodes.get_mut(&id).unwrap().params.insert(key, value);
+    Ok(())
+}
+
+pub(super) fn link(g: &mut MaterialGraph, src: u32, output: &str, dst: u32, input: &str) -> Result {
+    let a = node(g, src)?;
+    let out = a
+        .output_name(output)
+        .ok_or_else(|| invalid(&format!("unknown {}.{output} output", a.ty)))?;
+    let closure = a.output_kind(out) == Some(LinkKind::Closure);
+    let inlet = if dst == 0 {
+        match (input, closure) {
+            ("surface", true) => "surface",
+            ("volume", true) => "volume",
+            ("displacement", false) => "displacement",
+            _ => return Err(invalid("invalid shader output slot or type")),
+        }
+    } else {
+        let b = node(g, dst)?;
+        let kind = b
+            .input_kind(input)
+            .ok_or_else(|| invalid(&format!("invalid {}.{input} inlet", b.ty)))?;
+        if closure != (kind == LinkKind::Closure) {
+            return Err(invalid("incompatible shader sockets"));
+        }
+        let mut stack = vec![src];
+        let mut seen = HashSet::new();
+        while let Some(i) = stack.pop() {
+            if i == dst {
+                return Err(invalid("shader cycle"));
+            }
+            if seen.insert(i) {
+                stack.extend(g.links.iter().filter(|l| l.dst == i).map(|l| l.src))
+            }
+        }
+        let key = b.input_name(input).unwrap();
+        g.nodes.get_mut(&dst).unwrap().params.remove(key);
+        key
+    };
+    g.links.retain(|l| l.dst != dst || l.inlet != inlet);
+    g.links.push(Link {
+        src,
+        out,
+        dst,
+        inlet,
+    });
+    Ok(())
+}
+
+/// # Safety
+/// See baku.h for string and output lifetimes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_node_add(
+    scene: u64,
+    mat: u32,
+    ty: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    film::edit(scene, |d| unsafe {
+        pointer(out)?.write(add(graph(d, mat)?, &text(ty)?)?);
+        Ok(())
+    })
+}
+
+macro_rules! setter {
+    ($name:ident,$t:ty,$convert:expr) => {
+        /// # Safety
+        /// See baku.h. Socket name and any pointer value must be readable.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            scene: u64,
+            mat: u32,
+            id: u32,
+            name: *const c_char,
+            value: $t,
+        ) -> BaStatus {
+            film::edit(scene, |d| {
+                let key = unsafe { text(name)? };
+                let value: Result<Value> = ($convert)(value);
+                set(graph(d, mat)?, id, &key, value?)
+            })
+        }
+    };
+}
+setter!(ba_shader_set_float, f32, |x: f32| x
+    .is_finite()
+    .then_some(Value::F32(x))
+    .ok_or_else(|| invalid("nonfinite float")));
+setter!(ba_shader_set_int, i32, |x| Ok(Value::I32(x)));
+setter!(ba_shader_set_bool, u32, |x| (x <= 1)
+    .then_some(Value::Bool(x == 1))
+    .ok_or_else(|| invalid("expected boolean")));
+setter!(ba_shader_set_vec, *const f32, |p: *const f32| {
+    let v = unsafe { pointer(p.cast_mut().cast::<[f32; 3]>())?.read() };
+    v.into_iter()
+        .all(f32::is_finite)
+        .then_some(Value::F3(v))
+        .ok_or_else(|| invalid("nonfinite vector"))
+});
+setter!(ba_shader_set_str, *const c_char, |p| Ok(Value::Str(
+    unsafe { text(p)? }
+)));
+
+/// # Safety
+/// path is a readable UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_set_image(
+    scene: u64,
+    mat: u32,
+    id: u32,
+    path: *const c_char,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let ty = node(graph(d, mat)?, id)?.ty;
+        let bytes = fs::read(unsafe { text(path)? }).map_err(io)?;
+        let (key, data) = match ty {
+            "ies_light" => ("ies", [b"BAIES001".as_slice(), &bytes].concat()),
+            "image_texture" | "environment_texture" => ("filename", bytes),
+            _ => return Err(invalid("not an image or IES node")),
+        };
+        let hash = d
+            .textures
+            .assets
+            .intern_encoded(vec![data.into()])
+            .map_err(engine)?;
+        set(graph(d, mat)?, id, key, Value::Asset(hash))
+    })
+}
+
+// Arbitrary stop list -> the worker's canonical 257-sample RGBA LUT.
+fn ramp(pos: &[f32], rgba: &[[f32; 4]]) -> Result<Vec<u8>> {
+    if pos.is_empty()
+        || pos.iter().any(|x| !(0.0..=1.).contains(x))
+        || pos.windows(2).any(|w| w[0] > w[1])
+        || !rgba.iter().flatten().all(|v| v.is_finite())
+    {
+        return Err(invalid(
+            "expected sorted ramp positions [0,1] and finite RGBA",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(257 * 16);
+    let mut j = 0;
+    for i in 0..=256 {
+        let x = i as f32 / 256.;
+        while j < pos.len() && pos[j] <= x {
+            j += 1
+        }
+        let color = if j == 0 {
+            rgba[0]
+        } else if j == pos.len() {
+            rgba[j - 1]
+        } else {
+            let t = (x - pos[j - 1]) / (pos[j] - pos[j - 1]);
+            std::array::from_fn(|k| rgba[j - 1][k] * (1. - t) + rgba[j][k] * t)
+        };
+        bytes.extend(color.into_iter().flat_map(scene::color_bytes));
+    }
+    Ok(bytes)
+}
+
+/// # Safety
+/// pos and rgba point to count positions and count RGBA tuples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_set_ramp(
+    scene: u64,
+    mat: u32,
+    id: u32,
+    pos: *const f32,
+    rgba: *const f32,
+    count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let data = unsafe { ramp(slice(pos, count)?, slice(rgba.cast(), count)?)? };
+        if matches!(
+            node(graph(d, mat)?, id)?.ty,
+            "rgb_curves" | "float_curve" | "vector_curves"
+        ) {
+            d.textures.curves.insert((mat as usize, id), data);
+            return Ok(());
+        }
+        let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
+        set(graph(d, mat)?, id, "color_ramp", Value::Array(hash))?;
+        d.textures.arrays.insert(hash, data);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both socket names are readable UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_link(
+    scene: u64,
+    mat: u32,
+    src: u32,
+    out: *const c_char,
+    dst: u32,
+    input: *const c_char,
+) -> BaStatus {
+    film::edit(scene, |d| unsafe {
+        link(graph(d, mat)?, src, &text(out)?, dst, &text(input)?)
+    })
+}
+
+/// # Safety
+/// Both socket names are readable UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_shader_output(
+    scene: u64,
+    mat: u32,
+    slot: *const c_char,
+    src: u32,
+    out: *const c_char,
+) -> BaStatus {
+    unsafe { ba_shader_link(scene, mat, src, out, 0, slot) }
+}
+
+// Cycles curve nodes use a different wire container than RGB ramps. Keep
+// editable sockets on the authoring node; lower only the exported copy to the
+// same marker and factor/value links as ba-core's native material importer.
+pub(super) fn publish(
+    g: &MaterialGraph,
+    mat: usize,
+    textures: &scene::Textures,
+    assets: &mut ba_scene_graph::AssetIndex,
+) -> anyhow::Result<MaterialGraph> {
+    let mut graph = reachable(g);
+    let curves: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|(&id, n)| {
+            let kind = match n.ty {
+                "rgb_curves" => 0u32,
+                "vector_curves" => 1,
+                "float_curve" => 2,
+                _ => return None,
+            };
+            Some((id, kind))
+        })
+        .collect();
+    for (id, kind) in curves {
+        let n = graph.nodes.get_mut(&id).unwrap();
+        let lo = match n.params.remove("min_x") {
+            Some(Value::F32(v)) => v,
+            _ => 0.,
+        };
+        let hi = match n.params.remove("max_x") {
+            Some(Value::F32(v)) => v,
+            _ => 1.,
+        };
+        anyhow::ensure!(lo < hi, "invalid shader curve interval");
+        let extend = matches!(n.params.remove("extrapolate"), Some(Value::Bool(true)));
+        let mut marker = b"BACRV001".to_vec();
+        marker.extend(kind.to_le_bytes());
+        marker.extend(u32::from(extend).to_le_bytes());
+        marker.extend(scene::color_bytes(lo));
+        marker.extend(scene::color_bytes(hi));
+        let channels = if kind == 2 { 1 } else { 3 };
+        if let Some(lut) = textures.curves.get(&(mat, id)) {
+            for row in lut.as_chunks::<16>().0 {
+                marker.extend(&row[..channels * 4]);
+            }
+        } else {
+            for i in 0..=256 {
+                let x = lo + (hi - lo) * (i as f32 / 256.);
+                for _ in 0..channels {
+                    marker.extend(scene::color_bytes(x));
+                }
+            }
+        }
+        n.ty = if kind == 2 { "mix_float" } else { "mix_color" };
+        if let Some(v) = n.params.remove("value") {
+            n.params.insert("a", v);
+        }
+        for l in &mut graph.links {
+            if l.dst == id && l.inlet == "value" {
+                l.inlet = "a";
+            }
+            if l.src == id {
+                l.out = "result";
+            }
+        }
+        let hash = assets.intern_encoded(vec![marker.into()])?;
+        let texture =
+            add(&mut graph, "environment_texture").map_err(|(_, e)| anyhow::anyhow!(e))?;
+        graph.nodes.get_mut(&texture).unwrap().params.extend([
+            ("filename", Value::Asset(hash)),
+            ("colorspace", Value::Str("Linear".into())),
+        ]);
+        graph.links.push(Link {
+            src: texture,
+            out: if kind == 2 { "alpha" } else { "color" },
+            dst: id,
+            inlet: "b",
+        });
+    }
+    Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_ramp_reaches_last_stop_and_preserves_alpha() {
+        let pos: Vec<_> = (0..=4096).map(|i| i as f32 / 4096.).collect();
+        let colors: Vec<_> = pos.iter().map(|&x| [x, 0., 1. - x, x * x]).collect();
+        let bytes = ramp(&pos, &colors).unwrap();
+        let floats: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        assert_eq!(&floats[512..516], &[0.5, 0., 0.5, 0.25]);
+        assert_eq!(&floats[1024..], &[1., 0., 0., 1.]);
+        assert!(ramp(&[1., 0.], &[[0.; 4]; 2]).is_err());
+    }
+
+    #[test]
+    fn switching_outputs_prunes_drafts_and_keeps_independent_volume() {
+        let mut g = MaterialGraph::principled([1.; 3]);
+        let unused = add(&mut g, "image_texture").unwrap();
+        let hair = add(&mut g, "hair_bsdf").unwrap();
+        let volume = add(&mut g, "volume_absorption").unwrap();
+        link(&mut g, hair, "BSDF", 0, "surface").unwrap();
+        link(&mut g, volume, "volume", 0, "volume").unwrap();
+        let out = reachable(&g);
+        assert!(!out.nodes.contains_key(&unused));
+        assert_eq!(out.nodes.len(), 2);
+        let (graph, strings) = out.encode().unwrap();
+        let roundtrip = MaterialGraph::decode(&graph, &strings).unwrap();
+        assert!(
+            roundtrip
+                .links
+                .iter()
+                .any(|l| l.inlet == "volume" && l.src == volume)
+        );
+        assert!(set(&mut g, hair, "component", Value::Str("invalid".into())).is_err());
+        assert!(link(&mut g, hair, "BSDF", volume, "density").is_err());
+        assert_eq!(out, reachable(&g));
+    }
+}

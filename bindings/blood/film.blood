@@ -175,11 +175,23 @@ pub struct Camera {
     pub lens_mm: f32 = 50.0
     pub focus_m: f32 = 0.0
     pub fstop: f32 = 0.0
+    pub shutter: f32 = 0.0
+    pub shutter_open: f32 = 0.0
+    pub shutter_close: f32 = 0.0
+    pub continuous: u32 = 0
 }
 pub fn camera(lens_mm: f32) -> Camera { Camera { lens_mm } }
 pub fn Camera.at(c: Camera, x: f32, y: f32, z: f32) -> Camera { Camera { eye: [x,y,z], ..c } }
 pub fn Camera.look_at(c: Camera, x: f32, y: f32, z: f32) -> Camera { Camera { target: [x,y,z], ..c } }
 pub fn Camera.dof(c: Camera, focus_m: f32, fstop: f32) -> Camera { Camera { focus_m, fstop, ..c } }
+
+pub fn Camera.exposure(c: Camera, duration: f32) -> Camera {
+    Camera { shutter: duration, shutter_open: 0.0, shutter_close: 0.0, ..c }
+}
+pub fn Camera.interval(c: Camera, start: f32, end: f32) -> Camera {
+    Camera { shutter: 0.0, shutter_open: start, shutter_close: end, ..c }
+}
+pub fn Camera.glide(c: Camera) -> Camera { Camera { continuous: 1, ..c } }
 
 pub struct Shot { pub frame: u32, pub name: str, pub camera: Camera }
 pub struct Beat { pub frame: u32, pub name: str }
@@ -227,17 +239,18 @@ pub fn Scene.sequence(s: Scene, path: str, material: Option<Mat>) needs { Baku }
 }
 
 @derive(Copy) @repr(C)
-pub struct BaFilm { pub width: u32, pub height: u32, pub samples: u32, pub columns: u32 }
+pub struct BaFilm { pub width: u32, pub height: u32, pub samples: u32, pub columns: u32, pub shutter: f32 = 0.0 }
 pub struct Film {
     pub width: u32 = 960
     pub height: u32 = 540
     pub samples: u32 = 32
     pub device: str = "CPU"
+    pub shutter: f32 = 0.0
 }
 pub struct ContactSheet { pub frames: Vec<u32>, pub columns: u32 = 3 }
 
 priv fn capture(s: Scene, f: Film, path: str, frames: [u32], columns: u32) needs { Baku } fails { BaError } {
-    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns }]
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns, shutter: f.shutter }]
     provide { std.mem.Arena } {
         expect_ok(Baku.render(s.handle, cfg, cstr(f.device)?, frames, cstr(path)?))?
     }

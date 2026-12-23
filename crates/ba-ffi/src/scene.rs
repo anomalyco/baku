@@ -49,6 +49,7 @@ const EPSILON: f32 = 1e-6;
 #[derive(Default)]
 pub(crate) struct Textures {
     pub attributes: HashMap<usize, Vec<Vec<u8>>>,
+    pub curves: HashMap<(usize, u32), Vec<u8>>,
     pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,
     pub graphs: HashMap<usize, MaterialGraph>,
     pub scale: HashMap<usize, [f32; 2]>,
@@ -596,6 +597,15 @@ pub(super) fn mesh_attribute(
     index: usize,
     payload: &[u8],
 ) -> Result<()> {
+    let mut data = b"BAATTR02".to_vec();
+    mesh_hashes(&mut data, mesh);
+    data.extend(id(3, index));
+    data.extend(payload);
+    assets.intern_encoded(vec![data.into()])?;
+    Ok(())
+}
+
+pub(super) fn mesh_hashes(data: &mut Vec<u8>, mesh: &Mesh) {
     let positions: Vec<_> = mesh
         .positions
         .iter()
@@ -610,7 +620,6 @@ pub(super) fn mesh_attribute(
         .copied()
         .flat_map(u32::to_le_bytes)
         .collect();
-    let mut data = b"BAATTR02".to_vec();
     data.extend(ba_scene_graph::wire::slab_hash(
         13,
         7,
@@ -625,13 +634,8 @@ pub(super) fn mesh_attribute(
         mesh.indices.len() as u64,
         &triangles,
     ));
-    data.extend(id(3, index));
-    data.extend(payload);
-    assets.intern_encoded(vec![data.into()])?;
-    Ok(())
 }
-
-fn color_bytes(value: f32) -> [u8; 4] {
+pub(super) fn color_bytes(value: f32) -> [u8; 4] {
     (if value == 0. { 0. } else { value }).to_le_bytes()
 }
 
@@ -1355,7 +1359,10 @@ pub(crate) fn export_frame(
         graph.resources.raw(8, bytes.clone())?;
     }
     for (&i, mat) in &textures.graphs {
-        graph.materials.insert(id(5, i), mat.clone());
+        graph.materials.insert(
+            id(5, i),
+            super::shader::publish(mat, i, textures, &mut graph.assets)?,
+        );
     }
     for (&index, attrs) in &textures.attributes {
         let mesh = &graph.meshes[&id(4, index)];
@@ -1382,7 +1389,10 @@ pub(crate) fn export_frame(
     }
     // The writer shares all material slots. Cycles checks every bound slot
     // for UVs, even on an untextured mesh which never references that slot.
-    if !textures.links.is_empty() || !textures.graphs.is_empty() {
+    if !textures.links.is_empty()
+        || !textures.graphs.is_empty()
+        || graph.assets.0.values().any(|a| a.starts_with(b"BAHAIR01"))
+    {
         for mesh in graph.meshes.values_mut() {
             let mut remap = vec![None; mesh.slots.len()];
             let mut used = Vec::new();
@@ -1403,8 +1413,9 @@ pub(crate) fn export_frame(
         if mesh.uv.is_empty()
             && mesh.slots.iter().any(|slot| {
                 graph.materials.get(slot).is_some_and(|mat| {
-                    mat.nodes.values().any(|node| {
-                        node.ty == "image_texture" && !mat.links.iter().any(|l| l.inlet == "vector")
+                    mat.nodes.iter().any(|(&id, node)| {
+                        node.ty == "image_texture"
+                            && !mat.links.iter().any(|l| l.dst == id && l.inlet == "vector")
                     })
                 })
             })
@@ -1689,7 +1700,7 @@ fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((descriptor, arena))
 }
 
-fn arena_payloads<'a>(descriptor: &[u8], arena: &'a [u8]) -> Result<Vec<&'a [u8]>> {
+pub(super) fn arena_payloads<'a>(descriptor: &[u8], arena: &'a [u8]) -> Result<Vec<&'a [u8]>> {
     ensure!(
         descriptor.len() >= 128 && &descriptor[..4] == b"BSG1",
         "invalid BSG1 descriptor header"

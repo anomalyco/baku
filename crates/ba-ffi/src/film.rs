@@ -15,7 +15,8 @@ pub(super) struct Timeline {
     pub frame: u32,
     pub smooth: HashMap<u32, f32>,
     pub hidden: std::collections::HashSet<u32>,
-    parents: HashMap<u32, u32>,
+    pub objects: objects::Objects,
+    pub parents: HashMap<u32, u32>,
     locations: HashMap<u32, Keys>,
     rotations: HashMap<u32, Keys>,
     shots: BTreeMap<u32, (String, Transform, BaCamera)>,
@@ -31,7 +32,8 @@ pub(super) struct Timeline {
 pub(super) struct Sample<'a> {
     pub scene: Cow<'a, Scene>,
     pub(super) normals: Vec<(usize, Vec<[f32; 3]>)>,
-    pub rain: Vec<(usize, Vec<f32>)>,
+    pub rain: Vec<(usize, &'static str, Vec<f32>)>,
+    pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
 }
 
 fn value(keys: &Keys, frame: u32) -> [f32; 3] {
@@ -45,6 +47,22 @@ fn value(keys: &Keys, frame: u32) -> [f32; 3] {
 }
 
 impl Timeline {
+    pub fn camera_at(&self, frame: u32, time: f64) -> Option<Transform> {
+        let (&start, (_, pose, _)) = self.shots.range(..=frame).next_back()?;
+        if let Some((&end, (_, next, c))) = self
+            .shots
+            .range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded))
+            .next()
+            && c.continuous == 1
+        {
+            return Some(motion::interpolate(
+                pose,
+                next,
+                ((time - start as f64) / (end - start) as f64).clamp(0., 1.) as f32,
+            ));
+        }
+        Some(pose.clone())
+    }
     pub fn has_tracks(&self, id: u32) -> bool {
         self.parents.contains_key(&id)
             || self.locations.contains_key(&id)
@@ -55,8 +73,8 @@ impl Timeline {
         for asset in &mut self.assets {
             asset.sample(scene.to_mut(), frame).map_err(engine)?;
         }
-        if let Some((_, (_, pose, camera))) = self.shots.range(..=frame).next_back() {
-            scene.to_mut().camera = pose.clone();
+        if let Some((_, (_, _, camera))) = self.shots.range(..=frame).next_back() {
+            scene.to_mut().camera = self.camera_at(frame, frame as f64).unwrap();
             scene.to_mut().lens = camera.lens_mm;
         }
         for (id, keys) in &self.locations {
@@ -64,6 +82,13 @@ impl Timeline {
         }
         for (id, keys) in &self.rotations {
             scene.to_mut().meshes[*id as usize].transform.rotation = value(keys, frame);
+        }
+        if !self.objects.shapes.is_empty()
+            || !self.objects.cloth.is_empty()
+            || !self.objects.rigid.is_empty()
+            || self.objects.curves.values().any(|c| !c.frames.is_empty())
+        {
+            self.objects.sample(scene.to_mut(), frame)?;
         }
         // Resolve each chain once, without recursing on caller-controlled depth.
         let mut world = HashMap::new();
@@ -96,6 +121,7 @@ impl Timeline {
             scene,
             normals: vec![],
             rain: vec![],
+            velocity: HashMap::new(),
         };
         for (i, source) in self.liquids.iter_mut().enumerate() {
             source.append(frame, i, &mut sample).map_err(engine)?;
@@ -112,7 +138,28 @@ impl Document {
         height: u32,
         samples: u32,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let sample = self.film.sample(&self.scene, frame)?;
+        self.export_with(frame, width, height, samples, None, None)
+    }
+    pub(super) fn export_with(
+        &mut self,
+        frame: u32,
+        width: u32,
+        height: u32,
+        samples: u32,
+        shutter: Option<[f32; 2]>,
+        diagnostic: Option<&str>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let interval = match (shutter, self.film.shots.range(..=frame).next_back()) {
+            (Some(v), _) => v,
+            (_, Some((_, (_, _, c)))) => {
+                motion::interval(c.shutter, c.shutter_open, c.shutter_close)?
+            }
+            _ => [0.; 2],
+        };
+        let exposure = motion::Exposure::sample(&mut self.film, &self.scene, frame, interval)?;
+        let mut sample = self.film.sample(&self.scene, frame)?;
+        let rain = std::mem::take(&mut sample.rain);
+        let normals = std::mem::take(&mut sample.normals);
         scene::export_frame(
             &sample.scene,
             &self.textures,
@@ -173,13 +220,21 @@ impl Document {
                 for (i, source) in self.film.smoke.iter_mut().enumerate() {
                     source.append(graph, i, frame)?;
                 }
-                for (i, weights) in sample.rain {
-                    liquid::rain_attribute(graph, i, weights)?;
+                graph.frame = i32::try_from(frame)?;
+                self.film.objects.export(graph)?;
+                if let Some(exposure) = exposure {
+                    exposure.export(graph, &sample, &self.film.objects)?;
                 }
-                for (index, values) in sample.normals {
+                for (i, label, weights) in rain {
+                    liquid::rain_attribute(graph, i, label, weights)?;
+                }
+                for (index, values) in normals {
                     let mesh = graph.meshes.get_mut(&scene::id(4, index)).unwrap();
                     mesh.normals = values;
                     mesh.tri_flags.fill(1);
+                }
+                if let Some(pass) = diagnostic {
+                    passes::override_materials(graph, pass)?;
                 }
                 Ok(())
             },
@@ -291,9 +346,7 @@ pub(super) fn insert_mesh(
     geometry: Geometry,
     smooth: bool,
 ) -> Result<u32> {
-    if name.len() > 63
-        || matches!(name.as_str(), "Camera" | "Light")
-        || d.scene.meshes.iter().any(|m| m.name == name)
+    if matches!(name.as_str(), "Camera" | "Light") || d.scene.meshes.iter().any(|m| m.name == name)
     {
         return Err(invalid("invalid or duplicate mesh name"));
     }
@@ -423,8 +476,7 @@ pub unsafe extern "C" fn ba_scene_material(
         let name = unsafe { text(name)? };
         let m = unsafe { pointer(mat.cast_mut())?.read() };
         let out = pointer(out)?;
-        if name.len() > 63
-            || d.scene.materials.iter().any(|s| s.name == name)
+        if d.scene.materials.iter().any(|s| s.name == name)
             || !nonnegative(m.rgb)
             || !nonnegative(m.emission)
             || !nonnegative([m.strength, m.noise_scale])
@@ -520,6 +572,10 @@ pub struct BaCamera {
     pub lens_mm: f32,
     pub focus_m: f32,
     pub fstop: f32,
+    pub shutter: f32,
+    pub shutter_open: f32,
+    pub shutter_close: f32,
+    pub continuous: u32,
 }
 
 fn aim(eye: [f32; 3], target: [f32; 3]) -> Result<Transform> {
@@ -547,7 +603,9 @@ pub unsafe extern "C" fn ba_scene_shot(
     edit(scene, |d| {
         let name = unsafe { text(name)? };
         let c = unsafe { pointer(camera.cast_mut())?.read() };
-        if !nonnegative([c.lens_mm, c.focus_m, c.fstop])
+        motion::interval(c.shutter, c.shutter_open, c.shutter_close)?;
+        if c.continuous > 1
+            || !nonnegative([c.lens_mm, c.focus_m, c.fstop])
             || c.lens_mm == 0.
             || (c.focus_m == 0.) != (c.fstop == 0.)
         {
@@ -638,8 +696,18 @@ pub struct BaFilm {
     pub height: u32,
     pub samples: u32,
     pub columns: u32,
+    pub shutter: f32,
 }
 
+impl BaFilm {
+    pub(super) fn interval(&self) -> Result<Option<[f32; 2]>> {
+        Ok(if self.shutter == 0. {
+            None
+        } else {
+            Some(motion::interval(self.shutter, 0., 0.)?)
+        })
+    }
+}
 /// # Safety
 /// See baku.h. frames borrows count consecutive u32 values.
 #[unsafe(no_mangle)]
@@ -670,7 +738,14 @@ pub unsafe extern "C" fn ba_scene_render(
         let mut tiles = Vec::new();
         with(&SCENES, scene, |d| {
             for (i, &frame) in frames.iter().enumerate() {
-                let (desc, data) = d.export(frame, cfg.width, cfg.height, cfg.samples)?;
+                let (desc, data) = d.export_with(
+                    frame,
+                    cfg.width,
+                    cfg.height,
+                    cfg.samples,
+                    cfg.interval()?,
+                    None,
+                )?;
                 fs::write(&descriptor, desc).map_err(io)?;
                 fs::write(&arena, data).map_err(io)?;
                 let tile = dir.path().join(format!("{i}.png"));
@@ -747,6 +822,10 @@ mod tests {
                     lens_mm,
                     focus_m: 2.,
                     fstop: 8.,
+                    shutter: 0.,
+                    shutter_open: 0.,
+                    shutter_close: 0.,
+                    continuous: 0,
                 };
                 assert_eq!(ba_scene_shot(s, f, c"Cut".as_ptr(), &c), BaStatus::Ok);
             }

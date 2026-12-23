@@ -6,7 +6,7 @@ use glam::Mat4;
 
 pub(super) const AUTO: f32 = 60.;
 
-fn unpack(g: &Geometry) -> Triangles {
+pub(super) fn unpack(g: &Geometry) -> Triangles {
     let mut indices = vec![];
     for f in g.face_offsets.windows(2) {
         let face = &g.corner_verts[f[0] as usize..f[1] as usize];
@@ -21,7 +21,11 @@ fn unpack(g: &Geometry) -> Triangles {
 }
 
 pub(super) fn world(d: &mut Document, id: u32) -> Result<(Triangles, Mat4)> {
-    let scene = if d.film.assets.iter().any(|a| a.contains(id)) || d.film.has_tracks(id) {
+    let scene = if d.film.objects.bound(id)
+        || d.film.objects.rigid.contains_key(&id)
+        || d.film.assets.iter().any(|a| a.contains(id))
+        || d.film.has_tracks(id)
+    {
         d.film.geometry(&d.scene, d.film.frame)?
     } else {
         std::borrow::Cow::Borrowed(&d.scene)
@@ -129,6 +133,11 @@ pub extern "C" fn ba_scene_shading(scene: u64, id: u32, angle: f32) -> BaStatus 
 }
 
 fn replace(d: &mut Document, id: u32, g: Triangles) -> Result {
+    if d.film.objects.bound(id) {
+        return Err(invalid(
+            "model before binding attributes, morphs, curves or cloth",
+        ));
+    }
     let geo = &mut film::mesh(d, id)?.geometry;
     let mut new = pack(g)?;
     if let Some(&mat) = geo.material_indices.first() {

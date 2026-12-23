@@ -12,8 +12,7 @@
 //! - `geonodes` accepts only finite affine column-major matrices. The final
 //!   homogeneous row must be `[0, 0, 0, 1]` within `1e-5`.
 //! - Subdivision is simple (non-smoothing) Catmull-Clark topology refinement,
-//!   matching `Node::SubdivideMesh`. Levels are limited to 10 and the
-//!   conservative post-subdivision vertex, face and corner-index bounds are
+//!   matching `Node::SubdivideMesh`. Writer index representability is
 //!   checked before any buffer is allocated.
 //! - The writer mesh must use a valid face-offset/corner topology. Explicit
 //!   edges are preserved when subdivision does not change topology; when it
@@ -41,11 +40,11 @@ use ba_geonodes_gpu::{
 };
 use glam::Vec4;
 
-const MAX_VERTICES: usize = 4_000_000;
-const MAX_FACES: usize = 4_000_000;
-const MAX_INDICES: usize = 32_000_000;
-const MAX_EDGES: usize = 32_000_000;
-const MAX_SUBDIVISION_LEVELS: u32 = 10;
+// The writer stores positions, face offsets and indices as signed 32-bit arrays.
+const MAX_VERTICES: usize = i32::MAX as usize;
+const MAX_FACES: usize = i32::MAX as usize - 1;
+const MAX_INDICES: usize = i32::MAX as usize;
+const MAX_EDGES: usize = i32::MAX as usize;
 
 #[derive(Clone, Copy)]
 struct GeometryInfo {
@@ -164,10 +163,6 @@ fn inspect_geometry(geometry: &Geometry) -> Result<GeometryInfo> {
 }
 
 fn check_work_bounds(info: GeometryInfo, levels: u32) -> Result<()> {
-    ensure!(
-        levels <= MAX_SUBDIVISION_LEVELS,
-        "subdivision levels {levels} exceed maximum {MAX_SUBDIVISION_LEVELS}"
-    );
     if levels == 0 || info.vertices == 0 || info.faces == 0 {
         return Ok(());
     }
@@ -283,6 +278,7 @@ pub fn geonodes(scene: &mut Scene, index: usize, transform: [f32; 16], levels: u
         .with_context(|| format!("mesh index {index} out of range"))?
         .geometry;
     let info = inspect_geometry(geometry)?;
+    let levels = if info.faces == 0 { 0 } else { levels };
     check_work_bounds(info, levels)?;
     check_topology(geometry, info)?;
 
@@ -657,7 +653,7 @@ mod tests {
         assert!(geonodes(&mut scene, 0, non_affine, 0).is_err());
         assert_same_geometry(&scene.meshes[0].geometry, &original);
 
-        assert!(geonodes(&mut scene, 0, matrix, MAX_SUBDIVISION_LEVELS + 1).is_err());
+        assert!(geonodes(&mut scene, 0, matrix, u32::MAX).is_err());
         assert_same_geometry(&scene.meshes[0].geometry, &original);
 
         let mut conflicted = original.clone();

@@ -45,9 +45,9 @@ mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
 mkdir -p "$pkg/bindings/blood/"{examples,scripts}
-cp bindings/blood/{assets,baku,cli,film,film_tests,fluid,model,package,smoke}.blood bindings/blood/SKILL.md "$pkg/bindings/blood/"
+cp bindings/blood/{assets,baku,cli,film,film_tests,fluid,model,objects,package,shader,smoke}.blood bindings/blood/SKILL.md "$pkg/bindings/blood/"
 cp -R bindings/blood/references "$pkg/bindings/blood/"
-cp bindings/blood/examples/demo_blood_rig.blood "$pkg/bindings/blood/examples/"
+cp bindings/blood/examples/{demo_blood_rig.blood,diagnostics.blood,shader_decal.blood,gauge.png} "$pkg/bindings/blood/examples/"
 cp bindings/blood/scripts/baku-blood "$pkg/bindings/blood/scripts/"
 cp LICENSE "$pkg/"
 if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi

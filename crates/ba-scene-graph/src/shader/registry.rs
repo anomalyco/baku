@@ -27,6 +27,8 @@ macro_rules! registry {
     };
 }
 
+pub(super) use registry;
+
 registry! {
     ambient_occlusion {
         color: Color, distance: F32, inside: Bool, normal: Vector, only_local: Bool, samples: I32 @ false,
