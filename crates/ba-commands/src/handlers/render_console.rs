@@ -396,6 +396,18 @@ impl Drop for CaptureLock {
     }
 }
 
+static CYCLES_DENOISER_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Record that Cycles fell back from OPTIX denoising to OPENIMAGEDENOISE on a
+/// non-OPTIX backend so `run_with_chunks` attaches Blender's standard warning.
+pub(super) fn note_cycles_denoiser_fallback() {
+    CYCLES_DENOISER_CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn cycles_denoiser_changes() -> u64 {
+    CYCLES_DENOISER_CHANGES.load(Ordering::Relaxed)
+}
+
 pub(super) fn run_with_chunks(
     f: impl FnOnce(&mut Console) -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
@@ -404,7 +416,20 @@ pub(super) fn run_with_chunks(
         capture: Capture::start(),
         chunks: Vec::new(),
     };
-    let result = f(&mut console);
+    let denoiser_changes = cycles_denoiser_changes();
+    let mut result = f(&mut console);
+    if cycles_denoiser_changes() != denoiser_changes
+        && let Ok(out) = &mut result
+    {
+        let warning = "Cycles used OPENIMAGEDENOISE for this render because OPTIX denoising requires the OPTIX backend.";
+        if let Some(Value::Array(existing)) = out.get_mut("warnings") {
+            if !existing.iter().any(|v| v.as_str() == Some(warning)) {
+                existing.push(json!(warning));
+            }
+        } else if let Some(obj) = out.as_object_mut() {
+            obj.insert("warnings".into(), json!([warning]));
+        }
+    }
     let bytes = console.capture.map(Capture::finish).unwrap_or_default();
     let mut report = ConsoleReport::default();
     let mut pos = 0;
@@ -876,5 +901,21 @@ mod tests {
         );
         let clean = apply(Ok(json!({"a": 1})), scan("nothing\n")).unwrap();
         assert_eq!(clean, json!({"a": 1}));
+    }
+
+    #[test]
+    fn optix_to_oidn_fallback_attaches_warning() {
+        let out = run_captured(|| {
+            note_cycles_denoiser_fallback();
+            Ok(json!({"path": "/tmp/f.png", "warnings": []}))
+        })
+        .unwrap();
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("OPENIMAGEDENOISE")),
+            "{out}"
+        );
     }
 }

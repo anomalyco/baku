@@ -774,7 +774,7 @@ fn a_look_of_another_view_is_left_out() {
     let foreign = DisplayView::new("Filmic", "AgX - Punchy", 0., 1.).unwrap();
     let colour = [0.4, 0.2, 0.05];
     assert_eq!(plain.apply(colour), foreign.apply(colour));
-    // So is every look Blender keeps for a view after the view was switched.
+    // So is every look belonging to a different view after the view was switched.
     for view in DisplayView::VIEWS {
         let plain = DisplayView::new(view, "None", 0., 1.).unwrap();
         for look in [
@@ -784,6 +784,10 @@ fn a_look_of_another_view_is_left_out() {
             "ACES 1.3 - Reference Gamut Compression",
             "ACES 2.0 - Reference Gamut Compression",
         ] {
+            let owner = look.split_once(" - ").map(|(o, _)| o);
+            if owner == Some(view) {
+                continue;
+            }
             let kept = DisplayView::new(view, look, 0., 1.).unwrap();
             assert_eq!(kept.apply(colour), plain.apply(colour), "{view} / {look}");
         }
@@ -798,17 +802,35 @@ fn a_look_of_another_view_is_left_out() {
     let punchy = DisplayView::new("AgX", "AgX - Punchy", 0., 1.).unwrap();
     let agx = DisplayView::new("AgX", "None", 0., 1.).unwrap();
     assert_ne!(punchy.apply(colour), agx.apply(colour));
+    // False Color owns its own looks and applies them.
+    let fc_plain = DisplayView::new("False Color", "None", 0., 1.).unwrap();
+    let fc_punchy = DisplayView::new("False Color", "False Color - Punchy", 0., 1.).unwrap();
+    assert_ne!(fc_plain.apply(colour), fc_punchy.apply(colour));
+    // ACES 1.3 / 2.0 own Reference Gamut Compression and apply it on out-of-gamut colors.
+    let vivid = [2.0, -0.3, 0.1];
+    let a13 = DisplayView::new("ACES 1.3", "None", 0., 1.).unwrap();
+    let a13_rgc =
+        DisplayView::new("ACES 1.3", "ACES 1.3 - Reference Gamut Compression", 0., 1.).unwrap();
+    assert_ne!(a13.apply(vivid), a13_rgc.apply(vivid));
+    let a20 = DisplayView::new("ACES 2.0", "None", 0., 1.).unwrap();
+    let a20_rgc =
+        DisplayView::new("ACES 2.0", "ACES 2.0 - Reference Gamut Compression", 0., 1.).unwrap();
+    assert_ne!(a20.apply(vivid), a20_rgc.apply(vivid));
 }
 
 #[test]
 fn unknown_names_are_refused() {
-    let error = DisplayView::new("Khronos PBR Neutral", "None", 0., 1.)
+    let error = DisplayView::new("Unknown View", "None", 0., 1.)
         .err()
         .unwrap();
     assert!(
-        error.contains("Khronos PBR Neutral") && error.contains("AgX"),
+        error.contains("Unknown View") && error.contains("AgX"),
         "{error}"
     );
+    let disp_err = DisplayView::with_display("CRT-9000", "Standard", "None", 0., 1.)
+        .err()
+        .unwrap();
+    assert!(disp_err.contains("CRT-9000"), "{disp_err}");
     for look in [
         "AgX - Sepia",
         "False Color - Sepia",
@@ -859,4 +881,93 @@ fn an_unset_gamma_or_exposure_changes_nothing() {
         .unwrap()
         .apply(colour);
     assert!(bent[0] > plain[0]);
+}
+
+#[test]
+fn khronos_pbr_neutral_false_color_aces_and_displays_work() {
+    // Khronos PBR Neutral: low/mid colors match linear-offset accurately, highlights compress smoothly.
+    let pbr = DisplayView::new("Khronos PBR Neutral", "None", 0., 1.).unwrap();
+    let mid = pbr.apply([0.18, 0.18, 0.18]);
+    let hi = pbr.apply([10.0, 10.0, 10.0]);
+    assert!(mid[0] > 0.35 && mid[0] < 0.48, "{mid:?}");
+    assert!(hi[0] > 0.95 && hi[0] <= 1.0, "{hi:?}");
+
+    // False Color maps luminance into distinct exposure heatmap colors.
+    let fc = DisplayView::new("False Color", "None", 0., 1.).unwrap();
+    let dark = fc.apply([0.001, 0.001, 0.001]);
+    let mid_fc = fc.apply([0.18, 0.18, 0.18]);
+    let bright = fc.apply([16.0, 16.0, 16.0]);
+    assert_ne!(dark, mid_fc);
+    assert_ne!(mid_fc, bright);
+    assert!(bright[0] > 0.8 && bright[1] > 0.8 && bright[2] > 0.8, "{bright:?}");
+
+    // ACES 1.3 and ACES 2.0 are monotonic and distinct from each other and AgX.
+    let a13 = DisplayView::new("ACES 1.3", "None", 0., 1.).unwrap();
+    let a20 = DisplayView::new("ACES 2.0", "None", 0., 1.).unwrap();
+    let agx = DisplayView::new("AgX", "None", 0., 1.).unwrap();
+    for v in [&a13, &a20] {
+        let lo = v.apply([0.01; 3])[0];
+        let mid = v.apply([0.18; 3])[0];
+        let hi = v.apply([1.0; 3])[0];
+        let hdr = v.apply([16.0; 3])[0];
+        assert!(lo < mid && mid < hi && hi < hdr && hdr <= 1.001, "{lo} {mid} {hi} {hdr}");
+    }
+    assert_ne!(a13.apply([0.18, 0.05, 0.02]), a20.apply([0.18, 0.05, 0.02]));
+    assert_ne!(a13.apply([0.18, 0.05, 0.02]), agx.apply([0.18, 0.05, 0.02]));
+
+    // Non-sRGB displays (Display P3, Rec.1886, Rec.2020, Rec.2100-PQ, Rec.2100-HLG).
+    let srgb = DisplayView::with_display("sRGB", "Standard", "None", 0., 1.).unwrap();
+    let p3 = DisplayView::with_display("Display P3", "Standard", "None", 0., 1.).unwrap();
+    let r1886 = DisplayView::with_display("Rec.1886", "Standard", "None", 0., 1.).unwrap();
+    let r2020 = DisplayView::with_display("Rec.2020", "Standard", "None", 0., 1.).unwrap();
+    let pq = DisplayView::with_display("Rec.2100-PQ", "Standard", "None", 0., 1.).unwrap();
+    let hlg = DisplayView::with_display("Rec.2100-HLG", "Standard", "None", 0., 1.).unwrap();
+    let red = [0.8, 0.05, 0.05];
+    assert_ne!(srgb.apply(red), p3.apply(red));
+    assert_ne!(srgb.apply(red), r1886.apply(red));
+    assert_ne!(srgb.apply(red), r2020.apply(red));
+    assert!(pq.apply([1.0; 3])[0] > 0.45 && pq.apply([1.0; 3])[0] < 0.60);
+    assert!(hlg.apply([1.0; 3])[0] > 0.5 && hlg.apply([1.0; 3])[0] < 0.9);
+}
+
+#[test]
+fn white_balance_and_curve_mapping_transform_linear_before_view() {
+    let base = DisplayView::new("Standard", "None", 0., 1.).unwrap();
+    let neutral_wb = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .with_white_balance(6500.0, 10.0);
+    assert_eq!(base.apply([0.2, 0.3, 0.4]), neutral_wb.apply([0.2, 0.3, 0.4]));
+
+    // Warm light temperature (3000K) cools down a neutral grey (blue > red).
+    let cool = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .with_white_balance(3000.0, 10.0);
+    let cooled = cool.apply([0.2, 0.2, 0.2]);
+    assert!(cooled[2] > cooled[0], "expected cooler balance at 3000K: {cooled:?}");
+
+    // Cool light temperature (10000K) warms up a neutral grey (red > blue).
+    let warm = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .with_white_balance(10000.0, 10.0);
+    let warmed = warm.apply([0.2, 0.2, 0.2]);
+    assert!(warmed[0] > warmed[2], "expected warmer balance at 10000K: {warmed:?}");
+
+    // Curve mapping (e.g. boosting midtones) applies in scene-linear space before view.
+    let channel = super::ViewCurveChannel {
+        black: 0.0,
+        multiplier: 1.0,
+        low: 0.0,
+        high: 1.0,
+        left: 1.0,
+        right: 1.0,
+        table: std::array::from_fn(|i| (i as f32 / 256.0).sqrt()),
+    };
+    let curves = super::ViewCurves {
+        film_like: false,
+        channels: [channel.clone(), channel.clone(), channel],
+    };
+    let curved = DisplayView::new("Standard", "None", 0., 1.)
+        .unwrap()
+        .with_curves(curves);
+    assert!(curved.apply([0.18; 3])[0] > base.apply([0.18; 3])[0] + 0.15);
 }

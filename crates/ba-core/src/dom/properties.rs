@@ -236,6 +236,8 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "render.use_crop_to_border") => Bit("r.mode", 1 << 11),
         ("Scene", "render.use_motion_blur") => Bit("r.mode", 1 << 14),
         ("Scene", "render.use_simplify") => Bit("r.mode", 1 << 24),
+        ("Scene", "render.simplify_subdivision") => Int("r.simplify_subsurf", 0, 32767),
+        ("Scene", "render.simplify_subdivision_render") => Int("r.simplify_subsurf_render", 0, 32767),
         ("Scene", "render.use_persistent_data") => Bit("r.mode", 1 << 26),
         ("Scene", "render.use_sequencer") => Bit("r.scemode", 1 << 0),
         ("Scene", "render.use_file_extension") => Bit("r.scemode", 1 << 4),
@@ -284,6 +286,22 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.image_settings.exr_codec") => Enum(
+            "r.im_format.exr_codec",
+            &[
+                ("NONE", 0),
+                ("PXR24", 1),
+                ("ZIP", 2),
+                ("PIZ", 3),
+                ("RLE", 4),
+                ("ZIPS", 5),
+                ("B44", 6),
+                ("B44A", 7),
+                ("DWAA", 8),
+                ("DWAB", 9),
+                ("HTJ2K", 10),
+            ],
+        ),
         ("Scene", "render.bake.margin") => Int("r.bake.margin", 0, 32767),
         ("Scene", "render.bake.margin_type") => Enum(
             "r.bake.margin_type",
@@ -359,6 +377,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Scene", "view_settings.gamma") => Number("view_settings.gamma", 0., 5.),
         ("Scene", "view_settings.view_transform") => Text("view_settings.view_transform"),
         ("Scene", "view_settings.look") => Text("view_settings.look"),
+        ("Scene", "view_settings.use_curve_mapping") => Bit("view_settings.flag", 1 << 0),
+        ("Scene", "view_settings.use_white_balance") => Bit("view_settings.flag", 1 << 2),
+        ("Scene", "view_settings.white_balance_temperature") => {
+            Number("view_settings.temperature", 1800., 100_000.)
+        }
+        ("Scene", "view_settings.white_balance_tint") => {
+            Number("view_settings.tint", -500., 500.)
+        }
         ("Scene", "display_settings.display_device") => Text("display_settings.display_device"),
         ("Scene", "unit_settings.scale_length") => Number("unit.scale_length", 1e-9, 1e9),
         ("Scene", "unit_settings.system") => Enum(

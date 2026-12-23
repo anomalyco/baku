@@ -104,9 +104,12 @@ pub(super) fn decode_checked(
                         .to_string(),
                 );
             }
-            let levels = m.render_levels.ok_or_else(|| {
+            let mut levels = m.render_levels.ok_or_else(|| {
                 "SubsurfModifierData render levels are missing".to_string()
             })?;
+            if let Some(cap) = super::simplify_subdiv_cap(file) {
+                levels = levels.min(cap);
+            }
             Ok(Modifier::Subsurf(Subsurf {
                 levels,
                 simple: m.simple,

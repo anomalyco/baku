@@ -491,7 +491,11 @@ impl Document {
                 cached.document_id(),
                 Arc::clone(cached.original()),
             )
-            .with_original(Arc::clone(cached.original()), cached.warnings().to_vec()),
+            .with_original_and_polygons(
+                Arc::clone(cached.original()),
+                cached.warnings().to_vec(),
+                cached.polygons_map(),
+            ),
         ))
     }
     fn parse_with_identity(
@@ -881,9 +885,10 @@ impl Document {
                 Some(self.file.document_id()),
                 Some(&self.eval_cache),
             )?;
-            doc.file = Arc::new(self.file.with_original(
+            doc.file = Arc::new(self.file.with_original_and_polygons(
                 Arc::clone(&graph),
                 sampled.warnings().to_vec(),
+                sampled.polygons_map(),
             ));
             doc.evaluated = Some(sampled);
             doc.graph = graph;

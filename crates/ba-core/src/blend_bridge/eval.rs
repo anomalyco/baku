@@ -2125,8 +2125,12 @@ fn run_stack<'a>(
                     && mesh.positions.len() == source.positions.len(),
                 "missing multires grid provenance"
             );
-            let stage = multires_geometry::Multires::decode(file, source, m)?
+            let mut stage = multires_geometry::Multires::decode(file, source, m)?
                 .context("invalid multires modifier")?;
+            if let Some(cap) = super::simplify_subdiv_cap(file) {
+                stage.settings.render_level = stage.settings.render_level.min(cap);
+                stage.settings.level = stage.settings.level.min(cap);
+            }
             let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
             if stage.level(render) == 0 {
                 // Disabled subdivision is an identity. Finish through
@@ -2544,7 +2548,10 @@ fn run_stack<'a>(
                 current = Some(output);
                 return Ok(StepFlow::Continue);
             }
-            if matches!(&op, Modifier::Subsurf(_)) {
+            if let Modifier::Subsurf(s) = &op {
+                if s.levels == 0 {
+                    return Ok(StepFlow::Continue);
+                }
                 // Blender 2.80 migration sets missing quality to min(renderLevels, 3)
                 // and converts legacy eSubsurfModifierFlag_SubsurfUv_DEPRECATED (1 << 3)
                 // into SUBSURF_UV_SMOOTH_PRESERVE_CORNERS (1).

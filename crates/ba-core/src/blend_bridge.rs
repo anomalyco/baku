@@ -39,6 +39,22 @@ use std::{
     sync::Arc,
 };
 
+pub use surface::world_settings::{SceneColorSettings, extract_color_settings};
+
+/// Evaluated polygon topology preserved alongside BSG1 triangles so wireframe
+/// and workbench preview rasters ink authored polygon boundaries (quads and
+/// n-gons) without internal triangulation diagonals.
+#[derive(Clone, Debug)]
+pub struct PreviewPolygons {
+    pub vertex_count: usize,
+    pub face_offsets: Vec<i32>,
+    pub corner_verts: Vec<i32>,
+    pub sharp_face: Vec<bool>,
+    pub material_indices: Vec<i32>,
+}
+
+pub type PreviewPolygonMap = Arc<HashMap<Id, Arc<PreviewPolygons>>>;
+
 pub struct LoadedBlend {
     pub revision: u64,
     pub sidecar: BlendSidecar,
@@ -50,6 +66,7 @@ pub struct BlendSidecar {
     document_id: Id,
     original: Arc<Snapshot>,
     warnings: Vec<String>,
+    polygons: PreviewPolygonMap,
 }
 
 impl BlendSidecar {
@@ -76,6 +93,7 @@ impl BlendSidecar {
             document_id,
             original,
             warnings: Vec::new(),
+            polygons: Arc::new(HashMap::new()),
         }
     }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
@@ -86,7 +104,31 @@ impl BlendSidecar {
             document_id: self.document_id,
             original,
             warnings,
+            polygons: Arc::clone(&self.polygons),
         }
+    }
+    /// Share the parsed SDNA stream while updating the evaluated snapshot and
+    /// evaluated polygon topology map.
+    pub(crate) fn with_original_and_polygons(
+        &self,
+        original: Arc<Snapshot>,
+        warnings: Vec<String>,
+        polygons: PreviewPolygonMap,
+    ) -> Self {
+        Self {
+            blend: Arc::clone(&self.blend),
+            namespace: self.namespace,
+            document_id: self.document_id,
+            original,
+            warnings,
+            polygons,
+        }
+    }
+    pub fn polygons(&self, id: Id) -> Option<&PreviewPolygons> {
+        self.polygons.get(&id).map(Arc::as_ref)
+    }
+    pub(crate) fn polygons_map(&self) -> PreviewPolygonMap {
+        Arc::clone(&self.polygons)
     }
     pub fn blend(&self) -> &Blend<'static> {
         &self.blend
@@ -189,6 +231,7 @@ pub fn load_blend_to_store(
         false,
     )?;
     let warnings = lowered.warnings;
+    let polygons = Arc::new(lowered.polygons);
     let snapshot = lowered.scene.build()?;
     let original = store.install(base, snapshot)?;
     Ok(LoadedBlend {
@@ -199,6 +242,7 @@ pub fn load_blend_to_store(
             document_id,
             original,
             warnings,
+            polygons,
         },
     })
 }
@@ -573,6 +617,7 @@ struct CachedLower {
     worlds_hash: [u8; 32],
     has_time_mods: bool,
     meshes: HashMap<Id, CachedMesh>,
+    polygons: PreviewPolygonMap,
     cages: HashMap<Id, Vec<[f32; 3]>>,
     axes: HashMap<Id, usize>,
     warnings: Vec<String>,
@@ -600,6 +645,7 @@ impl CachedLower {
             worlds_hash,
             has_time_mods,
             mesh_meta,
+            mut polygons,
             cage_updates,
             axes,
             warnings,
@@ -623,6 +669,7 @@ impl CachedLower {
             .filter_map(|(id, cage)| cage.map(|cage| (id, cage)))
             .collect();
         cages.retain(|id, _| meshes.contains_key(id));
+        polygons.retain(|id, _| meshes.contains_key(id));
         Self {
             non_scene_hash,
             geometry_assets_hash,
@@ -640,6 +687,7 @@ impl CachedLower {
             worlds_hash,
             has_time_mods,
             meshes,
+            polygons: Arc::new(polygons),
             cages,
             axes: axes.unwrap_or_default(),
             warnings,
@@ -658,6 +706,7 @@ impl CachedLower {
 
 struct CachedReuse<'a> {
     meshes: &'a HashMap<Id, CachedMesh>,
+    polygons: &'a HashMap<Id, Arc<PreviewPolygons>>,
     cages: &'a HashMap<Id, Vec<[f32; 3]>>,
     axes: &'a HashMap<Id, usize>,
 }
@@ -668,6 +717,7 @@ struct LoweredScene {
     worlds_hash: [u8; 32],
     has_time_mods: bool,
     mesh_meta: HashMap<Id, (u64, bool)>,
+    polygons: HashMap<Id, Arc<PreviewPolygons>>,
     cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)>,
     axes: Option<HashMap<Id, usize>>,
     warnings: Vec<String>,
@@ -906,6 +956,8 @@ fn scene_struct_hash(blend: &Blend<'_>) -> [u8; 32] {
             hasher.update(&render.int("motion_blur_position").to_le_bytes());
             hasher.update(&render.int("alphamode").to_le_bytes());
             hasher.update(&render.int("actlay").to_le_bytes());
+            hasher.update(&render.int("simplify_subsurf").to_le_bytes());
+            hasher.update(&render.int("simplify_subsurf_render").to_le_bytes());
             hasher.update(
                 &render
                     .float("simplify_particles_render")
@@ -1294,6 +1346,21 @@ fn materials_fingerprint(blend: &Blend<'_>) -> [u8; 32] {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn simplify_subdiv_cap(blend: &Blend<'_>) -> Option<u32> {
+    let scene = source_scene(blend)?;
+    if scene.int("r.mode") & (1 << 24) == 0 {
+        return None;
+    }
+    let field = if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
+        "r.simplify_subsurf_render"
+    } else {
+        "r.simplify_subsurf"
+    };
+    let cap = scene.field(field).map_or(0, |v| v.int("")).max(0);
+    Some(cap.min(i64::from(u32::MAX)) as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn mesh_input_hash(
     blend: &Blend<'_>,
     mesh_old: u64,
@@ -1308,6 +1375,12 @@ fn mesh_input_hash(
 ) -> (u64, bool) {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&id);
+    if let Some(cap) = simplify_subdiv_cap(blend) {
+        hasher.update(&[1u8]);
+        hasher.update(&cap.to_le_bytes());
+    } else {
+        hasher.update(&[0u8]);
+    }
     hasher.update(&mesh_old.to_le_bytes());
     for slot in slots {
         hasher.update(slot);
@@ -2210,6 +2283,7 @@ fn lower_impl(
     let mut eval_cages: HashMap<u64, Vec<[f32; 3]>> = HashMap::new();
     let mut remaining = usize::MAX;
     let mut mesh_meta: HashMap<Id, (u64, bool)> = HashMap::new();
+    let mut polygons: HashMap<Id, Arc<PreviewPolygons>> = HashMap::new();
     let mut cage_updates: Vec<(Id, Option<Vec<[f32; 3]>>)> = Vec::new();
     let materials_hash = if collect_cache || reuse.is_some() {
         materials_fingerprint(blend)
@@ -2266,6 +2340,9 @@ fn lower_impl(
                     .meshes
                     .entry(binding_id)
                     .or_insert_with(|| cached_mesh.mesh.clone());
+                if let Some(poly) = cached.polygons.get(&binding_id) {
+                    polygons.insert(binding_id, Arc::clone(poly));
+                }
                 if collect_cache {
                     mesh_meta.insert(binding_id, (input_hash, true));
                 }
@@ -2415,6 +2492,20 @@ fn lower_impl(
                         eval_cage.as_ref().map(|cage| cage.positions.clone()),
                     ));
                 }
+            }
+            if color_source.positions.len() == lowered.positions.len()
+                && color_source.face_offsets.len() >= 2
+            {
+                polygons.insert(
+                    id,
+                    Arc::new(PreviewPolygons {
+                        vertex_count: color_source.positions.len(),
+                        face_offsets: color_source.face_offsets.clone(),
+                        corner_verts: color_source.corner_verts.clone(),
+                        sharp_face: color_source.sharp_face.clone(),
+                        material_indices: color_source.material_indices.clone(),
+                    }),
+                );
             }
             scene.meshes.insert(id, lowered);
             used_meshes.insert(id);
@@ -2567,12 +2658,14 @@ fn lower_impl(
                 .or_insert(bytes);
         }
     }
+    polygons.retain(|id, _| used_meshes.contains(id));
     Ok(LoweredScene {
         scene,
         skins_hash,
         worlds_hash,
         has_time_mods,
         mesh_meta,
+        polygons,
         cage_updates,
         axes: recompute_axes.then_some(axes),
         warnings,
@@ -2585,10 +2678,10 @@ fn lower_cached(
     namespace: Id,
     dir: &Path,
     cache: Option<&EvalCache>,
-) -> Result<(Scene, Vec<String>)> {
+) -> Result<(Scene, Vec<String>, PreviewPolygonMap)> {
     let Some(cache) = cache else {
         let lowered = lower_impl(blend, document_id, namespace, dir, None, None, false, false)?;
-        return Ok((lowered.scene, lowered.warnings));
+        return Ok((lowered.scene, lowered.warnings, Arc::new(lowered.polygons)));
     };
     let evaluation = blend.evaluation();
     let non_scene = full_non_scene_hash(blend);
@@ -2627,6 +2720,7 @@ fn lower_cached(
             {
                 let reuse = CachedReuse {
                     meshes: &last.meshes,
+                    polygons: &last.polygons,
                     cages: &last.cages,
                     axes: &last.axes,
                 };
@@ -2660,10 +2754,15 @@ fn lower_cached(
             evaluation,
         );
         let warnings = cached.warnings.clone();
+        let polygons = Arc::clone(&cached.polygons);
         guard.last = Some(Arc::new(cached));
         guard.misses += 1;
         let cached = guard.last.as_ref().unwrap();
-        return Ok((cached.scene_with_meshes(cached.base_scene.clone()), warnings));
+        return Ok((
+            cached.scene_with_meshes(cached.base_scene.clone()),
+            warnings,
+            polygons,
+        ));
     }
     if exact {
         let last = Arc::clone(guard.last.as_ref().unwrap());
@@ -2677,8 +2776,9 @@ fn lower_cached(
                 false,
             )?);
             let warnings = last.warnings.clone();
+            let polygons = Arc::clone(&last.polygons);
             guard.hits += 1;
-            return Ok((scene, warnings));
+            return Ok((scene, warnings, polygons));
         }
         if !last.has_time_mods {
             let (frame, subframe) = scene_frame(blend);
@@ -2694,6 +2794,7 @@ fn lower_cached(
                     true,
                 )?);
                 let warnings = last.warnings.clone();
+                let polygons = Arc::clone(&last.polygons);
                 drop(last);
                 if let Some(cached) = guard.last.as_mut().and_then(Arc::get_mut) {
                     cached.frame_bits = frame_bits;
@@ -2718,7 +2819,7 @@ fn lower_cached(
                     }
                 }
                 guard.hits += 1;
-                return Ok((scene, warnings));
+                return Ok((scene, warnings, polygons));
             }
         }
         drop(last);
@@ -2746,6 +2847,7 @@ fn lower_cached(
         let seed = std::mem::take(&mut cached.base_scene);
         let reuse = CachedReuse {
             meshes: &cached.meshes,
+            polygons: &cached.polygons,
             cages: &cached.cages,
             axes: &cached.axes,
         };
@@ -2817,12 +2919,18 @@ fn lower_cached(
         }
     }
     cached.cages.retain(|id, _| cached.meshes.contains_key(id));
+    lowered.polygons.retain(|id, _| cached.meshes.contains_key(id));
+    cached.polygons = Arc::new(lowered.polygons);
     if let Some(axes) = lowered.axes {
         cached.axes = axes;
     }
     guard.hits += 1;
     let cached = guard.last.as_ref().unwrap();
-    Ok((cached.scene_with_meshes(cached.base_scene.clone()), warnings))
+    Ok((
+        cached.scene_with_meshes(cached.base_scene.clone()),
+        warnings,
+        Arc::clone(&cached.polygons),
+    ))
 }
 
 pub fn lower_existing_blend_cached(
@@ -2832,8 +2940,19 @@ pub fn lower_existing_blend_cached(
     document_id: Id,
     cache: Option<&EvalCache>,
 ) -> Result<(Arc<Snapshot>, Vec<String>)> {
-    let (scene, warnings) = lower_cached(blend, document_id, namespace, dir, cache)?;
+    let (scene, warnings, _polygons) = lower_cached(blend, document_id, namespace, dir, cache)?;
     Ok((Arc::new(scene.build()?), warnings))
+}
+
+pub(crate) fn lower_existing_blend_cached_with_polygons(
+    blend: &Blend<'_>,
+    dir: &Path,
+    namespace: Id,
+    document_id: Id,
+    cache: Option<&EvalCache>,
+) -> Result<(Arc<Snapshot>, Vec<String>, PreviewPolygonMap)> {
+    let (scene, warnings, polygons) = lower_cached(blend, document_id, namespace, dir, cache)?;
+    Ok((Arc::new(scene.build()?), warnings, polygons))
 }
 
 pub fn load_blend_bytes_cached(
@@ -2855,8 +2974,8 @@ pub(crate) fn load_blend_cached(
     cache: Option<&EvalCache>,
 ) -> Result<LoadedBlend> {
     let (namespace, document_id) = derive_identity(&blend, namespace, document_id);
-    let (original, warnings) =
-        lower_existing_blend_cached(&blend, dir, namespace, document_id, cache)?;
+    let (original, warnings, polygons) =
+        lower_existing_blend_cached_with_polygons(&blend, dir, namespace, document_id, cache)?;
     let revision = original.revision();
     Ok(LoadedBlend {
         revision,
@@ -2866,6 +2985,7 @@ pub(crate) fn load_blend_cached(
             document_id,
             original,
             warnings,
+            polygons,
         },
     })
 }

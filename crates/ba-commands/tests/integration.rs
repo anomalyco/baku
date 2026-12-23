@@ -293,6 +293,9 @@ mod render_previews;
 #[path = "render_result_schemas.rs"]
 mod render_result_schemas;
 #[cfg(feature = "script")]
+#[path = "render_p0_parity.rs"]
+mod render_p0_parity;
+
 #[path = "render_wireframe_gpu.rs"]
 mod render_wireframe_gpu;
 #[cfg(feature = "script")]

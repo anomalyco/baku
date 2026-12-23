@@ -8,7 +8,6 @@ use std::{
     thread,
 };
 
-#[allow(dead_code)]
 pub(super) fn run<T>(
     stage: &Path,
     size: [u32; 2],
@@ -56,7 +55,6 @@ pub(super) fn run<T>(
     })
 }
 
-#[allow(dead_code)]
 pub(super) fn eligible(
     eng: &NativeEngine,
     width: i32,

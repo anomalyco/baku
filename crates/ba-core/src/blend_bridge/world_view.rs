@@ -164,7 +164,7 @@ pub(super) fn bake(points: &[(Vec2, i64)], clip: [f32; 2], extend: bool) -> Opti
     })
 }
 
-pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) -> Option<()> {
+pub(super) fn bake_bytes(file: &Blend<'_>) -> Option<Vec<u8>> {
     let view = file
         .ids("GLOB")
         .next()
@@ -202,6 +202,11 @@ pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) -> Option<()> {
             bytes.extend(super::super::geometry::color_bytes(v));
         }
     }
+    Some(bytes)
+}
+
+pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) -> Option<()> {
+    let bytes = bake_bytes(file)?;
     let hash = wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
     scene.assets.0.insert(hash[..16].try_into().unwrap(), bytes);
     Some(())

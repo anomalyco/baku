@@ -22,6 +22,12 @@ pub struct Camera {
     pub projection: Projection,
     pub near: f32,
     pub far: f32,
+    /// Normalized sensor shift in viewport fractions (Blender `shift_x` /
+    /// `shift_y` scaled by `viewfac / pixel_dim`). Positive shifts move the
+    /// camera window right/up (moving projected scene points left/down).
+    pub shift: Vec2,
+    /// Pixel aspect ratio (`pixel_aspect_x / pixel_aspect_y`, default 1.0).
+    pub pixel_aspect: f32,
 }
 impl Default for Camera {
     fn default() -> Self {
@@ -34,6 +40,8 @@ impl Default for Camera {
             },
             near: 0.01,
             far: 10000.,
+            shift: Vec2::ZERO,
+            pixel_aspect: 1.0,
         }
     }
 }
@@ -91,6 +99,7 @@ struct View {
     world_to_view: Mat4,
     half: Vec2,
     scale: Vec2,
+    shift_ndc: Vec2,
     perspective: bool,
     near: f32,
     far: f32,
@@ -112,14 +121,25 @@ impl View {
                 > 1e-12,
             "invalid camera basis"
         );
+        let pixel_aspect = if c.pixel_aspect.is_finite() && c.pixel_aspect > 0. {
+            c.pixel_aspect
+        } else {
+            1.0
+        };
+        let shift_ndc = if c.shift.is_finite() {
+            c.shift * 2.0
+        } else {
+            Vec2::ZERO
+        };
         let world_to_view = Mat4::look_at_rh(c.eye, c.target, c.up.normalize());
         let half = Vec2::new(w as f32, h as f32) * 0.5;
-        let scale = Vec2::new(h as f32 / w as f32, 1.) / extent;
+        let scale = Vec2::new(h as f32 / (w as f32 * pixel_aspect), 1.) / extent;
         ensure!(
             world_to_view.is_finite()
                 && extent > 0.
                 && extent.is_finite()
                 && scale.is_finite()
+                && shift_ndc.is_finite()
                 && c.near > 0.
                 && c.far.is_finite()
                 && c.far > c.near,
@@ -129,6 +149,7 @@ impl View {
             world_to_view,
             half,
             scale,
+            shift_ndc,
             perspective: matches!(c.projection, Projection::Perspective { .. }),
             near: c.near,
             far: c.far,
@@ -136,7 +157,9 @@ impl View {
     }
     fn transform(&self, p: Vec3) -> Vec3 {
         let p = self.world_to_view.transform_point3(p);
-        (p.truncate() * self.scale).extend(-p.z)
+        let z = -p.z;
+        let w = if self.perspective { z } else { 1. };
+        (p.truncate() * self.scale - self.shift_ndc * w).extend(z)
     }
     fn w(&self, p: Vec3) -> f32 {
         if self.perspective { p.z } else { 1. }

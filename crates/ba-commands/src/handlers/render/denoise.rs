@@ -48,7 +48,14 @@ impl Override {
         if !policy::prefer_gpu(use_denoising, &denoiser, explicitly_set) {
             return None;
         }
-        Some(Self { checkpoint: None })
+        let checkpoint = eng.checkpoint();
+        if eng.set_bool(scene, "cycles.denoising_use_gpu", true).is_err() {
+            let _ = eng.restore(&checkpoint);
+            return None;
+        }
+        Some(Self {
+            checkpoint: Some(checkpoint),
+        })
     }
 
     fn restore(&mut self, eng: &mut NativeEngine) -> Result<(), CommandError> {
@@ -192,5 +199,42 @@ mod tests {
         assert!(!retry(&fail(ErrorCode::BlenderError), oom, true));
         assert!(!retry(&fail(ErrorCode::JobCancelled), oom, false));
         assert!(!retry(&fail(ErrorCode::InternalError), oom, false));
+    }
+
+    #[test]
+    fn override_install_sets_denoising_use_gpu_and_restore_reverts() {
+        let mut eng = NativeEngine::init_default(true).unwrap();
+        let scene = eng.active_scene().unwrap();
+        eng.set_str(scene, "render.engine", "CYCLES").unwrap();
+        eng.set_bool(scene, "cycles.use_denoising", true).unwrap();
+        eng.set_str(scene, "cycles.denoiser", "OPENIMAGEDENOISE").unwrap();
+        eng.set_str(scene, "cycles.device", "GPU").unwrap();
+        let prev = super::super::last_cycles_device();
+        super::super::record_cycles_device("OPTIX", None);
+        assert!(
+            eng.scene_cycles_setting(scene, "denoising_use_gpu")
+                .unwrap()
+                .is_none()
+        );
+        let mut guard = Override::install(&mut eng, Some("CYCLES"))
+            .expect("Override::install should arm GPU OIDN");
+        assert_eq!(
+            eng.get_json(scene, "cycles.denoising_use_gpu")
+                .unwrap()
+                .as_bool(),
+            Some(true),
+            "Override::install must set cycles.denoising_use_gpu = true"
+        );
+        guard.restore(&mut eng).unwrap();
+        assert!(
+            eng.scene_cycles_setting(scene, "denoising_use_gpu")
+                .unwrap()
+                .is_none(),
+            "Override::restore must revert denoising_use_gpu to unset"
+        );
+        match prev {
+            Some(dev) => super::super::record_cycles_device(&dev, None),
+            None => super::super::clear_last_cycles_device(),
+        }
     }
 }

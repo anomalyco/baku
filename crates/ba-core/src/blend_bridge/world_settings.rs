@@ -35,6 +35,103 @@ fn property(group: Option<Value<'_>>, name: &str) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
+/// Complete Blender 5.3 color-management view settings extracted from a scene,
+/// including display device, view transform, look, exposure, gamma, white
+/// balance, and baked `BAVIEW01` curve mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneColorSettings {
+    pub display: String,
+    pub view: String,
+    pub look: String,
+    pub exposure: f32,
+    pub gamma: f32,
+    pub use_curve_mapping: bool,
+    pub use_white_balance: bool,
+    pub white_balance_temperature: f32,
+    pub white_balance_tint: f32,
+    pub view_curves_baview01: Option<Vec<u8>>,
+}
+
+impl Default for SceneColorSettings {
+    fn default() -> Self {
+        Self {
+            display: "sRGB".to_owned(),
+            view: "AgX".to_owned(),
+            look: "None".to_owned(),
+            exposure: 0.0,
+            gamma: 1.0,
+            use_curve_mapping: false,
+            use_white_balance: false,
+            white_balance_temperature: 6500.0,
+            white_balance_tint: 10.0,
+            view_curves_baview01: None,
+        }
+    }
+}
+
+/// Extract full Blender 5.3 color-management settings from the active scene.
+pub fn extract_color_settings(file: &Blend<'_>) -> SceneColorSettings {
+    let mut out = SceneColorSettings::default();
+    let Some(source) = file
+        .ids("GLOB")
+        .next()
+        .and_then(|g| g.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| file.ids("SC").next())
+    else {
+        return out;
+    };
+    let display = source
+        .field("display_settings")
+        .map(|d| d.string("display_device"))
+        .unwrap_or("");
+    if !display.is_empty() {
+        out.display = display.to_owned();
+    }
+    if let Some(settings) = source.field("view_settings") {
+        let transform = match settings.string("view_transform") {
+            "Default" => "Standard",
+            s => s,
+        };
+        if !transform.is_empty() {
+            out.view = transform.to_owned();
+        }
+        let look = settings.string("look");
+        out.look = if look.is_empty() {
+            "None".to_owned()
+        } else {
+            look.to_owned()
+        };
+        let exposure = settings.float("exposure");
+        if exposure.is_finite() {
+            out.exposure = exposure;
+        }
+        let gamma = settings.float("gamma");
+        if gamma > 0.0 && gamma.is_finite() {
+            out.gamma = gamma;
+        }
+        let flag = settings.int("flag");
+        out.use_curve_mapping = flag & (1 << 0) != 0;
+        out.use_white_balance = flag & (1 << 2) != 0;
+        if let Some(temp_field) = settings.field("temperature") {
+            let temp = temp_field.float("");
+            if temp.is_finite() && temp > 0.0 {
+                out.white_balance_temperature = temp;
+            }
+        }
+        if let Some(tint_field) = settings.field("tint") {
+            let tint = tint_field.float("");
+            if tint.is_finite() {
+                out.white_balance_tint = tint;
+            }
+        }
+        if out.use_curve_mapping {
+            out.view_curves_baview01 = super::world_view::bake_bytes(file);
+        }
+    }
+    out
+}
+
 fn view(scene: &mut Scene, settings: Value<'_>) -> Result<()> {
     let transform = match settings.string("view_transform") {
         "Default" => "Standard",

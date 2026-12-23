@@ -164,16 +164,24 @@ impl RenderOutput {
     }
 }
 
-fn preview_frame(
+fn preview_frame_with_sidecar(
     snapshot: &Snapshot,
+    sidecar: Option<&crate::blend_bridge::BlendSidecar>,
     settings: preview_raster::Settings,
 ) -> Result<preview_raster::Frame> {
     let camera = snapshot_camera(snapshot, settings.width as u32, settings.height as u32)?;
     Ok(preview_raster::render(
-        &preview_mesh(snapshot)?,
+        &preview_mesh_inner(snapshot, sidecar)?,
         camera,
         settings,
     )?)
+}
+
+fn preview_frame(
+    snapshot: &Snapshot,
+    settings: preview_raster::Settings,
+) -> Result<preview_raster::Frame> {
+    preview_frame_with_sidecar(snapshot, None, settings)
 }
 
 fn parse_preview_mode(mode: &str) -> Result<preview_raster::Preset> {
@@ -271,11 +279,47 @@ impl NativeEngine {
     ) -> std::result::Result<Value, ba_protocol::CommandError> {
         schema_oracle::search(params)
     }
+    /// Extract the active scene's full Blender 5.3 color-management settings
+    /// (display device, view transform, look, exposure, gamma, white balance,
+    /// and curve mapping).
+    pub fn scene_color_settings(&self) -> crate::blend_bridge::SceneColorSettings {
+        crate::blend_bridge::extract_color_settings(self.doc.file.blend())
+    }
+
+    fn preview_snapshot_and_sidecar(
+        &self,
+    ) -> (Arc<Snapshot>, Arc<crate::blend_bridge::BlendSidecar>) {
+        if self.doc.dirty
+            && let Ok(flushed) = self.doc.flush_document()
+        {
+            let sidecar = flushed
+                .evaluated
+                .as_ref()
+                .map_or_else(|| Arc::clone(&flushed.file), Arc::clone);
+            return (Arc::clone(&flushed.graph), sidecar);
+        }
+        let sidecar = self
+            .doc
+            .evaluated
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.doc.file), Arc::clone);
+        (self.snapshot(), sidecar)
+    }
+
+    /// Build the world-space preview mesh preserving authored/evaluated polygon
+    /// boundaries (quads and n-gons) so wireframe inking never draws internal
+    /// triangulation diagonals.
+    pub fn preview_mesh_polygons(&self) -> Result<Mesh> {
+        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
+        preview_mesh_inner(&snapshot, Some(&sidecar))
+    }
+
     pub fn render_preview(
         &self,
         settings: preview_raster::Settings,
     ) -> Result<preview_raster::Frame> {
-        preview_frame(&self.snapshot(), settings)
+        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
+        preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)
     }
     /// Preview with the output metadata and helpers needed by render.frame.
     pub fn render_preview_output(
@@ -283,9 +327,9 @@ impl NativeEngine {
         settings: preview_raster::Settings,
     ) -> Result<RenderOutput> {
         let started = Instant::now();
-        let snapshot = self.snapshot();
+        let (snapshot, sidecar) = self.preview_snapshot_and_sidecar();
         let preset = settings.preset;
-        let frame = preview_frame(&snapshot, settings)?;
+        let frame = preview_frame_with_sidecar(&snapshot, Some(&sidecar), settings)?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderOutput::from_preview(
             frame, &snapshot, preset, elapsed_ms,
@@ -297,7 +341,14 @@ impl NativeEngine {
         width: u32,
         height: u32,
     ) -> Result<RenderOutput> {
-        render_preview_raster(&self.snapshot(), mode, width, height)
+        let preset = parse_preview_mode(mode.as_ref())?;
+        let settings = preview_raster::Settings {
+            width: width as usize,
+            height: height as usize,
+            preset,
+            ..Default::default()
+        };
+        self.render_preview_output(settings)
     }
     pub fn render_workbench(&self, width: u32, height: u32) -> Result<RenderOutput> {
         self.render_preview_named("workbench", width, height)
@@ -415,6 +466,60 @@ impl NativeEngine {
         self.render_cycles_output_cancellable(config, timeout, || false, progress)
     }
     /// Like [`Self::render_cycles_output`], also polling `cancelled` on each wait slice.
+    /// Render one-shot Cycles AOV passes via `ba-cycles-worker --aovs` and
+    /// return the raw OpenEXR bytes containing all requested pass channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cycles_aov_exr(
+        &self,
+        worker: &std::path::Path,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        denoise: bool,
+        aovs: &[&str],
+    ) -> Result<Vec<u8>> {
+        if aovs.is_empty() {
+            return Err(ShimError::invalid("at least one AOV pass is required"));
+        }
+        if !self.gpu && !device.eq_ignore_ascii_case("CPU") {
+            return Err(ShimError::invalid(
+                "GPU rendering is disabled for this session",
+            ));
+        }
+        let snapshot = self.snapshot();
+        let mut scene = crate::scene::rebuild(&snapshot)?;
+        scene.render.width = width;
+        scene.render.height = height;
+        scene.render.samples = samples.max(1);
+        let built = scene
+            .build()
+            .map_err(|e| ShimError::value(format!("AOV snapshot build failed: {e}")))?;
+        let staged = crate::cycles_live::StagedInput::create(&built)?;
+        let dir = tempfile::tempdir()?;
+        let out_exr = dir.path().join("aovs.exr");
+        let mut cmd = std::process::Command::new(worker);
+        cmd.arg("--scene")
+            .arg(&staged.bsg)
+            .arg("--arena")
+            .arg(&staged.arena)
+            .args(["--device", device, "--aovs", &aovs.join(",")])
+            .arg("--out-exr")
+            .arg(&out_exr);
+        if denoise {
+            cmd.arg("--oidn");
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ShimError::value(format!(
+                "ba-cycles-worker --aovs failed: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(std::fs::read(&out_exr)?)
+    }
+
     pub fn render_cycles_output_cancellable(
         &mut self,
         config: LiveConfig,
@@ -455,18 +560,128 @@ fn affine_columns(affine: &[f32; 12]) -> [Vec3; 3] {
     ]
 }
 
-/// Convert the visible BSG1 mesh instances of `snapshot` into a bmesh for
-/// deterministic preview rasterization. Instances are already world-space.
-pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
+/// True when a BSG1 material graph contains only Cycles volume closures
+/// (`BACL0001` / `BACL0002` with kind 1..=3: absorption, scatter, principled
+/// volume) and no surface shader, such as a fog/haze domain box.
+fn is_volume_only_material(snapshot: &Snapshot, material_id: ba_scene_graph::Id) -> bool {
+    if material_id == [0; 16] {
+        return false;
+    }
+    let Some(graph) = snapshot.material(material_id) else {
+        return false;
+    };
+    let Some(root_link) = graph
+        .links
+        .iter()
+        .find(|link| link.dst == 0 && link.inlet == "surface")
+    else {
+        return false;
+    };
+    let mut stack = vec![root_link.src];
+    let mut seen = std::collections::HashSet::new();
+    let mut saw_volume = false;
+    while let Some(node_id) = stack.pop() {
+        if !seen.insert(node_id) {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(&node_id) else {
+            return false;
+        };
+        match node.ty {
+            "add_closure" | "mix_closure" => {
+                let mut pushed = false;
+                for link in &graph.links {
+                    if link.dst == node_id && matches!(link.inlet, "closure1" | "closure2") {
+                        stack.push(link.src);
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    return false;
+                }
+            }
+            "emission" => {
+                let is_volume_marker = graph
+                    .links
+                    .iter()
+                    .find(|l| l.dst == node_id && l.inlet == "color")
+                    .and_then(|l| graph.nodes.get(&l.src))
+                    .and_then(|tex| tex.params.get("filename").or_else(|| tex.params.get("image")))
+                    .and_then(|val| match val {
+                        ba_scene_graph::shader::Value::Asset(h) => snapshot
+                            .bytes(*h)
+                            .or_else(|| snapshot.asset(h[..16].try_into().ok()?)),
+                        _ => None,
+                    })
+                    .is_some_and(|bytes| {
+                        bytes.len() >= 12
+                            && (bytes.starts_with(b"BACL0001") || bytes.starts_with(b"BACL0002"))
+                            && matches!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1..=3)
+                    });
+                if is_volume_marker {
+                    saw_volume = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_volume
+}
+
+fn entity_slot_ids(
+    snapshot: &Snapshot,
+    entity: &ba_scene_graph::Entity,
+    mesh_slots: &[ba_scene_graph::Id],
+) -> Vec<ba_scene_graph::Id> {
+    if entity.override_slots != ba_scene_graph::NULL
+        && let Some(bytes) = snapshot.bytes(entity.override_slots)
+    {
+        return bytes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                if *slot != [0; 16] {
+                    *slot
+                } else {
+                    mesh_slots.get(i).copied().unwrap_or([0; 16])
+                }
+            })
+            .collect();
+    }
+    mesh_slots.to_vec()
+}
+
+fn preview_mesh_inner(
+    snapshot: &Snapshot,
+    sidecar: Option<&crate::blend_bridge::BlendSidecar>,
+) -> Result<Mesh> {
     let mut mesh = Mesh::default();
+    let mut volume_cache: std::collections::HashMap<ba_scene_graph::Id, bool> =
+        std::collections::HashMap::new();
+    let mut is_vol = |mat_id: ba_scene_graph::Id| -> bool {
+        *volume_cache
+            .entry(mat_id)
+            .or_insert_with(|| is_volume_only_material(snapshot, mat_id))
+    };
     for entity in crate::scene::entities(snapshot) {
-        if entity.visibility == 0 || entity.geometry == [0; 16] {
+        // Bit 0 is camera ray visibility. Camera-hidden and indirect_only
+        // objects have bit 0 clear even when diffuse/glossy/shadow bits are set.
+        if entity.visibility & 1 == 0 || entity.geometry == [0; 16] {
             continue;
         }
         let Some(view) = snapshot.mesh_view(entity.geometry) else {
             continue;
         };
         if view.positions.is_empty() || view.indices.is_empty() {
+            continue;
+        }
+        let slots = entity_slot_ids(snapshot, &entity, view.slots);
+        let slot_volume: Vec<bool> = slots.iter().map(|&id| is_vol(id)).collect();
+        if !slot_volume.is_empty() && slot_volume.iter().all(|&v| v) {
             continue;
         }
         let base = mesh.positions.len();
@@ -482,6 +697,64 @@ pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
         }
         let columns = affine_columns(&entity.transform);
         let reflected = columns[0].dot(columns[1].cross(columns[2])) < 0.0;
+        let corner = |vertex: usize| Corner {
+            vertex,
+            uv: Vec2::ZERO,
+        };
+        if let Some(poly) = sidecar
+            .and_then(|sc| sc.polygons(entity.geometry))
+            .filter(|p| p.vertex_count == view.positions.len() && p.face_offsets.len() >= 2)
+        {
+            let last_slot = slots.len().saturating_sub(1);
+            let face_count = poly.face_offsets.len() - 1;
+            for face_idx in 0..face_count {
+                let Ok(start) = usize::try_from(poly.face_offsets[face_idx]) else {
+                    continue;
+                };
+                let Ok(end) = usize::try_from(poly.face_offsets[face_idx + 1]) else {
+                    continue;
+                };
+                if end < start + 3 || end > poly.corner_verts.len() {
+                    continue;
+                }
+                let material = (poly
+                    .material_indices
+                    .get(face_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0) as usize)
+                    .min(last_slot) as u32;
+                if slot_volume.get(material as usize).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut corners: Vec<Corner> = Vec::with_capacity(end - start);
+                let mut valid = true;
+                for &v in &poly.corner_verts[start..end] {
+                    let Ok(v_idx) = usize::try_from(v) else {
+                        valid = false;
+                        break;
+                    };
+                    if v_idx >= view.positions.len() {
+                        valid = false;
+                        break;
+                    }
+                    corners.push(corner(base + v_idx));
+                }
+                if !valid || corners.len() < 3 {
+                    continue;
+                }
+                if reflected {
+                    corners.reverse();
+                }
+                let smooth = poly.sharp_face.get(face_idx).is_none_or(|&sharp| !sharp);
+                mesh.faces.push(Face {
+                    corners,
+                    material,
+                    smooth,
+                });
+            }
+            continue;
+        }
         for tri in 0..view.indices.len() {
             let Some([a, b, c]) = view.triangle(tri) else {
                 return Err(ShimError::value("invalid BSG1 mesh triangle stream"));
@@ -499,16 +772,15 @@ pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
             if ia == ib || ib == ic || ia == ic {
                 continue;
             }
-            let smooth = view.tri_flags.get(tri).is_none_or(|flag| flag & 1 != 0);
             let material = view
                 .tri_material
                 .get(tri)
                 .map(|row| u32::from_le_bytes(*row))
                 .unwrap_or(0);
-            let corner = |vertex: usize| Corner {
-                vertex,
-                uv: Vec2::ZERO,
-            };
+            if slot_volume.get(material as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let smooth = view.tri_flags.get(tri).is_none_or(|flag| flag & 1 != 0);
             mesh.faces.push(Face {
                 corners: vec![corner(ia), corner(ib), corner(ic)],
                 material,
@@ -517,6 +789,12 @@ pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
         }
     }
     Ok(mesh)
+}
+
+/// Convert the visible BSG1 mesh instances of `snapshot` into a bmesh for
+/// deterministic preview rasterization. Instances are already world-space.
+pub fn preview_mesh(snapshot: &Snapshot) -> Result<Mesh> {
+    preview_mesh_inner(snapshot, None)
 }
 
 fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camera> {
@@ -579,6 +857,11 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
     if !aspect.is_finite() || aspect <= 0.0 {
         return Err(ShimError::value("invalid render aspect"));
     }
+    if camera.fit > 2 {
+        return Err(ShimError::value("invalid camera sensor_fit"));
+    }
+    let horizontal = camera.fit == 1 || (camera.fit == 0 && pixel_w >= pixel_h);
+    let viewfac = if horizontal { pixel_w } else { pixel_h };
     let projection = match camera.projection {
         1 => {
             if !camera.lens_mm.is_finite()
@@ -587,7 +870,6 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
                 || camera.sensor_x_mm <= 0.0
                 || !camera.sensor_y_mm.is_finite()
                 || camera.sensor_y_mm <= 0.0
-                || camera.fit > 2
             {
                 return Err(ShimError::value("invalid perspective camera optics"));
             }
@@ -596,7 +878,6 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
             } else {
                 camera.sensor_x_mm
             };
-            let horizontal = camera.fit == 1 || (camera.fit == 0 && pixel_w >= pixel_h);
             let tangent = sensor / (2.0 * camera.lens_mm);
             let vertical_tangent = if horizontal {
                 tangent / aspect
@@ -613,8 +894,9 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
             if !camera.ortho_scale.is_finite() || camera.ortho_scale <= 0.0 {
                 return Err(ShimError::value("invalid orthographic camera scale"));
             }
-            let longest = pixel_w.max(pixel_h);
-            let extent = camera.ortho_scale * (pixel_h / longest);
+            // Blender BKE_camera_params_compute_viewplane:
+            // pixsize = ortho_scale / viewfac; full height = pixel_h * pixsize.
+            let extent = camera.ortho_scale * (pixel_h / viewfac);
             Projection::Orthographic { height: extent }
         }
         other => {
@@ -623,6 +905,16 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
             )));
         }
     };
+    let shift_x = if camera.shift_x.is_finite() {
+        camera.shift_x * (viewfac / pixel_w)
+    } else {
+        0.0
+    };
+    let shift_y = if camera.shift_y.is_finite() {
+        camera.shift_y * (viewfac / pixel_h)
+    } else {
+        0.0
+    };
     Ok(Camera {
         eye,
         target,
@@ -630,6 +922,8 @@ fn snapshot_camera(snapshot: &Snapshot, width: u32, height: u32) -> Result<Camer
         projection,
         near,
         far,
+        shift: Vec2::new(shift_x, shift_y),
+        pixel_aspect: aspect_x / aspect_y,
     })
 }
 
@@ -696,6 +990,218 @@ mod tests {
         let path = dir.path().join("still.png");
         assert_eq!(output.write_png(&path)?, png.len() as u64);
         assert_eq!(std::fs::read(&path)?, png);
+        Ok(())
+    }
+
+    #[test]
+    fn quad_wireframe_draws_zero_internal_diagonal_edges() -> Result<()> {
+        use crate::dom::Kind;
+        // Author a single 2x2 quad facing an orthographic camera at (0, 0, 5).
+        let bytes = ResetSpec {
+            factory: false,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let scene = engine.active_scene()?;
+        let cam_data = engine.create(Kind::Camera, "Camera")?;
+        let cam = engine.create_object("Camera", Some(cam_data))?;
+        engine.set_ptr(scene, "camera", Some(cam))?;
+        let mesh = engine.create(Kind::Mesh, "Quad")?;
+        let quad = Mesh {
+            positions: vec![
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ],
+            faces: vec![Face::new([0, 1, 2, 3])],
+            ..Default::default()
+        };
+        engine.bmesh_write(mesh, &quad)?;
+        let _obj = engine.create_object("Quad", Some(mesh))?;
+        engine.set_vec(cam, "location", &[0.0, 0.0, 5.0])?;
+        engine.set_vec(cam, "rotation_euler", &[0.0, 0.0, 0.0])?;
+        engine.set_str(cam_data, "type", "ORTHO")?;
+        engine.set_f64(cam_data, "ortho_scale", 4.0)?;
+
+        // Evaluated preview polygon mesh must preserve the single 4-corner quad!
+        let poly = engine.preview_mesh_polygons()?;
+        assert_eq!(poly.faces.len(), 1);
+        assert_eq!(poly.faces[0].corners.len(), 4);
+
+        let settings = preview_raster::Settings {
+            width: 64,
+            height: 64,
+            preset: preview_raster::Preset::Wireframe,
+            ..Default::default()
+        };
+        let frame = engine.render_preview(settings)?;
+        // Outer boundary at x=16, y=32 is inked; center (32, 32) on the diagonal is clay, NOT ink!
+        assert_eq!(frame.rgba[32 * 64 + 16][..3], settings.ink);
+        assert_ne!(
+            frame.rgba[32 * 64 + 32][..3],
+            settings.ink,
+            "quad interior diagonal must not be inked"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_shift_and_ortho_sensor_fit_match_blender_viewplane() -> Result<()> {
+        use crate::dom::Kind;
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let cam = engine.find(Kind::Object, "Camera")?;
+        engine.set_vec(cam, "location", &[0.0, 0.0, 5.0])?;
+        engine.set_vec(cam, "rotation_euler", &[0.0, 0.0, 0.0])?;
+        let cam_data = engine.find(Kind::Camera, "Camera")?;
+        engine.set_str(cam_data, "type", "ORTHO")?;
+        engine.set_f64(cam_data, "ortho_scale", 4.0)?;
+
+        // In 128x64 (2:1 landscape), HORIZONTAL gives vertical height = 2.0,
+        // while VERTICAL gives vertical height = 4.0 (cube covers 4x less area!).
+        engine.set_str(cam_data, "sensor_fit", "HORIZONTAL")?;
+        let horiz = engine.render_preview(preview_raster::Settings {
+            width: 128,
+            height: 64,
+            ..Default::default()
+        })?;
+        let horiz_hit = horiz.depth.iter().filter(|z| z.is_finite()).count();
+
+        engine.set_str(cam_data, "sensor_fit", "VERTICAL")?;
+        let vert = engine.render_preview(preview_raster::Settings {
+            width: 128,
+            height: 64,
+            ..Default::default()
+        })?;
+        let vert_hit = vert.depth.iter().filter(|z| z.is_finite()).count();
+        assert!(
+            horiz_hit > vert_hit * 2,
+            "HORIZONTAL ortho_fit ({horiz_hit} px) should zoom closer than VERTICAL ({vert_hit} px)"
+        );
+
+        // Positive shift_x shifts camera window right, so projected cube centroid moves left.
+        let centroid_x = |frame: &preview_raster::Frame| -> f64 {
+            let (mut sum, mut cnt) = (0usize, 0usize);
+            for y in 0..frame.height {
+                for x in 0..frame.width {
+                    if frame.depth[y * frame.width + x].is_finite() {
+                        sum += x;
+                        cnt += 1;
+                    }
+                }
+            }
+            sum as f64 / cnt.max(1) as f64
+        };
+        let cx0 = centroid_x(&vert);
+        engine.set_f64(cam_data, "shift_x", 0.25)?;
+        let shifted = engine.render_preview(preview_raster::Settings {
+            width: 128,
+            height: 64,
+            ..Default::default()
+        })?;
+        let cx1 = centroid_x(&shifted);
+        assert!(
+            cx1 < cx0 - 10.0,
+            "positive shift_x should shift projected subject left: {cx0} -> {cx1}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_hidden_and_volume_only_objects_are_not_drawn_in_preview() -> Result<()> {
+        use crate::dom::Kind;
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        // Hide only camera rays (indirect_only / visible_camera = false); diffuse/shadow rays remain set!
+        engine.set_bool(cube, "visible_camera", false)?;
+        let hidden_snap = engine.snapshot();
+        let ent = crate::scene::entities(&hidden_snap)
+            .find(|e| e.geometry != [0; 16])
+            .expect("cube entity present");
+        assert_ne!(ent.visibility, 0, "indirect rays should still be active");
+        assert_eq!(ent.visibility & 1, 0, "camera ray bit 0 must be clear");
+        let frame = engine.render_preview(preview_raster::Settings {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        })?;
+        assert!(
+            frame.depth.iter().all(|z| z.is_infinite()),
+            "camera-hidden / indirect_only object must not render in preview"
+        );
+
+        // Restore camera visibility and assign a volume-only shader (fog/haze box).
+        engine.set_bool(cube, "visible_camera", true)?;
+        let mat = engine.create(Kind::Material, "Fog")?;
+        let tree = match engine.node_tree(mat)? {
+            Some(tree) => tree,
+            None => engine.create_node_tree(mat, "Shader Nodetree")?,
+        };
+        engine.set_bool(mat, "use_nodes", true)?;
+        for n in engine.nodes(tree)? {
+            engine.remove_node(tree, n)?;
+        }
+        let vol = engine.create_node(tree, "ShaderNodeVolumeScatter", "Volume Scatter")?;
+        let out = engine.create_node(tree, "ShaderNodeOutputMaterial", "Material Output")?;
+        let vol_out = engine.create_output_socket(vol, "NodeSocketShader", "Volume", "Volume")?;
+        let out_vol = engine.create_input_socket(out, "NodeSocketShader", "Volume", "Volume")?;
+        engine.create_link(tree, vol, vol_out, out, out_vol)?;
+        let cube_data = engine.find(Kind::Mesh, "Cube")?;
+        engine.append_material(cube_data, mat)?;
+
+        let vol_frame = engine.render_preview(preview_raster::Settings {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        })?;
+        assert!(
+            vol_frame.depth.iter().all(|z| z.is_infinite()),
+            "volume-only haze box must not render as solid opaque clay in preview"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simplify_subdivision_render_caps_subsurf_evaluation() -> Result<()> {
+        use crate::dom::Kind;
+        let bytes = ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()?;
+        let mut engine = NativeEngine::from_bytes(&bytes)?;
+        let scene = engine.active_scene()?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let subsurf = engine.create_modifier(cube, "SUBSURF", "Subsurf")?;
+        engine.set_i32(subsurf, "render_levels", 2)?;
+        engine.set_i32(subsurf, "levels", 2)?;
+
+        let full_poly = engine.preview_mesh_polygons()?;
+        assert_eq!(full_poly.faces.len(), 6 * 16, "level 2 subsurf = 96 quads");
+
+        engine.set_bool(scene, "render.use_simplify", true)?;
+        engine.set_i32(scene, "render.simplify_subdivision_render", 1)?;
+        let cap1_poly = engine.preview_mesh_polygons()?;
+        assert_eq!(cap1_poly.faces.len(), 6 * 4, "simplify=1 = 24 quads");
+
+        engine.set_i32(scene, "render.simplify_subdivision_render", 0)?;
+        let cap0_poly = engine.preview_mesh_polygons()?;
+        assert_eq!(cap0_poly.faces.len(), 6, "simplify=0 = 6 coarse quads");
+
+        engine.set_bool(scene, "render.use_simplify", false)?;
+        let restored_poly = engine.preview_mesh_polygons()?;
+        assert_eq!(restored_poly.faces.len(), 96, "simplify off restores level 2");
         Ok(())
     }
 }

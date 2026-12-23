@@ -44,15 +44,26 @@ pub(super) fn receipt(
     let header = metadata.headers.first().context("empty EXR")?;
     let data = header.data_window();
     let display = header.shared_attributes.display_window;
-    let rect = if let Some(b) = border.filter(|_| crop) {
+    let rect = if let Some(b) = border {
         let rect = render_window(canvas, b)?;
         ensure!(
             [rect[2] as usize, rect[3] as usize] == [data.size.x(), data.size.y()],
             "EXR size disagrees with the render border"
         );
+        if !crop {
+            ensure!(
+                [data.position.x(), data.position.y()] == [rect[0] as i32, rect[1] as i32],
+                "EXR dataWindow origin disagrees with the uncropped render border"
+            );
+        }
         rect
     } else {
-        [0, 0, data.size.x() as u32, data.size.y() as u32]
+        [
+            data.position.x().max(0) as u32,
+            data.position.y().max(0) as u32,
+            data.size.x() as u32,
+            data.size.y() as u32,
+        ]
     };
     Ok(
         json!({"dataWindow":bounds(data),"displayWindow":bounds(display),

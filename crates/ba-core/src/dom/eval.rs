@@ -39,7 +39,7 @@ pub(super) fn lower_existing_sidecar(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (snapshot, warnings) = blend_bridge::lower_existing_blend_cached(
+    let (snapshot, warnings, polygons) = blend_bridge::lower_existing_blend_cached_with_polygons(
         sidecar.blend(),
         dir,
         sidecar.namespace(),
@@ -47,7 +47,7 @@ pub(super) fn lower_existing_sidecar(
         cache,
     )?;
     Ok((
-        Arc::new(sidecar.with_original(Arc::clone(&snapshot), warnings)),
+        Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
         snapshot,
     ))
 }

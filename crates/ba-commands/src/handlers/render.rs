@@ -1358,6 +1358,37 @@ fn effective_cycles_backend(eng: &NativeEngine) -> String {
     "CPU".to_owned()
 }
 
+/// Build the active scene's full OCIO `DisplayView` (display device, view
+/// transform, look, exposure, gamma, white balance, and curve mapping).
+fn scene_display_view(eng: &NativeEngine) -> (ba_imaging::view::DisplayView, bool) {
+    let cs = eng.scene_color_settings();
+    let mut view = ba_imaging::view::DisplayView::with_display(
+        &cs.display,
+        &cs.view,
+        &cs.look,
+        cs.exposure,
+        cs.gamma,
+    )
+    .or_else(|_| ba_imaging::view::DisplayView::new("AgX", "None", cs.exposure, cs.gamma))
+    .expect("built-in AgX DisplayView");
+    let mut wb_active = false;
+    if cs.use_white_balance {
+        let neutral = (cs.white_balance_temperature - 6500.0).abs() < 1e-3
+            && (cs.white_balance_tint - 10.0).abs() < 1e-3;
+        if !neutral {
+            view = view.with_white_balance(cs.white_balance_temperature, cs.white_balance_tint);
+            wb_active = true;
+        }
+    }
+    if cs.use_curve_mapping
+        && let Some(bytes) = cs.view_curves_baview01.as_deref()
+        && let Ok(curves) = ba_imaging::view::ViewCurves::from_baview01(bytes)
+    {
+        view = view.with_curves(curves);
+    }
+    (view, wb_active)
+}
+
 fn effective_denoise(eng: &NativeEngine) -> bool {
     if let Some(v) = DENOISE_OVERRIDE.get() {
         return v;
@@ -1369,7 +1400,23 @@ fn effective_denoise(eng: &NativeEngine) -> bool {
             .as_bool()
             .unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
     }
-    false
+    // Stock Blender 5.3 defaults Cycles `use_denoising` to true when unset.
+    true
+}
+
+fn scene_requests_optix_denoiser(eng: &NativeEngine) -> bool {
+    let Ok(scene) = eng.active_scene() else {
+        return false;
+    };
+    if let Ok(Some(raw)) = eng.scene_cycles_setting(scene, "denoiser")
+        && (raw.as_i64() == Some(2) || raw.as_str() == Some("OPTIX"))
+    {
+        return true;
+    }
+    eng.get_json(scene, "cycles.denoiser")
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s == "OPTIX"))
+        .unwrap_or(false)
 }
 
 fn scale_dims(eng: &NativeEngine, width: i32, height: i32, percentage: i32) -> (u32, u32) {
@@ -1412,6 +1459,7 @@ fn native_render_one(
         height,
         percentage,
         samples,
+        -1,
         device_override,
         true,
     )
@@ -1426,6 +1474,7 @@ fn native_render_one_with(
     height: i32,
     percentage: i32,
     samples: i32,
+    simplify_subdiv: i32,
     device_override: Option<&str>,
     restore_frame: bool,
 ) -> Result<RenderOutput, CommandError> {
@@ -1447,7 +1496,7 @@ fn native_render_one_with(
                 format!("Invalid cropped render border: {e}"),
             )
             .with_hint(
-                "Set scene.render.border_min_x/min_y/max_x/max_y to a non-empty sub-rectangle                  within [0, 1], or disable use_crop_to_border.",
+                "Set scene.render.border_min_x/min_y/max_x/max_y to a non-empty sub-rectangle within [0, 1], or disable use_crop_to_border.",
             )
         })?;
         (rect != [0, 0, w, h]).then_some(rect)
@@ -1466,6 +1515,33 @@ fn native_render_one_with(
     if changed_frame && !restore_frame {
         eng.frame_set(target_frame).map_err(render_err)?;
     }
+    // Apply per-call `simplify_subdiv` override matching Blender 5.3:
+    // >= 0 forces Simplify on with `simplify_subdivision_render = simplify_subdiv`;
+    // < -1 (`SIMPLIFY_OFF`) forces Simplify off; -1 keeps the scene's own setting.
+    if simplify_subdiv != -1 {
+        if frame_cp.is_none() {
+            frame_cp = Some(eng.checkpoint());
+        }
+        let apply_simplify = (|| -> Result<(), CommandError> {
+            let scene = eng.active_scene().map_err(render_err)?;
+            if simplify_subdiv >= 0 {
+                eng.set_bool(scene, "render.use_simplify", true)
+                    .map_err(render_err)?;
+                eng.set_i32(scene, "render.simplify_subdivision_render", simplify_subdiv)
+                    .map_err(render_err)?;
+            } else {
+                eng.set_bool(scene, "render.use_simplify", false)
+                    .map_err(render_err)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply_simplify {
+            if let Some(cp) = frame_cp {
+                let _ = eng.restore(&cp);
+            }
+            return Err(err);
+        }
+    }
     if CAMERA_OVERRIDE_DEPTH.get() == 0
         && let Some(shot) = crate::shots::scene_shots(eng, target_frame, target_frame)
             .0
@@ -1483,6 +1559,7 @@ fn native_render_one_with(
             return Err(err);
         }
     }
+    let (display_view, wb_active) = scene_display_view(eng);
     let outcome = if effective == "BLENDER_WORKBENCH" {
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
@@ -1520,6 +1597,9 @@ fn native_render_one_with(
             .map(str::to_owned)
             .unwrap_or_else(|| effective_cycles_backend(eng));
         let denoise = effective_denoise(eng);
+        if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
+            render_console::note_cycles_denoiser_fallback();
+        }
         let config = LiveConfig::new(worker, w, h, vec![spp])
             .with_device(backend.clone())
             .with_denoise(denoise);
@@ -1542,7 +1622,25 @@ fn native_render_one_with(
         (other, _) => other,
     };
     if let Ok(out) = &mut outcome {
-        bloom::process(out);
+        if bloom::is_active() {
+            bloom::process(out, &display_view);
+        } else if wb_active && out.linear.len() == (out.width as usize) * (out.height as usize) {
+            let mut flat: Vec<f32> = Vec::with_capacity(out.linear.len() * 4);
+            for px in &out.linear {
+                flat.extend_from_slice(px);
+            }
+            display_view.apply_rgba(&mut flat, true);
+            for (i, px) in flat.as_chunks::<4>().0.iter().enumerate() {
+                for ch in 0..4 {
+                    let v = px[ch];
+                    out.rgba[i * 4 + ch] = if v.is_nan() {
+                        0
+                    } else {
+                        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
+                }
+            }
+        }
     }
     outcome
 }
@@ -1625,22 +1723,83 @@ fn srgb_to_linear(u: u8) -> f32 {
     }
 }
 
+type ExrLayerPass = (String, Vec<(String, Vec<f32>)>);
+
+struct EncodeSettings<'a> {
+    format: &'a str,
+    color_mode: &'a str,
+    color_depth: &'a str,
+    jpeg_quality: u8,
+    png_compression: i32,
+    exr_codec: &'a str,
+    /// When `use_border == true && use_crop_to_border == false`, this holds the
+    /// `[x, y, cw, ch]` top-left sub-rectangle written as OpenEXR `dataWindow`
+    /// inside full-canvas `displayWindow = [0, 0, out.width-1, out.height-1]`.
+    uncropped_exr_border: Option<[u32; 4]>,
+    display_view: &'a ba_imaging::view::DisplayView,
+    extra_exr_passes: &'a [ExrLayerPass],
+}
+
+fn slice_linear_rect(
+    linear: &[[f32; 4]],
+    full_w: u32,
+    [x, y, cw, ch]: [u32; 4],
+) -> Vec<[f32; 4]> {
+    let fw = full_w as usize;
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize));
+    for row in y as usize..(y + ch) as usize {
+        let start = row * fw + x as usize;
+        out.extend_from_slice(&linear[start..start + cw as usize]);
+    }
+    out
+}
+
+fn slice_scalar_rect(vals: &[f32], full_w: u32, [x, y, cw, ch]: [u32; 4]) -> Vec<f32> {
+    let fw = full_w as usize;
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize));
+    for row in y as usize..(y + ch) as usize {
+        let start = row * fw + x as usize;
+        out.extend_from_slice(&vals[start..start + cw as usize]);
+    }
+    out
+}
+
 fn encode_render_output(
     out: &RenderOutput,
-    format: &str,
-    color_mode: &str,
-    color_depth: &str,
-    jpeg_quality: u8,
+    settings: &EncodeSettings<'_>,
 ) -> Result<Vec<u8>, CommandError> {
     let (w, h) = (out.width, out.height);
-    match format {
+    let count = (w as usize) * (h as usize);
+    let channels = match settings.color_mode {
+        "BW" => ba_imaging::PngChannels::Grey,
+        "RGB" => ba_imaging::PngChannels::Rgb,
+        _ => ba_imaging::PngChannels::Rgba,
+    };
+    match settings.format {
         "PNG" => {
-            if color_depth == "16" {
+            if settings.color_depth == "16" {
+                if out.linear.len() == count {
+                    return ba_imaging::encode_png_from_linear16(
+                        w,
+                        h,
+                        &out.linear,
+                        settings.display_view,
+                        channels,
+                        settings.png_compression,
+                    )
+                    .map_err(|e| io_err(format!("PNG encode: {e}"), ""));
+                }
+                // Workbench / Wireframe preview buffers have no scene-linear float pass:
+                // convert sRGB display bytes into 16-bit PNG directly.
                 let mut buf = Vec::new();
                 let mut enc = png::Encoder::new(&mut buf, w, h);
                 enc.set_depth(png::BitDepth::Sixteen);
-                enc.set_compression(png::Compression::Fast);
-                let color_type = match color_mode {
+                enc.set_compression(if settings.png_compression == 0 {
+                    png::Compression::NoCompression
+                } else {
+                    png::Compression::Fast
+                });
+                let color_type = match settings.color_mode {
                     "BW" => png::ColorType::Grayscale,
                     "RGB" => png::ColorType::Rgb,
                     _ => png::ColorType::Rgba,
@@ -1649,17 +1808,17 @@ fn encode_render_output(
                 let mut writer = enc
                     .write_header()
                     .map_err(|e| io_err(format!("PNG header: {e}"), ""))?;
-                let stride = match color_mode {
+                let stride = match settings.color_mode {
                     "BW" => 2,
                     "RGB" => 6,
                     _ => 8,
                 };
-                let mut data = Vec::with_capacity((w as usize) * (h as usize) * stride);
+                let mut data = Vec::with_capacity(count * stride);
                 for px in out.rgba.as_chunks::<4>().0 {
                     let push16 = |dst: &mut Vec<u8>, v: u8| {
                         dst.extend_from_slice(&(u16::from(v) * 257).to_be_bytes());
                     };
-                    match color_mode {
+                    match settings.color_mode {
                         "BW" => {
                             let luma = (0.2126 * f32::from(px[0])
                                 + 0.7152 * f32::from(px[1])
@@ -1686,39 +1845,37 @@ fn encode_render_output(
                     .map_err(|e| io_err(format!("PNG encode: {e}"), ""))?;
                 drop(writer);
                 Ok(buf)
+            } else if settings.png_compression == 0 {
+                ba_imaging::encode_png_rgba8_uncompressed(w, h, &out.rgba, channels)
+                    .map_err(|e| io_err(format!("PNG encode: {e}"), ""))
             } else {
-                let channels = match color_mode {
-                    "BW" => ba_imaging::PngChannels::Grey,
-                    "RGB" => ba_imaging::PngChannels::Rgb,
-                    _ => ba_imaging::PngChannels::Rgba,
-                };
                 ba_imaging::encode_png_rgba8(w, h, &out.rgba, channels)
                     .map_err(|e| io_err(format!("PNG encode: {e}"), ""))
             }
         }
         "JPEG" => {
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            let mut rgb = Vec::with_capacity(count * 3);
             for px in out.rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[..3]);
             }
             let mut buf = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(
                 &mut buf,
-                jpeg_quality.clamp(1, 100),
+                settings.jpeg_quality.clamp(1, 100),
             )
             .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
             .map_err(|e| io_err(format!("JPEG encode: {e}"), ""))?;
             Ok(buf)
         }
-        "OPEN_EXR" => {
-            let linear: Vec<f32> = if out.linear.len() == (w as usize) * (h as usize) {
-                out.linear.iter().flatten().copied().collect()
+        "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => {
+            let full_linear: Vec<[f32; 4]> = if out.linear.len() == count {
+                out.linear.clone()
             } else {
                 out.rgba
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .flat_map(|px| {
+                    .map(|px| {
                         [
                             srgb_to_linear(px[0]),
                             srgb_to_linear(px[1]),
@@ -1728,19 +1885,141 @@ fn encode_render_output(
                     })
                     .collect()
             };
-            let img = image::Rgba32FImage::from_raw(w, h, linear)
-                .ok_or_else(|| io_err("EXR buffer size mismatch", ""))?;
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba32F(img)
-                .write_to(&mut cursor, image::ImageFormat::OpenExr)
-                .map_err(|e| io_err(format!("EXR encode: {e}"), ""))?;
-            Ok(cursor.into_inner())
+            let codec = ba_imaging::ExrCodec::parse(settings.exr_codec).map_err(|e| {
+                invalid(
+                    e,
+                    "Use one of: NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44, B44A, DWAA, DWAB.",
+                )
+            })?;
+            let depth = ba_imaging::ExrDepth::from_color_depth(settings.color_depth);
+            let exr_channels = ba_imaging::ExrChannels::from_color_mode(settings.color_mode);
+            let (window, cropped_linear) = if let Some(rect) = settings.uncropped_exr_border {
+                let win = ba_imaging::ExrWindow {
+                    display_size: [w, h],
+                    data_origin: [rect[0] as i32, rect[1] as i32],
+                    data_size: [rect[2], rect[3]],
+                };
+                (win, slice_linear_rect(&full_linear, w, rect))
+            } else {
+                (ba_imaging::ExrWindow::full(w, h), full_linear)
+            };
+            if settings.format == "OPEN_EXR_MULTILAYER" || !settings.extra_exr_passes.is_empty() {
+                let mut combined_channels: Vec<(&str, Vec<f32>)> = Vec::new();
+                match exr_channels {
+                    ba_imaging::ExrChannels::Grey => {
+                        combined_channels.push((
+                            "Y",
+                            cropped_linear
+                                .iter()
+                                .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])
+                                .collect(),
+                        ));
+                    }
+                    ba_imaging::ExrChannels::Rgb => {
+                        combined_channels
+                            .push(("R", cropped_linear.iter().map(|p| p[0]).collect()));
+                        combined_channels
+                            .push(("G", cropped_linear.iter().map(|p| p[1]).collect()));
+                        combined_channels
+                            .push(("B", cropped_linear.iter().map(|p| p[2]).collect()));
+                    }
+                    ba_imaging::ExrChannels::Rgba => {
+                        combined_channels
+                            .push(("R", cropped_linear.iter().map(|p| p[0]).collect()));
+                        combined_channels
+                            .push(("G", cropped_linear.iter().map(|p| p[1]).collect()));
+                        combined_channels
+                            .push(("B", cropped_linear.iter().map(|p| p[2]).collect()));
+                        combined_channels
+                            .push(("A", cropped_linear.iter().map(|p| p[3]).collect()));
+                    }
+                }
+                let mut passes: Vec<ba_imaging::ExrPass<'_>> =
+                    Vec::with_capacity(1 + settings.extra_exr_passes.len());
+                passes.push(ba_imaging::ExrPass {
+                    name: "ViewLayer.Combined",
+                    channels: combined_channels,
+                });
+                for (layer_name, chans) in settings.extra_exr_passes {
+                    let sliced: Vec<(&str, Vec<f32>)> = chans
+                        .iter()
+                        .map(|(ch, vals)| {
+                            let data = if let Some(rect) = settings.uncropped_exr_border {
+                                slice_scalar_rect(vals, w, rect)
+                            } else {
+                                vals.clone()
+                            };
+                            (ch.as_str(), data)
+                        })
+                        .collect();
+                    passes.push(ba_imaging::ExrPass {
+                        name: layer_name.as_str(),
+                        channels: sliced,
+                    });
+                }
+                ba_imaging::encode_exr_multilayer(&passes, depth, codec, window)
+                    .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
+            } else {
+                ba_imaging::encode_exr_single(
+                    &cropped_linear,
+                    ba_imaging::ExrOptions {
+                        depth,
+                        channels: exr_channels,
+                        codec,
+                        window,
+                    },
+                )
+                .map_err(|e| io_err(format!("EXR encode: {e}"), ""))
+            }
         }
         other => Err(invalid(
             format!("Unsupported file_format '{other}'"),
             format!("Use one of: {}.", ALLOWED_FORMATS.join(", ")),
         )),
     }
+}
+
+/// Inspect the active ViewLayer's `passflag` for non-Combined AOV passes.
+fn active_view_layer_aov_passes(eng: &NativeEngine) -> (String, Vec<(&'static str, &'static str)>) {
+    let Ok(scene) = eng.active_scene() else {
+        return ("ViewLayer".to_owned(), Vec::new());
+    };
+    let Ok(sc) = eng.value(scene) else {
+        return ("ViewLayer".to_owned(), Vec::new());
+    };
+    let Some(vl) = sc.list("view_layers").next() else {
+        return ("ViewLayer".to_owned(), Vec::new());
+    };
+    let vl_name = {
+        let s = vl.string("name");
+        if s.is_empty() {
+            "ViewLayer".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let passflag = vl.int("passflag");
+    let mut passes = Vec::new();
+    // Blender SCE_PASS_* bitmasks (DNA_scene_enums.h):
+    if passflag & (1 << 1) != 0 {
+        passes.push(("depth", "Depth"));
+    }
+    if passflag & (1 << 8) != 0 {
+        passes.push(("normal", "Normal"));
+    }
+    if passflag & (1 << 11) != 0 {
+        passes.push(("emission", "Emit"));
+    }
+    if passflag & (1 << 16) != 0 {
+        passes.push(("diffuse_direct", "DiffDir"));
+    }
+    if passflag & (1 << 18) != 0 {
+        passes.push(("albedo", "DiffCol"));
+    }
+    if passflag & (1 << 19) != 0 {
+        passes.push(("glossy_direct", "GlossDir"));
+    }
+    (vl_name, passes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1752,8 +2031,8 @@ fn render_frame_raw(
     height: i32,
     percentage: i32,
     samples: i32,
-    _simplify_subdiv: i32,
-    _png_compression: i32,
+    simplify_subdiv: i32,
+    png_compression: i32,
     path: &Path,
 ) -> Result<RenderResult, CommandError> {
     ensure_render_device(eng, engine)?;
@@ -1764,8 +2043,35 @@ fn render_frame_raw(
     let color_depth =
         rna_str(eng, "scene.render.image_settings.color_depth").unwrap_or_else(|| "8".into());
     let quality = rna_i32(eng, "scene.render.image_settings.quality").unwrap_or(90) as u8;
+    let exr_codec =
+        rna_str(eng, "scene.render.image_settings.exr_codec").unwrap_or_else(|| "ZIP".into());
+    let compression = if png_compression >= 0 {
+        png_compression
+    } else {
+        rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15)
+    };
+    let (w, h) = scale_dims(eng, width, height, percentage);
+    let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
+    let uncropped_exr_border = if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER")
+        && !crop
+        && let Some(bounds) = window::border(eng)
+    {
+        let rect = window::render_window([w, h], bounds).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Invalid render border: {e}"),
+            )
+            .with_hint(
+                "Set scene.render.border_min_x/min_y/max_x/max_y to a non-empty sub-rectangle within [0, 1], or disable use_border.",
+            )
+        })?;
+        Some(rect)
+    } else {
+        None
+    };
+    let (display_view, _) = scene_display_view(eng);
     let out = denoise::render(eng, engine, |eng| {
-        native_render_one(
+        native_render_one_with(
             eng,
             engine,
             Some(frame),
@@ -1773,10 +2079,113 @@ fn render_frame_raw(
             height,
             percentage,
             samples,
+            simplify_subdiv,
             None,
+            true,
         )
     })?;
-    let bytes = encode_render_output(&out, &format, &color_mode, &color_depth, quality)?;
+    let mut extra_exr_passes: Vec<ExrLayerPass> = Vec::new();
+    if matches!(format.as_str(), "OPEN_EXR" | "OPEN_EXR_MULTILAYER") {
+        let (vl_name, requested) = active_view_layer_aov_passes(eng);
+        let pixel_count = (out.width as usize) * (out.height as usize);
+        if !requested.is_empty() {
+            if out.engine != "CYCLES" {
+                if requested.iter().any(|(aov, _)| *aov == "depth")
+                    && out.depth.len() == pixel_count
+                {
+                    extra_exr_passes.push((
+                        format!("{vl_name}.Depth"),
+                        vec![("Z".to_owned(), out.depth.clone())],
+                    ));
+                }
+            } else {
+                let worker = discover_cycles_worker()?;
+                let aov_names: Vec<&str> = requested.iter().map(|(aov, _)| *aov).collect();
+                let backend = effective_cycles_backend(eng);
+                let denoise = effective_denoise(eng);
+                let spp = if samples > 0 {
+                    samples as u32
+                } else {
+                    rna_i32(eng, "scene.cycles.samples")
+                        .filter(|n| *n > 0)
+                        .unwrap_or(64) as u32
+                };
+                let aov_bytes = eng
+                    .render_cycles_aov_exr(
+                        &worker,
+                        w,
+                        h,
+                        spp.clamp(1, 16_777_216),
+                        &backend,
+                        denoise,
+                        &aov_names,
+                    )
+                    .map_err(render_err)?;
+                let img = {
+                    use exr::prelude::{ReadChannels, ReadLayers};
+                    exr::prelude::read()
+                        .no_deep_data()
+                        .largest_resolution_level()
+                        .all_channels()
+                        .first_valid_layer()
+                        .all_attributes()
+                        .from_buffered(std::io::Cursor::new(&aov_bytes))
+                        .map_err(|e| io_err(format!("AOV EXR decode: {e}"), ""))?
+                };
+                let mut by_pass: std::collections::BTreeMap<String, Vec<(String, Vec<f32>)>> =
+                    std::collections::BTreeMap::new();
+                for ch in &img.layer_data.channel_data.list {
+                    let full = ch.name.to_string();
+                    let vals: Vec<f32> = ch.sample_data.values_as_f32().collect();
+                    let full_vals = if crop
+                        && let Some(bounds) = window::border(eng)
+                        && let Ok(rect) = window::render_window([w, h], bounds)
+                        && rect != [0, 0, w, h]
+                    {
+                        slice_scalar_rect(&vals, w, rect)
+                    } else {
+                        vals
+                    };
+                    if full_vals.len() != pixel_count {
+                        continue;
+                    }
+                    if let Some((prefix, suffix)) = full.split_once('.') {
+                        if let Some((_, layer_label)) =
+                            requested.iter().find(|(aov, _)| *aov == prefix)
+                        {
+                            by_pass
+                                .entry(format!("{vl_name}.{layer_label}"))
+                                .or_default()
+                                .push((suffix.to_owned(), full_vals));
+                        }
+                    } else if let Some((_, layer_label)) =
+                        requested.iter().find(|(aov, _)| *aov == full)
+                    {
+                        let ch_name = if full == "depth" { "Z" } else { "V" };
+                        by_pass
+                            .entry(format!("{vl_name}.{layer_label}"))
+                            .or_default()
+                            .push((ch_name.to_owned(), full_vals));
+                    }
+                }
+                extra_exr_passes.extend(by_pass);
+            }
+        }
+    }
+    let bytes = encode_render_output(
+        &out,
+        &EncodeSettings {
+            format: &format,
+            color_mode: &color_mode,
+            color_depth: &color_depth,
+            jpeg_quality: quality,
+            png_compression: compression,
+            exr_codec: &exr_codec,
+            uncropped_exr_border,
+            display_view: &display_view,
+            extra_exr_passes: &extra_exr_passes,
+        },
+    )?;
     write_bytes(path, &bytes)?;
     LAST_DISPLAY_RGBA.with(|slot| {
         *slot.borrow_mut() = Some((out.rgba, out.width, out.height));
@@ -1807,7 +2216,7 @@ fn render_sequence_run_with(
     [width, height, percentage, samples]: [i32; 4],
     stage: &Path,
     frame_cb: FrameCb,
-    _uncached: bool,
+    uncached: bool,
     restore_frame: bool,
 ) -> Result<(AnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
@@ -1816,36 +2225,75 @@ fn render_sequence_run_with(
         rna_str(eng, "scene.render.image_settings.color_mode").unwrap_or_else(|| "RGBA".into());
     let color_depth =
         rna_str(eng, "scene.render.image_settings.color_depth").unwrap_or_else(|| "8".into());
+    let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
+    let (display_view, _) = scene_display_view(eng);
+    let pipeline_size = (uncached
+        && frames.len() > 1
+        && frames.first().copied().unwrap_or(-1) >= 0
+        && eng.gpu_enabled())
+    .then(|| pipeline::eligible(eng, width, height, percentage))
+    .flatten();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
     COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     let start = Instant::now();
     let total = frames.len() as i32;
-    let mut rendered = 0i32;
-    for &frame in frames {
-        if super::jobs::is_cancelled() {
-            return Err(cancelled_render());
+    let render_loop = |eng: &mut NativeEngine,
+                       notify: &mut dyn FnMut(i32),
+                       png_compression: i32|
+     -> Result<i32, CommandError> {
+        let mut rendered = 0i32;
+        for &frame in frames {
+            if super::jobs::is_cancelled() {
+                return Err(cancelled_render());
+            }
+            let out = native_render_one_with(
+                eng,
+                None,
+                Some(frame),
+                width,
+                height,
+                percentage,
+                samples,
+                -1,
+                None,
+                restore_frame,
+            )?;
+            let png = encode_render_output(
+                &out,
+                &EncodeSettings {
+                    format: "PNG",
+                    color_mode: &color_mode,
+                    color_depth: &color_depth,
+                    jpeg_quality: 90,
+                    png_compression,
+                    exr_codec: "ZIP",
+                    uncropped_exr_border: None,
+                    display_view: &display_view,
+                    extra_exr_passes: &[],
+                },
+            )?;
+            write_bytes(&frame_png_path(stage, frame), &png)?;
+            notify(frame);
+            rendered += 1;
+            frame_cb(
+                frame,
+                rendered,
+                total,
+                rendered as f32 / total.max(1) as f32,
+            );
         }
-        let out = native_render_one_with(
-            eng,
-            None,
-            Some(frame),
-            width,
-            height,
-            percentage,
-            samples,
-            None,
-            restore_frame,
-        )?;
-        let png = encode_render_output(&out, "PNG", &color_mode, &color_depth, 90)?;
-        write_bytes(&frame_png_path(stage, frame), &png)?;
-        rendered += 1;
-        frame_cb(
-            frame,
-            rendered,
-            total,
-            rendered as f32 / total.max(1) as f32,
-        );
-    }
+        Ok(rendered)
+    };
+    let rendered = match pipeline_size {
+        Some(size) => {
+            let cancel_tok = eng.cancel_token();
+            let cancel = move || cancel_tok.cancel();
+            pipeline::run(stage, size, &cancel, |notify| {
+                render_loop(eng, notify, 0)
+            })??
+        }
+        None => render_loop(eng, &mut |_| {}, compression)?,
+    };
     if !restore_frame && eng.frame() != initial_frame {
         let _ = eng.frame_set(initial_frame);
     }
@@ -2450,12 +2898,12 @@ fn render_frame_rgba(
     height: i32,
     percentage: i32,
     samples: i32,
-    _simplify_subdiv: i32,
+    simplify_subdiv: i32,
     _temp_dir: &Path,
 ) -> Result<(RgbaImage, RenderResult), CommandError> {
     ensure_render_device(eng, engine)?;
     let out = denoise::render(eng, engine, |eng| {
-        native_render_one(
+        native_render_one_with(
             eng,
             engine,
             Some(frame),
@@ -2463,7 +2911,9 @@ fn render_frame_rgba(
             height,
             percentage,
             samples,
+            simplify_subdiv,
             None,
+            true,
         )
     })?;
     let res = RenderResult {
@@ -2537,7 +2987,7 @@ fn render_tiles_cb_with(
     width: i32,
     height: i32,
     samples: i32,
-    _simplify_subdiv: i32,
+    simplify_subdiv: i32,
     frame_cb: FrameCb,
     restore_frame: bool,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
@@ -2560,6 +3010,7 @@ fn render_tiles_cb_with(
             height,
             100,
             samples,
+            simplify_subdiv,
             None,
             restore_frame,
         )?;
@@ -3138,7 +3589,9 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .transpose()
         .map_err(super::source::error)?;
     let scratch_dir = ctx.state.scratch_dir.clone();
-    let (image, render_ms, bytes, encoded) = if format == "PNG" {
+    let color_depth = rna_str(ctx.engine, "scene.render.image_settings.color_depth")
+        .unwrap_or_else(|| "8".into());
+    let (image, render_ms, bytes, encoded) = if format == "PNG" && color_depth != "16" {
         let draw = |eng: &mut NativeEngine| {
             render_frame_rgba(
                 eng,
@@ -3196,7 +3649,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                     io_err(format!("EXR receipt: {e}"), "Check the render border.")
                 })?);
         }
-        let display = if format == "OPEN_EXR" {
+        let display = if matches!(format.as_str(), "OPEN_EXR" | "PNG") {
             let (rgba, w, h) = LAST_DISPLAY_RGBA
                 .with(|slot| slot.borrow_mut().take())
                 .ok_or_else(|| io_err("Missing EXR display pixels", ""))?;
@@ -7570,6 +8023,274 @@ mod tests {
             Some(d) => record_cycles_device(&d, saved.1),
             None => clear_last_cycles_device(),
         }
+    }
+
+    #[test]
+    fn encode_16bit_png_and_exr_options_preserve_full_precision_and_windows() {
+        let view = ba_imaging::view::DisplayView::new("Raw", "None", 0.0, 1.0).unwrap();
+        let w = 512u32;
+        let h = 2u32;
+        let mut linear = Vec::with_capacity((w * h) as usize);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = x as f32 / (w - 1) as f32;
+                linear.push([v, v * 0.5, 1.0 - v, 1.0]);
+                rgba.extend_from_slice(&[(v * 255.0).round() as u8, 0, 0, 255]);
+            }
+        }
+        let out = RenderOutput {
+            width: w,
+            height: h,
+            rgba,
+            depth: vec![2.5; (w * h) as usize],
+            linear,
+            frame: 1,
+            revision: 1,
+            samples: 1,
+            render_ms: 0.0,
+            elapsed_ms: 0.0,
+            engine: "CYCLES".into(),
+        };
+
+        // True 16-bit PNG encodes directly from float linear pixels (> 256 levels).
+        let png16 = encode_render_output(
+            &out,
+            &EncodeSettings {
+                format: "PNG",
+                color_mode: "RGB",
+                color_depth: "16",
+                jpeg_quality: 90,
+                png_compression: 15,
+                exr_codec: "ZIP",
+                uncropped_exr_border: None,
+                display_view: &view,
+                extra_exr_passes: &[],
+            },
+        )
+        .unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&png16))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        let mut raw = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut raw).unwrap();
+        let reds: std::collections::BTreeSet<u16> = raw[..info.buffer_size()]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .step_by(3)
+            .map(|b| u16::from_be_bytes(*b))
+            .collect();
+        assert!(reds.len() > 400, "got only {} levels", reds.len());
+        assert!(reds.iter().any(|&v| v % 257 != 0));
+
+        // 16-bit HALF RGB EXR with PIZ codec and uncropped border dataWindow.
+        let exr_bytes = encode_render_output(
+            &out,
+            &EncodeSettings {
+                format: "OPEN_EXR",
+                color_mode: "RGB",
+                color_depth: "16",
+                jpeg_quality: 90,
+                png_compression: 15,
+                exr_codec: "PIZ",
+                uncropped_exr_border: Some([10, 0, 100, 2]),
+                display_view: &view,
+                extra_exr_passes: &[],
+            },
+        )
+        .unwrap();
+        let meta =
+            exr::prelude::MetaData::read_from_buffered(std::io::Cursor::new(&exr_bytes), false)
+                .unwrap();
+        let hdr = &meta.headers[0];
+        assert_eq!(hdr.compression, exr::prelude::Compression::PIZ);
+        let ch_names: Vec<_> = hdr
+            .channels
+            .list
+            .iter()
+            .map(|c| c.name.to_string())
+            .collect();
+        assert_eq!(ch_names, vec!["B", "G", "R"]);
+        assert!(
+            hdr.channels
+                .list
+                .iter()
+                .all(|c| c.sample_type == exr::prelude::SampleType::F16)
+        );
+        let disp = hdr.shared_attributes.display_window;
+        let data = hdr.data_window();
+        assert_eq!(
+            [disp.position.x(), disp.position.y(), disp.max().x(), disp.max().y()],
+            [0, 0, 511, 1]
+        );
+        assert_eq!(
+            [data.position.x(), data.position.y(), data.max().x(), data.max().y()],
+            [10, 0, 109, 1]
+        );
+    }
+
+    #[test]
+    fn render_frame_simplify_subdiv_changes_rendered_geometry_and_restores_scene() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        let cube = eng.find(ba_core::dom::Kind::Object, "Cube").unwrap();
+        let subsurf = eng.create_modifier(cube, "SUBSURF", "Subsurf").unwrap();
+        eng.set_i32(subsurf, "render_levels", 2).unwrap();
+        eng.set_i32(subsurf, "levels", 2).unwrap();
+        eng.rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
+            .unwrap();
+        let p0 = dir.path().join("s0.png");
+        let p2 = dir.path().join("s2.png");
+        // Direct per-call simplify_subdiv override (0 vs 2) restores scene state.
+        let mut ctx = CommandContext {
+            engine: &mut eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: &[],
+        };
+        let r0 = handle_frame(
+            &mut ctx,
+            &json!({
+                "path": p0,
+                "preset": "wireframe",
+                "width": 64,
+                "height": 64,
+                "simplify_subdiv": 0,
+                "attach": "none"
+            }),
+        )
+        .unwrap();
+        let r2 = handle_frame(
+            &mut ctx,
+            &json!({
+                "path": p2,
+                "preset": "wireframe",
+                "width": 64,
+                "height": 64,
+                "simplify_subdiv": 2,
+                "attach": "none"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r0["simplify_subdiv"], 0);
+        assert_eq!(r2["simplify_subdiv"], 2);
+        assert_ne!(
+            std::fs::read(&p0).unwrap(),
+            std::fs::read(&p2).unwrap(),
+            "simplify_subdiv=0 vs 2 must produce visibly different wireframe renders"
+        );
+        // Scene's own simplify setting was restored cleanly.
+        assert_eq!(rna_bool(&eng, "scene.render.use_simplify"), Some(false));
+
+        // Also verify spec-validated render.frame honors scene.render.use_simplify + simplify_subdivision_render.
+        let scene = eng.active_scene().unwrap();
+        eng.set_bool(scene, "render.use_simplify", true).unwrap();
+        eng.set_i32(scene, "render.simplify_subdivision_render", 0)
+            .unwrap();
+        let ps0 = dir.path().join("scene_s0.png");
+        reg.dispatch(
+            "render.frame",
+            &json!({
+                "path": ps0,
+                "preset": "scene",
+                "width": 64,
+                "height": 64,
+                "attach": "none"
+            }),
+            &mut eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap();
+        eng.set_i32(scene, "render.simplify_subdivision_render", 2)
+            .unwrap();
+        let ps2 = dir.path().join("scene_s2.png");
+        reg.dispatch(
+            "render.frame",
+            &json!({
+                "path": ps2,
+                "preset": "scene",
+                "width": 64,
+                "height": 64,
+                "attach": "none"
+            }),
+            &mut eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap();
+        assert_ne!(
+            std::fs::read(&ps0).unwrap(),
+            std::fs::read(&ps2).unwrap(),
+            "scene.render.use_simplify + simplify_subdivision_render must affect render.frame output"
+        );
+    }
+
+    #[test]
+    fn effective_denoise_defaults_true_on_unset_stock_scene() {
+        let mut eng = NativeEngine::init_default(false).unwrap();
+        assert!(
+            effective_denoise(&eng),
+            "unset cycles.use_denoising must default to true (stock Blender 5.3)"
+        );
+        let scene = eng.active_scene().unwrap();
+        eng.set_bool(scene, "cycles.use_denoising", false).unwrap();
+        assert!(!effective_denoise(&eng));
+    }
+
+    #[test]
+    fn uncropped_render_border_writes_exr_data_window_inside_display_window() {
+        let (mut eng, mut state, mut cfg, specs, reg, dir) = factory_render_session();
+        eng.rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
+            .unwrap();
+        eng.rna_set_bool("scene.render.use_border", true).unwrap();
+        eng.rna_set_bool("scene.render.use_crop_to_border", false)
+            .unwrap();
+        eng.rna_set_f64("scene.render.border_min_x", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_x", 0.75).unwrap();
+        eng.rna_set_f64("scene.render.border_min_y", 0.25).unwrap();
+        eng.rna_set_f64("scene.render.border_max_y", 0.75).unwrap();
+        eng.rna_set_str("scene.render.image_settings.color_depth", "16")
+            .unwrap();
+        eng.rna_set_str("scene.render.image_settings.color_mode", "RGB")
+            .unwrap();
+        eng.rna_set_str("scene.render.image_settings.exr_codec", "ZIPS")
+            .unwrap();
+
+        let exr_path = dir.path().join("uncropped.exr");
+        let res = reg
+            .dispatch(
+                "render.frame",
+                &json!({
+                    "path": exr_path,
+                    "file_format": "OPEN_EXR",
+                    "width": 64,
+                    "height": 48,
+                    "attach": "none"
+                }),
+                &mut eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert_eq!(res["displayWindow"], json!([0, 0, 63, 47]), "{res}");
+        assert_eq!(res["dataWindow"], json!([16, 12, 47, 35]), "{res}");
+        assert_eq!(res["render_window"], json!([16, 12, 32, 24]), "{res}");
+        let meta = exr::prelude::MetaData::read_from_file(&exr_path, false).unwrap();
+        let hdr = &meta.headers[0];
+        assert_eq!(hdr.compression, exr::prelude::Compression::ZIP1);
+        assert_eq!(hdr.channels.list.len(), 3);
+        assert!(
+            hdr.channels
+                .list
+                .iter()
+                .all(|c| c.sample_type == exr::prelude::SampleType::F16)
+        );
     }
 
     #[test]

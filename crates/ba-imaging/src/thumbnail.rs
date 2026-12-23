@@ -128,6 +128,142 @@ pub fn encode_png_rgba8(
     Ok(out)
 }
 
+/// Uncompressed 8-bit PNG bytes for off-thread compression pipelines.
+pub fn encode_png_rgba8_uncompressed(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    channels: PngChannels,
+) -> Result<Vec<u8>, String> {
+    if rgba.len() != width as usize * height as usize * 4 {
+        return Err(format!(
+            "RGBA buffer has {} bytes for a {width}x{height} image",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::NoCompression);
+    let color_type = match channels {
+        PngChannels::Grey => png::ColorType::Grayscale,
+        PngChannels::Rgb => png::ColorType::Rgb,
+        PngChannels::Rgba => png::ColorType::Rgba,
+    };
+    enc.set_color(color_type);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| format!("failed to write PNG header: {e}"))?;
+    match channels {
+        PngChannels::Rgba => writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("failed to encode PNG: {e}"))?,
+        PngChannels::Rgb => {
+            let rgb: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            writer
+                .write_image_data(&rgb)
+                .map_err(|e| format!("failed to encode PNG: {e}"))?;
+        }
+        PngChannels::Grey => {
+            let grey: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+            writer
+                .write_image_data(&grey)
+                .map_err(|e| format!("failed to encode PNG: {e}"))?;
+        }
+    }
+    drop(writer);
+    Ok(out)
+}
+
+/// Encode a true 16-bit PNG directly from scene-linear associated RGBA floats
+/// via the scene's `DisplayView`, preserving full 16-bit tonal precision
+/// (`0..=65535`) without an 8-bit quantization bottleneck.
+pub fn encode_png_from_linear16(
+    width: u32,
+    height: u32,
+    linear_rgba: &[[f32; 4]],
+    view: &crate::view::DisplayView,
+    channels: PngChannels,
+    compression: i32,
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PNG dimensions overflow".to_owned())?;
+    if width == 0 || height == 0 || linear_rgba.len() != expected {
+        return Err(format!(
+            "Linear buffer has {} pixels for a {width}x{height} image",
+            linear_rgba.len()
+        ));
+    }
+    let mut flat: Vec<f32> = Vec::with_capacity(expected * 4);
+    for px in linear_rgba {
+        flat.extend_from_slice(px);
+    }
+    view.apply_rgba(&mut flat, true);
+
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_depth(png::BitDepth::Sixteen);
+    let comp = if compression == 0 {
+        png::Compression::NoCompression
+    } else if compression >= 85 {
+        png::Compression::High
+    } else if compression >= 40 {
+        png::Compression::Balanced
+    } else {
+        png::Compression::Fast
+    };
+    enc.set_compression(comp);
+    let (color_type, stride) = match channels {
+        PngChannels::Grey => (png::ColorType::Grayscale, 2usize),
+        PngChannels::Rgb => (png::ColorType::Rgb, 6usize),
+        PngChannels::Rgba => (png::ColorType::Rgba, 8usize),
+    };
+    enc.set_color(color_type);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| format!("failed to write 16-bit PNG header: {e}"))?;
+    let to_u16 = |v: f32| -> u16 {
+        if v.is_nan() {
+            0
+        } else {
+            (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+        }
+    };
+    let mut data = Vec::with_capacity(expected * stride);
+    for px in flat.as_chunks::<4>().0 {
+        match channels {
+            PngChannels::Grey => {
+                let luma = 0.2126 * px[0].clamp(0.0, 1.0)
+                    + 0.7152 * px[1].clamp(0.0, 1.0)
+                    + 0.0722 * px[2].clamp(0.0, 1.0);
+                data.extend_from_slice(&to_u16(luma).to_be_bytes());
+            }
+            PngChannels::Rgb => {
+                data.extend_from_slice(&to_u16(px[0]).to_be_bytes());
+                data.extend_from_slice(&to_u16(px[1]).to_be_bytes());
+                data.extend_from_slice(&to_u16(px[2]).to_be_bytes());
+            }
+            PngChannels::Rgba => {
+                data.extend_from_slice(&to_u16(px[0]).to_be_bytes());
+                data.extend_from_slice(&to_u16(px[1]).to_be_bytes());
+                data.extend_from_slice(&to_u16(px[2]).to_be_bytes());
+                data.extend_from_slice(&to_u16(px[3]).to_be_bytes());
+            }
+        }
+    }
+    writer
+        .write_image_data(&data)
+        .map_err(|e| format!("failed to encode 16-bit PNG: {e}"))?;
+    drop(writer);
+    Ok(out)
+}
+
 /// Write the PNG of row-major, top-down RGBA8 pixels with `channels` of them to `writer`,
 /// encoding as it goes: the encoded file is never held in memory, so a large image costs its
 /// pixels plus the encoder's buffers, not its pixels plus a second full copy of the file.
@@ -398,6 +534,43 @@ mod tests {
             assert_eq!(from_file, from_pixels);
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn linear16_png_preserves_precision_beyond_8bit_levels() {
+        let view = crate::view::DisplayView::new("Raw", "None", 0.0, 1.0).unwrap();
+        // 512 smooth ramp steps across [0, 1]: 8-bit upscaling (v * 257) can only
+        // ever produce <= 256 distinct 16-bit levels, all divisible by 257.
+        let linear: Vec<[f32; 4]> = (0..512)
+            .map(|i| {
+                let v = i as f32 / 511.0;
+                [v, v, v, 1.0]
+            })
+            .collect();
+        let bytes = encode_png_from_linear16(512, 1, &linear, &view, PngChannels::Rgb, 15).unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+        let mut raw = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut raw).unwrap();
+        let samples: Vec<u16> = raw[..info.buffer_size()]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_be_bytes(*b))
+            .collect();
+        let red_values: std::collections::BTreeSet<u16> =
+            samples.iter().step_by(3).copied().collect();
+        assert!(
+            red_values.len() > 400,
+            "expected >400 distinct 16-bit levels, got {}",
+            red_values.len()
+        );
+        assert!(
+            red_values.iter().any(|&v| v % 257 != 0),
+            "16-bit PNG must not be 8-bit upscaled (v * 257)"
+        );
     }
 
     #[test]
