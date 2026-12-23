@@ -540,32 +540,79 @@ struct Atlas : OutputDriver {
 
   void extend(int margin)
   {
-    std::vector<int> edge;
+    // Match Blender 5.3 RE_bake_mask_fill + IMB_filter_extend: seed margin expansion
+    // from interior texel centers (covered == 2, i.e. !px->is_margin), not from the
+    // 1 px conservative raster fringe (covered == 1), so island coverage matches stock
+    // Blender instead of over-expanding by an extra ring around every UV island.
+    const size_t total = size_t(width) * height;
+    bool has_centers = false;
+    for (size_t i = 0; i < total; ++i) {
+      if (covered[i] == 2) {
+        has_centers = true;
+        break;
+      }
+    }
+    std::vector<uint8_t> mask(total, 0);
+    for (size_t i = 0; i < total; ++i) {
+      if (has_centers ? (covered[i] == 2) : (covered[i] != 0)) {
+        mask[i] = 1;
+      } else {
+        std::fill_n(&pixels[i * 4], 4, 0.0f);
+      }
+    }
+    std::vector<int> frontier;
     auto visit = [&](int i, auto fn) {
-      int x = i % width, y = i / width;
+      const int x = i % width, y = i / width;
       for (int b = std::max(y - 1, 0); b <= std::min(y + 1, height - 1); ++b)
         for (int a = std::max(x - 1, 0); a <= std::min(x + 1, width - 1); ++a)
-          fn(b * width + a);
+          if (a != x || b != y)
+            fn(b * width + a, (a == x || b == y) ? 2.0f : 1.0f);
     };
-    for (int i = 0; i < width * height; ++i) {
-      if (!covered[i])
+    for (int i = 0; i < int(total); ++i) {
+      if (!mask[i])
         continue;
       bool boundary = false;
-      visit(i, [&](int j) { boundary |= !covered[j]; });
+      visit(i, [&](int j, float) { boundary |= !mask[j]; });
       if (boundary)
-        edge.push_back(i);
+        frontier.push_back(i);
     }
-    while (margin-- && !edge.empty()) {
-      std::vector<int> next;
-      for (int i : edge)
-        visit(i, [&](int j) {
-          if (!covered[j]) {
-            covered[j] = 1;
-            std::copy_n(&pixels[size_t(i) * 4], 4, &pixels[size_t(j) * 4]);
-            next.push_back(j);
+    std::vector<uint8_t> queued(total, 0);
+    while (margin-- > 0 && !frontier.empty()) {
+      std::vector<int> candidates;
+      for (int i : frontier) {
+        visit(i, [&](int j, float) {
+          if (!mask[j] && !queued[j]) {
+            queued[j] = 1;
+            candidates.push_back(j);
           }
         });
-      edge.swap(next);
+      }
+      if (candidates.empty())
+        break;
+      std::vector<float> vals(candidates.size() * 4, 0.0f);
+      for (size_t idx = 0; idx < candidates.size(); ++idx) {
+        const int j = candidates[idx];
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float wsum = 0.0f;
+        visit(j, [&](int k, float w) {
+          if (mask[k]) {
+            for (int c = 0; c < 4; ++c)
+              sum[c] += pixels[size_t(k) * 4 + c] * w;
+            wsum += w;
+          }
+        });
+        if (wsum > 0.0f) {
+          for (int c = 0; c < 4; ++c)
+            vals[idx * 4 + c] = sum[c] / wsum;
+        }
+      }
+      for (size_t idx = 0; idx < candidates.size(); ++idx) {
+        const int j = candidates[idx];
+        mask[j] = 1;
+        covered[j] = 1;
+        std::copy_n(&vals[idx * 4], 4, &pixels[size_t(j) * 4]);
+      }
+      frontier.swap(candidates);
     }
   }
 };

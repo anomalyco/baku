@@ -128,9 +128,6 @@ fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
         if a < 0 || b < 0 || a as usize >= nverts || b as usize >= nverts {
             return Err(Error::Invalid("edge vertex index out of range"));
         }
-        if a == b {
-            return Err(Error::Invalid("self-loop edge"));
-        }
         let key = if a < b { (a, b) } else { (b, a) };
         if edge_lookup.contains_key(&key) {
             return Err(Error::Invalid("duplicate edge"));
@@ -138,25 +135,6 @@ fn validate(geo: &Geometry, materials: &[u64]) -> Result<Topology> {
         let index = to_i32(edges.len())?;
         edge_lookup.insert(key, index);
         edges.push([a, b]);
-    }
-
-    let mut seen: Vec<u32> = Vec::new();
-    if face_count != 0 {
-        seen.try_reserve_exact(nverts)
-            .map_err(|_| Error::Invalid("mesh too large"))?;
-        seen.resize(nverts, 0);
-        for face in 0..face_count {
-            let start = geo.face_offsets[face] as usize;
-            let end = geo.face_offsets[face + 1] as usize;
-            let stamp = (face as u32) + 1;
-            for &v in &geo.corner_verts[start..end] {
-                let slot = &mut seen[v as usize];
-                if *slot == stamp {
-                    return Err(Error::Invalid("duplicate vertex in face"));
-                }
-                *slot = stamp;
-            }
-        }
     }
 
     let mut corner_edges = Vec::new();

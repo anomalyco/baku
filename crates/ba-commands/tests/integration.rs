@@ -559,3 +559,6 @@ mod mm_r2_nodes_dof_cycles;
 #[cfg(feature = "script")]
 #[path = "p0_bake_and_spray_parity.rs"]
 mod p0_bake_and_spray_parity;
+#[cfg(feature = "script")]
+#[path = "parity_issues_510_515.rs"]
+mod parity_issues_510_515;

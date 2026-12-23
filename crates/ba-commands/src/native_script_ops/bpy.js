@@ -254,9 +254,19 @@ function __mesh_elem(h, name, i) {
     __member(e, "vertices", function () { return __host.mget(h, "edges", "vertices", i); });
     __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
     __member(e, "use_edge_sharp", function () { return __host.mget(h, "edges", "use_edge_sharp", i); }, function (v) { __host.mset(h, "edges", "use_edge_sharp", i, !!v); });
+    __member(e, "crease", function () { return __host.mget(h, "edges", "crease", i); }, function (v) { __host.mset(h, "edges", "crease", i, Number(v)); });
+    __member(e, "bevel_weight", function () { return __host.mget(h, "edges", "bevel_weight", i); }, function (v) { __host.mset(h, "edges", "bevel_weight", i, Number(v)); });
   } else if (name === "loops") {
     __member(e, "vertex_index", function () { return __host.mget(h, "loops", "vertex_index", i); });
     __member(e, "edge_index", function () { return __host.mget(h, "loops", "edge_index", i); });
+  } else if (name === "loop_triangles") {
+    __member(e, "vertices", function () { return __host.mget(h, "loop_triangles", "vertices", i); });
+    __member(e, "loops", function () { return __host.mget(h, "loop_triangles", "loops", i); });
+    __member(e, "polygon_index", function () { return __host.mget(h, "loop_triangles", "polygon_index", i); });
+    __member(e, "material_index", function () { return __host.mget(h, "loop_triangles", "material_index", i); });
+    __member(e, "use_smooth", function () { return __host.mget(h, "loop_triangles", "use_smooth", i); });
+    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "loop_triangles", "normal", i), () => { throw __err(TypeError, "MeshLoopTriangle.normal is read-only", "RNA_READ_ONLY"); }); });
+    __member(e, "area", function () { return __host.mget(h, "loop_triangles", "area", i); });
   }
   return e;
 }
@@ -432,6 +442,8 @@ function __mesh_members(p) {
     for (let i = 0; i < face_list.length; i++) { const f = face_list[i]; for (let j = 0; j < f.length; j++) { corners[at++] = f[j]; } }
     __host.pydata(this.__h, co, corners, sizes, pairs);
   });
+  __member(p, "loop_triangles", function () { return __elements(this, "loop_triangles"); });
+  __method(p, "calc_loop_triangles", function () { __host.mcalclt(this.__h); });
   __method(p, "update", function () {});
   __method(p, "validate", function () { return false; });
   __method(p, "shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
@@ -953,7 +965,7 @@ __method(__CB, "map", function (f) { return this.values().map(f); });
 __method(__CB, "filter", function (f) { return this.values().filter(f); });
 __method(__CB, "find", function (f) { if (typeof f === "function") { return this.values().find(f); } return this.values().findIndex((o) => o.name === f); });
 __method(__CB, "new", function (...args) { return __wrap(__host.make(this.__h, ...args.map(__unwrap))); });
-__method(__CB, "remove", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } __host.remove(this.__h, __unwrap(item)); });
+__method(__CB, "remove", function (item, opts) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".remove(item): item is a member of the collection", "RNA_TYPE"); } let do_unlink = true; if (typeof opts === "boolean") { do_unlink = opts; } else if (opts !== undefined && opts !== null && typeof opts === "object" && opts.do_unlink !== undefined) { do_unlink = !!opts.do_unlink; } __host.remove(this.__h, __unwrap(item), do_unlink); });
 __method(__CB, "clear", function () { __host.collclear(this.__h); });
 __method(__CB, "link", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".link(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });
 __method(__CB, "append", function (item) { if (item === null || item === undefined || item.__h === undefined) { throw __err(TypeError, this.__type + ".append(item): item is a data-block", "RNA_TYPE"); } __host.link(this.__h, __unwrap(item)); });
@@ -1009,7 +1021,7 @@ const __depsgraph = { update() { __host.vlupdate(); } };
    override) reads them too. */
 const __CP = {};
 function __cmember(k, get) { __member(__CP, k, get, function () { throw __err(TypeError, "bpy.context." + k + " is read-only; make an object active with C.view_layer.objects.active = ob", "RNA_READ_ONLY"); }); }
-for (const k of ["scene", "view_layer", "tool_settings", "object", "active_object", "collection"]) { __cmember(k, function () { const r = __host.get(__CH, k); return r === undefined ? undefined : __out(__CH, k, r); }); }
+for (const k of ["scene", "view_layer", "tool_settings", "object", "active_object", "collection", "layer_collection"]) { __cmember(k, function () { const r = __host.get(__CH, k); return r === undefined ? undefined : __out(__CH, k, r); }); }
 __cmember("blend_data", function () { return __D; });
 __cmember("mode", function () { return __host.get(__CH, "mode"); });
 __cmember("selected_objects", function () { return __wrap(__host.get(__CH, "selected_objects").__r).values(); });

@@ -1140,6 +1140,7 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
                 sharp_edge.resize(sharp_edge.len() + snap.mesh.edges.len(), false);
             }
         }
+        let flip_winding = snap.rel.determinant() < 0.0;
         let nfaces = snap.mesh.face_count();
         for face in 0..nfaces {
             if face_offsets.is_empty() {
@@ -1147,8 +1148,14 @@ fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static st
             }
             let start = snap.mesh.face_offsets[face] as usize;
             let end = snap.mesh.face_offsets[face + 1] as usize;
-            for &v in &snap.mesh.corner_verts[start..end] {
-                corner_verts.push(v + v_offset);
+            if flip_winding {
+                for &v in snap.mesh.corner_verts[start..end].iter().rev() {
+                    corner_verts.push(v + v_offset);
+                }
+            } else {
+                for &v in &snap.mesh.corner_verts[start..end] {
+                    corner_verts.push(v + v_offset);
+                }
             }
             face_offsets.push(
                 i32::try_from(corner_verts.len())
@@ -1806,6 +1813,9 @@ pub(super) fn call(args: Vec<HostValue>) -> Result<HostValue, HostValue> {
                 overrides: resolved_overrides,
             });
             run.stats.record(&name, &result, None, started);
+            if run.cancelled() {
+                return Err(HostValue::Interrupt);
+            }
             return match result {
                 Ok(value) => {
                     run.touched = true;

@@ -1127,12 +1127,18 @@ fn bind_skin(
             values.push(weight.clamp(0., 1.));
         }
     }
+    let mut batch: Vec<(String, Vec<i32>, Vec<f32>)> = Vec::with_capacity(groups.len());
     for (joint, (indices, values)) in groups {
         let bone = bones
             .get(joint as usize)
             .ok_or_else(|| ShimError::value("a vertex names a joint its skin has not got"))?;
-        engine.vertex_group_assign(object, bone, &indices, &values, 0)?;
+        batch.push((bone.clone(), indices, values));
     }
+    #[cfg(feature = "script")]
+    if crate::native_script_ops::budget_expired() {
+        return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
+    }
+    engine.vertex_groups_assign_batch(object, &batch)?;
     let modifier = engine.create_modifier(object, "ARMATURE", "Armature")?;
     engine.set_ptr(modifier, "object", Some(armature))
 }
@@ -1766,18 +1772,20 @@ pub fn build(
     model: &Model,
     options: &BuildOptions,
 ) -> Result<Built, CommandError> {
-    Ok(engine.transaction(|engine| {
+    Ok(engine.transaction(|engine| engine.defer_edit_no_flush(|engine| {
         let mut built = Built::default();
         let name_of = |engine: &NativeEngine, handle: Handle| -> DomResult<String> {
             Ok(engine.value(handle)?.id_name().to_owned())
         };
         let mut images = Vec::new();
         let mut image_handles = Vec::new();
-        for texture in &model.textures {
+        let mut pending_image_bytes: Vec<(Handle, usize)> = Vec::with_capacity(model.textures.len());
+        for (tex_idx, texture) in model.textures.iter().enumerate() {
             let name = id_name(engine, &texture.name, "Image");
-            let handle = engine.create_packed_image(&name, "", &texture.bytes)?;
+            let handle = engine.create(Kind::Image, &name)?;
             images.push(name_of(engine, handle)?);
             image_handles.push(handle);
+            pending_image_bytes.push((handle, tex_idx));
         }
         // Track which textures are sampled in sRGB color roles so a shared Non-Color
         // data role (metallicRoughness / normal / occlusion) clones its own Image instead
@@ -2148,9 +2156,18 @@ pub fn build(
             if bound.is_some() {
                 engine.bind_action(object, None)?;
             }
-            engine.keyframes_insert(object, "location", &locations)?;
-            engine.keyframes_insert(object, "rotation_euler", &rotations)?;
-            engine.keyframes_insert(object, "scale", &scales)?;
+            #[cfg(feature = "script")]
+            if crate::native_script_ops::budget_expired() {
+                return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
+            }
+            engine.keyframes_insert_batch(
+                object,
+                &[
+                    ("location".to_owned(), locations),
+                    ("rotation_euler".to_owned(), rotations),
+                    ("scale".to_owned(), scales),
+                ],
+            )?;
             let Some((action, slot)) = engine.bound_action(object)? else {
                 continue;
             };
@@ -2213,11 +2230,16 @@ pub fn build(
                     let mats: Vec<Mat4> = bm.transforms.iter().map(matrix).collect();
                     anim_world.insert(bm.joint, (*bm, mats));
                 }
+                #[cfg(feature = "script")]
+                if crate::native_script_ops::budget_expired() {
+                    return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
+                }
                 let bound = engine.bound_action(*arm_obj)?;
                 playing.entry(*arm_obj).or_insert(bound);
                 if bound.is_some() {
                     engine.bind_action(*arm_obj, None)?;
                 }
+                let mut batch_channels = Vec::with_capacity(motions.len() * 3);
                 for bm in &motions {
                     let Some(bone_name) = bone_names.get(bm.joint) else {
                         continue;
@@ -2262,21 +2284,15 @@ pub fn build(
                         scls.push((frame, scale.to_array().to_vec()));
                     }
                     let escaped = bone_name.replace('"', r#"\""#);
-                    let _ = engine.keyframes_insert(
-                        *arm_obj,
-                        &format!(r#"pose.bones["{escaped}"].location"#),
-                        &locs,
-                    );
-                    let _ = engine.keyframes_insert(
-                        *arm_obj,
-                        &format!(r#"pose.bones["{escaped}"].rotation_quaternion"#),
-                        &rots,
-                    );
-                    let _ = engine.keyframes_insert(
-                        *arm_obj,
-                        &format!(r#"pose.bones["{escaped}"].scale"#),
-                        &scls,
-                    );
+                    batch_channels.push((format!(r#"pose.bones["{escaped}"].location"#), locs));
+                    batch_channels.push((
+                        format!(r#"pose.bones["{escaped}"].rotation_quaternion"#),
+                        rots,
+                    ));
+                    batch_channels.push((format!(r#"pose.bones["{escaped}"].scale"#), scls));
+                }
+                if !batch_channels.is_empty() {
+                    let _ = engine.keyframes_insert_batch(*arm_obj, &batch_channels);
                 }
                 if let Some((action, slot)) = engine.bound_action(*arm_obj)? {
                     let label = model
@@ -2320,6 +2336,11 @@ pub fn build(
                 if bound.is_some() {
                     engine.bind_action(key_handle, None)?;
                 }
+                #[cfg(feature = "script")]
+                if crate::native_script_ops::budget_expired() {
+                    return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
+                }
+                let mut morph_channels = Vec::with_capacity(motions.len());
                 for mm in &motions {
                     let Some(target) = model
                         .meshes
@@ -2335,11 +2356,10 @@ pub fn build(
                         .map(|(fi, &w)| (f64::from(mm.first_frame) + fi as f64, vec![w]))
                         .collect();
                     let escaped = target.name.replace('"', r#"\""#);
-                    let _ = engine.keyframes_insert(
-                        key_handle,
-                        &format!(r#"key_blocks["{escaped}"].value"#),
-                        &keys,
-                    );
+                    morph_channels.push((format!(r#"key_blocks["{escaped}"].value"#), keys));
+                }
+                if !morph_channels.is_empty() {
+                    let _ = engine.keyframes_insert_batch(key_handle, &morph_channels);
                 }
                 if let Some((action, slot)) = engine.bound_action(key_handle)? {
                     let label = model
@@ -2361,6 +2381,17 @@ pub fn build(
         for (object, action) in playing {
             if engine.bound_action(object)? != action {
                 engine.bind_action(object, action)?;
+            }
+        }
+        // Pack texture bytes at the very end so earlier armature/mesh/weight/animation
+        // edits never copy/re-serialize megabytes of image payloads.
+        for (handle, tex_idx) in pending_image_bytes {
+            #[cfg(feature = "script")]
+            if crate::native_script_ops::budget_expired() {
+                return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
+            }
+            if let Some(tex) = model.textures.get(tex_idx) {
+                engine.set_image_packed_bytes(handle, &tex.bytes)?;
             }
         }
         let mut actions = Vec::new();
@@ -2394,5 +2425,5 @@ pub fn build(
             }
         }
         Ok(built)
-    })?)
+    }))?)
 }

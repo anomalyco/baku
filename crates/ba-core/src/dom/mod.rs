@@ -9,7 +9,7 @@ pub use actions::BoundAction;
 mod authoring;
 mod animation;
 mod bulk;
-pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+pub use bulk::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, MeshLoopTriangle};
 mod custom;
 pub mod drivers;
 mod edit;

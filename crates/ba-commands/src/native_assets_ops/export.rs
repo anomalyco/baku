@@ -3111,53 +3111,140 @@ fn build_entity_notes(
                 {
                     mesh_note.uv_layers.push(values);
                 }
-                let choose: Vec<usize> = match params.vertex_color.as_str() {
-                    "NONE" => Vec::new(),
-                    "ACTIVE" if !params.all_vertex_colors => {
-                        let mut chosen = None;
-                        if let Some(data) = data_handle
-                            && let Ok(value) = engine.value(data)
-                        {
-                            let active = value.string("active_color_attribute").to_owned();
-                            let default = value.string("default_color_attribute").to_owned();
-                            for candidate in [active, default] {
-                                if !candidate.is_empty()
-                                    && let Some(index) = authored
-                                        .colors
-                                        .iter()
-                                        .position(|layer| layer.name == candidate)
+                let active_color_index = || -> Option<usize> {
+                    if let Some(data) = data_handle
+                        && let Ok(value) = engine.value(data)
+                    {
+                        let active = value.string("active_color_attribute").to_owned();
+                        let default = value.string("default_color_attribute").to_owned();
+                        for candidate in [active, default] {
+                            if !candidate.is_empty()
+                                && let Some(index) = authored
+                                    .colors
+                                    .iter()
+                                    .position(|layer| layer.name == candidate)
+                            {
+                                return Some(index);
+                            }
+                        }
+                    }
+                    (!authored.colors.is_empty()).then_some(0)
+                };
+                // Check if any assigned material references a vertex color attribute in its node tree
+                // (matching Blender 5.3 io_scene_gltf2 manage_VC).
+                let material_slots = engine.material_slots(object).unwrap_or_default();
+                let has_material = material_slots.iter().any(Option::is_some);
+                let mut material_vc: Option<Option<String>> = None;
+                for mat_handle in material_slots.iter().flatten() {
+                    if let Ok(mat_val) = engine.value(*mat_handle)
+                        && let Some(tree_val) = mat_val.follow("nodetree")
+                        && tree_val.ty() == "bNodeTree"
+                    {
+                        let tree = ba_blend::material::NodeTree::from_value(tree_val);
+                        for node in &tree.nodes {
+                            if node.idname == "ShaderNodeVertexColor" {
+                                let layer_name = engine
+                                    .document()
+                                    .get(node.old)
+                                    .and_then(|v| v.follow("storage"))
+                                    .map(|s| s.string("layer_name").to_owned())
+                                    .unwrap_or_default();
+                                material_vc = Some((!layer_name.is_empty()).then_some(layer_name));
+                                break;
+                            }
+                            if node.idname == "ShaderNodeAttribute" {
+                                let attr_name = engine
+                                    .document()
+                                    .get(node.old)
+                                    .and_then(|v| v.follow("storage"))
+                                    .map(|s| s.string("name").to_owned())
+                                    .unwrap_or_default();
+                                if !attr_name.is_empty()
+                                    && authored.colors.iter().any(|c| c.name == attr_name)
                                 {
-                                    chosen = Some(index);
+                                    material_vc = Some(Some(attr_name));
                                     break;
                                 }
                             }
                         }
-                        chosen
-                            .or_else(|| (!authored.colors.is_empty()).then_some(0))
-                            .into_iter()
-                            .collect()
                     }
-                    _ => {
-                        // Place active/default color attribute first as COLOR_0,
-                        // followed by all remaining color attributes as COLOR_1, COLOR_2, ...
-                        let mut order = Vec::with_capacity(authored.colors.len());
-                        if let Some(data) = data_handle
-                            && let Ok(value) = engine.value(data)
+                    if material_vc.is_some() {
+                        break;
+                    }
+                }
+                let mut emit_fake_color0 = false;
+                let choose: Vec<usize> = match params.vertex_color.as_str() {
+                    "NONE" => Vec::new(),
+                    "NAME" => {
+                        let mut order = Vec::new();
+                        if let Some(target_name) = params.vertex_color_name.as_deref()
+                            && let Some(idx) = authored
+                                .colors
+                                .iter()
+                                .position(|layer| layer.name == target_name)
                         {
-                            let active = value.string("active_color_attribute").to_owned();
-                            let default = value.string("default_color_attribute").to_owned();
-                            for candidate in [active, default] {
-                                if !candidate.is_empty()
-                                    && let Some(index) = authored
-                                        .colors
-                                        .iter()
-                                        .position(|layer| layer.name == candidate)
-                                    && !order.contains(&index)
-                                {
+                            order.push(idx);
+                        }
+                        if params.all_vertex_colors {
+                            if order.is_empty() && has_material && !authored.colors.is_empty() {
+                                emit_fake_color0 = true;
+                            }
+                            for index in 0..authored.colors.len() {
+                                if !order.contains(&index) {
                                     order.push(index);
-                                    break;
                                 }
                             }
+                        }
+                        order
+                    }
+                    "MATERIAL" => {
+                        let mut order = Vec::new();
+                        if let Some(ref used_name) = material_vc {
+                            let idx = match used_name {
+                                Some(name) => authored
+                                    .colors
+                                    .iter()
+                                    .position(|layer| layer.name == *name),
+                                None => active_color_index(),
+                            };
+                            if let Some(i) = idx {
+                                order.push(i);
+                            }
+                        } else if !has_material
+                            && let Some(i) = active_color_index()
+                        {
+                            order.push(i);
+                        }
+                        if params.all_vertex_colors && !authored.colors.is_empty() {
+                            // Blender 5.3 io_scene_gltf2: when materials exist but none use a
+                            // vertex color attribute, insert a neutral white COLOR_0 so glTF
+                            // viewers do not multiply baseColor by an unused color attribute,
+                            // and place the mesh's color attributes in COLOR_1, COLOR_2, ...
+                            if has_material && order.is_empty() {
+                                emit_fake_color0 = true;
+                            }
+                            if let Some(active_idx) = active_color_index()
+                                && !order.contains(&active_idx)
+                            {
+                                order.push(active_idx);
+                            }
+                            for index in 0..authored.colors.len() {
+                                if !order.contains(&index) {
+                                    order.push(index);
+                                }
+                            }
+                        }
+                        order
+                    }
+                    "ACTIVE" if !params.all_vertex_colors => {
+                        active_color_index().into_iter().collect()
+                    }
+                    _ => {
+                        // ACTIVE (with all_vertex_colors) or ALL: active/default as COLOR_0,
+                        // followed by all remaining color attributes as COLOR_1, COLOR_2, ...
+                        let mut order = Vec::with_capacity(authored.colors.len());
+                        if let Some(active_idx) = active_color_index() {
+                            order.push(active_idx);
                         }
                         for index in 0..authored.colors.len() {
                             if !order.contains(&index) {
@@ -3167,6 +3254,9 @@ fn build_entity_notes(
                         order
                     }
                 };
+                if emit_fake_color0 {
+                    mesh_note.colors.push(vec![[1.0, 1.0, 1.0, 1.0]; map.len()]);
+                }
                 for index in choose {
                     if let Some(layer) = authored.colors.get(index)
                         && matches!(
@@ -3280,6 +3370,7 @@ struct GltfParams {
     extras: bool,
     attributes: bool,
     vertex_color: String,
+    vertex_color_name: Option<String>,
     all_vertex_colors: bool,
     image_format: String,
     tangents: bool,
@@ -3344,6 +3435,9 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
         extras: flag(params, "export_extras", false)?,
         attributes: flag(params, "export_attributes", false)?,
         vertex_color,
+        vertex_color_name: text(params, "export_vertex_color_name")?
+            .map(str::to_owned)
+            .filter(|value| !value.is_empty()),
         all_vertex_colors: flag(params, "export_all_vertex_colors", true)?,
         image_format,
         tangents: flag(params, "export_tangents", false)?,
@@ -3538,6 +3632,9 @@ fn bsg_from_authored(
             let v0 = authored.corner_verts[c0] as u32;
             let v1 = authored.corner_verts[c1] as u32;
             let v2 = authored.corner_verts[c2] as u32;
+            if v0 == v1 || v1 == v2 || v0 == v2 {
+                continue;
+            }
             indices.push([v0, v1, v2]);
             tri_material.push(mat);
             let p0 = glam::Vec3::from_array(positions[v0 as usize]);

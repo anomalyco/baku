@@ -584,6 +584,9 @@ fn described(engine: &ba_core::dom::NativeEngine, handle: Handle, key: &str) -> 
         (Kind::Modifier, "type") => Some(json!(engine.modifier_kind(handle)?)),
         (Kind::Constraint, "type") => Some(json!(engine.constraint_kind(handle)?)),
         (Kind::Node, "bl_idname") => Some(json!(engine.value(handle)?.string("idname"))),
+        (Kind::Node, "type") => Some(json!(super::node_types::node_type_from_idname(
+            engine.value(handle)?.string("idname")
+        ))),
         // The object's active slot, which it counts from one.
         (Kind::Object, "active_material_index") => {
             Some(json!((engine.value(handle)?.int("actcol") - 1).max(0)))
@@ -1187,11 +1190,17 @@ fn remove(args: Vec<HostValue>) -> Host {
                         "expected a data-block of this collection ({kind:?})"
                     )));
                 }
-                // An object goes with its users unlinked, as `do_unlink` has it by default.
-                if *kind == Kind::Object {
-                    run.engine.remove_object_unlinking(item)?;
+                // Match Blender 5.3 bpy.data.*.remove(id, do_unlink=True): default unlinks
+                // references (e.g. bNode.id for Images, material slots, collections) while
+                // honoring explicit `do_unlink: false`.
+                let do_unlink = match args.get(2) {
+                    Some(HostValue::Bool(b)) => *b,
+                    _ => true,
+                };
+                if do_unlink {
+                    run.engine.remove_unlinking(item)?;
                 } else {
-                    run.engine.remove(item)?
+                    run.engine.remove(item)?;
                 }
             }
             RnaRef::Children(owner, key) => match key.as_str() {
@@ -2175,8 +2184,11 @@ fn text_set(args: Vec<HostValue>) -> Host {
     })
 }
 
-/// The elements of a mesh collection: vertices, edges, polygons or loops.
+/// The elements of a mesh collection: vertices, edges, polygons, loops or loop_triangles.
 fn mesh_count(run: &Run<'_>, handle: Handle, collection: &str) -> Rna<usize> {
+    if collection == "loop_triangles" {
+        return Ok(run.engine.mesh_loop_triangles(handle)?.len());
+    }
     let mesh = run.engine.mesh_read(handle)?;
     Ok(match collection {
         "vertices" => mesh.positions.len(),
@@ -2197,6 +2209,14 @@ fn mesh_len(args: Vec<HostValue>) -> Host {
         Ok(HostValue::Number(
             mesh_count(run, handle, &text(&args, 1)?)? as f64,
         ))
+    })
+}
+
+fn mesh_calc_loop_triangles(args: Vec<HostValue>) -> Host {
+    step("Mesh", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let count = run.engine.mesh_loop_triangles(handle)?.len();
+        Ok(HostValue::Number(count as f64))
     })
 }
 
@@ -2283,7 +2303,9 @@ fn column(
     let base = collection.split(['.', '[', ':']).next().unwrap_or("");
     let count = match base {
         "uv_layers" | "uv_layer" => mesh_count(run, handle, "loops")?,
-        "vertices" | "edges" | "polygons" | "loops" => mesh_count(run, handle, base)?,
+        "vertices" | "edges" | "polygons" | "loops" | "loop_triangles" => {
+            mesh_count(run, handle, base)?
+        }
         // An attribute holds one value for each element of its own domain.
         "attributes" | "color_attributes" => {
             let name = collection.split_once('.').map_or("", |(_, name)| name);
@@ -5191,6 +5213,33 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
                     .ok_or_else(|| ShimError::range("edge index out of range"))?;
                 Ok(HostValue::Bool(v != 0))
             }
+            ("edges", "crease" | "bevel_weight") => {
+                let vals = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
+                let &v = vals
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
+                Ok(HostValue::Number(f64::from(v)))
+            }
+            (
+                "loop_triangles",
+                "vertices" | "loops" | "polygon_index" | "material_index" | "use_smooth" | "normal"
+                | "area",
+            ) => {
+                let tris = run.engine.mesh_loop_triangles(handle)?;
+                let tri = tris
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("loop_triangle index out of range"))?;
+                Ok(match attr.as_str() {
+                    "vertices" => HostValue::from_json(&json!(tri.vertices)),
+                    "loops" => HostValue::from_json(&json!(tri.loops)),
+                    "polygon_index" => HostValue::Number(f64::from(tri.polygon_index)),
+                    "material_index" => HostValue::Number(f64::from(tri.material_index)),
+                    "use_smooth" => HostValue::Bool(tri.use_smooth),
+                    "normal" => HostValue::from_json(&json!(tri.normal)),
+                    "area" => HostValue::Number(f64::from(tri.area)),
+                    _ => unreachable!(),
+                })
+            }
             ("loops", "vertex_index" | "edge_index") => {
                 let mesh = run.engine.mesh_read(handle)?;
                 if idx >= mesh.corner_verts.len() {
@@ -5371,6 +5420,19 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 *slot = n;
                 run.engine
                     .foreach_set_ints(handle, "polygons", "material_index", &vals)?;
+            }
+            ("edges", "crease" | "bevel_weight") => {
+                let v = val
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| ShimError::value("expected a finite number"))?
+                    as f32;
+                let mut vals = run.engine.foreach_get_floats(handle, "edges", &attr, 1)?;
+                let slot = vals
+                    .get_mut(idx)
+                    .ok_or_else(|| ShimError::range("edge index out of range"))?;
+                *slot = v;
+                run.engine.foreach_set_floats(handle, "edges", &attr, &vals)?;
             }
             ("polygons", "use_smooth") | ("edges", "use_seam" | "use_edge_sharp") => {
                 let b = val
@@ -6550,6 +6612,7 @@ pub(super) fn functions() -> HostValue {
         ("attrrem", mesh_attribute_remove),
         ("pydata", mesh_from_pydata),
         ("meshnewfromobject", mesh_new_from_object),
+        ("mcalclt", mesh_calc_loop_triangles),
         ("warn", warn),
         ("imgdirty", image_dirty_fn),
         ("imgscale", image_scale_fn),

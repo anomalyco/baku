@@ -739,6 +739,26 @@ impl NativeEngine {
             if has_field(e.file, "Image", "gen_color") {
                 e.floats(key, "gen_color", &color)?;
             }
+            if let Ok(img_val) = e.value(key)
+                && let Some(tile) = img_val.list("tiles").next()
+            {
+                let tile_key = Key::data(key.owner, tile.old());
+                if has_field(e.file, "ImageTile", "gen_x") {
+                    e.int(tile_key, "gen_x", i64::from(width))?;
+                }
+                if has_field(e.file, "ImageTile", "gen_y") {
+                    e.int(tile_key, "gen_y", i64::from(height))?;
+                }
+                if has_field(e.file, "ImageTile", "gen_flag") {
+                    e.int(tile_key, "gen_flag", gen_flag)?;
+                }
+                if has_field(e.file, "ImageTile", "gen_depth") {
+                    e.int(tile_key, "gen_depth", gen_depth)?;
+                }
+                if has_field(e.file, "ImageTile", "gen_color") {
+                    e.floats(tile_key, "gen_color", &color)?;
+                }
+            }
             Ok(())
         })
     }
@@ -753,6 +773,11 @@ impl NativeEngine {
             return false;
         }
         if value.int("gen_flag") & 1 != 0 || value.int("gen_depth") >= 96 {
+            return true;
+        }
+        if let Some(tile) = value.list("tiles").next()
+            && (tile.int("gen_flag") & 1 != 0 || tile.int("gen_depth") >= 96)
+        {
             return true;
         }
         if let Ok(Some(bytes)) = self.image_packed_bytes(image)
@@ -888,9 +913,19 @@ impl NativeEngine {
             )));
         }
         let source = value.int("source");
-        let gen_x = value.int("gen_x");
-        let gen_y = value.int("gen_y");
-        let gen_color = value.floats::<4>("gen_color");
+        let first_tile = value.list("tiles").next();
+        let tile_x = first_tile.map_or(0, |t| t.int("gen_x"));
+        let tile_y = first_tile.map_or(0, |t| t.int("gen_y"));
+        let use_tile = tile_x > 0 && tile_y > 0;
+        let gen_x = if use_tile { tile_x } else { value.int("gen_x") };
+        let gen_y = if use_tile { tile_y } else { value.int("gen_y") };
+        let gen_color = if use_tile {
+            first_tile
+                .and_then(|t| t.field("gen_color").map(|_| t.floats::<4>("gen_color")))
+                .unwrap_or_else(|| value.floats::<4>("gen_color"))
+        } else {
+            value.floats::<4>("gen_color")
+        };
         let path = field_info(self.document(), "Image", &["filepath", "name"])
             .map(|(field, _, _)| value.string(field).to_owned())
             .unwrap_or_default();

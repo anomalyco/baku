@@ -738,9 +738,31 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
             .then_some(id)
         })
         .collect();
-    if !uv_links && unlinked.is_empty() {
+    let default_normal_maps: Vec<u32> = out
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.ty == "normal_map"
+                && match node.params.get("attribute") {
+                    None => true,
+                    Some(ShaderValue::Str(s)) => s.is_empty(),
+                    _ => false,
+                }
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    if !uv_links && unlinked.is_empty() && default_normal_maps.is_empty() {
         return None;
     }
+    for nm_id in default_normal_maps {
+        if let Some(node) = out.nodes.get_mut(&nm_id) {
+            node.params.insert(
+                "attribute",
+                ShaderValue::Str(format!(".cycles.uv.{render_uv}")),
+            );
+        }
+    }
+    if uv_links || !unlinked.is_empty() {
     let attr_id = out.nodes.keys().next_back().copied().unwrap_or(0) + 1;
     let mut params = BTreeMap::new();
     params.insert(
@@ -767,6 +789,7 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
             dst: target,
             inlet: "vector",
         });
+    }
     }
     let mut keep = BTreeSet::new();
     keep.insert(0u32);

@@ -92,6 +92,7 @@ enum TargetCheck {
     Kinds(&'static [Kind]),
     ObjectData,
     AnyId,
+    SdnaType(&'static str),
 }
 
 struct PointerWrite {
@@ -316,6 +317,7 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         ("bNode", "image") => push_candidate(&mut out, "id"),
         ("bNode", "object") => push_candidate(&mut out, "id"),
         ("bNode", "node_tree") => push_candidate(&mut out, "id"),
+        ("ViewLayer", "active_layer_collection") => push_candidate(&mut out, "active_collection"),
         _ => {}
     }
     match key {
@@ -486,6 +488,12 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
         },
         "SoftBody" => match key {
             "collision_collection" | "collision_group" => kinds(COLLECTION_KINDS),
+            _ => None,
+        },
+        "ViewLayer" => match key {
+            "active_layer_collection" | "active_collection" => {
+                Some((TargetCheck::SdnaType("LayerCollection"), false))
+            }
             _ => None,
         },
         _ => None,
@@ -893,6 +901,28 @@ impl NativeEngine {
             }
             return self
                 .paths_pointer_target_handle(h.owner(), address)
+                .map(Some);
+        }
+        if value.ty() == "ViewLayer" && key == "layer_collection" {
+            let Some(first) = value.list("layer_collections").next() else {
+                return Ok(None);
+            };
+            return self
+                .handle(Key::data(h.owner(), first.old()))
+                .map(Some);
+        }
+        if value.ty() == "ViewLayer" && key == "active_layer_collection" {
+            let addr = value.ptr("active_collection");
+            if addr != 0 {
+                return self
+                    .paths_pointer_target_handle(h.owner(), addr)
+                    .map(Some);
+            }
+            let Some(first) = value.list("layer_collections").next() else {
+                return Ok(None);
+            };
+            return self
+                .handle(Key::data(h.owner(), first.old()))
                 .map(Some);
         }
         let Some(field) = pointer_field_name(value, key) else {
@@ -1901,6 +1931,14 @@ impl NativeEngine {
                     return Err(ShimError::value("pointer property expects a datablock ID"));
                 }
             }
+            TargetCheck::SdnaType(expected) => {
+                let got = self.value(target)?.ty();
+                if got != expected {
+                    return Err(ShimError::value(format!(
+                        "pointer expects {expected}, got {got}"
+                    )));
+                }
+            }
             TargetCheck::ObjectData => {
                 if !self.paths_is_id_handle(target)? {
                     return Err(ShimError::value("Object.data expects a datablock ID"));
@@ -1960,6 +1998,9 @@ impl NativeEngine {
                 )))
             }
             TargetCheck::AnyId => self.paths_find_any_id(name),
+            TargetCheck::SdnaType(expected) => Err(ShimError::value(format!(
+                "pointer to {expected} cannot be resolved by string {name:?}"
+            ))),
             TargetCheck::ObjectData => {
                 let object_type = self.value(source)?.int("type");
                 let code = object_data_code(object_type)?;
@@ -2025,6 +2066,9 @@ impl NativeEngine {
                 Some(self.paths_collection_tree_objects(self.value(h)?)?)
             }
             ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
+            ("LayerCollection", "children") => {
+                Some(self.paths_list_handles(h, "layer_collections")?)
+            }
             ("Object", "modifiers") => Some(self.paths_list_handles(h, "modifiers")?),
             ("Object" | "bPoseChannel", "constraints") => {
                 Some(self.paths_list_handles(h, "constraints")?)

@@ -288,14 +288,14 @@ fn parse_faces(value: Option<&Value>, vertex_count: usize) -> Result<Vec<[u32; 3
                 (vertex as usize) < vertex_count,
                 "faces[{face_index}] index out of bounds"
             );
-            ensure!(
-                seen.insert(vertex),
-                "faces[{face_index}] repeats a vertex index"
-            );
+            let _ = seen.insert(vertex);
             polygon.push(vertex);
         }
         for j in 1..polygon.len() - 1 {
-            triangles.push([polygon[0], polygon[j], polygon[j + 1]]);
+            let (a, b, c) = (polygon[0], polygon[j], polygon[j + 1]);
+            if a != b && b != c && a != c {
+                triangles.push([a, b, c]);
+            }
         }
     }
     Ok(triangles)

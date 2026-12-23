@@ -81,6 +81,8 @@ mod host_io;
 #[cfg(feature = "script")]
 mod modules;
 #[cfg(feature = "script")]
+mod node_types;
+#[cfg(feature = "script")]
 mod ops;
 #[cfg(feature = "script")]
 mod post;

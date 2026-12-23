@@ -1709,6 +1709,137 @@ impl NativeEngine {
             Ok(())
         })
     }
+    /// Key multiple properties with arbitrary keyframe timelines on the same owner in ONE
+    /// `Edit` pass. Eliminates O(N) full-`.blend` rewrites when importing multi-bone skeletal
+    /// or multi-target morph animations.
+    #[allow(clippy::type_complexity)]
+    pub fn keyframes_insert_batch(
+        &mut self,
+        h: Handle,
+        channels: &[(String, Vec<(f64, Vec<f32>)>)],
+    ) -> Result<()> {
+        type PreparedChannel = (String, Vec<Vec<(f32, f32)>>);
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.writable(h)?;
+        let mut first_owner: Option<AnimOwner> = None;
+        let mut prepared: Vec<PreparedChannel> = Vec::with_capacity(channels.len());
+        let id_value = self.value(h)?;
+        let is_id_owner = id_value.field("id.name").is_some();
+        let has_drivers = id_value
+            .follow("adt")
+            .is_some_and(|adt| adt.list("drivers").next().is_some());
+        for (path, keys) in channels {
+            if keys.is_empty() {
+                continue;
+            }
+            if path.is_empty() || path.contains('\0') || path.len() > 4096 {
+                return Err(ShimError::value("invalid animation data path"));
+            }
+            if has_drivers {
+                self.check_driven(h, path)?;
+            }
+            let width = if is_id_owner && path.starts_with("pose.bones[") {
+                if path.ends_with("].location") || path.ends_with("].scale") || path.ends_with("].rotation_euler") {
+                    3
+                } else if path.ends_with("].rotation_quaternion") {
+                    4
+                } else {
+                    self.property_values(h, path)?.len()
+                }
+            } else if is_id_owner && path.starts_with("key_blocks[") && path.ends_with("].value") {
+                1
+            } else {
+                self.property_values(h, path)?.len()
+            };
+            if width == 0 {
+                return Err(ShimError::missing(format!("property {path:?}")));
+            }
+            let mut frames = Vec::with_capacity(keys.len());
+            for (frame, values) in keys {
+                if values.len() != width {
+                    return Err(ShimError::value(format!(
+                        "property {path:?} has {width} component(s), a key has {}",
+                        values.len()
+                    )));
+                }
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(ShimError::value(format!("non-finite key of {path:?}")));
+                }
+                let frame = self.frame_f32(Some(*frame))?;
+                if frames.last().is_some_and(|last| *last >= frame) {
+                    return Err(ShimError::value("keyframes must rise strictly"));
+                }
+                frames.push(frame);
+            }
+            let action_path = if first_owner.is_none() {
+                let owner = self.animation_owner(h, path)?;
+                let p = owner.action_path.clone();
+                first_owner = Some(owner);
+                p
+            } else if is_id_owner {
+                path.clone()
+            } else {
+                self.animation_owner(h, path)?.action_path
+            };
+            let components: Vec<Vec<(f32, f32)>> = (0..width)
+                .map(|component| {
+                    frames
+                        .iter()
+                        .zip(keys)
+                        .map(|(frame, (_, values))| (*frame, values[component]))
+                        .collect()
+                })
+                .collect();
+            prepared.push((action_path, components));
+        }
+        let Some(owner) = first_owner else {
+            return Ok(());
+        };
+        self.edit(move |e| {
+            let mut container = prepared_container(e, &owner)?;
+            if container.curves.is_empty() {
+                // Fast path: brand new action container — append all FCurves directly without
+                // O(N^2) linear scans.
+                let linear = |&(frame, value): &(f32, f32)| KeyData {
+                    interpolation: 1,
+                    ..KeyData::new(frame, value)
+                };
+                for (action_path, components) in &prepared {
+                    for (array_index, keys) in components.iter().enumerate() {
+                        let key_data: Vec<KeyData> = keys.iter().map(linear).collect();
+                        let curve = create_fcurve(
+                            e,
+                            container.namespace_owner,
+                            action_path,
+                            array_index as i32,
+                            &key_data,
+                        )?;
+                        if !container.layered {
+                            e.push(container.owner_key, "curves", curve.key)?;
+                        }
+                        container.curves.push(CurveSpec {
+                            addr: curve.key.old,
+                            path_old: curve.path_old,
+                            bezt_old: curve.bezt_old,
+                            path: action_path.clone(),
+                            array_index: array_index as i32,
+                            keys: key_data,
+                        });
+                    }
+                }
+            } else {
+                for (action_path, components) in &prepared {
+                    for (array_index, keys) in components.iter().enumerate() {
+                        upsert_curve_keys(e, &mut container, action_path, array_index as i32, keys)?;
+                    }
+                }
+            }
+            finalize_container(e, &container)?;
+            Ok(())
+        })
+    }
     /// Key multiple properties on the same owner at a single frame in ONE `Edit` pass.
     pub fn keyframes_insert_frame_batch(
         &mut self,

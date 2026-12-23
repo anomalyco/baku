@@ -3749,7 +3749,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 Ok(out_frame)
             })?;
             pre_cam_sidecar = captured;
-            Ok((
+            Ok::<_, CommandError>((
                 RgbaImage {
                     width: out_frame.width,
                     height: out_frame.height,

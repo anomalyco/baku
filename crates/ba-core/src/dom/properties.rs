@@ -589,11 +589,11 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             std::f64::consts::PI,
         ),
         ("Camera", "dof.aperture_ratio") => Number("dof.aperture_ratio", 0.01, MAX),
-        ("Lamp", "type") => Enum(
+        ("Lamp" | "Light", "type") => Enum(
             "type",
             &[("POINT", 0), ("SUN", 1), ("SPOT", 2), ("AREA", 4)],
         ),
-        ("Lamp", "energy") => Number(
+        ("Lamp" | "Light", "energy") => Number(
             if record.field("energy_new").is_some() {
                 "energy_new"
             } else {
@@ -602,13 +602,14 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             -MAX,
             MAX,
         ),
-        ("Lamp", "color") => Color(RGB),
-        ("Lamp", "size") => Number("area_size", 0., MAX),
-        ("Lamp", "size_y") => Number("area_sizey", 0., MAX),
-        ("Lamp", "angle") => Number("sun_angle", 0., std::f64::consts::PI),
-        ("Lamp", "shadow_soft_size") => Number("radius", 0., MAX),
-        ("Lamp", "spot_blend") => Number("spotblend", 0., 1.),
-        ("Lamp", "spot_size") => Number("spotsize", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "color") => Color(RGB),
+        ("Lamp" | "Light", "size") => Number("area_size", 0., MAX),
+        ("Lamp" | "Light", "size_y") => Number("area_sizey", 0., MAX),
+        ("Lamp" | "Light", "angle") => Number("sun_angle", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "shadow_soft_size") => Number("radius", 0., MAX),
+        ("Lamp" | "Light", "spot_blend") => Number("spotblend", 0., 1.),
+        ("Lamp" | "Light", "spot_size") => Number("spotsize", 0., std::f64::consts::PI),
+        ("Lamp" | "Light", "use_shadow") => Bit("mode", 1),
         ("World", "color") => Color(&["horr", "horg", "horb"]),
         ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
         ("Material", "roughness") => Number("roughness", 0., 1.),
@@ -643,7 +644,12 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Material", "specular_color") => Color(&["specr", "specg", "specb"]),
         ("Material", "pass_index") => Int("index", 0, 32767),
         ("Collection", "hide_viewport") => Bit("flag", 1),
+        ("Collection", "hide_select") => Bit("flag", 2),
         ("Collection", "hide_render") => Bit("flag", 8),
+        ("LayerCollection", "exclude") => Bit("flag", 1 << 4),
+        ("LayerCollection", "holdout") => Bit("flag", 1 << 5),
+        ("LayerCollection", "indirect_only") => Bit("flag", 1 << 6),
+        ("LayerCollection", "hide_viewport") => Bit("flag", 1 << 7),
         ("Collection", "instance_offset") => Vector(
             if record.field("instance_offset").is_some() {
                 "instance_offset"
@@ -1915,6 +1921,13 @@ impl NativeEngine {
                 });
             }
             (Kind::Socket, "is_linked") => return Ok(json!(v.int("flag") & 4 != 0)),
+            (_, "name") if v.ty() == "LayerCollection" => {
+                let name = v
+                    .follow("collection")
+                    .map(|c| c.id_name())
+                    .unwrap_or("");
+                return Ok(json!(name));
+            }
             (_, "name") if v.field("id.name").is_some() => return Ok(json!(v.id_name())),
             (_, "name") => return Ok(json!(v.string(name_path(v)))),
             (_, "users") => return Ok(json!(self.doc.id_users(h.old()))),
@@ -2047,7 +2060,13 @@ impl NativeEngine {
                     .unwrap_or_default();
                 return Ok(json!(name));
             }
-            (Kind::Mesh, "active_uv_map_attribute" | "default_uv_map_attribute") => {
+            (
+                Kind::Mesh,
+                "active_uv_map_attribute"
+                | "default_uv_map_attribute"
+                | "active_color_attribute"
+                | "default_color_attribute",
+            ) => {
                 let stored = if v.field(path).is_some() {
                     let p = v.ptr(path);
                     if p != 0 {
@@ -2530,7 +2549,13 @@ impl NativeEngine {
                 }
                 return self.edit(move |e| e.int(key, "shapenr", n + 1));
             }
-            (Kind::Mesh, "active_uv_map_attribute" | "default_uv_map_attribute") => {
+            (
+                Kind::Mesh,
+                "active_uv_map_attribute"
+                | "default_uv_map_attribute"
+                | "active_color_attribute"
+                | "default_color_attribute",
+            ) => {
                 let text = string()?.to_owned();
                 let owner = h.old();
                 let field_name = path.to_owned();

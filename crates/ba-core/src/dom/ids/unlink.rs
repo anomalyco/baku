@@ -1,6 +1,10 @@
 //! Removing an object with what points at it.
 
-use super::{all_collection_keys, collection_object_links, remove_bases_from_scene, scene_infos};
+use super::{
+    all_collection_keys, clear_removed_active_collections, coll_info_objects, collect_coll_info,
+    collect_lc_removals, collection_child_links, collection_object_links, lc_tree_from_list,
+    remove_bases_from_scene, remove_lc_removals, scene_infos, scene_reachable,
+};
 use crate::dom::{Edit, Handle, Key, Kind, NativeEngine, Result, ShimError};
 use std::collections::HashSet;
 
@@ -137,6 +141,61 @@ fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> 
     Ok(cleared)
 }
 
+/// Clears raw `Material **mat` pointer slots on Objects and Meshes pointing at `target`.
+fn clear_material_slots(e: &mut Edit<'_>, target: u64) -> Result<usize> {
+    let header = e.file.header();
+    let pointer_size = header.pointer_size;
+    let mut hits: Vec<(Key, Vec<usize>)> = Vec::new();
+    for code in ["OB", "ME"] {
+        for value in e.file.ids(code) {
+            let count = value.int("totcol");
+            if count <= 0 {
+                continue;
+            }
+            let mat_old = value.ptr("mat");
+            if mat_old == 0 {
+                continue;
+            }
+            let Some(bytes) = value.data("mat") else {
+                continue;
+            };
+            let slots = (count as usize).min(bytes.len() / pointer_size);
+            let mut offsets = Vec::new();
+            for index in 0..slots {
+                let at = index * pointer_size;
+                let pointer = if pointer_size == 4 {
+                    let Ok(raw) = bytes.get(at..at + 4).unwrap_or(&[]).try_into() else {
+                        continue;
+                    };
+                    u64::from(header.endian.u32(raw))
+                } else {
+                    let Ok(raw) = bytes.get(at..at + 8).unwrap_or(&[]).try_into() else {
+                        continue;
+                    };
+                    header.endian.u64(raw)
+                };
+                if pointer == target {
+                    offsets.push(at);
+                }
+            }
+            if !offsets.is_empty() {
+                hits.push((Key::data(value.old(), mat_old), offsets));
+            }
+        }
+    }
+    let mut cleared = 0;
+    for (key, offsets) in hits {
+        let bytes = e.bytes_mut(key)?;
+        for at in offsets {
+            if let Some(slot) = bytes.get_mut(at..at + pointer_size) {
+                slot.fill(0);
+                cleared += 1;
+            }
+        }
+    }
+    Ok(cleared)
+}
+
 impl NativeEngine {
     /// Removes an object as Blender deletes one. It leaves every collection and scene, and
     /// what still points at it lets go: a child's parent, a constraint's target, a modifier's
@@ -147,28 +206,191 @@ impl NativeEngine {
         if self.kind(handle)? != Kind::Object {
             return Err(ShimError::value("expected an object"));
         }
+        self.remove_unlinking(handle)
+    }
+
+    /// Removes any removable ID data-block with Blender's `do_unlink=True` semantics
+    /// (`BKE_id_delete`): clears all references to it across the document (e.g., `bNode.id`
+    /// pointing to a removed Image, material slots, object data pointers, collection links,
+    /// camera/world slots, constraints, modifiers) before deleting the data-block.
+    /// Returns how many pointers were cleared.
+    pub fn remove_unlinking(&mut self, handle: Handle) -> Result<usize> {
+        self.writable(handle)?;
+        let kind = {
+            let value = self.value(handle)?;
+            Kind::from_type(value.ty())
+        };
+        if handle.key.owner != handle.key.old {
+            return Err(ShimError::unsupported(format!(
+                "cannot remove embedded {} data",
+                kind.sdna()
+            )));
+        }
+        let supported = matches!(
+            kind,
+            Kind::Scene
+                | Kind::Object
+                | Kind::Mesh
+                | Kind::Material
+                | Kind::ShaderNodeTree
+                | Kind::Camera
+                | Kind::Light
+                | Kind::Collection
+                | Kind::Armature
+                | Kind::Action
+                | Kind::Image
+                | Kind::World
+                | Kind::Text
+                | Kind::Font
+                | Kind::Volume
+                | Kind::Library
+        );
+        if !supported {
+            return Err(ShimError::unsupported(format!(
+                "cannot remove {}",
+                kind.sdna()
+            )));
+        }
         let key = handle.key;
         let old = handle.old();
+        if matches!(kind, Kind::Scene)
+            && let Ok(active) = self.active_scene()
+            && active.old() == old
+        {
+            return Err(ShimError::invalid("cannot remove the active scene"));
+        }
+        if matches!(kind, Kind::Collection) {
+            let is_master = self
+                .document()
+                .ids("SC")
+                .any(|scene| scene.ptr("master_collection") == old);
+            if is_master {
+                return Err(ShimError::unsupported(
+                    "cannot remove a scene master collection",
+                ));
+            }
+        }
         self.edit(move |e: &mut Edit<'_>| -> Result<usize> {
             let mut gone: HashSet<(u64, u64)> = HashSet::new();
-            let mut links = Vec::new();
-            for collection in all_collection_keys(e)? {
-                for link in collection_object_links(e, collection, old)? {
-                    links.push((collection, link));
+            let mut cleared = 0usize;
+            match kind {
+                Kind::Mesh => {
+                    if let Ok(mesh_val) = e.value(key) {
+                        let key_ptr = mesh_val.ptr("key");
+                        if key_ptr != 0 {
+                            gone.insert((key_ptr, key_ptr));
+                        }
+                    }
+                }
+                Kind::Object => {
+                    if let Ok(obj_val) = e.value(key) {
+                        let data_ptr = obj_val.ptr("data");
+                        if data_ptr != 0 {
+                            let data_key = Key::id(data_ptr);
+                            if let Ok(data_val) = e.value(data_key)
+                                && data_val.field("id.us").is_some()
+                            {
+                                let min_us = i64::from(data_val.int("id.flag") & 512 != 0);
+                                let next_us = data_val.int("id.us").saturating_sub(1).max(min_us);
+                                e.int(data_key, "id.us", next_us)?;
+                            }
+                        }
+                    }
+                    let mut links = Vec::new();
+                    for collection in all_collection_keys(e)? {
+                        for link in collection_object_links(e, collection, old)? {
+                            links.push((collection, link));
+                        }
+                    }
+                    for (collection, link) in links {
+                        e.unlink(collection, "gobject", link)?;
+                        e.delete(link)?;
+                        e.note_collection_link_removed(collection, link.old(), old);
+                        gone.insert((link.owner, link.old));
+                    }
+                    let objects = HashSet::from([old]);
+                    for scene in scene_infos(e)? {
+                        for base in remove_bases_from_scene(e, &scene, &objects)? {
+                            gone.insert((base.owner, base.old));
+                        }
+                    }
+                    e.note_object_deleted(old);
+                }
+                Kind::Collection => {
+                    let collections = all_collection_keys(e)?;
+                    let mut parent_links = Vec::new();
+                    for parent in collections {
+                        if parent == key {
+                            continue;
+                        }
+                        for link in collection_child_links(e, parent, old)? {
+                            parent_links.push((parent, link));
+                        }
+                    }
+                    let scenes = scene_infos(e)?;
+                    let mut lc_removals = Vec::new();
+                    for scene in &scenes {
+                        if let Some(master) = scene.master {
+                            let empty_links: HashSet<Key> = HashSet::new();
+                            let empty_removed: HashSet<u64> = HashSet::new();
+                            let (reachable, _) =
+                                scene_reachable(e, master, &empty_links, &empty_removed)?;
+                            if reachable.contains(&old) {
+                                let info = collect_coll_info(e, key, &mut Vec::new())?;
+                                let mut objects = HashSet::new();
+                                coll_info_objects(&info, &mut objects);
+                                let removed = HashSet::from([old]);
+                                let (_, remaining) =
+                                    scene_reachable(e, master, &empty_links, &removed)?;
+                                let drop: HashSet<u64> = objects
+                                    .into_iter()
+                                    .filter(|object| !remaining.contains(object))
+                                    .collect();
+                                if !drop.is_empty() {
+                                    let _ = remove_bases_from_scene(e, scene, &drop)?;
+                                }
+                            }
+                        }
+                        for &view_layer in &scene.view_layers {
+                            let mut seen = HashSet::new();
+                            let roots =
+                                lc_tree_from_list(e, view_layer, "layer_collections", &mut seen)?;
+                            collect_lc_removals(&roots, old, view_layer, &mut lc_removals);
+                        }
+                    }
+                    for (parent, link) in parent_links {
+                        e.unlink(parent, "children", link)?;
+                        e.delete(link)?;
+                        e.note_collection_child_removed(parent, link.old(), old);
+                        gone.insert((link.owner, link.old));
+                    }
+                    let mut removed_lcs = HashSet::new();
+                    remove_lc_removals(e, &lc_removals, &mut removed_lcs)?;
+                    clear_removed_active_collections(e, &scenes, &removed_lcs)?;
+                    for lc in &removed_lcs {
+                        gone.insert((lc.owner, lc.old));
+                    }
+                }
+                Kind::Material => {
+                    cleared += clear_material_slots(e, old)?;
+                }
+                _ => {}
+            }
+            cleared += clear_pointers(e, old, &gone)?;
+            if matches!(kind, Kind::Mesh)
+                && let Ok(mesh_val) = e.value(key)
+            {
+                let key_ptr = mesh_val.ptr("key");
+                if key_ptr != 0 {
+                    let shape_key = Key::id(key_ptr);
+                    if e.value(shape_key).is_ok() {
+                        e.delete(shape_key)?;
+                    }
                 }
             }
-            for (collection, link) in links {
-                e.unlink(collection, "gobject", link)?;
-                e.delete(link)?;
-                gone.insert((link.owner, link.old));
+            if matches!(kind, Kind::Collection) {
+                e.note_collection_deleted(key);
             }
-            let objects = HashSet::from([old]);
-            for scene in scene_infos(e)? {
-                for base in remove_bases_from_scene(e, &scene, &objects)? {
-                    gone.insert((base.owner, base.old));
-                }
-            }
-            let cleared = clear_pointers(e, old, &gone)?;
             e.delete(key)?;
             Ok(cleared)
         })

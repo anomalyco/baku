@@ -48,7 +48,13 @@ impl RnaRef {
         for h in self.items(engine)? {
             let v = engine.value(h)?;
             let is_id = v.field("id.name").is_some();
-            let label = if is_id { v.id_name() } else { v.string("name") };
+            let label = if v.ty() == "LayerCollection" {
+                v.follow("collection").map(|c| c.id_name()).unwrap_or("")
+            } else if is_id {
+                v.id_name()
+            } else {
+                v.string("name")
+            };
             if label == name {
                 if !is_id || v.ptr("id.lib") == 0 {
                     return Ok(Some(h));
@@ -96,6 +102,9 @@ impl RnaRef {
                 "object" | "active_object" => Ok(ptr(engine.active_object())),
                 "selected_objects" => Ok(Ref(Self::Selected)),
                 "collection" => Ok(ptr(engine.ptr(engine.active_scene()?, "master_collection")?)),
+                "layer_collection" => Ok(ptr(
+                    engine.ptr(engine.view_layer()?, "active_layer_collection")?,
+                )),
                 _ => Err(ShimError::missing(key)),
             },
             Self::Record(h) => {

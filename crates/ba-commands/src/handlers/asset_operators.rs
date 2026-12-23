@@ -139,6 +139,7 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
         "export_extras",
         "export_attributes",
         "export_vertex_color",
+        "export_vertex_color_name",
         "export_all_vertex_colors",
         "export_image_format",
         "export_tangents",
@@ -234,7 +235,8 @@ pub(crate) fn export_scene_gltf(call: &mut HostIoCall<'_>) -> Result<Value, Comm
                 }
             }
             "export_yup" | "export_cameras" | "export_lights" | "export_extras"
-            | "export_attributes" | "export_vertex_color" | "export_all_vertex_colors"
+            | "export_attributes" | "export_vertex_color" | "export_vertex_color_name"
+            | "export_all_vertex_colors"
             | "export_tangents" | "export_texcoords" | "export_normals"
             | "export_materials" | "export_copyright"
             | "export_draco_mesh_compression_level"
