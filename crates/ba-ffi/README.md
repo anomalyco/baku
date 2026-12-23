@@ -82,11 +82,32 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
   share a simulation. No display transform is applied. See the fluid crate's
   wake example for offline sequences.
 
+## Film ABI coverage
+
+Recompile C hosts with the matching header: `BaCamera` and `BaFilm` now carry
+shutter settings. Zero-initialize both. The `Baku` service declares every
+export in `baku.h`. The hot path passes numeric records, slices, UTF-8 names
+and scene-local ordinals directly to Rust.
+
+| Engine | Film surface |
+|---|---|
+| ba-core, ba-scene-graph | BSG1 snapshots, transforms, rig sampling, procedural graphs, image/IES data, stop ramps, point/corner/face attributes, morph tracks, ray masks, holdout and shadow catcher, projected decals, camera/object/deform motion |
+| ba-fluid-gpu | Live jets, colliders, spray, sequence playback, Beer–Lambert layers, velocity blur, rain, shore masks, shallow water, films, beads, smoke/VDB and wake masks |
+| ba-cloth-gpu | Cloth and volumetric soft-body bakes, weights, animated mesh colliders, presets or custom materials |
+| ba-rigid-gpu | Multi-body world bakes with dynamic and keyed bodies, box/sphere/capsule/hull/mesh shapes |
+| ba-hair-gpu | Optional rod dynamics for Cycles curves, wind, sphere contact and fibre settings |
+| ba-cycles-worker | Beauty, contact sheets, named multilayer EXR passes, AO/clay overrides and UV baking |
+
+For the socket vocabulary and numerical contracts see the [shader guide](../../bindings/blood/references/shader.md)
+and [dynamics guide](../../bindings/blood/references/dynamics.md). Worker service
+control, external device leases, editor sessions and internal simulation
+debugging APIs are outside this film interface.
+
 ## Blood
 
 See [the film SDK](../../bindings/blood/SKILL.md) for scene authoring and Cycles stills and sheets.
 
-Copy `bindings/blood/{assets,baku,cli,film,fluid,model}.blood` into your host and include the C symbols
+Copy `bindings/blood/{assets,baku,cli,film,fluid,model,objects,shader}.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
 as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`
 and `ld_flags` with relative rpaths: `@executable_path/../lib` and

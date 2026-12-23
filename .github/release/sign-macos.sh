@@ -111,6 +111,11 @@ while IFS= read -r -d '' file; do
       [ "$(lipo -archs "$path")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
       printf '%s\n' "${file#./}" >> "$work/sdk-macho"
       continue ;;
+    ./bindings/blood/examples/gauge.png)
+      [[ "$(file -b "$path")" == "PNG image data,"* ]] || die "Unexpected gauge asset in $sdk_archive" ;;
+    ./bindings/blood/objects.blood | ./bindings/blood/shader.blood | \
+    ./bindings/blood/examples/diagnostics.blood | ./bindings/blood/examples/shader_decal.blood | \
+    ./bindings/blood/references/dynamics.md | ./bindings/blood/references/shader.md | \
     ./LICENSE | ./include/baku.h | ./lib/pkgconfig/baku.pc | \
     ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood | \
     ./bindings/blood/cli.blood | ./bindings/blood/film.blood | ./bindings/blood/film_tests.blood | \
@@ -123,7 +128,7 @@ while IFS= read -r -d '' file; do
   esac
   count=$((count + 1))
 done < "$work/sdk-files"
-[ "$count" = 22 ] || die "Incomplete SDK."
+[ "$count" = 29 ] || die "Incomplete SDK."
 dylib="$sdk/lib/libba_ffi.dylib"
 [[ "$(file -b "$dylib")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] &&
   [ "$(lipo -archs "$dylib")" = arm64 ] || die "Expected a thin arm64 SDK dylib."

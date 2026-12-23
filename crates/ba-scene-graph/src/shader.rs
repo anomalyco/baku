@@ -7,8 +7,10 @@ use crate::wire::{Codec, slab_hash, take};
 use crate::{Error, H};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod reflected;
 mod registry;
 pub use registry::REGISTRY;
+pub use reflected::REGISTRY as REFLECTED_REGISTRY;
 
 /// Extra references carry distinct stream contracts, even though both
 /// payloads have kind 13. A LUT is not interchangeable with an encoded image.
@@ -144,6 +146,7 @@ const fn input(
 }
 static OUT_INPUTS: &[InputSpec] = &[
     input("surface", Ty::Closure, true, true, &[]),
+    input("volume", Ty::Closure, false, true, &[]),
     input("displacement", Ty::Vector, false, true, &[]),
 ];
 
@@ -154,7 +157,10 @@ static OUTPUT_SPEC: NodeSpec = NodeSpec {
 };
 
 fn explicit_spec(name: &str) -> Option<&'static NodeSpec> {
-    registry::SPECS.iter().find(|spec| spec.name == name)
+    registry::SPECS
+        .iter()
+        .chain(reflected::SPECS)
+        .find(|spec| spec.name == name)
 }
 
 fn registry_hash() -> H {
@@ -244,6 +250,56 @@ pub struct Node {
 }
 
 impl Node {
+    /// Resolve dynamic authoring names to static registry storage. Never intern
+    /// caller strings globally, even when a graph is rejected or discarded.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(Self {
+            ty: explicit_spec(name)?.name,
+            params: BTreeMap::new(),
+        })
+    }
+    pub fn output_name(&self, name: &str) -> Option<&'static str> {
+        Some(explicit_spec(self.ty)?.output(name)?.name)
+    }
+    pub fn input_name(&self, name: &str) -> Option<&'static str> {
+        Some(
+            explicit_spec(self.ty)?
+                .inputs
+                .iter()
+                .find(|s| s.name == name)?
+                .name,
+        )
+    }
+    /// Resolve and check a constant, including string-valued enum labels.
+    pub fn constant(&self, name: &str, mut value: Value) -> Option<(&'static str, Value)> {
+        let input = explicit_spec(self.ty)?
+            .inputs
+            .iter()
+            .find(|s| s.name == name)?;
+        if let Value::Str(label) = &value
+            && input.ty == Ty::Enum
+            && input.enums.contains(&label.as_str())
+        {
+            value = Value::Enum(label.clone());
+        }
+        let tag = match &value {
+            Value::Bool(_) => 1,
+            Value::I32(_) => 2,
+            Value::U32(_) => 3,
+            Value::F32(_) => 4,
+            Value::F2(_) => 5,
+            Value::F3(_) => 6,
+            Value::Enum(v) if input.enums.contains(&v.as_str()) => 7,
+            Value::Str(_) => 8,
+            Value::Affine(_) => 9,
+            Value::Asset(_) => 10,
+            Value::Array(_) => 11,
+            Value::U64(_) => 12,
+            _ => return None,
+        };
+        (input.ty.tag() == Some(tag)).then_some((input.name, value))
+    }
+
     pub fn input_kind(&self, name: &str) -> Option<LinkKind> {
         explicit_spec(self.ty)?
             .inputs
@@ -555,8 +611,7 @@ fn parse_graph(graph: &[u8], strings: &[u8]) -> Result<(MaterialGraph, Vec<Resou
     }
 
     // Each link record is four u32 fields.
-    let mut links: Vec<(u32, u32)> =
-        Vec::with_capacity((link_count as usize).min(r.len() / 16));
+    let mut links: Vec<(u32, u32)> = Vec::with_capacity((link_count as usize).min(r.len() / 16));
     let mut prev_key: Option<(u32, u32)> = None;
     let mut linked_output = false;
     for _ in 0..link_count {

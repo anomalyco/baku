@@ -1,0 +1,41 @@
+/// A small end-to-end GPU and worker check. Run inside the output directory.
+/// The flag's two top corners stay pinned while the ball falls onto the floor.
+namespace baku.diagnostics
+
+priv fn sample(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let f = baku.Film { width: 192, height: 192, device: "OPTIX", samples: 8 }
+    s.light(baku.area(48.0,1.0).at(-1.0,-1.5,1.8).look_at(0.0,0.0,0.5))?
+    let g = s.graph("Signal")?
+    let color = g.node("attribute")?.text("attribute","ink")?
+    g.bsdf().input("base_color",color,"color")?
+    let floor = s.box("Base",4.0,4.0,0.1)?.at(0.0,0.0,-0.05)?.visibility(baku.Visibility { shadow_catcher: true })?
+    let ball = s.sphere("Ball",0.2,32)?.at(0.6,0.1,1.1)?
+    let bodies: [baku.Body; 2] = [floor.body(0,[2.0,2.0,0.05],0.0),ball.body(1,[0.2,0.0,0.0],0.5)]
+    s.rigid(baku.Rigid { frames: 16 },bodies)?
+    let flag = s.plane("Flag",0.8,0.9)?.at(-0.55,0.0,0.7)?.rot(1.570796,0.0,0.0)?.mat(g.mat)?
+    flag.attribute("ink",.Point,3,[0.1,0.4,0.9, 0.1,0.4,0.9, 0.96,0.43,0.05, 0.96,0.43,0.05])?
+    flag.cloth(baku.Cloth { frames: 16, wind: [0.0,-3.0,0.0] },[0.0,0.0,1.0,1.0],[floor.id])?
+    let cord = s.graph("Cord")?
+    let fibre = cord.node("hair_bsdf")?.vec("color",[0.64,0.4,0.12])?
+    cord.output("surface",fibre,"BSDF")?
+    s.curves("Line",cord.mat,[-1.2,0.0,1.2, -0.55,0.0,1.07, 0.0,0.0,1.2],[0.012,0.012,0.012],[0,3])?
+    let marker = s.plane("Marker",0.5,0.5)?.key_loc(0,0.1,-0.6,0.05)?.key_loc(15,0.4,-0.6,0.05)?
+    let bend = marker.shape_key("Lift",[-0.25,-0.25,0.0, 0.25,-0.25,0.0, 0.25,0.25,0.3, -0.25,0.25,0.3])?
+    bend.set(0.0)?.key(0,0.0)?.key(15,1.0)?
+    let wide = baku.camera(50.0).at(0.0,-3.5,1.6).look_at(0.0,0.0,0.6).interval(-0.25,0.25)
+    s.shot(baku.Shot { name: "Start", frame: 0, camera: wide })?
+    s.shot(baku.Shot { name: "End", frame: 15, camera: wide.at(0.5,-3.2,1.6).glide() })?
+    s.frame(7)?
+    if baku.clearance(ball,floor)? >= 0.9 { fail baku.BaError { status: baku.BA_ENGINE } }
+    s.lint()?
+    flag.bake(f,7,"DIFFUSE",4,"","flag.png")?
+    s.render_aovs(f,7,"beauty,normal,depth,albedo","diagnostics.exr")?
+    s.render_aovs(f,7,"ao","ao.png")?
+    s.render_aovs(f,7,"clay","clay.png")?
+}
+
+pub fn main() -> u8 {
+    provide { baku.Baku, std.sys.Host } {
+        baku.run_cli(baku.Film { width: 384, height: 384, device: "OPTIX" }) { s => try sample(s) }
+    }
+}

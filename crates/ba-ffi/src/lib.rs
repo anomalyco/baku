@@ -4,24 +4,33 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod asset;
+mod dynamics;
 mod eval;
 mod film;
 mod fluid;
 mod liquid;
 mod model;
+mod motion;
+mod objects;
 mod optics;
+mod passes;
 mod physical;
 mod scene;
+mod shader;
 mod smoke;
 mod worker;
 
 pub use asset::*;
+pub use dynamics::*;
 pub use film::*;
 pub use fluid::*;
 pub use liquid::*;
 pub use model::*;
+pub use objects::*;
 pub use optics::BaLiquidLook;
+pub use passes::*;
 pub use physical::*;
+pub use shader::*;
 pub use smoke::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
@@ -146,6 +155,21 @@ fn pointer<T>(p: *mut T) -> Result<NonNull<T>> {
     }
     NonNull::new(p).ok_or_else(|| invalid("null pointer"))
 }
+// The caller guarantees a readable allocation for the declared length.
+unsafe fn slice<'a, T>(p: *const T, n: usize) -> Result<&'a [T]> {
+    if n == 0 {
+        return Ok(&[]);
+    }
+    if n > isize::MAX as usize / size_of::<T>() {
+        return Err(invalid("slice size overflow"));
+    }
+    unsafe {
+        Ok(std::slice::from_raw_parts(
+            pointer(p.cast_mut())?.as_ptr(),
+            n,
+        ))
+    }
+}
 unsafe fn text(p: *const c_char) -> Result<String> {
     pointer(p.cast_mut())?;
     // SAFETY: caller guarantees a readable NUL-terminated string.
@@ -243,6 +267,13 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                 index += 1;
                 keep
             });
+            if snapshot.meshes.iter().any(|o| o.name.len() > 63)
+                || snapshot.materials.iter().any(|m| m.name.len() > 63)
+            {
+                return Err(invalid(
+                    "snapshot names must fit the writer's 63-byte ID field",
+                ));
+            }
             let bytes = snapshot
                 .encode(ba_blend::Compression::Raw)
                 .map_err(engine)?;
@@ -273,8 +304,7 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
     boundary(|| {
         let out = pointer(mesh_id)?;
         let name = unsafe { text(name) }?;
-        if name.len() > 63
-            || matches!(name.as_str(), "Camera" | "Light")
+        if matches!(name.as_str(), "Camera" | "Light")
             || !(3..=MAX_VERTICES).contains(&vertex_count)
             || !(1..=MAX_TRIANGLES).contains(&triangle_count)
             || vertex_count.max(triangle_count) > isize::MAX as usize / 12
@@ -369,6 +399,11 @@ pub unsafe extern "C" fn ba_geonodes_eval(
     boundary(|| {
         let matrix = unsafe { pointer(matrix.cast_mut().cast::<[f32; 16]>())?.read() };
         with(&SCENES, scene, |doc| {
+            if doc.film.objects.bound(mesh_id) {
+                return Err(invalid(
+                    "evaluate geometry before binding attributes, morphs, curves or cloth",
+                ));
+            }
             eval::geonodes(&mut doc.scene, mesh_id as usize, matrix, subdivision_levels)
                 .map_err(engine)?;
             doc.edited = true;
@@ -514,7 +549,7 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
             args.push("--transparent-film".to_owned());
         }
         if let Some(index) = options.holdout_object_id.checked_sub(1) {
-            if index >= 4096 || !passes.split(',').any(|p| p == "holdout") {
+            if index > u32::MAX as u64 || !passes.split(',').any(|p| p == "holdout") {
                 return Err(invalid("expected a scene mesh ID + 1 and the holdout AOV"));
             }
             let entity = scene::id(3, index as usize);

@@ -26,7 +26,9 @@ bb=bindings/blood/scripts/baku-blood
 
 `verify` checks, lints, tests and builds. `proof` also renders into `target/proof/`. Use `--device OPTIX` for NVIDIA, `METAL` on supported Macs, or `CPU`. Override worker discovery with `BA_CYCLES_WORKER`. For large frames set `TMPDIR` to a writable directory with space for the scene arena and tiles.
 
-Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood` in the package, rename the namespace to `baku.my_film`, then use `"$bb" run my_film …`. Edit the scene inside `run_cli`; it owns the scene. Builds run in the package, films run in the caller's directory. In the package, `blood map --sig 'baku.*'` lists the exact API. See `film.blood`, `model.blood`, `assets.blood`, `fluid.blood` and `cli.blood` for defaults.
+Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood` in the package, rename the namespace to `baku.my_film`, then use `"$bb" run my_film …`. Edit the scene inside `run_cli`; it owns the scene. Builds run in the package, films run in the caller's directory. In the package, `blood map --sig 'baku.*'` lists the exact API. See `film.blood`, `model.blood`, `assets.blood`, `fluid.blood`, `shader.blood`, `objects.blood` and `cli.blood` for defaults.
+
+Try `"$bb" run shader_decal --at f11 --still wet.png --samples 192` from the checkout root for the procedural gauge and jet. `"$bb" run diagnostics --at f7 --still flag-shot.png` also writes a UV bake, a multilayer EXR and AO/clay frames. Both examples default to OptiX.
 
 ## Physical contracts
 
@@ -38,6 +40,8 @@ Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood`
 | Symptom or decision | Guide |
 |---|---|
 | Facets, toy blocks, floating contact | [Geometry](references/geometry.md) |
+| Procedural rust, AO, splatter, gauge or stencil | [MatGraph and decals](references/shader.md) |
+| Shutter, attributes, morphs, ray visibility, cloth, rigid bodies, hair, baking or AOVs | [Dynamics and diagnostics](references/dynamics.md) |
 | Plastic metal, wrong color, missing relief | [Materials](references/materials.md) |
 | Flat ambient wash, no rim, clipped highlights | [Lighting](references/lighting.md) |
 | Jet, collision, streaks, pools, beads or smoke | [Fluid](references/fluid.md) |

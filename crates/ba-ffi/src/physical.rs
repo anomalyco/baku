@@ -118,7 +118,7 @@ pub unsafe extern "C" fn ba_scene_pbr(
     film::edit(scene, |d| {
         let (name, p, out) =
             unsafe { (text(name)?, pointer(spec.cast_mut())?.read(), pointer(out)?) };
-        if name.len() > 63 || d.scene.materials.iter().any(|m| m.name == name) {
+        if d.scene.materials.iter().any(|m| m.name == name) {
             return Err(invalid("invalid or duplicate material name"));
         }
         let graph = p

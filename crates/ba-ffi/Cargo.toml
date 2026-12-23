@@ -11,6 +11,10 @@ description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks and 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ba-cloth-gpu = { path = "../ba-cloth-gpu" }
+ba-hair-gpu = { path = "../ba-hair-gpu" }
+ba-rigid-gpu = { path = "../ba-rigid-gpu" }
+image.workspace = true
 ba-imaging = { path = "../ba-imaging" }
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 tempfile.workspace = true
@@ -27,7 +31,6 @@ ba-native-script = { path = "../ba-native-script" }
 serde_json.workspace = true
 
 [dev-dependencies]
-image.workspace = true
 sha2.workspace = true
 exr.workspace = true
 

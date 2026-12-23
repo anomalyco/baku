@@ -1,0 +1,46 @@
+/// Run from the checkout root so the gauge path resolves.
+namespace baku.shader_decal
+
+priv fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.32,0.38,0.48)?
+    let g = s.graph("Weathered steel")?
+    let grain = g.node("noise_texture")?.float("scale",5.8)?.float("detail",7.0)?.float("roughness",0.67)?.flag("use_normalize",true)?
+    let rust = g.node("color_ramp")?.ramp([0.31,0.44,0.475,0.51,0.68],[0.045,0.013,0.008,1.0, 0.39,0.091,0.026,1.0, 0.17,0.047,0.019,1.0, 0.24,0.3,0.32,1.0, 0.58,0.61,0.62,1.0])?.input("fac",grain,"fac")?
+    let grime = g.node("ambient_occlusion")?.int("samples",4)?.float("distance",0.16)?.input("color",rust,"color")?
+    let wear = g.node("map_range")?.float("from_min",0.42)?.float("from_max",0.58)?.float("to_min",0.78)?.float("to_max",0.22)?.flag("clamp",true)?.input("value",grain,"fac")?
+    let pits = g.node("bump")?.float("strength",0.38)?.float("distance",0.024)?.input("height",grain,"fac")?
+    g.bsdf().float("metallic",0.79)?.input("base_color",grime,"color")?.input("roughness",wear,"result")?.input("normal",pits,"normal")?
+    let block = s.rounded_box("Manifold",1.0,0.68,0.92,0.044,6)?.at(-0.61,0.04,0.46)?.mat(g.mat)?
+    block.decal("bindings/blood/examples/gauge.png",baku.Decal { size_x: 0.61, at_v: 0.53 })?
+    let steel = s.material("Steel",baku.pbr(0.44,0.49,0.54,0.93,0.2))?
+    let deck = s.material("Deck",baku.pbr(0.19,0.215,0.24,0.3,0.42).noise(320.0,0.09))?
+    s.plane("Bench",120.0,120.0)?.mat(deck)?
+    for i in 0..4 {
+        let angle = 0.785398 + i.to_f32() * 1.570796
+        s.cylinder("Bolt $i",0.041,0.033,6)?.rot(1.570796,0.0,0.0)?.at(-0.61+0.54*std.f32.cos(angle),-0.31,0.46+0.46*std.f32.sin(angle))?.mat(steel)?
+    }
+    s.tube("Nozzle",0.11,0.054,0.19,96)?.at(-0.49,0.0,1.01)?.mat(steel)?
+    s.tube("Lip",0.123,0.054,0.032,96)?.at(-0.49,0.0,1.1)?.mat(steel)?
+    let bounce = s.material("Transmitted fill",baku.Pbr {}.emit(1.0,0.86,0.72,18.0))?
+    s.plane("Backlight",3.8,2.6)?.rot(1.570796,0.0,0.0)?.at(-0.3,1.7,1.5)?.mat(bounce)?.visibility(baku.Visibility { rays: 8 })?
+    s.light(baku.area(110.0,1.45).at(-1.8,-1.8,2.6).look_at(0.0,0.0,0.68))?
+    s.light(baku.area(220.0,1.3).at(0.9,1.6,2.9).color(0.76,0.88,1.0))?
+    s.light(baku.area(56.0,0.62).at(1.6,-0.5,1.0).temperature(3700.0))?
+    let camera = baku.camera(49.0).at(1.46,-4.7,2.23).look_at(0.05,0.0,0.69).exposure(0.26)
+    s.shot(baku.Shot { name: "Rupture", frame: 0, camera })?
+    s.jet(baku.Fluid {
+        min: [-1.0,-1.0,0.0], max: [2.0,1.0,2.0], grid: [288,192,192]
+        origin: [-0.49,0.0,1.13], velocity: [2.65,0.0,2.82], radius: 0.046
+        last: 11, spread: 0.048, turbulence: 0.1
+    }.air_shear(94.0,1.6,0.32))?
+    s.rain(baku.Rain {
+        optics: .Some { value: baku.RainOptics { show_streaks: false, roughness: 0.024 } }
+        pool: .Some { value: baku.Puddle { center: [0.64,-0.1], radius: [0.76,0.55], z: 0.001, depth_mm: 7.0, wet_rim_m: 0.032 } }
+    })?
+}
+
+pub fn main() -> u8 {
+    provide { baku.Baku, std.sys.Host } {
+        baku.run_cli(baku.Film { device: "OPTIX", width: 1280, height: 800, samples: 96 }) { s => try build(s) }
+    }
+}

@@ -1,0 +1,180 @@
+namespace baku
+
+@derive(Copy) @repr(C) pub struct Decal {
+    pub face: u32 = 0
+    pub at_u: f32 = 0.5
+    pub at_v: f32 = 0.5
+    pub size_x: f32 = 1.0
+    pub size_y: f32 = 0.0
+    pub rotation: f32 = 0.0
+}
+pub fn Obj.decal(o: Obj, path: str, d: Decal) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    let cfg: [Decal; 1] = [d]
+    provide { std.mem.Arena } { expect_ok(Baku.decal(o.scene.handle,o.id,cstr(path)?,cfg,mut id))? }
+    Obj { scene: o.scene, id }
+}
+
+@derive(Copy) pub enum Domain { Point, Corner, Face }
+pub fn Obj.attribute(o: Obj, name: str, domain: Domain, width: u32, values: [f32]) -> Obj needs { Baku } fails { BaError } {
+    let d: u32 = match domain { .Point => 0, .Corner => 1, .Face => 2 }
+    let w: u64 = if width == 1 { 1 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if values.len % w != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    provide { std.mem.Arena } {
+        expect_ok(Baku.attribute(o.scene.handle,o.id,cstr(name)?,d,width,values,std.ffi.CSize.from_u64(values.len / w)))?
+    }
+    o
+}
+@derive(Copy) pub struct ShapeKey { pub obj: Obj, pub id: u32 }
+pub fn Obj.shape_key(o: Obj, name: str, xyz: [f32]) -> ShapeKey needs { Baku } fails { BaError } {
+    if xyz.len % 3 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.morph(o.scene.handle,o.id,cstr(name)?,xyz,std.ffi.CSize.from_u64(xyz.len / 3),mut id))?
+    }
+    ShapeKey { obj: o, id }
+}
+pub fn ShapeKey.set(k: ShapeKey, weight: f32) -> ShapeKey needs { Baku } fails { BaError } {
+    expect_ok(Baku.set_shape(k.obj.scene.handle,k.obj.id,k.id,weight))?
+    k
+}
+pub fn ShapeKey.key(k: ShapeKey, frame: u32, weight: f32) -> ShapeKey needs { Baku } fails { BaError } {
+    expect_ok(Baku.key_shape(k.obj.scene.handle,k.obj.id,k.id,frame,weight))?
+    k
+}
+@derive(Copy) pub struct Visibility {
+    pub rays: u32 = 63
+    pub holdout: bool = false
+    pub shadow_catcher: bool = false
+}
+pub fn Obj.visibility(o: Obj, v: Visibility) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.visibility(o.scene.handle,o.id,v.rays,if v.holdout { 1 } else { 0 },if v.shadow_catcher { 1 } else { 0 }))?
+    o
+}
+pub fn Scene.curves(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offsets: [u32]) -> Obj needs { Baku } fails { BaError } {
+    same(s,m.scene)?
+    if xyz.len != radii.len * 3 || offsets.len < 2 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.curves(s.handle,cstr(name)?,m.id,xyz,radii,offsets,std.ffi.CSize.from_u64(offsets.len - 1),mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+@repr(C) pub struct Cloth {
+    pub frames: u32
+    pub fps: f32 = 24.0
+    pub gravity: [f32; 3] = [0.0,0.0,-9.81]
+    pub wind: [f32; 3] = [0.0,0.0,0.0]
+    pub damping: f32 = 0.7
+    pub substeps: u32 = 12
+    pub iterations: u32 = 1
+    pub thickness: f32 = 0.003
+    pub self_distance: f32 = 0.006
+    pub pin_compliance: f32 = 0.0001
+    pub speed_limit: f32 = 20.0
+    pub budget_mb: u32 = 512
+    pub relax_pins: u32 = 0
+    pub fabric: u32 = 0
+    pub kg_m2: f32 = 0.24
+    pub stretch: f32 = 0.00004
+    pub shear: f32 = 0.0009
+    pub bend: f32 = 1600.0
+    pub drag: f32 = 1.1
+    pub lift: f32 = 0.12
+    pub friction: f32 = 0.45
+}
+pub fn Obj.cloth(o: Obj, c: Cloth, pins: [f32], colliders: [u32]) -> Obj needs { Baku } fails { BaError } {
+    let cfg: [Cloth; 1] = [c.clone()]
+    expect_ok(Baku.cloth(o.scene.handle,o.id,cfg,pins,colliders))?
+    o
+}
+@derive(Copy) @repr(C) pub struct Rigid {
+    pub frames: u32
+    pub fps: f32 = 24.0
+    pub gravity: [f32; 3] = [0.0,0.0,-9.81]
+    pub substeps: u32 = 6
+    pub iterations: u32 = 4
+    pub budget_bytes: u64 = 1073741824
+}
+@repr(C) pub struct Body {
+    pub scene: u64
+    pub id: u32
+    pub shape: u32 = 0
+    pub half: [f32; 3] = [0.5,0.5,0.5]
+    pub mass: f32 = 1.0
+    pub velocity: [f32; 3] = [0.0,0.0,0.0]
+    pub angular_velocity: [f32; 3] = [0.0,0.0,0.0]
+    pub friction: f32 = 0.5
+    pub restitution: f32 = 0.0
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+}
+pub fn Obj.body(o: Obj, shape: u32, half: [f32; 3], mass: f32) -> Body {
+    Body { scene: o.scene.handle, id: o.id, shape, half, mass }
+}
+pub fn Scene.rigid(s: Scene, c: Rigid, bodies: [Body]) needs { Baku } fails { BaError } {
+    let cfg: [Rigid; 1] = [c]
+    expect_ok(Baku.rigid(s.handle,cfg,bodies))?
+}
+pub fn Obj.bake(o: Obj, f: Film, frame: u32, kind: str, margin: u32, filter: str, path: str) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0 }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.bake(o.scene.handle,cfg,cstr(f.device)?,frame,o.id,cstr(kind)?,margin,cstr(filter)?,cstr(path)?))?
+    }
+}
+pub fn Scene.render_aovs(s: Scene, f: Film, frame: u32, passes: str, path: str) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0, shutter: f.shutter }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.render_aovs(s.handle,cfg,cstr(f.device)?,frame,cstr(passes)?,cstr(path)?))?
+    }
+}
+
+@derive(Copy) @repr(C) pub struct SoftBody {
+    pub resolution: u32 = 8
+    pub material: u32 = 0
+    pub density: f32 = 1000.0
+    pub young: f32 = 18000.0
+    pub poisson: f32 = 0.49
+    pub damping: f32 = 3.0
+    pub friction: f32 = 0.45
+}
+pub fn Obj.soft_body(o: Obj, c: Cloth, solid: SoftBody, pins: [f32], colliders: [u32]) -> Obj needs { Baku } fails { BaError } {
+    let cfg: [Cloth; 1] = [c.clone()]
+    let material: [SoftBody; 1] = [solid]
+    expect_ok(Baku.soft_body(o.scene.handle,o.id,cfg,material,pins,colliders))?
+    o
+}
+
+@repr(C) pub struct Hair {
+    pub frames: u32
+    pub fps: f32 = 24.0
+    pub substeps: u32 = 8
+    pub iterations: u32 = 6
+    pub diameter: f32 = 0.00007
+    pub young: f32 = 3000000000.0
+    pub density: f32 = 1300.0
+    pub poisson: f32 = 0.35
+    pub gravity: [f32; 3] = [0.0,0.0,-9.81]
+    pub wind: [f32; 3] = [0.0,0.0,0.0]
+    pub tip_force: [f32; 3] = [0.0,0.0,0.0]
+    pub end_torque: f32 = 0.0
+    pub viscosity: f32 = 1.7
+    pub air_density: f32 = 1.2
+    pub cross_drag: f32 = 1.2
+    pub axial_drag: f32 = 0.06
+    pub exposure: f32 = 1.0
+    pub friction: f32 = 0.3
+    pub kinetic: f32 = 0.2
+    pub margin: f32 = 0.0018
+    pub elastic: u32 = 0
+    pub coupling: f32 = 0.0
+    pub pressure: f32 = 0.0
+    pub pitch: f32 = 0.012
+}
+pub fn Obj.hair(o: Obj, c: Hair, spheres: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if spheres.len % 4 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let cfg: [Hair; 1] = [c.clone()]
+    expect_ok(Baku.hair(o.scene.handle,o.id,cfg,spheres,std.ffi.CSize.from_u64(spheres.len / 4)))?
+    o
+}

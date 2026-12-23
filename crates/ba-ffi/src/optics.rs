@@ -81,7 +81,7 @@ impl Layers {
                 bsdf.insert("subsurface_scale", F32(l.subsurface_scale_m));
                 bsdf.insert("subsurface_anisotropy", F32(l.subsurface_anisotropy));
             }
-            if role == "Streaks" {
+            if matches!(role, "Streaks" | "Receiver") {
                 bsdf.remove("alpha");
                 graph.nodes.insert(
                     2,
@@ -89,7 +89,12 @@ impl Layers {
                         ty: "attribute",
                         params: BTreeMap::from([(
                             "attribute",
-                            Str(".cycles.attr.rain_weight".into()),
+                            Str(if role == "Streaks" {
+                                ".cycles.attr.rain_weight"
+                            } else {
+                                ".cycles.attr.wet_mask"
+                            }
+                            .into()),
                         )]),
                     },
                 );
@@ -295,7 +300,11 @@ mod tests {
         assert_ne!(rain.pool, rain.streaks);
         let pool = &d.textures.graphs[&(rain.pool as usize)];
         assert_eq!(pool.nodes[&1].params["coat"], F32(0.9));
-        assert!(pool.links.iter().all(|l| l.inlet != "alpha"));
+        assert!(pool.links.iter().any(|l| l.inlet == "alpha"));
+        assert_eq!(
+            pool.nodes[&2].params["attribute"],
+            Str(".cycles.attr.wet_mask".into())
+        );
         let drop = Streak {
             head: [0., 0., 0.75, 0.003],
             tail: [0., 0., 1., 1.],

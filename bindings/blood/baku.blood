@@ -55,8 +55,39 @@ pub struct BaError {
     pub status: i32
 }
 
+@derive(Copy) @repr(C) pub struct BaMaterial {
+    pub rgb: [f32; 3], pub metallic: f32, pub roughness: f32
+    pub emission: [f32; 3], pub strength: f32, pub transmission: f32, pub bump: f32, pub noise_scale: f32
+}
+
 /// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
 pub extern service Baku {
+    fn ba_scene_material(scene: u64, name: std.ffi.CStr, @ptr spec: [BaMaterial], mut id: u32) -> i32 = "ba_scene_material";
+    fn ba_scene_jet(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [BaJet]) -> i32 = "ba_scene_jet";
+    fn ba_scene_rain(scene: u64, mat: u32, @ptr rain: [BaRain]) -> i32 = "ba_scene_rain";
+    fn shader_node(scene: u64, mat: u32, kind: std.ffi.CStr, mut id: u32) -> i32 = "ba_shader_node_add";
+    fn shader_float(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: f32) -> i32 = "ba_shader_set_float";
+    fn shader_int(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: i32) -> i32 = "ba_shader_set_int";
+    fn shader_bool(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: u32) -> i32 = "ba_shader_set_bool";
+    fn shader_vec(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, @ptr v: [f32]) -> i32 = "ba_shader_set_vec";
+    fn shader_str(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: std.ffi.CStr) -> i32 = "ba_shader_set_str";
+    fn shader_image(scene: u64, mat: u32, id: u32, path: std.ffi.CStr) -> i32 = "ba_shader_set_image";
+    fn shader_ramp(scene: u64, mat: u32, id: u32, @ptr pos: [f32], @ptr rgba: [f32], n: std.ffi.CSize) -> i32 = "ba_shader_set_ramp";
+    fn shader_link(scene: u64, mat: u32, src: u32, outlet: std.ffi.CStr, dst: u32, inlet: std.ffi.CStr) -> i32 = "ba_shader_link";
+    fn shader_output(scene: u64, mat: u32, slot: std.ffi.CStr, src: u32, outlet: std.ffi.CStr) -> i32 = "ba_shader_output";
+    fn decal(scene: u64, id: u32, path: std.ffi.CStr, @ptr cfg: [Decal], mut mesh: u32) -> i32 = "ba_scene_decal";
+    fn attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, width: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_mesh_set_attribute";
+    fn morph(scene: u64, id: u32, name: std.ffi.CStr, @ptr data: [f32], count: std.ffi.CSize, mut key: u32) -> i32 = "ba_mesh_add_shape_key";
+    fn set_shape(scene: u64, id: u32, key: u32, weight: f32) -> i32 = "ba_mesh_set_shape_key";
+    fn key_shape(scene: u64, id: u32, key: u32, frame: u32, weight: f32) -> i32 = "ba_mesh_key_shape_key";
+    fn visibility(scene: u64, id: u32, mask: u32, holdout: u32, catcher: u32) -> i32 = "ba_object_set_visibility";
+    fn curves(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_curves";
+    fn cloth(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_cloth";
+    fn soft_body(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_soft_body";
+    fn hair(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], n: std.ffi.CSize) -> i32 = "ba_scene_hair";
+    fn rigid(scene: u64, @ptr cfg: [Rigid], bodies: [Body]) -> i32 = "ba_scene_rigid";
+    fn bake(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, id: u32, kind: std.ffi.CStr, margin: u32, filter: std.ffi.CStr, path: std.ffi.CStr) -> i32 = "ba_scene_bake";
+    fn render_aovs(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, path: std.ffi.CStr) -> i32 = "ba_scene_render_aovs";
     fn profile(scene: u64, name: std.ffi.CStr, @ptr ring: [f32], np: std.ffi.CSize, @ptr path: [f32], nt: std.ffi.CSize, n: u32, closed: u32, mut id: u32) -> i32 = "ba_scene_profile";
     fn rounded_box(scene: u64, name: std.ffi.CStr, x: f32, y: f32, z: f32, r: f32, n: u32, mut id: u32) -> i32 = "ba_scene_rounded_box";
     fn shading(scene: u64, id: u32, degrees: f32) -> i32 = "ba_scene_shading";
