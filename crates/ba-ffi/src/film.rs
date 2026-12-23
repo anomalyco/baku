@@ -13,19 +13,25 @@ type Keys = BTreeMap<u32, [f32; 3]>;
 #[derive(Default)]
 pub(super) struct Timeline {
     pub frame: u32,
+    pub smooth: HashMap<u32, f32>,
+    pub hidden: std::collections::HashSet<u32>,
     parents: HashMap<u32, u32>,
     locations: HashMap<u32, Keys>,
     rotations: HashMap<u32, Keys>,
     shots: BTreeMap<u32, (String, Transform, BaCamera)>,
     beats: BTreeMap<u32, String>,
     lights: Vec<(Transform, BaLight)>,
-    atmosphere: Option<[f32; 4]>,
+    pub hdri: Option<ba_scene_graph::MaterialGraph>,
+    pub atmosphere: Option<[f32; 4]>,
+    pub smoke: Vec<smoke::Smoke>,
+    pub assets: Vec<asset::Asset>,
     pub liquids: Vec<liquid::Source>,
 }
 
 pub(super) struct Sample<'a> {
     pub scene: Cow<'a, Scene>,
     pub(super) normals: Vec<(usize, Vec<[f32; 3]>)>,
+    pub rain: Vec<(usize, Vec<f32>)>,
 }
 
 fn value(keys: &Keys, frame: u32) -> [f32; 3] {
@@ -39,8 +45,16 @@ fn value(keys: &Keys, frame: u32) -> [f32; 3] {
 }
 
 impl Timeline {
-    pub(super) fn sample<'a>(&mut self, base: &'a Scene, frame: u32) -> Result<Sample<'a>> {
+    pub fn has_tracks(&self, id: u32) -> bool {
+        self.parents.contains_key(&id)
+            || self.locations.contains_key(&id)
+            || self.rotations.contains_key(&id)
+    }
+    pub fn geometry<'a>(&mut self, base: &'a Scene, frame: u32) -> Result<Cow<'a, Scene>> {
         let mut scene = Cow::Borrowed(base);
+        for asset in &mut self.assets {
+            asset.sample(scene.to_mut(), frame).map_err(engine)?;
+        }
         if let Some((_, (_, pose, camera))) = self.shots.range(..=frame).next_back() {
             scene.to_mut().camera = pose.clone();
             scene.to_mut().lens = camera.lens_mm;
@@ -73,9 +87,15 @@ impl Timeline {
                 }
             }
         }
+        Ok(scene)
+    }
+
+    pub(super) fn sample<'a>(&mut self, base: &'a Scene, frame: u32) -> Result<Sample<'a>> {
+        let scene = self.geometry(base, frame)?;
         let mut sample = Sample {
             scene,
             normals: vec![],
+            rain: vec![],
         };
         for (i, source) in self.liquids.iter_mut().enumerate() {
             source.append(frame, i, &mut sample).map_err(engine)?;
@@ -100,6 +120,9 @@ impl Document {
             height,
             samples,
             |graph| {
+                if let Some(sky) = &self.film.hdri {
+                    graph.world.shader = graph.resources.material(sky)?;
+                }
                 if let Some(params) = self.film.atmosphere {
                     scene::atmosphere(graph, params)?;
                 }
@@ -137,6 +160,21 @@ impl Document {
                             options: NULL,
                         },
                     );
+                }
+                for (&id, &angle) in &self.film.smooth {
+                    if let Some(mesh) = graph.meshes.get_mut(&scene::id(4, id as usize)) {
+                        ba_core::blend_bridge::smooth_by_angle(mesh, angle)?;
+                    }
+                }
+                for &id in &self.film.hidden {
+                    graph.entities.remove(&scene::id(3, id as usize));
+                    graph.meshes.remove(&scene::id(4, id as usize));
+                }
+                for (i, source) in self.film.smoke.iter_mut().enumerate() {
+                    source.append(graph, i, frame)?;
+                }
+                for (i, weights) in sample.rain {
+                    liquid::rain_attribute(graph, i, weights)?;
                 }
                 for (index, values) in sample.normals {
                     let mesh = graph.meshes.get_mut(&scene::id(4, index)).unwrap();
@@ -179,7 +217,7 @@ pub(super) fn triangles(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Result<G
     })
 }
 
-fn primitive(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Result<Geometry> {
+pub(super) fn primitive(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Result<Geometry> {
     if ![a, b, c].into_iter().all(f32::is_finite) || a <= 0. || (kind != 2 && b <= 0.) {
         return Err(invalid("invalid primitive dimensions"));
     }
@@ -194,7 +232,7 @@ fn primitive(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Result<Geometr
         });
     }
     let n = i32::try_from(segments).map_err(|_| invalid("segment count"))?;
-    // Check the tessellation against the existing mesh input budget before allocation.
+    // Check the tessellation against the writer corner index range before allocation.
     let count = u64::from(segments);
     let triangles_needed = match kind {
         2 => count.div_ceil(4).pow(2) * 8,
@@ -203,8 +241,10 @@ fn primitive(kind: u32, a: f32, b: f32, c: f32, segments: u32) -> Result<Geometr
         5 => count * 8,
         _ => 0,
     };
-    if kind != 0 && (segments < 3 || triangles_needed > MESH_BUDGET as u64) {
-        return Err(invalid("primitive segments outside mesh budget"));
+    if kind != 0 && (segments < 3 || triangles_needed > MAX_TRIANGLES as u64) {
+        return Err(invalid(
+            "invalid segment count or unrepresentable corner count",
+        ));
     }
     let (x, y, z) = (a as f64, b as f64, c as f64);
     let cylinder = |r, top| Manifold::cylinder_centered(y, r, top, n, true);
@@ -239,24 +279,37 @@ pub unsafe extern "C" fn ba_scene_primitive(
     edit(scene, |d| {
         let name = unsafe { text(name)? };
         let out = pointer(out)?;
-        if name.len() > 63
-            || matches!(name.as_str(), "Camera" | "Light")
-            || d.scene.meshes.iter().any(|m| m.name == name)
-        {
-            return Err(invalid("invalid or duplicate mesh name"));
-        }
-        let id = u32::try_from(d.scene.meshes.len()).map_err(|_| invalid("mesh count"))?;
-        d.scene.meshes.push(MeshObject {
-            name,
-            geometry: primitive(kind, a, b, c, segments)?,
-            ..Default::default()
-        });
+        let id = insert_mesh(d, name, primitive(kind, a, b, c, segments)?, kind >= 2)?;
         unsafe { out.write(id) };
         Ok(())
     })
 }
 
-fn mesh(d: &mut Document, id: u32) -> Result<&mut MeshObject> {
+pub(super) fn insert_mesh(
+    d: &mut Document,
+    name: String,
+    geometry: Geometry,
+    smooth: bool,
+) -> Result<u32> {
+    if name.len() > 63
+        || matches!(name.as_str(), "Camera" | "Light")
+        || d.scene.meshes.iter().any(|m| m.name == name)
+    {
+        return Err(invalid("invalid or duplicate mesh name"));
+    }
+    let id = u32::try_from(d.scene.meshes.len()).map_err(|_| invalid("mesh count"))?;
+    d.scene.meshes.push(MeshObject {
+        name,
+        geometry,
+        ..Default::default()
+    });
+    if smooth {
+        d.film.smooth.insert(id, model::AUTO);
+    }
+    Ok(id)
+}
+
+pub(super) fn mesh(d: &mut Document, id: u32) -> Result<&mut MeshObject> {
     d.scene
         .meshes
         .get_mut(id as usize)
@@ -435,6 +488,7 @@ pub extern "C" fn ba_scene_sky(scene: u64, r: f32, g: f32, b: f32) -> BaStatus {
             return Err(invalid("invalid sky radiance"));
         }
         d.scene.world_color = [r, g, b];
+        d.film.hdri = None;
         d.film.atmosphere = None;
         Ok(())
     })
@@ -452,6 +506,7 @@ pub extern "C" fn ba_scene_atmosphere(
         if !elevation.is_finite() || !rotation.is_finite() || !nonnegative([aerosol, strength]) {
             return Err(invalid("invalid sky parameters"));
         }
+        d.film.hdri = None;
         d.film.atmosphere = Some([elevation, rotation, aerosol, strength]);
         Ok(())
     })

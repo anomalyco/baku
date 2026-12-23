@@ -26,7 +26,7 @@ fn world_aabb(obj: &Object) -> Option<(Vec3, Vec3)> {
 }
 
 /// Signed axis-aligned box gap: negative = minimum penetration depth, positive = Euclidean distance.
-fn aabb_gap(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f32 {
+pub(super) fn aabb_gap(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f32 {
     let sep = (a0 - b1).max(b0 - a1);
     let outside = sep.max(Vec3::ZERO);
     if outside.length_squared() > 0. {

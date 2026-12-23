@@ -313,6 +313,21 @@ fn encode(
     Some(out)
 }
 
+pub(super) fn generated(bytes: Vec<u8>, name: &str, key: H) -> anyhow::Result<Vec<u8>> {
+    let grid = GridData {
+        bytes,
+        object_space: false,
+        precision: 0,
+        clipping: 0.,
+        step_size: 0.,
+        velocity_scale: 1.,
+        velocity_unit: 0,
+        velocity_grid: "velocity".into(),
+    };
+    encode(&grid, name, ba_scene_graph::IDENTITY, 63, key)
+        .ok_or_else(|| anyhow::anyhow!("invalid volume grid"))
+}
+
 /// Attach every authored Volume object in the active scene that uses `m`.
 /// Unsupported volume sources are skipped without failing the whole import.
 pub(super) fn import(

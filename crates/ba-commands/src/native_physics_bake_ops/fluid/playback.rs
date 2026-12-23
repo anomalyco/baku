@@ -16,10 +16,11 @@ use ba_core::dom::{
 use ba_fluid_gpu::FluidError;
 use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_fluid_gpu::mesher::FluidMesh;
-use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, Streak};
+#[cfg(test)]
+use ba_fluid_gpu::precipitation::Streak;
+use ba_fluid_gpu::precipitation::{DropletMesher, RainConfig, RainFrame, RainSequence, streak_surface};
 use ba_fluid_gpu::sequence::{Layer, Sequence, Surface};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::{Vec3, Vec4};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -980,71 +981,6 @@ fn rain_attributes(config: &RainConfig, layer: &str) -> Vec<&'static str> {
     }
 }
 
-/// Expand cached shutter intervals into tapered, camera-facing ribbons.
-fn rain_streak_surface(config: &RainConfig, streaks: &[Streak]) -> Result<Surface, CommandError> {
-    const FAN: [u32; 6] = [0, 1, 3, 1, 2, 3];
-    let eye = config.camera.map(|camera| Vec3::from(camera.origin));
-    let mut positions = Vec::with_capacity(streaks.len() * 4);
-    let mut indices = Vec::with_capacity(streaks.len() * FAN.len());
-    let mut weights = Vec::with_capacity(streaks.len() * 4);
-    let mut kinds = Vec::with_capacity(streaks.len() * 4);
-    for streak in streaks {
-        let open = Vec4::from(streak.tail);
-        let close = Vec4::from(streak.head);
-        let radius = 0.5 * close.w;
-        let glint = open.w;
-        let mut tail = open.truncate();
-        let mut head = close.truncate();
-        let center = (tail + head) * 0.5;
-        if radius <= f32::EPSILON * center.abs().max_element().max(1.0) {
-            continue;
-        }
-        let facing = eye.map_or(-Vec3::Y, |p| (p - center).normalize_or(-Vec3::Y));
-        let across = facing.cross(head - tail);
-        let projected = across.length();
-        let side = across
-            .try_normalize()
-            .unwrap_or_else(|| facing.any_orthonormal_vector());
-        if projected < close.w {
-            let half = side.cross(facing) * radius;
-            tail = center - half;
-            head = center + half;
-        }
-        let opacity = (config.optics.opacity * 0.55).clamp(0.05, 0.78);
-        let peak = (glint * (close.w / projected.max(close.w)).sqrt()).clamp(0.0, 1.0) * opacity;
-        let phase = (glint * 23.0).fract();
-        let offset = side * radius;
-        let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.15 * radius);
-        let vertices = [tail, ridge - offset, head, ridge + offset];
-        let vertex_weights = [
-            0.0,
-            peak * (0.92 - 0.4 * phase),
-            0.0,
-            peak * (0.52 + 0.4 * phase),
-        ];
-        let kind = streak.motion[3];
-        if !kind.is_finite()
-            || !vertices.iter().all(|v| v.is_finite())
-            || !vertex_weights.iter().all(|w| w.is_finite())
-        {
-            return Err(error("non-finite rain mesh data".into()));
-        }
-        let base = positions.len() as u32;
-        vertices.iter().for_each(|v| positions.push(v.to_array()));
-        indices.extend(FAN.map(|i| base + i));
-        weights.extend(vertex_weights);
-        kinds.extend([kind; 4]);
-    }
-    Ok(Surface {
-        mesh: FluidMesh {
-            positions,
-            indices,
-            ..Default::default()
-        },
-        scalars: vec![("rain_weight", weights), ("rain_kind", kinds)],
-    })
-}
-
 fn rain_geometry(
     config: &RainConfig,
     frame: &RainFrame,
@@ -1053,7 +989,7 @@ fn rain_geometry(
 ) -> Result<RainGeometry, CommandError> {
     match layer {
         "rain" => Ok(RainGeometry {
-            surface: rain_streak_surface(config, &frame.streaks)?,
+            surface: streak_surface(config, &frame.streaks, config.camera.map(|c| c.origin)).map_err(fluid_error)?,
             streaks: frame.streaks.len(),
             ..Default::default()
         }),

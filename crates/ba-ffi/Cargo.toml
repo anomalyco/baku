@@ -22,10 +22,11 @@ ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-scene-graph = { path = "../ba-scene-graph" }
 anyhow.workspace = true
 glam = "0.30"
-
-[dev-dependencies]
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 ba-native-script = { path = "../ba-native-script" }
 serde_json.workspace = true
+
+[dev-dependencies]
 image.workspace = true
 sha2.workspace = true
 exr.workspace = true

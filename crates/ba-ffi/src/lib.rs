@@ -3,15 +3,26 @@
 //! before releasing the table lock, so concurrent free cannot invalidate them.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod asset;
 mod eval;
 mod film;
 mod fluid;
 mod liquid;
+mod model;
+mod optics;
+mod physical;
 mod scene;
+mod smoke;
 mod worker;
+
+pub use asset::*;
 pub use film::*;
 pub use fluid::*;
 pub use liquid::*;
+pub use model::*;
+pub use optics::BaLiquidLook;
+pub use physical::*;
+pub use smoke::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
@@ -19,7 +30,6 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
     fs,
-    io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     process::Command,
     ptr::NonNull,
@@ -156,7 +166,9 @@ struct Document {
     edited: bool,
 }
 static SCENES: Table<Document> = table();
-const MESH_BUDGET: usize = 8_000_000;
+// Writer corner offsets are signed 32-bit, and FFI slices must fit isize.
+const MAX_VERTICES: usize = i32::MAX as usize;
+const MAX_TRIANGLES: usize = MAX_VERTICES / 3;
 
 /// # Safety
 /// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
@@ -186,20 +198,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
     boundary(|| {
         let out = pointer(out)?;
         let path = unsafe { text(path) }?;
-        // Bound the source as well as the blend decoder's inflated input.
-        const MAX_SOURCE: u64 = 512 << 20;
-        let file = fs::File::open(&path).map_err(io)?;
-        let info = file.metadata().map_err(io)?;
-        if !info.is_file() || info.len() > MAX_SOURCE {
-            return Err(invalid("expected a blend file of at most 512 MiB"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_SOURCE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > MAX_SOURCE {
-            return Err(invalid("blend input exceeds 512 MiB"));
-        }
+        let bytes = fs::read(&path).map_err(io)?;
         let mut textures = scene::Textures::default();
         let base = std::path::Path::new(&path)
             .parent()
@@ -233,13 +232,18 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
             {
                 return fs::write(path, bytes).map_err(io);
             }
-            if !doc.textures.assets.0.is_empty() {
-                return Err(engine("edited image textures require BSG1 export"));
-            }
-            let bytes = doc
+            let mut snapshot = doc
                 .film
                 .sample(&doc.scene, doc.film.frame)?
                 .scene
+                .into_owned();
+            let mut index = 0;
+            snapshot.meshes.retain(|_| {
+                let keep = !doc.film.hidden.contains(&index);
+                index += 1;
+                keep
+            });
+            let bytes = snapshot
                 .encode(ba_blend::Compression::Raw)
                 .map_err(engine)?;
             fs::write(path, bytes).map_err(io)
@@ -271,8 +275,9 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         let name = unsafe { text(name) }?;
         if name.len() > 63
             || matches!(name.as_str(), "Camera" | "Light")
-            || !(3..=MESH_BUDGET).contains(&vertex_count)
-            || !(1..=MESH_BUDGET).contains(&triangle_count)
+            || !(3..=MAX_VERTICES).contains(&vertex_count)
+            || !(1..=MAX_TRIANGLES).contains(&triangle_count)
+            || vertex_count.max(triangle_count) > isize::MAX as usize / 12
         {
             return Err(invalid("invalid mesh name or counts"));
         }
@@ -302,6 +307,7 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
                 ..Default::default()
             };
             let id = u32::try_from(meshes.len()).map_err(|_| invalid("too many meshes"))?;
+            doc.film.smooth.insert(id, model::AUTO);
             meshes.push(MeshObject {
                 name,
                 geometry,

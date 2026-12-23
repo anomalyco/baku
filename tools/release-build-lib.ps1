@@ -28,6 +28,8 @@ $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
 $bindings = 'baku.blood', 'package.blood', 'smoke.blood', 'film.blood', 'cli.blood', 'film_tests.blood',
+    'assets.blood', 'fluid.blood', 'model.blood',
+    'references\characters.md', 'references\diagnosis.md', 'references\fluid.md', 'references\geometry.md', 'references\lighting.md', 'references\materials.md',
     'SKILL.md', 'examples\demo_blood_rig.blood', 'scripts\baku-blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
@@ -172,7 +174,7 @@ try {
         if ($LASTEXITCODE) { throw 'ba-ffi build failed' }
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-        foreach ($dir in 'bin', 'lib\pkgconfig', 'include', 'bindings\blood\examples', 'bindings\blood\scripts') {
+        foreach ($dir in 'bin', 'lib\pkgconfig', 'include', 'bindings\blood\examples', 'bindings\blood\references', 'bindings\blood\scripts') {
             New-Item -ItemType Directory -Force -Path "$stage\$dir" | Out-Null
         }
         Copy-Item "$target\release\ba_ffi.dll" "$stage\bin\"

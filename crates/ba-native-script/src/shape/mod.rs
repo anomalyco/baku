@@ -4,6 +4,7 @@ mod diag;
 mod edges;
 mod extrude;
 mod import;
+pub mod model;
 mod modify;
 mod physics;
 mod placement;

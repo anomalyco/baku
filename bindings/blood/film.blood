@@ -88,39 +88,78 @@ pub fn Obj.mat(o: Obj, m: Mat) -> Obj needs { Baku } fails { BaError } {
     o
 }
 
-@derive(Copy) @repr(C)
+pub fn linear(r: f32, g: f32, b: f32) -> [f32; 3] { [r,g,b] }
+priv fn decode_srgb(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+pub fn srgb(r: f32, g: f32, b: f32) -> [f32; 3] { [decode_srgb(r),decode_srgb(g),decode_srgb(b)] }
+
+@repr(C)
 pub struct Pbr {
-    pub rgb: [f32; 3]
-    pub metallic: f32
-    pub roughness: f32
-    pub emission: [f32; 3] = [0.0, 0.0, 0.0]
-    pub strength: f32 = 0.0
+    pub base_color: [f32; 3] = [0.8,0.8,0.8]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub ior: f32 = 1.5
+    pub specular: f32 = 0.5
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = 0.03
     pub transmission: f32 = 0.0
+    pub sss: f32 = 0.0
+    pub aniso: f32 = 0.0
+    pub emission: [f32; 3] = [0.0,0.0,0.0]
+    pub emission_strength: f32 = 0.0
+    pub volume_absorption_color: [f32; 3] = [1.0,1.0,1.0]
+    pub volume_absorption_density: f32 = 0.0
+    pub volume_scatter_color: [f32; 3] = [1.0,1.0,1.0]
+    pub volume_scatter_density: f32 = 0.0
+    pub volume_anisotropy: f32 = 0.0
+    pub thin_wall: u32 = 0
     pub bump: f32 = 0.0
     pub noise_scale: f32 = 5.0
 }
 pub fn pbr(r: f32, g: f32, b: f32, metallic: f32, roughness: f32) -> Pbr {
-    Pbr { rgb: [r,g,b], metallic, roughness }
+    Pbr { base_color: [r,g,b], metallic, roughness }
 }
 pub fn Pbr.emit(p: Pbr, r: f32, g: f32, b: f32, strength: f32) -> Pbr {
-    Pbr { emission: [r,g,b], strength, ..p }
+    Pbr { emission: [r,g,b], emission_strength: strength, ..p.clone() }
 }
 pub fn Pbr.noise(p: Pbr, scale: f32, bump: f32) -> Pbr {
-    Pbr { noise_scale: scale, bump, ..p }
+    Pbr { noise_scale: scale, bump, ..p.clone() }
 }
 pub fn Scene.material(s: Scene, name: str, spec: Pbr) -> Mat needs { Baku } fails { BaError } {
     let id = 0u32
-    let specs: [Pbr; 1] = [spec]
+    let specs: [Pbr; 1] = [spec.clone()]
     provide { std.mem.Arena } {
         expect_ok(Baku.material(s.handle, cstr(name)?, specs, mut id))?
     }
     Mat { scene: s, id }
 }
-pub fn Mat.texture(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
-    provide { std.mem.Arena } {
-        expect_ok(Baku.texture(m.scene.handle, m.id, cstr(path)?))?
-    }
+priv fn bind_map(m: Mat, channel: u32, path: str, strength: f32) -> Mat needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.bind_map(m.scene.handle,m.id,channel,cstr(path)?,strength))? }
     m
+}
+pub fn Mat.albedo_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,0,path,1.0)?
+}
+pub fn Mat.normal_map(m: Mat, path: str, strength: f32) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,1,path,strength)?
+}
+pub fn Mat.roughness_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,2,path,1.0)?
+}
+pub fn Mat.metallic_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,3,path,1.0)?
+}
+pub fn Mat.emission_map(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } {
+    bind_map(m,4,path,1.0)?
+}
+pub fn Mat.texture(m: Mat, path: str) -> Mat needs { Baku } fails { BaError } { m.albedo_map(path)? }
+pub fn Mat.uv_scale(m: Mat, u: f32, v: f32) -> Mat needs { Baku } fails { BaError } {
+    expect_ok(Baku.uv_scale(m.scene.handle,m.id,u,v))?
+    m
+}
+pub fn Scene.hdri(s: Scene, path: str, strength: f32, rotation: f32) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.hdri(s.handle,cstr(path)?,strength,rotation))? }
 }
 pub fn Scene.sky(s: Scene, r: f32, g: f32, b: f32) needs { Baku } fails { BaError } {
     expect_ok(Baku.sky(s.handle, r, g, b))?
@@ -181,64 +220,9 @@ pub fn Scene.light(s: Scene, l: Light) needs { Baku } fails { BaError } {
     expect_ok(Baku.light(s.handle, lamps))?
 }
 
-/// Domain, emitter and shear parameters are passed directly to the GPU solver.
-@repr(C)
-pub struct Fluid {
-    pub min: [f32; 3] = [-1.0,-1.0,0.0]
-    pub max: [f32; 3] = [1.0,1.0,2.0]
-    pub grid: [u32; 3] = [96,96,96]
-    pub fps: f32 = 24.0
-    pub origin: [f32; 3] = [0.0,0.0,0.25]
-    pub velocity: [f32; 3] = [0.0,0.0,5.0]
-    pub radius: f32 = 0.065
-    pub first: u32 = 0
-    pub last: u32 = 6
-    pub rate: f32 = 60.0
-    pub weber: f32 = 3.0
-    pub eject: f32 = 0.2
-    pub spread: f32 = 0.0
-    pub turbulence: f32 = 0.0
-}
-pub fn Fluid.at(j: Fluid, x: f32, y: f32, z: f32) -> Fluid { Fluid { origin: [x,y,z], ..j.clone() } }
-pub fn Fluid.air_shear(j: Fluid, rate: f32, weber: f32, eject: f32) -> Fluid {
-    Fluid { rate, weber, eject, ..j.clone() }
-}
-pub fn Scene.jet(s: Scene, preset: str, m: Mat, jet: Fluid) needs { Baku } fails { BaError } {
-    same(s, m.scene)?
-    let jets: [Fluid; 1] = [jet.clone()]
+pub fn Scene.sequence(s: Scene, path: str, material: Option<Mat>) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } {
-        expect_ok(Baku.jet(s.handle, cstr(preset)?, m.id, jets))?
-    }
-}
-pub fn Scene.blood_jet(s: Scene, m: Mat, jet: Fluid) needs { Baku } fails { BaError } {
-    s.jet("blood", m, jet)?
-}
-
-@repr(C)
-pub struct Rain {
-    pub drops: u32 = 2400
-    pub seed: u32 = 42
-    pub fps: f32 = 24.0
-    pub rate_mm_hr: f32 = 60.0
-    pub min: [f32; 3] = [-2.0,-2.0,0.0]
-    pub max: [f32; 3] = [2.0,2.0,3.0]
-    pub wind: [f32; 2] = [0.2,0.0]
-    pub center: [f32; 2] = [0.0,0.0]
-    pub radius: [f32; 2] = [0.0,0.0]
-    pub road_z: f32 = 0.0
-}
-pub fn Rain.puddle(r: Rain, x: f32, y: f32, z: f32, rx: f32, ry: f32) -> Rain {
-    Rain { center: [x,y], radius: [rx,ry], road_z: z, ..r.clone() }
-}
-pub fn Scene.blood_rain(s: Scene, m: Mat, rain: Rain) needs { Baku } fails { BaError } {
-    same(s, m.scene)?
-    let configs: [Rain; 1] = [rain.clone()]
-    expect_ok(Baku.rain(s.handle, m.id, configs))?
-}
-pub fn Scene.sequence(s: Scene, m: Mat, path: str) needs { Baku } fails { BaError } {
-    same(s, m.scene)?
-    provide { std.mem.Arena } {
-        expect_ok(Baku.sequence(s.handle, m.id, cstr(path)?))?
+        expect_ok(Baku.sequence(s.handle, material_id(s,material)?, cstr(path)?))?
     }
 }
 
@@ -267,6 +251,6 @@ pub fn Scene.contact_sheet(s: Scene, f: Film, path: str, sheet: ContactSheet) ne
     capture(s, f, path, sheet.frames, sheet.columns)?
 }
 pub fn Scene.save_blend(s: Scene, path: str, frame: u32) needs { Baku } fails { BaError } {
-    expect_ok(Baku.frame(s.handle, frame))?
+    s.frame(frame)?
     provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
 }

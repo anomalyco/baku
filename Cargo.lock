@@ -520,6 +520,7 @@ dependencies = [
  "ba-scene-graph",
  "exr",
  "glam",
+ "gltf",
  "image",
  "manifold-rust",
  "serde_json",
