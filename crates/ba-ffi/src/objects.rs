@@ -20,7 +20,7 @@ type AttributeData = (bool, Vec<[f32; 4]>);
 #[derive(Default)]
 pub(super) struct Objects {
     pub shapes: HashMap<u32, Vec<Morph>>,
-    attrs: BTreeMap<(u32, String), AttributeData>,
+    pub attrs: BTreeMap<(u32, String), AttributeData>,
     pub curves: BTreeMap<u32, Strands>,
     visibility: BTreeMap<u32, (u32, u32)>,
     pub cloth: HashMap<u32, Vec<Vec<[f32; 3]>>>,

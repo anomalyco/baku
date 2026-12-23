@@ -8,11 +8,11 @@ mod lighting;
 mod mesh;
 mod pyramid;
 
-pub use bake::{Camera, Projection, project, project_with};
+pub use bake::{Camera, Photo, Projection, project, project_pixels, project_with};
 pub use bvh::Bvh;
 pub use extract::{
-    ExtractMetrics, Homography, PeriodHint, Region, TileMetrics, extract, extract_region, tile,
-    tile_with, validate_period,
+    ExtractMetrics, Homography, PeriodHint, Region, TileMetrics, extract, extract_pixels,
+    extract_region, tile, tile_with, validate_period,
 };
 pub use lighting::{Lighting, delight};
 pub use mesh::Mesh;

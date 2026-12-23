@@ -138,6 +138,27 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     require(result.alpha == 2 || result.alpha == 3, "invalid packed image alpha mode");
     data = r.bytes;
   }
+  if (starts(data, "BARGBA01")) {
+    Reader r{data.subspan(8)};
+    const auto count = r.u32();
+    require(count > 0, "empty pixel asset");
+    result.path = "memory:" + hex(hash);
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto tile = r.u32(), width = r.u32(), height = r.u32(), size = r.u32();
+      require((!tile && count == 1) ||
+                  (tile >= 1001 && tile <= INT32_MAX && (!i || tile > result.pixels.back().number)),
+              "invalid raw tile number");
+      require(width && height && (size == 1 || size == 4) &&
+                  uint64_t(width) * height <= r.bytes.size() / (size * 4),
+              "invalid raw image shape");
+      const auto bytes = r.take(size_t(width) * height * 4 * size);
+      // ImageManager can outlive the snapshot arena, including across live edits.
+      result.pixels.push_back({tile, width, height, size,
+          std::make_shared<const std::vector<uint8_t>>(bytes.begin(), bytes.end())});
+    }
+    r.end();
+    return result;
+  }
   if (starts(data, "BAUDIM01")) {
     Reader r{data.subspan(8)};
     const auto count = r.u32();
@@ -1309,7 +1330,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   }
   store.finish();
   for (const auto &[hash, asset] : sync.images) {
-    if (!assets.contains(hash) && !asset.path.empty()) {
+    if (!assets.contains(hash) && !asset.path.empty() && asset.pixels.empty()) {
       if (asset.tiles.empty())
         fs::remove(asset.path);
       for (int tile : asset.tiles)

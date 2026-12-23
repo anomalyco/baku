@@ -1,18 +1,85 @@
 //! Signed clearance between two triangle surfaces: the exact gap where they are apart, a
 //! witnessed interior depth where one reaches into the other.
 
-use super::Welded;
-use crate::native_core_ops::geom::TriBvh;
-use crate::native_core_ops::geom::bvh;
+use super::{TriBvh, V3, bvh};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+/// An evaluated world-space triangle mesh whose vertices are identified by position: the
+/// evaluated surface splits a vertex along UV and normal seams, and gaps, sections and
+/// closedness are about the sheet those copies form together.
+pub struct Welded {
+    pub points: Vec<DVec3>,
+    /// The triangles with three different vertices.
+    pub faces: Vec<[usize; 3]>,
+    /// The triangles with corners in one place: the segment between the two vertices left,
+    /// or a point when both are one. They have no area and join nothing, but they are where
+    /// the mesh is: a mesh scaled to nothing is made of them.
+    pub slivers: Vec<[usize; 2]>,
+}
+
+/// Joins triangle corners at one position into one vertex.
+#[derive(Default)]
+pub struct Welder {
+    ids: HashMap<[u64; 3], usize>,
+    points: Vec<DVec3>,
+    faces: Vec<[usize; 3]>,
+    slivers: Vec<[usize; 2]>,
+    /// The slivers so far, each kept once.
+    listed: HashSet<[usize; 2]>,
+}
+
+impl Welder {
+    /// Adds triangles over `positions`. A triangle with two corners at one position is kept
+    /// as the segment or the point it is. False when a triangle names a vertex that is not
+    /// there.
+    pub fn add(&mut self, positions: &[V3], triangles: &[[u32; 3]]) -> bool {
+        self.faces.reserve(triangles.len());
+        for triangle in triangles {
+            let mut face = [0; 3];
+            for (corner, &vertex) in face.iter_mut().zip(triangle) {
+                let Some(p) = positions.get(vertex as usize) else {
+                    return false;
+                };
+                // Adding zero folds -0.0 into 0.0, which are one position.
+                let p = p.map(|x| x + 0.0);
+                *corner = *self.ids.entry(p.map(f64::to_bits)).or_insert_with(|| {
+                    self.points.push(DVec3::from_array(p));
+                    self.points.len() - 1
+                });
+            }
+            let [a, b, c] = face;
+            if a != b && b != c && c != a {
+                self.faces.push(face);
+                continue;
+            }
+            // Two corners are one vertex: what is left is the other one, if any.
+            let other = if a == b { c } else { b };
+            let sliver = [a.min(other), a.max(other)];
+            if self.listed.insert(sliver) {
+                self.slivers.push(sliver);
+            }
+        }
+        true
+    }
+
+    /// The mesh, when it has triangles and every vertex is finite.
+    pub fn finish(self) -> Option<Welded> {
+        let any = !self.faces.is_empty() || !self.slivers.is_empty();
+        (any && self.points.iter().all(|p| p.is_finite())).then_some(Welded {
+            points: self.points,
+            faces: self.faces,
+            slivers: self.slivers,
+        })
+    }
+}
 
 type Tri = [DVec3; 3];
 
 /// Distance in scene units (negative: penetration depth), a witness on each surface and
 /// whether the surfaces intersect.
-pub(super) type Measurement = (f64, DVec3, DVec3, bool);
+pub type Measurement = (f64, DVec3, DVec3, bool);
 
 #[derive(Clone, Copy)]
 struct Bounds(DVec3, DVec3);
@@ -53,7 +120,7 @@ fn normal([a, b, c]: Tri) -> DVec3 {
 }
 
 /// One object's evaluated surface, indexed for distance and containment queries.
-pub(super) struct Solid {
+pub struct Solid {
     points: Vec<DVec3>,
     /// Every face with three corners apart, those on one line too: they have no area but
     /// still join their neighbours.
@@ -255,8 +322,12 @@ fn encloses(points: &[DVec3], faces: &[[usize; 3]], scale: f64) -> bool {
 }
 
 impl Solid {
+    /// Broad phase rejection before a pairwise intersection query.
+    pub fn bounds_overlap(&self, other: &Self) -> bool {
+        self.bounds.overlaps(other.bounds)
+    }
     /// None when the mesh has nothing to measure.
-    pub(super) fn new(mesh: Welded) -> Option<Self> {
+    pub fn new(mesh: Welded) -> Option<Self> {
         let Welded {
             points,
             faces,
@@ -294,7 +365,7 @@ impl Solid {
     }
 
     /// Whether this was built from exactly this mesh.
-    pub(super) fn is(&self, mesh: &Welded) -> bool {
+    pub fn is(&self, mesh: &Welded) -> bool {
         self.points == mesh.points && self.faces == mesh.faces && self.given == mesh.slivers
     }
 
@@ -885,7 +956,7 @@ fn transverse_edge(mesh: &Solid, other: &Solid, eps: f64) -> Option<DVec3> {
 /// minimum distance between their triangles. Crossing surfaces and a closed solid holding
 /// (part of) the other intersect: the distance is then minus a depth found inside, or zero
 /// for open sheets, which cross without a depth.
-pub(super) fn measure(a: &Solid, b: &Solid) -> Measurement {
+pub fn measure(a: &Solid, b: &Solid) -> Measurement {
     let Some((distance, on_a, on_b)) = closest(a, b) else {
         return (f64::INFINITY, DVec3::ZERO, DVec3::ZERO, false);
     };
@@ -948,21 +1019,26 @@ pub(super) fn measure(a: &Solid, b: &Solid) -> Measurement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_core_ops::geom::author;
 
     /// A cube of side 2 around the origin, optionally without its last face.
     fn cube(open: bool) -> Solid {
-        let geometry = author::cube(1.0);
-        let points = geometry
-            .positions
-            .iter()
-            .map(|p| DVec3::from_array(p.map(f64::from)))
+        let points = (0..8)
+            .map(|i| {
+                let axis = |bit| if i & bit == 0 { -1.0 } else { 1.0 };
+                DVec3::new(axis(4), axis(2), axis(1))
+            })
             .collect();
-        let mut faces: Vec<[usize; 3]> = author::polygons(&geometry)
-            .iter()
-            .flat_map(|quad| [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]])
-            .map(|triangle| triangle.map(|v| v as usize))
-            .collect();
+        let mut faces: Vec<_> = [
+            [0, 1, 3, 2],
+            [2, 3, 7, 6],
+            [6, 7, 5, 4],
+            [4, 5, 1, 0],
+            [2, 6, 4, 0],
+            [7, 3, 1, 5],
+        ]
+        .into_iter()
+        .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+        .collect();
         if open {
             faces.truncate(10);
         }

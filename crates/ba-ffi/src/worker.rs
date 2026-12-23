@@ -177,6 +177,51 @@ pub(crate) fn resolve(requested: Option<String>) -> Result<PathBuf> {
     }
 }
 
+// The standalone worker accepts scene slabs by path. Keep the transport on
+// tmpfs on Linux, including raw texture bytes and intermediate proof frames.
+pub(super) fn scratch() -> Result<tempfile::TempDir> {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/dev/shm").is_dir() {
+        return tempfile::tempdir_in("/dev/shm").map_err(crate::io);
+    }
+    tempfile::tempdir().map_err(crate::io)
+}
+
+pub(super) fn png(
+    dir: &std::path::Path,
+    (desc, data): (Vec<u8>, Vec<u8>),
+    device: &str,
+    path: &std::path::Path,
+) -> Result {
+    use crate::{engine, invalid, io};
+    if !matches!(device, "CPU" | "METAL" | "OPTIX") {
+        return Err(invalid("invalid device"));
+    }
+    let descriptor = dir.join("scene.bsg");
+    let arena = dir.join("scene.bin");
+    std::fs::write(&descriptor, desc).map_err(io)?;
+    std::fs::write(&arena, data).map_err(io)?;
+    let output = std::process::Command::new(resolve(None)?)
+        .arg("--scene")
+        .arg(descriptor)
+        .arg("--arena")
+        .arg(arena)
+        .arg("--out-png")
+        .arg(path)
+        .arg("--device")
+        .arg(device)
+        .output()
+        .map_err(io)?;
+    if !output.status.success() {
+        return Err(engine(format!(
+            "{device}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

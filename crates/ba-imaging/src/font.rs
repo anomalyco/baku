@@ -8,7 +8,7 @@
 /// of the font. Covers digits, both letter cases and the punctuation typical
 /// variant labels use ("35mm f/2.8 h=0.9m 30°").
 #[rustfmt::skip]
-pub(crate) fn glyph(ch: char) -> Option<[u8; 7]> {
+pub fn glyph(ch: char) -> Option<[u8; 7]> {
     Some(match ch {
         ' ' => [0, 0, 0, 0, 0, 0, 0],
         '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],

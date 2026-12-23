@@ -94,7 +94,10 @@ impl Import {
             let mut texture =
                 |tex: gltf::Texture<'_>, uv: u32, channel, strength| -> anyhow::Result<()> {
                     ensure!(uv == 0, "expected TEXCOORD_0");
-                    let Image::View { view, .. } = tex.source().source() else {
+                    // Workspace builds may enable gltf allow_empty_texture.
+                    let source: Option<gltf::Image<'_>> = tex.source().into();
+                    let Image::View { view, .. } = source.context("missing GLB image")?.source()
+                    else {
                         anyhow::bail!("embed GLB textures")
                     };
                     let image = buffer(view.buffer())

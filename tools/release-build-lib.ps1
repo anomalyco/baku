@@ -28,10 +28,10 @@ $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
 $bindings = 'baku.blood', 'package.blood', 'smoke.blood', 'film.blood', 'cli.blood', 'film_tests.blood',
-    'assets.blood', 'fluid.blood', 'model.blood', 'objects.blood', 'shader.blood',
+    'assets.blood', 'fluid.blood', 'model.blood', 'objects.blood', 'shader.blood', 'texture.blood', 'vision.blood',
     'references\characters.md', 'references\diagnosis.md', 'references\fluid.md', 'references\geometry.md', 'references\lighting.md', 'references\materials.md',
     'references\dynamics.md', 'references\shader.md',
-    'examples\diagnostics.blood', 'examples\shader_decal.blood', 'examples\gauge.png',
+    'examples\diagnostics.blood', 'examples\inspection.blood', 'examples\shader_decal.blood', 'examples\gauge.png',
     'SKILL.md', 'examples\demo_blood_rig.blood', 'scripts\baku-blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }

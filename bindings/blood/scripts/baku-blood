@@ -29,9 +29,12 @@ fi
 export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export DYLD_LIBRARY_PATH="$lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+built=$root/build/ba-cycles-worker/package/ba-cycles-worker
 installed=$HOME/.local/share/baku/current/lib/cycles/ba-cycles-worker
 if [[ -n ${BAKU_CYCLES_WORKER:-} ]]; then
   export BA_CYCLES_WORKER="$BAKU_CYCLES_WORKER"
+elif [[ -z ${BA_CYCLES_WORKER:-} && -x "$built" ]]; then
+  export BA_CYCLES_WORKER="$built"
 elif [[ -z ${BA_CYCLES_WORKER:-} && ! -x "$lib/cycles/ba-cycles-worker" && -x $installed ]]; then
   export BA_CYCLES_WORKER="$installed"
 fi
