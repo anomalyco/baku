@@ -16,6 +16,9 @@ fn tile(img: RgbImage, label: String) -> RgbTile {
     }
 }
 fn sheet(tiles: Vec<RgbTile>, cols: usize, path: &str) -> Result {
+    if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
     compose_contact_sheet_rgb8(
         tiles,
         &ContactSheetOptions {
@@ -152,12 +155,6 @@ fn grid(img: &mut RgbImage, center: Vec3, back: Vec3, span: f32) {
         label(img, &text, x, y, scale)
     }
 }
-fn render(job: (Vec<u8>, Vec<u8>), device: &str) -> Result<RgbaImage> {
-    let dir = worker::scratch()?;
-    let path = dir.path().join("preview.png");
-    worker::png(dir.path(), job, device, &path)?;
-    Ok(image::open(path).map_err(engine)?.into_rgba8())
-}
 /// # Safety
 /// See baku.h. ids is a list of count mesh IDs, or empty for all visible meshes.
 #[unsafe(no_mangle)]
@@ -175,8 +172,8 @@ pub unsafe extern "C" fn ba_scene_views(
 ) -> BaStatus {
     boundary(|| unsafe {
         let f = pointer(film.cast_mut())?.read();
-        let device = text(device)?;
-        let path = text(png)?;
+        let device = worker::normalize_device(&text(device)?)?;
+        let path = path_text(png)?;
         let preset = text(preset)?;
         if rulers > 1 || f.width == 0 || f.height == 0 {
             return Err(invalid("invalid rulers or dimensions"));
@@ -256,7 +253,7 @@ pub unsafe extern "C" fn ba_scene_views(
                     camera.eye = (center + back * radius).into();
                 }
                 let pose = film::aim(camera.eye, camera.target)?;
-                let job = d.export_configured(
+                let snap = d.export_snapshot_configured(
                     frame,
                     [f.width, f.height, f.samples],
                     Some([0.; 2]),
@@ -286,7 +283,10 @@ pub unsafe extern "C" fn ba_scene_views(
                         Ok(())
                     },
                 )?;
-                let mut img = image::DynamicImage::ImageRgba8(render(job, &device)?).into_rgb8();
+                let mut img = image::DynamicImage::ImageRgba8(worker::render_snapshot(
+                    snap, f.width, f.height, f.samples, &device,
+                )?)
+                .into_rgb8();
                 if ortho && rulers == 1 {
                     grid(&mut img, center, back, span)
                 }
@@ -322,7 +322,7 @@ fn load(path: String) -> Result<RgbaImage> {
 pub unsafe extern "C" fn ba_image_stats(path: *const c_char, out: *mut BaImageStats) -> BaStatus {
     boundary(|| unsafe {
         let out = pointer(out)?;
-        let img = load(text(path)?)?;
+        let img = load(path_text(path)?)?;
         let (width, height) = img.dimensions();
         let (mut lo, mut hi) = (1f64, 0f64);
         let (mut mean, mut m2, mut clipped) = (0., 0., 0u64);
@@ -473,6 +473,9 @@ fn compare(a: RgbaImage, b: RgbaImage, path: &str, visual: bool) -> Result<BaDif
             path,
         )?;
     } else {
+        if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
         heat.save_with_format(path, image::ImageFormat::Png)
             .map_err(engine)?;
     }
@@ -492,9 +495,9 @@ macro_rules! image_diff {
         ) -> BaStatus {
             boundary(|| unsafe {
                 pointer(out)?.write(compare(
-                    load(text(before)?)?,
-                    load(text(after)?)?,
-                    &text(png)?,
+                    load(path_text(before)?)?,
+                    load(path_text(after)?)?,
+                    &path_text(png)?,
                     $visual,
                 )?);
                 Ok(())
@@ -516,8 +519,8 @@ fn snapshot(
     triangles: &mut HashMap<Triangle, i64>,
     sign: i64,
 ) -> Result<RgbaImage> {
-    let job = with(&SCENES, scene, |d| {
-        d.export_configured(
+    let snap = with(&SCENES, scene, |d| {
+        d.export_snapshot_configured(
             frame,
             [cfg.width, cfg.height, cfg.samples],
             cfg.interval()?,
@@ -545,7 +548,7 @@ fn snapshot(
             },
         )
     })?;
-    render(job, device)
+    worker::render_snapshot(snap, cfg.width, cfg.height, cfg.samples, device)
 }
 
 /// # Safety
@@ -564,11 +567,11 @@ pub unsafe extern "C" fn ba_visual_diff_scenes(
     boundary(|| unsafe {
         let out = pointer(out)?;
         let f = pointer(film.cast_mut())?.read();
-        let device = text(device)?;
+        let device = worker::normalize_device(&text(device)?)?;
         let mut geometry = HashMap::new();
         let a = snapshot(before, frame_a, f, &device, &mut geometry, 1)?;
         let b = snapshot(after, frame_b, f, &device, &mut geometry, -1)?;
-        let mut diff = compare(a, b, &text(png)?, true)?;
+        let mut diff = compare(a, b, &path_text(png)?, true)?;
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         for (face, n) in geometry {
             if n != 0 {

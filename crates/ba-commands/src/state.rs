@@ -95,6 +95,10 @@ pub struct SessionState {
     /// `ImpactingInteractivity` / `InnocentVictim` reset on this scene.
     /// `None` for normal scenes (zero overhead); cleared on scene open/reset.
     pub(crate) metal_tile_cap: Option<i32>,
+    /// Resident hot-loaded Blood scene synchronized with `NativeEngine`.
+    pub blood_scene: Option<crate::handlers::blood::BloodSceneState>,
+    /// Persistent isolated `ba-cycles-worker --serve` for warm Blood renders.
+    pub blood_renderer: crate::handlers::blood::BloodRenderer,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -180,6 +184,8 @@ impl SessionState {
             file_run: None,
             extensions_project: None,
             metal_tile_cap: None,
+            blood_scene: None,
+            blood_renderer: Default::default(),
         }
     }
 

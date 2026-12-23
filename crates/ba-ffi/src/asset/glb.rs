@@ -3,17 +3,19 @@
 use super::*;
 use gltf::{buffer::Source, image::Source as Image, mesh::Mode};
 
+#[derive(Clone)]
 struct Joint {
     name: String,
     local: Mat4,
     parent: Option<usize>,
 }
+#[derive(Clone)]
 struct Skin {
     mesh: usize,
     bones: Vec<(usize, Mat4)>,
     weights: Vec<Vec<(u16, f32)>>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Skeleton {
     nodes: Vec<Joint>,
     skins: Vec<Skin>,
@@ -95,6 +97,7 @@ impl Import {
                 |tex: gltf::Texture<'_>, uv: u32, channel, strength| -> anyhow::Result<()> {
                     ensure!(uv == 0, "expected TEXCOORD_0");
                     // Workspace builds may enable gltf allow_empty_texture.
+                    #[allow(clippy::useless_conversion)]
                     let source: Option<gltf::Image<'_>> = tex.source().into();
                     let Image::View { view, .. } = source.context("missing GLB image")?.source()
                     else {
@@ -278,13 +281,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.glb");
         fs::write(&path, bytes)?;
-        let mut d = Document {
-            scene: Scene::default(),
-            film: Default::default(),
-            textures: Default::default(),
-            source: None,
-            edited: false,
-        };
+        let mut d = Document::default();
         Import::glb(&path)?.install(&mut d, true)?;
         let clip = BmotClip {
             fps: 24.,

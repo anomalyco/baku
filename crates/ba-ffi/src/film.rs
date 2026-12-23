@@ -10,23 +10,23 @@ use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 type Keys = BTreeMap<u32, [f32; 3]>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Timeline {
     pub frame: u32,
     pub smooth: HashMap<u32, f32>,
     pub hidden: std::collections::HashSet<u32>,
     pub objects: objects::Objects,
     pub parents: HashMap<u32, u32>,
-    locations: HashMap<u32, Keys>,
-    rotations: HashMap<u32, Keys>,
-    shots: BTreeMap<u32, (String, Transform, BaCamera)>,
-    beats: BTreeMap<u32, String>,
-    lights: Vec<(Transform, BaLight)>,
+    pub(super) locations: HashMap<u32, Keys>,
+    pub(super) rotations: HashMap<u32, Keys>,
+    pub(super) shots: BTreeMap<u32, (String, Transform, BaCamera)>,
+    pub(super) beats: BTreeMap<u32, String>,
+    pub(super) lights: Vec<(Transform, BaLight)>,
     pub hdri: Option<ba_scene_graph::MaterialGraph>,
     pub atmosphere: Option<[f32; 4]>,
-    pub smoke: Vec<smoke::Smoke>,
+    pub smoke: Vec<Arc<Mutex<smoke::Smoke>>>,
     pub assets: Vec<asset::Asset>,
-    pub liquids: Vec<liquid::Source>,
+    pub liquids: Vec<Arc<Mutex<liquid::Source>>>,
 }
 
 pub(super) struct Sample<'a> {
@@ -123,8 +123,9 @@ impl Timeline {
             rain: vec![],
             velocity: HashMap::new(),
         };
-        for (i, source) in self.liquids.iter_mut().enumerate() {
-            source.append(frame, i, &mut sample).map_err(engine)?;
+        for (i, source) in self.liquids.iter().enumerate() {
+            let mut guard = source.lock().map_err(|_| engine("fluid source poisoned"))?;
+            guard.append(frame, i, &mut sample).map_err(engine)?;
         }
         Ok(sample)
     }
@@ -159,10 +160,20 @@ impl Document {
     pub(super) fn export_configured(
         &mut self,
         frame: u32,
-        [width, height, samples]: [u32; 3],
+        dims: [u32; 3],
         shutter: Option<[f32; 2]>,
         configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let snapshot = self.export_snapshot_configured(frame, dims, shutter, configure)?;
+        scene::encode_snapshot(&snapshot).map_err(engine)
+    }
+    pub(super) fn export_snapshot_configured(
+        &mut self,
+        frame: u32,
+        [width, height, samples]: [u32; 3],
+        shutter: Option<[f32; 2]>,
+        configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
+    ) -> Result<ba_scene_graph::Snapshot> {
         let interval = match (shutter, self.film.shots.range(..=frame).next_back()) {
             (Some(v), _) => v,
             (_, Some((_, (_, _, c)))) => {
@@ -174,7 +185,7 @@ impl Document {
         let mut sample = self.film.sample(&self.scene, frame)?;
         let rain = std::mem::take(&mut sample.rain);
         let normals = std::mem::take(&mut sample.normals);
-        scene::export_frame(
+        scene::export_snapshot(
             &sample.scene,
             &self.textures,
             width,
@@ -232,8 +243,11 @@ impl Document {
                     graph.entities.remove(&scene::id(3, id as usize));
                     graph.meshes.remove(&scene::id(4, id as usize));
                 }
-                for (i, source) in self.film.smoke.iter_mut().enumerate() {
-                    source.append(graph, i, frame)?;
+                for (i, source) in self.film.smoke.iter().enumerate() {
+                    let mut guard = source
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("smoke source poisoned"))?;
+                    guard.append(graph, i, frame)?;
                 }
                 graph.frame = i32::try_from(frame)?;
                 self.film.objects.export(graph)?;
@@ -540,7 +554,7 @@ pub extern "C" fn ba_scene_assign(scene: u64, id: u32, mat: u32) -> BaStatus {
 pub unsafe extern "C" fn ba_scene_texture(scene: u64, mat: u32, path: *const c_char) -> BaStatus {
     edit(scene, |d| {
         check_material(d, mat)?;
-        let bytes = fs::read(unsafe { text(path)? }).map_err(io)?;
+        let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
         d.textures.base_color(mat as usize, bytes).map_err(engine)
     })
 }
@@ -703,7 +717,10 @@ pub unsafe extern "C" fn ba_scene_light(scene: u64, light: *const BaLight) -> Ba
 pub extern "C" fn ba_scene_frame(scene: u64, frame: u32) -> BaStatus {
     boundary(|| {
         with(&SCENES, scene, |d| {
-            d.film.frame = frame;
+            if d.film.frame != frame {
+                d.film.frame = frame;
+                d.edited = true;
+            }
             Ok(())
         })
     })
@@ -741,30 +758,30 @@ pub unsafe extern "C" fn ba_scene_render(
 ) -> BaStatus {
     boundary(|| {
         let cfg = unsafe { pointer(film.cast_mut())?.read() };
-        let (device, path) = unsafe { (text(device)?, text(png)?) };
+        let (raw_device, path) = unsafe { (text(device)?, path_text(png)?) };
+        let device = worker::normalize_device(&raw_device)?;
         if count == 0
             || count > isize::MAX as usize / 4
             || cfg.columns == 0 && count != 1
-            || !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL")
         {
             return Err(invalid("invalid device or frame list"));
         }
         let frames =
             unsafe { std::slice::from_raw_parts(pointer(frames.cast_mut())?.as_ptr(), count) };
+        if let Some(parent) = Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
         let dir = worker::scratch()?;
         let mut tiles = Vec::new();
+        let mut snapshots = Vec::with_capacity(frames.len());
         with(&SCENES, scene, |d| {
-            for (i, &frame) in frames.iter().enumerate() {
-                let (desc, data) = d.export_with(
+            for &frame in frames {
+                let snapshot = d.export_snapshot_configured(
                     frame,
-                    cfg.width,
-                    cfg.height,
-                    cfg.samples,
+                    [cfg.width, cfg.height, cfg.samples],
                     cfg.interval()?,
-                    None,
+                    |_| Ok(()),
                 )?;
-                let tile = dir.path().join(format!("{i}.png"));
-                worker::png(dir.path(), (desc, data), &device, &tile)?;
                 let mut label = format!("F{frame:03}");
                 if let Some((_, (name, _, _))) = d.film.shots.range(..=frame).next_back() {
                     label.push_str(&format!("  {name}"));
@@ -772,16 +789,155 @@ pub unsafe extern "C" fn ba_scene_render(
                 if let Some(name) = d.film.beats.get(&frame) {
                     label.push_str(&format!("  {name}"));
                 }
-                tiles.push(ContactSheetTile::with_label(tile, label));
+                snapshots.push((snapshot, label));
             }
             Ok(())
         })?;
-        if cfg.columns == 0 {
-            fs::copy(&tiles[0].path, path).map_err(io)?;
-        } else {
-            compose_contact_sheet(&tiles, cfg.columns as usize, 4, 0, Path::new(&path))
-                .map_err(engine)?;
+        for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
+            let img = worker::render_snapshot(snapshot, cfg.width, cfg.height, cfg.samples, &device)?;
+            if cfg.columns == 0 {
+                img.save_with_format(&path, image::ImageFormat::Png).map_err(engine)?;
+                return Ok(());
+            }
+            let tile = dir.path().join(format!("{i}.png"));
+            img.save_with_format(&tile, image::ImageFormat::Png).map_err(engine)?;
+            tiles.push(ContactSheetTile::with_label(tile, label));
         }
+        compose_contact_sheet(&tiles, cfg.columns as usize, 4, 0, Path::new(&path))
+            .map_err(engine)?;
+        Ok(())
+    })
+}
+
+pub(super) fn parse_light(mut l: BaLight) -> Result<(Transform, BaLight)> {
+    if !(1..=4).contains(&l.kind)
+        || !nonnegative(l.rgb)
+        || !nonnegative([l.energy, l.size, l.kelvin])
+        || !l.eye.into_iter().all(f32::is_finite)
+        || !(0.0..=std::f32::consts::PI).contains(&l.angle)
+        || !(0.0..=1.0).contains(&l.blend)
+        || l.kind == 4 && l.size == 0.
+        || l.kind == 2 && l.size > std::f32::consts::PI
+    {
+        return Err(invalid("invalid light"));
+    }
+    if l.kelvin > 0. {
+        let tint = ba_fluid_gpu::materials::blackbody_color(l.kelvin);
+        l.rgb = std::array::from_fn(|i| l.rgb[i] * tint[i]);
+    }
+    let pose = if l.kind == 1 {
+        Transform {
+            location: l.eye,
+            ..Default::default()
+        }
+    } else {
+        aim(l.eye, l.target)?
+    };
+    Ok((pose, l))
+}
+
+/// # Safety
+/// name and out must be valid for the call as specified in baku.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_find_material(
+    scene: u64,
+    name: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let name = unsafe { text(name)? };
+        let out = pointer(out)?;
+        with(&SCENES, scene, |d| {
+            let id = d
+                .scene
+                .materials
+                .iter()
+                .position(|m| m.name == name)
+                .ok_or_else(|| invalid("unknown material name"))?;
+            unsafe { out.write(id as u32) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// spec points to one initialized BaPbr.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_pbr(
+    scene: u64,
+    material: u32,
+    spec: *const BaPbr,
+) -> BaStatus {
+    edit(scene, |d| {
+        check_material(d, material)?;
+        let p = unsafe { pointer(spec.cast_mut())?.read() };
+        let idx = material as usize;
+        let graph = p
+            .graph(&mut d.textures.assets)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let name = d.scene.materials[idx].name.clone();
+        d.textures.graphs.insert(idx, graph);
+        d.scene.materials[idx] = p.shader(name);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_scene_clear_lights(scene: u64) -> BaStatus {
+    edit(scene, |d| {
+        d.film.lights.clear();
+        d.scene.energy = 0.;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// light points to one initialized BaLight.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_light(
+    scene: u64,
+    index: u32,
+    light: *const BaLight,
+) -> BaStatus {
+    edit(scene, |d| {
+        let raw = unsafe { pointer(light.cast_mut())?.read() };
+        let (pose, l) = parse_light(raw)?;
+        let idx = index as usize;
+        if idx > d.film.lights.len() {
+            return Err(invalid("light index out of range"));
+        }
+        if idx == 0 {
+            d.scene.light = pose.clone();
+            d.scene.light_color = l.rgb;
+            d.scene.energy = l.energy;
+        }
+        if idx == d.film.lights.len() {
+            d.film.lights.push((pose, l));
+        } else {
+            d.film.lights[idx] = (pose, l);
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// count points to one writable u32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_light_count(scene: u64, count: *mut u32) -> BaStatus {
+    boundary(|| {
+        let count = pointer(count)?;
+        with(&SCENES, scene, |d| {
+            unsafe { count.write(d.film.lights.len() as u32) };
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_scene_remove_mesh(scene: u64, id: u32) -> BaStatus {
+    edit(scene, |d| {
+        mesh(d, id)?;
+        d.film.hidden.insert(id);
         Ok(())
     })
 }

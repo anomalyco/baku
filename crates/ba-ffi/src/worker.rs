@@ -222,6 +222,151 @@ pub(super) fn png(
     Ok(())
 }
 
+#[derive(Copy, Clone)]
+struct ErasedLiveHook(*mut ());
+
+type LiveTrampoline = unsafe fn(
+    ErasedLiveHook,
+    std::sync::Arc<ba_scene_graph::Snapshot>,
+    u32,
+    u32,
+    u32,
+    &str,
+) -> anyhow::Result<image::RgbaImage>;
+
+type LiveHookSlot = Option<(ErasedLiveHook, LiveTrampoline)>;
+
+thread_local! {
+    static LIVE_HOOK: std::cell::Cell<LiveHookSlot> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_live_render<F, T>(hook: Option<&mut F>, f: impl FnOnce() -> T) -> T
+where
+    F: FnMut(
+        std::sync::Arc<ba_scene_graph::Snapshot>,
+        u32,
+        u32,
+        u32,
+        &str,
+    ) -> anyhow::Result<image::RgbaImage>,
+{
+    unsafe fn trampoline<F>(
+        erased: ErasedLiveHook,
+        snapshot: std::sync::Arc<ba_scene_graph::Snapshot>,
+        w: u32,
+        h: u32,
+        spp: u32,
+        device: &str,
+    ) -> anyhow::Result<image::RgbaImage>
+    where
+        F: FnMut(
+            std::sync::Arc<ba_scene_graph::Snapshot>,
+            u32,
+            u32,
+            u32,
+            &str,
+        ) -> anyhow::Result<image::RgbaImage>,
+    {
+        // SAFETY: `erased` points to a live `&mut F` guarded on this thread's stack until `Guard::drop`.
+        let cb = unsafe { &mut *erased.0.cast::<F>() };
+        cb(snapshot, w, h, spp, device)
+    }
+
+    struct Guard(LiveHookSlot);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LIVE_HOOK.try_with(|slot| slot.set(self.0));
+        }
+    }
+
+    let next: LiveHookSlot = hook.map(|cb| {
+        (
+            ErasedLiveHook((cb as *mut F).cast::<()>()),
+            trampoline::<F> as LiveTrampoline,
+        )
+    });
+    let prev = LIVE_HOOK.with(|slot| slot.replace(next));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn normalize_device(raw: &str) -> Result<String> {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "CPU" | "OPTIX" | "METAL" => return Ok(up),
+        "GPU" | "AUTO" => {}
+        _ => return Err(crate::invalid("invalid device")),
+    }
+    if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+        return Ok("CPU".to_owned());
+    }
+    static DEVICES: LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>> =
+        LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(bin) = resolve(None) else {
+        return Ok(if cfg!(target_os = "macos") {
+            "METAL".to_owned()
+        } else {
+            "OPTIX".to_owned()
+        });
+    };
+    let list = {
+        let mut cache = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&bin) {
+            existing.clone()
+        } else {
+            let detected = std::process::Command::new(&bin)
+                .arg("--list-devices")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("devices="))
+                        .map(|s| {
+                            s.split(',')
+                                .map(|d| d.trim().to_ascii_uppercase())
+                                .filter(|d| !d.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                })
+                .unwrap_or_else(|| vec!["CPU".to_owned()]);
+            cache.insert(bin, detected.clone());
+            detected
+        }
+    };
+    let want = if cfg!(target_os = "macos") {
+        "METAL"
+    } else {
+        "OPTIX"
+    };
+    if list.iter().any(|d| d == want) {
+        Ok(want.to_owned())
+    } else {
+        Ok("CPU".to_owned())
+    }
+}
+
+pub(super) fn render_snapshot(
+    snapshot: ba_scene_graph::Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+) -> Result<image::RgbaImage> {
+    let device = normalize_device(device)?;
+    if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
+        // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
+        return unsafe { call(erased, std::sync::Arc::new(snapshot), width, height, samples, &device) }
+            .map_err(crate::engine);
+    }
+    let job = crate::scene::encode_snapshot(&snapshot).map_err(crate::engine)?;
+    let dir = scratch()?;
+    let path = dir.path().join("preview.png");
+    png(dir.path(), job, &device, &path)?;
+    Ok(image::open(path).map_err(crate::engine)?.into_rgba8())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

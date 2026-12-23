@@ -161,9 +161,9 @@ pub unsafe extern "C" fn ba_scene_bake(
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            text(device)?,
+            worker::normalize_device(&text(device)?)?,
             frame,
-            text(path)?,
+            path_text(path)?,
             kind,
             Some((id, margin, worker::requested(filter)?.unwrap_or_default())),
         )
@@ -204,9 +204,9 @@ pub unsafe extern "C" fn ba_scene_render_aovs(
         job(
             scene,
             pointer(film.cast_mut())?.read(),
-            text(device)?,
+            worker::normalize_device(&text(device)?)?,
             frame,
-            text(path)?,
+            path_text(path)?,
             pass,
             None,
         )

@@ -350,6 +350,7 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     ba_bake_gpu::release_idle();
     ba_eval_gpu::release_idle();
     ctx.state.metal_tile_cap = None;
+    ctx.state.blood_scene = None;
     ctx.state.loaded_source = None;
     ctx.state.access = Default::default();
     // The external files of the scene that is gone are no inputs of the new one.

@@ -1,0 +1,17 @@
+namespace baku
+
+pub extern service Hotload {
+    fn bind(api: u64) -> i32 = "ba_hotload_bind";
+    fn unbind() = "ba_hotload_unbind";
+}
+
+pub fn hotload_begin(api: u64) needs { Baku, Hotload } fails { BaError } {
+    let st = Hotload.bind(api)
+    if st != BA_OK {
+        fail BaError { status: st }
+    }
+}
+
+pub fn hotload_end() needs { Hotload } {
+    Hotload.unbind()
+}

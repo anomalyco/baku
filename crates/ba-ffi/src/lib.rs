@@ -8,6 +8,7 @@ mod dynamics;
 mod eval;
 mod film;
 mod fluid;
+mod host;
 mod liquid;
 mod model;
 mod motion;
@@ -27,6 +28,7 @@ pub use asset::*;
 pub use dynamics::*;
 pub use film::*;
 pub use fluid::*;
+pub use host::*;
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;
@@ -80,6 +82,7 @@ fn io(e: std::io::Error) -> Failure {
 
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
+    static BASE_DIR: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
@@ -188,12 +191,34 @@ unsafe fn text(p: *const c_char) -> Result<String> {
     Ok(s.to_owned())
 }
 
+fn resolve_host_path(raw: String) -> String {
+    let p = std::path::Path::new(&raw);
+    if p.is_absolute() {
+        return raw;
+    }
+    BASE_DIR
+        .try_with(|dir| {
+            dir.borrow()
+                .as_ref()
+                .map(|base| base.join(p).to_string_lossy().into_owned())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(raw)
+}
+
+unsafe fn path_text(p: *const c_char) -> Result<String> {
+    Ok(resolve_host_path(unsafe { text(p) }?))
+}
+
+#[derive(Clone, Default)]
 struct Document {
     film: film::Timeline,
     scene: Scene,
     textures: scene::Textures,
     source: Option<Vec<u8>>,
     edited: bool,
+    live_borrowed: bool,
 }
 static SCENES: Table<Document> = table();
 // Writer corner offsets are signed 32-bit, and FFI slices must fit isize.
@@ -206,16 +231,7 @@ const MAX_TRIANGLES: usize = MAX_VERTICES / 3;
 pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
-        let id = insert(
-            &SCENES,
-            Document {
-                film: film::Timeline::default(),
-                scene: Scene::default(),
-                textures: scene::Textures::default(),
-                source: None,
-                edited: false,
-            },
-        )?;
+        let id = insert(&SCENES, Document::default())?;
         unsafe { out.write(id) };
         Ok(())
     })
@@ -227,7 +243,7 @@ pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
 pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64) -> BaStatus {
     boundary(|| {
         let out = pointer(out)?;
-        let path = unsafe { text(path) }?;
+        let path = unsafe { path_text(path) }?;
         let bytes = fs::read(&path).map_err(io)?;
         let mut textures = scene::Textures::default();
         let base = std::path::Path::new(&path)
@@ -243,6 +259,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
                 textures,
                 source: Some(bytes),
                 edited: false,
+                live_borrowed: false,
             },
         )?;
         unsafe { out.write(id) };
@@ -255,7 +272,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) -> BaStatus {
     boundary(|| {
-        let path = unsafe { text(path) }?;
+        let path = unsafe { path_text(path) }?;
         with(&SCENES, scene, |doc| {
             if !doc.edited
                 && let Some(bytes) = &doc.source
@@ -292,7 +309,18 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
 /// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_free(scene: u64) -> BaStatus {
-    boundary(|| remove(&SCENES, scene))
+    boundary(|| {
+        with(&SCENES, scene, |doc| {
+            if doc.live_borrowed {
+                return Err((
+                    BaStatus::InvalidHandle,
+                    "cannot free the host session's live scene".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        remove(&SCENES, scene)
+    })
 }
 
 /// # Safety
@@ -455,7 +483,7 @@ pub unsafe extern "C" fn ba_scene_export_bsg1(
     samples: u32,
 ) -> BaStatus {
     boundary(|| {
-        let (descriptor, arena) = unsafe { (text(descriptor)?, text(arena)?) };
+        let (descriptor, arena) = unsafe { (path_text(descriptor)?, path_text(arena)?) };
         if descriptor == arena {
             return Err(invalid("descriptor and arena must differ"));
         }
@@ -514,11 +542,11 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         let options = unsafe { pointer(options.cast_mut())?.read() };
         let (worker, descriptor, arena, out, device) = unsafe {
             (
-                worker::requested(worker)?,
-                text(descriptor)?,
-                text(arena)?,
-                text(out_exr)?,
-                text(device)?,
+                worker::requested(worker)?.map(resolve_host_path),
+                path_text(descriptor)?,
+                path_text(arena)?,
+                path_text(out_exr)?,
+                worker::normalize_device(&text(device)?)?,
             )
         };
         if !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL")

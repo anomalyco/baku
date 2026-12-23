@@ -75,6 +75,12 @@ pub extern service Baku {
     fn delight(scene: u64, image: u32, strength: f32, specular: f32, mut id: u32) -> i32 = "ba_texture_delight";
     fn project_texture(scene: u64, mesh: u32, uv: std.ffi.CStr, views: [BaPhoto], size: u32, gutter: u32, mut id: u32, mut coverage: f64) -> i32 = "ba_texture_project";
     fn find_mesh(scene: u64, name: std.ffi.CStr, mut id: u32) -> i32 = "ba_scene_find_mesh";
+    fn find_material(scene: u64, name: std.ffi.CStr, mut id: u32) -> i32 = "ba_scene_find_material";
+    fn set_pbr(scene: u64, mat: u32, @ptr spec: [Pbr]) -> i32 = "ba_scene_set_pbr";
+    fn clear_lights(scene: u64) -> i32 = "ba_scene_clear_lights";
+    fn set_light(scene: u64, index: u32, @ptr lamp: [Light]) -> i32 = "ba_scene_set_light";
+    fn light_count(scene: u64, mut count: u32) -> i32 = "ba_scene_light_count";
+    fn remove_mesh(scene: u64, id: u32) -> i32 = "ba_scene_remove_mesh";
     fn views(scene: u64, @ptr cfg: [BaFilm], device: std.ffi.CStr, frame: u32, preset: std.ffi.CStr, ids: [u32], rulers: u32, steps: u32, png: std.ffi.CStr) -> i32 = "ba_scene_views";
     fn camera_fit(scene: u64, ids: [u32], width: u32, height: u32, az: f32, el: f32, fill: f32, lens: f32, mut result: Camera) -> i32 = "ba_camera_fit";
     fn camera_project(@ptr cam: [Camera], width: u32, height: u32, @ptr p: [f32], inverse: u32, @ptr mut result: [f32]) -> i32 = "ba_camera_project";

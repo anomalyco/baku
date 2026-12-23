@@ -432,6 +432,171 @@ BaStatus ba_visual_diff(const char *before, const char *after, const char *sheet
 BaStatus ba_visual_diff_scenes(BaScene before, uint32_t frame_a, BaScene after, uint32_t frame_b,
                                const BaFilm *film, const char *device, const char *sheet_png, BaDiff *out);
 
+/* Warm-session delta editing helpers: lookup & update materials, lights and meshes in place. */
+BaStatus ba_scene_find_material(BaScene scene, const char *name, uint32_t *id);
+BaStatus ba_scene_set_pbr(BaScene scene, uint32_t material, const BaPbr *pbr);
+BaStatus ba_scene_clear_lights(BaScene scene);
+BaStatus ba_scene_set_light(BaScene scene, uint32_t index, const BaLight *light);
+BaStatus ba_scene_light_count(BaScene scene, uint32_t *count);
+BaStatus ba_scene_remove_mesh(BaScene scene, uint32_t mesh);
+
+/* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
+#define BA_HOST_ABI_VERSION 1u
+
+typedef struct BaHostApi {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  const char *(*last_error)(void);
+  BaStatus (*scene_new)(BaScene *out);
+  BaStatus (*scene_open_blend)(const char *path, BaScene *out);
+  BaStatus (*scene_save_blend)(BaScene scene, const char *path);
+  BaStatus (*scene_free)(BaScene scene);
+  BaStatus (*scene_add_mesh)(BaScene scene, const char *name, const float *xyz, size_t vertex_count,
+                             const uint32_t *indices, size_t triangle_count, uint32_t *mesh_id);
+  BaStatus (*scene_set_transform)(BaScene scene, uint32_t mesh_id, const float *trs);
+  BaStatus (*scene_export_bsg1)(BaScene scene, const char *descriptor, const char *arena,
+                                uint32_t width, uint32_t height, uint32_t samples);
+  BaStatus (*geonodes_eval)(BaScene scene, uint32_t mesh_id, const float *matrix, uint32_t subdivision_levels);
+  BaStatus (*anim_eval_frame)(BaScene scene, const char *armature, float frame);
+  BaStatus (*scene_primitive)(BaScene scene, const char *name, uint32_t kind,
+                              float a, float b, float c, uint32_t segments, uint32_t *mesh_id);
+  BaStatus (*scene_rounded_box)(BaScene scene, const char *name, float x, float y, float z,
+                                float radius, uint32_t segments, uint32_t *mesh);
+  BaStatus (*scene_shading)(BaScene scene, uint32_t mesh, float degrees);
+  BaStatus (*scene_profile)(BaScene scene, const char *name, const float *profile, size_t np,
+                            const float *path, size_t nt, uint32_t segments, uint32_t closed, uint32_t *out);
+  BaStatus (*scene_modify)(BaScene scene, uint32_t mesh, const char *op, float x, float y, uint32_t n);
+  BaStatus (*scene_boolean)(BaScene scene, uint32_t mesh, uint32_t cutter, const char *op);
+  BaStatus (*scene_clearance)(BaScene scene, uint32_t a, uint32_t b, float *signed_aabb_gap);
+  BaStatus (*scene_lint)(BaScene scene);
+  BaStatus (*scene_blank)(const char *image, uint32_t *blank);
+  BaStatus (*scene_import)(BaScene scene, const char *path, uint32_t kind, uint32_t *asset);
+  BaStatus (*scene_part)(BaScene scene, uint32_t asset, const char *name, uint32_t *mesh);
+  BaStatus (*scene_asset_pose)(BaScene scene, uint32_t asset, uint32_t channel,
+                               const char *name, float x, float y, float z);
+  BaStatus (*scene_motion)(BaScene scene, uint32_t asset, const char *bmot, uint32_t start);
+  BaStatus (*scene_uv)(BaScene scene, uint32_t mesh_id, const float *uv, size_t corners);
+  BaStatus (*scene_pose)(BaScene scene, uint32_t mesh_id, uint32_t channel,
+                         uint32_t frame, float x, float y, float z);
+  BaStatus (*scene_parent)(BaScene scene, uint32_t child, uint32_t parent);
+  BaStatus (*scene_material)(BaScene scene, const char *name, const BaMaterial *mat, uint32_t *id);
+  BaStatus (*scene_assign)(BaScene scene, uint32_t mesh_id, uint32_t material);
+  BaStatus (*scene_texture)(BaScene scene, uint32_t material, const char *path);
+  BaStatus (*scene_pbr)(BaScene scene, const char *name, const BaPbr *pbr, uint32_t *material);
+  BaStatus (*scene_map)(BaScene scene, uint32_t material, uint32_t channel, const char *path, float strength);
+  BaStatus (*scene_uv_scale)(BaScene scene, uint32_t material, float u, float v);
+  BaStatus (*shader_node_add)(BaScene scene, uint32_t mat, const char *type, uint32_t *node);
+  BaStatus (*shader_set_float)(BaScene scene, uint32_t mat, uint32_t node, const char *key, float value);
+  BaStatus (*shader_set_int)(BaScene scene, uint32_t mat, uint32_t node, const char *key, int32_t value);
+  BaStatus (*shader_set_vec)(BaScene scene, uint32_t mat, uint32_t node, const char *key, const float xyz[3]);
+  BaStatus (*shader_set_str)(BaScene scene, uint32_t mat, uint32_t node, const char *key, const char *value);
+  BaStatus (*shader_set_bool)(BaScene scene, uint32_t mat, uint32_t node, const char *key, uint32_t value);
+  BaStatus (*shader_set_image)(BaScene scene, uint32_t mat, uint32_t node, const char *path);
+  BaStatus (*shader_set_ramp)(BaScene scene, uint32_t mat, uint32_t node,
+                              const float *pos, const float *rgba, size_t count);
+  BaStatus (*shader_link)(BaScene scene, uint32_t mat, uint32_t src, const char *output,
+                          uint32_t dst, const char *input);
+  BaStatus (*shader_output)(BaScene scene, uint32_t mat, const char *slot, uint32_t src, const char *output);
+  BaStatus (*scene_decal)(BaScene scene, uint32_t target, const char *path, const BaDecal *decal, uint32_t *mesh);
+  BaStatus (*mesh_set_attribute)(BaScene scene, uint32_t mesh, const char *name, uint32_t domain,
+                                 uint32_t components, const float *data, size_t count);
+  BaStatus (*mesh_add_shape_key)(BaScene scene, uint32_t mesh, const char *name,
+                                 const float *xyz, size_t count, uint32_t *key);
+  BaStatus (*mesh_set_shape_key)(BaScene scene, uint32_t mesh, uint32_t key, float weight);
+  BaStatus (*mesh_key_shape_key)(BaScene scene, uint32_t mesh, uint32_t key, uint32_t frame, float weight);
+  BaStatus (*object_set_visibility)(BaScene scene, uint32_t mesh, uint32_t rays, uint32_t holdout,
+                                    uint32_t shadow_catcher);
+  BaStatus (*scene_curves)(BaScene scene, const char *name, uint32_t mat, const float *xyz,
+                           const float *radius, size_t count, const uint32_t *offsets,
+                           size_t strands, uint32_t *mesh);
+  BaStatus (*scene_cloth)(BaScene scene, uint32_t mesh, const BaCloth *cloth, const float *pins,
+                          size_t count, const uint32_t *colliders, size_t collider_count);
+  BaStatus (*scene_soft_body)(BaScene scene, uint32_t mesh, const BaCloth *cloth, const BaSoftBody *solid,
+                              const float *pins, size_t count,
+                              const uint32_t *colliders, size_t collider_count);
+  BaStatus (*scene_hair)(BaScene scene, uint32_t mesh, const BaHair *hair, const float *spheres, size_t count);
+  BaStatus (*scene_rigid)(BaScene scene, const BaRigid *rigid, const BaBody *bodies, size_t count);
+  BaStatus (*scene_hdri)(BaScene scene, const char *path, float strength, float rotation);
+  BaStatus (*scene_sky)(BaScene scene, float r, float g, float b);
+  BaStatus (*scene_atmosphere)(BaScene scene, float elevation, float rotation, float aerosol, float strength);
+  BaStatus (*scene_shot)(BaScene scene, uint32_t frame, const char *name, const BaCamera *camera);
+  BaStatus (*scene_beat)(BaScene scene, uint32_t frame, const char *name);
+  BaStatus (*scene_light)(BaScene scene, const BaLight *light);
+  BaStatus (*scene_jet)(BaScene scene, const char *preset, uint32_t material, const BaJet *jet);
+  BaStatus (*scene_rain)(BaScene scene, uint32_t material, const BaRain *rain);
+  BaStatus (*scene_fluid)(BaScene scene, const char *preset, uint32_t material,
+                          const BaJet *jet, const BaLiquidLook *look, const BaCollider *obstacles,
+                          size_t count, uint32_t particles_per_cell, float jitter);
+  BaStatus (*scene_weather)(BaScene scene, const char *preset, uint32_t material,
+                            const BaRain *rain, const BaLiquidLook *look, const BaWeather *weather,
+                            const char *puddle_preset, const char *surface_preset);
+  BaStatus (*scene_smoke)(BaScene scene, const BaSmoke *smoke, uint32_t *source);
+  BaStatus (*scene_vdb)(BaScene scene, uint32_t source, uint32_t frame, const char *path);
+  BaStatus (*scene_sequence)(BaScene scene, uint32_t material, const char *directory);
+  BaStatus (*scene_frame)(BaScene scene, uint32_t frame);
+  BaStatus (*scene_render)(BaScene scene, const BaFilm *film, const char *device,
+                           const uint32_t *frames, size_t count, const char *png);
+  BaStatus (*scene_bake)(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
+                         uint32_t mesh, const char *type, uint32_t margin, const char *filter,
+                         const char *out);
+  BaStatus (*scene_render_aovs)(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
+                                const char *passes, const char *out);
+  BaStatus (*fluid_create)(const BaWakeConfig *config, BaFluid *out);
+  BaStatus (*fluid_step_ns)(BaFluid sim, uint64_t t_ns);
+  BaStatus (*fluid_read_mask)(BaFluid sim, uint32_t pass_kind, float *out_buf,
+                              size_t capacity, size_t *required);
+  BaStatus (*fluid_free)(BaFluid sim);
+  BaStatus (*render_bsg1)(const char *worker, const char *descriptor, const char *arena,
+                          const char *out_exr, const char *device, const char *aovs);
+  BaStatus (*render_bsg1_with_options)(const char *worker, const char *descriptor, const char *arena,
+                                       const char *out_exr, const char *device, const char *aovs,
+                                       const BaRenderOptions *options);
+  BaStatus (*image_from_rgba8)(BaScene scene, const char *name, uint32_t width, uint32_t height,
+                               const uint8_t *rgba, const char *space, const char *alpha, uint32_t *id);
+  BaStatus (*image_from_rgba32f)(BaScene scene, const char *name, uint32_t width, uint32_t height,
+                                 const float *rgba, const char *space, const char *alpha, uint32_t *id);
+  BaStatus (*image_load)(BaScene scene, const char *path, const char *space, const char *alpha, uint32_t *id);
+  BaStatus (*image_save_png)(BaScene scene, uint32_t image, const char *path);
+  BaStatus (*image_udim)(BaScene scene, const char *name, const uint32_t (*tiles)[2], size_t count,
+                         const char *space, const char *alpha, uint32_t *id);
+  BaStatus (*shader_set_image_id)(BaScene scene, uint32_t mat, uint32_t node, uint32_t image);
+  BaStatus (*scene_map_image)(BaScene scene, uint32_t mat, uint32_t channel, uint32_t image, float strength);
+  BaStatus (*mesh_set_uv_named)(BaScene scene, uint32_t mesh, const char *name, const float *uv, size_t corners);
+  BaStatus (*mesh_uv_unwrap)(BaScene scene, uint32_t mesh, const char *name, const char *method, float margin);
+  BaStatus (*texture_extract)(BaScene scene, uint32_t image, const double quad[8],
+                              uint32_t width, uint32_t height, uint32_t *id);
+  BaStatus (*texture_delight)(BaScene scene, uint32_t image, float strength, float specular_suppress, uint32_t *id);
+  BaStatus (*texture_project)(BaScene scene, uint32_t mesh, const char *uv_name, const BaPhoto *views,
+                              size_t count, uint32_t size, uint32_t gutter, uint32_t *id, double *coverage_pct);
+  BaStatus (*scene_find_mesh)(BaScene scene, const char *name, uint32_t *id);
+  BaStatus (*scene_views)(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
+                          const char *preset, const uint32_t *ids, size_t count,
+                          uint32_t rulers, uint32_t steps, const char *png);
+  BaStatus (*camera_fit)(BaScene scene, const uint32_t *ids, size_t count, uint32_t width, uint32_t height,
+                         float azimuth, float elevation, float fill, float lens_mm, BaCamera *out);
+  BaStatus (*camera_project)(const BaCamera *camera, uint32_t width, uint32_t height,
+                             const float input[3], uint32_t inverse, float out[3]);
+  BaStatus (*spatial_clearance_exact)(BaScene scene, uint32_t a, uint32_t b, BaClearance *out);
+  BaStatus (*spatial_overlaps)(BaScene scene, const uint32_t *ids, size_t count,
+                               BaOverlap *out, size_t capacity, size_t *required);
+  BaStatus (*spatial_section)(BaScene scene, uint32_t mesh, const double origin[3], const double normal[3],
+                              BaSegment *out, size_t capacity, size_t *required);
+  BaStatus (*image_stats)(const char *path, BaImageStats *out);
+  BaStatus (*image_diff)(const char *before, const char *after, const char *heatmap_png, BaDiff *out);
+  BaStatus (*visual_diff)(const char *before, const char *after, const char *sheet_png, BaDiff *out);
+  BaStatus (*visual_diff_scenes)(BaScene before, uint32_t frame_a, BaScene after, uint32_t frame_b,
+                                 const BaFilm *film, const char *device, const char *sheet_png, BaDiff *out);
+  BaStatus (*scene_find_material)(BaScene scene, const char *name, uint32_t *id);
+  BaStatus (*scene_set_pbr)(BaScene scene, uint32_t material, const BaPbr *pbr);
+  BaStatus (*scene_clear_lights)(BaScene scene);
+  BaStatus (*scene_set_light)(BaScene scene, uint32_t index, const BaLight *light);
+  BaStatus (*scene_light_count)(BaScene scene, uint32_t *count);
+  BaStatus (*scene_remove_mesh)(BaScene scene, uint32_t mesh);
+} BaHostApi;
+
+const BaHostApi *ba_host_api(void);
+typedef int32_t (*BaBloodEntryFn)(const BaHostApi *api, BaScene scene);
+
 #ifdef __cplusplus
 }
 #endif

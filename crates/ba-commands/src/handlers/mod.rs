@@ -5,6 +5,7 @@
 #[cfg(feature = "script")]
 pub(crate) mod asset_operators;
 pub mod assets;
+pub mod blood;
 pub mod config;
 pub mod gpu;
 pub mod jobs;

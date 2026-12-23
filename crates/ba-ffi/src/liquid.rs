@@ -129,15 +129,21 @@ pub(super) struct Source {
     input: Input,
 }
 
+struct CachedJetSurface {
+    frame: u32,
+    liquid: FluidMesh,
+    spray: Option<FluidMesh>,
+}
+
 enum Input {
-    Jet(Box<FluidSession>),
+    Jet(Box<FluidSession>, Option<Box<CachedJetSurface>>),
     Rain(Box<(RainConfig, PrecipitationField, Option<DropletMesher>)>),
     Cache(PathBuf, Box<Sequence>),
 }
 
 impl Source {
     fn install(d: &mut Document, layers: Layers, input: Input) -> Result {
-        d.film.liquids.push(Self { layers, input });
+        d.film.liquids.push(Arc::new(Mutex::new(Self { layers, input })));
         Ok(())
     }
 
@@ -150,7 +156,7 @@ impl Source {
         let eye = sample.scene.camera.location;
         let layers = self.layers;
         let fps = match &self.input {
-            Input::Jet(sim) => sim.domain().unwrap().fps,
+            Input::Jet(sim, _) => sim.domain().unwrap().fps,
             Input::Rain(r) => r.0.fps,
             Input::Cache(_, seq) => seq.fps,
         };
@@ -212,23 +218,36 @@ impl Source {
             Ok(())
         };
         match &mut self.input {
-            Input::Jet(sim) => {
-                if frame < sim.current_frame() {
-                    sim.reset()?;
-                }
-                while sim.current_frame() < frame {
-                    sim.step_frame()?;
-                }
-                add("Liquid", sim.extract_mesh()?, layers.body, None, None)?;
-                let spray = sim.read_whitewater()?;
-                if !spray.is_empty() {
-                    add(
-                        "Spray",
-                        Surface::droplets(&spray, sim.domain().unwrap().fps)?.mesh,
-                        layers.spray,
-                        None,
-                        None,
-                    )?;
+            Input::Jet(sim, cached) => {
+                let (liquid_mesh, spray_mesh) = if let Some(hit) = cached
+                    .as_ref()
+                    .filter(|c| c.frame == frame && sim.current_frame() == frame)
+                {
+                    (hit.liquid.clone(), hit.spray.clone())
+                } else {
+                    if frame < sim.current_frame() {
+                        sim.reset()?;
+                    }
+                    while sim.current_frame() < frame {
+                        sim.step_frame()?;
+                    }
+                    let liquid = sim.extract_mesh()?;
+                    let spray = sim.read_whitewater()?;
+                    let spray_mesh = if !spray.is_empty() {
+                        Some(Surface::droplets(&spray, sim.domain().unwrap().fps)?.mesh)
+                    } else {
+                        None
+                    };
+                    *cached = Some(Box::new(CachedJetSurface {
+                        frame,
+                        liquid: liquid.clone(),
+                        spray: spray_mesh.clone(),
+                    }));
+                    (liquid, spray_mesh)
+                };
+                add("Liquid", liquid_mesh, layers.body, None, None)?;
+                if let Some(spray_mesh) = spray_mesh {
+                    add("Spray", spray_mesh, layers.spray, None, None)?;
                 }
             }
             Input::Rain(rain) => {
@@ -439,7 +458,7 @@ pub unsafe extern "C" fn ba_scene_fluid(
         sim.validate_scene_strict()
             .map_err(|e| invalid(&e.to_string()))?;
         let layers = Layers::resolve(d, material, &look, None)?;
-        Source::install(d, layers, Input::Jet(Box::new(sim)))
+        Source::install(d, layers, Input::Jet(Box::new(sim), None))
     })
 }
 
@@ -612,7 +631,7 @@ pub unsafe extern "C" fn ba_scene_sequence(
     directory: *const c_char,
 ) -> BaStatus {
     film::edit(scene, |d| {
-        let path = fs::canonicalize(unsafe { text(directory)? }).map_err(io)?;
+        let path = fs::canonicalize(unsafe { path_text(directory)? }).map_err(io)?;
         let seq = Sequence::open(&path).map_err(engine)?;
         if !seq.layers.contains_key(&Layer::Liquid) && !seq.layers.contains_key(&Layer::Spray) {
             return Err(invalid("no liquid or spray in sequence"));

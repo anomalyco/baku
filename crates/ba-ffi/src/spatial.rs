@@ -227,7 +227,8 @@ pub(super) fn points(d: &mut Document, ids: &[u32], frame: u32) -> Result<Vec<Ve
     if ids.is_empty() {
         selected.extend(d.scene.meshes.len() as u32..scene.meshes.len() as u32);
         for smoke in &d.film.smoke {
-            if let Some([lo, hi]) = smoke.bounds(frame) {
+            let guard = smoke.lock().map_err(|_| engine("smoke lock poisoned"))?;
+            if let Some([lo, hi]) = guard.bounds(frame) {
                 for i in 0..8 {
                     points.push(Vec3::from_array(std::array::from_fn(|j| {
                         if i & (1 << j) == 0 { lo[j] } else { hi[j] }
