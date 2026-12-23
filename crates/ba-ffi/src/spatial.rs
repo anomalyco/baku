@@ -33,7 +33,9 @@ pub unsafe extern "C" fn ba_scene_find_mesh(
                 .scene
                 .meshes
                 .iter()
-                .position(|o| o.name == name)
+                .enumerate()
+                .find(|(i, o)| o.name == name && !d.film.hidden.contains(&(*i as u32)))
+                .map(|(i, _)| i)
                 .ok_or_else(|| invalid("unknown object name"))?;
             pointer(out)?.write(id as u32);
             Ok(())

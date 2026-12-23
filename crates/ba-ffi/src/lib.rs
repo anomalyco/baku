@@ -362,8 +362,10 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         pointer(xyz.cast_mut())?;
         pointer(indices.cast_mut())?;
         with(&SCENES, scene, |doc| {
-            let meshes = &mut doc.scene.meshes;
-            if meshes.iter().any(|m| m.name == name) {
+            let reuse_idx = doc.scene.meshes.iter().position(|m| m.name == name);
+            if let Some(idx) = reuse_idx
+                && !doc.film.hidden.contains(&(idx as u32))
+            {
                 return Err(invalid("duplicate mesh name"));
             }
             // SAFETY: both lengths bounded above; arrays are borrowed for this call only.
@@ -384,13 +386,27 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
                 face_offsets: (0..=triangle_count).map(|i| (3 * i) as i32).collect(),
                 ..Default::default()
             };
-            let id = u32::try_from(meshes.len()).map_err(|_| invalid("too many meshes"))?;
-            doc.film.smooth.insert(id, model::AUTO);
-            meshes.push(MeshObject {
-                name,
-                geometry,
-                ..Default::default()
-            });
+            let id = if let Some(idx) = reuse_idx {
+                let idx_u32 = idx as u32;
+                doc.scene.meshes[idx] = MeshObject {
+                    name,
+                    geometry,
+                    ..Default::default()
+                };
+                doc.film.hidden.remove(&idx_u32);
+                doc.film.smooth.insert(idx_u32, model::AUTO);
+                idx_u32
+            } else {
+                let id = u32::try_from(doc.scene.meshes.len())
+                    .map_err(|_| invalid("too many meshes"))?;
+                doc.film.smooth.insert(id, model::AUTO);
+                doc.scene.meshes.push(MeshObject {
+                    name,
+                    geometry,
+                    ..Default::default()
+                });
+                id
+            };
             doc.edited = true;
             unsafe { out.write(id) };
             Ok(())
