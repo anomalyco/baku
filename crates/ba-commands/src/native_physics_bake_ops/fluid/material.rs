@@ -1,25 +1,26 @@
-//! Cycles optics for fluid playback. One managed material per look is shared by every sample
-//! of a take: a Principled surface with the look's dielectric values and, for a closed
-//! liquid body, Beer–Lambert absorption and scattering in its volume.
+//! Cycles optics for fluid and precipitation playback. One managed material per look is shared
+//! by every sample of a take: advected dual-frequency surface micro-ripples, dual-BSDF turbid
+//! random-walk + heterogeneity swirl, coat film ripple bump, cellular contact foam dissolve,
+//! multi-phase surface Beer-Lambert backface absorption, 3D whitewater droplets/films/bubbles,
+//! Principled Volume gas/fire, and precipitation ribbons, pinned shoreline basins, thin films
+//! and refractive glass/blood lenses.
 
-use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StorageField};
 use ba_fluid_gpu::{
-    GasPreset,
+    FoamConfig, GasPreset, LiquidPreset,
     materials::{
-        BeerLambertLiquidShader, VolumeFireShader, gas_material_preset, material_preset_by_name,
+        BeerLambertLiquidShader, VolumeFireShader, gas_material_preset, liquid_material_preset,
+        material_preset_by_name,
     },
+    precipitation::{Puddle, PuddlePreset, RainConfig, RainOptics, RainPreset, SurfacePreset},
     sequence::{Layer, Sequence},
 };
+use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Custom property that marks a material as one of this module's graphs. Its value is the
 /// name the graph was built under, so a renamed or user-made lookalike is never reused.
 const GRAPH: &str = "baku_fluid_graph";
-
-const PRINCIPLED: &str = "ShaderNodeBsdfPrincipled";
-const OUTPUT: &str = "ShaderNodeOutputMaterial";
-/// Name of the volume node of a liquid body.
-const MEDIUM: &str = "Medium";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -82,206 +83,6 @@ fn resolved_gas_look(seq: &Sequence) -> VolumeFireShader {
     gas_material_preset(GasPreset::Smoke)
 }
 
-/// Resolve the current node and socket by name as the graph is built.
-struct Graph<'a> {
-    engine: &'a mut NativeEngine,
-    material: String,
-}
-
-impl Graph<'_> {
-    fn tree(&self) -> Result<Handle> {
-        let material = self
-            .engine
-            .find(Kind::Material, &self.material)
-            .map_err(text)?;
-        self.engine
-            .node_tree(material)
-            .map_err(text)?
-            .ok_or_else(|| format!("material '{}' has no node tree", self.material))
-    }
-
-    /// The node named `node`, or the first node of that type.
-    fn node(&self, node: &str) -> Result<Handle> {
-        let tree = self.tree()?;
-        for handle in self.engine.nodes(tree).map_err(text)? {
-            let value = self.engine.value(handle).map_err(text)?;
-            if value.string("name") == node || value.string("idname") == node {
-                return Ok(handle);
-            }
-        }
-        Err(format!("material '{}' has no {node} node", self.material))
-    }
-
-    fn input(&self, node: &str, socket: &str) -> Result<Handle> {
-        let handle = self.node(node)?;
-        for input in self.engine.inputs(handle).map_err(text)? {
-            let value = self.engine.value(input).map_err(text)?;
-            if value.string("identifier") == socket || value.string("name") == socket {
-                return Ok(input);
-            }
-        }
-        Err(format!("{node} missing input '{socket}'"))
-    }
-
-    fn scalar(&mut self, node: &str, socket: &str, value: f32) -> Result<()> {
-        let socket = self.input(node, socket)?;
-        self.engine.set_socket_float(socket, value).map_err(text)
-    }
-
-    fn color(&mut self, node: &str, socket: &str, value: [f32; 4]) -> Result<()> {
-        let socket = self.input(node, socket)?;
-        self.engine.set_socket_color(socket, value).map_err(text)
-    }
-
-    fn vector(&mut self, node: &str, socket: &str, value: [f32; 3]) -> Result<()> {
-        let socket = self.input(node, socket)?;
-        self.engine.set_socket_vector(socket, value).map_err(text)
-    }
-
-    fn flag(&mut self, node: &str, socket: &str, value: bool) -> Result<()> {
-        let socket = self.input(node, socket)?;
-        self.engine.set_socket_bool(socket, value).map_err(text)
-    }
-
-    /// Add a volume shader node with its `(type, name)` inputs and its `Volume` output.
-    fn shader(
-        &mut self,
-        idname: &str,
-        name: &str,
-        location: [f32; 2],
-        inputs: &[(&str, &str)],
-    ) -> Result<()> {
-        let tree = self.tree()?;
-        self.engine
-            .create_node_at(tree, idname, name, location)
-            .map_err(text)?;
-        for (kind, socket) in inputs {
-            let node = self.node(name)?;
-            self.engine
-                .create_input_socket(node, kind, socket, socket)
-                .map_err(text)?;
-        }
-        let node = self.node(name)?;
-        self.engine
-            .create_output_socket(node, "NodeSocketShader", "Volume", "Volume")
-            .map_err(text)?;
-        Ok(())
-    }
-
-    /// Remove every link of the fresh tree, leaving its nodes unconnected.
-    fn clear_links(&mut self) -> Result<()> {
-        let tree = self.tree()?;
-        let links = self.engine.links(tree).map_err(text)?;
-        for link in links {
-            self.engine.remove_link(tree, link).map_err(text)?;
-        }
-        Ok(())
-    }
-
-    /// Remove the nodes of one type from the graph.
-    fn remove_nodes(&mut self, idname: &str) -> Result<()> {
-        let tree = self.tree()?;
-        let nodes: Vec<Handle> = self
-            .engine
-            .nodes(tree)
-            .map_err(text)?
-            .into_iter()
-            .filter(|&node| {
-                self.engine
-                    .value(node)
-                    .is_ok_and(|value| value.string("idname") == idname)
-            })
-            .collect();
-        for node in nodes {
-            self.engine.remove_node(tree, node).map_err(text)?;
-        }
-        Ok(())
-    }
-
-    fn link(&mut self, from: &str, output: &str, to: &str, input: &str) -> Result<()> {
-        let tree = self.tree()?;
-        let from_node = self.node(from)?;
-        let from_socket = self
-            .engine
-            .outputs(from_node)
-            .map_err(text)?
-            .into_iter()
-            .find(|&socket| {
-                self.engine
-                    .value(socket)
-                    .is_ok_and(|value| value.string("identifier") == output)
-            })
-            .ok_or_else(|| format!("{from} missing output '{output}'"))?;
-        let to_node = self.node(to)?;
-        let to_socket = self.input(to, input)?;
-        self.engine
-            .create_link(tree, from_node, from_socket, to_node, to_socket)
-            .map(|_| ())
-            .map_err(text)
-    }
-}
-
-/// Absorption and scattering in one Principled Volume node.
-///
-/// The look gives a scattering coefficient `s` (colour times density) and an absorption
-/// coefficient `a` ((1 - colour) times density) per channel. The node scatters
-/// `Color * Density` and absorbs `(1 - Color) * (1 - sqrt(Absorption Color)) * Density`, so
-/// with `Density = max(s + a)`, `Color = s / Density` and
-/// `Absorption Color = (1 - a / (Density - s))²` it has exactly those coefficients. Summing
-/// two closures needs an Add Shader node, whose input and output share an identifier the
-/// engine keeps distinct.
-fn scattering_medium(
-    graph: &mut Graph<'_>,
-    look: &BeerLambertLiquidShader,
-    scale: f32,
-) -> Result<()> {
-    let scatter = look
-        .volume_scatter_color
-        .map(|c| c.max(0.0) * look.volume_scatter_density * scale);
-    let absorb = look
-        .volume_absorption_color
-        .map(|c| (1.0 - c).max(0.0) * look.volume_absorption_density * scale);
-    let density = (0..3)
-        .map(|i| scatter[i] + absorb[i])
-        .fold(0.0f32, f32::max);
-    let mut color = [0.0, 0.0, 0.0, 1.0];
-    let mut absorption = [1.0; 4];
-    for i in 0..3 {
-        if density > 0.0 {
-            color[i] = scatter[i] / density;
-        }
-        let rest = density - scatter[i];
-        if rest > 0.0 {
-            absorption[i] = (1.0 - (absorb[i] / rest).min(1.0)).powi(2);
-        }
-    }
-    graph.shader(
-        "ShaderNodeVolumePrincipled",
-        MEDIUM,
-        [-550.0, -320.0],
-        &[
-            ("NodeSocketColor", "Color"),
-            ("NodeSocketFloat", "Density"),
-            ("NodeSocketString", "Density Attribute"),
-            ("NodeSocketFloatFactor", "Anisotropy"),
-            ("NodeSocketColor", "Absorption Color"),
-            ("NodeSocketFloat", "Emission Strength"),
-            ("NodeSocketFloatFactor", "Blackbody Intensity"),
-        ],
-    )?;
-    graph.color(MEDIUM, "Color", color)?;
-    graph.scalar(MEDIUM, "Density", density)?;
-    let attribute = graph.input(MEDIUM, "Density Attribute")?;
-    graph
-        .engine
-        .set_socket_string(attribute, "")
-        .map_err(text)?;
-    graph.scalar(MEDIUM, "Anisotropy", look.volume_anisotropy)?;
-    graph.color(MEDIUM, "Absorption Color", absorption)?;
-    graph.scalar(MEDIUM, "Emission Strength", 0.0)?;
-    graph.scalar(MEDIUM, "Blackbody Intensity", 0.0)
-}
-
 /// Scene unit scale: metres per scene unit.
 fn unit_scale(engine: &NativeEngine) -> f32 {
     engine
@@ -293,158 +94,1422 @@ fn unit_scale(engine: &NativeEngine) -> f32 {
         .unwrap_or(1.0)
 }
 
-/// The managed material `name`, created with a Principled surface when it does not exist.
-/// Returns the graph and whether it still has to be filled in.
-fn managed<'a>(engine: &'a mut NativeEngine, name: &str) -> Result<(Graph<'a>, bool)> {
-    // A material of this name that this module does not own stays as it is. The managed
-    // one then has a suffixed name, so it is found by its tag.
-    let earlier = engine.items(Kind::Material).into_iter().find(|&material| {
-        engine.value(material).is_ok_and(|v| v.ptr("id.lib") == 0) && tagged(engine, material, name)
-    });
-    if let Some(earlier) = earlier {
-        let material = id_name(engine, earlier)?;
-        return Ok((Graph { engine, material }, false));
+#[derive(Clone)]
+struct Variant {
+    mixed: bool,
+    phase_sss: bool,
+    foam: Option<FoamConfig>,
+    legacy: bool,
+    thin: bool,
+}
+
+impl Variant {
+    fn legacy() -> Self {
+        Self {
+            mixed: false,
+            phase_sss: false,
+            foam: None,
+            legacy: true,
+            thin: false,
+        }
     }
-    let created = engine.create(Kind::Material, name).map_err(text)?;
-    let material = id_name(engine, created)?;
-    engine.enable_nodes(created).map_err(text)?;
-    Ok((Graph { engine, material }, true))
+
+    fn from_sequence(seq: &Sequence) -> Self {
+        Self {
+            mixed: seq.mixed,
+            phase_sss: seq.phase_sss,
+            foam: seq.foam,
+            legacy: seq.legacy_foam(),
+            thin: false,
+        }
+    }
+
+    fn is_legacy(&self) -> bool {
+        self.legacy
+    }
 }
 
-/// Mark a filled-in graph as managed, under the name it was requested by.
-fn finish(graph: Graph<'_>, name: &str) -> Result<String> {
-    let material = graph
-        .engine
-        .find(Kind::Material, &graph.material)
-        .map_err(text)?;
-    graph
-        .engine
-        .idprop_set(material, GRAPH, serde_json::Value::String(name.to_owned()))
-        .map_err(text)?;
-    Ok(graph.material)
+/// Handle-based node-tree builder over `NativeEngine` SDNA records.
+struct Builder<'a> {
+    engine: &'a mut NativeEngine,
+    material: Handle,
+    material_name: String,
+    tree: Handle,
 }
 
-fn principled(graph: &mut Graph<'_>, look: &BeerLambertLiquidShader) -> Result<()> {
-    graph.color(PRINCIPLED, "Base Color", look.base_color)?;
-    for (key, value) in [
-        ("Metallic", look.metallic),
-        ("Transmission Weight", look.transmission_weight),
-        ("IOR", look.ior),
-        ("Roughness", look.roughness),
-        ("Specular IOR Level", look.specular),
-        ("Subsurface Weight", look.subsurface),
-        ("Coat Weight", look.coat_weight),
-        ("Coat Roughness", look.coat_roughness),
-    ] {
-        graph.scalar(PRINCIPLED, key, value)?;
+impl<'a> Builder<'a> {
+    /// Look up an existing managed material by its `GRAPH` tag, or create a fresh cleared tree.
+    fn open(engine: &'a mut NativeEngine, name: &str) -> Result<std::result::Result<Self, String>> {
+        let earlier = engine.items(Kind::Material).into_iter().find(|&material| {
+            engine.value(material).is_ok_and(|v| v.ptr("id.lib") == 0)
+                && tagged(engine, material, name)
+        });
+        if let Some(earlier) = earlier {
+            return Ok(Err(id_name(engine, earlier)?));
+        }
+        let material = engine.create(Kind::Material, name).map_err(text)?;
+        let material_name = id_name(engine, material)?;
+        engine.enable_nodes(material).map_err(text)?;
+        let tree = engine
+            .node_tree(material)
+            .map_err(text)?
+            .ok_or_else(|| format!("material '{material_name}' has no node tree"))?;
+        for link in engine.links(tree).map_err(text)? {
+            engine.remove_link(tree, link).map_err(text)?;
+        }
+        for node in engine.nodes(tree).map_err(text)? {
+            engine.remove_node(tree, node).map_err(text)?;
+        }
+        Ok(Ok(Self {
+            engine,
+            material,
+            material_name,
+            tree,
+        }))
+    }
+
+    fn finish(self, tag: &str) -> Result<String> {
+        self.engine
+            .idprop_set(self.material, GRAPH, json!(tag))
+            .map_err(text)?;
+        Ok(self.material_name)
+    }
+
+    fn create(&mut self, idname: &str, label: &str, x: f32, y: f32) -> Result<Handle> {
+        self.engine
+            .create_node_at(self.tree, idname, label, [x, y])
+            .map_err(text)
+    }
+
+    fn add_in(&mut self, node: Handle, kind: &str, id: &str, name: &str) -> Result<Handle> {
+        self.engine
+            .create_input_socket(node, kind, id, name)
+            .map_err(text)
+    }
+
+    fn add_in_float(
+        &mut self,
+        node: Handle,
+        kind: &str,
+        id: &str,
+        name: &str,
+        v: f32,
+    ) -> Result<Handle> {
+        let s = self.add_in(node, kind, id, name)?;
+        self.engine.set_socket_float(s, v).map_err(text)?;
+        Ok(s)
+    }
+
+    fn add_in_color(&mut self, node: Handle, id: &str, name: &str, v: [f32; 4]) -> Result<Handle> {
+        let s = self.add_in(node, "NodeSocketColor", id, name)?;
+        self.engine.set_socket_color(s, v).map_err(text)?;
+        Ok(s)
+    }
+
+    fn add_in_vec(&mut self, node: Handle, id: &str, name: &str, v: [f32; 3]) -> Result<Handle> {
+        let s = self.add_in(node, "NodeSocketVector", id, name)?;
+        self.engine.set_socket_vector(s, v).map_err(text)?;
+        Ok(s)
+    }
+
+    fn add_in_bool(&mut self, node: Handle, id: &str, name: &str, v: bool) -> Result<Handle> {
+        let s = self.add_in(node, "NodeSocketBool", id, name)?;
+        self.engine.set_socket_bool(s, v).map_err(text)?;
+        Ok(s)
+    }
+
+    fn add_out(&mut self, node: Handle, kind: &str, id: &str, name: &str) -> Result<Handle> {
+        self.engine
+            .create_output_socket(node, kind, id, name)
+            .map_err(text)
+    }
+
+    fn input(&self, node: Handle, socket: &str) -> Result<Handle> {
+        for input in self.engine.inputs(node).map_err(text)? {
+            let value = self.engine.value(input).map_err(text)?;
+            if value.string("identifier") == socket || value.string("name") == socket {
+                return Ok(input);
+            }
+        }
+        let idname = self
+            .engine
+            .value(node)
+            .map_or_else(|_| "node".to_owned(), |v| v.string("idname").to_owned());
+        Err(format!("{idname} missing input '{socket}'"))
+    }
+
+    fn input_at(&self, node: Handle, index: usize) -> Result<Handle> {
+        self.engine
+            .inputs(node)
+            .map_err(text)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| format!("missing input socket at index {index}"))
+    }
+
+    fn output(&self, node: Handle, socket: &str) -> Result<Handle> {
+        for output in self.engine.outputs(node).map_err(text)? {
+            let value = self.engine.value(output).map_err(text)?;
+            if value.string("identifier") == socket || value.string("name") == socket {
+                return Ok(output);
+            }
+        }
+        let idname = self
+            .engine
+            .value(node)
+            .map_or_else(|_| "node".to_owned(), |v| v.string("idname").to_owned());
+        Err(format!("{idname} missing output '{socket}'"))
+    }
+
+    fn output_at(&self, node: Handle, index: usize) -> Result<Handle> {
+        self.engine
+            .outputs(node)
+            .map_err(text)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| format!("missing output socket at index {index}"))
+    }
+
+    fn scalar(&mut self, node: Handle, socket: &str, value: f32) -> Result<()> {
+        let s = self.input(node, socket)?;
+        self.engine.set_socket_float(s, value).map_err(text)
+    }
+
+    fn constant(&mut self, node: Handle, index: usize, value: f32) -> Result<()> {
+        let s = self.input_at(node, index)?;
+        self.engine.set_socket_float(s, value).map_err(text)
+    }
+
+    fn rgba(&mut self, node: Handle, socket: &str, value: [f32; 4]) -> Result<()> {
+        let s = self.input(node, socket)?;
+        self.engine.set_socket_color(s, value).map_err(text)
+    }
+
+    fn rgb(&mut self, node: Handle, socket: &str, [r, g, b]: [f32; 3]) -> Result<()> {
+        self.rgba(node, socket, [r, g, b, 1.0])
+    }
+
+    fn vector(&mut self, node: Handle, socket: &str, value: [f32; 3]) -> Result<()> {
+        let s = self.input(node, socket)?;
+        self.engine.set_socket_vector(s, value).map_err(text)
+    }
+
+    fn flag(&mut self, node: Handle, socket: &str, value: bool) -> Result<()> {
+        let s = self.input(node, socket)?;
+        self.engine.set_socket_bool(s, value).map_err(text)
+    }
+
+    fn set_str(&mut self, node: Handle, key: &str, value: &str) -> Result<()> {
+        self.engine.set_str(node, key, value).map_err(text)
+    }
+
+    fn set_bool(&mut self, node: Handle, key: &str, value: bool) -> Result<()> {
+        self.engine.set_bool(node, key, value).map_err(text)
+    }
+
+    fn link_sockets(
+        &mut self,
+        from_node: Handle,
+        from_sock: Handle,
+        to_node: Handle,
+        to_sock: Handle,
+    ) -> Result<()> {
+        self.engine
+            .create_link(self.tree, from_node, from_sock, to_node, to_sock)
+            .map(|_| ())
+            .map_err(text)
+    }
+
+    fn link(&mut self, from: Handle, out_slot: usize, to: Handle, in_name: &str) -> Result<()> {
+        let from_sock = self.output_at(from, out_slot)?;
+        let to_sock = self.input(to, in_name)?;
+        self.link_sockets(from, from_sock, to, to_sock)
+    }
+
+    fn connect(
+        &mut self,
+        from: Handle,
+        out_slot: usize,
+        to: Handle,
+        in_index: usize,
+    ) -> Result<()> {
+        let from_sock = self.output_at(from, out_slot)?;
+        let to_sock = self.input_at(to, in_index)?;
+        self.link_sockets(from, from_sock, to, to_sock)
+    }
+
+    fn link_named(
+        &mut self,
+        from: Handle,
+        out_name: &str,
+        to: Handle,
+        in_name: &str,
+    ) -> Result<()> {
+        let from_sock = self.output(from, out_name)?;
+        let to_sock = self.input(to, in_name)?;
+        self.link_sockets(from, from_sock, to, to_sock)
+    }
+
+    fn link_named_at(
+        &mut self,
+        from: Handle,
+        out_name: &str,
+        to: Handle,
+        in_index: usize,
+    ) -> Result<()> {
+        let from_sock = self.output(from, out_name)?;
+        let to_sock = self.input_at(to, in_index)?;
+        self.link_sockets(from, from_sock, to, to_sock)
+    }
+
+    // ---- Typed ShaderNode constructors ----
+
+    fn output_material(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeOutputMaterial", "Material Output", x, y)?;
+        self.add_in(n, "NodeSocketShader", "Surface", "Surface")?;
+        self.add_in(n, "NodeSocketShader", "Volume", "Volume")?;
+        self.add_in_vec(n, "Displacement", "Displacement", [0.0; 3])?;
+        Ok(n)
+    }
+
+    fn principled_node(&mut self, label: &str, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeBsdfPrincipled", label, x, y)?;
+        self.add_in_color(n, "Base Color", "Base Color", [0.8, 0.8, 0.8, 1.0])?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Metallic", "Metallic", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "IOR", "IOR", 1.5)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Alpha", "Alpha", 1.0)?;
+        self.add_in_bool(n, "Thin Wall", "Thin Wall", false)?;
+        self.add_in_vec(n, "Normal", "Normal", [0.0; 3])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Diffuse Roughness",
+            "Diffuse Roughness",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Subsurface Weight",
+            "Subsurface Weight",
+            0.0,
+        )?;
+        self.add_in_vec(n, "Subsurface Radius", "Subsurface Radius", [1.0, 0.2, 0.1])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatDistance",
+            "Subsurface Scale",
+            "Subsurface Scale",
+            0.05,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Subsurface IOR",
+            "Subsurface IOR",
+            1.4,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Subsurface Anisotropy",
+            "Subsurface Anisotropy",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Specular IOR Level",
+            "Specular IOR Level",
+            0.5,
+        )?;
+        self.add_in_color(n, "Specular Tint", "Specular Tint", [1.0; 4])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Anisotropic",
+            "Anisotropic",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Anisotropic Rotation",
+            "Anisotropic Rotation",
+            0.0,
+        )?;
+        self.add_in_vec(n, "Tangent", "Tangent", [0.0; 3])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Transmission Weight",
+            "Transmission Weight",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Transmission Dispersion Scale",
+            "Transmission Dispersion Scale",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloat",
+            "Transmission Dispersion Abbe Number",
+            "Transmission Dispersion Abbe Number",
+            20.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Coat Weight",
+            "Coat Weight",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Coat Roughness",
+            "Coat Roughness",
+            0.03,
+        )?;
+        self.add_in_float(n, "NodeSocketFloat", "Coat IOR", "Coat IOR", 1.5)?;
+        self.add_in_color(n, "Coat Tint", "Coat Tint", [1.0; 4])?;
+        self.add_in_vec(n, "Coat Normal", "Coat Normal", [0.0; 3])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Sheen Weight",
+            "Sheen Weight",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Sheen Roughness",
+            "Sheen Roughness",
+            0.5,
+        )?;
+        self.add_in_color(n, "Sheen Tint", "Sheen Tint", [1.0; 4])?;
+        self.add_in_color(n, "Emission Color", "Emission Color", [1.0; 4])?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloat",
+            "Emission Strength",
+            "Emission Strength",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatWavelength",
+            "Thin Film Thickness",
+            "Thin Film Thickness",
+            0.0,
+        )?;
+        self.add_in_float(n, "NodeSocketFloat", "Thin Film IOR", "Thin Film IOR", 1.33)?;
+        self.add_out(n, "NodeSocketShader", "BSDF", "BSDF")?;
+        Ok(n)
+    }
+
+    fn apply_look(&mut self, bsdf: Handle, look: &BeerLambertLiquidShader) -> Result<()> {
+        self.rgba(bsdf, "Base Color", look.base_color)?;
+        for (key, value) in [
+            ("Metallic", look.metallic),
+            ("Transmission Weight", look.transmission_weight),
+            ("IOR", look.ior),
+            ("Roughness", look.roughness),
+            ("Specular IOR Level", look.specular),
+            ("Subsurface Weight", look.subsurface),
+            ("Coat Weight", look.coat_weight),
+            ("Coat Roughness", look.coat_roughness),
+        ] {
+            self.scalar(bsdf, key, value)?;
+        }
+        Ok(())
+    }
+
+    fn glass_bsdf(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeBsdfGlass", "Glass BSDF", x, y)?;
+        self.add_in_color(n, "Color", "Color", [1.0; 4])?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "IOR", "IOR", 1.45)?;
+        self.add_in_vec(n, "Normal", "Normal", [0.0; 3])?;
+        self.add_out(n, "NodeSocketShader", "BSDF", "BSDF")?;
+        Ok(n)
+    }
+
+    fn transparent_bsdf(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeBsdfTransparent", "Transparent BSDF", x, y)?;
+        self.add_in_color(n, "Color", "Color", [1.0; 4])?;
+        self.add_out(n, "NodeSocketShader", "BSDF", "BSDF")?;
+        Ok(n)
+    }
+
+    fn translucent_bsdf(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeBsdfTranslucent", "Translucent BSDF", x, y)?;
+        self.add_in_color(n, "Color", "Color", [0.8, 0.8, 0.8, 1.0])?;
+        self.add_in_vec(n, "Normal", "Normal", [0.0; 3])?;
+        self.add_out(n, "NodeSocketShader", "BSDF", "BSDF")?;
+        Ok(n)
+    }
+
+    fn mix_shader(&mut self, a: Handle, b: Handle, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeMixShader", "Mix Shader", x, y)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5)?;
+        self.add_in(n, "NodeSocketShader", "Shader", "Shader")?;
+        self.add_in(n, "NodeSocketShader", "Shader_001", "Shader")?;
+        self.add_out(n, "NodeSocketShader", "Shader", "Shader")?;
+        self.connect(a, 0, n, 1)?;
+        self.connect(b, 0, n, 2)?;
+        Ok(n)
+    }
+
+    fn build_managed(
+        engine: &'a mut NativeEngine,
+        name: &str,
+        build: impl FnOnce(&mut Builder<'_>) -> Result<()>,
+    ) -> Result<String> {
+        let mut built = Ok(String::new());
+        engine
+            .defer_evaluation(|eng| {
+                built = match Builder::open(eng, name) {
+                    Ok(Ok(mut b)) => build(&mut b).and_then(|()| b.finish(name)),
+                    Ok(Err(existing)) => Ok(existing),
+                    Err(err) => Err(err),
+                };
+                Ok(())
+            })
+            .map_err(text)?;
+        built
+    }
+
+    fn attribute(&mut self, name: &str, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeAttribute", name, x, y)?;
+        self.add_out(n, "NodeSocketColor", "Color", "Color")?;
+        self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
+        self.add_out(n, "NodeSocketFloat", "Fac", "Fac")?;
+        self.add_out(n, "NodeSocketFloat", "Alpha", "Alpha")?;
+        self.set_str(n, "attribute_name", name)?;
+        Ok(n)
+    }
+
+    fn tex_coord(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeTexCoord", "Texture Coordinate", x, y)?;
+        for out in [
+            "Generated",
+            "Normal",
+            "UV",
+            "Object",
+            "Camera",
+            "Window",
+            "Reflection",
+        ] {
+            self.add_out(n, "NodeSocketVector", out, out)?;
+        }
+        Ok(n)
+    }
+
+    fn noise(&mut self, scale: f32, detail: f32, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeTexNoise", "Noise Texture", x, y)?;
+        self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
+        self.add_in_float(n, "NodeSocketFloat", "W", "W", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Scale", "Scale", scale)?;
+        self.add_in_float(n, "NodeSocketFloat", "Detail", "Detail", detail)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Roughness", "Roughness", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Offset", "Offset", 0.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Gain", "Gain", 1.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Distortion", "Distortion", 0.0)?;
+        self.add_out(n, "NodeSocketFloat", "Fac", "Fac")?;
+        self.add_out(n, "NodeSocketColor", "Color", "Color")?;
+        self.engine
+            .create_node_storage(
+                n,
+                "NodeTexNoise",
+                &[
+                    StorageField::Int("dimensions", 3),
+                    StorageField::Int("type", 1),
+                    StorageField::Int("normalize", 1),
+                ],
+            )
+            .map_err(text)?;
+        Ok(n)
+    }
+
+    fn mix_rgb(&mut self, blend_type: &str, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeMixRGB", "MixRGB", x, y)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5)?;
+        self.add_in_color(n, "Color1", "Color1", [0.5, 0.5, 0.5, 1.0])?;
+        self.add_in_color(n, "Color2", "Color2", [0.5, 0.5, 0.5, 1.0])?;
+        self.add_out(n, "NodeSocketColor", "Color", "Color")?;
+        self.set_str(n, "blend_type", blend_type)?;
+        Ok(n)
+    }
+
+    fn math(&mut self, op: &str, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeMath", "Math", x, y)?;
+        self.add_in_float(n, "NodeSocketFloat", "Value", "Value", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "Value_001", "Value", 0.5)?;
+        self.add_in_float(n, "NodeSocketFloat", "Value_002", "Value", 0.5)?;
+        self.add_out(n, "NodeSocketFloat", "Value", "Value")?;
+        self.set_str(n, "operation", op)?;
+        Ok(n)
+    }
+
+    fn vector_math(&mut self, op: &str, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeVectorMath", "Vector Math", x, y)?;
+        self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
+        self.add_in_vec(n, "Vector_001", "Vector", [0.0; 3])?;
+        self.add_in_vec(n, "Vector_002", "Vector", [0.0; 3])?;
+        self.add_in_float(n, "NodeSocketFloat", "Scale", "Scale", 1.0)?;
+        self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
+        self.add_out(n, "NodeSocketFloat", "Value", "Value")?;
+        self.set_str(n, "operation", op)?;
+        Ok(n)
+    }
+
+    fn map_range(
+        &mut self,
+        interpolation: &str,
+        clamp: bool,
+        bounds: [f32; 4],
+        x: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let n = self.create("ShaderNodeMapRange", "Map Range", x, y)?;
+        let [from_min, from_max, to_min, to_max] = bounds;
+        self.add_in_float(n, "NodeSocketFloat", "Value", "Value", 1.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "From Min", "From Min", from_min)?;
+        self.add_in_float(n, "NodeSocketFloat", "From Max", "From Max", from_max)?;
+        self.add_in_float(n, "NodeSocketFloat", "To Min", "To Min", to_min)?;
+        self.add_in_float(n, "NodeSocketFloat", "To Max", "To Max", to_max)?;
+        self.add_in_float(n, "NodeSocketFloat", "Steps", "Steps", 4.0)?;
+        self.add_out(n, "NodeSocketFloat", "Result", "Result")?;
+        self.set_str(n, "interpolation_type", interpolation)?;
+        self.set_bool(n, "clamp", clamp)?;
+        Ok(n)
+    }
+
+    fn map_clamped(
+        &mut self,
+        source: Handle,
+        out_slot: usize,
+        bounds: [f32; 4],
+        x: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let n = self.map_range("LINEAR", true, bounds, x, y)?;
+        self.link(source, out_slot, n, "Value")?;
+        Ok(n)
+    }
+
+    fn bump(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeBump", "Bump", x, y)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Strength", "Strength", 1.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Distance", "Distance", 1.0)?;
+        self.add_in_float(n, "NodeSocketFloat", "Filter Width", "Filter Width", 0.1)?;
+        self.add_in_float(n, "NodeSocketFloat", "Height", "Height", 0.0)?;
+        self.add_in_vec(n, "Normal", "Normal", [0.0; 3])?;
+        self.add_out(n, "NodeSocketVector", "Normal", "Normal")?;
+        Ok(n)
+    }
+
+    fn combine_xyz(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeCombineXYZ", "Combine XYZ", x, y)?;
+        for axis in ["X", "Y", "Z"] {
+            self.add_in_float(n, "NodeSocketFloat", axis, axis, 0.0)?;
+        }
+        self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
+        Ok(n)
+    }
+
+    fn separate_xyz(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeSeparateXYZ", "Separate XYZ", x, y)?;
+        self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
+        for axis in ["X", "Y", "Z"] {
+            self.add_out(n, "NodeSocketFloat", axis, axis)?;
+        }
+        Ok(n)
+    }
+
+    fn geometry(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeNewGeometry", "Geometry", x, y)?;
+        for out in [
+            "Position",
+            "Normal",
+            "Tangent",
+            "True Normal",
+            "Incoming",
+            "Parametric",
+        ] {
+            self.add_out(n, "NodeSocketVector", out, out)?;
+        }
+        for out in ["Backfacing", "Pointiness", "Random Per Island"] {
+            self.add_out(n, "NodeSocketFloat", out, out)?;
+        }
+        Ok(n)
+    }
+
+    fn light_path(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeLightPath", "Light Path", x, y)?;
+        for out in [
+            "Is Camera Ray",
+            "Is Shadow Ray",
+            "Is Diffuse Ray",
+            "Is Glossy Ray",
+            "Is Singular Ray",
+            "Is Reflection Ray",
+            "Is Transmission Ray",
+            "Is Volume Scatter Ray",
+            "Ray Length",
+            "Ray Depth",
+            "Diffuse Depth",
+            "Glossy Depth",
+            "Transparent Depth",
+            "Transmission Depth",
+            "Portal Depth",
+        ] {
+            self.add_out(n, "NodeSocketFloat", out, out)?;
+        }
+        Ok(n)
+    }
+
+    fn val_to_rgb(
+        &mut self,
+        interpolation: &str,
+        stops: &[(f32, [f32; 4])],
+        x: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let n = self.create("ShaderNodeValToRGB", "Color Ramp", x, y)?;
+        self.add_in_float(n, "NodeSocketFloatFactor", "Fac", "Fac", 0.5)?;
+        self.add_out(n, "NodeSocketColor", "Color", "Color")?;
+        self.add_out(n, "NodeSocketFloat", "Alpha", "Alpha")?;
+        self.engine
+            .set_color_ramp(n, interpolation, stops)
+            .map_err(text)?;
+        Ok(n)
+    }
+
+    fn volume_absorption(&mut self, color: [f32; 3], density: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeVolumeAbsorption", "Medium", -550.0, y)?;
+        self.add_in_color(n, "Color", "Color", [color[0], color[1], color[2], 1.0])?;
+        self.add_in_float(n, "NodeSocketFloat", "Density", "Density", density)?;
+        self.add_out(n, "NodeSocketShader", "Volume", "Volume")?;
+        Ok(n)
+    }
+
+    fn volume_scatter(
+        &mut self,
+        color: [f32; 3],
+        density: f32,
+        anisotropy: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let n = self.create("ShaderNodeVolumeScatter", "Medium", -550.0, y)?;
+        self.add_in_color(n, "Color", "Color", [color[0], color[1], color[2], 1.0])?;
+        self.add_in_float(n, "NodeSocketFloat", "Density", "Density", density)?;
+        self.add_in_float(n, "NodeSocketFloat", "Anisotropy", "Anisotropy", anisotropy)?;
+        self.add_out(n, "NodeSocketShader", "Volume", "Volume")?;
+        Ok(n)
+    }
+
+    /// Combined Beer-Lambert absorption and Henyey-Greenstein scattering in one Principled Volume
+    /// node named `Medium`, preserving exact per-channel `s = Color * Density` and
+    /// `a = (1 - Color) * (1 - sqrt(Absorption Color)) * Density` coefficients.
+    fn scattering_medium(&mut self, look: &BeerLambertLiquidShader, scale: f32) -> Result<Handle> {
+        let scatter = look
+            .volume_scatter_color
+            .map(|c| c.max(0.0) * look.volume_scatter_density * scale);
+        let absorb = look
+            .volume_absorption_color
+            .map(|c| (1.0 - c).max(0.0) * look.volume_absorption_density * scale);
+        let density = (0..3)
+            .map(|i| scatter[i] + absorb[i])
+            .fold(0.0_f32, f32::max);
+        let mut color = [0.0, 0.0, 0.0, 1.0];
+        let mut absorption = [1.0; 4];
+        for i in 0..3 {
+            if density > 0.0 {
+                color[i] = scatter[i] / density;
+            }
+            let rest = density - scatter[i];
+            if rest > 0.0 {
+                absorption[i] = (1.0 - (absorb[i] / rest).min(1.0)).powi(2);
+            }
+        }
+        let n = self.create("ShaderNodeVolumePrincipled", "Medium", -550.0, -320.0)?;
+        self.add_in_color(n, "Color", "Color", color)?;
+        self.add_in_float(n, "NodeSocketFloat", "Density", "Density", density)?;
+        let da = self.add_in(
+            n,
+            "NodeSocketString",
+            "Density Attribute",
+            "Density Attribute",
+        )?;
+        self.engine.set_socket_string(da, "").map_err(text)?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Anisotropy",
+            "Anisotropy",
+            look.volume_anisotropy,
+        )?;
+        self.add_in_color(n, "Absorption Color", "Absorption Color", absorption)?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloat",
+            "Emission Strength",
+            "Emission Strength",
+            0.0,
+        )?;
+        self.add_in_float(
+            n,
+            "NodeSocketFloatFactor",
+            "Blackbody Intensity",
+            "Blackbody Intensity",
+            0.0,
+        )?;
+        self.add_out(n, "NodeSocketShader", "Volume", "Volume")?;
+        Ok(n)
+    }
+}
+
+/// Sample each staggered solver flow coordinate separately. Interpolating vectors before
+/// evaluating noise would slide the pattern every time a phase resets; when flow attributes
+/// are absent (`LENGTH(flow_a) == 0`), fall back cleanly to `TexCoord.Object`.
+fn advected_noise(b: &mut Builder<'_>, frequency: f32, y: f32) -> Result<Handle> {
+    advected_noise_with(b, frequency, 1.0, 0.0, y)
+}
+
+fn advected_noise_with(
+    b: &mut Builder<'_>,
+    frequency: f32,
+    detail: f32,
+    distortion: f32,
+    y: f32,
+) -> Result<Handle> {
+    let a = b.attribute("flow_a", -2950.0, y)?;
+    let b_flow = b.attribute("flow_b", -2950.0, y - 400.0)?;
+    let flow_mix = b.attribute("flow_mix", -2950.0, y + 200.0)?;
+    let cross = b.mix_rgb("MIX", -2350.0, y)?;
+    b.link(flow_mix, 2, cross, "Fac")?;
+
+    let length = b.vector_math("LENGTH", -2660.0, y + 320.0)?;
+    b.link(a, 1, length, "Vector")?;
+    let exists = b.math("GREATER_THAN", -2400.0, y + 320.0)?;
+    b.constant(exists, 1, 0.0)?;
+    b.link_named_at(length, "Value", exists, 0)?;
+
+    let object = b.tex_coord(-2670.0, y - 810.0)?;
+    let select = b.mix_rgb("MIX", -2090.0, y)?;
+    b.link(exists, 0, select, "Fac")?;
+
+    let make_noise = |b: &mut Builder<'_>, ny: f32| -> Result<Handle> {
+        let n = b.noise(frequency, detail, -2660.0, ny)?;
+        if distortion > 0.0 {
+            b.scalar(n, "Distortion", distortion)?;
+        }
+        Ok(n)
+    };
+
+    let noise_a = make_noise(b, y)?;
+    b.link_named(a, "Vector", noise_a, "Vector")?;
+    b.link(noise_a, 0, cross, "Color1")?;
+
+    let noise_b = make_noise(b, y - 400.0)?;
+    b.link_named(b_flow, "Vector", noise_b, "Vector")?;
+    b.link(noise_b, 0, cross, "Color2")?;
+
+    let noise_obj = make_noise(b, y - 820.0)?;
+    b.link_named(object, "Object", noise_obj, "Vector")?;
+    b.link(noise_obj, 0, select, "Color1")?;
+    b.link(cross, 0, select, "Color2")?;
+    Ok(select)
+}
+
+/// Independent wet-film coat IOR, tint, and advected ripple bump driving `Coat Normal`.
+fn film(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+    surfaces: &[Handle],
+) -> Result<()> {
+    let bump = if look.coat_ripple_strength > 0.0 && look.coat_weight > 0.0 {
+        let height = advected_noise(b, scale / look.coat_ripple_scale, -2700.0)?;
+        let bump = b.bump(-850.0, -2700.0)?;
+        b.scalar(bump, "Distance", 0.08 * look.coat_ripple_scale / scale)?;
+        b.scalar(bump, "Strength", look.coat_ripple_strength)?;
+        b.link(height, 0, bump, "Height")?;
+        Some(bump)
+    } else {
+        None
+    };
+    for &bsdf in surfaces {
+        b.scalar(bsdf, "Coat IOR", look.coat_ior)?;
+        b.rgb(bsdf, "Coat Tint", look.coat_tint)?;
+        if let Some(bump) = bump {
+            b.link(bump, 0, bsdf, "Coat Normal")?;
+        }
     }
     Ok(())
 }
 
+struct Layers {
+    surface: Handle,
+    clear: Option<Handle>,
+    color: Option<Handle>,
+    roughness: Option<Handle>,
+    fraction: Option<Handle>,
+}
+
+/// Dual-BSDF closure mix for turbid liquids (`clear_fraction < 1.0`): mixes an opaque
+/// `RANDOM_WALK` subsurface scattering body with a pure transmissive clear dielectric,
+/// modulated spatially by advected `heterogeneity_strength` pigment swirl.
+fn layered(
+    b: &mut Builder<'_>,
+    body: Handle,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+    normal: Option<Handle>,
+    swirl_clear: bool,
+) -> Result<Layers> {
+    let clear = b.principled_node("Clear Dielectric", -250.0, -1080.0)?;
+    b.scalar(body, "Transmission Weight", 0.0)?;
+    b.set_str(body, "subsurface_method", "RANDOM_WALK")?;
+    b.vector(body, "Subsurface Radius", look.subsurface_radius)?;
+    b.scalar(body, "Subsurface Anisotropy", look.subsurface_anisotropy)?;
+    b.scalar(body, "Subsurface Scale", look.subsurface_scale_m / scale)?;
+
+    b.rgb(clear, "Base Color", look.clear_tint)?;
+    b.scalar(clear, "Transmission Weight", 1.0)?;
+    b.scalar(
+        clear,
+        "IOR",
+        look.clear_ior.unwrap_or((look.ior - 0.02).max(1.0)),
+    )?;
+    b.scalar(clear, "Roughness", look.coat_roughness)?;
+    b.scalar(clear, "Coat Weight", look.coat_weight)?;
+    b.scalar(clear, "Coat Roughness", look.coat_roughness)?;
+    if let Some(n) = normal {
+        b.link(n, 0, clear, "Normal")?;
+    }
+    film(b, look, scale, &[body, clear])?;
+
+    let mix = b.mix_shader(body, clear, 90.0, 640.0)?;
+    b.scalar(mix, "Fac", look.clear_fraction)?;
+
+    let mut out = Layers {
+        surface: mix,
+        clear: Some(clear),
+        color: None,
+        roughness: None,
+        fraction: None,
+    };
+    if look.heterogeneity_strength > 0.0 {
+        let swirl = advected_swirl(b, scale / look.heterogeneity_scale_m, -1100.0)?;
+        let s = look.heterogeneity_strength.clamp(0.0, 1.0);
+        let pigment = b.map_range(
+            "SMOOTHERSTEP",
+            true,
+            [0.26, 0.74, 0.5 - 0.5 * s, 0.5 + 0.5 * s],
+            -1560.0,
+            -920.0,
+        )?;
+        b.link(swirl, 0, pigment, "Value")?;
+
+        let deep = b.mix_rgb("MIX", -1100.0, -940.0)?;
+        b.rgb(deep, "Color1", look.color_deep)?;
+        b.rgba(deep, "Color2", look.base_color)?;
+        let deep_fac = b.map_clamped(pigment, 0, [0.0, 0.5, 0.0, 1.0], -1560.0, -1220.0)?;
+        b.link(deep_fac, 0, deep, "Fac")?;
+
+        let thin = b.mix_rgb("MIX", -820.0, -940.0)?;
+        b.rgb(thin, "Color2", look.color_thin)?;
+        let thin_fac = b.map_clamped(pigment, 0, [0.5, 1.0, 0.0, 1.0], -1560.0, -1520.0)?;
+        b.link(thin_fac, 0, thin, "Fac")?;
+        b.link(deep, 0, thin, "Color1")?;
+        out.color = Some(thin);
+
+        if swirl_clear {
+            // Darken transmitted rays through dense clot patches so thin high-transmission jets
+            // still exhibit organic dark oxblood patches alongside bright ruby streaks.
+            let clear_swirl_fac = b.map_range(
+                "SMOOTHERSTEP",
+                true,
+                [0.15, 0.82, 0.0, 1.0],
+                -1560.0,
+                -1670.0,
+            )?;
+            b.link(pigment, 0, clear_swirl_fac, "Value")?;
+            let clear_swirl = b.mix_rgb("MIX", -820.0, -1670.0)?;
+            b.rgb(
+                clear_swirl,
+                "Color1",
+                [
+                    look.clear_tint[0] * (1.0 - 0.65 * s),
+                    look.clear_tint[1] * (1.0 - 0.90 * s),
+                    look.clear_tint[2] * (1.0 - 0.90 * s),
+                ],
+            )?;
+            b.rgb(clear_swirl, "Color2", look.clear_tint)?;
+            b.link(clear_swirl_fac, 0, clear_swirl, "Fac")?;
+            b.link(clear_swirl, 0, clear, "Base Color")?;
+        }
+
+        let lo_frac = (look.clear_fraction * (1.0 - 0.68 * s)).clamp(0.16, 1.0);
+        let hi_frac = (look.clear_fraction + 0.08 * s).min(0.99);
+        let fraction = b.map_clamped(pigment, 0, [0.0, 1.0, lo_frac, hi_frac], -1560.0, -1820.0)?;
+        out.fraction = Some(fraction);
+
+        let rough = b.map_clamped(
+            pigment,
+            0,
+            [
+                0.0,
+                1.0,
+                look.roughness * (1.0 - 0.16),
+                (look.roughness * (1.0 + 0.16)).min(1.0),
+            ],
+            -1560.0,
+            -2120.0,
+        )?;
+        out.roughness = Some(rough);
+
+        let radius = look.subsurface_scale_m / scale;
+        let sss_scale = b.map_clamped(
+            pigment,
+            0,
+            [0.0, 1.0, radius * 0.68, radius * 1.22],
+            -1560.0,
+            -2420.0,
+        )?;
+        b.link(sss_scale, 0, body, "Subsurface Scale")?;
+    }
+    Ok(out)
+}
+
+/// Two-octave domain-warped advected swirl field (`0.74 * coarse + 0.26 * fine`) for broad,
+/// organic fluid patches and tendrils rather than high-frequency Perlin speckles.
+/// Blender's `ShaderNodeTexNoise` already cycles ~4 times per unit coordinate, so scale by
+/// `0.22` to align `heterogeneity_scale_m` with physical patch diameter in metres.
+fn advected_swirl(b: &mut Builder<'_>, inv_scale_m: f32, y: f32) -> Result<Handle> {
+    let base_freq = (0.22 * inv_scale_m).max(0.25);
+    let coarse = advected_noise_with(b, base_freq, 1.6, 0.65, y)?;
+    let fine = advected_noise_with(b, base_freq * 2.15, 1.2, 0.42, y - 1350.0)?;
+    let coarse_w = b.math("MULTIPLY", -1860.0, y)?;
+    b.constant(coarse_w, 1, 0.74)?;
+    b.connect(coarse, 0, coarse_w, 0)?;
+    let combined = b.math("MULTIPLY_ADD", -1710.0, y)?;
+    b.constant(combined, 1, 0.26)?;
+    b.connect(fine, 0, combined, 0)?;
+    b.connect(coarse_w, 0, combined, 2)?;
+    Ok(combined)
+}
+
+/// Dual-frequency advected micro-ripples, turbid/film layering, multi-phase surface
+/// Beer-Lambert backface absorption, and cellular contact foam with exponential age dissolve.
+fn surface_detail(
+    b: &mut Builder<'_>,
+    bsdf: Handle,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+    variant: &Variant,
+) -> Result<Handle> {
+    let mut normal = None;
+    if look.micro_ripple_strength > 0.0 {
+        let mut octave = |coord: &str, y: f32| -> Result<Handle> {
+            let flow = b.attribute(coord, -1980.0, y)?;
+            let n1 = b.noise(scale / look.micro_ripple_scale, 0.0, -1720.0, y)?;
+            b.link(flow, 1, n1, "Vector")?;
+            let n2 = b.noise(
+                scale * 2.17 / look.micro_ripple_scale,
+                0.0,
+                -1720.0,
+                y - 480.0,
+            )?;
+            b.link(flow, 1, n2, "Vector")?;
+            let sum = b.math("MULTIPLY_ADD", -1490.0, y)?;
+            b.constant(sum, 1, 0.32)?;
+            b.connect(n2, 0, sum, 0)?;
+            b.connect(n1, 0, sum, 2)?;
+            Ok(sum)
+        };
+        let a = octave("flow_a", 1800.0)?;
+        let b_oct = octave("flow_b", 770.0)?;
+        let flow_mix = b.attribute("flow_mix", -1980.0, -240.0)?;
+        let cross = b.mix_rgb("MIX", -1210.0, 1200.0)?;
+        b.connect(flow_mix, 2, cross, 0)?;
+        b.connect(a, 0, cross, 1)?;
+        b.connect(b_oct, 0, cross, 2)?;
+
+        let ripple = b.attribute("ripple", -1980.0, -430.0)?;
+        let gain = b.math("MULTIPLY", -1120.0, 810.0)?;
+        b.constant(gain, 1, look.micro_ripple_strength)?;
+        b.connect(ripple, 2, gain, 0)?;
+
+        let bump = b.bump(-800.0, 1140.0)?;
+        b.scalar(bump, "Distance", 0.23 * look.micro_ripple_scale / scale)?;
+        b.link(cross, 0, bump, "Height")?;
+        b.link(gain, 0, bump, "Strength")?;
+        b.link(bump, 0, bsdf, "Normal")?;
+        normal = Some(bump);
+        if look.clear_fraction == 1.0 && look.coat_ripple_strength == 0.0 {
+            b.link(bump, 0, bsdf, "Coat Normal")?;
+        }
+    }
+
+    let turbid = look.clear_fraction < 1.0 && !variant.thin;
+    let layers = if turbid {
+        layered(b, bsdf, look, scale, normal, !variant.mixed)?
+    } else {
+        if look.coat_ripple_strength > 0.0 || look.coat_ior != 1.45 || look.coat_tint != [1.0; 3] {
+            film(b, look, scale, &[bsdf])?;
+        }
+        Layers {
+            surface: bsdf,
+            clear: None,
+            color: None,
+            roughness: None,
+            fraction: None,
+        }
+    };
+    let (trans_node, trans_socket) = if turbid {
+        (layers.surface, "Fac")
+    } else {
+        (bsdf, "Transmission Weight")
+    };
+
+    if variant.is_legacy() {
+        if let Some(n) = layers.fraction {
+            b.link(n, 0, trans_node, trans_socket)?;
+        }
+        if let Some(n) = layers.color {
+            b.link(n, 0, bsdf, "Base Color")?;
+        }
+        if look.foam_strength > 0.0 {
+            let foam_attr = b.attribute("foam", -1980.0, -620.0)?;
+            let foam = b.math("MULTIPLY", -1120.0, 345.0)?;
+            b.constant(foam, 1, look.foam_strength)?;
+            b.connect(foam_attr, 2, foam, 0)?;
+            b.link(foam, 0, bsdf, "Sheen Weight")?;
+
+            let rough = b.math("MULTIPLY_ADD", -800.0, 345.0)?;
+            b.constant(rough, 1, 0.4)?;
+            if let Some(n) = layers.roughness {
+                b.connect(n, 0, rough, 2)?;
+            } else {
+                b.constant(rough, 2, look.roughness)?;
+            }
+            b.connect(foam, 0, rough, 0)?;
+            b.link(rough, 0, bsdf, "Roughness")?;
+        } else if let Some(n) = layers.roughness {
+            b.link(n, 0, bsdf, "Roughness")?;
+        }
+        return Ok(layers.surface);
+    }
+
+    let mut base_color = layers.color.map(|node| (node, 0));
+    let mut roughness = layers.roughness.map(|node| (node, 0));
+    let mut transmission = layers.fraction.map(|node| (node, 0));
+
+    if variant.mixed {
+        let color_attr = b.attribute("mix_color", -1980.0, 1340.0)?;
+        let absorption = b.attribute("mix_absorption", -1980.0, 1180.0)?;
+        let separate = b.separate_xyz(-1760.0, 1350.0)?;
+        b.connect(absorption, 1, separate, 0)?;
+        let combine = b.combine_xyz(-1200.0, 1350.0)?;
+        let geometry = b.geometry(-1980.0, 1180.0)?;
+        let light_path = b.light_path(-1980.0, 1040.0)?;
+        for slot in 0..3 {
+            let y = 1400.0 - slot as f32 * 150.0;
+            let mul = b.math("MULTIPLY", -1560.0, y)?;
+            b.connect(separate, slot, mul, 0)?;
+            b.link_named_at(light_path, "Ray Length", mul, 1)?;
+            let neg = b.math("MULTIPLY", -1400.0, y)?;
+            b.constant(neg, 1, -scale)?;
+            b.connect(mul, 0, neg, 0)?;
+            let exp = b.math("EXPONENT", -1240.0, y)?;
+            b.connect(neg, 0, exp, 0)?;
+            b.connect(exp, 0, combine, slot)?;
+        }
+        let beer = b.mix_rgb("MULTIPLY", -1000.0, 1350.0)?;
+        if let Some(clear) = layers.clear {
+            b.rgb(beer, "Color1", look.clear_tint)?;
+            b.link_named(geometry, "Backfacing", beer, "Fac")?;
+            b.connect(combine, 0, beer, 2)?;
+            b.link(beer, 0, clear, "Base Color")?;
+            base_color = Some((color_attr, 1));
+        } else {
+            b.link_named(geometry, "Backfacing", beer, "Fac")?;
+            b.connect(color_attr, 1, beer, 1)?;
+            b.connect(combine, 0, beer, 2)?;
+            base_color = Some((beer, 0));
+        }
+        let mix_rough = b.attribute("mix_roughness", -1980.0, 760.0)?;
+        roughness = Some((mix_rough, 2));
+        let mix_metal = b.attribute("mix_metallic", -1980.0, 610.0)?;
+        b.link(mix_metal, 2, bsdf, "Metallic")?;
+        let mix_ior = b.attribute("mix_ior", -1980.0, 480.0)?;
+        b.link(mix_ior, 2, bsdf, "IOR")?;
+        let mix_trans = b.attribute("mix_transmission", -1980.0, 300.0)?;
+        transmission = Some((mix_trans, 2));
+        if variant.phase_sss {
+            let mix_sss = b.attribute("mix_subsurface", -1980.0, 160.0)?;
+            b.link(mix_sss, 2, bsdf, "Subsurface Weight")?;
+            if !turbid {
+                b.scalar(bsdf, "Subsurface Scale", 0.001 / scale.max(1e-6))?;
+                b.vector(bsdf, "Subsurface Radius", [1.0, 0.76, 0.49])?;
+            }
+        }
+    }
+
+    if let Some(foam) = variant.foam.as_ref() {
+        let density_attr = b.attribute("foam_density", -1980.0, 920.0)?;
+        let coverage = b.math("MULTIPLY", -1530.0, 920.0)?;
+        b.constant(coverage, 1, look.foam_strength.sqrt())?;
+        b.connect(density_attr, 2, coverage, 0)?;
+
+        let age_attr = b.attribute("foam_age", -1980.0, 660.0)?;
+        let decay = b.math("MULTIPLY", -1530.0, 660.0)?;
+        b.constant(decay, 1, -0.65 * foam.dissolve_rate_s)?;
+        b.connect(age_attr, 2, decay, 0)?;
+        let drainage = b.math("EXPONENT", -1340.0, 660.0)?;
+        b.connect(decay, 0, drainage, 0)?;
+
+        let depth = b.math("MULTIPLY", -1120.0, 920.0)?;
+        b.connect(coverage, 0, depth, 0)?;
+        b.connect(drainage, 0, depth, 1)?;
+
+        let froth = b.map_range("SMOOTHERSTEP", true, [0.16, 0.94, 0.0, 0.17], -880.0, 920.0)?;
+        b.connect(depth, 0, froth, 0)?;
+
+        let foam_mix = b.mix_rgb("MIX", -520.0, 520.0)?;
+        if base_color.is_none() {
+            b.rgba(foam_mix, "Color1", look.base_color)?;
+        }
+        b.rgb(foam_mix, "Color2", foam.tint)?;
+        b.connect(froth, 0, foam_mix, 0)?;
+        if let Some((base, slot)) = base_color {
+            b.connect(base, slot, foam_mix, 1)?;
+        }
+        b.link(foam_mix, 0, bsdf, "Base Color")?;
+
+        let one_minus = b.math("SUBTRACT", -700.0, 170.0)?;
+        b.constant(one_minus, 0, 1.0)?;
+        b.connect(froth, 0, one_minus, 1)?;
+
+        let trans = b.math("MULTIPLY", -520.0, 170.0)?;
+        if let Some((src, slot)) = transmission {
+            b.connect(src, slot, trans, 1)?;
+        } else {
+            b.constant(
+                trans,
+                1,
+                if turbid {
+                    look.clear_fraction
+                } else {
+                    look.transmission_weight
+                },
+            )?;
+        }
+        b.connect(one_minus, 0, trans, 0)?;
+        b.link(trans, 0, trans_node, trans_socket)?;
+
+        let rough_delta = b.math("SUBTRACT", -700.0, 20.0)?;
+        b.constant(rough_delta, 0, 0.39)?;
+        let rough = b.math("MULTIPLY_ADD", -520.0, 20.0)?;
+        if let Some((src, slot)) = roughness {
+            b.connect(src, slot, rough_delta, 1)?;
+            b.connect(src, slot, rough, 2)?;
+        } else {
+            b.constant(rough_delta, 1, look.roughness)?;
+            b.constant(rough, 2, look.roughness)?;
+        }
+        b.connect(froth, 0, rough, 0)?;
+        b.connect(rough_delta, 0, rough, 1)?;
+        b.link(rough, 0, bsdf, "Roughness")?;
+        b.link(froth, 0, bsdf, "Sheen Weight")?;
+    } else {
+        if let Some((base, slot)) = base_color {
+            b.link(base, slot, bsdf, "Base Color")?;
+        }
+        if let Some((src, slot)) = roughness {
+            b.link(src, slot, bsdf, "Roughness")?;
+        }
+        if let Some((src, slot)) = transmission {
+            b.link(src, slot, trans_node, trans_socket)?;
+        }
+    }
+    Ok(layers.surface)
+}
+
 /// Open interfaces have no reliable exit hit. Approximate a short chord
 /// with a surface tint instead of marching a volume or a random walk.
-fn thin_wall(graph: &mut Graph<'_>, look: &BeerLambertLiquidShader) -> Result<[f32; 4]> {
-    graph.flag(PRINCIPLED, "Thin Wall", true)?;
-    graph.scalar(PRINCIPLED, "Subsurface Weight", 0.)?;
-    let mut tint = [1.; 4];
+fn thin_wall(
+    b: &mut Builder<'_>,
+    bsdf: Handle,
+    look: &BeerLambertLiquidShader,
+) -> Result<[f32; 4]> {
+    b.flag(bsdf, "Thin Wall", true)?;
+    b.scalar(bsdf, "Subsurface Weight", 0.0)?;
+    let mut tint = [1.0; 4];
     let beam = look.transmittance(0.004);
     for i in 0..3 {
         tint[i] = beam[i] * (0.65 + 0.35 * look.color_thin[i]);
     }
-    graph.color(PRINCIPLED, "Base Color", tint)?;
+    b.rgba(bsdf, "Base Color", tint)?;
     Ok(tint)
 }
 
-/// The liquid surface: the look's dielectric with its coat. A turbid look transmits its
-/// clear fraction and scatters the rest below the surface; a thin look is an open film.
+/// Managed dielectric liquid shader: dual-BSDF turbid random-walk + clear refraction when
+/// `clear_fraction < 1.0`, advected micro-ripples, coat ripples, foam, and Beer-Lambert volume.
 fn dielectric(
     engine: &mut NativeEngine,
     look: &BeerLambertLiquidShader,
-    thin: bool,
+    variant: &Variant,
 ) -> Result<String> {
     let scale = unit_scale(engine);
-    let digest =
-        blake3::hash(&serde_json::to_vec(&(look, scale)).map_err(|e| e.to_string())?).to_hex();
-    let revision = if thin { "p1 thin" } else { "p1" };
+    let digest = if variant.is_legacy() {
+        blake3::hash(&serde_json::to_vec(&(look, scale, variant.thin)).map_err(|e| e.to_string())?)
+            .to_hex()
+    } else {
+        let foam = variant
+            .foam
+            .as_ref()
+            .map(|f| (f.tint, f.bubble_radius_mm, f.clumping, f.dissolve_rate_s));
+        blake3::hash(
+            &serde_json::to_vec(&(look, scale, variant.mixed, variant.phase_sss, foam))
+                .map_err(|e| e.to_string())?,
+        )
+        .to_hex()
+    };
+    let revision = if variant.thin { "p1 thin" } else { "p1" };
     let name = format!(
         "BA Fluid {revision} · {:.22} · {}",
         look.name,
         &digest[..16]
     );
-    let (mut graph, fresh) = managed(engine, &name)?;
-    if !fresh {
-        return Ok(graph.material);
-    }
-    principled(&mut graph, look)?;
-    graph.scalar(PRINCIPLED, "Coat IOR", look.coat_ior)?;
-    let [r, g, b] = look.coat_tint;
-    graph.color(PRINCIPLED, "Coat Tint", [r, g, b, 1.0])?;
-    if thin {
-        thin_wall(&mut graph, look)?;
-        graph.scalar(PRINCIPLED, "Transmission Weight", 0.88)?;
-        return finish(graph, &name);
-    }
-    if look.clear_fraction < 1. {
-        graph.scalar(PRINCIPLED, "Transmission Weight", look.clear_fraction)?;
-        graph.vector(PRINCIPLED, "Subsurface Radius", look.subsurface_radius)?;
-        graph.scalar(
-            PRINCIPLED,
-            "Subsurface Anisotropy",
-            look.subsurface_anisotropy,
-        )?;
-        graph.scalar(
-            PRINCIPLED,
-            "Subsurface Scale",
-            look.subsurface_scale_m / scale,
-        )?;
-    }
-    // Cycles uses sigma_a = (1 - color) * density. The BSDF stays
-    // neutral at *both* interfaces; it is optical path length that tints.
-    if look.volume_scatter_density > 0.0 {
-        scattering_medium(&mut graph, look, scale)?;
-    } else {
-        graph.shader(
-            "ShaderNodeVolumeAbsorption",
-            MEDIUM,
-            [-550.0, -320.0],
-            &[("NodeSocketColor", "Color"), ("NodeSocketFloat", "Density")],
-        )?;
-        let [r, g, b] = look.volume_absorption_color;
-        graph.color(MEDIUM, "Color", [r, g, b, 1.0])?;
-        graph.scalar(MEDIUM, "Density", look.volume_absorption_density * scale)?;
-    }
-    graph.link(MEDIUM, "Volume", OUTPUT, "Volume")?;
-    finish(graph, &name)
+    Builder::build_managed(engine, &name, |b| {
+        let out_x = if look.clear_fraction < 1.0 && !variant.thin {
+            420.0
+        } else {
+            100.0
+        };
+        let output = b.output_material(out_x, 300.0)?;
+        let bsdf = b.principled_node("Principled BSDF", -250.0, 500.0)?;
+        b.apply_look(bsdf, look)?;
+        if variant.thin {
+            thin_wall(b, bsdf, look)?;
+            b.scalar(bsdf, "Transmission Weight", 0.88)?;
+        }
+        let surface = surface_detail(b, bsdf, look, scale, variant)?;
+        b.link(surface, 0, output, "Surface")?;
+
+        let medium = if variant.thin {
+            None
+        } else if variant.mixed {
+            if look.volume_scatter_density > 0.0 {
+                Some(b.volume_scatter(
+                    look.volume_scatter_color,
+                    look.volume_scatter_density * scale,
+                    look.volume_anisotropy,
+                    -530.0,
+                )?)
+            } else {
+                None
+            }
+        } else if look.volume_scatter_density > 0.0 {
+            Some(b.scattering_medium(look, scale)?)
+        } else {
+            Some(b.volume_absorption(
+                look.volume_absorption_color,
+                look.volume_absorption_density * scale,
+                -320.0,
+            )?)
+        };
+        if let Some(medium) = medium {
+            b.link(medium, 0, output, "Volume")?;
+        }
+        Ok(())
+    })
 }
 
-/// Airborne spray: a thin refracting lens. It does not take the opaque colour or the
-/// subsurface thickness of an entire column of the carrier.
-fn droplet_material(engine: &mut NativeEngine, look: &BeerLambertLiquidShader) -> Result<String> {
+/// 3D droplet shader shared by spray/embedded whitewater geometry. The `kind` POINT attribute
+/// selects airborne liquid (0), floating foam films (1), or clear underwater air bubbles (2).
+fn droplet_material(
+    engine: &mut NativeEngine,
+    look: &BeerLambertLiquidShader,
+    variant: &Variant,
+) -> Result<String> {
     let scale = unit_scale(engine);
-    let digest =
-        blake3::hash(&serde_json::to_vec(&(look, scale)).map_err(|e| e.to_string())?).to_hex();
+    let foam_key = variant
+        .foam
+        .as_ref()
+        .map(|f| (f.tint, f.bubble_radius_mm, f.clumping, f.dissolve_rate_s));
+    let digest = blake3::hash(
+        &serde_json::to_vec(&(look, scale, variant.mixed, foam_key)).map_err(|e| e.to_string())?,
+    )
+    .to_hex();
     let name = format!("BA drops p1 · {:.16} · {}", look.name, &digest[..16]);
-    let (mut graph, fresh) = managed(engine, &name)?;
-    if !fresh {
-        return Ok(graph.material);
-    }
-    principled(&mut graph, look)?;
-    if look.clear_fraction < 1. {
-        thin_wall(&mut graph, look)?;
-    } else {
-        let [r, g, b, a] = look.base_color.map(|c| 0.84 + 0.16 * c);
-        graph.color(PRINCIPLED, "Base Color", [r, g, b, a])?;
-    }
-    for (key, value) in [
-        ("Transmission Weight", 0.995),
-        ("Roughness", 0.032),
-        ("Subsurface Weight", 0.0),
-        ("Coat Weight", 0.32),
-        ("Coat Roughness", 0.026),
-    ] {
-        graph.scalar(PRINCIPLED, key, value)?;
-    }
-    finish(graph, &name)
+    Builder::build_managed(engine, &name, |b| {
+        let output = b.output_material(100.0, 300.0)?;
+        let bsdf = b.principled_node("Principled BSDF", -250.0, 500.0)?;
+        b.apply_look(bsdf, look)?;
+
+        let kind = b.attribute("kind", -1980.0, 520.0)?;
+        let foam_fac = b.math("COMPARE", -1720.0, 560.0)?;
+        b.constant(foam_fac, 1, 1.0)?;
+        b.constant(foam_fac, 2, 0.5)?;
+        b.connect(kind, 2, foam_fac, 0)?;
+
+        let bubble_fac = b.math("COMPARE", -1720.0, 360.0)?;
+        b.constant(bubble_fac, 1, 2.0)?;
+        b.constant(bubble_fac, 2, 0.5)?;
+        b.connect(kind, 2, bubble_fac, 0)?;
+
+        let tint = variant.foam.map_or([1.0; 3], |f| f.tint);
+        let dye = if look.clear_fraction < 1.0 {
+            thin_wall(b, bsdf, look)?
+        } else {
+            look.base_color.map(|c| 0.84 + 0.16 * c)
+        };
+        let surface = b.mix_rgb("MIX", -860.0, 750.0)?;
+        b.rgba(surface, "Color1", dye)?;
+        b.rgb(surface, "Color2", tint)?;
+        b.connect(foam_fac, 0, surface, 0)?;
+
+        let clear = b.mix_rgb("MIX", -580.0, 750.0)?;
+        b.rgba(clear, "Color2", [1.0; 4])?;
+        b.connect(bubble_fac, 0, clear, 0)?;
+        b.connect(surface, 0, clear, 1)?;
+        b.link(clear, 0, bsdf, "Base Color")?;
+
+        for (key, lo, hi, y) in [
+            ("Transmission Weight", 0.995_f32, 0.76_f32, 440.0_f32),
+            ("Roughness", 0.032_f32, 0.085_f32, 180.0_f32),
+        ] {
+            let v = b.math("MULTIPLY_ADD", -820.0, y)?;
+            b.constant(v, 1, hi - lo)?;
+            b.constant(v, 2, lo)?;
+            b.connect(foam_fac, 0, v, 0)?;
+            b.link(v, 0, bsdf, key)?;
+        }
+        b.scalar(bsdf, "Subsurface Weight", 0.0)?;
+        b.scalar(bsdf, "Coat Weight", 0.32)?;
+        b.scalar(bsdf, "Coat Roughness", 0.026)?;
+
+        let ior = b.math("MULTIPLY_ADD", -820.0, -60.0)?;
+        b.constant(ior, 1, 1.0 / look.ior - look.ior)?;
+        b.constant(ior, 2, look.ior)?;
+        b.connect(bubble_fac, 0, ior, 0)?;
+        b.link(ior, 0, bsdf, "IOR")?;
+
+        b.link(bsdf, 0, output, "Surface")?;
+        Ok(())
+    })
 }
 
 /// Cycles Principled Volume optics for a gas, smoke or fire volume. Only the
@@ -452,50 +1517,87 @@ fn droplet_material(engine: &mut NativeEngine, look: &BeerLambertLiquidShader) -
 /// and temperature, never a uniform surface or emission box.
 fn gas_material(engine: &mut NativeEngine, look: &VolumeFireShader) -> Result<String> {
     let name = format!("baku_fluid_gas_{}", look.name);
-    let (mut graph, fresh) = managed(engine, &name)?;
-    if !fresh {
-        return Ok(graph.material);
-    }
-    graph.clear_links()?;
-    graph.remove_nodes(PRINCIPLED)?;
-    graph.shader(
-        "ShaderNodeVolumePrincipled",
-        MEDIUM,
-        [-550.0, -320.0],
-        &[
-            ("NodeSocketColor", "Color"),
-            ("NodeSocketFloat", "Density"),
-            ("NodeSocketString", "Density Attribute"),
-            ("NodeSocketFloat", "Anisotropy"),
-            ("NodeSocketFloat", "Emission Strength"),
-            ("NodeSocketFloatFactor", "Blackbody Intensity"),
-            ("NodeSocketColor", "Blackbody Tint"),
-            ("NodeSocketFloat", "Temperature"),
-            ("NodeSocketString", "Temperature Attribute"),
-        ],
-    )?;
-    let [r, g, b] = look.smoke_color;
-    graph.color(MEDIUM, "Color", [r, g, b, 1.0])?;
-    graph.scalar(MEDIUM, "Density", look.density_scale)?;
-    graph.scalar(MEDIUM, "Anisotropy", look.anisotropy)?;
-    graph.scalar(MEDIUM, "Emission Strength", 0.0)?;
-    graph.scalar(MEDIUM, "Blackbody Intensity", look.blackbody_intensity)?;
-    let [r, g, b] = look.blackbody_tint;
-    graph.color(MEDIUM, "Blackbody Tint", [r, g, b, 1.0])?;
-    graph.scalar(MEDIUM, "Temperature", look.temperature_scale)?;
-    let density_attribute = graph.input(MEDIUM, "Density Attribute")?;
-    graph
-        .engine
-        .set_socket_string(density_attribute, &look.density_attribute)
-        .map_err(text)?;
-    let temperature_attribute = graph.input(MEDIUM, "Temperature Attribute")?;
-    graph
-        .engine
-        .set_socket_string(temperature_attribute, &look.temperature_attribute)
-        .map_err(text)?;
-    graph.link(MEDIUM, "Volume", OUTPUT, "Volume")?;
-    finish(graph, &name)
+    Builder::build_managed(engine, &name, |b| {
+        let output = b.output_material(300.0, 300.0)?;
+        let medium = b.create("ShaderNodeVolumePrincipled", "Medium", -550.0, -320.0)?;
+        let [r, g, b_ch] = look.smoke_color;
+        b.add_in_color(medium, "Color", "Color", [r, g, b_ch, 1.0])?;
+        b.add_in_float(
+            medium,
+            "NodeSocketFloat",
+            "Density",
+            "Density",
+            look.density_scale,
+        )?;
+        let da = b.add_in(
+            medium,
+            "NodeSocketString",
+            "Density Attribute",
+            "Density Attribute",
+        )?;
+        b.engine
+            .set_socket_string(da, &look.density_attribute)
+            .map_err(text)?;
+        b.add_in_float(
+            medium,
+            "NodeSocketFloat",
+            "Anisotropy",
+            "Anisotropy",
+            look.anisotropy,
+        )?;
+        b.add_in_float(
+            medium,
+            "NodeSocketFloat",
+            "Emission Strength",
+            "Emission Strength",
+            0.0,
+        )?;
+        b.add_in_float(
+            medium,
+            "NodeSocketFloatFactor",
+            "Blackbody Intensity",
+            "Blackbody Intensity",
+            look.blackbody_intensity,
+        )?;
+        let [br, bg, bb] = look.blackbody_tint;
+        b.add_in_color(
+            medium,
+            "Blackbody Tint",
+            "Blackbody Tint",
+            [br, bg, bb, 1.0],
+        )?;
+        b.add_in_float(
+            medium,
+            "NodeSocketFloat",
+            "Temperature",
+            "Temperature",
+            look.temperature_scale,
+        )?;
+        let ta = b.add_in(
+            medium,
+            "NodeSocketString",
+            "Temperature Attribute",
+            "Temperature Attribute",
+        )?;
+        b.engine
+            .set_socket_string(ta, &look.temperature_attribute)
+            .map_err(text)?;
+        b.add_out(medium, "NodeSocketShader", "Volume", "Volume")?;
+        b.link(medium, 0, output, "Volume")?;
+        Ok(())
+    })
 }
+
+// ---------------------------------------------------------------------------
+// Precipitation (RainMaterials: streaks, puddle, thin_film, surface_drops)
+// ---------------------------------------------------------------------------
+
+/// Deep near-black coagulated oxblood clot color inside a thick blood pool.
+const BLOOD_POOL_CLOT_DEEP: [f32; 3] = [0.0035, 0.0001, 0.0002];
+/// Rich dark arterial claret interior color swirling between near-black oxblood clots.
+const BLOOD_POOL_OXBLOOD: [f32; 3] = [0.068, 0.0012, 0.0014];
+/// Translucent ruby claret color at the thin `rain_rim` meniscus of a blood pool.
+const BLOOD_POOL_RUBY_EDGE: [f32; 3] = [0.23, 0.0065, 0.006];
 
 /// Cycles optics for a precipitation take: camera streaks, wet receivers, glass drops.
 pub(super) struct RainMaterials {
@@ -503,18 +1605,7 @@ pub(super) struct RainMaterials {
     puddle: Option<String>,
     film: Option<String>,
     drops: Option<[String; 4]>,
-}
-
-fn rain_look(
-    _config: &ba_fluid_gpu::precipitation::RainConfig,
-    blood: bool,
-) -> BeerLambertLiquidShader {
-    let preset = if blood {
-        ba_fluid_gpu::LiquidPreset::ArterialBlood
-    } else {
-        ba_fluid_gpu::LiquidPreset::Water
-    };
-    ba_fluid_gpu::materials::liquid_material_preset(preset)
+    caustics_caster: bool,
 }
 
 fn rain_graph(
@@ -522,207 +1613,635 @@ fn rain_graph(
     version: u8,
     label: &str,
     key: &impl serde::Serialize,
-    build: impl FnOnce(&mut Graph<'_>) -> Result<()>,
+    build: impl FnOnce(&mut Builder<'_>) -> Result<(Handle, Option<Handle>)>,
 ) -> Result<String> {
     let digest = blake3::hash(&serde_json::to_vec(key).map_err(|e| e.to_string())?).to_hex();
     let name = format!("BA Rain v{version} · {label} · {}", &digest[..16]);
-    let (mut graph, fresh) = managed(engine, &name)?;
-    if !fresh {
-        return Ok(graph.material);
+    Builder::build_managed(engine, &name, |b| {
+        let _ = b
+            .engine
+            .set_json(b.material, "cycles.emission_sampling", json!("NONE"));
+        let output = b.output_material(450.0, 300.0)?;
+        let (surface, medium) = build(b)?;
+        b.link(surface, 0, output, "Surface")?;
+        if let Some(medium) = medium {
+            b.link(medium, 0, output, "Volume")?;
+        }
+        Ok(())
+    })
+}
+
+/// Ordinary direct lighting sees the transmitted beam rather than an opaque silhouette.
+fn shadows(b: &mut Builder<'_>, surface: Handle, beam: [f32; 3]) -> Result<Handle> {
+    let path = b.light_path(-130.0, 1050.0)?;
+    let direct = b.transparent_bsdf(-130.0, 100.0)?;
+    b.rgb(direct, "Color", beam)?;
+    let mix = b.mix_shader(surface, direct, 140.0, 400.0)?;
+    b.link_named(path, "Is Shadow Ray", mix, "Fac")?;
+    Ok(mix)
+}
+
+/// Thin-walled refractive liquid sheet over an existing receiver surface.
+fn sheet(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    roughness: f32,
+    depth_m: f32,
+    detail_scale: Option<f32>,
+) -> Result<Handle> {
+    let wet = b.principled_node("Principled BSDF", -490.0, 440.0)?;
+    b.apply_look(wet, look)?;
+    b.flag(wet, "Thin Wall", true)?;
+    b.scalar(wet, "Subsurface Weight", 0.0)?;
+    let beam = look.transmittance(depth_m);
+    let tint: [f32; 3] = std::array::from_fn(|i| beam[i] * look.color_thin[i]);
+    b.rgb(wet, "Base Color", tint)?;
+    b.scalar(wet, "IOR", look.ior)?;
+    b.scalar(wet, "Roughness", roughness)?;
+    b.scalar(wet, "Transmission Weight", look.clear_fraction)?;
+    b.scalar(wet, "Coat Weight", look.coat_weight.max(0.32))?;
+    b.scalar(wet, "Coat Roughness", look.coat_roughness.max(0.04))?;
+    let shaded = if let Some(scale) = detail_scale {
+        let mut detailed = look.clone();
+        detailed.roughness = roughness;
+        surface_detail(
+            b,
+            wet,
+            &detailed,
+            scale,
+            &Variant {
+                thin: true,
+                ..Variant::legacy()
+            },
+        )?
+    } else {
+        wet
+    };
+    shadows(b, shaded, tint)
+}
+
+/// Mirror-wet Beer-Lambert blood pool surface (`Roughness = 0.012`, `IOR = 1.38`,
+/// `Coat Weight = 1.0`, `Coat Roughness = 0.01`): deep dark oxblood `[0.045, 0.001, 0.0015]`
+/// with low `0.15` transmission in the thick interior (so bright grey studio floors never wash
+/// the pool out to pink vinyl), transitioning via `thickness` and `rain_rim` to translucent ruby
+/// `[0.22, 0.006, 0.006]` at thin meniscus edges and feathering smoothly to zero alpha via
+/// `wet_mask → Alpha`.
+fn blood_puddle_surface(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+    use_rain_rim: bool,
+) -> Result<Handle> {
+    let pool = b.principled_node("Principled BSDF", -320.0, 520.0)?;
+    b.apply_look(pool, look)?;
+    b.flag(pool, "Thin Wall", true)?;
+    b.scalar(pool, "Subsurface Weight", 0.0)?;
+    b.scalar(pool, "IOR", 1.38)?;
+    b.scalar(pool, "Roughness", 0.012)?;
+    b.scalar(pool, "Coat Weight", 1.0)?;
+    b.scalar(pool, "Coat Roughness", 0.01)?;
+    b.scalar(pool, "Coat IOR", look.coat_ior)?;
+    b.rgb(pool, "Coat Tint", look.coat_tint)?;
+
+    // Beer-Lambert optical thinness from physical sheet `thickness` (1.0 at zero depth,
+    // decaying exponentially into deep dark oxblood across sub-millimetre/millimetre depths).
+    let thickness = b.attribute("thickness", -1980.0, 2120.0)?;
+    let neg_tau = b.math("MULTIPLY", -1720.0, 2120.0)?;
+    b.constant(neg_tau, 1, -780.0)?;
+    b.connect(thickness, 2, neg_tau, 0)?;
+    let depth_thin = b.math("EXPONENT", -1480.0, 2120.0)?;
+    b.connect(neg_tau, 0, depth_thin, 0)?;
+
+    let thin_fac = if use_rain_rim {
+        let rim = b.attribute("rain_rim", -1980.0, 1860.0)?;
+        let rim_thin = b.map_range(
+            "SMOOTHERSTEP",
+            true,
+            [0.34, 0.92, 0.0, 1.0],
+            -1480.0,
+            1860.0,
+        )?;
+        b.link(rim, 2, rim_thin, "Value")?;
+        let depth_scaled = b.math("MULTIPLY", -1240.0, 2120.0)?;
+        b.constant(depth_scaled, 1, 0.55)?;
+        b.connect(depth_thin, 0, depth_scaled, 0)?;
+        let combined = b.math("MAXIMUM", -1020.0, 1980.0)?;
+        b.connect(rim_thin, 0, combined, 0)?;
+        b.connect(depth_scaled, 0, combined, 1)?;
+        combined
+    } else {
+        b.map_clamped(depth_thin, 0, [0.0, 1.0, 0.0, 1.0], -1240.0, 2120.0)?
+    };
+
+    if look.heterogeneity_strength > 0.0 {
+        // Broad, domain-warped darker near-black oxblood patches swirling with rich dark
+        // arterial claret inside the mirror-wet 0.012-roughness pool, with organic clot fingers
+        // reaching irregularly into the translucent ruby shoreline meniscus.
+        let s = look.heterogeneity_strength.clamp(0.45, 1.0);
+        let swirl_raw = advected_swirl(b, scale / look.heterogeneity_scale_m.max(0.015), 3400.0)?;
+        let patch = b.map_range("SMOOTHERSTEP", true, [0.36, 0.64, 0.0, s], -1240.0, 2600.0)?;
+        b.link(swirl_raw, 0, patch, "Value")?;
+
+        let clot_deep = [
+            BLOOD_POOL_CLOT_DEEP[0].min(look.color_deep[0]),
+            BLOOD_POOL_CLOT_DEEP[1].min(look.color_deep[1]),
+            BLOOD_POOL_CLOT_DEEP[2].min(look.color_deep[2]),
+        ];
+        let deep_patches = b.mix_rgb("MIX", -980.0, 2440.0)?;
+        b.rgb(deep_patches, "Color1", clot_deep)?;
+        b.rgb(deep_patches, "Color2", BLOOD_POOL_OXBLOOD)?;
+        b.link(patch, 0, deep_patches, "Fac")?;
+
+        let rim_patches = b.mix_rgb("MIX", -980.0, 2220.0)?;
+        b.rgb(rim_patches, "Color1", [0.055, 0.0011, 0.0013])?;
+        b.rgb(rim_patches, "Color2", look.color_thin)?;
+        b.link(patch, 0, rim_patches, "Fac")?;
+
+        // Modulate shoreline thinness organically by `patch` so darker clots break up any
+        // uniform concentric ring near the waterline.
+        let rim_gain = b.math("MULTIPLY_ADD", -980.0, 1980.0)?;
+        b.constant(rim_gain, 1, 0.45)?;
+        b.constant(rim_gain, 2, 0.55)?;
+        b.connect(patch, 0, rim_gain, 0)?;
+        let organic_thin = b.math("MULTIPLY", -850.0, 1980.0)?;
+        b.connect(thin_fac, 0, organic_thin, 0)?;
+        b.connect(rim_gain, 0, organic_thin, 1)?;
+
+        let claret = b.mix_rgb("MIX", -720.0, 2100.0)?;
+        b.link(organic_thin, 0, claret, "Fac")?;
+        b.link(deep_patches, 0, claret, "Color1")?;
+        b.link(rim_patches, 0, claret, "Color2")?;
+        b.link(claret, 0, pool, "Base Color")?;
+
+        // Dense dark clots block floor bleed-through (~0.03 transmission), rising to ~0.12 in
+        // arterial interior swirls and ~0.42 at the thin translucent ruby shoreline meniscus.
+        let core_trans = b.math("MULTIPLY_ADD", -980.0, 1740.0)?;
+        b.constant(core_trans, 1, 0.09)?;
+        b.constant(core_trans, 2, 0.03)?;
+        b.connect(patch, 0, core_trans, 0)?;
+
+        let edge_trans = b.math("MULTIPLY_ADD", -980.0, 1580.0)?;
+        b.constant(edge_trans, 1, 0.30)?;
+        b.connect(thin_fac, 0, edge_trans, 0)?;
+        b.connect(core_trans, 0, edge_trans, 2)?;
+        b.link(edge_trans, 0, pool, "Transmission Weight")?;
+    } else {
+        let claret = b.mix_rgb("MIX", -760.0, 1980.0)?;
+        b.rgb(claret, "Color1", BLOOD_POOL_OXBLOOD)?;
+        b.rgb(claret, "Color2", BLOOD_POOL_RUBY_EDGE)?;
+        b.link(thin_fac, 0, claret, "Fac")?;
+        b.link(claret, 0, pool, "Base Color")?;
+
+        let trans = b.math("MULTIPLY_ADD", -760.0, 1700.0)?;
+        b.constant(trans, 1, 0.33)?;
+        b.constant(trans, 2, 0.15)?;
+        b.connect(thin_fac, 0, trans, 0)?;
+        b.link(trans, 0, pool, "Transmission Weight")?;
     }
-    build(&mut graph)?;
-    finish(graph, &name)
+
+    // Smooth shoreline feathering via `wet_mask -> Alpha`.
+    let wet = b.attribute("wet_mask", -1980.0, 1540.0)?;
+    let alpha = b.map_range("SMOOTHERSTEP", true, [0.0, 0.92, 0.0, 1.0], -1020.0, 1540.0)?;
+    b.link(wet, 2, alpha, "Value")?;
+    b.link(alpha, 0, pool, "Alpha")?;
+
+    // Keep mirror-wet 0.012 roughness across `surface_detail` micro-ripples and foam.
+    let mut mirror_blood = look.clone();
+    mirror_blood.roughness = 0.012;
+    mirror_blood.coat_weight = 1.0;
+    mirror_blood.coat_roughness = 0.01;
+    mirror_blood.coat_ripple_strength = look.coat_ripple_strength.min(0.008);
+    let detailed = surface_detail(
+        b,
+        pool,
+        &mirror_blood,
+        scale,
+        &Variant {
+            thin: true,
+            ..Variant::legacy()
+        },
+    )?;
+    shadows(b, detailed, BLOOD_POOL_RUBY_EDGE)
+}
+
+/// Camera-space exposure ribbon shader: 4-band constant `rain_kind` spectrum, `rain_weight`
+/// alpha/transparent feathering to zero at tail/head tips, knee-compressed glint radiance,
+/// ice/sleet transmission modulation, optional `NeonNoir` screen-space cyan/magenta gradient,
+/// and forward-scattering `Translucent BSDF` backlight lobe.
+fn ribbons(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    optics: RainOptics,
+    [r, g, b_ch]: [f32; 3],
+    neon: bool,
+) -> Result<Handle> {
+    const BACKLIGHT: f32 = 0.18;
+
+    let kind = b.attribute("rain_kind", -1810.0, 100.0)?;
+    let index = b.math("MULTIPLY_ADD", -1570.0, 100.0)?;
+    b.constant(index, 1, 0.25)?;
+    b.constant(index, 2, 0.125)?;
+    b.connect(kind, 2, index, 0)?;
+
+    let stops = [
+        (0.0_f32, [r, g, b_ch, 0.86]),
+        (0.25, [0.9 * r.sqrt(), 0.97 * g.sqrt(), b_ch.sqrt(), 1.0]),
+        (0.5, [r, g, b_ch, 1.0]),
+        (0.75, [r, g, b_ch, 0.28]),
+    ];
+    let palette = b.val_to_rgb("CONSTANT", &stops, -1320.0, 100.0)?;
+    b.link(index, 0, palette, "Fac")?;
+
+    // `playback.rs` pre-scales per-vertex `rain_weight` by `0.55 * optics.opacity` (0 at tips).
+    // Recover the unclipped exposure and multiply once by the per-kind palette coverage.
+    let weight = b.attribute("rain_weight", -1570.0, 650.0)?;
+    let gain = b.math("MULTIPLY", -1320.0, 650.0)?;
+    b.constant(gain, 1, 1.0 / 0.55)?;
+    b.connect(weight, 2, gain, 0)?;
+
+    let exposure = b.math("MULTIPLY", -1030.0, 650.0)?;
+    b.connect(gain, 0, exposure, 0)?;
+    b.connect(palette, 1, exposure, 1)?;
+
+    let coverage = b.math("MINIMUM", -815.0, 650.0)?;
+    b.constant(coverage, 1, 0.55)?;
+    b.connect(exposure, 0, coverage, 0)?;
+
+    let knee = b.math("MULTIPLY_ADD", -815.0, 310.0)?;
+    b.constant(knee, 1, optics.glint)?;
+    b.constant(knee, 2, 1.0)?;
+    b.connect(coverage, 0, knee, 0)?;
+
+    let radiance = b.math("DIVIDE", -585.0, 310.0)?;
+    b.constant(radiance, 0, optics.glint / (1.0 - BACKLIGHT))?;
+    b.connect(knee, 0, radiance, 1)?;
+
+    let body = b.principled_node("Principled BSDF", -345.0, 175.0)?;
+    b.apply_look(body, look)?;
+    let [red, green, blue, _] = thin_wall(b, body, look)?;
+    let dye = [red * r.sqrt(), green * g.sqrt(), blue * b_ch.sqrt()];
+    b.rgb(body, "Base Color", dye)?;
+    b.scalar(body, "IOR", look.ior)?;
+    b.scalar(
+        body,
+        "Roughness",
+        optics.roughness.clamp(0.015, 0.35).hypot(0.06).min(1.0),
+    )?;
+    b.scalar(body, "Coat Weight", look.coat_weight.max(0.65))?;
+    b.scalar(body, "Coat Roughness", 0.03)?;
+
+    let ice = b.math("COMPARE", -1320.0, -280.0)?;
+    b.constant(ice, 1, 1.0)?;
+    b.constant(ice, 2, 0.25)?;
+    b.connect(kind, 2, ice, 0)?;
+
+    let transmission = b.math("MULTIPLY_ADD", -815.0, -280.0)?;
+    b.constant(transmission, 1, -0.53)?;
+    b.constant(transmission, 2, 0.88)?;
+    b.connect(ice, 0, transmission, 0)?;
+    b.link(transmission, 0, body, "Transmission Weight")?;
+
+    let glint = if neon {
+        let coords = b.tex_coord(-1540.0, -600.0)?;
+        let x = b.separate_xyz(-1300.0, -600.0)?;
+        b.link_named(coords, "Window", x, "Vector")?;
+        let blend = b.math("MULTIPLY_ADD", -1060.0, -600.0)?;
+        b.set_bool(blend, "use_clamp", true)?;
+        b.constant(blend, 1, 2.5)?;
+        b.constant(blend, 2, -0.75)?;
+        b.connect(x, 0, blend, 0)?;
+        let glow = b.mix_rgb("MIX", -770.0, -600.0)?;
+        b.rgb(glow, "Color1", [(3.0 * r).min(1.0), 0.07 * g, 0.65 * b_ch])?;
+        b.rgb(glow, "Color2", [0.08 * r, g, b_ch])?;
+        b.link(blend, 0, glow, "Fac")?;
+        glow
+    } else {
+        palette
+    };
+    b.link(glint, 0, body, "Emission Color")?;
+    b.link(radiance, 0, body, "Emission Strength")?;
+
+    let scatter = b.translucent_bsdf(-345.0, 410.0)?;
+    b.rgb(scatter, "Color", dye)?;
+    let drop = b.mix_shader(body, scatter, -85.0, 250.0)?;
+    b.scalar(drop, "Fac", BACKLIGHT)?;
+    let clear = b.transparent_bsdf(-85.0, 535.0)?;
+    let mix = b.mix_shader(clear, drop, 165.0, 420.0)?;
+    b.link(coverage, 0, mix, "Fac")?;
+    Ok(mix)
+}
+
+/// Capillary wave-grid receiver surface (`shallow_water` without `puddle`, and `thin_film`).
+fn wet_surface(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    optics: RainOptics,
+    scale: f32,
+    feather_alpha: bool,
+) -> Result<Handle> {
+    let body = b.principled_node("Principled BSDF", -250.0, 500.0)?;
+    b.apply_look(body, look)?;
+    let tint = thin_wall(b, body, look)?;
+    let mask = b.attribute("wet_mask", -2000.0, 2510.0)?;
+    let film_attr = b.attribute("thickness", -2000.0, 2300.0)?;
+    let wet = b.math("MULTIPLY_ADD", -1710.0, 2420.0)?;
+    b.set_bool(wet, "use_clamp", true)?;
+    b.constant(wet, 1, 2000.0)?;
+    b.connect(film_attr, 2, wet, 0)?;
+    b.connect(mask, 2, wet, 2)?;
+
+    let darken = b.mix_rgb("MIX", -1400.0, 2420.0)?;
+    b.rgb(darken, "Color1", [1.0; 3])?;
+    b.rgb(
+        darken,
+        "Color2",
+        std::array::from_fn(|i| tint[i] * (0.72 + 0.19 * optics.tint[i])),
+    )?;
+    b.link(wet, 0, darken, "Fac")?;
+    b.link(darken, 0, body, "Base Color")?;
+
+    let coat = b.math("MULTIPLY", -1100.0, 2420.0)?;
+    b.constant(coat, 1, look.coat_weight.max(0.32))?;
+    b.connect(wet, 0, coat, 0)?;
+    b.link(coat, 0, body, "Coat Weight")?;
+
+    b.scalar(body, "IOR", look.ior)?;
+    b.scalar(body, "Transmission Weight", 0.97)?;
+    b.scalar(body, "Coat Roughness", look.coat_roughness.max(0.04))?;
+    if feather_alpha {
+        b.link(wet, 0, body, "Alpha")?;
+    }
+    surface_detail(
+        b,
+        body,
+        look,
+        scale,
+        &Variant {
+            thin: true,
+            ..Variant::legacy()
+        },
+    )
+}
+
+/// Pinned shoreline puddle shader:
+/// - Blood pools (`BloodPool` / `BloodRain`): mirror-wet (`Roughness = 0.012`, `IOR = 1.38`,
+///   `Coat Weight = 1.0`, `Coat Roughness = 0.01`) Beer-Lambert oxblood-to-ruby claret ramp
+///   driven by `thickness` + `rain_rim`, low `0.15` interior transmission, and `wet_mask → Alpha`
+///   shoreline feathering.
+/// - Water pools: thin-walled interior pool with micro-ripples & shadow-ray transmission,
+///   `rain_rim` (`0.5..1.0` `SMOOTHERSTEP`) waterline transition into a dark wet damp inner
+///   annulus (`gain * color_thin`), fading to pure `[1, 1, 1]` transparency (`Alpha = 0`) as
+///   `wet_mask → 0` at the outer boundary.
+fn puddle_basin(
+    engine: &mut NativeEngine,
+    cfg: &Puddle,
+    rain_preset: RainPreset,
+) -> Result<String> {
+    let blood = cfg.preset == PuddlePreset::BloodPool || rain_preset == RainPreset::BloodRain;
+    let look = liquid_material_preset(if blood {
+        LiquidPreset::ArterialBlood
+    } else {
+        LiquidPreset::Water
+    });
+    let scale = unit_scale(engine);
+    rain_graph(
+        engine,
+        5,
+        "basin",
+        &(&look, cfg.preset, cfg.depth_mm, blood, scale),
+        |b| {
+            if blood {
+                return Ok((blood_puddle_surface(b, &look, scale, true)?, None));
+            }
+            let pool = sheet(
+                b,
+                &look,
+                look.roughness,
+                (cfg.depth_mm * 0.001).max(0.001),
+                Some(scale),
+            )?;
+
+            let rim = b.attribute("rain_rim", -1080.0, 1420.0)?;
+            let edge = b.map_range("SMOOTHERSTEP", true, [0.5, 1.0, 0.0, 1.0], -780.0, 1420.0)?;
+            b.link(rim, 2, edge, "Value")?;
+
+            let wet = b.attribute("wet_mask", -1080.0, 1880.0)?;
+            let tint = b.mix_rgb("MIX", -780.0, 1880.0)?;
+            let gain = if cfg.preset == PuddlePreset::CobblestonePuddle {
+                0.68
+            } else {
+                0.54
+            };
+            b.rgb(tint, "Color1", [1.0; 3])?;
+            b.rgb(tint, "Color2", look.color_thin.map(|c| gain * c))?;
+            b.link(wet, 2, tint, "Fac")?;
+
+            let collar = b.transparent_bsdf(-400.0, 1600.0)?;
+            b.link(tint, 0, collar, "Color")?;
+
+            let mix = b.mix_shader(pool, collar, 180.0, 1340.0)?;
+            b.link(edge, 0, mix, "Fac")?;
+            Ok((mix, None))
+        },
+    )
+}
+
+/// Closed cap lens shader (`front` and `contact` slots of `surface_drops`): refractive
+/// `ShaderNodeBsdfGlass` attenuated per-channel by `exp(-sigma * rain_path_m)` for non-water
+/// liquids (`BloodOnGlass`, `OilBeads`), with transparent colored shadow-ray bypass unless MNEE
+/// caustics are active.
+fn cap_lens(
+    b: &mut Builder<'_>,
+    look: &BeerLambertLiquidShader,
+    roughness: f32,
+    outside: f32,
+    caustics: bool,
+) -> Result<(Handle, Option<Handle>)> {
+    let ior = look.ior / outside;
+    let glass = b.glass_bsdf(-780.0, 330.0)?;
+    b.scalar(glass, "IOR", ior)?;
+    b.scalar(glass, "Roughness", roughness)?;
+    b.rgb(glass, "Color", look.clear_tint)?;
+
+    if look.name != "water" {
+        let path = b.attribute("rain_path_m", -1810.0, 300.0)?;
+        let rgb = b.combine_xyz(-1080.0, 300.0)?;
+        for (i, sigma) in look.extinction_coefficient().into_iter().enumerate() {
+            let y = 620.0 - 250.0 * i as f32;
+            let atten = b.math("MULTIPLY", -1570.0, y)?;
+            b.constant(atten, 1, -sigma)?;
+            b.connect(path, 2, atten, 0)?;
+            let beam = b.math("EXPONENT", -1320.0, y)?;
+            b.connect(atten, 0, beam, 0)?;
+            b.connect(beam, 0, rgb, i)?;
+        }
+        b.link(rgb, 0, glass, "Color")?;
+    }
+    let f0 = ((ior - 1.0) / (ior + 1.0)).powi(2);
+    let beam = look
+        .clear_tint
+        .map(|c| c * (1.0 - f0) * look.clear_fraction);
+    let surface = if caustics {
+        glass
+    } else {
+        shadows(b, glass, beam)?
+    };
+    Ok((surface, None))
 }
 
 impl RainMaterials {
-    pub(super) fn resolve(
-        engine: &mut NativeEngine,
-        config: &ba_fluid_gpu::precipitation::RainConfig,
-    ) -> Result<Self> {
-        use ba_fluid_gpu::precipitation::{PuddlePreset, RainPreset, SurfacePreset};
+    pub(super) fn resolve(engine: &mut NativeEngine, config: &RainConfig) -> Result<Self> {
+        let blood_rain = config.preset == RainPreset::BloodRain;
+        let look = liquid_material_preset(if blood_rain {
+            LiquidPreset::ArterialBlood
+        } else {
+            LiquidPreset::Water
+        });
+        let optics = config.optics;
+        let beam = look.transmittance((config.min_mm + config.max_mm) / 3000.0);
+        let tint: [f32; 3] = std::array::from_fn(|i| optics.tint[i] * beam[i]);
+        let neon = config.preset == RainPreset::NeonNoir;
+
         let streaks = config
             .show_streaks
             .then(|| {
-                let look = rain_look(config, config.preset == RainPreset::BloodRain);
-                let optics = config.optics;
-                rain_graph(engine, 2, "streaks", &(&look, optics), |graph| {
-                    principled(graph, &look)?;
-                    graph.flag(PRINCIPLED, "Thin Wall", true)?;
-                    let [r, g, b] = optics.tint;
-                    graph.color(PRINCIPLED, "Base Color", [r, g, b, 1.0])?;
-                    graph.color(PRINCIPLED, "Emission Color", [0.0, 0.0, 0.0, 1.0])?;
-                    graph.scalar(PRINCIPLED, "Emission Strength", 0.0)?;
-                    graph.scalar(PRINCIPLED, "IOR", look.ior)?;
-                    graph.scalar(PRINCIPLED, "Roughness", optics.roughness.clamp(0.015, 0.14))?;
-                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.88)?;
-                    graph.scalar(PRINCIPLED, "Coat Weight", look.coat_weight.max(0.65))?;
-                    graph.scalar(PRINCIPLED, "Coat Roughness", 0.03)?;
-                    // Feather streak quads smoothly to zero alpha at tail/head tips using
-                    // the per-vertex rain_weight attribute (already scaled by optics.opacity).
-                    let tree = graph.tree()?;
-                    let attr = graph
-                        .engine
-                        .create_node_at(tree, "ShaderNodeAttribute", "RainWeight", [-320.0, -180.0])
-                        .map_err(text)?;
-                    graph
-                        .engine
-                        .create_output_socket(attr, "NodeSocketFloat", "Fac", "Fac")
-                        .map_err(text)?;
-                    graph
-                        .engine
-                        .set_json(
-                            attr,
-                            "attribute_name",
-                            serde_json::Value::String("rain_weight".to_owned()),
-                        )
-                        .map_err(text)?;
-                    graph.link("RainWeight", "Fac", PRINCIPLED, "Alpha")
+                rain_graph(engine, 3, "streaks", &(&look, optics, tint, neon), |b| {
+                    Ok((ribbons(b, &look, optics, tint, neon)?, None))
                 })
             })
             .transpose()?;
+
         let receiver = |engine: &mut NativeEngine,
                         label: &str,
-                        key: &(BeerLambertLiquidShader, f32, bool),
-                        film: bool|
+                        receiver_look: &BeerLambertLiquidShader,
+                        blood_sheet: bool,
+                        film_layer: bool|
          -> Result<String> {
-            let (look, roughness, blood) = key;
-            rain_graph(engine, 3, label, key, |graph| {
-                let mut filled = look.clone();
-                filled.roughness = if *blood {
-                    roughness.clamp(0.01, 0.08)
-                } else {
-                    *roughness
-                };
-                principled(graph, &filled)?;
-                thin_wall(graph, &filled)?;
-                if *blood {
-                    let beam = filled.transmittance(0.018);
-                    graph.color(
-                        PRINCIPLED,
-                        "Base Color",
-                        [
-                            beam[0] * (0.45 + 0.55 * filled.color_thin[0]),
-                            beam[1] * (0.45 + 0.55 * filled.color_thin[1]),
-                            beam[2] * (0.45 + 0.55 * filled.color_thin[2]),
-                            1.0,
-                        ],
-                    )?;
-                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.65)?;
-                    graph.scalar(PRINCIPLED, "Coat Weight", 0.9)?;
-                    graph.scalar(PRINCIPLED, "Coat Roughness", 0.025)?;
-                } else {
-                    graph.scalar(PRINCIPLED, "Transmission Weight", 0.97)?;
-                    graph.scalar(PRINCIPLED, "Coat Weight", filled.coat_weight.max(0.32))?;
-                    graph.scalar(
-                        PRINCIPLED,
-                        "Coat Roughness",
-                        filled.coat_roughness.max(0.04),
-                    )?;
-                }
-                graph.scalar(PRINCIPLED, "IOR", filled.ior)?;
-                if film {
-                    graph.scalar(PRINCIPLED, "Roughness", 0.05)?;
-                } else {
-                    // Feather the outer puddle shoreline smoothly to zero alpha using the
-                    // per-vertex wet_mask computed by the basin solver so the 1–2 mm sheet
-                    // blends into the deck instead of ending in a sharp plastic cutout.
-                    let tree = graph.tree()?;
-                    let attr = graph
-                        .engine
-                        .create_node_at(tree, "ShaderNodeAttribute", "WetMask", [-320.0, -180.0])
-                        .map_err(text)?;
-                    graph
-                        .engine
-                        .create_output_socket(attr, "NodeSocketFloat", "Fac", "Fac")
-                        .map_err(text)?;
-                    graph
-                        .engine
-                        .set_json(
-                            attr,
-                            "attribute_name",
-                            serde_json::Value::String("wet_mask".to_owned()),
-                        )
-                        .map_err(text)?;
-                    graph.link("WetMask", "Fac", PRINCIPLED, "Alpha")?;
-                }
-                Ok(())
-            })
+            let scale = unit_scale(engine);
+            rain_graph(
+                engine,
+                5,
+                label,
+                &(receiver_look, optics, scale, blood_sheet, film_layer),
+                |b| {
+                    if blood_sheet && !film_layer {
+                        return Ok((blood_puddle_surface(b, receiver_look, scale, false)?, None));
+                    }
+                    let surface = wet_surface(b, receiver_look, optics, scale, !film_layer)?;
+                    if !film_layer {
+                        return Ok((surface, None));
+                    }
+                    let thickness = b.attribute("thickness", -240.0, -300.0)?;
+                    let fraction = b.math("MULTIPLY_ADD", 5.0, -300.0)?;
+                    b.set_bool(fraction, "use_clamp", true)?;
+                    b.constant(fraction, 1, 1600.0)?;
+                    b.constant(fraction, 2, 0.065)?;
+                    b.connect(thickness, 2, fraction, 0)?;
+                    let clear = b.transparent_bsdf(0.0, -60.0)?;
+                    let wet = b.mix_shader(clear, surface, 200.0, 120.0)?;
+                    b.link(fraction, 0, wet, "Fac")?;
+                    Ok((wet, None))
+                },
+            )
         };
+
         let puddle = match &config.puddle {
-            Some(puddle) => {
-                let blood = puddle.preset == PuddlePreset::BloodPool
-                    || config.preset == RainPreset::BloodRain;
-                let look = rain_look(config, blood);
-                let key = (look, config.optics.roughness, blood);
-                Some(receiver(engine, "puddle", &key, false)?)
-            }
+            Some(puddle) => Some(puddle_basin(engine, puddle, config.preset)?),
             None if config.shallow_water.is_some() => {
-                let look = rain_look(config, config.preset == RainPreset::BloodRain);
-                let key = (look, config.optics.roughness, false);
-                Some(receiver(engine, "puddle", &key, false)?)
+                Some(receiver(engine, "puddle", &look, blood_rain, false)?)
             }
             None => None,
         };
+
         let film = match &config.thin_film {
             Some(film_cfg) if config.surface_drops.is_none() => {
-                let blood = config.preset == RainPreset::BloodRain || film_cfg.density > 1030.0;
-                let look = rain_look(config, blood);
-                let key = (look, config.optics.roughness, blood);
-                Some(receiver(engine, "film", &key, true)?)
+                let film_blood = blood_rain || film_cfg.density > 1030.0;
+                let film_look = liquid_material_preset(if film_blood {
+                    LiquidPreset::ArterialBlood
+                } else {
+                    LiquidPreset::Water
+                });
+                Some(receiver(engine, "film", &film_look, film_blood, true)?)
             }
             _ => None,
         };
+
+        let mut caustics_caster = false;
         let drops = match &config.surface_drops {
-            Some(drops) => {
-                let blood = drops.preset == SurfacePreset::BloodOnGlass;
-                let mut look = rain_look(config, blood);
-                if blood {
-                    look.volume_absorption_density *= 8.0;
-                    look.volume_scatter_density *= 8.0;
+            Some(cfg) => {
+                let drop_blood = cfg.preset == SurfacePreset::BloodOnGlass;
+                let mut drop_look = liquid_material_preset(match cfg.preset {
+                    SurfacePreset::BloodOnGlass => LiquidPreset::ArterialBlood,
+                    SurfacePreset::OilBeads => LiquidPreset::Oil,
+                    _ => LiquidPreset::Water,
+                });
+                if drop_blood {
+                    drop_look.volume_absorption_density *= 8.0;
+                    drop_look.volume_scatter_density *= 8.0;
                 }
-                let make = |engine: &mut NativeEngine, label: &str, version: u8, outside: f32| {
-                    let key = (
-                        &look,
-                        drops.roughness,
-                        outside,
-                        drops.glass_contact,
-                        drops.mist,
-                        label,
-                    );
-                    rain_graph(engine, version, label, &key, |graph| {
-                        principled(graph, &look)?;
-                        graph.scalar(PRINCIPLED, "IOR", look.ior / outside)?;
-                        graph.scalar(PRINCIPLED, "Roughness", drops.roughness.max(0.02))?;
-                        if label == "mist" {
-                            graph.scalar(PRINCIPLED, "Transmission Weight", 1.0)?;
-                            graph.scalar(PRINCIPLED, "Roughness", 0.42)?;
-                            graph.color(PRINCIPLED, "Base Color", [1.0, 1.0, 1.0, 1.0])?;
-                        } else {
-                            graph.scalar(PRINCIPLED, "Transmission Weight", 0.995)?;
-                            let [r, g, b] = look.clear_tint;
-                            graph.color(PRINCIPLED, "Base Color", [r, g, b, 1.0])?;
-                        }
-                        Ok(())
-                    })
-                };
-                let front = make(engine, "front", 5, 1.0)?;
-                let contact = make(
+                let caustics = cfg.caustic_light.is_some() || cfg.caustic_receiver.is_some();
+                caustics_caster = caustics;
+
+                let front = rain_graph(
                     engine,
-                    "contact",
-                    5,
-                    if drops.glass_contact { 1.50 } else { 1.0 },
+                    6,
+                    "front",
+                    &(&drop_look, cfg.roughness, 1.0_f32, caustics),
+                    |b| cap_lens(b, &drop_look, cfg.roughness, 1.0, caustics),
                 )?;
-                let trail = make(engine, "trail", 3, 1.0)?;
-                let mist = make(engine, "mist", 3, 1.0)?;
+                let contact_outside = if cfg.glass_contact { 1.50 } else { 1.0 };
+                let contact = rain_graph(
+                    engine,
+                    6,
+                    "contact",
+                    &(&drop_look, cfg.roughness, contact_outside, caustics),
+                    |b| cap_lens(b, &drop_look, cfg.roughness, contact_outside, caustics),
+                )?;
+                let trail = rain_graph(
+                    engine,
+                    4,
+                    "trail",
+                    &(&drop_look, cfg.roughness, drop_blood),
+                    |b| {
+                        let wet = sheet(b, &drop_look, cfg.roughness, 0.0001, None)?;
+                        let coverage = b.attribute("rain_clear", -830.0, -160.0)?;
+                        let air = b.transparent_bsdf(-340.0, -180.0)?;
+                        let mix = b.mix_shader(air, wet, 220.0, 120.0)?;
+                        b.link(coverage, 2, mix, "Fac")?;
+                        Ok((mix, None))
+                    },
+                )?;
+                let mist = rain_graph(engine, 4, "mist", &cfg.mist, |b| {
+                    let clear = b.attribute("rain_clear", -690.0, 630.0)?;
+                    let coverage = b.math("MULTIPLY_ADD", -420.0, 630.0)?;
+                    b.set_bool(coverage, "use_clamp", true)?;
+                    b.constant(coverage, 1, -cfg.mist)?;
+                    b.constant(coverage, 2, cfg.mist)?;
+                    b.connect(clear, 2, coverage, 0)?;
+
+                    let air = b.transparent_bsdf(-200.0, 400.0)?;
+                    let fog = b.principled_node("Principled BSDF", -200.0, 190.0)?;
+                    b.flag(fog, "Thin Wall", true)?;
+                    b.scalar(fog, "IOR", 1.333)?;
+                    b.scalar(fog, "Roughness", 0.42)?;
+                    b.scalar(fog, "Transmission Weight", 1.0)?;
+                    b.rgb(fog, "Base Color", [1.0; 3])?;
+                    let fog_shaded = shadows(b, fog, [1.0; 3])?;
+                    let mix = b.mix_shader(air, fog_shaded, 100.0, 400.0)?;
+                    b.link(coverage, 0, mix, "Fac")?;
+                    Ok((mix, None))
+                })?;
                 Some([front, contact, trail, mist])
             }
             None => None,
         };
+
         Ok(Self {
             streaks,
             puddle,
             film,
             drops,
+            caustics_caster,
         })
     }
 
@@ -750,8 +2269,40 @@ impl RainMaterials {
                         .map_err(text)?,
                 }
             }
+            if self.caustics_caster {
+                let mut cycles = engine
+                    .idprop_get(handle, "cycles")
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                cycles.insert("is_caustics_caster".to_owned(), json!(1));
+                let _ = engine.idprop_set(handle, "cycles", serde_json::Value::Object(cycles));
+            }
             return Ok(());
         }
+
+        let handle = engine.find(Kind::Object, object).map_err(text)?;
+        if layer == "rain" {
+            let _ = engine.set_bool(handle, "visible_camera", true);
+            for flag in [
+                "visible_diffuse",
+                "visible_glossy",
+                "visible_transmission",
+                "visible_volume_scatter",
+                "visible_shadow",
+            ] {
+                let _ = engine.set_bool(handle, flag, false);
+            }
+            let mut cycles = engine
+                .idprop_get(handle, "cycles")
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            cycles.insert("use_motion_blur".to_owned(), json!(0));
+            cycles.insert("use_deform_motion".to_owned(), json!(0));
+            let _ = engine.idprop_set(handle, "cycles", serde_json::Value::Object(cycles));
+        }
+
         let automatic = match layer {
             "rain" => self.streaks.as_ref(),
             "shallow_water" | "puddle" => self.puddle.as_ref(),
@@ -763,7 +2314,6 @@ impl RainMaterials {
             (_, Some(name)) => engine.find(Kind::Material, name).map_err(text)?,
             _ => return Ok(()),
         };
-        let handle = engine.find(Kind::Object, object).map_err(text)?;
         match engine.material_slots(handle).map_err(text)?.first() {
             None => engine.append_material(handle, material).map_err(text)?,
             Some(Some(current)) if *current == material => {}
@@ -803,6 +2353,7 @@ impl Materials {
                 .map_err(|_| format!("material '{name}' not found"))?;
             custom.insert(layer, name.clone());
         }
+        let variant = Variant::from_sequence(seq);
         let auto = |layer: Layer| seq.auto_material != Some(false) && !custom.contains_key(&layer);
         let has_liquid = seq.layers.contains_key(&Layer::Liquid) && auto(Layer::Liquid);
         let has_spray =
@@ -822,20 +2373,27 @@ impl Materials {
         let mut gas = None;
         if has_liquid || has_spray || has_other || has_thin {
             let look = resolved_look(seq)?;
-            if has_thin && look.clear_fraction < 1. {
-                thin_film = Some(dielectric(engine, &look, true)?);
+            if has_thin && look.clear_fraction < 1.0 {
+                thin_film = Some(dielectric(
+                    engine,
+                    &look,
+                    &Variant {
+                        thin: true,
+                        ..Variant::legacy()
+                    },
+                )?);
             }
-            if seq.legacy_foam() {
-                default = Some(dielectric(engine, &look, false)?);
+            if variant.is_legacy() {
+                default = Some(dielectric(engine, &look, &variant)?);
             } else {
                 if has_liquid {
-                    liquid = Some(dielectric(engine, &look, false)?);
+                    liquid = Some(dielectric(engine, &look, &variant)?);
                 }
-                if has_other || (has_thin && look.clear_fraction == 1.) {
-                    default = Some(dielectric(engine, &look, false)?);
+                if has_other || (has_thin && look.clear_fraction == 1.0) {
+                    default = Some(dielectric(engine, &look, &Variant::legacy())?);
                 }
                 if has_spray {
-                    droplets = Some(droplet_material(engine, &look)?);
+                    droplets = Some(droplet_material(engine, &look, &variant)?);
                 }
             }
         }
@@ -887,5 +2445,208 @@ impl Materials {
             Some(_) => engine.set_material_slot(handle, 0, Some(material)),
         }
         .map_err(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::testing;
+    use super::*;
+
+    fn count_idname(engine: &NativeEngine, mat_name: &str, idname: &str) -> usize {
+        let mat = engine.find(Kind::Material, mat_name).unwrap();
+        let tree = engine.node_tree(mat).unwrap().unwrap();
+        engine
+            .nodes(tree)
+            .unwrap()
+            .into_iter()
+            .filter(|&n| engine.value(n).unwrap().string("idname") == idname)
+            .count()
+    }
+
+    fn has_attr_node(engine: &NativeEngine, mat_name: &str, attr: &str) -> bool {
+        let mat = engine.find(Kind::Material, mat_name).unwrap();
+        let tree = engine.node_tree(mat).unwrap().unwrap();
+        engine.nodes(tree).unwrap().into_iter().any(|n| {
+            engine.value(n).unwrap().string("idname") == "ShaderNodeAttribute"
+                && engine
+                    .get_json(n, "attribute_name")
+                    .ok()
+                    .and_then(|v| v.as_str().map(|s| s == attr))
+                    .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn arterial_blood_restores_dual_bsdf_heterogeneity_coat_micro_ripples_and_foam() {
+        let mut engine = testing::factory();
+        let look = liquid_material_preset(LiquidPreset::ArterialBlood);
+        let variant = Variant {
+            mixed: true,
+            phase_sss: true,
+            foam: Some(FoamConfig::default()),
+            legacy: false,
+            thin: false,
+        };
+        let mat_name = dielectric(&mut engine, &look, &variant).unwrap();
+        assert!(mat_name.starts_with("BA Fluid p1 · arterial_blood · "));
+
+        // Dual Principled BSDF (RANDOM_WALK body + clear dielectric) mixed via MixShader.
+        assert_eq!(
+            count_idname(&engine, &mat_name, "ShaderNodeBsdfPrincipled"),
+            2
+        );
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeMixShader"), 1);
+        // Advected noise (3 for coat ripple + 6 for 2-octave heterogeneity swirl = 9)
+        // + dual-frequency micro-ripple (4 noise nodes) = 13 noise textures.
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeTexNoise"), 13);
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeBump"), 2);
+        assert!(count_idname(&engine, &mat_name, "ShaderNodeMapRange") >= 7);
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeLightPath"), 1);
+        assert_eq!(count_idname(&engine, &mat_name, "ShaderNodeNewGeometry"), 1);
+
+        for attr in [
+            "flow_a",
+            "flow_b",
+            "flow_mix",
+            "ripple",
+            "foam_density",
+            "foam_age",
+            "mix_color",
+            "mix_absorption",
+            "mix_roughness",
+            "mix_metallic",
+            "mix_ior",
+            "mix_transmission",
+            "mix_subsurface",
+        ] {
+            assert!(
+                has_attr_node(&engine, &mat_name, attr),
+                "missing attribute node '{attr}' in {mat_name}"
+            );
+        }
+
+        // Bind to default Cube and verify BSG1 evaluation lowers the full graph cleanly.
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let mat = engine.find(Kind::Material, &mat_name).unwrap();
+        if engine.material_slots(cube).unwrap().is_empty() {
+            engine.append_material(cube, mat).unwrap();
+        } else {
+            engine.set_material_slot(cube, 0, Some(mat)).unwrap();
+        }
+        let frame_id = engine
+            .material_frame_id(mat)
+            .unwrap()
+            .expect("lowered BSG1 material id");
+        let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+        let surface = eval.materials.get(&frame_id).expect("BSG1 material");
+        assert!(
+            surface.nodes.values().any(|n| n.ty == "noise_texture"),
+            "ShaderNodeTexNoise must lower to BSG1 noise_texture without silent drop"
+        );
+        assert!(
+            surface.nodes.values().any(|n| n.ty == "bump"),
+            "ShaderNodeBump must lower to BSG1 bump"
+        );
+        assert!(
+            surface.nodes.values().any(|n| n.ty == "mix_closure"),
+            "Dual-BSDF MixShader must lower to BSG1 mix_closure"
+        );
+        assert!(
+            surface.nodes.values().any(|n| {
+                n.ty == "principled_bsdf"
+                    && n.params.get("subsurface_method")
+                        == Some(&ba_scene_graph::shader::Value::Enum(
+                            "random_walk".to_owned(),
+                        ))
+            }),
+            "Body BSDF must use random_walk subsurface_method"
+        );
+    }
+
+    #[test]
+    fn rain_materials_restore_ribbons_mirror_blood_puddle_water_annulus_and_glass_lenses() {
+        let mut engine = testing::factory();
+        let blood_cfg = RainConfig::resolve(&json!({
+            "preset": "blood_rain",
+            "drops": 64,
+            "puddle": {
+                "preset": "blood_pool",
+                "resolution": 32,
+                "depth_mm": 6.0
+            },
+            "surface_drops": {
+                "preset": "blood_on_glass",
+                "count": 16
+            }
+        }))
+        .unwrap();
+        let rain = RainMaterials::resolve(&mut engine, &blood_cfg).unwrap();
+
+        let streaks = rain.streaks.as_ref().unwrap();
+        assert_eq!(count_idname(&engine, streaks, "ShaderNodeValToRGB"), 1);
+        assert_eq!(
+            count_idname(&engine, streaks, "ShaderNodeBsdfTranslucent"),
+            1
+        );
+        assert_eq!(
+            count_idname(&engine, streaks, "ShaderNodeBsdfTransparent"),
+            1
+        );
+        assert!(has_attr_node(&engine, streaks, "rain_kind"));
+        assert!(has_attr_node(&engine, streaks, "rain_weight"));
+
+        let puddle = rain.puddle.as_ref().unwrap();
+        assert!(has_attr_node(&engine, puddle, "thickness"));
+        assert!(has_attr_node(&engine, puddle, "rain_rim"));
+        assert!(has_attr_node(&engine, puddle, "wet_mask"));
+        assert!(has_attr_node(&engine, puddle, "flow_a"));
+        assert!(count_idname(&engine, puddle, "ShaderNodeTexNoise") >= 10);
+        assert_eq!(count_idname(&engine, puddle, "ShaderNodeLightPath"), 1);
+
+        // Verify water puddle keeps the dark damp inner annulus Transparent collar too.
+        let water_cfg = RainConfig::resolve(&json!({
+            "preset": "steady_rain",
+            "drops": 64,
+            "puddle": {
+                "preset": "cobblestone_puddle",
+                "resolution": 32,
+                "depth_mm": 4.0
+            }
+        }))
+        .unwrap();
+        let water_rain = RainMaterials::resolve(&mut engine, &water_cfg).unwrap();
+        let water_puddle = water_rain.puddle.as_ref().unwrap();
+        assert!(has_attr_node(&engine, water_puddle, "rain_rim"));
+        assert!(has_attr_node(&engine, water_puddle, "wet_mask"));
+        assert!(count_idname(&engine, water_puddle, "ShaderNodeBsdfTransparent") >= 2);
+
+        let [front, contact, trail, mist] = rain.drops.as_ref().unwrap();
+        assert_eq!(count_idname(&engine, front, "ShaderNodeBsdfGlass"), 1);
+        assert!(has_attr_node(&engine, front, "rain_path_m"));
+        assert_eq!(count_idname(&engine, contact, "ShaderNodeBsdfGlass"), 1);
+        assert!(has_attr_node(&engine, contact, "rain_path_m"));
+        assert!(has_attr_node(&engine, trail, "rain_clear"));
+        assert!(has_attr_node(&engine, mist, "rain_clear"));
+
+        // Verify all rain materials lower cleanly into BSG1.
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        for name in [streaks, puddle, water_puddle, front, contact, trail, mist] {
+            let mat = engine.find(Kind::Material, name).unwrap();
+            if engine.material_slots(cube).unwrap().is_empty() {
+                engine.append_material(cube, mat).unwrap();
+            } else {
+                engine.set_material_slot(cube, 0, Some(mat)).unwrap();
+            }
+            let id = engine
+                .material_frame_id(mat)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} failed BSG1 lowering"));
+            let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+            assert!(
+                !eval.materials[&id].nodes.is_empty(),
+                "{name} missing BSG1 surface nodes"
+            );
+        }
     }
 }

@@ -907,6 +907,7 @@ pub struct NativeEngine {
     transaction_edits: usize,
     transaction_created: Option<u64>,
     transaction_pending_link: Option<PendingLink>,
+    defer_eval_depth: usize,
 }
 
 struct CacheGuard {
@@ -1000,6 +1001,7 @@ impl NativeEngine {
             transaction_edits: 0,
             transaction_created: None,
             transaction_pending_link: None,
+            defer_eval_depth: 0,
         })
     }
     fn has_live_observers(&self) -> bool {
@@ -1183,6 +1185,7 @@ impl NativeEngine {
             transaction_edits: 0,
             transaction_created: None,
             transaction_pending_link: None,
+            defer_eval_depth: 0,
         };
         let result = run(&mut staged)?;
         let changed = staged.document().as_bytes() != self.document().as_bytes();
@@ -1254,7 +1257,7 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        if (in_transaction || !live) && lazy_safe {
+        if self.defer_eval_depth > 0 || ((in_transaction || !live) && lazy_safe) {
             self.doc = doc;
         } else {
             let flushed = doc.flush_document()?;
@@ -1267,6 +1270,25 @@ impl NativeEngine {
         }
         Ok(result)
     }
+    /// Batch a sequence of DOM edits (such as building a multi-node shader graph) and
+    /// run evaluation once when the outermost batch finishes.
+    pub fn defer_evaluation<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.defer_eval_depth = self.defer_eval_depth.saturating_add(1);
+        let outcome = run(self);
+        self.defer_eval_depth = self.defer_eval_depth.saturating_sub(1);
+        let value = outcome?;
+        if self.defer_eval_depth == 0 && self.doc.dirty {
+            let flushed = self.doc.flush_document()?;
+            if self.in_transaction {
+                self.doc = (*flushed).clone();
+            } else {
+                let graph = flushed.graph.clone();
+                self.publish((*flushed).clone(), (*graph).clone())?;
+            }
+        }
+        Ok(value)
+    }
+
     pub fn frame(&self) -> i32 {
         self.doc.frame()
     }

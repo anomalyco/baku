@@ -1314,6 +1314,105 @@ fn cycles_enum_store(key: &str, value: &Value, items: &[(&str, i64)]) -> Result<
     }
 }
 
+const SHADER_MIX_BLEND_TYPES: &[(&str, i64)] = &[
+    ("MIX", 0),
+    ("ADD", 1),
+    ("MULTIPLY", 2),
+    ("SUBTRACT", 3),
+    ("SCREEN", 4),
+    ("DIVIDE", 5),
+    ("DIFFERENCE", 6),
+    ("DARKEN", 7),
+    ("LIGHTEN", 8),
+    ("OVERLAY", 9),
+    ("DODGE", 10),
+    ("BURN", 11),
+    ("HUE", 12),
+    ("SATURATION", 13),
+    ("VALUE", 14),
+    ("COLOR", 15),
+    ("SOFT_LIGHT", 16),
+    ("LINEAR_LIGHT", 17),
+    ("EXCLUSION", 18),
+];
+
+const SHADER_MATH_OPS: &[(&str, i64)] = &[
+    ("ADD", 0),
+    ("SUBTRACT", 1),
+    ("MULTIPLY", 2),
+    ("DIVIDE", 3),
+    ("SINE", 4),
+    ("COSINE", 5),
+    ("TANGENT", 6),
+    ("ARCSINE", 7),
+    ("ARCCOSINE", 8),
+    ("ARCTANGENT", 9),
+    ("POWER", 10),
+    ("LOGARITHM", 11),
+    ("MINIMUM", 12),
+    ("MAXIMUM", 13),
+    ("ROUND", 14),
+    ("LESS_THAN", 15),
+    ("GREATER_THAN", 16),
+    ("MODULO", 17),
+    ("ABSOLUTE", 18),
+    ("ARCTAN2", 19),
+    ("FLOOR", 20),
+    ("CEIL", 21),
+    ("FRACTION", 22),
+    ("SQRT", 23),
+    ("INVERSESQRT", 24),
+    ("SIGN", 25),
+    ("EXPONENT", 26),
+    ("RADIANS", 27),
+    ("DEGREES", 28),
+    ("SINH", 29),
+    ("COSH", 30),
+    ("TANH", 31),
+    ("TRUNC", 32),
+    ("SNAP", 33),
+    ("WRAP", 34),
+    ("COMPARE", 35),
+    ("MULTIPLY_ADD", 36),
+    ("PINGPONG", 37),
+    ("SMOOTH_MIN", 38),
+    ("SMOOTH_MAX", 39),
+    ("FLOORED_MODULO", 40),
+];
+
+const SHADER_VECTOR_MATH_OPS: &[(&str, i64)] = &[
+    ("ADD", 0),
+    ("SUBTRACT", 1),
+    ("MULTIPLY", 2),
+    ("DIVIDE", 3),
+    ("CROSS_PRODUCT", 4),
+    ("PROJECT", 5),
+    ("REFLECT", 6),
+    ("DOT_PRODUCT", 7),
+    ("DISTANCE", 8),
+    ("LENGTH", 9),
+    ("SCALE", 10),
+    ("NORMALIZE", 11),
+    ("SNAP", 12),
+    ("FLOOR", 13),
+    ("CEIL", 14),
+    ("MODULO", 15),
+    ("FRACTION", 16),
+    ("ABSOLUTE", 17),
+    ("MINIMUM", 18),
+    ("MAXIMUM", 19),
+    ("WRAP", 20),
+    ("SINE", 21),
+    ("COSINE", 22),
+    ("TANGENT", 23),
+    ("REFRACT", 24),
+    ("FACEFORWARD", 25),
+    ("MULTIPLY_ADD", 26),
+    ("POWER", 27),
+    ("SIGN", 28),
+    ("ROUND", 29),
+];
+
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
         let h = self.driver_base(h, path);
@@ -2938,6 +3037,48 @@ impl NativeEngine {
                     "FLOAT"
                 })))
             }
+            ("ShaderNodeMath", "operation") => Ok(Some(json!(
+                SHADER_MATH_OPS
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("ADD", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMath", "use_clamp") => Ok(Some(json!(v.int("custom2") != 0))),
+            ("ShaderNodeVectorMath", "operation") => Ok(Some(json!(
+                SHADER_VECTOR_MATH_OPS
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("ADD", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMixRGB", "blend_type") => Ok(Some(json!(
+                SHADER_MIX_BLEND_TYPES
+                    .iter()
+                    .find(|&&(_, id)| id == v.int("custom1"))
+                    .map_or("MIX", |&(label, _)| label)
+            ))),
+            ("ShaderNodeMixRGB", "use_clamp") => Ok(Some(json!(v.int("custom2") & 2 != 0))),
+            ("ShaderNodeTexNoise", "noise_dimensions") => {
+                let code = v.follow("storage").map_or(3, |s| s.int("dimensions"));
+                Ok(Some(json!(match code {
+                    1 => "1D",
+                    2 => "2D",
+                    4 => "4D",
+                    _ => "3D",
+                })))
+            }
+            ("ShaderNodeTexNoise", "noise_type") => {
+                let code = v.follow("storage").map_or(1, |s| s.int("type"));
+                Ok(Some(json!(match code {
+                    0 => "MULTIFRACTAL",
+                    2 => "HYBRID_MULTIFRACTAL",
+                    3 => "RIDGED_MULTIFRACTAL",
+                    4 => "HETERO_TERRAIN",
+                    _ => "FBM",
+                })))
+            }
+            ("ShaderNodeTexNoise", "normalize") => Ok(Some(json!(
+                v.follow("storage").is_none_or(|s| s.int("normalize") != 0)
+            ))),
             _ => Ok(None),
         }
     }
@@ -3283,6 +3424,101 @@ impl NativeEngine {
                 let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "data_type", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMath", "operation") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_MATH_OPS
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .or(match s {
+                        "SMOOTHMIN" => Some(38),
+                        "SMOOTHMAX" => Some(39),
+                        _ => None,
+                    })
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMath", "use_clamp") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom2", i64::from(flag)))?;
+                Ok(true)
+            }
+            ("ShaderNodeVectorMath", "operation") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_VECTOR_MATH_OPS
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMixRGB", "blend_type") => {
+                let s = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = SHADER_MIX_BLEND_TYPES
+                    .iter()
+                    .find(|&&(label, _)| label == s)
+                    .map(|&(_, id)| id)
+                    .ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| e.int(node_key, "custom1", code))?;
+                Ok(true)
+            }
+            ("ShaderNodeMixRGB", "use_clamp") => {
+                let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
+                self.edit(move |e| {
+                    let old = e.value(node_key)?.int("custom2");
+                    e.int(node_key, "custom2", if flag { old | 2 } else { old & !2 })
+                })?;
+                Ok(true)
+            }
+            ("ShaderNodeTexNoise", "noise_dimensions" | "noise_type" | "normalize") => {
+                let (field, code) = match path {
+                    "noise_dimensions" => (
+                        "dimensions",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "1D" => 1,
+                            "2D" => 2,
+                            "3D" => 3,
+                            "4D" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    "noise_type" => (
+                        "type",
+                        match value.as_str().ok_or_else(|| ShimError::value(path))? {
+                            "MULTIFRACTAL" => 0,
+                            "FBM" => 1,
+                            "HYBRID_MULTIFRACTAL" => 2,
+                            "RIDGED_MULTIFRACTAL" => 3,
+                            "HETERO_TERRAIN" => 4,
+                            _ => return Err(ShimError::value(path)),
+                        },
+                    ),
+                    _ => (
+                        "normalize",
+                        i64::from(value.as_bool().ok_or_else(|| ShimError::value(path))?),
+                    ),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeTexNoise").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(
+                        h,
+                        "NodeTexNoise",
+                        &[
+                            super::StorageField::Int("dimensions", 3),
+                            super::StorageField::Int("type", 1),
+                            super::StorageField::Int("normalize", 1),
+                        ],
+                    )?;
+                }
+                let st_old = self.value(h)?.ptr("storage");
+                let sk = Key::data(owner, st_old);
+                self.edit(move |e| e.int(sk, field, code))?;
                 Ok(true)
             }
             _ => Ok(false),

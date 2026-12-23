@@ -103,7 +103,8 @@ fn shallow_water_solve_loads_every_point_attribute_into_script() {
         result["seek"]["attributes"],
         json!([
             "custom_normal", "velocity", "height", "thickness",
-            "wet_mask", "foam", "capillary", "bed"
+            "wet_mask", "foam", "flow_a", "flow_b", "flow_mix",
+            "ripple", "capillary", "bed"
         ])
     );
     assert!(result["seek"]["vertices"].as_u64().unwrap() > 0, "{result}");
