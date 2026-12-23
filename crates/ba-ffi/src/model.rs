@@ -153,6 +153,7 @@ fn to_bmesh(g: &Geometry) -> Result<BMesh> {
         positions,
         edges,
         faces,
+        attrs: Default::default(),
     })
 }
 

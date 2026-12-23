@@ -1530,15 +1530,15 @@ fn analyze_material(
     let value = engine.value(handle).ok()?;
     let name = value.id_name().to_owned();
     let double_sided = engine
-        .get_json(handle, "use_backface_culling")
+        .idprop_get(handle, "gltf_double_sided")
         .ok()
         .and_then(|v| v.as_bool())
-        .map(|cull| !cull)
         .or_else(|| {
             engine
-                .idprop_get(handle, "gltf_double_sided")
+                .get_json(handle, "use_backface_culling")
                 .ok()
                 .and_then(|v| v.as_bool())
+                .map(|cull| !cull)
         })
         .unwrap_or_else(|| (value.int("blend_flag") & 2) == 0);
     let extras = if export_extras {
@@ -2095,17 +2095,17 @@ fn analyze_material(
     // Detect alphaMode: MASK from ShaderNodeMath GREATER_THAN/LESS_THAN on Alpha or blend_method == CLIP
     let mut alpha_cutoff: Option<f32> = None;
     let blend_method = engine
-        .get_json(handle, "blend_method")
+        .idprop_get(handle, "gltf_alpha_mode")
         .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
+        .and_then(|v| v.as_str().map(|s| match s {
+            "MASK" => "CLIP".to_owned(),
+            other => other.to_owned(),
+        }))
         .or_else(|| {
             engine
-                .idprop_get(handle, "gltf_alpha_mode")
+                .get_json(handle, "blend_method")
                 .ok()
-                .and_then(|v| v.as_str().map(|s| match s {
-                    "MASK" => "CLIP".to_owned(),
-                    other => other.to_owned(),
-                }))
+                .and_then(|v| v.as_str().map(str::to_owned))
         })
         .unwrap_or_else(|| match value.int("blend_method") {
             3 => "CLIP".into(),
@@ -2114,12 +2114,12 @@ fn analyze_material(
             _ => String::new(),
         });
     let alpha_threshold = engine
-        .get_json(handle, "alpha_threshold")
+        .idprop_get(handle, "gltf_alpha_cutoff")
         .ok()
         .and_then(|v| v.as_f64())
         .or_else(|| {
             engine
-                .idprop_get(handle, "gltf_alpha_cutoff")
+                .get_json(handle, "alpha_threshold")
                 .ok()
                 .and_then(|v| v.as_f64())
         })

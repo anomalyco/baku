@@ -1262,9 +1262,20 @@ fn colour_managed_saves_apply_the_scene_view() {
     let filmic = save(&mut engine, "Hdr", "filmic.png").unwrap();
     assert_rgb_rows(&filmic, &FILMIC_GRADIENT, "Filmic");
     set_scene(&mut engine, "view_settings.look", json!("None"));
+    // Khronos PBR Neutral is supported by ba-imaging's DisplayView on sRGB.
+    {
+        let key = "view_settings.view_transform";
+        let before = engine.get_json(scene, key).unwrap();
+        set_scene(&mut engine, key, json!("Khronos PBR Neutral"));
+        for name in ["Map", "Hdr"] {
+            let out = save(&mut engine, name, "khronos.png").unwrap();
+            assert_eq!(out.dimensions(), (5, 3), "{name} Khronos PBR Neutral");
+        }
+        set_scene(&mut engine, key, before);
+    }
     // What the writer has no transform for is refused by name, for either kind of image.
     for (key, value) in [
-        ("view_settings.view_transform", "Khronos PBR Neutral"),
+        ("view_settings.view_transform", "Unknown View"),
         ("view_settings.look", "Sepia"),
         ("display_settings.display_device", "Display P3"),
     ] {

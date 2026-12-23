@@ -30,7 +30,6 @@ ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-commands = { path = "../ba-commands" }
 ba-supervisor = { path = "../ba-supervisor" }
-blake3 = { workspace = true }
 glam = "0.30"
 libc = { workspace = true }
 serde = { workspace = true }
