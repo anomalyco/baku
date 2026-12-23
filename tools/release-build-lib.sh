@@ -44,7 +44,10 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
 mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
-cp crates/ba-ffi/bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
+mkdir -p "$pkg/bindings/blood/"{examples,scripts}
+cp bindings/blood/{baku,cli,film,film_tests,package,smoke}.blood bindings/blood/SKILL.md "$pkg/bindings/blood/"
+cp bindings/blood/examples/demo_blood_rig.blood "$pkg/bindings/blood/examples/"
+cp bindings/blood/scripts/baku-blood "$pkg/bindings/blood/scripts/"
 cp LICENSE "$pkg/"
 if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
@@ -214,6 +217,7 @@ if [ -n "${BLOOD:-}" ]; then
   blood="$sdk/blood"
   mkdir -p "$blood"
   cp "$sdk"/bindings/blood/*.blood "$blood/"
+  cp -R "$sdk/bindings/blood/examples" "$blood/"
   (
     cd "$blood"
     "$BLOOD" load .

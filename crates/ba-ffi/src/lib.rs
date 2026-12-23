@@ -4,10 +4,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod eval;
+mod film;
 mod fluid;
+mod liquid;
 mod scene;
 mod worker;
+pub use film::*;
 pub use fluid::*;
+pub use liquid::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{
@@ -145,12 +149,14 @@ unsafe fn text(p: *const c_char) -> Result<String> {
 }
 
 struct Document {
+    film: film::Timeline,
     scene: Scene,
     textures: scene::Textures,
     source: Option<Vec<u8>>,
     edited: bool,
 }
 static SCENES: Table<Document> = table();
+const MESH_BUDGET: usize = 8_000_000;
 
 /// # Safety
 /// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
@@ -161,6 +167,7 @@ pub unsafe extern "C" fn ba_scene_new(out: *mut u64) -> BaStatus {
         let id = insert(
             &SCENES,
             Document {
+                film: film::Timeline::default(),
                 scene: Scene::default(),
                 textures: scene::Textures::default(),
                 source: None,
@@ -202,6 +209,7 @@ pub unsafe extern "C" fn ba_scene_open_blend(path: *const c_char, out: *mut u64)
         let id = insert(
             &SCENES,
             Document {
+                film: film::Timeline::default(),
                 scene,
                 textures,
                 source: Some(bytes),
@@ -229,6 +237,8 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                 return Err(engine("edited image textures require BSG1 export"));
             }
             let bytes = doc
+                .film
+                .sample(&doc.scene, doc.film.frame)?
                 .scene
                 .encode(ba_blend::Compression::Raw)
                 .map_err(engine)?;
@@ -261,8 +271,8 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         let name = unsafe { text(name) }?;
         if name.len() > 63
             || matches!(name.as_str(), "Camera" | "Light")
-            || !(3..=8_000_000).contains(&vertex_count)
-            || !(1..=8_000_000).contains(&triangle_count)
+            || !(3..=MESH_BUDGET).contains(&vertex_count)
+            || !(1..=MESH_BUDGET).contains(&triangle_count)
         {
             return Err(invalid("invalid mesh name or counts"));
         }
@@ -403,8 +413,7 @@ pub unsafe extern "C" fn ba_scene_export_bsg1(
             return Err(invalid("descriptor and arena must differ"));
         }
         let (d, a) = with(&SCENES, scene, |doc| {
-            scene::export_with_textures(&doc.scene, &doc.textures, width, height, samples)
-                .map_err(engine)
+            doc.export(doc.film.frame, width, height, samples)
         })?;
         fs::write(arena, a).map_err(io)?;
         fs::write(descriptor, d).map_err(io)

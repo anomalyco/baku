@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build in the package; run in the caller's directory so output paths are literal.
+set -euo pipefail
+pkg=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$pkg/../.." && pwd)
+blood=${BLOOD:-blood}
+case "$("$blood" --version)" in
+  "blood 0.0.19 "*) ;;
+  *) echo "Set BLOOD to a Blood 0.0.19 executable" >&2; exit 2 ;;
+esac
+action=${1:-help}
+name=${2:-demo_blood_rig}
+case "$action" in
+  build|verify|proof) ;;
+  run) [[ $# -ge 2 ]] || { echo "run requires a film name" >&2; exit 2; } ;;
+  *) echo "usage: $0 build|verify|proof [film] | run film [film options]"; exit 2 ;;
+esac
+[[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || { echo "Expected the short film name" >&2; exit 2; }
+if [[ -f "$root/crates/ba-ffi/Cargo.toml" ]]; then
+  (cd "$root" && cargo build --locked --release -p ba-ffi)
+  lib=$(cd "$root" && cd "${CARGO_TARGET_DIR:-target}/release" && pwd)
+  bin=$lib
+else
+  lib=$root/lib
+  bin=$root/bin
+  mkdir -p "$bin"
+  if [[ $(uname) == Linux && ! -e "$bin/lib" ]]; then ln -s ../lib "$bin/lib"; fi
+fi
+export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="$lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+installed=$HOME/.local/share/baku/current/lib/cycles/ba-cycles-worker
+if [[ -n ${BAKU_CYCLES_WORKER:-} ]]; then
+  export BA_CYCLES_WORKER="$BAKU_CYCLES_WORKER"
+elif [[ -z ${BA_CYCLES_WORKER:-} && ! -x "$lib/cycles/ba-cycles-worker" && -x $installed ]]; then
+  export BA_CYCLES_WORKER="$installed"
+fi
+(
+  cd "$pkg"
+  "$blood" load .
+  if [[ $action == verify || $action == proof ]]; then
+    "$blood" check
+    "$blood" lint
+    # Pure tests run in the VM; FFI tests still use the native runner.
+    BLOOD_TEST_VM=1 BLOOD_NO_VERDICT_CACHE=1 "$blood" test
+  fi
+  "$blood" build "baku.$name.main" -o "$bin/$name"
+)
+case "$action" in
+  run) shift 2; exec "$bin/$name" "$@" ;;
+  proof)
+    out="$root/target/proof"
+    mkdir -p "$out"
+    exec "$bin/$name" --still "$out/$name.png" --at f6 \
+      --sheet "$out/$name-sheet.png" --frames 2,6,10 --save "$out/$name.blend"
+    ;;
+esac

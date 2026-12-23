@@ -57,6 +57,25 @@ pub struct BaError {
 
 /// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
 pub extern service Baku {
+    fn primitive(scene: u64, name: std.ffi.CStr, kind: u32, a: f32, b: f32, c: f32,
+                 segments: u32, mut id: u32) -> i32 = "ba_scene_primitive";
+    fn uv(scene: u64, id: u32, @ptr data: [f32], corners: std.ffi.CSize) -> i32 = "ba_scene_uv";
+    fn pose(scene: u64, id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_scene_pose";
+    fn parent(scene: u64, child: u32, parent: u32) -> i32 = "ba_scene_parent";
+    fn material(scene: u64, name: std.ffi.CStr, @ptr spec: [Pbr], mut id: u32) -> i32 = "ba_scene_material";
+    fn assign(scene: u64, id: u32, mat: u32) -> i32 = "ba_scene_assign";
+    fn texture(scene: u64, mat: u32, path: std.ffi.CStr) -> i32 = "ba_scene_texture";
+    fn sky(scene: u64, r: f32, g: f32, b: f32) -> i32 = "ba_scene_sky";
+    fn atmosphere(scene: u64, elevation: f32, rotation: f32, aerosol: f32, strength: f32) -> i32 = "ba_scene_atmosphere";
+    fn shot(scene: u64, frame: u32, name: std.ffi.CStr, @ptr cam: [Camera]) -> i32 = "ba_scene_shot";
+    fn beat(scene: u64, frame: u32, name: std.ffi.CStr) -> i32 = "ba_scene_beat";
+    fn light(scene: u64, @ptr lamp: [Light]) -> i32 = "ba_scene_light";
+    fn jet(scene: u64, preset: std.ffi.CStr, mat: u32, @ptr jet: [Fluid]) -> i32 = "ba_scene_jet";
+    fn rain(scene: u64, mat: u32, @ptr rain: [Rain]) -> i32 = "ba_scene_rain";
+    fn sequence(scene: u64, mat: u32, directory: std.ffi.CStr) -> i32 = "ba_scene_sequence";
+    fn frame(scene: u64, frame: u32) -> i32 = "ba_scene_frame";
+    fn render(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frames: [u32],
+              png: std.ffi.CStr) -> i32 = "ba_scene_render";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";

@@ -1,0 +1,89 @@
+namespace baku
+
+priv const USAGE: str = "film --still PATH --at f8 | --sheet PATH --frames 0,4,8 | --save PATH [--at f8] [--device OPTIX|METAL|CPU] [--samples N] [--columns N] [--size WxH]"
+
+priv struct Request {
+    film: Film
+    still: str = ""
+    sheet: str = ""
+    save: str = ""
+    at: u32 = 0
+    frames: Vec<u32> = []
+    columns: u32 = 3
+}
+@derive(Copy) priv struct Usage {}
+
+priv fn number(s: str) -> u32 fails { Usage } {
+    let n = std.num.parse_u64(s) ?? 4294967296u64
+    if n > 4294967295 { fail Usage {} }
+    n.to_u32()
+}
+priv fn frame(s: str) -> u32 fails { Usage } {
+    if s.starts_with("f") { return number(s[1..s.len()])? }
+    number(s)?
+}
+priv fn parse(film: Film, args: Vec<str>) -> Request fails { Usage } {
+    let r = Request { film: film.clone() }
+    if args.len() % 2 != 0 { fail Usage {} }
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        let arg = args[i+1]
+        if arg.is_empty() || arg.starts_with("--") { fail Usage {} }
+        match flag {
+            "--still" => r.still = arg.clone(),
+            "--sheet" => r.sheet = arg.clone(),
+            "--save" => r.save = arg.clone(),
+            "--at" => r.at = frame(arg)?,
+            "--frames" => {
+                for part in arg.split(",") { r.frames.push(frame(part.trim())?) }
+            }
+            "--device" => r.film.device = arg.clone(),
+            "--columns" => r.columns = number(arg)?,
+            "--samples" => r.film.samples = number(arg)?,
+            "--size" => {
+                let dims = arg.split("x")
+                if dims.len() != 2 { fail Usage {} }
+                r.film.width = number(dims[0])?
+                r.film.height = number(dims[1])?
+            }
+            _ => fail Usage {}
+        }
+        i = i + 2
+    }
+    if r.still.is_empty() && r.sheet.is_empty() && r.save.is_empty() { fail Usage {} }
+    if !r.still.is_empty() && (r.still == r.sheet || r.still == r.save) { fail Usage {} }
+    if !r.sheet.is_empty() && r.sheet == r.save { fail Usage {} }
+    if r.sheet.is_empty() != r.frames.is_empty() || r.columns == 0 { fail Usage {} }
+    if r.film.samples == 0 || r.film.width == 0 || r.film.height == 0 { fail Usage {} }
+    if r.film.device != "OPTIX" && r.film.device != "METAL" && r.film.device != "CPU" { fail Usage {} }
+    r
+}
+
+priv fn report(status: i32) -> u8 needs { Baku, std.sys.Stdio } {
+    let detail = last_error().to_str() ?? "invalid error text"
+    std.sys.Stdio.eprintln("Baku ($status): $detail")
+    1
+}
+
+/// Wire once at main. The native message must be read before close clears it.
+pub fn run_cli(film: Film, build: Scene -> Result<(), BaError>) -> u8 needs { Baku, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(USAGE); return 0 }
+    let request = try { parse(film, args)? } catch {
+        Usage {} => { std.sys.Stdio.eprintln(USAGE); return 2 }
+    }
+    let s = try { Scene.new()? } catch { BaError { status } => return report(status) }
+    let code = try {
+        if build(s) is .Err(e) { fail e }
+        if !request.sheet.is_empty() {
+            let sheet = ContactSheet { frames: request.frames.clone(), columns: request.columns }
+            s.contact_sheet(request.film, request.sheet, sheet)?
+        }
+        if !request.still.is_empty() { s.render(request.film, request.still, request.at)? }
+        if !request.save.is_empty() { s.save_blend(request.save, request.at)? }
+        0u8
+    } catch { BaError { status } => report(status) }
+    try { s.close()? } catch { BaError { status } => return report(status) }
+    code
+}

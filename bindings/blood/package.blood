@@ -1,12 +1,10 @@
 Package {
     name: "baku"
     version: "0.1.0"
-    entry: "baku.main"
     ffi: .Some { value: Ffi {
         symbols: [
-            "ba_last_error", "ba_scene_new", "ba_scene_open_blend",
-            "ba_scene_save_blend", "ba_scene_free", "ba_scene_add_mesh",
-            "ba_scene_set_transform", "ba_scene_export_bsg1",
+            "ba_scene_*",
+            "ba_last_error",
             "ba_geonodes_eval", "ba_anim_eval_frame", "ba_fluid_create",
             "ba_fluid_step_ns", "ba_fluid_read_mask", "ba_fluid_free",
             "ba_render_bsg1", "ba_render_bsg1_with_options"
