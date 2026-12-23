@@ -179,6 +179,11 @@ mod bsg {
             e.parent = id(n - 1);
             scene.entities.insert(e.id, e);
         }
+        // Iterative parent validation accepts deep acyclic chains. Closing
+        // that same chain must still fail, independent of traversal depth.
+        let deep = scene.clone().build().unwrap();
+        assert_eq!(deep.entity(id(65)).unwrap().parent, id(64));
+        scene.entities.get_mut(&id(1)).unwrap().parent = id(65);
         assert!(matches!(scene.build(), Err(Error::Depth)));
         assert!(shader::validate_strings(&[1, 0, 0, 0, 1, 0, 0, 0, 255]).is_err());
     }
