@@ -1284,15 +1284,75 @@ pub fn add_smoke(
     density: f32,
     anisotropy: f32,
 ) -> Result<()> {
-    let key = volume_grid::binding(scene, u64::from_le_bytes(id[8..].try_into().unwrap()));
-    let volume = medium(
-        &mut scene.assets,
+    add_smoke_ex(
+        scene,
+        id,
+        name,
+        bytes,
         color,
-        [0.; 3],
         density,
         anisotropy,
-        Some(key),
-    )?;
+        0.0,
+        [1.0; 3],
+        0.0,
+        [1.0; 3],
+        1000.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_smoke_ex(
+    scene: &mut Scene,
+    id: ba_scene_graph::Id,
+    name: &str,
+    bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+    emission_strength: f32,
+    emission_color: [f32; 3],
+    blackbody_intensity: f32,
+    blackbody_tint: [f32; 3],
+    temperature: f32,
+) -> Result<()> {
+    let key = volume_grid::binding(scene, u64::from_le_bytes(id[8..].try_into().unwrap()));
+    let mut bbytes = b"BACL0002".to_vec();
+    bbytes.extend(3u32.to_le_bytes());
+    for x in color
+        .into_iter()
+        .chain([anisotropy, emission_strength, blackbody_intensity, temperature])
+        .chain([0.0f32; 3])
+        .chain(emission_color)
+        .chain(blackbody_tint)
+    {
+        bbytes.extend(super::geometry::color_bytes(x));
+    }
+    bbytes.extend(7u32.to_le_bytes());
+    bbytes.extend(b"density");
+    bbytes.extend(0u32.to_le_bytes());
+    bbytes.extend(11u32.to_le_bytes());
+    bbytes.extend(b"temperature");
+    bbytes.extend(key);
+    let mut volume = MaterialGraph {
+        nodes: BTreeMap::new(),
+        links: Vec::new(),
+    };
+    volume.nodes.insert(
+        1,
+        Node {
+            ty: "emission",
+            params: BTreeMap::from([("strength", Value::F32(density))]),
+        },
+    );
+    volume.links.push(ba_scene_graph::shader::Link {
+        src: 1,
+        out: "emission",
+        dst: 0,
+        inlet: "surface",
+    });
+    shader_closure::attach(&mut volume, 1, &mut bbytes)
+        .ok_or_else(|| anyhow::anyhow!("invalid smoke/fire volume medium"))?;
+    scene.assets.intern_encoded(vec![bbytes.into()])?;
     scene.materials.insert(id, volume);
     scene
         .assets

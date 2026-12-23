@@ -929,6 +929,252 @@ BaStatus ba_scene_render_beats(
     BaProgressFn progress_cb,
     void *progress_user_data);
 
+/* Complete Blood SDK Subsystem C ABI: in-place mesh update, BMesh & modifier stack,
+ * keyframed lights/world/fog/camera/constraints/F-curves, dynamics/force-fields/fire VDB,
+ * OCIO/glare/EXR/GPU-bake, and universal asset I/O. */
+
+enum {
+  BA_MOD_SUBSURF = 0,
+  BA_MOD_BEVEL = 1,
+  BA_MOD_SOLIDIFY = 2,
+  BA_MOD_DISPLACE = 3,
+  BA_MOD_SHRINKWRAP = 4,
+  BA_MOD_DATA_TRANSFER = 5,
+  BA_MOD_ARMATURE = 6,
+  BA_MOD_MASK = 7,
+  BA_MOD_MESH_SEQUENCE_CACHE = 8
+};
+
+enum {
+  BA_INTERP_LINEAR = 0,
+  BA_INTERP_BEZIER = 1,
+  BA_INTERP_STEP = 2
+};
+
+enum {
+  BA_CONSTRAINT_TRACK_TO = 0,
+  BA_CONSTRAINT_COPY_TRANSFORMS = 1,
+  BA_CONSTRAINT_CHILD_OF = 2
+};
+
+enum {
+  BA_FORCE_WIND = 0,
+  BA_FORCE_GRAVITY = 1,
+  BA_FORCE_TURBULENCE = 2,
+  BA_FORCE_VORTEX = 3
+};
+
+typedef struct BaModifierSpec {
+  uint32_t kind;
+  float param0;
+  float param1;
+  float param2;
+  float param3;
+  uint32_t count;
+  uint32_t flags;
+  uint32_t target_id;
+  const char *text;
+} BaModifierSpec;
+
+typedef struct BaWorldFog {
+  float density;
+  float anisotropy;
+  float tint[3];
+  float emission_color[3];
+  float emission_strength;
+  float start_m;
+  float falloff_m;
+} BaWorldFog;
+
+typedef struct BaWorldSky {
+  float elevation;
+  float rotation;
+  float altitude;
+  float air_density;
+  float aerosol_density;
+  float ozone_density;
+  float sun_size;
+  float sun_intensity;
+  uint32_t sun_disc;
+  float strength;
+} BaWorldSky;
+
+typedef struct BaCameraEx {
+  uint32_t projection;
+  uint32_t sensor_fit;
+  float sensor_x_mm;
+  float sensor_y_mm;
+  float shift_x;
+  float shift_y;
+  float ortho_scale;
+  float near;
+  float far;
+  uint32_t blades;
+  float blade_rotation;
+  float aperture_ratio;
+} BaCameraEx;
+
+typedef struct BaForceField {
+  uint32_t kind;
+  float strength;
+  float direction[3];
+  float origin[3];
+  float noise_scale;
+  float falloff;
+} BaForceField;
+
+typedef struct BaColliderConfig {
+  uint32_t mesh_id;
+  float friction;
+  float sticky;
+  float thickness;
+} BaColliderConfig;
+
+typedef struct BaGasEmitter {
+  uint32_t shape;
+  float center[3];
+  float size[3];
+  float density;
+  float temperature_k;
+  float fuel;
+  float speed;
+  float emission_rate;
+  uint32_t start_frame;
+  uint32_t end_frame;
+} BaGasEmitter;
+
+typedef struct BaSmokeEx {
+  float min[3];
+  float max[3];
+  uint32_t grid[3];
+  float fps;
+  uint32_t preset;
+  uint32_t open_boundaries;
+  float gravity[3];
+  float wind[3];
+  float vortex_strength;
+  float buoyancy_alpha;
+  float buoyancy_beta;
+  float vorticity;
+  float density_dissipation;
+  float temp_cooling;
+  float burn_rate;
+  float heat_release_k;
+  float soot_rate;
+  float expansion_rate;
+  float color[3];
+  float density_scale;
+  float anisotropy;
+  float threshold;
+  float emission_strength;
+  float emission_color[3];
+  float blackbody_intensity;
+  float blackbody_tint[3];
+  float temperature_scale;
+} BaSmokeEx;
+
+typedef struct BaColorConfig {
+  const char *view_transform;
+  const char *look;
+  float exposure;
+  float gamma;
+} BaColorConfig;
+
+typedef struct BaGlareConfig {
+  uint32_t enabled;
+  float threshold;
+  float mix;
+  uint32_t size;
+  float intensity;
+  float tint[3];
+} BaGlareConfig;
+
+typedef struct BaBakeConfig {
+  uint32_t target_id;
+  uint32_t high_id;
+  uint32_t cage_id;
+  uint32_t resolution;
+  uint32_t map_kind;
+  uint32_t directx;
+  uint32_t aa;
+  uint32_t ao_samples;
+  float ao_distance;
+  float cage_extrusion;
+  float max_ray_distance;
+  uint32_t margin_px;
+  uint32_t format;
+} BaBakeConfig;
+
+BaStatus ba_scene_update_mesh(BaScene scene, uint32_t mesh_id, const float *xyz, size_t xyz_len,
+                              const float *normals, size_t normals_len, const uint32_t *indices,
+                              size_t indices_len);
+BaStatus ba_mesh_bevel(BaScene scene, uint32_t id, float width, uint32_t segments, float profile,
+                       uint32_t affect_verts);
+BaStatus ba_mesh_subdivide(BaScene scene, uint32_t id, uint32_t cuts, float smoothness);
+BaStatus ba_mesh_extrude(BaScene scene, uint32_t id, float ox, float oy, float oz, float scale);
+BaStatus ba_mesh_solidify(BaScene scene, uint32_t id, float thickness, float offset);
+BaStatus ba_mesh_smooth_verts(BaScene scene, uint32_t id, float factor, uint32_t iterations);
+BaStatus ba_mesh_recalc_normals(BaScene scene, uint32_t id, uint32_t inside);
+BaStatus ba_mesh_merge_by_distance(BaScene scene, uint32_t id, float distance);
+BaStatus ba_mesh_remesh(BaScene scene, uint32_t id, float voxel_size);
+BaStatus ba_mesh_decimate(BaScene scene, uint32_t id, float ratio);
+BaStatus ba_mesh_shrinkwrap(BaScene scene, uint32_t id, uint32_t target_id, float offset);
+BaStatus ba_mesh_array(BaScene scene, uint32_t id, uint32_t count, float ox, float oy, float oz);
+BaStatus ba_mesh_mirror_axes(BaScene scene, uint32_t id, uint32_t axis_mask);
+BaStatus ba_mesh_add_modifier(BaScene scene, uint32_t id, const char *name,
+                              const BaModifierSpec *spec);
+BaStatus ba_mesh_clear_modifiers(BaScene scene, uint32_t id);
+BaStatus ba_mesh_set_vertex_group(BaScene scene, uint32_t id, const char *name,
+                                  const float *weights, size_t count);
+BaStatus ba_mesh_set_creases(BaScene scene, uint32_t id, const float *values, size_t count);
+BaStatus ba_mesh_set_sharp_edges(BaScene scene, uint32_t id, const uint32_t *edges,
+                                 size_t pair_count);
+BaStatus ba_scene_add_light(BaScene scene, const BaLight *light, uint32_t *out_id);
+BaStatus ba_light_key_energy(BaScene scene, uint32_t id, uint32_t frame, float watts);
+BaStatus ba_light_key_color(BaScene scene, uint32_t id, uint32_t frame, float r, float g, float b);
+BaStatus ba_light_key_temperature(BaScene scene, uint32_t id, uint32_t frame, float kelvin);
+BaStatus ba_light_set_spread(BaScene scene, uint32_t id, float radians);
+BaStatus ba_light_set_visibility(BaScene scene, uint32_t id, uint32_t mask);
+BaStatus ba_scene_world_fog(BaScene scene, const BaWorldFog *cfg);
+BaStatus ba_scene_world_sky(BaScene scene, const BaWorldSky *cfg);
+BaStatus ba_scene_world_hdri_ex(BaScene scene, const char *path, float strength, float rotation,
+                                const float *tint_rgb);
+BaStatus ba_scene_camera_set_ex(BaScene scene, const BaCameraEx *cfg);
+BaStatus ba_camera_key_loc(BaScene scene, uint32_t frame, float x, float y, float z);
+BaStatus ba_camera_key_target(BaScene scene, uint32_t frame, float x, float y, float z);
+BaStatus ba_camera_key_lens(BaScene scene, uint32_t frame, float lens_mm);
+BaStatus ba_camera_key_dof(BaScene scene, uint32_t frame, float focus_m, float fstop);
+BaStatus ba_camera_set_shutter(BaScene scene, float shutter);
+BaStatus ba_anim_set_interpolation(BaScene scene, uint32_t id, uint32_t channel, uint32_t mode);
+BaStatus ba_object_add_constraint(BaScene scene, uint32_t id, uint32_t kind, uint32_t target_id,
+                                  float influence, uint32_t track_axis, uint32_t up_axis);
+BaStatus ba_object_clear_constraints(BaScene scene, uint32_t id);
+BaStatus ba_scene_add_force_field(BaScene scene, const BaForceField *cfg);
+BaStatus ba_scene_clear_force_fields(BaScene scene);
+BaStatus ba_scene_cloth_vgroup(BaScene scene, uint32_t id, const BaCloth *cfg,
+                               const char *pin_group, const uint32_t *colliders, size_t count);
+BaStatus ba_scene_cloth_ex(BaScene scene, uint32_t id, const BaCloth *cfg, const float *pins,
+                           size_t pin_count, const BaColliderConfig *colliders,
+                           size_t collider_count);
+BaStatus ba_scene_soft_body_vgroup(BaScene scene, uint32_t id, const BaCloth *cfg,
+                                   const BaSoftBody *solid, const char *pin_group,
+                                   const uint32_t *colliders, size_t count);
+BaStatus ba_scene_hair_ex(BaScene scene, uint32_t id, const BaHair *cfg, const float *spheres,
+                          size_t sphere_count, const uint32_t *collider_meshes, size_t mesh_count);
+BaStatus ba_scene_smoke_ex(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitter *emitters,
+                           size_t emitter_count, const uint32_t *colliders, size_t collider_count,
+                           uint32_t *out_id);
+BaStatus ba_scene_set_color_config(BaScene scene, const BaColorConfig *cfg);
+BaStatus ba_scene_set_glare(BaScene scene, const BaGlareConfig *cfg);
+BaStatus ba_image_apply_glare(const char *in_path, const BaGlareConfig *cfg, const char *out_path);
+BaStatus ba_scene_render_exr(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
+                             const char *passes, uint32_t denoise, uint32_t transparent_film,
+                             const char *path);
+BaStatus ba_scene_bake_selected(BaScene scene, uint32_t frame, const BaBakeConfig *cfg,
+                                const char *out_path);
+BaStatus ba_scene_import_asset(BaScene scene, const char *path, uint32_t *out_asset_id);
+BaStatus ba_scene_export_asset(BaScene scene, uint32_t frame, const char *path);
+
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 2u
 
@@ -1126,6 +1372,78 @@ typedef struct BaHostApi {
                            const BaLiquidDomain *domain, const BaLiquidLook *look,
                            const BaEmitter *emitters, size_t emitter_count,
                            const BaObstacle *obstacles, size_t obstacle_count);
+  BaStatus (*scene_update_mesh)(BaScene scene, uint32_t mesh_id, const float *xyz, size_t xyz_len,
+                                const float *normals, size_t normals_len, const uint32_t *indices,
+                                size_t indices_len);
+  BaStatus (*mesh_bevel)(BaScene scene, uint32_t id, float width, uint32_t segments, float profile,
+                         uint32_t affect_verts);
+  BaStatus (*mesh_subdivide)(BaScene scene, uint32_t id, uint32_t cuts, float smoothness);
+  BaStatus (*mesh_extrude)(BaScene scene, uint32_t id, float ox, float oy, float oz, float scale);
+  BaStatus (*mesh_solidify)(BaScene scene, uint32_t id, float thickness, float offset);
+  BaStatus (*mesh_smooth_verts)(BaScene scene, uint32_t id, float factor, uint32_t iterations);
+  BaStatus (*mesh_recalc_normals)(BaScene scene, uint32_t id, uint32_t inside);
+  BaStatus (*mesh_merge_by_distance)(BaScene scene, uint32_t id, float distance);
+  BaStatus (*mesh_remesh)(BaScene scene, uint32_t id, float voxel_size);
+  BaStatus (*mesh_decimate)(BaScene scene, uint32_t id, float ratio);
+  BaStatus (*mesh_shrinkwrap)(BaScene scene, uint32_t id, uint32_t target_id, float offset);
+  BaStatus (*mesh_array)(BaScene scene, uint32_t id, uint32_t count, float ox, float oy, float oz);
+  BaStatus (*mesh_mirror_axes)(BaScene scene, uint32_t id, uint32_t axis_mask);
+  BaStatus (*mesh_add_modifier)(BaScene scene, uint32_t id, const char *name,
+                                const BaModifierSpec *spec);
+  BaStatus (*mesh_clear_modifiers)(BaScene scene, uint32_t id);
+  BaStatus (*mesh_set_vertex_group)(BaScene scene, uint32_t id, const char *name,
+                                    const float *weights, size_t count);
+  BaStatus (*mesh_set_creases)(BaScene scene, uint32_t id, const float *values, size_t count);
+  BaStatus (*mesh_set_sharp_edges)(BaScene scene, uint32_t id, const uint32_t *edges,
+                                   size_t pair_count);
+  BaStatus (*scene_add_light)(BaScene scene, const BaLight *light, uint32_t *out_id);
+  BaStatus (*light_key_energy)(BaScene scene, uint32_t id, uint32_t frame, float watts);
+  BaStatus (*light_key_color)(BaScene scene, uint32_t id, uint32_t frame, float r, float g,
+                              float b);
+  BaStatus (*light_key_temperature)(BaScene scene, uint32_t id, uint32_t frame, float kelvin);
+  BaStatus (*light_set_spread)(BaScene scene, uint32_t id, float radians);
+  BaStatus (*light_set_visibility)(BaScene scene, uint32_t id, uint32_t mask);
+  BaStatus (*scene_world_fog)(BaScene scene, const BaWorldFog *cfg);
+  BaStatus (*scene_world_sky)(BaScene scene, const BaWorldSky *cfg);
+  BaStatus (*scene_world_hdri_ex)(BaScene scene, const char *path, float strength, float rotation,
+                                  const float *tint_rgb);
+  BaStatus (*scene_camera_set_ex)(BaScene scene, const BaCameraEx *cfg);
+  BaStatus (*camera_key_loc)(BaScene scene, uint32_t frame, float x, float y, float z);
+  BaStatus (*camera_key_target)(BaScene scene, uint32_t frame, float x, float y, float z);
+  BaStatus (*camera_key_lens)(BaScene scene, uint32_t frame, float lens_mm);
+  BaStatus (*camera_key_dof)(BaScene scene, uint32_t frame, float focus_m, float fstop);
+  BaStatus (*camera_set_shutter)(BaScene scene, float shutter);
+  BaStatus (*anim_set_interpolation)(BaScene scene, uint32_t id, uint32_t channel, uint32_t mode);
+  BaStatus (*object_add_constraint)(BaScene scene, uint32_t id, uint32_t kind, uint32_t target_id,
+                                    float influence, uint32_t track_axis, uint32_t up_axis);
+  BaStatus (*object_clear_constraints)(BaScene scene, uint32_t id);
+  BaStatus (*scene_add_force_field)(BaScene scene, const BaForceField *cfg);
+  BaStatus (*scene_clear_force_fields)(BaScene scene);
+  BaStatus (*scene_cloth_vgroup)(BaScene scene, uint32_t id, const BaCloth *cfg,
+                                 const char *pin_group, const uint32_t *colliders, size_t count);
+  BaStatus (*scene_cloth_ex)(BaScene scene, uint32_t id, const BaCloth *cfg, const float *pins,
+                             size_t pin_count, const BaColliderConfig *colliders,
+                             size_t collider_count);
+  BaStatus (*scene_soft_body_vgroup)(BaScene scene, uint32_t id, const BaCloth *cfg,
+                                     const BaSoftBody *solid, const char *pin_group,
+                                     const uint32_t *colliders, size_t count);
+  BaStatus (*scene_hair_ex)(BaScene scene, uint32_t id, const BaHair *cfg, const float *spheres,
+                            size_t sphere_count, const uint32_t *collider_meshes,
+                            size_t mesh_count);
+  BaStatus (*scene_smoke_ex)(BaScene scene, const BaSmokeEx *cfg, const BaGasEmitter *emitters,
+                             size_t emitter_count, const uint32_t *colliders, size_t collider_count,
+                             uint32_t *out_id);
+  BaStatus (*scene_set_color_config)(BaScene scene, const BaColorConfig *cfg);
+  BaStatus (*scene_set_glare)(BaScene scene, const BaGlareConfig *cfg);
+  BaStatus (*image_apply_glare)(const char *in_path, const BaGlareConfig *cfg,
+                                const char *out_path);
+  BaStatus (*scene_render_exr)(BaScene scene, const BaFilm *film, const char *device,
+                               uint32_t frame, const char *passes, uint32_t denoise,
+                               uint32_t transparent_film, const char *path);
+  BaStatus (*scene_bake_selected)(BaScene scene, uint32_t frame, const BaBakeConfig *cfg,
+                                  const char *out_path);
+  BaStatus (*scene_import_asset)(BaScene scene, const char *path, uint32_t *out_asset_id);
+  BaStatus (*scene_export_asset)(BaScene scene, uint32_t frame, const char *path);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

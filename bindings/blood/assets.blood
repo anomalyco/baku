@@ -52,3 +52,13 @@ pub fn Humanoid.motion(h: Humanoid, path: str, start: u32) -> Humanoid needs { B
     provide { std.mem.Arena } { expect_ok(Baku.motion(h.asset.scene.handle,h.asset.id,cstr(path)?,start))? }
     h
 }
+/// Universal asset import auto-detecting format by extension (.blend, .glb/.gltf, .fbx, .obj, .stl, .ply, .usd/.usda, .bvh).
+pub fn Scene.import_asset(s: Scene, path: str) -> Asset needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.import_asset(s.handle, cstr(path)?, mut id))? }
+    Asset { scene: s, id }
+}
+/// Universal asset export auto-detecting format by extension (.blend, .glb, .fbx, .obj, .stl, .ply, .usd/.usda, .bvh).
+pub fn Scene.export_asset(s: Scene, frame: u32, path: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.export_asset(s.handle, frame, cstr(path)?))? }
+}

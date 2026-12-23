@@ -128,3 +128,9 @@ Two clean character paths are available in `ba run *.blood`:
 | Warm sequence | `s.render_sequence(film, dir, opts)` | Render frame range or sparse list (PNG/EXR, resume) on warm worker |
 | Native video encode | `baku.encode_sequence(...)` / `s.render_video(...)` | Assemble PNG/EXR + WAV tracks into MP4 (`preview`/`master`/`social`) or ProRes MOV via `ba-edit` |
 | Beat stills + sheet | `s.beats(film, dir, marks, opts)` | Render beat stills + labeled `contact_sheet.png` (`grid`/`hero_top`) in one call |
+| In-place mesh update | `obj.update_mesh(xyz, normals, indices)` | Deform/rebuild mesh in-place keeping id, material, parent & keys |
+| BMesh & modifier stack | `obj.bevel_ex/subdivide/extrude/solidify/remesh/decimate/shrinkwrap/array/mirror_axes`, `obj.add_modifier(...)` | Native BMesh ops, vertex groups, creases, sharp edges & modifier stacks |
+| Keyframed lights & world | `s.light(...).key_energy/key_color/key_temperature/spread/ray_visibility`, `s.world_fog/world_sky/world_hdri` | Animate flickering lights, volumetric world haze & Nishita sky in 2 lines |
+| Camera, F-curves & constraints | `s.camera_ex/camera_key_*`, `obj.interp(.Bezier)`, `obj.key_scale`, `obj.constraint(.TrackTo, ...)` | Full optical camera, Bezier/Step curves & TrackTo/CopyTransforms/ChildOf |
+| Dynamics & fire VDB | `s.force_field(...)`, `obj.cloth_vgroup/cloth_ex/hair_ex`, `s.smoke_ex(SmokeEx { preset: BA_GAS_FIRE, ... })` | Pin vertex groups, wind/turbulence/vortex fields & blackbody fire VDB |
+| OCIO, glare, bake & I/O | `s.color_config(...)`, `s.glare(...)`, `s.render_exr(...)`, `obj.bake_selected(...)`, `s.import_asset/export_asset` | AgX/Filmic/ACES, bloom, GPU selected-to-active bake & GLB/FBX/OBJ/STL/PLY/USD/BVH |

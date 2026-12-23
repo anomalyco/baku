@@ -50,6 +50,11 @@ pub fn Scene.mesh(s: Scene, name: str, xyz: [f32], indices: [u32]) -> Obj needs 
     let id = provide { std.mem.Arena } { scene_add_mesh(s.handle, cstr(name)?, xyz, indices)? }
     Obj { scene: s, id }
 }
+/// Update vertex positions (and optional normals / triangle indices) in-place, preserving id, material, parent, transforms, and keyframes.
+pub fn Obj.update_mesh(o: Obj, xyz: [f32], normals: [f32], indices: [u32]) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.update_mesh(o.scene.handle, o.id, xyz, normals, indices))?
+    o
+}
 pub fn Obj.uv(o: Obj, data: [f32]) -> Obj needs { Baku } fails { BaError } {
     if data.len % 2 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
     expect_ok(Baku.uv(o.scene.handle, o.id, data, std.ffi.CSize.from_u64(data.len / 2)))?
@@ -73,6 +78,44 @@ pub fn Obj.key_loc(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Ba
 }
 pub fn Obj.key_rot(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
     pose(o, 4, frame, x, y, z)?
+}
+pub fn Obj.key_scale(o: Obj, frame: u32, x: f32, y: f32, z: f32) -> Obj needs { Baku } fails { BaError } {
+    pose(o, 5, frame, x, y, z)?
+}
+pub fn Obj.key_shape_key(o: Obj, key_id: u32, frame: u32, weight: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.key_shape(o.scene.handle, o.id, key_id, frame, weight))?
+    o
+}
+
+@derive(Copy) pub enum Interp { Linear, Bezier, Step }
+priv fn interp_code(m: Interp) -> u32 {
+    match m { .Linear => BA_INTERP_LINEAR, .Bezier => BA_INTERP_BEZIER, .Step => BA_INTERP_STEP }
+}
+/// Set F-curve interpolation mode on an object track (channel 0=all, 1=loc, 2=rot, 3=scale, 4=shape_keys).
+pub fn Obj.interp(o: Obj, channel: u32, mode: Interp) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(o.scene.handle, o.id, channel, interp_code(mode)))?
+    o
+}
+
+@derive(Copy) pub enum ConstraintKind { TrackTo, CopyTransforms, ChildOf }
+pub fn Obj.constraint(o: Obj, kind: ConstraintKind, target: Obj, influence: f32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    let k = match kind {
+        .TrackTo => BA_CONSTRAINT_TRACK_TO,
+        .CopyTransforms => BA_CONSTRAINT_COPY_TRANSFORMS,
+        .ChildOf => BA_CONSTRAINT_CHILD_OF,
+    }
+    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, k, target.id, influence, 0u32, 1u32))?
+    o
+}
+pub fn Obj.track_to(o: Obj, target: Obj, influence: f32, track_axis: u32, up_axis: u32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.object_add_constraint(o.scene.handle, o.id, BA_CONSTRAINT_TRACK_TO, target.id, influence, track_axis, up_axis))?
+    o
+}
+pub fn Obj.clear_constraints(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.object_clear_constraints(o.scene.handle, o.id))?
+    o
 }
 pub fn Obj.parent(o: Obj, target: Obj) -> Obj needs { Baku } fails { BaError } {
     same(o.scene, target.scene)?
@@ -167,6 +210,46 @@ pub fn Scene.sky(s: Scene, r: f32, g: f32, b: f32) needs { Baku } fails { BaErro
 pub fn Scene.atmosphere(s: Scene, elevation: f32, rotation: f32, aerosol: f32, strength: f32) needs { Baku } fails { BaError } {
     expect_ok(Baku.atmosphere(s.handle, elevation, rotation, aerosol, strength))?
 }
+/// Configure volumetric world fog/haze (PrincipledVolume with optional distance start/falloff).
+pub fn Scene.world_fog(s: Scene, fog: WorldFog) needs { Baku } fails { BaError } {
+    let cfgs: [WorldFog; 1] = [fog]
+    expect_ok(Baku.world_fog(s.handle, cfgs))?
+}
+/// Configure physical Nishita sky with full atmospheric parameters.
+pub fn Scene.world_sky(s: Scene, sky: WorldSky) needs { Baku } fails { BaError } {
+    let cfgs: [WorldSky; 1] = [sky]
+    expect_ok(Baku.world_sky(s.handle, cfgs))?
+}
+/// Configure HDRI environment with rotation, strength, and RGB tint.
+pub fn Scene.world_hdri(s: Scene, path: str, strength: f32, rotation: f32, tint: [f32; 3]) needs { Baku } fails { BaError } {
+    let t: [f32; 3] = tint
+    provide { std.mem.Arena } {
+        expect_ok(Baku.world_hdri_ex(s.handle, cstr(path)?, strength, rotation, t))?
+    }
+}
+/// Configure extended camera optics (shift_x/y, ortho scale, sensor fit, clip planes, aperture blades).
+pub fn Scene.camera_ex(s: Scene, cam: CameraEx) needs { Baku } fails { BaError } {
+    let cfgs: [CameraEx; 1] = [cam]
+    expect_ok(Baku.camera_set_ex(s.handle, cfgs))?
+}
+pub fn Scene.camera_key_loc(s: Scene, frame: u32, x: f32, y: f32, z: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_loc(s.handle, frame, x, y, z))?
+}
+pub fn Scene.camera_key_target(s: Scene, frame: u32, x: f32, y: f32, z: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_target(s.handle, frame, x, y, z))?
+}
+pub fn Scene.camera_key_lens(s: Scene, frame: u32, lens_mm: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_lens(s.handle, frame, lens_mm))?
+}
+pub fn Scene.camera_key_dof(s: Scene, frame: u32, focus_m: f32, fstop: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_key_dof(s.handle, frame, focus_m, fstop))?
+}
+pub fn Scene.camera_shutter(s: Scene, shutter: f32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.camera_set_shutter(s.handle, shutter))?
+}
+pub fn Scene.camera_interp(s: Scene, mode: Interp) needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(s.handle, 0u32, 6u32, interp_code(mode)))?
+}
 
 @derive(Copy) @repr(C)
 pub struct Camera {
@@ -227,9 +310,63 @@ pub fn Light.at(l: Light, x: f32, y: f32, z: f32) -> Light { Light { eye: [x,y,z
 pub fn Light.look_at(l: Light, x: f32, y: f32, z: f32) -> Light { Light { target: [x,y,z], ..l } }
 pub fn Light.color(l: Light, r: f32, g: f32, b: f32) -> Light { Light { rgb: [r,g,b], ..l } }
 pub fn Light.temperature(l: Light, kelvin: f32) -> Light { Light { kelvin, ..l } }
-pub fn Scene.light(s: Scene, l: Light) needs { Baku } fails { BaError } {
+@derive(Copy) pub struct LightHandle { pub scene: Scene, pub id: u32 }
+
+pub fn Scene.light(s: Scene, l: Light) -> LightHandle needs { Baku } fails { BaError } {
     let lamps: [Light; 1] = [l]
-    expect_ok(Baku.light(s.handle, lamps))?
+    let id = 0u32
+    expect_ok(Baku.add_light(s.handle, lamps, mut id))?
+    LightHandle { scene: s, id }
+}
+pub fn LightHandle.key_energy(l: LightHandle, frame: u32, watts: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_energy(l.scene.handle, l.id, frame, watts))?
+    l
+}
+pub fn LightHandle.key_color(l: LightHandle, frame: u32, r: f32, g: f32, b: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_color(l.scene.handle, l.id, frame, r, g, b))?
+    l
+}
+pub fn LightHandle.key_temperature(l: LightHandle, frame: u32, kelvin: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_key_temperature(l.scene.handle, l.id, frame, kelvin))?
+    l
+}
+pub fn LightHandle.spread(l: LightHandle, radians: f32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_spread(l.scene.handle, l.id, radians))?
+    l
+}
+pub fn LightHandle.ray_visibility(l: LightHandle, mask: u32) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.light_set_visibility(l.scene.handle, l.id, mask))?
+    l
+}
+pub fn LightHandle.interp(l: LightHandle, mode: Interp) -> LightHandle needs { Baku } fails { BaError } {
+    expect_ok(Baku.anim_set_interpolation(l.scene.handle, l.id, 5u32, interp_code(mode)))?
+    l
+}
+
+/// OCIO color management configuration (AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw).
+pub struct ColorConfig {
+    pub view_transform: str = "AgX"
+    pub look: str = ""
+    pub exposure: f32 = 0.0
+    pub gamma: f32 = 1.0
+}
+pub fn Scene.color_config(s: Scene, cfg: ColorConfig) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        let vt = cstr(cfg.view_transform)?.as_ptr()
+        let lk = if cfg.look.is_empty() { 0u64 } else { cstr(cfg.look)?.as_ptr() }
+        let raw: [BaColorConfig; 1] = [BaColorConfig { view_transform: vt, look: lk, exposure: cfg.exposure, gamma: cfg.gamma }]
+        expect_ok(Baku.set_color_config(s.handle, raw))?
+    }
+}
+pub fn Scene.glare(s: Scene, cfg: GlareConfig) needs { Baku } fails { BaError } {
+    let raw: [GlareConfig; 1] = [cfg]
+    expect_ok(Baku.set_glare(s.handle, raw))?
+}
+pub fn apply_glare(in_path: str, cfg: GlareConfig, out_path: str) needs { Baku } fails { BaError } {
+    let raw: [GlareConfig; 1] = [cfg]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.image_apply_glare(cstr(in_path)?, raw, cstr(out_path)?))?
+    }
 }
 
 pub fn Scene.sequence(s: Scene, path: str, material: Option<Mat>) needs { Baku } fails { BaError } {

@@ -3,27 +3,121 @@
 use super::*;
 use ba_blend::writer::Shader;
 use ba_imaging::{ContactSheetTile, compose_contact_sheet};
-use ba_scene_graph::{Entity, Light, NULL};
-use glam::{Mat4, Vec3};
+use ba_scene_graph::{Entity, Light, NULL, shader::Value as ShaderValue};
+use glam::{Mat4, Quat, Vec3};
 use manifold_rust::{linalg::Vec3 as Size, manifold::Manifold};
 use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 type Keys = BTreeMap<u32, [f32; 3]>;
 
+pub const BA_INTERP_LINEAR: u32 = 0;
+pub const BA_INTERP_BEZIER: u32 = 1;
+pub const BA_INTERP_STEP: u32 = 2;
+
+pub const BA_CONSTRAINT_TRACK_TO: u32 = 0;
+pub const BA_CONSTRAINT_COPY_TRANSFORMS: u32 = 1;
+pub const BA_CONSTRAINT_CHILD_OF: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaWorldFog {
+    pub density: f32,
+    pub anisotropy: f32,
+    pub tint: [f32; 3],
+    pub emission_color: [f32; 3],
+    pub emission_strength: f32,
+    pub start_m: f32,
+    pub falloff_m: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaWorldSky {
+    pub elevation: f32,
+    pub rotation: f32,
+    pub altitude: f32,
+    pub air_density: f32,
+    pub aerosol_density: f32,
+    pub ozone_density: f32,
+    pub sun_size: f32,
+    pub sun_intensity: f32,
+    pub sun_disc: u32,
+    pub strength: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaCameraEx {
+    pub projection: u32,
+    pub sensor_fit: u32,
+    pub sensor_x_mm: f32,
+    pub sensor_y_mm: f32,
+    pub shift_x: f32,
+    pub shift_y: f32,
+    pub ortho_scale: f32,
+    pub near: f32,
+    pub far: f32,
+    pub blades: u32,
+    pub blade_rotation: f32,
+    pub aperture_ratio: f32,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LightTrack {
+    pub energy: BTreeMap<u32, f32>,
+    pub color: BTreeMap<u32, [f32; 3]>,
+    pub temperature: BTreeMap<u32, f32>,
+    pub spread: Option<f32>,
+    pub visibility: Option<u32>,
+    pub interp: u8,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct CameraTrack {
+    pub loc: Keys,
+    pub target: Keys,
+    pub lens: BTreeMap<u32, f32>,
+    pub dof: BTreeMap<u32, [f32; 2]>,
+    pub shutter: Option<f32>,
+    pub interp: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ConstraintSpec {
+    pub kind: u32,
+    pub target_id: u32,
+    pub influence: f32,
+    pub track_axis: u32,
+    pub up_axis: u32,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Timeline {
     pub frame: u32,
     pub smooth: HashMap<u32, f32>,
+    pub custom_normals: HashMap<u32, (bool, Vec<[f32; 3]>)>,
     pub hidden: std::collections::HashSet<u32>,
     pub objects: objects::Objects,
     pub parents: HashMap<u32, u32>,
     pub(super) locations: HashMap<u32, Keys>,
     pub(super) rotations: HashMap<u32, Keys>,
+    pub(super) scales: HashMap<u32, Keys>,
+    pub(super) interp: HashMap<(u32, u32), u8>,
+    pub(super) constraints: HashMap<u32, Vec<ConstraintSpec>>,
     pub(super) shots: BTreeMap<u32, (String, Transform, BaCamera)>,
     pub(super) beats: BTreeMap<u32, String>,
     pub(super) lights: Vec<(Transform, BaLight)>,
+    pub(super) light_tracks: HashMap<u32, LightTrack>,
     pub hdri: Option<ba_scene_graph::MaterialGraph>,
     pub atmosphere: Option<[f32; 4]>,
+    pub world_sky: Option<BaWorldSky>,
+    pub world_fog: Option<BaWorldFog>,
+    pub camera_ex: Option<BaCameraEx>,
+    pub(super) camera_tracks: CameraTrack,
+    pub(super) modifiers: HashMap<u32, Vec<model::ModifierEntry>>,
+    pub(super) force_fields: Vec<dynamics::BaForceField>,
+    pub(super) color_config: Option<passes::ColorSettings>,
+    pub(super) glare: Option<passes::BaGlareConfig>,
     pub smoke: Vec<Arc<Mutex<smoke::Smoke>>>,
     pub assets: Vec<asset::Asset>,
     pub liquids: Vec<Arc<Mutex<liquid::Source>>>,
@@ -36,18 +130,239 @@ pub(super) struct Sample<'a> {
     pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
 }
 
-fn value(keys: &Keys, frame: u32) -> [f32; 3] {
+fn hermite_t(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub(super) fn eval_scalar(keys: &BTreeMap<u32, f32>, frame: u32, mode: u8) -> f32 {
     match (keys.range(..=frame).next_back(), keys.range(frame..).next()) {
-        (Some((&a, &lo)), Some((&b, &hi))) if a != b => Vec3::from(lo)
-            .lerp(hi.into(), (frame - a) as f32 / (b - a) as f32)
-            .into(),
+        (Some((&a, &lo)), Some((&b, &hi))) if a != b => match mode as u32 {
+            BA_INTERP_STEP => lo,
+            BA_INTERP_BEZIER => {
+                let u = hermite_t((frame - a) as f32 / (b - a) as f32);
+                lo + (hi - lo) * u
+            }
+            _ => {
+                let u = (frame - a) as f32 / (b - a) as f32;
+                lo + (hi - lo) * u
+            }
+        },
+        (Some((_, &p)), _) | (_, Some((_, &p))) => p,
+        _ => 0.0,
+    }
+}
+
+fn eval_vec3(keys: &Keys, frame: u32, mode: u8) -> [f32; 3] {
+    match (keys.range(..=frame).next_back(), keys.range(frame..).next()) {
+        (Some((&a, &lo)), Some((&b, &hi))) if a != b => match mode as u32 {
+            BA_INTERP_STEP => lo,
+            BA_INTERP_BEZIER => {
+                let u = hermite_t((frame - a) as f32 / (b - a) as f32);
+                Vec3::from(lo).lerp(hi.into(), u).into()
+            }
+            _ => {
+                let u = (frame - a) as f32 / (b - a) as f32;
+                Vec3::from(lo).lerp(hi.into(), u).into()
+            }
+        },
         (Some((_, &p)), _) | (_, Some((_, &p))) => p,
         _ => unreachable!("only populated tracks are stored"),
     }
 }
 
+fn eval_vec2(keys: &BTreeMap<u32, [f32; 2]>, frame: u32, mode: u8) -> [f32; 2] {
+    match (keys.range(..=frame).next_back(), keys.range(frame..).next()) {
+        (Some((&a, &lo)), Some((&b, &hi))) if a != b => {
+            let raw = (frame - a) as f32 / (b - a) as f32;
+            let u = match mode as u32 {
+                BA_INTERP_STEP => 0.0,
+                BA_INTERP_BEZIER => hermite_t(raw),
+                _ => raw,
+            };
+            [lo[0] + (hi[0] - lo[0]) * u, lo[1] + (hi[1] - lo[1]) * u]
+        }
+        (Some((_, &p)), _) | (_, Some((_, &p))) => p,
+        _ => [0.0, 0.0],
+    }
+}
+
+fn axis_vec(axis: u32) -> Vec3 {
+    match axis {
+        0 => -Vec3::Z, // -Z (Blender default track)
+        1 => Vec3::Z,  // +Z
+        2 => Vec3::Y,  // +Y
+        3 => -Vec3::Y, // -Y
+        4 => Vec3::X,  // +X
+        5 => -Vec3::X, // -X
+        _ => -Vec3::Z,
+    }
+}
+
+fn build_track_to_rotation(dir: Vec3, track_axis: u32, up_axis: u32) -> Quat {
+    let target_dir = dir.normalize_or_zero();
+    if target_dir.length_squared() < 1e-8 {
+        return Quat::IDENTITY;
+    }
+    let up_ref = match up_axis {
+        0 => Vec3::Y,
+        1 => Vec3::Z,
+        2 => Vec3::X,
+        _ => Vec3::Z,
+    };
+    let local_track = axis_vec(track_axis);
+    let q_align = Quat::from_rotation_arc(local_track, target_dir);
+    let cur_up = q_align * up_ref;
+    let proj_cur = (cur_up - target_dir * cur_up.dot(target_dir)).normalize_or_zero();
+    let world_up = if target_dir.z.abs() > 0.999 {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let proj_want = (world_up - target_dir * world_up.dot(target_dir)).normalize_or_zero();
+    if proj_cur.length_squared() > 1e-6 && proj_want.length_squared() > 1e-6 {
+        let q_roll = Quat::from_rotation_arc(proj_cur, proj_want);
+        (q_roll * q_align).normalize()
+    } else {
+        q_align.normalize()
+    }
+}
+
+fn attach_world_fog(
+    world_graph: &mut ba_scene_graph::MaterialGraph,
+    fog: BaWorldFog,
+) -> Result {
+    if fog.density <= 0.0 {
+        return Ok(());
+    }
+    let vol = shader::add(world_graph, "principled_volume")?;
+    shader::set(world_graph, vol, "color", ShaderValue::F3(fog.tint))?;
+    shader::set(world_graph, vol, "density", ShaderValue::F32(fog.density))?;
+    shader::set(
+        world_graph,
+        vol,
+        "anisotropy",
+        ShaderValue::F32(fog.anisotropy),
+    )?;
+    shader::set(
+        world_graph,
+        vol,
+        "emission_color",
+        ShaderValue::F3(fog.emission_color),
+    )?;
+    shader::set(
+        world_graph,
+        vol,
+        "emission_strength",
+        ShaderValue::F32(fog.emission_strength),
+    )?;
+    if fog.start_m > 0.0 || fog.falloff_m > 0.0 {
+        let cam = shader::add(world_graph, "camera_info")?;
+        let map = shader::add(world_graph, "map_range")?;
+        let from_min = fog.start_m.max(0.0);
+        let from_max = if fog.falloff_m > 0.0 {
+            from_min + fog.falloff_m
+        } else {
+            from_min + 10.0
+        };
+        shader::set(world_graph, map, "from_min", ShaderValue::F32(from_min))?;
+        shader::set(world_graph, map, "from_max", ShaderValue::F32(from_max))?;
+        shader::set(
+            world_graph,
+            map,
+            "to_min",
+            ShaderValue::F32(if fog.start_m > 0.0 { 0.0 } else { fog.density }),
+        )?;
+        shader::set(
+            world_graph,
+            map,
+            "to_max",
+            ShaderValue::F32(if fog.falloff_m > 0.0 && fog.start_m == 0.0 {
+                0.0
+            } else {
+                fog.density
+            }),
+        )?;
+        shader::set(world_graph, map, "clamp", ShaderValue::Bool(true))?;
+        shader::link(world_graph, cam, "view_distance", map, "value")?;
+        shader::link(world_graph, map, "result", vol, "density")?;
+    }
+    shader::link(world_graph, vol, "volume", 0, "volume")?;
+    Ok(())
+}
+
+fn world_sky_graph(sky: BaWorldSky) -> Result<ba_scene_graph::MaterialGraph> {
+    let mut g = scene::background_graph([1.0; 3]);
+    let bg = g.nodes.get_mut(&1).unwrap();
+    bg.params.remove("color");
+    bg.params
+        .insert("strength", ShaderValue::F32(sky.strength));
+    let tex = shader::add(&mut g, "sky_texture")?;
+    shader::set(
+        &mut g,
+        tex,
+        "sky_type",
+        ShaderValue::Enum("multiple_scattering".into()),
+    )?;
+    shader::set(&mut g, tex, "sun_elevation", ShaderValue::F32(sky.elevation))?;
+    shader::set(&mut g, tex, "sun_rotation", ShaderValue::F32(sky.rotation))?;
+    shader::set(&mut g, tex, "altitude", ShaderValue::F32(sky.altitude))?;
+    shader::set(
+        &mut g,
+        tex,
+        "air_density",
+        ShaderValue::F32(sky.air_density),
+    )?;
+    shader::set(
+        &mut g,
+        tex,
+        "aerosol_density",
+        ShaderValue::F32(sky.aerosol_density),
+    )?;
+    shader::set(
+        &mut g,
+        tex,
+        "ozone_density",
+        ShaderValue::F32(sky.ozone_density),
+    )?;
+    shader::set(&mut g, tex, "sun_size", ShaderValue::F32(sky.sun_size))?;
+    shader::set(
+        &mut g,
+        tex,
+        "sun_intensity",
+        ShaderValue::F32(sky.sun_intensity),
+    )?;
+    shader::set(&mut g, tex, "sun_disc", ShaderValue::Bool(sky.sun_disc != 0))?;
+    shader::link(&mut g, tex, "color", 1, "color")?;
+    Ok(g)
+}
+
 impl Timeline {
+    fn channel_interp(&self, id: u32, channel: u32) -> u8 {
+        self.interp
+            .get(&(id, channel))
+            .or_else(|| self.interp.get(&(id, 0)))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn camera_at(&self, frame: u32, time: f64) -> Option<Transform> {
+        if !self.camera_tracks.loc.is_empty() || !self.camera_tracks.target.is_empty() {
+            let base_shot = self.shots.range(..=frame).next_back().map(|(_, (_, _, c))| *c);
+            let eye = if !self.camera_tracks.loc.is_empty() {
+                eval_vec3(&self.camera_tracks.loc, frame, self.camera_tracks.interp)
+            } else {
+                base_shot.map_or([0.0, -4.0, 1.0], |c| c.eye)
+            };
+            let target = if !self.camera_tracks.target.is_empty() {
+                eval_vec3(&self.camera_tracks.target, frame, self.camera_tracks.interp)
+            } else {
+                base_shot.map_or([0.0, 0.0, 0.0], |c| c.target)
+            };
+            if let Ok(pose) = aim(eye, target) {
+                return Some(pose);
+            }
+        }
         let (&start, (_, pose, _)) = self.shots.range(..=frame).next_back()?;
         if let Some((&end, (_, next, c))) = self
             .shots
@@ -63,34 +378,58 @@ impl Timeline {
         }
         Some(pose.clone())
     }
+
     pub fn has_tracks(&self, id: u32) -> bool {
         self.parents.contains_key(&id)
             || self.locations.contains_key(&id)
             || self.rotations.contains_key(&id)
+            || self.scales.contains_key(&id)
+            || self.constraints.contains_key(&id)
     }
+
     pub fn geometry<'a>(&mut self, base: &'a Scene, frame: u32) -> Result<Cow<'a, Scene>> {
         let mut scene = Cow::Borrowed(base);
         for asset in &mut self.assets {
             asset.sample(scene.to_mut(), frame).map_err(engine)?;
         }
-        if let Some((_, (_, _, camera))) = self.shots.range(..=frame).next_back() {
-            scene.to_mut().camera = self.camera_at(frame, frame as f64).unwrap();
+        if let Some(cam_pose) = self.camera_at(frame, frame as f64) {
+            scene.to_mut().camera = cam_pose;
+        }
+        if !self.camera_tracks.lens.is_empty() {
+            scene.to_mut().lens =
+                eval_scalar(&self.camera_tracks.lens, frame, self.camera_tracks.interp);
+        } else if let Some((_, (_, _, camera))) = self.shots.range(..=frame).next_back() {
             scene.to_mut().lens = camera.lens_mm;
         }
-        for (id, keys) in &self.locations {
-            scene.to_mut().meshes[*id as usize].transform.location = value(keys, frame);
+        for (&id, keys) in &self.locations {
+            let mode = self.channel_interp(id, 1);
+            scene.to_mut().meshes[id as usize].transform.location = eval_vec3(keys, frame, mode);
         }
-        for (id, keys) in &self.rotations {
-            scene.to_mut().meshes[*id as usize].transform.rotation = value(keys, frame);
+        for (&id, keys) in &self.rotations {
+            let mode = self.channel_interp(id, 2);
+            scene.to_mut().meshes[id as usize].transform.rotation = eval_vec3(keys, frame, mode);
+        }
+        for (&id, keys) in &self.scales {
+            let mode = self.channel_interp(id, 3);
+            scene.to_mut().meshes[id as usize].transform.scale = eval_vec3(keys, frame, mode);
         }
         if !self.objects.shapes.is_empty()
             || !self.objects.cloth.is_empty()
             || !self.objects.rigid.is_empty()
             || self.objects.curves.values().any(|c| !c.frames.is_empty())
         {
-            self.objects.sample(scene.to_mut(), frame)?;
+            self.objects.sample(scene.to_mut(), frame, &self.interp)?;
         }
-        // Resolve each chain once, without recursing on caller-controlled depth.
+        if !self.modifiers.is_empty() {
+            model::evaluate_modifiers(
+                scene.to_mut(),
+                frame,
+                &self.modifiers,
+                &self.objects,
+                &mut self.smooth,
+            )?;
+        }
+        // Resolve each parent chain once, without recursing on caller-controlled depth.
         let mut world = HashMap::new();
         for &child in self.parents.keys() {
             let mut path = Vec::new();
@@ -109,6 +448,55 @@ impl Timeline {
                 world.insert(id, matrix);
                 if self.parents.contains_key(&id) {
                     *pose = scene::transform_from_mat4(matrix).map_err(engine)?;
+                }
+            }
+        }
+        // Evaluate object constraints in deterministic ID order.
+        if !self.constraints.is_empty() {
+            let mut cids: Vec<u32> = self.constraints.keys().copied().collect();
+            cids.sort_unstable();
+            for id in cids {
+                let Some(list) = self.constraints.get(&id) else {
+                    continue;
+                };
+                for c in list {
+                    let t_pose = scene
+                        .meshes
+                        .get(c.target_id as usize)
+                        .ok_or_else(|| invalid("constraint target mesh"))?
+                        .transform
+                        .clone();
+                    let t_mat = scene::mat4_from_transform(&t_pose).map_err(engine)?;
+                    let cur_pose = scene.meshes[id as usize].transform.clone();
+                    let cur_mat = scene::mat4_from_transform(&cur_pose).map_err(engine)?;
+                    let (cur_scale, cur_rot, cur_pos) = cur_mat.to_scale_rotation_translation();
+                    let (t_scale, t_rot, t_pos) = t_mat.to_scale_rotation_translation();
+                    let inf = c.influence.clamp(0.0, 1.0);
+                    let next_mat = match c.kind {
+                        BA_CONSTRAINT_TRACK_TO => {
+                            let target_rot =
+                                build_track_to_rotation(t_pos - cur_pos, c.track_axis, c.up_axis);
+                            let blended_rot = cur_rot.slerp(target_rot, inf);
+                            Mat4::from_scale_rotation_translation(cur_scale, blended_rot, cur_pos)
+                        }
+                        BA_CONSTRAINT_COPY_TRANSFORMS => Mat4::from_scale_rotation_translation(
+                            cur_scale.lerp(t_scale, inf),
+                            cur_rot.slerp(t_rot, inf),
+                            cur_pos.lerp(t_pos, inf),
+                        ),
+                        BA_CONSTRAINT_CHILD_OF => {
+                            let combined = t_mat * cur_mat;
+                            let (cs, cr, cp) = combined.to_scale_rotation_translation();
+                            Mat4::from_scale_rotation_translation(
+                                cur_scale.lerp(cs, inf),
+                                cur_rot.slerp(cr, inf),
+                                cur_pos.lerp(cp, inf),
+                            )
+                        }
+                        _ => cur_mat,
+                    };
+                    scene.to_mut().meshes[id as usize].transform =
+                        scene::transform_from_mat4(next_mat).map_err(engine)?;
                 }
             }
         }
@@ -174,9 +562,14 @@ impl Document {
         shutter: Option<[f32; 2]>,
         configure: impl FnOnce(&mut ba_scene_graph::Scene) -> anyhow::Result<()>,
     ) -> Result<ba_scene_graph::Snapshot> {
-        let interval = match (shutter, self.film.shots.range(..=frame).next_back()) {
-            (Some(v), _) => v,
-            (_, Some((_, (_, _, c)))) => {
+        let interval = match (
+            shutter,
+            self.film.camera_tracks.shutter,
+            self.film.shots.range(..=frame).next_back(),
+        ) {
+            (Some(v), _, _) => v,
+            (None, Some(sh), _) if sh > 0.0 => motion::interval(sh, 0.0, 0.0)?,
+            (_, _, Some((_, (_, _, c)))) => {
                 motion::interval(c.shutter, c.shutter_open, c.shutter_close)?
             }
             _ => [0.; 2],
@@ -192,23 +585,122 @@ impl Document {
             height,
             samples,
             |graph| {
-                if let Some(sky) = &self.film.hdri {
-                    graph.world.shader = graph.resources.material(sky)?;
-                }
-                if let Some(params) = self.film.atmosphere {
+                // World surface + optional volumetric world fog.
+                let mut world_shader = if let Some(sky) = &self.film.hdri {
+                    Some(sky.clone())
+                } else if let Some(sky_cfg) = self.film.world_sky {
+                    Some(world_sky_graph(sky_cfg).map_err(|(_, e)| anyhow::anyhow!(e))?)
+                } else if let Some(params) = self.film.atmosphere {
                     scene::atmosphere(graph, params)?;
+                    None
+                } else {
+                    None
+                };
+                if let Some(fog) = self.film.world_fog {
+                    let mut wg = match world_shader.take() {
+                        Some(g) => g,
+                        None if self.film.atmosphere.is_some() => {
+                            let [elevation, rotation, aerosol, strength] =
+                                self.film.atmosphere.unwrap();
+                            world_sky_graph(BaWorldSky {
+                                elevation,
+                                rotation,
+                                altitude: 0.0,
+                                air_density: 1.0,
+                                aerosol_density: aerosol,
+                                ozone_density: 1.0,
+                                sun_size: 0.545_f32.to_radians(),
+                                sun_intensity: 1.0,
+                                sun_disc: 1,
+                                strength,
+                            })
+                            .map_err(|(_, e)| anyhow::anyhow!(e))?
+                        }
+                        None => scene::background_graph(sample.scene.world_color),
+                    };
+                    attach_world_fog(&mut wg, fog).map_err(|(_, e)| anyhow::anyhow!(e))?;
+                    world_shader = Some(wg);
                 }
-                if let Some((_, (_, _, shot))) = self.film.shots.range(..=frame).next_back() {
+                if let Some(wg) = world_shader {
+                    graph.world.shader = graph.resources.material(&wg)?;
+                }
+
+                // Camera optics & keyframed DOF/lens/ex settings.
+                {
                     let camera = graph.cameras.get_mut(&graph.render.camera).unwrap();
-                    camera.focus_m = shot.focus_m;
-                    camera.fstop = shot.fstop;
-                    shot.clip(camera);
+                    if let Some((_, (_, _, shot))) = self.film.shots.range(..=frame).next_back() {
+                        camera.focus_m = shot.focus_m;
+                        camera.fstop = shot.fstop;
+                        shot.clip(camera);
+                    }
+                    if !self.film.camera_tracks.dof.is_empty() {
+                        let [focus, fstop] = eval_vec2(
+                            &self.film.camera_tracks.dof,
+                            frame,
+                            self.film.camera_tracks.interp,
+                        );
+                        camera.focus_m = focus;
+                        camera.fstop = fstop;
+                    }
+                    if let Some(ex) = self.film.camera_ex {
+                        // BSG1 uses 1 = Perspective, 2 = Orthographic.
+                        camera.projection = if ex.projection == 1 { 2 } else { 1 };
+                        camera.fit = ex.sensor_fit;
+                        if ex.sensor_x_mm > 0.0 {
+                            camera.sensor_x_mm = ex.sensor_x_mm;
+                        }
+                        if ex.sensor_y_mm > 0.0 {
+                            camera.sensor_y_mm = ex.sensor_y_mm;
+                        }
+                        camera.shift_x = ex.shift_x;
+                        camera.shift_y = ex.shift_y;
+                        if ex.ortho_scale > 0.0 {
+                            camera.ortho_scale = ex.ortho_scale;
+                        }
+                        if ex.near > 0.0 {
+                            camera.near = ex.near;
+                        }
+                        if ex.far > 0.0 {
+                            camera.far = ex.far;
+                        }
+                        camera.blades = ex.blades;
+                        camera.blade_rotation = ex.blade_rotation;
+                        if ex.aperture_ratio > 0.0 {
+                            camera.aperture_ratio = ex.aperture_ratio;
+                        }
+                    }
                 }
+
+                // Lights + keyframed energy/color/temperature + spread + ray visibility.
+                let mut light_spreads = Vec::new();
                 for (i, (pose, lamp)) in self.film.lights.iter().enumerate() {
                     let id = scene::id(2, i);
                     let mut entity = Entity::new(id);
                     entity.name = graph.resources.string(&format!("Light.{i}"))?;
                     entity.transform = scene::affine_from_transform(pose, "light")?;
+                    let mut energy = lamp.energy;
+                    let mut rgb = lamp.rgb;
+                    if let Some(track) = self.film.light_tracks.get(&(i as u32)) {
+                        if !track.energy.is_empty() {
+                            energy = eval_scalar(&track.energy, frame, track.interp).max(0.0);
+                        }
+                        if !track.color.is_empty() {
+                            rgb = eval_vec3(&track.color, frame, track.interp)
+                                .map(|v| v.max(0.0));
+                        }
+                        if !track.temperature.is_empty() {
+                            let kelvin =
+                                eval_scalar(&track.temperature, frame, track.interp).max(100.0);
+                            let tint = ba_fluid_gpu::materials::blackbody_color(kelvin);
+                            rgb = std::array::from_fn(|k| rgb[k] * tint[k]);
+                        }
+                        if let Some(vis) = track.visibility {
+                            entity.visibility = vis;
+                        }
+                        if let Some(spread) = track.spread {
+                            light_spreads.push((id, spread));
+                        }
+                    }
                     graph.entities.insert(id, entity);
                     let area = if lamp.kind == 4 { lamp.size } else { 0. };
                     graph.lights.insert(
@@ -217,8 +709,8 @@ impl Document {
                             entity: id,
                             kind: lamp.kind,
                             flags: 0,
-                            rgb: lamp.rgb,
-                            energy: lamp.energy,
+                            rgb,
+                            energy,
                             size_x: area,
                             size_y: area,
                             radius: if matches!(lamp.kind, 1 | 3) {
@@ -234,9 +726,31 @@ impl Document {
                         },
                     );
                 }
+
+                // OCIO ColorConfig.
+                if let Some(cc) = &self.film.color_config {
+                    graph.color.view = graph.resources.string(&cc.view_transform)?;
+                    graph.color.look = if cc.look.is_empty() || cc.look == "None" {
+                        NULL
+                    } else {
+                        graph.resources.string(&cc.look)?
+                    };
+                    graph.color.exposure = cc.exposure;
+                    graph.color.gamma = cc.gamma;
+                }
+
                 for (&id, &angle) in &self.film.smooth {
-                    if let Some(mesh) = graph.meshes.get_mut(&scene::id(4, id as usize)) {
+                    if !self.film.custom_normals.contains_key(&id)
+                        && let Some(mesh) = graph.meshes.get_mut(&scene::id(4, id as usize))
+                    {
                         ba_core::blend_bridge::smooth_by_angle(mesh, angle)?;
+                    }
+                }
+                for (&id, (is_corner, norms)) in &self.film.custom_normals {
+                    if let Some(mesh) = graph.meshes.get_mut(&scene::id(4, id as usize)) {
+                        mesh.normals = norms.clone();
+                        mesh.corner_normals = *is_corner;
+                        mesh.tri_flags.fill(1);
                     }
                 }
                 for &id in &self.film.hidden {
@@ -250,7 +764,7 @@ impl Document {
                     guard.append(graph, i, frame)?;
                 }
                 graph.frame = i32::try_from(frame)?;
-                self.film.objects.export(graph)?;
+                self.film.objects.export(graph, &light_spreads)?;
                 if let Some(exposure) = exposure {
                     exposure.export(graph, &sample, &self.film.objects)?;
                 }
@@ -372,7 +886,12 @@ pub(super) fn insert_mesh(
     geometry: Geometry,
     smooth: bool,
 ) -> Result<u32> {
-    if matches!(name.as_str(), "Camera" | "Light") || d.scene.meshes.iter().any(|m| m.name == name)
+    if matches!(name.as_str(), "Camera" | "Light")
+        || d.scene
+            .meshes
+            .iter()
+            .enumerate()
+            .any(|(i, m)| !d.film.hidden.contains(&(i as u32)) && m.name == name)
     {
         return Err(invalid("invalid or duplicate mesh name"));
     }
@@ -446,6 +965,9 @@ pub extern "C" fn ba_scene_pose(
             4 => {
                 d.film.rotations.entry(id).or_default().insert(frame, v);
             }
+            5 if !v.contains(&0.) => {
+                d.film.scales.entry(id).or_default().insert(frame, v);
+            }
             _ => return Err(invalid("unknown pose channel or zero scale")),
         }
         Ok(())
@@ -468,6 +990,82 @@ pub extern "C" fn ba_scene_parent(scene: u64, child: u32, parent: u32) -> BaStat
             node = next;
         }
         d.film.parents.insert(child, parent);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_anim_set_interpolation(
+    scene: u64,
+    id: u32,
+    channel: u32,
+    mode: u32,
+) -> BaStatus {
+    edit(scene, |d| {
+        if mode > BA_INTERP_STEP || channel > 6 {
+            return Err(invalid("interpolation mode (0..=2) or channel (0..=6) out of range"));
+        }
+        match channel {
+            5 => {
+                if (id as usize) >= d.film.lights.len() {
+                    return Err(invalid("light index"));
+                }
+                d.film.light_tracks.entry(id).or_default().interp = mode as u8;
+            }
+            6 => {
+                d.film.camera_tracks.interp = mode as u8;
+            }
+            _ => {
+                mesh(d, id)?;
+                d.film.interp.insert((id, channel), mode as u8);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_object_add_constraint(
+    scene: u64,
+    id: u32,
+    kind: u32,
+    target_id: u32,
+    influence: f32,
+    track_axis: u32,
+    up_axis: u32,
+) -> BaStatus {
+    edit(scene, |d| {
+        mesh(d, id)?;
+        mesh(d, target_id)?;
+        if id == target_id
+            || kind > BA_CONSTRAINT_CHILD_OF
+            || !influence.is_finite()
+            || !(0.0..=1.0).contains(&influence)
+            || track_axis > 5
+            || up_axis > 2
+        {
+            return Err(invalid("invalid constraint parameters"));
+        }
+        d.film
+            .constraints
+            .entry(id)
+            .or_default()
+            .push(ConstraintSpec {
+                kind,
+                target_id,
+                influence,
+                track_axis,
+                up_axis,
+            });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_object_clear_constraints(scene: u64, id: u32) -> BaStatus {
+    edit(scene, |d| {
+        mesh(d, id)?;
+        d.film.constraints.remove(&id);
         Ok(())
     })
 }
@@ -568,6 +1166,7 @@ pub extern "C" fn ba_scene_sky(scene: u64, r: f32, g: f32, b: f32) -> BaStatus {
         d.scene.world_color = [r, g, b];
         d.film.hdri = None;
         d.film.atmosphere = None;
+        d.film.world_sky = None;
         Ok(())
     })
 }
@@ -585,7 +1184,124 @@ pub extern "C" fn ba_scene_atmosphere(
             return Err(invalid("invalid sky parameters"));
         }
         d.film.hdri = None;
+        d.film.world_sky = None;
         d.film.atmosphere = Some([elevation, rotation, aerosol, strength]);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// cfg points to an initialized BaWorldFog.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_world_fog(scene: u64, cfg: *const BaWorldFog) -> BaStatus {
+    edit(scene, |d| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        if !nonnegative([c.density, c.emission_strength, c.start_m, c.falloff_m])
+            || !nonnegative(c.tint)
+            || !nonnegative(c.emission_color)
+            || !(-1.0..=1.0).contains(&c.anisotropy)
+        {
+            return Err(invalid("invalid world fog parameters"));
+        }
+        d.film.world_fog = if c.density > 0.0 { Some(c) } else { None };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// cfg points to an initialized BaWorldSky.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_world_sky(scene: u64, cfg: *const BaWorldSky) -> BaStatus {
+    edit(scene, |d| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        if !c.elevation.is_finite()
+            || !c.rotation.is_finite()
+            || !nonnegative([
+                c.altitude,
+                c.air_density,
+                c.aerosol_density,
+                c.ozone_density,
+                c.sun_size,
+                c.sun_intensity,
+                c.strength,
+            ])
+            || c.sun_disc > 1
+        {
+            return Err(invalid("invalid world sky parameters"));
+        }
+        d.film.hdri = None;
+        d.film.atmosphere = None;
+        d.film.world_sky = Some(c);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// path is a UTF-8 environment map path; tint_rgb points to 3 finite non-negative floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_world_hdri_ex(
+    scene: u64,
+    path: *const c_char,
+    strength: f32,
+    rotation: f32,
+    tint_rgb: *const f32,
+) -> BaStatus {
+    edit(scene, |d| {
+        let tint = if !tint_rgb.is_null() {
+            unsafe { pointer(tint_rgb.cast_mut().cast::<[f32; 3]>())?.read() }
+        } else {
+            [1.0; 3]
+        };
+        if !rotation.is_finite() || !nonnegative([strength]) || !nonnegative(tint) {
+            return Err(invalid("invalid HDRI parameters"));
+        }
+        let bytes = fs::read(unsafe { path_text(path)? }).map_err(io)?;
+        let hash = d
+            .textures
+            .assets
+            .intern_encoded(vec![bytes.into()])
+            .map_err(engine)?;
+        let mut sky = scene::background_graph([1.0; 3]);
+        let bg = &mut sky.nodes.get_mut(&1).unwrap().params;
+        bg.remove("color");
+        bg.insert("strength", ShaderValue::F32(strength));
+        let env = shader::add(&mut sky, "environment_texture")?;
+        shader::set(&mut sky, env, "filename", ShaderValue::Asset(hash))?;
+        shader::set(
+            &mut sky,
+            env,
+            "colorspace",
+            ShaderValue::Str("Linear Rec.709".into()),
+        )?;
+        let map = shader::add(&mut sky, "mapping")?;
+        shader::set(&mut sky, map, "rotation", ShaderValue::F3([0.0, 0.0, rotation]))?;
+        shader::set(
+            &mut sky,
+            map,
+            "mapping_type",
+            ShaderValue::Enum("vector".into()),
+        )?;
+        let tc = shader::add(&mut sky, "tex_coord")?;
+        shader::link(&mut sky, tc, "generated", map, "vector")?;
+        shader::link(&mut sky, map, "vector", env, "vector")?;
+        if tint != [1.0, 1.0, 1.0] {
+            let mul = shader::add(&mut sky, "mix_color")?;
+            shader::set(
+                &mut sky,
+                mul,
+                "blend_type",
+                ShaderValue::Enum("multiply".into()),
+            )?;
+            shader::set(&mut sky, mul, "fac", ShaderValue::F32(1.0))?;
+            shader::set(&mut sky, mul, "b", ShaderValue::F3(tint))?;
+            shader::link(&mut sky, env, "color", mul, "a")?;
+            shader::link(&mut sky, mul, "result", 1, "color")?;
+        } else {
+            shader::link(&mut sky, env, "color", 1, "color")?;
+        }
+        d.film.hdri = Some(sky);
+        d.film.atmosphere = None;
+        d.film.world_sky = None;
         Ok(())
     })
 }
@@ -651,6 +1367,109 @@ pub unsafe extern "C" fn ba_scene_shot(
 }
 
 /// # Safety
+/// cfg points to an initialized BaCameraEx.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_camera_set_ex(scene: u64, cfg: *const BaCameraEx) -> BaStatus {
+    edit(scene, |d| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        if c.projection > 1
+            || c.sensor_fit > 2
+            || ![
+                c.sensor_x_mm,
+                c.sensor_y_mm,
+                c.shift_x,
+                c.shift_y,
+                c.ortho_scale,
+                c.near,
+                c.far,
+                c.blade_rotation,
+                c.aperture_ratio,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+            || c.sensor_x_mm < 0.0
+            || c.sensor_y_mm < 0.0
+            || c.ortho_scale < 0.0
+            || c.near < 0.0
+            || c.far < 0.0
+            || c.aperture_ratio < 0.0
+        {
+            return Err(invalid("invalid extended camera optics"));
+        }
+        d.film.camera_ex = Some(c);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> BaStatus {
+    edit(scene, |d| {
+        let v = [x, y, z];
+        if !v.into_iter().all(f32::is_finite) {
+            return Err(invalid("nonfinite camera location"));
+        }
+        d.film.camera_tracks.loc.insert(frame, v);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_camera_key_target(
+    scene: u64,
+    frame: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> BaStatus {
+    edit(scene, |d| {
+        let v = [x, y, z];
+        if !v.into_iter().all(f32::is_finite) {
+            return Err(invalid("nonfinite camera target"));
+        }
+        d.film.camera_tracks.target.insert(frame, v);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_camera_key_lens(scene: u64, frame: u32, lens_mm: f32) -> BaStatus {
+    edit(scene, |d| {
+        if !lens_mm.is_finite() || lens_mm <= 0.0 {
+            return Err(invalid("camera lens_mm must be positive"));
+        }
+        d.film.camera_tracks.lens.insert(frame, lens_mm);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_camera_key_dof(
+    scene: u64,
+    frame: u32,
+    focus_m: f32,
+    fstop: f32,
+) -> BaStatus {
+    edit(scene, |d| {
+        if !nonnegative([focus_m, fstop]) || (focus_m == 0.0) != (fstop == 0.0) {
+            return Err(invalid("invalid camera DOF keyframe"));
+        }
+        d.film.camera_tracks.dof.insert(frame, [focus_m, fstop]);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_camera_set_shutter(scene: u64, shutter: f32) -> BaStatus {
+    edit(scene, |d| {
+        if !shutter.is_finite() || shutter < 0.0 {
+            return Err(invalid("camera shutter must be non-negative"));
+        }
+        d.film.camera_tracks.shutter = if shutter > 0.0 { Some(shutter) } else { None };
+        Ok(())
+    })
+}
+
+/// # Safety
 /// name is a NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_beat(scene: u64, frame: u32, name: *const c_char) -> BaStatus {
@@ -674,41 +1493,127 @@ pub struct BaLight {
     pub blend: f32,
 }
 
+fn push_light(d: &mut Document, raw: BaLight) -> Result<u32> {
+    let (pose, l) = parse_light(raw)?;
+    let id = u32::try_from(d.film.lights.len()).map_err(|_| invalid("light count overflow"))?;
+    if d.film.lights.is_empty() {
+        d.scene.light = pose.clone();
+        d.scene.light_color = l.rgb;
+        d.scene.energy = l.energy;
+    }
+    d.film.lights.push((pose, l));
+    Ok(id)
+}
+
 /// # Safety
 /// light points to one initialized BaLight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ba_scene_light(scene: u64, light: *const BaLight) -> BaStatus {
     edit(scene, |d| {
-        let mut l = unsafe { pointer(light.cast_mut())?.read() };
-        if !(1..=4).contains(&l.kind)
-            || !nonnegative(l.rgb)
-            || !nonnegative([l.energy, l.size, l.kelvin])
-            || !l.eye.into_iter().all(f32::is_finite)
-            || !(0.0..=std::f32::consts::PI).contains(&l.angle)
-            || !(0.0..=1.0).contains(&l.blend)
-            || l.kind == 4 && l.size == 0.
-            || l.kind == 2 && l.size > std::f32::consts::PI
+        let raw = unsafe { pointer(light.cast_mut())?.read() };
+        push_light(d, raw)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// light points to one initialized BaLight; out_id receives its handle index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_add_light(
+    scene: u64,
+    light: *const BaLight,
+    out_id: *mut u32,
+) -> BaStatus {
+    edit(scene, |d| {
+        let raw = unsafe { pointer(light.cast_mut())?.read() };
+        let out = pointer(out_id)?;
+        let id = push_light(d, raw)?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_light_key_energy(scene: u64, id: u32, frame: u32, watts: f32) -> BaStatus {
+    edit(scene, |d| {
+        if (id as usize) >= d.film.lights.len() || !watts.is_finite() || watts < 0.0 {
+            return Err(invalid("invalid light id or negative energy"));
+        }
+        d.film
+            .light_tracks
+            .entry(id)
+            .or_default()
+            .energy
+            .insert(frame, watts);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_light_key_color(
+    scene: u64,
+    id: u32,
+    frame: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+) -> BaStatus {
+    edit(scene, |d| {
+        if (id as usize) >= d.film.lights.len() || !nonnegative([r, g, b]) {
+            return Err(invalid("invalid light id or color"));
+        }
+        d.film
+            .light_tracks
+            .entry(id)
+            .or_default()
+            .color
+            .insert(frame, [r, g, b]);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_light_key_temperature(
+    scene: u64,
+    id: u32,
+    frame: u32,
+    kelvin: f32,
+) -> BaStatus {
+    edit(scene, |d| {
+        if (id as usize) >= d.film.lights.len() || !kelvin.is_finite() || kelvin <= 0.0 {
+            return Err(invalid("invalid light id or temperature"));
+        }
+        d.film
+            .light_tracks
+            .entry(id)
+            .or_default()
+            .temperature
+            .insert(frame, kelvin);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_light_set_spread(scene: u64, id: u32, radians: f32) -> BaStatus {
+    edit(scene, |d| {
+        if (id as usize) >= d.film.lights.len()
+            || !radians.is_finite()
+            || !(0.0..=std::f32::consts::PI).contains(&radians)
         {
-            return Err(invalid("invalid light"));
+            return Err(invalid("invalid light id or spread angle (0..=PI)"));
         }
-        if l.kelvin > 0. {
-            let tint = ba_fluid_gpu::materials::blackbody_color(l.kelvin);
-            l.rgb = std::array::from_fn(|i| l.rgb[i] * tint[i]);
+        d.film.light_tracks.entry(id).or_default().spread = Some(radians);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_light_set_visibility(scene: u64, id: u32, mask: u32) -> BaStatus {
+    edit(scene, |d| {
+        if (id as usize) >= d.film.lights.len() || mask > 63 {
+            return Err(invalid("invalid light id or ray visibility mask (0..=63)"));
         }
-        let pose = if l.kind == 1 {
-            Transform {
-                location: l.eye,
-                ..Default::default()
-            }
-        } else {
-            aim(l.eye, l.target)?
-        };
-        if d.film.lights.is_empty() {
-            d.scene.light = pose.clone();
-            d.scene.light_color = l.rgb;
-            d.scene.energy = l.energy;
-        }
-        d.film.lights.push((pose, l));
+        d.film.light_tracks.entry(id).or_default().visibility = Some(mask);
         Ok(())
     })
 }
@@ -745,6 +1650,7 @@ impl BaFilm {
         })
     }
 }
+
 /// # Safety
 /// See baku.h. frames borrows count consecutive u32 values.
 #[unsafe(no_mangle)]
@@ -774,7 +1680,9 @@ pub unsafe extern "C" fn ba_scene_render(
         let dir = worker::scratch()?;
         let mut tiles = Vec::new();
         let mut snapshots = Vec::with_capacity(frames.len());
+        let mut glare_cfg = None;
         with(&SCENES, scene, |d| {
+            glare_cfg = d.film.glare;
             for &frame in frames {
                 let snapshot = d.export_snapshot_configured(
                     frame,
@@ -794,13 +1702,19 @@ pub unsafe extern "C" fn ba_scene_render(
             Ok(())
         })?;
         for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-            let img = worker::render_snapshot(snapshot, cfg.width, cfg.height, cfg.samples, &device)?;
+            let mut img =
+                worker::render_snapshot(snapshot, cfg.width, cfg.height, cfg.samples, &device)?;
+            if let Some(gc) = glare_cfg {
+                passes::apply_glare_rgba8(&mut img, gc);
+            }
             if cfg.columns == 0 {
-                img.save_with_format(&path, image::ImageFormat::Png).map_err(engine)?;
+                img.save_with_format(&path, image::ImageFormat::Png)
+                    .map_err(engine)?;
                 return Ok(());
             }
             let tile = dir.path().join(format!("{i}.png"));
-            img.save_with_format(&tile, image::ImageFormat::Png).map_err(engine)?;
+            img.save_with_format(&tile, image::ImageFormat::Png)
+                .map_err(engine)?;
             tiles.push(ContactSheetTile::with_label(tile, label));
         }
         compose_contact_sheet(&tiles, cfg.columns as usize, 4, 0, Path::new(&path))
@@ -886,6 +1800,7 @@ pub unsafe extern "C" fn ba_scene_set_pbr(
 pub extern "C" fn ba_scene_clear_lights(scene: u64) -> BaStatus {
     edit(scene, |d| {
         d.film.lights.clear();
+        d.film.light_tracks.clear();
         d.scene.energy = 0.;
         Ok(())
     })

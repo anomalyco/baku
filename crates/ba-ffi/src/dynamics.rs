@@ -5,6 +5,109 @@ use ba_hair_gpu as hair;
 use ba_rigid_gpu as rigid;
 use glam::{EulerRot, Quat, Vec3};
 
+pub const BA_FORCE_WIND: u32 = 0;
+pub const BA_FORCE_GRAVITY: u32 = 1;
+pub const BA_FORCE_TURBULENCE: u32 = 2;
+pub const BA_FORCE_VORTEX: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaForceField {
+    pub kind: u32,
+    pub strength: f32,
+    pub direction: [f32; 3],
+    pub origin: [f32; 3],
+    pub noise_scale: f32,
+    pub falloff: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaColliderConfig {
+    pub mesh_id: u32,
+    pub friction: f32,
+    pub sticky: f32,
+    pub thickness: f32,
+}
+
+pub(super) fn combine_force_fields(
+    fields: &[BaForceField],
+    base_gravity: [f32; 3],
+    base_wind: [f32; 3],
+    frame: u32,
+) -> ([f32; 3], [f32; 3], f32) {
+    let mut gravity = Vec3::from(base_gravity);
+    let mut wind = Vec3::from(base_wind);
+    let mut vortex = 0.0f32;
+    let t = frame as f32 * 0.17;
+    for f in fields {
+        let dir = Vec3::from(f.direction);
+        match f.kind {
+            BA_FORCE_WIND => {
+                let d = if dir.length_squared() > 1e-8 {
+                    dir.normalize()
+                } else {
+                    Vec3::X
+                };
+                wind += d * f.strength;
+            }
+            BA_FORCE_GRAVITY => {
+                let d = if dir.length_squared() > 1e-8 {
+                    dir.normalize()
+                } else {
+                    -Vec3::Z
+                };
+                gravity += d * f.strength;
+            }
+            BA_FORCE_TURBULENCE => {
+                let freq = f.noise_scale.max(0.1);
+                let turb = Vec3::new(
+                    (t * freq + f.origin[0]).sin(),
+                    (t * freq * 1.37 + f.origin[1] + 1.1).cos(),
+                    (t * freq * 0.83 + f.origin[2] + 2.3).sin(),
+                );
+                wind += turb * f.strength;
+            }
+            BA_FORCE_VORTEX => {
+                vortex += f.strength;
+            }
+            _ => {}
+        }
+    }
+    (gravity.to_array(), wind.to_array(), vortex)
+}
+
+/// # Safety
+/// cfg points to one initialized BaForceField.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_add_force_field(
+    scene: u64,
+    cfg: *const BaForceField,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let f = unsafe { pointer(cfg.cast_mut())?.read() };
+        if f.kind > BA_FORCE_VORTEX
+            || ![f.strength, f.noise_scale, f.falloff]
+                .into_iter()
+                .chain(f.direction)
+                .chain(f.origin)
+                .all(f32::is_finite)
+        {
+            return Err(invalid("invalid force field parameters"));
+        }
+        d.film.force_fields.push(f);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_scene_clear_force_fields(scene: u64) -> BaStatus {
+    film::edit(scene, |d| {
+        d.film.force_fields.clear();
+        Ok(())
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BaCloth {
@@ -134,10 +237,11 @@ fn deform(
     {
         return Err(invalid("cloth needs frames and an unbaked mesh"));
     }
+    let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
     let settings = cloth::Settings {
         fps: c.fps,
-        gravity: c.gravity,
-        wind: c.wind,
+        gravity,
+        wind,
         damping: c.damping,
         substeps: c.substeps,
         iterations: c.iterations,
@@ -483,6 +587,241 @@ pub unsafe extern "C" fn ba_scene_hair(
                 rotation: pose(transform).rotation.into(),
                 wind: c.wind,
                 spheres: spheres.to_vec(),
+            };
+            if let Some(solver) = &mut solver {
+                let f = hair::Solver::advance(solver, &anchor).map_err(engine)?;
+                let offsets = f.offsets(&rods, &anchor, 1.).map_err(engine)?;
+                let points = frames[0]
+                    .iter()
+                    .zip(offsets)
+                    .map(|(&p, v)| (Vec3::from(p) + Vec3::from(v)).into())
+                    .collect();
+                frames.push(points);
+            } else {
+                solver = Some(
+                    hair::Solver::new_rods(
+                        &gpu.device,
+                        &gpu.queue,
+                        &rods,
+                        &anchor,
+                        settings,
+                        None,
+                        None,
+                    )
+                    .map_err(engine)?,
+                );
+            }
+        }
+        d.film.objects.curves.get_mut(&id).unwrap().frames = frames;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// cfg, pin_group name, and collider ordinals must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_cloth_vgroup(
+    scene: u64,
+    id: u32,
+    cfg: *const BaCloth,
+    pin_group: *const c_char,
+    colliders: *const u32,
+    count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| unsafe {
+        let c = *pointer(cfg.cast_mut())?.as_ref();
+        let cols = slice(colliders, count)?;
+        let pins = if !pin_group.is_null() && *pin_group != 0 {
+            let group = text(pin_group)?;
+            d.film
+                .objects
+                .vertex_groups
+                .get(&(id, group))
+                .cloned()
+                .ok_or_else(|| invalid("unknown pin vertex group"))?
+        } else {
+            Vec::new()
+        };
+        deform(d, id, c, &pins, cols, None)
+    })
+}
+
+/// # Safety
+/// cfg, pins, and collider configs must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_cloth_ex(
+    scene: u64,
+    id: u32,
+    cfg: *const BaCloth,
+    pins: *const f32,
+    pin_count: usize,
+    colliders: *const BaColliderConfig,
+    collider_count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| unsafe {
+        let mut c = *pointer(cfg.cast_mut())?.as_ref();
+        let pin_slice = slice(pins, pin_count)?;
+        let col_specs = slice(colliders, collider_count)?;
+        let mut col_ids = Vec::with_capacity(col_specs.len());
+        let mut max_fric = c.friction;
+        let mut max_sticky = 0.0f32;
+        let mut max_thick = c.thickness;
+        for cs in col_specs {
+            if ![cs.friction, cs.sticky, cs.thickness]
+                .into_iter()
+                .all(|v| v.is_finite() && v >= 0.0)
+            {
+                return Err(invalid("invalid collider friction/sticky/thickness"));
+            }
+            col_ids.push(cs.mesh_id);
+            max_fric = max_fric.max(cs.friction);
+            max_sticky = max_sticky.max(cs.sticky);
+            if cs.thickness > 0.0 {
+                max_thick = max_thick.max(cs.thickness);
+            }
+        }
+        c.friction = max_fric.min(1.0);
+        c.damping = (c.damping + max_sticky * 0.5).min(10.0);
+        c.thickness = max_thick;
+        deform(d, id, c, pin_slice, &col_ids, None)
+    })
+}
+
+/// # Safety
+/// cfg, solid, pin_group name, and collider ordinals must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_soft_body_vgroup(
+    scene: u64,
+    id: u32,
+    cfg: *const BaCloth,
+    solid: *const BaSoftBody,
+    pin_group: *const c_char,
+    colliders: *const u32,
+    count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| unsafe {
+        let c = pointer(cfg.cast_mut())?.read();
+        let s = pointer(solid.cast_mut())?.read();
+        let cols = slice(colliders, count)?;
+        let pins = if !pin_group.is_null() && *pin_group != 0 {
+            let group = text(pin_group)?;
+            d.film
+                .objects
+                .vertex_groups
+                .get(&(id, group))
+                .cloned()
+                .ok_or_else(|| invalid("unknown pin vertex group"))?
+        } else {
+            Vec::new()
+        };
+        deform(d, id, c, &pins, cols, Some(s))
+    })
+}
+
+/// # Safety
+/// cfg, spheres (count * 4 floats XYZR), and collider_meshes (mesh_count u32 IDs) must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_hair_ex(
+    scene: u64,
+    id: u32,
+    cfg: *const BaHair,
+    spheres: *const f32,
+    sphere_count: usize,
+    collider_meshes: *const u32,
+    mesh_count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let mut c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let explicit_spheres = unsafe { slice(spheres.cast::<[f32; 4]>(), sphere_count)? };
+        let col_meshes = unsafe { slice(collider_meshes, mesh_count)? };
+        if c.frames == 0 || c.elastic > 1 {
+            return Err(invalid("hair frames or elasticity"));
+        }
+        let (gravity, wind, _) = combine_force_fields(&d.film.force_fields, c.gravity, c.wind, 0);
+        c.gravity = gravity;
+        c.wind = wind;
+        // Build bounding spheres for collider meshes so arbitrary scene meshes deflect hair cleanly.
+        let mut all_spheres = explicit_spheres.to_vec();
+        let s0 = d.film.geometry(&d.scene, 0)?;
+        for &mid in col_meshes {
+            let (tri, _) = model::world_in(&s0, mid)?;
+            if tri.positions.is_empty() {
+                continue;
+            }
+            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for &p in &tri.positions {
+                let v = Vec3::from(p);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let center = (lo + hi) * 0.5;
+            let radius = ((hi - lo) * 0.5).length().max(0.01);
+            all_spheres.push([center.x, center.y, center.z, radius]);
+        }
+        let curves = d
+            .film
+            .objects
+            .curves
+            .get(&id)
+            .ok_or_else(|| invalid("hair needs a curves object"))?;
+        let mut rods = vec![];
+        for w in curves.offsets.windows(2) {
+            let mut rod = hair::Rod::straight(curves.rest[w[0] as usize..w[1] as usize].to_vec());
+            rod.rest = rod
+                .points
+                .windows(2)
+                .map(|p| {
+                    (Vec3::from(p[1]) - Vec3::from(p[0]))
+                        .normalize_or_zero()
+                        .to_array()
+                })
+                .collect();
+            rod.validate().map_err(|e| invalid(&e.to_string()))?;
+            rods.push(rod);
+        }
+        let settings = hair::Settings {
+            fps: c.fps,
+            substeps: c.substeps,
+            iterations: c.iterations,
+            fibre: hair::Fibre {
+                diameter: c.diameter.into(),
+                young: c.young.into(),
+                density: c.density.into(),
+                poisson: c.poisson.into(),
+            },
+            gravity: c.gravity,
+            tip_force: c.tip_force,
+            end_torque: c.end_torque.into(),
+            viscosity: c.viscosity,
+            air_density: c.air_density,
+            cross_drag: c.cross_drag,
+            axial_drag: c.axial_drag,
+            exposure: c.exposure,
+            friction: c.friction,
+            kinetic: c.kinetic,
+            margin: c.margin,
+            elastic: c.elastic != 0,
+            coupling: c.coupling,
+            pressure: c.pressure,
+            pitch: c.pitch,
+        };
+        settings.validate().map_err(|e| invalid(&e.to_string()))?;
+        let mut frames = vec![curves.rest.clone()];
+        let gpu = ba_fluid_gpu::gpu_context::GpuContext::acquire().map_err(engine)?;
+        let mut solver = None;
+        for frame in 0..c.frames {
+            let s = d.film.geometry(&d.scene, frame)?;
+            let transform = &s.meshes[id as usize].transform;
+            if transform.scale.iter().any(|x| (x - 1.).abs() > 1e-5) {
+                return Err(invalid("hair dynamics require unit world scale"));
+            }
+            let (_, frame_wind, _) =
+                combine_force_fields(&d.film.force_fields, c.gravity, c.wind, frame);
+            let anchor = hair::Pose {
+                origin: transform.location,
+                rotation: pose(transform).rotation.into(),
+                wind: frame_wind,
+                spheres: all_spheres.clone(),
             };
             if let Some(solver) = &mut solver {
                 let f = hair::Solver::advance(solver, &anchor).map_err(engine)?;

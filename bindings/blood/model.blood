@@ -74,3 +74,110 @@ pub fn is_blank(path: str) -> bool needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.blank(cstr(path)?,mut blank))? }
     blank != 0
 }
+/// BMesh edge/vertex bevel with profile control (0.0..1.0; affect_verts=true bevels vertices).
+pub fn Obj.bevel_ex(o: Obj, width: f32, segments: u32, profile: f32, affect_verts: bool) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_bevel(o.scene.handle, o.id, width, segments, profile, if affect_verts { 1u32 } else { 0u32 }))?
+    o
+}
+pub fn Obj.subdivide(o: Obj, cuts: u32, smoothness: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_subdivide(o.scene.handle, o.id, cuts, smoothness))?
+    o
+}
+pub fn Obj.extrude(o: Obj, offset: [f32; 3], scale: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_extrude(o.scene.handle, o.id, offset[0], offset[1], offset[2], scale))?
+    o
+}
+pub fn Obj.solidify(o: Obj, thickness: f32, offset: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_solidify(o.scene.handle, o.id, thickness, offset))?
+    o
+}
+@derive(Copy) pub enum BooleanOp { Union, Diff, Intersect }
+pub fn Obj.boolean_op(o: Obj, op: BooleanOp, other: Obj) -> Obj needs { Baku } fails { BaError } {
+    let name = match op { .Union => "union", .Diff => "difference", .Intersect => "intersect" }
+    o.boolean(name, other)?
+}
+pub fn Obj.smooth_verts(o: Obj, factor: f32, iterations: u32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_smooth_verts(o.scene.handle, o.id, factor, iterations))?
+    o
+}
+pub fn Obj.recalc_normals(o: Obj, inside: bool) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_recalc_normals(o.scene.handle, o.id, if inside { 1u32 } else { 0u32 }))?
+    o
+}
+pub fn Obj.merge_by_distance(o: Obj, distance: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_merge_by_distance(o.scene.handle, o.id, distance))?
+    o
+}
+pub fn Obj.remesh(o: Obj, voxel_size: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_remesh(o.scene.handle, o.id, voxel_size))?
+    o
+}
+pub fn Obj.decimate(o: Obj, ratio: f32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_decimate(o.scene.handle, o.id, ratio))?
+    o
+}
+pub fn Obj.shrinkwrap(o: Obj, target: Obj, offset: f32) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene, target.scene)?
+    expect_ok(Baku.mesh_shrinkwrap(o.scene.handle, o.id, target.id, offset))?
+    o
+}
+pub fn Obj.array(o: Obj, count: u32, offset: [f32; 3]) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_array(o.scene.handle, o.id, count, offset[0], offset[1], offset[2]))?
+    o
+}
+pub fn Obj.mirror_axes(o: Obj, axis_mask: u32) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_mirror_axes(o.scene.handle, o.id, axis_mask))?
+    o
+}
+
+@derive(Copy) pub enum ModifierKind {
+    Subsurf, Bevel, Solidify, Displace, Shrinkwrap, DataTransfer, Armature, Mask, MeshSequenceCache
+}
+pub struct ModifierSpec {
+    pub kind: ModifierKind
+    pub param0: f32 = 0.0
+    pub param1: f32 = 0.0
+    pub param2: f32 = 0.0
+    pub param3: f32 = 0.0
+    pub count: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub target: Option<Obj> = Option.None
+    pub text: str = ""
+}
+pub fn Obj.add_modifier(o: Obj, name: str, spec: ModifierSpec) -> Obj needs { Baku } fails { BaError } {
+    let k = match spec.kind {
+        .Subsurf => BA_MOD_SUBSURF,
+        .Bevel => BA_MOD_BEVEL,
+        .Solidify => BA_MOD_SOLIDIFY,
+        .Displace => BA_MOD_DISPLACE,
+        .Shrinkwrap => BA_MOD_SHRINKWRAP,
+        .DataTransfer => BA_MOD_DATA_TRANSFER,
+        .Armature => BA_MOD_ARMATURE,
+        .Mask => BA_MOD_MASK,
+        .MeshSequenceCache => BA_MOD_MESH_SEQUENCE_CACHE,
+    }
+    let tid = match spec.target {
+        .Some(t) => { same(o.scene, t.scene)?; t.id }
+        .None => 4294967295u32
+    }
+    provide { std.mem.Arena } {
+        let txt = if spec.text.is_empty() { 0u64 } else { cstr(spec.text)?.as_ptr() }
+        let raw: [BaModifierSpec; 1] = [BaModifierSpec {
+            kind: k,
+            param0: spec.param0,
+            param1: spec.param1,
+            param2: spec.param2,
+            param3: spec.param3,
+            count: spec.count,
+            flags: spec.flags,
+            target_id: tid,
+            text: txt,
+        }]
+        expect_ok(Baku.mesh_add_modifier(o.scene.handle, o.id, cstr(name)?, raw))?
+    }
+    o
+}
+pub fn Obj.clear_modifiers(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.mesh_clear_modifiers(o.scene.handle, o.id))?
+    o
+}

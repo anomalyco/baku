@@ -23,8 +23,11 @@ type AttributeData = (bool, Vec<[f32; 4]>);
 pub(super) struct Objects {
     pub shapes: HashMap<u32, Vec<Morph>>,
     pub attrs: BTreeMap<(u32, String), AttributeData>,
+    pub vertex_groups: BTreeMap<(u32, String), Vec<f32>>,
+    pub creases: HashMap<u32, Vec<f32>>,
+    pub sharp_edges: HashMap<u32, std::collections::HashSet<[u32; 2]>>,
     pub curves: BTreeMap<u32, Strands>,
-    visibility: BTreeMap<u32, (u32, u32)>,
+    pub(super) visibility: BTreeMap<u32, (u32, u32)>,
     pub cloth: HashMap<u32, Vec<Vec<[f32; 3]>>>,
     pub rigid: HashMap<u32, Vec<ba_rigid_gpu::Pose>>,
 }
@@ -43,22 +46,27 @@ impl Objects {
             || self.attrs.keys().any(|k| k.0 == id)
     }
 
-    pub fn sample(&self, scene: &mut Scene, frame: u32) -> Result {
+    pub fn sample(
+        &self,
+        scene: &mut Scene,
+        frame: u32,
+        interp: &HashMap<(u32, u32), u8>,
+    ) -> Result {
         for (&id, keys) in &self.shapes {
             let p = &mut scene.meshes[id as usize].geometry.positions;
+            let mode = interp
+                .get(&(id, 4))
+                .or_else(|| interp.get(&(id, 0)))
+                .copied()
+                .unwrap_or(0);
             for key in keys {
                 if p.len() != key.delta.len() {
                     return Err(invalid("morph topology changed"));
                 }
-                let w = match (
-                    key.keys.range(..=frame).next_back(),
-                    key.keys.range(frame..).next(),
-                ) {
-                    (Some((&a, &x)), Some((&b, &y))) if a != b => {
-                        x + (y - x) * (frame - a) as f32 / (b - a) as f32
-                    }
-                    (Some((_, &x)), _) | (_, Some((_, &x))) => x,
-                    _ => key.weight,
+                let w = if key.keys.is_empty() {
+                    key.weight
+                } else {
+                    film::eval_scalar(&key.keys, frame, mode)
                 };
                 for (point, delta) in p.iter_mut().zip(&key.delta) {
                     *point = (Vec3::from(*point) + Vec3::from(*delta) * w).into();
@@ -91,7 +99,11 @@ impl Objects {
         Ok(())
     }
 
-    pub fn export(&self, g: &mut ba_scene_graph::Scene) -> anyhow::Result<()> {
+    pub fn export(
+        &self,
+        g: &mut ba_scene_graph::Scene,
+        light_spreads: &[(ba_scene_graph::Id, f32)],
+    ) -> anyhow::Result<()> {
         for ((id, name), (corner, values)) in &self.attrs {
             let Some(m) = g.meshes.get_mut(&scene::id(4, *id as usize)) else {
                 continue;
@@ -176,8 +188,75 @@ impl Objects {
             rays.extend(0u32.to_le_bytes());
             rays.extend(i32::MAX.to_le_bytes());
         }
+        for &(light_id, spread) in light_spreads {
+            rays.extend(light_id);
+            rays.extend(0u32.to_le_bytes());
+            rays.extend(0u32.to_le_bytes());
+            rays.extend(spread.clamp(0.0, std::f32::consts::PI).to_le_bytes());
+            for _ in 0..2 {
+                rays.extend([0]);
+                rays.extend(u64::MAX.to_le_bytes());
+            }
+            rays.extend(0u32.to_le_bytes());
+            rays.extend(1024u32.to_le_bytes());
+        }
         if rays.len() > header {
             g.assets.intern_encoded(vec![rays.into()])?;
+        }
+        // Apply sharp-edge normal splitting where authored.
+        for (&id, edges) in &self.sharp_edges {
+            if edges.is_empty() {
+                continue;
+            }
+            let Some(m) = g.meshes.get_mut(&scene::id(4, id as usize)) else {
+                continue;
+            };
+            let mut face_normals = Vec::with_capacity(m.indices.len());
+            for &[a, b, c] in &m.indices {
+                let pa = Vec3::from(m.positions[a as usize]);
+                let pb = Vec3::from(m.positions[b as usize]);
+                let pc = Vec3::from(m.positions[c as usize]);
+                face_normals.push((pb - pa).cross(pc - pa).normalize_or_zero());
+            }
+            let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); m.positions.len()];
+            for (fi, &tri) in m.indices.iter().enumerate() {
+                for v in tri {
+                    vert_faces[v as usize].push(fi);
+                }
+            }
+            let mut corner_normals = Vec::with_capacity(m.indices.len() * 3);
+            for (fi, &[a, b, c]) in m.indices.iter().enumerate() {
+                let fn0 = face_normals[fi];
+                let tri = [a, b, c];
+                for ci in 0..3 {
+                    let v = tri[ci];
+                    let prev = tri[(ci + 2) % 3];
+                    let next = tri[(ci + 1) % 3];
+                    let e1 = [v.min(prev), v.max(prev)];
+                    let e2 = [v.min(next), v.max(next)];
+                    let sharp = edges.contains(&e1) || edges.contains(&e2);
+                    if sharp {
+                        corner_normals.push(fn0.to_array());
+                    } else {
+                        let mut acc = Vec3::ZERO;
+                        for &other in &vert_faces[v as usize] {
+                            let ot = m.indices[other];
+                            let touches_sharp = (0..3).any(|k| {
+                                let p = ot[k];
+                                let q = ot[(k + 1) % 3];
+                                (p == v || q == v) && edges.contains(&[p.min(q), p.max(q)])
+                            });
+                            if !touches_sharp || other == fi {
+                                acc += face_normals[other];
+                            }
+                        }
+                        corner_normals.push(acc.normalize_or_zero().to_array());
+                    }
+                }
+            }
+            m.normals = corner_normals;
+            m.corner_normals = true;
+            m.tri_flags.fill(1);
         }
         Ok(())
     }
@@ -198,10 +277,31 @@ pub unsafe extern "C" fn ba_mesh_set_attribute(
     film::edit(scene, |d| {
         let name = unsafe { text(name)? };
         let geo = &film::mesh(d, id)?.geometry;
+        let derived_edges: Vec<[u32; 2]> = if domain == 3 {
+            if !geo.edges.is_empty() {
+                geo.edges.iter().map(|&[a, b]| [a as u32, b as u32]).collect()
+            } else {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut out = Vec::new();
+                for w in geo.face_offsets.windows(2) {
+                    let face = &geo.corner_verts[w[0] as usize..w[1] as usize];
+                    for (a, b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                        let k = [(*a as u32).min(*b as u32), (*a as u32).max(*b as u32)];
+                        if seen.insert(k) {
+                            out.push(k);
+                        }
+                    }
+                }
+                out
+            }
+        } else {
+            Vec::new()
+        };
         let expected = match domain {
             0 => geo.positions.len(),
             1 => geo.corner_verts.len(),
-            2 => geo.face_offsets.len() - 1,
+            2 => geo.face_offsets.len().saturating_sub(1),
+            3 => derived_edges.len(),
             _ => return Err(invalid("attribute domain")),
         };
         if count != expected || !matches!(components, 1 | 3 | 4) {
@@ -225,8 +325,33 @@ pub unsafe extern "C" fn ba_mesh_set_attribute(
             v => v.try_into().unwrap(),
         };
         let mut values = Vec::new();
-        if domain == 0 {
-            values.extend((0..count).map(rgba))
+        let is_corner = if domain == 0 {
+            values.extend((0..count).map(rgba));
+            false
+        } else if domain == 3 {
+            // Average incident edge attribute values onto points for Cycles shader consumption.
+            let mut sums = vec![[0.0f32; 4]; geo.positions.len()];
+            let mut counts = vec![0u32; geo.positions.len()];
+            for (ei, &[a, b]) in derived_edges.iter().enumerate() {
+                let val = rgba(ei);
+                for v in [a as usize, b as usize] {
+                    if v < sums.len() {
+                        for k in 0..4 {
+                            sums[v][k] += val[k];
+                        }
+                        counts[v] += 1;
+                    }
+                }
+            }
+            for (s, c) in sums.into_iter().zip(counts) {
+                if c > 0 {
+                    let inv = 1.0 / c as f32;
+                    values.push([s[0] * inv, s[1] * inv, s[2] * inv, s[3] * inv]);
+                } else {
+                    values.push([0.0, 0.0, 0.0, 1.0]);
+                }
+            }
+            false
         } else {
             for (face, w) in geo.face_offsets.windows(2).enumerate() {
                 let start = w[0] as usize;
@@ -236,11 +361,12 @@ pub unsafe extern "C" fn ba_mesh_set_attribute(
                     );
                 }
             }
-        }
+            true
+        };
         d.film
             .objects
             .attrs
-            .insert((id, name), (domain != 0, values));
+            .insert((id, name), (is_corner, values));
         Ok(())
     })
 }
@@ -584,6 +710,75 @@ pub unsafe extern "C" fn ba_scene_decal(
         d.film.parents.insert(id, target);
         d.film.objects.visibility.insert(id, (31, 0));
         unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// name is a NUL-terminated UTF-8 group name; weights borrows `count` floats (one per vertex).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_mesh_set_vertex_group(
+    scene: u64,
+    id: u32,
+    name: *const c_char,
+    weights: *const f32,
+    count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let name = unsafe { text(name)? };
+        let vcount = film::mesh(d, id)?.geometry.positions.len();
+        if count != vcount {
+            return Err(invalid("vertex group weight count must match vertex count"));
+        }
+        let ws = unsafe { slice(weights, count)? };
+        if !ws.iter().all(|w| w.is_finite() && (0.0..=1.0).contains(w)) {
+            return Err(invalid("vertex group weights must be finite in [0, 1]"));
+        }
+        d.film.objects.vertex_groups.insert((id, name), ws.to_vec());
+        Ok(())
+    })
+}
+
+/// # Safety
+/// values borrows `count` crease weights in [0, 1] (one per edge).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_mesh_set_creases(
+    scene: u64,
+    id: u32,
+    values: *const f32,
+    count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        film::mesh(d, id)?;
+        let ws = unsafe { slice(values, count)? };
+        if !ws.iter().all(|w| w.is_finite() && (0.0..=1.0).contains(w)) {
+            return Err(invalid("crease values must be finite in [0, 1]"));
+        }
+        d.film.objects.creases.insert(id, ws.to_vec());
+        Ok(())
+    })
+}
+
+/// # Safety
+/// edges borrows `pair_count * 2` vertex indices representing sharp edge pairs `[v0, v1]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_mesh_set_sharp_edges(
+    scene: u64,
+    id: u32,
+    edges: *const u32,
+    pair_count: usize,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let vcount = film::mesh(d, id)?.geometry.positions.len();
+        let pairs = unsafe { slice(edges.cast::<[u32; 2]>(), pair_count)? };
+        let mut set = std::collections::HashSet::with_capacity(pair_count);
+        for &[a, b] in pairs {
+            if a == b || a as usize >= vcount || b as usize >= vcount {
+                return Err(invalid("invalid sharp edge vertex index"));
+            }
+            set.insert([a.min(b), a.max(b)]);
+        }
+        d.film.objects.sharp_edges.insert(id, set);
         Ok(())
     })
 }

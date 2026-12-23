@@ -517,6 +517,7 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-anim",
+ "ba-bake-gpu",
  "ba-blend",
  "ba-cloth-gpu",
  "ba-core",
@@ -529,6 +530,7 @@ dependencies = [
  "ba-imaging",
  "ba-native-script",
  "ba-protocol",
+ "ba-remesh-gpu",
  "ba-rigid-gpu",
  "ba-scene-graph",
  "ba-ui-rpc",
@@ -546,6 +548,8 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "ufbx",
+ "ufbx-write",
  "ureq",
  "windows-sys 0.61.2",
 ]

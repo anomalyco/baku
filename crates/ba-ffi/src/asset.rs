@@ -8,7 +8,12 @@ use ba_geonodes_gpu::{AnimatedRig, Engine};
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
 
+mod formats;
 mod glb;
+
+pub(super) fn load_mesh_geometry_from_file(path: &Path) -> anyhow::Result<Geometry> {
+    formats::load_mesh_geometry_from_file(path)
+}
 
 struct Player {
     engine: Engine,
@@ -460,5 +465,48 @@ pub unsafe extern "C" fn ba_scene_motion(
         }
         a.clip = Some((start, clip));
         Ok(())
+    })
+}
+
+/// # Safety
+/// path is a UTF-8 C string naming a BLEND, GLB/GLTF, FBX, OBJ, STL, PLY, USD/USDA, or BVH file.
+/// out receives a scene-local asset index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_import_asset(
+    scene: u64,
+    path: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let out = pointer(out)?;
+        let path = fs::canonicalize(unsafe { path_text(path)? }).map_err(io)?;
+        let data = formats::import_any(&path).map_err(engine)?;
+        let id = data.install(d, false).map_err(engine)?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// path is a UTF-8 output path (.blend, .glb, .fbx, .obj, .stl, .ply, .usd, .usda, or .bvh).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_export_asset(
+    scene: u64,
+    frame: u32,
+    path: *const c_char,
+) -> BaStatus {
+    boundary(|| {
+        let out_path = unsafe { path_text(path)? };
+        let eval_scene = with(&SCENES, scene, |d| {
+            let mut snapshot = d.film.sample(&d.scene, frame)?.scene.into_owned();
+            let mut idx = 0u32;
+            snapshot.meshes.retain(|_| {
+                let keep = !d.film.hidden.contains(&idx);
+                idx += 1;
+                keep
+            });
+            Ok(snapshot)
+        })?;
+        formats::export_any(&eval_scene, Path::new(&out_path)).map_err(engine)
     })
 }

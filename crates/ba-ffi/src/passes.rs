@@ -1,6 +1,56 @@
-//! One-shot, frame-local Cycles jobs. Diagnostics never edit the film.
+//! One-shot, frame-local Cycles jobs, OCIO color management, HDR glare/bloom,
+//! multilayer EXR/AOVs, and GPU selected-to-active / tangent-normal baking.
 use super::*;
+use ba_bake_gpu::{Corner as BakeCorner, Format as BakeFormat, Map as BakeMap, Settings as BakeSettings, Triangle as BakeTriangle};
 use ba_scene_graph::{MaterialGraph, shader::Value};
+use glam::{Mat4, Vec3};
+use std::path::{Path, PathBuf};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaColorConfig {
+    pub view_transform: *const c_char,
+    pub look: *const c_char,
+    pub exposure: f32,
+    pub gamma: f32,
+}
+
+#[derive(Clone)]
+pub(super) struct ColorSettings {
+    pub view_transform: String,
+    pub look: String,
+    pub exposure: f32,
+    pub gamma: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaGlareConfig {
+    pub enabled: u32,
+    pub threshold: f32,
+    pub mix: f32,
+    pub size: u32,
+    pub intensity: f32,
+    pub tint: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BaBakeConfig {
+    pub target_id: u32,
+    pub high_id: u32,
+    pub cage_id: u32,
+    pub resolution: u32,
+    pub map_kind: u32,
+    pub directx: u32,
+    pub aa: u32,
+    pub ao_samples: u32,
+    pub ao_distance: f32,
+    pub cage_extrusion: f32,
+    pub max_ray_distance: f32,
+    pub margin_px: u32,
+    pub format: u32,
+}
 
 pub(super) fn override_materials(g: &mut ba_scene_graph::Scene, pass: &str) -> anyhow::Result<()> {
     let mut mat = MaterialGraph::principled([0.55; 3]);
@@ -26,6 +76,195 @@ pub(super) fn override_materials(g: &mut ba_scene_graph::Scene, pass: &str) -> a
     Ok(())
 }
 
+pub(super) fn apply_glare_rgba8(img: &mut image::RgbaImage, cfg: BaGlareConfig) {
+    if cfg.enabled == 0 || cfg.intensity <= 0.0 || cfg.size == 0 {
+        return;
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let srgb_to_lin = |c: u8| -> f32 {
+        let v = c as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lin_to_srgb = |v: f32| -> u8 {
+        let c = v.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let mut src = vec![[0.0f32; 3]; w * h];
+    let mut bright = vec![[0.0f32; 3]; w * h];
+    let thresh = cfg.threshold.max(0.0);
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x as u32, y as u32);
+            let rgb = [srgb_to_lin(p[0]), srgb_to_lin(p[1]), srgb_to_lin(p[2])];
+            src[y * w + x] = rgb;
+            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            if lum > thresh {
+                let scale = (lum - thresh) / lum.max(1e-6);
+                bright[y * w + x] = [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
+            }
+        }
+    }
+    let radius = (cfg.size as usize).clamp(1, 64);
+    let sigma = (radius as f32 * 0.45).max(0.5);
+    let mut kernel = Vec::with_capacity(radius * 2 + 1);
+    let mut ksum = 0.0f32;
+    for i in -(radius as isize)..=(radius as isize) {
+        let wgt = (-(i as f32 * i as f32) / (2.0 * sigma * sigma)).exp();
+        kernel.push(wgt);
+        ksum += wgt;
+    }
+    for k in &mut kernel {
+        *k /= ksum;
+    }
+    // Separable horizontal then vertical Gaussian blur.
+    let mut tmp = vec![[0.0f32; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f32; 3];
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - radius as isize).clamp(0, w as isize - 1) as usize;
+                let px = bright[y * w + sx];
+                acc[0] += px[0] * kw;
+                acc[1] += px[1] * kw;
+                acc[2] += px[2] * kw;
+            }
+            tmp[y * w + x] = acc;
+        }
+    }
+    let mut blur = vec![[0.0f32; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f32; 3];
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - radius as isize).clamp(0, h as isize - 1) as usize;
+                let px = tmp[sy * w + x];
+                acc[0] += px[0] * kw;
+                acc[1] += px[1] * kw;
+                acc[2] += px[2] * kw;
+            }
+            blur[y * w + x] = acc;
+        }
+    }
+    let mix = cfg.mix.clamp(-1.0, 1.0);
+    let base_w = (1.0 - mix.max(0.0)).max(0.0);
+    let bloom_w = cfg.intensity * (1.0 + mix).max(0.0);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let s = src[idx];
+            let b = blur[idx];
+            let p = img.get_pixel_mut(x as u32, y as u32);
+            p[0] = lin_to_srgb(s[0] * base_w + b[0] * bloom_w * cfg.tint[0]);
+            p[1] = lin_to_srgb(s[1] * base_w + b[1] * bloom_w * cfg.tint[1]);
+            p[2] = lin_to_srgb(s[2] * base_w + b[2] * bloom_w * cfg.tint[2]);
+        }
+    }
+}
+
+/// # Safety
+/// cfg and its view_transform string must be readable; look is optional/nullable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_color_config(
+    scene: u64,
+    cfg: *const BaColorConfig,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let view = unsafe { text(c.view_transform)? };
+        if !matches!(
+            view.as_str(),
+            "AgX" | "Filmic" | "Khronos PBR Neutral" | "ACES" | "Standard" | "Raw" | "False Color"
+        ) {
+            return Err(invalid(
+                "unsupported OCIO view transform (expected AgX, Filmic, Khronos PBR Neutral, ACES, Standard, Raw, or False Color)",
+            ));
+        }
+        let look = if !c.look.is_null() && unsafe { *c.look } != 0 {
+            unsafe { text(c.look)? }
+        } else {
+            String::new()
+        };
+        if !c.exposure.is_finite() || !c.gamma.is_finite() || c.gamma <= 0.0 {
+            return Err(invalid("exposure must be finite and gamma must be > 0"));
+        }
+        d.film.color_config = Some(ColorSettings {
+            view_transform: view,
+            look,
+            exposure: c.exposure,
+            gamma: c.gamma,
+        });
+        Ok(())
+    })
+}
+
+/// # Safety
+/// cfg points to an initialized BaGlareConfig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_set_glare(scene: u64, cfg: *const BaGlareConfig) -> BaStatus {
+    film::edit(scene, |d| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        if c.enabled > 1
+            || ![c.threshold, c.mix, c.intensity]
+                .into_iter()
+                .chain(c.tint)
+                .all(f32::is_finite)
+            || c.threshold < 0.0
+            || c.intensity < 0.0
+            || !(-1.0..=1.0).contains(&c.mix)
+            || c.tint.iter().any(|&v| v < 0.0)
+        {
+            return Err(invalid("invalid glare parameters"));
+        }
+        d.film.glare = if c.enabled != 0 { Some(c) } else { None };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// in_path, cfg, and out_path are valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_image_apply_glare(
+    in_path: *const c_char,
+    cfg: *const BaGlareConfig,
+    out_path: *const c_char,
+) -> BaStatus {
+    boundary(|| unsafe {
+        let input = path_text(in_path)?;
+        let output = path_text(out_path)?;
+        let c = pointer(cfg.cast_mut())?.read();
+        if c.enabled > 1
+            || ![c.threshold, c.mix, c.intensity]
+                .into_iter()
+                .chain(c.tint)
+                .all(f32::is_finite)
+            || c.threshold < 0.0
+            || c.intensity < 0.0
+        {
+            return Err(invalid("invalid glare parameters"));
+        }
+        let mut img = image::open(&input).map_err(engine)?.into_rgba8();
+        apply_glare_rgba8(&mut img, c);
+        if let Some(parent) = Path::new(&output).parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        img.save(&output).map_err(engine)?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn job(
     scene: u64,
     cfg: BaFilm,
@@ -33,6 +272,8 @@ fn job(
     frame: u32,
     path: String,
     pass: String,
+    denoise: bool,
+    transparent_film: bool,
     bake: Option<(u32, u32, String)>,
 ) -> Result {
     let diagnostic = if bake.is_none() && matches!(pass.as_str(), "clay" | "ao") {
@@ -49,6 +290,12 @@ fn job(
         return Err(invalid("expected single frame; named AOVs require EXR"));
     }
     let mut command = Command::new(worker::resolve(None)?);
+    if denoise {
+        command.arg("--denoise");
+    }
+    if transparent_film {
+        command.arg("--transparent-film");
+    }
     let (desc, data) = with(&SCENES, scene, |d| {
         let shutter = if let Some((id, margin, filter)) = bake {
             if film::mesh(d, id)?.geometry.uvs.is_empty() {
@@ -73,8 +320,6 @@ fn job(
         } else {
             if diagnostic.is_none() {
                 command.args(["--aovs", &pass]);
-                // The worker only populates its holdout plane when this
-                // option is present. BALIT002 marks any additional holdouts.
                 if pass.split(',').any(|p| p == "holdout")
                     && let Some(id) = d
                         .film
@@ -165,10 +410,13 @@ pub unsafe extern "C" fn ba_scene_bake(
             frame,
             path_text(path)?,
             kind,
+            false,
+            false,
             Some((id, margin, worker::requested(filter)?.unwrap_or_default())),
         )
     })
 }
+
 /// # Safety
 /// See baku.h. All strings and film are required.
 #[unsafe(no_mangle)]
@@ -180,7 +428,26 @@ pub unsafe extern "C" fn ba_scene_render_aovs(
     passes: *const c_char,
     path: *const c_char,
 ) -> BaStatus {
+    unsafe { ba_scene_render_exr(scene, film, device, frame, passes, 0, 0, path) }
+}
+
+/// # Safety
+/// See baku.h. Renders multilayer EXR with named AOV passes plus optional denoising and transparent film.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_render_exr(
+    scene: u64,
+    film: *const BaFilm,
+    device: *const c_char,
+    frame: u32,
+    passes: *const c_char,
+    denoise: u32,
+    transparent_film: u32,
+    path: *const c_char,
+) -> BaStatus {
     boundary(|| unsafe {
+        if denoise > 1 || transparent_film > 1 {
+            return Err(invalid("denoise and transparent_film must be 0 or 1"));
+        }
         let pass = text(passes)?;
         if !matches!(pass.as_str(), "ao" | "clay")
             && !pass.split(',').all(|p| {
@@ -208,7 +475,159 @@ pub unsafe extern "C" fn ba_scene_render_aovs(
             frame,
             path_text(path)?,
             pass,
+            denoise != 0,
+            transparent_film != 0,
             None,
         )
+    })
+}
+
+fn extract_bake_triangles(
+    obj: &MeshObject,
+    to_low_space: Mat4,
+    require_uv: bool,
+) -> Result<Vec<BakeTriangle>> {
+    let g = &obj.geometry;
+    let has_uvs = g.uvs.len() == g.corner_verts.len() && !g.uvs.is_empty();
+    if require_uv && !has_uvs {
+        return Err(invalid("bake target mesh has no UVs"));
+    }
+    let norm_mat = to_low_space.inverse().transpose();
+    // Compute smooth per-vertex normals in target space.
+    let mut vnormals = vec![Vec3::ZERO; g.positions.len()];
+    let mut face_tris = Vec::new();
+    for (fi, w) in g.face_offsets.windows(2).enumerate() {
+        let start = w[0] as usize;
+        let end = w[1] as usize;
+        let mat = g.material_indices.get(fi).copied().unwrap_or(0).max(0) as u32;
+        for ci in start + 1..end.saturating_sub(1) {
+            let i0 = g.corner_verts[start] as usize;
+            let i1 = g.corner_verts[ci] as usize;
+            let i2 = g.corner_verts[ci + 1] as usize;
+            let p0 = to_low_space.transform_point3(Vec3::from(g.positions[i0]));
+            let p1 = to_low_space.transform_point3(Vec3::from(g.positions[i1]));
+            let p2 = to_low_space.transform_point3(Vec3::from(g.positions[i2]));
+            let fn_raw = (p1 - p0).cross(p2 - p0);
+            vnormals[i0] += fn_raw;
+            vnormals[i1] += fn_raw;
+            vnormals[i2] += fn_raw;
+            face_tris.push((start, ci, ci + 1, i0, i1, i2, mat));
+        }
+    }
+    for n in &mut vnormals {
+        *n = norm_mat.transform_vector3(*n).normalize_or_zero();
+        if n.length_squared() < 1e-8 {
+            *n = Vec3::Z;
+        }
+    }
+    let mut out = Vec::with_capacity(face_tris.len());
+    for (c0, c1, c2, i0, i1, i2, mat) in face_tris {
+        let corner = |ci: usize, vi: usize| BakeCorner {
+            position: to_low_space
+                .transform_point3(Vec3::from(g.positions[vi]))
+                .to_array(),
+            normal: vnormals[vi].to_array(),
+            uv: if has_uvs { g.uvs[ci] } else { [0.0, 0.0] },
+            color: [1.0, 1.0, 1.0],
+        };
+        out.push(BakeTriangle {
+            corners: [corner(c0, i0), corner(c1, i1), corner(c2, i2)],
+            material: mat,
+        });
+    }
+    Ok(out)
+}
+
+/// # Safety
+/// cfg and out_path are valid for the duration of the call. Runs GPU selected-to-active /
+/// multi-slot / tangent-normal baking via `ba-bake-gpu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_bake_selected(
+    scene: u64,
+    frame: u32,
+    cfg: *const BaBakeConfig,
+    out_path: *const c_char,
+) -> BaStatus {
+    boundary(|| unsafe {
+        let c = pointer(cfg.cast_mut())?.read();
+        let path = PathBuf::from(path_text(out_path)?);
+        let map = match c.map_kind {
+            0 => BakeMap::Normal,
+            1 => BakeMap::ObjectNormal,
+            2 => BakeMap::Ao,
+            3 => BakeMap::BentNormal,
+            4 => BakeMap::Curvature,
+            5 => BakeMap::Thickness,
+            6 => BakeMap::Height,
+            7 => BakeMap::MaterialId,
+            8 => BakeMap::VertexColor,
+            _ => return Err(invalid("unknown bake map_kind (0..=8)")),
+        };
+        let format = match c.format {
+            0 => BakeFormat::Png8,
+            1 => BakeFormat::Png16,
+            2 => BakeFormat::Exr32,
+            _ => return Err(invalid("unknown bake format (0=Png8, 1=Png16, 2=Exr32)")),
+        };
+        if c.directx > 1 {
+            return Err(invalid("directx must be 0 or 1"));
+        }
+        let settings = BakeSettings {
+            resolution: c.resolution,
+            maps: vec![map],
+            format,
+            directx: c.directx != 0,
+            aa: c.aa.max(1),
+            ao_samples: c.ao_samples.max(1),
+            ao_distance: if c.ao_distance > 0.0 { c.ao_distance } else { 1.0 },
+            cage_extrusion: c.cage_extrusion.max(0.0),
+            max_ray_distance: if c.max_ray_distance > 0.0 {
+                c.max_ray_distance
+            } else {
+                0.1
+            },
+            margin_px: c.margin_px,
+        };
+        settings.validate().map_err(|e| invalid(&e.to_string()))?;
+        let (low_tris, high_tris, cage_tris) = with(&SCENES, scene, |d| {
+            let eval = d.film.geometry(&d.scene, frame)?;
+            let low_obj = eval
+                .meshes
+                .get(c.target_id as usize)
+                .ok_or_else(|| invalid("bake target_id out of range"))?;
+            let low_mat = scene::mat4_from_transform(&low_obj.transform).map_err(engine)?;
+            let inv_low = low_mat.inverse();
+            let low_tris = extract_bake_triangles(low_obj, Mat4::IDENTITY, true)?;
+            let high_tris = if c.high_id != u32::MAX {
+                let high_obj = eval
+                    .meshes
+                    .get(c.high_id as usize)
+                    .ok_or_else(|| invalid("bake high_id out of range"))?;
+                let high_mat = scene::mat4_from_transform(&high_obj.transform).map_err(engine)?;
+                Some(extract_bake_triangles(high_obj, inv_low * high_mat, false)?)
+            } else {
+                None
+            };
+            let cage_tris = if c.cage_id != u32::MAX {
+                let cage_obj = eval
+                    .meshes
+                    .get(c.cage_id as usize)
+                    .ok_or_else(|| invalid("bake cage_id out of range"))?;
+                let cage_mat = scene::mat4_from_transform(&cage_obj.transform).map_err(engine)?;
+                Some(extract_bake_triangles(cage_obj, inv_low * cage_mat, false)?)
+            } else {
+                None
+            };
+            Ok((low_tris, high_tris, cage_tris))
+        })?;
+        let baked = ba_bake_gpu::bake(
+            &low_tris,
+            high_tris.as_deref(),
+            cage_tris.as_deref(),
+            &settings,
+        )
+        .map_err(engine)?;
+        baked.write(&[path]).map_err(engine)?;
+        Ok(())
     })
 }

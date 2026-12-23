@@ -115,6 +115,205 @@ pub struct BaBeatsOptions {
     pub title: u64 = 0u64
 }
 
+pub const BA_MOD_SUBSURF: u32 = 0u32;
+pub const BA_MOD_BEVEL: u32 = 1u32;
+pub const BA_MOD_SOLIDIFY: u32 = 2u32;
+pub const BA_MOD_DISPLACE: u32 = 3u32;
+pub const BA_MOD_SHRINKWRAP: u32 = 4u32;
+pub const BA_MOD_DATA_TRANSFER: u32 = 5u32;
+pub const BA_MOD_ARMATURE: u32 = 6u32;
+pub const BA_MOD_MASK: u32 = 7u32;
+pub const BA_MOD_MESH_SEQUENCE_CACHE: u32 = 8u32;
+
+pub const BA_INTERP_LINEAR: u32 = 0u32;
+pub const BA_INTERP_BEZIER: u32 = 1u32;
+pub const BA_INTERP_STEP: u32 = 2u32;
+
+pub const BA_CONSTRAINT_TRACK_TO: u32 = 0u32;
+pub const BA_CONSTRAINT_COPY_TRANSFORMS: u32 = 1u32;
+pub const BA_CONSTRAINT_CHILD_OF: u32 = 2u32;
+
+pub const BA_FORCE_WIND: u32 = 0u32;
+pub const BA_FORCE_GRAVITY: u32 = 1u32;
+pub const BA_FORCE_TURBULENCE: u32 = 2u32;
+pub const BA_FORCE_VORTEX: u32 = 3u32;
+
+pub const BA_AXIS_X: u32 = 1u32;
+pub const BA_AXIS_Y: u32 = 2u32;
+pub const BA_AXIS_Z: u32 = 4u32;
+
+pub const BA_GAS_SMOKE: u32 = 0u32;
+pub const BA_GAS_FIRE: u32 = 1u32;
+pub const BA_GAS_EXPLOSION: u32 = 2u32;
+pub const BA_GAS_STEAM: u32 = 3u32;
+pub const BA_GAS_CUSTOM: u32 = 4u32;
+
+pub const BA_BAKE_NORMAL: u32 = 0u32;
+pub const BA_BAKE_OBJECT_NORMAL: u32 = 1u32;
+pub const BA_BAKE_AO: u32 = 2u32;
+pub const BA_BAKE_BENT_NORMAL: u32 = 3u32;
+pub const BA_BAKE_CURVATURE: u32 = 4u32;
+pub const BA_BAKE_THICKNESS: u32 = 5u32;
+pub const BA_BAKE_HEIGHT: u32 = 6u32;
+pub const BA_BAKE_MATERIAL_ID: u32 = 7u32;
+pub const BA_BAKE_VERTEX_COLOR: u32 = 8u32;
+
+pub const BA_BAKE_PNG8: u32 = 0u32;
+pub const BA_BAKE_PNG16: u32 = 1u32;
+pub const BA_BAKE_EXR32: u32 = 2u32;
+
+@derive(Copy) @repr(C)
+pub struct BaModifierSpec {
+    pub kind: u32
+    pub param0: f32 = 0.0
+    pub param1: f32 = 0.0
+    pub param2: f32 = 0.0
+    pub param3: f32 = 0.0
+    pub count: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub target_id: u32 = 4294967295u32
+    pub text: u64 = 0u64
+}
+
+@derive(Copy) @repr(C)
+pub struct WorldFog {
+    pub density: f32 = 0.02
+    pub anisotropy: f32 = 0.4
+    pub tint: [f32; 3] = [0.85, 0.9, 1.0]
+    pub emission_color: [f32; 3] = [0.0, 0.0, 0.0]
+    pub emission_strength: f32 = 0.0
+    pub start_m: f32 = 0.0
+    pub falloff_m: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct WorldSky {
+    pub elevation: f32 = 0.35
+    pub rotation: f32 = 0.0
+    pub altitude: f32 = 0.0
+    pub air_density: f32 = 1.0
+    pub aerosol_density: f32 = 1.0
+    pub ozone_density: f32 = 1.0
+    pub sun_size: f32 = 0.00951
+    pub sun_intensity: f32 = 1.0
+    pub sun_disc: u32 = 1u32
+    pub strength: f32 = 1.0
+}
+
+@derive(Copy) @repr(C)
+pub struct CameraEx {
+    pub projection: u32 = 0u32
+    pub sensor_fit: u32 = 0u32
+    pub sensor_x_mm: f32 = 36.0
+    pub sensor_y_mm: f32 = 24.0
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+    pub ortho_scale: f32 = 6.0
+    pub near: f32 = 0.0
+    pub far: f32 = 0.0
+    pub blades: u32 = 0u32
+    pub blade_rotation: f32 = 0.0
+    pub aperture_ratio: f32 = 1.0
+}
+
+@derive(Copy) @repr(C)
+pub struct ForceField {
+    pub kind: u32 = 0u32
+    pub strength: f32 = 1.0
+    pub direction: [f32; 3] = [1.0, 0.0, 0.0]
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub noise_scale: f32 = 1.0
+    pub falloff: f32 = 0.0
+}
+
+@derive(Copy) @repr(C)
+pub struct ColliderConfig {
+    pub mesh_id: u32
+    pub friction: f32 = 0.5
+    pub sticky: f32 = 0.0
+    pub thickness: f32 = 0.003
+}
+
+@derive(Copy) @repr(C)
+pub struct GasEmitter {
+    pub shape: u32 = 0u32
+    pub center: [f32; 3] = [0.0, 0.0, 0.2]
+    pub size: [f32; 3] = [0.2, 0.2, 0.2]
+    pub density: f32 = 2.0
+    pub temperature_k: f32 = 1400.0
+    pub fuel: f32 = 1.0
+    pub speed: f32 = 1.5
+    pub emission_rate: f32 = 1.0
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 120u32
+}
+
+@repr(C)
+pub struct SmokeEx {
+    pub min: [f32; 3] = [-1.0, -1.0, 0.0]
+    pub max: [f32; 3] = [1.0, 1.0, 2.0]
+    pub grid: [u32; 3] = [64u32, 64u32, 64u32]
+    pub fps: f32 = 24.0
+    pub preset: u32 = 1u32
+    pub open_boundaries: u32 = 32u32
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub wind: [f32; 3] = [0.0, 0.0, 0.0]
+    pub vortex_strength: f32 = 0.0
+    pub buoyancy_alpha: f32 = 0.5
+    pub buoyancy_beta: f32 = 1.5
+    pub vorticity: f32 = 2.0
+    pub density_dissipation: f32 = 0.2
+    pub temp_cooling: f32 = 1.2
+    pub burn_rate: f32 = 2.0
+    pub heat_release_k: f32 = 1800.0
+    pub soot_rate: f32 = 0.6
+    pub expansion_rate: f32 = 1.0
+    pub color: [f32; 3] = [0.35, 0.35, 0.38]
+    pub density_scale: f32 = 2.5
+    pub anisotropy: f32 = 0.2
+    pub threshold: f32 = 0.01
+    pub emission_strength: f32 = 0.0
+    pub emission_color: [f32; 3] = [1.0, 0.6, 0.2]
+    pub blackbody_intensity: f32 = 1.5
+    pub blackbody_tint: [f32; 3] = [1.0, 0.85, 0.65]
+    pub temperature_scale: f32 = 1500.0
+}
+
+@derive(Copy) @repr(C)
+pub struct BaColorConfig {
+    pub view_transform: u64
+    pub look: u64
+    pub exposure: f32
+    pub gamma: f32
+}
+
+@derive(Copy) @repr(C)
+pub struct GlareConfig {
+    pub enabled: u32 = 1u32
+    pub threshold: f32 = 0.8
+    pub mix: f32 = 0.0
+    pub size: u32 = 8u32
+    pub intensity: f32 = 0.35
+    pub tint: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+@derive(Copy) @repr(C)
+pub struct BakeConfig {
+    pub target_id: u32
+    pub high_id: u32 = 4294967295u32
+    pub cage_id: u32 = 4294967295u32
+    pub resolution: u32 = 1024u32
+    pub map_kind: u32 = 0u32
+    pub directx: u32 = 0u32
+    pub aa: u32 = 1u32
+    pub ao_samples: u32 = 16u32
+    pub ao_distance: f32 = 1.0
+    pub cage_extrusion: f32 = 0.1
+    pub max_ray_distance: f32 = 0.1
+    pub margin_px: u32 = 16u32
+    pub format: u32 = 0u32
+}
+
 /// Raw C ABI operations from `baku.h`. Prefer the wrappers below.
 pub extern service Baku {
     fn rgba8(scene: u64, name: std.ffi.CStr, w: u32, h: u32, @ptr rgba: [u8], space: std.ffi.CStr, alpha: std.ffi.CStr, mut id: u32) -> i32 = "ba_image_from_rgba8";
@@ -229,6 +428,56 @@ pub extern service Baku {
     fn render_beats(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr,
                     out_dir: std.ffi.CStr, beats: [BaBeatMark],
                     @ptr options: [BaBeatsOptions], progress_cb: u64, progress_user_data: u64) -> i32 = "ba_scene_render_beats";
+    fn update_mesh(scene: u64, mesh_id: u32, xyz: [f32], normals: [f32], indices: [u32]) -> i32 = "ba_scene_update_mesh";
+    fn mesh_bevel(scene: u64, id: u32, width: f32, segments: u32, profile: f32, affect_verts: u32) -> i32 = "ba_mesh_bevel";
+    fn mesh_subdivide(scene: u64, id: u32, cuts: u32, smoothness: f32) -> i32 = "ba_mesh_subdivide";
+    fn mesh_extrude(scene: u64, id: u32, ox: f32, oy: f32, oz: f32, scale: f32) -> i32 = "ba_mesh_extrude";
+    fn mesh_solidify(scene: u64, id: u32, thickness: f32, offset: f32) -> i32 = "ba_mesh_solidify";
+    fn mesh_smooth_verts(scene: u64, id: u32, factor: f32, iterations: u32) -> i32 = "ba_mesh_smooth_verts";
+    fn mesh_recalc_normals(scene: u64, id: u32, inside: u32) -> i32 = "ba_mesh_recalc_normals";
+    fn mesh_merge_by_distance(scene: u64, id: u32, distance: f32) -> i32 = "ba_mesh_merge_by_distance";
+    fn mesh_remesh(scene: u64, id: u32, voxel_size: f32) -> i32 = "ba_mesh_remesh";
+    fn mesh_decimate(scene: u64, id: u32, ratio: f32) -> i32 = "ba_mesh_decimate";
+    fn mesh_shrinkwrap(scene: u64, id: u32, target_id: u32, offset: f32) -> i32 = "ba_mesh_shrinkwrap";
+    fn mesh_array(scene: u64, id: u32, count: u32, ox: f32, oy: f32, oz: f32) -> i32 = "ba_mesh_array";
+    fn mesh_mirror_axes(scene: u64, id: u32, axis_mask: u32) -> i32 = "ba_mesh_mirror_axes";
+    fn mesh_add_modifier(scene: u64, id: u32, name: std.ffi.CStr, @ptr spec: [BaModifierSpec]) -> i32 = "ba_mesh_add_modifier";
+    fn mesh_clear_modifiers(scene: u64, id: u32) -> i32 = "ba_mesh_clear_modifiers";
+    fn mesh_set_vertex_group(scene: u64, id: u32, name: std.ffi.CStr, weights: [f32]) -> i32 = "ba_mesh_set_vertex_group";
+    fn mesh_set_creases(scene: u64, id: u32, values: [f32]) -> i32 = "ba_mesh_set_creases";
+    fn mesh_set_sharp_edges(scene: u64, id: u32, @ptr edges: [u32], pair_count: std.ffi.CSize) -> i32 = "ba_mesh_set_sharp_edges";
+    fn add_light(scene: u64, @ptr lamp: [Light], mut out_id: u32) -> i32 = "ba_scene_add_light";
+    fn light_key_energy(scene: u64, id: u32, frame: u32, watts: f32) -> i32 = "ba_light_key_energy";
+    fn light_key_color(scene: u64, id: u32, frame: u32, r: f32, g: f32, b: f32) -> i32 = "ba_light_key_color";
+    fn light_key_temperature(scene: u64, id: u32, frame: u32, kelvin: f32) -> i32 = "ba_light_key_temperature";
+    fn light_set_spread(scene: u64, id: u32, radians: f32) -> i32 = "ba_light_set_spread";
+    fn light_set_visibility(scene: u64, id: u32, mask: u32) -> i32 = "ba_light_set_visibility";
+    fn world_fog(scene: u64, @ptr cfg: [WorldFog]) -> i32 = "ba_scene_world_fog";
+    fn world_sky(scene: u64, @ptr cfg: [WorldSky]) -> i32 = "ba_scene_world_sky";
+    fn world_hdri_ex(scene: u64, path: std.ffi.CStr, strength: f32, rotation: f32, @ptr tint: [f32]) -> i32 = "ba_scene_world_hdri_ex";
+    fn camera_set_ex(scene: u64, @ptr cfg: [CameraEx]) -> i32 = "ba_scene_camera_set_ex";
+    fn camera_key_loc(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_camera_key_loc";
+    fn camera_key_target(scene: u64, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_camera_key_target";
+    fn camera_key_lens(scene: u64, frame: u32, lens_mm: f32) -> i32 = "ba_camera_key_lens";
+    fn camera_key_dof(scene: u64, frame: u32, focus_m: f32, fstop: f32) -> i32 = "ba_camera_key_dof";
+    fn camera_set_shutter(scene: u64, shutter: f32) -> i32 = "ba_camera_set_shutter";
+    fn anim_set_interpolation(scene: u64, id: u32, channel: u32, mode: u32) -> i32 = "ba_anim_set_interpolation";
+    fn object_add_constraint(scene: u64, id: u32, kind: u32, target_id: u32, influence: f32, track_axis: u32, up_axis: u32) -> i32 = "ba_object_add_constraint";
+    fn object_clear_constraints(scene: u64, id: u32) -> i32 = "ba_object_clear_constraints";
+    fn add_force_field(scene: u64, @ptr cfg: [ForceField]) -> i32 = "ba_scene_add_force_field";
+    fn clear_force_fields(scene: u64) -> i32 = "ba_scene_clear_force_fields";
+    fn cloth_vgroup(scene: u64, id: u32, @ptr cfg: [Cloth], pin_group: Option<std.ffi.CStr>, colliders: [u32]) -> i32 = "ba_scene_cloth_vgroup";
+    fn cloth_ex(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [ColliderConfig]) -> i32 = "ba_scene_cloth_ex";
+    fn soft_body_vgroup(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pin_group: Option<std.ffi.CStr>, colliders: [u32]) -> i32 = "ba_scene_soft_body_vgroup";
+    fn hair_ex(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], sphere_count: std.ffi.CSize, collider_meshes: [u32]) -> i32 = "ba_scene_hair_ex";
+    fn smoke_ex(scene: u64, @ptr cfg: [SmokeEx], emitters: [GasEmitter], colliders: [u32], mut out_id: u32) -> i32 = "ba_scene_smoke_ex";
+    fn set_color_config(scene: u64, @ptr cfg: [BaColorConfig]) -> i32 = "ba_scene_set_color_config";
+    fn set_glare(scene: u64, @ptr cfg: [GlareConfig]) -> i32 = "ba_scene_set_glare";
+    fn image_apply_glare(in_path: std.ffi.CStr, @ptr cfg: [GlareConfig], out_path: std.ffi.CStr) -> i32 = "ba_image_apply_glare";
+    fn render_exr(scene: u64, @ptr film: [BaFilm], device: std.ffi.CStr, frame: u32, passes: std.ffi.CStr, denoise: u32, transparent_film: u32, path: std.ffi.CStr) -> i32 = "ba_scene_render_exr";
+    fn bake_selected(scene: u64, frame: u32, @ptr cfg: [BakeConfig], out_path: std.ffi.CStr) -> i32 = "ba_scene_bake_selected";
+    fn import_asset(scene: u64, path: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_import_asset";
+    fn export_asset(scene: u64, frame: u32, path: std.ffi.CStr) -> i32 = "ba_scene_export_asset";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";
