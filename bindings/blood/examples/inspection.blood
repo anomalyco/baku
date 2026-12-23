@@ -1,0 +1,99 @@
+/// A pocket camera at real scale. Run in a proof directory; the film also
+/// records the two locked shots, texture bake and measured deployment diff.
+namespace baku.inspection
+
+priv fn paint(s: baku.Scene) -> baku.Image needs { baku.Baku } fails { baku.BaError } {
+    let pixels: Vec<u8> = []
+    for y in 0..128 {
+        for x in 0..256 {
+            let stripe = (x + y / 2) % 256
+            let rgb: [u8; 3] = if stripe >= 193 && stripe < 207 { [248,76,39] }
+                else if stripe >= 208 && stripe < 221 { [255,161,26] }
+                else if stripe >= 222 && stripe < 233 { [255,235,153] }
+                else if (x / 4 + y / 4) % 2 == 0 { [8,100,110] }
+                else { [16,123,125] }
+            pixels.push(rgb[0])
+            pixels.push(rgb[1])
+            pixels.push(rgb[2])
+            pixels.push(255)
+        }
+    }
+    s.image_from_rgba8("Woven wrap",256,128,pixels,baku.ColorSpace {})?
+}
+
+priv fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let f = baku.Film { width: 480, height: 384, samples: 32, device: "OPTIX" }
+    s.sky(0.17,0.22,0.29)?
+    s.light(baku.area(1.75,0.18).at(-0.16,-0.19,0.28).look_at(0.0,0.0,0.04))?
+    s.light(baku.area(2.6,0.17).at(0.10,0.16,0.21).look_at(0.0,0.0,0.04).color(0.8,0.89,1.0))?
+    s.light(baku.area(0.55,0.10).at(0.21,-0.12,0.08).look_at(0.0,0.0,0.04).temperature(4100.0))?
+    let metal = s.material("Champagne",baku.pbr(0.74,0.64,0.49,0.78,0.29))?
+    let black = s.material("Graphite",baku.pbr(0.019,0.025,0.036,0.52,0.31))?
+    let accent = s.material("Coral",baku.pbr(0.95,0.105,0.023,0.22,0.26))?
+    let glass = s.material("Coated optic",baku.Pbr { base_color: [0.009,0.042,0.075], metallic: 0.34, roughness: 0.12, coat: 0.9 })?
+    let wrap = paint(s)?
+    let body = s.material("Textile",baku.Pbr { roughness: 0.63 })?.map_image(0,wrap,1.0)?
+    let shell = s.rounded_box("Shell",0.152,0.05,0.074,0.008,5)?.at(0.0,0.0,0.042)?.uv_unwrap("UVMap","box",0.0)?.mat(body)?
+    s.rounded_box("Base",0.153,0.051,0.010,0.004,5)?.at(0.0,0.0,0.005)?.mat(metal)?
+    s.rounded_box("Top",0.153,0.051,0.021,0.005,6)?.at(0.0,0.0,0.083)?.mat(metal)?
+    s.rounded_box("Belt",0.153,0.051,0.003,0.001,3)?.at(0.0,0.0,0.073)?.mat(black)?
+    let grip = s.rounded_box("Grip",0.024,0.012,0.064,0.005,6)?.at(-0.059,-0.028,0.041)?.mat(black)?
+    for i in 0..5 {
+        s.rounded_box("Rib $i",0.0015,0.003,0.050,0.0007,3)?.at(-0.065+0.003*i.to_f32(),-0.034,0.041)?.mat(black)?
+    }
+    let lens = s.cylinder("Mount",0.034,0.018,96)?.rot(1.570796,0.0,0.0)?.at(-0.006,-0.031,0.042)?.mat(black)?
+    s.tube("Trim",0.0342,0.030,0.002,96)?.rot(1.570796,0.0,0.0)?.at(-0.006,-0.040,0.042)?.mat(metal)?
+    let focus = s.cylinder("Focus",0.030,0.032,96)?.rot(1.570796,0.0,0.0)?.mat(black)?
+    focus.key_loc(0,-0.006,-0.032,0.042)?.key_loc(8,-0.006,-0.055,0.042)?
+    for i in 0..3 {
+        s.tube("Focus ring $i",0.0303,0.0295,0.0008,96)?.at(0.0,0.0,0.006+0.002*i.to_f32())?.on(focus)?.mat(metal)?
+    }
+    s.tube("Index",0.0301,0.027,0.0017,96)?.at(0.0,0.0,0.014)?.on(focus)?.mat(accent)?
+    s.tube("Front",0.0295,0.022,0.003,96)?.at(0.0,0.0,0.016)?.on(focus)?.mat(black)?
+    s.tube("Bezel",0.023,0.021,0.001,96)?.at(0.0,0.0,0.0176)?.on(focus)?.mat(metal)?
+    s.sphere("Objective",0.021,64)?.scale(1.0,1.0,0.22)?.at(0.0,0.0,0.016)?.on(focus)?.mat(glass)?
+    s.cylinder("Dial",0.014,0.008,64)?.at(-0.048,0.0,0.096)?.mat(black)?
+    s.cylinder("Shutter",0.010,0.005,64)?.at(-0.048,0.0,0.102)?.mat(accent)?
+    s.cylinder("Wind",0.012,0.006,64)?.at(0.052,0.0,0.096)?.mat(metal)?
+    s.rounded_box("Finder",0.028,0.007,0.014,0.003,4)?.at(0.048,-0.025,0.083)?.mat(black)?
+    s.rounded_box("Finder glass",0.021,0.003,0.009,0.0014,4)?.at(0.048,-0.029,0.083)?.mat(glass)?
+    let lamp = s.image_from_rgba32f("Amber",1,1,[3.2,0.48,0.04,1.0],baku.ColorSpace { space: "Linear Rec.709", alpha: "none" })?
+    let cool = s.image_from_rgba32f("Ice",1,1,[1.1,1.7,2.1,1.0],baku.ColorSpace { space: "Linear Rec.709" })?
+    let leds = s.image_udim("Indicators",[baku.Tile { number: 1001, image: lamp },baku.Tile { number: 1002, image: cool }],baku.ColorSpace { space: "Linear Rec.709" })?
+    let signal = s.graph("LED")?
+    let tex = signal.node("image_texture")?.image_id(leds)?.uv_map("DetailUV")?
+    signal.bsdf().input("emission_color",tex,"color")?.float("emission_strength",1.8)?
+    let status = s.mesh("Status",[-0.006,0.0,-0.002, 0.006,0.0,-0.002, 0.006,0.0,0.002, -0.006,0.0,0.002],[0,1,2, 0,2,3])?
+    status.uv_named("DetailUV",[0.0,0.0, 2.0,0.0, 2.0,1.0, 0.0,0.0, 2.0,1.0, 0.0,1.0])?.at(0.018,-0.0257,0.083)?.mat(signal.mat)?
+    let flash = s.rounded_box("Flash",0.044,0.022,0.021,0.003,4)?.mat(black)?
+    flash.key_loc(0,0.0,0.0,0.081)?.key_loc(8,0.0,0.0,0.111)?
+    s.rounded_box("Stem",0.022,0.014,0.024,0.002,3)?.at(0.0,0.0,-0.016)?.on(flash)?.mat(black)?
+    let panel = s.plane("Diffuser",0.035,0.013)?.rot(1.570796,0.0,0.0)?.at(0.0,-0.0111,0.0)?.on(flash)?
+    let swatch = wrap.texture_extract([0.0,0.0, 255.0,0.0, 255.0,127.0, 0.0,127.0],128,64)?.texture_delight(0.35,0.5)?
+    s.frame(8)?
+    let bake = panel.texture_project("UVMap",[baku.Photo { image: swatch, eye: [0.0,-0.1,0.111], target: [0.0,0.0,0.111], ortho_width: 0.036 }],128,4)?
+    bake.albedo.save_png("diffuser.png")?
+    panel.mat(s.material("Diffuser Light",baku.Pbr { emission_strength: 1.8 })?.map_image(4,bake.albedo,1.0)?)?
+    let gap = baku.clearance_exact(grip,lens)?
+    let cuts = shell.section([0.0,0.0,0.040],[0.0,0.0,1.0])?
+    if gap.signed_distance <= 0.0 || cuts.len() == 0 || s.overlaps([grip,lens,flash])?.len() != 0 { fail baku.BaError { status: baku.BA_ENGINE } }
+    let all: Vec<baku.Obj> = []
+    let cam = s.camera_fit(all,f,0.51,0.32,0.82,63.0)?
+    let xy = cam.project(f,cam.target)?
+    let xyz = cam.unproject(f,xy)?
+    if xy[0] < 239.99 || xy[0] > 240.01 || xyz[2] < 0.0 { fail baku.BaError { status: baku.BA_ENGINE } }
+    s.shot(baku.Shot { frame: 0, name: "Deploy", camera: cam })?
+    s.render(f,"before.png",0)?
+    s.render(f,"after.png",8)?
+    let stats = baku.image_stats("after.png")?
+    let diff = baku.visual_diff("before.png","after.png","visual-diff.png")?
+    let heat = baku.image_diff("before.png","after.png","heatmap.png")?
+    let geometry = baku.visual_diff_scenes(s,0,s,8,f,"deployment.png")?
+    if stats.is_blank != 0 || diff.mse != heat.mse || geometry.has_3d != 1 { fail baku.BaError { status: baku.BA_ENGINE } }
+}
+
+pub fn main() -> u8 {
+    provide { baku.Baku, std.sys.Host } {
+        baku.run_cli(baku.Film { width: 544, height: 544, samples: 32, device: "OPTIX" }) { s => try build(s) }
+    }
+}

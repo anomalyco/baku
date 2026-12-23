@@ -48,6 +48,7 @@ const EPSILON: f32 = 1e-6;
 // across pose changes so a render never reopens a mutable external file.
 #[derive(Default)]
 pub(crate) struct Textures {
+    pub images: Vec<super::texture::Image>,
     pub attributes: HashMap<usize, Vec<Vec<u8>>>,
     pub curves: HashMap<(usize, u32), Vec<u8>>,
     pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,

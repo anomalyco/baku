@@ -5,6 +5,9 @@
 
 #include "scene/scene.h"
 #include "scene/image.h"
+#include "scene/image_loader.h"
+#include "util/image_metadata.h"
+#include <cstring>
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
@@ -23,6 +26,49 @@ using namespace ccl;
 
 namespace
 {
+// Top-down RGBA. Cycles applies the usual alpha and OCIO conversion once.
+class PixelLoader final : public ImageLoader {
+  PixelTile tile;
+  std::string key;
+
+ public:
+  PixelLoader(const PixelTile &tile, const std::string &key) : tile(tile), key(key) {}
+  string name() const override { return key; }
+  int get_tile_number() const override { return int(tile.number); }
+  bool equals(const ImageLoader &other) const override
+  {
+    const auto &b = static_cast<const PixelLoader &>(other);
+    return key == b.key && tile.number == b.tile.number;
+  }
+  bool load_metadata(ImageMetaData &m, const ImageLoaderParams &, Progress &) override
+  {
+    m.width = tile.width;
+    m.height = tile.height;
+    m.channels = 4;
+    m.type = tile.component_bytes == 1 ? IMAGE_DATA_TYPE_BYTE4 : IMAGE_DATA_TYPE_FLOAT4;
+    return true;
+  }
+  bool load_pixels(const ImageMetaData &m, void *pixels) override
+  {
+    const size_t row = size_t(tile.width) * 4;
+    for (size_t y = 0; y < tile.height; ++y) {
+      const auto *src = tile.data->data() + (tile.height - 1 - y) * row * tile.component_bytes;
+      // finalize() can promote byte images requiring an OCIO transform.
+      if (m.type == IMAGE_DATA_TYPE_HALF4) {
+        auto *dst = static_cast<ccl::half *>(pixels) + y * row;
+        for (size_t x = 0; x < row; ++x)
+          dst[x] = ccl::float_to_half(float(src[x]) / 255.0f);
+      }
+      else {
+        std::memcpy(static_cast<uint8_t *>(pixels) + y * row * tile.component_bytes,
+                    src, row * tile.component_bytes);
+      }
+    }
+    m.conform_pixels(pixels);
+    return true;
+  }
+};
+
 using Strings = std::vector<std::string>;
 
 Strings read_strings(Reader r)
@@ -277,6 +323,25 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
           static_cast<ImageTextureNode *>(v.node)->set_alpha_type(alpha);
         else
           static_cast<EnvironmentTextureNode *>(v.node)->set_alpha_type(alpha);
+      }
+      if (!asset->pixels.empty()) {
+        auto assign = [&](auto *image) {
+          if (asset->pixels.front().number == 0) {
+            image->handle = scene.image_manager->add_image(
+                ccl::make_unique<PixelLoader>(asset->pixels.front(), asset->path), image->image_params());
+          }
+          else {
+            require(name == "image_texture", "UDIM requires an image texture");
+            ccl::vector<unique_ptr<ImageLoader>> loaders;
+            for (const auto &tile : asset->pixels)
+              loaders.push_back(ccl::make_unique<PixelLoader>(tile, asset->path));
+            image->handle = scene.image_manager->add_image(std::move(loaders), image->image_params());
+          }
+        };
+        if (name == "image_texture")
+          assign(static_cast<ImageTextureNode *>(v.node));
+        else
+          assign(static_cast<EnvironmentTextureNode *>(v.node));
       }
       if (!asset->tiles.empty()) {
         require(name == "image_texture", "UDIM requires an image texture");

@@ -27,6 +27,29 @@ struct Buffers {
     materials: Vec<String>,
 }
 impl Mesh {
+    /// Indexed, seam-split triangle buffers from an in-process scene.
+    pub fn from_buffers(
+        positions: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        triangles: Vec<[usize; 3]>,
+    ) -> Result<Self> {
+        let mut mesh = Self(Vec::new());
+        mesh.append(
+            Buffers {
+                positions,
+                uvs,
+                triangles,
+                ..Default::default()
+            },
+            None,
+        )?;
+        ensure!(
+            mesh.0.iter().any(|f| f.selected),
+            "no selected faces with UVs"
+        );
+        Ok(mesh)
+    }
+
     pub fn load(path: &Path, material: Option<&str>) -> Result<Self> {
         Self::load_with(path, material, &|p| Ok(std::fs::read(p)?))
     }

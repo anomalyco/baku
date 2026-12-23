@@ -17,6 +17,7 @@ mod compare;
 mod contact_sheet;
 pub mod exr_io;
 mod font;
+pub use font::glyph;
 mod model_image;
 pub mod sequence;
 pub mod stats;

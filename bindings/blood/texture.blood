@@ -1,0 +1,117 @@
+namespace baku
+
+@derive(Copy) pub struct Image { pub scene: Scene, pub id: u32 }
+@derive(Copy) pub struct Tile { pub number: u32, pub image: Image }
+pub struct ColorSpace { pub space: str = "sRGB", pub alpha: str = "straight" }
+
+priv fn dimensions(w: u32, h: u32, len: u64) fails { BaError } {
+    if w == 0 || h == 0 || len % 4 != 0 || len / 4 != w.to_u64() * h.to_u64() { fail BaError { status: BA_INVALID_ARGUMENT } }
+}
+pub fn Scene.image_from_rgba8(s: Scene, name: str, w: u32, h: u32, pixels: [u8], color: ColorSpace) -> Image needs { Baku } fails { BaError } {
+    dimensions(w,h,pixels.len)?
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.rgba8(s.handle,cstr(name)?,w,h,pixels,cstr(color.space)?,cstr(color.alpha)?,mut id))?
+    }
+    Image { scene: s, id }
+}
+pub fn Scene.image_from_rgba32f(s: Scene, name: str, w: u32, h: u32, pixels: [f32], color: ColorSpace) -> Image needs { Baku } fails { BaError } {
+    dimensions(w,h,pixels.len)?
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.rgba32f(s.handle,cstr(name)?,w,h,pixels,cstr(color.space)?,cstr(color.alpha)?,mut id))?
+    }
+    Image { scene: s, id }
+}
+pub fn Scene.image_load(s: Scene, path: str, color: ColorSpace) -> Image needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.image_load(s.handle,cstr(path)?,cstr(color.space)?,cstr(color.alpha)?,mut id))? }
+    Image { scene: s, id }
+}
+pub fn Scene.image_udim(s: Scene, name: str, tiles: [Tile], color: ColorSpace) -> Image needs { Baku } fails { BaError } {
+    let data: Vec<u32> = []
+    for t in tiles {
+        same(s,t.image.scene)?
+        data.push(t.number)
+        data.push(t.image.id)
+    }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.udim(s.handle,cstr(name)?,data,std.ffi.CSize.from_u64(tiles.len),cstr(color.space)?,cstr(color.alpha)?,mut id))?
+    }
+    Image { scene: s, id }
+}
+pub fn Image.save_png(im: Image, path: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.image_save(im.scene.handle,im.id,cstr(path)?))? }
+}
+pub fn ShaderNode.image_id(n: ShaderNode, im: Image) -> ShaderNode needs { Baku } fails { BaError } {
+    same(n.mat.scene,im.scene)?
+    expect_ok(Baku.shader_image_id(im.scene.handle,n.mat.id,n.id,im.id))?
+    n
+}
+pub fn Mat.map_image(m: Mat, channel: u32, im: Image, strength: f32) -> Mat needs { Baku } fails { BaError } {
+    same(m.scene,im.scene)?
+    expect_ok(Baku.map_image(m.scene.handle,m.id,channel,im.id,strength))?
+    m
+}
+pub fn Obj.uv_named(o: Obj, name: str, uv: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if uv.len % 2 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    provide { std.mem.Arena } {
+        expect_ok(Baku.uv_named(o.scene.handle,o.id,cstr(name)?,uv,std.ffi.CSize.from_u64(uv.len/2)))?
+    }
+    o
+}
+pub fn Obj.uv_unwrap(o: Obj, name: str, method: str, margin: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.uv_unwrap(o.scene.handle,o.id,cstr(name)?,cstr(method)?,margin))? }
+    o
+}
+pub fn ShaderNode.uv_map(n: ShaderNode, name: str) -> ShaderNode needs { Baku } fails { BaError } {
+    if name == "UVMap" { return n.input("vector",n.mat.graph().node("texture_coordinate")?,"UV")? }
+    let attr = n.mat.graph().node("attribute")?.text("attribute",".cycles.uv.$name")?
+    n.input("vector",attr,"vector")?
+}
+pub fn Image.texture_delight(im: Image, strength: f32, specular: f32) -> Image needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.delight(im.scene.handle,im.id,strength,specular,mut id))?
+    Image { scene: im.scene, id }
+}
+pub fn Image.texture_extract(im: Image, quad: [f64; 8], width: u32, height: u32) -> Image needs { Baku } fails { BaError } {
+    let id = 0u32
+    expect_ok(Baku.extract(im.scene.handle,im.id,quad,width,height,mut id))?
+    Image { scene: im.scene, id }
+}
+
+@derive(Copy) @repr(C) pub struct BaPhoto {
+    pub image: u32
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3] = [0.0,0.0,1.0]
+    pub focal: [f32; 2] = [0.0,0.0]
+    pub center: [f32; 2] = [0.0,0.0]
+    pub ortho_width: f32 = 0.0
+    pub custom_center: u32 = 0
+}
+pub struct Photo {
+    pub image: Image
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3] = [0.0,0.0,1.0]
+    pub focal: [f32; 2] = [0.0,0.0]
+    pub center: [f32; 2] = [0.0,0.0]
+    pub ortho_width: f32 = 0.0
+    pub custom_center: bool = false
+}
+@derive(Copy) pub struct Projection { pub albedo: Image, pub coverage_pct: f64 }
+pub fn Obj.texture_project(o: Obj, uv: str, views: [Photo], size: u32, gutter: u32) -> Projection needs { Baku } fails { BaError } {
+    let data: Vec<BaPhoto> = []
+    for p in views {
+        same(o.scene,p.image.scene)?
+        data.push(BaPhoto { image: p.image.id, eye: p.eye, target: p.target, up: p.up, focal: p.focal, center: p.center, ortho_width: p.ortho_width, custom_center: if p.custom_center { 1 } else { 0 } })
+    }
+    let id = 0u32
+    let coverage = 0.0f64
+    provide { std.mem.Arena } {
+        expect_ok(Baku.project_texture(o.scene.handle,o.id,cstr(uv)?,data,size,gutter,mut id,mut coverage))?
+    }
+    Projection { albedo: Image { scene: o.scene, id }, coverage_pct: coverage }
+}

@@ -686,6 +686,92 @@ BaStatus ba_farm_cloud_pods_free(BaFarmCloudPod *pods, size_t count);
 BaStatus ba_farm_cloud_scale(BaFarm farm, const BaFarmCloudScaleDesc *scale_desc);
 BaStatus ba_farm_cloud_terminate(BaFarm farm, const char *provider, const char *pod_id);
 
+/* Scene-owned images; copy width*height interleaved RGBA tuples, top row first.
+ * space is an OCIO name. alpha: straight, premul, none or auto. The new raw
+ * BARGBA01 asset requires a matching Cycles worker. No image files are staged. */
+BaStatus ba_image_from_rgba8(BaScene scene, const char *name, uint32_t width, uint32_t height,
+                             const uint8_t *rgba, const char *space, const char *alpha, uint32_t *id);
+BaStatus ba_image_from_rgba32f(BaScene scene, const char *name, uint32_t width, uint32_t height,
+                               const float *rgba, const char *space, const char *alpha, uint32_t *id);
+BaStatus ba_image_load(BaScene scene, const char *path, const char *space, const char *alpha, uint32_t *id);
+BaStatus ba_image_save_png(BaScene scene, uint32_t image, const char *path);
+/* Sparse UDIM: count distinct (number >= 1001, single image ID) pairs. */
+BaStatus ba_image_udim(BaScene scene, const char *name, const uint32_t (*tiles)[2], size_t count,
+                       const char *space, const char *alpha, uint32_t *id);
+BaStatus ba_shader_set_image_id(BaScene scene, uint32_t mat, uint32_t node, uint32_t image);
+BaStatus ba_scene_map_image(BaScene scene, uint32_t mat, uint32_t channel, uint32_t image, float strength);
+/* UVMap is active; read other names with Attribute ".cycles.uv.NAME" Vector.
+ * smart packs signed axes, angle packs face charts, box overlays axis projections.
+ * margin is a fraction of each chart cell in [0,0.5). */
+BaStatus ba_mesh_set_uv_named(BaScene scene, uint32_t mesh, const char *name, const float *uv, size_t corners);
+BaStatus ba_mesh_uv_unwrap(BaScene scene, uint32_t mesh, const char *name, const char *method, float margin);
+/* CPU photo tools: sRGB RGBA8 in, new sRGB RGBA8 image ID out. Quad in
+ * top-left, top-right, bottom-right, bottom-left pixel-centre coordinates. */
+BaStatus ba_texture_extract(BaScene scene, uint32_t image, const double quad[8],
+                            uint32_t width, uint32_t height, uint32_t *id);
+BaStatus ba_texture_delight(BaScene scene, uint32_t image, float strength, float specular_suppress, uint32_t *id);
+typedef struct {
+  uint32_t image;
+  float eye[3], target[3], up[3], focal[2], center[2], ortho_width;
+  uint32_t custom_center;
+} BaPhoto;
+/* focal and center in pixels. center defaults to image centre. Set ortho_width
+ * in metres instead of focal for an orthographic photo. Uses evaluated world geometry. */
+BaStatus ba_texture_project(BaScene scene, uint32_t mesh, const char *uv_name, const BaPhoto *views,
+                            size_t count, uint32_t size, uint32_t gutter, uint32_t *id, double *coverage_pct);
+
+/* Inspection. An empty ID list selects all visible meshes. No camera edits.
+ * four_angles, six_angles, or turntable (steps > 0); film dimensions per tile.
+ * Rulers appear only on orthographic views. */
+BaStatus ba_scene_find_mesh(BaScene scene, const char *name, uint32_t *id);
+BaStatus ba_scene_views(BaScene scene, const BaFilm *film, const char *device, uint32_t frame,
+                        const char *preset, const uint32_t *ids, size_t count,
+                        uint32_t rulers, uint32_t steps, const char *png);
+/* Current frame. Azimuth zero is front (-Y), positive toward +X, angles
+ * in radians. Project XYZ to (x,y,axial depth metres), origin top-left;
+ * inverse=1 reverses that mapping. Perspective, sensor auto-fit 36mm. */
+BaStatus ba_camera_fit(BaScene scene, const uint32_t *ids, size_t count, uint32_t width, uint32_t height,
+                       float azimuth, float elevation, float fill, float lens_mm, BaCamera *out);
+BaStatus ba_camera_project(const BaCamera *camera, uint32_t width, uint32_t height,
+                           const float input[3], uint32_t inverse, float out[3]);
+typedef struct {
+  double signed_distance, surface_distance, p_a[3], p_b[3];
+  uint32_t intersects;
+} BaClearance;
+typedef struct { uint32_t a, b; BaClearance contact; } BaOverlap;
+typedef struct { double a[3], b[3]; } BaSegment;
+/* Exact closest points; negative signed distance is the shared spatial
+ * kernel's witnessed penetration (not a general minimum translation vector). */
+BaStatus ba_spatial_clearance_exact(BaScene scene, uint32_t a, uint32_t b, BaClearance *out);
+/* Variable results: pass NULL,0 to query required; resize and retry on
+ * BA_BUFFER_TOO_SMALL. Overlaps excludes mere contact. Section emits
+ * world-space triangle cut segments, excluding coplanar triangles. */
+BaStatus ba_spatial_overlaps(BaScene scene, const uint32_t *ids, size_t count,
+                             BaOverlap *out, size_t capacity, size_t *required);
+BaStatus ba_spatial_section(BaScene scene, uint32_t mesh, const double origin[3], const double normal[3],
+                            BaSegment *out, size_t capacity, size_t *required);
+
+typedef struct {
+  uint32_t width, height;
+  double mean_luma, min_luma, max_luma, std_luma, clipped_pct;
+  uint32_t is_blank;
+} BaImageStats;
+typedef struct {
+  double psnr_db, ssim, mse, mean_abs_diff, max_abs_diff, changed_pct;
+  uint32_t bbox_2d[4];
+  float bbox_3d[6];
+  uint32_t has_2d, has_3d;
+} BaDiff;
+/* Display RGB8 in 0..1, including alpha if either image is translucent.
+ * PSNR +inf for identical pixels. SSIM on 8x8 luma windows. Inclusive
+ * [xmin,ymin,xmax,ymax] pixel bounds. Scene comparisons also return world
+ * [minXYZ,maxXYZ] of added/removed/moved triangles; test has_2d/has_3d. */
+BaStatus ba_image_stats(const char *path, BaImageStats *out);
+BaStatus ba_image_diff(const char *before, const char *after, const char *heatmap_png, BaDiff *out);
+BaStatus ba_visual_diff(const char *before, const char *after, const char *sheet_png, BaDiff *out);
+BaStatus ba_visual_diff_scenes(BaScene before, uint32_t frame_a, BaScene after, uint32_t frame_b,
+                               const BaFilm *film, const char *device, const char *sheet_png, BaDiff *out);
+
 #ifdef __cplusplus
 }
 #endif

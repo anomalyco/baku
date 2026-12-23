@@ -12,6 +12,13 @@ description: Author, light, simulate and visually verify 3D films in Blood 0.0.1
 3. Add one cause per pass: bevels, material response, key reflection, motion, collision, spray, weather. Keep camera, frame and seed fixed for comparisons.
 4. Call `s.lint()?`, render the critical frame, check `baku.is_blank(path)?` and **open the PNG**. Then inspect a labeled sheet before, during and after the event. Only real 3D Cycles frames from the Blood program count. **NEVER use `generate_image` for a proof or contact sheet.**
 
+## Agent iteration loop
+
+1. **Measure the blockout.** `s.views("four_angles",film,"scale.png",baku.Views { rulers: true, targets: [prop] })?` gives front (X,Z), right (Y,Z), top (X,Y) in metres and a clean three-quarter view. Omit targets for the whole scene. The overlay never enters geometry, shadows or QA.
+2. **Lock framing and check contact.** Seek with `s.frame(8)?`. Use `s.camera_fit` and `cam.project` to check pixel margins, `baku.clearance_exact(a,b)?` for signed surface distance and closest points, `s.overlaps([a,b])?` for intersections, and `a.section` to see a cut.
+3. **Edit one thing, then diff.** Render before and after with the same camera and settings. Open `baku.visual_diff("before.png","after.png","diff.png")?`'s sheet and check the heatmap against the intended edit. Check `baku.image_stats("after.png")?` for blank or clipped frames. Use `visual_diff_scenes` for a 3D change box. [Read the metrics](references/diagnosis.md).
+4. **Iterate on texture without temporary image files.** Upload `s.image_from_rgba8` or `s.image_from_rgba32f`, then `mat.map_image`. For photos, rectify with `texture_extract`, remove uneven light with `texture_delight`, then `texture_project` onto a named UV layer. [Texture recipes](references/materials.md).
+
 ## First run
 
 From a source checkout or extracted SDK on Linux, use Blood **0.0.19** and the bundled Cycles worker. A source build also needs Rust and Clang. Live solvers need a compute GPU even for CPU rendering.
@@ -21,12 +28,20 @@ blood --version
 bb=bindings/blood/scripts/baku-blood
 "$bb" verify demo_blood_rig
 "$bb" run demo_blood_rig --still rise.png --at f6 --samples 64 --save rise.blend
+"$bb" run demo_blood_rig --views four_angles --rulers --target Mount --target Seal --target Sleeve --at f6 --sheet scale.png --size 512x512
 "$bb" run demo_blood_rig --sheet timing.png --frames 2,6,8,10 --columns 2 --size 640x360 --samples 32
 ```
 
-`verify` checks, lints, tests and builds. `proof` also renders into `target/proof/`. Use `--device OPTIX` for NVIDIA, `METAL` on supported Macs, or `CPU`. Override worker discovery with `BA_CYCLES_WORKER`. For large frames set `TMPDIR` to a writable directory with space for the scene arena and tiles.
+`verify` checks, lints, tests and builds. `proof` also renders into `target/proof/`. Use `--device OPTIX` for NVIDIA, `METAL` on supported Macs, or `CPU`. Override worker discovery with `BA_CYCLES_WORKER`. Use a worker from this revision for raw images. In a checkout, `tools/build-cycles-worker.sh` stages it under `build/ba-cycles-worker/package/`, which the helper discovers. Linux uses `/dev/shm` for render transport when available; other systems use the temporary directory.
 
-Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood` in the package, rename the namespace to `baku.my_film`, then use `"$bb" run my_film …`. Edit the scene inside `run_cli`; it owns the scene. Builds run in the package, films run in the caller's directory. In the package, `blood map --sig 'baku.*'` lists the exact API. See `film.blood`, `model.blood`, `assets.blood`, `fluid.blood`, `shader.blood`, `objects.blood` and `cli.blood` for defaults.
+Reproduce the complete [pocket camera inspection](examples/inspection.blood) from the checkout (RTX/OptiX). It writes the two shots, a projected swatch, a heatmap and two diff sheets alongside the requested output:
+
+```sh
+mkdir -p target/proof
+(cd target/proof && ../../bindings/blood/scripts/baku-blood run inspection --views four_angles --rulers --at f8 --sheet ortho-rulers.png)
+```
+
+Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood` in the package, rename the namespace to `baku.my_film`, then use `"$bb" run my_film …`. Edit the scene inside `run_cli`; it owns the scene. Builds run in the package, films run in the caller's directory. In the package, `blood map --sig 'baku.*'` lists the exact API. See `film.blood`, `model.blood`, `assets.blood`, `fluid.blood`, `shader.blood`, `texture.blood`, `vision.blood`, `objects.blood` and `cli.blood` for defaults.
 
 Try `"$bb" run shader_decal --at f11 --still wet.png --samples 192` from the checkout root for the procedural gauge and jet. `"$bb" run diagnostics --at f7 --still flag-shot.png` also writes a UV bake, a multilayer EXR and AO/clay frames. Both examples default to OptiX.
 

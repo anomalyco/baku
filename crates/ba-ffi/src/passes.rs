@@ -100,7 +100,7 @@ fn job(
             diagnostic,
         )
     })?;
-    let dir = tempfile::tempdir().map_err(io)?;
+    let dir = worker::scratch()?;
     let file = dir.path().join("scene.bsg");
     let arena = dir.path().join("scene.bin");
     fs::write(&file, desc).map_err(io)?;

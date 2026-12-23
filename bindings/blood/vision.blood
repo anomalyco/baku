@@ -1,0 +1,139 @@
+namespace baku
+
+@repr(C) pub struct Clearance {
+    pub signed_distance: f64 = 0.0
+    pub surface_distance: f64 = 0.0
+    pub p_a: [f64; 3] = [0.0,0.0,0.0]
+    pub p_b: [f64; 3] = [0.0,0.0,0.0]
+    pub intersects: u32 = 0
+}
+@repr(C) pub struct Overlap {
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub contact: Clearance = Clearance {}
+}
+@derive(Copy) @repr(C) pub struct Segment {
+    pub a: [f64; 3] = [0.0,0.0,0.0]
+    pub b: [f64; 3] = [0.0,0.0,0.0]
+}
+@derive(Copy) @repr(C) pub struct ImageStats {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mean_luma: f64 = 0.0
+    pub min_luma: f64 = 0.0
+    pub max_luma: f64 = 0.0
+    pub std_luma: f64 = 0.0
+    pub clipped_pct: f64 = 0.0
+    pub is_blank: u32 = 0
+}
+@repr(C) pub struct Diff {
+    pub psnr_db: f64 = 0.0
+    pub ssim: f64 = 0.0
+    pub mse: f64 = 0.0
+    pub mean_abs_diff: f64 = 0.0
+    pub max_abs_diff: f64 = 0.0
+    pub changed_pct: f64 = 0.0
+    pub bbox_2d: [u32; 4] = [0,0,0,0]
+    pub bbox_3d: [f32; 6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    pub has_2d: u32 = 0
+    pub has_3d: u32 = 0
+}
+
+pub fn Scene.find_mesh(s: Scene, name: str) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.find_mesh(s.handle,cstr(name)?,mut id))? }
+    Obj { scene: s, id }
+}
+priv fn selected(s: Scene, targets: [Obj]) -> Vec<u32> fails { BaError } {
+    let ids: Vec<u32> = []
+    for o in targets { same(s,o.scene)?; ids.push(o.id) }
+    ids
+}
+pub struct Views {
+    pub frame: u32 = 0
+    pub rulers: bool = false
+    pub targets: Vec<Obj> = []
+    pub steps: u32 = 12
+    pub columns: u32 = 0
+}
+pub fn Scene.views(s: Scene, preset: str, film: Film, path: str, options: Views) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: film.width, height: film.height, samples: film.samples, columns: options.columns }]
+    let ids = selected(s,options.targets)?
+    provide { std.mem.Arena } {
+        expect_ok(Baku.views(s.handle,cfg,cstr(film.device)?,options.frame,cstr(preset)?,ids,if options.rulers { 1 } else { 0 },options.steps,cstr(path)?))?
+    }
+}
+pub fn Scene.camera_fit(s: Scene, targets: [Obj], film: Film, azimuth: f32, elevation: f32, fill: f32, lens: f32) -> Camera needs { Baku } fails { BaError } {
+    let c = Camera {}
+    let ids = selected(s,targets)?
+    expect_ok(Baku.camera_fit(s.handle,ids,film.width,film.height,azimuth,elevation,fill,lens,mut c))?
+    c
+}
+priv fn map_point(c: Camera, f: Film, p: [f32; 3], inverse: u32) -> [f32; 3] needs { Baku } fails { BaError } {
+    let cams: [Camera; 1] = [c]
+    let result: [f32; 3] = [0.0,0.0,0.0]
+    expect_ok(Baku.camera_project(cams,f.width,f.height,p,inverse,mut result))?
+    result
+}
+pub fn Camera.project(c: Camera, f: Film, xyz: [f32; 3]) -> [f32; 3] needs { Baku } fails { BaError } {
+    map_point(c,f,xyz,0)?
+}
+pub fn Camera.unproject(c: Camera, f: Film, xyd: [f32; 3]) -> [f32; 3] needs { Baku } fails { BaError } {
+    map_point(c,f,xyd,1)?
+}
+pub fn clearance_exact(a: Obj, b: Obj) -> Clearance needs { Baku } fails { BaError } {
+    same(a.scene,b.scene)?
+    let result = Clearance {}
+    expect_ok(Baku.exact(a.scene.handle,a.id,b.id,mut result))?
+    result
+}
+pub fn Scene.overlaps(s: Scene, targets: [Obj]) -> Vec<Overlap> needs { Baku } fails { BaError } {
+    let ids = selected(s,targets)?
+    let n = std.ffi.CSize.from_u64(0)
+    let none: Option<[Overlap]> = .None
+    expect_ok(Baku.overlaps(s.handle,ids,mut none,std.ffi.CSize.from_u64(0),mut n))?
+    let pairs = std.Vec.with_capacity<Overlap>(n.to_u64())
+    while pairs.len() < n.to_u64() { pairs.push(Overlap {}) }
+    if n.to_u64() > 0 {
+        let data: Option<[Overlap]> = .Some { value: std.Vec.view_of_mut(mut pairs) }
+        let cap = n
+        expect_ok(Baku.overlaps(s.handle,ids,mut data,cap,mut n))?
+    }
+    pairs
+}
+pub fn Obj.section(o: Obj, origin: [f64; 3], normal: [f64; 3]) -> Vec<Segment> needs { Baku } fails { BaError } {
+    let n = std.ffi.CSize.from_u64(0)
+    let none: Option<[Segment]> = .None
+    expect_ok(Baku.section(o.scene.handle,o.id,origin,normal,mut none,std.ffi.CSize.from_u64(0),mut n))?
+    let cuts = std.Vec.with_capacity<Segment>(n.to_u64())
+    while cuts.len() < n.to_u64() { cuts.push(Segment {}) }
+    if n.to_u64() > 0 {
+        let data: Option<[Segment]> = .Some { value: std.Vec.view_of_mut(mut cuts) }
+        let cap = n
+        expect_ok(Baku.section(o.scene.handle,o.id,origin,normal,mut data,cap,mut n))?
+    }
+    cuts
+}
+pub fn image_stats(path: str) -> ImageStats needs { Baku } fails { BaError } {
+    let result = ImageStats {}
+    provide { std.mem.Arena } { expect_ok(Baku.stats(cstr(path)?,mut result))? }
+    result
+}
+pub fn image_diff(before: str, after: str, heatmap: str) -> Diff needs { Baku } fails { BaError } {
+    let result = Diff {}
+    provide { std.mem.Arena } { expect_ok(Baku.image_diff(cstr(before)?,cstr(after)?,cstr(heatmap)?,mut result))? }
+    result
+}
+pub fn visual_diff(before: str, after: str, sheet: str) -> Diff needs { Baku } fails { BaError } {
+    let result = Diff {}
+    provide { std.mem.Arena } { expect_ok(Baku.visual_diff(cstr(before)?,cstr(after)?,cstr(sheet)?,mut result))? }
+    result
+}
+pub fn visual_diff_scenes(before: Scene, frame_a: u32, after: Scene, frame_b: u32, film: Film, path: str) -> Diff needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: film.width, height: film.height, samples: film.samples, columns: 0, shutter: film.shutter }]
+    let result = Diff {}
+    provide { std.mem.Arena } {
+        expect_ok(Baku.diff_scenes(before.handle,frame_a,after.handle,frame_b,cfg,cstr(film.device)?,cstr(path)?,mut result))?
+    }
+    result
+}

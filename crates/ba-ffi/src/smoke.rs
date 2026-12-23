@@ -31,6 +31,10 @@ pub(super) struct Smoke {
     cfg: BaSmoke,
 }
 impl Smoke {
+    pub(super) fn bounds(&self, frame: u32) -> Option<[[f32; 3]; 2]> {
+        (frame > self.cfg.first).then_some([self.cfg.min, self.cfg.max])
+    }
+
     fn sample(&mut self, frame: u32) -> anyhow::Result<Vec<u8>> {
         if frame < self.sim.current_frame() {
             self.sim.reset()?;

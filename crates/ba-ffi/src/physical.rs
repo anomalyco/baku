@@ -138,6 +138,15 @@ pub(super) fn map(
     channel: u32,
     strength: f32,
 ) -> anyhow::Result<()> {
+    map_node(graph, hash, channel, strength).map(|_| ())
+}
+
+pub(super) fn map_node(
+    graph: &mut MaterialGraph,
+    hash: ba_scene_graph::H,
+    channel: u32,
+    strength: f32,
+) -> anyhow::Result<u32> {
     let inlet = match channel {
         0 => "base_color",
         1 => "normal",
@@ -171,6 +180,7 @@ pub(super) fn map(
             ]),
         },
     );
+    let image = src;
     let (src, out) = match channel {
         1 => {
             graph.nodes.insert(
@@ -216,7 +226,7 @@ pub(super) fn map(
         dst,
         inlet,
     });
-    Ok(())
+    Ok(image)
 }
 
 /// # Safety
