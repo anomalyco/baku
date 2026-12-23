@@ -79,7 +79,7 @@ sdk="$work/sdk/$sdk_prefix"
 mkdir "$work/sdk" "$work/notarize"
 tar -xJf "$build/$sdk_archive" -C "$work/sdk"
 [ "$(ls -A "$work/sdk")" = "$sdk_prefix" ] && [ -d "$sdk" ] && [ ! -L "$sdk" ] || die "Invalid SDK prefix."
-# Exactly seven regular files and lib/cycles, with no links, devices or extra payload.
+# Exactly thirteen regular files and lib/cycles, with no links, devices or extra payload.
 (cd "$sdk" && find . ! -type d -print0) > "$work/sdk-files"
 count=0
 : > "$work/sdk-macho"
@@ -112,13 +112,15 @@ while IFS= read -r -d '' file; do
       printf '%s\n' "${file#./}" >> "$work/sdk-macho"
       continue ;;
     ./LICENSE | ./include/baku.h | ./lib/pkgconfig/baku.pc | \
-    ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood)
+    ./bindings/blood/baku.blood | ./bindings/blood/package.blood | ./bindings/blood/smoke.blood | \
+    ./bindings/blood/cli.blood | ./bindings/blood/film.blood | ./bindings/blood/film_tests.blood | \
+    ./bindings/blood/SKILL.md | ./bindings/blood/examples/demo_blood_rig.blood | ./bindings/blood/scripts/baku-blood)
       [[ "$(file -b "$path")" == *text* ]] || die "Unexpected code in $sdk_archive: $file" ;;
     *) die "Unexpected file in $sdk_archive: $file" ;;
   esac
   count=$((count + 1))
 done < "$work/sdk-files"
-[ "$count" = 7 ] || die "Incomplete SDK."
+[ "$count" = 13 ] || die "Incomplete SDK."
 dylib="$sdk/lib/libba_ffi.dylib"
 [[ "$(file -b "$dylib")" = "Mach-O 64-bit dynamically linked shared library arm64"* ]] &&
   [ "$(lipo -archs "$dylib")" = arm64 ] || die "Expected a thin arm64 SDK dylib."

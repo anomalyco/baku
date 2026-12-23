@@ -11,6 +11,9 @@ description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks, far
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ba-imaging = { path = "../ba-imaging" }
+manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+tempfile.workspace = true
 ba-core = { path = "../ba-core", default-features = false }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
@@ -28,7 +31,6 @@ png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 

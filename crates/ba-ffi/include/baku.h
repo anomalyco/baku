@@ -65,6 +65,74 @@ BaStatus ba_geonodes_eval(BaScene scene, uint32_t mesh_id,
 /* Evaluate the named armature in the opened blend at absolute frame time. */
 BaStatus ba_anim_eval_frame(BaScene scene, const char *armature, float frame);
 
+/* Film authoring. All IDs are zero-based ordinals local to scene. Distances
+ * in metres, colors linear RGB, angles in radians. Frame numbers start at 0.
+ * A frame seek affects save_blend and export_bsg1; render takes explicit frames.
+ * Saves are evaluated snapshots (one camera and first light as a point). */
+enum { BA_BOX, BA_PLANE, BA_SPHERE, BA_CYLINDER, BA_CONE, BA_TUBE };
+/* Box XYZ full dimensions, plane XY, sphere radius, cylinder/cone radius
+ * and height, tube outer radius, height and inner radius. Centered on Z. */
+BaStatus ba_scene_primitive(BaScene scene, const char *name, uint32_t kind,
+                            float a, float b, float c, uint32_t segments, uint32_t *mesh_id);
+/* One (u,v) per face corner in index order. */
+BaStatus ba_scene_uv(BaScene scene, uint32_t mesh_id, const float *uv, size_t corners);
+enum { BA_LOCATION, BA_ROTATION, BA_SCALE, BA_KEY_LOCATION, BA_KEY_ROTATION };
+/* Linear keys clamp outside their range; frame ignored for unkeyed channels. */
+BaStatus ba_scene_pose(BaScene scene, uint32_t mesh_id, uint32_t channel,
+                       uint32_t frame, float x, float y, float z);
+BaStatus ba_scene_parent(BaScene scene, uint32_t child, uint32_t parent);
+typedef struct {
+  float rgb[3], metallic, roughness, emission[3], strength, transmission, bump, noise_scale;
+} BaMaterial;
+BaStatus ba_scene_material(BaScene scene, const char *name, const BaMaterial *mat, uint32_t *id);
+BaStatus ba_scene_assign(BaScene scene, uint32_t mesh_id, uint32_t material);
+BaStatus ba_scene_texture(BaScene scene, uint32_t material, const char *path);
+BaStatus ba_scene_sky(BaScene scene, float r, float g, float b);
+/* Multiple-scattering sky replaces the constant background for Cycles. */
+BaStatus ba_scene_atmosphere(BaScene scene, float elevation, float rotation,
+                             float aerosol, float strength);
+typedef struct {
+  float eye[3], target[3], lens_mm, focus_m, fstop;
+} BaCamera;
+/* Hard cut. Set focus_m and fstop both to zero to disable depth of field. */
+BaStatus ba_scene_shot(BaScene scene, uint32_t frame, const char *name, const BaCamera *camera);
+BaStatus ba_scene_beat(BaScene scene, uint32_t frame, const char *name);
+enum { BA_POINT = 1, BA_SUN, BA_SPOT, BA_AREA };
+/* First explicit lamp replaces the default. Size: radius, sun angle, or
+ * square side. Positive kelvin tints rgb. Spot blend is a fraction. */
+typedef struct {
+  uint32_t kind;
+  float eye[3], target[3], rgb[3], energy, size, kelvin, angle, blend;
+} BaLight;
+BaStatus ba_scene_light(BaScene scene, const BaLight *light);
+
+typedef struct {
+  float min[3], max[3];
+  uint32_t grid[3];
+  float fps, origin[3], velocity[3], radius;
+  uint32_t first, last;
+  float rate, weber, eject, spread, turbulence; /* spread: half-angle; turbulence: RMS fraction */
+} BaJet;
+/* Inclusive emission window. Velocity gives jet direction and speed.
+ * Positive rate enables air shear. Native preset e.g. "blood". */
+BaStatus ba_scene_jet(BaScene scene, const char *preset, uint32_t material, const BaJet *jet);
+typedef struct {
+  uint32_t drops, seed;
+  float fps, rate_mm_hr, min[3], max[3], wind[2], center[2], radius[2], road_z;
+} BaRain;
+/* Blood rain. Two positive radius values enable a GPU puddle receiver. */
+BaStatus ba_scene_rain(BaScene scene, uint32_t material, const BaRain *rain);
+/* Native liquid/spray cache. Frame numbers are the cache's own numbers. */
+BaStatus ba_scene_sequence(BaScene scene, uint32_t material, const char *directory);
+BaStatus ba_scene_frame(BaScene scene, uint32_t frame);
+typedef struct {
+  uint32_t width, height, samples, columns;
+} BaFilm;
+/* columns = 0: one still. Otherwise a labeled sheet in requested order.
+ * Device and worker discovery as for ba_render_bsg1 with NULL worker. */
+BaStatus ba_scene_render(BaScene scene, const BaFilm *film, const char *device,
+                         const uint32_t *frames, size_t count, const char *png);
+
 typedef struct {
   float x_offset_m, aft_m, radius_m, immersion;
 } BaProp;

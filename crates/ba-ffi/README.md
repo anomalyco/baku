@@ -84,7 +84,9 @@ writes in the current directory. Windows builds produce `ba_ffi.dll`.
 
 ## Blood
 
-Copy `bindings/blood/baku.blood` into your host and include the C symbols
+See [the film SDK](../../bindings/blood/SKILL.md) for scene authoring and Cycles stills and sheets.
+
+Copy `bindings/blood/{baku,film,cli}.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
 as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`
 and `ld_flags` with relative rpaths: `@executable_path/../lib` and
@@ -102,6 +104,7 @@ sdk="/absolute/path/to/baku-lib-<version>-<platform>"
 out="$sdk/blood"
 mkdir -p "$out"
 cp "$sdk"/bindings/blood/*.blood "$out/"
+cp -R "$sdk/bindings/blood/examples" "$out/"
 (
   cd "$out"
   blood load . && blood check && blood lint
@@ -119,7 +122,8 @@ directory):
 ```sh
 libdir="$PWD/target/release"
 out="$(mktemp -d)"
-cp crates/ba-ffi/bindings/blood/*.blood "$out/"
+cp bindings/blood/*.blood "$out/"
+cp -R bindings/blood/examples "$out/"
 (cd "$out" && blood load . && blood check && blood lint &&
  LIBRARY_PATH="$libdir" blood build baku.main -o "$libdir/baku-smoke" &&
  LD_LIBRARY_PATH="$libdir" DYLD_LIBRARY_PATH="$libdir" "$libdir/baku-smoke")
