@@ -825,7 +825,7 @@ the scheduling of the actor threads is deliberately left to the OS.
 |---|---|
 | P-SG-1 | 1,000 shuffled builds (including negative zero) agree on the entire BSG1 descriptor and root. |
 | P-SG-2 | 1,000 edits: compare the actual CAS set difference to the receipt. A transform or position stream replacement changes at most four hashes. The 10k test checks physical sharing by pointer identity. |
-| P-SG-3 | 1,000 wire mutations, truncations and overlapping locators plus malformed, rehashed records, topology, floats, IDs, schema, depth, UTF-8 and count boundaries must fail before a view exists. |
+| P-SG-3 | 1,000 wire mutations, truncations and overlapping locators plus malformed, rehashed records, topology, floats, IDs, schema, cyclic parents, UTF-8 and count boundaries must fail before a view exists. A 65-entity acyclic parent chain must round-trip. |
 | P-SG-4 | 100 histories × 10 two-actor races: check both assignments or exactly one winner, exact conflict IDs and no partial stale multi-delete. |
 | P-SG-5 | 400 commits, three independent lagging cursors and 1,200 historical samples; check sequence, parent, root, immutable pins and actual backing drop after retirement. |
 | P-SG-6 | Exec a second process with only a read capability and ticket. Require distinct virtual addresses, byte parity of every slab and 1,000 generated instances, normal release and forced termination while pinned. |
