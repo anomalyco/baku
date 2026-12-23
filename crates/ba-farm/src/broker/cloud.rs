@@ -82,7 +82,7 @@ impl Grant {
 /// participant cannot inherit that key's old permits, offers or attempts.
 pub(super) struct Members {
     pub document: Id,
-    peers: BTreeMap<EndpointId, Id>,
+    pub(super) peers: BTreeMap<EndpointId, Id>,
 }
 
 impl Members {
@@ -308,6 +308,67 @@ impl Home {
             },
         );
         Ok((hex::encode(ticket.id), ticket.encoded))
+    }
+
+    /// Issue a signed single-use bootstrap invitation without an artificial pool-count ceiling.
+    pub fn invite_unbounded(
+        &self,
+        name: &str,
+        document: Id,
+        addr: EndpointAddr,
+        lifetime_s: u64,
+    ) -> Result<(Id, String)> {
+        let mut s = self.lock();
+        ensure!(
+            !(self.0.upgrading)()
+                && s.trust.is_home()
+                && (1..=64).contains(&name.len())
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && (self.0.document)(name, document),
+            "cloud invitation unavailable"
+        );
+        let start = self.now();
+        let ticket = invite::cloud::issue(&s.trust.key(), addr, name, document, lifetime_s)?;
+        ensure!(
+            !s.cloud.grants.contains_key(&ticket.id),
+            "duplicate invitation"
+        );
+        s.cloud.grants.insert(
+            ticket.id,
+            Grant {
+                name: name.to_owned(),
+                document,
+                window: Window {
+                    issued: ticket.issued,
+                    start,
+                    lifetime: lifetime_s,
+                },
+                binding: Binding::Pending(ticket.digest),
+            },
+        );
+        Ok((ticket.id, ticket.encoded))
+    }
+
+    /// Snapshot currently paired live cloud grant `(EndpointId, grant_id)` bindings for `name` + `document`.
+    pub fn paired_cloud_members(&self, name: &str, document: Id) -> BTreeMap<EndpointId, Id> {
+        let s = self.lock();
+        let mut out = BTreeMap::new();
+        for (&id, grant) in &s.cloud.grants {
+            if grant.name == name
+                && grant.document == document
+                && grant.live(self)
+                && let Some(peer) = grant.peer()
+                && s.peers
+                    .get(&peer)
+                    .is_some_and(|p| p.cloud == Some(id) && p.conn.open())
+            {
+                out.insert(peer, id);
+            }
+        }
+        out
     }
 
     pub fn invite_state(&self, id: &str) -> &'static str {

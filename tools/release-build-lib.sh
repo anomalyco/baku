@@ -44,7 +44,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
 mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
-cp crates/ba-ffi/bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
+cp crates/ba-ffi/bindings/blood/{baku,ba_farm,package,smoke}.blood "$pkg/bindings/blood/"
 cp LICENSE "$pkg/"
 if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
@@ -190,7 +190,7 @@ if [ "$PLATFORM" = darwin-arm64 ]; then
     case "$dep" in /usr/lib/* | /System/* | "@rpath/$lib") ;; *) die "Unexpected dependency $dep" ;; esac
   done <<< "$(awk 'NR > 1 {print $1}' <<< "$deps")"
 fi
-for symbol in ba_last_error ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options; do
+for symbol in ba_last_error ba_bytes_free ba_scene_new ba_fluid_step_ns ba_render_bsg1_with_options ba_farm_start_home ba_farm_cas_put; do
   grep -Eq " T _?$symbol$" <<< "$syms" || die "Missing export $symbol"
 done
 if [ -n "$cycles" ]; then check_cycles; fi

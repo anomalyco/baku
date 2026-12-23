@@ -128,3 +128,12 @@ cp crates/ba-ffi/bindings/blood/*.blood "$out/"
 The smoke program exercises mesh creation, transforms, geometry nodes,
 file round trips, export, failure statuses and all five mask reads. Against
 the SDK it also renders `beauty.exr` with the bundled worker.
+## Raw Farm C ABI and `ba_farm.blood`
+
+`include/baku.h` and `bindings/blood/ba_farm.blood` (`extern service BakuFarm`) expose raw, binary-first `ba-farm` primitives with zero arbitrary peer, frame, job or payload caps:
+
+* **Lifecycle & local broker attach:** `ba_farm_connect` (`watch.sock` / `control.sock` + `.cap`), `ba_farm_start_home`, `ba_farm_start_worker`, `ba_farm_endpoint_info` / `ba_farm_endpoint_info_free`, `ba_farm_issue_invite`, `ba_farm_shutdown`, `ba_farm_free`.
+* **Peer roster & kernel-waitable watch stream:** `ba_farm_peers` / `ba_farm_peers_free`, `ba_farm_watch_open`, `ba_farm_watch_fd` (OS `poll`/`epoll`/`kqueue`/`WSAPoll` descriptor), `ba_farm_watch_poll`, `ba_farm_watch_close`.
+* **Job submission, control & frame store:** `ba_farm_submit_scene` (`.blend` or raw `BSG1` snapshot/sequence, explicit `int32_t` frame arrays or `start..=end` step, PNG/EXR/RGBA8), `ba_farm_job_status`, `ba_farm_job_wait` (with optional `BaFarmFrameCallback`), `ba_farm_job_cancel`, `ba_farm_job_read_frame` (`BaBytes` / `ba_bytes_free`).
+* **BLAKE3 content-addressed store & QUIC mesh staging:** `ba_farm_cas_put`, `ba_farm_cas_has`, `ba_farm_cas_get`.
+* **Cloud pod control:** `ba_farm_cloud_list_pods` / `ba_farm_cloud_pods_free`, `ba_farm_cloud_scale`, `ba_farm_cloud_terminate`.

@@ -4,9 +4,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod eval;
+pub mod farm;
 mod fluid;
 mod scene;
 mod worker;
+pub use farm::*;
 pub use fluid::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
@@ -53,7 +55,12 @@ thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
 }
 
-fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
+pub(crate) fn set_thread_error(msg: &str) {
+    let text = CString::new(msg.replace('\0', "\\0")).unwrap_or_default();
+    let _ = ERROR.try_with(|e| e.replace(text));
+}
+
+pub(crate) fn boundary(f: impl FnOnce() -> Result) -> BaStatus {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (status, message) = match f() {
             Ok(()) => (BaStatus::Ok, String::new()),

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks and Cycles"
+description = "Standalone Baku C ABI for scenes, GPU evaluation, wake masks, farm mesh and Cycles"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -14,19 +14,34 @@ crate-type = ["cdylib", "rlib"]
 ba-core = { path = "../ba-core", default-features = false }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-farm = { path = "../ba-farm" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+ba-protocol = { path = "../ba-protocol", features = ["farm"] }
 ba-scene-graph = { path = "../ba-scene-graph" }
+ba-ui-rpc = { path = "../ba-ui-rpc" }
 anyhow.workspace = true
+blake3.workspace = true
 glam = "0.30"
+hex = "0.4"
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time", "process"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
 ba-native-script = { path = "../ba-native-script" }
-serde_json.workspace = true
-image.workspace = true
-sha2.workspace = true
 exr.workspace = true
-tempfile.workspace = true
+image.workspace = true
 
 [features]
 default = ["standalone-pbt"]

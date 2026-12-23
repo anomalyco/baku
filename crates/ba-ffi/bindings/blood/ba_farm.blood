@@ -1,0 +1,844 @@
+namespace baku;
+
+/// Farm node roles (`BaFarmRole`).
+pub const BA_FARM_ROLE_HOME: u32 = 0u32;
+pub const BA_FARM_ROLE_LAN_WORKER: u32 = 1u32;
+pub const BA_FARM_ROLE_CLOUD_WORKER: u32 = 2u32;
+pub const BA_FARM_ROLE_BROKER_CLIENT: u32 = 3u32;
+
+/// Farm peer states (`BaFarmPeerState`).
+pub const BA_FARM_PEER_IDLE: u32 = 0u32;
+pub const BA_FARM_PEER_BUSY: u32 = 1u32;
+pub const BA_FARM_PEER_OFFLINE: u32 = 2u32;
+pub const BA_FARM_PEER_QUARANTINED: u32 = 3u32;
+pub const BA_FARM_PEER_WARMING: u32 = 4u32;
+pub const BA_FARM_PEER_RECONNECTING: u32 = 5u32;
+pub const BA_FARM_PEER_DRAINING: u32 = 6u32;
+
+/// Render device backends (`BaFarmDevice`).
+pub const BA_FARM_DEVICE_CPU: u32 = 0u32;
+pub const BA_FARM_DEVICE_OPTIX: u32 = 1u32;
+pub const BA_FARM_DEVICE_CUDA: u32 = 2u32;
+pub const BA_FARM_DEVICE_HIP: u32 = 3u32;
+pub const BA_FARM_DEVICE_ONEAPI: u32 = 4u32;
+pub const BA_FARM_DEVICE_METAL: u32 = 5u32;
+pub const BA_FARM_DEVICE_AUTO: u32 = 6u32;
+
+/// Farm calibration policies (`BaFarmCalibration`).
+pub const BA_FARM_CALIBRATION_DEFAULT: u32 = 0u32;
+pub const BA_FARM_CALIBRATION_STRICT: u32 = 1u32;
+pub const BA_FARM_CALIBRATION_OFF: u32 = 2u32;
+
+/// Rendered output frame formats (`BaFarmOutputFormat`).
+pub const BA_FARM_OUTPUT_PNG: u8 = 0u8;
+pub const BA_FARM_OUTPUT_EXR: u8 = 1u8;
+pub const BA_FARM_OUTPUT_RAW_RGBA8: u8 = 2u8;
+
+/// Farm job states (`BaFarmJobState`).
+pub const BA_FARM_JOB_QUEUED: u32 = 0u32;
+pub const BA_FARM_JOB_RUNNING: u32 = 1u32;
+pub const BA_FARM_JOB_COMPLETED: u32 = 2u32;
+pub const BA_FARM_JOB_CANCELLED: u32 = 3u32;
+pub const BA_FARM_JOB_FAILED: u32 = 4u32;
+
+/// Waitable watch event kinds (`BaFarmEventKind`).
+pub const BA_FARM_EVENT_NONE: u32 = 0u32;
+pub const BA_FARM_EVENT_PEER_JOINED: u32 = 1u32;
+pub const BA_FARM_EVENT_PEER_LEFT: u32 = 2u32;
+pub const BA_FARM_EVENT_PEER_STATE_CHANGED: u32 = 3u32;
+pub const BA_FARM_EVENT_JOB_PROGRESS: u32 = 4u32;
+pub const BA_FARM_EVENT_FRAME_VERIFIED: u32 = 5u32;
+pub const BA_FARM_EVENT_LEASE_GRANTED: u32 = 6u32;
+pub const BA_FARM_EVENT_LEASE_RECLAIMED: u32 = 7u32;
+pub const BA_FARM_EVENT_ERROR: u32 = 8u32;
+pub const BA_FARM_EVENT_CLOSED: u32 = 9u32;
+
+/// Cloud pod states (`BaFarmPodState`).
+pub const BA_FARM_POD_PENDING: u32 = 0u32;
+pub const BA_FARM_POD_RUNNING: u32 = 1u32;
+pub const BA_FARM_POD_IDLE: u32 = 2u32;
+pub const BA_FARM_POD_BUSY: u32 = 3u32;
+pub const BA_FARM_POD_RETIRING: u32 = 4u32;
+pub const BA_FARM_POD_UNHEALTHY: u32 = 5u32;
+pub const BA_FARM_POD_TERMINATED: u32 = 6u32;
+
+/// Raw owned byte buffer allocated by Baku (`BaBytes` in `baku.h`, 24 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaBytes {
+    pub data: u64
+    pub len: std.ffi.CSize
+    pub capacity: std.ffi.CSize
+}
+
+/// Raw 32-byte BLAKE3 / SHA-256 / Ed25519 public node identifier (`BaHash32`, 32 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaHash32 {
+    pub bytes: [u8; 32]
+}
+
+/// Cloud provider configuration entry (`BaFarmCloudProviderConfig`, 72 bytes).
+@repr(C)
+pub struct BaFarmCloudProviderConfig {
+    pub name: std.ffi.Ptr<u8>
+    pub kind: std.ffi.Ptr<u8>
+    pub api_origin: std.ffi.Ptr<u8>
+    pub api_key: std.ffi.Ptr<u8>
+    pub api_key_env: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub volume_mount_path: std.ffi.Ptr<u8>
+    pub budget_cap_micro_usd: u64
+}
+
+/// Home node startup configuration (`BaFarmHomeConfig`, 64 bytes).
+@repr(C)
+pub struct BaFarmHomeConfig {
+    pub runtime_dir: std.ffi.Ptr<u8>
+    pub bind_port: u16
+    pub loopback_only: u8
+    pub enable_relay: u8
+    pub enable_mdns: u8
+    pub local_worker: u8
+    pub reserved: u16
+    pub device: u32
+    pub cpu_threads: u32
+    pub cache_budget_bytes: u64
+    pub shared_cache_dir: std.ffi.Ptr<u8>
+    pub worker_binary: std.ffi.Ptr<u8>
+    pub cloud_providers: std.ffi.Ptr<BaFarmCloudProviderConfig>
+    pub cloud_provider_count: std.ffi.CSize
+}
+
+/// Worker node startup configuration (`BaFarmWorkerConfig`, 72 bytes).
+@repr(C)
+pub struct BaFarmWorkerConfig {
+    pub runtime_dir: std.ffi.Ptr<u8>
+    pub hostname: std.ffi.Ptr<u8>
+    pub invite_ticket: std.ffi.Ptr<u8>
+    pub home_farm: u64
+    pub loopback_only: u8
+    pub enable_relay: u8
+    pub enable_mdns: u8
+    pub reserved: u8
+    pub device: u32
+    pub cpu_threads: u32
+    pub reserved2: u32
+    pub cache_budget_bytes: u64
+    pub shared_cache_dir: std.ffi.Ptr<u8>
+    pub worker_binary: std.ffi.Ptr<u8>
+}
+
+/// Raw C ABI endpoint descriptor (`BaFarmEndpointInfo`, 128 bytes).
+@repr(C)
+pub struct BaFarmEndpointInfo {
+    pub node_id: BaHash32
+    pub node_id_hex: u64
+    pub endpoint_addr: u64
+    pub bound_port: u16
+    pub role: u16
+    pub flags: u32
+    pub runtime_dir: u64
+    pub watch_sock_path: u64
+    pub control_sock_path: u64
+    pub cap_path: u64
+    pub auth_token: [u8; 32]
+    pub invite_ticket: u64
+}
+
+/// Owned Blood representation of `BaFarmEndpointInfo`.
+pub struct FarmEndpointInfo {
+    pub node_id: BaHash32
+    pub node_id_hex: str
+    pub endpoint_addr: str
+    pub bound_port: u16
+    pub role: u16
+    pub flags: u32
+    pub runtime_dir: str
+    pub watch_sock_path: str
+    pub control_sock_path: str
+    pub cap_path: str
+    pub auth_token: [u8; 32]
+    pub invite_ticket: str
+}
+
+/// Raw C ABI peer roster entry (`BaFarmPeer`, 152 bytes).
+@repr(C)
+pub struct BaFarmPeer {
+    pub peer_id: BaHash32
+    pub abi_tag: BaHash32
+    pub peer_id_hex: std.ffi.Ptr<u8>
+    pub hostname: std.ffi.Ptr<u8>
+    pub gpu_name: std.ffi.Ptr<u8>
+    pub provider: std.ffi.Ptr<u8>
+    pub role: u32
+    pub state: u32
+    pub device: u32
+    pub cpu_threads: u32
+    pub vram_mib: u64
+    pub rtt_ms: f64
+    pub active_leases: u32
+    pub reserved: u32
+    pub cache_used_bytes: u64
+    pub cache_hit_bytes: u64
+}
+
+/// Owned Blood peer entry decoded from `BaFarmPeer`.
+pub struct FarmPeer {
+    pub peer_id: BaHash32
+    pub abi_tag: BaHash32
+    pub peer_id_hex: str
+    pub hostname: str
+    pub gpu_name: str
+    pub provider: str
+    pub role: u32
+    pub state: u32
+    pub device: u32
+    pub cpu_threads: u32
+    pub vram_mib: u64
+    pub rtt_ms: f64
+    pub active_leases: u32
+    pub cache_used_bytes: u64
+    pub cache_hit_bytes: u64
+}
+
+/// Flat waitable watch event (`BaFarmWatchEvent`, 88 bytes).
+@repr(C)
+pub struct BaFarmWatchEvent {
+    pub kind: u32
+    pub peer_state: u32
+    pub job_id: u64
+    pub peer_id: BaHash32
+    pub frame: i32
+    pub completed_frames: u32
+    pub total_frames: u32
+    pub error_code: u32
+    pub timestamp_ms: u64
+    pub elapsed_ms: u64
+    pub payload_bytes: u64
+}
+
+/// Per-frame BSG1 descriptor + arena pair (`BaFarmBsg1Frame`, 56 bytes).
+@derive(Copy)
+@repr(C)
+pub struct BaFarmBsg1Frame {
+    pub frame: i32
+    pub reserved: u32
+    pub descriptor: std.ffi.Ptr<u8>
+    pub descriptor_len: std.ffi.CSize
+    pub arena: std.ffi.Ptr<u8>
+    pub arena_len: std.ffi.CSize
+    pub descriptor_path: std.ffi.Ptr<u8>
+    pub arena_path: std.ffi.Ptr<u8>
+}
+
+/// Scene job submission descriptor (`BaFarmSceneDesc`, 160 bytes).
+@repr(C)
+pub struct BaFarmSceneDesc {
+    pub blend_path: u64
+    pub blend_data: u64
+    pub blend_len: std.ffi.CSize
+    pub bsg_descriptor_path: u64
+    pub bsg_arena_path: u64
+    pub bsg_descriptor: u64
+    pub bsg_descriptor_len: std.ffi.CSize
+    pub bsg_arena: u64
+    pub bsg_arena_len: std.ffi.CSize
+    pub bsg_frames: u64
+    pub bsg_frame_count: std.ffi.CSize
+    pub frames: u64
+    pub frame_count: std.ffi.CSize
+    pub frame_start: i32
+    pub frame_end: i32
+    pub frame_step: i32
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub device: u32
+    pub calibration_mode: u32
+    pub cloud_only: u8
+    pub force_cloud: u8
+    pub denoise: u8
+    pub output_format: u8
+    pub chunk_size: u32
+    pub reserved: u32
+    pub output_dir: u64
+}
+
+/// Raw numeric job progress and transfer counters (`BaFarmJobStatus`, 72 bytes).
+@repr(C)
+pub struct BaFarmJobStatus {
+    pub state: u32
+    pub active_workers: u32
+    pub total_frames: u64
+    pub completed_frames: u64
+    pub verified_frames: u64
+    pub failed_frames: u64
+    pub in_flight_frames: u64
+    pub home_frames: u64
+    pub p2p_bytes: u64
+    pub elapsed_ms: u64
+}
+
+/// Verified frame receipt delivered to `BaFarmFrameCallback` (`BaFarmFrameEvent`, 112 bytes).
+@repr(C)
+pub struct BaFarmFrameEvent {
+    pub job_id: u64
+    pub frame: i32
+    pub ordinal: u32
+    pub worker_id: BaHash32
+    pub sha256: BaHash32
+    pub byte_len: u64
+    pub elapsed_ms: u64
+    pub verified_frames: u64
+    pub total_frames: u64
+}
+
+/// Raw C ABI cloud pod entry (`BaFarmCloudPod`, 112 bytes).
+@repr(C)
+pub struct BaFarmCloudPod {
+    pub pod_id: std.ffi.Ptr<u8>
+    pub provider: std.ffi.Ptr<u8>
+    pub name: std.ffi.Ptr<u8>
+    pub gpu_sku: std.ffi.Ptr<u8>
+    pub r#region: std.ffi.Ptr<u8>
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub gpu_count: u32
+    pub state: u32
+    pub rate_micro_usd_hr: u64
+    pub uptime_s: u64
+    pub peer_id: BaHash32
+}
+
+/// Owned Blood cloud pod entry decoded from `BaFarmCloudPod`.
+pub struct FarmCloudPod {
+    pub pod_id: str
+    pub provider: str
+    pub name: str
+    pub gpu_sku: str
+    pub r#region: str
+    pub network_volume_id: str
+    pub worker_image: str
+    pub gpu_count: u32
+    pub state: u32
+    pub rate_micro_usd_hr: u64
+    pub uptime_s: u64
+    pub peer_id: BaHash32
+}
+
+/// Cloud pod scale descriptor (`BaFarmCloudScaleDesc`, 80 bytes).
+@repr(C)
+pub struct BaFarmCloudScaleDesc {
+    pub provider: std.ffi.Ptr<u8>
+    pub gpu_sku: std.ffi.Ptr<u8>
+    pub count: u32
+    pub gpus_per_pod: u32
+    pub regions: std.ffi.Ptr<std.ffi.Ptr<u8>>
+    pub region_count: std.ffi.CSize
+    pub network_volume_id: std.ffi.Ptr<u8>
+    pub volume_mount_path: std.ffi.Ptr<u8>
+    pub worker_image: std.ffi.Ptr<u8>
+    pub disk_gb: u32
+    pub max_lifetime_s: u32
+    pub budget_cap_micro_usd: u64
+}
+
+/// Raw Farm C ABI operations from `baku.h`.
+pub extern service BakuFarm {
+    fn ba_bytes_free(mut bytes: BaBytes) -> i32 = "ba_bytes_free";
+    fn ba_farm_connect(runtime_dir: Option<std.ffi.CStr>,
+                       cap_path: Option<std.ffi.CStr>,
+                       mut out_farm: u64) -> i32 = "ba_farm_connect";
+    fn ba_farm_start_home(@ptr config: [BaFarmHomeConfig],
+                          mut out_farm: u64) -> i32 = "ba_farm_start_home";
+    fn ba_farm_start_worker(@ptr config: [BaFarmWorkerConfig],
+                            mut out_worker: u64) -> i32 = "ba_farm_start_worker";
+    fn ba_farm_endpoint_info(farm: u64,
+                             mut out_info: BaFarmEndpointInfo) -> i32 = "ba_farm_endpoint_info";
+    fn ba_farm_endpoint_info_free(mut info: BaFarmEndpointInfo) -> i32 = "ba_farm_endpoint_info_free";
+    fn ba_farm_issue_invite(farm: u64,
+                            worker_node_id: Option<std.ffi.Ptr<BaHash32>>,
+                            lifetime_s: u64,
+                            mut out_ticket: BaBytes) -> i32 = "ba_farm_issue_invite";
+    fn ba_farm_shutdown(farm: u64) -> i32 = "ba_farm_shutdown";
+    fn ba_farm_free(farm: u64) -> i32 = "ba_farm_free";
+
+    fn ba_farm_peers(farm: u64,
+                     mut out_peers: Option<std.ffi.MutPtr<BaFarmPeer>>,
+                     mut out_count: std.ffi.CSize) -> i32 = "ba_farm_peers";
+    fn ba_farm_peers_free(peers: Option<std.ffi.MutPtr<BaFarmPeer>>,
+                          count: std.ffi.CSize) -> i32 = "ba_farm_peers_free";
+    fn ba_farm_watch_open(farm: u64, mut out_watch: u64) -> i32 = "ba_farm_watch_open";
+    fn ba_farm_watch_poll(watch: u64,
+                          timeout_ms: i64,
+                          mut out_event: BaFarmWatchEvent) -> i32 = "ba_farm_watch_poll";
+    fn ba_farm_watch_fd(watch: u64) -> i64 = "ba_farm_watch_fd";
+    fn ba_farm_watch_close(watch: u64) -> i32 = "ba_farm_watch_close";
+
+    fn ba_farm_submit_scene(farm: u64,
+                            @ptr desc: [BaFarmSceneDesc],
+                            mut out_job: u64) -> i32 = "ba_farm_submit_scene";
+    fn ba_farm_job_status(farm: u64,
+                          job_id: u64,
+                          mut out_status: BaFarmJobStatus) -> i32 = "ba_farm_job_status";
+    fn ba_farm_job_wait(farm: u64,
+                        job_id: u64,
+                        timeout_ms: i64,
+                        on_frame: Option<std.ffi.CFn<fn(std.ffi.Ptr<BaFarmFrameEvent>, std.ffi.MutPtr<u8>) -> ()>>,
+                        user_data: std.ffi.MutPtr<u8>,
+                        mut out_status: BaFarmJobStatus) -> i32 = "ba_farm_job_wait";
+    fn ba_farm_job_cancel(farm: u64, job_id: u64) -> i32 = "ba_farm_job_cancel";
+    fn ba_farm_job_read_frame(farm: u64,
+                              job_id: u64,
+                              frame: i32,
+                              mut out_bytes: BaBytes) -> i32 = "ba_farm_job_read_frame";
+
+    fn ba_farm_cas_put(farm: u64,
+                       @ptr data: Option<[u8]>,
+                       len: std.ffi.CSize,
+                       mut out_hash32: BaHash32) -> i32 = "ba_farm_cas_put";
+    fn ba_farm_cas_get(farm: u64,
+                       @ptr hash32: [BaHash32],
+                       mut out_bytes: BaBytes) -> i32 = "ba_farm_cas_get";
+    fn ba_farm_cas_has(farm: u64,
+                       @ptr hash32: [BaHash32],
+                       mut out_present: u32) -> i32 = "ba_farm_cas_has";
+
+    fn ba_farm_cloud_list_pods(farm: u64,
+                               provider: Option<std.ffi.CStr>,
+                               mut out_pods: Option<std.ffi.MutPtr<BaFarmCloudPod>>,
+                               mut out_count: std.ffi.CSize) -> i32 = "ba_farm_cloud_list_pods";
+    fn ba_farm_cloud_pods_free(pods: Option<std.ffi.MutPtr<BaFarmCloudPod>>,
+                               count: std.ffi.CSize) -> i32 = "ba_farm_cloud_pods_free";
+    fn ba_farm_cloud_scale(farm: u64,
+                           @ptr scale_desc: [BaFarmCloudScaleDesc]) -> i32 = "ba_farm_cloud_scale";
+    fn ba_farm_cloud_terminate(farm: u64,
+                               provider: Option<std.ffi.CStr>,
+                               pod_id: Option<std.ffi.CStr>) -> i32 = "ba_farm_cloud_terminate";
+}
+
+priv fn farm_expect_ok(status: i32) fails { BaError } {
+    if status != BA_OK {
+        fail BaError { status: status }
+    }
+}
+
+priv fn empty_ba_bytes() -> BaBytes {
+    BaBytes {
+        data: 0u64
+        len: std.ffi.CSize.from_u64(0u64)
+        capacity: std.ffi.CSize.from_u64(0u64)
+    }
+}
+
+/// Convert a `std.ffi.CStr` to a `std.ffi.Ptr<u8>` suitable for `@repr(C)` struct fields.
+pub fn cstr_ptr(s: std.ffi.CStr) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(s.as_ptr())
+}
+
+priv fn read_c_utf8_addr(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 {
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let n: u64 = 0u64
+    while p.read_at(n) != 0u8 {
+        n = n + 1u64
+    }
+    if n == 0u64 {
+        return ""
+    }
+    let buf = std.Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(p.read_at(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn take_ba_bytes(mut raw: BaBytes) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let n: u64 = raw.len.to_u64()
+    let out = std.Vec.with_capacity<u8>(n)
+    if n > 0u64 && raw.data != 0u64 {
+        let p = std.ffi.Ptr.from_raw<u8>(raw.data)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(p.read_at(i))
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_bytes_free(mut raw))?
+    out
+}
+
+/// Default zeroed `BaFarmHomeConfig` for convenient field overrides.
+pub fn default_home_config() -> BaFarmHomeConfig {
+    BaFarmHomeConfig {
+        runtime_dir: std.ffi.Ptr.null<u8>()
+        bind_port: 0u16
+        loopback_only: 0u8
+        enable_relay: 0u8
+        enable_mdns: 0u8
+        local_worker: 0u8
+        reserved: 0u16
+        device: BA_FARM_DEVICE_CPU
+        cpu_threads: 0u32
+        cache_budget_bytes: 0u64
+        shared_cache_dir: std.ffi.Ptr.null<u8>()
+        worker_binary: std.ffi.Ptr.null<u8>()
+        cloud_providers: std.ffi.Ptr.null<BaFarmCloudProviderConfig>()
+        cloud_provider_count: std.ffi.CSize.from_u64(0u64)
+    }
+}
+
+/// Default zeroed `BaFarmWorkerConfig` for convenient field overrides.
+pub fn default_worker_config() -> BaFarmWorkerConfig {
+    BaFarmWorkerConfig {
+        runtime_dir: std.ffi.Ptr.null<u8>()
+        hostname: std.ffi.Ptr.null<u8>()
+        invite_ticket: std.ffi.Ptr.null<u8>()
+        home_farm: 0u64
+        loopback_only: 0u8
+        enable_relay: 0u8
+        enable_mdns: 0u8
+        reserved: 0u8
+        device: BA_FARM_DEVICE_CPU
+        cpu_threads: 0u32
+        reserved2: 0u32
+        cache_budget_bytes: 0u64
+        shared_cache_dir: std.ffi.Ptr.null<u8>()
+        worker_binary: std.ffi.Ptr.null<u8>()
+    }
+}
+
+/// Default zeroed `BaFarmSceneDesc` for convenient field overrides.
+pub fn default_scene_desc() -> BaFarmSceneDesc {
+    BaFarmSceneDesc {
+        blend_path: 0u64
+        blend_data: 0u64
+        blend_len: std.ffi.CSize.from_u64(0u64)
+        bsg_descriptor_path: 0u64
+        bsg_arena_path: 0u64
+        bsg_descriptor: 0u64
+        bsg_descriptor_len: std.ffi.CSize.from_u64(0u64)
+        bsg_arena: 0u64
+        bsg_arena_len: std.ffi.CSize.from_u64(0u64)
+        bsg_frames: 0u64
+        bsg_frame_count: std.ffi.CSize.from_u64(0u64)
+        frames: 0u64
+        frame_count: std.ffi.CSize.from_u64(0u64)
+        frame_start: 1i32
+        frame_end: 1i32
+        frame_step: 1i32
+        width: 64u32
+        height: 64u32
+        samples: 4u32
+        device: BA_FARM_DEVICE_CPU
+        calibration_mode: BA_FARM_CALIBRATION_DEFAULT
+        cloud_only: 0u8
+        force_cloud: 0u8
+        denoise: 0u8
+        output_format: BA_FARM_OUTPUT_PNG
+        chunk_size: 0u32
+        reserved: 0u32
+        output_dir: 0u64
+    }
+}
+
+/// Attach to an existing local machine farm broker (`watch.sock`/`control.sock` + `.cap`).
+pub fn farm_connect(runtime_dir: Option<std.ffi.CStr>,
+                    cap_path: Option<std.ffi.CStr>) -> u64 needs { BakuFarm } fails { BaError } {
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_connect(runtime_dir, cap_path, mut out))?
+    out
+}
+
+/// Start an in-process `ba-farm` Home node.
+pub fn farm_start_home(config: BaFarmHomeConfig) -> u64 needs { BakuFarm } fails { BaError } {
+    let cfgs: [BaFarmHomeConfig; 1] = [config.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_start_home(cfgs, mut out))?
+    out
+}
+
+/// Join a Home/mesh programmatically as a Worker node.
+pub fn farm_start_worker(config: BaFarmWorkerConfig) -> u64 needs { BakuFarm } fails { BaError } {
+    let cfgs: [BaFarmWorkerConfig; 1] = [config.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_start_worker(cfgs, mut out))?
+    out
+}
+
+/// Query real node ID, QUIC endpoint address, runtime sockets, capability token and bootstrap ticket.
+pub fn farm_endpoint_info(farm: u64) -> FarmEndpointInfo needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw = BaFarmEndpointInfo {
+        node_id: BaHash32 { bytes: [0u8; 32] }
+        node_id_hex: 0u64
+        endpoint_addr: 0u64
+        bound_port: 0u16
+        role: 0u16
+        flags: 0u32
+        runtime_dir: 0u64
+        watch_sock_path: 0u64
+        control_sock_path: 0u64
+        cap_path: 0u64
+        auth_token: [0u8; 32]
+        invite_ticket: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_endpoint_info(farm, mut raw))?
+    let info = FarmEndpointInfo {
+        node_id: raw.node_id
+        node_id_hex: read_c_utf8_addr(raw.node_id_hex)
+        endpoint_addr: read_c_utf8_addr(raw.endpoint_addr)
+        bound_port: raw.bound_port
+        role: raw.role
+        flags: raw.flags
+        runtime_dir: read_c_utf8_addr(raw.runtime_dir)
+        watch_sock_path: read_c_utf8_addr(raw.watch_sock_path)
+        control_sock_path: read_c_utf8_addr(raw.control_sock_path)
+        cap_path: read_c_utf8_addr(raw.cap_path)
+        auth_token: raw.auth_token
+        invite_ticket: read_c_utf8_addr(raw.invite_ticket)
+    }
+    farm_expect_ok(BakuFarm.ba_farm_endpoint_info_free(mut raw))?
+    info
+}
+
+/// Issue a signed LAN (`worker_node_id != None`) or single-use bootstrap (`None`) invite ticket.
+pub fn farm_issue_invite(farm: u64,
+                         worker_node_id: Option<std.ffi.Ptr<BaHash32>>,
+                         lifetime_s: u64) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_issue_invite(farm, worker_node_id, lifetime_s, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// Deterministically shut down a farm handle and reap all child workers.
+pub fn farm_shutdown(farm: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_shutdown(farm))?
+}
+
+/// Shut down and release a farm handle.
+pub fn farm_free(farm: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_free(farm))?
+}
+
+/// Snapshot the raw peer roster into owned Blood `FarmPeer` records.
+pub fn farm_peers(farm: u64) -> std.Vec<FarmPeer> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let ptr_opt: Option<std.ffi.MutPtr<BaFarmPeer>> = Option.None
+    let count_c: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    farm_expect_ok(BakuFarm.ba_farm_peers(farm, mut ptr_opt, mut count_c))?
+    let n: u64 = count_c.to_u64()
+    let out = std.Vec.with_capacity<FarmPeer>(n)
+    if ptr_opt is .Some(base) {
+        let stride: u64 = std.mem.size_of<BaFarmPeer>()
+        let i: u64 = 0u64
+        while i < n {
+            let addr: u64 = base.raw() + i * stride
+            let hashes = std.ffi.Ptr.from_raw<BaHash32>(addr)
+            let words = std.ffi.Ptr.from_raw<u64>(addr)
+            let u32s = std.ffi.Ptr.from_raw<u32>(addr)
+            let f64s = std.ffi.Ptr.from_raw<f64>(addr)
+            out.push(FarmPeer {
+                peer_id: hashes.read_at(0u64)
+                abi_tag: hashes.read_at(1u64)
+                peer_id_hex: read_c_utf8_addr(words.read_at(8u64))
+                hostname: read_c_utf8_addr(words.read_at(9u64))
+                gpu_name: read_c_utf8_addr(words.read_at(10u64))
+                provider: read_c_utf8_addr(words.read_at(11u64))
+                role: u32s.read_at(24u64)
+                state: u32s.read_at(25u64)
+                device: u32s.read_at(26u64)
+                cpu_threads: u32s.read_at(27u64)
+                vram_mib: words.read_at(14u64)
+                rtt_ms: f64s.read_at(15u64)
+                active_leases: u32s.read_at(32u64)
+                cache_used_bytes: words.read_at(17u64)
+                cache_hit_bytes: words.read_at(18u64)
+            })
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_peers_free(ptr_opt, count_c))?
+    out
+}
+
+/// Open a kernel-waitable watch event stream for `farm`.
+pub fn farm_watch_open(farm: u64) -> u64 needs { BakuFarm } fails { BaError } {
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_watch_open(farm, mut out))?
+    out
+}
+
+/// Poll the next watch event (`timeout_ms < 0` blocks indefinitely; `0` is non-blocking).
+pub fn farm_watch_poll(watch: u64, timeout_ms: i64) -> BaFarmWatchEvent needs { BakuFarm } fails { BaError } {
+    let ev = BaFarmWatchEvent {
+        kind: 0u32
+        peer_state: 0u32
+        job_id: 0u64
+        peer_id: BaHash32 { bytes: [0u8; 32] }
+        frame: 0i32
+        completed_frames: 0u32
+        total_frames: 0u32
+        error_code: 0u32
+        timestamp_ms: 0u64
+        elapsed_ms: 0u64
+        payload_bytes: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_watch_poll(watch, timeout_ms, mut ev))?
+    ev
+}
+
+/// Return the kernel-waitable file descriptor (Unix) or SOCKET (Windows) for `watch`.
+pub fn farm_watch_fd(watch: u64) -> i64 needs { BakuFarm } fails { BaError } {
+    let fd: i64 = BakuFarm.ba_farm_watch_fd(watch)
+    if fd < 0i64 {
+        fail BaError { status: BA_INVALID_HANDLE }
+    }
+    fd
+}
+
+/// Close and release a watch stream handle.
+pub fn farm_watch_close(watch: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_watch_close(watch))?
+}
+
+/// Submit a `.blend` or `BSG1` render sequence job to `farm`.
+pub fn farm_submit_scene(farm: u64, desc: BaFarmSceneDesc) -> u64 needs { BakuFarm } fails { BaError } {
+    let descs: [BaFarmSceneDesc; 1] = [desc.clone()]
+    let out: u64 = 0u64
+    farm_expect_ok(BakuFarm.ba_farm_submit_scene(farm, descs, mut out))?
+    out
+}
+
+/// Query raw numeric progress and transfer counters for `job_id`.
+pub fn farm_job_status(farm: u64, job_id: u64) -> BaFarmJobStatus needs { BakuFarm } fails { BaError } {
+    let st = BaFarmJobStatus {
+        state: 0u32
+        active_workers: 0u32
+        total_frames: 0u64
+        completed_frames: 0u64
+        verified_frames: 0u64
+        failed_frames: 0u64
+        in_flight_frames: 0u64
+        home_frames: 0u64
+        p2p_bytes: 0u64
+        elapsed_ms: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_job_status(farm, job_id, mut st))?
+    st
+}
+
+/// Wait for `job_id` completion (or up to `timeout_ms`) with an optional C frame callback.
+pub fn farm_job_wait(farm: u64,
+                     job_id: u64,
+                     timeout_ms: i64,
+                     on_frame: Option<std.ffi.CFn<fn(std.ffi.Ptr<BaFarmFrameEvent>, std.ffi.MutPtr<u8>) -> ()>>,
+                     user_data: std.ffi.MutPtr<u8>) -> BaFarmJobStatus needs { BakuFarm } fails { BaError } {
+    let st = BaFarmJobStatus {
+        state: 0u32
+        active_workers: 0u32
+        total_frames: 0u64
+        completed_frames: 0u64
+        verified_frames: 0u64
+        failed_frames: 0u64
+        in_flight_frames: 0u64
+        home_frames: 0u64
+        p2p_bytes: 0u64
+        elapsed_ms: 0u64
+    }
+    farm_expect_ok(BakuFarm.ba_farm_job_wait(farm, job_id, timeout_ms, on_frame, user_data, mut st))?
+    st
+}
+
+/// Cancel `job_id` immediately and reclaim in-flight worker leases.
+pub fn farm_job_cancel(farm: u64, job_id: u64) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_job_cancel(farm, job_id))?
+}
+
+/// Read verified rendered frame bytes for `frame` directly from the frame store.
+pub fn farm_job_read_frame(farm: u64, job_id: u64, frame: i32) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_job_read_frame(farm, job_id, frame, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// Store an arbitrary-length binary payload in the BLAKE3 content-addressed store.
+pub fn farm_cas_put(farm: u64, data: [u8]) -> BaHash32 needs { BakuFarm } fails { BaError } {
+    let hash = BaHash32 { bytes: [0u8; 32] }
+    let opt: Option<[u8]> = if data.len == 0u64 {
+        Option.None
+    } else {
+        Option.Some { value: data }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_cas_put(farm, opt, std.ffi.CSize.from_u64(data.len), mut hash))?
+    hash
+}
+
+/// Check whether a 32-byte BLAKE3 digest is present locally or across the farm mesh.
+pub fn farm_cas_has(farm: u64, hash: BaHash32) -> bool needs { BakuFarm } fails { BaError } {
+    let hashes: [BaHash32; 1] = [hash]
+    let present: u32 = 0u32
+    farm_expect_ok(BakuFarm.ba_farm_cas_has(farm, hashes, mut present))?
+    present != 0u32
+}
+
+/// Fetch and BLAKE3-verify a binary payload from local or remote mesh CAS.
+pub fn farm_cas_get(farm: u64, hash: BaHash32) -> std.Vec<u8> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let hashes: [BaHash32; 1] = [hash]
+    let raw: BaBytes = empty_ba_bytes()
+    farm_expect_ok(BakuFarm.ba_farm_cas_get(farm, hashes, mut raw))?
+    take_ba_bytes(mut raw)?
+}
+
+/// List pods for a configured cloud provider (or `None` for all configured providers).
+pub fn farm_cloud_list_pods(farm: u64, provider: Option<std.ffi.CStr>) -> std.Vec<FarmCloudPod> needs { BakuFarm, std.Unsafe } fails { BaError } {
+    let ptr_opt: Option<std.ffi.MutPtr<BaFarmCloudPod>> = Option.None
+    let count_c: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    farm_expect_ok(BakuFarm.ba_farm_cloud_list_pods(farm, provider, mut ptr_opt, mut count_c))?
+    let n: u64 = count_c.to_u64()
+    let out = std.Vec.with_capacity<FarmCloudPod>(n)
+    if ptr_opt is .Some(base) {
+        let stride: u64 = std.mem.size_of<BaFarmCloudPod>()
+        let i: u64 = 0u64
+        while i < n {
+            let addr: u64 = base.raw() + i * stride
+            let words = std.ffi.Ptr.from_raw<u64>(addr)
+            let u32s = std.ffi.Ptr.from_raw<u32>(addr)
+            let peer_hash = std.ffi.Ptr.from_raw<BaHash32>(addr + 80u64).read()
+            out.push(FarmCloudPod {
+                pod_id: read_c_utf8_addr(words.read_at(0u64))
+                provider: read_c_utf8_addr(words.read_at(1u64))
+                name: read_c_utf8_addr(words.read_at(2u64))
+                gpu_sku: read_c_utf8_addr(words.read_at(3u64))
+                r#region: read_c_utf8_addr(words.read_at(4u64))
+                network_volume_id: read_c_utf8_addr(words.read_at(5u64))
+                worker_image: read_c_utf8_addr(words.read_at(6u64))
+                gpu_count: u32s.read_at(14u64)
+                state: u32s.read_at(15u64)
+                rate_micro_usd_hr: words.read_at(8u64)
+                uptime_s: words.read_at(9u64)
+                peer_id: peer_hash
+            })
+            i = i + 1u64
+        }
+    }
+    farm_expect_ok(BakuFarm.ba_farm_cloud_pods_free(ptr_opt, count_c))?
+    out
+}
+
+/// Scale/spawn cloud worker pods according to `scale_desc`.
+pub fn farm_cloud_scale(farm: u64, scale_desc: BaFarmCloudScaleDesc) needs { BakuFarm } fails { BaError } {
+    let descs: [BaFarmCloudScaleDesc; 1] = [scale_desc.clone()]
+    farm_expect_ok(BakuFarm.ba_farm_cloud_scale(farm, descs))?
+}
+
+/// Terminate one cloud pod (`Some(pod_id)`) or all pods (`None`).
+pub fn farm_cloud_terminate(farm: u64,
+                            provider: Option<std.ffi.CStr>,
+                            pod_id: Option<std.ffi.CStr>) needs { BakuFarm } fails { BaError } {
+    farm_expect_ok(BakuFarm.ba_farm_cloud_terminate(farm, provider, pod_id))?
+}

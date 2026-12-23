@@ -327,9 +327,7 @@ impl Store {
         if let Some(shared) = &self.shared {
             let shared = Arc::clone(shared);
             let target = *chunk;
-            if let Ok(Some(data)) =
-                tokio::task::spawn_blocking(move || shared.get(&target)).await
-            {
+            if let Ok(Some(data)) = tokio::task::spawn_blocking(move || shared.get(&target)).await {
                 // Best-effort promote into local FsStore; only advertise to P2P
                 // siblings if local promotion actually succeeded.
                 let seedable = self.put_inner(chunk, &data, false, false).await.is_ok();
@@ -370,11 +368,7 @@ impl Store {
         let _write = self.write.write().await;
         {
             let index = self.index.lock().await;
-            index
-                .file
-                .sync_data()
-                .await
-                .context("sync chunk index")?;
+            index.file.sync_data().await.context("sync chunk index")?;
         }
         self.inner
             .sync_db()
@@ -482,9 +476,7 @@ impl Store {
                     let _ = self.purge(&hash).await;
                     bail!("imported chunk has an unexpected hash");
                 }
-                if sync_now
-                    && let Err(error) = self.inner.sync_db().await
-                {
+                if sync_now && let Err(error) = self.inner.sync_db().await {
                     let _ = self.purge(&hash).await;
                     return Err(anyhow::anyhow!("sync chunk store: {error}"));
                 }
@@ -504,8 +496,8 @@ impl Store {
                 if let Ok(permit) = self.shared_sem.clone().try_acquire_owned() {
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let _ = tokio::task::spawn_blocking(move || shared.put(&target, &bytes))
-                            .await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || shared.put(&target, &bytes)).await;
                     });
                 } else {
                     drop(tasks);
@@ -515,8 +507,8 @@ impl Store {
                     while tasks.try_join_next().is_some() {}
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let _ = tokio::task::spawn_blocking(move || shared.put(&target, &bytes))
-                            .await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || shared.put(&target, &bytes)).await;
                     });
                 }
             }
@@ -585,6 +577,81 @@ impl Store {
             let _ = tokio::task::spawn_blocking(move || shared.sweep_stale_tmps()).await;
         }
         Ok(maintenance)
+    }
+
+    /// Store an arbitrary-length raw binary payload keyed by its 32-byte BLAKE3 digest.
+    /// Payloads within `1..=CHUNK_SIZE` also populate the farm chunk index; empty or
+    /// multi-chunk payloads are stored directly in the underlying BLAKE3 blob store
+    /// with zero artificial size cap.
+    pub async fn put_raw(&self, data: &[u8]) -> Result<Hash> {
+        self.ensure_open()?;
+        let hash: Hash = *blake3::hash(data).as_bytes();
+        if !data.is_empty() && data.len() <= CHUNK_SIZE as usize {
+            let chunk = Chunk::new(data);
+            self.put(&chunk, data).await?;
+            return Ok(hash);
+        }
+        let blob = BlobHash::from(hash);
+        let _write = self.write.write().await;
+        if self.stored_size(blob).await? == Some(data.len() as u64) {
+            return Ok(hash);
+        }
+        let tag = format!("baku/cas/raw/{}", hex::encode(hash));
+        let imported = self
+            .inner
+            .blobs()
+            .add_slice(data)
+            .with_named_tag(&tag)
+            .await
+            .map_err(|error| anyhow::anyhow!("import raw CAS blob: {error}"))?;
+        if imported.hash != blob {
+            let _ = self.inner.tags().delete(&tag).await;
+            bail!("imported raw CAS blob has an unexpected BLAKE3 digest");
+        }
+        self.inner
+            .sync_db()
+            .await
+            .map_err(|error| anyhow::anyhow!("sync raw CAS store: {error}"))?;
+        Ok(hash)
+    }
+
+    /// Check whether a raw BLAKE3-addressed payload is present and complete in the local store.
+    pub async fn has_raw(&self, hash: &Hash) -> Result<bool> {
+        self.ensure_open()?;
+        let _read = self.write.read().await;
+        Ok(self.stored_size(BlobHash::from(*hash)).await?.is_some())
+    }
+
+    /// Read and BLAKE3-verify an arbitrary-length raw payload from the local store.
+    pub async fn get_raw(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        self.ensure_open()?;
+        let blob = BlobHash::from(*hash);
+        let mut corrupt = false;
+        {
+            let _read = self.write.read().await;
+            if let Some(size) = self.stored_size(blob).await? {
+                let cap =
+                    usize::try_from(size).context("CAS blob length exceeds host address space")?;
+                let reader = self.inner.blobs().reader(blob);
+                let mut limited = reader.take(size.saturating_add(1));
+                let mut data = Vec::with_capacity(cap);
+                if limited.read_to_end(&mut data).await.is_ok()
+                    && data.len() == cap
+                    && blake3::hash(&data).as_bytes() == hash
+                {
+                    self.index.lock().await.touch(hash);
+                    return Ok(Some(data));
+                }
+                corrupt = true;
+            }
+        }
+        if corrupt {
+            let _write = self.write.write().await;
+            let raw_tag = format!("baku/cas/raw/{}", hex::encode(hash));
+            let _ = self.inner.tags().delete(&raw_tag).await;
+            let _ = self.purge(hash).await;
+        }
+        Ok(None)
     }
 
     /// Compact the journal, sync the store and shut it down.
@@ -1608,9 +1675,7 @@ mod tests {
         let w2_dir = tempfile::tempdir().expect("w2");
         let w3_dir = tempfile::tempdir().expect("w3");
 
-        let cfg = || {
-            Config::default().with_shared_cache_dir(Some(shared_path.clone()))
-        };
+        let cfg = || Config::default().with_shared_cache_dir(Some(shared_path.clone()));
         let s1 = Arc::new(open(&w1_dir, cfg()).await);
         let s2 = Arc::new(open(&w2_dir, cfg()).await);
 
@@ -1672,7 +1737,13 @@ mod tests {
             Config::default().with_shared_cache_dir(Some(anc_link.join("nested"))),
         )
         .await;
-        assert_eq!(s_anc.get(&chunks[1].0).await.expect("ancestor symlink ignored"), None);
+        assert_eq!(
+            s_anc
+                .get(&chunks[1].0)
+                .await
+                .expect("ancestor symlink ignored"),
+            None
+        );
         s_anc.close().await.expect("close s_anc");
 
         // Symlinked root or symlinked chunk file MUST be rejected gracefully.
@@ -1686,7 +1757,10 @@ mod tests {
                 Config::default().with_shared_cache_dir(Some(link_root)),
             )
             .await;
-            assert_eq!(s5.get(&chunks[1].0).await.expect("symlink root ignored"), None);
+            assert_eq!(
+                s5.get(&chunks[1].0).await.expect("symlink root ignored"),
+                None
+            );
             s5.close().await.expect("close s5");
 
             let (sym_chunk, _) = &chunks[2];
@@ -1698,7 +1772,10 @@ mod tests {
             std::os::unix::fs::symlink(&decoy, &target_file).expect("symlink chunk");
             let w6_dir = tempfile::tempdir().expect("w6");
             let s6 = open(&w6_dir, cfg()).await;
-            assert_eq!(s6.get(sym_chunk).await.expect("symlink chunk ignored"), None);
+            assert_eq!(
+                s6.get(sym_chunk).await.expect("symlink chunk ignored"),
+                None
+            );
             s6.close().await.expect("close s6");
 
             // Read-only shared dir must gracefully ignore writes without failing Store::put.

@@ -120,6 +120,21 @@ struct Status {
     stale_rejections: u64,
 }
 
+/// Raw binary worker status projection with zero JSON serialization.
+#[derive(Clone, Debug)]
+pub struct RawWorkerState {
+    pub id: [u8; 32],
+    pub hostname: String,
+    pub device: crate::Device,
+    pub abi: Hash,
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub refused: bool,
+    pub active_leases: u32,
+    pub rtt_us: Option<u64>,
+    pub cache_hit_bytes: u64,
+}
+
 pub struct Worker<R> {
     #[cfg(feature = "test-hooks")]
     hold_input: std::sync::atomic::AtomicBool,
@@ -489,6 +504,38 @@ impl<R: Renderer> Worker<R> {
             self.cache.clone(),
         )
     }
+    pub fn store(&self) -> &Arc<Store> {
+        &self.cache
+    }
+
+    pub fn raw_state(&self) -> RawWorkerState {
+        let s = self.status.lock().unwrap();
+        let rtt_us = match s.path_override {
+            Some(_) => None,
+            None => s
+                .conn
+                .as_ref()
+                .and_then(|c| crate::endpoint::path(c).1)
+                .map(|d| d.as_micros() as u64),
+        };
+        RawWorkerState {
+            id: *self.id().as_bytes(),
+            hostname: self.hostname.clone(),
+            device: self.cohort.device,
+            abi: self.cohort.abi,
+            state: s.state,
+            reason: s.reason,
+            refused: s.refusal.is_some(),
+            active_leases: s.leased.len() as u32,
+            rtt_us,
+            cache_hit_bytes: s.hits,
+        }
+    }
+
+    pub fn pinned_home_endpoint(&self) -> Option<EndpointAddr> {
+        self.pinned_home_addr()
+    }
+
     pub fn endpoint(&self) -> Endpoint {
         self.endpoint.clone()
     }
@@ -1075,12 +1122,8 @@ impl<R: Renderer> Worker<R> {
             link.conn.alpn(),
             crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN | crate::wire::METERED_V2_ALPN
         ) {
-            self.swarm.begin_run_stage(
-                self.id(),
-                home_addr.clone(),
-                scope.run,
-                &manifest.chunks,
-            );
+            self.swarm
+                .begin_run_stage(self.id(), home_addr.clone(), scope.run, &manifest.chunks);
         }
         let swarm = grant
             .as_ref()

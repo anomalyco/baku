@@ -11,6 +11,10 @@ extern "C" {
 /* Opaque, nonzero tokens. Never dereference. A free invalidates every copy. */
 typedef uint64_t BaScene;
 typedef uint64_t BaFluid;
+typedef uint64_t BaFarm;
+typedef uint64_t BaFarmWorker;
+typedef uint64_t BaFarmWatch;
+typedef uint64_t BaFarmJob;
 typedef int32_t BaStatus;
 enum {
   BA_OK = 0, BA_INVALID_ARGUMENT = 1, BA_INVALID_HANDLE = 2,
@@ -26,6 +30,20 @@ enum {
  * Outputs must be writable and must not overlap inputs or other outputs. */
 /* Borrowed error text, valid until next Baku status call on this thread. */
 const char *ba_last_error(void);
+
+/* Owned binary buffer allocated by Baku. Release with ba_bytes_free.
+ * Zero-initialized {NULL, 0, 0} is valid and freeing it is a no-op. */
+typedef struct {
+  uint8_t *data;
+  size_t len;
+  size_t capacity;
+} BaBytes;
+BaStatus ba_bytes_free(BaBytes *bytes);
+
+/* Raw 32-byte digest or Ed25519 public node identifier (BLAKE3 / SHA-256 / Iroh ID). */
+typedef struct {
+  uint8_t bytes[32];
+} BaHash32;
 
 BaStatus ba_scene_new(BaScene *out);
 BaStatus ba_scene_open_blend(const char *path, BaScene *out);
@@ -85,6 +103,328 @@ typedef struct {
 BaStatus ba_render_bsg1_with_options(const char *worker, const char *descriptor, const char *arena,
                                      const char *out_exr, const char *device, const char *aovs,
                                      const BaRenderOptions *options);
+
+/* =========================================================================
+ * Raw Farm Mesh, CAS, Watch, Job Scheduling & Cloud Pod Control ABI
+ * ========================================================================= */
+
+enum {
+  BA_FARM_ROLE_HOME = 0,
+  BA_FARM_ROLE_LAN_WORKER = 1,
+  BA_FARM_ROLE_CLOUD_WORKER = 2,
+  BA_FARM_ROLE_BROKER_CLIENT = 3
+};
+
+enum {
+  BA_FARM_PEER_IDLE = 0,
+  BA_FARM_PEER_BUSY = 1,
+  BA_FARM_PEER_OFFLINE = 2,
+  BA_FARM_PEER_QUARANTINED = 3,
+  BA_FARM_PEER_WARMING = 4,
+  BA_FARM_PEER_RECONNECTING = 5,
+  BA_FARM_PEER_DRAINING = 6
+};
+
+enum {
+  BA_FARM_DEVICE_CPU = 0,
+  BA_FARM_DEVICE_OPTIX = 1,
+  BA_FARM_DEVICE_CUDA = 2,
+  BA_FARM_DEVICE_HIP = 3,
+  BA_FARM_DEVICE_ONEAPI = 4,
+  BA_FARM_DEVICE_METAL = 5,
+  BA_FARM_DEVICE_AUTO = 6
+};
+
+enum {
+  BA_FARM_CALIBRATION_DEFAULT = 0,
+  BA_FARM_CALIBRATION_STRICT = 1,
+  BA_FARM_CALIBRATION_OFF = 2
+};
+
+enum {
+  BA_FARM_OUTPUT_PNG = 0,
+  BA_FARM_OUTPUT_EXR = 1,
+  BA_FARM_OUTPUT_RAW_RGBA8 = 2
+};
+
+enum {
+  BA_FARM_JOB_QUEUED = 0,
+  BA_FARM_JOB_RUNNING = 1,
+  BA_FARM_JOB_COMPLETED = 2,
+  BA_FARM_JOB_CANCELLED = 3,
+  BA_FARM_JOB_FAILED = 4
+};
+
+enum {
+  BA_FARM_EVENT_NONE = 0,
+  BA_FARM_EVENT_PEER_JOINED = 1,
+  BA_FARM_EVENT_PEER_LEFT = 2,
+  BA_FARM_EVENT_PEER_STATE_CHANGED = 3,
+  BA_FARM_EVENT_JOB_PROGRESS = 4,
+  BA_FARM_EVENT_FRAME_VERIFIED = 5,
+  BA_FARM_EVENT_LEASE_GRANTED = 6,
+  BA_FARM_EVENT_LEASE_RECLAIMED = 7,
+  BA_FARM_EVENT_ERROR = 8,
+  BA_FARM_EVENT_CLOSED = 9
+};
+
+enum {
+  BA_FARM_POD_PENDING = 0,
+  BA_FARM_POD_RUNNING = 1,
+  BA_FARM_POD_IDLE = 2,
+  BA_FARM_POD_BUSY = 3,
+  BA_FARM_POD_RETIRING = 4,
+  BA_FARM_POD_UNHEALTHY = 5,
+  BA_FARM_POD_TERMINATED = 6
+};
+
+/* Optional cloud provider descriptor configured on a Home node. */
+typedef struct {
+  const char *name;
+  const char *kind;
+  const char *api_origin;
+  const char *api_key;
+  const char *api_key_env;
+  const char *worker_image;
+  const char *network_volume_id;
+  const char *volume_mount_path;
+  uint64_t budget_cap_micro_usd;
+} BaFarmCloudProviderConfig;
+
+/* Configuration for hosting an in-process ba-farm Home node. */
+typedef struct {
+  const char *runtime_dir;
+  uint16_t bind_port;
+  uint8_t loopback_only;
+  uint8_t enable_relay;
+  uint8_t enable_mdns;
+  uint8_t local_worker;
+  uint16_t reserved;
+  uint32_t device;
+  uint32_t cpu_threads;
+  uint64_t cache_budget_bytes;
+  const char *shared_cache_dir;
+  const char *worker_binary;
+  const BaFarmCloudProviderConfig *cloud_providers;
+  size_t cloud_provider_count;
+} BaFarmHomeConfig;
+
+/* Configuration for joining a Home/mesh programmatically as a Worker node. */
+typedef struct {
+  const char *runtime_dir;
+  const char *hostname;
+  const char *invite_ticket;
+  BaFarm home_farm;
+  uint8_t loopback_only;
+  uint8_t enable_relay;
+  uint8_t enable_mdns;
+  uint8_t reserved;
+  uint32_t device;
+  uint32_t cpu_threads;
+  uint32_t reserved2;
+  uint64_t cache_budget_bytes;
+  const char *shared_cache_dir;
+  const char *worker_binary;
+} BaFarmWorkerConfig;
+
+/* Node identity, QUIC endpoint address, runtime sockets and auth/invite material.
+ * Release owned string pointers with ba_farm_endpoint_info_free. */
+typedef struct {
+  BaHash32 node_id;
+  char *node_id_hex;
+  char *endpoint_addr;
+  uint16_t bound_port;
+  uint16_t role;
+  uint32_t flags;
+  char *runtime_dir;
+  char *watch_sock_path;
+  char *control_sock_path;
+  char *cap_path;
+  uint8_t auth_token[32];
+  char *invite_ticket;
+} BaFarmEndpointInfo;
+
+/* Peer roster entry. Release array with ba_farm_peers_free(peers, count). */
+typedef struct {
+  BaHash32 peer_id;
+  BaHash32 abi_tag;
+  char *peer_id_hex;
+  char *hostname;
+  char *gpu_name;
+  char *provider;
+  uint32_t role;
+  uint32_t state;
+  uint32_t device;
+  uint32_t cpu_threads;
+  uint64_t vram_mib;
+  double rtt_ms;
+  uint32_t active_leases;
+  uint32_t reserved;
+  uint64_t cache_used_bytes;
+  uint64_t cache_hit_bytes;
+} BaFarmPeer;
+
+/* Flat waitable watch event (zero heap pointers; safe to copy by value). */
+typedef struct {
+  uint32_t kind;
+  uint32_t peer_state;
+  BaFarmJob job_id;
+  BaHash32 peer_id;
+  int32_t frame;
+  uint32_t completed_frames;
+  uint32_t total_frames;
+  uint32_t error_code;
+  uint64_t timestamp_ms;
+  uint64_t elapsed_ms;
+  uint64_t payload_bytes;
+} BaFarmWatchEvent;
+
+/* One per-frame BSG1 descriptor + arena pair for animated BSG1 sequence submission. */
+typedef struct {
+  int32_t frame;
+  uint32_t reserved;
+  const uint8_t *descriptor;
+  size_t descriptor_len;
+  const uint8_t *arena;
+  size_t arena_len;
+  const char *descriptor_path;
+  const char *arena_path;
+} BaFarmBsg1Frame;
+
+/* Scene job submission descriptor (.blend or BSG1 snapshot/sequence). */
+typedef struct {
+  const char *blend_path;
+  const uint8_t *blend_data;
+  size_t blend_len;
+  const char *bsg_descriptor_path;
+  const char *bsg_arena_path;
+  const uint8_t *bsg_descriptor;
+  size_t bsg_descriptor_len;
+  const uint8_t *bsg_arena;
+  size_t bsg_arena_len;
+  const BaFarmBsg1Frame *bsg_frames;
+  size_t bsg_frame_count;
+  const int32_t *frames;
+  size_t frame_count;
+  int32_t frame_start;
+  int32_t frame_end;
+  int32_t frame_step;
+  uint32_t width;
+  uint32_t height;
+  uint32_t samples;
+  uint32_t device;
+  uint32_t calibration_mode;
+  uint8_t cloud_only;
+  uint8_t force_cloud;
+  uint8_t denoise;
+  uint8_t output_format;
+  uint32_t chunk_size;
+  uint32_t reserved;
+  const char *output_dir;
+} BaFarmSceneDesc;
+
+/* Raw numeric job progress and transfer counters. */
+typedef struct {
+  uint32_t state;
+  uint32_t active_workers;
+  uint64_t total_frames;
+  uint64_t completed_frames;
+  uint64_t verified_frames;
+  uint64_t failed_frames;
+  uint64_t in_flight_frames;
+  uint64_t home_frames;
+  uint64_t p2p_bytes;
+  uint64_t elapsed_ms;
+} BaFarmJobStatus;
+
+/* Verified frame receipt delivered to optional BaFarmFrameCallback in ba_farm_job_wait. */
+typedef struct {
+  BaFarmJob job_id;
+  int32_t frame;
+  uint32_t ordinal;
+  BaHash32 worker_id;
+  BaHash32 sha256;
+  uint64_t byte_len;
+  uint64_t elapsed_ms;
+  uint64_t verified_frames;
+  uint64_t total_frames;
+} BaFarmFrameEvent;
+
+typedef void (*BaFarmFrameCallback)(const BaFarmFrameEvent *event, void *user_data);
+
+/* Cloud pod entry. Release array with ba_farm_cloud_pods_free(pods, count). */
+typedef struct {
+  char *pod_id;
+  char *provider;
+  char *name;
+  char *gpu_sku;
+  char *region;
+  char *network_volume_id;
+  char *worker_image;
+  uint32_t gpu_count;
+  uint32_t state;
+  uint64_t rate_micro_usd_hr;
+  uint64_t uptime_s;
+  BaHash32 peer_id;
+} BaFarmCloudPod;
+
+/* Cloud pod scale/spawn descriptor (zero arbitrary SKU or count caps). */
+typedef struct {
+  const char *provider;
+  const char *gpu_sku;
+  uint32_t count;
+  uint32_t gpus_per_pod;
+  const char *const *regions;
+  size_t region_count;
+  const char *network_volume_id;
+  const char *volume_mount_path;
+  const char *worker_image;
+  uint32_t disk_gb;
+  uint32_t max_lifetime_s;
+  uint64_t budget_cap_micro_usd;
+} BaFarmCloudScaleDesc;
+
+/* 1. Node & Broker Handle Lifecycle */
+BaStatus ba_farm_connect(const char *runtime_dir, const char *cap_path, BaFarm *out_farm);
+BaStatus ba_farm_start_home(const BaFarmHomeConfig *config, BaFarm *out_farm);
+BaStatus ba_farm_start_worker(const BaFarmWorkerConfig *config, BaFarmWorker *out_worker);
+BaStatus ba_farm_endpoint_info(BaFarm farm, BaFarmEndpointInfo *out_info);
+BaStatus ba_farm_endpoint_info_free(BaFarmEndpointInfo *info);
+BaStatus ba_farm_issue_invite(BaFarm farm, const BaHash32 *worker_node_id,
+                              uint64_t lifetime_s, BaBytes *out_ticket);
+BaStatus ba_farm_shutdown(BaFarm farm);
+BaStatus ba_farm_free(BaFarm farm);
+
+/* 2. Raw Peer Roster & Waitable Watch Stream */
+BaStatus ba_farm_peers(BaFarm farm, BaFarmPeer **out_peers, size_t *out_count);
+BaStatus ba_farm_peers_free(BaFarmPeer *peers, size_t count);
+BaStatus ba_farm_watch_open(BaFarm farm, BaFarmWatch *out_watch);
+BaStatus ba_farm_watch_poll(BaFarmWatch watch, int64_t timeout_ms, BaFarmWatchEvent *out_event);
+/* Returns a kernel-waitable file descriptor (Unix) or SOCKET (Windows), or -1 on invalid handle. */
+int64_t ba_farm_watch_fd(BaFarmWatch watch);
+BaStatus ba_farm_watch_close(BaFarmWatch watch);
+
+/* 3. Raw Job Submission, Control & Frame Retrieval */
+BaStatus ba_farm_submit_scene(BaFarm farm, const BaFarmSceneDesc *desc, BaFarmJob *out_job);
+BaStatus ba_farm_job_status(BaFarm farm, BaFarmJob job_id, BaFarmJobStatus *out_status);
+BaStatus ba_farm_job_wait(BaFarm farm, BaFarmJob job_id, int64_t timeout_ms,
+                          BaFarmFrameCallback on_frame, void *user_data,
+                          BaFarmJobStatus *out_status);
+BaStatus ba_farm_job_cancel(BaFarm farm, BaFarmJob job_id);
+BaStatus ba_farm_job_read_frame(BaFarm farm, BaFarmJob job_id, int32_t frame, BaBytes *out_bytes);
+
+/* 4. Raw BLAKE3 Content-Addressed Store (CAS) & Prioritized QUIC/Mesh Blob Staging */
+BaStatus ba_farm_cas_put(BaFarm farm, const uint8_t *data, size_t len, BaHash32 *out_hash32);
+BaStatus ba_farm_cas_get(BaFarm farm, const BaHash32 *hash32, BaBytes *out_bytes);
+BaStatus ba_farm_cas_has(BaFarm farm, const BaHash32 *hash32, uint32_t *out_present);
+
+/* 5. Raw Cloud Provider / Pod Control */
+BaStatus ba_farm_cloud_list_pods(BaFarm farm, const char *provider,
+                                 BaFarmCloudPod **out_pods, size_t *out_count);
+BaStatus ba_farm_cloud_pods_free(BaFarmCloudPod *pods, size_t count);
+BaStatus ba_farm_cloud_scale(BaFarm farm, const BaFarmCloudScaleDesc *scale_desc);
+BaStatus ba_farm_cloud_terminate(BaFarm farm, const char *provider, const char *pod_id);
+
 #ifdef __cplusplus
 }
 #endif

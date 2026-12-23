@@ -57,7 +57,7 @@ impl Meter {
 pub(crate) struct Live {
     edges: BTreeMap<Key, Counter>,
     recent: VecDeque<Job>,
-    costs: Arc<Costs>,
+    pub(super) costs: Arc<Costs>,
 }
 
 #[derive(Default)]

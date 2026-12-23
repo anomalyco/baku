@@ -27,7 +27,7 @@ $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 $name = "baku-lib-$Version-windows-x64"
 $temp = Join-Path ([IO.Path]::GetTempPath()) "baku-lib-$([guid]::NewGuid())"
 $stage = if ($StageOnly -or $Pack) { Join-Path $Out "stage\$name" } else { Join-Path $temp $name }
-$bindings = 'baku.blood', 'package.blood', 'smoke.blood'
+$bindings = 'baku.blood', 'ba_farm.blood', 'package.blood', 'smoke.blood'
 $files = @('bin\ba_ffi.dll', 'lib\ba_ffi.dll.lib', 'lib\pkgconfig\baku.pc', 'include\baku.h', 'LICENSE')
 $files += $bindings | ForEach-Object { "bindings\blood\$_" }
 # As tools/release-build.ps1: the CPython C API is exported undecorated, boost::python mangled.
@@ -108,7 +108,7 @@ function Test-Sdk([string] $Sdk) {
     if ($headers -cmatch '\b_?(Py[A-Z_]|BPY_|boost.*python)' -or $headers -match 'python.*\.dll') {
         throw 'Python symbols or dependencies'
     }
-    foreach ($symbol in 'ba_last_error', 'ba_scene_new', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options') {
+    foreach ($symbol in 'ba_last_error', 'ba_bytes_free', 'ba_scene_new', 'ba_fluid_step_ns', 'ba_render_bsg1_with_options', 'ba_farm_start_home', 'ba_farm_cas_put') {
         # With a local PDB, dumpbin appends " = name" to the export.
         if (!($headers -cmatch "^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+$symbol(\s+=\s+$symbol)?\s*$")) {
             throw "Missing export $symbol"

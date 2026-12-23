@@ -32,6 +32,45 @@ use tokio::sync::{Notify, Semaphore};
 mod cloud;
 pub mod telemetry;
 
+/// Raw binary peer entry without JSON serialization or 24-char label scrubbing.
+#[derive(Clone, Debug)]
+pub struct RawPeer {
+    pub id: [u8; 32],
+    pub hostname: String,
+    pub label: String,
+    pub is_cloud: bool,
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub refused: bool,
+    pub device: Device,
+    pub native_gpu: Option<String>,
+    pub abi: Hash,
+    pub profile: Hash,
+    pub rtt_us: Option<u64>,
+    pub active_leases: u32,
+    pub cache_used_bytes: u64,
+    pub cache_hit_bytes: u64,
+    pub provider: String,
+    pub health_status: &'static str,
+    pub route: Option<EndpointAddr>,
+}
+
+/// Raw binary run status counters without JSON serialization.
+#[derive(Clone, Copy, Debug)]
+pub struct RawRunStatus {
+    pub stage: &'static str,
+    pub total_frames: u64,
+    pub verified_frames: u64,
+    pub in_flight_frames: u64,
+    pub retries: u64,
+    pub failed: bool,
+    pub cancelled: bool,
+    pub home_frames: u64,
+    pub p2p_bytes: u64,
+    pub elapsed_ms: u64,
+    pub active_workers: u32,
+}
+
 /// A release/build fence and a separately certified render cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cohort {
@@ -698,6 +737,32 @@ impl Drop for Upload<'_> {
     }
 }
 
+fn peer_endpoint_addr(id: EndpointId, p: &Peer) -> Option<EndpointAddr> {
+    if let Some(mut route) = p.route.clone() {
+        if let PeerLink::Quic(conn) = &p.conn {
+            let observed = conn
+                .paths()
+                .iter()
+                .find(|path| path.is_selected() && path.is_ip())
+                .map(|path| path.remote_addr().clone());
+            crate::endpoint::seed_routes(&mut route, observed);
+        }
+        return Some(route);
+    }
+    if let PeerLink::Quic(conn) = &p.conn {
+        let addrs: Vec<_> = conn
+            .paths()
+            .iter()
+            .filter(|path| path.is_ip())
+            .map(|path| path.remote_addr().clone())
+            .collect();
+        if !addrs.is_empty() {
+            return Some(EndpointAddr::from_parts(id, addrs));
+        }
+    }
+    None
+}
+
 impl Home {
     pub fn new(trust: Trust, dir: PathBuf, cohorts: Vec<Cohort>) -> Result<Self> {
         ensure!(
@@ -1096,6 +1161,246 @@ impl Home {
                 .find(|r| *r == reason)
                 .unwrap_or("local_only"),
         );
+    }
+
+    /// Raw binary peer roster across all connected, reconnecting, cloud and paired peers.
+    pub fn raw_peers(&self) -> Vec<RawPeer> {
+        let s = self.lock();
+        let mut assignments = s.assignments();
+        let costs = s.live.costs.clone();
+        let mut out = Vec::with_capacity(s.peers.len() + s.trust.peers().len());
+        for (id, p) in &s.peers {
+            let (_, rtt) = p.conn.path();
+            let assignment = assignments
+                .remove(&p.reconnecting_owner.unwrap_or(p.owner))
+                .unwrap_or_default();
+            let pod = p.cloud.and_then(|k| costs.pods.get(&hex::encode(k)));
+            let state = if pod.is_some_and(|c| c.retiring) {
+                "draining"
+            } else {
+                assignment.state(p.state)
+            };
+            out.push(RawPeer {
+                id: *id.as_bytes(),
+                hostname: p.hostname.clone(),
+                label: p.label.clone(),
+                is_cloud: p.cloud.is_some(),
+                state,
+                reason: p.reason,
+                refused: p.refusal.is_some() || p.health_status.is_dead(),
+                device: p.cohort.device,
+                native_gpu: p.native.as_ref().map(|c| c.gpu.clone()),
+                abi: p.cohort.abi,
+                profile: p.cohort.profile,
+                rtt_us: rtt.map(|d| d.as_micros() as u64),
+                active_leases: assignment.frames.len() as u32,
+                cache_used_bytes: p.meter.used,
+                cache_hit_bytes: p.hits,
+                provider: pod.map(|c| c.provider.clone()).unwrap_or_default(),
+                health_status: p.health_status.as_str(),
+                route: peer_endpoint_addr(*id, p),
+            });
+        }
+        for id in s.trust.peers() {
+            if !s.peers.contains_key(&id) {
+                out.push(RawPeer {
+                    id: *id.as_bytes(),
+                    hostname: String::new(),
+                    label: String::new(),
+                    is_cloud: false,
+                    state: "offline",
+                    reason: Some("worker_offline"),
+                    refused: false,
+                    device: self
+                        .0
+                        .cohorts
+                        .last()
+                        .map(|c| c.device)
+                        .unwrap_or(Device::Cpu),
+                    native_gpu: None,
+                    abi: [0; 32],
+                    profile: [0; 32],
+                    rtt_us: None,
+                    active_leases: 0,
+                    cache_used_bytes: 0,
+                    cache_hit_bytes: 0,
+                    provider: String::new(),
+                    health_status: "unknown",
+                    route: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Raw binary run status counters for an active run.
+    pub fn raw_run_status(&self, id: Id) -> Option<RawRunStatus> {
+        let s = self.lock();
+        let r = s.runs.get(&id)?;
+        let mut active_set = BTreeSet::new();
+        for (owner, _) in r.scheduler.assignments() {
+            active_set.insert(owner.peer);
+        }
+        for probe in r.probes.values().filter(|p| p.metrics.is_none()) {
+            for (owner, _) in probe.scheduler.assignments() {
+                active_set.insert(owner.peer);
+            }
+        }
+        let active_workers = if active_set.is_empty() {
+            r.contributors.len() as u32
+        } else {
+            active_set.len() as u32
+        };
+        Some(RawRunStatus {
+            stage: r.stage(),
+            total_frames: r.spec.frames.len() as u64,
+            verified_frames: r.scheduler.verified() as u64,
+            in_flight_frames: r.scheduler.in_flight() as u64,
+            retries: r.scheduler.retries() as u64,
+            failed: r.scheduler.failed(),
+            cancelled: r.cancel.is_cancelled(),
+            home_frames: u64::from(r.local_count),
+            p2p_bytes: r.peer_bytes,
+            elapsed_ms: r.started.elapsed().as_millis() as u64,
+            active_workers,
+        })
+    }
+
+    /// Whether `peer` currently holds a live LAN pairing or live cloud binding on this Home.
+    pub fn is_admitted_peer(&self, peer: EndpointId) -> bool {
+        let s = self.lock();
+        s.trust.admitted(peer)
+            || s.peers
+                .get(&peer)
+                .and_then(|p| p.cloud)
+                .is_some_and(|grant| s.cloud.bound(self, peer, grant))
+    }
+
+    /// Live peer endpoint addresses for authenticated mesh CAS lookups.
+    pub fn live_peer_addrs(&self) -> Vec<EndpointAddr> {
+        let s = self.lock();
+        s.peers
+            .iter()
+            .filter(|(_, p)| p.conn.open())
+            .filter_map(|(&id, p)| peer_endpoint_addr(id, p))
+            .collect()
+    }
+
+    /// Start an unbounded raw run without `MAX_RUNS`, `100_000`-frame, or pre-connected-LAN gates.
+    pub fn start_raw(
+        &self,
+        mut spec: RunSpec,
+        generation: Id,
+        cloud_members: Option<BTreeMap<EndpointId, Id>>,
+        lan_enabled: bool,
+        skip_home: bool,
+        scene: impl AsRef<[u8]> + Send + Sync + 'static,
+    ) -> Result<RunHandle> {
+        ensure!(
+            spec.recipe.dimensions().is_some()
+                && !spec.frames.is_empty()
+                && u32::try_from(spec.frames.len()).is_ok()
+                && !scene.as_ref().is_empty()
+                && (scene.as_ref().len() as u64) <= crate::manifest::MAX_DATA,
+            "invalid run parameters"
+        );
+        let cloud = cloud_members
+            .filter(|m| !m.is_empty())
+            .map(|peers| cloud::Members {
+                document: generation,
+                peers,
+            });
+        {
+            let s = self.lock();
+            if let Some(m) = &cloud {
+                spec.recipe.device = m.effective_device(&s, spec.recipe.device, skip_home);
+            }
+        }
+        let access = Access {
+            lan: lan_enabled.then_some(generation),
+            cloud,
+            skip_home,
+        };
+        ensure!(access.current(self, &spec.session), "stale run authority");
+        let slices = crate::slices::Index::parse(scene.as_ref())?;
+        let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;
+        let descriptor = manifest.encode()?;
+        let digest = sha256(&descriptor);
+        let id = random();
+        let mut scheduler = Scheduler::new(&spec.frames, spec.chunk_size)?;
+        let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
+        let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
+        let mut s = self.lock();
+        ensure!(
+            !(self.0.upgrading)() && !s.runs.contains_key(&id),
+            "broker unavailable"
+        );
+        let local = if skip_home {
+            VecDeque::new()
+        } else {
+            let first = scheduler
+                .pull(LOCAL, access.lanes(&s), self.now())
+                .context("empty run")?;
+            queue(first)
+        };
+        s.runs.insert(
+            id,
+            Run {
+                id,
+                access,
+                identities: BTreeMap::new(),
+                spec,
+                scene_label: String::new(),
+                direct: None,
+                scheduler,
+                journal,
+                receipts: VecDeque::new(),
+                slices,
+                swarm: Default::default(),
+                peer_bytes: 0,
+                sample_bytes: 0,
+                max_sample_bytes: 0,
+                bundle: Arc::new(Bundle {
+                    view: None,
+                    scene: Arc::new(scene),
+                    manifest,
+                    descriptor,
+                    digest,
+                }),
+                cancel: CancellationToken::new(),
+                declined: BTreeSet::new(),
+                restarted: BTreeSet::new(),
+                refusal: None,
+                last_committed: None,
+                input: 0,
+                hits: 0,
+                output: 0,
+                contributors: BTreeMap::new(),
+                relay: Default::default(),
+                publication: None,
+                local_count: 0,
+                calibration_leader: None,
+                probes: Default::default(),
+                next_probe_slot: 0,
+                mixed: None,
+                trace: Default::default(),
+                stale_rejections: 0,
+                started: self.now(),
+                issued_attempts: local
+                    .iter()
+                    .map(|&(attempt, unit)| ((attempt, unit.ordinal), (LOCAL.peer, unit)))
+                    .collect(),
+            },
+        );
+        s.order.push_back(id);
+        s.reason = None;
+        self.0.changed.notify_waiters();
+        Ok(RunHandle {
+            home: self.clone(),
+            id,
+            local,
+            delivered: 0,
+        })
     }
 
     pub fn snapshot(&self) -> Value {

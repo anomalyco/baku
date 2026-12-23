@@ -1,6 +1,123 @@
 namespace baku;
 
-fn run() -> u8 needs { Baku } fails { BaError } {
+priv fn run_farm_smoke() -> u8 needs { Baku, BakuFarm, std.Unsafe } fails { BaError } {
+    // Verify exact C ABI struct sizes match include/baku.h on 64-bit targets.
+    if std.mem.size_of<BaBytes>() != 24u64 { return 20u8 }
+    if std.mem.size_of<BaHash32>() != 32u64 { return 21u8 }
+    if std.mem.size_of<BaFarmHomeConfig>() != 64u64 { return 22u8 }
+    if std.mem.size_of<BaFarmWorkerConfig>() != 72u64 { return 23u8 }
+    if std.mem.size_of<BaFarmEndpointInfo>() != 128u64 { return 24u8 }
+    if std.mem.size_of<BaFarmPeer>() != 152u64 { return 25u8 }
+    if std.mem.size_of<BaFarmWatchEvent>() != 88u64 { return 26u8 }
+    if std.mem.size_of<BaFarmSceneDesc>() != 160u64 { return 27u8 }
+    if std.mem.size_of<BaFarmJobStatus>() != 72u64 { return 28u8 }
+    if std.mem.size_of<BaFarmFrameEvent>() != 112u64 { return 29u8 }
+    if std.mem.size_of<BaFarmCloudPod>() != 112u64 { return 30u8 }
+    if std.mem.size_of<BaFarmCloudScaleDesc>() != 80u64 { return 31u8 }
+
+    let home_cfg = default_home_config()
+    home_cfg.loopback_only = 1u8
+    home_cfg.device = BA_FARM_DEVICE_CPU
+    let home: u64 = farm_start_home(home_cfg)?
+
+    let info = farm_endpoint_info(home)?
+    if info.node_id_hex.len != 64u64 || info.bound_port == 0u16 {
+        farm_free(home)?
+        return 32u8
+    }
+
+    let watch: u64 = farm_watch_open(home)?
+    let fd: i64 = farm_watch_fd(watch)?
+    if fd < 0i64 {
+        farm_watch_close(watch)?
+        farm_free(home)?
+        return 33u8
+    }
+    let idle_ev = farm_watch_poll(watch, 0i64)?
+    if idle_ev.kind != BA_FARM_EVENT_NONE {
+        farm_watch_close(watch)?
+        farm_free(home)?
+        return 34u8
+    }
+
+    let w_cfg = default_worker_config()
+    w_cfg.home_farm = home
+    w_cfg.loopback_only = 1u8
+    w_cfg.hostname = cstr_ptr(c"blood-worker-1")
+    let worker: u64 = farm_start_worker(w_cfg)?
+
+    let join_ev = farm_watch_poll(watch, 5000i64)?
+    if join_ev.kind != BA_FARM_EVENT_PEER_JOINED && join_ev.kind != BA_FARM_EVENT_PEER_STATE_CHANGED {
+        farm_watch_close(watch)?
+        farm_free(worker)?
+        farm_free(home)?
+        return 35u8
+    }
+
+    let roster = farm_peers(home)?
+    if roster.len() < 2u64 {
+        farm_watch_close(watch)?
+        farm_free(worker)?
+        farm_free(home)?
+        return 36u8
+    }
+
+    // Stage a 5 MiB binary payload in Home CAS and pull/verify it on Worker across QUIC mesh!
+    let blob_len: u64 = 5u64 * 1024u64 * 1024u64 + 37u64
+    let payload = std.Vec.with_capacity<u8>(blob_len)
+    let idx: u64 = 0u64
+    while idx < blob_len {
+        payload.push(((idx * 131u64 + 17u64) & 255u64).to_u8())
+        idx = idx + 1u64
+    }
+    let digest: BaHash32 = farm_cas_put(home, payload.view_of())?
+    if !farm_cas_has(home, digest)? {
+        farm_watch_close(watch)?
+        farm_free(worker)?
+        farm_free(home)?
+        return 37u8
+    }
+    if !farm_cas_has(worker, digest)? {
+        farm_watch_close(watch)?
+        farm_free(worker)?
+        farm_free(home)?
+        return 38u8
+    }
+    let fetched = farm_cas_get(worker, digest)?
+    if fetched.len() != blob_len {
+        farm_watch_close(watch)?
+        farm_free(worker)?
+        farm_free(home)?
+        return 39u8
+    }
+    let check_idx: u64 = 0u64
+    while check_idx < blob_len {
+        if fetched[check_idx] != payload[check_idx] {
+            farm_watch_close(watch)?
+            farm_free(worker)?
+            farm_free(home)?
+            return 40u8
+        }
+        check_idx = check_idx + 4093u64
+    }
+
+    farm_watch_close(watch)?
+    farm_shutdown(worker)?
+    farm_free(worker)?
+    farm_shutdown(home)?
+    farm_free(home)?
+
+    let after_free: i32 = try {
+        farm_free(home)?
+        BA_OK
+    } catch {
+        BaError { status } => status
+    }
+    if after_free != BA_INVALID_HANDLE { return 41u8 }
+    0u8
+}
+
+fn run() -> u8 needs { Baku, BakuFarm, std.Unsafe } fails { BaError } {
     let scene: u64 = scene_new()?
     let vertices: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]
     let faces: [u32; 3] = [0u32, 1u32, 2u32]
@@ -103,11 +220,12 @@ fn run() -> u8 needs { Baku } fails { BaError } {
         BaError { status } => status
     }
     if rendered != BA_OK && rendered != BA_IO { return 12u8 }
-    0u8
+
+    run_farm_smoke()?
 }
 
 pub fn main() -> u8 {
-    provide { Baku } {
+    provide { Baku, BakuFarm, std.Unsafe } {
         try {
             run()?
         } catch {
