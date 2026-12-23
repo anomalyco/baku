@@ -1,6 +1,6 @@
 ---
 name: baku-blood
-description: Author, light, simulate and visually verify 3D films in Blood 0.0.19 with Baku, native GPU fluids, rigged actors and Cycles.
+description: Author, light, simulate and visually verify 3D films in Blood 0.0.20 with Baku, native GPU fluids, rigged actors and Cycles.
 ---
 
 # Direct a shot in Blood
@@ -40,7 +40,7 @@ Programmatic APIs (also available in `ba run *.blood` via `BaHostApi`):
 
 ## First run
 
-From a source checkout or extracted SDK on Linux, use Blood **0.0.19** and the bundled Cycles worker. A source build also needs Rust and Clang. Live solvers need a compute GPU even for CPU rendering.
+From a source checkout or extracted SDK on Linux, use Blood **0.0.20** and the bundled Cycles worker. A source build also needs Rust and Clang. Live solvers need a compute GPU even for CPU rendering.
 
 ```sh
 blood --version

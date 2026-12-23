@@ -1,6 +1,6 @@
 //! Single-command transactional `ba run <script|->` workflow.
 //! Supports both confined Psychoscript JS (`scene.js`) and warm-session hot-loaded
-//! Blood 0.0.19 (`scene.blood` via `dlopen` + `BaHostApi` vtable on `ba-daemon`).
+//! Blood 0.0.20 (`scene.blood` via `dlopen` + `BaHostApi` vtable on `ba-daemon`).
 
 use crate::{blood_compile, client, error::CliError, native, output, session};
 use anyhow::{Context, Result, bail, ensure};

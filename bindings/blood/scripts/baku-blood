@@ -5,8 +5,8 @@ pkg=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$pkg/../.." && pwd)
 blood=${BLOOD:-blood}
 case "$("$blood" --version)" in
-  "blood 0.0.19 "*) ;;
-  *) echo "Set BLOOD to a Blood 0.0.19 executable" >&2; exit 2 ;;
+  "blood 0.0.20 "*) ;;
+  *) echo "Set BLOOD to a Blood 0.0.20 executable" >&2; exit 2 ;;
 esac
 action=${1:-help}
 name=${2:-demo_blood_rig}

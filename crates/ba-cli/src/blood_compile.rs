@@ -1,4 +1,4 @@
-//! Blood 0.0.19 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
+//! Blood 0.0.20 hot-load compiler, ergonomic script trampoline, and BLAKE3 artifact cache.
 //!
 //! Compiles zero-boilerplate `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into
 //! compact C-ABI shared libraries (`<runtime>/blood-cache/<blake3>.<dll>`) exporting
@@ -149,7 +149,7 @@ pub fn discover_blood() -> Result<PathBuf> {
         }
     }
     anyhow::bail!(
-        "Blood 0.0.19 compiler not found (searched $BLOOD, $PATH, and ~/.local/bin/blood)"
+        "Blood 0.0.20 compiler not found (searched $BLOOD, $PATH, and ~/.local/bin/blood)"
     )
 }
 
@@ -178,8 +178,8 @@ fn verify_blood_version(blood_bin: &Path) -> Result<()> {
     );
     let ver = String::from_utf8_lossy(&out.stdout);
     ensure!(
-        ver.trim_start().starts_with("blood 0.0.19"),
-        "expected Blood 0.0.19, got '{}'",
+        ver.trim_start().starts_with("blood 0.0.20"),
+        "expected Blood 0.0.20, got '{}'",
         ver.trim()
     );
     Ok(())
