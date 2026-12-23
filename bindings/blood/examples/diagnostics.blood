@@ -2,6 +2,67 @@
 /// The flag's two top corners stay pinned while the ball falls onto the floor.
 namespace baku.diagnostics
 
+priv fn verify_sdk_subsystems() needs { baku.Baku } fails { baku.BaError } {
+    let s = baku.Scene.new()?
+    defer s.close()?
+    let m = s.material("DiagSteel", baku.pbr(0.7, 0.72, 0.76, 0.9, 0.25))?
+    let tri = s.mesh("Dyn", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0u32, 1u32, 2u32])?.mat(m)?
+    let _ = tri.update_mesh([0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 2.0, 1.0], [], [])?
+    tri.hide()?
+    let blk = s.box("Blk", 1.0, 1.0, 1.0)?
+        .bevel_ex(0.05, 2u32, 0.5, false)?
+        .subdivide(1u32, 0.2)?
+        .smooth_verts(0.25, 1u32)?
+        .recalc_normals(false)?
+        .merge_by_distance(0.0001)?
+        .add_modifier("Sub", baku.ModifierSpec { kind: baku.ModifierKind.Subsurf, count: 1u32 })?
+    let sheet = s.plane("Sh", 1.0, 1.0)?
+        .extrude([0.0, 0.0, 0.2], 0.9)?
+        .solidify(0.02, 0.0)?
+        .array(2u32, [1.5, 0.0, 0.0])?
+        .mirror_axes(baku.BA_AXIS_X)?
+    let vmesh = s.plane("Vg", 1.0, 1.0)?.vertex_group("Pin", [1.0, 1.0, 0.0, 0.0])?
+    let g = s.graph("DiagProc")?
+    let tc = g.tex_coord()?
+    let mp = g.mapping([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?.input("vector", tc, "object")?
+    let ns = g.noise(5.0, 3.0, 0.5)?.input("vector", mp, "vector")?
+    let vr = g.voronoi(6.0, "f1")?.input("vector", mp, "vector")?
+    let rm = g.color_ramp([
+        baku.RampStop { pos: 0.0, color: [0.05, 0.05, 0.08, 1.0] },
+        baku.RampStop { pos: 1.0, color: [0.85, 0.78, 0.72, 1.0] },
+    ])?.input("fac", ns, "fac")?
+    let ao_n = g.ao(0.4, 8i32)?
+    let mx = g.mix_color("multiply", 0.5)?.input("a", rm, "color")?.input("b", ao_n, "color")?
+    let bp = g.bump(0.1, 0.02)?.input("height", vr, "distance")?
+    let _ = g.bsdf().input("base_color", mx, "result")?.input("normal", bp, "normal")?
+    let vol = g.principled_volume(0.01, 0.2, [0.9, 0.9, 1.0])?
+    let _ = g.volume(vol, "volume")?
+    let _ = blk.mat(g.mat)?.key_scale(0u32, 1.0, 1.0, 1.0)?.interp(3u32, baku.Interp.Bezier)?.constraint(baku.ConstraintKind.TrackTo, sheet, 1.0)?
+    let _ = s.light(baku.area(100.0, 1.0).at(0.0, 0.0, 3.0))?
+        .key_energy(0u32, 100.0)?
+        .key_color(0u32, 1.0, 1.0, 1.0)?
+        .key_temperature(0u32, 5600.0)?
+        .spread(1.0)?
+        .ray_visibility(31u32)?
+        .interp(baku.Interp.Step)?
+    s.world_sky(baku.WorldSky {})?
+    s.world_fog(baku.WorldFog { density: 0.01 })?
+    s.camera_ex(baku.CameraEx { shift_x: 0.01 })?
+    s.camera_key_loc(0u32, 0.0, -4.0, 1.5)?
+    s.camera_key_target(0u32, 0.0, 0.0, 0.5)?
+    s.camera_key_lens(0u32, 50.0)?
+    s.camera_key_dof(0u32, 4.0, 2.8)?
+    s.camera_shutter(0.5)?
+    s.camera_interp(baku.Interp.Bezier)?
+    s.color_config(baku.ColorConfig { view_transform: "AgX" })?
+    s.glare(baku.GlareConfig { enabled: 1u32 })?
+    s.force_field(baku.ForceField { kind: baku.BA_FORCE_WIND, strength: 1.0 })?
+    let _ = (vmesh, baku.auto_beats(1u32, 10u32, 2u32)?, baku.layout_from_name("grid")?, baku.preset_from_name("preview")?)
+    s.export_asset(0u32, "diag_roundtrip.obj")?
+    let _ = s.import_asset("diag_roundtrip.obj")?
+    s.lint()?
+}
+
 priv fn sample(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let f = baku.Film { width: 192, height: 192, device: "OPTIX", samples: 8 }
     s.light(baku.area(48.0,1.0).at(-1.0,-1.5,1.8).look_at(0.0,0.0,0.5))?
@@ -28,6 +89,7 @@ priv fn sample(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.frame(7)?
     if baku.clearance(ball,floor)? >= 0.9 { fail baku.BaError { status: baku.BA_ENGINE } }
     s.lint()?
+    verify_sdk_subsystems()?
     flag.bake(f,7,"DIFFUSE",4,"","flag.png")?
     s.render_aovs(f,7,"beauty,normal,depth,albedo","diagnostics.exr")?
     s.render_aovs(f,7,"ao","ao.png")?

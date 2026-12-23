@@ -42,8 +42,9 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
         symbols: [\n\
             \"ba_hotload_*\",\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
+            \"ba_light_*\", \"ba_anim_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
-            \"ba_ext_*\", \"ba_armature_set_bone_pose\", \"ba_anim_solve_fullbody_ik\",\n\
+            \"ba_ext_*\", \"ba_armature_set_bone_pose\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
             \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\

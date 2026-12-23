@@ -365,7 +365,11 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
         pointer(indices.cast_mut())?;
         with(&SCENES, scene, |doc| {
             let meshes = &mut doc.scene.meshes;
-            if meshes.iter().any(|m| m.name == name) {
+            if meshes
+                .iter()
+                .enumerate()
+                .any(|(i, m)| !doc.film.hidden.contains(&(i as u32)) && m.name == name)
+            {
                 return Err(invalid("duplicate mesh name"));
             }
             // SAFETY: both lengths bounded above; arrays are borrowed for this call only.
@@ -395,6 +399,133 @@ pub unsafe extern "C" fn ba_scene_add_mesh(
             });
             doc.edited = true;
             unsafe { out.write(id) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// See `include/baku.h` for required buffer lengths, alignment and string lifetimes.
+/// `xyz` has `xyz_len` floats (multiple of 3). `normals` is optional (`normals_len == 0`
+/// clears custom normals; otherwise `xyz_len` for per-vertex or `corner_count * 3` for
+/// per-corner normals). `indices` is optional (`indices_len == 0` preserves existing
+/// topology, UVs, and material assignment).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_update_mesh(
+    scene: u64,
+    mesh_id: u32,
+    xyz: *const f32,
+    xyz_len: usize,
+    normals: *const f32,
+    normals_len: usize,
+    indices: *const u32,
+    indices_len: usize,
+) -> BaStatus {
+    boundary(|| {
+        if xyz_len < 9 || !xyz_len.is_multiple_of(3) {
+            return Err(invalid("xyz_len must be a multiple of 3 and >= 9"));
+        }
+        let vertex_count = xyz_len / 3;
+        if vertex_count > MAX_VERTICES || vertex_count > isize::MAX as usize / 12 {
+            return Err(invalid("vertex count out of range"));
+        }
+        let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), vertex_count)? };
+        if positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("nonfinite vertex position"));
+        }
+        let new_tris = if indices_len > 0 {
+            if !indices_len.is_multiple_of(3) {
+                return Err(invalid("indices_len must be a multiple of 3"));
+            }
+            let tri_count = indices_len / 3;
+            if tri_count > MAX_TRIANGLES || tri_count > isize::MAX as usize / 12 {
+                return Err(invalid("triangle count out of range"));
+            }
+            let tris = unsafe { slice(indices.cast::<[u32; 3]>(), tri_count)? };
+            if tris.iter().any(|&[a, b, c]| {
+                a == b || a == c || b == c || a.max(b).max(c) as usize >= vertex_count
+            }) {
+                return Err(invalid("invalid or degenerate triangle index"));
+            }
+            Some(tris)
+        } else {
+            None
+        };
+        let custom_normals = if normals_len > 0 {
+            if !normals_len.is_multiple_of(3) {
+                return Err(invalid("normals_len must be a multiple of 3"));
+            }
+            let n_count = normals_len / 3;
+            let norms = unsafe { slice(normals.cast::<[f32; 3]>(), n_count)? };
+            if norms.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(invalid("nonfinite normal"));
+            }
+            Some(norms)
+        } else {
+            None
+        };
+        with(&SCENES, scene, |doc| {
+            if doc.film.hidden.contains(&mesh_id) {
+                return Err(invalid("cannot update removed mesh"));
+            }
+            let mesh = doc
+                .scene
+                .meshes
+                .get_mut(mesh_id as usize)
+                .ok_or_else(|| invalid("mesh index"))?;
+            let corner_count = if let Some(tris) = new_tris {
+                tris.len() * 3
+            } else {
+                if mesh
+                    .geometry
+                    .corner_verts
+                    .iter()
+                    .any(|&v| v < 0 || v as usize >= vertex_count)
+                {
+                    return Err(invalid(
+                        "existing topology references vertex outside updated xyz buffer",
+                    ));
+                }
+                mesh.geometry.corner_verts.len()
+            };
+            let parsed_normals = if let Some(norms) = custom_normals {
+                if norms.len() == vertex_count {
+                    Some((false, norms.to_vec()))
+                } else if norms.len() == corner_count {
+                    Some((true, norms.to_vec()))
+                } else {
+                    return Err(invalid(
+                        "normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)",
+                    ));
+                }
+            } else {
+                None
+            };
+            mesh.geometry.positions = positions.to_vec();
+            if let Some(tris) = new_tris {
+                let tri_count = tris.len();
+                let new_corners: Vec<i32> = tris.iter().flatten().map(|&i| i as i32).collect();
+                let new_offsets: Vec<i32> = (0..=tri_count).map(|i| (3 * i) as i32).collect();
+                if mesh.geometry.uvs.len() != new_corners.len() {
+                    mesh.geometry.uvs.clear();
+                }
+                if mesh.geometry.material_indices.len() != tri_count {
+                    if let Some(&first_mat) = mesh.geometry.material_indices.first() {
+                        mesh.geometry.material_indices = vec![first_mat; tri_count];
+                    } else {
+                        mesh.geometry.material_indices.clear();
+                    }
+                }
+                mesh.geometry.corner_verts = new_corners;
+                mesh.geometry.face_offsets = new_offsets;
+                mesh.geometry.edges.clear();
+            }
+            if let Some(norms) = parsed_normals {
+                doc.film.custom_normals.insert(mesh_id, norms);
+            } else {
+                doc.film.custom_normals.remove(&mesh_id);
+            }
+            doc.edited = true;
             Ok(())
         })
     })
@@ -562,7 +693,7 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
                 path_text(descriptor)?,
                 path_text(arena)?,
                 path_text(out_exr)?,
-                worker::normalize_device(&text(device)?)?,
+                text(device)?,
             )
         };
         if !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL")
@@ -620,6 +751,9 @@ pub unsafe extern "C" fn ba_render_bsg1_with_options(
         Ok(())
     })
 }
+#[cfg(test)]
+mod sdk_complete_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
