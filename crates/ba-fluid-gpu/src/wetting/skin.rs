@@ -17,7 +17,9 @@ pub(super) const EDGE_PER_PITCH: f32 = 1.5;
 const MAX_TRIANGLES: usize = 6_000_000;
 const ISO: f32 = 0.05;
 const EMPTY: u32 = u32::MAX;
-const MAX_FILM: f32 = 0.0025;
+const MAX_FILM: f32 = 0.0010;
+/// Low-shear thin-film wall viscosity floor (Pa·s), matching collider_sdf.wgsl.
+const MIN_WALL_VISCOSITY: f32 = 0.045;
 const MAX_RUNOFF_STEPS: u32 = 4096;
 
 // Both triangles of an edge must cut it at the same point.
@@ -379,7 +381,7 @@ impl Part {
             let pin =
                 0.68 * retention(q, seed) + 0.32 * retention(q * 2.7, seed.wrapping_add(3049));
             part.depth
-                .push(0.00016 + (0.0018 - 0.00016) * smoothstep(0.22, 0.80, pin));
+                .push(0.00010 + (0.00065 - 0.00010) * smoothstep(0.22, 0.80, pin));
         }
         part.set_gravity(m, t, gravity);
         part
@@ -403,15 +405,33 @@ impl Part {
             let mut total = 0.;
             let mut reach = 0.;
             if pull > 1e-4 {
+                let dir = slope / pull;
+                let mut best: Option<(u32, f32, f32)> = None;
                 for &j in t.ring(i) {
                     let e = Vec3::from(m.vertices[j as usize]) - p;
-                    let along = e.normalize_or_zero().dot(slope / pull).max(0.);
-                    let w = along * along;
-                    if w > 1e-4 {
+                    let len = e.length();
+                    if len <= 1e-9 {
+                        continue;
+                    }
+                    let along = (e / len).dot(dir).max(0.);
+                    if along > 0.55 {
+                        let w = along.powi(6);
                         self.down.push((j, w, 0.));
                         total += w;
-                        reach += w * along * e.length();
+                        reach += w * along * len;
+                    } else if along > 1e-2
+                        && best.is_none_or(|(_, best_along, _)| along > best_along)
+                    {
+                        best = Some((j, along, len));
                     }
+                }
+                if total == 0.
+                    && let Some((j, along, len)) = best
+                {
+                    let w = along.powi(6).max(1e-6);
+                    self.down.push((j, w, 0.));
+                    total = w;
+                    reach = w * along * len;
                 }
             }
             for (j, share, ratio) in &mut self.down[first..] {
@@ -436,8 +456,10 @@ impl Part {
         dt: f32,
         fluid: &crate::LiquidConfig,
     ) -> FluidResult<()> {
-        // An inviscid bulk still has a viscous wall film (Pa s).
-        let mobility = fluid.rest_density / (3. * fluid.viscosity.max(5e-4));
+        // Thin wall films creep at low shear rate; match collider_sdf.wgsl's
+        // 0.045 Pa·s wall-film viscosity floor so low-viscosity bulk liquids
+        // cannot race ahead of free-falling droplets.
+        let mobility = fluid.rest_density / (3. * fluid.viscosity.max(MIN_WALL_VISCOSITY));
         self.speed.fill(0.);
         for (i, cell) in cells.iter().enumerate() {
             self.h[i] = self.h[i].max(cell[0].clamp(0., 1.) * self.depth[i]);
@@ -524,7 +546,7 @@ impl Part {
             self.h[i] *= dry;
             self.wet[i] = (self.wet[i] * fade)
                 .max(cell[0].clamp(0., 1.))
-                .max(smoothstep(0.00005, 0.0008, self.h[i]));
+                .max(smoothstep(0.00002, 0.00030, self.h[i]));
         }
         Ok(())
     }
@@ -917,7 +939,12 @@ mod tests {
         fluid.viscosity = 0.;
         let cells = [[0.; 4]; 4];
         part.step(&cells, 1. / 24., &fluid).unwrap();
-        assert!((part.speed[0] - 1.635).abs() < 1e-3);
+        let expected = fluid.rest_density * 9.81 * 0.0005f32.powi(2) / (3. * MIN_WALL_VISCOSITY);
+        assert!(
+            (part.speed[0] - expected).abs() < 1e-4,
+            "speed={} expected={expected}",
+            part.speed[0]
+        );
 
         fluid.rest_density = 1e5;
         part.pull.fill(1e4);
@@ -925,8 +952,8 @@ mod tests {
         let err = part.step(&cells, 1. / 24., &fluid).unwrap_err();
         assert!(err.to_string().contains("4096"), "{err}");
         // Even the first CFL interval is below the ULP of elapsed time.
-        part.h.fill(0.002);
-        part.reach.fill(1e-9);
+        part.h.fill(0.0009);
+        part.reach.fill(1e-12);
         let err = part.step(&cells, 4., &fluid).unwrap_err();
         assert!(err.to_string().contains("progress"), "{err}");
     }
@@ -958,17 +985,19 @@ mod tests {
         let cells = vec![[0.; 4]; m.vertices.len()];
         film.step(&cells, 1. / 24., &water).unwrap();
         let middle = 4 * 320;
+        let expected = water.rest_density * 9.81 * 0.0005f32.powi(2) / (3. * MIN_WALL_VISCOSITY);
         eprintln!(
-            "0.5 mm film: reach={} speed={}",
+            "0.5 mm film: reach={} speed={} expected={expected}",
             film.reach[middle], film.speed[middle]
         );
         assert!((film.reach[middle] - 0.0005).abs() < 1e-7);
-        assert!((film.speed[middle] - 0.8175).abs() < 1e-3);
+        assert!((film.speed[middle] - expected).abs() < 1e-4);
     }
 
     #[test]
     fn lubrication_speed_is_material_not_mesh_dependent() {
-        let fluid = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
+        let mut fluid = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
+        fluid.viscosity = 0.05;
         for pitch in [0.04, 0.02, 0.01] {
             let m = refine(&wall(), &domain(), pitch).unwrap().mesh;
             let t = Topology::new(&m, &[]);
@@ -979,8 +1008,8 @@ mod tests {
                 recipe.viscosity *= factor;
                 part.h.fill(0.0002);
                 part.step(&cells, 1e-5, &recipe).unwrap();
-                let expected =
-                    recipe.rest_density * 9.81 * 0.0002f32.powi(2) / (3. * recipe.viscosity);
+                let expected = recipe.rest_density * 9.81 * 0.0002f32.powi(2)
+                    / (3. * recipe.viscosity.max(MIN_WALL_VISCOSITY));
                 for (i, v) in m.vertices.iter().enumerate() {
                     if v[2] > 0.2 {
                         assert!((part.speed[i] / expected - 1.).abs() < 1e-5);
@@ -1023,10 +1052,10 @@ mod tests {
         part.step(&cells, 1e-6, &recipe).unwrap();
         let (v0, z0) = (volume(&part), height(&part));
         cells.fill([0.; 4]);
-        for _ in 0..24 {
+        for _ in 0..72 {
             part.step(&cells, 1. / 24., &recipe).unwrap();
         }
-        let kept = volume(&part) / (v0 * (-0.35_f32).exp());
+        let kept = volume(&part) / (v0 * (-0.35_f32 * 3.).exp());
         assert!((0.97..=1.0001).contains(&kept), "volume ratio {kept}");
         assert!(height(&part) < z0 - 0.02, "{} -> {}", z0, height(&part));
         let below = part
@@ -1038,6 +1067,57 @@ mod tests {
         assert!(
             below > 20,
             "runoff wets the wall below the contact: {below}"
+        );
+    }
+
+    #[test]
+    fn arterial_blood_runoff_stays_slow_viscous_creep_and_tight_to_fall_line() {
+        let m = refine(&wall(), &domain(), 0.01).unwrap().mesh;
+        let t = Topology::new(&m, &[]);
+        let mut part = Part::new(&m, &t, Vec3::new(0., 0., -9.81), 7);
+        let mut drip = vec![[0.; 4]; m.vertices.len()];
+        for (cell, v) in drip.iter_mut().zip(&m.vertices) {
+            if v[0].abs() <= 0.015 && (0.58..=0.64).contains(&v[2]) {
+                cell[0] = 1.;
+            }
+        }
+        let empty = vec![[0.; 4]; m.vertices.len()];
+        let blood = crate::LiquidConfig::from_preset(crate::LiquidPreset::ArterialBlood);
+        let mut peak_speed = 0.0_f32;
+        // 1 s of continuous rim-drip contact, followed by 1 s of viscous drainage.
+        for frame in 0..48 {
+            let cells = if frame < 24 { &drip } else { &empty };
+            part.step(cells, 1. / 24., &blood).unwrap();
+            for &s in &part.speed {
+                peak_speed = peak_speed.max(s);
+            }
+        }
+        eprintln!("ArterialBlood rim drip peak_speed={peak_speed:.4} m/s");
+        assert!(
+            peak_speed > 0.005 && peak_speed <= 0.12,
+            "ArterialBlood wall film must creep viscously (<= 0.12 m/s), got {peak_speed} m/s"
+        );
+        let runoff: Vec<[f32; 3]> = part
+            .wet
+            .iter()
+            .zip(&m.vertices)
+            .filter(|(w, v)| **w > 0.05 && v[2] < 0.56)
+            .map(|(_, &v)| v)
+            .collect();
+        assert!(
+            runoff.len() >= 5,
+            "viscous rivulet must creep downward below the drip contact (got {} vertices)",
+            runoff.len()
+        );
+        let min_z = runoff.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+        let max_abs_x = runoff.iter().map(|v| v[0].abs()).fold(0.0_f32, f32::max);
+        eprintln!(
+            "ArterialBlood rim drip runoff: count={} min_z={min_z:.4} max_abs_x={max_abs_x:.4}",
+            runoff.len()
+        );
+        assert!(
+            max_abs_x <= 0.045,
+            "rivulet fanned out laterally to |x|={max_abs_x} m (expected tight fall-line <= 0.045 m)"
         );
     }
 

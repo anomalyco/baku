@@ -381,3 +381,103 @@ fn keyed_mesh_hits_in_local_space_and_replays_a_welded_moving_skin() {
         }
     }
 }
+
+#[test]
+fn backside_fluid_does_not_bleed_through_thin_wall_to_opposite_face() {
+    let mut s = FluidSession::new();
+    // 12.5 mm voxel pitch so a realistic 18 mm closed porcelain tub wall is
+    // cleanly resolved with zero particle tunneling.
+    s.init_domain(DomainConfig {
+        resolution: [40; 3],
+        domain_min: [-0.25, -0.25, 0.25],
+        domain_max: [0.25, 0.25, 0.75],
+        fps: 60.0,
+        gravity: [0.; 3],
+        liquid: LiquidConfig {
+            max_particles: 13000,
+            ..LiquidConfig::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let (x0, x1) = (0.0_f32, 0.018_f32);
+    let (y0, y1) = (-0.20_f32, 0.20_f32);
+    let (z0, z1) = (0.30_f32, 0.70_f32);
+    let thin_wall = TriangleMeshData {
+        vertices: vec![
+            [x0, y0, z0],
+            [x0, y1, z0],
+            [x0, y1, z1],
+            [x0, y0, z1],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x1, y1, z1],
+            [x1, y0, z1],
+        ],
+        triangles: vec![
+            // -X inner face
+            [0, 3, 2],
+            [0, 2, 1],
+            // +X outer face
+            [4, 5, 6],
+            [4, 6, 7],
+            // closed rim edges
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+        ],
+    };
+    s.add_obstacle(body("thin_wall", ColliderShape::TriangleMesh(thin_wall)))
+        .unwrap();
+    // Fire ArterialBlood onto the inner (-X) face only.
+    s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
+        phase: None,
+        id: "inner_slug".into(),
+        shape: LiquidEmitterShape::Sphere {
+            center: [-0.055, 0.0, 0.50],
+            radius: 0.024,
+        },
+        initial_velocity: [2.2, 0.0, 0.0],
+        particles_per_cell: 4,
+        continuous: false,
+        start_frame: 0,
+        end_frame: None,
+        jitter: 0.4,
+        enabled: true,
+    })
+    .unwrap();
+    let film = surface(&mut s, 6, 1);
+    let particles = s.read_particles().unwrap();
+    assert!(
+        !particles.is_empty() && particles.iter().all(|p| p.pos_mass[0] <= 0.004),
+        "all particles must stay on the inner (-X) side of the 18 mm wall"
+    );
+    let mut inner_wet = 0usize;
+    let mut outer_wet = 0usize;
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let mask = film.scalars[1].1[2 * i];
+        if mask <= 0.05 {
+            continue;
+        }
+        let back = Vec3::from(pair[1]);
+        if back.x < 0.002 {
+            inner_wet += 1;
+        } else if back.x > 0.016 {
+            outer_wet += 1;
+        }
+    }
+    assert!(
+        inner_wet > 50,
+        "expected strong wetting on impacted inner face, got {inner_wet}"
+    );
+    assert_eq!(
+        outer_wet, 0,
+        "inside-wall fluid must not bleed through to opposite outward-normal face"
+    );
+}

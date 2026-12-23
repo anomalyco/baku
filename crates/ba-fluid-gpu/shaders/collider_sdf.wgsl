@@ -741,7 +741,7 @@ fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool, first: u32, end: u32)
     if (area < 1e-12) { continue; }
     let d = p - c.origin.xyz;
     let gap = dot(d, normal) / area;
-    if (gap < -0.01 * c.flow.w || gap > reach) { continue; }
+    if (gap < -0.002 * c.flow.w || gap > reach) { continue; }
     let d00 = dot(e1, e1);
     let d01 = dot(e1, e2);
     let d11 = dot(e2, e2);
@@ -754,7 +754,7 @@ fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool, first: u32, end: u32)
     if (min(1.0 - b - g, min(b, g)) < -0.08) { continue; }
     let q = d - normal * (gap / area);
     // Never smaller than the triangle: a drop always finds a vertex.
-    let r = max(c.flow.w * select(0.52, 0.20, secondary), sqrt(max(d00, d11)));
+    let r = max(c.flow.w * select(0.36, 0.20, secondary), sqrt(max(d00, d11)));
     let far = vec3<f32>(dot(q, q), dot(q - e1, q - e1), dot(q - e2, q - e2)) / (r * r);
     let ids = vec3<u32>(c.span.z, c.span.w, bitcast<u32>(c.flow.x));
     for (var j = 0u; j < 3u; j++) {
@@ -974,7 +974,7 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     v = particles[i].vel_vol.xyz;
     radius = primary_radius(particles[i].vel_vol.w, ballistic_primary(bitcast<u32>(particles[i].c2_flags.w)));
   }
-  let band = radius + select(0.42*dx,0.04*dx,secondary);
+  let band = radius + select(0.24*dx,0.04*dx,secondary);
   if (grid_obs_sdf[cell_of(p)].w > band + dx) { return; }
   var changed = false;
   for (var j = 0u; j < params.grid_dims.w; j++) {
