@@ -21,6 +21,7 @@ tempfile.workspace = true
 ba-core = { path = "../ba-core", default-features = false }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
+ba-ext = { path = "../ba-ext" }
 ba-farm = { path = "../ba-farm" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }

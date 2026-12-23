@@ -712,6 +712,7 @@ pub enum Preface {
     Eof,
     Legacy([u8; 4]),
     Binary,
+    Bku2,
 }
 
 pub fn detect(r: &mut impl Read) -> Result<Preface> {
@@ -732,6 +733,8 @@ pub fn detect(r: &mut impl Read) -> Result<Preface> {
     }
     Ok(if first == MAGIC {
         Preface::Binary
+    } else if first == crate::bku2::MAGIC {
+        Preface::Bku2
     } else {
         Preface::Legacy(first)
     })

@@ -34,6 +34,102 @@ impl Asset {
     fn has_rigs(&self) -> bool {
         self.rigs.lock().is_ok_and(|r| !r.is_empty())
     }
+    pub(super) fn has_joint(&self, name: &str) -> bool {
+        self.joint(name)
+    }
+    pub(super) fn set_joint_quat(&mut self, name: &str, q: Quat) {
+        self.pose.insert(name.to_owned(), q);
+    }
+    pub(super) fn solve_chain_ik(
+        &self,
+        end_bone: &str,
+        chain_len: usize,
+        target: Vec3,
+        pole: Option<Vec3>,
+        iterations: u32,
+    ) -> super::Result<Vec<(String, Quat)>> {
+        let rigs = self
+            .rigs
+            .lock()
+            .map_err(|_| engine("rig table poisoned"))?;
+        for p in rigs.iter() {
+            let pose = p.rig.rig().pose();
+            let Some(&end_idx) = pose.names().get(end_bone) else {
+                continue;
+            };
+            let arm = pose.armature();
+            let mut chain_indices = vec![end_idx];
+            let mut cur = end_idx;
+            while chain_indices.len() < chain_len {
+                let Some(parent) = arm.bones[cur].parent else {
+                    break;
+                };
+                chain_indices.push(parent);
+                cur = parent;
+            }
+            chain_indices.reverse();
+            if chain_indices.is_empty() {
+                continue;
+            }
+            let mut pts: Vec<Vec3> = chain_indices
+                .iter()
+                .map(|&i| Vec3::from(arm.bones[i].head))
+                .collect();
+            pts.push(Vec3::from(arm.bones[end_idx].tail));
+            let rest_pts = pts.clone();
+            let lens: Vec<f32> = pts.windows(2).map(|w| (w[1] - w[0]).length().max(1e-5)).collect();
+            let root = pts[0];
+            let n = pts.len();
+            for _ in 0..iterations.max(1) {
+                pts[n - 1] = target;
+                for i in (0..n - 1).rev() {
+                    let d = (pts[i] - pts[i + 1]).normalize_or_zero();
+                    let dir = if d.length_squared() > 1e-8 { d } else { Vec3::Y };
+                    pts[i] = pts[i + 1] + dir * lens[i];
+                }
+                pts[0] = root;
+                for i in 0..n - 1 {
+                    let d = (pts[i + 1] - pts[i]).normalize_or_zero();
+                    let dir = if d.length_squared() > 1e-8 { d } else { Vec3::Y };
+                    pts[i + 1] = pts[i] + dir * lens[i];
+                }
+                if let Some(pole_pt) = pole
+                    && n >= 3
+                {
+                    let axis = (pts[n - 1] - pts[0]).normalize_or_zero();
+                    if axis.length_squared() > 1e-6 {
+                        let mid = pts[1] - pts[0];
+                        let cur_perp = (mid - axis * mid.dot(axis)).normalize_or_zero();
+                        let want = pole_pt - pts[0];
+                        let want_perp = (want - axis * want.dot(axis)).normalize_or_zero();
+                        if cur_perp.length_squared() > 1e-6 && want_perp.length_squared() > 1e-6 {
+                            let rot = Quat::from_rotation_arc(cur_perp, want_perp);
+                            let p0 = pts[0];
+                            for pt in &mut pts[1..n - 1] {
+                                *pt = p0 + rot * (*pt - p0);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(chain_indices.len());
+            let mut acc_rot = Quat::IDENTITY;
+            for (ci, &bone_idx) in chain_indices.iter().enumerate() {
+                let rest_dir = (rest_pts[ci + 1] - rest_pts[ci]).normalize_or_zero();
+                let solved_dir = (pts[ci + 1] - pts[ci]).normalize_or_zero();
+                let local_rest = acc_rot * rest_dir;
+                let delta = if local_rest.length_squared() > 1e-6 && solved_dir.length_squared() > 1e-6 {
+                    Quat::from_rotation_arc(local_rest, solved_dir)
+                } else {
+                    Quat::IDENTITY
+                };
+                acc_rot = (delta * acc_rot).normalize();
+                out.push((arm.bones[bone_idx].name.clone(), delta.normalize()));
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
     fn joint(&self, name: &str) -> bool {
         self.rigs
             .lock()

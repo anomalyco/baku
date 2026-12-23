@@ -482,6 +482,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "auto_bake":auto_bake_schema(),
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
                     "isolate":isolate_schema(),
+                    "layout":{"type":"string","enum":["grid","hero_top"],"description":"Optional tile arrangement: 'grid' (default) or 'hero_top' (tile 0 spans the top as a wide hero panel with remaining tiles in rows underneath)."},
                     "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
                     "stats_overlay":{"type":"boolean","default":false,"description":"With targets, label each tile with mesh triangle count and XYZ world bounds size."},
                     "views": {

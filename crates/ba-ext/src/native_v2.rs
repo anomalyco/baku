@@ -1,0 +1,2527 @@
+//! Generic Native Extension API (`ba-ext` v2, `abi_version = 2`).
+//!
+//! 100% domain-agnostic host loader, TOML manifest discovery, packed little-endian
+//! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and `dlopen` C ABI bridge.
+//! Zero JSON on hot paths, wire frames, manifests, state slots, panels, overlays, or evals.
+
+use libloading::Library;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::{Arc, RwLock};
+use thiserror::Error;
+
+pub const BA_EXT_ABI_VERSION: u32 = 2;
+
+pub const MAGIC_PANEL_V2: u32 = 0x324E_5042; // "BPN2"
+pub const MAGIC_OVERLAY_V1: u32 = 0x3156_4F42; // "BOV1"
+pub const MAGIC_EVAL_V2: u32 = 0x3256_4542; // "BEV2"
+pub const MAGIC_OVERLAY_EVT_V1: u32 = 0x3145_5642; // "BVE1"
+pub const MAGIC_EXT_LIST_V2: u32 = 0x3256_4C42; // "BLV2"
+
+pub const BA_EXT_OK: i32 = 0;
+pub const BA_EXT_ERR_INVALID_ARG: i32 = 1;
+pub const BA_EXT_ERR_INVALID_HANDLE: i32 = 2;
+pub const BA_EXT_ERR_BUFFER_TOO_SMALL: i32 = 3;
+pub const BA_EXT_ERR_IO: i32 = 4;
+pub const BA_EXT_ERR_ENGINE: i32 = 5;
+pub const BA_EXT_ERR_PANIC: i32 = 6;
+pub const BA_EXT_ERR_VALIDATION: i32 = 7;
+pub const BA_EXT_ERR_NOT_FOUND: i32 = 8;
+
+pub const BA_EXT_OP_MUTATES_SCENE: u32 = 1 << 0;
+pub const BA_EXT_OP_DETERMINISTIC: u32 = 1 << 1;
+pub const BA_EXT_OP_UNDOABLE: u32 = 1 << 2;
+
+pub const BA_EXT_EVAL_OUTPUTS_MESH: u32 = 1 << 0;
+pub const BA_EXT_EVAL_OUTPUTS_BONES: u32 = 1 << 1;
+pub const BA_EXT_EVAL_OUTPUTS_EXPORT: u32 = 1 << 2;
+
+pub const ENV_BA_EXTENSIONS_DIR: &str = "BA_EXTENSIONS_DIR";
+
+#[derive(Debug, Error)]
+pub enum NativeExtError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("TOML manifest parse error in {path}: {message}")]
+    ManifestParse { path: PathBuf, message: String },
+    #[error("invalid manifest {path}: {message}")]
+    InvalidManifest { path: PathBuf, message: String },
+    #[error("path confinement violation: {0}")]
+    PathConfinement(String),
+    #[error("failed to load shared library {path}: {message}")]
+    LoadLibrary { path: PathBuf, message: String },
+    #[error("missing required symbol '{symbol}' in {path}")]
+    MissingSymbol { path: PathBuf, symbol: String },
+    #[error("ABI mismatch in {path}: expected abi_version={expected}, got {actual}")]
+    AbiMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("descriptor struct_size too small in {path}: minimum {min}, got {actual}")]
+    StructSizeTooSmall {
+        path: PathBuf,
+        min: usize,
+        actual: u32,
+    },
+    #[error("extension '{ext_id}' returned null descriptor or invalid UTF-8 metadata: {detail}")]
+    InvalidDescriptor { ext_id: String, detail: String },
+    #[error("duplicate registration for {kind} '{name}'")]
+    Duplicate { kind: &'static str, name: String },
+    #[error("{kind} '{name}' not found")]
+    NotFound { kind: &'static str, name: String },
+    #[error("extension call '{target}' failed with status {status}: {detail}")]
+    CallFailed {
+        target: String,
+        status: i32,
+        detail: String,
+    },
+    #[error("extension call '{target}' trapped (code {code}): {detail}")]
+    Trapped {
+        target: String,
+        code: i32,
+        detail: String,
+    },
+    #[error("extension call '{target}' panicked across FFI boundary")]
+    Panicked { target: String },
+    #[error("invalid binary payload ({format}): {detail}")]
+    InvalidBinary { format: &'static str, detail: String },
+}
+
+pub type NativeExtResult<T> = Result<T, NativeExtError>;
+
+// =============================================================================
+// 1. TOML Manifest (`extension.toml`) & Extension Discovery (Zero JSON!)
+// =============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtensionHeaderToml {
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NativeSectionToml {
+    #[serde(default, alias = "abi")]
+    pub abi_version: Option<u32>,
+    #[serde(default, alias = "library_name")]
+    pub library: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub c_header: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BloodSectionToml {
+    #[serde(default, alias = "package_name")]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CapabilitiesSectionToml {
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default)]
+    pub state_slots: Vec<String>,
+    #[serde(default)]
+    pub evaluators: Vec<String>,
+    #[serde(default)]
+    pub panels: Vec<String>,
+    #[serde(default)]
+    pub overlays: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawExtensionToml {
+    pub extension: ExtensionHeaderToml,
+    #[serde(default)]
+    pub native: Option<NativeSectionToml>,
+    #[serde(default)]
+    pub runtime: Option<NativeSectionToml>,
+    #[serde(default)]
+    pub blood: Option<BloodSectionToml>,
+    #[serde(default)]
+    pub capabilities: CapabilitiesSectionToml,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeExtManifest {
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub summary: String,
+    pub abi_version: u32,
+    pub library_name: String,
+    pub manifest_path: PathBuf,
+    pub root_dir: PathBuf,
+    pub library_path: Option<PathBuf>,
+    pub blood_package: Option<BloodPackageSpec>,
+    pub capabilities: CapabilitiesSectionToml,
+}
+
+#[derive(Debug, Clone)]
+pub struct BloodPackageSpec {
+    pub package_name: String,
+    pub package_dir: PathBuf,
+}
+
+/// Ensure `rel` is a clean relative path that does not escape `root`.
+fn confine_relative(root: &Path, rel: &str) -> NativeExtResult<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(NativeExtError::PathConfinement(format!(
+            "manifest path '{rel}' must be relative"
+        )));
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err(NativeExtError::PathConfinement(format!(
+                "manifest path '{rel}' escapes extension root"
+            )));
+        }
+    }
+    Ok(root.join(rel_path))
+}
+
+fn platform_lib_filenames(lib_name: &str) -> Vec<String> {
+    let prefix = std::env::consts::DLL_PREFIX;
+    let ext = std::env::consts::DLL_EXTENSION;
+    let mut out = Vec::new();
+    if lib_name.ends_with(&format!(".{ext}")) {
+        out.push(lib_name.to_owned());
+    } else {
+        let bare = lib_name.strip_prefix(prefix).unwrap_or(lib_name);
+        out.push(format!("{prefix}{bare}.{ext}"));
+        if prefix.is_empty() {
+            out.push(format!("{bare}.{ext}"));
+        }
+    }
+    out
+}
+
+fn resolve_library_path(root: &Path, lib_name: &str) -> NativeExtResult<Option<PathBuf>> {
+    if lib_name.contains('/') || lib_name.contains('\\') {
+        let p = confine_relative(root, lib_name)?;
+        return Ok(p.is_file().then_some(p));
+    }
+    let names = platform_lib_filenames(lib_name);
+    let subdirs = [
+        PathBuf::new(),
+        PathBuf::from("lib"),
+        PathBuf::from("bin"),
+        PathBuf::from(".blood").join("out"),
+        PathBuf::from("target").join("release"),
+        PathBuf::from("target").join("debug"),
+    ];
+    for sub in &subdirs {
+        for fname in &names {
+            let cand = if sub.as_os_str().is_empty() {
+                root.join(fname)
+            } else {
+                root.join(sub).join(fname)
+            };
+            if cand.is_file() {
+                return Ok(Some(fs::canonicalize(&cand).unwrap_or(cand)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn parse_manifest_toml(manifest_path: &Path) -> NativeExtResult<NativeExtManifest> {
+    let text = fs::read_to_string(manifest_path).map_err(|source| NativeExtError::Io {
+        path: manifest_path.to_path_buf(),
+        source,
+    })?;
+    let raw: RawExtensionToml =
+        toml::from_str(&text).map_err(|e| NativeExtError::ManifestParse {
+            path: manifest_path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    if raw.extension.id.trim().is_empty() {
+        return Err(NativeExtError::InvalidManifest {
+            path: manifest_path.to_path_buf(),
+            message: "extension.id must not be empty".to_owned(),
+        });
+    }
+    let native_sec = raw
+        .native
+        .as_ref()
+        .or(raw.runtime.as_ref())
+        .ok_or_else(|| NativeExtError::InvalidManifest {
+            path: manifest_path.to_path_buf(),
+            message: "missing [native] or [runtime] section".to_owned(),
+        })?;
+    let abi_version = native_sec.abi_version.unwrap_or(0);
+    if abi_version != BA_EXT_ABI_VERSION {
+        return Err(NativeExtError::AbiMismatch {
+            path: manifest_path.to_path_buf(),
+            expected: BA_EXT_ABI_VERSION,
+            actual: abi_version,
+        });
+    }
+    let lib_name = native_sec
+        .library
+        .as_deref()
+        .or_else(|| {
+            raw.runtime
+                .as_ref()
+                .and_then(|r| r.library.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NativeExtError::InvalidManifest {
+            path: manifest_path.to_path_buf(),
+            message: "missing native.library / runtime.library_name".to_owned(),
+        })?
+        .to_owned();
+
+    let canonical_manifest = fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    let root_dir = canonical_manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let library_path = resolve_library_path(&root_dir, &lib_name)?;
+
+    let blood_package = if let Some(b) = &raw.blood {
+        if let Some(pkg) = b.package.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let rel = b.path.as_deref().unwrap_or("blood");
+            let pkg_dir = confine_relative(&root_dir, rel)?;
+            if pkg_dir.join("package.blood").is_file() {
+                Some(BloodPackageSpec {
+                    package_name: pkg.to_owned(),
+                    package_dir: fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(NativeExtManifest {
+        id: raw.extension.id.clone(),
+        version: raw.extension.version.clone(),
+        name: raw.extension.name.unwrap_or_else(|| raw.extension.id.clone()),
+        summary: raw.extension.summary.unwrap_or_default(),
+        abi_version,
+        library_name: lib_name,
+        manifest_path: canonical_manifest,
+        root_dir,
+        library_path,
+        blood_package,
+        capabilities: raw.capabilities,
+    })
+}
+
+/// Default extension search directories:
+/// 1. `extra_dirs` (caller-supplied)
+/// 2. `$BA_EXTENSIONS_DIR` (OS path-list separated)
+/// 3. `$BAKU_EXTENSIONS` / `$BAKU_SESSION_EXTENSIONS`
+/// 4. `<project_dir>/.baku/extensions` (if `project_dir` is Some)
+/// 5. `$XDG_DATA_HOME/baku/extensions` or `~/.local/share/baku/extensions`
+pub fn default_search_dirs(extra_dirs: &[PathBuf], project_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    for d in extra_dirs {
+        push_unique(d.clone());
+    }
+    if let Some(val) = std::env::var_os(ENV_BA_EXTENSIONS_DIR) {
+        for p in std::env::split_paths(&val) {
+            push_unique(p);
+        }
+    }
+    for env_key in ["BAKU_EXTENSIONS", "BAKU_SESSION_EXTENSIONS"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            for p in std::env::split_paths(&val) {
+                push_unique(p);
+            }
+        }
+    }
+    if let Some(proj) = project_dir {
+        push_unique(proj.join(".baku").join("extensions"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(xdg).join("baku").join("extensions"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        push_unique(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("baku")
+                .join("extensions"),
+        );
+    }
+    dirs
+}
+
+/// Discover all `abi_version = 2` native `extension.toml` manifests across search dirs.
+/// Returns `(manifests, diagnostics)` so malformed manifests are never silently swallowed.
+pub fn discover_manifests(
+    extra_dirs: &[PathBuf],
+    project_dir: Option<&Path>,
+) -> (Vec<NativeExtManifest>, Vec<NativeExtError>) {
+    let dirs = default_search_dirs(extra_dirs, project_dir);
+    let mut found: Vec<NativeExtManifest> = Vec::new();
+    let mut errors: Vec<NativeExtError> = Vec::new();
+    let mut seen_ids: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    let mut inspect_manifest = |path: PathBuf| {
+        if !path.is_file() {
+            return;
+        }
+        match parse_manifest_toml(&path) {
+            Ok(m) => {
+                if !seen_ids.contains_key(&m.id) {
+                    seen_ids.insert(m.id.clone(), m.manifest_path.clone());
+                    found.push(m);
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    };
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let direct = dir.join("extension.toml");
+        if direct.is_file() {
+            inspect_manifest(direct);
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for child in children {
+            if child.is_dir() {
+                let sub = child.join("extension.toml");
+                if sub.is_file() {
+                    inspect_manifest(sub);
+                }
+            }
+        }
+    }
+    (found, errors)
+}
+
+// =============================================================================
+// 2. C11 ABI Definitions (exact match with `crates/ba-ext/include/ba_ext_v2.h`)
+// =============================================================================
+
+#[repr(C)]
+pub struct BaExtBuffer {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+    pub reserve: Option<unsafe extern "C" fn(*mut BaExtBuffer, usize) -> i32>,
+    pub user: *mut c_void,
+}
+
+#[repr(C)]
+pub struct BaExtOpDesc {
+    pub name: *const c_char,
+    pub doc: *const c_char,
+    pub req_schema_tag: u32,
+    pub resp_schema_tag: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub call: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            u64,
+            *const u8,
+            usize,
+            *mut BaExtBuffer,
+        ) -> i32,
+    >,
+}
+
+#[repr(C)]
+pub struct BaExtStateSlotDesc {
+    pub slot_id: *const c_char,
+    pub magic: u32,
+    pub version: u32,
+    pub byte_size: u32,
+    pub reserved: u32,
+    pub default_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut BaExtBuffer) -> i32>,
+    pub validate: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
+    pub blend: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            f32,
+            *mut BaExtBuffer,
+        ) -> i32,
+    >,
+}
+
+#[repr(C)]
+pub struct BaExtEvaluatorDesc {
+    pub eval_id: *const c_char,
+    pub slot_id: *const c_char,
+    pub flags: u32,
+    pub reserved: u32,
+    pub eval: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            f32,
+            *const u8,
+            usize,
+            *mut BaExtBuffer,
+        ) -> i32,
+    >,
+}
+
+#[repr(C)]
+pub struct BaExtPanelDesc {
+    pub panel_id: *const c_char,
+    pub title: *const c_char,
+    pub slot_id: *const c_char,
+    pub flags: u32,
+    pub reserved: u32,
+    pub build_panel: Option<
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut BaExtBuffer) -> i32,
+    >,
+}
+
+#[repr(C)]
+pub struct BaExtOverlayDesc {
+    pub overlay_id: *const c_char,
+    pub slot_id: *const c_char,
+    pub flags: u32,
+    pub reserved: u32,
+    pub build_overlay: Option<
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, f32, *mut BaExtBuffer) -> i32,
+    >,
+    pub on_event: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *mut BaExtBuffer,
+        ) -> i32,
+    >,
+}
+
+#[repr(C)]
+pub struct BaExtDescriptor {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub ext_id: *const c_char,
+    pub version: *const c_char,
+    pub name: *const c_char,
+    pub summary: *const c_char,
+    pub ext_ctx: *mut c_void,
+    pub shutdown: Option<unsafe extern "C" fn(*mut c_void)>,
+
+    pub ops: *const BaExtOpDesc,
+    pub op_count: usize,
+
+    pub state_slots: *const BaExtStateSlotDesc,
+    pub state_slot_count: usize,
+
+    pub evaluators: *const BaExtEvaluatorDesc,
+    pub evaluator_count: usize,
+
+    pub panels: *const BaExtPanelDesc,
+    pub panel_count: usize,
+
+    pub overlays: *const BaExtOverlayDesc,
+    pub overlay_count: usize,
+}
+
+type BaExtInitFn = unsafe extern "C" fn(*const c_void) -> *const BaExtDescriptor;
+type BloodThreadEnterFn = unsafe extern "C" fn() -> i32;
+type BloodThreadLeaveFn = unsafe extern "C" fn();
+type BloodTrapCodeFn = unsafe extern "C" fn() -> i32;
+type BloodTrapMsgFn = unsafe extern "C" fn() -> *const c_char;
+
+unsafe extern "C" fn host_buf_reserve(buf: *mut BaExtBuffer, min_cap: usize) -> i32 {
+    if buf.is_null() {
+        return BA_EXT_ERR_INVALID_ARG;
+    }
+    let b = unsafe { &mut *buf };
+    if b.user.is_null() {
+        return BA_EXT_ERR_INVALID_HANDLE;
+    }
+    let vec = unsafe { &mut *(b.user as *mut Vec<u8>) };
+    if min_cap > vec.len() {
+        let Some(add) = min_cap.checked_sub(vec.len()) else {
+            return BA_EXT_ERR_INVALID_ARG;
+        };
+        if vec.try_reserve(add).is_err() {
+            return BA_EXT_ERR_BUFFER_TOO_SMALL;
+        }
+        vec.resize(min_cap, 0);
+    }
+    b.ptr = vec.as_mut_ptr();
+    b.cap = vec.len();
+    BA_EXT_OK
+}
+
+struct HostOutBuf {
+    // Boxed so the Vec header address stored in `raw.user` stays pinned if HostOutBuf moves.
+    #[allow(clippy::box_collection)]
+    storage: Box<Vec<u8>>,
+    raw: BaExtBuffer,
+}
+
+impl HostOutBuf {
+    fn new() -> Self {
+        let mut storage = Box::new(Vec::<u8>::new());
+        let user = (&mut *storage as *mut Vec<u8>).cast::<c_void>();
+        let raw = BaExtBuffer {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            reserve: Some(host_buf_reserve),
+            user,
+        };
+        Self { storage, raw }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut BaExtBuffer {
+        &mut self.raw
+    }
+
+    fn into_vec(mut self) -> NativeExtResult<Vec<u8>> {
+        if self.raw.len > self.storage.len() {
+            return Err(NativeExtError::InvalidBinary {
+                format: "BaExtBuffer",
+                detail: format!(
+                    "extension reported len {} exceeding reserved capacity {}",
+                    self.raw.len,
+                    self.storage.len()
+                ),
+            });
+        }
+        self.storage.truncate(self.raw.len);
+        Ok(*self.storage)
+    }
+}
+
+// =============================================================================
+// 3. Packed Little-Endian Binary Codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`)
+// =============================================================================
+
+struct BinWriter(Vec<u8>);
+
+impl BinWriter {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(u32::try_from(s.len()).unwrap_or(u32::MAX));
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(u32::try_from(b.len()).unwrap_or(u32::MAX));
+        self.0.extend_from_slice(b);
+    }
+    fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    format: &'static str,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(buf: &'a [u8], format: &'static str) -> Self {
+        Self { buf, pos: 0, format }
+    }
+    fn err(&self, detail: impl Into<String>) -> NativeExtError {
+        NativeExtError::InvalidBinary {
+            format: self.format,
+            detail: detail.into(),
+        }
+    }
+    fn take(&mut self, n: usize) -> NativeExtResult<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| self.err("length overflow"))?;
+        if end > self.buf.len() {
+            return Err(self.err(format!(
+                "unexpected EOF at offset {} (needed {} bytes, {} remain)",
+                self.pos,
+                n,
+                self.buf.len().saturating_sub(self.pos)
+            )));
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> NativeExtResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> NativeExtResult<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> NativeExtResult<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> NativeExtResult<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> NativeExtResult<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> NativeExtResult<f32> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().unwrap());
+        if !v.is_finite() {
+            return Err(self.err("non-finite float"));
+        }
+        Ok(v)
+    }
+    fn str(&mut self) -> NativeExtResult<String> {
+        let n = self.u32()? as usize;
+        let raw = self.take(n)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| self.err(format!("invalid UTF-8: {e}")))
+    }
+    fn bytes(&mut self) -> NativeExtResult<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn finish(&self) -> NativeExtResult<()> {
+        if self.pos != self.buf.len() {
+            return Err(self.err(format!(
+                "trailing {} bytes after payload",
+                self.buf.len() - self.pos
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelV2 {
+    pub flags: u16,
+    pub panel_id: String,
+    pub title: String,
+    pub slot_id: String,
+    pub tabs: Vec<String>,
+    pub sections: Vec<PanelSectionV2>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelSectionV2 {
+    pub id: String,
+    pub title: String,
+    pub collapsible: bool,
+    pub tab_index: u8,
+    pub controls: Vec<PanelControlV2>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelControlV2 {
+    pub id: String,
+    pub label: String,
+    pub bind_kind: u8,
+    pub byte_offset: u32,
+    pub param_id: u32,
+    pub op_name: String,
+    pub payload: PanelControlPayloadV2,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelControlPayloadV2 {
+    SliderF32 {
+        min: f32,
+        max: f32,
+        step: f32,
+        default: f32,
+        value: f32,
+        unit: String,
+    },
+    SliderI32 {
+        min: i32,
+        max: i32,
+        step: i32,
+        default: i32,
+        value: i32,
+        unit: String,
+    },
+    Dropdown {
+        value: u32,
+        default: u32,
+        options: Vec<(u32, String, String)>,
+    },
+    Toggle {
+        value: bool,
+        default: bool,
+        bit_mask: u32,
+    },
+    Bitmask {
+        value: u32,
+        default: u32,
+        bits: Vec<(u8, String, String)>,
+    },
+    BlendPad2D {
+        x: f32,
+        y: f32,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    },
+    BlendTriangle3 {
+        weights: [f32; 3],
+        corners: [String; 3],
+        region_idx: u8,
+        regions: Vec<String>,
+    },
+    ActionButton {
+        payload: Vec<u8>,
+    },
+    Group {
+        collapsed: bool,
+    },
+    Readout {
+        text: String,
+    },
+}
+
+pub fn encode_panel_v2(p: &PanelV2) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u32(MAGIC_PANEL_V2);
+    w.u16(2);
+    w.u16(p.flags);
+    w.str(&p.panel_id);
+    w.str(&p.title);
+    w.str(&p.slot_id);
+    w.u16(u16::try_from(p.tabs.len()).unwrap_or(u16::MAX));
+    for t in &p.tabs {
+        w.str(t);
+    }
+    w.u16(u16::try_from(p.sections.len()).unwrap_or(u16::MAX));
+    for sec in &p.sections {
+        w.str(&sec.id);
+        w.str(&sec.title);
+        w.u8(u8::from(sec.collapsible));
+        w.u8(sec.tab_index);
+        w.u16(u16::try_from(sec.controls.len()).unwrap_or(u16::MAX));
+        for c in &sec.controls {
+            let kind: u8 = match &c.payload {
+                PanelControlPayloadV2::SliderF32 { .. } => 0,
+                PanelControlPayloadV2::SliderI32 { .. } => 1,
+                PanelControlPayloadV2::Dropdown { .. } => 2,
+                PanelControlPayloadV2::Toggle { .. } => 3,
+                PanelControlPayloadV2::Bitmask { .. } => 4,
+                PanelControlPayloadV2::BlendPad2D { .. } => 5,
+                PanelControlPayloadV2::BlendTriangle3 { .. } => 6,
+                PanelControlPayloadV2::ActionButton { .. } => 7,
+                PanelControlPayloadV2::Group { .. } => 8,
+                PanelControlPayloadV2::Readout { .. } => 9,
+            };
+            w.u8(kind);
+            w.str(&c.id);
+            w.str(&c.label);
+            w.u8(c.bind_kind);
+            w.u32(c.byte_offset);
+            w.u32(c.param_id);
+            w.str(&c.op_name);
+            match &c.payload {
+                PanelControlPayloadV2::SliderF32 {
+                    min,
+                    max,
+                    step,
+                    default,
+                    value,
+                    unit,
+                } => {
+                    w.f32(*min);
+                    w.f32(*max);
+                    w.f32(*step);
+                    w.f32(*default);
+                    w.f32(*value);
+                    w.str(unit);
+                }
+                PanelControlPayloadV2::SliderI32 {
+                    min,
+                    max,
+                    step,
+                    default,
+                    value,
+                    unit,
+                } => {
+                    w.i32(*min);
+                    w.i32(*max);
+                    w.i32(*step);
+                    w.i32(*default);
+                    w.i32(*value);
+                    w.str(unit);
+                }
+                PanelControlPayloadV2::Dropdown {
+                    value,
+                    default,
+                    options,
+                } => {
+                    w.u32(*value);
+                    w.u32(*default);
+                    w.u16(u16::try_from(options.len()).unwrap_or(u16::MAX));
+                    for (val, id, label) in options {
+                        w.u32(*val);
+                        w.str(id);
+                        w.str(label);
+                    }
+                }
+                PanelControlPayloadV2::Toggle {
+                    value,
+                    default,
+                    bit_mask,
+                } => {
+                    w.u8(u8::from(*value));
+                    w.u8(u8::from(*default));
+                    w.u32(*bit_mask);
+                }
+                PanelControlPayloadV2::Bitmask {
+                    value,
+                    default,
+                    bits,
+                } => {
+                    w.u32(*value);
+                    w.u32(*default);
+                    w.u16(u16::try_from(bits.len()).unwrap_or(u16::MAX));
+                    for (bit, id, label) in bits {
+                        w.u8(*bit);
+                        w.str(id);
+                        w.str(label);
+                    }
+                }
+                PanelControlPayloadV2::BlendPad2D {
+                    x,
+                    y,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                } => {
+                    w.f32(*x);
+                    w.f32(*y);
+                    w.f32(*min_x);
+                    w.f32(*max_x);
+                    w.f32(*min_y);
+                    w.f32(*max_y);
+                }
+                PanelControlPayloadV2::BlendTriangle3 {
+                    weights,
+                    corners,
+                    region_idx,
+                    regions,
+                } => {
+                    w.f32(weights[0]);
+                    w.f32(weights[1]);
+                    w.f32(weights[2]);
+                    w.str(&corners[0]);
+                    w.str(&corners[1]);
+                    w.str(&corners[2]);
+                    w.u8(*region_idx);
+                    w.u8(u8::try_from(regions.len()).unwrap_or(u8::MAX));
+                    for reg in regions {
+                        w.str(reg);
+                    }
+                }
+                PanelControlPayloadV2::ActionButton { payload } => {
+                    w.bytes(payload);
+                }
+                PanelControlPayloadV2::Group { collapsed } => {
+                    w.u8(u8::from(*collapsed));
+                }
+                PanelControlPayloadV2::Readout { text } => {
+                    w.str(text);
+                }
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_panel_v2(bytes: &[u8]) -> NativeExtResult<PanelV2> {
+    let mut r = BinReader::new(bytes, "BPN2");
+    let magic = r.u32()?;
+    if magic != MAGIC_PANEL_V2 {
+        return Err(r.err(format!("bad magic 0x{magic:08x}")));
+    }
+    let version = r.u16()?;
+    if version != 2 {
+        return Err(r.err(format!("unsupported version {version}")));
+    }
+    let flags = r.u16()?;
+    let panel_id = r.str()?;
+    let title = r.str()?;
+    let slot_id = r.str()?;
+    let tab_count = r.u16()? as usize;
+    let mut tabs = Vec::with_capacity(tab_count);
+    for _ in 0..tab_count {
+        tabs.push(r.str()?);
+    }
+    let section_count = r.u16()? as usize;
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
+        let id = r.str()?;
+        let sec_title = r.str()?;
+        let collapsible = r.u8()? != 0;
+        let tab_index = r.u8()?;
+        let ctrl_count = r.u16()? as usize;
+        let mut controls = Vec::with_capacity(ctrl_count);
+        for _ in 0..ctrl_count {
+            let kind = r.u8()?;
+            let cid = r.str()?;
+            let clabel = r.str()?;
+            let bind_kind = r.u8()?;
+            let byte_offset = r.u32()?;
+            let param_id = r.u32()?;
+            let op_name = r.str()?;
+            let payload = match kind {
+                0 => PanelControlPayloadV2::SliderF32 {
+                    min: r.f32()?,
+                    max: r.f32()?,
+                    step: r.f32()?,
+                    default: r.f32()?,
+                    value: r.f32()?,
+                    unit: r.str()?,
+                },
+                1 => PanelControlPayloadV2::SliderI32 {
+                    min: r.i32()?,
+                    max: r.i32()?,
+                    step: r.i32()?,
+                    default: r.i32()?,
+                    value: r.i32()?,
+                    unit: r.str()?,
+                },
+                2 => {
+                    let value = r.u32()?;
+                    let default = r.u32()?;
+                    let opt_count = r.u16()? as usize;
+                    let mut options = Vec::with_capacity(opt_count);
+                    for _ in 0..opt_count {
+                        options.push((r.u32()?, r.str()?, r.str()?));
+                    }
+                    PanelControlPayloadV2::Dropdown {
+                        value,
+                        default,
+                        options,
+                    }
+                }
+                3 => PanelControlPayloadV2::Toggle {
+                    value: r.u8()? != 0,
+                    default: r.u8()? != 0,
+                    bit_mask: r.u32()?,
+                },
+                4 => {
+                    let value = r.u32()?;
+                    let default = r.u32()?;
+                    let bit_count = r.u16()? as usize;
+                    let mut bits = Vec::with_capacity(bit_count);
+                    for _ in 0..bit_count {
+                        bits.push((r.u8()?, r.str()?, r.str()?));
+                    }
+                    PanelControlPayloadV2::Bitmask {
+                        value,
+                        default,
+                        bits,
+                    }
+                }
+                5 => PanelControlPayloadV2::BlendPad2D {
+                    x: r.f32()?,
+                    y: r.f32()?,
+                    min_x: r.f32()?,
+                    max_x: r.f32()?,
+                    min_y: r.f32()?,
+                    max_y: r.f32()?,
+                },
+                6 => {
+                    let weights = [r.f32()?, r.f32()?, r.f32()?];
+                    let corners = [r.str()?, r.str()?, r.str()?];
+                    let region_idx = r.u8()?;
+                    let reg_count = r.u8()? as usize;
+                    let mut regions = Vec::with_capacity(reg_count);
+                    for _ in 0..reg_count {
+                        regions.push(r.str()?);
+                    }
+                    PanelControlPayloadV2::BlendTriangle3 {
+                        weights,
+                        corners,
+                        region_idx,
+                        regions,
+                    }
+                }
+                7 => PanelControlPayloadV2::ActionButton {
+                    payload: r.bytes()?,
+                },
+                8 => PanelControlPayloadV2::Group {
+                    collapsed: r.u8()? != 0,
+                },
+                9 => PanelControlPayloadV2::Readout { text: r.str()? },
+                _ => return Err(r.err(format!("unknown control kind {kind}"))),
+            };
+            controls.push(PanelControlV2 {
+                id: cid,
+                label: clabel,
+                bind_kind,
+                byte_offset,
+                param_id,
+                op_name,
+                payload,
+            });
+        }
+        sections.push(PanelSectionV2 {
+            id,
+            title: sec_title,
+            collapsible,
+            tab_index,
+            controls,
+        });
+    }
+    r.finish()?;
+    Ok(PanelV2 {
+        flags,
+        panel_id,
+        title,
+        slot_id,
+        tabs,
+        sections,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayPrimV1 {
+    pub kind: u8,
+    pub hit_id: u32,
+    pub color_rgba: u32,
+    pub size: f32,
+    pub label: String,
+    pub points: Vec<[f32; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayV1 {
+    pub flags: u16,
+    pub overlay_id: String,
+    pub primitives: Vec<OverlayPrimV1>,
+}
+
+pub fn encode_overlay_v1(ov: &OverlayV1) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u32(MAGIC_OVERLAY_V1);
+    w.u16(1);
+    w.u16(ov.flags);
+    w.str(&ov.overlay_id);
+    w.u32(u32::try_from(ov.primitives.len()).unwrap_or(u32::MAX));
+    for p in &ov.primitives {
+        w.u8(p.kind);
+        w.u32(p.hit_id);
+        w.u32(p.color_rgba);
+        w.f32(p.size);
+        w.str(&p.label);
+        w.u32(u32::try_from(p.points.len()).unwrap_or(u32::MAX));
+        for pt in &p.points {
+            w.f32(pt[0]);
+            w.f32(pt[1]);
+            w.f32(pt[2]);
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_overlay_v1(bytes: &[u8]) -> NativeExtResult<OverlayV1> {
+    let mut r = BinReader::new(bytes, "BOV1");
+    let magic = r.u32()?;
+    if magic != MAGIC_OVERLAY_V1 {
+        return Err(r.err(format!("bad magic 0x{magic:08x}")));
+    }
+    let version = r.u16()?;
+    if version != 1 {
+        return Err(r.err(format!("unsupported version {version}")));
+    }
+    let flags = r.u16()?;
+    let overlay_id = r.str()?;
+    let count = r.u32()? as usize;
+    let mut primitives = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = r.u8()?;
+        let hit_id = r.u32()?;
+        let color_rgba = r.u32()?;
+        let size = r.f32()?;
+        let label = r.str()?;
+        let pt_count = r.u32()? as usize;
+        let mut points = Vec::with_capacity(pt_count);
+        for _ in 0..pt_count {
+            points.push([r.f32()?, r.f32()?, r.f32()?]);
+        }
+        primitives.push(OverlayPrimV1 {
+            kind,
+            hit_id,
+            color_rgba,
+            size,
+            label,
+            points,
+        });
+    }
+    r.finish()?;
+    Ok(OverlayV1 {
+        flags,
+        overlay_id,
+        primitives,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayEventV1 {
+    pub phase: u8,
+    pub flags: u8,
+    pub hit_id: u32,
+    pub pos: [f32; 3],
+    pub delta: [f32; 3],
+    pub frame: f32,
+}
+
+pub fn encode_overlay_event_v1(ev: &OverlayEventV1) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u32(MAGIC_OVERLAY_EVT_V1);
+    w.u8(ev.phase);
+    w.u8(ev.flags);
+    w.u16(0);
+    w.u32(ev.hit_id);
+    for c in ev.pos {
+        w.f32(c);
+    }
+    for c in ev.delta {
+        w.f32(c);
+    }
+    w.f32(ev.frame);
+    w.into_vec()
+}
+
+pub fn decode_overlay_event_v1(bytes: &[u8]) -> NativeExtResult<OverlayEventV1> {
+    let mut r = BinReader::new(bytes, "BVE1");
+    let magic = r.u32()?;
+    if magic != MAGIC_OVERLAY_EVT_V1 {
+        return Err(r.err(format!("bad magic 0x{magic:08x}")));
+    }
+    let phase = r.u8()?;
+    let flags = r.u8()?;
+    let _reserved = r.u16()?;
+    let hit_id = r.u32()?;
+    let pos = [r.f32()?, r.f32()?, r.f32()?];
+    let delta = [r.f32()?, r.f32()?, r.f32()?];
+    let frame = r.f32()?;
+    r.finish()?;
+    Ok(OverlayEventV1 {
+        phase,
+        flags,
+        hit_id,
+        pos,
+        delta,
+        frame,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalMeshV2 {
+    pub name: String,
+    pub color_rgba: [u8; 4],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Option<Vec<[f32; 3]>>,
+    pub uvs: Option<Vec<[f32; 2]>>,
+    pub triangles: Vec<[u32; 3]>,
+    pub tri_mask_bits: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalBoneV2 {
+    pub name: String,
+    pub parent_idx: i32,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    pub world_mat3x4: [f32; 12],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalOutputV2 {
+    pub flags: u16,
+    pub eval_ns: u64,
+    pub meshes: Vec<EvalMeshV2>,
+    pub bones: Vec<EvalBoneV2>,
+    pub export_blob: Vec<u8>,
+    pub metrics_blob: Vec<u8>,
+}
+
+pub fn decode_eval_v2(bytes: &[u8]) -> NativeExtResult<EvalOutputV2> {
+    let mut r = BinReader::new(bytes, "BEV2");
+    let magic = r.u32()?;
+    if magic != MAGIC_EVAL_V2 {
+        return Err(r.err(format!("bad magic 0x{magic:08x}")));
+    }
+    let version = r.u16()?;
+    if version != 2 {
+        return Err(r.err(format!("unsupported version {version}")));
+    }
+    let flags = r.u16()?;
+    let eval_ns = r.u64()?;
+    let mesh_count = r.u16()? as usize;
+    let bone_count = r.u16()? as usize;
+    let export_blob_len = r.u32()? as usize;
+    let metrics_blob_len = r.u32()? as usize;
+
+    let mut meshes = Vec::with_capacity(mesh_count);
+    for _ in 0..mesh_count {
+        let name = r.str()?;
+        let vc = r.u32()? as usize;
+        let tc = r.u32()? as usize;
+        let has_normals = r.u8()? != 0;
+        let has_uvs = r.u8()? != 0;
+        let has_tri_mask = r.u8()? != 0;
+        let col = r.take(4)?;
+        let color_rgba = [col[0], col[1], col[2], col[3]];
+        let roughness = r.f32()?;
+        let metallic = r.f32()?;
+        let mut positions = Vec::with_capacity(vc);
+        for _ in 0..vc {
+            positions.push([r.f32()?, r.f32()?, r.f32()?]);
+        }
+        let normals = if has_normals {
+            let mut n = Vec::with_capacity(vc);
+            for _ in 0..vc {
+                n.push([r.f32()?, r.f32()?, r.f32()?]);
+            }
+            Some(n)
+        } else {
+            None
+        };
+        let uvs = if has_uvs {
+            let mut u = Vec::with_capacity(vc);
+            for _ in 0..vc {
+                u.push([r.f32()?, r.f32()?]);
+            }
+            Some(u)
+        } else {
+            None
+        };
+        let mut triangles = Vec::with_capacity(tc);
+        for _ in 0..tc {
+            let a = r.u32()?;
+            let b = r.u32()?;
+            let c = r.u32()?;
+            if (a as usize) >= vc || (b as usize) >= vc || (c as usize) >= vc {
+                return Err(r.err("triangle vertex index out of bounds"));
+            }
+            triangles.push([a, b, c]);
+        }
+        let tri_mask_bits = if has_tri_mask {
+            let byte_len = tc.div_ceil(8);
+            Some(r.take(byte_len)?.to_vec())
+        } else {
+            None
+        };
+        meshes.push(EvalMeshV2 {
+            name,
+            color_rgba,
+            roughness,
+            metallic,
+            positions,
+            normals,
+            uvs,
+            triangles,
+            tri_mask_bits,
+        });
+    }
+
+    let mut bones = Vec::with_capacity(bone_count);
+    for _ in 0..bone_count {
+        let name = r.str()?;
+        let parent_idx = r.i32()?;
+        let head = [r.f32()?, r.f32()?, r.f32()?];
+        let tail = [r.f32()?, r.f32()?, r.f32()?];
+        let mut world_mat3x4 = [0.0f32; 12];
+        for m in &mut world_mat3x4 {
+            *m = r.f32()?;
+        }
+        bones.push(EvalBoneV2 {
+            name,
+            parent_idx,
+            head,
+            tail,
+            world_mat3x4,
+        });
+    }
+
+    let export_blob = r.take(export_blob_len)?.to_vec();
+    let metrics_blob = r.take(metrics_blob_len)?.to_vec();
+    r.finish()?;
+    Ok(EvalOutputV2 {
+        flags,
+        eval_ns,
+        meshes,
+        bones,
+        export_blob,
+        metrics_blob,
+    })
+}
+
+// =============================================================================
+// 4. Native Extension Metadata & Binary List Encoder (`BLV2`)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct NativeOpInfo {
+    pub name: String,
+    pub doc: String,
+    pub req_schema_tag: u32,
+    pub resp_schema_tag: u32,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeSlotInfo {
+    pub slot_id: String,
+    pub magic: u32,
+    pub version: u32,
+    pub byte_size: u32,
+    pub blendable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeEvaluatorInfo {
+    pub eval_id: String,
+    pub slot_id: String,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativePanelInfo {
+    pub panel_id: String,
+    pub title: String,
+    pub slot_id: String,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeOverlayInfo {
+    pub overlay_id: String,
+    pub slot_id: String,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeExtInfo {
+    pub ext_id: String,
+    pub version: String,
+    pub name: String,
+    pub summary: String,
+    pub library_path: String,
+    pub ops: Vec<NativeOpInfo>,
+    pub state_slots: Vec<NativeSlotInfo>,
+    pub evaluators: Vec<NativeEvaluatorInfo>,
+    pub panels: Vec<NativePanelInfo>,
+    pub overlays: Vec<NativeOverlayInfo>,
+}
+
+pub fn encode_ext_list_v2(list: &[NativeExtInfo]) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u32(MAGIC_EXT_LIST_V2);
+    w.u16(2);
+    w.u16(u16::try_from(list.len()).unwrap_or(u16::MAX));
+    for ext in list {
+        w.str(&ext.ext_id);
+        w.str(&ext.version);
+        w.str(&ext.name);
+        w.str(&ext.summary);
+        w.str(&ext.library_path);
+        w.u16(u16::try_from(ext.ops.len()).unwrap_or(u16::MAX));
+        for op in &ext.ops {
+            w.str(&op.name);
+            w.str(&op.doc);
+            w.u32(op.req_schema_tag);
+            w.u32(op.resp_schema_tag);
+            w.u32(op.flags);
+        }
+        w.u16(u16::try_from(ext.state_slots.len()).unwrap_or(u16::MAX));
+        for sl in &ext.state_slots {
+            w.str(&sl.slot_id);
+            w.u32(sl.magic);
+            w.u32(sl.version);
+            w.u32(sl.byte_size);
+            w.u8(u8::from(sl.blendable));
+        }
+        w.u16(u16::try_from(ext.evaluators.len()).unwrap_or(u16::MAX));
+        for ev in &ext.evaluators {
+            w.str(&ev.eval_id);
+            w.str(&ev.slot_id);
+            w.u32(ev.flags);
+        }
+        w.u16(u16::try_from(ext.panels.len()).unwrap_or(u16::MAX));
+        for p in &ext.panels {
+            w.str(&p.panel_id);
+            w.str(&p.title);
+            w.str(&p.slot_id);
+            w.u32(p.flags);
+        }
+        w.u16(u16::try_from(ext.overlays.len()).unwrap_or(u16::MAX));
+        for ov in &ext.overlays {
+            w.str(&ov.overlay_id);
+            w.str(&ov.slot_id);
+            w.u32(ov.flags);
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_ext_list_v2(bytes: &[u8]) -> NativeExtResult<Vec<NativeExtInfo>> {
+    let mut r = BinReader::new(bytes, "BLV2");
+    let magic = r.u32()?;
+    if magic != MAGIC_EXT_LIST_V2 {
+        return Err(r.err(format!("bad magic 0x{magic:08x}")));
+    }
+    let version = r.u16()?;
+    if version != 2 {
+        return Err(r.err(format!("unsupported version {version}")));
+    }
+    let count = r.u16()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ext_id = r.str()?;
+        let version = r.str()?;
+        let name = r.str()?;
+        let summary = r.str()?;
+        let library_path = r.str()?;
+        let op_count = r.u16()? as usize;
+        let mut ops = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            ops.push(NativeOpInfo {
+                name: r.str()?,
+                doc: r.str()?,
+                req_schema_tag: r.u32()?,
+                resp_schema_tag: r.u32()?,
+                flags: r.u32()?,
+            });
+        }
+        let slot_count = r.u16()? as usize;
+        let mut state_slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            state_slots.push(NativeSlotInfo {
+                slot_id: r.str()?,
+                magic: r.u32()?,
+                version: r.u32()?,
+                byte_size: r.u32()?,
+                blendable: r.u8()? != 0,
+            });
+        }
+        let eval_count = r.u16()? as usize;
+        let mut evaluators = Vec::with_capacity(eval_count);
+        for _ in 0..eval_count {
+            evaluators.push(NativeEvaluatorInfo {
+                eval_id: r.str()?,
+                slot_id: r.str()?,
+                flags: r.u32()?,
+            });
+        }
+        let panel_count = r.u16()? as usize;
+        let mut panels = Vec::with_capacity(panel_count);
+        for _ in 0..panel_count {
+            panels.push(NativePanelInfo {
+                panel_id: r.str()?,
+                title: r.str()?,
+                slot_id: r.str()?,
+                flags: r.u32()?,
+            });
+        }
+        let ov_count = r.u16()? as usize;
+        let mut overlays = Vec::with_capacity(ov_count);
+        for _ in 0..ov_count {
+            overlays.push(NativeOverlayInfo {
+                overlay_id: r.str()?,
+                slot_id: r.str()?,
+                flags: r.u32()?,
+            });
+        }
+        out.push(NativeExtInfo {
+            ext_id,
+            version,
+            name,
+            summary,
+            library_path,
+            ops,
+            state_slots,
+            evaluators,
+            panels,
+            overlays,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+// =============================================================================
+// 5. Dynamic `dlopen` Extension Loader & `NativeExtRegistry`
+// =============================================================================
+
+unsafe fn cstr_req(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
+    if ptr.is_null() {
+        return Err(NativeExtError::InvalidDescriptor {
+            ext_id: ext_id.to_owned(),
+            detail: format!("null string pointer for '{field}'"),
+        });
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(str::to_owned)
+        .map_err(|e| NativeExtError::InvalidDescriptor {
+            ext_id: ext_id.to_owned(),
+            detail: format!("non-UTF-8 string for '{field}': {e}"),
+        })
+}
+
+unsafe fn cstr_opt(ptr: *const c_char, ext_id: &str, field: &str) -> NativeExtResult<String> {
+    if ptr.is_null() {
+        return Ok(String::new());
+    }
+    unsafe { cstr_req(ptr, ext_id, field) }
+}
+
+struct BloodHooks {
+    enter: Option<BloodThreadEnterFn>,
+    leave: Option<BloodThreadLeaveFn>,
+    cdylib_trap: Option<BloodTrapCodeFn>,
+    trap_code: Option<BloodTrapCodeFn>,
+    trap_msg: Option<BloodTrapMsgFn>,
+}
+
+impl BloodHooks {
+    fn invoke<F>(&self, target: &str, f: F) -> NativeExtResult<i32>
+    where
+        F: FnOnce() -> i32,
+    {
+        struct LeaveGuard(Option<BloodThreadLeaveFn>);
+        impl Drop for LeaveGuard {
+            fn drop(&mut self) {
+                if let Some(leave) = self.0.take() {
+                    unsafe { leave() };
+                }
+            }
+        }
+        if let Some(enter) = self.enter {
+            unsafe {
+                let _ = enter();
+            }
+        }
+        let _guard = LeaveGuard(self.leave);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let st = f();
+            let trapped = self.cdylib_trap.map_or(0, |g| unsafe { g() });
+            if trapped != 0 {
+                let code = self.trap_code.map_or(trapped, |g| unsafe { g() });
+                let msg = self
+                    .trap_msg
+                    .map(|g| unsafe {
+                        let p = g();
+                        if p.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(p).to_string_lossy().into_owned()
+                        }
+                    })
+                    .unwrap_or_default();
+                return Err(NativeExtError::Trapped {
+                    target: target.to_owned(),
+                    code,
+                    detail: msg,
+                });
+            }
+            Ok(st)
+        }));
+        match outcome {
+            Ok(res) => res,
+            Err(_) => Err(NativeExtError::Panicked {
+                target: target.to_owned(),
+            }),
+        }
+    }
+}
+
+pub struct LoadedNativeExt {
+    _lib: Library,
+    desc: *const BaExtDescriptor,
+    hooks: BloodHooks,
+    pub info: NativeExtInfo,
+    pub blood_package: Option<BloodPackageSpec>,
+}
+
+// SAFETY: Extensions own an opaque `ext_ctx` and all descriptor pointers live for the
+// lifetime of `_lib`. Calls serialize through the registry `RwLock` or extension's own sync.
+unsafe impl Send for LoadedNativeExt {}
+unsafe impl Sync for LoadedNativeExt {}
+
+impl Drop for LoadedNativeExt {
+    fn drop(&mut self) {
+        if !self.desc.is_null() {
+            let d = unsafe { &*self.desc };
+            if let Some(shutdown) = d.shutdown {
+                let _ = self.hooks.invoke(&format!("{}.shutdown", self.info.ext_id), || {
+                    unsafe { shutdown(d.ext_ctx) };
+                    BA_EXT_OK
+                });
+            }
+        }
+    }
+}
+
+impl LoadedNativeExt {
+    /// Load a compiled native extension shared library and validate its `BaExtDescriptor`.
+    ///
+    /// # Safety
+    /// Calls `dlopen` and executes the library's `ba_ext_init` symbol. `host_api` must be
+    /// either null or a valid pointer to a `'static` `BaHostApi` vtable.
+    pub unsafe fn load(
+        lib_path: &Path,
+        host_api: *const c_void,
+        blood_package: Option<BloodPackageSpec>,
+    ) -> NativeExtResult<Self> {
+        let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+        let lib = unsafe { Library::new(&canonical) }.map_err(|e| NativeExtError::LoadLibrary {
+            path: canonical.clone(),
+            message: e.to_string(),
+        })?;
+
+        let init_fn: BaExtInitFn = unsafe {
+            *lib.get::<BaExtInitFn>(b"ba_ext_init\0").map_err(|_| {
+                NativeExtError::MissingSymbol {
+                    path: canonical.clone(),
+                    symbol: "ba_ext_init".to_owned(),
+                }
+            })?
+        };
+        let hooks = BloodHooks {
+            enter: unsafe { lib.get::<BloodThreadEnterFn>(b"blood_thread_enter\0").ok().map(|s| *s) },
+            leave: unsafe { lib.get::<BloodThreadLeaveFn>(b"blood_thread_leave\0").ok().map(|s| *s) },
+            cdylib_trap: unsafe { lib.get::<BloodTrapCodeFn>(b"blood_cdylib_last_trap\0").ok().map(|s| *s) },
+            trap_code: unsafe { lib.get::<BloodTrapCodeFn>(b"blood_last_trap_code\0").ok().map(|s| *s) },
+            trap_msg: unsafe { lib.get::<BloodTrapMsgFn>(b"blood_last_trap_msg\0").ok().map(|s| *s) },
+        };
+
+        let mut raw_desc: *const BaExtDescriptor = ptr::null();
+        hooks.invoke("ba_ext_init", || {
+            raw_desc = unsafe { init_fn(host_api) };
+            BA_EXT_OK
+        })?;
+
+        if raw_desc.is_null() {
+            return Err(NativeExtError::InvalidDescriptor {
+                ext_id: canonical.display().to_string(),
+                detail: "ba_ext_init returned NULL".to_owned(),
+            });
+        }
+        let d = unsafe { &*raw_desc };
+        if d.abi_version != BA_EXT_ABI_VERSION {
+            return Err(NativeExtError::AbiMismatch {
+                path: canonical,
+                expected: BA_EXT_ABI_VERSION,
+                actual: d.abi_version,
+            });
+        }
+        let min_size = std::mem::size_of::<BaExtDescriptor>();
+        if (d.struct_size as usize) < min_size {
+            return Err(NativeExtError::StructSizeTooSmall {
+                path: canonical,
+                min: min_size,
+                actual: d.struct_size,
+            });
+        }
+
+        let ext_id = unsafe { cstr_req(d.ext_id, "<unknown>", "ext_id") }?;
+        let version = unsafe { cstr_req(d.version, &ext_id, "version") }?;
+        let name = unsafe { cstr_opt(d.name, &ext_id, "name") }?;
+        let summary = unsafe { cstr_opt(d.summary, &ext_id, "summary") }?;
+
+        let mut ops = Vec::with_capacity(d.op_count);
+        if d.op_count > 0 {
+            if d.ops.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: "op_count > 0 but ops pointer is NULL".to_owned(),
+                });
+            }
+            let slice = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
+            for item in slice {
+                ops.push(NativeOpInfo {
+                    name: unsafe { cstr_req(item.name, &ext_id, "op.name") }?,
+                    doc: unsafe { cstr_opt(item.doc, &ext_id, "op.doc") }?,
+                    req_schema_tag: item.req_schema_tag,
+                    resp_schema_tag: item.resp_schema_tag,
+                    flags: item.flags,
+                });
+            }
+        }
+
+        let mut state_slots = Vec::with_capacity(d.state_slot_count);
+        if d.state_slot_count > 0 {
+            if d.state_slots.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: "state_slot_count > 0 but state_slots pointer is NULL".to_owned(),
+                });
+            }
+            let slice = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
+            for item in slice {
+                state_slots.push(NativeSlotInfo {
+                    slot_id: unsafe { cstr_req(item.slot_id, &ext_id, "state_slot.slot_id") }?,
+                    magic: item.magic,
+                    version: item.version,
+                    byte_size: item.byte_size,
+                    blendable: item.blend.is_some(),
+                });
+            }
+        }
+
+        let mut evaluators = Vec::with_capacity(d.evaluator_count);
+        if d.evaluator_count > 0 {
+            if d.evaluators.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: "evaluator_count > 0 but evaluators pointer is NULL".to_owned(),
+                });
+            }
+            let slice = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
+            for item in slice {
+                evaluators.push(NativeEvaluatorInfo {
+                    eval_id: unsafe { cstr_req(item.eval_id, &ext_id, "evaluator.eval_id") }?,
+                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "evaluator.slot_id") }?,
+                    flags: item.flags,
+                });
+            }
+        }
+
+        let mut panels = Vec::with_capacity(d.panel_count);
+        if d.panel_count > 0 {
+            if d.panels.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: "panel_count > 0 but panels pointer is NULL".to_owned(),
+                });
+            }
+            let slice = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
+            for item in slice {
+                panels.push(NativePanelInfo {
+                    panel_id: unsafe { cstr_req(item.panel_id, &ext_id, "panel.panel_id") }?,
+                    title: unsafe { cstr_opt(item.title, &ext_id, "panel.title") }?,
+                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "panel.slot_id") }?,
+                    flags: item.flags,
+                });
+            }
+        }
+
+        let mut overlays = Vec::with_capacity(d.overlay_count);
+        if d.overlay_count > 0 {
+            if d.overlays.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: "overlay_count > 0 but overlays pointer is NULL".to_owned(),
+                });
+            }
+            let slice = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
+            for item in slice {
+                overlays.push(NativeOverlayInfo {
+                    overlay_id: unsafe { cstr_req(item.overlay_id, &ext_id, "overlay.overlay_id") }?,
+                    slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "overlay.slot_id") }?,
+                    flags: item.flags,
+                });
+            }
+        }
+
+        let info = NativeExtInfo {
+            ext_id,
+            version,
+            name,
+            summary,
+            library_path: canonical.to_string_lossy().into_owned(),
+            ops,
+            state_slots,
+            evaluators,
+            panels,
+            overlays,
+        };
+
+        Ok(Self {
+            _lib: lib,
+            desc: raw_desc,
+            hooks,
+            info,
+            blood_package,
+        })
+    }
+
+    fn desc(&self) -> &BaExtDescriptor {
+        unsafe { &*self.desc }
+    }
+
+    pub fn call_op(
+        &self,
+        op_idx: usize,
+        scene_handle: u64,
+        req: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let ops = unsafe { std::slice::from_raw_parts(d.ops, d.op_count) };
+        let op = &ops[op_idx];
+        let op_name = &self.info.ops[op_idx].name;
+        let call = op.call.ok_or_else(|| NativeExtError::InvalidDescriptor {
+            ext_id: self.info.ext_id.clone(),
+            detail: format!("op '{op_name}' has NULL call function pointer"),
+        })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(op_name, || unsafe {
+            call(d.ext_ctx, scene_handle, req.as_ptr(), req.len(), out.as_mut_ptr())
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: op_name.clone(),
+                status: st,
+                detail: "op returned non-zero status".to_owned(),
+            });
+        }
+        out.into_vec()
+    }
+
+    pub fn default_state(&self, slot_idx: usize) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
+        let sl = &slots[slot_idx];
+        let slot_id = &self.info.state_slots[slot_idx].slot_id;
+        let f = sl
+            .default_bytes
+            .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                ext_id: self.info.ext_id.clone(),
+                detail: format!("state slot '{slot_id}' has NULL default_bytes pointer"),
+            })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(slot_id, || unsafe {
+            f(d.ext_ctx, out.as_mut_ptr())
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: format!("{slot_id}.default_bytes"),
+                status: st,
+                detail: "default_bytes returned non-zero status".to_owned(),
+            });
+        }
+        let bytes = out.into_vec()?;
+        if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
+            return Err(NativeExtError::InvalidBinary {
+                format: "state_slot",
+                detail: format!(
+                    "slot '{slot_id}' expected {} bytes, default_bytes produced {}",
+                    sl.byte_size,
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub fn validate_state(&self, slot_idx: usize, bytes: &[u8]) -> NativeExtResult<()> {
+        let d = self.desc();
+        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
+        let sl = &slots[slot_idx];
+        let slot_id = &self.info.state_slots[slot_idx].slot_id;
+        if sl.byte_size > 0 && bytes.len() != sl.byte_size as usize {
+            return Err(NativeExtError::InvalidBinary {
+                format: "state_slot",
+                detail: format!(
+                    "slot '{slot_id}' requires exactly {} bytes, got {}",
+                    sl.byte_size,
+                    bytes.len()
+                ),
+            });
+        }
+        if let Some(f) = sl.validate {
+            let st = self.hooks.invoke(slot_id, || unsafe {
+                f(d.ext_ctx, bytes.as_ptr(), bytes.len())
+            })?;
+            if st != BA_EXT_OK {
+                return Err(NativeExtError::CallFailed {
+                    target: format!("{slot_id}.validate"),
+                    status: st,
+                    detail: "state validation rejected bytes".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn blend_state(
+        &self,
+        slot_idx: usize,
+        a: &[u8],
+        b: &[u8],
+        t: f32,
+    ) -> NativeExtResult<Vec<u8>> {
+        if !t.is_finite() {
+            return Err(NativeExtError::CallFailed {
+                target: "blend_state".to_owned(),
+                status: BA_EXT_ERR_INVALID_ARG,
+                detail: "blend factor t must be finite".to_owned(),
+            });
+        }
+        let d = self.desc();
+        let slots = unsafe { std::slice::from_raw_parts(d.state_slots, d.state_slot_count) };
+        let sl = &slots[slot_idx];
+        let slot_id = &self.info.state_slots[slot_idx].slot_id;
+        let f = sl.blend.ok_or_else(|| NativeExtError::CallFailed {
+            target: format!("{slot_id}.blend"),
+            status: BA_EXT_ERR_NOT_FOUND,
+            detail: "state slot does not implement blend()".to_owned(),
+        })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(slot_id, || unsafe {
+            f(
+                d.ext_ctx,
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
+                t,
+                out.as_mut_ptr(),
+            )
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: format!("{slot_id}.blend"),
+                status: st,
+                detail: "blend returned non-zero status".to_owned(),
+            });
+        }
+        out.into_vec()
+    }
+
+    pub fn eval(
+        &self,
+        eval_idx: usize,
+        slot_bytes: &[u8],
+        frame: f32,
+        inputs: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let evals = unsafe { std::slice::from_raw_parts(d.evaluators, d.evaluator_count) };
+        let ev = &evals[eval_idx];
+        let eval_id = &self.info.evaluators[eval_idx].eval_id;
+        let f = ev.eval.ok_or_else(|| NativeExtError::InvalidDescriptor {
+            ext_id: self.info.ext_id.clone(),
+            detail: format!("evaluator '{eval_id}' has NULL eval pointer"),
+        })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(eval_id, || unsafe {
+            f(
+                d.ext_ctx,
+                slot_bytes.as_ptr(),
+                slot_bytes.len(),
+                frame,
+                inputs.as_ptr(),
+                inputs.len(),
+                out.as_mut_ptr(),
+            )
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: eval_id.clone(),
+                status: st,
+                detail: "evaluator returned non-zero status".to_owned(),
+            });
+        }
+        out.into_vec()
+    }
+
+    pub fn build_panel(&self, panel_idx: usize, slot_bytes: &[u8]) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let panels = unsafe { std::slice::from_raw_parts(d.panels, d.panel_count) };
+        let p = &panels[panel_idx];
+        let panel_id = &self.info.panels[panel_idx].panel_id;
+        let f = p
+            .build_panel
+            .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                ext_id: self.info.ext_id.clone(),
+                detail: format!("panel '{panel_id}' has NULL build_panel pointer"),
+            })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(panel_id, || unsafe {
+            f(
+                d.ext_ctx,
+                slot_bytes.as_ptr(),
+                slot_bytes.len(),
+                out.as_mut_ptr(),
+            )
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: panel_id.clone(),
+                status: st,
+                detail: "build_panel returned non-zero status".to_owned(),
+            });
+        }
+        let bytes = out.into_vec()?;
+        // Validate strict BPN2 binary layout fail-closed.
+        let _ = decode_panel_v2(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn build_overlay(
+        &self,
+        overlay_idx: usize,
+        slot_bytes: &[u8],
+        frame: f32,
+    ) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
+        let ov = &overlays[overlay_idx];
+        let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
+        let f = ov
+            .build_overlay
+            .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                ext_id: self.info.ext_id.clone(),
+                detail: format!("overlay '{overlay_id}' has NULL build_overlay pointer"),
+            })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(overlay_id, || unsafe {
+            f(
+                d.ext_ctx,
+                slot_bytes.as_ptr(),
+                slot_bytes.len(),
+                frame,
+                out.as_mut_ptr(),
+            )
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: overlay_id.clone(),
+                status: st,
+                detail: "build_overlay returned non-zero status".to_owned(),
+            });
+        }
+        let bytes = out.into_vec()?;
+        let _ = decode_overlay_v1(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn overlay_event(
+        &self,
+        overlay_idx: usize,
+        slot_bytes: &[u8],
+        event_bytes: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let d = self.desc();
+        let overlays = unsafe { std::slice::from_raw_parts(d.overlays, d.overlay_count) };
+        let ov = &overlays[overlay_idx];
+        let overlay_id = &self.info.overlays[overlay_idx].overlay_id;
+        let f = ov.on_event.ok_or_else(|| NativeExtError::CallFailed {
+            target: format!("{overlay_id}.on_event"),
+            status: BA_EXT_ERR_NOT_FOUND,
+            detail: "overlay does not implement on_event".to_owned(),
+        })?;
+        let mut out = HostOutBuf::new();
+        let st = self.hooks.invoke(overlay_id, || unsafe {
+            f(
+                d.ext_ctx,
+                slot_bytes.as_ptr(),
+                slot_bytes.len(),
+                event_bytes.as_ptr(),
+                event_bytes.len(),
+                out.as_mut_ptr(),
+            )
+        })?;
+        if st != BA_EXT_OK {
+            return Err(NativeExtError::CallFailed {
+                target: format!("{overlay_id}.on_event"),
+                status: st,
+                detail: "on_event returned non-zero status".to_owned(),
+            });
+        }
+        out.into_vec()
+    }
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    exts: BTreeMap<String, Arc<LoadedNativeExt>>,
+    ops: BTreeMap<String, (String, usize)>,
+    slots: BTreeMap<String, (String, usize)>,
+    evaluators: BTreeMap<String, (String, usize)>,
+    panels: BTreeMap<String, (String, usize)>,
+    overlays: BTreeMap<String, (String, usize)>,
+}
+
+/// Thread-safe generic host registry of loaded `ba-ext` v2 native extensions.
+#[derive(Default)]
+pub struct NativeExtRegistry {
+    inner: RwLock<RegistryInner>,
+}
+
+impl NativeExtRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load an extension from either an `extension.toml` manifest path, an extension directory
+    /// containing `extension.toml`, or directly from a compiled shared library path.
+    ///
+    /// # Safety
+    /// Executes `ba_ext_init(host_api)` inside the loaded shared library.
+    pub unsafe fn load_path(
+        &self,
+        path: &Path,
+        host_api: *const c_void,
+    ) -> NativeExtResult<NativeExtInfo> {
+        let (lib_path, blood_pkg) = if path.is_dir() {
+            let m = parse_manifest_toml(&path.join("extension.toml"))?;
+            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+                path: path.to_path_buf(),
+                message: format!("compiled library '{}' not found under extension root", m.library_name),
+            })?;
+            (lib, m.blood_package)
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("extension.toml"))
+        {
+            let m = parse_manifest_toml(path)?;
+            let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
+                path: path.to_path_buf(),
+                message: format!("compiled library '{}' not found under extension root", m.library_name),
+            })?;
+            (lib, m.blood_package)
+        } else {
+            (path.to_path_buf(), None)
+        };
+
+        let loaded = Arc::new(unsafe { LoadedNativeExt::load(&lib_path, host_api, blood_pkg) }?);
+        let info = loaded.info.clone();
+        let ext_id = info.ext_id.clone();
+
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.exts.contains_key(&ext_id) {
+            // Already loaded idempotently from the same library? Return existing info.
+            if g.exts[&ext_id].info.library_path == info.library_path {
+                return Ok(g.exts[&ext_id].info.clone());
+            }
+            return Err(NativeExtError::Duplicate {
+                kind: "extension",
+                name: ext_id,
+            });
+        }
+        for op in &info.ops {
+            if g.ops.contains_key(&op.name) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "op",
+                    name: op.name.clone(),
+                });
+            }
+        }
+        for sl in &info.state_slots {
+            if g.slots.contains_key(&sl.slot_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "state_slot",
+                    name: sl.slot_id.clone(),
+                });
+            }
+        }
+        for ev in &info.evaluators {
+            if g.evaluators.contains_key(&ev.eval_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "evaluator",
+                    name: ev.eval_id.clone(),
+                });
+            }
+        }
+        for p in &info.panels {
+            if g.panels.contains_key(&p.panel_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "panel",
+                    name: p.panel_id.clone(),
+                });
+            }
+        }
+        for ov in &info.overlays {
+            if g.overlays.contains_key(&ov.overlay_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "overlay",
+                    name: ov.overlay_id.clone(),
+                });
+            }
+        }
+
+        for (i, op) in info.ops.iter().enumerate() {
+            g.ops.insert(op.name.clone(), (ext_id.clone(), i));
+        }
+        for (i, sl) in info.state_slots.iter().enumerate() {
+            g.slots.insert(sl.slot_id.clone(), (ext_id.clone(), i));
+        }
+        for (i, ev) in info.evaluators.iter().enumerate() {
+            g.evaluators.insert(ev.eval_id.clone(), (ext_id.clone(), i));
+        }
+        for (i, p) in info.panels.iter().enumerate() {
+            g.panels.insert(p.panel_id.clone(), (ext_id.clone(), i));
+        }
+        for (i, ov) in info.overlays.iter().enumerate() {
+            g.overlays.insert(ov.overlay_id.clone(), (ext_id.clone(), i));
+        }
+        g.exts.insert(ext_id, loaded);
+        Ok(info)
+    }
+
+    /// Discover all installed native v2 extensions and load those with compiled libraries.
+    /// Returns `(loaded_infos, errors)` — never swallows errors silently.
+    ///
+    /// # Safety
+    /// Executes `ba_ext_init(host_api)` inside each discovered library.
+    pub unsafe fn discover_and_load(
+        &self,
+        extra_dirs: &[PathBuf],
+        project_dir: Option<&Path>,
+        host_api: *const c_void,
+    ) -> (Vec<NativeExtInfo>, Vec<NativeExtError>) {
+        let (manifests, mut errors) = discover_manifests(extra_dirs, project_dir);
+        let mut loaded = Vec::new();
+        for m in manifests {
+            match unsafe { self.load_path(&m.manifest_path, host_api) } {
+                Ok(info) => loaded.push(info),
+                Err(e) => errors.push(e),
+            }
+        }
+        (loaded, errors)
+    }
+
+    pub fn list(&self) -> Vec<NativeExtInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exts.values().map(|e| e.info.clone()).collect()
+    }
+
+    pub fn get_extension(&self, ext_id: &str) -> Option<NativeExtInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exts.get(ext_id).map(|e| e.info.clone())
+    }
+
+    pub fn blood_packages(&self) -> Vec<BloodPackageSpec> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exts
+            .values()
+            .filter_map(|e| e.blood_package.clone())
+            .collect()
+    }
+
+    pub fn call_op(
+        &self,
+        op_name: &str,
+        scene_handle: u64,
+        req: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g.ops.get(op_name).ok_or_else(|| NativeExtError::NotFound {
+                kind: "op",
+                name: op_name.to_owned(),
+            })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.call_op(idx, scene_handle, req)
+    }
+
+    pub fn default_state(&self, slot_id: &str) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g.slots.get(slot_id).ok_or_else(|| NativeExtError::NotFound {
+                kind: "state_slot",
+                name: slot_id.to_owned(),
+            })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.default_state(idx)
+    }
+
+    pub fn validate_state(&self, slot_id: &str, bytes: &[u8]) -> NativeExtResult<()> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g.slots.get(slot_id).ok_or_else(|| NativeExtError::NotFound {
+                kind: "state_slot",
+                name: slot_id.to_owned(),
+            })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.validate_state(idx, bytes)
+    }
+
+    pub fn blend_state(
+        &self,
+        slot_id: &str,
+        a: &[u8],
+        b: &[u8],
+        t: f32,
+    ) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g.slots.get(slot_id).ok_or_else(|| NativeExtError::NotFound {
+                kind: "state_slot",
+                name: slot_id.to_owned(),
+            })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.blend_state(idx, a, b, t)
+    }
+
+    pub fn eval(
+        &self,
+        eval_id: &str,
+        slot_bytes: &[u8],
+        frame: f32,
+        inputs: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g
+                .evaluators
+                .get(eval_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "evaluator",
+                    name: eval_id.to_owned(),
+                })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.eval(idx, slot_bytes, frame, inputs)
+    }
+
+    pub fn build_panel(&self, panel_id: &str, slot_bytes: &[u8]) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g
+                .panels
+                .get(panel_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "panel",
+                    name: panel_id.to_owned(),
+                })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.build_panel(idx, slot_bytes)
+    }
+
+    pub fn build_overlay(
+        &self,
+        overlay_id: &str,
+        slot_bytes: &[u8],
+        frame: f32,
+    ) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g
+                .overlays
+                .get(overlay_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "overlay",
+                    name: overlay_id.to_owned(),
+                })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.build_overlay(idx, slot_bytes, frame)
+    }
+
+    pub fn overlay_event(
+        &self,
+        overlay_id: &str,
+        slot_bytes: &[u8],
+        event_bytes: &[u8],
+    ) -> NativeExtResult<Vec<u8>> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let (ext_id, idx) = g
+                .overlays
+                .get(overlay_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "overlay",
+                    name: overlay_id.to_owned(),
+                })?;
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.overlay_event(idx, slot_bytes, event_bytes)
+    }
+
+    pub fn slot_id_for_panel(&self, panel_id: &str) -> Option<String> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, idx) = g.panels.get(panel_id)?;
+        let s = &g.exts.get(ext_id)?.info.panels[*idx].slot_id;
+        (!s.is_empty()).then(|| s.clone())
+    }
+
+    pub fn slot_id_for_overlay(&self, overlay_id: &str) -> Option<String> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, idx) = g.overlays.get(overlay_id)?;
+        let s = &g.exts.get(ext_id)?.info.overlays[*idx].slot_id;
+        (!s.is_empty()).then(|| s.clone())
+    }
+}

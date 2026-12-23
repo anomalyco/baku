@@ -1,0 +1,17 @@
+[extension]
+schema = "baku.extension/2"
+id = "baku.test_ext"
+version = "1.0.0"
+name = "Generic Test Box Extension"
+summary = "Minimal 5-hook native extension proving zero domain hardcoding."
+
+[native]
+abi_version = 2
+library = "baku_test_ext"
+
+[capabilities]
+ops = ["baku.test_ext.spawn"]
+state_slots = ["baku.test_ext.box.v1"]
+evaluators = ["baku.test_ext.eval"]
+panels = ["baku.test_ext.panel"]
+overlays = ["baku.test_ext.overlay"]

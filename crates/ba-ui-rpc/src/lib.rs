@@ -1,6 +1,7 @@
 //! Renderer-independent client. The same typed queries and frames work on
 //! the direct session socket and through the local broker's authenticated peer.
 pub mod binary;
+pub mod bku2;
 pub mod live;
 use ba_protocol::transport::Stream;
 pub use ba_protocol::watch::{Frame, Query, SCHEMA, playback};

@@ -188,8 +188,8 @@ fn import_bvh_spec() -> CommandSpec {
     CommandSpec {
         name: "mocap.import_bvh".into(),
         category: "mocap".into(),
-        summary: "Convert a `.bvh` capture (Z-up, Y-up, Mixamo, or CMU/ACCAD/LAFAN1 `+X` axes) to `.bmot` v1 binary, optionally retargeting onto `baku.humanoid` MHR.".into(),
-        description: "Parses a BVH motion file or inline text into a validated Z-up metric `.bmot` v1 binary clip (`out_path`), and when `apply: true` retargets it onto the active or named `baku.humanoid` MHR actor with SG5 + One-Euro smoothing, 1-DOF elbow/knee projection, 4-bone forearm twist distribution, and floor contact pinning.".into(),
+        summary: "Convert a `.bvh` capture (Z-up, Y-up, Mixamo, or CMU/ACCAD/LAFAN1 `+X` axes) to `.bmot` v1 binary, optionally retargeting onto MHR.".into(),
+        description: "Parses a BVH motion file or inline text into a validated Z-up metric `.bmot` v1 binary clip (`out_path`), and when `apply: true` retargets it onto the active or named MHR actor with SG5 + One-Euro smoothing, 1-DOF elbow/knee projection, 4-bone forearm twist distribution, and floor contact pinning.".into(),
         side_effects: "Writes `out_path` when supplied; writes keyframes to the target MHR armature action when `apply` is true.".into(),
         cost_hint: "Milliseconds in pure Rust; zero GPU or external processes.".into(),
         params_schema: json!({
@@ -200,8 +200,8 @@ fn import_bvh_spec() -> CommandSpec {
                 "out_path": {"type": "string", "minLength": 1, "description": "Destination `.bmot` v1 binary file path (required when `apply` is false)."},
                 "unit_scale": {"type": "number", "exclusiveMinimum": 0, "description": "Optional explicit unit scale to meters (auto-detected when omitted)."},
                 "looping": {"type": "boolean", "default": false, "description": "Mark the `.bmot` v1 clip as looping."},
-                "apply": {"type": "boolean", "default": false, "description": "Retarget and apply onto the `baku.humanoid` MHR actor in the active scene."},
-                "actor": {"type": "string", "minLength": 1, "description": "Target `baku.humanoid` MHR actor or armature name when `apply` is true."},
+                "apply": {"type": "boolean", "default": false, "description": "Retarget and apply onto the MHR actor in the active scene."},
+                "actor": {"type": "string", "minLength": 1, "description": "Target MHR actor or armature name when `apply` is true."},
                 "action_name": {"type": "string", "minLength": 1, "description": "Target Blender Action name when `apply` is true."},
                 "clip": {"type": "string", "minLength": 1, "description": "Anim Studio timeline clip slot when `apply` is true."},
                 "start_frame": {"type": "integer", "default": 1, "description": "First scene frame written when `apply` is true."},
@@ -255,8 +255,8 @@ fn import_smpl_spec() -> CommandSpec {
     CommandSpec {
         name: "mocap.import_smpl".into(),
         category: "mocap".into(),
-        summary: "Convert binary SMPL-24/SMPL-X output (`.npz`, `.npy`, or raw packed `f32` from WHAM or Kimodo) to `.bmot` v1, optionally applying to `baku.humanoid` MHR.".into(),
-        description: "Decodes binary SMPL-24, SMPL-H (52), or SMPL-X (55) axis-angle + root translation data (`.npz`, `.npy`, or raw packed little-endian `f32` with zero JSON) into a Z-up metric `.bmot` v1 clip (`out_path`), and when `apply: true` retargets it onto the active or named `baku.humanoid` MHR actor.".into(),
+        summary: "Convert binary SMPL-24/SMPL-X output (`.npz`, `.npy`, or raw packed `f32` from WHAM or Kimodo) to `.bmot` v1, optionally applying to MHR.".into(),
+        description: "Decodes binary SMPL-24, SMPL-H (52), or SMPL-X (55) axis-angle + root translation data (`.npz`, `.npy`, or raw packed little-endian `f32` with zero JSON) into a Z-up metric `.bmot` v1 clip (`out_path`), and when `apply: true` retargets it onto the active or named MHR actor.".into(),
         side_effects: "Writes `out_path` when supplied; writes keyframes to the target MHR armature action when `apply` is true.".into(),
         cost_hint: "Milliseconds in pure Rust; zero JSON parsing or external Python.".into(),
         params_schema: json!({
@@ -268,8 +268,8 @@ fn import_smpl_spec() -> CommandSpec {
                 "has_trans": {"type": "boolean", "default": true, "description": "Whether headerless raw `f32` frames start with 3 root translation floats."},
                 "z_up": {"type": "boolean", "default": false, "description": "Whether input SMPL coordinates are already Z-up instead of Y-up."},
                 "looping": {"type": "boolean", "default": false, "description": "Mark the `.bmot` v1 clip as looping."},
-                "apply": {"type": "boolean", "default": false, "description": "Retarget and apply onto the `baku.humanoid` MHR actor in the active scene."},
-                "actor": {"type": "string", "minLength": 1, "description": "Target `baku.humanoid` MHR actor or armature name when `apply` is true."},
+                "apply": {"type": "boolean", "default": false, "description": "Retarget and apply onto the MHR actor in the active scene."},
+                "actor": {"type": "string", "minLength": 1, "description": "Target MHR actor or armature name when `apply` is true."},
                 "action_name": {"type": "string", "minLength": 1, "description": "Target Blender Action name when `apply` is true."},
                 "clip": {"type": "string", "minLength": 1, "description": "Anim Studio timeline clip slot when `apply` is true."},
                 "start_frame": {"type": "integer", "default": 1, "description": "First scene frame written when `apply` is true."},
@@ -324,15 +324,15 @@ fn apply_bmot_spec() -> CommandSpec {
     CommandSpec {
         name: "mocap.apply_bmot".into(),
         category: "mocap".into(),
-        summary: "Retarget and apply a `.bmot` v1 binary motion clip onto a `baku.humanoid` MHR actor with biomechanical QA and animator-key preservation.".into(),
-        description: "Reads a `.bmot` v1 binary clip (`Canonical`, `MHR`, `SMPL`, `Mixamo`, or `BVH`), retargets it onto the active or named `baku.humanoid` MHR armature (127+6 bones) with SG5 + One-Euro smoothing, post-filter 1-DOF elbow (`0..145` deg) & knee (`0..150` deg) projection, 4-bone forearm twist distribution, 2-DOF zero-twist wrist clamping, and floor-plane contact pinning, writes smooth quaternion F-Curves as Agent keyframes (preserving existing Animator keys when `preserve_animator_keys` is true), and returns `contact_qa` + `anatomy_qa`.".into(),
+        summary: "Retarget and apply a `.bmot` v1 binary motion clip onto a MHR actor with biomechanical QA and animator-key preservation.".into(),
+        description: "Reads a `.bmot` v1 binary clip (`Canonical`, `MHR`, `SMPL`, `Mixamo`, or `BVH`), retargets it onto the active or named MHR armature (127+6 bones) with SG5 + One-Euro smoothing, post-filter 1-DOF elbow (`0..145` deg) & knee (`0..150` deg) projection, 4-bone forearm twist distribution, 2-DOF zero-twist wrist clamping, and floor-plane contact pinning, writes smooth quaternion F-Curves as Agent keyframes (preserving existing Animator keys when `preserve_animator_keys` is true), and returns `contact_qa` + `anatomy_qa`.".into(),
         side_effects: "Creates or updates the target MHR armature's Blender Action F-Curves and Anim Studio timeline provenance.".into(),
         cost_hint: "Milliseconds in pure Rust; CPU-only.".into(),
         params_schema: json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "minLength": 1, "description": "Input `.bmot` v1 binary file path."},
-                "actor": {"type": "string", "minLength": 1, "description": "Target `baku.humanoid` MHR actor or armature name (auto-detected if omitted)."},
+                "actor": {"type": "string", "minLength": 1, "description": "Target MHR actor or armature name (auto-detected if omitted)."},
                 "action_name": {"type": "string", "minLength": 1, "description": "Target Blender Action datablock name."},
                 "clip": {"type": "string", "minLength": 1, "description": "Anim Studio timeline clip slot name."},
                 "start_frame": {"type": "integer", "default": 1, "description": "First scene frame written."},
@@ -362,15 +362,15 @@ fn export_bmot_spec() -> CommandSpec {
     CommandSpec {
         name: "mocap.export_bmot".into(),
         category: "mocap".into(),
-        summary: "Export the active `baku.humanoid` MHR armature action to a compact, BLAKE3-verified `.bmot` v1 binary clip.".into(),
-        description: "Samples the bound Blender Action of the active or named `baku.humanoid` MHR armature across `frame_start..=frame_end`, packs Z-up metric root trajectory, unit pose quaternions, foot contacts, and Agent/Animator keyframe provenance into `.bmot` v1 (`RigKind::Mhr`), and writes `path`.".into(),
+        summary: "Export the active MHR armature action to a compact, BLAKE3-verified `.bmot` v1 binary clip.".into(),
+        description: "Samples the bound Blender Action of the active or named MHR armature across `frame_start..=frame_end`, packs Z-up metric root trajectory, unit pose quaternions, foot contacts, and Agent/Animator keyframe provenance into `.bmot` v1 (`RigKind::Mhr`), and writes `path`.".into(),
         side_effects: "Writes a `.bmot` v1 binary file at `path`; leaves the open `.blend` unchanged.".into(),
         cost_hint: "Sub-millisecond to few milliseconds in pure Rust; CPU-only.".into(),
         params_schema: json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "minLength": 1, "description": "Output `.bmot` v1 binary file path."},
-                "actor": {"type": "string", "minLength": 1, "description": "Source `baku.humanoid` MHR actor or armature name (auto-detected if omitted)."},
+                "actor": {"type": "string", "minLength": 1, "description": "Source MHR actor or armature name (auto-detected if omitted)."},
                 "clip": {"type": "string", "minLength": 1, "description": "Optional Anim Studio clip name for keyframe provenance lookup."},
                 "frame_start": {"type": "integer", "description": "First frame to sample (defaults to action or scene start frame)."},
                 "frame_end": {"type": "integer", "description": "Last frame to sample (defaults to action or scene end frame)."},

@@ -14,6 +14,7 @@ use ba_core::dom::{
     ShimError,
 };
 use ba_fluid_gpu::FluidError;
+use glam::Vec3;
 use ba_fluid_gpu::gpu_context::GpuContext;
 use ba_fluid_gpu::mesher::FluidMesh;
 #[cfg(test)]

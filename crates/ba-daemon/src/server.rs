@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) mod bku2_ext;
 mod session_rpc;
 
 pub(crate) enum Work {
@@ -74,6 +75,11 @@ pub(crate) enum ActorMsg {
         reply: Sender<bool>,
     },
     /// A job was queued (or a worker woke up); re-check the queue.
+    /// Execute a zero-JSON BKU2 native extension v2 RPC on the actor thread.
+    ExtV2 {
+        op: bku2_ext::ExtV2Rpc,
+        reply: Sender<Result<bku2_ext::ExtV2RpcReply, (String, String)>>,
+    },
     Wake,
 }
 
@@ -133,6 +139,8 @@ pub(crate) struct Shared {
     /// Scene-replacing commands admitted and queued on the actor but not started yet: a job
     /// submitted meanwhile would run after one and act on a scene its caller never saw.
     scene_pending: AtomicUsize,
+    /// Active BKU2 TOPIC_EXT_STATE push subscribers.
+    pub(crate) bku2_ext_subs: Mutex<Vec<Sender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -175,6 +183,7 @@ impl Shared {
             lease: unclaimed_lease,
             unclaimed: Mutex::new(unclaimed_lease.map(|lease| Instant::now() + lease)),
             scene_pending: AtomicUsize::new(0),
+            bku2_ext_subs: Mutex::new(Vec::new()),
         }
     }
 
@@ -746,6 +755,10 @@ fn connection_loop(
                 Ok(Preface::Eof) => break,
                 Ok(Preface::Binary) => {
                     binary_session(&writer, &shared, &tx, &opts);
+                    break;
+                }
+                Ok(Preface::Bku2) => {
+                    bku2_ext::serve(writer, Arc::clone(&reader), &shared, &tx, &opts);
                     break;
                 }
                 Ok(Preface::Legacy(bytes)) => read_frame(&mut bytes.as_slice().chain(input)),

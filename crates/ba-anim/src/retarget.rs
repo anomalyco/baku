@@ -1,5 +1,5 @@
 //! Input motion adapters (`.bvh` and binary SMPL-24/SMPL-X `.npz`/`.npy`/raw `f32`) to `.bmot` v1,
-//! plus pure-Rust biomechanical retargeting onto `baku.humanoid`'s MHR 127+6 skeleton.
+//! plus pure-Rust biomechanical retargeting onto the MHR 127+6 skeleton.
 
 use crate::bmot::{BmotClip, KeyProvenance, RigKind};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -2704,7 +2704,7 @@ fn resample_source_clip(clip: &BmotClip, target_fps: f32) -> ResampledClip {
 }
 
 /// Retarget any `.bmot` v1 motion clip (`Canonical`, `Mhr`, `Smpl`, `Mixamo`, `Bvh`) onto a
-/// `baku.humanoid` MHR target skeleton (`127`, `127+6 = 133`, or custom MHR armature).
+/// MHR target skeleton (`127`, `127+6 = 133`, or custom MHR armature).
 pub fn retarget_bmot_to_mhr(
     source: &BmotClip,
     target: &TargetSkeleton,

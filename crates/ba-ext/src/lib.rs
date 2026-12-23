@@ -25,6 +25,7 @@ pub mod index;
 pub mod jcs;
 pub mod lock;
 pub mod manifest;
+pub mod native_v2;
 pub mod path_hygiene;
 pub mod policy;
 pub mod registry;

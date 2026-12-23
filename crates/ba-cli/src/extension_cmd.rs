@@ -27,6 +27,10 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
         "install" => run_install(rest),
         "fetch" => run_fetch(rest),
         "list" => run_list(rest),
+        "native-list" => run_native_v2_rpc(globals, "ext.v2.list", serde_json::json!({})),
+        "call" => run_native_v2_call(globals, rest),
+        "state-get" => run_native_v2_state_get(globals, rest),
+        "state-set" => run_native_v2_state_set(globals, rest),
         "describe" => run_describe(rest),
         "verify" => run_verify(rest),
         "remove" => run_remove(rest),
@@ -348,4 +352,97 @@ fn run_fetch(args: &[String]) -> Result<serde_json::Value, CliError> {
         }
     }
     ba_ext::assets::fetch_assets(&resolve_project(project)?, id).map_err(ext_to_cli)
+}
+
+fn run_native_v2_rpc(
+    globals: &Globals,
+    cmd: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, CliError> {
+    crate::run_cmd::daemon_exchange(globals, cmd, params)
+}
+
+fn read_binary_flag(args: &[String]) -> Result<serde_json::Value, CliError> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--hex" || a.starts_with("--hex=") {
+            let v = take_flag_value(args, &mut i, "--hex")?;
+            return Ok(serde_json::Value::String(format!("hex:{v}")));
+        }
+        if a == "--b64" || a.starts_with("--b64=") {
+            let v = take_flag_value(args, &mut i, "--b64")?;
+            return Ok(serde_json::Value::String(v));
+        }
+        if a == "--file" || a.starts_with("--file=") {
+            let path = take_flag_value(args, &mut i, "--file")?;
+            let bytes = std::fs::read(&path)
+                .map_err(|e| CliError::internal(format!("reading '{path}': {e}")))?;
+            let mut hex = String::with_capacity(4 + bytes.len() * 2);
+            hex.push_str("hex:");
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            return Ok(serde_json::Value::String(hex));
+        }
+        i += 1;
+    }
+    Ok(serde_json::Value::Null)
+}
+
+fn run_native_v2_call(globals: &Globals, args: &[String]) -> Result<serde_json::Value, CliError> {
+    let op = args
+        .first()
+        .filter(|s| !s.starts_with('-'))
+        .ok_or_else(|| {
+            CliError::parse(
+                "Usage: ba ext call <op> [--hex <HEX> | --b64 <B64> | --file <PATH>]",
+            )
+        })?;
+    let bytes = read_binary_flag(&args[1..])?;
+    run_native_v2_rpc(
+        globals,
+        "ext.v2.call",
+        serde_json::json!({ "op": op, "bytes": bytes }),
+    )
+}
+
+fn run_native_v2_state_get(
+    globals: &Globals,
+    args: &[String],
+) -> Result<serde_json::Value, CliError> {
+    let (entity, slot_id) = match args {
+        [slot] => ("", slot.as_str()),
+        [ent, slot, ..] => (ent.as_str(), slot.as_str()),
+        _ => {
+            return Err(CliError::parse(
+                "Usage: ba ext state-get [entity] <slot_id>",
+            ));
+        }
+    };
+    run_native_v2_rpc(
+        globals,
+        "ext.v2.state_get",
+        serde_json::json!({ "entity": entity, "slot_id": slot_id }),
+    )
+}
+
+fn run_native_v2_state_set(
+    globals: &Globals,
+    args: &[String],
+) -> Result<serde_json::Value, CliError> {
+    if args.len() < 2 {
+        return Err(CliError::parse(
+            "Usage: ba ext state-set <entity> <slot_id> [--hex <HEX> | --b64 <B64> | --file <PATH>]",
+        ));
+    }
+    let entity = &args[0];
+    let slot_id = &args[1];
+    let bytes = read_binary_flag(&args[2..])?;
+    run_native_v2_rpc(
+        globals,
+        "ext.v2.state_set",
+        serde_json::json!({ "entity": entity, "slot_id": slot_id, "bytes": bytes }),
+    )
 }

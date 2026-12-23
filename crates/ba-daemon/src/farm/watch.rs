@@ -124,6 +124,7 @@ impl Routed {
     fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
         match binary::detect(&mut reply.socket)? {
             binary::Preface::Eof => anyhow::bail!("closed"),
+            binary::Preface::Bku2 => anyhow::bail!("BKU2 is served on the direct session socket"),
             binary::Preface::Legacy(prefix) => {
                 let req = ba_protocol::read_frame_with_limit(
                     &mut prefix.as_slice().chain(reply.socket),

@@ -22,6 +22,7 @@ const IDP_IDPARRAY: u8 = 9;
 const IDP_BOOLEAN: u8 = 10;
 
 const IDP_STRING_SUB_UTF8: u8 = 0;
+const IDP_STRING_SUB_BYTE: u8 = 1;
 
 const MAX_IDPROP_NAME_BYTES: usize = 64;
 const MAX_NESTING: usize = 64;
@@ -1261,6 +1262,103 @@ impl NativeEngine {
                 e.push(root_key, "data.group", child)?;
                 let len = root_meta.len.saturating_add(1);
                 e.int(root_key, "len", i64::from(len))?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Read a raw binary byte-string ID property (`IDP_STRING` with `IDP_STRING_SUB_BYTE`).
+    /// Survives stock Blender 5.3 `.blend` save/load losslessly with zero JSON or base64 overhead.
+    pub fn idprop_get_bytes(&self, h: Handle, key: &str) -> Result<Vec<u8>> {
+        let Some(root) = self.read_prop_root(h)? else {
+            return Err(ShimError::missing(format!("ID property '{key}' not found")));
+        };
+        let child = read_only_find_child(root, key)?
+            .ok_or_else(|| ShimError::missing(format!("ID property '{key}' not found")))?;
+        let ty = child.int("type");
+        let subtype = child.int("subtype");
+        if ty != i64::from(IDP_STRING) || subtype != i64::from(IDP_STRING_SUB_BYTE) {
+            return Err(ShimError::invalid(format!(
+                "ID property '{key}' is not a binary byte string (type={ty}, subtype={subtype})"
+            )));
+        }
+        let len = child.int("len").max(0) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let data = child
+            .data("data.pointer")
+            .ok_or_else(|| ShimError::invalid(format!("ID property '{key}' missing data block")))?;
+        if data.len() < len {
+            return Err(ShimError::invalid(format!(
+                "ID property '{key}' truncated: expected {len} bytes, got {}",
+                data.len()
+            )));
+        }
+        Ok(data[..len].to_vec())
+    }
+
+    /// Write a raw binary byte-string ID property (`IDP_STRING` with `IDP_STRING_SUB_BYTE`).
+    /// Survives stock Blender 5.3 `.blend` save/load losslessly with zero JSON or base64 overhead.
+    pub fn idprop_set_bytes(&mut self, h: Handle, key: &str, data: &[u8]) -> Result<()> {
+        self.writable(h)?;
+        validate_key(key)?;
+        let byte_len = i32::try_from(data.len())
+            .map_err(|_| ShimError::invalid("binary ID property length overflow"))?;
+        let (props_path, root_old) = {
+            let info = self.id_value_with_props(h)?;
+            let ty = info.ty().to_owned();
+            let path = id_properties_path(info.file().dna(), &ty)
+                .ok_or_else(|| ShimError::invalid("ID type has no properties field"))?;
+            (path, info.ptr(path))
+        };
+        let owner_old = h.owner();
+        let target_key = h.key;
+        self.check_driven(h, &data_path(key))?;
+        let key_owned = key.to_owned();
+        let bytes_owned = data.to_vec();
+        self.edit(move |e| {
+            let layout = Layout::load(e.file.dna())?;
+            let header = e.file.header();
+            let root_key = if root_old == 0 {
+                let root = e.add(owner_old, "IDProperty", 1)?;
+                e.string(root, "name", "__root__")?;
+                e.int(root, "type", i64::from(IDP_GROUP))?;
+                e.int(root, "subtype", 0)?;
+                e.int(root, "len", 0)?;
+                e.int(root, "totallen", 0)?;
+                e.ptr(target_key, props_path, root.old)?;
+                root
+            } else {
+                Key::data(owner_old, root_old)
+            };
+            let root_meta = read_meta(e, &layout, header, root_key)?;
+            if root_meta.ty != IDP_GROUP {
+                return Err(ShimError::invalid("ID properties root is not a group"));
+            }
+            let child = if let Some(existing) =
+                find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
+            {
+                clear_property(e, &layout, header, owner_old, existing)?;
+                existing
+            } else {
+                let fresh = e.add(owner_old, "IDProperty", 1)?;
+                e.push(root_key, "data.group", fresh)?;
+                let len = root_meta.len.saturating_add(1);
+                e.int(root_key, "len", i64::from(len))?;
+                fresh
+            };
+            e.string(child, "name", &key_owned)?;
+            e.int(child, "type", i64::from(IDP_STRING))?;
+            e.int(child, "subtype", i64::from(IDP_STRING_SUB_BYTE))?;
+            e.int(child, "len", i64::from(byte_len))?;
+            e.int(child, "totallen", i64::from(byte_len))?;
+            if bytes_owned.is_empty() {
+                e.ptr(child, "data.pointer", 0)?;
+            } else {
+                let raw = e.raw(owner_old, &bytes_owned)?;
+                e.ptr(child, "data.pointer", raw.old)?;
             }
             Ok(())
         })?;

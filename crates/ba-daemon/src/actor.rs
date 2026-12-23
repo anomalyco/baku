@@ -442,6 +442,16 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
+        ActorMsg::ExtV2 { op, reply } => {
+            handlers::session::work_started();
+            let res = crate::server::bku2_ext::execute_on_actor(
+                &mut actor.engine,
+                &mut actor.state,
+                op,
+            );
+            let _ = reply.send(res);
+            handlers::session::work_finished();
+        }
         // State polling is observation. It cannot renew the session idle lease.
         msg @ ActorMsg::Dispatch {
             work: Work::Panel(_),

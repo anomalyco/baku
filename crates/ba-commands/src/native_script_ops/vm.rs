@@ -914,6 +914,7 @@ fn execute(
 ) -> Result<Option<Outcome>, CommandError> {
     // A program the .blend carries has neither ba.extensions nor the spec lookups.
     let file_carried = extensions.is_none();
+    let ext_project = extensions.as_ref().and_then(|(r, _)| r.project.clone());
     let ext = match extensions {
         Some((registry, unbound)) => super::extensions::object(registry, unbound),
         None => HostValue::Undefined,
@@ -924,6 +925,9 @@ fn execute(
     if let HostValue::Object(entries) = &mut ba {
         entries.retain(|(key, _)| *key != "bulk" && *key != "describe" && *key != "search");
         entries.push(("bulk".into(), bulk.clone()));
+        if !file_carried {
+            entries.push(("ext".into(), super::extensions::native_ext_object(ext_project)));
+        }
         if !file_carried {
             entries.push(("describe".into(), super::describe::describe()));
             entries.push(("search".into(), super::describe::search()));

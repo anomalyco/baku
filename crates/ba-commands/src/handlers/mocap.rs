@@ -409,9 +409,9 @@ fn resolve_target_actor(
             });
         }
         return Err(invalid_state(format!(
-            "No baku.humanoid MHR armature found for actor '{req}'"
+            "No MHR armature found for actor '{req}'"
         ))
-        .with_hint("Create or open a baku.humanoid MHR actor first (e.g. Human.Rig)."));
+        .with_hint("Create or open a MHR actor first (e.g. Human.Rig)."));
     }
 
     // Auto-detect active or MHR armature in the scene:
@@ -480,7 +480,7 @@ fn resolve_target_actor(
 
     first_armature.ok_or_else(|| {
         invalid_state("Scene contains no armature object to target")
-            .with_hint("Create or open a baku.humanoid MHR actor first.")
+            .with_hint("Create or open a MHR actor first.")
     })
 }
 
@@ -519,7 +519,7 @@ fn collect_animator_locked_frames(
         }
     }
 
-    // 2. Check rig-level `baku_anim_studio_v1` (`baku.humanoid/studio.js`)
+    // 2. Check rig-level `baku_anim_studio_v1` (studio rig clip store)
     if let Ok(val) = engine.idprop_get(rig_handle, RIG_STUDIO_PROP)
         && let Some(text) = val.as_str()
         && let Ok(parsed) = serde_json::from_str::<Value>(text)
@@ -752,7 +752,7 @@ fn update_timeline_provenance(
         }
     }
 
-    // 2. If rig already carries `baku_anim_studio_v1` (`baku.humanoid/studio.js`), update its clip keys too!
+    // 2. If rig already carries `baku_anim_studio_v1` (studio rig clip store), update its clip keys too!
     if let Ok(val) = engine.idprop_get(rig_handle, RIG_STUDIO_PROP)
         && let Some(text) = val.as_str()
         && let Ok(mut studio) = serde_json::from_str::<Value>(text)
@@ -1535,7 +1535,7 @@ mod tests {
     use ba_protocol::BaConfig;
     use ba_spec::SpecRegistry;
 
-    /// Build a real 127+6 (`133`-bone) `baku.humanoid` MHR armature object (`Human.Rig`) inside `NativeEngine`.
+    /// Build a real 127+6 (`133`-bone) MHR armature object (`Human.Rig`) inside `NativeEngine`.
     fn create_mhr_133_rig_in_engine(engine: &mut NativeEngine, actor: &str) -> Handle {
         let rig_name = format!("{actor}.Rig");
         let arm_h = engine.create(Kind::Armature, &rig_name).expect("create armature");

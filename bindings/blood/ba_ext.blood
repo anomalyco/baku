@@ -1,0 +1,168 @@
+namespace baku
+
+// Generic Native Extension API (`ba-ext` v2) + Direct Armature Pose & Full-Body IK
+// Works 100% identically whether linked against standalone `libba_ffi` (`baku-lib`)
+// OR running inside a warm `ba-daemon` session via `ba run *.blood` (`BaHostApi`).
+// Zero domain hardcoding. Zero JSON.
+
+pub extern service BakuExt {
+    fn discover(dirs: std.ffi.CStr, mut out_count: u32) -> i32 = "ba_ext_discover";
+    fn load(path: std.ffi.CStr, mut out_id: [u8], mut out_len: u64) -> i32 = "ba_ext_load";
+    fn call(scene: u64, op: std.ffi.CStr, req: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_call";
+    fn state_get(scene: u64, entity: std.ffi.CStr, slot: std.ffi.CStr, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_state_get";
+    fn state_set(scene: u64, entity: std.ffi.CStr, slot: std.ffi.CStr, data: [u8]) -> i32 = "ba_ext_state_set";
+    fn eval(eval_id: std.ffi.CStr, slot: [u8], frame: f32, inputs: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_eval";
+    fn panel(panel_id: std.ffi.CStr, slot: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_panel";
+    fn overlay(overlay_id: std.ffi.CStr, slot: [u8], frame: f32, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_overlay";
+    fn armature_set_bone_pose(scene: u64, obj: u32, bone: std.ffi.CStr, frame: u32, @ptr quat: [f32], @ptr loc: Option<[f32]>) -> i32 = "ba_armature_set_bone_pose";
+    fn anim_solve_fullbody_ik(scene: u64, obj: u32, frame: u32, end_bone: std.ffi.CStr, chain_len: u32, @ptr target: [f32], @ptr pole: Option<[f32]>, iters: u32) -> i32 = "ba_anim_solve_fullbody_ik";
+}
+
+pub fn ext_discover(dirs: str) -> u32 needs { Baku, BakuExt } fails { BaError } {
+    let count = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.discover(cstr(dirs)?, mut count))?
+    }
+    count
+}
+
+pub fn ext_load(path: str) -> str needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let p = cstr(path)?
+        let st = BakuExt.load(p, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.load(p, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => fail BaError { status: BA_ENGINE }
+    }
+}
+
+pub fn Scene.ext_call(s: Scene, op: str, req: [u8]) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let op_c = cstr(op)?
+        let st = BakuExt.call(s.handle, op_c, req, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.call(s.handle, op_c, req, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn Scene.ext_set_state(s: Scene, entity: str, slot_id: str, data: [u8]) needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.state_set(s.handle, cstr(entity)?, cstr(slot_id)?, data))?
+    }
+}
+
+pub fn Scene.ext_get_state(s: Scene, entity: str, slot_id: str) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let ent_c = cstr(entity)?
+        let sl_c = cstr(slot_id)?
+        let st = BakuExt.state_get(s.handle, ent_c, sl_c, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.state_get(s.handle, ent_c, sl_c, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn ext_eval(eval_id: str, slot_bytes: [u8], frame: f32, inputs: [u8]) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let id_c = cstr(eval_id)?
+        let st = BakuExt.eval(id_c, slot_bytes, frame, inputs, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.eval(id_c, slot_bytes, frame, inputs, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn ext_panel(panel_id: str, slot_bytes: [u8]) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let id_c = cstr(panel_id)?
+        let st = BakuExt.panel(id_c, slot_bytes, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.panel(id_c, slot_bytes, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn ext_overlay(overlay_id: str, slot_bytes: [u8], frame: f32) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let id_c = cstr(overlay_id)?
+        let st = BakuExt.overlay(id_c, slot_bytes, frame, mut std.Vec.view_of_mut(mut buf), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.overlay(id_c, slot_bytes, frame, mut std.Vec.view_of_mut(mut buf), mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn Scene.armature_set_bone_pose(s: Scene, obj: Obj, bone: str, frame: u32, quat_xyzw: [f32; 4]) needs { Baku, BakuExt } fails { BaError } {
+    same(s, obj.scene)?
+    let q: [f32] = quat_xyzw
+    let no_loc: Option<[f32]> = .None
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_set_bone_pose(s.handle, obj.id, cstr(bone)?, frame, q, no_loc))?
+    }
+}
+
+pub fn Scene.armature_set_bone_pose_loc(s: Scene, obj: Obj, bone: str, frame: u32, quat_xyzw: [f32; 4], loc_xyz: [f32; 3]) needs { Baku, BakuExt } fails { BaError } {
+    same(s, obj.scene)?
+    let q: [f32] = quat_xyzw
+    let l: [f32] = loc_xyz
+    let loc: Option<[f32]> = .Some { value: l }
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.armature_set_bone_pose(s.handle, obj.id, cstr(bone)?, frame, q, loc))?
+    }
+}
+
+pub fn Scene.solve_fullbody_ik(s: Scene, obj: Obj, frame: u32, end_bone: str, chain_len: u32, target_xyz: [f32; 3], iters: u32) needs { Baku, BakuExt } fails { BaError } {
+    same(s, obj.scene)?
+    let t: [f32] = target_xyz
+    let no_pole: Option<[f32]> = .None
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.anim_solve_fullbody_ik(s.handle, obj.id, frame, cstr(end_bone)?, chain_len, t, no_pole, iters))?
+    }
+}

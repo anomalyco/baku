@@ -388,3 +388,43 @@ BA_HIDDEN BaStatus ba_scene_light_count(BaScene scene, uint32_t *count) {
 BA_HIDDEN BaStatus ba_scene_remove_mesh(BaScene scene, uint32_t mesh) {
   BA_REQ_API(); return BA_TLS_HOST->scene_remove_mesh(scene, mesh);
 }
+BA_HIDDEN BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_discover(search_dirs_opt, out_count);
+}
+BA_HIDDEN BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_load(manifest_or_lib_path, out_id_buf, out_id_cap, out_id_len);
+}
+BA_HIDDEN BaStatus ba_ext_call(BaScene scene, const char *op_name, const uint8_t *req_ptr, size_t req_len,
+                               uint8_t *out_ptr, size_t out_cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_call(scene, op_name, req_ptr, req_len, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_ext_state_get(BaScene scene, const char *entity_name, const char *slot_id,
+                                    uint8_t *out_ptr, size_t out_cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_state_get(scene, entity_name, slot_id, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_ext_state_set(BaScene scene, const char *entity_name, const char *slot_id,
+                                    const uint8_t *bytes_ptr, size_t bytes_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_state_set(scene, entity_name, slot_id, bytes_ptr, bytes_len);
+}
+BA_HIDDEN BaStatus ba_ext_eval(const char *eval_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                               const uint8_t *inputs_ptr, size_t inputs_len,
+                               uint8_t *out_ptr, size_t out_cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_eval(eval_id, slot_ptr, slot_len, frame, inputs_ptr, inputs_len, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_ext_panel(const char *panel_id, const uint8_t *slot_ptr, size_t slot_len,
+                                uint8_t *out_ptr, size_t out_cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_panel(panel_id, slot_ptr, slot_len, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_ext_overlay(const char *overlay_id, const uint8_t *slot_ptr, size_t slot_len, float frame,
+                                  uint8_t *out_ptr, size_t out_cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_overlay(overlay_id, slot_ptr, slot_len, frame, out_ptr, out_cap, out_len);
+}
+BA_HIDDEN BaStatus ba_armature_set_bone_pose(BaScene scene, uint32_t object_id, const char *bone_name, uint32_t frame,
+                                             const float quat_xyzw[4], const float loc_xyz_opt[3]) {
+  BA_REQ_API(); return BA_TLS_HOST->armature_set_bone_pose(scene, object_id, bone_name, frame, quat_xyzw, loc_xyz_opt);
+}
+BA_HIDDEN BaStatus ba_anim_solve_fullbody_ik(BaScene scene, uint32_t object_id, uint32_t frame, const char *end_bone,
+                                             uint32_t chain_len, const float target_xyz[3],
+                                             const float pole_xyz_opt[3], uint32_t iterations) {
+  BA_REQ_API(); return BA_TLS_HOST->anim_solve_fullbody_ik(scene, object_id, frame, end_bone, chain_len, target_xyz, pole_xyz_opt, iterations);
+}

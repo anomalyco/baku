@@ -410,6 +410,21 @@ pub fn handle_with_runtime(
     params: &Value,
     explicit_runtime: Option<&Path>,
 ) -> Result<Value, CommandError> {
+    // Reset ba-daemon's idle shutdown clock on every script.run_blood turn.
+    struct WorkClockGuard;
+    impl Drop for WorkClockGuard {
+        fn drop(&mut self) {
+            super::session::work_finished();
+        }
+    }
+    super::session::work_started();
+    let _clock_guard = WorkClockGuard;
+
+    // Auto-discover installed native v2 extensions so ba run *.blood scripts can call them immediately.
+    if ba_ffi::ext::native_ext_registry().list().is_empty() {
+        let _ = super::ext_v2::ensure_discovered(&[], ctx.state.extensions_project.as_deref());
+    }
+
     let plugin_raw = params["plugin"].as_str().unwrap_or_default();
     let plugin_path = verify_trusted_plugin(plugin_raw, explicit_runtime)?;
     let cwd = params
