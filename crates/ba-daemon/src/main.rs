@@ -331,19 +331,29 @@ fn configure_cache(
 }
 
 /// Populate `BA_CYCLES_WORKER` and `OCIO` from the discovered `lib/cycles` runtime
-/// when the caller did not set them (e.g. a relocated install started with a clean env).
+/// when the caller did not set them (e.g. a relocated install started with a clean env)
+/// or requested the bundled Blood worker via `BA_CYCLES_WORKER=blood` / `BA_BLOOD_CYCLES=1`.
 fn seed_cycles_env() {
     let Ok(runtime) = ba_daemon::cycles_runtime() else {
         return;
     };
-    let need_worker = ["BA_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CCL_WORKER"]
-        .iter()
-        .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()));
+    let active_worker_var = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(|v| (key, v))
+        });
+    let target_worker_var = match active_worker_var {
+        None => Some("BA_CYCLES_WORKER"),
+        Some((key, val)) if ba_core::cycles_live::is_blood_worker_selector(&val) => Some(key),
+        Some(_) => None,
+    };
     let need_ocio = std::env::var_os("OCIO").is_none_or(|v| v.is_empty());
     // SAFETY: called once at single-threaded process startup before any worker thread exists.
     unsafe {
-        if need_worker {
-            std::env::set_var("BA_CYCLES_WORKER", &runtime.worker);
+        if let Some(key) = target_worker_var {
+            std::env::set_var(key, &runtime.worker);
         }
         if need_ocio {
             std::env::set_var("OCIO", &runtime.ocio_config);

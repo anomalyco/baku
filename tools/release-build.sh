@@ -215,6 +215,11 @@ check_cycles_bundle() {
     add_bad "lib/cycles/ba-cycles-worker is missing, empty or not an executable"
     return
   fi
+  if [ -e "$dir/ba-blood-cycles-worker" ] || [ -L "$dir/ba-blood-cycles-worker" ]; then
+    if [ ! -f "$dir/ba-blood-cycles-worker" ] || [ -L "$dir/ba-blood-cycles-worker" ] || [ ! -x "$dir/ba-blood-cycles-worker" ] || ! is_binary "$dir/ba-blood-cycles-worker"; then
+      add_bad "lib/cycles/ba-blood-cycles-worker is empty, a link, or not an executable"
+    fi
+  fi
   [ -s "$dir/colormanagement/config.ocio" ] || add_bad "no lib/cycles/colormanagement/config.ocio"
   # The denoiser loads its CPU device at run time: no import names it, so the file itself
   # has to be a library.
@@ -505,6 +510,12 @@ pkg="$stage/$name"
 mkdir -p "$pkg/bin" "$pkg/lib"
 cp "$target/ba" "$target/ba-daemon" "$pkg/bin/"
 cp -a "$native/." "$pkg/lib/"
+if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
+  [ -f "$BAKU_BLOOD_CYCLES_WORKER" ] && [ -x "$BAKU_BLOOD_CYCLES_WORKER" ] && is_binary "$BAKU_BLOOD_CYCLES_WORKER" ||
+    die "BAKU_BLOOD_CYCLES_WORKER is missing or not an executable binary: $BAKU_BLOOD_CYCLES_WORKER"
+  cp "$BAKU_BLOOD_CYCLES_WORKER" "$pkg/lib/cycles/ba-blood-cycles-worker"
+  chmod 0755 "$pkg/lib/cycles/ba-blood-cycles-worker"
+fi
 cp LICENSE "$pkg/LICENSE"
 # Vendored third-party attribution ships with every tarball.
 ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
@@ -635,6 +646,14 @@ if [ "$rc" -ne 0 ]; then
   die "the packed ba-cycles-worker does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$reported" | sed -n '1,3p' | tr '\n' ' ')"
 fi
 echo "$reported"
+if [ -e "$moved/$name/lib/cycles/ba-blood-cycles-worker" ]; then
+  rc=0
+  blood_reported="$(env -i PATH=/usr/bin:/bin HOME="$moved/home" "$moved/$name/lib/cycles/ba-blood-cycles-worker" --version --features 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    die "the packed ba-blood-cycles-worker does not run from $moved/$name in an empty environment (rc $rc): $(printf '%s' "$blood_reported" | sed -n '1,3p' | tr '\n' ' ')"
+  fi
+  echo "$blood_reported"
+fi
 
 # ---- Archive ----------------------------------------------------------------------------------
 mkdir -p "$out"

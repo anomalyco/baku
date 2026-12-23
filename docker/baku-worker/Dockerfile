@@ -83,9 +83,17 @@ COPY --chmod=0555 docker/baku-worker/entrypoint.sh /usr/local/bin/baku-worker
 # Pin a GPU backend, including on hosts where the assigned minor isn't 0.
 # A failed contained probe must never buy CPU-only capacity.
 ARG BAKU_DEVICE=OPTIX
+# Select the default Cycles worker implementation ('cycles' or 'blood').
+# The /opt/baku/lib/cycles layer carries ba-blood-cycles-worker automatically
+# whenever present in the release archive.
+ARG BAKU_CYCLES_WORKER=cycles
 RUN <<'POLICY'
 set -eu
 case "$BAKU_DEVICE" in OPTIX|CUDA) ;; *) exit 1 ;; esac
+case "$(printf '%s' "$BAKU_CYCLES_WORKER" | tr '[:upper:]' '[:lower:]')" in
+    cycles|blood|blood-cycles) ;;
+    *) echo "BAKU_CYCLES_WORKER must be cycles or blood" >&2; exit 1 ;;
+esac
 install -d -m 0755 /home/baku/.config/baku
 install -d -m 0700 -o 10001 -g 10001 /home/baku/run /var/lib/baku
 printf '{"relay":true,"mdns":false,"device":"%s"}\n' "$BAKU_DEVICE" \
@@ -95,13 +103,25 @@ POLICY
 ARG BAKU_VERSION
 LABEL org.opencontainers.image.version="${BAKU_VERSION}"
 ENV HOME=/home/baku PATH=/opt/baku/bin:/usr/bin:/bin \
-    NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility \
+    BAKU_CYCLES_WORKER="${BAKU_CYCLES_WORKER}"
 USER 10001:10001
 WORKDIR /home/baku
 RUN <<'CHECK'
 set -eu
 test -x /usr/bin/bwrap
 test -x /opt/baku/lib/cycles/ba-cycles-worker
+if [ -e /opt/baku/lib/cycles/ba-blood-cycles-worker ]; then
+    test -x /opt/baku/lib/cycles/ba-blood-cycles-worker
+fi
+case "$(printf '%s' "$BAKU_CYCLES_WORKER" | tr '[:upper:]' '[:lower:]')" in
+    blood|blood-cycles)
+        test -x /opt/baku/lib/cycles/ba-blood-cycles-worker || {
+            echo 'BAKU_CYCLES_WORKER=blood requested, but /opt/baku/lib/cycles/ba-blood-cycles-worker is missing' >&2
+            exit 1
+        }
+        ;;
+esac
 test -s /opt/baku/lib/cycles/colormanagement/config.ocio
 kernels=/opt/baku/lib/cycles/lib
 for kernel in "$kernels"/kernel_optix*.ptx.zst "$kernels"/kernel_compute_*.ptx.zst \

@@ -371,6 +371,13 @@ pub const CYCLES_WORKER_EXE: &str = if cfg!(windows) {
     "ba-cycles-worker"
 };
 
+/// File name of the bundled side-by-side Blood Cycles worker executable.
+pub const BLOOD_CYCLES_WORKER_EXE: &str = if cfg!(windows) {
+    "ba-blood-cycles-worker.exe"
+} else {
+    "ba-blood-cycles-worker"
+};
+
 /// Resolved standalone Cycles worker executable and OCIO color-management runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CyclesRuntime {
@@ -481,6 +488,90 @@ fn resolve_ocio_fallback(
     None
 }
 
+fn sibling_blood_worker(worker: &Path) -> Option<PathBuf> {
+    if let Some(parent) = worker.parent()
+        && let Some(found) = validate_worker_path(&parent.join(BLOOD_CYCLES_WORKER_EXE))
+    {
+        return Some(found);
+    }
+    if let Ok(canon) = std::fs::canonicalize(worker)
+        && let Some(parent) = canon.parent()
+        && let Some(found) = validate_worker_path(&parent.join(BLOOD_CYCLES_WORKER_EXE))
+    {
+        return Some(found);
+    }
+    None
+}
+
+fn resolve_blood_runtime(
+    bundled: &[PathBuf],
+    var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    discover: impl FnOnce() -> Result<PathBuf, String>,
+    requested_by: &str,
+) -> Result<CyclesRuntime, String> {
+    let mut discovered_cache: Option<Result<PathBuf, String>> = None;
+    let mut discover_once = Some(discover);
+    let mut get_discovered = || -> Result<PathBuf, String> {
+        if discovered_cache.is_none() {
+            let f = discover_once.take().expect("discover called once");
+            discovered_cache = Some(f());
+        }
+        discovered_cache
+            .as_ref()
+            .expect("discovered_cache set")
+            .clone()
+    };
+
+    let mut found_worker = bundled
+        .iter()
+        .find_map(|dir| validate_worker_path(&dir.join(BLOOD_CYCLES_WORKER_EXE)));
+
+    if found_worker.is_none()
+        && let Ok(stock) = get_discovered()
+    {
+        found_worker = sibling_blood_worker(&stock);
+    }
+    if found_worker.is_none()
+        && let Some(on_path) =
+            find_worker_on_path(var("PATH"), Path::new(BLOOD_CYCLES_WORKER_EXE))
+    {
+        found_worker = validate_worker_path(&on_path);
+    }
+    if found_worker.is_none()
+        && let Some(home_dir) = home_cycles_dir(var)
+    {
+        found_worker = validate_worker_path(&home_dir.join(BLOOD_CYCLES_WORKER_EXE));
+    }
+
+    let worker = found_worker.ok_or_else(|| {
+        format!(
+            "{requested_by} requested the Blood Cycles worker, but {BLOOD_CYCLES_WORKER_EXE} was not found or is not executable in the discovered lib/cycles directory (install a Baku release with {BLOOD_CYCLES_WORKER_EXE} or set BA_CYCLES_WORKER=/path/to/{BLOOD_CYCLES_WORKER_EXE})"
+        )
+    })?;
+
+    if let Some(parent) = worker.parent()
+        && let Some((runtime_dir, ocio_config)) = ocio_config_in_dir(parent)
+    {
+        return Ok(CyclesRuntime {
+            worker,
+            ocio_config,
+            runtime_dir,
+        });
+    }
+    let (runtime_dir, ocio_config) =
+        resolve_ocio_fallback(bundled, var, get_discovered).ok_or_else(|| {
+            format!(
+                "{requested_by} resolved Blood Cycles worker '{}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)",
+                worker.display()
+            )
+        })?;
+    Ok(CyclesRuntime {
+        worker,
+        ocio_config,
+        runtime_dir,
+    })
+}
+
 fn cycles_runtime_with(
     bundled: &[PathBuf],
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -490,6 +581,10 @@ fn cycles_runtime_with(
         if let Some(value) = var(key)
             && !value.is_empty()
         {
+            if ba_core::cycles_live::is_blood_worker_selector(&value) {
+                let requested_by = format!("{key}='{}'", Path::new(&value).display());
+                return resolve_blood_runtime(bundled, &var, discover, &requested_by);
+            }
             let raw = PathBuf::from(value);
             let candidate = if raw.components().count() == 1 && !raw.exists() {
                 find_worker_on_path(var("PATH"), &raw).unwrap_or_else(|| raw.clone())
@@ -524,6 +619,17 @@ fn cycles_runtime_with(
                 runtime_dir,
             });
         }
+    }
+    if var(ba_core::cycles_live::BLOOD_CYCLES_ENV_VAR)
+        .as_deref()
+        .is_some_and(ba_core::cycles_live::is_env_truthy)
+    {
+        return resolve_blood_runtime(
+            bundled,
+            &var,
+            discover,
+            ba_core::cycles_live::BLOOD_CYCLES_ENV_VAR,
+        );
     }
     if let Ok(discovered) = discover() {
         let worker = validate_worker_path(&discovered).ok_or_else(|| {
@@ -1299,6 +1405,162 @@ mod tests {
         assert_eq!(rt.worker, canon_custom);
         assert_eq!(rt.ocio_config, std::fs::canonicalize(&colocated_ocio).unwrap());
         assert_eq!(rt.runtime_dir, std::fs::canonicalize(&custom_dir).unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cycles_runtime_blood_worker_selector_env_and_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "ba-cycles-blood-worker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundled_dir = make_runtime(&root, "bundled-lib-cycles");
+        let blood_worker = bundled_dir.join(BLOOD_CYCLES_WORKER_EXE);
+        std::fs::write(&blood_worker, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blood_worker, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let canon_blood = std::fs::canonicalize(&blood_worker).unwrap();
+        let canon_stock = std::fs::canonicalize(bundled_dir.join(CYCLES_WORKER_EXE)).unwrap();
+
+        let custom_dir = root.join("custom-bin");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_worker = custom_dir.join("explicit-custom-worker");
+        std::fs::write(&custom_worker, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custom_worker, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let canon_custom = std::fs::canonicalize(&custom_worker).unwrap();
+
+        let env = |pairs: &[(&str, PathBuf)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.as_os_str().to_os_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // 1. Default unset keeps stock C++ ba-cycles-worker.
+        let rt = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[]),
+            || Ok(bundled_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_stock);
+        assert_eq!(rt.runtime_dir, bundled_dir);
+
+        // 2. BA_CYCLES_WORKER=blood / blood-cycles (case-insensitive) resolves bundled sibling.
+        for selector in ["blood", "BLOOD", "blood-cycles", "Blood-Cycles"] {
+            let rt = cycles_runtime_with(
+                std::slice::from_ref(&bundled_dir),
+                env(&[("BA_CYCLES_WORKER", PathBuf::from(selector))]),
+                || Err("not found".into()),
+            )
+            .unwrap();
+            assert_eq!(rt.worker, canon_blood, "selector={selector}");
+            assert_eq!(rt.runtime_dir, bundled_dir);
+            assert_eq!(
+                rt.ocio_config,
+                bundled_dir.join("colormanagement").join("config.ocio")
+            );
+        }
+
+        // 3. BA_BLOOD_CYCLES=1/true/yes/on resolves sibling via discovered lib/cycles dir.
+        for truthy in ["1", "true", "yes", "on", "YES"] {
+            let rt = cycles_runtime_with(
+                &[],
+                env(&[("BA_BLOOD_CYCLES", PathBuf::from(truthy))]),
+                || Ok(bundled_dir.join(CYCLES_WORKER_EXE)),
+            )
+            .unwrap();
+            assert_eq!(rt.worker, canon_blood, "BA_BLOOD_CYCLES={truthy}");
+            assert_eq!(rt.runtime_dir, bundled_dir);
+        }
+
+        // 4. Explicit worker path takes precedence over BA_BLOOD_CYCLES=1.
+        let rt = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[
+                ("BA_CYCLES_WORKER", custom_worker.clone()),
+                ("BA_BLOOD_CYCLES", PathBuf::from("1")),
+            ]),
+            || Err("not found".into()),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, canon_custom);
+        assert_eq!(rt.runtime_dir, bundled_dir);
+
+        // 5. Also resolves sibling in ~/.local/share/baku/current/lib/cycles/.
+        let home = root.join("home");
+        let home_cycles = make_runtime(&home, ".local/share/baku/current/lib/cycles");
+        let home_blood = home_cycles.join(BLOOD_CYCLES_WORKER_EXE);
+        std::fs::write(&home_blood, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home_blood, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let rt = cycles_runtime_with(
+            &[],
+            env(&[
+                ("HOME", home.clone()),
+                ("BA_BLOOD_CYCLES", PathBuf::from("1")),
+            ]),
+            || Err("not found".into()),
+        )
+        .unwrap();
+        assert_eq!(rt.worker, std::fs::canonicalize(&home_blood).unwrap());
+        assert_eq!(rt.runtime_dir, home_cycles);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cycles_runtime_blood_worker_fails_closed_when_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "ba-cycles-blood-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundled_dir = make_runtime(&root, "stock-only-lib-cycles");
+
+        let env = |pairs: &[(&str, PathBuf)]| {
+            let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.as_os_str().to_os_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // Missing ba-blood-cycles-worker fails closed for BA_CYCLES_WORKER=blood.
+        let err = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[("BA_CYCLES_WORKER", PathBuf::from("blood"))]),
+            || Ok(bundled_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap_err();
+        assert!(err.contains("BA_CYCLES_WORKER"), "{err}");
+        assert!(err.contains(BLOOD_CYCLES_WORKER_EXE), "{err}");
+
+        // Missing ba-blood-cycles-worker fails closed for BA_BLOOD_CYCLES=1.
+        let err = cycles_runtime_with(
+            std::slice::from_ref(&bundled_dir),
+            env(&[("BA_BLOOD_CYCLES", PathBuf::from("1"))]),
+            || Ok(bundled_dir.join(CYCLES_WORKER_EXE)),
+        )
+        .unwrap_err();
+        assert!(err.contains("BA_BLOOD_CYCLES"), "{err}");
+        assert!(err.contains(BLOOD_CYCLES_WORKER_EXE), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -243,6 +243,10 @@ function Get-CyclesFindings([string] $Dir, [System.Collections.Generic.List[stri
         $item = Get-Item -LiteralPath ([IO.Path]::Combine($Dir, $relative)) -ErrorAction SilentlyContinue
         if (-not $item -or $item.PSIsContainer -or $item.Length -eq 0) { $Findings.Add("no lib\cycles\$relative") }
     }
+    $bloodItem = Get-Item -LiteralPath ([IO.Path]::Combine($Dir, 'ba-blood-cycles-worker.exe')) -ErrorAction SilentlyContinue
+    if ($bloodItem -and ($bloodItem.PSIsContainer -or $bloodItem.Length -eq 0)) {
+        $Findings.Add('lib\cycles\ba-blood-cycles-worker.exe is empty or not a file')
+    }
     $kernels = [IO.Path]::Combine($Dir, 'lib')
     $hasKernelsDir = Test-Path -LiteralPath $kernels -PathType Container
     foreach ($pattern in @('kernel_sm_*.cubin.zst', 'kernel_compute_*.ptx.zst', 'kernel_optix*.ptx.zst')) {
@@ -382,6 +386,12 @@ function Test-Package([string] $Package, [string] $Version) {
         $workerReport = (& $worker --version --features | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-cycles-worker --version exited $LASTEXITCODE" }
         Write-Output $workerReport
+        $bloodWorker = [IO.Path]::Combine($cycles, 'ba-blood-cycles-worker.exe')
+        if (Test-Path -LiteralPath $bloodWorker -PathType Leaf) {
+            $bloodReport = (& $bloodWorker --version --features | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { Stop-Build "packed ba-blood-cycles-worker --version exited $LASTEXITCODE" }
+            Write-Output $bloodReport
+        }
     } finally {
         $env:PATH = $savedPath
     }
@@ -716,6 +726,13 @@ try {
         # The standalone Cycles worker and its runtime closure.
         $cycles = [IO.Path]::Combine($nativeLib, 'cycles')
         Copy-Item -LiteralPath $cycles -Destination ([IO.Path]::Combine($package, 'lib', 'cycles')) -Recurse -Force
+        if (-not [string]::IsNullOrWhiteSpace($env:BAKU_BLOOD_CYCLES_WORKER)) {
+            $bloodSrc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:BAKU_BLOOD_CYCLES_WORKER)
+            if (-not (Test-Path -LiteralPath $bloodSrc -PathType Leaf)) {
+                Stop-Build "BAKU_BLOOD_CYCLES_WORKER not found: $bloodSrc"
+            }
+            Copy-Item -LiteralPath $bloodSrc -Destination ([IO.Path]::Combine($package, 'lib', 'cycles', 'ba-blood-cycles-worker.exe')) -Force
+        }
         # Build or refresh lib\edit\ba_media.dll against the staged FFmpeg DLLs in bin\.
         New-EditCodecs $package
         Copy-Item -LiteralPath ([IO.Path]::Combine($root, 'LICENSE')) -Destination $package -Force

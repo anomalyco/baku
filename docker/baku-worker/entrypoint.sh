@@ -3,12 +3,77 @@ set -eu
 umask 077
 ulimit -c 0
 
-# No command overrides, ticket arguments, or trace of the bearer in env's
-# argument list. Debian's /bin/sh passes the here-document through a pipe.
-if [ "$#" -ne 0 ]; then
-    echo 'baku-worker takes no arguments' >&2
-    exit 64
+# No arbitrary command overrides, ticket arguments, or trace of the bearer in
+# env's argument list. Only --cycles-worker <cycles|blood> is accepted.
+# Debian's /bin/sh passes the here-document through a pipe.
+cli_cycles_worker=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --cycles-worker)
+            if [ "$#" -lt 2 ]; then
+                echo 'baku-worker: --cycles-worker requires a value (cycles|blood)' >&2
+                exit 64
+            fi
+            cli_cycles_worker="$2"
+            shift 2
+            ;;
+        --cycles-worker=*)
+            cli_cycles_worker="${1#--cycles-worker=}"
+            shift
+            ;;
+        *)
+            echo "baku-worker: unsupported argument '$1' (only --cycles-worker cycles|blood is accepted)" >&2
+            exit 64
+            ;;
+    esac
+done
+
+to_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+cycles_worker="cycles"
+if [ -n "$cli_cycles_worker" ]; then
+    case "$(to_lower "$cli_cycles_worker")" in
+        cycles) cycles_worker="cycles" ;;
+        blood|blood-cycles) cycles_worker="blood" ;;
+        *)
+            echo "baku-worker: invalid --cycles-worker value '$cli_cycles_worker' (expected cycles or blood)" >&2
+            exit 64
+            ;;
+    esac
+else
+    if [ "${BAKU_CYCLES_WORKER+x}" = x ] && [ -n "$BAKU_CYCLES_WORKER" ]; then
+        case "$(to_lower "$BAKU_CYCLES_WORKER")" in
+            cycles) ;;
+            blood|blood-cycles) cycles_worker="blood" ;;
+            *)
+                echo "baku-worker: invalid BAKU_CYCLES_WORKER value '$BAKU_CYCLES_WORKER' (expected cycles or blood)" >&2
+                exit 64
+                ;;
+        esac
+    fi
+    if [ "${BA_BLOOD_CYCLES+x}" = x ] && [ -n "$BA_BLOOD_CYCLES" ]; then
+        case "$(to_lower "$BA_BLOOD_CYCLES")" in
+            1|true|yes|on) cycles_worker="blood" ;;
+            0|false|no|off) ;;
+            *)
+                echo "baku-worker: invalid BA_BLOOD_CYCLES value '$BA_BLOOD_CYCLES' (expected 1/true/yes/on or 0/false/no/off)" >&2
+                exit 64
+                ;;
+        esac
+    fi
 fi
+
+cycles_worker_bin=""
+if [ "$cycles_worker" = "blood" ]; then
+    cycles_worker_bin="/opt/baku/lib/cycles/ba-blood-cycles-worker"
+    if [ ! -x "$cycles_worker_bin" ]; then
+        echo "baku-worker: blood Cycles worker requested, but $cycles_worker_bin is not installed or not executable in this image" >&2
+        exit 1
+    fi
+fi
+
 if [ "${BAKU_JOIN_TOKEN+x}" = x ]; then
     [ "${#BAKU_JOIN_TOKEN}" -le 8192 ] || exit 64
     case "$BAKU_JOIN_TOKEN" in
@@ -46,6 +111,7 @@ test -r /home/baku/.config/baku/farm-policy.json
 exec /usr/bin/env -i PATH=/opt/baku/bin:/usr/bin:/bin HOME=/home/baku \
     XDG_CONFIG_HOME=/home/baku/.config BAKU_RUNTIME_DIR=/home/baku/run \
     BAKU_STATE_DIR=/var/lib/baku TMPDIR=/tmp \
+    ${cycles_worker_bin:+BA_CYCLES_WORKER="$cycles_worker_bin"} \
     ${shared_cache:+BAKU_SHARED_CACHE_DIR="$shared_cache"} \
     ${cache_gb:+BAKU_FARM_CACHE_GB="$cache_gb"} \
     /opt/baku/bin/ba worker join --token --ephemeral

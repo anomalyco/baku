@@ -50,6 +50,10 @@ function Test-Cycles([string] $Dir) {
         $item = Get-Item -LiteralPath (Join-Path $Dir $relative) -ErrorAction SilentlyContinue
         if (!$item -or $item.PSIsContainer -or !$item.Length) { $bad.Add("no lib\cycles\$relative") }
     }
+    $bloodItem = Get-Item -LiteralPath (Join-Path $Dir 'ba-blood-cycles-worker.exe') -ErrorAction SilentlyContinue
+    if ($bloodItem -and ($bloodItem.PSIsContainer -or !$bloodItem.Length)) {
+        $bad.Add('lib\cycles\ba-blood-cycles-worker.exe is empty or not a file')
+    }
     $checked = 0
     foreach ($item in Get-ChildItem -LiteralPath $Dir -Recurse -Force) {
         $relative = 'lib\cycles\' + $item.FullName.Substring($Dir.Length + 1)
@@ -144,6 +148,12 @@ function Test-Sdk([string] $Sdk) {
         $env:Path = "$Sdk\bin;$env:SystemRoot\System32;$env:SystemRoot"
         if ($worker.Count) { & .\smoke.exe render } else { & .\smoke.exe }
         if ($LASTEXITCODE) { throw "SDK smoke failed ($LASTEXITCODE)" }
+        $bloodWorker = Join-Path $Sdk 'lib\cycles\ba-blood-cycles-worker.exe'
+        if (Test-Path -LiteralPath $bloodWorker -PathType Leaf) {
+            $bloodReport = (& $bloodWorker --version --features | Out-String).Trim()
+            if ($LASTEXITCODE) { throw "SDK ba-blood-cycles-worker --version failed ($LASTEXITCODE)" }
+            Write-Output $bloodReport
+        }
     } finally {
         foreach ($variable in $saved.Keys) { [Environment]::SetEnvironmentVariable($variable, $saved[$variable]) }
         Pop-Location
@@ -179,7 +189,18 @@ try {
         Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
         foreach ($file in $bindings) { Copy-Item "bindings\blood\$file" "$stage\bindings\blood\" }
         Copy-Item LICENSE "$stage\"
-        if ($cycles) { Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse }
+        if ($cycles) {
+            Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse
+            if (![string]::IsNullOrWhiteSpace($env:BAKU_BLOOD_CYCLES_WORKER)) {
+                $bloodSrc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:BAKU_BLOOD_CYCLES_WORKER)
+                if (!(Test-Path -LiteralPath $bloodSrc -PathType Leaf)) {
+                    throw "BAKU_BLOOD_CYCLES_WORKER not found: $bloodSrc"
+                }
+                Copy-Item -LiteralPath $bloodSrc -Destination "$stage\lib\cycles\ba-blood-cycles-worker.exe" -Force
+            }
+        } elseif (![string]::IsNullOrWhiteSpace($env:BAKU_BLOOD_CYCLES_WORKER)) {
+            throw 'BAKU_BLOOD_CYCLES_WORKER requires lib\cycles\ or cycles\ in BAKU_NATIVE_DIR'
+        }
         @"
 prefix=`${pcfiledir}/../..
 libdir=`${prefix}/lib

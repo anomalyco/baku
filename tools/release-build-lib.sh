@@ -46,7 +46,17 @@ cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
 cp bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
 cp LICENSE "$pkg/"
-if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi
+if [ -n "$cycles" ]; then
+  cp -R "$cycles" "$pkg/lib/cycles"
+  if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
+    [ -f "$BAKU_BLOOD_CYCLES_WORKER" ] && [ -x "$BAKU_BLOOD_CYCLES_WORKER" ] ||
+      die "BAKU_BLOOD_CYCLES_WORKER is missing or not executable: $BAKU_BLOOD_CYCLES_WORKER"
+    cp "$BAKU_BLOOD_CYCLES_WORKER" "$pkg/lib/cycles/ba-blood-cycles-worker"
+    chmod 0755 "$pkg/lib/cycles/ba-blood-cycles-worker"
+  fi
+elif [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
+  die "BAKU_BLOOD_CYCLES_WORKER requires lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
+fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
 prefix=\${pcfiledir}/../..
 libdir=\${prefix}/lib
@@ -137,6 +147,13 @@ check_cycles() {
   local dir=$sdk/lib/cycles binary dep plugin count=0
   [ -f "$dir/ba-cycles-worker" ] && [ -x "$dir/ba-cycles-worker" ] && is_binary "$dir/ba-cycles-worker" ||
     die "No lib/cycles/ba-cycles-worker executable"
+  if [ -e "$dir/ba-blood-cycles-worker" ]; then
+    [ -f "$dir/ba-blood-cycles-worker" ] && [ -x "$dir/ba-blood-cycles-worker" ] && is_binary "$dir/ba-blood-cycles-worker" ||
+      die "lib/cycles/ba-blood-cycles-worker is empty or not an executable"
+    blood_reported=$(env -i PATH=/usr/bin:/bin HOME="$work/check" "$dir/ba-blood-cycles-worker" --version --features 2>&1) ||
+      die "lib/cycles/ba-blood-cycles-worker failed --version --features: $blood_reported"
+    echo "$blood_reported"
+  fi
   [ -s "$dir/colormanagement/config.ocio" ] || die "No lib/cycles/colormanagement/config.ocio"
   # The denoiser loads its CPU device at run time: no import names it, so the file itself
   # has to be a library.
