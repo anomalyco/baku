@@ -340,9 +340,8 @@ fn mat4_mul_16(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
 
 // Precompute armature-space skinning matrices M_arm[f, j] (16 floats each, column-major Z-up)
 // mapping rest armature vertex p -> R_arm[j]*(p - rest_head[j]) + posed_head[j].
-pub fn evaluate_bmot_arm_palettes(c: BmotClip) -> Vec<f32> {
+pub fn evaluate_bmot_rest_heads(c: BmotClip) -> Vec<f32> {
     let joints = c.joint_count
-    let frames = c.frame_count
     let topo = bmot_topo_order(c.parent_indices)
     let rest_head = Vec.filled(joints * 3, 0.0f32)
     for j in topo {
@@ -359,6 +358,14 @@ pub fn evaluate_bmot_arm_palettes(c: BmotClip) -> Vec<f32> {
             rest_head[j*3 + 2] = rest_head[pi*3 + 2] + off_z
         }
     }
+    rest_head
+}
+
+pub fn evaluate_bmot_arm_palettes(c: BmotClip) -> Vec<f32> {
+    let joints = c.joint_count
+    let frames = c.frame_count
+    let topo = bmot_topo_order(c.parent_indices)
+    let rest_head = evaluate_bmot_rest_heads(c)
 
     // Detect MHR body_world -> root hierarchy where root_pos is anchored at pelvis ("root") rather than body_world.
     let pelvis_anchor = NONE
@@ -433,6 +440,7 @@ pub struct BmotEntry {
     pub hash: MeshKey = MeshKey {}
     pub handle: engine.SlotHandle = engine.SlotHandle {}
     pub clip: BmotClip = BmotClip {}
+    pub rest_head: Vec<f32> = []
     pub arm_palettes: Vec<f32> = []
     pub mapped_sig: u64 = 0
     pub mapped_bone_count: u64 = 0
@@ -509,8 +517,9 @@ fn BmotCache.evict_cold(mut c: BmotCache, needed: u64, pinned: engine.SlotHandle
 pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u8], pinned: engine.SlotHandle) -> Option<engine.SlotHandle> {
     if c.lookup(hash) is .Some(existing) { return .Some(existing) }
     let .Some(clip) = decode_bmot_v1(raw_bytes) else { return .None }
+    let rest_head = evaluate_bmot_rest_heads(clip)
     let arm_palettes = evaluate_bmot_arm_palettes(clip)
-    let cost = raw_bytes.len + arm_palettes.len() * 4
+    let cost = raw_bytes.len + (arm_palettes.len() + rest_head.len()) * 4
     c.evict_cold(cost, pinned)
 
     let slot_u32 = if c.free_slots.len() > 0 { c.free_slots.pop() ?? c.entries.len().to_u32() } else { c.entries.len().to_u32() }
@@ -523,6 +532,7 @@ pub fn BmotCache.decode_and_store(mut c: BmotCache, hash: MeshKey, raw_bytes: [u
         hash,
         handle,
         clip,
+        rest_head,
         arm_palettes,
         bytes: cost,
         used: c.tick,

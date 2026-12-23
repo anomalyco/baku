@@ -10,7 +10,7 @@ pub struct Pulse { text: str, role: Role, live: bool }
 
 pub fn pulse(s: Studio) -> Pulse {
     let age = if s.live.published_ms > 0 && s.wall_ms > s.live.published_ms { (s.wall_ms - s.live.published_ms) / 1000 } else { 0u64 }
-    if live_view(s) && s.vp.offline { return Pulse { text:"Offline",role:Role.Danger,live:false } }
+    if s.vp.offline { return Pulse { text:"Offline",role:Role.Danger,live:false } }
     if live_view(s) && s.vp.version == 0 { return Pulse { text:"Connecting",role:Role.Warn,live:false } }
     if s.busy != "" { return Pulse { text: "ba  ${s.operation}", role: Role.Accent, live: true } }
     if s.live.job != "" {

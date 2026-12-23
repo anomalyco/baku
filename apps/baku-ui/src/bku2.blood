@@ -1966,6 +1966,7 @@ fn Bku2Client.try_assemble_scene(mut cl: Bku2Client, mut s: Studio, mut link: Sc
                     progressed = true
                 }
             }
+
         }
     }
     progressed
@@ -1997,6 +1998,8 @@ fn Bku2Client.update_live_overlay_handles(mut cl: Bku2Client, mut vp: SceneView,
     }
     let idx = bmot_h.index.to_u64()
     let frames = cl.bmot_cache.entries[idx].clip.frame_count
+    let jnames = cl.bmot_cache.entries[idx].clip.joint_names
+    let rest_head = cl.bmot_cache.entries[idx].rest_head
     let bone_names = cl.uploaded_skins[0].bone_names
     let bone_count = bone_names.len()
     let stride = (bone_count + 1) * 16
@@ -2004,29 +2007,22 @@ fn Bku2Client.update_live_overlay_handles(mut cl: Bku2Client, mut vp: SceneView,
         vp.ext.live_frame = -2147483648
         return
     }
-    let base_row = if cl.base_overlay_frame >= 0 && cl.base_overlay_frame.to_u64() < frames {
-        cl.base_overlay_frame.to_u64()
-    } else {
-        0u64
-    }
-    if base_row == row {
-        vp.ext.live_frame = -2147483648
-        return
-    }
     let mapped = cl.bmot_cache.entries[idx].mapped_palettes
     vp.ext.live_pos.clear()
     for h in vp.ext.overlay.handles {
         let bi = handle_bone_index(bone_names, h.id)
-        if bi == NONE || bi >= bone_count {
+        let mj = if bi != NONE && bi < bone_count { handle_bone_index(jnames, bone_names[bi]) } else { handle_bone_index(jnames, h.id) }
+        if bi == NONE || bi >= bone_count || mj == NONE || mj * 3 + 2 >= rest_head.len() {
             vp.ext.live_pos.push(h.pos)
         } else {
-            let s0 = [0.0f32; 16]
-            let s1 = [0.0f32; 16]
-            for k in 0..16u64 {
-                s0[k] = mapped[base_row * stride + bi * 16 + k]
-                s1[k] = mapped[row * stride + bi * 16 + k]
-            }
-            vp.ext.live_pos.push(transform_between_palettes(s0, s1, h.pos))
+            let rx = rest_head[mj * 3]
+            let ry = rest_head[mj * 3 + 1]
+            let rz = rest_head[mj * 3 + 2]
+            let base = row * stride + bi * 16
+            let wx = mapped[base + 0] * rx + mapped[base + 4] * ry + mapped[base + 8] * rz + mapped[base + 12]
+            let wy = mapped[base + 1] * rx + mapped[base + 5] * ry + mapped[base + 9] * rz + mapped[base + 13]
+            let wz = mapped[base + 2] * rx + mapped[base + 6] * ry + mapped[base + 10] * rz + mapped[base + 14]
+            vp.ext.live_pos.push([wx, wy, wz])
         }
     }
     vp.ext.live_frame = frame
@@ -2393,6 +2389,9 @@ pub fn Bku2Client.poll(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, m
                                         s.vp.ext.frame = s.vp.packet.frame
                                         s.vp.ext.live_frame = -2147483648
                                         s.vp.ext.live_pos.clear()
+                                        if s.vp.packet.packed && !cl.live_pose_active && cl.bmot_cache.valid(cl.active_bmot) {
+                                            let _ = cl.show_frame(link.state, mut s.vp, s.vp.packet.frame)
+                                        }
                                         changed = true
                                     }
                                 }
@@ -2513,7 +2512,19 @@ pub fn Bku2Client.poll(mut cl: Bku2Client, mut s: Studio, mut link: SceneLink, m
                         if rep.status != 0 {
                             if rep.error_code == "PERMISSION_DENIED" { deny_control(mut s.vp) }
                             else if rep.error_message != "" { s.vp.ext.error = short(rep.error_message, 72) }
-                        } else if rep.has_value {
+                        } else {
+                            if pa.op == ACT_EXT_INVOKE && pa.ext_id != "" {
+                                let cur_sel = if s.object != "" { s.object.clone() } else { pa.selection.clone() }
+                                if args_ext_target(pa.ext_id, cur_sel) is .Some(pargs) {
+                                    let _ = cl.send_action(TOPIC_STUDIO_PANEL, ACT_EXT_PANEL, 0, pargs.clone(), pa.ext_id, cur_sel, "", "", mut perf, rx_end)
+                                    if !s.vp.ext.grab.active {
+                                        let _ = cl.send_action(TOPIC_STUDIO_OVERLAY, ACT_EXT_OVERLAY, 0, pargs, pa.ext_id, cur_sel, "", "", mut perf, rx_end)
+                                    }
+                                }
+                                changed = true
+                            }
+                        }
+                        if rep.status == 0 && rep.has_value {
                             let val = rep.value.view_of()
                             match pa.op {
                                 ACT_EXT_LIST => {

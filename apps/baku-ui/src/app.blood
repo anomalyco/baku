@@ -213,12 +213,29 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         for id in pressed.split(",") {
             if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); plates.close(mut s,mut sh); sh.close(); return 5 }
             s.event = ""
-            // A scene capture pumps every round trip the press started, then repaints.
-            if pose != "" && live_view(s) && (!settle_studio_bku2(mut s,mut link,mut gpu,mut sh,std.sys.Clock.now()+30000000000) || !capture_present(mut s,mut gpu,mut sh)) {
-                std.sys.Stdio.eprintln("Scene unavailable after $id")
-                link.close(); ref_video_close(mut s,mut sh); sh.clear_external(SCENE_SLOT); gpu.close(); plates.close(mut s,mut sh); sh.close()
-                return 5
+            if pose != "" {
+                let want_f = std.num.parse_i64(pose) ?? s.vp.time.frame
+                s.vp.time.frame = want_f
+                s.vp.time.shown = want_f
             }
+            // A scene capture pumps every round trip the press started, then repaints.
+            if pose != "" && live_view(s) {
+                let ok_settle = settle_studio_bku2(mut s,mut link,mut gpu,mut sh,std.sys.Clock.now()+30000000000)
+                let want_f = std.num.parse_i64(pose) ?? s.vp.time.frame
+                s.vp.time.frame = want_f
+                s.vp.time.shown = want_f
+                if link.bku2.active {
+                    let bku2_c = move link.bku2; link.bku2 = Bku2Client {}
+                    let _ = bku2_c.show_frame(link.state, mut s.vp, want_f)
+                    link.bku2 = move bku2_c
+                }
+                if !ok_settle || !capture_present(mut s,mut gpu,mut sh) {
+                    std.sys.Stdio.eprintln("Scene unavailable after $id")
+                    link.close(); ref_video_close(mut s,mut sh); sh.clear_external(SCENE_SLOT); gpu.close(); plates.close(mut s,mut sh); sh.close()
+                    return 5
+                }
+            }
+
             if node_budget(s.project)+studio_budget(s.vp.ext) > reserved {
                 reserved = node_budget(s.project)+studio_budget(s.vp.ext)
                 w = ui.Scene.open<Msg>(reserved,1440.0,900.0)
@@ -277,9 +294,13 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         }
         let dolly_arg = option(args, "--cam-dolly", "")
         if dolly_arg != "" {
-            let steps = (std.num.parse_f64(dolly_arg) ?? 0.0).to_f32()
+            let rem = (std.num.parse_f64(dolly_arg) ?? 0.0).to_f32()
             ensure_orbit_handoff(mut s)
-            s.vp.rig.dolly(steps)
+            while std.f32.abs(rem) > 0.001 {
+                let tick = std.num.clamp(rem, -2.0f32, 2.0f32)
+                s.vp.rig.dolly(tick)
+                rem -= tick
+            }
             sync_orbit_goal(mut s.vp)
             cam_dirty = true
         }
