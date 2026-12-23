@@ -307,6 +307,7 @@ impl RenderExecutor for Recorder {
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
         self.0.borrow_mut().0.push(match task.scene {
             Scene::Exact { .. } => "exact",
+            Scene::Patch(_) => "patch",
         });
         Ok(Outcome::Rendered(
             json!({"ok": true, "elapsed_ms": 0.0, "render_ms": 0.0}),

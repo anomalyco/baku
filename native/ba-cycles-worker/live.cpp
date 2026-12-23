@@ -49,6 +49,7 @@ struct Stream final : OutputDriver {
   Mailbox &mail;
   const bool oidn;
   Sync sync;
+  Store::ResidentCache resident_slabs;
   Request request{};
   Settings settings{};
   Slot slots[2];
@@ -83,8 +84,8 @@ struct Stream final : OutputDriver {
                           !last_had_lease;
     if (!reusable) {
       auto descriptor = load(request.scene);
-      auto arena = load(request.arena);
-      Store store(descriptor, arena);
+      auto arena = std::make_shared<const std::vector<uint8_t>>(load(request.arena));
+      Store store(descriptor, arena, &resident_slabs, request.delta_arena);
       require(request.revision == store.revision, "control/BSG1 revision mismatch");
       settings = populate(scene, store, scratch, sync, request.width, request.height, false);
     } else {

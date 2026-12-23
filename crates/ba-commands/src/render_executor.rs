@@ -19,6 +19,26 @@ pub enum Operation {
     BakeImage,
 }
 
+/// Frame-only incremental sync delta for a warm render replica whose authored
+/// scene revision matches the author engine. Falls back to `Scene::Exact` via
+/// `Outcome::NeedBase` on any base-revision or routing mismatch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Delta {
+    pub base_revision: u64,
+    pub revision: u64,
+    pub frame: i32,
+    pub subframe: f32,
+    pub routing: Vec<Option<String>>,
+}
+
+/// Author-side record of the last scene base confirmed on the warm replica.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplicaSync {
+    pub revision: u64,
+    pub authored_rev: u64,
+    pub document_generation: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Scene {
     Exact {
@@ -28,6 +48,7 @@ pub enum Scene {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         document_path: Option<PathBuf>,
     },
+    Patch(Delta),
 }
 
 /// Integrity of the private transport file, distinct from the canonical
@@ -202,6 +223,7 @@ fn cleanup(result: std::io::Result<()>) {
 struct Phases {
     inputs: f64,
     reserve: f64,
+    patch: Option<f64>,
     stage: Option<f64>,
     worker: Option<f64>,
 }
@@ -219,10 +241,15 @@ pub fn dispatch(
     let result = dispatch_timed(ctx, op, params, &mut phases);
     let fmt = |ms: Option<f64>| ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"));
     eprintln!(
-        "[baku] render {op:?} {}: inputs {:.2} reserve {:.2} stage {} worker {} ms",
-        if result.is_err() { "failed" } else { "exact" },
+        "[baku] render {op:?} {}: inputs {:.2} reserve {:.2} patch {} stage {} worker {} ms",
+        match (&result, phases.stage) {
+            (Err(_), _) => "failed",
+            (Ok(_), Some(_)) => "exact",
+            (Ok(_), None) => "patch",
+        },
         phases.inputs,
         phases.reserve,
+        fmt(phases.patch),
         fmt(phases.stage),
         fmt(phases.worker),
     );
@@ -254,9 +281,11 @@ fn dispatch_timed(
     let scratch_for_cleanup = ctx.state.scratch_dir.clone();
     crate::handlers::render::metal_watchdog::cleanup_resume(&scratch_for_cleanup);
 
+    let mut synced_next: Option<ReplicaSync> = None;
+    let prev_sync = ctx.state.replica_sync.clone();
     let result = using(|executor| {
         let started = Instant::now();
-        let _same = executor.reserve(ctx.config)?;
+        let same = executor.reserve(ctx.config)?;
         phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
         let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
@@ -285,6 +314,60 @@ fn dispatch_timed(
             crate::handlers::render::metal_watchdog::retry_tile_cap(initial_tile_cap, retry_index)
         };
         let mut retry_index = 0usize;
+
+        // Incremental frame-only patch path: when the warm replica already holds
+        // this exact authored document revision and no painted images are dirty,
+        // send a tiny frame-seek delta instead of staging & reloading .render.blend.
+        let cur_authored_rev = ctx.engine.authored_rev();
+        let cur_generation = ctx.engine.file_generation();
+        if same
+            && !bake
+            && !ctx.engine.has_dirty_images()
+            && let Some(prev) = &prev_sync
+            && prev.authored_rev == cur_authored_rev
+            && prev.document_generation == cur_generation
+        {
+            let revision = ctx.engine.snapshot().revision();
+            let delta = Delta {
+                base_revision: prev.revision,
+                revision,
+                frame: ctx.engine.frame(),
+                subframe: ctx.engine.subframe(),
+                routing: routing(ctx.engine),
+            };
+            let started = Instant::now();
+            let outcome = executor.execute(task(Scene::Patch(delta), active_tile_cap));
+            phases.patch = Some(since(started));
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(reply) = outcome.reply() {
+                        if reply.is_ok() {
+                            synced_next = Some(ReplicaSync {
+                                revision,
+                                authored_rev: cur_authored_rev,
+                                document_generation: cur_generation,
+                            });
+                        }
+                        return Ok(reply);
+                    }
+                    // Outcome::NeedBase -> fall through cleanly to Scene::Exact.
+                }
+                Err(err) => {
+                    if let Some(cap) = next_retry_cap(&err, retry_index) {
+                        eprintln!(
+                            "[baku] macOS Metal watchdog reset detected; respawning fresh \
+                             worker with tile_size={cap} (retry {})",
+                            retry_index + 1
+                        );
+                        active_tile_cap = Some(cap);
+                        retry_index += 1;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
         let started = Instant::now();
         let path = scratch.join(".render.blend");
         let pixels = scratch.join(".render-pixels");
@@ -314,6 +397,8 @@ fn dispatch_timed(
             let revision = ctx.engine.snapshot().revision();
             let doc_path_str = ctx.engine.file_path();
             let document_path = (!doc_path_str.is_empty()).then(|| PathBuf::from(doc_path_str));
+            let exact_authored_rev = ctx.engine.authored_rev();
+            let exact_generation = ctx.engine.file_generation();
             loop {
                 if retry_index > 0 {
                     executor.reserve(ctx.config)?;
@@ -331,12 +416,20 @@ fn dispatch_timed(
                 phases.worker = Some(phases.worker.unwrap_or(0.0) + since(started));
                 match outcome {
                     Ok(outcome) => {
-                        return outcome.reply().ok_or_else(|| {
+                        let reply = outcome.reply().ok_or_else(|| {
                             CommandError::new(
                                 ErrorCode::InternalError,
                                 "Renderer refused exact scene",
                             )
-                        });
+                        })?;
+                        if !bake && reply.is_ok() {
+                            synced_next = Some(ReplicaSync {
+                                revision,
+                                authored_rev: exact_authored_rev,
+                                document_generation: exact_generation,
+                            });
+                        }
+                        return Ok(reply);
                     }
                     Err(err) => {
                         if let Some(cap) = next_retry_cap(&err, retry_index) {
@@ -362,6 +455,7 @@ fn dispatch_timed(
     if renderer.is_some() && identity().flatten() != renderer {
         ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
     }
+    ctx.state.replica_sync = if bake { None } else { synced_next };
     match result {
         Ok(reply) => {
             if reply.is_ok() {
@@ -596,5 +690,90 @@ mod metal_watchdog_tests {
         }
         install(None);
         assert_eq!(*events.lock().unwrap(), vec!["reserve#1", "exec:None"]);
+    }
+
+    #[test]
+    fn incremental_frame_patch_need_base_fallback_and_mutation_invalidation() {
+        struct RecordingExecutor {
+            warm: bool,
+            kinds: Arc<Mutex<Vec<String>>>,
+            outcomes: std::collections::VecDeque<Result<Outcome, CommandError>>,
+        }
+        impl RenderExecutor for RecordingExecutor {
+            fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+                let was_warm = self.warm;
+                self.warm = true;
+                Ok(was_warm)
+            }
+            fn configure(&mut self, _device: &str) -> Result<(), CommandError> {
+                Ok(())
+            }
+            fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
+                let tag = match &task.scene {
+                    Scene::Exact { .. } => "exact".to_owned(),
+                    Scene::Patch(d) => format!("patch:f{}", d.frame),
+                };
+                self.kinds.lock().unwrap().push(tag);
+                self.outcomes
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(Outcome::Rendered(serde_json::json!({"ok": true}))))
+            }
+            fn tick(&mut self) {}
+            fn identity(&self) -> Option<Value> {
+                None
+            }
+        }
+
+        let mut eng = NativeEngine::new().unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = crate::SessionState::new("patch-delta-test");
+        let mut config = BaConfig::default();
+        let specs = ba_spec::SpecRegistry::load_all();
+        let registered: Vec<String> = Vec::new();
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let _clear = ClearExecutor;
+        install(Some(Box::new(RecordingExecutor {
+            warm: false,
+            kinds: kinds.clone(),
+            outcomes: [
+                // 1) Frame 1 -> Exact -> Rendered
+                Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+                // 2) Frame 2 -> Patch -> Rendered
+                Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+                // 3) Frame 3 -> Patch -> NeedBase -> Exact -> Rendered
+                Ok(Outcome::NeedBase),
+                Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+                // 4) After scene mutation -> Exact -> Rendered
+                Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+            ]
+            .into_iter()
+            .collect(),
+        })));
+
+        {
+            let mut ctx = CommandContext {
+                engine: &mut eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+            ctx.engine.frame_set(2).unwrap();
+            dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+            ctx.engine.frame_set(3).unwrap();
+            dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+            // Mutate scene -> authored_rev changes -> must send Exact
+            let scene = ctx.engine.active_scene().unwrap();
+            ctx.engine
+                .set_json(scene, "cycles.samples", serde_json::json!(8))
+                .unwrap();
+            dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+        }
+        install(None);
+        assert_eq!(
+            *kinds.lock().unwrap(),
+            vec!["exact", "patch:f2", "patch:f3", "exact", "exact"]
+        );
     }
 }

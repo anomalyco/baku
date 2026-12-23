@@ -18,6 +18,7 @@ struct Request {
   std::string scene, arena;
   int width, height, denoise_start;
   std::optional<bool> denoise;
+  bool delta_arena = false;
   std::vector<int> milestones;
   std::string bake_object, bake_type, bake_pass_filter, exr, png;
   int margin = 0;

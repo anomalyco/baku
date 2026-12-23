@@ -43,6 +43,12 @@ impl Subscription {
 }
 
 impl Epochs {
+    fn retired_is_empty(&self) -> bool {
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
     fn retired_contains(&self, id: &Id) -> bool {
         self.retired
             .lock()
@@ -99,7 +105,9 @@ impl NativeEngine {
         if graph.revision() > base.saturating_add(1) {
             graph = scene::rebuild(&graph)?.build().map_err(ShimError::value)?;
         }
-        if scene::entities(&graph).any(|e| self.epochs.retired_contains(&e.id)) {
+        if !self.epochs.retired_is_empty()
+            && scene::entities(&graph).any(|e| self.epochs.retired_contains(&e.id))
+        {
             return Ok(false);
         }
         let removed: Vec<_> = scene::entities(&before)
@@ -117,8 +125,8 @@ impl NativeEngine {
         if graph.revision() > base.saturating_add(1) {
             graph = scene::rebuild(&graph)?.build().map_err(ShimError::value)?;
         }
-        let rotate = scene::entities(&graph)
-            .any(|e| self.epochs.retired_contains(&e.id));
+        let rotate = !self.epochs.retired_is_empty()
+            && scene::entities(&graph).any(|e| self.epochs.retired_contains(&e.id));
         let removed: Vec<_> = scene::entities(&before)
             .filter(|e| graph.entity(e.id).is_none())
             .map(|e| e.id)

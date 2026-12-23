@@ -30,21 +30,47 @@ pub(super) fn lower_in_memory(
     Ok((Arc::new(loaded.sidecar), snapshot))
 }
 
-pub(super) fn lower_existing_sidecar(
-    sidecar: &BlendSidecar,
+pub(super) fn lower_blend_rev(
+    blend: ba_blend::Blend<'static>,
     path: &Path,
+    namespace: Option<Id>,
+    document_id: Option<Id>,
     cache: Option<&blend_bridge::EvalCache>,
+    authored_rev: Option<u64>,
 ) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (snapshot, warnings, polygons) = blend_bridge::lower_existing_blend_cached_with_polygons(
+    let loaded = blend_bridge::load_blend_cached_rev(
+        blend,
+        dir,
+        namespace,
+        document_id,
+        cache,
+        authored_rev,
+    )?;
+    let snapshot = Arc::clone(loaded.sidecar.original());
+    Ok((Arc::new(loaded.sidecar), snapshot))
+}
+
+pub(super) fn lower_existing_sidecar_rev(
+    sidecar: &BlendSidecar,
+    path: &Path,
+    cache: Option<&blend_bridge::EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<(Arc<BlendSidecar>, Arc<Snapshot>)> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (snapshot, warnings, polygons) = blend_bridge::lower_existing_blend_cached_with_polygons_rev(
         sidecar.blend(),
         dir,
         sidecar.namespace(),
         sidecar.document_id(),
         cache,
+        authored_rev,
     )?;
     Ok((
         Arc::new(sidecar.with_original_and_polygons(Arc::clone(&snapshot), warnings, polygons)),
@@ -897,8 +923,77 @@ fn low_byte(
 pub type StackHook = Arc<dyn GpuStackEvaluator + Send + Sync>;
 
 /// Sample animated channels and drivers on the authored stream and return
+/// an owned patched `Blend<'static>` sharing parsed indexes/DNA when any
+/// channel differs from the authored value. When `adt_owners` is provided from
+/// a verified `DependencyPlan`, only IDs that actually carry `adt` are visited.
+pub(crate) fn compute_channel_patches_blend(
+    file: &ba_blend::Blend<'static>,
+    adt_owners: Option<&[([u8; 2], u64)]>,
+) -> Result<Option<ba_blend::Blend<'static>>> {
+    let Some((flags, patches)) = collect_channel_patches(file, adt_owners) else {
+        return Ok(None);
+    };
+    let mut bytes = file.as_bytes().to_vec();
+    for (old, offset, bit, hidden) in flags {
+        let block = file
+            .block(old)
+            .ok_or_else(|| ShimError::missing("missing visibility block"))?;
+        let pos = block
+            .start
+            .checked_add(offset)
+            .filter(|_| offset < block.len)
+            .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
+        let byte = bytes
+            .get_mut(pos)
+            .ok_or_else(|| ShimError::range("visibility flags outside blend"))?;
+        *byte = if hidden { *byte | bit } else { *byte & !bit };
+    }
+    for (key, offset, patch_bytes) in patches {
+        let block = if key.is_data() {
+            file.get(key.owner)
+                .and_then(|owner| owner.block(key.old()))
+                .ok_or_else(|| ShimError::missing("missing channel patch data block"))?
+        } else {
+            file.block(key.old())
+                .ok_or_else(|| ShimError::missing("missing channel patch block"))?
+        };
+        let end = offset
+            .checked_add(patch_bytes.len())
+            .filter(|&e| e <= block.len)
+            .ok_or_else(|| ShimError::range("channel patch outside block"))?;
+        let abs_start = block
+            .start
+            .checked_add(offset)
+            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
+        let abs_end = block
+            .start
+            .checked_add(end)
+            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
+        let dst = bytes
+            .get_mut(abs_start..abs_end)
+            .ok_or_else(|| ShimError::range("channel patch outside blend"))?;
+        dst.copy_from_slice(&patch_bytes);
+    }
+    Ok(Some(file.with_in_place_bytes(bytes)?))
+}
+
+/// Sample animated channels and drivers on the authored stream and return
 /// the patched bytes when any channel differs from the authored value.
 pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result<Option<Vec<u8>>> {
+    Ok(compute_channel_patches_blend(file, None)?.map(|b| b.as_bytes().to_vec()))
+}
+
+type ChannelPatchSet = (Vec<(u64, usize, u8, bool)>, Vec<(super::Key, usize, Vec<u8>)>);
+
+fn collect_channel_patches(
+    file: &ba_blend::Blend<'static>,
+    adt_owners: Option<&[([u8; 2], u64)]>,
+) -> Option<ChannelPatchSet> {
+    if let Some(owners) = adt_owners
+        && owners.is_empty()
+    {
+        return None;
+    }
     let endian = file.header().endian;
     let frame = super::scene(file).map_or(1f32, |s| s.int("r.cfra") as f32 + s.float("r.subframe"));
     let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> = None;
@@ -954,8 +1049,23 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
             Some((action_vals, driver_vals))
         };
 
-    for code in ["OB", "CA", "LA", "MA", "WO"] {
-        for id in file.ids(code) {
+    let mut process_id = |code: &str, id: ba_blend::Value<'_>| {
+            if code == "NT" {
+                if let Some((action_vals, driver_vals)) =
+                    eval_adt(id, true, false, &mut actions_cache)
+                {
+                    for values in [action_vals, driver_vals] {
+                        for ((path, index), value) in values {
+                            if let Some(patch) =
+                                node_socket_patch(id.old(), id, &path, index, value, endian)
+                            {
+                                patches.push(patch);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let sample_action = code != "OB"
                 || ba_anim::action::anim_data(id).is_some_and(|data| keys_visibility(file, &data));
             if let Some((action_vals, driver_vals)) =
@@ -1035,43 +1145,27 @@ pub(crate) fn compute_channel_patches(file: &ba_blend::Blend<'static>) -> Result
                     }
                 }
             }
+    };
+    if let Some(owners) = adt_owners {
+        for &(pair, old) in owners {
+            let Some(val) = file.get(old) else {
+                continue;
+            };
+            if let Ok(code) = std::str::from_utf8(&pair) {
+                process_id(code, val);
+            }
         }
-    }
-    for tree in file.ids("NT") {
-        if let Some((action_vals, driver_vals)) = eval_adt(tree, true, false, &mut actions_cache) {
-            for values in [action_vals, driver_vals] {
-                for ((path, index), value) in values {
-                    if let Some(patch) =
-                        node_socket_patch(tree.old(), tree, &path, index, value, endian)
-                    {
-                        patches.push(patch);
-                    }
-                }
+    } else {
+        for code in ["OB", "CA", "LA", "MA", "WO", "NT"] {
+            for id in file.ids(code) {
+                process_id(code, id);
             }
         }
     }
     if patches.is_empty() && flags.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let mut edit = super::Edit::new(file);
-    for (old, offset, bit, hidden) in flags {
-        let byte = edit
-            .bytes_mut(super::Key::id(old))?
-            .get_mut(offset)
-            .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
-        *byte = if hidden { *byte | bit } else { *byte & !bit };
-    }
-    for (key, offset, bytes) in patches {
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
-        let dst = edit
-            .bytes_mut(key)?
-            .get_mut(offset..end)
-            .ok_or_else(|| ShimError::range("channel patch outside block"))?;
-        dst.copy_from_slice(&bytes);
-    }
-    Ok(Some(edit.finish()?))
+    Some((flags, patches))
 }
 
 impl super::Document {
@@ -1163,6 +1257,7 @@ impl NativeEngine {
             return Err(ShimError::value("expected a mesh object"));
         }
         let mut doc = self.doc.clone();
+        doc.authored_rev = super::next_authored_rev();
         match hook {
             Some(hook) => {
                 doc.stacks.insert(object.key, hook);
@@ -1172,8 +1267,13 @@ impl NativeEngine {
             }
         }
         let doc = doc.reevaluated()?;
-        let graph = (*doc.graph).clone();
-        self.publish(doc, graph)
+        if self.in_transaction {
+            self.doc = doc;
+            Ok(())
+        } else {
+            let graph = (*doc.graph).clone();
+            self.publish(doc, graph)
+        }
     }
 }
 

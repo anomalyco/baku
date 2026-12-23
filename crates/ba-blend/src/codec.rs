@@ -234,6 +234,29 @@ impl<'a> Blend<'a> {
         Self::index(Cow::Owned(bytes), Some(dna))
     }
 
+    /// Construct an owned `Blend<'static>` from `bytes` produced by in-place
+    /// scalar payload edits on `self` (identical length, block layout, headers,
+    /// IDs, and DNA). Reuses every parsed index without rescanning block headers.
+    pub fn with_in_place_bytes(&self, bytes: Vec<u8>) -> Result<Blend<'static>> {
+        if bytes.len() != self.bytes.len() {
+            return Err(Error::Invalid("in-place blend byte length mismatch"));
+        }
+        Ok(Blend {
+            header: self.header,
+            bytes: Cow::Owned(bytes),
+            blocks: self.blocks.clone(),
+            index: self.index.clone(),
+            unique_data: self.unique_data.clone(),
+            scoped: self.scoped.clone(),
+            owners: self.owners.clone(),
+            dna: Arc::clone(&self.dna),
+            names: Arc::clone(&self.names),
+            ids: Arc::clone(&self.ids),
+            evaluation: self.evaluation,
+            root_bound: self.root_bound.clone(),
+        })
+    }
+
     /// Parse owned raw bytes of an edit, sharing the cached DNA, name index
     /// and ID index with the document it was edited from.
     pub fn from_edit_bytes(bytes: Vec<u8>, previous: &Blend<'_>) -> Result<Self> {

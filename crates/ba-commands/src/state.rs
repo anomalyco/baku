@@ -95,6 +95,8 @@ pub struct SessionState {
     /// `ImpactingInteractivity` / `InnocentVictim` reset on this scene.
     /// `None` for normal scenes (zero overhead); cleared on scene open/reset.
     pub(crate) metal_tile_cap: Option<i32>,
+    /// Last confirmed render-replica sync state for frame-only delta patching.
+    pub(crate) replica_sync: Option<crate::render_executor::ReplicaSync>,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -180,6 +182,7 @@ impl SessionState {
             file_run: None,
             extensions_project: None,
             metal_tile_cap: None,
+            replica_sync: None,
         }
     }
 

@@ -568,6 +568,17 @@ pub(in crate::blend_bridge) fn render_instances_ordered(
     {
         return Ok(());
     }
+    let has_instancer = file.ids("OB").any(|v| {
+        v.int("type") == 0
+            && (v.int("transflag") as i16) & (1 << 8) != 0
+            && (v.field("instance_type").is_none() || v.int("instance_type") == 3)
+            && ["instance_collection", "dup_group", "dupli_group"]
+                .into_iter()
+                .any(|f| v.ptr(f) != 0)
+    });
+    if !has_instancer {
+        return Ok(());
+    }
     let mut objects: Vec<_> = file.objects().collect();
     if !objects.iter().any(Object::is_collection_instance) {
         return Ok(());
@@ -861,6 +872,17 @@ pub(in crate::blend_bridge) fn instances(
     if scene.render.shutter[0] < scene.render.shutter[1]
         || file.evaluation() != InstanceMode::Render
     {
+        return;
+    }
+    let has_instancer = file.ids("OB").any(|v| {
+        v.int("type") == 0
+            && (v.int("transflag") as i16) & (1 << 8) != 0
+            && (v.field("instance_type").is_none() || v.int("instance_type") == 3)
+            && ["instance_collection", "dup_group", "dupli_group"]
+                .into_iter()
+                .any(|f| v.ptr(f) != 0)
+    });
+    if !has_instancer {
         return;
     }
     let mut objects: Vec<_> = file.objects().collect();

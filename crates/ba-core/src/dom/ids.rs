@@ -1158,7 +1158,7 @@ impl NativeEngine {
         base_doc
             .cache
             .apply_edit(&ops, &[], &[], old_file, old_file);
-        let mut doc = super::Document::parse_edit(finished, &base_doc)?;
+        let mut doc = super::Document::parse_edit(finished, &base_doc, false)?;
         if let Some(generation) = generation {
             let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
             let map = std::sync::Arc::make_mut(&mut lifetimes);

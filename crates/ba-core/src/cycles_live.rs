@@ -406,6 +406,7 @@ fn prepare_config(mut config: LiveConfig) -> Result<Config> {
 struct WorkerFeatures {
     profile_v2: bool,
     request_id: bool,
+    delta_arena: bool,
 }
 
 fn worker_features(binary: &Path) -> WorkerFeatures {
@@ -437,6 +438,7 @@ fn worker_features(binary: &Path) -> WorkerFeatures {
                 match feature {
                     "profile_v2" => features.profile_v2 = true,
                     "request_id" => features.request_id = true,
+                    "delta_arena" => features.delta_arena = true,
                     _ => {}
                 }
             }
@@ -859,10 +861,19 @@ fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     render_view_with(snapshot, false)
 }
 
+#[cfg(test)]
 fn render_view_with(
     snapshot: &Snapshot,
     strip_profile_v2: bool,
 ) -> Result<std::borrow::Cow<'_, Snapshot>> {
+    render_view_with_cache(snapshot, strip_profile_v2, None)
+}
+
+fn render_view_with_cache<'a>(
+    snapshot: &'a Snapshot,
+    strip_profile_v2: bool,
+    mut finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+) -> Result<std::borrow::Cow<'a, Snapshot>> {
     use crate::scene::{entities, ids, rebuild};
     use std::collections::{HashMap, HashSet};
     let root = snapshot.root_record();
@@ -879,48 +890,125 @@ fn render_view_with(
     }
     let mut used = HashMap::new();
     let mut project = strip_profile_v2 && ids(snapshot, root.cameras).count() > 1;
-    if strip_profile_v2
-        && ids(snapshot, root.assets).any(|id| {
-            snapshot
+    let mut strip_cyc_assets = Vec::new();
+    if strip_profile_v2 {
+        for id in ids(snapshot, root.assets) {
+            if snapshot
                 .asset(id)
                 .is_some_and(|data| data.starts_with(b"BACYC001"))
-        })
-    {
-        project = true;
+            {
+                project = true;
+                strip_cyc_assets.push(id);
+            }
+        }
     }
+    let mut needs_mesh_rewrite = false;
+    let mut remove_entities = Vec::new();
+    let mut clear_parent_entities = Vec::new();
     for entity in entities(snapshot) {
-        project |= entity.parent != [0; 16];
-        project |= entity.override_slots != ba_scene_graph::NULL;
+        if entity.parent != [0; 16] {
+            project = true;
+            clear_parent_entities.push(entity.clone());
+        }
+        if entity.override_slots != ba_scene_graph::NULL {
+            project = true;
+            needs_mesh_rewrite = true;
+        }
         if entity.geometry == [0; 16] {
-            project |= !actors.contains(&entity.id);
+            if !actors.contains(&entity.id) {
+                project = true;
+                remove_entities.push(entity.id);
+            }
         } else if let Some(mesh) = snapshot.mesh(entity.geometry).filter(|m| m.triangles != 0) {
             let scale = unit_scale(&entity.transform);
-            project |= scale != 1.;
+            if scale != 1. {
+                project = true;
+                needs_mesh_rewrite = true;
+            }
             // Leave shared geometry and motion streams in their original space.
             used.entry(entity.geometry)
                 .and_modify(|v| *v = 1.)
                 .or_insert_with(|| {
-                    // Check only the first user and only if the borrowed fast
-                    // path is still possible. A worker validates even unused UVs.
-                    if !project && mesh.uv != ba_scene_graph::NULL {
-                        project = snapshot.bytes(mesh.uv).is_some_and(|uv| {
-                            uv.as_chunks::<4>()
-                                .0
-                                .iter()
-                                .any(|&v| !f32::from_le_bytes(v).is_finite())
-                        });
+                    if !needs_mesh_rewrite && mesh.uv != ba_scene_graph::NULL {
+                        let already_ok = finite_uv_cache
+                            .as_deref()
+                            .is_some_and(|cache| cache.contains(&mesh.uv));
+                        if !already_ok {
+                            let bad = snapshot.bytes(mesh.uv).is_some_and(|uv| {
+                                uv.as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .any(|&v| !f32::from_le_bytes(v).is_finite())
+                            });
+                            if bad {
+                                project = true;
+                                needs_mesh_rewrite = true;
+                            } else if let Some(cache) = finite_uv_cache.as_deref_mut() {
+                                cache.insert(mesh.uv);
+                            }
+                        }
                     }
                     scale
                 });
         } else {
             project = true;
+            if !actors.contains(&entity.id) {
+                remove_entities.push(entity.id);
+            }
         }
     }
-    if !project
-        && ids(snapshot, root.geometry).count() == used.len()
-        && lights_are_canonical(snapshot)
-    {
+    let canonical_lights = lights_are_canonical(snapshot);
+    let unused_meshes: Vec<_> = ids(snapshot, root.geometry)
+        .filter(|id| !used.contains_key(id))
+        .collect();
+    if !project && unused_meshes.is_empty() && canonical_lights {
         return Ok(std::borrow::Cow::Borrowed(snapshot));
+    }
+    // Fast incremental projection: when no mesh buffers need rewriting (no
+    // override_slots, no miniature unit_scale, no non-finite UVs), patch only
+    // lights/cameras/entities/assets without decoding or rehashing all meshes!
+    if !needs_mesh_rewrite {
+        let mut patch = ba_scene_graph::SnapshotPatch::default();
+        let remove_set: HashSet<_> = remove_entities.iter().copied().collect();
+        patch.entities_remove = remove_entities;
+        for mut e in clear_parent_entities {
+            if !remove_set.contains(&e.id) {
+                e.parent = [0; 16];
+                patch.entities_put.push(e);
+            }
+        }
+        patch.meshes_remove = unused_meshes;
+        for cam_id in ids(snapshot, root.cameras) {
+            if Some(cam_id) != active {
+                patch.cameras_remove.push(cam_id);
+            }
+        }
+        if snapshot.render_settings().camera != active.unwrap_or_default() {
+            let mut render = snapshot.render_settings();
+            render.camera = active.unwrap_or_default();
+            patch.render = Some(render);
+        }
+        if !canonical_lights {
+            let mut light_list: Vec<_> = ids(snapshot, root.lights)
+                .filter_map(|id| {
+                    let light = snapshot.light(id)?;
+                    let ent = snapshot.entity(light.entity)?;
+                    let tf: [u32; 12] = ent.transform.map(f32::to_bits);
+                    Some((ent.name, tf, light))
+                })
+                .collect();
+            light_list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut new_lights = BTreeMap::new();
+            for (ordinal, (name, _, light)) in light_list.into_iter().enumerate() {
+                new_lights.insert(canonical_light_id(name, ordinal), light);
+            }
+            patch.lights_replace = Some(new_lights);
+        }
+        patch.assets_remove = strip_cyc_assets;
+        let view = snapshot
+            .patch_incremental(patch)?
+            .with_revision(snapshot.revision())?;
+        return Ok(std::borrow::Cow::Owned(view));
     }
     let mut scene = rebuild(snapshot)?;
     scene.cameras.retain(|id, _| Some(*id) == active);
@@ -1069,15 +1157,22 @@ pub(crate) struct StagedInput {
     _dir: tempfile::TempDir,
     pub(crate) bsg: PathBuf,
     pub(crate) arena: PathBuf,
+    pub(crate) delta_arena: bool,
+    pub(crate) slab_hashes: Arc<std::collections::HashSet<ba_scene_graph::H>>,
 }
 
 impl StagedInput {
     pub(crate) fn create(snapshot: &Snapshot) -> Result<Self> {
-        Self::create_with(snapshot, false)
+        Self::create_with_resident(snapshot, false, None, None)
     }
 
-    fn create_with(snapshot: &Snapshot, strip_profile_v2: bool) -> Result<Self> {
-        let snapshot = render_view_with(snapshot, strip_profile_v2)?;
+    fn create_with_resident(
+        snapshot: &Snapshot,
+        strip_profile_v2: bool,
+        resident: Option<&std::collections::HashSet<ba_scene_graph::H>>,
+        finite_uv_cache: Option<&mut std::collections::HashSet<ba_scene_graph::H>>,
+    ) -> Result<Self> {
+        let snapshot = render_view_with_cache(snapshot, strip_profile_v2, finite_uv_cache)?;
         let descriptor = snapshot.descriptor();
         let max_descriptor = ba_scene_graph::wire::HEADER
             .checked_add(
@@ -1119,10 +1214,17 @@ impl StagedInput {
         let bsg = dir.path().join("scene.bsg");
         let arena = dir.path().join("scene.bin");
         fs::write(&bsg, &descriptor).context("writing BSG1 descriptor lease")?;
+        let delta_arena = resident.is_some();
+        let mut slab_hashes = std::collections::HashSet::with_capacity(slabs);
         let mut writer =
             io::BufWriter::new(File::create(&arena).context("creating BSG1 arena lease")?);
         let zeros = [0u8; 64];
         for slab in snapshot.slabs() {
+            let h = slab.entry.hash;
+            slab_hashes.insert(h);
+            if resident.is_some_and(|known| known.contains(&h)) {
+                continue;
+            }
             let bytes = slab.bytes();
             writer
                 .write_all(bytes)
@@ -1144,6 +1246,8 @@ impl StagedInput {
             _dir: dir,
             bsg,
             arena,
+            delta_arena,
+            slab_hashes: Arc::new(slab_hashes),
         })
     }
 
@@ -1179,6 +1283,9 @@ impl StagedInput {
         if let Some(request_id) = request_id {
             message["request_id"] = serde_json::json!(request_id);
             message["denoise"] = serde_json::json!(denoise);
+        }
+        if self.delta_arena {
+            message["delta_arena"] = serde_json::json!(true);
         }
         let line = serde_json::to_string(&message).context("encoding worker control request")?;
         let mut bytes = line.into_bytes();
@@ -1455,6 +1562,8 @@ struct Supervisor {
     staged: BTreeMap<u64, Arc<StagedInput>>,
     inflight: BTreeMap<u64, InFlight>,
     last_staged: Option<([u8; 32], u64, bool, Arc<StagedInput>)>,
+    worker_resident: Option<Arc<std::collections::HashSet<ba_scene_graph::H>>>,
+    finite_uv_cache: std::collections::HashSet<ba_scene_graph::H>,
     last_explicit: Option<PendingRender>,
     pending_explicit: VecDeque<PendingRender>,
     pending_subscription: Option<(u64, u64)>,
@@ -1494,6 +1603,8 @@ impl Supervisor {
             staged: BTreeMap::new(),
             inflight: BTreeMap::new(),
             last_staged: None,
+            worker_resident: None,
+            finite_uv_cache: std::collections::HashSet::new(),
             last_explicit: None,
             pending_explicit: VecDeque::new(),
             pending_subscription: None,
@@ -1525,6 +1636,7 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
+        self.worker_resident = None;
         Ok(())
     }
 
@@ -1640,6 +1752,7 @@ impl Supervisor {
         self.superseding = false;
         self.last_frame_seq = 0;
         self.last_delivered = None;
+        self.worker_resident = None;
     }
 
     fn fatal_close(&mut self, message: String) {
@@ -1813,6 +1926,9 @@ impl Supervisor {
         self.release_staged_upto(request_id);
         if self.sent_request == Some(request_id) {
             self.superseding = false;
+            if let Some(inflight) = self.inflight.get(&request_id) {
+                self.worker_resident = Some(Arc::clone(&inflight.staged.slab_hashes));
+            }
         }
         let shm_path = PathBuf::from(&notification.shm_path);
         let private = self
@@ -1905,15 +2021,24 @@ impl Supervisor {
         };
         let root = pending.snapshot.root();
         let strip_profile_v2 = !self.features.profile_v2;
+        let worker_idle = self
+            .sent_request
+            .and_then(|previous| {
+                self.inflight
+                    .get(&previous)
+                    .map(|inflight| (previous, *inflight.samples.last().unwrap()))
+            })
+            .is_none_or(|(previous, last)| self.last_delivered == Some((previous, last)));
         let cached = if let Some(previous) = self.inflight.get(&pending.request_id) {
             Some(Arc::clone(&previous.staged))
         } else {
             self.last_staged
                 .as_ref()
-                .filter(|(cached_root, cached_revision, cached_strip, _)| {
+                .filter(|(cached_root, cached_revision, cached_strip, staged)| {
                     *cached_root == root
                         && *cached_revision == worker_revision
                         && *cached_strip == strip_profile_v2
+                        && (!staged.delta_arena || worker_idle)
                 })
                 .map(|(_, _, _, staged)| Arc::clone(staged))
         };
@@ -1937,7 +2062,19 @@ impl Supervisor {
                     }
                 }
             };
-            match StagedInput::create_with(source, strip_profile_v2) {
+            let resident = if self.features.delta_arena && worker_idle {
+                self.worker_resident.clone()
+            } else {
+                // Sending a full arena resets resident state once prepared.
+                self.worker_resident = None;
+                None
+            };
+            match StagedInput::create_with_resident(
+                source,
+                strip_profile_v2,
+                resident.as_deref(),
+                Some(&mut self.finite_uv_cache),
+            ) {
                 Ok(staged) => Arc::new(staged),
                 Err(error) => {
                     self.fatal_close(format!(

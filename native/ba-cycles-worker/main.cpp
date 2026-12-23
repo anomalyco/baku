@@ -354,7 +354,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
 #ifdef WITH_OPENVDB
                    "volume,"
 #endif
-                   "external_lease,profile_v2,request_id,gpu_oidn\n";
+                   "external_lease,profile_v2,request_id,gpu_oidn,delta_arena\n";
     if (!want_list_devices)
       return 0;
     log_init(nullptr);

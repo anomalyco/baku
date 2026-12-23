@@ -106,6 +106,20 @@ std::string Reader::text()
 // Alignment bytes belong to the transport only and never enter a slab digest.
 Store::Store(Bytes descriptor, Bytes arena)
 {
+  init(descriptor, arena, nullptr, nullptr, false);
+}
+
+Store::Store(Bytes descriptor, std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+             ResidentCache *resident, bool delta_arena)
+{
+  Bytes arena = arena_owner ? Bytes{*arena_owner} : Bytes{};
+  init(descriptor, arena, std::move(arena_owner), resident, delta_arena);
+}
+
+void Store::init(Bytes descriptor, Bytes arena,
+                 std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+                 ResidentCache *resident, bool delta_arena)
+{
   Reader r{descriptor}, data{arena};
   require(r.u32() == 0x31475342 && r.u16() == 1 && r.u16() == 0, "expected BSG1 v1.0");
   required = r.u64();
@@ -137,6 +151,8 @@ Store::Store(Bytes descriptor, Bytes arena)
     Bytes identity, payload;
   };
   std::vector<Pending> pending;
+  ResidentCache next_resident;
+  const uint8_t *arena_base = arena.data();
   Hash previous{};
   for (uint32_t i = 0; i < count; ++i) {
     const auto h = r.hash();
@@ -149,21 +165,42 @@ Store::Store(Bytes descriptor, Bytes arena)
     e.stride = r.u32();
     e.count = r.u64();
     const auto size = r.u64();
-    require(!r.u64() && e.stride && size % e.stride == 0 && size / e.stride == e.count &&
-                size <= data.bytes.size(),
+    require(!r.u64() && e.stride && size % e.stride == 0 && size / e.stride == e.count,
             "invalid slab extent");
+    if (delta_arena && resident) {
+      if (auto it = resident->find(h); it != resident->end()) {
+        const auto &cached = it->second;
+        require(cached.kind == e.kind && cached.format == e.format &&
+                    cached.stride == e.stride && cached.count == e.count &&
+                    cached.size == size && cached.owner &&
+                    cached.offset + cached.size <= cached.owner->size(),
+                "resident slab metadata mismatch");
+        e.payload = Bytes{cached.owner->data() + cached.offset, cached.size};
+        next_resident.emplace(h, cached);
+        entries.emplace(h, e);
+        continue;
+      }
+    }
+    require(size <= data.bytes.size(), "invalid slab extent");
     e.payload = data.take(size);
     // CPU lease allocations are rounded independently, including empty slabs.
     // Also accept a tightly trimmed final allocation in a file transport.
     size_t padding = size ? (64 - size % 64) % 64 : 64;
-    if (i + 1 < count || !data.bytes.empty())
+    if (!data.bytes.empty()) {
+      require(padding <= data.bytes.size(), "truncated slab padding");
       for (auto byte : data.take(padding))
         require(!byte, "nonzero alignment padding");
+    }
     if (size >= (1u << 20))
       pending.push_back({h, identity, e.payload});
     else
       require(hash_parts("BSG1/slab", {schema, identity, e.payload}) == h,
               "BSG1 slab digest mismatch");
+    if (resident && arena_owner) {
+      const size_t offset = size ? static_cast<size_t>(e.payload.data() - arena_base) : 0;
+      next_resident.emplace(
+          h, ResidentSlab{e.kind, e.format, e.stride, e.count, offset, size_t(size), arena_owner});
+    }
     entries.emplace(h, e);
   }
   data.end();
@@ -177,6 +214,8 @@ Store::Store(Bytes descriptor, Bytes arena)
   else
     for (size_t i = 0; i < pending.size(); ++i)
       verify(i);
+  if (resident && arena_owner)
+    *resident = std::move(next_resident);
 }
 
 Reader Store::get(const Hash &h, uint16_t kind, uint16_t format, uint32_t stride)

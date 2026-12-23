@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -70,8 +71,24 @@ struct Store {
   Hash root;
   bool compact_registry = false;
   bool extended_registry = false;
+  struct ResidentSlab {
+    uint16_t kind = 0, format = 0;
+    uint32_t stride = 0;
+    uint64_t count = 0;
+    size_t offset = 0, size = 0;
+    std::shared_ptr<const std::vector<uint8_t>> owner;
+  };
+  using ResidentCache = std::map<Hash, ResidentSlab>;
+
   uint64_t revision, required;
   Store(Bytes descriptor, Bytes arena);
+  Store(Bytes descriptor, std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+        ResidentCache *resident, bool delta_arena);
+private:
+  void init(Bytes descriptor, Bytes arena,
+            std::shared_ptr<const std::vector<uint8_t>> arena_owner,
+            ResidentCache *resident, bool delta_arena);
+public:
   Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);
   Reader stream(const Hash &h, uint16_t format, size_t count);
   void finish() const;

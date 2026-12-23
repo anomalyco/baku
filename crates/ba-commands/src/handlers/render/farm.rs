@@ -11,8 +11,9 @@
 
 use super::super::{gpu, jobs};
 use super::{
-    FrameCb, RgbaImage, TempDir, cancelled_render, encode_render_output, frame_png_path, invalid,
-    io_err, native_render_one, render_tiles_cb, rna_bool, rna_i32, rna_str, unique_path,
+    EncodeSettings, FrameCb, RgbaImage, TempDir, cancelled_render, encode_render_output,
+    frame_png_path, invalid, io_err, native_render_one, render_tiles_cb, rna_bool, rna_i32,
+    rna_str, scene_display_view, unique_path,
     write_bytes,
 };
 use crate::CommandContext;
@@ -277,7 +278,22 @@ fn render_sequence_unit(
     )?;
     on_farm_frame(frame, 1, 1, 1.0);
     let depth = if profile.depth == 16 { "16" } else { "8" };
-    encode_render_output(&out, "PNG", profile.mode, depth, 90)
+    let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
+    let (display_view, _) = scene_display_view(eng);
+    encode_render_output(
+        &out,
+        &EncodeSettings {
+            format: "PNG",
+            color_mode: profile.mode,
+            color_depth: depth,
+            jpeg_quality: 90,
+            png_compression: compression,
+            exr_codec: "ZIP",
+            uncropped_exr_border: None,
+            display_view: &display_view,
+            extra_exr_passes: &[],
+        },
+    )
 }
 
 /// One contact-sheet tile through the pixel path, encoded as a lossless RGBA PNG.

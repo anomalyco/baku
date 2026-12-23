@@ -51,6 +51,10 @@ bool receive(Request &job)
     require(msg.at("denoise").is_boolean(), "invalid denoise field");
     job.denoise = msg.at("denoise").get<bool>();
   }
+  if (msg.contains("delta_arena")) {
+    require(msg.at("delta_arena").is_boolean(), "invalid delta_arena field");
+    job.delta_arena = msg.at("delta_arena").get<bool>();
+  }
   job.width = number(msg.at("width"), INT32_MAX);
   job.height = number(msg.at("height"), INT32_MAX);
   check_frame_shape(job.width, job.height);

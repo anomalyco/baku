@@ -43,7 +43,7 @@ impl<'a> Validated<'a> {
         if large.iter().any(|job| !job.2) {
             return Err(Error::Digest);
         }
-        let live = check(root, &blocks)?;
+        let live = check(root, &blocks, None, None)?;
         require(live.len() == blocks.len(), "orphan slab")?;
         Ok(Self {
             revision,
@@ -67,7 +67,17 @@ pub(crate) fn reachable<'a>(
     slabs: impl Iterator<Item = (Entry, &'a [u8])>,
 ) -> Result<BTreeSet<H>, Error> {
     let blocks = slabs.map(|(e, b)| (e.hash, (e, b))).collect();
-    check(root, &blocks)
+    check(root, &blocks, None, None)
+}
+
+pub(crate) fn reachable_incremental<'a>(
+    root: H,
+    slabs: impl Iterator<Item = (Entry, &'a [u8])>,
+    trusted_slabs: &im::OrdMap<H, std::sync::Arc<crate::Slab>>,
+    trusted_meshes: &BTreeSet<H>,
+) -> Result<BTreeSet<H>, Error> {
+    let blocks = slabs.map(|(e, b)| (e.hash, (e, b))).collect();
+    check(root, &blocks, Some(trusted_slabs), Some(trusted_meshes))
 }
 
 // Called only on validated u32 and u32x3 streams. Empty streams are
@@ -86,6 +96,8 @@ fn in_bounds(bytes: &[u8], limit: usize) -> bool {
 
 struct Walk<'b, 'a> {
     blocks: &'b Blocks<'a>,
+    trusted_slabs: Option<&'b im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    trusted_meshes: Option<&'b BTreeSet<H>>,
     live: BTreeSet<H>,
     // Bound work amplification when tiny records alias a large table.
     budget: u64,
@@ -104,18 +116,23 @@ impl<'a> Walk<'_, 'a> {
             // Charge each distinct slab once; shared references must not
             // exhaust a work budget on a valid scene.
             self.budget = self.budget.checked_sub(e.byte_len).ok_or(Error::Size)?;
-            match kind {
-                13 if matches!(e.format, 5..=8 | 10) => {
-                    // Entry::check guarantees a multiple of four bytes.
-                    // A reduction (rather than a branch per word) vectorizes.
-                    let invalid = b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
-                        let bits = u32::from_le_bytes(word);
-                        bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
-                    });
-                    require(!invalid, "noncanonical float")?;
+            let already_trusted = self
+                .trusted_slabs
+                .is_some_and(|trusted| trusted.contains_key(&h));
+            if !already_trusted {
+                match kind {
+                    13 if matches!(e.format, 5..=8 | 10) => {
+                        // Entry::check guarantees a multiple of four bytes.
+                        // A reduction (rather than a branch per word) vectorizes.
+                        let invalid = b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
+                            let bits = u32::from_le_bytes(word);
+                            bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                        });
+                        require(!invalid, "noncanonical float")?;
+                    }
+                    14 => shader::validate_strings(b)?,
+                    _ => {}
                 }
-                14 => shader::validate_strings(b)?,
-                _ => {}
             }
         }
         Ok(b)
@@ -236,6 +253,9 @@ impl<'a> Walk<'_, 'a> {
     }
     fn mesh(&mut self, h: H) -> Result<usize, Error> {
         let m = MeshRecord::decode(self.block(h, 4)?)?;
+        let trusted = self
+            .trusted_meshes
+            .is_some_and(|trusted| trusted.contains(&h));
         require(
             m.subtype == 1 && m.flags <= 1 && m.author_topology == NULL,
             "mesh subtype/features",
@@ -246,7 +266,9 @@ impl<'a> Walk<'_, 'a> {
         }
         self.raw(m.positions, 7, Some(v))?;
         let indices = self.raw(m.indices, 9, Some(t))?;
-        require(in_bounds(indices, m.vertices as usize), "vertex index")?;
+        if !trusted {
+            require(in_bounds(indices, m.vertices as usize), "vertex index")?;
+        }
         if m.normals != NULL {
             self.raw(m.normals, 7, Some(if m.flags == 1 { 3 * t } else { v }))?;
         } else {
@@ -257,16 +279,14 @@ impl<'a> Walk<'_, 'a> {
         }
         let slots = self.slots(m.slots)?;
         let materials = self.raw(m.tri_material, 3, Some(t))?;
-        require(in_bounds(materials, slots), "material index")?;
-        require(
-            self.raw(m.tri_flags, 1, Some(t))?
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-                < 16,
-            "triangle flags",
-        )?;
+        let tri_flags = self.raw(m.tri_flags, 1, Some(t))?;
+        if !trusted {
+            require(in_bounds(materials, slots), "material index")?;
+            require(
+                tri_flags.iter().copied().max().unwrap_or(0) < 16,
+                "triangle flags",
+            )?;
+        }
         self.attrs(m.attrs, Some((v, t)))?;
         self.motion(m.deform, Some(v))?;
         Ok(slots)
@@ -282,8 +302,13 @@ impl<'a> Walk<'_, 'a> {
             require(!page.is_empty(), "empty page")?;
             for (id, hash) in page {
                 let e = Entity::decode(self.block(hash, 3)?)?;
-                require(id == e.id && usize::from(id[0]) == key, "entity key")?;
-                entity_fields(&e)?;
+                let trusted = self
+                    .trusted_slabs
+                    .is_some_and(|t| t.contains_key(&hash));
+                if !trusted {
+                    require(id == e.id && usize::from(id[0]) == key, "entity key")?;
+                    entity_fields(&e)?;
+                }
                 if e.geometry != [0; 16] {
                     let slots = *self.meshes.get(&e.geometry).ok_or(Error::Reference)?;
                     if e.override_slots != NULL {
@@ -302,8 +327,8 @@ impl<'a> Walk<'_, 'a> {
         }
         // 0 = unvisited, 1 = visiting, 2 = done.
         let mut colors = HashMap::<Id, u8>::new();
-        for &id in parents.keys() {
-            if colors.get(&id) == Some(&2) {
+        for (&id, &parent) in &parents {
+            if parent == [0; 16] || colors.get(&id) == Some(&2) {
                 continue;
             }
             let mut chain = Vec::new();
@@ -471,7 +496,12 @@ pub(crate) fn entity_fields(e: &Entity) -> Result<(), Error> {
     affine(&e.transform)
 }
 
-fn check(root: H, blocks: &Blocks<'_>) -> Result<BTreeSet<H>, Error> {
+fn check(
+    root: H,
+    blocks: &Blocks<'_>,
+    trusted_slabs: Option<&im::OrdMap<H, std::sync::Arc<crate::Slab>>>,
+    trusted_meshes: Option<&BTreeSet<H>>,
+) -> Result<BTreeSet<H>, Error> {
     if blocks.len() > wire::MAX_ENTRIES {
         return Err(Error::Size);
     }
@@ -484,6 +514,8 @@ fn check(root: H, blocks: &Blocks<'_>) -> Result<BTreeSet<H>, Error> {
     }
     let mut v = Walk {
         blocks,
+        trusted_slabs,
+        trusted_meshes,
         live: BTreeSet::new(),
         budget: total * 64,
         materials: Directory::new(),

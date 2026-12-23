@@ -409,6 +409,7 @@ fn restore_to(
     state.restore_access(access);
 
     state.metal_tile_cap = None;
+    state.replica_sync = None;
     // What the replaced scene read from disk is not what the snapshot's scene reads.
     state.inputs = Default::default();
     state.current_snapshot = Some(name.to_string());

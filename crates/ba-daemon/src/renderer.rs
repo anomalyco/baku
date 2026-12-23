@@ -768,6 +768,20 @@ impl Replica {
                 )?;
                 (revision, None)
             }
+            Scene::Patch(delta) => {
+                if self.revision != Some(delta.base_revision) {
+                    self.revision = None;
+                    return Ok(Message::NeedBase);
+                }
+                self.engine
+                    .frame_set_subframe(delta.frame, delta.subframe)
+                    .map_err(failure)?;
+                if verify_routing(&delta.routing, &routing(&self.engine)).is_err() {
+                    self.revision = None;
+                    return Ok(Message::NeedBase);
+                }
+                (delta.revision, Some(1))
+            }
         };
         self.revision = Some(rev);
         self.changed = changes;

@@ -45,9 +45,28 @@ pub(super) fn solve(
     let mut active = HashSet::new();
     // An Empty that instances a collection positions renderable copies.
     let instancers: HashSet<_> = blend
-        .objects()
-        .filter(|o| o.is_collection_instance())
-        .map(|o| o.old)
+        .ids("OB")
+        .filter(|v| {
+            if v.int("type") != 0 {
+                return false;
+            }
+            let transflag = v.int("transflag") as i16;
+            if transflag & (1 << 8) == 0 {
+                return false;
+            }
+            let instance_type = if v.field("instance_type").is_some() {
+                v.int("instance_type") as i32
+            } else {
+                -1
+            };
+            if !(instance_type < 0 || instance_type == 3) {
+                return false;
+            }
+            ["instance_collection", "dup_group", "dupli_group"]
+                .into_iter()
+                .any(|field| v.ptr(field) != 0)
+        })
+        .map(|v| v.old())
         .collect();
     for object in blend.ids("OB") {
         let old = object.old();

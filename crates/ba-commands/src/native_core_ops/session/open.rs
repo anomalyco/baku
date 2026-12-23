@@ -231,6 +231,7 @@ fn open_with(
     let old_access = std::mem::replace(&mut ctx.state.access, access);
     let old_source = ctx.state.loaded_source.take();
     let old_metal_tile_cap = ctx.state.metal_tile_cap.take();
+    let old_replica_sync = ctx.state.replica_sync.take();
     // The external files the replaced scene read are no inputs of this one.
     let old_inputs = std::mem::take(&mut ctx.state.inputs);
     source::loaded(ctx, &result);
@@ -266,6 +267,7 @@ fn open_with(
                 ctx.state.access = old_access;
                 ctx.state.loaded_source = old_source;
                 ctx.state.metal_tile_cap = old_metal_tile_cap;
+                ctx.state.replica_sync = old_replica_sync;
                 ctx.state.inputs = old_inputs;
             } else {
                 crate::render_executor::reset();

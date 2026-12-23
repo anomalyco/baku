@@ -40,7 +40,9 @@ fn peer() {
     let Request::Execute(task, _) = next(&mut s) else {
         panic!("expected exact scene")
     };
-    let Scene::Exact { digest, .. } = task.scene;
+    let Scene::Exact { digest, .. } = task.scene else {
+        panic!("expected exact scene");
+    };
     let path = task.scratch.join(".render.blend");
     assert_eq!(staged_digest(&path).unwrap(), digest);
     let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
