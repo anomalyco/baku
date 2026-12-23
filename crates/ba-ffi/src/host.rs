@@ -1087,6 +1087,17 @@ impl LiveScene {
                         if cam.lens.is_finite() && cam.lens > 0. {
                             next.scene.lens = cam.lens;
                         }
+                        if cam.use_dof
+                            && cam.focus_distance.is_finite()
+                            && cam.focus_distance > 0.
+                            && cam.aperture_fstop.is_finite()
+                            && cam.aperture_fstop > 0.
+                        {
+                            next.film
+                                .camera_tracks
+                                .dof
+                                .insert(next.film.frame, [cam.focus_distance, cam.aperture_fstop]);
+                        }
                     }
                 }
                 ObjectType::Light => {
@@ -1156,7 +1167,8 @@ impl LiveScene {
             mat_graphs,
             lights,
             cam_pose,
-            cam_spec,
+            cam_optics,
+            cam_ex,
             world_rgb,
             beats,
             ext_states,
@@ -1172,22 +1184,12 @@ impl LiveScene {
                     let smooth = doc.film.smooth.contains_key(&(idx as u32)) || idx >= doc.scene.meshes.len();
                     visible_meshes.push((m.clone(), smooth));
                 }
-                let cam_shot = doc
+                let cam_pose = doc
                     .film
-                    .shots
-                    .range(..=frame)
-                    .next_back()
-                    .map(|(_, (_, _, spec))| *spec);
-                let (cam_pose, cam_spec) = match cam_shot {
-                    Some(spec) => {
-                        let pose = doc
-                            .film
-                            .camera_at(frame, frame as f64)
-                            .unwrap_or_else(|| sample.scene.camera.clone());
-                        (pose, Some(spec))
-                    }
-                    None => (sample.scene.camera.clone(), None),
-                };
+                    .camera_at(frame, frame as f64)
+                    .unwrap_or_else(|| sample.scene.camera.clone());
+                let cam_optics = doc.film.camera_optics(frame, sample.scene.lens);
+                let cam_ex = doc.film.camera_ex;
                 Ok((
                     frame,
                     visible_meshes,
@@ -1195,7 +1197,8 @@ impl LiveScene {
                     doc.textures.graphs.clone(),
                     doc.film.lights.clone(),
                     cam_pose,
-                    cam_spec,
+                    cam_optics,
+                    cam_ex,
                     sample.scene.world_color,
                     doc.film.beats.clone(),
                     doc.ext_states.clone(),
@@ -1422,16 +1425,48 @@ impl LiveScene {
                 eng.set_vec(cam_obj, "location", &cam_pose.location)?;
                 eng.set_vec(cam_obj, "rotation_euler", &cam_pose.rotation)?;
                 eng.set_vec(cam_obj, "scale", &[1., 1., 1.])?;
-                let lens: f32 = cam_spec.map_or(50.0_f32, |c| c.lens_mm);
-                let _ = eng.set_f64(cam_data, "lens", f64::from(lens.max(1.0_f32)));
-                if let Some(c) = cam_spec {
-                    let use_dof = c.focus_m > 0. && c.fstop > 0.;
-                    let _ = eng.set_bool(cam_data, "dof.use_dof", use_dof);
-                    if use_dof {
-                        let _ = eng.set_f64(cam_data, "dof.focus_distance", f64::from(c.focus_m));
-                        let _ = eng.set_f64(cam_data, "dof.aperture_fstop", f64::from(c.fstop));
+                let (cam_lens_mm, cam_focus_m, cam_fstop) = cam_optics;
+                let _ = eng.set_f64(cam_data, "lens", f64::from(cam_lens_mm.max(1.0_f32)));
+                let use_dof = cam_focus_m > 0. && cam_fstop > 0.;
+                if use_dof {
+                    // Populate valid DOF optics before enabling `dof.use_dof`:
+                    // factory and freshly created `Camera` datablocks leave
+                    // `dof.aperture_ratio` at 0.0, which `blend_bridge::camera`
+                    // rejects when `use_dof` is true.
+                    let _ = eng.set_f64(cam_data, "dof.focus_distance", f64::from(cam_focus_m));
+                    let _ = eng.set_f64(cam_data, "dof.aperture_fstop", f64::from(cam_fstop));
+                    let ratio = cam_ex
+                        .and_then(|ex| (ex.aperture_ratio > 0.0).then_some(ex.aperture_ratio))
+                        .unwrap_or_else(|| {
+                            let cur = eng
+                                .get_json(cam_data, "dof.aperture_ratio")
+                                .ok()
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            if cur.is_finite() && cur >= 0.01 {
+                                cur
+                            } else {
+                                1.0
+                            }
+                        });
+                    let _ = eng.set_f64(cam_data, "dof.aperture_ratio", f64::from(ratio.max(0.01)));
+                    if let Some(ex) = cam_ex {
+                        let blades = match ex.blades {
+                            0 => 0,
+                            b => b.clamp(3, 16) as i32,
+                        };
+                        let _ = eng.set_i32(cam_data, "dof.aperture_blades", blades);
+                        let _ = eng.set_f64(
+                            cam_data,
+                            "dof.aperture_rotation",
+                            f64::from(
+                                ex.blade_rotation
+                                    .clamp(-std::f32::consts::PI, std::f32::consts::PI),
+                            ),
+                        );
                     }
                 }
+                let _ = eng.set_bool(cam_data, "dof.use_dof", use_dof);
 
                 // 6. World radiance & timeline beat markers
                 if let Ok(Some(world_h)) = eng.ptr(scene_h, "world") {
@@ -1886,5 +1921,118 @@ mod tests {
             BaStatus::Ok
         );
         assert_eq!(lcount, 1);
+    }
+
+    #[test]
+    fn frame0_camera_dof_syncs_cleanly_to_and_from_native_engine() {
+        let cam = film::BaCamera {
+            eye: [0.0, -3.0, 1.5],
+            target: [0.0, 0.0, 0.5],
+            lens_mm: 42.0,
+            focus_m: 3.0,
+            fstop: 2.8,
+            shutter: 0.0,
+            shutter_open: 0.0,
+            shutter_close: 0.0,
+            continuous: 0,
+        };
+        // Case 1: default factory NativeEngine + frame-0 shot with active DOF
+        {
+            let mut eng = NativeEngine::new().unwrap();
+            let live = LiveScene::new().unwrap();
+            assert_eq!(
+                unsafe { film::ba_scene_shot(live.handle(), 0, c"hero".as_ptr(), &cam) },
+                BaStatus::Ok
+            );
+            live.sync_to_engine(&mut eng)
+                .expect("frame-0 shot DOF must sync cleanly to factory NativeEngine");
+            let scene_h = eng.active_scene().unwrap();
+            let cam_obj = eng.ptr(scene_h, "camera").unwrap().unwrap();
+            let cam_data = eng.ptr(cam_obj, "data").unwrap().unwrap();
+            assert_eq!(eng.get_json(cam_data, "dof.use_dof").unwrap(), json!(true));
+            assert!(
+                (eng.get_json(cam_data, "dof.focus_distance")
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+                    - 3.0)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (eng.get_json(cam_data, "dof.aperture_fstop")
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+                    - 2.8)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (eng.get_json(cam_data, "dof.aperture_ratio")
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+                    - 1.0)
+                    .abs()
+                    < 1e-4
+            );
+
+            // Round-trip sync_from_engine -> sync_to_engine preserves active DOF cleanly
+            let live2 = LiveScene::new().unwrap();
+            live2.sync_from_engine(&eng).unwrap();
+            live2
+                .sync_to_engine(&mut eng)
+                .expect("round-trip DOF sync must succeed");
+            assert_eq!(eng.get_json(cam_data, "dof.use_dof").unwrap(), json!(true));
+        }
+
+        // Case 2: freshly created Camera datablock (no active camera in NativeEngine)
+        {
+            let mut eng = NativeEngine::new().unwrap();
+            let scene_h = eng.active_scene().unwrap();
+            eng.set_ptr(scene_h, "camera", None).unwrap();
+            let live = LiveScene::new().unwrap();
+            assert_eq!(
+                unsafe { film::ba_scene_shot(live.handle(), 0, c"hero".as_ptr(), &cam) },
+                BaStatus::Ok
+            );
+            live.sync_to_engine(&mut eng)
+                .expect("frame-0 shot DOF must sync cleanly when creating Camera datablock");
+        }
+
+        // Case 3: frame-0 keyframed DOF (`ba_camera_key_dof`) without explicit shot
+        {
+            let mut eng = NativeEngine::new().unwrap();
+            let live = LiveScene::new().unwrap();
+            assert_eq!(
+                film::ba_camera_key_dof(live.handle(), 0, 2.25, 1.8),
+                BaStatus::Ok
+            );
+            live.sync_to_engine(&mut eng)
+                .expect("frame-0 key_dof must sync cleanly to NativeEngine");
+            let scene_h = eng.active_scene().unwrap();
+            let cam_obj = eng.ptr(scene_h, "camera").unwrap().unwrap();
+            let cam_data = eng.ptr(cam_obj, "data").unwrap().unwrap();
+            assert_eq!(eng.get_json(cam_data, "dof.use_dof").unwrap(), json!(true));
+            assert!(
+                (eng.get_json(cam_data, "dof.focus_distance")
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+                    - 2.25)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(
+                (eng.get_json(cam_data, "dof.aperture_fstop")
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+                    - 1.8)
+                    .abs()
+                    < 1e-4
+            );
+        }
     }
 }

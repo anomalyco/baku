@@ -506,19 +506,19 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
                 color_thin: [0.230, 0.0070, 0.0060],
                 heterogeneity_strength: if thick { 0.75 } else { 0.55 },
                 ior: 1.38,
-                roughness: if thick { 0.032 } else { 0.018 },
-                clear_fraction: if thick { 0.80 } else { 0.92 },
+                roughness: if thick { 0.038 } else { 0.025 },
+                clear_fraction: if thick { 0.42 } else { 0.55 },
                 clear_tint: [1., 0.955, 0.94],
-                coat_weight: if thick { 0.24 } else { 0.16 },
-                coat_roughness: if thick { 0.020 } else { 0.012 },
+                coat_weight: if thick { 0.60 } else { 0.55 },
+                coat_roughness: if thick { 0.018 } else { 0.014 },
                 coat_tint: [1., 0.94, 0.92],
                 coat_ripple_strength: 0.035,
                 volume_absorption_color: absorption.map(|v| 1.0 - v / density),
                 volume_absorption_density: density,
                 volume_scatter_color: [0.94, 0.014, 0.03],
-                volume_scatter_density: 3.,
+                volume_scatter_density: 14.,
                 volume_anisotropy: 0.65,
-                subsurface: if thick { 0.15 } else { 0.08 },
+                subsurface: if thick { 0.55 } else { 0.45 },
                 subsurface_radius: [1., 0.13, 0.07],
                 subsurface_scale_m: if thick { 0.007 } else { 0.009 },
                 subsurface_anisotropy: 0.75,
@@ -989,6 +989,24 @@ mod tests {
     }
 
     #[test]
+    fn blood_presets_hit_calibrated_turbid_wet_sweet_spot() {
+        let arterial = liquid_material_preset(LiquidPreset::ArterialBlood);
+        let thick = liquid_material_preset(LiquidPreset::ThickBlood);
+        assert!(approx(arterial.roughness, 0.025, 1e-6));
+        assert!(approx(thick.roughness, 0.038, 1e-6));
+        assert!(approx(arterial.clear_fraction, 0.55, 1e-6));
+        assert!(approx(thick.clear_fraction, 0.42, 1e-6));
+        assert!(approx(arterial.coat_weight, 0.55, 1e-6));
+        assert!(approx(thick.coat_weight, 0.60, 1e-6));
+        assert!(approx(arterial.coat_roughness, 0.014, 1e-6));
+        assert!(approx(thick.coat_roughness, 0.018, 1e-6));
+        assert!(approx(arterial.subsurface, 0.45, 1e-6));
+        assert!(approx(thick.subsurface, 0.55, 1e-6));
+        assert!(approx(arterial.volume_scatter_density, 14.0, 1e-6));
+        assert!(approx(thick.volume_scatter_density, 14.0, 1e-6));
+    }
+
+    #[test]
     fn blood_is_more_absorbing_than_water() {
         let water = liquid_material_preset(LiquidPreset::Water);
         let blood = liquid_material_preset(LiquidPreset::ArterialBlood);
@@ -1024,7 +1042,7 @@ mod tests {
         assert!(approx(shader.transmittance(0.1)[0], expected, 1e-6));
         for d in [0.0005_f32, 0.001, 0.002, 0.005, 0.05, 0.1] {
             let expected =
-                [22. + 3. * 0.94, 180. + 3. * 0.014, 180. + 3. * 0.03].map(|s| (-s * d).exp());
+                [22. + 14. * 0.94, 180. + 14. * 0.014, 180. + 14. * 0.03].map(|s| (-s * d).exp());
             for (actual, goal) in shader.transmittance(d).into_iter().zip(expected) {
                 assert!(
                     approx(actual, goal, 0.001),

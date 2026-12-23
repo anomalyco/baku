@@ -1,5 +1,5 @@
-//! Native GPU sources live with their scene; only the requested surface is
-//! transferred. Absolute seeks replay the solver if necessary.
+//! Native GPU sources live with their scene; solved frames are cached per
+//! simulation configuration so backward seeks and warm re-renders are instant.
 use super::*;
 use ba_fluid_gpu::{
     AirShearConfig, DomainConfig, GpuWhitewater, LiquidPreset, LiquidRecipe,
@@ -15,6 +15,7 @@ use ba_fluid_gpu::{
 };
 use glam::Vec3;
 use optics::Layers;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -334,14 +335,9 @@ fn icosphere_templates() -> &'static (UnitSphere, UnitSphere) {
 /// only for huge clouds (> 12,000 live droplets) to keep scene memory bounded.
 fn smooth_droplets(
     points: &[GpuWhitewater],
-    fps: f32,
+    _fps: f32,
     ballistic_only: bool,
 ) -> anyhow::Result<FluidMesh> {
-    let fps = if fps.is_finite() && fps > 0.0 {
-        fps
-    } else {
-        24.0
-    };
     let live: Vec<&GpuWhitewater> = points
         .iter()
         .filter(|w| {
@@ -372,8 +368,13 @@ fn smooth_droplets(
         let velocity = Vec3::new(vx, vy, vz);
         let speed = velocity.length();
         let dir = velocity.try_normalize().unwrap_or(Vec3::Z);
+        // Small airborne blood droplets are dominated by surface tension
+        // (nearly spherical / subtle teardrop <= 1.45x aspect ratio); Cycles
+        // shutter motion blur (from mesh.velocities) handles fast streaks.
         // Volume-preserving prolate ellipsoid: r_perp^2 * r_axial = radius^3
-        let stretch = (1.0 + 0.14 * speed / (fps * radius)).clamp(1.0, 2.8);
+        // with aspect = r_axial / r_perp = stretch^(3/2) <= 1.45.
+        let aspect = (1.0 + 0.08 * (speed - 0.5).max(0.0)).clamp(1.0, 1.45);
+        let stretch = aspect.powf(2.0 / 3.0);
         let r_axial = radius * stretch;
         let r_perp = radius / stretch.sqrt();
         let helper = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
@@ -501,17 +502,88 @@ pub(super) struct Source {
 }
 
 struct CachedJetSurface {
-    frame: u32,
     liquid: FluidMesh,
     spray: Option<FluidMesh>,
+    wetting: Option<(FluidMesh, Vec<f32>)>,
+}
+
+const MAX_CACHED_SIM_CONFIGS: usize = 16;
+
+#[derive(Default)]
+struct SharedLiquidCache {
+    order: Vec<[u8; 32]>,
+    by_config: HashMap<[u8; 32], BTreeMap<u32, Arc<CachedJetSurface>>>,
+}
+
+impl SharedLiquidCache {
+    fn get(&mut self, config_hash: [u8; 32], frame: u32) -> Option<Arc<CachedJetSurface>> {
+        let surface = self.by_config.get(&config_hash)?.get(&frame).cloned()?;
+        if let Some(pos) = self.order.iter().position(|h| *h == config_hash) {
+            self.order.remove(pos);
+            self.order.push(config_hash);
+        }
+        Some(surface)
+    }
+
+    fn insert(&mut self, config_hash: [u8; 32], frame: u32, surface: Arc<CachedJetSurface>) {
+        if let Some(pos) = self.order.iter().position(|h| *h == config_hash) {
+            self.order.remove(pos);
+        } else if self.order.len() >= MAX_CACHED_SIM_CONFIGS {
+            let evicted = self.order.remove(0);
+            self.by_config.remove(&evicted);
+        }
+        self.order.push(config_hash);
+        // Zero arbitrary frame cap within a simulation configuration: every
+        // solved frame stays cached for instant backward seeks.
+        self.by_config
+            .entry(config_hash)
+            .or_default()
+            .insert(frame, surface);
+    }
+}
+
+fn shared_liquid_cache() -> &'static Mutex<SharedLiquidCache> {
+    static CACHE: OnceLock<Mutex<SharedLiquidCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SharedLiquidCache::default()))
+}
+
+fn extract_jet_surface(
+    sim: &mut FluidSession,
+    ballistic_only: bool,
+) -> anyhow::Result<Arc<CachedJetSurface>> {
+    let liquid = sim.extract_mesh()?;
+    let spray_pts = sim.read_whitewater()?;
+    let fps = sim.domain().map(|d| d.fps).unwrap_or(24.0);
+    let spray = if !spray_pts.is_empty() {
+        let mesh = smooth_droplets(&spray_pts, fps, ballistic_only)?;
+        (!mesh.indices.is_empty()).then_some(mesh)
+    } else {
+        None
+    };
+    let wetting = sim.extract_wetting_surface()?.map(|surf| {
+        let mask = surf
+            .scalars
+            .into_iter()
+            .find(|(k, _)| *k == "wet_mask")
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| vec![1.0; surf.mesh.positions.len()]);
+        (surf.mesh, mask)
+    });
+    Ok(Arc::new(CachedJetSurface {
+        liquid,
+        spray,
+        wetting,
+    }))
 }
 
 enum Input {
     Jet {
         sim: Box<FluidSession>,
+        sim_config_hash: [u8; 32],
         has_prefill: bool,
         ballistic_only: bool,
-        cached: Option<Box<CachedJetSurface>>,
+        sim_steps: u64,
+        local_cache: BTreeMap<u32, Arc<CachedJetSurface>>,
     },
     Rain(Box<(RainConfig, PrecipitationField, Option<DropletMesher>)>),
     Cache(PathBuf, Box<Sequence>),
@@ -521,6 +593,14 @@ impl Source {
     fn install(d: &mut Document, layers: Layers, input: Input) -> Result {
         d.film.liquids.push(Arc::new(Mutex::new(Self { layers, input })));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn sim_steps(&self) -> u64 {
+        match &self.input {
+            Input::Jet { sim_steps, .. } => *sim_steps,
+            _ => 0,
+        }
     }
 
     pub fn append(
@@ -596,48 +676,101 @@ impl Source {
         match &mut self.input {
             Input::Jet {
                 sim,
+                sim_config_hash,
                 has_prefill,
                 ballistic_only,
-                cached,
+                sim_steps,
+                local_cache,
             } => {
-                let target = if *has_prefill {
-                    frame
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow::anyhow!("fluid frame overflow"))?
-                } else {
-                    frame
-                };
-                let (liquid_mesh, spray_mesh) = if let Some(hit) = cached
-                    .as_ref()
-                    .filter(|c| c.frame == frame && sim.current_frame() == target)
+                let surface = if let Some(hit) = local_cache.get(&frame).cloned() {
+                    hit
+                } else if let Some(hit) = shared_liquid_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(*sim_config_hash, frame)
                 {
-                    (hit.liquid.clone(), hit.spray.clone())
+                    local_cache.insert(frame, Arc::clone(&hit));
+                    hit
                 } else {
-                    if target < sim.current_frame() {
-                        sim.reset()?;
-                    }
-                    while sim.current_frame() < target {
-                        sim.step_frame()?;
-                    }
-                    let liquid = sim.extract_mesh()?;
-                    let spray = sim.read_whitewater()?;
-                    let spray_mesh = if !spray.is_empty() {
-                        let mesh =
-                            smooth_droplets(&spray, sim.domain().unwrap().fps, *ballistic_only)?;
-                        (!mesh.indices.is_empty()).then_some(mesh)
+                    let target = if *has_prefill {
+                        frame
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("fluid frame overflow"))?
                     } else {
-                        None
+                        frame
                     };
-                    *cached = Some(Box::new(CachedJetSurface {
-                        frame,
-                        liquid: liquid.clone(),
-                        spray: spray_mesh.clone(),
-                    }));
-                    (liquid, spray_mesh)
+                    if target == 0 {
+                        if sim.current_frame() > 0 {
+                            sim.reset()?;
+                        }
+                        let built = extract_jet_surface(sim, *ballistic_only)?;
+                        shared_liquid_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(*sim_config_hash, 0, Arc::clone(&built));
+                        local_cache.insert(0, Arc::clone(&built));
+                        built
+                    } else {
+                        if target < sim.current_frame() {
+                            sim.reset()?;
+                        }
+                        if !*has_prefill
+                            && sim.current_frame() == 0
+                            && !local_cache.contains_key(&0)
+                        {
+                            let built = extract_jet_surface(sim, *ballistic_only)?;
+                            shared_liquid_cache()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(*sim_config_hash, 0, Arc::clone(&built));
+                            local_cache.insert(0, built);
+                        }
+                        while sim.current_frame() < target {
+                            sim.step_frame()?;
+                            *sim_steps += 1;
+                            let cur = sim.current_frame();
+                            let solved_frame = if *has_prefill { cur - 1 } else { cur };
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                local_cache.entry(solved_frame)
+                            {
+                                let shared_hit = shared_liquid_cache()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(*sim_config_hash, solved_frame);
+                                let entry = if let Some(hit) = shared_hit {
+                                    // Keep host-side mesh-skin wetting film advancing frame-by-frame
+                                    // even when reusing a previously cached frame mesh.
+                                    let _ = sim.wetting_state();
+                                    hit
+                                } else {
+                                    let built = extract_jet_surface(sim, *ballistic_only)?;
+                                    shared_liquid_cache()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(*sim_config_hash, solved_frame, Arc::clone(&built));
+                                    built
+                                };
+                                slot.insert(entry);
+                            }
+                        }
+                        local_cache
+                            .get(&frame)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("missing cached fluid frame {frame}"))?
+                    }
                 };
-                add("Liquid", liquid_mesh, layers.body, None, None)?;
-                if let Some(spray_mesh) = spray_mesh {
-                    add("Spray", spray_mesh, layers.spray, None, None)?;
+                add("Liquid", surface.liquid.clone(), layers.body, None, None)?;
+                if let Some(spray_mesh) = &surface.spray {
+                    add("Spray", spray_mesh.clone(), layers.spray, None, None)?;
+                }
+                if let Some((wetting_mesh, wet_mask)) = &surface.wetting {
+                    add(
+                        "Wetting.0",
+                        wetting_mesh.clone(),
+                        layers.pool,
+                        Some(wet_mask.clone()),
+                        None,
+                    )?;
                 }
             }
             Input::Rain(rain) => {
@@ -946,6 +1079,13 @@ pub unsafe extern "C" fn ba_scene_liquid(
             ballistic_only = true;
         }
 
+        let mut config_hasher = blake3::Hasher::new();
+        config_hasher.update(b"ba_scene_liquid_v2");
+        config_hasher.update(&[u8::from(ballistic_only)]);
+        config_hasher.update(
+            &serde_json::to_vec(&domain).map_err(|e| invalid(&e.to_string()))?,
+        );
+
         let mut sim = FluidSession::new();
         sim.init_domain(domain)
             .map_err(|e| invalid(&e.to_string()))?;
@@ -982,7 +1122,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 let (g, _) = model::world(d, em.id)?;
                 let boxes = mesh_volume_boxes(&g.positions, &g.indices)?;
                 for (si, (bmin, bmax)) in boxes.into_iter().enumerate() {
-                    sim.add_emitter(LiquidEmitter {
+                    let emitter = LiquidEmitter {
                         id: format!("{prefix}.{i}.{si}"),
                         shape: LiquidEmitterShape::Box {
                             min: bmin,
@@ -997,8 +1137,12 @@ pub unsafe extern "C" fn ba_scene_liquid(
                         enabled: true,
                         keyframes: vec![],
                         phase: None,
-                    })
-                    .map_err(|e| invalid(&e.to_string()))?;
+                    };
+                    config_hasher.update(
+                        &serde_json::to_vec(&emitter).map_err(|e| invalid(&e.to_string()))?,
+                    );
+                    sim.add_emitter(emitter)
+                        .map_err(|e| invalid(&e.to_string()))?;
                 }
                 continue;
             }
@@ -1089,7 +1233,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 _ => return Err(invalid("unknown liquid emitter kind")),
             };
 
-            sim.add_emitter(LiquidEmitter {
+            let emitter = LiquidEmitter {
                 id: format!("{prefix}.{i}"),
                 shape,
                 initial_velocity: em.velocity,
@@ -1101,8 +1245,12 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 enabled: true,
                 keyframes,
                 phase: None,
-            })
-            .map_err(|e| invalid(&e.to_string()))?;
+            };
+            config_hasher.update(
+                &serde_json::to_vec(&emitter).map_err(|e| invalid(&e.to_string()))?,
+            );
+            sim.add_emitter(emitter)
+                .map_err(|e| invalid(&e.to_string()))?;
         }
 
         for (i, c) in obstacles.iter().enumerate() {
@@ -1123,7 +1271,7 @@ pub unsafe extern "C" fn ba_scene_liquid(
             };
             let adhesion_override = (c.adhesion >= 0.0).then_some(c.adhesion);
             let friction_override = (c.friction >= 0.0).then_some(c.friction);
-            sim.add_obstacle(Collider {
+            let collider = Collider {
                 id: format!("Collider.{i}"),
                 shape,
                 sticky: c.sticky != 0 || adhesion_override.is_some_and(|a| a > 0.0),
@@ -1134,8 +1282,12 @@ pub unsafe extern "C" fn ba_scene_liquid(
                 pivot: None,
                 friction_override,
                 adhesion_override,
-            })
-            .map_err(|e| invalid(&e.to_string()))?;
+            };
+            config_hasher.update(
+                &serde_json::to_vec(&collider).map_err(|e| invalid(&e.to_string()))?,
+            );
+            sim.add_obstacle(collider)
+                .map_err(|e| invalid(&e.to_string()))?;
         }
 
         // Strict overlap checks for continuous emitters, while allowing one-shot
@@ -1151,15 +1303,19 @@ pub unsafe extern "C" fn ba_scene_liquid(
             }
         }
 
+        config_hasher.update(&[u8::from(has_prefill)]);
+        let sim_config_hash = *config_hasher.finalize().as_bytes();
         let layers = Layers::resolve(d, material, &look, None)?;
         Source::install(
             d,
             layers,
             Input::Jet {
                 sim: Box::new(sim),
+                sim_config_hash,
                 has_prefill,
                 ballistic_only,
-                cached: None,
+                sim_steps: 0,
+                local_cache: BTreeMap::new(),
             },
         )
     })
@@ -1601,6 +1757,289 @@ mod tests {
             outer_wall_verts > 20,
             "expected blood spilling over the sticky rim down the outer wall (got {outer_wall_verts})"
         );
+        assert_eq!(unsafe { ba_scene_free(scene) }, BaStatus::Ok);
+    }
+
+    #[test]
+    fn smooth_droplets_caps_velocity_aspect_ratio_and_preserves_volume() {
+        let r = 0.0025_f32;
+        let slow = GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 0.2, 0.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+        let fast = GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 25.0, 0.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+        let m_slow = smooth_droplets(&[slow], 24.0, true).unwrap();
+        let m_fast = smooth_droplets(&[fast], 24.0, true).unwrap();
+        assert_eq!(m_slow.indices.len(), 240);
+        assert_eq!(m_fast.indices.len(), 240);
+
+        let extent = |m: &FluidMesh, axis: usize| -> f32 {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for p in &m.positions {
+                lo = lo.min(p[axis]);
+                hi = hi.max(p[axis]);
+            }
+            hi - lo
+        };
+        let signed_volume = |m: &FluidMesh| -> f32 {
+            let mut sum = 0.0_f32;
+            for tri in m.indices.as_chunks::<3>().0 {
+                let a = Vec3::from(m.positions[tri[0] as usize]);
+                let b = Vec3::from(m.positions[tri[1] as usize]);
+                let c = Vec3::from(m.positions[tri[2] as usize]);
+                sum += a.dot(b.cross(c)) / 6.0;
+            }
+            sum
+        };
+
+        let slow_aspect = extent(&m_slow, 2) / extent(&m_slow, 0);
+        let fast_aspect = extent(&m_fast, 2) / extent(&m_fast, 0);
+        assert!(
+            (slow_aspect - 1.0).abs() < 1e-3,
+            "slow droplet should stay spherical: aspect={slow_aspect}"
+        );
+        assert!(
+            (1.40..=1.451).contains(&fast_aspect),
+            "fast droplet aspect must cap at <= 1.45x: aspect={fast_aspect}"
+        );
+        let v_slow = signed_volume(&m_slow);
+        let v_fast = signed_volume(&m_fast);
+        assert!(
+            ((v_fast / v_slow) - 1.0).abs() < 1e-4,
+            "ellipsoid must preserve sphere volume: {v_fast} vs {v_slow}"
+        );
+    }
+
+    #[test]
+    fn sticky_floor_box_accumulates_persistent_wet_mask_thin_film() {
+        let mut scene = 0u64;
+        assert_eq!(unsafe { ba_scene_new(&mut scene) }, BaStatus::Ok);
+
+        let domain = BaLiquidDomain {
+            min: [-0.5, -0.5, 0.0],
+            max: [0.5, 0.5, 0.8],
+            grid: [48, 48, 40],
+            fps: 24.0,
+            particles_per_cell: 8,
+            jitter: 0.7,
+            ..Default::default()
+        };
+        let look = BaLiquidLook::default();
+        // Pouring blood jet directly down onto the sticky floor box (frames 0..=4),
+        // then turn off the jet so we can verify wet_mask persistence on later frames!
+        let emitters = [BaEmitter {
+            kind: BA_EMITTER_JET,
+            continuous: 1,
+            start_frame: 0,
+            end_frame: 4,
+            p0: [0.0, 0.0, 0.42],
+            p1: [0.0, 0.0, -3.5],
+            velocity: [0.0, 0.0, -3.5],
+            r0: 0.055,
+            spread: 0.05,
+            turbulence: 0.05,
+            jitter: -1.0,
+            ..Default::default()
+        }];
+        let obstacles = [BaObstacle {
+            scene: 0,
+            id: 0,
+            sticky: 1,
+            center: [0.0, 0.0, 0.04],
+            half_extents: [0.48, 0.48, 0.04],
+            adhesion: 18.0,
+            friction: 0.85,
+        }];
+        assert_eq!(
+            unsafe {
+                ba_scene_liquid(
+                    scene,
+                    c"blood".as_ptr(),
+                    u32::MAX,
+                    &domain,
+                    &look,
+                    emitters.as_ptr(),
+                    emitters.len(),
+                    obstacles.as_ptr(),
+                    obstacles.len(),
+                )
+            },
+            BaStatus::Ok,
+            "ba_scene_liquid failed: {:?}",
+            host::last_error_string()
+        );
+
+        let inspect_wetting = |frame: u32| -> (usize, usize, f32) {
+            with(&SCENES, scene, |d| {
+                let sample = d.film.sample(&d.scene, frame)?;
+                let (mesh_idx, wet_mesh) = sample
+                    .scene
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.name.starts_with("Fluid.0.Wetting."))
+                    .expect("expected Fluid.0.Wetting.* thin-film mesh on sticky floor");
+                let (_, attr_label, weights) = sample
+                    .rain
+                    .iter()
+                    .find(|(idx, _, _)| *idx == mesh_idx)
+                    .expect("expected wet_mask attribute on wetting mesh");
+                assert_eq!(*attr_label, ".cycles.attr.wet_mask");
+                assert_eq!(weights.len(), wet_mesh.geometry.positions.len());
+                let wet_verts = weights.iter().filter(|&&w| w > 0.05).count();
+                let max_wet = weights.iter().copied().fold(0.0_f32, f32::max);
+                Ok((wet_mesh.geometry.positions.len(), wet_verts, max_wet))
+            })
+            .unwrap()
+        };
+
+        let (v6, wet6, max6) = inspect_wetting(6);
+        let (v10, wet10, max10) = inspect_wetting(10);
+        assert!(
+            v6 > 0 && wet6 > 10 && max6 > 0.2,
+            "frame 6 must accumulate non-zero wet_mask on sticky floor (verts={v6}, wet={wet6}, max={max6})"
+        );
+        assert!(
+            v10 > 0 && wet10 > 10 && max10 > 0.2,
+            "frame 10 must retain persistent wet_mask after jet stops (verts={v10}, wet={wet10}, max={max10})"
+        );
+        assert_eq!(unsafe { ba_scene_free(scene) }, BaStatus::Ok);
+    }
+
+    #[test]
+    fn backward_frame_seek_hits_cache_with_zero_sim_steps() {
+        let mut scene = 0u64;
+        assert_eq!(unsafe { ba_scene_new(&mut scene) }, BaStatus::Ok);
+
+        let domain = BaLiquidDomain {
+            min: [-0.45, -0.45, 0.0],
+            max: [0.45, 0.45, 0.75],
+            grid: [40, 40, 36],
+            fps: 24.0,
+            particles_per_cell: 8,
+            jitter: 0.65,
+            ..Default::default()
+        };
+        let look = BaLiquidLook::default();
+        let emitters = [BaEmitter {
+            kind: BA_EMITTER_JET,
+            continuous: 1,
+            start_frame: 0,
+            end_frame: 12,
+            p0: [0.02, -0.01, 0.48],
+            p1: [0.15, 0.0, -3.1],
+            velocity: [0.15, 0.0, -3.1],
+            r0: 0.048,
+            spread: 0.04,
+            turbulence: 0.06,
+            jitter: -1.0,
+            ..Default::default()
+        }];
+        let obstacles = [BaObstacle {
+            scene: 0,
+            id: 0,
+            sticky: 1,
+            center: [0.0, 0.0, 0.03],
+            half_extents: [0.44, 0.44, 0.03],
+            adhesion: 16.0,
+            friction: 0.85,
+        }];
+        assert_eq!(
+            unsafe {
+                ba_scene_liquid(
+                    scene,
+                    c"blood".as_ptr(),
+                    u32::MAX,
+                    &domain,
+                    &look,
+                    emitters.as_ptr(),
+                    emitters.len(),
+                    obstacles.as_ptr(),
+                    obstacles.len(),
+                )
+            },
+            BaStatus::Ok,
+            "ba_scene_liquid failed: {:?}",
+            host::last_error_string()
+        );
+
+        let eval_and_steps = |sc: u64, frame: u32| -> (u64, Vec<[f32; 3]>, Vec<i32>) {
+            with(&SCENES, sc, |d| {
+                let sample = d.film.sample(&d.scene, frame)?;
+                let liq = sample
+                    .scene
+                    .meshes
+                    .iter()
+                    .find(|m| m.name == "Fluid.0.Liquid")
+                    .expect("expected Fluid.0.Liquid mesh");
+                let steps = d.film.liquids[0].lock().unwrap().sim_steps();
+                Ok((
+                    steps,
+                    liq.geometry.positions.clone(),
+                    liq.geometry.corner_verts.clone(),
+                ))
+            })
+            .unwrap()
+        };
+
+        // Jump directly to frame 10 (solves & caches frames 0..=10)
+        let (steps_after_10, pos_10, _idx_10) = eval_and_steps(scene, 10);
+        assert!(steps_after_10 >= 10, "expected >= 10 sim steps for frame 10, got {steps_after_10}");
+        assert!(!pos_10.is_empty());
+
+        // Seek backward to frame 3: MUST hit cache with ZERO additional sim steps!
+        let (steps_after_3, pos_3, idx_3) = eval_and_steps(scene, 3);
+        assert_eq!(
+            steps_after_3, steps_after_10,
+            "backward seek f10 -> f3 must execute 0 sim steps"
+        );
+        assert!(!pos_3.is_empty());
+        assert_ne!(
+            pos_3, pos_10,
+            "frame 3 mesh must be distinct from frame 10 mesh"
+        );
+
+        // Repeat backward seek to frame 3: still 0 sim steps and exact bit-for-bit mesh!
+        let (steps_repeat_3, pos_3_again, idx_3_again) = eval_and_steps(scene, 3);
+        assert_eq!(steps_repeat_3, steps_after_10);
+        assert_eq!(pos_3_again, pos_3);
+        assert_eq!(idx_3_again, idx_3);
+
+        // Warm re-creation with identical sim config (e.g. lighting/camera edit in warm session):
+        // MUST hit shared cache with ZERO sim steps and return exact frame-3 mesh!
+        let mut scene2 = 0u64;
+        assert_eq!(unsafe { ba_scene_new(&mut scene2) }, BaStatus::Ok);
+        assert_eq!(
+            unsafe {
+                ba_scene_liquid(
+                    scene2,
+                    c"blood".as_ptr(),
+                    u32::MAX,
+                    &domain,
+                    &look,
+                    emitters.as_ptr(),
+                    emitters.len(),
+                    obstacles.as_ptr(),
+                    obstacles.len(),
+                )
+            },
+            BaStatus::Ok
+        );
+        let (warm_steps, warm_pos_3, warm_idx_3) = eval_and_steps(scene2, 3);
+        assert_eq!(
+            warm_steps, 0,
+            "warm re-render with identical sim config must hit cache with 0 sim steps"
+        );
+        assert_eq!(warm_pos_3, pos_3);
+        assert_eq!(warm_idx_3, idx_3);
+
+        assert_eq!(unsafe { ba_scene_free(scene2) }, BaStatus::Ok);
         assert_eq!(unsafe { ba_scene_free(scene) }, BaStatus::Ok);
     }
 }

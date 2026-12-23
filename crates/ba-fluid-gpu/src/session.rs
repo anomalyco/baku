@@ -259,6 +259,29 @@ impl FluidSession {
         Ok(cells)
     }
 
+    /// Extract the persistent surface-wetting thin-film mesh for all sticky receiver colliders.
+    ///
+    /// Returns `Ok(None)` when no wetting receivers are active, the solver has not stepped yet,
+    /// or no fluid has contacted any receiver surface yet.
+    pub fn extract_wetting_surface(&self) -> FluidResult<Option<crate::sequence::Surface>> {
+        let Some(charts) = self.charts.get() else {
+            return Ok(None);
+        };
+        if charts.is_empty() || self.liquid.is_none() {
+            return Ok(None);
+        }
+        let cells = self.wetting_state()?;
+        if cells.is_empty() {
+            return Ok(None);
+        }
+        let domain = self.require_domain()?;
+        let surface = wetting::surface(charts, &cells, self.frame, domain.frame_dt())?;
+        if surface.mesh.indices.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(surface))
+    }
+
     /// Attach a lazy 2D GPU conservative thin-film rivulet patch (vertical wall/glass/skin).
     pub fn attach_thin_film(&mut self, config: ThinFilmConfig) -> FluidResult<()> {
         config.validate()?;
@@ -1141,6 +1164,10 @@ impl FluidSession {
         self.shallow_water = None;
         self.sw_impact_applied = false;
         self.band_summary = None;
+        *self
+            .skin_film
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = wetting::Film::default();
         if let Some(liquid) = self.liquid.as_mut() {
             liquid.reset()?;
         }

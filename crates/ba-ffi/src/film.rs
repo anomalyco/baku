@@ -379,6 +379,23 @@ impl Timeline {
         Some(pose.clone())
     }
 
+    pub(super) fn camera_optics(&self, frame: u32, fallback_lens: f32) -> (f32, f32, f32) {
+        let shot = self.shots.range(..=frame).next_back().map(|(_, (_, _, c))| *c);
+        let lens_mm = if !self.camera_tracks.lens.is_empty() {
+            eval_scalar(&self.camera_tracks.lens, frame, self.camera_tracks.interp)
+        } else {
+            shot.map_or(fallback_lens, |c| c.lens_mm)
+        };
+        let (mut focus_m, mut fstop) = shot.map_or((0.0, 0.0), |c| (c.focus_m, c.fstop));
+        if !self.camera_tracks.dof.is_empty() {
+            let [focus, stop] =
+                eval_vec2(&self.camera_tracks.dof, frame, self.camera_tracks.interp);
+            focus_m = focus;
+            fstop = stop;
+        }
+        (lens_mm, focus_m, fstop)
+    }
+
     pub fn has_tracks(&self, id: u32) -> bool {
         self.parents.contains_key(&id)
             || self.locations.contains_key(&id)
