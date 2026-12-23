@@ -11,7 +11,6 @@ pub mod cache;
 mod split;
 
 use crate::{Blend, Dna, Error, Result, Value};
-use std::collections::{HashMap, HashSet};
 
 const DT_BOOL: i16 = 0;
 const DT_INT16_2D: i16 = 2;
@@ -182,7 +181,6 @@ impl Blend<'_> {
             return Ok((Vec::new(), true));
         }
         let attrs = read_storage_attrs(self, id)?;
-        let layout = raw_mesh_layout(self, id)?;
         let stored = id
             .field("attribute_storage")
             .map_or(0, |storage| storage.int("dna_attributes_num"));
@@ -197,45 +195,29 @@ impl Blend<'_> {
                 continue;
             }
             let domain = MeshDomain::from_attr(attr.domain);
-            let stored_count = match domain {
+            let count = match domain {
                 MeshDomain::Point => mesh.positions.len(),
-                MeshDomain::Edge => layout.edge_count,
-                MeshDomain::Face => layout.face_count,
-                MeshDomain::Corner => layout.corner_count,
+                MeshDomain::Edge => mesh.edges.len(),
+                MeshDomain::Face => mesh.face_count(),
+                MeshDomain::Corner => mesh.corner_verts.len(),
                 MeshDomain::Other => {
                     complete = false;
                     continue;
                 }
             };
             let values = match attr.data_type {
-                DT_BOOL => AttributeValues::Bool(compact_attr_values(
-                    decode_attr(&attr, Some(stored_count), |b| Ok(b[0] != 0))?,
-                    domain,
-                    &layout,
-                    mesh.edges.len(),
-                    false,
-                )),
-                DT_INT32 => AttributeValues::Int(compact_attr_values(
-                    decode_attr(&attr, Some(stored_count), |b| i32_at(b, 0))?,
-                    domain,
-                    &layout,
-                    mesh.edges.len(),
-                    0,
-                )),
-                DT_FLOAT => AttributeValues::Float(compact_attr_values(
-                    decode_attr(&attr, Some(stored_count), |b| f32_at(b, 0))?,
-                    domain,
-                    &layout,
-                    mesh.edges.len(),
-                    0.0,
-                )),
-                DT_FLOAT3 => AttributeValues::Vector(compact_attr_values(
-                    decode_attr(&attr, Some(stored_count), decode_f32::<3>)?,
-                    domain,
-                    &layout,
-                    mesh.edges.len(),
-                    [0.0, 0.0, 0.0],
-                )),
+                DT_BOOL => {
+                    AttributeValues::Bool(decode_attr(&attr, Some(count), |b| Ok(b[0] != 0))?)
+                }
+                DT_INT32 => {
+                    AttributeValues::Int(decode_attr(&attr, Some(count), |b| i32_at(b, 0))?)
+                }
+                DT_FLOAT => {
+                    AttributeValues::Float(decode_attr(&attr, Some(count), |b| f32_at(b, 0))?)
+                }
+                DT_FLOAT3 => {
+                    AttributeValues::Vector(decode_attr(&attr, Some(count), decode_f32::<3>)?)
+                }
                 DT_FLOAT2 | DT_COLOR_BYTE | DT_COLOR_FLOAT => {
                     continue;
                 }
@@ -260,8 +242,7 @@ impl Blend<'_> {
             .get(mesh.old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing bevel cage"))?;
-        let layout = raw_mesh_layout(self, id)?;
-        let count = layout.edge_count;
+        let count = mesh.edges.len();
         let name = if name.is_empty() {
             "bevel_weight_edge"
         } else {
@@ -272,11 +253,7 @@ impl Blend<'_> {
             .iter()
             .find(|a| a.name == name && a.domain == 1 && a.data_type == DT_FLOAT)
         {
-            let mut values = decode_attr(attr, Some(count), |bytes| f32_at(bytes, 0))?;
-            if values.len() < mesh.edges.len() {
-                values.resize(mesh.edges.len(), 0.0);
-            }
-            return Ok(Some(values));
+            return decode_attr(attr, Some(count), |bytes| f32_at(bytes, 0)).map(Some);
         }
         Ok(None)
     }
@@ -288,24 +265,16 @@ impl Blend<'_> {
             .get(mesh.old)
             .filter(|v| v.ty() == "Mesh")
             .ok_or(Error::Invalid("missing mesh ID"))?;
-        let layout = raw_mesh_layout(self, id)?;
-        let faces = layout.face_count;
+        let faces = mesh.face_count();
         let attrs = read_storage_attrs(self, id)?;
         let Some(attr) = attrs.iter().find(|attr| {
             attr.name == ".select_poly" && attr.domain == 2 && attr.data_type == DT_BOOL
         }) else {
             return Ok(None);
         };
-        let raw = decode_attr(attr, Some(faces), |bytes| {
+        let selected = decode_attr(attr, Some(faces), |bytes| {
             Ok(bytes.first().is_some_and(|&b| b != 0))
         })?;
-        let selected = match &layout.face_map {
-            Some(map) => map
-                .iter()
-                .map(|&index| raw.get(index).copied().unwrap_or(false))
-                .collect(),
-            None => raw,
-        };
         Ok(selected.contains(&true).then_some(selected))
     }
 
@@ -462,11 +431,11 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     let attrs = read_storage_attrs(blend, id)?;
 
     let positions = extract_positions(&attrs, verts_n)?;
-    let mut edges = extract_edges(&attrs, edges_n)?;
-    let mut corner_verts = extract_corner_verts(&attrs, corners_n)?;
+    let edges = extract_edges(&attrs, edges_n)?;
+    let corner_verts = extract_corner_verts(&attrs, corners_n)?;
     let raw_corners_count = corner_verts.len();
-    let mut corner_edges = extract_corner_edges(&attrs, Some(raw_corners_count))?;
-    let mut face_offsets =
+    let corner_edges = extract_corner_edges(&attrs, Some(raw_corners_count))?;
+    let face_offsets =
         extract_face_offsets(blend, id, &attrs, faces_n, raw_corners_count)?;
 
     if raw_corners_count != 0 && face_offsets.len() < 2 {
@@ -480,9 +449,9 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     }
     let raw_faces_count = face_offsets.len().saturating_sub(1);
 
-    let mut material_indices = extract_material_indices(&attrs, raw_faces_count)?;
-    let mut sharp_face = extract_sharp_faces(&attrs, raw_faces_count)?;
-    let mut sharp_edge = extract_sharp_edges(&attrs, edges.len())?;
+    let material_indices = extract_material_indices(&attrs, raw_faces_count)?;
+    let sharp_face = extract_sharp_faces(&attrs, raw_faces_count)?;
+    let sharp_edge = extract_sharp_edges(&attrs, edges.len())?;
 
     let mut float2_attributes: Vec<Float2Attribute> = Vec::new();
     for attr in &attrs {
@@ -510,14 +479,14 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
         );
     }
 
-    let mut colors = extract_colors(
+    let colors = extract_colors(
         &attrs,
         &positions,
         &edges,
         raw_faces_count,
         raw_corners_count,
     )?;
-    let mut custom_normals = custom_normals(
+    let custom_normals = custom_normals(
         &attrs,
         [
             positions.len(),
@@ -526,119 +495,6 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
             raw_corners_count,
         ],
     )?;
-
-    let mut has_repeat = false;
-    'faces: for face in 0..raw_faces_count {
-        let start = face_offsets[face] as usize;
-        let end = face_offsets[face + 1] as usize;
-        let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-        for &vertex in &corner_verts[start..end] {
-            if !seen.insert(vertex) {
-                has_repeat = true;
-                break 'faces;
-            }
-        }
-    }
-
-    if has_repeat {
-        let mut corner_map = Vec::with_capacity(raw_corners_count);
-        let mut kept_face_map = Vec::with_capacity(raw_faces_count);
-        let mut new_corner_verts = Vec::with_capacity(raw_corners_count);
-        let mut face_ends = Vec::with_capacity(raw_faces_count);
-        for face in 0..raw_faces_count {
-            let start = face_offsets[face] as usize;
-            let end = face_offsets[face + 1] as usize;
-            let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-            let map_start = corner_map.len();
-            let verts_start = new_corner_verts.len();
-            for (corner, &vertex) in corner_verts[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (start + i, v))
-            {
-                if seen.insert(vertex) {
-                    corner_map.push(corner);
-                    new_corner_verts.push(vertex);
-                }
-            }
-            if new_corner_verts.len().saturating_sub(verts_start) < 3 {
-                corner_map.truncate(map_start);
-                new_corner_verts.truncate(verts_start);
-                continue;
-            }
-            kept_face_map.push(face);
-            face_ends.push(
-                i32::try_from(new_corner_verts.len())
-                    .map_err(|_| Error::Invalid("mesh too large"))?,
-            );
-        }
-        let mut new_face_offsets = Vec::new();
-        if !face_ends.is_empty() {
-            new_face_offsets.push(0);
-            new_face_offsets.extend(face_ends);
-        }
-        let old_edges_len = edges.len();
-        let mut edge_lookup: HashMap<(i32, i32), i32> = HashMap::with_capacity(edges.len());
-        for (index, &[a, b]) in edges.iter().enumerate() {
-            let key = if a < b { (a, b) } else { (b, a) };
-            let index = i32::try_from(index).map_err(|_| Error::Invalid("mesh too large"))?;
-            edge_lookup.entry(key).or_insert(index);
-        }
-        let mut new_corner_edges = Vec::with_capacity(new_corner_verts.len());
-        for pair in new_face_offsets.windows(2) {
-            let start =
-                usize::try_from(pair[0]).map_err(|_| Error::Invalid("invalid face offsets"))?;
-            let end =
-                usize::try_from(pair[1]).map_err(|_| Error::Invalid("invalid face offsets"))?;
-            for corner in start..end {
-                let a = new_corner_verts[corner];
-                let b = new_corner_verts[if corner + 1 == end { start } else { corner + 1 }];
-                let key = if a < b { (a, b) } else { (b, a) };
-                let index = if let Some(&index) = edge_lookup.get(&key) {
-                    index
-                } else {
-                    let index = i32::try_from(edges.len())
-                        .map_err(|_| Error::Invalid("mesh too large"))?;
-                    edges.push([a, b]);
-                    edge_lookup.insert(key, index);
-                    index
-                };
-                new_corner_edges.push(index);
-            }
-        }
-        corner_verts = new_corner_verts;
-        corner_edges = new_corner_edges;
-        face_offsets = new_face_offsets;
-
-        material_indices =
-            compact_values(std::mem::take(&mut material_indices), &kept_face_map)?;
-        sharp_face = compact_values(std::mem::take(&mut sharp_face), &kept_face_map)?;
-        if edges.len() > old_edges_len {
-            sharp_edge.resize(edges.len(), false);
-        }
-        compact_float2_layers(
-            &mut float2_attributes,
-            &corner_map,
-            &kept_face_map,
-            old_edges_len,
-            edges.len(),
-        )?;
-        compact_colors(
-            &mut colors,
-            &corner_map,
-            &kept_face_map,
-            old_edges_len,
-            edges.len(),
-        )?;
-        custom_normals = compact_custom_normals(
-            custom_normals,
-            &corner_map,
-            &kept_face_map,
-            old_edges_len,
-            edges.len(),
-        )?;
-
-    }
 
     let uv_maps: Vec<Float2Attribute> = float2_attributes
         .iter()
@@ -699,225 +555,6 @@ fn extract_mesh<'a>(blend: &'a Blend<'a>, id: Value<'a>) -> Result<Mesh> {
     }
     split::resolve(&mut mesh)?;
     Ok(mesh)
-}
-
-fn compact_values<T: Clone>(values: Vec<T>, map: &[usize]) -> Result<Vec<T>> {
-    let mut out = vec_capacity(map.len())?;
-    for &index in map {
-        out.push(
-            values
-                .get(index)
-                .cloned()
-                .ok_or(Error::Invalid("attribute size mismatch"))?,
-        );
-    }
-    Ok(out)
-}
-
-struct RawLayout {
-    corner_count: usize,
-    face_count: usize,
-    edge_count: usize,
-    corner_map: Option<Vec<usize>>,
-    face_map: Option<Vec<usize>>,
-}
-
-fn raw_mesh_layout(blend: &Blend<'_>, id: Value<'_>) -> Result<RawLayout> {
-    if id.field("attribute_storage").is_none() {
-        return Ok(RawLayout {
-            corner_count: optional_count(id, "corners_num", "totloop")?.unwrap_or(0),
-            face_count: optional_count(id, "faces_num", "totpoly")?.unwrap_or(0),
-            edge_count: optional_count(id, "edges_num", "totedge")?.unwrap_or(0),
-            corner_map: None,
-            face_map: None,
-        });
-    }
-    let attrs = read_storage_attrs(blend, id)?;
-    let corners_n = optional_count(id, "corners_num", "totloop")?;
-    let faces_n = optional_count(id, "faces_num", "totpoly")?;
-    let edges_n = optional_count(id, "edges_num", "totedge")?;
-    let edge_count = extract_edges(&attrs, edges_n)?.len();
-    let corner_verts = extract_corner_verts(&attrs, corners_n)?;
-    let corner_count = corner_verts.len();
-    let face_offsets = extract_face_offsets(blend, id, &attrs, faces_n, corner_count)?;
-    let face_count = face_offsets.len().saturating_sub(1);
-    let mut has_repeat = false;
-    'faces: for face in 0..face_count {
-        let start = face_offsets[face] as usize;
-        let end = face_offsets[face + 1] as usize;
-        let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-        for &vertex in &corner_verts[start..end] {
-            if !seen.insert(vertex) {
-                has_repeat = true;
-                break 'faces;
-            }
-        }
-    }
-    if !has_repeat {
-        return Ok(RawLayout {
-            corner_count,
-            face_count,
-            edge_count,
-            corner_map: None,
-            face_map: None,
-        });
-    }
-    let mut corner_map = Vec::with_capacity(corner_count);
-    let mut face_map = Vec::with_capacity(face_count);
-    for face in 0..face_count {
-        let start = face_offsets[face] as usize;
-        let end = face_offsets[face + 1] as usize;
-        let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-        let map_start = corner_map.len();
-        let mut unique = 0usize;
-        for (corner, &vertex) in corner_verts[start..end]
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (start + i, v))
-        {
-            if seen.insert(vertex) {
-                corner_map.push(corner);
-                unique += 1;
-            }
-        }
-        if unique < 3 {
-            corner_map.truncate(map_start);
-            continue;
-        }
-        face_map.push(face);
-    }
-    Ok(RawLayout {
-        corner_count,
-        face_count,
-        edge_count,
-        corner_map: Some(corner_map),
-        face_map: Some(face_map),
-    })
-}
-
-fn compact_attr_values<T: Clone>(
-    values: Vec<T>,
-    domain: MeshDomain,
-    layout: &RawLayout,
-    edges_len: usize,
-    default: T,
-) -> Vec<T> {
-    match domain {
-        MeshDomain::Corner => match &layout.corner_map {
-            Some(map) => map
-                .iter()
-                .map(|&index| values.get(index).cloned().unwrap_or_else(|| default.clone()))
-                .collect(),
-            None => values,
-        },
-        MeshDomain::Face => match &layout.face_map {
-            Some(map) => map
-                .iter()
-                .map(|&index| values.get(index).cloned().unwrap_or_else(|| default.clone()))
-                .collect(),
-            None => values,
-        },
-        MeshDomain::Edge => {
-            let mut values = values;
-            if values.len() < edges_len {
-                values.resize(edges_len, default);
-            }
-            values
-        }
-        _ => values,
-    }
-}
-
-fn compact_float2_layers(
-    layers: &mut [Float2Attribute],
-    corner_map: &[usize],
-    face_map: &[usize],
-    old_edges: usize,
-    new_edges: usize,
-) -> Result<()> {
-    for layer in layers {
-        match layer.domain {
-            MeshDomain::Corner => {
-                let values = compact_values(layer.values.as_ref().to_vec(), corner_map)?;
-                layer.values = values.into();
-            }
-            MeshDomain::Face => {
-                let values = compact_values(layer.values.as_ref().to_vec(), face_map)?;
-                layer.values = values.into();
-            }
-            MeshDomain::Edge if new_edges > old_edges && layer.values.len() == old_edges => {
-                let mut values = layer.values.as_ref().to_vec();
-                values.resize(new_edges, [0.0, 0.0]);
-                layer.values = values.into();
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn compact_colors(
-    colors: &mut [ColorAttribute],
-    corner_map: &[usize],
-    face_map: &[usize],
-    old_edges: usize,
-    new_edges: usize,
-) -> Result<()> {
-    for color in colors {
-        match color.domain {
-            MeshDomain::Corner => {
-                color.values = compact_values(std::mem::take(&mut color.values), corner_map)?;
-            }
-            MeshDomain::Face => {
-                color.values = compact_values(std::mem::take(&mut color.values), face_map)?;
-            }
-            MeshDomain::Edge if new_edges > old_edges && color.values.len() == old_edges => {
-                color.values.resize(new_edges, [0.0, 0.0, 0.0, 0.0]);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn compact_custom_normals(
-    custom: Option<CustomNormals>,
-    corner_map: &[usize],
-    face_map: &[usize],
-    old_edges: usize,
-    new_edges: usize,
-) -> Result<Option<CustomNormals>> {
-    Ok(match custom {
-        Some(CustomNormals::Float(MeshDomain::Corner, values)) => Some(CustomNormals::Float(
-            MeshDomain::Corner,
-            compact_values(values, corner_map)?,
-        )),
-        Some(CustomNormals::Float(MeshDomain::Face, values)) => Some(CustomNormals::Float(
-            MeshDomain::Face,
-            compact_values(values, face_map)?,
-        )),
-        Some(CustomNormals::Encoded(MeshDomain::Corner, values)) => Some(CustomNormals::Encoded(
-            MeshDomain::Corner,
-            compact_values(values, corner_map)?,
-        )),
-        Some(CustomNormals::Encoded(MeshDomain::Face, values)) => Some(CustomNormals::Encoded(
-            MeshDomain::Face,
-            compact_values(values, face_map)?,
-        )),
-        Some(CustomNormals::Float(MeshDomain::Edge, mut values))
-            if new_edges > old_edges && values.len() == old_edges =>
-        {
-            values.resize(new_edges, [0.0, 0.0, 1.0]);
-            Some(CustomNormals::Float(MeshDomain::Edge, values))
-        }
-        Some(CustomNormals::Encoded(MeshDomain::Edge, mut values))
-            if new_edges > old_edges && values.len() == old_edges =>
-        {
-            values.resize(new_edges, [0, 0]);
-            Some(CustomNormals::Encoded(MeshDomain::Edge, values))
-        }
-        other => other,
-    })
 }
 
 fn extract_positions(attrs: &[RawAttr<'_>], verts_n: Option<usize>) -> Result<Vec<[f32; 3]>> {

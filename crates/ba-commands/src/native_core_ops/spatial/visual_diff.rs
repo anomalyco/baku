@@ -74,6 +74,8 @@ pub struct DiffRequest {
     pub spp: u32,
     pub tile_w: u32,
     pub tile_h: u32,
+    pub render: bool,
+    pub preset: String,
 }
 
 pub fn validate(params: &Value) -> Result<Value, CommandError> {
@@ -102,6 +104,9 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
                 | "tile_height"
                 | "width"
                 | "height"
+                | "render"
+                | "contact_sheet"
+                | "preset"
                 | "session"
         ) {
             return Err(validation(format!(
@@ -217,6 +222,34 @@ fn parse_request(params: &Value) -> Result<DiffRequest, CommandError> {
             .ok_or_else(|| validation("'tile_height' must be in 64..=4096"))? as u32,
     };
 
+    let render_flag = match params.get("render") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(validation("'render' must be a boolean")),
+    };
+    let sheet_flag = match params.get("contact_sheet") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(validation("'contact_sheet' must be a boolean")),
+    };
+    let render = render_flag.or(sheet_flag).unwrap_or(true);
+    let preset = match params.get("preset") {
+        None | Some(Value::Null) => "cycles".to_owned(),
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "cycles" | "default" => "cycles".to_owned(),
+                "workbench" | "fast" | "preview" | "software" => "workbench".to_owned(),
+                other => {
+                    return Err(validation(format!(
+                        "Invalid preset '{other}': expected 'cycles' or 'workbench'"
+                    )));
+                }
+            }
+        }
+        Some(_) => return Err(validation("'preset' must be a string ('cycles' or 'workbench')")),
+    };
+
     Ok(DiffRequest {
         before,
         after,
@@ -228,6 +261,8 @@ fn parse_request(params: &Value) -> Result<DiffRequest, CommandError> {
         spp,
         tile_w,
         tile_h,
+        render,
+        preset,
     })
 }
 
@@ -241,10 +276,21 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         None => filter_studio_ground(capture::surfaces(ctx.engine)?),
     };
 
-    let out_path = resolve_output_path(&req.out)?;
     let analysis = analyze_scenes(&before_surfaces, &after_surfaces, req.tolerance_m);
     let compute_ms = round3_scalar(t_compute.elapsed().as_secs_f64() * 1000.0);
 
+    if !req.render {
+        return Ok(build_json_report(
+            &analysis,
+            req.tolerance_m,
+            None,
+            "none",
+            compute_ms,
+            0.0,
+        ));
+    }
+
+    let out_path = resolve_output_path(&req.out)?;
     let t_render = Instant::now();
     let renderer_used = render_contact_sheet(
         &req,
@@ -259,7 +305,7 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     Ok(build_json_report(
         &analysis,
         req.tolerance_m,
-        &out_str,
+        Some(out_str.as_str()),
         renderer_used,
         compute_ms,
         render_ms,
@@ -1122,7 +1168,7 @@ fn classify_pair(a: &Surface, b: &Surface, tol: f64) -> PairOutcome {
 fn build_json_report(
     analysis: &DiffAnalysis,
     tolerance_m: f64,
-    out_image: &str,
+    out_image: Option<&str>,
     renderer: &str,
     compute_ms: f64,
     render_ms: f64,
@@ -1229,6 +1275,7 @@ fn build_json_report(
         "tolerance_m": tolerance_m,
         "out_image": out_image,
         "diff_path": out_image,
+        "rendered": out_image.is_some(),
         "added_objects": added_json,
         "removed_objects": removed_json,
         "moved_objects": moved_json,
@@ -2492,16 +2539,33 @@ fn render_contact_sheet(
         panel_inputs.push((buckets, cam));
     }
 
-    let (mut rendered_tiles, renderer_label) = match discover_worker(&[]) {
-        Ok(worker_bin) => match try_render_panels_cycles(
-            &worker_bin,
-            &panel_inputs,
-            req.tile_w,
-            req.tile_h,
-            req.spp,
-            &req.device,
-        ) {
-            Ok(imgs) => (imgs, "cycles"),
+    let (mut rendered_tiles, renderer_label) = if req.preset == "workbench" {
+        (
+            panel_inputs
+                .iter()
+                .map(|(b, c)| render_panel_software_ssaa(b, c, req.tile_w, req.tile_h))
+                .collect(),
+            "workbench",
+        )
+    } else {
+        match discover_worker(&[]) {
+            Ok(worker_bin) => match try_render_panels_cycles(
+                &worker_bin,
+                &panel_inputs,
+                req.tile_w,
+                req.tile_h,
+                req.spp,
+                &req.device,
+            ) {
+                Ok(imgs) => (imgs, "cycles"),
+                Err(_) => (
+                    panel_inputs
+                        .iter()
+                        .map(|(b, c)| render_panel_software_ssaa(b, c, req.tile_w, req.tile_h))
+                        .collect(),
+                    "software_ssaa",
+                ),
+            },
             Err(_) => (
                 panel_inputs
                     .iter()
@@ -2509,14 +2573,7 @@ fn render_contact_sheet(
                     .collect(),
                 "software_ssaa",
             ),
-        },
-        Err(_) => (
-            panel_inputs
-                .iter()
-                .map(|(b, c)| render_panel_software_ssaa(b, c, req.tile_w, req.tile_h))
-                .collect(),
-            "software_ssaa",
-        ),
+        }
     };
 
     for ((tile, (buckets, cam)), spec) in rendered_tiles

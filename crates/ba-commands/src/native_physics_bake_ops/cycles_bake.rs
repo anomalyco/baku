@@ -78,6 +78,9 @@ pub fn params_schema() -> Value {
                     {"type": "array", "items": {"type": "string", "enum": PASS_FILTERS}}
                 ]
             },
+            "pass_direct": {"type": "boolean"},
+            "pass_indirect": {"type": "boolean"},
+            "pass_color": {"type": "boolean"},
             "uv_map": {"type": "string", "minLength": 1},
             "uv_layer": {"type": "string", "minLength": 1},
             "uv": {
@@ -212,6 +215,11 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             Some(pairs)
         }
     };
+    let pass_direct = params.get("pass_direct").and_then(Value::as_bool);
+    let pass_indirect = params.get("pass_indirect").and_then(Value::as_bool);
+    let pass_color = params.get("pass_color").and_then(Value::as_bool);
+    let has_pass_flags =
+        pass_direct.is_some() || pass_indirect.is_some() || pass_color.is_some();
     let filter = match params.get("pass_filter") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
@@ -252,6 +260,41 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         }
         if seen.insert(token.to_owned()) {
             tokens.push(token.to_owned());
+        }
+    }
+    if has_pass_flags {
+        if tokens.is_empty() && params.get("pass_filter").is_none_or(Value::is_null) {
+            if pass_direct.unwrap_or(true) {
+                tokens.push("DIRECT".to_owned());
+            }
+            if pass_indirect.unwrap_or(true) {
+                tokens.push("INDIRECT".to_owned());
+            }
+            if pass_color.unwrap_or(true) {
+                tokens.push("COLOR".to_owned());
+            }
+        } else {
+            let mut set: BTreeSet<String> = tokens.into_iter().collect();
+            for (flag, token) in [
+                (pass_direct, "DIRECT"),
+                (pass_indirect, "INDIRECT"),
+                (pass_color, "COLOR"),
+            ] {
+                match flag {
+                    Some(true) => {
+                        set.insert(token.to_owned());
+                    }
+                    Some(false) => {
+                        set.remove(token);
+                    }
+                    None => {}
+                }
+            }
+            tokens = PASS_FILTERS
+                .iter()
+                .filter(|t| set.contains(**t))
+                .map(|t| (*t).to_owned())
+                .collect();
         }
     }
     let pass_filter = tokens.join(",");
@@ -556,10 +599,22 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         .filter(|(_, node)| node.ty == "texture_coordinate")
         .map(|(&id, _)| id)
         .collect();
-    let uv_links = out
-        .links
+    let default_uvmap: BTreeSet<u32> = out
+        .nodes
         .iter()
-        .any(|link| link.out == "UV" && texcoord.contains(&link.src));
+        .filter(|(_, node)| {
+            node.ty == "uvmap"
+                && match node.params.get("attribute") {
+                    None => true,
+                    Some(ShaderValue::Str(s)) => s.is_empty(),
+                    _ => false,
+                }
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    let uv_links = out.links.iter().any(|link| {
+        (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src)
+    });
     let unlinked: Vec<u32> = out
         .nodes
         .iter()
@@ -589,7 +644,7 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         },
     );
     for link in &mut out.links {
-        if link.out == "UV" && texcoord.contains(&link.src) {
+        if (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src) {
             link.src = attr_id;
             link.out = "vector";
         }
@@ -880,33 +935,46 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
         request,
     )?;
     let carried = carried_uv_name(&authored);
+    let render_uv_candidate = |bake_name: &str| -> Option<String> {
+        let render = if !default_name.is_empty() {
+            default_name.as_str()
+        } else if !active_name.is_empty() {
+            active_name.as_str()
+        } else {
+            authored
+                .uv_maps
+                .first()
+                .map(|layer| layer.name.as_str())
+                .unwrap_or("")
+        };
+        if !render.is_empty() && render != bake_name && authored.uv_map(render).is_some() {
+            Some(render.to_owned())
+        } else {
+            None
+        }
+    };
     let mut new_uv = None;
     let mut render_uv_name = None;
     if let Some(name) = request.uv_map.as_deref() {
         let uvs = layer_triangle_uvs(object, &authored, &evaluated, name, carried.as_deref())?;
         new_uv = Some(uvs);
-        let render = if !default_name.is_empty() {
-            default_name.as_str()
+        render_uv_name = render_uv_candidate(name);
+    } else if request.uv.is_none() && !generated {
+        // Bake into the active UV layer while keeping active_render available
+        // for shader texture sampling during the bake.
+        let target_uv = if !active_name.is_empty() && authored.uv_map(&active_name).is_some() {
+            Some(active_name.as_str())
         } else {
-            active_name.as_str()
+            carried.as_deref()
         };
-        if !render.is_empty() && render != name && authored.uv_map(render).is_some() {
-            render_uv_name = Some(render.to_owned());
+        if let Some(bake_name) = target_uv {
+            if carried.as_deref() != Some(bake_name) {
+                let uvs =
+                    layer_triangle_uvs(object, &authored, &evaluated, bake_name, carried.as_deref())?;
+                new_uv = Some(uvs);
+            }
+            render_uv_name = render_uv_candidate(bake_name);
         }
-    } else if request.uv.is_none()
-        && !generated
-        && !default_name.is_empty()
-        && carried.as_deref() != Some(default_name.as_str())
-        && authored.uv_map(&default_name).is_some()
-    {
-        let uvs = layer_triangle_uvs(
-            object,
-            &authored,
-            &evaluated,
-            &default_name,
-            carried.as_deref(),
-        )?;
-        new_uv = Some(uvs);
     }
     if let Some(uv) = new_uv {
         geometry = ensure_private_geometry(&mut scene, evaluated.entity, geometry);
@@ -2733,6 +2801,15 @@ mod tests {
         assert_eq!((req.width, req.height), (128, 64));
         assert_eq!(req.pass_filter, "INDIRECT");
         assert_eq!(req.uv_map.as_deref(), Some("Atlas"));
+
+        let req_flags = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "a.exr",
+                "pass_direct": true, "pass_indirect": true, "pass_color": false,
+            }),
+        );
+        assert_eq!(req_flags.pass_filter, "DIRECT,INDIRECT");
         let mut args = arguments(
             &req,
             [7; 16],

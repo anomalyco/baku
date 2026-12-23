@@ -284,6 +284,70 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ),
         ("Scene", "render.image_settings.quality") => Int("r.im_format.quality", 0, 100),
         ("Scene", "render.image_settings.compression") => Int("r.im_format.compress", 0, 100),
+        ("Scene", "render.bake.margin") => Int("r.bake.margin", 0, 32767),
+        ("Scene", "render.bake.margin_type") => Enum(
+            "r.bake.margin_type",
+            &[("ADJACENT_FACES", 0), ("EXTEND", 1)],
+        ),
+        ("Scene", "render.bake.width") => Int("r.bake.width", 4, 10000),
+        ("Scene", "render.bake.height") => Int("r.bake.height", 4, 10000),
+        ("Scene", "render.bake.filepath") => Text("r.bake.filepath"),
+        ("Scene", "render.bake.type") => Enum(
+            "r.bake.type",
+            &[
+                ("NORMALS", 0),
+                ("DISPLACEMENT", 1),
+                ("VECTOR_DISPLACEMENT", 3),
+            ],
+        ),
+        ("Scene", "render.bake.target") => Enum(
+            "r.bake.target",
+            &[("IMAGE_TEXTURES", 0), ("VERTEX_COLORS", 1)],
+        ),
+        ("Scene", "render.bake.save_mode") => Enum(
+            "r.bake.save_mode",
+            &[("INTERNAL", 0), ("EXTERNAL", 1)],
+        ),
+        ("Scene", "render.bake.view_from") => Enum(
+            "r.bake.view_from",
+            &[("ABOVE_SURFACE", 0), ("ACTIVE_CAMERA", 1)],
+        ),
+        ("Scene", "render.bake.normal_space") => Enum(
+            "r.bake.normal_space",
+            &[("OBJECT", 2), ("TANGENT", 3)],
+        ),
+        ("Scene", "render.bake.displacement_space") => Enum(
+            "r.bake.displacement_space",
+            &[("OBJECT", 2), ("TANGENT", 3)],
+        ),
+        ("Scene", "render.bake.cage_extrusion") => Number("r.bake.cage_extrusion", 0.0, MAX),
+        ("Scene", "render.bake.max_ray_distance") => Number("r.bake.max_ray_distance", 0.0, MAX),
+        ("Scene", "render.bake.use_clear") => Bit("r.bake.flag", 1 << 0),
+        ("Scene", "render.bake.use_selected_to_active") => Bit("r.bake.flag", 1 << 2),
+        ("Scene", "render.bake.use_multires") => Bit("r.bake.flag", 1 << 4),
+        ("Scene", "render.bake.use_lores_mesh") => Bit("r.bake.flag", 1 << 5),
+        ("Scene", "render.bake.use_cage") => Bit("r.bake.flag", 1 << 8),
+        ("Scene", "render.bake.use_split_materials") => Bit("r.bake.flag", 1 << 9),
+        ("Scene", "render.bake.use_automatic_name") => Bit("r.bake.flag", 1 << 10),
+        ("Scene", "render.bake.use_pass_emit") => Bit("r.bake.pass_filter", 1 << 1),
+        ("Scene", "render.bake.use_pass_diffuse") => Bit("r.bake.pass_filter", 1 << 2),
+        ("Scene", "render.bake.use_pass_glossy") => Bit("r.bake.pass_filter", 1 << 3),
+        ("Scene", "render.bake.use_pass_transmission") => Bit("r.bake.pass_filter", 1 << 4),
+        ("Scene", "render.bake.use_pass_direct") => Bit("r.bake.pass_filter", 1 << 6),
+        ("Scene", "render.bake.use_pass_indirect") => Bit("r.bake.pass_filter", 1 << 7),
+        ("Scene", "render.bake.use_pass_color") => Bit("r.bake.pass_filter", 1 << 8),
+        ("Scene", "render.bake.pass_filter") => FlagSet(
+            "r.bake.pass_filter",
+            &[
+                ("EMIT", 1 << 1),
+                ("DIFFUSE", 1 << 2),
+                ("GLOSSY", 1 << 3),
+                ("TRANSMISSION", 1 << 4),
+                ("DIRECT", 1 << 6),
+                ("INDIRECT", 1 << 7),
+                ("COLOR", 1 << 8),
+            ],
+        ),
         ("Scene", "render.compositor_device") if record.field("r.compositor_device").is_some() => {
             Enum("r.compositor_device", &[("CPU", 0), ("GPU", 1)])
         }
@@ -544,6 +608,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
             &[("CLIP", 0), ("EXTEND", 1), ("REPEAT", 2), ("PING_PONG", 3)],
         ),
         ("Image", "colorspace_settings.name") => Text("colorspace_settings.name"),
+        ("Image", "generated_color") => Vector("gen_color", 4),
         ("Image", "source") => Enum(
             "source",
             &[
@@ -1810,6 +1875,19 @@ impl NativeEngine {
             (Kind::Image, "is_dirty") => {
                 return Ok(json!(self.image_is_dirty(h)));
             }
+            (Kind::Scene, "render.bake.uv_layer") => {
+                let name = system_group(v, "bake")
+                    .and_then(|group| group_member(group, "uv_layer"))
+                    .and_then(member_json)
+                    .or_else(|| {
+                        self.idprop_get(h, "bake")
+                            .ok()
+                            .and_then(|group| group.get("uv_layer").cloned())
+                    })
+                    .and_then(|val| val.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                return Ok(json!(name));
+            }
             (Kind::Mesh, "active_uv_map_attribute" | "default_uv_map_attribute") => {
                 let stored = if v.field(path).is_some() {
                     let p = v.ptr(path);
@@ -1976,6 +2054,10 @@ impl NativeEngine {
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))
         };
+        if kind == Kind::Scene && path == "render.bake.uv_layer" {
+            let text = string()?;
+            return self.set_group_value(h, "bake", "uv_layer", json!(text));
+        }
         if kind == Kind::Scene
             && let Some(key) = path.strip_prefix("cycles.")
         {

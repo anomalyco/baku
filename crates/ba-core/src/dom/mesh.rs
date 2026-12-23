@@ -357,71 +357,12 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         }
     }
 
-    let mut has_repeat = false;
-    'scan: for face in 0..face_count {
-        let start = usize::try_from(input.face_offsets[face]).unwrap();
-        let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
-        let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-        for &vertex in &input.corner_verts[start..end] {
-            if !seen.insert(vertex) {
-                has_repeat = true;
-                break 'scan;
-            }
-        }
-    }
-
-    let mut corner_map: Option<Vec<usize>> = None;
-    let mut face_map: Option<Vec<usize>> = None;
-    let corner_verts;
-    let face_offsets;
-    if has_repeat {
-        let mut kept_corners = Vec::with_capacity(corner_count);
-        let mut kept_faces = Vec::with_capacity(face_count);
-        let mut corners = Vec::with_capacity(corner_count);
-        let mut ends = Vec::with_capacity(face_count);
-        for face in 0..face_count {
-            let start = usize::try_from(input.face_offsets[face]).unwrap();
-            let end = usize::try_from(input.face_offsets[face + 1]).unwrap();
-            let mut seen = HashSet::with_capacity(end.saturating_sub(start));
-            let map_start = kept_corners.len();
-            let corners_start = corners.len();
-            for (corner, &vertex) in input.corner_verts[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (start + i, v))
-            {
-                if seen.insert(vertex) {
-                    kept_corners.push(corner);
-                    corners.push(vertex);
-                }
-            }
-            if corners.len().saturating_sub(corners_start) < 3 {
-                kept_corners.truncate(map_start);
-                corners.truncate(corners_start);
-                continue;
-            }
-            kept_faces.push(face);
-            ends.push(
-                i32::try_from(corners.len()).map_err(|_| ShimError::range("mesh too large"))?,
-            );
-        }
-        let mut offsets = Vec::new();
-        if !ends.is_empty() {
-            offsets.push(0);
-            offsets.extend(ends);
-        }
-        corner_map = Some(kept_corners);
-        face_map = Some(kept_faces);
-        corner_verts = corners;
-        face_offsets = offsets;
+    let corner_verts = input.corner_verts.clone();
+    let face_offsets = if face_count == 0 {
+        Vec::new()
     } else {
-        corner_verts = input.corner_verts.clone();
-        face_offsets = if face_count == 0 {
-            Vec::new()
-        } else {
-            input.face_offsets.clone()
-        };
-    }
+        input.face_offsets.clone()
+    };
     let face_count = face_offsets.len().saturating_sub(1);
 
     let old_edge_count = edges.len();
@@ -432,6 +373,10 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         for corner in start..end {
             let a = corner_verts[corner];
             let b = corner_verts[if corner + 1 == end { start } else { corner + 1 }];
+            if a == b {
+                corner_edges.push(0);
+                continue;
+            }
             let key = edge_key(a, b);
             let index = if let Some(&index) = edge_lookup.get(&key) {
                 index
@@ -450,7 +395,7 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
     let sharp_edge = if input.sharp_edge.is_empty() {
         Vec::new()
     } else if input.sharp_edge.len() == edges.len()
-        || (has_repeat && input.sharp_edge.len() == old_edge_count)
+        || input.sharp_edge.len() == old_edge_count
     {
         let mut flags = input.sharp_edge.clone();
         if flags.len() < edges.len() {
@@ -461,33 +406,9 @@ fn build_geometry(input: &MeshGeometry, material_slots: i64) -> Result<BuiltGeom
         return Err(ShimError::value("sharp edge count does not match edges"));
     };
 
-    let material_indices = if input.material_indices.is_empty() {
-        Vec::new()
-    } else if let Some(map) = &face_map {
-        map.iter()
-            .map(|&index| input.material_indices.get(index).copied().unwrap_or(0))
-            .collect()
-    } else {
-        input.material_indices.clone()
-    };
-    let sharp_face = if input.sharp_face.is_empty() {
-        Vec::new()
-    } else if let Some(map) = &face_map {
-        map.iter()
-            .map(|&index| input.sharp_face.get(index).copied().unwrap_or(false))
-            .collect()
-    } else {
-        input.sharp_face.clone()
-    };
-    let uvs = if input.uvs.is_empty() {
-        Vec::new()
-    } else if let Some(map) = &corner_map {
-        map.iter()
-            .map(|&index| input.uvs.get(index).copied().unwrap_or([0.0, 0.0]))
-            .collect()
-    } else {
-        input.uvs.clone()
-    };
+    let material_indices = input.material_indices.clone();
+    let sharp_face = input.sharp_face.clone();
+    let uvs = input.uvs.clone();
 
     Ok(BuiltGeometry {
         positions: input.positions.clone(),
@@ -905,8 +826,13 @@ impl NativeEngine {
         self.mesh_geometry(h)
     }
 
-    fn replace_geometry_on(&mut self, mesh: Handle, geometry: &MeshGeometry) -> Result<()> {
-        let plan = self.build_replace_plan(mesh, geometry)?;
+    fn replace_geometry_on(
+        &mut self,
+        mesh: Handle,
+        geometry: &MeshGeometry,
+        drop_incompatible: bool,
+    ) -> Result<()> {
+        let plan = self.build_replace_plan(mesh, geometry, drop_incompatible)?;
         self.apply_plan(plan)
     }
 
@@ -914,7 +840,19 @@ impl NativeEngine {
     /// unrelated attributes.
     pub fn mesh_replace(&mut self, h: Handle, geometry: &MeshGeometry) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        self.replace_geometry_on(mesh, geometry)
+        self.replace_geometry_on(mesh, geometry, false)
+    }
+
+    /// Replace a mesh's geometry, dropping old custom attributes whose domain
+    /// counts change (used by callers such as `object.join` that immediately
+    /// rewrite merged attributes for the new topology).
+    pub fn mesh_replace_dropping_attrs(
+        &mut self,
+        h: Handle,
+        geometry: &MeshGeometry,
+    ) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        self.replace_geometry_on(mesh, geometry, true)
     }
 
     /// Replace an object's geometry from flat typed arrays, creating the mesh
@@ -992,7 +930,7 @@ impl NativeEngine {
         match self.find(Kind::Object, obj_name) {
             Ok(obj) => {
                 let mesh = self.mesh_target_write(obj)?;
-                self.replace_geometry_on(mesh, &geometry)
+                self.replace_geometry_on(mesh, &geometry, false)
             }
             Err(error) if error.code == super::BA_ERR_NOT_FOUND => {
                 let doc = self.document();
@@ -1002,7 +940,7 @@ impl NativeEngine {
                     let key = engine.edit(|e| e.add_id(Kind::Mesh, &mesh_name))?;
                     let mesh = engine.handle(key)?;
                     engine.create_object(&object_name, Some(mesh))?;
-                    engine.replace_geometry_on(mesh, &geometry)
+                    engine.replace_geometry_on(mesh, &geometry, false)
                 })
             }
             Err(error) => Err(error),
@@ -1121,7 +1059,12 @@ impl NativeEngine {
         self.apply_plan(plan)
     }
 
-    fn build_replace_plan(&self, mesh: Handle, geometry: &MeshGeometry) -> Result<RewritePlan> {
+    fn build_replace_plan(
+        &self,
+        mesh: Handle,
+        geometry: &MeshGeometry,
+        drop_incompatible: bool,
+    ) -> Result<RewritePlan> {
         let doc = self.document();
         let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
@@ -1289,6 +1232,9 @@ impl NativeEngine {
                 }
             };
             if !compatible {
+                if drop_incompatible {
+                    continue;
+                }
                 return Err(ShimError::unsupported(format!(
                     "mesh rewrite would drop attribute '{}' whose domain count changes",
                     attr.name
@@ -1737,7 +1683,7 @@ impl NativeEngine {
         let target = self.mesh_target_write(h)?;
         let summary = self.mesh_summary_for(target)?;
         let geometry = bmesh_to_geometry(mesh, &summary)?;
-        self.replace_geometry_on(target, &geometry)
+        self.replace_geometry_on(target, &geometry, false)
     }
 
     fn bmesh_apply_mesh(&mut self, mesh: Handle, ops: &[Json]) -> Result<crate::bmesh::Mesh> {
@@ -1748,7 +1694,7 @@ impl NativeEngine {
             .map_err(|error| ShimError::value(format!("{error:#}")))?;
         let summary = self.mesh_summary_for(mesh)?;
         let geometry = bmesh_to_geometry(&output, &summary)?;
-        self.replace_geometry_on(mesh, &geometry)?;
+        self.replace_geometry_on(mesh, &geometry, false)?;
         Ok(output)
     }
 

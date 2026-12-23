@@ -1172,6 +1172,17 @@ struct PlannedMaterial {
     emissive: Option<ImageRef>,
     emissive_factor: Option<[f32; 3]>,
     emissive_strength: Option<f32>,
+    clearcoat_factor: Option<f32>,
+    clearcoat_roughness_factor: Option<f32>,
+    clearcoat_texture: Option<ImageRef>,
+    clearcoat_roughness_texture: Option<ImageRef>,
+    clearcoat_normal_texture: Option<(ImageRef, f32)>,
+    transmission_factor: Option<f32>,
+    transmission_texture: Option<ImageRef>,
+    sheen_color_factor: Option<[f32; 3]>,
+    sheen_roughness_factor: Option<f32>,
+    sheen_color_texture: Option<ImageRef>,
+    sheen_roughness_texture: Option<ImageRef>,
     extras: Option<Value>,
 }
 
@@ -1181,6 +1192,12 @@ struct PreparedRoles {
     normal: Option<(OutRef, Binding, f32)>,
     occlusion: Option<(OutRef, Binding)>,
     emissive: Option<(OutRef, Binding)>,
+    clearcoat: Option<(OutRef, Binding)>,
+    clearcoat_roughness: Option<(OutRef, Binding)>,
+    clearcoat_normal: Option<(OutRef, Binding, f32)>,
+    transmission: Option<(OutRef, Binding)>,
+    sheen_color: Option<(OutRef, Binding)>,
+    sheen_roughness: Option<(OutRef, Binding)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1242,6 +1259,17 @@ fn analyze_material(
             emissive: None,
             emissive_factor: None,
             emissive_strength: None,
+            clearcoat_factor: None,
+            clearcoat_roughness_factor: None,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
+            transmission_factor: None,
+            transmission_texture: None,
+            sheen_color_factor: None,
+            sheen_roughness_factor: None,
+            sheen_color_texture: None,
+            sheen_roughness_texture: None,
             extras,
         });
     };
@@ -1272,6 +1300,17 @@ fn analyze_material(
             emissive: None,
             emissive_factor: None,
             emissive_strength: None,
+            clearcoat_factor: None,
+            clearcoat_roughness_factor: None,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
+            transmission_factor: None,
+            transmission_texture: None,
+            sheen_color_factor: None,
+            sheen_roughness_factor: None,
+            sheen_color_texture: None,
+            sheen_roughness_texture: None,
             extras,
         });
     };
@@ -1536,6 +1575,172 @@ fn analyze_material(
     } else {
         None
     };
+    let clearcoat_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Coat Weight", "Clearcoat"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let clearcoat_roughness_factor = if is_principled {
+        scalar_input(
+            engine,
+            tree,
+            surface,
+            &["Coat Roughness", "Clearcoat Roughness"],
+        )
+        .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let clearcoat_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Weight", "Clearcoat"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let clearcoat_roughness_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Roughness", "Clearcoat Roughness"]).and_then(
+            |socket| {
+                image_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )
+            },
+        )
+    } else {
+        None
+    };
+    let clearcoat_normal_texture = if is_principled {
+        input_socket(engine, surface, &["Coat Normal", "Clearcoat Normal"]).and_then(|socket| {
+            let (source, _, _) = linked_socket(engine, tree, socket)?;
+            let kind = node_kind(engine, source);
+            if kind == "ShaderNodeNormalMap" {
+                let strength = scalar_input(engine, tree, source, &["Strength"]).unwrap_or(1.0);
+                let color = input_socket(engine, source, &["Color"])?;
+                let image = image_from_socket(
+                    engine,
+                    tree,
+                    color,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )?;
+                Some((image, strength))
+            } else {
+                image_from_socket(
+                    engine,
+                    tree,
+                    socket,
+                    uv_names,
+                    active_uv,
+                    warnings,
+                    &name,
+                    0,
+                )
+                .map(|image| (image, 1.0))
+            }
+        })
+    } else {
+        None
+    };
+    let transmission_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Transmission Weight", "Transmission"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let transmission_texture = if is_principled {
+        input_socket(engine, surface, &["Transmission Weight", "Transmission"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_weight = if is_principled {
+        scalar_input(engine, tree, surface, &["Sheen Weight", "Sheen"])
+            .filter(|v| v.is_finite() && *v > 0.0)
+    } else {
+        None
+    };
+    let sheen_roughness_factor = if is_principled {
+        scalar_input(engine, tree, surface, &["Sheen Roughness"]).filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    let sheen_color_texture = if is_principled {
+        input_socket(engine, surface, &["Sheen Tint"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_roughness_texture = if is_principled {
+        input_socket(engine, surface, &["Sheen Roughness"]).and_then(|socket| {
+            image_from_socket(
+                engine,
+                tree,
+                socket,
+                uv_names,
+                active_uv,
+                warnings,
+                &name,
+                0,
+            )
+        })
+    } else {
+        None
+    };
+    let sheen_color_factor = if let Some(weight) = sheen_weight {
+        let tint = input_socket(engine, surface, &["Sheen Tint"])
+            .and_then(|socket| {
+                socket_floats::<3>(engine, socket)
+                    .or_else(|| socket_floats::<4>(engine, socket).map(|c| [c[0], c[1], c[2]]))
+            })
+            .unwrap_or([1.0, 1.0, 1.0]);
+        Some([
+            (tint[0].max(0.0) * weight).clamp(0.0, 1.0),
+            (tint[1].max(0.0) * weight).clamp(0.0, 1.0),
+            (tint[2].max(0.0) * weight).clamp(0.0, 1.0),
+        ])
+    } else {
+        None
+    };
     let alpha_mode = if alpha_linked || alpha_value < 1.0 {
         Some("BLEND".into())
     } else {
@@ -1560,6 +1765,17 @@ fn analyze_material(
         emissive: emissive_image,
         emissive_factor,
         emissive_strength,
+        clearcoat_factor,
+        clearcoat_roughness_factor,
+        clearcoat_texture,
+        clearcoat_roughness_texture,
+        clearcoat_normal_texture,
+        transmission_factor,
+        transmission_texture,
+        sheen_color_factor,
+        sheen_roughness_factor,
+        sheen_color_texture,
+        sheen_roughness_texture,
         extras,
     })
 }
@@ -1595,6 +1811,24 @@ fn prepare_images(
         if let Some(channel) = &plan.occlusion {
             add(channel.handle);
         }
+        if let Some(image) = &plan.clearcoat_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.clearcoat_roughness_texture {
+            add(image.handle);
+        }
+        if let Some((image, _)) = &plan.clearcoat_normal_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.transmission_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.sheen_color_texture {
+            add(image.handle);
+        }
+        if let Some(image) = &plan.sheen_roughness_texture {
+            add(image.handle);
+        }
     }
     let mut raw: HashMap<u64, RawImage> = HashMap::new();
     for (&old, &handle) in &handles {
@@ -1625,6 +1859,30 @@ fn prepare_images(
             )
         });
         let emissive = plan.emissive.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat = plan.clearcoat_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat_roughness = plan.clearcoat_roughness_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let clearcoat_normal = plan.clearcoat_normal_texture.as_ref().map(|(image, scale)| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone(), *scale)
+        });
+        let transmission = plan.transmission_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let sheen_color = plan.sheen_color_texture.as_ref().map(|image| {
+            source_needed.insert(image.handle.old());
+            (OutRef::Source(image.handle.old()), image.binding.clone())
+        });
+        let sheen_roughness = plan.sheen_roughness_texture.as_ref().map(|image| {
             source_needed.insert(image.handle.old());
             (OutRef::Source(image.handle.old()), image.binding.clone())
         });
@@ -1718,6 +1976,12 @@ fn prepare_images(
             normal,
             occlusion: occlusion_ref.zip(occlusion_binding),
             emissive,
+            clearcoat,
+            clearcoat_roughness,
+            clearcoat_normal,
+            transmission,
+            sheen_color,
+            sheen_roughness,
         });
     }
     for &handle in &source_needed {
@@ -1878,6 +2142,36 @@ fn to_material_notes(
                 strength: None,
             })
         });
+        let simple_tex = |slot: &Option<(OutRef, Binding)>| {
+            slot.as_ref().and_then(|(reference, binding)| {
+                let bytes = resolve(*reference)?;
+                Some(TextureNote {
+                    bytes: Some(bytes),
+                    tex_coord: binding.tex_coord,
+                    transform: binding.transform.clone(),
+                    scale: None,
+                    strength: None,
+                })
+            })
+        };
+        let clearcoat_texture = simple_tex(&role.clearcoat);
+        let clearcoat_roughness_texture = simple_tex(&role.clearcoat_roughness);
+        let clearcoat_normal_texture =
+            role.clearcoat_normal
+                .as_ref()
+                .and_then(|(reference, binding, scale)| {
+                    let bytes = resolve(*reference)?;
+                    Some(TextureNote {
+                        bytes: Some(bytes),
+                        tex_coord: binding.tex_coord,
+                        transform: binding.transform.clone(),
+                        scale: Some(*scale),
+                        strength: None,
+                    })
+                });
+        let transmission_texture = simple_tex(&role.transmission);
+        let sheen_color_texture = simple_tex(&role.sheen_color);
+        let sheen_roughness_texture = simple_tex(&role.sheen_roughness);
         notes.insert(
             plan.id,
             MaterialNote {
@@ -1892,6 +2186,17 @@ fn to_material_notes(
                 roughness_factor: Some(plan.roughness_factor),
                 emissive_factor: plan.emissive_factor,
                 emissive_strength: plan.emissive_strength,
+                clearcoat_factor: plan.clearcoat_factor,
+                clearcoat_roughness_factor: plan.clearcoat_roughness_factor,
+                clearcoat_texture,
+                clearcoat_roughness_texture,
+                clearcoat_normal_texture,
+                transmission_factor: plan.transmission_factor,
+                transmission_texture,
+                sheen_color_factor: plan.sheen_color_factor,
+                sheen_roughness_factor: plan.sheen_roughness_factor,
+                sheen_color_texture,
+                sheen_roughness_texture,
                 alpha_mode: plan.alpha_mode.clone(),
                 alpha_cutoff: plan.alpha_cutoff,
                 double_sided: Some(true),
@@ -2097,7 +2402,7 @@ fn build_entity_notes(
                 }
                 let choose: Vec<usize> = match params.vertex_color.as_str() {
                     "NONE" => Vec::new(),
-                    "ACTIVE" => {
+                    "ACTIVE" if !params.all_vertex_colors => {
                         let mut chosen = None;
                         if let Some(data) = data_handle
                             && let Ok(value) = engine.value(data)
@@ -2116,9 +2421,40 @@ fn build_entity_notes(
                                 }
                             }
                         }
-                        chosen.or_else(|| (!authored.colors.is_empty()).then_some(0)).into_iter().collect()
+                        chosen
+                            .or_else(|| (!authored.colors.is_empty()).then_some(0))
+                            .into_iter()
+                            .collect()
                     }
-                    _ => (0..authored.colors.len()).collect(),
+                    _ => {
+                        // Place active/default color attribute first as COLOR_0,
+                        // followed by all remaining color attributes as COLOR_1, COLOR_2, ...
+                        let mut order = Vec::with_capacity(authored.colors.len());
+                        if let Some(data) = data_handle
+                            && let Ok(value) = engine.value(data)
+                        {
+                            let active = value.string("active_color_attribute").to_owned();
+                            let default = value.string("default_color_attribute").to_owned();
+                            for candidate in [active, default] {
+                                if !candidate.is_empty()
+                                    && let Some(index) = authored
+                                        .colors
+                                        .iter()
+                                        .position(|layer| layer.name == candidate)
+                                    && !order.contains(&index)
+                                {
+                                    order.push(index);
+                                    break;
+                                }
+                            }
+                        }
+                        for index in 0..authored.colors.len() {
+                            if !order.contains(&index) {
+                                order.push(index);
+                            }
+                        }
+                        order
+                    }
                 };
                 for index in choose {
                     if let Some(layer) = authored.colors.get(index)
@@ -2233,6 +2569,7 @@ struct GltfParams {
     extras: bool,
     attributes: bool,
     vertex_color: String,
+    all_vertex_colors: bool,
     image_format: String,
     tangents: bool,
     texcoords: bool,
@@ -2302,6 +2639,7 @@ fn parse_gltf_params(params: &Value) -> Result<GltfParams, CommandError> {
         extras: flag(params, "export_extras", false)?,
         attributes: flag(params, "export_attributes", false)?,
         vertex_color,
+        all_vertex_colors: flag(params, "export_all_vertex_colors", true)?,
         image_format,
         tangents: flag(params, "export_tangents", false)?,
         texcoords: flag(params, "export_texcoords", true)?,

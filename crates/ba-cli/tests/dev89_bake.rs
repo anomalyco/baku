@@ -213,7 +213,7 @@ nt.links.new(tc.outputs.get('Generated'), tex.inputs.get('Vector'));
 nt.nodes.active = tex;
 tex.select = true;
 const status = await bpy.ops.object.bake({
-    type: 'EMIT', uv_layer: 'LightmapUV', use_clear: true, width: 32, height: 32
+    type: 'EMIT', uv_layer: 'LightmapUV', use_clear: true, margin: 0, width: 32, height: 32
 });
 const px = img.pixels;
 let lit = 0, island = 0, outside = 0;

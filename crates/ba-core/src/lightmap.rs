@@ -28,8 +28,25 @@ fn color_bytes(value: f32) -> [u8; 4] {
 }
 
 fn pass_filter(p: &Value) -> Result<String> {
+    let direct = p.get("pass_direct").and_then(Value::as_bool);
+    let indirect = p.get("pass_indirect").and_then(Value::as_bool);
+    let color = p.get("pass_color").and_then(Value::as_bool);
+    let has_flags = direct.is_some() || indirect.is_some() || color.is_some();
     let Some(value) = p.get("pass_filter").filter(|value| !value.is_null()) else {
-        return Ok(String::new());
+        if !has_flags {
+            return Ok(String::new());
+        }
+        let mut out = Vec::new();
+        if direct.unwrap_or(true) {
+            out.push("DIRECT");
+        }
+        if indirect.unwrap_or(true) {
+            out.push("INDIRECT");
+        }
+        if color.unwrap_or(true) {
+            out.push("COLOR");
+        }
+        return Ok(out.join(","));
     };
     let raw: Vec<String> = match value {
         Value::String(text) => text
@@ -58,6 +75,25 @@ fn pass_filter(p: &Value) -> Result<String> {
         if seen.insert(token.clone()) {
             out.push(token);
         }
+    }
+    if has_flags {
+        let mut set: BTreeSet<String> = out.into_iter().collect();
+        for (flag, token) in [(direct, "DIRECT"), (indirect, "INDIRECT"), (color, "COLOR")] {
+            match flag {
+                Some(true) => {
+                    set.insert(token.to_owned());
+                }
+                Some(false) => {
+                    set.remove(token);
+                }
+                None => {}
+            }
+        }
+        out = ["DIRECT", "INDIRECT", "COLOR"]
+            .into_iter()
+            .filter(|t| set.contains(*t))
+            .map(str::to_owned)
+            .collect();
     }
     Ok(out.join(","))
 }
@@ -137,16 +173,6 @@ fn layer_triangle_uvs(
     bail!("UV map {layer_name:?} does not reach the evaluated mesh of object {object:?}");
 }
 
-fn carried_uv_name(authored: &BlendMesh, active_name: &str) -> Option<String> {
-    authored
-        .uv_maps
-        .iter()
-        .find(|layer| !active_name.is_empty() && layer.name == active_name)
-        .or_else(|| authored.uv_maps.iter().find(|layer| layer.name == "UVMap"))
-        .or_else(|| authored.uv_maps.first())
-        .map(|layer| layer.name.clone())
-}
-
 fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph> {
     let mut out = graph.clone();
     let texcoord: BTreeSet<u32> = out
@@ -155,10 +181,22 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         .filter(|(_, node)| node.ty == "texture_coordinate")
         .map(|(&id, _)| id)
         .collect();
-    let uv_links = out
-        .links
+    let default_uvmap: BTreeSet<u32> = out
+        .nodes
         .iter()
-        .any(|link| link.out == "UV" && texcoord.contains(&link.src));
+        .filter(|(_, node)| {
+            node.ty == "uvmap"
+                && match node.params.get("attribute") {
+                    None => true,
+                    Some(ShaderValue::Str(s)) => s.is_empty(),
+                    _ => false,
+                }
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    let uv_links = out.links.iter().any(|link| {
+        (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src)
+    });
     let unlinked: Vec<u32> = out
         .nodes
         .iter()
@@ -188,7 +226,7 @@ fn rewrite_graph(graph: &MaterialGraph, render_uv: &str) -> Option<MaterialGraph
         },
     );
     for link in &mut out.links {
-        if link.out == "UV" && texcoord.contains(&link.src) {
+        if (link.out == "UV" && texcoord.contains(&link.src)) || default_uvmap.contains(&link.src) {
             link.src = attr_id;
             link.out = "vector";
         }
@@ -395,7 +433,19 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
         .with_context(|| format!("reading bake target {object:?}"))?;
     let active_name = raw_mesh.string("active_uv_map_attribute").to_owned();
     let default_name = raw_mesh.string("default_uv_map_attribute").to_owned();
-    let picked_name = carried_uv_name(&authored, &active_name);
+    let carried_name = authored
+        .uv_maps
+        .iter()
+        .find(|layer| !default_name.is_empty() && layer.name == default_name)
+        .or_else(|| {
+            authored
+                .uv_maps
+                .iter()
+                .find(|layer| !active_name.is_empty() && layer.name == active_name)
+        })
+        .or_else(|| authored.uv_maps.iter().find(|layer| layer.name == "UVMap"))
+        .or_else(|| authored.uv_maps.first())
+        .map(|layer| layer.name.clone());
     let mut geometry = scene
         .entities
         .get(&id)
@@ -417,6 +467,27 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
     let mut new_uv: Option<Vec<[f32; 2]>> = None;
     let mut generated = false;
     let mut render_uv_name: Option<String> = None;
+    let render_uv_candidate = |bake_name: &str| -> Option<String> {
+        let render_name = if !default_name.is_empty() {
+            default_name.as_str()
+        } else if !active_name.is_empty() {
+            active_name.as_str()
+        } else {
+            authored
+                .uv_maps
+                .first()
+                .map(|layer| layer.name.as_str())
+                .unwrap_or("")
+        };
+        if !render_name.is_empty()
+            && render_name != bake_name
+            && authored.uv_map(render_name).is_some()
+        {
+            Some(render_name.to_owned())
+        } else {
+            None
+        }
+    };
     if let Some(name) = &requested {
         ensure!(
             p["unwrap"] != true && p.get("uv").is_none_or(Value::is_null),
@@ -429,20 +500,10 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
             &triangles,
             &evaluated_uvs,
             name,
-            picked_name.as_deref(),
+            carried_name.as_deref(),
         )?;
         new_uv = Some(uvs);
-        let render_name = if !default_name.is_empty() {
-            default_name.as_str()
-        } else {
-            active_name.as_str()
-        };
-        if !render_name.is_empty()
-            && render_name != name
-            && authored.uv_map(render_name).is_some()
-        {
-            render_uv_name = Some(render_name.to_owned());
-        }
+        render_uv_name = render_uv_candidate(name);
     } else {
         if let Some(uv) = p.get("uv").filter(|value| !value.is_null()) {
             ensure!(
@@ -464,21 +525,29 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
             new_uv = Some(atlas_uvs(triangles.len()));
             generated = true;
         }
-        if new_uv.is_none()
-            && !default_name.is_empty()
-            && picked_name.as_deref() != Some(default_name.as_str())
-            && authored.uv_map(&default_name).is_some()
-        {
-            let uvs = layer_triangle_uvs(
-                object,
-                &authored,
-                &positions,
-                &triangles,
-                &evaluated_uvs,
-                &default_name,
-                picked_name.as_deref(),
-            )?;
-            new_uv = Some(uvs);
+        // Bake into the active UV layer while keeping the render UV layer
+        // available for shader texture sampling during the bake.
+        if new_uv.is_none() && !generated {
+            let target_uv = if !active_name.is_empty() && authored.uv_map(&active_name).is_some() {
+                Some(active_name.as_str())
+            } else {
+                carried_name.as_deref()
+            };
+            if let Some(bake_name) = target_uv {
+                if carried_name.as_deref() != Some(bake_name) {
+                    let uvs = layer_triangle_uvs(
+                        object,
+                        &authored,
+                        &positions,
+                        &triangles,
+                        &evaluated_uvs,
+                        bake_name,
+                        carried_name.as_deref(),
+                    )?;
+                    new_uv = Some(uvs);
+                }
+                render_uv_name = render_uv_candidate(bake_name);
+            }
         }
     }
     if let Some(uvs) = new_uv {
@@ -523,7 +592,7 @@ pub fn bake(binary: &Path, blend: &Path, p: &Value) -> Result<Value> {
             &triangles,
             &evaluated_uvs,
             render_uv,
-            picked_name.as_deref(),
+            carried_name.as_deref(),
         )?;
         if rewrite_materials(&mut scene, id, geometry, render_uv) {
             render_attribute = Some((render_uv.clone(), render_uvs));

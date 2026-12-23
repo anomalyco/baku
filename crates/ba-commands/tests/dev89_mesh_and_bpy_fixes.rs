@@ -114,20 +114,21 @@ fn degenerate_repeated_vertex_faces_open_evaluate_and_export() {
         let patched = patch_corner_verts(&bytes, "BadMe", &[(4, 1), (7, 0)]);
         std::fs::write(&bad_path, &patched).unwrap();
 
-        // The generic attributes decode against the raw stored domains and
-        // filter to the surviving corners and faces.
+        // Preserve all stored corners and faces matching Blender 5.3 so
+        // loops.length, loop_total, and foreach_get stay consistent.
         let file = ba_blend::Blend::parse(&patched).unwrap();
         let id = file.ids("ME").find(|id| id.id_name() == "BadMe").unwrap();
         let mesh = file.mesh(id.old()).unwrap();
-        assert_eq!(mesh.face_verts(0), Some(&[0, 1, 2, 3][..]));
-        assert_eq!(mesh.face_count(), 1);
-        assert_eq!(mesh.corner_verts.len(), 4);
-        assert_eq!(mesh.edges.len(), 7);
+        assert_eq!(mesh.face_verts(0), Some(&[0, 1, 2, 3, 1][..]));
+        assert_eq!(mesh.face_verts(1), Some(&[0, 1, 0][..]));
+        assert_eq!(mesh.face_count(), 2);
+        assert_eq!(mesh.corner_verts.len(), 8);
+        assert_eq!(mesh.edges.len(), 6);
         let (attrs, _) = file.generic_attributes(&mesh).unwrap();
         let tone = attrs.iter().find(|a| a.name == "tone").unwrap();
         assert_eq!(
             tone.values,
-            ba_blend::mesh::AttributeValues::Float(vec![0.0, 0.1, 0.2, 0.3])
+            ba_blend::mesh::AttributeValues::Float(vec![0.0, 0.1, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0])
         );
         let mask = attrs.iter().find(|a| a.name == "mask").unwrap();
         assert_eq!(
@@ -135,13 +136,13 @@ fn degenerate_repeated_vertex_faces_open_evaluate_and_export() {
             ba_blend::mesh::AttributeValues::Float(vec![1.0, 2.0, 3.0, 4.0, 5.0])
         );
         let faceid = attrs.iter().find(|a| a.name == "faceid").unwrap();
-        assert_eq!(faceid.values, ba_blend::mesh::AttributeValues::Int(vec![7]));
+        assert_eq!(faceid.values, ba_blend::mesh::AttributeValues::Int(vec![7, 9]));
         let crease = attrs.iter().find(|a| a.name == "crease").unwrap();
         assert_eq!(
             crease.values,
-            ba_blend::mesh::AttributeValues::Float(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.0])
+            ba_blend::mesh::AttributeValues::Float(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
         );
-        assert_eq!(mesh.uvs.len(), 4);
+        assert_eq!(mesh.uvs.len(), 8);
         for (i, uv) in mesh.uvs.iter().enumerate() {
             assert!((uv[0] - (i * 2) as f32 * 0.05).abs() < 1e-6, "{uv:?}");
             assert!((uv[1] - (i * 2 + 1) as f32 * 0.05).abs() < 1e-6, "{uv:?}");
@@ -156,15 +157,24 @@ fn degenerate_repeated_vertex_faces_open_evaluate_and_export() {
             const polygons = me.polygons.length;
             const loops = me.loops.length;
             const first = me.polygons[0].vertices;
+            const firstTotal = me.polygons[0].loop_total;
+            const totals = new Int32Array(polygons);
+            me.polygons.foreach_get('loop_total', totals);
+            const sumTotals = Array.from(totals).reduce((a, b) => a + b, 0);
+            const loopVerts = new Int32Array(loops);
+            me.loops.foreach_get('vertex_index', loopVerts);
             const uvCount = me.uv_layers.length;
-            return [vertices, edges, polygons, loops, first, uvCount];
+            return [vertices, edges, polygons, loops, first, firstTotal, sumTotals, Array.from(loopVerts), uvCount];
         "#);
         assert_eq!(out[0], json!(5), "{out}");
-        assert_eq!(out[1], json!(7), "{out}");
-        assert_eq!(out[2], json!(1), "{out}");
-        assert_eq!(out[3], json!(4), "{out}");
-        assert_eq!(out[4], json!([0, 1, 2, 3]), "{out}");
-        assert_eq!(out[5], json!(1), "{out}");
+        assert_eq!(out[1], json!(6), "{out}");
+        assert_eq!(out[2], json!(2), "{out}");
+        assert_eq!(out[3], json!(8), "{out}");
+        assert_eq!(out[4], json!([0, 1, 2, 3, 1]), "{out}");
+        assert_eq!(out[5], json!(5), "{out}");
+        assert_eq!(out[6], json!(8), "{out}");
+        assert_eq!(out[7], json!([0, 1, 2, 3, 1, 0, 1, 0]), "{out}");
+        assert_eq!(out[8], json!(1), "{out}");
         s.ok(
             "export.glb",
             json!({"path": glb_path.to_string_lossy()}),

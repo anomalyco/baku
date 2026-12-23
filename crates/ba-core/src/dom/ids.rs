@@ -855,6 +855,16 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.string(key, "view_settings.look", "None")?;
             e.floats(key, "view_settings.exposure", &[0.0])?;
             e.floats(key, "view_settings.gamma", &[1.0])?;
+            if e.file.dna().find("BakeData").is_some() {
+                e.int(key, "r.bake.margin", 16)?;
+                e.int(key, "r.bake.width", 512)?;
+                e.int(key, "r.bake.height", 512)?;
+                e.int(key, "r.bake.flag", 1)?;
+                e.int(key, "r.bake.pass_filter", 478)?;
+                e.int(key, "r.bake.normal_space", 3)?;
+                e.int(key, "r.bake.displacement_space", 2)?;
+                e.string(key, "r.bake.filepath", "//")?;
+            }
             init_scene(e, key)?;
         }
         _ => {}

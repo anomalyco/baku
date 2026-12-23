@@ -77,6 +77,20 @@ pub struct MaterialNote {
     pub emissive_factor: Option<[f32; 3]>,
     /// KHR_materials_emissive_strength when greater than 1.
     pub emissive_strength: Option<f32>,
+    /// KHR_materials_clearcoat parameters.
+    pub clearcoat_factor: Option<f32>,
+    pub clearcoat_roughness_factor: Option<f32>,
+    pub clearcoat_texture: Option<TextureNote>,
+    pub clearcoat_roughness_texture: Option<TextureNote>,
+    pub clearcoat_normal_texture: Option<TextureNote>,
+    /// KHR_materials_transmission parameters.
+    pub transmission_factor: Option<f32>,
+    pub transmission_texture: Option<TextureNote>,
+    /// KHR_materials_sheen parameters.
+    pub sheen_color_factor: Option<[f32; 3]>,
+    pub sheen_roughness_factor: Option<f32>,
+    pub sheen_color_texture: Option<TextureNote>,
+    pub sheen_roughness_texture: Option<TextureNote>,
     pub alpha_mode: Option<String>,
     pub alpha_cutoff: Option<f32>,
     pub double_sided: Option<bool>,
@@ -91,6 +105,12 @@ impl MaterialNote {
             &self.normal,
             &self.occlusion,
             &self.emissive,
+            &self.clearcoat_texture,
+            &self.clearcoat_roughness_texture,
+            &self.clearcoat_normal_texture,
+            &self.transmission_texture,
+            &self.sheen_color_texture,
+            &self.sheen_roughness_texture,
         ]
         .into_iter()
         .flatten()
@@ -376,6 +396,176 @@ impl Document {
             self.extensions_used
                 .insert("KHR_materials_emissive_strength".into());
         }
+        // KHR_materials_clearcoat
+        let clearcoat_factor = note.clearcoat_factor.or_else(|| {
+            let w = scalar("coat_weight", 0.0);
+            (w > 0.0).then_some(w)
+        });
+        let clearcoat_roughness = note
+            .clearcoat_roughness_factor
+            .unwrap_or_else(|| scalar("coat_roughness", 0.03));
+        let clearcoat_tex = if uv {
+            note.clearcoat_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let clearcoat_rough_tex = if uv {
+            note.clearcoat_roughness_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let clearcoat_norm_tex = if uv {
+            note.clearcoat_normal_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| -> Result<Option<Json>> {
+                    let Some(mut info) = self.texture_info(t)? else {
+                        return Ok(None);
+                    };
+                    if let Some(scale) = t.scale {
+                        ensure!(scale.is_finite(), "non-finite clearcoat normal scale");
+                        info["scale"] = json!(scale);
+                    }
+                    Ok(Some(info))
+                })
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if clearcoat_factor.is_some_and(|v| v > 0.0) || clearcoat_tex.is_some() {
+            let factor = clearcoat_factor.unwrap_or(1.0);
+            ensure!(
+                factor.is_finite() && clearcoat_roughness.is_finite(),
+                "non-finite clearcoat parameter"
+            );
+            let mut ext = json!({
+                "clearcoatFactor": unit(factor),
+                "clearcoatRoughnessFactor": unit(clearcoat_roughness),
+            });
+            if let Some(info) = clearcoat_tex {
+                ext["clearcoatTexture"] = info;
+            }
+            if let Some(info) = clearcoat_rough_tex {
+                ext["clearcoatRoughnessTexture"] = info;
+            }
+            if let Some(info) = clearcoat_norm_tex {
+                ext["clearcoatNormalTexture"] = info;
+            }
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_clearcoat"] = ext;
+            self.extensions_used.insert("KHR_materials_clearcoat".into());
+        }
+
+        // KHR_materials_transmission
+        let transmission_factor = note.transmission_factor.or_else(|| {
+            let t = scalar("transmission", 0.0);
+            (t > 0.0).then_some(t)
+        });
+        let transmission_tex = if uv {
+            note.transmission_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if transmission_factor.is_some_and(|v| v > 0.0) || transmission_tex.is_some() {
+            let factor = transmission_factor.unwrap_or(1.0);
+            ensure!(factor.is_finite(), "non-finite transmission parameter");
+            let mut ext = json!({
+                "transmissionFactor": unit(factor),
+            });
+            if let Some(info) = transmission_tex {
+                ext["transmissionTexture"] = info;
+            }
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_transmission"] = ext;
+            self.extensions_used
+                .insert("KHR_materials_transmission".into());
+        }
+
+        // KHR_materials_sheen
+        let sheen_color = note.sheen_color_factor.or_else(|| {
+            let w = scalar("sheen_weight", 0.0);
+            if w > 0.0 {
+                let tint = match param("sheen_tint") {
+                    Some(Value::F3(rgb)) => *rgb,
+                    _ => [1.0, 1.0, 1.0],
+                };
+                Some([tint[0] * w, tint[1] * w, tint[2] * w])
+            } else {
+                None
+            }
+        });
+        let sheen_roughness = note
+            .sheen_roughness_factor
+            .unwrap_or_else(|| scalar("sheen_roughness", 0.5));
+        let sheen_color_tex = if uv {
+            note.sheen_color_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let sheen_rough_tex = if uv {
+            note.sheen_roughness_texture
+                .as_ref()
+                .filter(|t| t.bytes.is_some())
+                .map(|t| self.texture_info(t))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if sheen_color.is_some_and(|c| c.iter().any(|&v| v > 0.0)) || sheen_color_tex.is_some() {
+            let color = sheen_color.unwrap_or([1.0, 1.0, 1.0]);
+            ensure!(
+                color.iter().all(|v| v.is_finite()) && sheen_roughness.is_finite(),
+                "non-finite sheen parameter"
+            );
+            let mut ext = json!({
+                "sheenColorFactor": color.map(unit),
+                "sheenRoughnessFactor": unit(sheen_roughness),
+            });
+            if let Some(info) = sheen_color_tex {
+                ext["sheenColorTexture"] = info;
+            }
+            if let Some(info) = sheen_rough_tex {
+                ext["sheenRoughnessTexture"] = info;
+            }
+            let extensions = material
+                .as_object_mut()
+                .expect("material object")
+                .entry("extensions")
+                .or_insert_with(|| json!({}));
+            extensions["KHR_materials_sheen"] = ext;
+            self.extensions_used.insert("KHR_materials_sheen".into());
+        }
+
         if !note.name.is_empty() {
             material["name"] = json!(note.name);
         }

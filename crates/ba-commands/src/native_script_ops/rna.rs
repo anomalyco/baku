@@ -4549,6 +4549,21 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
                     .ok_or_else(|| ShimError::range("vertex index out of range"))?;
                 Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
             }
+            ("polygons", "normal" | "center") => {
+                let vals = run.engine.foreach_get_floats(handle, "polygons", &attr, 3)?;
+                let s = idx
+                    .checked_mul(3)
+                    .filter(|&s| s + 3 <= vals.len())
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                Ok(HostValue::from_json(&json!(&vals[s..s + 3])))
+            }
+            ("polygons", "area") => {
+                let vals = run.engine.foreach_get_floats(handle, "polygons", "area", 1)?;
+                let &v = vals
+                    .get(idx)
+                    .ok_or_else(|| ShimError::range("polygon index out of range"))?;
+                Ok(HostValue::Number(f64::from(v)))
+            }
             ("polygons", "material_index" | "use_smooth") => {
                 let vals = run.engine.foreach_get_ints(handle, "polygons", &attr, 1)?;
                 let &v = vals

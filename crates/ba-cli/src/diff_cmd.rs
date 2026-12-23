@@ -47,6 +47,8 @@ Options:
   --device <DEV>         GPU | CPU | AUTO (default: GPU on macOS Metal, AUTO elsewhere)
   --spp <N>              Cycles samples per pixel per tile (default: 24)
   --size <WxH>           Per-tile resolution (default: 480x420)
+  --render <true|false>  Render contact sheet PNG (default: true; --no-render skips rendering)
+  --preset <PRESET>      cycles (default) | workbench (fast pure-Rust rasterizer, no Cycles)
 ";
 
 pub fn handles(cmd: &str) -> bool {
@@ -77,7 +79,10 @@ pub fn describe(globals: &Globals, list: &[String]) -> i32 {
             "views": "string[] (optional) — views such as ['before','after','3/4','rear_3/4','side','top'] or ['3/4','front','side','top']",
             "mode": "'overlay' | 'heatmap' | 'both' (default 'overlay')",
             "device": "'GPU' | 'CPU' | 'AUTO'",
-            "spp": "integer (default 24)"
+            "spp": "integer (default 24)",
+            "render": "boolean (default true) — set false to return pure geometry/object diff without rendering",
+            "contact_sheet": "boolean (alias for render)",
+            "preset": "'cycles' | 'workbench' (default 'cycles') — 'workbench' renders via fast pure-Rust rasterizer without launching Cycles"
         },
         "returns": {
             "identical": "boolean",
@@ -166,6 +171,11 @@ fn parse_cli_args(args: &[String]) -> std::result::Result<Value, String> {
             continue;
         }
         if let Some(flag) = tok.strip_prefix("--") {
+            if matches!(flag, "no-render" | "no_render" | "no-contact-sheet" | "no_contact_sheet") {
+                map.insert("render".into(), Value::Bool(false));
+                i += 1;
+                continue;
+            }
             let (k, inline_v) = flag
                 .split_once('=')
                 .map_or((flag, None), |(f, v)| (f, Some(v.to_owned())));
@@ -281,6 +291,17 @@ fn apply_flag(map: &mut Map<String, Value>, key: &str, val: &str) -> std::result
             map.insert("tile_width".into(), json!(w));
             map.insert("tile_height".into(), json!(h));
         }
+        "render" | "contact-sheet" | "contact_sheet" => {
+            let b = match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => true,
+                "false" | "0" | "no" => false,
+                _ => return Err(format!("--{key} expects true or false")),
+            };
+            map.insert("render".into(), Value::Bool(b));
+        }
+        "preset" => {
+            map.insert("preset".into(), Value::String(val.to_owned()));
+        }
         other => return Err(format!("unknown option '--{other}'")),
     }
     Ok(())
@@ -393,6 +414,8 @@ struct DiffRequest {
     spp: u32,
     tile_w: u32,
     tile_h: u32,
+    render: bool,
+    preset: String,
 }
 
 fn parse_request(params: &Value) -> Result<DiffRequest> {
@@ -417,6 +440,9 @@ fn parse_request(params: &Value) -> Result<DiffRequest> {
                     | "tile_height"
                     | "width"
                     | "height"
+                    | "render"
+                    | "contact_sheet"
+                    | "preset"
                     | "session"
             ),
             "unknown parameter '{key}' for spatial.visual_diff"
@@ -522,6 +548,27 @@ fn parse_request(params: &Value) -> Result<DiffRequest> {
             .context("'tile_height' must be in 64..=4096")? as u32,
     };
 
+    let render_flag = match params.get("render") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => bail!("'render' must be a boolean"),
+    };
+    let sheet_flag = match params.get("contact_sheet") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => bail!("'contact_sheet' must be a boolean"),
+    };
+    let render = render_flag.or(sheet_flag).unwrap_or(true);
+    let preset = match params.get("preset") {
+        None | Some(Value::Null) => "cycles".to_owned(),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "cycles" | "default" => "cycles".to_owned(),
+            "workbench" | "fast" | "preview" | "software" => "workbench".to_owned(),
+            other => bail!("invalid preset '{other}': expected 'cycles' or 'workbench'"),
+        },
+        Some(_) => bail!("'preset' must be a string ('cycles' or 'workbench')"),
+    };
+
     Ok(DiffRequest {
         before,
         after,
@@ -533,6 +580,8 @@ fn parse_request(params: &Value) -> Result<DiffRequest> {
         spp,
         tile_w,
         tile_h,
+        render,
+        preset,
     })
 }
 
@@ -720,6 +769,17 @@ fn execute_local(globals: &Globals, params: &Value) -> Result<Value> {
     let analysis = analyze_scenes(&before_surfaces, &after_surfaces, req.tolerance_m);
     let compute_ms = round3_scalar(t_compute.elapsed().as_secs_f64() * 1000.0);
 
+    if !req.render {
+        return Ok(build_json_report(
+            &analysis,
+            req.tolerance_m,
+            None,
+            "none",
+            compute_ms,
+            0.0,
+        ));
+    }
+
     let t_render = Instant::now();
     let renderer_used = render_contact_sheet(
         globals,
@@ -735,7 +795,7 @@ fn execute_local(globals: &Globals, params: &Value) -> Result<Value> {
     Ok(build_json_report(
         &analysis,
         req.tolerance_m,
-        &out_str,
+        Some(out_str.as_str()),
         renderer_used,
         compute_ms,
         render_ms,
@@ -1526,7 +1586,7 @@ fn round4_v3(v: V3) -> [f64; 3] {
 fn build_json_report(
     analysis: &DiffAnalysis,
     tolerance_m: f64,
-    out_image: &str,
+    out_image: Option<&str>,
     renderer: &str,
     compute_ms: f64,
     render_ms: f64,
@@ -1624,6 +1684,7 @@ fn build_json_report(
         "tolerance_m": tolerance_m,
         "out_image": out_image,
         "diff_path": out_image,
+        "rendered": out_image.is_some(),
         "added_objects": added_json,
         "removed_objects": removed_json,
         "moved_objects": moved_json,
@@ -2771,52 +2832,58 @@ fn render_contact_sheet(
         }
     }
 
-    let slot_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-    let _gpu_guard = if req.device != "CPU" && !slot_held {
-        crate::gpu_cmd::acquire(globals, "spatial.visual_diff").ok().flatten()
-    } else {
-        None
+    let render_software = || -> Vec<RgbaImage> {
+        let mut tiles = Vec::with_capacity(panels.len());
+        for (idx, p) in panels.iter().enumerate() {
+            let buckets = match p.kind {
+                PanelSceneKind::BeforeRef => &before_buckets,
+                PanelSceneKind::AfterRef => &after_buckets,
+                PanelSceneKind::OverlayDiff => &overlay_buckets,
+                PanelSceneKind::HeatmapDiff => &heatmap_buckets,
+            };
+            tiles.push(render_panel_software_ssaa(
+                buckets,
+                &cams[idx],
+                req.tile_w,
+                req.tile_h,
+            ));
+        }
+        tiles
     };
 
-    let cycles_attempt = (|| -> Result<Vec<RgbaImage>> {
-        let mut slots: Vec<Option<RgbaImage>> = (0..panels.len()).map(|_| None).collect();
-        for (buckets, group) in [
-            (&before_buckets, &by_before),
-            (&after_buckets, &by_after),
-            (&overlay_buckets, &by_overlay),
-            (&heatmap_buckets, &by_heatmap),
-        ] {
-            for (idx, img) in
-                try_render_kind_cycles(buckets, group, req.tile_w, req.tile_h, req.spp, &req.device)?
-            {
-                slots[idx] = Some(img);
-            }
-        }
-        slots
-            .into_iter()
-            .map(|s| s.context("missing rendered tile"))
-            .collect()
-    })();
+    let (mut rendered_tiles, renderer_label) = if req.preset == "workbench" {
+        (render_software(), "workbench")
+    } else {
+        let slot_held = std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
+        let _gpu_guard = if req.device != "CPU" && !slot_held {
+            crate::gpu_cmd::acquire(globals, "spatial.visual_diff").ok().flatten()
+        } else {
+            None
+        };
 
-    let (mut rendered_tiles, renderer_label) = match cycles_attempt {
-        Ok(tiles) => (tiles, "cycles"),
-        Err(_) => {
-            let mut tiles = Vec::with_capacity(panels.len());
-            for (idx, p) in panels.iter().enumerate() {
-                let buckets = match p.kind {
-                    PanelSceneKind::BeforeRef => &before_buckets,
-                    PanelSceneKind::AfterRef => &after_buckets,
-                    PanelSceneKind::OverlayDiff => &overlay_buckets,
-                    PanelSceneKind::HeatmapDiff => &heatmap_buckets,
-                };
-                tiles.push(render_panel_software_ssaa(
-                    buckets,
-                    &cams[idx],
-                    req.tile_w,
-                    req.tile_h,
-                ));
+        let cycles_attempt = (|| -> Result<Vec<RgbaImage>> {
+            let mut slots: Vec<Option<RgbaImage>> = (0..panels.len()).map(|_| None).collect();
+            for (buckets, group) in [
+                (&before_buckets, &by_before),
+                (&after_buckets, &by_after),
+                (&overlay_buckets, &by_overlay),
+                (&heatmap_buckets, &by_heatmap),
+            ] {
+                for (idx, img) in
+                    try_render_kind_cycles(buckets, group, req.tile_w, req.tile_h, req.spp, &req.device)?
+                {
+                    slots[idx] = Some(img);
+                }
             }
-            (tiles, "software_ssaa")
+            slots
+                .into_iter()
+                .map(|s| s.context("missing rendered tile"))
+                .collect()
+        })();
+
+        match cycles_attempt {
+            Ok(tiles) => (tiles, "cycles"),
+            Err(_) => (render_software(), "software_ssaa"),
         }
     };
 

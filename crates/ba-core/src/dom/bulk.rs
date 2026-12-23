@@ -596,6 +596,119 @@ fn read_material_indices(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> R
     Ok(extracted.material_indices)
 }
 
+fn newell_polygon_vec(positions: &[f32], verts: &[i32]) -> Result<[f64; 3]> {
+    let nverts = positions.len() / 3;
+    let at = |v: i32| -> Result<[f64; 3]> {
+        let i = usize::try_from(v)
+            .ok()
+            .filter(|&i| i < nverts)
+            .ok_or_else(|| ShimError::invalid("polygon vertex index out of range"))?;
+        Ok([
+            f64::from(positions[i * 3]),
+            f64::from(positions[i * 3 + 1]),
+            f64::from(positions[i * 3 + 2]),
+        ])
+    };
+    if verts.is_empty() {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let mut sum = [0.0_f64; 3];
+    let mut prev = at(verts[verts.len() - 1])?;
+    for &v in verts {
+        let curr = at(v)?;
+        sum[0] += (prev[1] - curr[1]) * (prev[2] + curr[2]);
+        sum[1] += (prev[2] - curr[2]) * (prev[0] + curr[0]);
+        sum[2] += (prev[0] - curr[0]) * (prev[1] + curr[1]);
+        prev = curr;
+    }
+    Ok(sum)
+}
+
+fn read_polygon_normals(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+    if counts.faces == 0 {
+        return Ok(Vec::new());
+    }
+    let positions = read_positions(mesh, attrs, counts.verts)?;
+    let corners = read_corner_verts(mesh, attrs, counts.corners)?;
+    let offsets = read_face_offsets(mesh, counts.faces)?;
+    let mut out = Vec::with_capacity(counts.faces * 3);
+    for pair in offsets.windows(2) {
+        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let verts = corners
+            .get(start..end)
+            .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
+        let n = newell_polygon_vec(&positions, verts)?;
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len > 0.0 && len.is_finite() {
+            out.push((n[0] / len) as f32);
+            out.push((n[1] / len) as f32);
+            out.push((n[2] / len) as f32);
+        } else {
+            out.extend_from_slice(&[0.0, 0.0, 0.0]);
+        }
+    }
+    Ok(out)
+}
+
+fn read_polygon_centers(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+    if counts.faces == 0 {
+        return Ok(Vec::new());
+    }
+    let positions = read_positions(mesh, attrs, counts.verts)?;
+    let nverts = positions.len() / 3;
+    let corners = read_corner_verts(mesh, attrs, counts.corners)?;
+    let offsets = read_face_offsets(mesh, counts.faces)?;
+    let mut out = Vec::with_capacity(counts.faces * 3);
+    for pair in offsets.windows(2) {
+        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let verts = corners
+            .get(start..end)
+            .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
+        if verts.is_empty() {
+            out.extend_from_slice(&[0.0, 0.0, 0.0]);
+            continue;
+        }
+        let mut sum = [0.0_f64; 3];
+        for &v in verts {
+            let i = usize::try_from(v)
+                .ok()
+                .filter(|&i| i < nverts)
+                .ok_or_else(|| ShimError::invalid("polygon vertex index out of range"))?;
+            sum[0] += f64::from(positions[i * 3]);
+            sum[1] += f64::from(positions[i * 3 + 1]);
+            sum[2] += f64::from(positions[i * 3 + 2]);
+        }
+        let inv = 1.0 / (verts.len() as f64);
+        out.push((sum[0] * inv) as f32);
+        out.push((sum[1] * inv) as f32);
+        out.push((sum[2] * inv) as f32);
+    }
+    Ok(out)
+}
+
+fn read_polygon_areas(mesh: Value<'_>, attrs: &[AttrInfo], counts: &MeshCounts) -> Result<Vec<f32>> {
+    if counts.faces == 0 {
+        return Ok(Vec::new());
+    }
+    let positions = read_positions(mesh, attrs, counts.verts)?;
+    let corners = read_corner_verts(mesh, attrs, counts.corners)?;
+    let offsets = read_face_offsets(mesh, counts.faces)?;
+    let mut out = Vec::with_capacity(counts.faces);
+    for pair in offsets.windows(2) {
+        let start = usize::try_from(pair[0]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let end = usize::try_from(pair[1]).map_err(|_| ShimError::invalid("negative face offset"))?;
+        let verts = corners
+            .get(start..end)
+            .ok_or_else(|| ShimError::invalid("face offset outside corners"))?;
+        let n = newell_polygon_vec(&positions, verts)?;
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        out.push((0.5 * len) as f32);
+    }
+    Ok(out)
+}
+
 fn read_sharp_faces(mesh: Value<'_>, attrs: &[AttrInfo], faces: usize) -> Result<Vec<i32>> {
     if let Some(attr) = find_attr(attrs, "sharp_face", Some(DOMAIN_FACE), Some(DT_BOOL)) {
         return read_attr_ints(mesh, &attr, Some(faces), 1);
@@ -1104,7 +1217,28 @@ fn read_floats(
                 "unsupported vertex property '{other}'"
             ))),
         },
-        "loops" | "loop" | "polygons" | "polygon" => {
+        "polygons" | "polygon" => match attribute {
+            "normal" => {
+                if width != 3 {
+                    return Err(ShimError::value("polygon normals have width 3"));
+                }
+                read_polygon_normals(mesh, &attrs, &counts)
+            }
+            "center" => {
+                if width != 3 {
+                    return Err(ShimError::value("polygon centers have width 3"));
+                }
+                read_polygon_centers(mesh, &attrs, &counts)
+            }
+            "area" => {
+                if width != 1 {
+                    return Err(ShimError::value("polygon areas have width 1"));
+                }
+                read_polygon_areas(mesh, &attrs, &counts)
+            }
+            _ => Err(ShimError::value("integer collection; use foreach_get_ints")),
+        },
+        "loops" | "loop" => {
             Err(ShimError::value("integer collection; use foreach_get_ints"))
         }
         _ => {
@@ -1196,11 +1330,23 @@ fn read_ints(
                 }
                 read_corner_edges(mesh, &attrs, counts.corners)
             }
+            "index" => {
+                if width != 1 {
+                    return Err(ShimError::value("loop indices have width 1"));
+                }
+                Ok((0..counts.corners as i32).collect())
+            }
             other => Err(ShimError::value(format!(
                 "unsupported loop property '{other}'"
             ))),
         },
         "polygons" | "polygon" => match attribute {
+            "index" => {
+                if width != 1 {
+                    return Err(ShimError::value("polygon indices have width 1"));
+                }
+                Ok((0..counts.faces as i32).collect())
+            }
             "loop_total" => {
                 if width != 1 {
                     return Err(ShimError::value("face sizes have width 1"));

@@ -515,6 +515,9 @@ mod collider_eval;
 mod softbody_gpu;
 
 #[cfg(feature = "script")]
+#[path = "bake_join_polygons_parity.rs"]
+mod bake_join_polygons_parity;
+#[cfg(feature = "script")]
 #[path = "dev89_mesh_and_bpy_fixes.rs"]
 mod dev89_mesh_and_bpy_fixes;
 

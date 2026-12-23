@@ -49,14 +49,27 @@ try {
     }
     sc.render.engine="CYCLES";
     sc.cycles.samples=params.samples ?? 16;
-    sc.cycles.device=(params.device ?? "CPU")==="CPU" ? "CPU" : "GPU";
+    const requestedDevice = (params.device ?? "AUTO").toUpperCase();
+    sc.cycles.device = requestedDevice === "CPU" ? "CPU" : "GPU";
     C.view_layer.objects.active=obj;
     const bakeArgs = {
         type, margin: params.margin ?? 0, use_clear: params.use_clear ?? true,
         uv_layer: uv.name, normal_space: params.normal_space ?? "OBJECT",
-        width, height
+        width, height, device: requestedDevice
     };
-    if (params.pass_filter !== undefined) bakeArgs.pass_filter = params.pass_filter;
+    if (params.pass_filter !== undefined) {
+        bakeArgs.pass_filter = params.pass_filter;
+    } else if (
+        params.pass_direct !== undefined ||
+        params.pass_indirect !== undefined ||
+        params.pass_color !== undefined
+    ) {
+        const pf = [];
+        if (params.pass_direct ?? true) pf.push("DIRECT");
+        if (params.pass_indirect ?? true) pf.push("INDIRECT");
+        if (params.pass_color ?? true) pf.push("COLOR");
+        bakeArgs.pass_filter = pf;
+    }
     if (params.samples !== undefined) bakeArgs.samples = params.samples;
     const status=await bpy.ops.object.bake(bakeArgs,
         {active_object:obj.name, selected_objects:[obj.name]});

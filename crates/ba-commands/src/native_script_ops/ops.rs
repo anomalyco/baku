@@ -64,6 +64,7 @@ const NATIVE: &[(&str, &[&str])] = &[
     ("object.mode_set", &["mode", "toggle"]),
     ("object.select_all", &["action"]),
     ("object.delete", &["use_global", "confirm"]),
+    ("object.join", &[]),
     ("object.shade_smooth", &["keep_sharp_edges"]),
     ("object.shade_flat", &["keep_sharp_edges"]),
     ("image.new", &["name", "width", "height", "color", "alpha", "generated_type", "float", "use_stereo_3d", "tiled"]),
@@ -816,6 +817,7 @@ fn add_mesh(
 /// layer's selection.
 struct Targets {
     selected: Option<Vec<Handle>>,
+    explicit_selected: bool,
     active: Option<Handle>,
 }
 
@@ -866,11 +868,16 @@ impl Targets {
                 }
             }
         }
+        let explicit_selected = selected.is_some();
         // An override of the active object alone is the object the operator works on.
         if selected.is_none() {
             selected = active.map(|object| vec![object]);
         }
-        Ok(Self { selected, active })
+        Ok(Self {
+            selected,
+            explicit_selected,
+            active,
+        })
     }
 
     fn selected(&self, engine: &NativeEngine) -> Rna<Vec<Handle>> {
@@ -893,6 +900,429 @@ fn delete(engine: &mut NativeEngine, doomed: &[Handle]) -> Rna<()> {
         engine.remove_object_unlinking(*object)?;
     }
     Ok(())
+}
+
+fn object_world_dmat4(engine: &NativeEngine, handle: Handle) -> Rna<glam::DMat4> {
+    let raw = engine.get_json(handle, "matrix_world")?;
+    let arr = raw
+        .as_array()
+        .filter(|a| a.len() == 16)
+        .ok_or_else(|| ShimError::invalid("invalid object matrix_world"))?;
+    let mut cols = [0.0_f64; 16];
+    for (slot, item) in cols.iter_mut().zip(arr) {
+        *slot = item
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ShimError::invalid("non-finite object matrix_world"))?;
+    }
+    Ok(glam::DMat4::from_cols_array(&cols))
+}
+
+fn join_objects(engine: &mut NativeEngine, targets: &Targets) -> Rna<&'static str> {
+    use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+    use std::collections::{HashMap, HashSet};
+
+    let active = targets
+        .active
+        .or_else(|| engine.active_object())
+        .ok_or_else(|| ShimError::invalid("object.join: no active mesh object to join into"))?;
+    let active_val = engine.value(active)?;
+    if active_val.int("type") != 1 {
+        return Err(ShimError::invalid(
+            "object.join: active object is not a mesh",
+        ));
+    }
+    let active_mesh_handle = engine
+        .ptr(active, "data")?
+        .ok_or_else(|| ShimError::invalid("object.join: active object has no mesh data"))?;
+
+    // If selected_objects was explicitly provided in context override, use it;
+    // otherwise use the scene's current selected objects (even if only `object` /
+    // `active_object` was overridden, matching Blender's temp_override).
+    let selected_raw = if targets.explicit_selected {
+        targets.selected(engine)?
+    } else {
+        engine.selected_objects()?
+    };
+
+    let mut mesh_objects: Vec<Handle> = Vec::new();
+    let mut seen_objs: HashSet<Handle> = HashSet::new();
+    // Ensure active is first if it is in the selected set or if selected_objects was overridden
+    // without active, matching Blender: active must be selected (or explicit active_object).
+    let mut selected_meshes: Vec<Handle> = Vec::new();
+    for obj in selected_raw {
+        if seen_objs.insert(obj)
+            && engine.value(obj).is_ok_and(|v| v.int("type") == 1)
+            && engine.ptr(obj, "data")?.is_some()
+        {
+            selected_meshes.push(obj);
+        }
+    }
+    if selected_meshes.is_empty() {
+        return Ok("CANCELLED");
+    }
+    if !selected_meshes.contains(&active) {
+        if targets.active.is_some() {
+            mesh_objects.push(active);
+        } else {
+            return Ok("CANCELLED");
+        }
+    } else {
+        mesh_objects.push(active);
+    }
+    for obj in selected_meshes {
+        if obj != active {
+            mesh_objects.push(obj);
+        }
+    }
+    if mesh_objects.len() == 1 {
+        return Ok("FINISHED");
+    }
+
+    let active_world = object_world_dmat4(engine, active)?;
+    let det = active_world.determinant();
+    if !det.is_finite() || det.abs() <= 1e-30 {
+        return Err(ShimError::value(
+            "object.join: active object transform is not invertible",
+        ));
+    }
+    let active_inv = active_world.inverse();
+
+    #[derive(Clone)]
+    enum AttrData {
+        Floats(Vec<f32>),
+        Ints(Vec<i32>),
+    }
+
+    struct SourceAttr {
+        name: String,
+        domain: MeshAttributeDomain,
+        ty: MeshAttributeType,
+        data: AttrData,
+    }
+
+    struct SourceSnapshot {
+        object: Handle,
+        rel: glam::DMat4,
+        mesh: ba_blend::mesh::Mesh,
+        materials: Vec<Option<Handle>>,
+        uv_layers: Vec<(String, Vec<[f32; 2]>)>,
+        attrs: Vec<SourceAttr>,
+    }
+
+    let active_mesh_val = engine.value(active_mesh_handle)?;
+    let active_uv_attr = active_mesh_val.string("active_uv_map_attribute").to_owned();
+    let default_uv_attr = active_mesh_val.string("default_uv_map_attribute").to_owned();
+    let active_color_attr = active_mesh_val.string("active_color_attribute").to_owned();
+    let default_color_attr = active_mesh_val.string("default_color_attribute").to_owned();
+
+    let mut snapshots: Vec<SourceSnapshot> = Vec::with_capacity(mesh_objects.len());
+    for &obj in &mesh_objects {
+        let world = object_world_dmat4(engine, obj)?;
+        let rel = if obj == active {
+            glam::DMat4::IDENTITY
+        } else {
+            active_inv * world
+        };
+        let mesh = engine.mesh_read(obj)?;
+        let materials = engine.material_slots(obj)?;
+        let uv_layers: Vec<(String, Vec<[f32; 2]>)> = mesh
+            .uv_maps
+            .iter()
+            .map(|u| (u.name.clone(), u.values.as_ref().to_vec()))
+            .collect();
+        let uv_names: HashSet<&str> = uv_layers.iter().map(|(n, _)| n.as_str()).collect();
+        let mut attrs = Vec::new();
+        for info in engine.mesh_attributes(obj)? {
+            let name = info.name.as_str();
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "position" | "material_index" | "sharp_face" | "sharp_edge"
+                )
+                || uv_names.contains(name)
+            {
+                continue;
+            }
+            let Some(domain) = MeshAttributeDomain::from_name(info.domain) else {
+                continue;
+            };
+            let Some(ty) = MeshAttributeType::from_name(info.data_type) else {
+                continue;
+            };
+            let coll = format!("attributes.{name}");
+            let data = match ty {
+                MeshAttributeType::Int | MeshAttributeType::Bool => {
+                    AttrData::Ints(engine.foreach_get_ints(obj, &coll, "value", 1)?)
+                }
+                MeshAttributeType::Float => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 1)?)
+                }
+                MeshAttributeType::Float2 => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "vector", 2)?)
+                }
+                MeshAttributeType::FloatVector => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "vector", 3)?)
+                }
+                MeshAttributeType::Quaternion => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "value", 4)?)
+                }
+                MeshAttributeType::FloatColor | MeshAttributeType::ByteColor => {
+                    AttrData::Floats(engine.foreach_get_floats(obj, &coll, "color", 4)?)
+                }
+            };
+            attrs.push(SourceAttr {
+                name: info.name,
+                domain,
+                ty,
+                data,
+            });
+        }
+        snapshots.push(SourceSnapshot {
+            object: obj,
+            rel,
+            mesh,
+            materials,
+            uv_layers,
+            attrs,
+        });
+    }
+
+    // Merge materials (preserve active's slots first, deduplicate joined materials).
+    let mut merged_materials: Vec<Option<Handle>> = snapshots[0].materials.clone();
+    let mut slot_remaps: Vec<Vec<i32>> = Vec::with_capacity(snapshots.len());
+    for (idx, snap) in snapshots.iter().enumerate() {
+        if idx == 0 {
+            slot_remaps.push((0..snap.materials.len() as i32).collect());
+            continue;
+        }
+        let mut remap = Vec::with_capacity(snap.materials.len());
+        for &mat_opt in &snap.materials {
+            if let Some(existing) = merged_materials.iter().position(|&m| m == mat_opt) {
+                remap.push(existing as i32);
+            } else {
+                let slot = merged_materials.len() as i32;
+                merged_materials.push(mat_opt);
+                remap.push(slot);
+            }
+        }
+        slot_remaps.push(remap);
+    }
+
+    // Merge geometry: positions, edges, polygons, corners, sharp flags, material_indices.
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut edges: Vec<[i32; 2]> = Vec::new();
+    let mut sharp_edge: Vec<bool> = Vec::new();
+    let mut corner_verts: Vec<i32> = Vec::new();
+    let mut face_offsets: Vec<i32> = Vec::new();
+    let mut material_indices: Vec<i32> = Vec::new();
+    let mut sharp_face: Vec<bool> = Vec::new();
+    let any_sharp_edge = snapshots.iter().any(|s| !s.mesh.sharp_edge.is_empty());
+    let any_sharp_face = snapshots.iter().any(|s| !s.mesh.sharp_face.is_empty());
+    let any_materials = !merged_materials.is_empty();
+
+    for (snap_idx, snap) in snapshots.iter().enumerate() {
+        let v_offset = i32::try_from(positions.len())
+            .map_err(|_| ShimError::range("object.join: too many vertices"))?;
+        for &p in &snap.mesh.positions {
+            let world_p = snap
+                .rel
+                .transform_point3(glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+            positions.push([world_p.x as f32, world_p.y as f32, world_p.z as f32]);
+        }
+        for &[a, b] in &snap.mesh.edges {
+            edges.push([a + v_offset, b + v_offset]);
+        }
+        if any_sharp_edge {
+            if snap.mesh.sharp_edge.len() == snap.mesh.edges.len() {
+                sharp_edge.extend_from_slice(&snap.mesh.sharp_edge);
+            } else {
+                sharp_edge.resize(sharp_edge.len() + snap.mesh.edges.len(), false);
+            }
+        }
+        let nfaces = snap.mesh.face_count();
+        for face in 0..nfaces {
+            if face_offsets.is_empty() {
+                face_offsets.push(0);
+            }
+            let start = snap.mesh.face_offsets[face] as usize;
+            let end = snap.mesh.face_offsets[face + 1] as usize;
+            for &v in &snap.mesh.corner_verts[start..end] {
+                corner_verts.push(v + v_offset);
+            }
+            face_offsets.push(
+                i32::try_from(corner_verts.len())
+                    .map_err(|_| ShimError::range("object.join: too many corners"))?,
+            );
+            if any_materials {
+                let raw_mat = snap.mesh.material_indices.get(face).copied().unwrap_or(0);
+                let remapped = slot_remaps[snap_idx]
+                    .get(raw_mat.max(0) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                material_indices.push(remapped);
+            }
+            if any_sharp_face {
+                sharp_face.push(snap.mesh.sharp_face.get(face).copied().unwrap_or(false));
+            }
+        }
+    }
+
+    // Collect union of UV layer names in order (active's first).
+    let mut uv_order: Vec<String> = Vec::new();
+    let mut uv_seen: HashSet<String> = HashSet::new();
+    for snap in &snapshots {
+        for (name, _) in &snap.uv_layers {
+            if uv_seen.insert(name.clone()) {
+                uv_order.push(name.clone());
+            }
+        }
+    }
+    let merged_uvs: Vec<(String, Vec<f32>)> = uv_order
+        .iter()
+        .map(|name| {
+            let mut flat = Vec::with_capacity(corner_verts.len() * 2);
+            for snap in &snapshots {
+                let ncorners = snap.mesh.corner_verts.len();
+                if let Some((_, vals)) = snap.uv_layers.iter().find(|(n, _)| n == name)
+                    && vals.len() == ncorners
+                {
+                    for &[u, v] in vals {
+                        flat.push(u);
+                        flat.push(v);
+                    }
+                } else {
+                    flat.resize(flat.len() + ncorners * 2, 0.0);
+                }
+            }
+            (name.clone(), flat)
+        })
+        .collect();
+
+    // Collect union of custom & color attributes by name (active's first).
+    let mut attr_order: Vec<(String, MeshAttributeDomain, MeshAttributeType)> = Vec::new();
+    let mut attr_index: HashMap<String, usize> = HashMap::new();
+    for snap in &snapshots {
+        for a in &snap.attrs {
+            if !attr_index.contains_key(&a.name) {
+                attr_index.insert(a.name.clone(), attr_order.len());
+                attr_order.push((a.name.clone(), a.domain, a.ty));
+            }
+        }
+    }
+
+    // Apply merged materials to active mesh BEFORE mesh_replace so material_indices validate cleanly.
+    if any_materials {
+        engine.clear_materials(active_mesh_handle)?;
+        for mat in merged_materials.iter().flatten() {
+            engine.append_material(active_mesh_handle, *mat)?;
+        }
+    }
+
+    // Replace geometry on active's mesh datablock.
+    let geometry = MeshGeometry {
+        positions,
+        edges,
+        corner_verts,
+        face_offsets,
+        uvs: Vec::new(),
+        material_indices,
+        sharp_face,
+        sharp_edge,
+    };
+    engine.mesh_replace_dropping_attrs(active_mesh_handle, &geometry)?;
+
+    // Write merged UV layers.
+    for (name, flat) in &merged_uvs {
+        engine.mesh_attribute_set(
+            active_mesh_handle,
+            name,
+            MeshAttributeDomain::Corner,
+            MeshAttributeType::Float2,
+            MeshAttributeValues::Floats(flat),
+        )?;
+    }
+    if !active_uv_attr.is_empty() && uv_seen.contains(&active_uv_attr) {
+        let _ = engine.set_json(active_mesh_handle, "active_uv_map_attribute", json!(active_uv_attr));
+    }
+    if !default_uv_attr.is_empty() && uv_seen.contains(&default_uv_attr) {
+        let _ = engine.set_json(active_mesh_handle, "default_uv_map_attribute", json!(default_uv_attr));
+    }
+
+    // Write merged color & custom attributes across all domains.
+    for (name, domain, ty) in &attr_order {
+        let width = ty.width();
+        let count_of = |snap: &SourceSnapshot| match domain {
+            MeshAttributeDomain::Point => snap.mesh.positions.len(),
+            MeshAttributeDomain::Edge => snap.mesh.edges.len(),
+            MeshAttributeDomain::Face => snap.mesh.face_count(),
+            MeshAttributeDomain::Corner => snap.mesh.corner_verts.len(),
+        };
+        match ty {
+            MeshAttributeType::Int | MeshAttributeType::Bool => {
+                let mut merged = Vec::new();
+                for snap in &snapshots {
+                    let n = count_of(snap);
+                    if let Some(src) = snap.attrs.iter().find(|a| a.name == *name && a.domain == *domain) {
+                        match &src.data {
+                            AttrData::Ints(vals) if vals.len() == n => merged.extend_from_slice(vals),
+                            AttrData::Floats(vals) if vals.len() == n => {
+                                merged.extend(vals.iter().map(|&f| f as i32));
+                            }
+                            _ => merged.resize(merged.len() + n, 0),
+                        }
+                    } else {
+                        merged.resize(merged.len() + n, 0);
+                    }
+                }
+                engine.mesh_attribute_set(
+                    active_mesh_handle,
+                    name,
+                    *domain,
+                    *ty,
+                    MeshAttributeValues::Ints(&merged),
+                )?;
+            }
+            _ => {
+                let mut merged = Vec::new();
+                for snap in &snapshots {
+                    let n = count_of(snap) * width;
+                    if let Some(src) = snap.attrs.iter().find(|a| a.name == *name && a.domain == *domain) {
+                        match &src.data {
+                            AttrData::Floats(vals) if vals.len() == n => {
+                                merged.extend_from_slice(vals);
+                            }
+                            AttrData::Ints(vals) if vals.len() == n => {
+                                merged.extend(vals.iter().map(|&v| v as f32));
+                            }
+                            _ => merged.resize(merged.len() + n, 0.0),
+                        }
+                    } else {
+                        merged.resize(merged.len() + n, 0.0);
+                    }
+                }
+                engine.mesh_attribute_set(
+                    active_mesh_handle,
+                    name,
+                    *domain,
+                    *ty,
+                    MeshAttributeValues::Floats(&merged),
+                )?;
+            }
+        }
+    }
+    if !active_color_attr.is_empty() && attr_index.contains_key(&active_color_attr) {
+        let _ = engine.set_json(active_mesh_handle, "active_color_attribute", json!(active_color_attr));
+    }
+    if !default_color_attr.is_empty() && attr_index.contains_key(&default_color_attr) {
+        let _ = engine.set_json(active_mesh_handle, "default_color_attribute", json!(default_color_attr));
+    }
+
+    // Remove consumed non-active source objects and leave active selected.
+    let consumed: Vec<Handle> = snapshots[1..].iter().map(|s| s.object).collect();
+    delete(engine, &consumed)?;
+    engine.select(&[active], Some(active))?;
+    Ok("FINISHED")
 }
 
 /// Run one operator on a staged document: an operator that fails leaves nothing of itself.
@@ -1251,6 +1681,9 @@ fn execute(
                 return Ok("CANCELLED");
             }
             delete(engine, &doomed)?;
+        }
+        "object.join" => {
+            return join_objects(engine, targets);
         }
         "object.shade_smooth" | "object.shade_flat" => {
             let smooth = op == "object.shade_smooth";

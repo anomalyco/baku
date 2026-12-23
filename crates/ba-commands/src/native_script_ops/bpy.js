@@ -17,6 +17,7 @@ function __hidden(o, name, value) { Object.defineProperty(o, name, { value }); r
 function __unwrap(v) {
   if (v !== null && typeof v === "object") {
     if (v.__h !== undefined) return { __r: v.__h };
+    if (v instanceof Set) return Array.from(v, __unwrap);
     if (typeof v.toFlat === "function") return v.toFlat();
     if (typeof v.toArray === "function") return v.toArray();
     if (ArrayBuffer.isView(v)) return Array.from(v);
@@ -158,6 +159,7 @@ function __sub(h, prefix, type) {
   o = __host.hi(sub_proto, function (k) {
     if (k === "then" || k === "toJSON") return undefined;
     if (prefix === "render" && k === "image_settings") return __sub(h, "render.image_settings", type);
+    if (prefix === "render" && k === "bake") return __sub(h, "render.bake", type);
     const r = __host.get(h, prefix + "." + k);
     return r === undefined ? undefined : __out(h, prefix + "." + k, r);
   }, function (k, v) {
@@ -245,6 +247,9 @@ function __mesh_elem(h, name, i) {
     __member(e, "loop_total", function () { return __host.mget(h, "polygons", "loop_total", i); });
     __member(e, "loop_indices", function () { const s = __host.mget(h, "polygons", "loop_start", i), n = __host.mget(h, "polygons", "loop_total", i), out = []; for (let k = 0; k < n; k++) out.push(s + k); return out; });
     __member(e, "vertices", function () { return __host.mget(h, "polygons", "vertices", i); });
+    __member(e, "normal", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "normal", i), () => { throw __err(TypeError, "MeshPolygon.normal is read-only", "RNA_READ_ONLY"); }); });
+    __member(e, "center", function () { return __custom_vec(3, "v", () => __host.mget(h, "polygons", "center", i), () => { throw __err(TypeError, "MeshPolygon.center is read-only", "RNA_READ_ONLY"); }); });
+    __member(e, "area", function () { return __host.mget(h, "polygons", "area", i); });
   } else if (name === "edges") {
     __member(e, "vertices", function () { return __host.mget(h, "edges", "vertices", i); });
     __member(e, "use_seam", function () { return __host.mget(h, "edges", "use_seam", i); }, function (v) { __host.mset(h, "edges", "use_seam", i, !!v); });
@@ -931,7 +936,7 @@ function __lib_install(libraries) { __method(libraries, "load", __libload); __me
 
 /* ---- bpy.ops ---- */
 const __OM = new Map();
-function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : __unwrap(v); }
+function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : v instanceof Set ? Array.from(v, __nm) : Array.isArray(v) ? v.map(__nm) : __unwrap(v); }
 function __opargs(what, o) { if (o === undefined || o === null) return {}; if (typeof o !== "object" || Array.isArray(o) || o.__h !== undefined) { throw __err(TypeError, "bpy.ops: " + what + " is an object of named values", "RNA_TYPE"); } return o; }
 /* A number with no JSON would reach the operator as null, and null as its default. */
 function __finite(k, v) { if (typeof v === "number" && !Number.isFinite(v)) { throw __err(TypeError, "bpy.ops: '" + k + "' is not a finite number", "RNA_VALUE"); } return v; }

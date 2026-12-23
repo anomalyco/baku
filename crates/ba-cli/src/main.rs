@@ -246,10 +246,17 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
                 let Some(rest) = token.strip_prefix("--") else {
                     return token.clone();
                 };
-                if let Some((name, value)) = rest.split_once('=') {
-                    format!("--{}={value}", name.replace('-', "_"))
-                } else {
-                    format!("--{}", rest.replace('-', "_"))
+                match rest {
+                    "no-pass-direct" | "no_pass_direct" => "--pass_direct=false".to_owned(),
+                    "no-pass-indirect" | "no_pass_indirect" => "--pass_indirect=false".to_owned(),
+                    "no-pass-color" | "no_pass_color" => "--pass_color=false".to_owned(),
+                    _ => {
+                        if let Some((name, value)) = rest.split_once('=') {
+                            format!("--{}={value}", name.replace('-', "_"))
+                        } else {
+                            format!("--{}", rest.replace('-', "_"))
+                        }
+                    }
                 }
             })
             .collect::<Vec<_>>();

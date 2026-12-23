@@ -415,7 +415,23 @@ fn coverage_uvs(
     evaluated: &EvaluatedMesh,
     layer: &str,
 ) -> Result<Vec<[f32; 2]>, CommandError> {
-    if layer.is_empty() {
+    let active_layer = if layer.is_empty() {
+        engine
+            .ptr(handle, "data")
+            .ok()
+            .flatten()
+            .and_then(|data| engine.value(data).ok())
+            .map(|v| v.string("active_uv_map_attribute").to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let effective = if !layer.is_empty() {
+        Some(layer)
+    } else {
+        active_layer.as_deref()
+    };
+    let Some(target_layer) = effective else {
         if evaluated.uvs.len() == evaluated.triangles.len() * 3 {
             return Ok(evaluated.uvs.clone());
         }
@@ -423,13 +439,18 @@ fn coverage_uvs(
             ErrorCode::InvalidState,
             format!("the UV map of object {object:?} does not reach its evaluated mesh"),
         ));
-    }
+    };
     let authored = engine
         .mesh_read(handle)
         .map_err(|error| invalid(error.to_string()))?;
-    let map = authored.uv_map(layer).ok_or_else(|| {
-        invalid(format!("UV map '{layer}' not found on object '{object}'"))
-    })?;
+    let Some(map) = authored.uv_map(target_layer) else {
+        if layer.is_empty() && evaluated.uvs.len() == evaluated.triangles.len() * 3 {
+            return Ok(evaluated.uvs.clone());
+        }
+        return Err(invalid(format!(
+            "UV map '{target_layer}' not found on object '{object}'"
+        )));
+    };
     if let Some(corners) = authored_corners_plain(&authored, evaluated) {
         let mut out = Vec::with_capacity(evaluated.triangles.len() * 3);
         for triangle in corners {
@@ -735,10 +756,14 @@ fn build_plan(
         objects: objects.clone(),
         ..Default::default()
     };
+    let scene_layer = scene_setting(engine, "uv_layer")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
     let layer = args["uv_layer"]
         .as_str()
         .or_else(|| args["uv_map"].as_str())
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .unwrap_or(scene_layer.as_str());
     for (name, handle) in &objects {
         process_object(engine, op, name, *handle, layer, isolated, &mut out)?;
     }
@@ -923,29 +948,74 @@ fn perform_bake(
         .unwrap_or_else(|| scene_bool(engine, "use_clear", true));
     let pass = args["type"]
         .as_str()
-        .unwrap_or("COMBINED")
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.bake_type")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "COMBINED".into())
         .to_ascii_uppercase();
-    let pass_filter = args.get("pass_filter").cloned();
+    let pass_filter = match args.get("pass_filter") {
+        Some(val) if !val.is_null() => Some(val.clone()),
+        _ => {
+            let direct = scene_bool(engine, "use_pass_direct", true);
+            let indirect = scene_bool(engine, "use_pass_indirect", true);
+            let color = scene_bool(engine, "use_pass_color", true);
+            if !direct || !indirect || !color {
+                let mut tokens = Vec::new();
+                if direct {
+                    tokens.push(json!("DIRECT"));
+                }
+                if indirect {
+                    tokens.push(json!("INDIRECT"));
+                }
+                if color {
+                    tokens.push(json!("COLOR"));
+                }
+                Some(Value::Array(tokens))
+            } else {
+                None
+            }
+        }
+    };
     let margin = args["margin"]
         .as_u64()
         .unwrap_or_else(|| {
             scene_setting(engine, "margin")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0)
+                .unwrap_or(16)
         });
-    let samples = engine
-        .rna_get_json("scene.cycles.samples")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_u64())
+    let samples = args["samples"]
+        .as_u64()
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.samples")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_u64())
+        })
         .unwrap_or(16)
         .max(1);
-    let device = engine
-        .rna_get_json("scene.cycles.device")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|device| matches!(device.as_str(), "CPU" | "METAL" | "OPTIX"))
+    let device = args["device"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            engine
+                .rna_get_json("scene.cycles.device")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(|d| d.to_ascii_uppercase())
+        .filter(|device| {
+            matches!(
+                device.as_str(),
+                "AUTO" | "GPU" | "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI"
+            )
+        })
         .unwrap_or_else(|| "CPU".into());
     let lease = tempfile::Builder::new()
         .prefix("ba-bake-script-")
@@ -965,9 +1035,14 @@ fn perform_bake(
     if let Some(filter) = pass_filter {
         params.insert("pass_filter".into(), filter);
     }
+    let scene_uv_layer = scene_setting(engine, "uv_layer")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty());
     if let Some(layer) = args["uv_layer"]
         .as_str()
         .or_else(|| args["uv_map"].as_str())
+        .filter(|s| !s.is_empty())
+        .or(scene_uv_layer.as_deref())
     {
         params.insert("uv_map".into(), json!(layer));
     }
