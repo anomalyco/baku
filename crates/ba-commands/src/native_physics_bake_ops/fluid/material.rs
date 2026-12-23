@@ -586,7 +586,7 @@ impl RainMaterials {
                         film: bool|
          -> Result<String> {
             let (look, roughness, blood) = key;
-            rain_graph(engine, 2, label, key, |graph| {
+            rain_graph(engine, 3, label, key, |graph| {
                 let mut filled = look.clone();
                 filled.roughness = if *blood {
                     roughness.clamp(0.01, 0.08)
@@ -622,6 +622,28 @@ impl RainMaterials {
                 graph.scalar(PRINCIPLED, "IOR", filled.ior)?;
                 if film {
                     graph.scalar(PRINCIPLED, "Roughness", 0.05)?;
+                } else {
+                    // Feather the outer puddle shoreline smoothly to zero alpha using the
+                    // per-vertex wet_mask computed by the basin solver so the 1–2 mm sheet
+                    // blends into the deck instead of ending in a sharp plastic cutout.
+                    let tree = graph.tree()?;
+                    let attr = graph
+                        .engine
+                        .create_node_at(tree, "ShaderNodeAttribute", "WetMask", [-320.0, -180.0])
+                        .map_err(text)?;
+                    graph
+                        .engine
+                        .create_output_socket(attr, "NodeSocketFloat", "Fac", "Fac")
+                        .map_err(text)?;
+                    graph
+                        .engine
+                        .set_json(
+                            attr,
+                            "attribute_name",
+                            serde_json::Value::String("wet_mask".to_owned()),
+                        )
+                        .map_err(text)?;
+                    graph.link("WetMask", "Fac", PRINCIPLED, "Alpha")?;
                 }
                 Ok(())
             })
