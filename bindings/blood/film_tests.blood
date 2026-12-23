@@ -1,0 +1,27 @@
+namespace baku
+
+test "a scene owns its materials and cannot be parented cyclically" {
+    provide { Baku } {
+        let a = Scene.new()?
+        defer a.close()?
+        let b = Scene.new()?
+        defer b.close()?
+        let steel = a.material("Steel", pbr(0.5, 0.5, 0.5, 0.9, 0.2))?
+        let root = b.box("Stage", 4.0, 4.0, 0.3)?
+        let part = b.cylinder("Bolt", 0.25, 0.1, 32)?.on(root)?
+        let wrong = try { part.mat(steel)?; BA_OK } catch { BaError { status } => status }
+        assert wrong == BA_INVALID_HANDLE
+        let cycle = try { root.parent(part)?; BA_OK } catch { BaError { status } => status }
+        assert cycle == BA_INVALID_ARGUMENT
+        assert last_error().len() > 0
+    }
+}
+
+test "frame lists preserve order including backward seeks" {
+    let r = parse(Film {}, ["--sheet","test.png","--frames","f10,0,6","--size","640x360"])?
+    assert r.frames.len() == 3
+    assert r.frames[0] == 10 && r.frames[1] == 0 && r.frames[2] == 6
+    assert r.film.width == 640 && r.film.height == 360
+    let bad = try { parse(Film {}, ["--still","x","--at","f4294967296"])?; false } catch { Usage {} => true }
+    assert bad
+}

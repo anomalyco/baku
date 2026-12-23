@@ -177,7 +177,7 @@ try {
         Copy-Item "$target\release\ba_ffi.dll" "$stage\bin\"
         Copy-Item "$target\release\ba_ffi.dll.lib" "$stage\lib\"
         Copy-Item 'crates\ba-ffi\include\baku.h' "$stage\include\"
-        foreach ($file in $bindings) { Copy-Item "crates\ba-ffi\bindings\blood\$file" "$stage\bindings\blood\" }
+        foreach ($file in $bindings) { Copy-Item "bindings\blood\$file" "$stage\bindings\blood\" }
         Copy-Item LICENSE "$stage\"
         if ($cycles) { Copy-Item -LiteralPath $cycles -Destination "$stage\lib\cycles" -Recurse }
         @"

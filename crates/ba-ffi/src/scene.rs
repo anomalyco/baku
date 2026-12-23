@@ -53,6 +53,27 @@ pub(crate) struct Textures {
     uv_nodes: Vec<UvNode>,
 }
 
+impl Textures {
+    pub(crate) fn base_color(&mut self, material: usize, bytes: Vec<u8>) -> Result<()> {
+        ensure!(
+            !self
+                .links
+                .iter()
+                .any(|l| l.material == material && l.inlet == "base_color"),
+            "material already has a base color texture"
+        );
+        let hash = self.assets.intern_encoded(vec![bytes.into()])?;
+        self.links.push(TextureLink {
+            material,
+            inlet: "base_color",
+            hash,
+            space: "sRGB",
+            uv: None,
+        });
+        Ok(())
+    }
+}
+
 struct TextureLink {
     material: usize,
     inlet: &'static str,
@@ -896,7 +917,7 @@ fn mat4_from_blend(matrix: [[f32; 4]; 4]) -> Mat4 {
     ])
 }
 
-fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
+pub(crate) fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
     ensure!(
         transform
             .location
@@ -1182,6 +1203,27 @@ fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     Ok(graph)
 }
 
+pub(crate) fn atmosphere(graph: &mut ba_scene_graph::Scene, params: [f32; 4]) -> Result<()> {
+    let [elevation, rotation, aerosol, strength] = params;
+    let mut sky = background_graph([1.; 3]);
+    let background = &mut sky.nodes.get_mut(&1).unwrap().params;
+    background.remove("color");
+    background.insert("strength", Value::F32(strength));
+    sky.nodes.insert(2, GraphNode {
+        ty: "sky_texture",
+        params: BTreeMap::from([
+            ("sky_type", Value::Enum("multiple_scattering".into())),
+            ("sun_elevation", Value::F32(elevation)),
+            ("sun_rotation", Value::F32(rotation)),
+            ("sun_disc", Value::Bool(true)),
+            ("aerosol_density", Value::F32(aerosol)),
+        ]),
+    });
+    sky.links.push(GraphLink { src: 2, out: "color", dst: 1, inlet: "color" });
+    graph.world.shader = graph.resources.material(&sky)?;
+    Ok(())
+}
+
 fn background_graph(color: [f32; 3]) -> MaterialGraph {
     MaterialGraph {
         nodes: BTreeMap::from([(
@@ -1210,7 +1252,7 @@ pub(crate) fn id(tag: u8, index: usize) -> [u8; 16] {
     id
 }
 
-fn affine_from_transform(transform: &Transform, what: &str) -> Result<[f32; 12]> {
+pub(crate) fn affine_from_transform(transform: &Transform, what: &str) -> Result<[f32; 12]> {
     let matrix = mat4_from_transform(transform).with_context(|| format!("{what} transform"))?;
     let determinant = matrix.determinant();
     ensure!(
@@ -1253,15 +1295,33 @@ fn string_hash(scene: &mut ba_scene_graph::Scene, text: &str, what: &str) -> Res
 /// The descriptor is the canonical BSG1 v1 table and the arena packs the
 /// snapshot's slabs in descriptor order with 64-byte alignment and zero
 /// padding, including a full 64-byte allocation for empty slabs.
-pub fn export_with_textures(
+pub(crate) fn export_frame(
     scene: &Scene,
     textures: &Textures,
     width: u32,
     height: u32,
     samples: u32,
+    configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut graph = build_graph(scene, width, height, samples)?;
+    configure(&mut graph)?;
     graph.assets.clone_from(&textures.assets);
+    // The writer shares all material slots. Cycles checks every bound slot
+    // for UVs, even on an untextured mesh which never references that slot.
+    if !textures.links.is_empty() {
+        for mesh in graph.meshes.values_mut().filter(|m| m.uv.is_empty()) {
+            let mut remap = vec![None; mesh.slots.len()];
+            let mut used = Vec::new();
+            for slot in &mut mesh.tri_material {
+                let old = *slot as usize;
+                *slot = *remap[old].get_or_insert_with(|| {
+                    used.push(mesh.slots[old]);
+                    (used.len() - 1) as u32
+                });
+            }
+            mesh.slots = used;
+        }
+    }
     let mut uv_ids: HashMap<(usize, usize), (u32, &'static str)> = HashMap::new();
     for link in &textures.links {
         let mat = graph
@@ -1728,7 +1788,7 @@ mod tests {
         import_with_textures(bytes, std::path::Path::new("."), &mut Textures::default())
     }
     fn export(scene: &Scene, width: u32, height: u32, samples: u32) -> Result<(Vec<u8>, Vec<u8>)> {
-        export_with_textures(scene, &Textures::default(), width, height, samples)
+        export_frame(scene, &Textures::default(), width, height, samples, |_| Ok(()))
     }
 
     fn sample_scene() -> Scene {

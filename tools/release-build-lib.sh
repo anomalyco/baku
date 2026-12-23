@@ -44,7 +44,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
 mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
 cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
 cp crates/ba-ffi/include/baku.h "$pkg/include/"
-cp crates/ba-ffi/bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
+cp bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
 cp LICENSE "$pkg/"
 if [ -n "$cycles" ]; then cp -R "$cycles" "$pkg/lib/cycles"; fi
 cat > "$pkg/lib/pkgconfig/baku.pc" <<EOF
