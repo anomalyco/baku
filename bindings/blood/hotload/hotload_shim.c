@@ -388,7 +388,12 @@ BA_HIDDEN BaStatus ba_scene_light_count(BaScene scene, uint32_t *count) {
 BA_HIDDEN BaStatus ba_scene_remove_mesh(BaScene scene, uint32_t mesh) {
   BA_REQ_API(); return BA_TLS_HOST->scene_remove_mesh(scene, mesh);
 }
-BA_HIDDEN BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count) {
+BA_HIDDEN BaStatus ba_scene_liquid(BaScene s, const char *preset, uint32_t material,
+                                   const BaLiquidDomain *domain, const BaLiquidLook *look,
+                                   const BaEmitter *emitters, size_t emitter_count,
+                                   const BaObstacle *obstacles, size_t obstacle_count) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_liquid(s, preset, material, domain, look, emitters, emitter_count, obstacles, obstacle_count);
+}BA_HIDDEN BaStatus ba_ext_discover(const char *search_dirs_opt, uint32_t *out_count) {
   BA_REQ_API(); return BA_TLS_HOST->ext_discover(search_dirs_opt, out_count);
 }
 BA_HIDDEN BaStatus ba_ext_load(const char *manifest_or_lib_path, uint8_t *out_id_buf, size_t out_id_cap, size_t *out_id_len) {

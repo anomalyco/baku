@@ -64,6 +64,11 @@ Copy [the small demo](examples/demo_blood_rig.blood) to `examples/my_film.blood`
 
 Try `"$bb" run shader_decal --at f11 --still wet.png --samples 192` from the checkout root for the procedural gauge and jet. `"$bb" run diagnostics --at f7 --still flag-shot.png` also writes a UV bake, a multilayer EXR and AO/clay frames. Both examples default to OptiX.
 
+## Native GPU liquids & blood optics
+
+- **ALWAYS leave `material: .None` on `baku.Fluid` for blood/liquids** — NEVER hand-code flat opaque `Pbr` materials for blood! With `material: .None`, `ArterialBlood` / `ThickBlood` automatically build the full multi-node Cycles blood shader graph: dual-BSDF `RANDOM_WALK` hemoglobin subsurface + mirror-wet clear film, 2-octave micro-ripple normal bump, dark oxblood heterogeneity swirl (`rgb_ramp`), true Beer–Lambert volume absorption (deep claret-black pools with vivid crimson thin rims), and translucent ruby splash droplets.
+- Use `s.liquid(baku.Fluid { emitters: [...], colliders: [...], ... })` (or `s.blood_jet(...)` with `.prefill_box(min, max)` / `.prefill_mesh(obj)`) to combine arbitrary conserved APIC/FLIP emitters (`FluidEmitter.box`, `.mesh`, `.sphere`, `.cylinder`, `.jet`, `.mesh_surface`, `.crown_ring`, `.wall_splat`) and sticky colliders (`FluidCollider.mesh(obj, true).with_adhesion(24.0)`) in a single simulation with real impact/crest whitewater splash + `AirShear` 80-tri smooth ellipsoidal droplets.
+
 ## Physical contracts
 
 - Metres, Z up, XYZ Euler radians. Exceptions: `smooth` and shutter angle in degrees, lens in mm, temperature in K. Curved primitives start smooth with 60° creases.

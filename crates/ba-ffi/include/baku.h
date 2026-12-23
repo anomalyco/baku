@@ -278,6 +278,35 @@ BaStatus ba_scene_fluid(BaScene, const char *preset, uint32_t material,
                         const BaJet *, const BaLiquidLook *, const BaCollider *obstacles,
                         size_t count, uint32_t particles_per_cell, float jitter);
 typedef struct {
+  BaScene scene;
+  uint32_t id, sticky;
+  float center[3], half_extents[3];
+  float adhesion, friction; /* negative inherits domain default */
+} BaObstacle;
+/* Emitter kinds: 0=Jet, 1=Box, 2=Sphere, 3=Cylinder, 4=MeshVolume, 5=MeshSurface, 6=CrownRing, 7=WallSplat. */
+typedef struct {
+  BaScene scene;
+  uint32_t kind, id, continuous, start_frame, end_frame, particles_per_cell;
+  float p0[3], p1[3], velocity[3], r0, r1, spread, turbulence, jitter;
+} BaEmitter;
+typedef struct {
+  float min[3], max[3];
+  uint32_t grid[3];
+  float fps;
+  uint32_t particles_per_cell;
+  float jitter, rate, weber, eject;
+  uint32_t custom_adhesion;
+  float adhesion_strength, contact_angle_deg, wall_friction, yield_stress, detach_velocity, band_voxels, pin_noise;
+  uint32_t custom_splash, splash_enabled;
+  float velocity_threshold, crest_threshold, radius_min_m, radius_max_m, lifetime_s, air_drag;
+  uint32_t max_particles, max_whitewater;
+  float viscosity, surface_tension;
+} BaLiquidDomain;
+BaStatus ba_scene_liquid(BaScene, const char *preset, uint32_t material,
+                         const BaLiquidDomain *, const BaLiquidLook *,
+                         const BaEmitter *emitters, size_t emitter_count,
+                         const BaObstacle *obstacles, size_t obstacle_count);
+typedef struct {
   float tint[3], width, opacity, roughness, glint;
   uint32_t show_streaks, override_optics;
   float shutter_angle, min_mm, max_mm, gust, shear, splash, depth_mm;
@@ -1093,6 +1122,10 @@ typedef struct BaHostApi {
                                  const char *out_dir, const BaBeatMark *beats, size_t beat_count,
                                  const BaBeatsOptions *options,
                                  BaProgressFn progress_cb, void *progress_user_data);
+  BaStatus (*scene_liquid)(BaScene scene, const char *preset, uint32_t material,
+                           const BaLiquidDomain *domain, const BaLiquidLook *look,
+                           const BaEmitter *emitters, size_t emitter_count,
+                           const BaObstacle *obstacles, size_t obstacle_count);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

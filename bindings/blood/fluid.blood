@@ -37,6 +37,17 @@ priv fn material_id(s: Scene, material: Option<Mat>) -> u32 fails { BaError } {
         .Some { value } => { same(s,value.scene)?; value.id }
     }
 }
+/// Legacy 40-byte collider layout for `ba_scene_fluid`.
+@derive(Copy) @repr(C)
+pub struct BaCollider {
+    pub scene: u64 = 0
+    pub id: u32 = 0
+    pub sticky: u32 = 0
+    pub center: [f32; 3] = [0.0,0.0,0.0]
+    pub half_extents: [f32; 3] = [0.0,0.0,0.0]
+}
+/// Fluid collider (box or frozen world-space mesh) with optional per-collider
+/// adhesion and friction overrides (negative inherits the domain default).
 @derive(Copy) @repr(C)
 pub struct FluidCollider {
     pub scene: u64 = 0
@@ -44,12 +55,109 @@ pub struct FluidCollider {
     pub sticky: u32 = 0
     pub center: [f32; 3] = [0.0,0.0,0.0]
     pub half_extents: [f32; 3] = [0.0,0.0,0.0]
+    pub adhesion: f32 = -1.0
+    pub friction: f32 = -1.0
 }
 pub fn FluidCollider.box(center: [f32; 3], half_extents: [f32; 3], sticky: bool) -> FluidCollider {
     FluidCollider { center, half_extents, sticky: if sticky { 1 } else { 0 } }
 }
 pub fn FluidCollider.mesh(o: Obj, sticky: bool) -> FluidCollider {
     FluidCollider { scene: o.scene.handle, id: o.id, sticky: if sticky { 1 } else { 0 } }
+}
+pub fn FluidCollider.with_adhesion(c: FluidCollider, adhesion: f32) -> FluidCollider {
+    FluidCollider { sticky: 1, adhesion, ..c }
+}
+pub fn FluidCollider.with_friction(c: FluidCollider, friction: f32) -> FluidCollider {
+    FluidCollider { friction, ..c }
+}
+
+/// Arbitrary `ba-fluid-gpu` liquid emitter (`Jet`, `Box`, `Sphere`, `Cylinder`,
+/// `Mesh` volume prefill, `MeshSurface`, `CrownRing`, `WallSplat`).
+/// `continuous: 0` emits a one-shot volume at `start_frame` (e.g. frame-0 basin prefill).
+/// `continuous: 1` emits continuously across `start_frame..=end_frame` (`4294967295u32` = unbounded).
+@repr(C)
+pub struct FluidEmitter {
+    pub scene: u64 = 0
+    pub kind: u32 = 0
+    pub id: u32 = 0
+    pub continuous: u32 = 0
+    pub start_frame: u32 = 0
+    pub end_frame: u32 = 0
+    pub particles_per_cell: u32 = 0
+    pub p0: [f32; 3] = [0.0,0.0,0.0]
+    pub p1: [f32; 3] = [0.0,0.0,0.0]
+    pub velocity: [f32; 3] = [0.0,0.0,0.0]
+    pub r0: f32 = 0.0
+    pub r1: f32 = 0.0
+    pub spread: f32 = 0.0
+    pub turbulence: f32 = 0.0
+    pub jitter: f32 = -1.0
+}
+pub fn FluidEmitter.jet(origin: [f32; 3], velocity: [f32; 3], radius: f32, first: u32, last: u32) -> FluidEmitter {
+    FluidEmitter { kind: 0, continuous: 1, start_frame: first, end_frame: last, p0: origin, p1: velocity, velocity, r0: radius }
+}
+pub fn FluidEmitter.box(min: [f32; 3], max: [f32; 3]) -> FluidEmitter {
+    FluidEmitter { kind: 1, continuous: 0, start_frame: 0, end_frame: 0, p0: min, p1: max }
+}
+pub fn FluidEmitter.sphere(center: [f32; 3], radius: f32) -> FluidEmitter {
+    FluidEmitter { kind: 2, continuous: 0, start_frame: 0, end_frame: 0, p0: center, r0: radius }
+}
+pub fn FluidEmitter.cylinder(center: [f32; 3], radius: f32, height: f32) -> FluidEmitter {
+    FluidEmitter { kind: 3, continuous: 0, start_frame: 0, end_frame: 0, p0: center, r0: radius, r1: height }
+}
+pub fn FluidEmitter.mesh(o: Obj) -> FluidEmitter {
+    FluidEmitter { scene: o.scene.handle, kind: 4, id: o.id, continuous: 0, start_frame: 0, end_frame: 0 }
+}
+pub fn FluidEmitter.mesh_surface(o: Obj, continuous: bool, first: u32, last: u32) -> FluidEmitter {
+    FluidEmitter { scene: o.scene.handle, kind: 5, id: o.id, continuous: if continuous { 1 } else { 0 }, start_frame: first, end_frame: last }
+}
+pub fn FluidEmitter.crown_ring(center: [f32; 3], major_radius: f32, tube_radius: f32, outward_speed: f32, upward_speed: f32) -> FluidEmitter {
+    FluidEmitter { kind: 6, continuous: 0, start_frame: 0, end_frame: 0, p0: center, r0: major_radius, r1: tube_radius, spread: outward_speed, turbulence: upward_speed }
+}
+pub fn FluidEmitter.wall_splat(origin: [f32; 3], normal: [f32; 3], radius: f32, speed: f32, spread_rad: f32) -> FluidEmitter {
+    FluidEmitter { kind: 7, continuous: 0, start_frame: 0, end_frame: 0, p0: origin, p1: normal, r0: radius, r1: speed, spread: spread_rad }
+}
+pub fn FluidEmitter.continuous_frames(e: FluidEmitter, first: u32, last: u32) -> FluidEmitter {
+    FluidEmitter { continuous: 1, start_frame: first, end_frame: last, ..e.clone() }
+}
+pub fn FluidEmitter.one_shot(e: FluidEmitter, frame: u32) -> FluidEmitter {
+    FluidEmitter { continuous: 0, start_frame: frame, end_frame: frame, ..e.clone() }
+}
+pub fn FluidEmitter.with_velocity(e: FluidEmitter, velocity: [f32; 3]) -> FluidEmitter {
+    FluidEmitter { velocity, ..e.clone() }
+}
+pub fn FluidEmitter.with_spread(e: FluidEmitter, spread: f32) -> FluidEmitter {
+    FluidEmitter { spread, ..e.clone() }
+}
+pub fn FluidEmitter.with_turbulence(e: FluidEmitter, turbulence: f32) -> FluidEmitter {
+    FluidEmitter { turbulence, ..e.clone() }
+}
+pub fn FluidEmitter.with_ppc(e: FluidEmitter, particles_per_cell: u32) -> FluidEmitter {
+    FluidEmitter { particles_per_cell, ..e.clone() }
+}
+pub fn FluidEmitter.with_jitter(e: FluidEmitter, jitter: f32) -> FluidEmitter {
+    FluidEmitter { jitter, ..e.clone() }
+}
+
+/// Domain-level sticky wall adhesion & contact-angle friction tuning.
+@derive(Copy) pub struct FluidAdhesion {
+    pub strength: f32 = 18.0
+    pub contact_angle_deg: f32 = 28.0
+    pub wall_friction: f32 = 0.85
+    pub yield_stress: f32 = 4.5
+    pub detach_velocity: f32 = 1.4
+    pub band_voxels: f32 = 2.5
+    pub pin_noise: f32 = 0.25
+}
+/// Impact & wave-crest whitewater splash droplet tuning.
+@derive(Copy) pub struct FluidSplash {
+    pub enabled: bool = true
+    pub velocity_threshold: f32 = 1.25
+    pub crest_threshold: f32 = 0.085
+    pub radius_min: f32 = 0.0012
+    pub radius_max: f32 = 0.0045
+    pub lifetime: f32 = 2.0
+    pub air_drag: f32 = 0.25
 }
 @derive(Copy) pub struct AirShear {
     pub rate: f32 = 0.0
@@ -59,8 +167,12 @@ pub fn FluidCollider.mesh(o: Obj, sticky: bool) -> FluidCollider {
 pub struct Fluid {
     pub look: LiquidLook = LiquidLook {}
     pub material: Option<Mat> = .None
+    pub emitters: Vec<FluidEmitter> = []
+    pub prefills: Vec<FluidEmitter> = []
     pub colliders: Vec<FluidCollider> = []
     pub shear: AirShear = AirShear {}
+    pub adhesion: Option<FluidAdhesion> = .None
+    pub splash: Option<FluidSplash> = .None
     pub min: [f32; 3] = [-1.0,-1.0,0.0]
     pub max: [f32; 3] = [1.0,1.0,2.0]
     pub grid: [u32; 3] = [96,96,96]
@@ -74,30 +186,99 @@ pub struct Fluid {
     pub turbulence: f32 = 0.0
     pub particles_per_cell: u32 = 8
     pub jitter: f32 = 0.7
+    pub max_particles: u32 = 0
+    pub max_whitewater: u32 = 0
+    pub viscosity: f32 = -1.0
+    pub surface_tension: f32 = -1.0
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
     pub origin: [f32; 3], pub velocity: [f32; 3], pub radius: f32, pub first: u32, pub last: u32
     pub rate: f32, pub weber: f32, pub eject: f32, pub spread: f32, pub turbulence: f32
 }
+@repr(C) pub struct BaLiquidDomain {
+    pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
+    pub particles_per_cell: u32, pub jitter: f32
+    pub rate: f32, pub weber: f32, pub eject: f32
+    pub custom_adhesion: u32
+    pub adhesion_strength: f32, pub contact_angle_deg: f32, pub wall_friction: f32
+    pub yield_stress: f32, pub detach_velocity: f32, pub band_voxels: f32, pub pin_noise: f32
+    pub custom_splash: u32, pub splash_enabled: u32
+    pub velocity_threshold: f32, pub crest_threshold: f32
+    pub radius_min_m: f32, pub radius_max_m: f32, pub lifetime_s: f32, pub air_drag: f32
+    pub max_particles: u32, pub max_whitewater: u32
+    pub viscosity: f32, pub surface_tension: f32
+}
 pub fn Fluid.at(j: Fluid, x: f32, y: f32, z: f32) -> Fluid { Fluid { origin: [x,y,z], ..j.clone() } }
 pub fn Fluid.air_shear(j: Fluid, rate: f32, weber: f32, eject: f32) -> Fluid {
     Fluid { shear: AirShear { rate, weber, eject }, ..j.clone() }
 }
-pub fn Scene.jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
-    let jets: [BaJet; 1] = [BaJet {
-        min: j.min, max: j.max, grid: j.grid, fps: j.fps, origin: j.origin, velocity: j.velocity
-        radius: j.radius, first: j.first, last: j.last, rate: j.shear.rate, weber: j.shear.weber
-        eject: j.shear.eject, spread: j.spread, turbulence: j.turbulence
+pub fn Fluid.prefill_box(j: Fluid, min: [f32; 3], max: [f32; 3]) -> Fluid {
+    let next = j.clone()
+    next.prefills.push(FluidEmitter.box(min, max))
+    next
+}
+pub fn Fluid.prefill_mesh(j: Fluid, o: Obj) -> Fluid {
+    let next = j.clone()
+    next.prefills.push(FluidEmitter.mesh(o))
+    next
+}
+pub fn Fluid.add_emitter(j: Fluid, e: FluidEmitter) -> Fluid {
+    let next = j.clone()
+    next.emitters.push(e.clone())
+    next
+}
+pub fn Fluid.with_adhesion(j: Fluid, a: FluidAdhesion) -> Fluid {
+    Fluid { adhesion: .Some { value: a }, ..j.clone() }
+}
+pub fn Fluid.with_splash(j: Fluid, sp: FluidSplash) -> Fluid {
+    Fluid { splash: .Some { value: sp }, ..j.clone() }
+}
+pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
+    let all_emitters: Vec<FluidEmitter> = []
+    for pf in j.prefills {
+        all_emitters.push(pf.clone())
+    }
+    if !j.emitters.is_empty() {
+        for em in j.emitters {
+            all_emitters.push(em.clone())
+        }
+    } else if j.radius > 0.0 {
+        all_emitters.push(
+            FluidEmitter.jet(j.origin, j.velocity, j.radius, j.first, j.last)
+                .with_spread(j.spread)
+                .with_turbulence(j.turbulence)
+        )
+    }
+    let adh = j.adhesion ?? FluidAdhesion {}
+    let sp = j.splash ?? FluidSplash {}
+    let domain: [BaLiquidDomain; 1] = [BaLiquidDomain {
+        min: j.min, max: j.max, grid: j.grid, fps: j.fps
+        particles_per_cell: j.particles_per_cell, jitter: j.jitter
+        rate: j.shear.rate, weber: j.shear.weber, eject: j.shear.eject
+        custom_adhesion: if j.adhesion.is_some() { 1 } else { 0 }
+        adhesion_strength: adh.strength, contact_angle_deg: adh.contact_angle_deg
+        wall_friction: adh.wall_friction, yield_stress: adh.yield_stress
+        detach_velocity: adh.detach_velocity, band_voxels: adh.band_voxels, pin_noise: adh.pin_noise
+        custom_splash: if j.splash.is_some() { 1 } else { 0 }
+        splash_enabled: if sp.enabled { 1 } else { 0 }
+        velocity_threshold: sp.velocity_threshold, crest_threshold: sp.crest_threshold
+        radius_min_m: sp.radius_min, radius_max_m: sp.radius_max
+        lifetime_s: sp.lifetime, air_drag: sp.air_drag
+        max_particles: j.max_particles, max_whitewater: j.max_whitewater
+        viscosity: j.viscosity, surface_tension: j.surface_tension
     }]
     let look: [BeerLambert; 1] = [j.look.optics.clone() ?? BeerLambert { custom: 0 }]
     provide { std.mem.Arena } {
-        expect_ok(Baku.fluid(s.handle,cstr(j.look.preset)?,material_id(s,j.material)?,jets,look,
-            j.colliders,j.particles_per_cell,j.jitter))?
+        expect_ok(Baku.liquid(s.handle,cstr(j.look.preset)?,material_id(s,j.material)?,domain,look,
+            all_emitters,j.colliders))?
     }
 }
+pub fn Scene.jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
+    s.liquid(j)?
+}
 pub fn Scene.blood_jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
-    s.jet(Fluid { look: LiquidLook { preset: "blood", ..j.look.clone() }, ..j.clone() })?
+    s.liquid(Fluid { look: LiquidLook { preset: "blood", ..j.look.clone() }, ..j.clone() })?
 }
 
 @derive(Copy) pub struct RainOptics {
