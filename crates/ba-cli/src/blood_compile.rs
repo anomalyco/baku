@@ -41,7 +41,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
     ffi: .Some { value: Ffi {\n\
         symbols: [\n\
             \"ba_hotload_*\",\n\
-            \"ba_scene_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
+            \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_armature_set_bone_pose\", \"ba_anim_solve_fullbody_ik\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\

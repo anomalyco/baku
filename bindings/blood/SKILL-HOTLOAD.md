@@ -125,3 +125,6 @@ Two clean character paths are available in `ba run *.blood`:
 | Zero-disk raw textures | `s.image_from_rgba8(...)` / `s.image_from_rgba32f(...)` | Upload raw pixels directly to Cycles (`BARGBA01`) |
 | Count / set / clear lights | `s.light_count()`, `s.set_light(i, light)`, `s.clear_lights()` | Surgical relighting without touching geometry or fluids |
 | Frame seek | `s.frame(f: u32)` | Set active frame for `--render`, `--save`, and spatial QA |
+| Warm sequence | `s.render_sequence(film, dir, opts)` | Render frame range or sparse list (PNG/EXR, resume) on warm worker |
+| Native video encode | `baku.encode_sequence(...)` / `s.render_video(...)` | Assemble PNG/EXR + WAV tracks into MP4 (`preview`/`master`/`social`) or ProRes MOV via `ba-edit` |
+| Beat stills + sheet | `s.beats(film, dir, marks, opts)` | Render beat stills + labeled `contact_sheet.png` (`grid`/`hero_top`) in one call |

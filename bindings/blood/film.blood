@@ -297,3 +297,275 @@ pub fn Scene.remove_mesh(s: Scene, o: Obj) needs { Baku } fails { BaError } {
     same(s, o.scene)?
     expect_ok(Baku.remove_mesh(s.handle, o.id))?
 }
+
+/// Options for warm multi-frame sequence rendering (`Scene.render_sequence`).
+pub struct SequenceOptions {
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 1u32
+    pub step: u32 = 1u32
+    pub pattern: str = ""
+    pub format: u32 = BA_SEQ_PNG
+    pub overwrite: bool = true
+    pub denoise: bool = false
+    pub log_progress: bool = true
+    pub sparse_frames: Vec<u32> = []
+}
+
+/// One audio track mixed onto the movie timeline (`WAV`, `MP3`, `FLAC`, `AAC/M4A`, `OGG`).
+pub struct AudioTrack {
+    pub path: str
+    pub start_seconds: f64 = 0.0
+    pub gain_db: f32 = 0.0
+}
+
+/// Encoding options for `encode_video` and `encode_sequence`.
+pub struct VideoOptions {
+    pub fps_num: u32 = 24u32
+    pub fps_den: u32 = 1u32
+    pub preset: u32 = BA_VIDEO_PREVIEW
+    pub crf: u32 = 0u32
+    pub audio: Vec<AudioTrack> = []
+}
+
+/// Combined warm sequence render + native `ba-edit` encode options (`Scene.render_video`).
+pub struct RenderVideoOptions {
+    pub start_frame: u32 = 1u32
+    pub end_frame: u32 = 48u32
+    pub step: u32 = 1u32
+    pub fps_num: u32 = 24u32
+    pub fps_den: u32 = 1u32
+    pub preset: u32 = BA_VIDEO_PREVIEW
+    pub crf: u32 = 0u32
+    pub audio: Vec<AudioTrack> = []
+    pub keep_frames: str = ""
+    pub format: u32 = BA_SEQ_PNG
+    pub overwrite: bool = true
+    pub denoise: bool = false
+    pub log_progress: bool = true
+}
+
+/// Named beat timestamp for `Scene.beats` and `baku.workbench`.
+pub struct BeatMark {
+    pub label: str
+    pub frame: u32
+}
+
+/// Contact-sheet layout & render options for `Scene.beats`.
+pub struct BeatsOptions {
+    pub layout: u32 = BA_SHEET_GRID
+    pub columns: u32 = 0u32
+    pub denoise: bool = false
+    pub log_progress: bool = true
+    pub title: str = ""
+}
+
+/// Parse a video preset name (`preview`, `master`, `social`, `prores`) into its C ABI constant.
+pub fn preset_from_name(name: str) -> u32 fails { BaError } {
+    match name {
+        "preview" | "draft" => BA_VIDEO_PREVIEW,
+        "master" | "high" => BA_VIDEO_MASTER,
+        "social" | "social-x" | "web" => BA_VIDEO_SOCIAL,
+        "prores" | "prores422hq" | "mov" => BA_VIDEO_PRORES,
+        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+
+/// Parse a beat contact-sheet layout name (`grid`, `hero_top`) into its C ABI constant.
+pub fn layout_from_name(name: str) -> u32 fails { BaError } {
+    match name {
+        "grid" => BA_SHEET_GRID,
+        "hero_top" | "hero-top" | "hero" => BA_SHEET_HERO_TOP,
+        _ => fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+}
+
+/// Generate `count` evenly spaced beat marks across `start_frame..=end_frame`.
+pub fn auto_beats(start_frame: u32, end_frame: u32, count: u32) -> Vec<BeatMark> fails { BaError } {
+    if count == 0u32 || end_frame < start_frame {
+        fail BaError { status: BA_INVALID_ARGUMENT }
+    }
+    let out: Vec<BeatMark> = []
+    if count == 1u32 {
+        out.push(BeatMark { label: "beat_01", frame: start_frame })
+        return out
+    }
+    let span = (end_frame - start_frame).to_u64()
+    let denom = (count - 1u32).to_u64()
+    let i = 0u64
+    while i < count.to_u64() {
+        let frame = start_frame + ((span * i + denom / 2u64) / denom).to_u32()
+        let n = i + 1u64
+        let lbl = if n < 10u64 { "beat_0$n" } else { "beat_$n" }
+        out.push(BeatMark { label: lbl, frame })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn opt_cstr(s: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } fails { BaError } {
+    if s.is_empty() { return Option.None }
+    Option.Some { value: cstr(s)? }
+}
+
+priv fn pack_audio_tracks(tracks: [AudioTrack]) -> Vec<BaAudioTrack> needs { std.mem.Arena } fails { BaError } {
+    let raw: Vec<BaAudioTrack> = []
+    for t in tracks {
+        raw.push(BaAudioTrack { path: cstr(t.path)?.as_ptr(), start_seconds: t.start_seconds, gain_db: t.gain_db })
+    }
+    raw
+}
+
+/// Render an arbitrary frame range (or sparse frame list) into `out_dir` using
+/// one persistent warm Cycles worker (zero worker respawn between frames).
+pub fn Scene.render_sequence(s: Scene, f: Film, out_dir: str, opts: SequenceOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
+        start_frame: opts.start_frame,
+        end_frame: opts.end_frame,
+        step: opts.step,
+        format: opts.format,
+        overwrite: if opts.overwrite { 1u32 } else { 0u32 },
+        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+    }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.render_sequence(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            cstr(out_dir)?,
+            opt_cstr(opts.pattern)?,
+            opts.sparse_frames,
+            seq,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Encode an explicit list of PNG/EXR frame paths + optional audio tracks into an MP4 or ProRes MOV via `ba-edit`.
+pub fn encode_video(frame_paths: [str], opts: VideoOptions, out_path: str) needs { Baku } fails { BaError } {
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_frames: Vec<u64> = []
+        for p in frame_paths { c_frames.push(cstr(p)?.as_ptr()) }
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.encode_video(c_frames, c_audio, vcfg, cstr(out_path)?))?
+    }
+}
+
+/// Encode a numbered PNG/EXR frame sequence directory + optional audio tracks into an MP4 or ProRes MOV via `ba-edit`.
+pub fn encode_sequence(
+    frames_dir: str,
+    pattern: str,
+    start_frame: u32,
+    end_frame: u32,
+    step: u32,
+    opts: VideoOptions,
+    out_path: str
+) needs { Baku } fails { BaError } {
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.encode_sequence(
+            cstr(frames_dir)?,
+            opt_cstr(pattern)?,
+            start_frame,
+            end_frame,
+            step,
+            c_audio,
+            vcfg,
+            cstr(out_path)?
+        ))?
+    }
+}
+
+/// Render a warm Cycles sequence AND encode the MP4/ProRes movie via `ba-edit` in one call.
+pub fn Scene.render_video(s: Scene, f: Film, out_path: str, opts: RenderVideoOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    let seq: [BaSequenceOptions; 1] = [BaSequenceOptions {
+        start_frame: opts.start_frame,
+        end_frame: opts.end_frame,
+        step: opts.step,
+        format: opts.format,
+        overwrite: if opts.overwrite { 1u32 } else { 0u32 },
+        denoise: if opts.denoise { 1u32 } else { 0u32 },
+        log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+    }]
+    let vcfg: [BaVideoOptions; 1] = [BaVideoOptions {
+        fps_num: opts.fps_num,
+        fps_den: opts.fps_den,
+        preset: opts.preset,
+        crf: opts.crf,
+    }]
+    provide { std.mem.Arena } {
+        let c_audio = pack_audio_tracks(opts.audio)?
+        expect_ok(Baku.render_video(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            opt_cstr(opts.keep_frames)?,
+            seq,
+            c_audio,
+            vcfg,
+            cstr(out_path)?,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Render named beat stills into `<out_dir>/beats/<NN>_<label>.png` using the warm worker
+/// AND generate a labeled `<out_dir>/contact_sheet.png` (`grid` or `hero_top`) in one call.
+pub fn Scene.beats(s: Scene, f: Film, out_dir: str, marks: [BeatMark], opts: BeatsOptions) needs { Baku } fails { BaError } {
+    let cfg: [BaFilm; 1] = [BaFilm { width: f.width, height: f.height, samples: f.samples, columns: 0u32, shutter: f.shutter }]
+    provide { std.mem.Arena } {
+        let raw_marks: Vec<BaBeatMark> = []
+        for m in marks {
+            let lbl = if m.label.is_empty() { 0u64 } else { cstr(m.label)?.as_ptr() }
+            raw_marks.push(BaBeatMark { frame: m.frame, label: lbl })
+        }
+        let raw_title = if opts.title.is_empty() { 0u64 } else { cstr(opts.title)?.as_ptr() }
+        let bopts: [BaBeatsOptions; 1] = [BaBeatsOptions {
+            layout: opts.layout,
+            columns: opts.columns,
+            denoise: if opts.denoise { 1u32 } else { 0u32 },
+            log_progress: if opts.log_progress { 1u32 } else { 0u32 },
+            title: raw_title,
+        }]
+        expect_ok(Baku.render_beats(
+            s.handle,
+            cfg,
+            cstr(f.device)?,
+            cstr(out_dir)?,
+            raw_marks,
+            bopts,
+            0u64,
+            0u64
+        ))?
+    }
+}
+
+/// Auto-space `count` beats across `start_frame..=end_frame` and render stills + contact sheet in one call.
+pub fn Scene.beats_auto(
+    s: Scene,
+    f: Film,
+    out_dir: str,
+    start_frame: u32,
+    end_frame: u32,
+    count: u32,
+    opts: BeatsOptions
+) needs { Baku } fails { BaError } {
+    let marks = auto_beats(start_frame, end_frame, count)?
+    s.beats(f, out_dir, marks, opts)?
+}

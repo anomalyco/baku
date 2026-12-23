@@ -24,6 +24,7 @@ mod smoke;
 mod spatial;
 mod texture;
 mod vision;
+mod workbench;
 mod worker;
 pub use asset::*;
 pub use dynamics::*;
@@ -43,6 +44,7 @@ pub use smoke::*;
 pub use spatial::*;
 pub use texture::*;
 pub use vision::*;
+pub use workbench::*;
 
 use ba_blend::writer::{Geometry, MeshObject, Scene, Transform};
 use std::{

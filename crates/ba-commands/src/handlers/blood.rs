@@ -57,7 +57,7 @@ impl BloodRenderer {
         self.live.as_ref().and_then(LiveRenderer::worker_pid)
     }
 
-    pub fn render_snapshot(
+    pub fn render_live_frame(
         &mut self,
         snapshot: Arc<ba_scene_graph::Snapshot>,
         width: u32,
@@ -65,7 +65,7 @@ impl BloodRenderer {
         samples: u32,
         device: &str,
         denoise: bool,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<ba_core::cycles_live::LiveFrame> {
         let target = samples.max(1);
         let cfg = LiveConfig::new(PathBuf::new(), width, height, vec![target])
             .with_device(device)
@@ -110,8 +110,7 @@ impl BloodRenderer {
             }
         };
         match result {
-            Ok(frame) => image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
-                .ok_or_else(|| anyhow::anyhow!("malformed RGBA8 buffer from live Cycles worker")),
+            Ok(frame) => Ok(frame),
             Err(err) => {
                 let cancelled = err.to_string() == "The render was cancelled";
                 if self.live.as_ref().is_some_and(LiveRenderer::is_closed) || !cancelled {
@@ -120,6 +119,20 @@ impl BloodRenderer {
                 Err(err)
             }
         }
+    }
+
+    pub fn render_snapshot(
+        &mut self,
+        snapshot: Arc<ba_scene_graph::Snapshot>,
+        width: u32,
+        height: u32,
+        samples: u32,
+        device: &str,
+        denoise: bool,
+    ) -> anyhow::Result<image::RgbaImage> {
+        let frame = self.render_live_frame(snapshot, width, height, samples, device, denoise)?;
+        image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
+            .ok_or_else(|| anyhow::anyhow!("malformed RGBA8 buffer from live Cycles worker"))
     }
 }
 
@@ -547,12 +560,19 @@ pub fn handle_with_runtime(
                         w: u32,
                         h: u32,
                         spp: u32,
-                        dev: &str|
-         -> anyhow::Result<image::RgbaImage> {
-            // In-script renders (s.views / s.render) use raw Cycles output unless denoised post.
-            renderer.render_snapshot(snap, w, h, spp, dev, false)
+                        dev: &str,
+                        frame_denoise: bool|
+         -> anyhow::Result<ba_ffi::RenderedFrame> {
+            let frame = renderer.render_live_frame(snap, w, h, spp, dev, frame_denoise)?;
+            Ok(ba_ffi::RenderedFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.rgba8,
+                linear: frame.linear,
+                elapsed_ms: frame.elapsed_ms,
+            })
         };
-        ba_ffi::with_host_context(cwd.clone(), Some(&mut hook), || {
+        ba_ffi::with_host_context_full(cwd.clone(), Some(&mut hook), || {
             dlopen_and_invoke(&plugin_path, scene_handle)
         })
     };

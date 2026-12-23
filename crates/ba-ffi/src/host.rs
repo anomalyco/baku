@@ -431,6 +431,61 @@ pub struct BaHostApi {
         *const f32,
         u32,
     ) -> BaStatus,
+    pub scene_render_sequence: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const u32,
+        usize,
+        *const BaSequenceOptions,
+        Option<BaProgressFn>,
+        *mut std::ffi::c_void,
+    ) -> BaStatus,
+    pub edit_encode_video: unsafe extern "C" fn(
+        *const *const c_char,
+        usize,
+        *const BaAudioTrack,
+        usize,
+        *const BaVideoOptions,
+        *const c_char,
+    ) -> BaStatus,
+    pub edit_encode_sequence: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        *const BaAudioTrack,
+        usize,
+        *const BaVideoOptions,
+        *const c_char,
+    ) -> BaStatus,
+    pub scene_render_video: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        *const c_char,
+        *const BaSequenceOptions,
+        *const BaAudioTrack,
+        usize,
+        *const BaVideoOptions,
+        *const c_char,
+        Option<BaProgressFn>,
+        *mut std::ffi::c_void,
+    ) -> BaStatus,
+    pub scene_render_beats: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        *const c_char,
+        *const BaBeatMark,
+        usize,
+        *const BaBeatsOptions,
+        Option<BaProgressFn>,
+        *mut std::ffi::c_void,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -551,6 +606,11 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     ext_overlay: ba_ext_overlay,
     armature_set_bone_pose: ba_armature_set_bone_pose,
     anim_solve_fullbody_ik: ba_anim_solve_fullbody_ik,
+    scene_render_sequence: ba_scene_render_sequence,
+    edit_encode_video: ba_edit_encode_video,
+    edit_encode_sequence: ba_edit_encode_sequence,
+    scene_render_video: ba_scene_render_video,
+    scene_render_beats: ba_scene_render_beats,
 };
 
 #[unsafe(no_mangle)]
@@ -593,6 +653,37 @@ where
         .unwrap_or(None);
     let _dir_guard = DirGuard(prev_dir);
     worker::with_live_render(live_render, f)
+}
+
+pub use worker::RenderedFrame;
+
+pub fn with_host_context_full<F, T>(
+    base_dir: Option<PathBuf>,
+    live_render: Option<&mut F>,
+    f: impl FnOnce() -> T,
+) -> T
+where
+    F: FnMut(
+        Arc<ba_scene_graph::Snapshot>,
+        u32,
+        u32,
+        u32,
+        &str,
+        bool,
+    ) -> anyhow::Result<RenderedFrame>,
+{
+    struct DirGuard(Option<PathBuf>);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            let _ = BASE_DIR.try_with(|slot| slot.replace(prev));
+        }
+    }
+    let prev_dir = BASE_DIR
+        .try_with(|slot| slot.replace(base_dir))
+        .unwrap_or(None);
+    let _dir_guard = DirGuard(prev_dir);
+    worker::with_live_render_full(live_render, f)
 }
 
 #[derive(Clone)]
@@ -1522,10 +1613,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 115 function pointers.
+        // 8-byte header (abi_version + struct_size) + 120 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 115 * size_of::<usize>(),
+            8 + 120 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -428,3 +428,34 @@ BA_HIDDEN BaStatus ba_anim_solve_fullbody_ik(BaScene scene, uint32_t object_id, 
                                              const float pole_xyz_opt[3], uint32_t iterations) {
   BA_REQ_API(); return BA_TLS_HOST->anim_solve_fullbody_ik(scene, object_id, frame, end_bone, chain_len, target_xyz, pole_xyz_opt, iterations);
 }
+BA_HIDDEN BaStatus ba_scene_render_sequence(BaScene scene, const BaFilm *film, const char *device,
+                                            const char *out_dir, const char *pattern,
+                                            const uint32_t *sparse_frames, size_t sparse_count,
+                                            const BaSequenceOptions *options,
+                                            BaProgressFn progress_cb, void *progress_user_data) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_render_sequence(scene, film, device, out_dir, pattern, sparse_frames, sparse_count, options, progress_cb, progress_user_data);
+}
+BA_HIDDEN BaStatus ba_edit_encode_video(const char *const *frame_paths, size_t frame_count,
+                                        const BaAudioTrack *audio_tracks, size_t audio_count,
+                                        const BaVideoOptions *options, const char *out_path) {
+  BA_REQ_API(); return BA_TLS_HOST->edit_encode_video(frame_paths, frame_count, audio_tracks, audio_count, options, out_path);
+}
+BA_HIDDEN BaStatus ba_edit_encode_sequence(const char *frames_dir, const char *pattern,
+                                           uint32_t start_frame, uint32_t end_frame, uint32_t step,
+                                           const BaAudioTrack *audio_tracks, size_t audio_count,
+                                           const BaVideoOptions *options, const char *out_path) {
+  BA_REQ_API(); return BA_TLS_HOST->edit_encode_sequence(frames_dir, pattern, start_frame, end_frame, step, audio_tracks, audio_count, options, out_path);
+}
+BA_HIDDEN BaStatus ba_scene_render_video(BaScene scene, const BaFilm *film, const char *device,
+                                         const char *keep_frames_dir, const BaSequenceOptions *seq_options,
+                                         const BaAudioTrack *audio_tracks, size_t audio_count,
+                                         const BaVideoOptions *video_options, const char *out_path,
+                                         BaProgressFn progress_cb, void *progress_user_data) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_render_video(scene, film, device, keep_frames_dir, seq_options, audio_tracks, audio_count, video_options, out_path, progress_cb, progress_user_data);
+}
+BA_HIDDEN BaStatus ba_scene_render_beats(BaScene scene, const BaFilm *film, const char *device,
+                                         const char *out_dir, const BaBeatMark *beats, size_t beat_count,
+                                         const BaBeatsOptions *options,
+                                         BaProgressFn progress_cb, void *progress_user_data) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_render_beats(scene, film, device, out_dir, beats, beat_count, options, progress_cb, progress_user_data);
+}
