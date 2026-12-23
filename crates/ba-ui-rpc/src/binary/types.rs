@@ -73,7 +73,7 @@ impl Call {
             return false;
         }
         match self {
-            Self::Watch { interval_ms, .. } => (16..=60000).contains(interval_ms),
+            Self::Watch { interval_ms, .. } => matches!(*interval_ms, 0 | 8..=60000),
             Self::Preview {
                 width,
                 height,

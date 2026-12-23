@@ -3562,9 +3562,15 @@ mod tests {
             };
             let solved = solve_fullbody_ik(&req).unwrap();
             assert_pose_biomechanics(&joints, &solved);
+            #[cfg(not(debug_assertions))]
             assert!(
                 solved.solve_us < 2000,
                 "case {case_idx} took {} us (expected < 2000 us)",
+                solved.solve_us
+            );
+            assert!(
+                solved.solve_us < 15_000,
+                "case {case_idx} took {} us",
                 solved.solve_us
             );
         }

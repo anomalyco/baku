@@ -23,7 +23,7 @@
 //!   - `joint_rot`: `[[f32; 4]; frame_count * joint_count]` (`[x, y, z, w]` unit quaternions).
 //!   - `foot_contacts` (iff `FLAG_CONTACTS`): `[[f32; 4]; frame_count]` (`[l_heel, l_toe, r_heel, r_toe]`).
 //!   - `blendshapes` (iff `blendshape_count > 0`): `[f32; frame_count * blendshape_count]`.
-//!   - `key_author` (iff `FLAG_AUTHOR`): `[u8; frame_count]` (`0 = Agent`, `1 = Animator`).
+//!   - `key_author` (iff `FLAG_AUTHOR`): `[u8; frame_count]` (`0 = Animator`, `1 = Agent`).
 
 use anyhow::{Result, bail, ensure};
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ pub const HEADER_BYTES: usize = 128;
 /// Payload carries `[l_heel, l_toe, r_heel, r_toe]` `f32` contact weights per frame.
 pub const FLAG_CONTACTS: u32 = 1 << 0;
 
-/// Payload carries `u8` keyframe author provenance (`0 = Agent`, `1 = Animator`) per frame.
+/// Payload carries `u8` keyframe author provenance (`0 = Animator`, `1 = Agent`) per frame.
 pub const FLAG_AUTHOR: u32 = 1 << 1;
 
 /// Clip metadata marks a seamless loop.
@@ -103,13 +103,14 @@ impl RigKind {
 
 /// Per-frame keyframe provenance stored when [`FLAG_AUTHOR`] is set.
 ///
-/// Binary wire values: `0 = Agent` (`◇ Agent`), `1 = Animator` (`◆ Animator`).
+/// Canonical binary wire values across `.bmot`, `key_author`, `ba-ui-rpc`, and `baku-ui`:
+/// `0 = Animator`, `1 = Agent`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum KeyProvenance {
+    Animator = 0,
     #[default]
-    Agent = 0,
-    Animator = 1,
+    Agent = 1,
 }
 
 impl KeyProvenance {
@@ -119,16 +120,34 @@ impl KeyProvenance {
 
     pub fn from_u8(raw: u8) -> Result<Self> {
         Ok(match raw {
-            0 => Self::Agent,
-            1 => Self::Animator,
-            other => bail!("invalid .bmot key_author value {other} (expected 0=Agent or 1=Animator)"),
+            0 => Self::Animator,
+            1 => Self::Agent,
+            other => bail!("invalid .bmot key_author value {other} (expected 0=Animator or 1=Agent)"),
         })
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Agent => "agent",
             Self::Animator => "animator",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl From<KeyProvenance> for crate::key_author::KeyAuthor {
+    fn from(value: KeyProvenance) -> Self {
+        match value {
+            KeyProvenance::Animator => Self::Animator,
+            KeyProvenance::Agent => Self::Agent,
+        }
+    }
+}
+
+impl From<crate::key_author::KeyAuthor> for KeyProvenance {
+    fn from(value: crate::key_author::KeyAuthor) -> Self {
+        match value {
+            crate::key_author::KeyAuthor::Animator => Self::Animator,
+            crate::key_author::KeyAuthor::Agent => Self::Agent,
         }
     }
 }
@@ -1063,5 +1082,26 @@ mod tests {
         let mut bad_quat = clip;
         bad_quat.joint_rot[0] = [0.0, 0.0, 0.0, 0.0];
         assert!(bad_quat.encode().is_err());
+    }
+
+    #[test]
+    fn key_provenance_and_key_author_share_canonical_wire_bits() {
+        use crate::key_author::KeyAuthor;
+        assert_eq!(KeyProvenance::Animator.as_u8(), 0);
+        assert_eq!(KeyProvenance::Agent.as_u8(), 1);
+        assert_eq!(KeyAuthor::Animator.as_u8(), 0);
+        assert_eq!(KeyAuthor::Agent.as_u8(), 1);
+        assert_eq!(KeyProvenance::from_u8(0).unwrap(), KeyProvenance::Animator);
+        assert_eq!(KeyProvenance::from_u8(1).unwrap(), KeyProvenance::Agent);
+        assert_eq!(KeyAuthor::from_u8(0), Some(KeyAuthor::Animator));
+        assert_eq!(KeyAuthor::from_u8(1), Some(KeyAuthor::Agent));
+        assert_eq!(
+            KeyAuthor::from(KeyProvenance::Animator).as_u8(),
+            KeyProvenance::Animator.as_u8()
+        );
+        assert_eq!(
+            KeyAuthor::from(KeyProvenance::Agent).as_u8(),
+            KeyProvenance::Agent.as_u8()
+        );
     }
 }

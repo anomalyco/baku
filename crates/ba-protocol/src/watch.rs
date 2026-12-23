@@ -135,7 +135,7 @@ impl Query {
             }
             Self::AnimKeysList { .. } => true,
             Self::AnimKeysEdit { operation, .. } => !operation.is_empty(),
-            Self::Watch { interval_ms, .. } => (16..=60_000).contains(interval_ms),
+            Self::Watch { interval_ms, .. } => matches!(*interval_ms, 0 | 8..=60_000),
             Self::Preview { samples, .. } => (1..=16).contains(samples),
         }
     }
