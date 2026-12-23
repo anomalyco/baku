@@ -386,12 +386,17 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     return 0;
   }
   std::map<std::string, std::string> options;
-  bool validate = false, denoise = false, transparent_film = false;
+  bool validate = false, denoise = false, transparent_film = false, bake_use_cage = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--transparent-film") {
       require(!transparent_film, "duplicate --transparent-film");
       transparent_film = true;
+      continue;
+    }
+    if (arg == "--bake-use-cage") {
+      require(!bake_use_cage, "duplicate --bake-use-cage");
+      bake_use_cage = true;
       continue;
     }
     if (arg == "--oidn" || arg == "--denoise") {
@@ -407,23 +412,34 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
                              arg == "--aovs" || arg == "--holdout-object" ||
                              arg == "--depth-bg" || arg == "--bake-object" ||
                              arg == "--bake-type" || arg == "--bake-margin" ||
-                             arg == "--bake-pass-filter" || arg == "--bake-corners" ||
+                             arg == "--bake-margin-type" || arg == "--bake-pass-filter" ||
+                             arg == "--bake-corners" ||
+                             arg == "--bake-material-slots" || arg == "--bake-normal-space" ||
+                             arg == "--bake-normal-swizzle" || arg == "--bake-sources" ||
+                             arg == "--bake-cage-object" || arg == "--bake-cage-extrusion" ||
+                             arg == "--bake-max-ray-distance" ||
                              arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
   }
   const bool live = options.contains("--serve");
   if (live)
-    require(options.at("--serve") == "stdio" && !validate &&
+    require(options.at("--serve") == "stdio" && !validate && !bake_use_cage &&
                 options.size() == 1 + options.count("--device"),
             "usage: ba-cycles-worker --serve stdio [--device CPU|CUDA|OPTIX|HIP|METAL|ONEAPI] "
             "[--oidn]");
   const bool baking = options.contains("--bake-object");
   const bool leased = options.contains("--lease");
+  const bool has_bake_extras =
+      bake_use_cage || options.contains("--bake-margin") ||
+      options.contains("--bake-margin-type") || options.contains("--bake-pass-filter") ||
+      options.contains("--bake-corners") ||
+      options.contains("--bake-material-slots") || options.contains("--bake-normal-space") ||
+      options.contains("--bake-normal-swizzle") || options.contains("--bake-sources") ||
+      options.contains("--bake-cage-object") || options.contains("--bake-cage-extrusion") ||
+      options.contains("--bake-max-ray-distance");
   require(baking == options.contains("--bake-type") &&
-              (baking ||
-               (!options.contains("--bake-margin") && !options.contains("--bake-pass-filter") &&
-                !options.contains("--bake-corners"))) &&
+              (baking || !has_bake_extras) &&
               (!baking || (!leased && !validate && !denoise)),
           "expected --bake-object ID --bake-type TYPE [--bake-margin PX] without OIDN");
   require(leased == options.contains("--lease-object") && (!leased || !validate),
@@ -531,16 +547,90 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   configure(*session.scene, settings, aov_mode ? &aovs : nullptr);
   if (baking) {
     auto *target = sync.target(options.at("--bake-object")).node;
-    const std::string pass_filter =
+    BakeOptions bake_opts;
+    bake_opts.type = options.at("--bake-type");
+    bake_opts.pass_filter =
         options.contains("--bake-pass-filter") ? options.at("--bake-pass-filter") : "";
     std::vector<uint8_t> corners;
     if (options.contains("--bake-corners")) {
       require(!margin, "a corner bake has no margin");
       corners = load(options.at("--bake-corners"));
       require(!corners.empty(), "empty bake corner list");
+      bake_opts.corners = corners;
     }
-    auto texels = bake(session, params, target, settings, options.at("--bake-type"),
-                      pass_filter, margin, exr, png, corners);
+    bake_opts.margin = margin;
+    if (options.contains("--bake-margin-type"))
+      bake_opts.margin_type = options.at("--bake-margin-type");
+    if (options.contains("--bake-material-slots")) {
+      const auto &csv = options.at("--bake-material-slots");
+      size_t pos = 0;
+      while (pos < csv.size()) {
+        const auto comma = csv.find(',', pos);
+        const auto token = csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!token.empty()) {
+          int slot = 0;
+          auto res = std::from_chars(token.data(), token.data() + token.size(), slot);
+          require(res.ec == std::errc{} && res.ptr == token.data() + token.size() && slot >= 0,
+                  "invalid bake material slot");
+          bake_opts.material_slots.push_back(slot);
+        }
+        if (comma == std::string::npos)
+          break;
+        pos = comma + 1;
+      }
+    }
+    if (options.contains("--bake-normal-space"))
+      bake_opts.normal_space = options.at("--bake-normal-space");
+    if (options.contains("--bake-normal-swizzle")) {
+      const auto &csv = options.at("--bake-normal-swizzle");
+      std::vector<std::string> parts;
+      size_t pos = 0;
+      while (true) {
+        const auto comma = csv.find(',', pos);
+        parts.push_back(csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        if (comma == std::string::npos)
+          break;
+        pos = comma + 1;
+      }
+      require(parts.size() == 3, "expected 3 comma-separated normal swizzle axes");
+      bake_opts.normal_r = parts[0];
+      bake_opts.normal_g = parts[1];
+      bake_opts.normal_b = parts[2];
+    }
+    if (options.contains("--bake-sources")) {
+      bake_opts.selected_to_active = true;
+      const auto &csv = options.at("--bake-sources");
+      size_t pos = 0;
+      while (pos < csv.size()) {
+        const auto comma = csv.find(',', pos);
+        const auto token = csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!token.empty())
+          bake_opts.sources.push_back(sync.target(token).node);
+        if (comma == std::string::npos)
+          break;
+        pos = comma + 1;
+      }
+    }
+    bake_opts.use_cage = bake_use_cage;
+    if (options.contains("--bake-cage-object"))
+      bake_opts.cage = sync.target(options.at("--bake-cage-object")).node;
+    if (options.contains("--bake-cage-extrusion")) {
+      const auto &arg = options.at("--bake-cage-extrusion");
+      char *end = nullptr;
+      const float val = std::strtof(arg.c_str(), &end);
+      require(end && *end == '\0' && std::isfinite(val) && val >= 0.0f,
+              "invalid bake cage extrusion");
+      bake_opts.cage_extrusion = val;
+    }
+    if (options.contains("--bake-max-ray-distance")) {
+      const auto &arg = options.at("--bake-max-ray-distance");
+      char *end = nullptr;
+      const float val = std::strtof(arg.c_str(), &end);
+      require(end && *end == '\0' && std::isfinite(val) && val >= 0.0f,
+              "invalid bake max ray distance");
+      bake_opts.max_ray_distance = val;
+    }
+    auto texels = bake(session, params, target, settings, bake_opts, exr, png);
     std::cout << "{\"texels\":" << texels << "}\n";
     return 0;
   }

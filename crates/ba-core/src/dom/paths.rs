@@ -50,6 +50,7 @@ const DATA_COLLECTIONS: &[(&str, &str, Option<Kind>)] = &[
     ("lightprobes", "LP", None),
     ("grease_pencils", "GP", None),
     ("volumes", "VO", Some(Kind::Volume)),
+    ("pointclouds", "PT", Some(Kind::PointCloud)),
     ("fonts", "VF", Some(Kind::Font)),
     ("libraries", "LI", Some(Kind::Library)),
 ];
@@ -344,6 +345,9 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
             push_candidate(&mut out, "light_linking.blocker_collection");
         }
         "object" if v.ty() == "bNode" => push_candidate(&mut out, "id"),
+        "render.bake.cage_object" if v.ty() == "Scene" => {
+            push_candidate(&mut out, "r.bake.cage_object");
+        }
         _ => {}
     }
     push_candidate(&mut out, key);
@@ -408,6 +412,7 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
             "collection" | "master_collection" => None,
             "set" => kinds(SCENE_KINDS),
             "compositing_node_group" | "node_tree" | "nodetree" => kinds(NODE_TREE_KINDS),
+            "render.bake.cage_object" | "r.bake.cage_object" => kinds(OBJECT_KINDS),
             _ => None,
         },
         "Object" => match key {

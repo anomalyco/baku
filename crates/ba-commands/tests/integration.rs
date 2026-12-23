@@ -552,3 +552,7 @@ mod mm_r2_bulk_upload_rss;
 #[cfg(feature = "script")]
 #[path = "mm_r2_nodes_dof_cycles.rs"]
 mod mm_r2_nodes_dof_cycles;
+
+#[cfg(feature = "script")]
+#[path = "p0_bake_and_spray_parity.rs"]
+mod p0_bake_and_spray_parity;

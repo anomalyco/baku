@@ -743,6 +743,34 @@ impl NativeEngine {
         })
     }
 
+    /// Whether `image` stores HDR / floating-point pixel data (generated float
+    /// buffer, packed OpenEXR/HDR bytes, or an external `.exr`/`.hdr` file).
+    pub fn image_is_float(&self, image: Handle) -> bool {
+        let Ok(value) = self.value(image) else {
+            return false;
+        };
+        if value.ty() != "Image" {
+            return false;
+        }
+        if value.int("gen_flag") & 1 != 0 || value.int("gen_depth") >= 96 {
+            return true;
+        }
+        if let Ok(Some(bytes)) = self.image_packed_bytes(image)
+            && (bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
+                || bytes.starts_with(b"#?RADIANCE")
+                || bytes.starts_with(b"#?RGBE"))
+        {
+            return true;
+        }
+        if let Ok(path) = read_path(value, self.document(), "Image") {
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".exr") || lower.ends_with(".hdr") {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn image_filepath(&self, image: Handle) -> Result<String> {
         let value = self.value(image)?;
         if value.ty() != "Image" {

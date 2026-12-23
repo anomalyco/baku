@@ -122,10 +122,20 @@ fn external_path(engine: &NativeEngine, id: Handle) -> Option<String> {
 }
 
 fn is_managed(engine: &NativeEngine, id: Handle) -> bool {
+    ["baku_fluid_managed", "baku_keyed_liquid"].iter().any(|key| {
+        engine
+            .idprop_get(id, key)
+            .ok()
+            .is_some_and(|v| v == serde_json::Value::Bool(true) || v.as_i64() == Some(1))
+    })
+}
+
+fn object_is_pointcloud(engine: &NativeEngine, object: &str) -> bool {
     engine
-        .idprop_get(id, "baku_fluid_managed")
+        .find(Kind::Object, object)
         .ok()
-        .is_some_and(|v| v == serde_json::Value::Bool(true) || v.as_i64() == Some(1))
+        .and_then(|handle| engine.value(handle).ok())
+        .is_some_and(|ob| ObjectType::from_raw(ob.int("type") as i16).as_str() == "POINTCLOUD")
 }
 
 fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
@@ -323,7 +333,10 @@ impl Location {
     }
 
     fn unindexed(&self, layer: Layer, frame: i32) -> Result<PathBuf> {
-        ensure!(layer == Layer::Liquid, "layer requires sequence.json");
+        ensure!(
+            matches!(layer, Layer::Liquid | Layer::Spray),
+            "layer requires sequence.json"
+        );
         if self.direct {
             ensure!(
                 self.path.extension().is_some_and(|e| e == "bfluid"),
@@ -854,11 +867,23 @@ impl Bundle {
                     if let Some(span) = &sample.scalars {
                         fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
                     }
-                    Proxy::indexed(&seq, dir, track.layer, i32::try_from(sample.number)?)?
+                    let pointcloud =
+                        track.layer == Layer::Spray && object_is_pointcloud(engine, &track.name);
+                    Proxy::indexed(
+                        &seq,
+                        dir,
+                        track.layer,
+                        i32::try_from(sample.number)?,
+                        pointcloud,
+                    )?
                 } else {
-                    Proxy::liquid(
+                    let pointcloud =
+                        track.layer == Layer::Spray && object_is_pointcloud(engine, &track.name);
+                    Proxy::unindexed(
                         ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
                         sample.number,
+                        track.layer,
+                        pointcloud,
                     )?
                 };
                 guard.apply(engine, &track.name, track.layer, proxy)?;
@@ -883,11 +908,22 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
+    fn indexed(
+        seq: &Sequence,
+        dir: &Path,
+        layer: Layer,
+        frame: i32,
+        pointcloud: bool,
+    ) -> Result<Self> {
         let frame = u32::try_from(frame)?;
         let liquid = layer == Layer::Liquid;
+        let surface = if layer == Layer::Spray && pointcloud {
+            seq.load_spray_points(dir, frame)?
+        } else {
+            seq.load(dir, layer, frame)?
+        };
         Ok(Self {
-            surface: seq.load(dir, layer, frame)?,
+            surface,
             time: seq.sample_time(frame),
             mixed: liquid && seq.mixed,
             foam: liquid && seq.foam.is_some(),
@@ -895,13 +931,34 @@ impl Proxy {
         })
     }
 
-    fn liquid(cache: ba_fluid_gpu::export::BfluidFrame, number: u32) -> Result<Self> {
+    fn unindexed(
+        cache: ba_fluid_gpu::export::BfluidFrame,
+        number: u32,
+        layer: Layer,
+        pointcloud: bool,
+    ) -> Result<Self> {
         ensure!(cache.frame == number, "wrong Baku Fluid frame");
-        Ok(Self {
-            surface: Surface {
+        let surface = if layer == Layer::Spray && cache.mesh.indices.is_empty() {
+            if !cache.whitewater.is_empty() {
+                if pointcloud {
+                    Surface::spray_points(&cache.whitewater)?
+                } else {
+                    Surface::droplets(&cache.whitewater, 24.0)?
+                }
+            } else {
+                Surface {
+                    mesh: cache.mesh,
+                    scalars: vec![],
+                }
+            }
+        } else {
+            Surface {
                 mesh: cache.mesh,
                 scalars: vec![],
-            },
+            }
+        };
+        Ok(Self {
+            surface,
             time: 0.,
             mixed: false,
             foam: false,
@@ -979,17 +1036,20 @@ impl Local {
                     continue;
                 }
                 let sample = source.sample_frame(frame)?;
+                let pointcloud =
+                    source.layer == Layer::Spray && object_is_pointcloud(engine, &source.name);
                 let proxy = if let Some(seq) = seq {
-                    Proxy::indexed(seq, &location.dir, source.layer, sample).with_context(|| {
-                        format!(
-                            "{}: frame {frame}, sample {sample} in {}",
-                            source.name,
-                            location.dir.display()
-                        )
-                    })?
+                    Proxy::indexed(seq, &location.dir, source.layer, sample, pointcloud)
+                        .with_context(|| {
+                            format!(
+                                "{}: frame {frame}, sample {sample} in {}",
+                                source.name,
+                                location.dir.display()
+                            )
+                        })?
                 } else {
                     let path = location.unindexed(source.layer, sample)?;
-                    Proxy::liquid(
+                    Proxy::unindexed(
                         ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
                             format!(
                                 "{}: frame {frame}, read sample {sample} at {}",
@@ -998,6 +1058,8 @@ impl Local {
                             )
                         })?,
                         u32::try_from(sample)?,
+                        source.layer,
+                        pointcloud,
                     )?
                 };
                 guard.apply(engine, &source.name, source.layer, proxy)?;
@@ -1093,9 +1155,47 @@ impl BoundFrame {
                 Ok(())
             }
             "POINTCLOUD" if layer == Layer::Spray => {
-                anyhow::bail!(
-                    "binding fluid spray point cloud '{object}' is not yet wired on the native engine"
-                )
+                let mesh = &surface.mesh;
+                ensure!(
+                    mesh.indices.is_empty() && mesh.vertex_count() <= i32::MAX as usize,
+                    "invalid spray point cloud '{object}'"
+                );
+                let axes = if !mesh.positions.is_empty()
+                    && let (Some((_, radii)), Some((_, kinds))) = (
+                        surface.scalars.iter().find(|v| v.0 == "radius"),
+                        surface.scalars.iter().find(|v| v.0 == "kind"),
+                    ) {
+                    let radii = surface
+                        .scalars
+                        .iter()
+                        .find(|v| v.0 == "film_radius")
+                        .map_or(radii, |v| &v.1);
+                    let limits = surface.scalars.iter().find(|v| v.0 == "wall_limit");
+                    let mut out = Vec::with_capacity(mesh.vertex_count());
+                    for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
+                        let speed = glam::Vec3::from(v).length();
+                        let cap = limits.map_or(f32::MAX, |v| v.1[out.len()]);
+                        out.push(droplet_axes(r, kind, speed, cap));
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
+                let scalar_refs: Vec<(&str, &[f32])> = surface
+                    .scalars
+                    .iter()
+                    .map(|(name, values)| (*name, values.as_slice()))
+                    .collect();
+                engine
+                    .pointcloud_upload(
+                        handle,
+                        &mesh.positions,
+                        &mesh.velocities,
+                        &scalar_refs,
+                        axes.as_deref(),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                Ok(())
             }
             _ => anyhow::bail!("invalid fluid object"),
         }
@@ -1535,6 +1635,65 @@ fn bind_restores_checkpoint_when_later_track_fails() {
     };
     assert!(local.bind(&mut engine, 1).is_err());
     assert_eq!(engine.exact_save(), before.as_slice());
+}
+
+#[test]
+fn pointcloud_spray_proxy_binds_and_restores_natively() {
+    use ba_fluid_gpu::{
+        GpuWhitewater,
+        export::{BfluidFrame, write_bfluid_bytes},
+    };
+    let mut eng = NativeEngine::new().unwrap();
+    eng.file_reset(64, 64, 1, 24).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_dir = dir.path().join("spray_bfluid");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let drops = vec![
+        GpuWhitewater {
+            pos_life: [0.1, 0.2, 0.3, 0.6],
+            vel_kind: [0.0, 0.0, 5.0, 0.0],
+            meta: [0.02, 1.0, 0.0, 0.0],
+        },
+        GpuWhitewater {
+            pos_life: [-0.3, 0.1, 0.4, 0.7],
+            vel_kind: [1.0, 0.0, 0.0, 1.0],
+            meta: [0.015, 1.0, 0.0, 0.0],
+        },
+    ];
+    let spray_bytes = write_bfluid_bytes(&BfluidFrame {
+        frame: 1,
+        whitewater: drops.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(legacy_dir.join("spray_0001.bfluid"), &spray_bytes).unwrap();
+
+    let pc_data = eng.create(Kind::PointCloud, "SprayCloudData").unwrap();
+    let pc_ob = eng.create_object("SprayCloud", Some(pc_data)).unwrap();
+    eng.idprop_set(
+        pc_ob,
+        "baku_fluid_sequence_dir",
+        serde_json::json!(legacy_dir.to_string_lossy()),
+    )
+    .unwrap();
+    eng.idprop_set(pc_ob, "baku_fluid_layer", serde_json::json!("spray"))
+        .unwrap();
+
+    let local = Local::discover(&eng)
+        .expect("discover pointcloud proxy")
+        .expect("found local spray track");
+    let bound = local.bind(&mut eng, 1).expect("bind POINTCLOUD spray proxy");
+    assert_eq!(eng.pointcloud_point_count(pc_ob).unwrap(), 2);
+    let attrs = eng.pointcloud_attribute_names(pc_ob).unwrap();
+    for required in ["position", "velocity", "drop_axes", "radius", "kind"] {
+        assert!(attrs.iter().any(|n| n == required), "missing {required}: {attrs:?}");
+    }
+    let eval = eng
+        .evaluated_mesh_named("SprayCloud")
+        .expect("bound POINTCLOUD evaluates to renderable geometry");
+    assert!(!eval.triangles.is_empty());
+    bound.finish(&mut eng).unwrap();
+    assert_eq!(eng.pointcloud_point_count(pc_ob).unwrap(), 0);
 }
 
 #[test]

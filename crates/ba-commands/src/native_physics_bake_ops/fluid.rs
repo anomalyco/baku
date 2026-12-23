@@ -2645,7 +2645,16 @@ fn run_gpu_fluid_bake(
                 overflow |= mesh.vertex_overflow || mesh.triangle_overflow;
             }
             if layer == Layer::Spray {
-                spray_samples += mesh.vertex_count();
+                let drops = if mesh.triangle_count() > 0
+                    && mesh
+                        .vertex_count()
+                        .is_multiple_of(ba_fluid_gpu::sequence::Surface::DROPLET_VERTICES)
+                {
+                    mesh.vertex_count() / ba_fluid_gpu::sequence::Surface::DROPLET_VERTICES
+                } else {
+                    mesh.vertex_count()
+                };
+                spray_samples += drops;
                 if let Some((_, age)) = surface.scalars.iter().find(|(name, _)| *name == "age") {
                     oldest_drop = age.iter().copied().fold(oldest_drop, f32::max);
                 }

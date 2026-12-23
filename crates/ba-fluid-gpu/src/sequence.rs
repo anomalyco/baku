@@ -269,47 +269,187 @@ pub struct Surface {
     pub scalars: PointFields,
 }
 
+/// Precomputed unit-sphere template (42 vertices, 80 triangles, 8 meridians x 6 rings)
+/// matching Blender's 2-subdivision IcoSphere budget while placing the six cardinal
+/// poles at indices 0..6 (`+Z, -Z, +X, -X, +Y, -Y`).
+struct DropletTemplate {
+    verts: [[f32; 3]; Surface::DROPLET_VERTICES],
+    faces: [[u32; 3]; Surface::DROPLET_TRIANGLES],
+}
+
+fn droplet_template() -> &'static DropletTemplate {
+    use std::f32::consts::{PI, TAU};
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<DropletTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        const SEGS: usize = 8;
+        const RINGS: usize = 6; // 5 interior latitude rings + 2 poles -> 42 verts, 80 tris
+        let mut verts = [[0.0_f32; 3]; Surface::DROPLET_VERTICES];
+        // Cardinal poles first so vertices 0..6 are +Z, -Z, +X, -X, +Y, -Y.
+        verts[0] = [0.0, 0.0, 1.0];
+        verts[1] = [0.0, 0.0, -1.0];
+        verts[2] = [1.0, 0.0, 0.0];
+        verts[3] = [-1.0, 0.0, 0.0];
+        verts[4] = [0.0, 1.0, 0.0];
+        verts[5] = [0.0, -1.0, 0.0];
+
+        // Map (ring 1..=5, seg 0..8) -> vertex index in 0..42.
+        // Equator is ring 3 (theta = pi/2): segs 0, 4, 2, 6 map to indices 2, 3, 4, 5.
+        let mut ring_idx = [[0u32; SEGS]; RINGS + 1];
+        let mut next = 6usize;
+        for (r, ring) in ring_idx.iter_mut().enumerate().take(RINGS).skip(1) {
+            let theta = PI * (r as f32) / (RINGS as f32);
+            let sin_t = theta.sin();
+            let cos_t = theta.cos();
+            for (s, slot) in ring.iter_mut().enumerate() {
+                if r == RINGS / 2 {
+                    match s {
+                        0 => {
+                            *slot = 2;
+                            continue;
+                        }
+                        2 => {
+                            *slot = 4;
+                            continue;
+                        }
+                        4 => {
+                            *slot = 3;
+                            continue;
+                        }
+                        6 => {
+                            *slot = 5;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let phi = TAU * (s as f32) / (SEGS as f32);
+                verts[next] = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
+                *slot = next as u32;
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, Surface::DROPLET_VERTICES);
+
+        let mut faces = [[0u32; 3]; Surface::DROPLET_TRIANGLES];
+        let mut f = 0usize;
+        // North pole cap (ring 0 -> ring 1): outward winding [0, r1[s], r1[s+1]].
+        for s in 0..SEGS {
+            let s1 = (s + 1) % SEGS;
+            faces[f] = [0, ring_idx[1][s], ring_idx[1][s1]];
+            f += 1;
+        }
+        // Interior latitude bands (rings 1..RINGS-1).
+        for r in 1..(RINGS - 1) {
+            for s in 0..SEGS {
+                let s1 = (s + 1) % SEGS;
+                let a = ring_idx[r][s];
+                let b = ring_idx[r + 1][s];
+                let c = ring_idx[r + 1][s1];
+                let d = ring_idx[r][s1];
+                faces[f] = [a, b, c];
+                f += 1;
+                faces[f] = [a, c, d];
+                f += 1;
+            }
+        }
+        // South pole cap (ring RINGS-1 -> south pole 1): outward winding [r_last[s], 1, r_last[s+1]].
+        for s in 0..SEGS {
+            let s1 = (s + 1) % SEGS;
+            faces[f] = [ring_idx[RINGS - 1][s], 1, ring_idx[RINGS - 1][s1]];
+            f += 1;
+        }
+        debug_assert_eq!(f, Surface::DROPLET_TRIANGLES);
+        DropletTemplate { verts, faces }
+    })
+}
+
 impl Surface {
-    /// Tessellate each spray droplet into a six-vertex, eight-triangle
-    /// velocity-aligned octahedron. Fast spray stretches along its direction
-    /// of travel so it reads as a streak in 3D, and every particle attribute
-    /// is replicated across the droplet's vertices.
-    pub fn droplets(points: &[crate::GpuWhitewater], fps: f32) -> FluidResult<Self> {
-        const VERTICES: usize = 6;
-        const FACES: [[u32; 3]; 8] = [
-            [0, 2, 4],
-            [0, 4, 3],
-            [0, 3, 5],
-            [0, 5, 2],
-            [1, 4, 2],
-            [1, 3, 4],
-            [1, 5, 3],
-            [1, 2, 5],
-        ];
-        let fps = if fps.is_finite() && fps > 0.0 { fps } else { 24.0 };
+    /// Vertex count per tessellated smooth ellipsoidal spray droplet.
+    pub const DROPLET_VERTICES: usize = 42;
+    /// Triangle count per tessellated smooth ellipsoidal spray droplet (matches
+    /// Blender's 2-subdivision IcoSphere budget).
+    pub const DROPLET_TRIANGLES: usize = 80;
+
+    /// Build a 1-point-per-droplet point cloud surface (0 triangles) carrying
+    /// every whitewater particle's position, velocity and scalar attributes.
+    pub fn spray_points(points: &[crate::GpuWhitewater]) -> FluidResult<Self> {
         let mut mesh = FluidMesh::default();
         let mut scalars = vec![
-            ("radius", vec![]),
-            ("age", vec![]),
-            ("lifetime", vec![]),
-            ("kind", vec![]),
-            ("slot", vec![]),
+            ("radius", Vec::with_capacity(points.len())),
+            ("age", Vec::with_capacity(points.len())),
+            ("lifetime", Vec::with_capacity(points.len())),
+            ("kind", Vec::with_capacity(points.len())),
+            ("slot", Vec::with_capacity(points.len())),
         ];
-        mesh.positions.reserve(points.len() * VERTICES);
-        mesh.normals.reserve(points.len() * VERTICES);
-        mesh.velocities.reserve(points.len() * VERTICES);
-        mesh.indices.reserve(points.len() * FACES.len() * 3);
+        mesh.positions.reserve(points.len());
+        mesh.velocities.reserve(points.len());
         for w in points {
             if w.meta[0] <= 0.0 || w.pos_life[3] <= 0.0 || w.pos_life[3] > w.meta[1] + 1e-5 {
                 return Err(invalid("invalid spray radius or lifetime"));
             }
             let [x, y, z, life] = w.pos_life;
             let [vx, vy, vz, kind] = w.vel_kind;
-            let radius = w.meta[0];
+            mesh.positions.push([x, y, z]);
+            mesh.velocities.push([vx, vy, vz]);
+            let values = [w.meta[0], w.meta[1] - life, w.meta[1], kind, w.meta[3]];
+            for ((_, column), value) in scalars.iter_mut().zip(values) {
+                column.push(value);
+            }
+        }
+        Ok(Self { mesh, scalars })
+    }
+
+    /// Tessellate each spray droplet into a smooth, volume-preserving 80-triangle
+    /// ellipsoid using `droplet_axes`. Fast airborne spray (`kind == 0`) stretches
+    /// along its velocity vector while narrowing transversely to preserve exact
+    /// sphere volume (`a * b * c == r^3`); foam (`kind == 1`) and air bubbles
+    /// (`kind == 2`) remain spherical.
+    pub fn droplets(points: &[crate::GpuWhitewater], _fps: f32) -> FluidResult<Self> {
+        Self::droplets_with_limits(points, None, None)
+    }
+
+    /// Like [`Self::droplets`], applying per-particle `film_radius` and
+    /// `wall_limit` clamps when available.
+    pub fn droplets_with_limits(
+        points: &[crate::GpuWhitewater],
+        film_radii: Option<&[f32]>,
+        wall_limits: Option<&[f32]>,
+    ) -> FluidResult<Self> {
+        let tpl = droplet_template();
+        let mut mesh = FluidMesh::default();
+        let mut scalars = vec![
+            ("radius", Vec::with_capacity(points.len() * Self::DROPLET_VERTICES)),
+            ("age", Vec::with_capacity(points.len() * Self::DROPLET_VERTICES)),
+            ("lifetime", Vec::with_capacity(points.len() * Self::DROPLET_VERTICES)),
+            ("kind", Vec::with_capacity(points.len() * Self::DROPLET_VERTICES)),
+            ("slot", Vec::with_capacity(points.len() * Self::DROPLET_VERTICES)),
+        ];
+        mesh.positions.reserve(points.len() * Self::DROPLET_VERTICES);
+        mesh.normals.reserve(points.len() * Self::DROPLET_VERTICES);
+        mesh.velocities.reserve(points.len() * Self::DROPLET_VERTICES);
+        mesh.indices.reserve(points.len() * Self::DROPLET_TRIANGLES * 3);
+        for (idx, w) in points.iter().enumerate() {
+            if w.meta[0] <= 0.0 || w.pos_life[3] <= 0.0 || w.pos_life[3] > w.meta[1] + 1e-5 {
+                return Err(invalid("invalid spray radius or lifetime"));
+            }
+            let [x, y, z, life] = w.pos_life;
+            let [vx, vy, vz, kind] = w.vel_kind;
+            let radius = if kind == 1.0 {
+                film_radii
+                    .and_then(|col| col.get(idx).copied())
+                    .filter(|&r| r > 0.0)
+                    .unwrap_or(w.meta[0])
+            } else {
+                w.meta[0]
+            };
+            let cap = wall_limits
+                .and_then(|col| col.get(idx).copied())
+                .unwrap_or(f32::MAX);
             let velocity = glam::Vec3::new(vx, vy, vz);
             let speed = velocity.length();
             let direction = velocity.try_normalize().unwrap_or(glam::Vec3::Z);
-            let half_length = (radius + 0.5 * speed / fps).min(radius * 12.0);
+            let [ax, ay, az] = droplet_axes(radius, kind, speed, cap);
             let helper = if direction.z.abs() < 0.9 {
                 glam::Vec3::Z
             } else {
@@ -318,27 +458,32 @@ impl Surface {
             let across = direction.cross(helper).normalize();
             let side = direction.cross(across);
             let center = glam::Vec3::new(x, y, z);
-            let axes = [direction, -direction, across, -across, side, -side];
-            let lengths = [half_length, half_length, radius, radius, radius, radius];
             let base = mesh.positions.len() as u32;
-            for (axis, length) in axes.iter().zip(lengths) {
-                mesh.positions
-                    .push((center + *axis * length).to_array());
-                mesh.normals.push(axis.to_array());
+            let inv_ax = if ax > 1e-12 { 1.0 / ax } else { 0.0 };
+            let inv_ay = if ay > 1e-12 { 1.0 / ay } else { 0.0 };
+            let inv_az = if az > 1e-12 { 1.0 / az } else { 0.0 };
+            for &[ux, uy, uz] in &tpl.verts {
+                let offset = across * (ux * ax) + side * (uy * ay) + direction * (uz * az);
+                mesh.positions.push((center + offset).to_array());
+                let raw_n =
+                    across * (ux * inv_ax) + side * (uy * inv_ay) + direction * (uz * inv_az);
+                let unit_n = raw_n
+                    .try_normalize()
+                    .unwrap_or_else(|| (across * ux + side * uy + direction * uz).normalize());
+                mesh.normals.push(unit_n.to_array());
                 mesh.velocities.push([vx, vy, vz]);
             }
-            for face in FACES {
+            for face in tpl.faces {
                 mesh.indices.extend(face.map(|corner| base + corner));
             }
             let values = [w.meta[0], w.meta[1] - life, w.meta[1], kind, w.meta[3]];
             for ((_, column), value) in scalars.iter_mut().zip(values) {
-                column.extend([value; VERTICES]);
+                column.extend(std::iter::repeat_n(value, Self::DROPLET_VERTICES));
             }
         }
         Ok(Self { mesh, scalars })
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
@@ -839,12 +984,20 @@ impl Sequence {
                 } else {
                     (session.read_whitewater()?, vec![])
                 };
-                let mut surface = Surface::droplets(&points, self.fps)?;
+                let film_radii = fields
+                    .iter()
+                    .find(|(k, _)| *k == "film_radius")
+                    .map(|(_, v)| v.as_slice());
+                let wall_limits = fields
+                    .iter()
+                    .find(|(k, _)| *k == "wall_limit")
+                    .map(|(_, v)| v.as_slice());
+                let mut surface = Surface::droplets_with_limits(&points, film_radii, wall_limits)?;
                 for (_, values) in &mut fields {
                     if values.len() == points.len() {
                         *values = values
                             .iter()
-                            .flat_map(|&value| [value; 6])
+                            .flat_map(|&value| std::iter::repeat_n(value, Surface::DROPLET_VERTICES))
                             .collect::<Vec<_>>();
                     }
                 }
@@ -1282,22 +1435,70 @@ impl Sequence {
                 return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
             }
             if layer == Layer::Spray {
-                let mut drops = Surface::droplets(&cache.whitewater, self.fps)?;
-                if self.drop_track(source)
+                let legacy_spray =
+                    !embedded && sample.triangles == 0 && sample.vertices == cache.whitewater.len();
+                let legacy_octa = !embedded
+                    && !cache.whitewater.is_empty()
+                    && sample.vertices == cache.whitewater.len() * 6
+                    && sample.triangles == cache.whitewater.len() * 8;
+                let extra_scalars = if self.drop_track(source)
                     && let Some(data) = self.checked_scalar_bytes(dir, source, sample)?
                 {
-                    // An embedded v1 take stores one scalar row per
-                    // whitewater point; the explicit spray track stores one
-                    // row per tessellated droplet vertex.
-                    let count = if embedded {
+                    let count = if embedded || legacy_spray {
                         cache.whitewater.len()
+                    } else if legacy_octa {
+                        cache.whitewater.len() * 6
                     } else {
-                        drops.mesh.vertex_count()
+                        cache.whitewater.len() * Surface::DROPLET_VERTICES
                     };
-                    let mut scalars = decode_scalars(&data, sample.frame, count)?;
-                    if embedded {
+                    Some((decode_scalars(&data, sample.frame, count)?, count))
+                } else {
+                    None
+                };
+                let stride = if let Some((_, count)) = &extra_scalars
+                    && !cache.whitewater.is_empty()
+                {
+                    count / cache.whitewater.len()
+                } else {
+                    1
+                };
+                let per_drop = |name: &str| -> Option<Vec<f32>> {
+                    extra_scalars.as_ref().and_then(|(cols, _)| {
+                        cols.iter().find(|(k, _)| *k == name).map(|(_, vals)| {
+                            if stride <= 1 {
+                                vals.clone()
+                            } else {
+                                vals.iter().step_by(stride).copied().collect()
+                            }
+                        })
+                    })
+                };
+                let film_radii = per_drop("film_radius");
+                let wall_limits = per_drop("wall_limit");
+                let mut drops = Surface::droplets_with_limits(
+                    &cache.whitewater,
+                    film_radii.as_deref(),
+                    wall_limits.as_deref(),
+                )?;
+                if let Some((mut scalars, count)) = extra_scalars {
+                    if count == cache.whitewater.len() {
                         for (_, values) in &mut scalars {
-                            *values = values.iter().flat_map(|&value| [value; 6]).collect();
+                            *values = values
+                                .iter()
+                                .flat_map(|&value| {
+                                    std::iter::repeat_n(value, Surface::DROPLET_VERTICES)
+                                })
+                                .collect();
+                        }
+                    } else if legacy_octa {
+                        for (_, values) in &mut scalars {
+                            *values = values
+                                .iter()
+                                .step_by(6)
+                                .flat_map(|&value| {
+                                    std::iter::repeat_n(value, Surface::DROPLET_VERTICES)
+                                })
+                                .collect();
                         }
                     }
                     drops.scalars.extend(scalars);
@@ -1331,8 +1532,16 @@ impl Sequence {
         // A legacy grid is still fully authenticated and checked above.
         // Counts on those samples describe whole quads, not the new isoline.
         let old_grid = self.version < 4 && matches!(layer, Layer::ThinFilm | Layer::Wetting);
+        let upgraded_spray = layer == Layer::Spray
+            && surface.mesh.vertex_count().is_multiple_of(Surface::DROPLET_VERTICES)
+            && {
+                let drops = surface.mesh.vertex_count() / Surface::DROPLET_VERTICES;
+                (sample.vertices == drops && sample.triangles == 0)
+                    || (sample.vertices == drops * 6 && sample.triangles == drops * 8)
+            };
         if !embedded
             && !old_grid
+            && !upgraded_spray
             && (surface.mesh.vertex_count(), surface.mesh.triangle_count())
                 != (sample.vertices, sample.triangles)
         {
@@ -1342,6 +1551,49 @@ impl Sequence {
             )));
         }
         Ok(surface)
+    }
+
+    /// Load a spray frame as raw 1-point-per-droplet cloud geometry (0 faces)
+    /// for native `POINTCLOUD` spray proxies.
+    pub fn load_spray_points(&self, dir: &Path, frame: u32) -> FluidResult<Surface> {
+        if !(self.frame_start..=self.frame_end).contains(&frame) {
+            return Err(invalid(format!("not a playable spray frame: {frame}")));
+        }
+        let idx = ((frame - self.frame_start) / self.output.stride) as usize;
+        let embedded = self.embedded_spray();
+        let source = if embedded { Layer::Liquid } else { Layer::Spray };
+        let sample = self
+            .layers
+            .get(&source)
+            .and_then(|track| track.get(idx))
+            .ok_or_else(|| invalid(format!("no spray frame {frame}")))?;
+        let bytes = Self::checked_bytes(dir, source, sample)?;
+        let cache = export::read_bfluid_bytes(&bytes)?;
+        if cache.frame != sample.frame {
+            return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
+        }
+        let mut cloud = Surface::spray_points(&cache.whitewater)?;
+        if self.drop_track(source)
+            && let Some(data) = self.checked_scalar_bytes(dir, source, sample)?
+        {
+            let drops = cache.whitewater.len();
+            let count = if embedded || (sample.triangles == 0 && sample.vertices == drops) {
+                drops
+            } else if drops > 0 && sample.vertices == drops * 6 && sample.triangles == drops * 8 {
+                drops * 6
+            } else {
+                drops * Surface::DROPLET_VERTICES
+            };
+            let mut scalars = decode_scalars(&data, sample.frame, count)?;
+            if drops > 0 && count > drops {
+                let stride = count / drops;
+                for (_, values) in &mut scalars {
+                    *values = values.iter().step_by(stride).copied().collect();
+                }
+            }
+            cloud.scalars.extend(scalars);
+        }
+        Ok(cloud)
     }
 
     /// File count and bytes, excluding the index but including optional sidecars.
@@ -1969,5 +2221,142 @@ mod tests {
         for kind in [1., 2.] {
             assert_eq!(droplet_axes(1., kind, 6., 2.), [1.; 3]);
         }
+    }
+
+    #[test]
+    fn smooth_droplets_are_closed_manifold_and_volume_preserving() {
+        let r = 0.02_f32;
+        let sphere = crate::GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 0.0, 0.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+        let fast_air = crate::GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 8.0, 0.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+        let fast_foam = crate::GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 8.0, 1.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+        let fast_bubble = crate::GpuWhitewater {
+            pos_life: [0.0, 0.0, 0.0, 0.5],
+            vel_kind: [0.0, 0.0, 8.0, 2.0],
+            meta: [r, 1.0, 0.0, 0.0],
+        };
+
+        let s_sphere = Surface::droplets(&[sphere], 24.0).unwrap();
+        let s_air = Surface::droplets(&[fast_air], 24.0).unwrap();
+        let s_foam = Surface::droplets(&[fast_foam], 24.0).unwrap();
+        let s_bubble = Surface::droplets(&[fast_bubble], 24.0).unwrap();
+
+        for surf in [&s_sphere, &s_air, &s_foam, &s_bubble] {
+            assert_eq!(surf.mesh.vertex_count(), Surface::DROPLET_VERTICES);
+            assert_eq!(surf.mesh.triangle_count(), Surface::DROPLET_TRIANGLES);
+            assert_eq!(surf.mesh.normals.len(), Surface::DROPLET_VERTICES);
+            // Watertight manifold: every directed half-edge has an opposite twin.
+            let mut edges = std::collections::HashMap::<(u32, u32), usize>::new();
+            for tri in surf.mesh.indices.as_chunks::<3>().0 {
+                for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    *edges.entry((a, b)).or_default() += 1;
+                }
+            }
+            for (&(a, b), &count) in &edges {
+                assert_eq!(count, 1, "non-manifold edge ({a}, {b})");
+                assert_eq!(edges.get(&(b, a)), Some(&1), "open boundary ({a}, {b})");
+            }
+        }
+
+        // Volume conservation: stretched airborne ellipsoid keeps the exact
+        // discrete volume of the unstretched sphere (unlike 8-tri octahedra).
+        let vol_sphere = s_sphere.mesh.signed_volume();
+        let vol_air = s_air.mesh.signed_volume();
+        let vol_foam = s_foam.mesh.signed_volume();
+        let vol_bubble = s_bubble.mesh.signed_volume();
+        assert!(vol_sphere > 0.0, "outward winding required: {vol_sphere}");
+        assert!(
+            ((vol_air / vol_sphere) - 1.0).abs() < 1e-4,
+            "airborne ellipsoid must conserve volume: {vol_air} vs {vol_sphere}"
+        );
+        assert!(
+            ((vol_foam / vol_sphere) - 1.0).abs() < 1e-4,
+            "foam must remain spherical: {vol_foam} vs {vol_sphere}"
+        );
+        assert!(
+            ((vol_bubble / vol_sphere) - 1.0).abs() < 1e-4,
+            "bubble must remain spherical: {vol_bubble} vs {vol_sphere}"
+        );
+        // Airborne stretches along Z and narrows along X; foam & bubble stay spherical.
+        let dist = |p: &[f32; 3], q: &[f32; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let air_along = dist(&s_air.mesh.positions[0], &s_air.mesh.positions[1]);
+        let air_across = dist(&s_air.mesh.positions[2], &s_air.mesh.positions[3]);
+        assert!(air_along > air_across * 2.0, "{air_along} vs {air_across}");
+        assert!(air_across < 2.0 * r, "transverse axis must narrow: {air_across}");
+        let foam_along = dist(&s_foam.mesh.positions[0], &s_foam.mesh.positions[1]);
+        let foam_across = dist(&s_foam.mesh.positions[2], &s_foam.mesh.positions[3]);
+        assert!((foam_along - foam_across).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_loose_vertex_spray_loads_visible_droplets_and_spray_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut session = FluidSession::new();
+        session.init_domain(DomainConfig::default()).unwrap();
+        let mut seq = Sequence::new(
+            &session,
+            1,
+            1,
+            Output {
+                layers: Some(vec![Layer::Liquid, Layer::Spray]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let drops = vec![
+            crate::GpuWhitewater {
+                pos_life: [0.1, 0.2, 0.3, 0.5],
+                vel_kind: [1.0, 0.0, 2.0, 0.0],
+                meta: [0.015, 1.0, 0.0, 0.0],
+            },
+            crate::GpuWhitewater {
+                pos_life: [-0.2, 0.1, 0.4, 0.8],
+                vel_kind: [0.0, 0.5, 0.0, 1.0],
+                meta: [0.012, 1.0, 0.0, 0.0],
+            },
+        ];
+        let liquid_bytes = export::write_bfluid_bytes(&BfluidFrame {
+            frame: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        seq.record(root, Layer::Liquid, 1, Some(&Surface::default()), &liquid_bytes)
+            .unwrap();
+        // Record a legacy loose-vertex (1 vert/drop, 0 tris) spray sample.
+        let legacy_points = Surface::spray_points(&drops).unwrap();
+        let spray_bytes = export::write_bfluid_bytes(&BfluidFrame {
+            frame: 1,
+            whitewater: drops.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        seq.record(root, Layer::Spray, 1, Some(&legacy_points), &spray_bytes)
+            .unwrap();
+        seq.seal(root).unwrap();
+
+        let opened = Sequence::open(root).unwrap();
+        let loaded = opened.load(root, Layer::Spray, 1).unwrap();
+        assert_eq!(loaded.mesh.vertex_count(), drops.len() * Surface::DROPLET_VERTICES);
+        assert_eq!(loaded.mesh.triangle_count(), drops.len() * Surface::DROPLET_TRIANGLES);
+
+        let cloud = opened.load_spray_points(root, 1).unwrap();
+        assert_eq!(cloud.mesh.vertex_count(), drops.len());
+        assert_eq!(cloud.mesh.triangle_count(), 0);
+        assert_eq!(cloud.mesh.positions[0], [0.1, 0.2, 0.3]);
+        assert_eq!(cloud.mesh.positions[1], [-0.2, 0.1, 0.4]);
     }
 }

@@ -516,13 +516,14 @@ impl MaterialSlot {
 }
 
 fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
-    let totcol = v.int("totcol");
+    let data_value = v.follow("data");
+    let data_totcol = data_value.map_or(0, |d| d.int("totcol"));
+    let totcol = v.int("totcol").max(data_totcol);
     if totcol <= 0 {
         return Vec::new();
     }
     let obj_ptrs: Vec<u64> = v.pointers("mat").collect();
     let matbits = v.data("matbits").unwrap_or_default();
-    let data_value = v.follow("data");
     let data_ptrs: Vec<u64> = data_value
         .map(|d| d.pointers("mat").collect())
         .unwrap_or_default();

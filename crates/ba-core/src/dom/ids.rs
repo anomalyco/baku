@@ -899,6 +899,7 @@ fn creatable(kind: Kind) -> bool {
             | Kind::Volume
             | Kind::CacheFile
             | Kind::Curves
+            | Kind::PointCloud
             | Kind::Library
     )
 }
@@ -917,6 +918,7 @@ fn object_type_for_ty(ty: &str) -> Option<i64> {
         "Lattice" => Some(22),
         "bArmature" => Some(25),
         "Curves" => Some(27),
+        "PointCloud" => Some(28),
         "Volume" => Some(29),
         _ => None,
     }

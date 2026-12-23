@@ -3447,6 +3447,288 @@ impl NativeEngine {
             Ok(())
         })
     }
+
+    fn pointcloud_old(&self, h: Handle) -> Result<(u64, ba_blend::Endian)> {
+        let value = self.value(h)?;
+        let pc = match value.ty() {
+            "PointCloud" => value,
+            "Object" => {
+                let data_old = value.ptr("data");
+                if data_old == 0 {
+                    return Err(ShimError::missing("point cloud object has no data"));
+                }
+                let data = value
+                    .get(data_old)
+                    .ok_or_else(|| ShimError::missing("point cloud data block missing"))?;
+                if data.ty() != "PointCloud" {
+                    return Err(ShimError::invalid(format!(
+                        "object '{}' data is {}, not PointCloud",
+                        value.id_name(),
+                        data.ty()
+                    )));
+                }
+                data
+            }
+            other => {
+                return Err(ShimError::invalid(format!(
+                    "expected PointCloud or Object, got {other}"
+                )));
+            }
+        };
+        if pc.field("attribute_storage").is_none() {
+            return Err(ShimError::unsupported(
+                "PointCloud predates attribute storage: save it with a current Blender first",
+            ));
+        }
+        Ok((pc.old(), pc.header().endian))
+    }
+
+    /// Number of points stored on a native `PointCloud` datablock or `POINTCLOUD` object.
+    pub fn pointcloud_point_count(&self, h: Handle) -> Result<usize> {
+        let (pc_old, _) = self.pointcloud_old(h)?;
+        let pc = self.value(self.handle(Key::id(pc_old))?)?;
+        usize::try_from(pc.int("totpoint").max(0))
+            .map_err(|_| ShimError::invalid("invalid PointCloud totpoint"))
+    }
+
+    /// Names of all attributes stored in `PointCloud.attribute_storage`.
+    pub fn pointcloud_attribute_names(&self, h: Handle) -> Result<Vec<String>> {
+        let (pc_old, _) = self.pointcloud_old(h)?;
+        let pc = self.value(self.handle(Key::id(pc_old))?)?;
+        let listed = usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0))
+            .unwrap_or(0);
+        Ok(pc
+            .array("attribute_storage.dna_attributes")
+            .take(listed)
+            .map(|attr| attr.string("name").to_owned())
+            .collect())
+    }
+
+    /// Replace all points and POINT attributes on a native `PointCloud` datablock
+    /// (or `POINTCLOUD` object), preserving material slots and object transforms.
+    pub fn pointcloud_upload(
+        &mut self,
+        h: Handle,
+        positions: &[[f32; 3]],
+        velocities: &[[f32; 3]],
+        scalars: &[(&str, &[f32])],
+        drop_axes: Option<&[[f32; 3]]>,
+    ) -> Result<()> {
+        let count = positions.len();
+        if count > i32::MAX as usize {
+            return Err(ShimError::range("point cloud exceeds Blender point limit"));
+        }
+        if !velocities.is_empty() && velocities.len() != count {
+            return Err(ShimError::value(format!(
+                "point cloud velocity count {} does not match point count {count}",
+                velocities.len()
+            )));
+        }
+        if let Some(axes) = drop_axes
+            && axes.len() != count
+        {
+            return Err(ShimError::value(format!(
+                "point cloud drop_axes count {} does not match point count {count}",
+                axes.len()
+            )));
+        }
+        for &(name, values) in scalars {
+            if name.is_empty() || name.contains('\0') {
+                return Err(ShimError::value("expected a point attribute name"));
+            }
+            if values.len() != count {
+                return Err(ShimError::value(format!(
+                    "point cloud attribute '{name}' count {} does not match point count {count}",
+                    values.len()
+                )));
+            }
+        }
+        let (pc_old, endian) = self.pointcloud_old(h)?;
+        let pc_handle = self.handle(Key::id(pc_old))?;
+        self.writable(h)?;
+        self.writable(pc_handle)?;
+
+        let mut encoded: Vec<(String, MeshAttributeType, Vec<u8>)> = Vec::new();
+        if count > 0 {
+            encoded.push((
+                "position".to_owned(),
+                MeshAttributeType::FloatVector,
+                encode_attribute(
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(positions.as_flattened()),
+                    count,
+                    endian,
+                )?,
+            ));
+            if !velocities.is_empty() {
+                encoded.push((
+                    "velocity".to_owned(),
+                    MeshAttributeType::FloatVector,
+                    encode_attribute(
+                        MeshAttributeType::FloatVector,
+                        MeshAttributeValues::Floats(velocities.as_flattened()),
+                        count,
+                        endian,
+                    )?,
+                ));
+            }
+            if let Some(axes) = drop_axes {
+                encoded.push((
+                    "drop_axes".to_owned(),
+                    MeshAttributeType::FloatVector,
+                    encode_attribute(
+                        MeshAttributeType::FloatVector,
+                        MeshAttributeValues::Floats(axes.as_flattened()),
+                        count,
+                        endian,
+                    )?,
+                ));
+            }
+            for &(name, values) in scalars {
+                if name == "position" || name == "velocity" || name == "drop_axes" {
+                    continue;
+                }
+                encoded.push((
+                    name.to_owned(),
+                    MeshAttributeType::Float,
+                    encode_attribute(
+                        MeshAttributeType::Float,
+                        MeshAttributeValues::Floats(values),
+                        count,
+                        endian,
+                    )?,
+                ));
+            }
+        }
+
+        self.edit(move |e| {
+            let pc_key = Key::id(pc_old);
+            // Collect existing attribute blocks so replacing points never leaks or
+            // leaves stale-length attributes behind.
+            let mut old_blocks = Vec::new();
+            let old_table = {
+                let pc = e.value(pc_key)?;
+                let listed = usize::try_from(
+                    pc.int("attribute_storage.dna_attributes_num").max(0),
+                )
+                .unwrap_or(0);
+                for attr in pc.array("attribute_storage.dna_attributes").take(listed) {
+                    let name_ptr = attr.ptr("name");
+                    if name_ptr != 0 {
+                        old_blocks.push(name_ptr);
+                    }
+                    let data_ptr = attr.ptr("data");
+                    if data_ptr != 0 {
+                        old_blocks.push(data_ptr);
+                        if let Some(arr) = pc.get(data_ptr) {
+                            let vals_ptr = arr.ptr("data");
+                            if vals_ptr != 0 {
+                                old_blocks.push(vals_ptr);
+                            }
+                        }
+                    }
+                }
+                pc.ptr("attribute_storage.dna_attributes")
+            };
+            e.int(pc_key, "totpoint", i64::try_from(count).unwrap_or(0))?;
+            e.ptr(pc_key, "attribute_storage.dna_attributes", 0)?;
+            e.int(pc_key, "attribute_storage.dna_attributes_num", 0)?;
+            if old_table != 0 {
+                let k = Key::data(pc_old, old_table);
+                if e.bytes(k).is_ok() {
+                    e.delete(k)?;
+                }
+            }
+            let mut deleted = HashSet::new();
+            for old in old_blocks {
+                if deleted.insert(old) {
+                    let k = Key::data(pc_old, old);
+                    if e.bytes(k).is_ok() {
+                        e.delete(k)?;
+                    }
+                }
+            }
+            if !encoded.is_empty() {
+                let header = e.file.header();
+                let dna = e.file.dna();
+                let pointer = header.pointer_size;
+                let (attr_size, _) = struct_layout_of(dna, "Attribute", "name")?;
+                let name_off = sized_field(dna, "Attribute", "name", pointer)?;
+                let data_type_off = sized_field(dna, "Attribute", "data_type", 2)?;
+                let domain_off = sized_field(dna, "Attribute", "domain", 1)?;
+                let storage_off = sized_field(dna, "Attribute", "storage_type", 1)?;
+                let data_off = sized_field(dna, "Attribute", "data", pointer)?;
+                let (arr_size, _) = struct_layout_of(dna, "AttributeArray", "data")?;
+                let arr_data_off = sized_field(dna, "AttributeArray", "data", pointer)?;
+                let arr_size_off = sized_field(dna, "AttributeArray", "size", 8)?;
+                let arr_single_off = sized_field(dna, "AttributeArray", "is_single", 1)?;
+
+                let mut entries: Vec<(u64, MeshAttributeType, u64)> =
+                    Vec::with_capacity(encoded.len());
+                for (name, ty, payload) in &encoded {
+                    let values_old = if payload.is_empty() {
+                        0
+                    } else {
+                        e.raw(pc_old, payload)?.old
+                    };
+                    let arr_key = e.add(pc_old, "AttributeArray", 1)?;
+                    {
+                        let bytes = e.bytes_mut(arr_key)?;
+                        if bytes.len() < arr_size {
+                            return Err(ShimError::value("truncated AttributeArray"));
+                        }
+                        put_ptr(header.endian, pointer, &mut bytes[arr_data_off..], values_old)?;
+                        put_i64(
+                            header.endian,
+                            &mut bytes[arr_size_off..],
+                            i64::try_from(count)
+                                .map_err(|_| ShimError::range("attribute too large"))?,
+                        );
+                        bytes[arr_single_off] = 0;
+                    }
+                    let mut name_bytes = name.as_bytes().to_vec();
+                    name_bytes.push(0);
+                    let name_key = e.raw(pc_old, &name_bytes)?;
+                    entries.push((name_key.old, *ty, arr_key.old));
+                }
+                let table = e.add(pc_old, "Attribute", entries.len())?;
+                {
+                    let bytes = e.bytes_mut(table)?;
+                    let total = entries
+                        .len()
+                        .checked_mul(attr_size)
+                        .ok_or_else(|| ShimError::range("attribute table too large"))?;
+                    if bytes.len() < total {
+                        return Err(ShimError::value("truncated Attribute table"));
+                    }
+                    bytes[..total].fill(0);
+                    for (idx, &(name_old, ty, arr_old)) in entries.iter().enumerate() {
+                        let base = idx * attr_size;
+                        let record = &mut bytes[base..base + attr_size];
+                        put_ptr(header.endian, pointer, &mut record[name_off..], name_old)?;
+                        put_i16(
+                            header.endian,
+                            &mut record[data_type_off..],
+                            i16::try_from(ty.code())
+                                .map_err(|_| ShimError::range("attribute data type out of range"))?,
+                        );
+                        record[domain_off] = MeshAttributeDomain::Point.code() as u8;
+                        record[storage_off] = 0;
+                        put_ptr(header.endian, pointer, &mut record[data_off..], arr_old)?;
+                    }
+                }
+                e.ptr(pc_key, "attribute_storage.dna_attributes", table.old)?;
+                e.int(
+                    pc_key,
+                    "attribute_storage.dna_attributes_num",
+                    i64::try_from(entries.len())
+                        .map_err(|_| ShimError::range("too many attributes"))?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Vertex group names on a mesh/object, in group-index order.
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
         let (mesh, object) = self.mesh_and_object(h)?;

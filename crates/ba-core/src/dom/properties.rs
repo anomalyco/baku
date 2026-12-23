@@ -1950,6 +1950,34 @@ impl NativeEngine {
             (Kind::Image, "is_dirty") => {
                 return Ok(json!(self.image_is_dirty(h)));
             }
+            (Kind::Image, "is_float") => {
+                return Ok(json!(self.image_is_float(h)));
+            }
+            (Kind::Scene, "render.bake.normal_r" | "render.bake.normal_g" | "render.bake.normal_b") => {
+                let idx = match path {
+                    "render.bake.normal_r" => 0,
+                    "render.bake.normal_g" => 1,
+                    _ => 2,
+                };
+                let raw = v
+                    .field("r.bake.normal_swizzle")
+                    .and_then(|f| f.bytes().get(idx).copied())
+                    .unwrap_or(idx as u8);
+                let name = match raw {
+                    0 => "POS_X",
+                    1 => "POS_Y",
+                    2 => "POS_Z",
+                    3 => "NEG_X",
+                    4 => "NEG_Y",
+                    5 => "NEG_Z",
+                    _ => match idx {
+                        0 => "POS_X",
+                        1 => "POS_Y",
+                        _ => "POS_Z",
+                    },
+                };
+                return Ok(json!(name));
+            }
             (Kind::Scene, "render.bake.uv_layer") => {
                 let name = system_group(v, "bake")
                     .and_then(|group| group_member(group, "uv_layer"))
@@ -2136,6 +2164,41 @@ impl NativeEngine {
                 .as_bool()
                 .ok_or_else(|| ShimError::value("expected boolean"))
         };
+        if kind == Kind::Scene
+            && matches!(
+                path,
+                "render.bake.normal_r" | "render.bake.normal_g" | "render.bake.normal_b"
+            )
+        {
+            let text = string()?;
+            let code: u8 = match text {
+                "POS_X" => 0,
+                "POS_Y" => 1,
+                "POS_Z" => 2,
+                "NEG_X" => 3,
+                "NEG_Y" => 4,
+                "NEG_Z" => 5,
+                other => {
+                    return Err(ShimError::value(format!(
+                        "invalid normal swizzle '{other}' (expected POS_X, POS_Y, POS_Z, NEG_X, NEG_Y, or NEG_Z)"
+                    )));
+                }
+            };
+            let idx = match path {
+                "render.bake.normal_r" => 0,
+                "render.bake.normal_g" => 1,
+                _ => 2,
+            };
+            self.writable(h)?;
+            return self.edit(move |e| {
+                let bytes = e.field(key, "r.bake.normal_swizzle")?;
+                if bytes.len() <= idx {
+                    return Err(ShimError::missing("r.bake.normal_swizzle"));
+                }
+                bytes[idx] = code;
+                Ok(())
+            });
+        }
         if kind == Kind::Scene && path == "render.bake.uv_layer" {
             let text = string()?;
             return self.set_group_value(h, "bake", "uv_layer", json!(text));

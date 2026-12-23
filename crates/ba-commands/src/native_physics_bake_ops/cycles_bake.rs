@@ -35,8 +35,23 @@ const PASSES: &[&str] = &[
     "SHADOW",
     "UV",
     "ENVIRONMENT",
+    "POSITION",
 ];
-const PASS_FILTERS: &[&str] = &["DIRECT", "INDIRECT", "COLOR"];
+const PASS_FILTERS: &[&str] = &[
+    "DIRECT",
+    "INDIRECT",
+    "COLOR",
+    "DIFFUSE",
+    "GLOSSY",
+    "TRANSMISSION",
+    "SUBSURFACE",
+    "AO",
+    "EMIT",
+    "NONE",
+];
+const MARGIN_TYPES: &[&str] = &["EXTEND", "ADJACENT_FACES"];
+const NORMAL_SPACES: &[&str] = &["TANGENT", "OBJECT", "WORLD"];
+const NORMAL_SWIZZLES: &[&str] = &["POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", "NEG_Z"];
 const DEVICES: &[&str] = &[
     "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
 ];
@@ -59,40 +74,68 @@ const UV_LIMIT: f32 = 1e10;
 
 /// The parameters `bake` accepts.
 pub fn params_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["object", "path"],
-        "properties": {
-            "object": {"type": "string", "minLength": 1},
-            "path": {"type": "string", "minLength": 1},
-            "type": {"type": "string", "enum": PASSES},
-            "resolution": {"type": "integer", "minimum": 1, "maximum": 4096},
-            "width": {"type": "integer", "minimum": 1, "maximum": 16384},
-            "height": {"type": "integer", "minimum": 1, "maximum": 16384},
-            "samples": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "margin": {"type": "integer", "minimum": 0, "maximum": 16384},
-            "device": {"type": "string", "enum": DEVICES},
-            "pass_filter": {
+    let mut properties = serde_json::Map::new();
+    for (k, v) in [
+        ("object", json!({"type": "string", "minLength": 1})),
+        ("path", json!({"type": "string", "minLength": 1})),
+        ("type", json!({"type": "string", "enum": PASSES})),
+        ("resolution", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("width", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("height", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("samples", json!({"type": "integer", "minimum": 1, "maximum": 65536})),
+        ("margin", json!({"type": "integer", "minimum": 0, "maximum": 16384})),
+        ("margin_type", json!({"type": "string", "enum": MARGIN_TYPES})),
+        ("device", json!({"type": "string", "enum": DEVICES})),
+        (
+            "pass_filter",
+            json!({
                 "anyOf": [
                     {"type": "string"},
                     {"type": "array", "items": {"type": "string", "enum": PASS_FILTERS}}
                 ]
-            },
-            "pass_direct": {"type": "boolean"},
-            "pass_indirect": {"type": "boolean"},
-            "pass_color": {"type": "boolean"},
-            "uv_map": {"type": "string", "minLength": 1},
-            "uv_layer": {"type": "string", "minLength": 1},
-            "uv": {
+            }),
+        ),
+        ("pass_direct", json!({"type": "boolean"})),
+        ("pass_indirect", json!({"type": "boolean"})),
+        ("pass_color", json!({"type": "boolean"})),
+        (
+            "material_slots",
+            json!({"type": "array", "items": {"type": "integer", "minimum": 0}}),
+        ),
+        ("normal_space", json!({"type": "string", "enum": NORMAL_SPACES})),
+        ("normal_r", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("normal_g", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("normal_b", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("use_selected_to_active", json!({"type": "boolean"})),
+        (
+            "source_objects",
+            json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+        ),
+        ("use_cage", json!({"type": "boolean"})),
+        ("cage_object", json!({"type": "string", "minLength": 1})),
+        ("cage_extrusion", json!({"type": "number", "minimum": 0.0})),
+        ("max_ray_distance", json!({"type": "number", "minimum": 0.0})),
+        ("uv_map", json!({"type": "string", "minLength": 1})),
+        ("uv_layer", json!({"type": "string", "minLength": 1})),
+        (
+            "uv",
+            json!({
                 "type": "array",
                 "items": {
                     "type": "array", "minItems": 2, "maxItems": 2,
                     "items": {"type": "number", "minimum": -UV_LIMIT, "maximum": UV_LIMIT}
                 }
-            },
-            "unwrap": {"type": "boolean"}
-        }
+            }),
+        ),
+        ("unwrap", json!({"type": "boolean"})),
+    ] {
+        properties.insert(k.to_owned(), v);
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "path"],
+        "properties": Value::Object(properties),
     })
 }
 
@@ -140,6 +183,18 @@ struct Request {
     height: u32,
     samples: u32,
     margin: u32,
+    margin_type: String,
+    material_slots: Vec<u32>,
+    normal_space: String,
+    normal_r: String,
+    normal_g: String,
+    normal_b: String,
+    use_selected_to_active: bool,
+    source_objects: Vec<String>,
+    use_cage: bool,
+    cage_object: Option<String>,
+    cage_extrusion: f32,
+    max_ray_distance: f32,
     device: String,
     uv_map: Option<String>,
     /// One UV pair per triangle corner, for a mesh without a UV map.
@@ -320,6 +375,49 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             params_hint(),
         ));
     }
+    let material_slots: Vec<u32> = params
+        .get("material_slots")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|slot| slot as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+    let source_objects: Vec<String> = params
+        .get("source_objects")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let use_selected_to_active = params
+        .get("use_selected_to_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(!source_objects.is_empty());
+    let use_cage = params
+        .get("use_cage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cage_object = params
+        .get("cage_object")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cage_extrusion = params
+        .get("cage_extrusion")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    let max_ray_distance = params
+        .get("max_ray_distance")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
     let resolution = integer(params, "resolution", 1024);
     let width = integer(params, "width", resolution);
     let height = integer(params, "height", resolution);
@@ -334,6 +432,18 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         height,
         samples: integer(params, "samples", 16),
         margin: integer(params, "margin", 0),
+        margin_type: text("margin_type", "EXTEND"),
+        material_slots,
+        normal_space: text("normal_space", "TANGENT"),
+        normal_r: text("normal_r", "POS_X"),
+        normal_g: text("normal_g", "POS_Y"),
+        normal_b: text("normal_b", "POS_Z"),
+        use_selected_to_active,
+        source_objects,
+        use_cage,
+        cage_object,
+        cage_extrusion,
+        max_ray_distance,
         device: {
             let requested = text("device", "AUTO");
             match requested.as_str() {
@@ -783,6 +893,8 @@ fn emit_uv_attribute(
 struct Export {
     snapshot: Snapshot,
     entity: Id,
+    sources: Vec<Id>,
+    cage: Option<Id>,
     /// Whether the atlas was generated for this bake instead of read from the mesh.
     generated: bool,
 }
@@ -991,11 +1103,124 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
             render_attribute = Some((render_uv.clone(), uvs));
         }
     }
+    let mut source_entities = Vec::new();
+    let mut cage_entity = None;
+    if request.use_selected_to_active {
+        for src_name in &request.source_objects {
+            let src_handle = scene::object(engine, src_name).map_err(|_| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("unknown bake source {src_name:?}"),
+                )
+            })?;
+            if scene::object_type(engine, src_handle)? != "MESH" {
+                continue;
+            }
+            let src_eval = engine.evaluated_mesh_named(src_name).map_err(|error| {
+                scene::shim(&format!("evaluating bake source '{src_name}'"), error)
+            })?;
+            if src_eval.entity != evaluated.entity && scene.entities.contains_key(&src_eval.entity)
+            {
+                source_entities.push(src_eval.entity);
+            }
+        }
+        if let Some(cage_name) = &request.cage_object {
+            let cage_handle = scene::object(engine, cage_name).map_err(|_| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("unknown bake cage object {cage_name:?}"),
+                )
+            })?;
+            if scene::object_type(engine, cage_handle)? != "MESH" {
+                return Err(state(
+                    format!("bake cage object '{cage_name}' is not a mesh"),
+                    "Choose a mesh object with matching topology as the cage.",
+                ));
+            }
+            if let Ok(cage_eval) = engine.evaluated_mesh_named(cage_name)
+                && scene.entities.contains_key(&cage_eval.entity)
+            {
+                cage_entity = Some(cage_eval.entity);
+            } else {
+                // Support hidden-for-render cage objects by inserting their authored
+                // geometry with visibility = 0 into the exported scene.
+                let cage_mesh = engine.mesh_read(cage_handle).map_err(|error| {
+                    scene::shim(&format!("reading bake cage '{cage_name}'"), error)
+                })?;
+                let mut indices = Vec::new();
+                for face in 0..cage_mesh.face_count() {
+                    if let Some(verts) = cage_mesh.face_verts(face)
+                        && verts.len() >= 3
+                    {
+                        let v0 = verts[0] as u32;
+                        for tri in verts[1..].windows(2) {
+                            indices.push([v0, tri[0] as u32, tri[1] as u32]);
+                        }
+                    }
+                }
+                let mut transform: Affine = ba_scene_graph::IDENTITY;
+                if let Ok(mat_val) = engine.get_json(cage_handle, "matrix_world")
+                    && let Some(rows) = mat_val.as_array()
+                    && rows.len() >= 3
+                {
+                    let mut parsed = [0.0f32; 12];
+                    let mut ok = true;
+                    for r in 0..3 {
+                        if let Some(row) = rows[r].as_array()
+                            && row.len() >= 4
+                        {
+                            for c in 0..4 {
+                                if let Some(v) = row[c].as_f64() {
+                                    parsed[r * 4 + c] = v as f32;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        transform = parsed;
+                    }
+                }
+                let fallback_slot = scene
+                    .meshes
+                    .get(&geometry)
+                    .and_then(|m| m.slots.first().copied())
+                    .or_else(|| scene.materials.keys().next().copied())
+                    .unwrap_or([0; 16]);
+                let cage_id_hash =
+                    blake3::hash(&[&b"bake cage entity"[..], cage_name.as_bytes()].concat());
+                let mut cage_id: Id = [0; 16];
+                cage_id.copy_from_slice(&cage_id_hash.as_bytes()[..16]);
+                let cage_geo_hash =
+                    blake3::hash(&[&b"bake cage geom"[..], cage_name.as_bytes()].concat());
+                let mut cage_geo: Id = [0; 16];
+                cage_geo.copy_from_slice(&cage_geo_hash.as_bytes()[..16]);
+                let mut sg_mesh = ba_scene_graph::Mesh {
+                    positions: cage_mesh.positions.clone(),
+                    indices,
+                    ..Default::default()
+                };
+                sg_mesh.slots.push(fallback_slot);
+                let mut sg_ent = ba_scene_graph::Entity::new(cage_id);
+                sg_ent.geometry = cage_geo;
+                sg_ent.visibility = 0;
+                sg_ent.transform = transform;
+                scene.meshes.insert(cage_geo, sg_mesh);
+                scene.entities.insert(cage_id, sg_ent);
+                cage_entity = Some(cage_id);
+            }
+        }
+    }
     finish_export(
         scene,
         evaluated.entity,
         geometry,
         generated,
+        source_entities,
+        cage_entity,
         render_attribute,
         request,
     )
@@ -1003,11 +1228,14 @@ fn export(engine: &NativeEngine, request: &Request) -> Result<Export, CommandErr
 
 /// Set `scene` up for the request and encode it. `render_attribute` is the UV map the
 /// target's materials read, when its own UVs are only the atlas.
+#[allow(clippy::too_many_arguments)]
 fn finish_export(
     mut scene: Scene,
     entity: Id,
     geometry: Id,
     generated: bool,
+    sources: Vec<Id>,
+    cage: Option<Id>,
     render_attribute: Option<(String, Vec<[f32; 2]>)>,
     request: &Request,
 ) -> Result<Export, CommandError> {
@@ -1029,6 +1257,8 @@ fn finish_export(
     Ok(Export {
         snapshot,
         entity,
+        sources,
+        cage,
         generated,
     })
 }
@@ -1100,7 +1330,7 @@ fn export_corners(
             mesh.uv = uv;
         }
     }
-    let export = finish_export(scene, entity, geometry, false, None, request)?;
+    let export = finish_export(scene, entity, geometry, false, Vec::new(), None, None, request)?;
     Ok((export, samples))
 }
 
@@ -1140,7 +1370,12 @@ fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), Stri
     write().map_err(|error| error.to_string())
 }
 
+fn hex_id(id: Id) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The worker's command line for one bake; the image path comes last.
+#[cfg(test)]
 fn arguments(
     request: &Request,
     entity: Id,
@@ -1148,7 +1383,19 @@ fn arguments(
     arena: &Path,
     output: &Path,
 ) -> Vec<OsString> {
-    let entity: String = entity.iter().map(|byte| format!("{byte:02x}")).collect();
+    arguments_with_projection(request, entity, &[], None, bsg, arena, output)
+}
+
+fn arguments_with_projection(
+    request: &Request,
+    entity: Id,
+    sources: &[Id],
+    cage: Option<Id>,
+    bsg: &Path,
+    arena: &Path,
+    output: &Path,
+) -> Vec<OsString> {
+    let entity = hex_id(entity);
     let mut args: Vec<OsString> =
         vec!["--scene".into(), bsg.into(), "--arena".into(), arena.into()];
     args.extend(
@@ -1164,9 +1411,55 @@ fn arguments(
         ]
         .map(OsString::from),
     );
+    if request.margin_type != "EXTEND" {
+        args.push("--bake-margin-type".into());
+        args.push(request.margin_type.clone().into());
+    }
     if !request.pass_filter.is_empty() {
         args.push("--bake-pass-filter".into());
         args.push(request.pass_filter.clone().into());
+    }
+    if !request.material_slots.is_empty() {
+        let csv = request
+            .material_slots
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--bake-material-slots".into());
+        args.push(csv.into());
+    }
+    if request.pass == "NORMAL" {
+        args.push("--bake-normal-space".into());
+        args.push(request.normal_space.clone().into());
+        args.push("--bake-normal-swizzle".into());
+        args.push(
+            format!(
+                "{},{},{}",
+                request.normal_r, request.normal_g, request.normal_b
+            )
+            .into(),
+        );
+    }
+    if request.use_selected_to_active {
+        let csv = sources.iter().copied().map(hex_id).collect::<Vec<_>>().join(",");
+        args.push("--bake-sources".into());
+        args.push(csv.into());
+        if request.use_cage {
+            args.push("--bake-use-cage".into());
+        }
+        if let Some(cage_id) = cage {
+            args.push("--bake-cage-object".into());
+            args.push(hex_id(cage_id).into());
+        }
+        if request.cage_extrusion > 0.0 {
+            args.push("--bake-cage-extrusion".into());
+            args.push(request.cage_extrusion.to_string().into());
+        }
+        if request.max_ray_distance > 0.0 {
+            args.push("--bake-max-ray-distance".into());
+            args.push(request.max_ray_distance.to_string().into());
+        }
     }
     args.push(
         if request.exr {
@@ -1507,7 +1800,15 @@ fn bake_export(
         } else {
             None
         };
-        let mut args = arguments(request, exported.entity, &bsg, &arena, &output);
+        let mut args = arguments_with_projection(
+            request,
+            exported.entity,
+            &exported.sources,
+            exported.cage,
+            &bsg,
+            &arena,
+            &output,
+        );
         if corners.is_some() {
             // The image and its option stay last.
             let at = args.len() - 2;
@@ -1740,10 +2041,10 @@ mod tests {
         }
         for (key, value) in [
             ("object", json!("")),
-            ("type", json!("POSITION")),
+            ("type", json!("BOGUS_PASS")),
             ("type", json!("ao")),
             ("resolution", json!(0)),
-            ("resolution", json!(4097)),
+            ("resolution", json!(16385)),
             ("resolution", json!(12.5)),
             ("width", json!(0)),
             ("width", json!(16385)),
@@ -1755,7 +2056,7 @@ mod tests {
             ("samples", json!(65537)),
             ("margin", json!(-1)),
             ("margin", json!(16385)),
-            ("device", json!("CUDA")),
+            ("device", json!("BOGUS_DEV")),
             ("unwrap", json!("maybe")),
             ("uv", json!([[0.5]])),
             ("uv", json!([[0.5, 0.5, 0.5]])),
@@ -1798,7 +2099,24 @@ mod tests {
                 height: 1024,
                 samples: 16,
                 margin: 0,
-                device: "CPU".into(),
+                margin_type: "EXTEND".into(),
+                material_slots: Vec::new(),
+                normal_space: "TANGENT".into(),
+                normal_r: "POS_X".into(),
+                normal_g: "POS_Y".into(),
+                normal_b: "POS_Z".into(),
+                use_selected_to_active: false,
+                source_objects: Vec::new(),
+                use_cage: false,
+                cage_object: None,
+                cage_extrusion: 0.0,
+                max_ray_distance: 0.0,
+                device: if std::env::var("BAKU_GPU").as_deref() == Ok("0") {
+                    "CPU"
+                } else {
+                    "AUTO"
+                }
+                .into(),
                 uv_map: None,
                 uv: None,
                 unwrap: false,
@@ -1824,6 +2142,18 @@ mod tests {
                 height: 256,
                 samples: 4,
                 margin: 8,
+                margin_type: "EXTEND".into(),
+                material_slots: Vec::new(),
+                normal_space: "TANGENT".into(),
+                normal_r: "POS_X".into(),
+                normal_g: "POS_Y".into(),
+                normal_b: "POS_Z".into(),
+                use_selected_to_active: false,
+                source_objects: Vec::new(),
+                use_cage: false,
+                cage_object: None,
+                cage_extrusion: 0.0,
+                max_ray_distance: 0.0,
                 device: "METAL".into(),
                 uv_map: None,
                 uv: Some(vec![[0., 0.5], [1., 0.], [0.25, 1.]]),
@@ -2498,6 +2828,7 @@ mod tests {
             let mut engine = testing::factory();
             let before = engine.exact_save().to_vec();
             let mut host = TestHost::new(&out, Some(worker));
+            host.gpu = false;
             let params = json!({
                 "object": "Cube", "path": "ao.png", "type": "AO", "resolution": 32,
                 "samples": 2, "margin": 1,

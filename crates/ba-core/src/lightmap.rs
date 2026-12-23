@@ -21,6 +21,7 @@ const TYPES: &[&str] = &[
     "SHADOW",
     "UV",
     "ENVIRONMENT",
+    "POSITION",
 ];
 
 fn color_bytes(value: f32) -> [u8; 4] {
@@ -69,7 +70,19 @@ fn pass_filter(p: &Value) -> Result<String> {
     let mut out = Vec::new();
     for token in raw {
         ensure!(
-            matches!(token.as_str(), "DIRECT" | "INDIRECT" | "COLOR"),
+            matches!(
+                token.as_str(),
+                "DIRECT"
+                    | "INDIRECT"
+                    | "COLOR"
+                    | "DIFFUSE"
+                    | "GLOSSY"
+                    | "TRANSMISSION"
+                    | "SUBSURFACE"
+                    | "AO"
+                    | "EMIT"
+                    | "NONE"
+            ),
             "invalid bake pass filter {token:?}"
         );
         if seen.insert(token.clone()) {

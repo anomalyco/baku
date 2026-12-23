@@ -221,8 +221,25 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height);
   configure(*session.scene, settings);
   auto *target = sync.target(job.bake_object).node;
-  auto n = bake(session, params, target, settings, job.bake_type, job.bake_pass_filter,
-                job.margin, job.exr, job.png);
+  BakeOptions bake_opts;
+  bake_opts.type = job.bake_type;
+  bake_opts.pass_filter = job.bake_pass_filter;
+  bake_opts.margin = job.margin;
+  bake_opts.margin_type = job.bake_margin_type;
+  bake_opts.material_slots = job.bake_material_slots;
+  bake_opts.normal_space = job.bake_normal_space;
+  bake_opts.normal_r = job.bake_normal_r;
+  bake_opts.normal_g = job.bake_normal_g;
+  bake_opts.normal_b = job.bake_normal_b;
+  bake_opts.selected_to_active = !job.bake_sources.empty();
+  for (const auto &src_id : job.bake_sources)
+    bake_opts.sources.push_back(sync.target(src_id).node);
+  bake_opts.use_cage = job.bake_use_cage;
+  if (!job.bake_cage_object.empty())
+    bake_opts.cage = sync.target(job.bake_cage_object).node;
+  bake_opts.cage_extrusion = job.bake_cage_extrusion;
+  bake_opts.max_ray_distance = job.bake_max_ray_distance;
+  auto n = bake(session, params, target, settings, bake_opts, job.exr, job.png);
   std::cout << "{\"revision\":" << job.revision << ",\"request_id\":" << job.request_id
             << ",\"texels\":" << n << "}" << std::endl;
   require(bool(std::cout), "bake notification failed");

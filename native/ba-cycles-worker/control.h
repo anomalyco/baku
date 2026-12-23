@@ -21,6 +21,17 @@ struct Request {
   std::vector<int> milestones;
   std::string bake_object, bake_type, bake_pass_filter, exr, png;
   int margin = 0;
+  std::string bake_margin_type = "EXTEND";
+  std::vector<int> bake_material_slots;
+  std::string bake_normal_space = "TANGENT";
+  std::string bake_normal_r = "POS_X";
+  std::string bake_normal_g = "POS_Y";
+  std::string bake_normal_b = "POS_Z";
+  std::vector<std::string> bake_sources;
+  bool bake_use_cage = false;
+  std::string bake_cage_object;
+  float bake_cage_extrusion = 0.0f;
+  float bake_max_ray_distance = 0.0f;
   std::string lease_object, lease;
 };
 

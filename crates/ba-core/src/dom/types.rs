@@ -60,6 +60,7 @@ kinds! {
     Volume=>("VO","Volume"),
     CacheFile=>("CF","CacheFile"),
     Curves=>("CV","Curves"),
+    PointCloud=>("PT","PointCloud"),
     ShapeKey=>("KE","Key"),
     KeyBlock=>("","KeyBlock"),
     TimeMarker=>("","TimeMarker"),

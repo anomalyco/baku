@@ -137,6 +137,7 @@ set_target_properties(ba-cycles-worker PROPERTIES
   BUILD_WITH_INSTALL_RPATH ON RUNTIME_OUTPUT_DIRECTORY "${pkg}")
 target_include_directories(ba-cycles-worker PRIVATE
   "${BLENDER_DIR}/extern/json/include" "${cycles}" "${BLENDER_DIR}/intern/atomic" "${BLENDER_DIR}/intern/sky/include"
+  "${BLENDER_DIR}/intern/mikktspace"
   "${BLENDER_DIR}/extern/cuew/include" "${BLENDER_DIR}/extern/hipew/include")
 target_compile_definitions(ba-cycles-worker PRIVATE
   "CCL_NAMESPACE_BEGIN=namespace ccl {" "CCL_NAMESPACE_END=}"
