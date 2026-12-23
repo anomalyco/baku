@@ -241,8 +241,9 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool posi
   }
   if (m.generated)
     generated(*mesh, verts, m.vertices, parallel);
-  if (existing)
-    mesh->tag_update(&scene, true);
+  // Always tag both newly created and updated meshes in persistent live sessions
+  // so Cycles refreshes custom attributes and geometry buffers across scene swaps.
+  mesh->tag_update(&scene, true);
   return mesh;
 }
 

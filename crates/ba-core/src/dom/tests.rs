@@ -329,7 +329,7 @@ fn textured_triangle(overridden: bool) -> Result<ba_scene_graph::Snapshot> {
                 ),
                 (
                     "colorspace",
-                    ba_scene_graph::shader::Value::Enum("sRGB".into()),
+                    ba_scene_graph::shader::Value::Str("sRGB".into()),
                 ),
                 ("filename", ba_scene_graph::shader::Value::Asset(asset)),
             ]

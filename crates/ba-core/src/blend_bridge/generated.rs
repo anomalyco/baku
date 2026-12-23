@@ -162,7 +162,7 @@ fn connect(graph: &mut MaterialGraph, scene: &mut Scene, ramp: u32) -> Result<()
             ty: "image_texture",
             params: BTreeMap::from([
                 ("filename", Value::Asset(hash)),
-                ("colorspace", Value::Enum("Non-Color".into())),
+                ("colorspace", Value::Str("Non-Color".into())),
                 ("alpha_type", Value::Enum("auto".into())),
             ]),
         },

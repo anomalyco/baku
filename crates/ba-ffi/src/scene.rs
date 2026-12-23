@@ -1315,7 +1315,7 @@ pub fn export_with_textures(
                 ty: "image_texture",
                 params: BTreeMap::from([
                     ("filename", Value::Asset(link.hash)),
-                    ("colorspace", Value::Enum(link.space.into())),
+                    ("colorspace", Value::Str(link.space.into())),
                     ("alpha_type", Value::Enum("auto".into())),
                 ]),
             },

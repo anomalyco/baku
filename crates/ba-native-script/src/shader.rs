@@ -844,7 +844,7 @@ impl<'a> Compiler<'a> {
                     .or_insert(bytes);
                 let mut params = Params::new();
                 params.insert("filename", Value::Asset(h));
-                params.insert("colorspace", Value::Enum("Linear".to_owned()));
+                params.insert("colorspace", Value::Str("Linear".to_owned()));
                 params.insert("alpha_type", Value::Enum("auto".to_owned()));
                 if let Some(v) = self.bind_vector_opt(node, &["Vector"], "Sky Vector")? {
                     self.put_binding(dst, "vector", v, &mut params);
@@ -2107,7 +2107,7 @@ impl<'a> Compiler<'a> {
         let hash = crate::images::texture(&entry, self.scene)?;
         let mut params = Params::new();
         params.insert("filename", Value::Asset(hash));
-        params.insert("colorspace", Value::Enum(colorspace.to_owned()));
+        params.insert("colorspace", Value::Str(colorspace.to_owned()));
         params.insert("alpha_type", Value::Enum(alpha_type.to_owned()));
         if let Some(vector) = self.bind_vector_opt(node, &["Vector"], "image Vector")? {
             self.put_binding(dst, "vector", vector, &mut params);
@@ -2607,7 +2607,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             image_node.params["colorspace"],
-            Value::Enum("Non-Color".to_owned())
+            Value::Str("Non-Color".to_owned())
         );
         assert_eq!(
             image_node.params["alpha_type"],

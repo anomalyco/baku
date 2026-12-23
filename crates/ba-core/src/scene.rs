@@ -414,7 +414,7 @@ mod tests {
     fn image_graph(asset: H) -> MaterialGraph {
         let mut image_params = BTreeMap::new();
         image_params.insert("alpha_type", Value::Enum("auto".into()));
-        image_params.insert("colorspace", Value::Enum("sRGB".into()));
+        image_params.insert("colorspace", Value::Str("sRGB".into()));
         image_params.insert("filename", Value::Asset(asset));
         let mut nodes = BTreeMap::new();
         nodes.insert(

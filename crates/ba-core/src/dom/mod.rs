@@ -1420,6 +1420,9 @@ impl NativeEngine {
 
     pub fn reset(&mut self, spec: ResetSpec) -> Result<()> {
         let next = Self::from_bytes(&spec.encode()?)?;
+        // A reset replaces the entire scene; drop any prior persistent worker
+        // so stale Cycles scene/shader/mesh state cannot leak across documents.
+        self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())
     }
     pub fn file_reset(&mut self, width: i32, height: i32, samples: i32, fps: i32) -> Result<()> {
@@ -1434,6 +1437,9 @@ impl NativeEngine {
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         let next = Self::open(path)?;
         let count = next.document().ids("OB").count() as i32;
+        // Opening a different .blend replaces the scene; drop any prior
+        // persistent Cycles worker so stale scene/attribute state never leaks.
+        self.stop_renderer();
         self.publish(next.doc, (*next.store.head()).clone())?;
         Ok(count)
     }

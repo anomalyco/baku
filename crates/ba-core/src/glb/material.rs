@@ -119,7 +119,7 @@ fn base_image(graph: &MaterialGraph, id: u32) -> Option<(H, bool)> {
     };
     if node.ty != "image_texture"
         || matches!(node.params.get("projection"),Some(Value::Enum(s)) if s!="flat")
-        || matches!(node.params.get("colorspace"),Some(Value::Enum(s)) if s!="sRGB")
+        || matches!(node.params.get("colorspace"),Some(Value::Str(s) | Value::Enum(s)) if s!="sRGB")
         || matches!(node.params.get("extension"),Some(Value::Enum(s)) if s!="periodic")
     {
         return None;

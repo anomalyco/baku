@@ -922,7 +922,7 @@ mod tests {
                 ty: "image_texture",
                 params: BTreeMap::from([
                     ("filename", Param::Asset(hash)),
-                    ("colorspace", Param::Enum("sRGB".into())),
+                    ("colorspace", Param::Str("sRGB".into())),
                     ("alpha_type", Param::Enum("straight".into())),
                 ]),
             },
