@@ -63,6 +63,12 @@ env:
   # The CLI and the SDK carry the standalone Cycles worker (tools/ci-build-native.sh,
   # tools/ci-build-native.ps1), and the release tools fail without it.
   BAKU_BUNDLE_CYCLES: "1"
+  # Pure-Blood side-by-side Cycles worker (ba-blood-cycles-worker) built with Blood 0.0.19.
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_LINUX_SHA256: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+  BLOOD_MACOS_SHA256: "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+  BLOOD_CYCLES_REPO: "https://github.com/anomalyco/blood-cycles.git"
+  BLOOD_CYCLES_REF: "main"
 
 jobs:
   plan:
@@ -122,7 +128,7 @@ jobs:
         run: |
           dnf -y -q install dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
-          dnf -y -q install gcc-toolset-14 gcc-toolset-14-libatomic-devel lld git git-lfs ninja-build cmake zstd xz patch \
+          dnf -y -q install gcc-toolset-14 gcc-toolset-14-libatomic-devel lld clang make git git-lfs ninja-build cmake zstd xz patch \
             which findutils diffutils file jq tar curl openssl3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +148,24 @@ jobs:
           JOBS=$(nproc) tools/ci-build-native.sh "$BAKU_NATIVE_DIR"
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
+      - name: Install Blood and build ba-blood-cycles-worker
+        env:
+          BLOOD_CYCLES_TOKEN: ${{ secrets.BLOOD_CYCLES_TOKEN }}
+        run: |
+          source /opt/rh/gcc-toolset-14/enable
+          blood_tgz="/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$blood_tgz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          printf '%s  %s\n' "$BLOOD_LINUX_SHA256" "$blood_tgz" | sha256sum --check --strict
+          mkdir -p /opt/blood
+          tar -xzf "$blood_tgz" -C /opt/blood
+          rm -f "$blood_tgz"
+          /opt/blood/blood --version | tee -a "$GITHUB_STEP_SUMMARY"
+          start=$(date +%s)
+          BLOOD=/opt/blood/blood tools/build-blood-cycles-worker.sh \
+            --out "$BAKU_NATIVE_DIR/lib/cycles/ba-blood-cycles-worker"
+          echo "Blood Cycles worker built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
+          env -i PATH=/usr/bin:/bin "$BAKU_NATIVE_DIR/lib/cycles/ba-blood-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and pack
         run: |
           source /opt/rh/gcc-toolset-14/enable
@@ -181,6 +205,23 @@ jobs:
           JOBS=$(sysctl -n hw.ncpu) tools/ci-build-native.sh "$BAKU_NATIVE_DIR"
           echo "Native bundle built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
+      - name: Install Blood and build ba-blood-cycles-worker
+        env:
+          BLOOD_CYCLES_TOKEN: ${{ secrets.BLOOD_CYCLES_TOKEN }}
+        run: |
+          blood_tgz="$RUNNER_TEMP/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$blood_tgz" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          printf '%s  %s\n' "$BLOOD_MACOS_SHA256" "$blood_tgz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$blood_tgz" -C "$RUNNER_TEMP/blood"
+          rm -f "$blood_tgz"
+          "$RUNNER_TEMP/blood/blood" --version | tee -a "$GITHUB_STEP_SUMMARY"
+          start=$(date +%s)
+          BLOOD="$RUNNER_TEMP/blood/blood" tools/build-blood-cycles-worker.sh \
+            --gpu metal --out "$BAKU_NATIVE_DIR/lib/cycles/ba-blood-cycles-worker"
+          echo "Blood Cycles worker built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
+          env -i PATH=/usr/bin:/bin "$BAKU_NATIVE_DIR/lib/cycles/ba-blood-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build and pack
         run: |
           tools/release-build.sh "$RUNNER_TEMP/dist"
@@ -230,6 +271,57 @@ jobs:
       - name: Free the disk
         shell: pwsh
         run: Remove-Item -Recurse -Force $env:BA_CI_SRC -ErrorAction SilentlyContinue
+      - name: Install Blood and build ba-blood-cycles-worker
+        shell: pwsh
+        env:
+          BLOOD_CYCLES_TOKEN: ${{ secrets.BLOOD_CYCLES_TOKEN }}
+          BLOOD_WINDOWS_URL: ${{ vars.BLOOD_WINDOWS_URL }}
+          BLOOD_WINDOWS_SHA256: ${{ vars.BLOOD_WINDOWS_SHA256 }}
+        run: |
+          $bloodName = "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $bloodZip = Join-Path $env:RUNNER_TEMP $bloodName
+          $sumsPath = Join-Path $env:RUNNER_TEMP 'blood-SHA256SUMS.txt'
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)"
+          $archiveUrl = if (-not [string]::IsNullOrWhiteSpace($env:BLOOD_WINDOWS_URL)) {
+            $env:BLOOD_WINDOWS_URL
+          } else {
+            "$baseUrl/$bloodName"
+          }
+          & curl.exe -fsSL --retry 3 -o $bloodZip $archiveUrl
+          if ($LASTEXITCODE) { throw "Failed to download Blood Windows archive from $archiveUrl" }
+          $expectedSha = $env:BLOOD_WINDOWS_SHA256
+          if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+            & curl.exe -fsSL --retry 3 -o $sumsPath "$baseUrl/SHA256SUMS.txt"
+            if ($LASTEXITCODE) { throw "Failed to download Blood SHA256SUMS.txt" }
+            $match = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match "^([0-9A-Fa-f]{64})\s+\*?$([regex]::Escape($bloodName))$" } | Select-Object -First 1
+            if (-not $match) { throw "No SHA-256 entry for $bloodName in SHA256SUMS.txt" }
+            $expectedSha = ($match -split '\s+')[0]
+          }
+          $actualSha = (Get-FileHash -LiteralPath $bloodZip -Algorithm SHA256).Hash
+          if ($actualSha.ToLowerInvariant() -ne $expectedSha.Trim().ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $bloodName (expected $expectedSha, got $actualSha)"
+          }
+          $bloodRoot = 'C:\blood'
+          if (Test-Path -LiteralPath $bloodRoot) { Remove-Item -Recurse -Force $bloodRoot }
+          Expand-Archive -LiteralPath $bloodZip -DestinationPath $bloodRoot -Force
+          Remove-Item -Force $bloodZip, $sumsPath -ErrorAction SilentlyContinue
+          $bloodExe = Join-Path $bloodRoot 'bin\blood.exe'
+          if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) {
+            $bloodExe = Join-Path $bloodRoot 'blood.exe'
+          }
+          if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) {
+            throw "blood.exe not found under $bloodRoot"
+          }
+          if (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin' -PathType Container) {
+            $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+          }
+          $env:Path = "$(Split-Path -Parent $bloodExe);$env:Path"
+          (& $bloodExe --version | Out-String).Trim() | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          $start = Get-Date
+          $bloodOut = Join-Path $env:BAKU_NATIVE_DIR 'lib\cycles\ba-blood-cycles-worker.exe'
+          .\tools\build-blood-cycles-worker.ps1 -Out $bloodOut -Blood $bloodExe
+          if ($LASTEXITCODE) { throw "build-blood-cycles-worker.ps1 failed ($LASTEXITCODE)" }
+          "Blood Cycles worker built in $([int]((Get-Date) - $start).TotalSeconds) s." | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
       - name: Build and stage
         shell: pwsh
         run: |
@@ -387,8 +479,8 @@ jobs:
         with:
           pattern: build-windows-x64-stage
           digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
-      # Only the five files Baku builds; the vendors' DLLs keep their own signatures.
-      # The CLI and the SDK ship the same worker: one signed file goes back into both.
+      # Only the executables/DLLs Baku builds; the vendors' DLLs keep their own signatures.
+      # The CLI and the SDK ship the same worker(s): one signed file goes back into both.
       - name: Gather the files to sign
         if: steps.credentials.outputs.available == 'true'
         run: |
@@ -401,6 +493,10 @@ jobs:
           cp "$sdk/bin/ba_ffi.dll" "$temp/work/"
           cmp "$bin/../lib/cycles/ba-cycles-worker.exe" "$sdk/lib/cycles/ba-cycles-worker.exe"
           cp "$sdk/lib/cycles/ba-cycles-worker.exe" "$temp/work/"
+          if [ -f "$bin/../lib/cycles/ba-blood-cycles-worker.exe" ] || [ -f "$sdk/lib/cycles/ba-blood-cycles-worker.exe" ]; then
+            cmp "$bin/../lib/cycles/ba-blood-cycles-worker.exe" "$sdk/lib/cycles/ba-blood-cycles-worker.exe"
+            cp "$sdk/lib/cycles/ba-blood-cycles-worker.exe" "$temp/work/"
+          fi
       - name: Sign in to Azure
         if: steps.credentials.outputs.available == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
@@ -474,8 +570,9 @@ jobs:
           sdk="baku-lib-$RELEASE_VERSION-darwin-arm64"
           tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$sdk.tar.xz" -C "$check"
           for file in "$prefix/bin/ba" "$prefix/bin/ba-daemon" "$prefix/lib/cycles/ba-cycles-worker" \
-            "$prefix/lib/edit/libba_media.dylib" \
-            "$sdk/lib/libba_ffi.dylib" "$sdk/lib/cycles/ba-cycles-worker"; do
+            "$prefix/lib/cycles/ba-blood-cycles-worker" "$prefix/lib/edit/libba_media.dylib" \
+            "$sdk/lib/libba_ffi.dylib" "$sdk/lib/cycles/ba-cycles-worker" \
+            "$sdk/lib/cycles/ba-blood-cycles-worker"; do
             codesign --verify --strict --verbose=2 "$check/$file"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$file"
             codesign -dv --verbose=2 "$check/$file" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
@@ -483,6 +580,7 @@ jobs:
           "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
           for worker in "$prefix" "$sdk"; do
             "$check/$worker/lib/cycles/ba-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
+            "$check/$worker/lib/cycles/ba-blood-cycles-worker" --version --features | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
   # Puts the signed files back in the verified stage and zips it with tools/release-build.ps1 -Pack,
@@ -529,6 +627,10 @@ jobs:
             Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_ffi.dll" "C:\out\stage\$sdk\bin\ba_ffi.dll"
             foreach ($prefix in $name, $sdk) {
               Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba-cycles-worker.exe" "C:\out\stage\$prefix\lib\cycles\ba-cycles-worker.exe"
+              $signedBlood = "$env:RUNNER_TEMP\in\sign-windows-x64\ba-blood-cycles-worker.exe"
+              if (Test-Path -LiteralPath $signedBlood -PathType Leaf) {
+                Copy-Item -Force -ErrorAction Stop $signedBlood "C:\out\stage\$prefix\lib\cycles\ba-blood-cycles-worker.exe"
+              }
             }
           }
           .\tools\release-build.ps1 C:\out -Pack
@@ -553,6 +655,7 @@ jobs:
             $files += Get-Item -LiteralPath (Join-Path $sdk 'bin\ba_ffi.dll') -ErrorAction Stop
             foreach ($root in $check, $sdk) {
               $files += Get-Item -LiteralPath (Join-Path $root 'lib\cycles\ba-cycles-worker.exe') -ErrorAction Stop
+              $files += Get-Item -LiteralPath (Join-Path $root 'lib\cycles\ba-blood-cycles-worker.exe') -ErrorAction Stop
             }
             foreach ($file in $files) {
               $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
@@ -566,6 +669,13 @@ jobs:
           $version = & (Join-Path $bin 'ba.exe') --version
           if ($LASTEXITCODE -or $version -notlike "ba $env:RELEASE_VERSION *") { throw "ba --version says '$version'" }
           $version | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          foreach ($root in $check, $sdk) {
+            foreach ($exe in 'ba-cycles-worker.exe', 'ba-blood-cycles-worker.exe') {
+              $report = & (Join-Path $root "lib\cycles\$exe") --version --features
+              if ($LASTEXITCODE) { throw "$exe --version --features failed ($LASTEXITCODE)" }
+              $report | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+            }
+          }
       - id: upload
         uses: ./.github/release/upload
         with:
