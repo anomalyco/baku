@@ -314,6 +314,7 @@ pub(crate) enum Bku2ActorReq {
     },
     NativeStudioPanel {
         selection: Vec<String>,
+        has_character_tab: bool,
         reply: Sender<Result<(u64, Value), String>>,
     },
     AnimKeysEdit {
@@ -483,106 +484,106 @@ const STUDIO_19_SPECS: [(&[&str], &str, u32, f32); 19] = [
     (
         &["root", "pelvis", "hips", "c_hip", "c_pelvis"],
         "Pelvis",
-        0xf59e0b,
-        9.0,
+        0xe8a849,
+        8.5,
     ),
     (
         &["c_spine0", "spine", "spine_01"],
         "Lower spine",
-        0x38bdf8,
-        6.5,
+        0xe8a849,
+        6.0,
     ),
     (
         &["c_spine3", "c_spine2", "chest", "spine2", "spine_03"],
         "Chest",
-        0x38bdf8,
+        0xe8a849,
         7.5,
     ),
-    (&["c_neck", "neck", "neck_01"], "Neck", 0x38bdf8, 6.0),
-    (&["c_head", "head", "head_01"], "Head", 0xfbbf24, 8.0),
+    (&["c_neck", "neck", "neck_01"], "Neck", 0xe8a849, 5.5),
+    (&["c_head", "head", "head_01"], "Head", 0xe8a849, 8.5),
     (
         &["l_clavicle", "clavicle_l", "l_shoulder", "leftshoulder"],
         "Left clavicle",
-        0x60a5fa,
+        0x46c97f,
         5.5,
     ),
     (
         &["l_uparm", "upperarm_l", "leftarm", "l_upper_arm"],
         "Left shoulder",
-        0x3b82f6,
-        7.0,
+        0x46c97f,
+        6.5,
     ),
     (
         &["l_lowarm", "lowerarm_l", "leftforearm", "l_forearm"],
         "Left elbow",
-        0x3b82f6,
+        0x46c97f,
         6.5,
     ),
     (
         &["l_wrist", "hand_l", "lefthand", "l_hand"],
         "Left wrist",
-        0x2563eb,
-        7.5,
+        0x46c97f,
+        7.0,
     ),
     (
         &["r_clavicle", "clavicle_r", "r_shoulder", "rightshoulder"],
         "Right clavicle",
-        0xf472b6,
+        0xe5484d,
         5.5,
     ),
     (
         &["r_uparm", "upperarm_r", "rightarm", "r_upper_arm"],
         "Right shoulder",
-        0xec4899,
-        7.0,
+        0xe5484d,
+        6.5,
     ),
     (
         &["r_lowarm", "lowerarm_r", "rightforearm", "r_forearm"],
         "Right elbow",
-        0xec4899,
+        0xe5484d,
         6.5,
     ),
     (
         &["r_wrist", "hand_r", "righthand", "r_hand"],
         "Right wrist",
-        0xdb2777,
-        7.5,
+        0xe5484d,
+        7.0,
     ),
     (
         &["l_upleg", "thigh_l", "leftupleg", "l_thigh"],
         "Left hip",
-        0x34d399,
-        7.0,
+        0x46c97f,
+        6.5,
     ),
     (
         &["l_lowleg", "calf_l", "leftleg", "l_shin"],
         "Left knee",
-        0x10b981,
+        0x46c97f,
         6.5,
     ),
     (
         &["l_foot", "l_ankle", "foot_l", "leftfoot"],
         "Left ankle",
-        0x059669,
-        7.5,
+        0x46c97f,
+        7.0,
     ),
     (
         &["r_upleg", "thigh_r", "rightupleg", "r_thigh"],
         "Right hip",
-        0x34d399,
-        7.0,
+        0xe5484d,
+        6.5,
     ),
     (
         &["r_lowleg", "calf_r", "rightleg", "r_shin"],
         "Right knee",
-        0x10b981,
+        0xe5484d,
         6.5,
     ),
     (
         &["r_foot", "r_ankle", "foot_r", "rightfoot"],
         "Right ankle",
-        0x059669,
-        7.5,
+        0xe5484d,
+        7.0,
     ),
 ];
 
@@ -614,7 +615,7 @@ fn build_studio_overlay_bytes(
                 bones_out.push(OverlayBone {
                     a: pa,
                     b: pb,
-                    color: 0x94a3b8,
+                    color: 0xd4cfc4,
                     width: 1.5,
                 });
             }
@@ -659,7 +660,7 @@ fn build_studio_overlay_bytes(
                 label: jb.name.clone(),
                 pos: jb.world_pos,
                 rot: jb.world_rot,
-                color: 0x3b82f6,
+                color: 0xe8a849,
                 radius: 7.0,
                 pinned: pinned_ids.contains(&jb.name),
                 selected: is_sel,
@@ -676,7 +677,7 @@ fn build_studio_overlay_bytes(
             label: jb.name.clone(),
             pos: jb.world_pos,
             rot: jb.world_rot,
-            color: 0x3b82f6,
+            color: 0xe8a849,
             radius: 6.5,
             pinned: pinned_ids.contains(&jb.name),
             selected: true,
@@ -1208,7 +1209,7 @@ impl ActorBku2Cache {
         let target_clip = explicit_clip
             .filter(|s| !s.is_empty())
             .or_else(|| (!active_clip.is_empty()).then_some(active_clip.as_str()));
-        let (resolved_clip, mut clip_chunks, candidate_inlines, cache_hit) =
+        let (resolved_clip, clip_chunks, candidate_inlines, cache_hit) =
             self.get_or_build_bmot_chunks(engine, cas, target_clip, trace_id, req_id)?;
         if active_clip.is_empty() {
             active_clip = resolved_clip;
@@ -1225,8 +1226,8 @@ impl ActorBku2Cache {
                 prio: PRIO_INTERACTIVE,
             })
             .collect();
-        // Pre-index and authorize `.bmot` chunks for all other real tracks in the `.blend`
-        // so clicking any clip in the drawer pipelines GetBlobs immediately without cold misses.
+        // Pre-warm and authorize `.bmot` chunks for all other real tracks in the `.blend`
+        // so ClipSelect hits the warm session cache in < 1 ms while keeping clip_chunks scoped to active_clip.
         for tr in tracks.iter().take(16) {
             if tr.clip == active_clip || tr.clip.is_empty() {
                 continue;
@@ -1242,12 +1243,6 @@ impl ActorBku2Cache {
                             len: u64::from(ch.byte_len),
                             prio: PRIO_OUTPUT,
                         });
-                    }
-                    if !clip_chunks
-                        .iter()
-                        .any(|e| e.clip == ch.clip && e.first_frame == ch.first_frame)
-                    {
-                        clip_chunks.push(ch);
                     }
                 }
             }
@@ -1614,7 +1609,7 @@ impl ActorBku2Cache {
         };
 
         let ov_clip = self.active_clip_override.clone();
-        let (active_clip, mut clip_chunks, clip_blobs, _) =
+        let (active_clip, clip_chunks, clip_blobs, _) =
             self.get_or_build_bmot_chunks(engine, cas, ov_clip.as_deref(), trace_id, req_id)?;
         for (h, kind, b) in clip_blobs {
             if seen_blob_hashes.insert(h) {
@@ -1647,12 +1642,6 @@ impl ActorBku2Cache {
                             len: u64::from(ch.byte_len),
                             prio: PRIO_OUTPUT,
                         });
-                    }
-                    if !clip_chunks
-                        .iter()
-                        .any(|e| e.clip == ch.clip && e.first_frame == ch.first_frame)
-                    {
-                        clip_chunks.push(ch);
                     }
                 }
             }
@@ -2207,6 +2196,7 @@ impl ActorBku2Cache {
         engine: &NativeEngine,
         rev: u64,
         selection: &[String],
+        has_character_tab: bool,
     ) -> Result<(u64, Value), String> {
         let (rig_handle, rig_name, actor_name, _) = resolve_target_rig(engine, None)?;
         let state: Value = engine
@@ -2468,7 +2458,213 @@ impl ActorBku2Cache {
             }
         ]);
 
-        let inspector = if let Some((hid, hlabel, def_pinned)) = selected_handle {
+        let inspector_tab = if has_character_tab
+            && state.get("inspectorTab").and_then(Value::as_str) == Some("character")
+        {
+            "character"
+        } else {
+            "pose"
+        };
+        let mode_switch_section = json!({
+            "id": "insp-workspace",
+            "title": "Inspector",
+            "collapsible": false,
+            "controls": [
+                {
+                    "type": "segmented",
+                    "id": "insp-studio-mode",
+                    "label": "Mode",
+                    "op": "set_mode",
+                    "param": "mode",
+                    "value": inspector_tab,
+                    "input": {"target": "inspector"},
+                    "options": [
+                        {"value": "pose", "label": "Pose"},
+                        {"value": "character", "label": "Character"}
+                    ]
+                }
+            ]
+        });
+
+        let inspector = if inspector_tab == "character" {
+            let body_spec: Value = engine
+                .find(Kind::Object, &actor_name)
+                .ok()
+                .and_then(|bh| engine.idprop_get(bh, "humanoid_v1").ok())
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                })
+                .or_else(|| {
+                    engine.items(Kind::Object).into_iter().find_map(|oh| {
+                        engine.idprop_get(oh, "humanoid_v1").ok().and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        })
+                    })
+                })
+                .unwrap_or_else(|| json!({}));
+            let settings = body_spec.get("settings").unwrap_or(&Value::Null);
+            let face_cfg = settings
+                .get("face")
+                .or_else(|| body_spec.get("controls"))
+                .unwrap_or(&Value::Null);
+            let skin_cfg = settings.get("skin").unwrap_or(&Value::Null);
+            let hair_cfg = settings.get("hair").unwrap_or(&Value::Null);
+            let dress_cfg = settings.get("dress").unwrap_or(&Value::Null);
+
+            let preset_opts = ["michelle", "ellie", "dax", "einar", "neutral"];
+            let raw_preset = body_spec
+                .get("preset")
+                .or_else(|| state.get("preset"))
+                .and_then(Value::as_str)
+                .unwrap_or("michelle");
+            let cur_preset = if preset_opts.contains(&raw_preset) {
+                raw_preset
+            } else {
+                "michelle"
+            };
+            let f_num = |obj: &Value, key: &str, lo: f64, hi: f64, def: f64| -> f64 {
+                obj.get(key)
+                    .and_then(|v| {
+                        v.as_f64().or_else(|| {
+                            v.as_array().and_then(|a| a.first()).and_then(Value::as_f64)
+                        })
+                    })
+                    .unwrap_or(def)
+                    .clamp(lo, hi)
+            };
+            let rgb_val = |obj: &Value, key: &str, def: [f64; 3]| -> [f64; 3] {
+                if let Some(arr) = obj.get(key).and_then(Value::as_array)
+                    && arr.len() >= 3
+                {
+                    [
+                        arr[0].as_f64().unwrap_or(def[0]).clamp(0.0, 1.0),
+                        arr[1].as_f64().unwrap_or(def[1]).clamp(0.0, 1.0),
+                        arr[2].as_f64().unwrap_or(def[2]).clamp(0.0, 1.0),
+                    ]
+                } else {
+                    def
+                }
+            };
+            let hair_opts = ["none", "waves", "curls", "viking"];
+            let cur_hair = hair_cfg
+                .get("style")
+                .and_then(Value::as_str)
+                .filter(|s| hair_opts.contains(s))
+                .unwrap_or("none");
+            let outfit_opts = ["none", "crew", "coat", "tank", "cap", "glasses"];
+            let cur_outfit = dress_cfg
+                .get("garment")
+                .and_then(Value::as_str)
+                .filter(|s| outfit_opts.contains(s))
+                .unwrap_or("none");
+
+            json!({
+                "title": actor_name,
+                "subtitle": subtitle,
+                "badge": "Creator",
+                "badge_tone": "accent",
+                "sections": [
+                    mode_switch_section,
+                    {
+                        "id": "insp-char-preset-sec",
+                        "title": "Character Preset",
+                        "collapsible": false,
+                        "controls": [
+                            {
+                                "type": "select",
+                                "id": "insp-char-preset",
+                                "label": "Preset",
+                                "op": "character_preset",
+                                "param": "preset",
+                                "value": cur_preset,
+                                "options": [
+                                    {"value": "michelle", "label": "Michelle"},
+                                    {"value": "ellie", "label": "Ellie"},
+                                    {"value": "dax", "label": "Dax"},
+                                    {"value": "einar", "label": "Einar"},
+                                    {"value": "neutral", "label": "Neutral"}
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "insp-char-face-sec",
+                        "title": "GNM v3.0 Face & Identity",
+                        "collapsible": false,
+                        "controls": [
+                            {"type": "slider", "id": "insp-char-identity", "label": "Identity", "op": "face", "param": "identity", "value": f_num(face_cfg, "identity", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-smile", "label": "Smile", "op": "face", "param": "smile", "value": f_num(face_cfg, "smile", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-brow", "label": "Brow", "op": "face", "param": "brow", "value": f_num(face_cfg, "brow", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-squint", "label": "Squint", "op": "face", "param": "squint", "value": f_num(face_cfg, "squint", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-jaw", "label": "Jaw Open", "op": "face", "param": "jaw", "value": f_num(face_cfg, "jaw", 0.0, 1.0, 0.0), "min": 0.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-gaze", "label": "Gaze", "op": "face", "param": "gaze", "value": f_num(face_cfg, "gaze", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-cheek-vol", "label": "Cheek Volume", "op": "face", "param": "cheek_volume", "value": f_num(face_cfg, "cheek_volume", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-jaw-width", "label": "Jaw Width", "op": "face", "param": "jaw_width", "value": f_num(face_cfg, "jaw_width", -1.0, 1.0, 0.0), "min": -1.0, "max": 1.0, "step": 0.01}
+                        ]
+                    },
+                    {
+                        "id": "insp-char-skin-sec",
+                        "title": "Skin & Complexion",
+                        "collapsible": true,
+                        "controls": [
+                            {"type": "color", "id": "insp-char-tone", "label": "Tone", "op": "skin", "param": "tone", "value": rgb_val(skin_cfg, "tone", [0.48, 0.235, 0.152])},
+                            {"type": "slider", "id": "insp-char-rough", "label": "Roughness", "op": "skin", "param": "roughness", "value": f_num(skin_cfg, "roughness", 0.05, 1.0, 0.42), "min": 0.05, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-sss", "label": "Subsurface", "op": "skin", "param": "sss", "value": f_num(skin_cfg, "sss", 0.0, 0.6, 0.24), "min": 0.0, "max": 0.6, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-age", "label": "Age & Pores", "op": "skin", "param": "age", "value": f_num(skin_cfg, "age", 0.0, 1.0, 0.35), "min": 0.0, "max": 1.0, "step": 0.01},
+                            {"type": "slider", "id": "insp-char-freckles", "label": "Freckles", "op": "skin", "param": "freckles", "value": f_num(skin_cfg, "freckles", 0.0, 1.0, 0.2), "min": 0.0, "max": 1.0, "step": 0.01}
+                        ]
+                    },
+                    {
+                        "id": "insp-char-hair-sec",
+                        "title": "Hair & Groom",
+                        "collapsible": true,
+                        "controls": [
+                            {
+                                "type": "select",
+                                "id": "insp-char-hair-style",
+                                "label": "Style",
+                                "op": "hair",
+                                "param": "style",
+                                "value": cur_hair,
+                                "options": [
+                                    {"value": "none", "label": "None"},
+                                    {"value": "waves", "label": "Waves"},
+                                    {"value": "curls", "label": "Curls"},
+                                    {"value": "viking", "label": "Viking"}
+                                ]
+                            },
+                            {"type": "color", "id": "insp-char-hair-color", "label": "Color", "op": "hair", "param": "color", "value": rgb_val(hair_cfg, "color", [0.043, 0.021, 0.012])},
+                            {"type": "slider", "id": "insp-char-hair-len", "label": "Length", "op": "hair", "param": "length", "value": f_num(hair_cfg, "length", 0.3, 1.5, 1.0), "min": 0.3, "max": 1.5, "step": 0.01}
+                        ]
+                    },
+                    {
+                        "id": "insp-char-dress-sec",
+                        "title": "Wardrobe & Outfit",
+                        "collapsible": true,
+                        "controls": [
+                            {
+                                "type": "select",
+                                "id": "insp-char-garment",
+                                "label": "Outfit",
+                                "op": "dress",
+                                "param": "garment",
+                                "value": cur_outfit,
+                                "options": [
+                                    {"value": "none", "label": "None"},
+                                    {"value": "crew", "label": "Crew"},
+                                    {"value": "coat", "label": "Coat"},
+                                    {"value": "tank", "label": "Tank"},
+                                    {"value": "cap", "label": "Cap"},
+                                    {"value": "glasses", "label": "Glasses"}
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            })
+        } else if let Some((hid, hlabel, def_pinned)) = selected_handle {
             let pinned = state
                 .get("pins")
                 .and_then(|p| p.get(hid))
@@ -2480,52 +2676,55 @@ impl ActorBku2Cache {
                 .and_then(Value::as_str)
                 .filter(|&m| m == "world")
                 .unwrap_or("floor");
+            let mut secs = Vec::with_capacity(3);
+            if has_character_tab {
+                secs.push(mode_switch_section);
+            }
+            secs.push(json!({
+                "id": "insp-joint",
+                "title": "Joint",
+                "collapsible": false,
+                "controls": [
+                    {
+                        "type": "segmented",
+                        "id": "insp-pin",
+                        "label": "Pin",
+                        "op": "pin_joint",
+                        "param": "pinned",
+                        "value": if pinned {"on"} else {"off"},
+                        "input": {"id": hid},
+                        "options": [
+                            {"value":"off","label":"Off"},
+                            {"value":"on","label":"On","shortcut":"P"}
+                        ]
+                    },
+                    {
+                        "type": "segmented",
+                        "id": "insp-joint-mode",
+                        "label": "Mode",
+                        "op": "set_mode",
+                        "param": "mode",
+                        "value": pin_mode,
+                        "input": {"target":"joint","id":hid},
+                        "options": [
+                            {"value":"floor","label":"Floor"},
+                            {"value":"world","label":"World"}
+                        ]
+                    }
+                ]
+            }));
+            secs.push(json!({
+                "id": "insp-hands",
+                "title": "Hands",
+                "collapsible": false,
+                "controls": hand_controls
+            }));
             json!({
                 "title": hlabel,
                 "subtitle": actor_name,
                 "badge": "Animator",
                 "badge_tone": "animator",
-                "sections": [
-                    {
-                        "id": "insp-joint",
-                        "title": "Joint",
-                        "collapsible": false,
-                        "controls": [
-                            {
-                                "type": "segmented",
-                                "id": "insp-pin",
-                                "label": "Pin",
-                                "op": "pin_joint",
-                                "param": "pinned",
-                                "value": if pinned {"on"} else {"off"},
-                                "input": {"id": hid},
-                                "options": [
-                                    {"value":"off","label":"Off"},
-                                    {"value":"on","label":"On","shortcut":"P"}
-                                ]
-                            },
-                            {
-                                "type": "segmented",
-                                "id": "insp-joint-mode",
-                                "label": "Mode",
-                                "op": "set_mode",
-                                "param": "mode",
-                                "value": pin_mode,
-                                "input": {"target":"joint","id":hid},
-                                "options": [
-                                    {"value":"floor","label":"Floor"},
-                                    {"value":"world","label":"World"}
-                                ]
-                            }
-                        ]
-                    },
-                    {
-                        "id": "insp-hands",
-                        "title": "Hands",
-                        "collapsible": false,
-                        "controls": hand_controls
-                    }
-                ]
+                "sections": secs
             })
         } else {
             let (rx, rz, facing) = engine
@@ -2545,52 +2744,55 @@ impl ActorBku2Cache {
                     )
                 })
                 .unwrap_or((0.0, 0.0, 0.0));
+            let mut secs = Vec::with_capacity(3);
+            if has_character_tab {
+                secs.push(mode_switch_section);
+            }
+            secs.push(json!({
+                "id": "insp-actor-transform",
+                "title": "Transform",
+                "collapsible": false,
+                "controls": [
+                    {
+                        "type": "vec2",
+                        "id": "insp-position",
+                        "label": "Position X/Z",
+                        "op": "actor_transform",
+                        "param_x": "x",
+                        "param_y": "z",
+                        "axis_x": "X",
+                        "axis_y": "Z",
+                        "value": [rx, rz],
+                        "min": -5.0,
+                        "max": 5.0,
+                        "step": 0.05
+                    },
+                    {
+                        "type": "number",
+                        "id": "insp-facing",
+                        "label": "Facing",
+                        "op": "actor_transform",
+                        "param": "facing",
+                        "value": facing,
+                        "min": 0.0,
+                        "max": 360.0,
+                        "step": 1.0,
+                        "unit": "°"
+                    }
+                ]
+            }));
+            secs.push(json!({
+                "id": "insp-hands",
+                "title": "Hands",
+                "collapsible": false,
+                "controls": hand_controls
+            }));
             json!({
                 "title": actor_name,
                 "subtitle": subtitle,
                 "badge": null,
                 "badge_tone": null,
-                "sections": [
-                    {
-                        "id": "insp-actor-transform",
-                        "title": "Transform",
-                        "collapsible": false,
-                        "controls": [
-                            {
-                                "type": "vec2",
-                                "id": "insp-position",
-                                "label": "Position X/Z",
-                                "op": "actor_transform",
-                                "param_x": "x",
-                                "param_y": "z",
-                                "axis_x": "X",
-                                "axis_y": "Z",
-                                "value": [rx, rz],
-                                "min": -5.0,
-                                "max": 5.0,
-                                "step": 0.05
-                            },
-                            {
-                                "type": "number",
-                                "id": "insp-facing",
-                                "label": "Facing",
-                                "op": "actor_transform",
-                                "param": "facing",
-                                "value": facing,
-                                "min": 0.0,
-                                "max": 360.0,
-                                "step": 1.0,
-                                "unit": "°"
-                            }
-                        ]
-                    },
-                    {
-                        "id": "insp-hands",
-                        "title": "Hands",
-                        "collapsible": false,
-                        "controls": hand_controls
-                    }
-                ]
+                "sections": secs
             })
         };
 
@@ -2818,9 +3020,13 @@ pub(crate) fn handle_actor_req(
             let res = cache.native_overlay(engine, rev, &selection);
             let _ = reply.send(res);
         }
-        Bku2ActorReq::NativeStudioPanel { selection, reply } => {
+        Bku2ActorReq::NativeStudioPanel {
+            selection,
+            has_character_tab,
+            reply,
+        } => {
             let rev = cur_rev();
-            let res = cache.native_studio_panel(engine, rev, &selection);
+            let res = cache.native_studio_panel(engine, rev, &selection, has_character_tab);
             let _ = reply.send(res);
         }
         Bku2ActorReq::AnimKeysEdit {
@@ -4572,10 +4778,14 @@ fn execute_ext_panel(
     op.validate_input(&input).map_err(|e| e.to_string())?;
 
     if ext_id == "baku.humanoid" {
+        let has_character_tab = ["character_preset", "face", "skin", "hair", "dress"]
+            .iter()
+            .all(|op_name| spec.actions.iter().any(|a| a == op_name));
         let (r_tx, r_rx) = mpsc::channel();
         if tx
             .send(ActorMsg::Bku2(Bku2ActorReq::NativeStudioPanel {
                 selection: selection.to_vec(),
+                has_character_tab,
                 reply: r_tx,
             }))
             .is_ok()
