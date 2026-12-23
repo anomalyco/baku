@@ -154,6 +154,366 @@ impl NativeEngine {
         })
     }
 
+    /// Read the `ColorBand` storage of a `ShaderNodeValToRGB` node:
+    /// `(interpolation, color_mode, hue_interpolation, stops)`.
+    #[allow(clippy::type_complexity)]
+    pub fn read_color_ramp(
+        &self,
+        node: Handle,
+    ) -> Result<(String, String, String, Vec<(f32, [f32; 4])>)> {
+        let view = self.value(node)?;
+        if view.ty() != "bNode" || view.string("idname") != "ShaderNodeValToRGB" {
+            return Err(ShimError::invalid("expected a ShaderNodeValToRGB node"));
+        }
+        let Some(band) = view.follow("storage") else {
+            return Ok((
+                "LINEAR".into(),
+                "RGB".into(),
+                "NEAR".into(),
+                vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])],
+            ));
+        };
+        let interp = match band.int("ipotype") {
+            1 => "EASE",
+            2 => "B_SPLINE",
+            3 => "CARDINAL",
+            4 => "CONSTANT",
+            _ => "LINEAR",
+        };
+        let mode = match band.int("color_mode") {
+            1 => "HSV",
+            2 => "HSL",
+            _ => "RGB",
+        };
+        let hue = match band.int("ipotype_hue") {
+            1 => "FAR",
+            2 => "CW",
+            3 => "CCW",
+            _ => "NEAR",
+        };
+        let tot = band.int("tot").clamp(0, 32) as usize;
+        let mut stops = Vec::with_capacity(tot);
+        if let Some(data_arr) = band.field("data") {
+            for i in 0..tot {
+                if let Some(item) = data_arr.at(i) {
+                    stops.push((
+                        item.float("pos"),
+                        [
+                            item.float("r"),
+                            item.float("g"),
+                            item.float("b"),
+                            item.float("a"),
+                        ],
+                    ));
+                }
+            }
+        }
+        Ok((interp.into(), mode.into(), hue.into(), stops))
+    }
+
+    /// Update `ColorBand` mode/interpolation/hue_interpolation + stops on `ShaderNodeValToRGB`.
+    pub fn set_color_ramp_full(
+        &mut self,
+        node: Handle,
+        interpolation: &str,
+        color_mode: &str,
+        hue_interpolation: &str,
+        stops: &[(f32, [f32; 4])],
+    ) -> Result<()> {
+        let mode_code = match color_mode {
+            "RGB" => 0i64,
+            "HSV" => 1,
+            "HSL" => 2,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "invalid color ramp color_mode '{color_mode}'"
+                )));
+            }
+        };
+        let hue_code = match hue_interpolation {
+            "NEAR" => 0i64,
+            "FAR" => 1,
+            "CW" => 2,
+            "CCW" => 3,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "invalid color ramp hue_interpolation '{hue_interpolation}'"
+                )));
+            }
+        };
+        self.set_color_ramp(node, interpolation, stops)?;
+        let st_old = self.value(node)?.ptr("storage");
+        if st_old != 0 {
+            let sk = Key::data(node.key.owner, st_old);
+            self.edit(move |e| {
+                e.int(sk, "color_mode", mode_code)?;
+                e.int(sk, "ipotype_hue", hue_code)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Initialize default `CurveMapping` storage on a curve shader node
+    /// (`ShaderNodeRGBCurve`, `ShaderNodeVectorCurve`, `ShaderNodeFloatCurve`).
+    pub fn init_curve_mapping(
+        &mut self,
+        node: Handle,
+        curve_count: usize,
+        min_v: f32,
+        max_v: f32,
+    ) -> Result<()> {
+        let view = self.value(node)?;
+        if view.ty() != "bNode" {
+            return Err(ShimError::invalid("expected a node"));
+        }
+        if view.ptr("storage") != 0 {
+            return Ok(());
+        }
+        let dna = self.document().dna();
+        if dna.find("CurveMapping").is_none() || dna.find("CurveMapPoint").is_none() {
+            return Ok(());
+        }
+        let cm_count = curve_count.clamp(1, 4);
+        let owner = node.key.owner;
+        let node_key = node.key;
+        self.writable(node)?;
+        self.edit(move |e| {
+            let cm_struct = e.add(owner, "CurveMapping", 1)?;
+            e.int(cm_struct, "flag", 1)?; // CUMA_DO_CLIP
+            e.floats(cm_struct, "curr.xmin", &[min_v])?;
+            e.floats(cm_struct, "curr.xmax", &[max_v])?;
+            e.floats(cm_struct, "curr.ymin", &[min_v])?;
+            e.floats(cm_struct, "curr.ymax", &[max_v])?;
+            e.floats(cm_struct, "clipr.xmin", &[min_v])?;
+            e.floats(cm_struct, "clipr.xmax", &[max_v])?;
+            e.floats(cm_struct, "clipr.ymin", &[min_v])?;
+            e.floats(cm_struct, "clipr.ymax", &[max_v])?;
+            e.floats(cm_struct, "black", &[0.0, 0.0, 0.0])?;
+            e.floats(cm_struct, "white", &[1.0, 1.0, 1.0])?;
+            e.floats(cm_struct, "bwmul", &[1.0, 1.0, 1.0])?;
+            for i in 0..cm_count {
+                let pts = e.add(owner, "CurveMapPoint", 2)?;
+                let p0 = Key::data(owner, pts.old);
+                let pt_size = e
+                    .file
+                    .dna()
+                    .find("CurveMapPoint")
+                    .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
+                    .unwrap_or(12);
+                // Write 2 linear default points (min_v, min_v) and (max_v, max_v)
+                let raw = e.bytes_mut(p0)?;
+                if raw.len() >= pt_size * 2 {
+                    raw[0..4].copy_from_slice(&min_v.to_le_bytes());
+                    raw[4..8].copy_from_slice(&min_v.to_le_bytes());
+                    raw[pt_size..pt_size + 4].copy_from_slice(&max_v.to_le_bytes());
+                    raw[pt_size + 4..pt_size + 8].copy_from_slice(&max_v.to_le_bytes());
+                }
+                let cm_dna = e.file.dna().find("CurveMap");
+                let mapping_dna = e.file.dna().find("CurveMapping");
+                if let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna)
+                    && let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
+                        e.file.dna().field(m_s, "cm"),
+                        e.file.dna().field(cm_s, "totpoint"),
+                        e.file.dna().field(cm_s, "curve"),
+                    )
+                {
+                    let stride = cm_f.size / cm_f.count.max(1);
+                    let base = cm_f.offset + i * stride;
+                    let buf = e.bytes_mut(cm_struct)?;
+                    if base + stride <= buf.len() {
+                        buf[base + tp_f.offset..base + tp_f.offset + 2]
+                            .copy_from_slice(&2i16.to_le_bytes());
+                        buf[base + crv_f.offset..base + crv_f.offset + 8]
+                            .copy_from_slice(&pts.old.to_le_bytes());
+                    }
+                }
+            }
+            e.ptr(node_key, "storage", cm_struct.old)?;
+            Ok(())
+        })
+    }
+
+    /// Read all curves' points `Vec<Vec<(f32, f32, i16)>>` plus `use_clip` and `extend`
+    /// from a `CurveMapping` node's storage.
+    #[allow(clippy::type_complexity)]
+    pub fn read_curve_mapping(
+        &self,
+        node: Handle,
+    ) -> Result<(bool, String, Vec<Vec<(f32, f32, i16)>>)> {
+        let view = self.value(node)?;
+        let idname = view.string("idname");
+        let default_curves = match idname {
+            "ShaderNodeRGBCurve" => 4,
+            "ShaderNodeVectorCurve" => 3,
+            _ => 1,
+        };
+        let Some(cm) = view.follow("storage") else {
+            return Ok((
+                true,
+                "EXTRAPOLATED".into(),
+                vec![vec![(0.0, 0.0, 0), (1.0, 1.0, 0)]; default_curves],
+            ));
+        };
+        let flag = cm.int("flag");
+        let use_clip = flag & 1 != 0;
+        let extend = if flag & 2 != 0 {
+            "HORIZONTAL"
+        } else {
+            "EXTRAPOLATED"
+        };
+        let mut curves = Vec::with_capacity(default_curves);
+        if let Some(cm_arr) = cm.field("cm") {
+            for i in 0..default_curves {
+                if let Some(c) = cm_arr.at(i) {
+                    let n = c.int("totpoint").max(0) as usize;
+                    let mut pts = Vec::with_capacity(n);
+                    for pt in c.array("curve").take(n) {
+                        pts.push((pt.float("x"), pt.float("y"), pt.int("flag") as i16));
+                    }
+                    curves.push(pts);
+                }
+            }
+        }
+        Ok((use_clip, extend.into(), curves))
+    }
+
+    /// Write curves' points, `use_clip`, and `extend` back into a `CurveMapping` node's storage.
+    pub fn write_curve_mapping(
+        &mut self,
+        node: Handle,
+        use_clip: bool,
+        extend: &str,
+        curves: &[Vec<(f32, f32, i16)>],
+    ) -> Result<()> {
+        let extend_horiz = match extend {
+            "HORIZONTAL" => true,
+            "EXTRAPOLATED" => false,
+            _ => return Err(ShimError::value(format!("invalid extend '{extend}'"))),
+        };
+        if self.value(node)?.ptr("storage") == 0 {
+            let idname = self.value(node)?.string("idname").to_owned();
+            let (n, lo, hi) = match idname.as_str() {
+                "ShaderNodeRGBCurve" => (4, 0.0, 1.0),
+                "ShaderNodeVectorCurve" => (3, -1.0, 1.0),
+                _ => (1, 0.0, 1.0),
+            };
+            self.init_curve_mapping(node, n, lo, hi)?;
+        }
+        let st_old = self.value(node)?.ptr("storage");
+        if st_old == 0 {
+            return Err(ShimError::unsupported("CurveMapping storage unavailable"));
+        }
+        let owner = node.key.owner;
+        let curves_owned: Vec<Vec<(f32, f32, i16)>> = curves.to_vec();
+        self.writable(node)?;
+        self.edit(move |e| {
+            let cm_key = Key::data(owner, st_old);
+            let old_flag = e.value(cm_key)?.int("flag");
+            let mut next_flag = old_flag & !3;
+            if use_clip {
+                next_flag |= 1;
+            }
+            if extend_horiz {
+                next_flag |= 2;
+            }
+            e.int(cm_key, "flag", next_flag)?;
+            let pt_size = e
+                .file
+                .dna()
+                .find("CurveMapPoint")
+                .and_then(|s| e.file.dna().structure(s)).map(|st| st.size)
+                .unwrap_or(12);
+            let cm_dna = e.file.dna().find("CurveMap");
+            let mapping_dna = e.file.dna().find("CurveMapping");
+            let (Some(cm_s), Some(m_s)) = (cm_dna, mapping_dna) else {
+                return Ok(());
+            };
+            let (Some(cm_f), Some(tp_f), Some(crv_f)) = (
+                e.file.dna().field(m_s, "cm"),
+                e.file.dna().field(cm_s, "totpoint"),
+                e.file.dna().field(cm_s, "curve"),
+            ) else {
+                return Ok(());
+            };
+            let stride = cm_f.size / cm_f.count.max(1);
+            for (i, pts) in curves_owned.iter().enumerate().take(4) {
+                let base = cm_f.offset + i * stride;
+                let old_pts_ptr = {
+                    let buf = e.bytes(cm_key)?;
+                    if base + crv_f.offset + 8 <= buf.len() {
+                        u64::from_le_bytes(
+                            buf[base + crv_f.offset..base + crv_f.offset + 8]
+                                .try_into()
+                                .unwrap(),
+                        )
+                    } else {
+                        0
+                    }
+                };
+                if old_pts_ptr != 0 {
+                    let _ = e.delete(Key::data(owner, old_pts_ptr));
+                }
+                let new_ptr = if pts.is_empty() {
+                    0
+                } else {
+                    let blk = e.add(owner, "CurveMapPoint", pts.len())?;
+                    let raw = e.bytes_mut(blk)?;
+                    for (idx, &(x, y, pflag)) in pts.iter().enumerate() {
+                        let off = idx * pt_size;
+                        if off + 10 <= raw.len() {
+                            raw[off..off + 4].copy_from_slice(&x.to_le_bytes());
+                            raw[off + 4..off + 8].copy_from_slice(&y.to_le_bytes());
+                            raw[off + 8..off + 10].copy_from_slice(&pflag.to_le_bytes());
+                        }
+                    }
+                    blk.old
+                };
+                let buf = e.bytes_mut(cm_key)?;
+                if base + stride <= buf.len() {
+                    buf[base + tp_f.offset..base + tp_f.offset + 2]
+                        .copy_from_slice(&(pts.len() as i16).to_le_bytes());
+                    buf[base + crv_f.offset..base + crv_f.offset + 8]
+                        .copy_from_slice(&new_ptr.to_le_bytes());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Sync a group node's (`ShaderNodeGroup`, `GeometryNodeGroup`, `CompositorNodeGroup`)
+    /// input and output sockets to match the referenced `bNodeTree`'s interface sockets.
+    pub fn sync_group_node_sockets(
+        &mut self,
+        node: Handle,
+        group_tree: Option<Handle>,
+    ) -> Result<()> {
+        let Some(tree) = group_tree else {
+            return Ok(());
+        };
+        let iface = self.tree_interface_sockets(tree)?;
+        let existing_in: Vec<String> = self
+            .value(node)?
+            .list("inputs")
+            .map(|s| s.string("identifier").to_owned())
+            .collect();
+        let existing_out: Vec<String> = self
+            .value(node)?
+            .list("outputs")
+            .map(|s| s.string("identifier").to_owned())
+            .collect();
+        for (identifier, name, stype, _, is_out) in iface {
+            if is_out {
+                if !existing_out.contains(&identifier) {
+                    self.create_output_socket(node, &stype, &identifier, &name)?;
+                }
+            } else if !existing_in.contains(&identifier) {
+                self.create_input_socket(node, &stype, &identifier, &name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The material's id in the evaluated frame, where it is drawn.
     pub fn material_frame_id(&self, material: Handle) -> Result<Option<Id>> {
         let name = self.value(material)?.id_name().to_owned();

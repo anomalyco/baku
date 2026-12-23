@@ -29,11 +29,69 @@ pub(super) fn handle_save(
         Some((_, dest)) => source::absolute(dest)?,
         None => file,
     };
-    let stream = encode_scene(ctx.engine, compress).map_err(shim)?;
-    let bytes = write_file(&dest, &stream).map_err(shim)?;
+    // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
+    // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
+    let _ = ctx.engine.synthesize_override_operations().map_err(shim)?;
+    if ctx.engine.use_autopack() {
+        let _ = ctx.engine.pack_all_external().map_err(shim)?;
+    }
+
+    // BLO_WRITE_PATH_REMAP_RELATIVE: when saving to a different directory than the
+    // currently open file, remap all `//` relative paths (images, volumes, fonts,
+    // sounds, libraries, caches) so external links never break on Save-As or Save-Copy.
+    let old_path = ctx.engine.file_path();
+    let old_dir = (!old_path.is_empty())
+        .then(|| Path::new(&old_path).parent())
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::PathBuf::from);
+    let new_dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::PathBuf::from);
+    let needs_remap = match (&old_dir, &new_dir) {
+        (Some(from), Some(to)) => from != to,
+        _ => false,
+    };
+
+    let bytes = if needs_remap && copy {
+        let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
+        let mut copy_bytes: Option<Result<u64, CommandError>> = None;
+        let _ = ctx.engine.transaction(|scratch| -> Result<(), ShimError> {
+            let res = scratch
+                .remap_relative_paths(&from, &to)
+                .and_then(|_| encode_scene(scratch, compress).map(Cow::into_owned))
+                .and_then(|stream| write_file(&dest, &stream))
+                .map_err(shim);
+            copy_bytes = Some(res);
+            Err(ShimError::invalid("read-only copy"))
+        });
+        copy_bytes.unwrap_or_else(|| Err(shim(ShimError::invalid("copy save failed"))))?
+    } else {
+        let remapped_backup = if needs_remap {
+            let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
+            let backup = ctx.engine.checkpoint();
+            ctx.engine.remap_relative_paths(&from, &to).map_err(shim)?;
+            Some(backup)
+        } else {
+            None
+        };
+        let written = encode_scene(ctx.engine, compress)
+            .and_then(|stream| write_file(&dest, &stream))
+            .map_err(shim);
+        match written {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Some(backup) = remapped_backup {
+                    let _ = ctx.engine.restore(&backup);
+                }
+                return Err(err);
+            }
+        }
+    };
     if !copy {
         // The document moves with its file: what it names relative to itself is read from
-        // the new folder.
+        // the new folder (and all `//` paths were remapped above).
         ctx.engine
             .file_set_filepath(Some(&dest.to_string_lossy()))
             .map_err(shim)?;
@@ -456,14 +514,21 @@ mod tests {
         let saved = h.ok("session.save", json!({"path": scene}));
         assert!(saved.get("problems").is_none(), "{saved}");
 
+        // With BLO_WRITE_PATH_REMAP_RELATIVE, saving a copy to b/copy.blend remaps
+        // //lib.blend -> //../a/lib.blend so the library still resolves with zero losses.
         let copy = h.ok(
             "session.save",
             json!({"path": h.path("b/copy.blend"), "copy": true}),
         );
-        assert_eq!(
-            copy["problems"]["top"][0]["code"], "missing_library",
-            "{copy}"
-        );
+        assert!(copy.get("problems").is_none(), "{copy}");
+        let copy_eng = NativeEngine::open(h.path("b/copy.blend")).unwrap();
+        let copy_li = copy_eng.document().ids("LI").next().unwrap();
+        let copy_path = if copy_li.field("filepath").is_some() {
+            copy_li.string("filepath")
+        } else {
+            copy_li.string("name")
+        };
+        assert_eq!(copy_path, "//../a/lib.blend");
         std::fs::remove_file(&master).unwrap();
         let lost = h.ok("session.save", json!({"path": scene}));
         assert_eq!(
@@ -650,5 +715,145 @@ mod tests {
         assert_eq!(block["warnings"], 3);
         assert_eq!(block["errors"], 0);
         assert_eq!(block["top"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn save_as_remaps_relative_paths_across_directories() {
+        let mut h = Harness::factory();
+        std::fs::create_dir_all(h.path("proj/tex")).unwrap();
+        std::fs::write(h.path("proj/tex/albedo.png"), b"png-bytes").unwrap();
+        let orig = h.path("proj/scene.blend");
+        h.ok("session.save", json!({"path": orig}));
+
+        let img = h.engine.create(Kind::Image, "Albedo").unwrap();
+        h.engine
+            .set_image_filepath(img, "//tex/albedo.png")
+            .unwrap();
+        h.engine
+            .set_json(img, "use_fake_user", json!(true))
+            .unwrap();
+        h.ok("session.save", json!({"path": orig}));
+
+        // Save-As to a sibling/nested directory must remap //tex/albedo.png -> //../../proj/tex/albedo.png
+        let moved = h.path("exports/v2/scene_moved.blend");
+        h.ok("session.save", json!({"path": moved}));
+
+        let reopened = NativeEngine::open(&moved).unwrap();
+        let reopened_img = reopened.find(Kind::Image, "Albedo").unwrap();
+        assert_eq!(
+            reopened.image_filepath(reopened_img).unwrap(),
+            "//../../proj/tex/albedo.png"
+        );
+        // Live session filepath and relative image path also moved together.
+        assert_eq!(h.engine.file_path(), moved);
+        let live_img = h.engine.find(Kind::Image, "Albedo").unwrap();
+        assert_eq!(
+            h.engine.image_filepath(live_img).unwrap(),
+            "//../../proj/tex/albedo.png"
+        );
+    }
+
+    #[test]
+    fn save_honors_use_autopack_and_packs_external_images() {
+        let mut h = Harness::factory();
+        std::fs::create_dir_all(h.path("packdir")).unwrap();
+        let tex_bytes = b"fake-png-image-payload";
+        std::fs::write(h.path("packdir/color.png"), tex_bytes).unwrap();
+        let scene = h.path("packdir/scene.blend");
+        h.ok("session.save", json!({"path": scene}));
+
+        let img = h.engine.create(Kind::Image, "Color").unwrap();
+        h.engine
+            .set_image_filepath(img, "//color.png")
+            .unwrap();
+        h.engine
+            .set_json(img, "use_fake_user", json!(true))
+            .unwrap();
+        assert!(h.engine.image_packed_bytes(img).unwrap().is_none());
+
+        // Enable D.use_autopack = true
+        h.engine.set_use_autopack(true).unwrap();
+        assert!(h.engine.use_autopack());
+
+        h.ok("session.save", json!({"path": scene}));
+        let reopened = NativeEngine::open(&scene).unwrap();
+        let reopened_img = reopened.find(Kind::Image, "Color").unwrap();
+        let packed = reopened
+            .image_packed_bytes(reopened_img)
+            .unwrap()
+            .expect("image should be autopacked on save");
+        assert_eq!(packed, tex_bytes);
+    }
+
+    #[test]
+    fn save_synthesizes_override_ops_and_reports_override_properties_loss() {
+        let mut h = Harness::factory();
+        let master = h.path("lib/master.blend");
+        let shot = h.path("lib/shot.blend");
+        h.ok("session.save", json!({"path": master, "copy": true}));
+        h.ok("session.reset", json!({}));
+        h.ok("session.save", json!({"path": shot}));
+        h.engine
+            .library_json(
+                "load",
+                &json!({
+                    "path": "//master.blend",
+                    "link": true,
+                    "override": true,
+                    "relative": true,
+                    "datablocks": {"objects": ["Cube"]},
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Find the local override Cube and move its location + add a new custom property
+        // (which does not exist in the library and therefore triggers override_property_dropped).
+        let cube = h
+            .engine
+            .items(Kind::Object)
+            .into_iter()
+            .find(|&ob| {
+                h.engine
+                    .value(ob)
+                    .is_ok_and(|v| v.id_name() == "Cube" && v.ptr("id.lib") == 0)
+            })
+            .unwrap();
+        h.engine
+            .set_vec(cube, "location", &[3.0, 4.0, 5.0])
+            .unwrap();
+        h.engine
+            .idprop_set(cube, "shot_only_prop", json!(42))
+            .unwrap();
+
+        let saved = h.ok("session.save", json!({"path": shot}));
+        // 1. Override diff operation for "location" was synthesized into the saved file.
+        let reopened = NativeEngine::open(&shot).unwrap();
+        let ov_cube = reopened
+            .document()
+            .ids("OB")
+            .find(|v| v.id_name() == "Cube" && v.ptr("id.lib") == 0)
+            .unwrap();
+        let ov = ov_cube.follow("id.override_library").unwrap();
+        let paths: Vec<String> = ov
+            .list("properties")
+            .map(|p| p.string("rna_path").to_owned())
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "location"),
+            "expected synthesized location override op, got {paths:?}"
+        );
+        // 2. Non-library custom property was reported as override_property_dropped in problems.
+        assert_eq!(
+            saved["problems"]["top"][0]["code"], "override_property_dropped",
+            "{saved}"
+        );
+        assert!(
+            saved["problems"]["top"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("shot_only_prop"),
+            "{saved}"
+        );
     }
 }

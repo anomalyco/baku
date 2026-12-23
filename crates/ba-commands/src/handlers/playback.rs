@@ -2463,4 +2463,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn capture_populates_armatures_and_skinned_meshes_on_rigged_scene() {
+        let mut eng = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let arm_data = eng.create(Kind::Armature, "Rig").unwrap();
+        let rig_obj = eng.create_object("Rig", Some(arm_data)).unwrap();
+        let _bone = eng
+            .create_bone(arm_data, "Lift", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)
+            .unwrap();
+        let pose = eng.ensure_object_pose(rig_obj).unwrap().unwrap();
+        let pb = eng.collection_items(pose, "bones").unwrap()[0];
+        // Bone points from (0,0,0) to (0,0,1), so pose-bone local +Y maps to armature +Z.
+        eng.set_vec(pb, "location", &[0.0, 0.0, 0.0]).unwrap();
+        eng.keyframe_insert(pb, "location", -1, Some(1.0)).unwrap();
+        eng.set_vec(pb, "location", &[0.0, 2.0, 0.0]).unwrap();
+        eng.keyframe_insert(pb, "location", -1, Some(3.0)).unwrap();
+
+        let cube = eng.find(Kind::Object, "Cube").unwrap();
+        eng.vertex_group_new(cube, "Lift").unwrap();
+        let all_verts: Vec<i32> = (0..8).collect();
+        let all_weights = vec![1.0f32; 8];
+        eng.vertex_group_assign(cube, "Lift", &all_verts, &all_weights, 0)
+            .unwrap();
+        let arm_mod = eng.create_modifier(cube, "ARMATURE", "Armature").unwrap();
+        eng.set_ptr(arm_mod, "object", Some(rig_obj)).unwrap();
+        eng.scene_set_frame(1).unwrap();
+
+        let range = Range {
+            frame_start: Some(1),
+            frame_end: Some(3),
+            include_skin: Some(true),
+        };
+        let (header, bytes) = capture(&mut eng, range, 5).unwrap();
+        assert_eq!(header["include_skin"], true);
+        let armatures = header["armatures"].as_array().unwrap();
+        assert_eq!(armatures.len(), 1);
+        assert_eq!(armatures[0]["name"], "Rig");
+        assert_eq!(armatures[0]["bone_names"], json!(["Lift"]));
+        assert_eq!(armatures[0]["bone_count"], 1);
+
+        let skinned = header["skinned_meshes"].as_array().unwrap();
+        assert_eq!(skinned.len(), 1);
+        assert_eq!(skinned[0]["object_name"], "Cube");
+        assert_eq!(skinned[0]["armature_index"], 0);
+        assert_eq!(skinned[0]["vertex_count"], 8);
+
+        let snap = watch::capture(&eng).unwrap();
+        assert_eq!(skinned[0]["mesh_hash"], snap.objects["Cube"]["mesh_hash"]);
+
+        let pal_off = header["offsets"]["bone_palettes"].as_u64().unwrap() as usize;
+        let read_mat = |f: usize| -> Mat4 {
+            let mut cols = [0.0f32; 16];
+            for (k, slot) in cols.iter_mut().enumerate() {
+                let at = pal_off + f * 64 + k * 4;
+                *slot = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            }
+            Mat4::from_cols_array(&cols)
+        };
+        let m1 = read_mat(0);
+        let m3 = read_mat(2);
+        assert!(m1.w_axis.z.abs() < 1e-4, "frame 1 bone tz={}", m1.w_axis.z);
+        assert!(
+            (m3.w_axis.z - 2.0).abs() < 1e-3,
+            "frame 3 bone tz={}",
+            m3.w_axis.z
+        );
+        assert_eq!(eng.get_json(arm_mod, "show_viewport").unwrap(), json!(true));
+        assert_eq!(eng.get_json(arm_mod, "show_render").unwrap(), json!(true));
+    }
 }

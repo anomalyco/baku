@@ -5,11 +5,13 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Vec2, Vec3};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+pub mod attrs;
 mod bevel;
 mod deform;
 mod region;
 mod subdivide;
 mod topology;
+pub use attrs::MeshAttrs;
 
 pub type Edge = [usize; 2];
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +31,8 @@ pub struct Mesh {
     /// Includes loose edges. Omitted polygon edges are inferred at entry.
     pub edges: Vec<Edge>,
     pub faces: Vec<Face>,
+    /// Preserved & interpolated CustomData/AttributeStorage layers, vertex groups, and shape keys.
+    pub attrs: MeshAttrs,
 }
 
 fn key(a: usize, b: usize) -> Edge {
@@ -192,8 +196,20 @@ impl Mesh {
             }
         }
     }
-    fn add(&mut self, p: Vec3) -> usize {
+
+    fn add_copy(&mut self, src: usize, p: Vec3) -> usize {
         self.positions.push(p);
+        self.attrs.push_vert_copy(src);
+        self.positions.len() - 1
+    }
+    fn add_lerp(&mut self, a: usize, b: usize, t: f32, p: Vec3) -> usize {
+        self.positions.push(p);
+        self.attrs.push_vert_lerp(a, b, t);
+        self.positions.len() - 1
+    }
+    fn add_bary(&mut self, sources: &[(usize, f32)], p: Vec3) -> usize {
+        self.positions.push(p);
+        self.attrs.push_vert_bary(sources);
         self.positions.len() - 1
     }
     fn select(&self, op: &Value, want: Domain) -> Result<Selection> {
@@ -405,6 +421,7 @@ mod tests {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y],
             edges: vec![],
             faces: vec![Face::new([0, 1, 2, 3])],
+            attrs: MeshAttrs::default(),
         }
     }
     #[test]

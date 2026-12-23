@@ -3319,6 +3319,71 @@ pub fn studio_bytes(
     })?)
 }
 
+/// Evaluate a single mesh object's active modifier stack and return its
+/// evaluated polygon mesh (preserving quads/ngons and attributes before BSG1
+/// triangulation). Returns `None` when the object is not a mesh or its stack
+/// cannot produce a polygon mesh.
+pub fn evaluate_polygon_mesh(
+    blend: &Blend<'_>,
+    dir: &Path,
+    object_old: u64,
+) -> Option<ba_blend::mesh::Mesh> {
+    let source = source_scene(blend);
+    let frame = source
+        .and_then(|sc| sc.field("r"))
+        .map_or(1.0, |r| r.int("cfra") as f32 + r.float("subframe"));
+    let mut objects: Vec<_> = blend.objects().collect();
+    let _ = animation::sample(blend, &mut objects, frame);
+    let rigs::Sample {
+        skins,
+        poses,
+        ..
+    } = rigs::evaluate(blend, dir, &objects, frame);
+    let mut worlds: HashMap<u64, Mat4> = HashMap::with_capacity(objects.len());
+    for o in &objects {
+        worlds.insert(o.old, matrix(world_transform(o)));
+    }
+    let owner = objects.iter().find(|o| o.old == object_old)?;
+    if owner.ty != ObjectType::Mesh || owner.data == 0 {
+        return None;
+    }
+    let mut mesh = blend.mesh(owner.data).ok()?;
+    let skin = skins.get(&owner.old).cloned();
+    if skin.is_none()
+        && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
+        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+    {
+        mesh.positions = positions;
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+    }
+    let has_active = owner
+        .modifiers
+        .iter()
+        .any(|m| m.show_render && m.kind != "COLLISION" && m.kind != "PARTICLE_SYSTEM");
+    if !has_active {
+        return Some(mesh);
+    }
+    let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let mut remaining = 64_000_000usize;
+    let mut eval_cage = None;
+    let mut warnings = Vec::new();
+    let _ = eval::lower_in_with_cage_warnings(
+        blend,
+        &mut mesh,
+        owner,
+        &slots,
+        skin,
+        &mut remaining,
+        &nodes,
+        Some(&mut eval_cage),
+        &mut warnings,
+    )
+    .ok()?;
+    eval_cage
+}
+
 pub fn studio_settings(path: &Path) -> Result<serde_json::Value> {
     let file = Blend::from_reader(File::open(path)?, usize::MAX)?;
     let sc = file.ids("SC").next().context("no scene")?;

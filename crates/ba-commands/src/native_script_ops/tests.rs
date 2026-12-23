@@ -2568,3 +2568,203 @@ fn script_operators_do_what_blender_s_do() {
         })
     );
 }
+
+#[test]
+fn shader_nodes_extra_props_color_ramp_curves_group_and_material_slot_link() {
+    let mut bench = Bench::new();
+    let res = bench.result(r#"
+        const mat = D.materials.new('Audit17Mat');
+        mat.use_nodes = true;
+        const nt = mat.node_tree;
+
+        // 1. All 30+ standard ShaderNode* types get real sockets (non-zero socket count)
+        const types = [
+            'ShaderNodeRGBCurve', 'ShaderNodeVectorCurve', 'ShaderNodeFloatCurve',
+            'ShaderNodeClamp', 'ShaderNodeVectorRotate', 'ShaderNodeVectorTransform',
+            'ShaderNodeBlackbody', 'ShaderNodeWavelength', 'ShaderNodeRGBToBW',
+            'ShaderNodeShaderToRGB', 'ShaderNodeWireframe', 'ShaderNodeBevel',
+            'ShaderNodeLightFalloff', 'ShaderNodeHairInfo', 'ShaderNodeParticleInfo',
+            'ShaderNodeVolumeInfo', 'ShaderNodePointInfo', 'ShaderNodeSubsurfaceScattering',
+            'ShaderNodeHoldout', 'ShaderNodeBsdfMetallic', 'ShaderNodeBsdfSheen',
+            'ShaderNodeBsdfToon', 'ShaderNodeBsdfHair', 'ShaderNodeBsdfHairPrincipled',
+            'ShaderNodeBsdfRayPortal', 'ShaderNodeTexBrick', 'ShaderNodeTexMagic',
+            'ShaderNodeTexWhiteNoise', 'ShaderNodeTexGabor', 'ShaderNodeTexIES',
+            'ShaderNodeTexPointDensity', 'ShaderNodeMix', 'ShaderNodeTexVoronoi',
+            'ShaderNodeTexWave', 'ShaderNodeTexGradient', 'ShaderNodeTexSky',
+            'ShaderNodeValToRGB', 'ShaderNodeMath', 'ShaderNodeVectorMath',
+            'ShaderNodeNormalMap', 'ShaderNodeBump', 'ShaderNodeMapping',
+            'ShaderNodeDisplacement', 'ShaderNodeSeparateColor', 'ShaderNodeCombineColor',
+            'ShaderNodeAmbientOcclusion', 'ShaderNodeOutputMaterial'
+        ];
+        const created = {};
+        for (const t of types) {
+            const n = nt.nodes.new(t);
+            const total = n.inputs.length + n.outputs.length;
+            if (total === 0) throw new Error('0-socket stub for ' + t);
+            created[t] = n;
+        }
+
+        // 2. ShaderNodeMath / VectorMath / Mix / NormalMap / procedural texture enums
+        created.ShaderNodeMath.operation = 'MULTIPLY';
+        created.ShaderNodeMath.use_clamp = true;
+        created.ShaderNodeVectorMath.operation = 'DOT_PRODUCT';
+        created.ShaderNodeMix.data_type = 'RGBA';
+        created.ShaderNodeMix.blend_type = 'MULTIPLY';
+        created.ShaderNodeMix.clamp_factor = false;
+        created.ShaderNodeMix.clamp_result = true;
+        created.ShaderNodeNormalMap.space = 'OBJECT';
+        created.ShaderNodeNormalMap.uv_map = 'UVMap';
+        created.ShaderNodeBump.invert = true;
+        created.ShaderNodeMapping.vector_type = 'TEXTURE';
+        created.ShaderNodeDisplacement.space = 'WORLD';
+        created.ShaderNodeSeparateColor.mode = 'HSV';
+        created.ShaderNodeCombineColor.mode = 'HSL';
+        created.ShaderNodeTexVoronoi.feature = 'DISTANCE_TO_EDGE';
+        created.ShaderNodeTexVoronoi.distance = 'MANHATTAN';
+        created.ShaderNodeTexWave.wave_type = 'RINGS';
+        created.ShaderNodeTexWave.wave_profile = 'SAW';
+        created.ShaderNodeTexGradient.gradient_type = 'SPHERICAL';
+        created.ShaderNodeTexSky.sky_type = 'HOSEK_WILKIE';
+        created.ShaderNodeTexBrick.offset_frequency = 3;
+        created.ShaderNodeTexMagic.turbulence_depth = 5;
+        created.ShaderNodeTexWhiteNoise.noise_dimensions = '4D';
+        created.ShaderNodeTexGabor.gabor_type = '3D';
+        created.ShaderNodeTexIES.mode = 'EXTERNAL';
+        created.ShaderNodeAmbientOcclusion.samples = 32;
+        created.ShaderNodeAmbientOcclusion.inside = true;
+        created.ShaderNodeAmbientOcclusion.only_local = true;
+        created.ShaderNodeBevel.samples = 8;
+        created.ShaderNodeOutputMaterial.target = 'CYCLES';
+        created.ShaderNodeOutputMaterial.is_active_output = false;
+
+        // 3. ColorRamp
+        const cr = created.ShaderNodeValToRGB.color_ramp;
+        cr.interpolation = 'CONSTANT';
+        cr.color_mode = 'HSV';
+        const mid = cr.elements.new(0.5);
+        mid.color = [1.0, 0.0, 0.0, 1.0];
+        const crEval = cr.evaluate(0.6);
+
+        // 4. CurveMapping
+        const cm = created.ShaderNodeFloatCurve.mapping;
+        cm.extend = 'HORIZONTAL';
+        cm.curves[0].points.new(0.5, 0.8);
+        cm.update();
+
+        // 5. ShaderNodeGroup.node_tree socket sync
+        const ng = D.node_groups.new('MyShaderGroup', 'ShaderNodeTree');
+        ng.interface.new_socket({name: 'InColor', in_out: 'INPUT', socket_type: 'NodeSocketColor'});
+        ng.interface.new_socket({name: 'OutShader', in_out: 'OUTPUT', socket_type: 'NodeSocketShader'});
+        const grp = nt.nodes.new('ShaderNodeGroup');
+        grp.node_tree = ng;
+
+        // 6. Material blend/culling props & writable MaterialSlot.link
+        mat.surface_render_method = 'BLENDED';
+        mat.blend_method = 'HASHED';
+        mat.alpha_threshold = 0.25;
+        mat.use_backface_culling = true;
+        mat.specular_intensity = 0.75;
+        mat.pass_index = 12;
+        mat.refraction_depth = 0.4;
+
+        const mat2 = D.materials.new('ObjLinkedMat');
+        const cube = D.objects.get('Cube');
+        cube.data.materials.append(mat);
+        const linkBefore = cube.material_slots[0].link;
+        cube.material_slots[0].link = 'OBJECT';
+        cube.material_slots[0].material = mat2;
+
+        return {
+            math_op: created.ShaderNodeMath.operation,
+            math_clamp: created.ShaderNodeMath.use_clamp,
+            vmath_op: created.ShaderNodeVectorMath.operation,
+            mix_dt: created.ShaderNodeMix.data_type,
+            mix_bt: created.ShaderNodeMix.blend_type,
+            mix_cf: created.ShaderNodeMix.clamp_factor,
+            mix_cr: created.ShaderNodeMix.clamp_result,
+            nm_space: created.ShaderNodeNormalMap.space,
+            nm_uv: created.ShaderNodeNormalMap.uv_map,
+            bump_inv: created.ShaderNodeBump.invert,
+            map_vt: created.ShaderNodeMapping.vector_type,
+            disp_sp: created.ShaderNodeDisplacement.space,
+            sep_mode: created.ShaderNodeSeparateColor.mode,
+            comb_mode: created.ShaderNodeCombineColor.mode,
+            vor_feat: created.ShaderNodeTexVoronoi.feature,
+            wave_type: created.ShaderNodeTexWave.wave_type,
+            grad_type: created.ShaderNodeTexGradient.gradient_type,
+            sky_type: created.ShaderNodeTexSky.sky_type,
+            brick_freq: created.ShaderNodeTexBrick.offset_frequency,
+            magic_depth: created.ShaderNodeTexMagic.turbulence_depth,
+            wn_dim: created.ShaderNodeTexWhiteNoise.noise_dimensions,
+            gabor_type: created.ShaderNodeTexGabor.gabor_type,
+            ies_mode: created.ShaderNodeTexIES.mode,
+            ao_samples: created.ShaderNodeAmbientOcclusion.samples,
+            ao_inside: created.ShaderNodeAmbientOcclusion.inside,
+            bevel_samples: created.ShaderNodeBevel.samples,
+            out_target: created.ShaderNodeOutputMaterial.target,
+            out_active: created.ShaderNodeOutputMaterial.is_active_output,
+            cr_len: cr.elements.length,
+            cr_interp: cr.interpolation,
+            cr_mode: cr.color_mode,
+            cr_r: crEval[0],
+            cm_extend: cm.extend,
+            cm_pts: cm.curves[0].points.length,
+            grp_in: grp.inputs.length,
+            grp_out: grp.outputs.length,
+            grp_tree: grp.node_tree.name,
+            mat_srm: mat.surface_render_method,
+            mat_bm: mat.blend_method,
+            mat_bfc: mat.use_backface_culling,
+            mat_pass: mat.pass_index,
+            slot_link_before: linkBefore,
+            slot_link_after: cube.material_slots[0].link,
+            slot_mat_after: cube.material_slots[0].material.name,
+            mesh_mat_still: cube.data.materials[0].name,
+        };
+    "#);
+    assert_eq!(res["math_op"], "MULTIPLY");
+    assert_eq!(res["math_clamp"], true);
+    assert_eq!(res["vmath_op"], "DOT_PRODUCT");
+    assert_eq!(res["mix_dt"], "RGBA");
+    assert_eq!(res["mix_bt"], "MULTIPLY");
+    assert_eq!(res["mix_cf"], false);
+    assert_eq!(res["mix_cr"], true);
+    assert_eq!(res["nm_space"], "OBJECT");
+    assert_eq!(res["nm_uv"], "UVMap");
+    assert_eq!(res["bump_inv"], true);
+    assert_eq!(res["map_vt"], "TEXTURE");
+    assert_eq!(res["disp_sp"], "WORLD");
+    assert_eq!(res["sep_mode"], "HSV");
+    assert_eq!(res["comb_mode"], "HSL");
+    assert_eq!(res["vor_feat"], "DISTANCE_TO_EDGE");
+    assert_eq!(res["wave_type"], "RINGS");
+    assert_eq!(res["grad_type"], "SPHERICAL");
+    assert_eq!(res["sky_type"], "HOSEK_WILKIE");
+    assert_eq!(res["brick_freq"], 3);
+    assert_eq!(res["magic_depth"], 5);
+    assert_eq!(res["wn_dim"], "4D");
+    assert_eq!(res["gabor_type"], "3D");
+    assert_eq!(res["ies_mode"], "EXTERNAL");
+    assert_eq!(res["ao_samples"], 32);
+    assert_eq!(res["ao_inside"], true);
+    assert_eq!(res["bevel_samples"], 8);
+    assert_eq!(res["out_target"], "CYCLES");
+    assert_eq!(res["out_active"], false);
+    assert_eq!(res["cr_len"], 3);
+    assert_eq!(res["cr_interp"], "CONSTANT");
+    assert_eq!(res["cr_mode"], "HSV");
+    assert!((res["cr_r"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+    assert_eq!(res["cm_extend"], "HORIZONTAL");
+    assert_eq!(res["cm_pts"], 3);
+    assert_eq!(res["grp_in"], 1);
+    assert_eq!(res["grp_out"], 1);
+    assert_eq!(res["grp_tree"], "MyShaderGroup");
+    assert_eq!(res["mat_srm"], "BLENDED");
+    assert_eq!(res["mat_bm"], "HASHED");
+    assert_eq!(res["mat_bfc"], true);
+    assert_eq!(res["mat_pass"], 12);
+    assert_eq!(res["slot_link_before"], "DATA");
+    assert_eq!(res["slot_link_after"], "OBJECT");
+    assert_eq!(res["slot_mat_after"], "ObjLinkedMat");
+    assert_eq!(res["mesh_mat_still"], "Audit17Mat");
+}

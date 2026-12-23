@@ -1716,6 +1716,31 @@ fn resolve_write_target(mesh: Value<'_>, collection: &str, attribute: &str) -> R
                     },
                 })
             }
+            "normal" => {
+                if let Some(attr) =
+                    find_attr(&attrs, "custom_normal", Some(DOMAIN_CORNER), Some(DT_FLOAT3))
+                {
+                    return existing_attr_plan(&attr, Some(counts.corners), endian, false);
+                }
+                if attr_name_exists(&attrs, "custom_normal") {
+                    return Err(ShimError::value("attribute name conflict: custom_normal"));
+                }
+                Ok(TargetPlan {
+                    count: counts.corners,
+                    width: 3,
+                    scalar: Scalar::Float,
+                    encoding: Encoding::F32,
+                    endian,
+                    single: false,
+                    invert_bool: false,
+                    location: Location::Create {
+                        name: "custom_normal".into(),
+                        domain: DOMAIN_CORNER,
+                        data_type: DT_FLOAT3,
+                        uv_active: false,
+                    },
+                })
+            }
             "edge_index" => {
                 if let Some(attr) =
                     find_attr(&attrs, ".corner_edge", Some(DOMAIN_CORNER), Some(DT_INT32))
@@ -3730,6 +3755,23 @@ impl NativeEngine {
     }
 
     /// Vertex group names on a mesh/object, in group-index order.
+    /// Replace all per-vertex group weights on `mesh` (resized to `weights.len()`),
+    /// preserving the existing `vertex_group_names` list.
+    pub(super) fn replace_mesh_weights(
+        &mut self,
+        mesh: Handle,
+        weights: &[Vec<(u32, f32)>],
+    ) -> Result<()> {
+        let mesh_old = mesh.old();
+        let (cleanup, layer) = {
+            let value = self.value(mesh)?;
+            let old_verts = value.int("verts_num").max(value.int("totvert")).max(0) as usize;
+            dvert_cleanup_and_layer(value, old_verts)?
+        };
+        let owned = weights.to_vec();
+        self.edit(move |e| rebuild_weights(e, mesh_old, &owned, &cleanup, layer))
+    }
+
     pub fn mesh_vertex_group_names(&self, h: Handle) -> Result<Vec<String>> {
         let (mesh, object) = self.mesh_and_object(h)?;
         Ok(group_names(mesh, object).0)

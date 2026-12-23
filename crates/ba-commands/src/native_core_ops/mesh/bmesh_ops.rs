@@ -1052,8 +1052,8 @@ mod tests {
     }
 
     #[test]
-    fn layers_the_engine_cannot_resize_stop_topology_changes() {
-        // Vertex groups survive ops that keep the vertex count.
+    fn layers_survive_and_interpolate_across_topology_changes() {
+        // Vertex groups survive AND interpolate across count-changing ops (subdivide).
         let mut h = Harness::factory();
         let object = author::object_handle(&h.engine, "Cube").unwrap();
         h.engine
@@ -1066,17 +1066,19 @@ mod tests {
         );
         let weights = h.engine.vertex_group_weights(object, "Grip", 8).unwrap();
         assert_eq!(weights, [1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let before = bytes(&h);
-        let error = fail(&mut h, "Cube", json!([{"op": "subdivide"}]));
-        assert_eq!(error.code, ErrorCode::ValidationError);
-        assert_eq!(
-            error.message,
-            "mesh rewrite would not preserve vertex groups"
+        let sub = run(&mut h, "Cube", json!([{"op": "subdivide"}]));
+        let nverts = sub["vertices"].as_u64().unwrap() as usize;
+        assert_eq!(nverts, 26);
+        let sub_weights = h.engine.vertex_group_weights(object, "Grip", nverts).unwrap();
+        assert_eq!(sub_weights[0], 1.0);
+        assert_eq!(sub_weights[1], 0.5);
+        // The midpoint inserted on edge (0, 1) must have interpolated weight 0.75!
+        assert!(
+            sub_weights.iter().any(|&w| (w - 0.75).abs() < 1e-4),
+            "expected interpolated 0.75 midpoint weight, got {sub_weights:?}"
         );
-        assert!(error.fix_hint.as_deref().unwrap().contains("vertex groups"));
-        assert_eq!(bytes(&h), before);
 
-        // The same for a per-vertex layer such as custom normals.
+        // Per-vertex custom_normal also survives and interpolates across subdivide.
         let mut h = Harness::empty();
         h.ok(
             "mesh.from_buffers",
@@ -1087,14 +1089,203 @@ mod tests {
                 "normals": [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
             }),
         );
-        let out = run(&mut h, "Quad", json!([{"op": "scale_verts", "scale": 2}]));
-        assert_eq!(counts(&out), (4, 5, 2));
-        let before = bytes(&h);
-        let error = fail(&mut h, "Quad", json!([{"op": "subdivide"}]));
-        assert_eq!(error.code, ErrorCode::ValidationError);
-        assert!(error.message.contains("custom_normal"), "{}", error.message);
-        assert!(error.fix_hint.is_some());
-        assert_eq!(bytes(&h), before);
+        let out = run(
+            &mut h,
+            "Quad",
+            json!([{"op": "scale_verts", "scale": 2}, {"op": "subdivide"}]),
+        );
+        assert_eq!(out["vertices"].as_u64().unwrap(), 9);
+        let quad = author::object_handle(&h.engine, "Quad").unwrap();
+        let mesh = h.engine.mesh_read(quad).unwrap();
+        match mesh.custom_normals {
+            Some(ba_blend::mesh::CustomNormals::Float(ba_blend::mesh::MeshDomain::Point, cn)) => {
+                assert_eq!(cn.len(), 9);
+                for n in cn {
+                    assert!((n[2] - 1.0).abs() < 1e-4, "normal={n:?}");
+                }
+            }
+            other => panic!("expected Point float custom_normal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bmesh_preserves_multi_uv_colors_sharp_creases_shape_keys_and_recalc_normals_sync() {
+        let mut h = Harness::empty();
+        h.ok(
+            "mesh.from_buffers",
+            json!({
+                "name": "Sheet",
+                "positions": [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0],
+                "indices": [0, 1, 2, 0, 2, 3],
+                "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+            }),
+        );
+        let obj = author::object_handle(&h.engine, "Sheet").unwrap();
+        let mesh_h = author::mesh_handle(&h.engine, "Sheet").unwrap();
+
+        use ba_core::dom::{MeshAttributeDomain, MeshAttributeType, MeshAttributeValues};
+        // Add a second UV map (UVMap2), a CORNER color attribute, crease_edge, and shape key!
+        // Distinct UV2 values per corner: [10, 0], [20, 0], [30, 0] on tri 0; [40, 0], [50, 0], [60, 0] on tri 1
+        h.engine
+            .mesh_attribute_set(
+                mesh_h,
+                "UVMap2",
+                MeshAttributeDomain::Corner,
+                MeshAttributeType::Float2,
+                MeshAttributeValues::Floats(&[
+                    10.0, 0.0, 20.0, 0.0, 30.0, 0.0, 40.0, 0.0, 50.0, 0.0, 60.0, 0.0,
+                ]),
+            )
+            .unwrap();
+        h.engine
+            .mesh_attribute_set(
+                mesh_h,
+                "VertCol",
+                MeshAttributeDomain::Corner,
+                MeshAttributeType::FloatColor,
+                MeshAttributeValues::Floats(&[
+                    1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                    1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+                ]),
+            )
+            .unwrap();
+        h.engine
+            .mesh_attribute_set(
+                mesh_h,
+                "crease_edge",
+                MeshAttributeDomain::Edge,
+                MeshAttributeType::Float,
+                MeshAttributeValues::Floats(&[0.8; 5]),
+            )
+            .unwrap();
+        // Add Basis + Key 1 shape key lifting vertices by +1 on Z
+        let _basis = h.engine.shape_key_add(obj, "Basis", false).unwrap();
+        let key1 = h.engine.shape_key_add(obj, "Lift", false).unwrap();
+        h.engine
+            .key_block_set_points_flat(
+                key1,
+                &[0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+
+        // 1. Test recalc_normals reverses secondary UV2 and CORNER VertCol in lockstep!
+        // Flip face 1's corners first using a closed box or flipped sheet: on our sheet,
+        // reverse face 1 via bmesh directly to verify recalc_normals flips face 1 back AND syncs UVMap2!
+        {
+            let mut bm = h.engine.bmesh_read(obj).unwrap();
+            bm.faces[1].corners.reverse();
+            bm.attrs.reverse_face_corners(1);
+            h.engine.bmesh_write(obj, &bm).unwrap();
+        }
+        run(
+            &mut h,
+            "Sheet",
+            json!([{"op": "recalc_normals", "selection": {"faces": [1]}}]),
+        );
+        let synced = h.engine.mesh_read(obj).unwrap();
+        let uv2 = synced.uv_map("UVMap2").expect("UVMap2 preserved");
+        assert_eq!(uv2.values.len(), 6);
+        // Face 1 corners were reversed twice (setup + recalc_normals), so UVMap2 must be back to [40,50,60]!
+        assert_eq!(uv2.values[3], [40.0, 0.0]);
+        assert_eq!(uv2.values[4], [50.0, 0.0]);
+        assert_eq!(uv2.values[5], [60.0, 0.0]);
+
+        // 2. Test subdivide preserves & interpolates UVMap2, VertCol, crease_edge, and shape key Lift!
+        let sub = run(&mut h, "Sheet", json!([{"op": "subdivide", "cuts": 1}]));
+        assert_eq!(sub["vertices"].as_u64().unwrap(), 9);
+        let after = h.engine.mesh_read(obj).unwrap();
+        assert_eq!(after.uv_map("UVMap2").unwrap().values.len(), after.corner_verts.len());
+        assert!(
+            after.colors.iter().any(|c| c.name == "VertCol" && c.values.len() == after.corner_verts.len()),
+            "VertCol not preserved across subdivide"
+        );
+        let creases = h
+            .engine
+            .foreach_get_floats(mesh_h, "attributes", "crease_edge", 1)
+            .unwrap();
+        assert_eq!(creases.len(), after.edges.len());
+        assert!(creases.iter().any(|&c| (c - 0.8).abs() < 1e-4));
+        // Shape key Lift resized to 9 vertices with +1.0 Z offset preserved!
+        let key_coords = h.engine.key_block_points(key1).unwrap();
+        assert_eq!(key_coords.len(), 9);
+        for p in &key_coords {
+            assert!((p[2] - 1.0).abs() < 1e-4, "shape key vertex lost Z lift: {p:?}");
+        }
+    }
+
+    #[test]
+    fn bevel_vmesh_curved_corners_boundary_edges_and_zero_overshoot_at_profile_one() {
+        // 1. Curved VMesh quad grid corners on cube with segments=2 and segments=4 (pure quads!)
+        for segments in [2, 4] {
+            let mut h = Harness::factory();
+            let out = run(
+                &mut h,
+                "Cube",
+                json!([{"op": "bevel", "offset": 0.25, "segments": segments, "profile": 0.5}]),
+            );
+            assert_eq!(euler(&out), 2, "segments={segments}: {out}");
+            assert!(closed(&h, "Cube"), "segments={segments} not watertight");
+            let mesh = h
+                .engine
+                .mesh_read(author::object_handle(&h.engine, "Cube").unwrap())
+                .unwrap();
+            let poly_lens: Vec<usize> = mesh
+                .face_offsets
+                .windows(2)
+                .map(|w| (w[1] - w[0]) as usize)
+                .collect();
+            assert!(
+                poly_lens.iter().all(|&len| len == 4),
+                "expected 100% quad VMesh for segments={segments}, got face sizes: {poly_lens:?}"
+            );
+            // Verify corner dome vertices curve smoothly outward (not flat 3*segments-gon cap)
+            let max_r = mesh
+                .positions
+                .iter()
+                .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+                .fold(0.0f32, f32::max);
+            assert!(max_r > 1.35 && max_r < 3.0f32.sqrt(), "max_r={max_r}");
+        }
+
+        // 2. Zero overshoot at profile = 1.0 (every coordinate stays within [-1, 1] cube bounds!)
+        let mut h = Harness::factory();
+        let out = run(
+            &mut h,
+            "Cube",
+            json!([{"op": "bevel", "offset": 0.25, "segments": 4, "profile": 1.0}]),
+        );
+        assert_eq!(euler(&out), 2, "{out}");
+        assert!(closed(&h, "Cube"));
+        for p in positions(&h, "Cube") {
+            for axis in 0..3 {
+                assert!(
+                    p[axis].abs() <= 1.0 + 1e-5,
+                    "bevel profile=1.0 overshot [-1,1] cube bounds: {p:?}"
+                );
+            }
+        }
+
+        // 3. Boundary edge beveling on an open quad succeeds (does not skip boundary edges!)
+        let mut h = Harness::empty();
+        h.ok(
+            "mesh.from_buffers",
+            json!({
+                "name": "Plane",
+                "positions": [0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0],
+                "indices": [0, 1, 2, 0, 2, 3],
+            }),
+        );
+        // Merge the 2 triangles into a single quad or bevel a boundary edge directly
+        let before_faces = author::read_mesh(&h.engine, "Plane").unwrap().face_offsets.len() - 1;
+        let out = run(
+            &mut h,
+            "Plane",
+            json!([{"op": "bevel", "offset": 0.2, "segments": 2, "selection": {"edges": [0]}}]),
+        );
+        assert!(
+            out["polygons"].as_u64().unwrap() as usize > before_faces,
+            "boundary edge bevel should generate bevel strip faces: {out}"
+        );
     }
     #[test]
     fn stepping_gives_the_same_mesh_as_one_run() {

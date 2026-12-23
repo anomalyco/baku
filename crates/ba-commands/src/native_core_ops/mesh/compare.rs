@@ -143,13 +143,26 @@ fn regions(
     let authored = base
         .as_ref()
         .and_then(|base| Some((base, triangle_faces(surface, base)?)));
-    let (ids, groups) = match &authored {
+    let eval_poly = if authored.is_none() {
+        engine
+            .evaluated_polygon_mesh(object)
+            .ok()
+            .flatten()
+            .filter(|m| m.positions.len() == surface.positions.len())
+    } else {
+        None
+    };
+    let (ids, groups) = match (&authored, &eval_poly) {
         // Group names are on the mesh, or on the object in older files.
-        Some(_) => (
+        (Some(_), _) => (
             region_ids(engine, object)?,
             engine.mesh_vertex_group_names(object).map_err(shim)?,
         ),
-        None => (None, Vec::new()),
+        (None, Some(poly)) if !poly.weights.is_empty() => (
+            None,
+            engine.mesh_vertex_group_names(object).map_err(shim)?,
+        ),
+        _ => (None, Vec::new()),
     };
     let mut labels = vec![None; surface.positions.len()];
     let mut by_face = None;
@@ -181,9 +194,14 @@ fn regions(
                 ));
             }
         }
-    } else if let Some((base, _)) = authored.as_ref().filter(|_| !groups.is_empty()) {
+    } else if let Some(weights) = authored
+        .as_ref()
+        .map(|(base, _)| &base.weights)
+        .or_else(|| eval_poly.as_ref().map(|poly| &poly.weights))
+        .filter(|_| !groups.is_empty())
+    {
         keys = groups;
-        for (label, groups) in labels.iter_mut().zip(&base.weights) {
+        for (label, groups) in labels.iter_mut().zip(weights) {
             let mut best = 0.;
             for &(group, weight) in groups {
                 if weight > best {
@@ -963,12 +981,12 @@ mod tests {
         assert_eq!(unknown.code, ErrorCode::ValidationError);
         assert!(unknown.message.contains("Middle"), "{}", unknown.message);
 
-        // A generated mesh no longer has the authored vertices; its regions are its
-        // material slots, of which these objects have none.
+        // A generated mesh (ARRAY) preserves evaluated vertex groups as regions.
         let close = author::object_handle(&h.engine, "Close").unwrap();
         h.engine.create_modifier(close, "ARRAY", "Array").unwrap();
         let generated = h.ok("mesh.compare", json!({"a": "Close", "b": "Apart"}));
-        assert_eq!(generated["summary"]["per_region"], json!({}));
+        let per_region = generated["summary"]["per_region"].as_object().unwrap();
+        assert!(per_region.contains_key("L") && per_region.contains_key("R"), "{per_region:?}");
     }
 
     #[test]

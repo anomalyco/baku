@@ -1201,6 +1201,96 @@ impl NativeEngine {
         })
     }
 
+    /// Read whether material slot `index` on an object links to `"OBJECT"` or `"DATA"`.
+    pub fn material_slot_link(&self, handle: Handle, index: usize) -> Result<&'static str> {
+        if self.kind(handle)? != Kind::Object {
+            return Ok("DATA");
+        }
+        let value = self.value(handle)?;
+        let linked = value
+            .data("matbits")
+            .and_then(|bits| bits.get(index))
+            .copied()
+            .unwrap_or(0)
+            != 0;
+        Ok(if linked { "OBJECT" } else { "DATA" })
+    }
+
+    /// Set whether material slot `index` on an object links to `"OBJECT"` or `"DATA"`.
+    pub fn set_material_slot_link(
+        &mut self,
+        handle: Handle,
+        index: usize,
+        link: &str,
+    ) -> Result<()> {
+        let to_object = match link {
+            "OBJECT" => true,
+            "DATA" => false,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "MaterialSlot.link expects 'DATA' or 'OBJECT', got '{link}'"
+                )));
+            }
+        };
+        if self.kind(handle)? != Kind::Object {
+            return Err(ShimError::read_only(
+                "MaterialSlot.link can only be set on an Object",
+            ));
+        }
+        self.writable(handle)?;
+        let count = self.material_slots(handle)?.len();
+        if index >= count {
+            return Err(ShimError::range(format!(
+                "material slot index {index} out of range (0..{count})"
+            )));
+        }
+        let object_id = handle.old();
+        self.edit(move |e| {
+            let ob_key = Key::id(object_id);
+            let value = e.value(ob_key)?;
+            let old_totcol = value.int("totcol").max(0) as usize;
+            let new_totcol = old_totcol.max(count);
+            let old_mat_ptr = value.ptr("mat");
+            let old_matbits_ptr = value.ptr("matbits");
+            let mut mats: Vec<u64> = if old_mat_ptr != 0 {
+                value
+                    .data("mat")
+                    .map(|raw| {
+                        raw.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            mats.resize(new_totcol, 0);
+            let mut bits: Vec<u8> = if old_matbits_ptr != 0 {
+                value.data("matbits").map(|b| b.to_vec()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            bits.resize(new_totcol, 0);
+            bits[index] = u8::from(to_object);
+
+            if old_mat_ptr != 0 {
+                let _ = e.delete(Key::data(object_id, old_mat_ptr));
+            }
+            if old_matbits_ptr != 0 {
+                let _ = e.delete(Key::data(object_id, old_matbits_ptr));
+            }
+            let mat_bytes: Vec<u8> = mats.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let mat_block = e.raw(object_id, &mat_bytes)?;
+            let bits_block = e.raw(object_id, &bits)?;
+            e.ptr(ob_key, "mat", mat_block.old)?;
+            e.ptr(ob_key, "matbits", bits_block.old)?;
+            e.int(ob_key, "totcol", new_totcol as i64)?;
+            Ok(())
+        })
+    }
+
     /// Give a material a real embedded shader node tree and enable
     /// `use_nodes`. Existing trees are only switched on.
     pub fn enable_nodes(&mut self, handle: Handle) -> Result<()> {

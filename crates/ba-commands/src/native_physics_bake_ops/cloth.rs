@@ -74,11 +74,18 @@ pub(crate) fn unsupported(
         return Ok(Some("GPU disabled for this daemon".into()));
     }
     for (name, handle) in scene::scene_objects(ctx.engine)? {
+        let modifiers = scene::modifiers(ctx.engine, handle)?;
+        let is_cloth = modifiers.iter().any(|m| m.kind == "CLOTH");
+        if !is_cloth
+            && super::cloth::colliders::active(ctx.engine, &name)?
+            && let Err(err) = super::cloth::colliders::validate(ctx.engine, &name)
+        {
+            return Ok(Some(err.message));
+        }
         if !objects.is_empty() && !objects.contains(&name) {
             continue;
         }
         let mut found = false;
-        let modifiers = scene::modifiers(ctx.engine, handle)?;
         for (index, modifier) in modifiers.iter().enumerate() {
             if modifier.kind != "CLOTH" {
                 continue;

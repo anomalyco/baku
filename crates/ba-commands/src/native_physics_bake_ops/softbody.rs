@@ -114,11 +114,18 @@ pub(crate) fn unsupported(
     }
     let engine: &NativeEngine = ctx.engine;
     for (name, handle) in scene::scene_objects(engine)? {
+        let modifiers = scene::modifiers(engine, handle)?;
+        let is_softbody = modifiers.iter().any(|m| m.kind == "SOFT_BODY");
+        if !is_softbody
+            && super::cloth::colliders::active(engine, &name)?
+            && let Err(err) = super::cloth::colliders::validate(engine, &name)
+        {
+            return Ok(Some(err.message));
+        }
         if !objects.is_empty() && !objects.contains(&name) {
             continue;
         }
         let mut found = false;
-        let modifiers = scene::modifiers(engine, handle)?;
         for (index, modifier) in modifiers.iter().enumerate() {
             if modifier.kind != "SOFT_BODY" {
                 continue;

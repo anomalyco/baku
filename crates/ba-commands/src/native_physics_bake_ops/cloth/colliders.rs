@@ -28,7 +28,7 @@ pub(crate) struct Colliders {
 
 /// Whether `name` collides at all: it is shown in the viewport and has a collision modifier
 /// that is.
-fn active(engine: &NativeEngine, name: &str) -> Result<bool> {
+pub(crate) fn active(engine: &NativeEngine, name: &str) -> Result<bool> {
     let object = scene::object(engine, name)?;
     let hidden = engine
         .get_json(object, "hide_viewport")
@@ -39,6 +39,56 @@ fn active(engine: &NativeEngine, name: &str) -> Result<bool> {
     Ok(scene::modifiers(engine, object)?
         .iter()
         .any(|modifier| modifier.kind == "COLLISION" && modifier.show_viewport))
+}
+
+/// Fail-closed validation of an active collider's modifier stack. Every active non-COLLISION
+/// modifier must be supported by the native evaluator (`sim::input_supported`) and must not
+/// decline in `mesh_stack_decline`, preventing silent fallback to unposed/raw geometry.
+pub(crate) fn validate(engine: &NativeEngine, name: &str) -> Result<()> {
+    let object = scene::object(engine, name)?;
+    let modifiers = scene::modifiers(engine, object)?;
+    let mut position = 0usize;
+    for m in &modifiers {
+        if m.kind == "COLLISION" {
+            continue;
+        }
+        if !m.show_viewport && !m.show_render {
+            continue;
+        }
+        if m.show_viewport && !m.show_render {
+            return Err(failed(format!(
+                "{name}: collider modifier '{}' ({}) is enabled in viewport but disabled for render",
+                m.name, m.kind
+            ))
+            .with_hint(
+                "Enable show_render on the collider modifier or apply/remove it so the native evaluator deforms the collider.",
+            ));
+        }
+        if !sim::input_supported(engine, m, position)? {
+            return Err(failed(format!(
+                "{name}: unsupported collider modifier '{}' ({}) cannot be evaluated natively and would fall back to unposed geometry",
+                m.name, m.kind
+            ))
+            .with_hint(
+                "Apply, bake, or remove the unsupported collider modifier (such as bone-envelope or secondary ARMATURE, HOOK, SURFACE_DEFORM, or LATTICE) before solving.",
+            ));
+        }
+        position += 1;
+    }
+    if let Some(ba_core::dom::StackDecline::Modifier {
+        name: mod_name,
+        kind,
+        ..
+    }) = engine
+        .mesh_stack_decline(object)
+        .map_err(|error| scene::shim("checking collider modifier stack", error))?
+    {
+        return Err(failed(format!(
+            "{name}: collider modifier '{mod_name}' ({kind}) could not be evaluated natively"
+        ))
+        .with_hint("Apply, bake, or remove the unsupported collider modifier before solving."));
+    }
+    Ok(())
 }
 
 fn thickness_outer(engine: &NativeEngine, name: &str) -> Result<f32> {
@@ -69,6 +119,7 @@ impl Colliders {
             if !active(engine, name)? {
                 continue;
             }
+            validate(engine, name)?;
             let mesh = Mesh::read(engine, name)?;
             if mesh.n == 0 || mesh.triangles.is_empty() {
                 continue;
@@ -126,5 +177,78 @@ impl Colliders {
             "gpu_submit_ms": 0., "fallback_ms": self.submit_ms,
             "allocated_bytes": self.bytes, "total_ms": self.setup_ms + self.submit_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_core::dom::{Kind, ResetSpec};
+
+    fn scene_with_collider() -> (NativeEngine, ba_core::dom::Handle) {
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        engine.create_modifier(cube, "COLLISION", "Collision").unwrap();
+        (engine, cube)
+    }
+
+    #[test]
+    fn plain_collider_validates() {
+        let (engine, _) = scene_with_collider();
+        assert!(validate(&engine, "Cube").is_ok());
+    }
+
+    #[test]
+    fn unsupported_collider_modifiers_fail_closed() {
+        for kind in ["HOOK", "SURFACE_DEFORM", "LATTICE"] {
+            let (mut engine, cube) = scene_with_collider();
+            engine.create_modifier(cube, kind, "BadMod").unwrap();
+            let err = validate(&engine, "Cube").unwrap_err();
+            assert!(
+                err.message.contains(kind),
+                "expected {kind} in error: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn bone_envelope_and_second_armature_colliders_fail_closed() {
+        let (mut engine, cube) = scene_with_collider();
+        let arm_data = engine.create(Kind::Armature, "Rig").unwrap();
+        let rig = engine.create_object("Rig", Some(arm_data)).unwrap();
+        let m1 = engine.create_modifier(cube, "ARMATURE", "Arm1").unwrap();
+        engine.set_ptr(m1, "object", Some(rig)).unwrap();
+        // Leading vertex-group ARMATURE without envelopes is supported.
+        assert!(validate(&engine, "Cube").is_ok());
+
+        // Enabling bone envelopes must fail closed.
+        engine.set_bool(m1, "use_bone_envelopes", true).unwrap();
+        let env_err = validate(&engine, "Cube").unwrap_err();
+        assert!(
+            env_err.message.contains("ARMATURE"),
+            "expected ARMATURE error for bone envelopes: {}",
+            env_err.message
+        );
+        engine.set_bool(m1, "use_bone_envelopes", false).unwrap();
+        assert!(validate(&engine, "Cube").is_ok());
+
+        // Adding a second active ARMATURE modifier must fail closed.
+        let m2 = engine.create_modifier(cube, "ARMATURE", "Arm2").unwrap();
+        engine.set_ptr(m2, "object", Some(rig)).unwrap();
+        let second_err = validate(&engine, "Cube").unwrap_err();
+        assert!(
+            second_err.message.contains("ARMATURE"),
+            "expected ARMATURE error for 2nd armature: {}",
+            second_err.message
+        );
     }
 }

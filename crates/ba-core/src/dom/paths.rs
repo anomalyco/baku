@@ -315,6 +315,7 @@ fn pointer_candidates(v: Value<'_>, key: &str) -> Vec<String> {
         ("Camera", "focus_object") => push_candidate(&mut out, "dof.focus_object"),
         ("bNode", "image") => push_candidate(&mut out, "id"),
         ("bNode", "object") => push_candidate(&mut out, "id"),
+        ("bNode", "node_tree") => push_candidate(&mut out, "id"),
         _ => {}
     }
     match key {
@@ -443,6 +444,7 @@ fn pointer_write_check(ty: &str, key: &str) -> Option<(TargetCheck, bool)> {
             "id" => Some((TargetCheck::AnyId, false)),
             "image" => kinds(IMAGE_KINDS),
             "object" => kinds(OBJECT_KINDS),
+            "node_tree" => kinds(NODE_TREE_KINDS),
             "parent" => Some((TargetCheck::Kinds(NODE_KINDS), true)),
             _ => None,
         },
@@ -1017,7 +1019,11 @@ impl NativeEngine {
                 super::shader_slots::sync_object_to_mesh(e, key_owner.old(), mesh_id)?;
             }
             Ok(())
-        })
+        })?;
+        if value_ty == "bNode" && key == "node_tree" && target.is_some() {
+            self.sync_group_node_sockets(h, target)?;
+        }
+        Ok(())
     }
 
     /// List the handles in a collection property, including nested lists and
@@ -1558,11 +1564,245 @@ impl NativeEngine {
         }
     }
 
+    pub fn use_autopack(&self) -> bool {
+        self.paths_use_autopack()
+    }
+
+    pub fn set_use_autopack(&mut self, enabled: bool) -> Result<()> {
+        self.paths_set_use_autopack(enabled)
+    }
+
     fn paths_use_autopack(&self) -> bool {
         self.document()
             .ids("GLOB")
             .next()
             .is_some_and(|glob| glob.int("fileflags") & G_FILE_AUTOPACK != 0)
+    }
+
+    /// Remap every `//...` Blender-relative filepath stored in datablocks from `from_dir`
+    /// to `to_dir` (`BLO_WRITE_PATH_REMAP_RELATIVE` parity for Save-As / Save-Copy).
+    pub fn remap_relative_paths(
+        &mut self,
+        from_dir: &std::path::Path,
+        to_dir: &std::path::Path,
+    ) -> Result<usize> {
+        let from_norm = clean_lexical_path(from_dir);
+        let to_norm = clean_lexical_path(to_dir);
+        if from_norm.as_os_str().is_empty()
+            || to_norm.as_os_str().is_empty()
+            || from_norm == to_norm
+        {
+            return Ok(0);
+        }
+
+        let mut edits: Vec<(Key, &'static str, String)> = Vec::new();
+        {
+            let file = self.document();
+            let mut consider = |key: Key, field: &'static str, stored: &str| {
+                if let Some(remapped) = remap_blender_relative(stored, &from_norm, &to_norm)
+                    && remapped != stored
+                {
+                    edits.push((key, field, remapped));
+                }
+            };
+
+            // Image.filepath + Image.packedfiles[].filepath
+            for im in file.ids("IM") {
+                if im.ptr("id.lib") != 0 {
+                    continue;
+                }
+                let owner = im.old();
+                if im.field("filepath").is_some() {
+                    consider(Key::id(owner), "filepath", im.string("filepath"));
+                } else if im.field("name").is_some() {
+                    consider(Key::id(owner), "name", im.string("name"));
+                }
+                for pf in im.list("packedfiles") {
+                    if pf.field("filepath").is_some() {
+                        consider(Key::data(owner, pf.old()), "filepath", pf.string("filepath"));
+                    }
+                }
+            }
+            // Volume, VFont, bSound, CacheFile, Text
+            for code in ["VO", "VF", "SO", "CF", "TX"] {
+                for id in file.ids(code) {
+                    if id.ptr("id.lib") != 0 {
+                        continue;
+                    }
+                    if id.field("filepath").is_some() {
+                        consider(Key::id(id.old()), "filepath", id.string("filepath"));
+                    }
+                }
+            }
+            // MovieClip
+            for mc in file.ids("MC") {
+                if mc.ptr("id.lib") != 0 {
+                    continue;
+                }
+                if mc.field("filepath").is_some() {
+                    consider(Key::id(mc.old()), "filepath", mc.string("filepath"));
+                } else if mc.field("name").is_some() {
+                    consider(Key::id(mc.old()), "name", mc.string("name"));
+                }
+            }
+            // Library
+            for li in file.ids("LI") {
+                if li.field("filepath").is_some() {
+                    consider(Key::id(li.old()), "filepath", li.string("filepath"));
+                }
+                if li.field("name").is_some() {
+                    consider(Key::id(li.old()), "name", li.string("name"));
+                }
+            }
+            // Scene render output path (r.pic)
+            for sc in file.ids("SC") {
+                if sc.ptr("id.lib") != 0 {
+                    continue;
+                }
+                if sc.field("r.pic").is_some() {
+                    consider(Key::id(sc.old()), "r.pic", sc.string("r.pic"));
+                }
+            }
+            // Object modifiers carrying external cache filepaths
+            for ob in file.ids("OB") {
+                if ob.ptr("id.lib") != 0 {
+                    continue;
+                }
+                let owner = ob.old();
+                for md in ob.list("modifiers") {
+                    if md.field("filepath").is_some() {
+                        consider(Key::data(owner, md.old()), "filepath", md.string("filepath"));
+                    }
+                    if let Some(domain) = md.follow("domain")
+                        && domain.field("cache_directory").is_some()
+                    {
+                        consider(
+                            Key::data(owner, domain.old()),
+                            "cache_directory",
+                            domain.string("cache_directory"),
+                        );
+                    }
+                    if let Some(pc) = md.follow("point_cache")
+                        && pc.field("filepath").is_some()
+                    {
+                        consider(Key::data(owner, pc.old()), "filepath", pc.string("filepath"));
+                    }
+                }
+            }
+        }
+
+        if edits.is_empty() {
+            return Ok(0);
+        }
+        let count = edits.len();
+        self.edit(move |e| {
+            for (key, field, value) in edits {
+                let cap = e
+                    .value(key)
+                    .ok()
+                    .and_then(|v| v.field(field))
+                    .map(|f| f.bytes().len())
+                    .unwrap_or(0);
+                if cap > 1 && value.len() < cap {
+                    e.string(key, field, &value)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// Pack all external unpacked files (images, fonts, sounds) into the document
+    /// when `D.use_autopack` (`G_FILE_AUTOPACK`) is enabled.
+    pub fn pack_all_external(&mut self) -> Result<usize> {
+        let base_dir = self
+            .doc
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::PathBuf::from);
+        let resolve = |raw: &str| -> Option<std::path::PathBuf> {
+            if raw.is_empty() {
+                return None;
+            }
+            if let Some(rel) = raw.strip_prefix("//") {
+                let dir = base_dir.as_ref()?;
+                return Some(clean_lexical_path(&dir.join(rel)));
+            }
+            Some(std::path::PathBuf::from(raw))
+        };
+
+        let mut packed = 0usize;
+        // 1. Pack unpacked external images
+        let image_handles: Vec<Handle> = self.items(super::Kind::Image);
+        for handle in image_handles {
+            if self.image_packed_bytes(handle)?.is_some() {
+                continue;
+            }
+            let (source, filepath, is_linked) = {
+                let v = self.value(handle)?;
+                let fp = if v.field("filepath").is_some() {
+                    v.string("filepath").to_owned()
+                } else {
+                    v.string("name").to_owned()
+                };
+                (v.int("source"), fp, v.ptr("id.lib") != 0)
+            };
+            // Skip linked or generated (source == 4) images
+            if is_linked || source == 4 || filepath.is_empty() {
+                continue;
+            }
+            let Some(disk_path) = resolve(&filepath) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&disk_path) else {
+                continue;
+            };
+            self.set_image_packed_bytes(handle, &bytes)?;
+            packed += 1;
+        }
+
+        // 2. Pack unpacked external fonts (VF) and sounds (SO)
+        let mut generic_packs: Vec<(u64, Vec<u8>)> = Vec::new();
+        {
+            let file = self.document();
+            for code in ["VF", "SO"] {
+                for id in file.ids(code) {
+                    if id.ptr("id.lib") != 0 || id.ptr("packedfile") != 0 {
+                        continue;
+                    }
+                    let fp = id.string("filepath");
+                    let Some(disk_path) = resolve(fp) else {
+                        continue;
+                    };
+                    if let Ok(bytes) = std::fs::read(&disk_path)
+                        && bytes.len() <= i32::MAX as usize
+                    {
+                        generic_packs.push((id.old(), bytes));
+                    }
+                }
+            }
+        }
+        if !generic_packs.is_empty() {
+            let count = generic_packs.len();
+            self.edit(move |e| {
+                for (owner, bytes) in generic_packs {
+                    let raw_old = if bytes.is_empty() {
+                        0
+                    } else {
+                        e.raw(owner, &bytes)?.old
+                    };
+                    let pf = e.add(owner, "PackedFile", 1)?;
+                    e.int(pf, "size", bytes.len() as i64)?;
+                    e.int(pf, "seek", 0)?;
+                    e.ptr(pf, "data", raw_old)?;
+                    e.ptr(Key::id(owner), "packedfile", pf.old)?;
+                }
+                Ok(())
+            })?;
+            packed += count;
+        }
+        Ok(packed)
     }
 
     fn paths_set_use_autopack(&mut self, enabled: bool) -> Result<()> {
@@ -2150,6 +2390,57 @@ impl NativeEngine {
             }
         }
         Ok(out)
+    }
+}
+
+fn clean_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn remap_blender_relative(
+    stored: &str,
+    from_dir: &std::path::Path,
+    to_dir: &std::path::Path,
+) -> Option<String> {
+    let rel = stored.strip_prefix("//")?;
+    let abs = clean_lexical_path(&from_dir.join(rel));
+    let from_comps: Vec<_> = to_dir.components().collect();
+    let to_comps: Vec<_> = abs.components().collect();
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        // Different root / drive prefix: fall back to absolute path.
+        return Some(abs.to_string_lossy().into_owned());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for comp in &to_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        Some("//".to_owned())
+    } else {
+        Some(format!("//{}", parts.join("/")))
     }
 }
 

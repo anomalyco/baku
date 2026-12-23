@@ -15,7 +15,7 @@ impl Mesh {
         }
         let mut map = vec![0; keep.len()];
         let mut n = 0;
-        for (i, k) in keep.into_iter().enumerate() {
+        for (i, &k) in keep.iter().enumerate() {
             if k {
                 map[i] = n;
                 self.positions[n] = self.positions[i];
@@ -23,6 +23,7 @@ impl Mesh {
             }
         }
         self.positions.truncate(n);
+        self.attrs.compact_verts(&keep);
         self.remap(&map);
     }
     fn remap(&mut self, map: &[usize]) {
@@ -34,15 +35,18 @@ impl Mesh {
                 c.vertex = map[c.vertex];
             }
         }
+        self.attrs.remap_edges(map);
     }
 
     // Weld only selected vertices. Search neighbouring cells in a fixed
-    // order and choose the earliest surviving vertex on ties.
+    // order, group into clusters, and snap each cluster to its centroid
+    // (blending vertex weights, shape keys, and point attributes).
     pub(super) fn weld(&mut self, ids: &BTreeSet<usize>, radius: f32) -> Result<()> {
         ensure!(radius.is_finite() && radius > 0., "invalid weld distance");
         let mut cells = BTreeMap::<[i64; 3], Vec<usize>>::new();
         let mut map = (0..self.positions.len()).collect::<Vec<_>>();
         let mut keep = self.loose();
+        let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &i in ids {
             let p = self.positions[i].as_dvec3();
             let cell = (p / radius as f64).floor().as_i64vec3().to_array();
@@ -67,10 +71,48 @@ impl Mesh {
             }
             if target == i {
                 cells.entry(cell).or_default().push(i);
+                clusters.entry(i).or_default().push(i);
             } else {
                 map[i] = target;
                 keep[target] |= keep[i];
                 keep[i] = false;
+                clusters.entry(target).or_default().push(i);
+            }
+        }
+        // Move each merged cluster representative to the cluster centroid & blend vertex attributes.
+        for (rep, members) in clusters {
+            if members.len() <= 1 {
+                continue;
+            }
+            let inv = 1.0 / members.len() as f32;
+            let centroid = members.iter().map(|&v| self.positions[v]).sum::<Vec3>() * inv;
+            self.positions[rep] = centroid;
+            let sources: Vec<(usize, f32)> = members.iter().map(|&v| (v, inv)).collect();
+            if !self.attrs.vertex_weights.is_empty() {
+                self.attrs.vertex_weights[rep] =
+                    attrs::blend_weights(&sources, &self.attrs.vertex_weights);
+            }
+            for sk in &mut self.attrs.shape_keys {
+                let d = members
+                    .iter()
+                    .map(|&v| sk.deltas.get(v).copied().unwrap_or(Vec3::ZERO))
+                    .sum::<Vec3>()
+                    * inv;
+                if let Some(slot) = sk.deltas.get_mut(rep) {
+                    *slot = d;
+                }
+            }
+            for attr in &mut self.attrs.point_attrs {
+                let is_normal = attr.name == "custom_normal";
+                let items: Vec<(attrs::AttrElem, f32)> = members
+                    .iter()
+                    .filter_map(|&v| attr.values.get(v).copied().map(|el| (el, inv)))
+                    .collect();
+                if let Some(val) = attrs::AttrElem::bary(&items, is_normal)
+                    && let Some(slot) = attr.values.get_mut(rep)
+                {
+                    *slot = val;
+                }
             }
         }
         // Polygon edges of collapsed faces must not become loose wires.
@@ -81,23 +123,65 @@ impl Mesh {
             .collect();
         self.remap(&map);
         self.edges.retain(|[a, b]| a != b);
+        let old_faces = std::mem::take(&mut self.faces);
+        let old_face_attrs: Vec<_> = (0..old_faces.len())
+            .map(|fi| self.attrs.capture_face(fi))
+            .collect();
+        let old_corner_attrs: Vec<_> = old_faces
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| self.attrs.capture_face_corners(fi, f.corners.len()))
+            .collect();
+        self.attrs.clear_faces();
         let mut seen = BTreeSet::new();
-        self.faces.retain_mut(|f| {
+        for ((mut f, f_attr), c_attrs) in old_faces
+            .into_iter()
+            .zip(old_face_attrs)
+            .zip(old_corner_attrs)
+        {
             let mut verts = BTreeSet::new();
-            f.corners.retain(|c| verts.insert(c.vertex));
-            verts.len() >= 3 && seen.insert(verts)
-        });
+            let mut new_corners = Vec::with_capacity(f.corners.len());
+            let mut new_c_attrs = Vec::with_capacity(f.corners.len());
+            for (c, ca) in f.corners.into_iter().zip(c_attrs) {
+                if verts.insert(c.vertex) {
+                    new_corners.push(c);
+                    new_c_attrs.push(ca);
+                }
+            }
+            if verts.len() >= 3 && seen.insert(verts) {
+                f.corners = new_corners;
+                self.faces.push(f);
+                self.attrs.push_face(&f_attr, &new_c_attrs);
+            }
+        }
         self.rebuild(&old);
         self.remove_unused(keep);
         Ok(())
     }
 
     pub(super) fn triangulate(&mut self, op: &Value, ids: &BTreeSet<usize>) -> Result<()> {
+        let old_faces = std::mem::take(&mut self.faces);
+        let old_face_attrs: Vec<_> = (0..old_faces.len())
+            .map(|fi| self.attrs.capture_face(fi))
+            .collect();
+        let old_corner_attrs: Vec<_> = old_faces
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| self.attrs.capture_face_corners(fi, f.corners.len()))
+            .collect();
+        self.attrs.clear_faces();
+
         let mut tris = vec![];
-        for (i, f) in std::mem::take(&mut self.faces).into_iter().enumerate() {
+        for (i, ((f, f_attr), c_attrs)) in old_faces
+            .into_iter()
+            .zip(old_face_attrs)
+            .zip(old_corner_attrs)
+            .enumerate()
+        {
             let c = &f.corners;
             if !ids.contains(&i) || c.len() == 3 {
                 self.faces.push(f);
+                self.attrs.push_face(&f_attr, &c_attrs);
                 continue;
             }
             let p = |i: usize| self.positions[c[i].vertex];
@@ -131,6 +215,8 @@ impl Mesh {
             }
             for t in &tris {
                 self.faces.push(f.child(t.map(|j| c[j])));
+                let tri_ca: Vec<_> = t.iter().map(|&j| c_attrs[j].clone()).collect();
+                self.attrs.push_face(&f_attr, &tri_ca);
             }
         }
         Ok(())
@@ -138,6 +224,7 @@ impl Mesh {
 
     // Transport orientation across paired half-edges. Decide "out" per
     // connected component, using local coordinates for translated meshes.
+    // Reverses all CORNER attributes in lockstep with reversed face corners!
     pub(super) fn orient(&mut self, ids: &BTreeSet<usize>) -> Result<()> {
         let mut uses = BTreeMap::<Edge, Vec<(usize, bool)>>::new();
         for (i, face) in self.faces.iter().enumerate() {
@@ -193,6 +280,7 @@ impl Mesh {
             for i in component {
                 if flips[i].unwrap() ^ (if closed { volume < 0. } else { anchors > 0 }) {
                     self.faces[i].corners.reverse();
+                    self.attrs.reverse_face_corners(i);
                 }
             }
         }
@@ -200,9 +288,6 @@ impl Mesh {
     }
 }
 
-// One bounded beauty pass: flip a shared diagonal only if it shortens
-// the split and both replacement triangles keep the polygon orientation.
-// A triangle participates in at most one flip in a pass.
 fn improve(tris: &mut [[usize; 3]], position: impl Fn(usize) -> Vec3, normal: Vec3) {
     let mut edges = BTreeMap::<Edge, (usize, usize)>::new();
     let mut used = vec![false; tris.len()];

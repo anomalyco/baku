@@ -1249,6 +1249,9 @@ impl NativeEngine {
                 Err(_) => return self.store.head(),
             }
         }
+        if self.in_transaction {
+            return Arc::clone(&self.doc.graph);
+        }
         self.store.head()
     }
     pub fn eval_cache_stats(&self) -> (u64, u64) {

@@ -148,6 +148,31 @@ pub fn evaluated_mesh(snapshot: &Snapshot, entity: Id) -> Result<EvaluatedMesh> 
     evaluated_mesh_inner(snapshot, entity).map_err(ShimError::from)
 }
 
+impl NativeEngine {
+    /// Evaluate a mesh object's active modifier stack and return its evaluated
+    /// polygon mesh (preserving quads/ngons and attributes before triangulation).
+    pub fn evaluated_polygon_mesh(
+        &self,
+        object: super::Handle,
+    ) -> Result<Option<ba_blend::mesh::Mesh>> {
+        let value = self.value(object)?;
+        if value.ty() != "Object" || value.int("type") != 1 {
+            return Err(ShimError::invalid("expected a mesh object"));
+        }
+        let dir = self
+            .doc
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(blend_bridge::evaluate_polygon_mesh(
+            self.document(),
+            dir,
+            object.old(),
+        ))
+    }
+}
+
 /// Read every evaluated mesh entity in stable snapshot order.
 pub fn evaluated_meshes(snapshot: &Snapshot) -> Result<Vec<EvaluatedMesh>> {
     (|| -> anyhow::Result<Vec<EvaluatedMesh>> {

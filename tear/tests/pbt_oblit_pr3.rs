@@ -356,6 +356,7 @@ mod native {
             ],
             faces: vec![Face::new([0, 1, 2])],
             edges: vec![[3, 4]],
+            attrs: Default::default(),
         };
         mesh = mesh
             .apply(&[json!({"op":"merge_by_distance","distance":0.1})])

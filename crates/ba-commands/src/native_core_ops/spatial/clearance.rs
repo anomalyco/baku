@@ -338,6 +338,146 @@ fn link_into_scene(engine: &mut NativeEngine, linking: &Linking) -> Result<(), C
 /// collections place evaluated too. The engine evaluates only the objects its scene holds,
 /// so nested instancers and members outside it, with the objects those follow, join a
 /// private copy of the scene for the read.
+/// Objects in `names` that have an active Geometry Nodes modifier whose tree
+/// emits instances without a trailing `GeometryNodeRealizeInstances`.
+fn gn_needs_realize(engine: &NativeEngine, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        let Ok(object) = author::object_handle(engine, name) else {
+            continue;
+        };
+        let Ok(mods) = engine.modifiers(object) else {
+            continue;
+        };
+        let mut has_gn_instances = false;
+        let mut last_is_realize = false;
+        for m in mods {
+            let Ok(v) = engine.value(m) else { continue };
+            if v.int("modifier.mode") & 2 == 0 {
+                continue;
+            }
+            if engine.modifier_kind(m).ok() != Some("NODES") {
+                continue;
+            }
+            let Some(tree) = v.follow("node_group") else {
+                continue;
+            };
+            let mut emits = false;
+            let mut has_realize = false;
+            for node in tree.list("nodes") {
+                let idname = node.string("idname");
+                if matches!(
+                    idname,
+                    "GeometryNodeInstanceOnPoints"
+                        | "GeometryNodeCollectionInfo"
+                        | "GeometryNodeObjectInfo"
+                        | "GeometryNodeGeometryToInstance"
+                ) {
+                    emits = true;
+                }
+                if idname == "GeometryNodeRealizeInstances" {
+                    has_realize = true;
+                }
+            }
+            if emits {
+                has_gn_instances = true;
+                last_is_realize = has_realize;
+            } else if has_realize {
+                last_is_realize = true;
+            }
+        }
+        if has_gn_instances && !last_is_realize {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Append a temporary `GeometryNodeRealizeInstances` modifier on `scratch` for
+/// every object in `targets` so unrealized GN instances contribute to clearance.
+fn attach_realize_modifiers(engine: &mut NativeEngine, targets: &[String]) -> Result<(), CommandError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let tree = engine
+        .create_node_group("ClearanceRealize", "GeometryNodeTree")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .tree_interface_new_socket(tree, "Geometry", "INPUT", "NodeSocketGeometry", "")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", "")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let input = engine
+        .create_node(tree, "NodeGroupInput", "Group Input")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let in_geo = engine
+        .create_output_socket(input, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let realize = engine
+        .create_node(tree, "GeometryNodeRealizeInstances", "Realize Instances")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_geo_in = engine
+        .create_input_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_sel = engine
+        .create_input_socket(realize, "NodeSocketBool", "Selection", "Selection")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_sel, true)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_all = engine
+        .create_input_socket(realize, "NodeSocketBool", "Realize All", "Realize All")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_all, true)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_depth = engine
+        .create_input_socket(realize, "NodeSocketInt", "Depth", "Depth")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_int(r_depth, 0)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_norm = engine
+        .create_input_socket(
+            realize,
+            "NodeSocketBool",
+            "Preserve Normals",
+            "Preserve Normals",
+        )
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .set_socket_bool(r_norm, false)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let r_geo_out = engine
+        .create_output_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let output = engine
+        .create_node(tree, "NodeGroupOutput", "Group Output")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    let out_geo = engine
+        .create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry")
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .create_link(tree, input, in_geo, realize, r_geo_in)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    engine
+        .create_link(tree, realize, r_geo_out, output, out_geo)
+        .map_err(|e| invalid_state(e.to_string()))?;
+    for name in targets {
+        if let Ok(object) = author::object_handle(engine, name)
+            && let Ok(m) = engine.create_modifier(object, "NODES", "ClearanceRealize")
+        {
+            let _ = engine.set_ptr(m, "node_group", Some(tree));
+        }
+    }
+    Ok(())
+}
+
+/// As [`at_frames_shown`] for the objects a spatial request names, with what instanced
+/// collections place evaluated too. The engine evaluates only the objects its scene holds,
+/// so nested instancers and members outside it, with the objects those follow, join a
+/// private copy of the scene for the read.
 pub(super) fn at_frames_measured(
     engine: &mut NativeEngine,
     scene: &Scene,
@@ -354,7 +494,8 @@ pub(super) fn at_frames_measured(
     } else {
         instances::linking(engine, &instancers)?
     };
-    if linking.is_empty() {
+    let realize = gn_needs_realize(engine, names);
+    if linking.is_empty() && realize.is_empty() {
         return at_frames_shown(engine, frames, names, read);
     }
     let mut out = None;
@@ -362,6 +503,7 @@ pub(super) fn at_frames_measured(
     let _ = engine.transaction(|scratch| -> Result<(), ShimError> {
         out = Some(
             link_into_scene(scratch, &linking)
+                .and_then(|()| attach_realize_modifiers(scratch, &realize))
                 .and_then(|()| at_frames_shown(scratch, frames, names, &mut read)),
         );
         Err(ShimError::invalid("read-only"))

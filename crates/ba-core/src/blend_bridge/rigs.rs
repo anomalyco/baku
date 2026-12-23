@@ -101,7 +101,11 @@ pub(super) fn evaluate_pose(
             continue;
         };
         if first.kind != "ARMATURE"
-            || o.modifiers.iter().filter(|m| m.kind == "ARMATURE").count() != 1
+            || o.modifiers
+                .iter()
+                .filter(|m| m.show_render && m.kind == "ARMATURE")
+                .count()
+                != 1
         {
             continue;
         }

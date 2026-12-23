@@ -62,6 +62,7 @@ impl Mesh {
                     self.positions[i] =
                         center + translate + rotation * ((self.positions[i] - center) * scale);
                 }
+                self.attrs.transform_linear(ids, rotation, scale);
             }
             "gaussian_deform" => {
                 let radius = number(op, "radius", 0.5);

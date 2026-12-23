@@ -1902,6 +1902,141 @@ fn material_slots(args: Vec<HostValue>) -> Host {
     })
 }
 
+/// Get or set `MaterialSlot.link` (`"DATA"` / `"OBJECT"`).
+fn material_slot_link(args: Vec<HostValue>) -> Host {
+    step("material_slots", |run| {
+        let handle = run.refs.record(number(&args, 0)?)?;
+        let index = number(&args, 1)? as usize;
+        if args.len() <= 2 || matches!(args.get(2), Some(HostValue::Undefined)) {
+            let link = run.engine.material_slot_link(handle, index)?;
+            return Ok(HostValue::String(link.into()));
+        }
+        let link = text(&args, 2)?;
+        run.touched = true;
+        run.engine.set_material_slot_link(handle, index, &link)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// Read a `ShaderNodeValToRGB` node's ColorRamp as JSON string.
+fn color_ramp_get(args: Vec<HostValue>) -> Host {
+    step("ColorRamp", |run| {
+        let node = run.refs.record(number(&args, 0)?)?;
+        let (interp, mode, hue, stops) = run.engine.read_color_ramp(node)?;
+        let out = serde_json::json!({
+            "interpolation": interp,
+            "color_mode": mode,
+            "hue_interpolation": hue,
+            "elements": stops
+                .into_iter()
+                .map(|(p, c)| serde_json::json!({"position": p, "color": c}))
+                .collect::<Vec<_>>(),
+        });
+        Ok(HostValue::String(out.to_string().into()))
+    })
+}
+
+/// Write a `ShaderNodeValToRGB` node's ColorRamp from JSON string.
+fn color_ramp_set(args: Vec<HostValue>) -> Host {
+    step("ColorRamp", |run| {
+        let node = run.refs.record(number(&args, 0)?)?;
+        let raw = text(&args, 1)?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| ShimError::value(e.to_string()))?;
+        let interp = v["interpolation"].as_str().unwrap_or("LINEAR");
+        let mode = v["color_mode"].as_str().unwrap_or("RGB");
+        let hue = v["hue_interpolation"].as_str().unwrap_or("NEAR");
+        let mut stops = Vec::new();
+        if let Some(arr) = v["elements"].as_array() {
+            for item in arr {
+                let pos = item["position"].as_f64().unwrap_or(0.0) as f32;
+                let col = item["color"].as_array().ok_or_else(|| ShimError::value("color"))?;
+                if col.len() != 4 {
+                    return Err(ShimError::value("color requires 4 floats"));
+                }
+                stops.push((
+                    pos,
+                    [
+                        col[0].as_f64().unwrap_or(0.0) as f32,
+                        col[1].as_f64().unwrap_or(0.0) as f32,
+                        col[2].as_f64().unwrap_or(0.0) as f32,
+                        col[3].as_f64().unwrap_or(1.0) as f32,
+                    ],
+                ));
+            }
+        }
+        run.touched = true;
+        run.engine
+            .set_color_ramp_full(node, interp, mode, hue, &stops)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
+/// Read a `CurveMapping` node's curves as JSON string.
+fn curve_mapping_get(args: Vec<HostValue>) -> Host {
+    step("CurveMapping", |run| {
+        let node = run.refs.record(number(&args, 0)?)?;
+        let (use_clip, extend, curves) = run.engine.read_curve_mapping(node)?;
+        let out = serde_json::json!({
+            "use_clip": use_clip,
+            "extend": extend,
+            "curves": curves
+                .into_iter()
+                .map(|pts| {
+                    pts.into_iter()
+                        .map(|(x, y, flag)| {
+                            let ht = if flag & 2 != 0 {
+                                "VECTOR"
+                            } else if flag & 4 != 0 {
+                                "AUTO_CLAMPED"
+                            } else {
+                                "AUTO"
+                            };
+                            serde_json::json!({"x": x, "y": y, "handle_type": ht})
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+        });
+        Ok(HostValue::String(out.to_string().into()))
+    })
+}
+
+/// Write a `CurveMapping` node's curves from JSON string.
+fn curve_mapping_set(args: Vec<HostValue>) -> Host {
+    step("CurveMapping", |run| {
+        let node = run.refs.record(number(&args, 0)?)?;
+        let raw = text(&args, 1)?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| ShimError::value(e.to_string()))?;
+        let use_clip = v["use_clip"].as_bool().unwrap_or(true);
+        let extend = v["extend"].as_str().unwrap_or("EXTRAPOLATED");
+        let mut curves = Vec::new();
+        if let Some(arr) = v["curves"].as_array() {
+            for c in arr {
+                let mut pts = Vec::new();
+                if let Some(parr) = c.as_array() {
+                    for pt in parr {
+                        let x = pt["x"].as_f64().unwrap_or(0.0) as f32;
+                        let y = pt["y"].as_f64().unwrap_or(0.0) as f32;
+                        let flag: i16 = match pt["handle_type"].as_str().unwrap_or("AUTO") {
+                            "VECTOR" => 2,
+                            "AUTO_CLAMPED" => 4,
+                            _ => 0,
+                        };
+                        pts.push((x, y, flag));
+                    }
+                }
+                curves.push(pts);
+            }
+        }
+        run.touched = true;
+        run.engine
+            .write_curve_mapping(node, use_clip, extend, &curves)?;
+        Ok(HostValue::Undefined)
+    })
+}
+
 /// Put a material (or none) in a slot; with no slot index, in a new slot.
 fn material_slot_set(args: Vec<HostValue>) -> Host {
     step("material_slots", |run| {
@@ -3636,12 +3771,41 @@ fn populate_default_node_sockets(
             let f =
                 engine.create_input_socket(node, "NodeSocketFloat", "Factor_Float", "Factor")?;
             engine.set_socket_float(f, 0.5)?;
+            let fv =
+                engine.create_input_socket(node, "NodeSocketVector", "Factor_Vector", "Factor")?;
+            engine.set_socket_vector(fv, [0.5, 0.5, 0.5])?;
             engine.create_input_socket(node, "NodeSocketFloat", "A_Float", "A")?;
             engine.create_input_socket(node, "NodeSocketFloat", "B_Float", "B")?;
-            engine.create_input_socket(node, "NodeSocketColor", "A_Color", "A")?;
-            engine.create_input_socket(node, "NodeSocketColor", "B_Color", "B")?;
+            engine.create_input_socket(node, "NodeSocketVector", "A_Vector", "A")?;
+            engine.create_input_socket(node, "NodeSocketVector", "B_Vector", "B")?;
+            let ca = engine.create_input_socket(node, "NodeSocketColor", "A_Color", "A")?;
+            engine.set_socket_color(ca, [0.5, 0.5, 0.5, 1.0])?;
+            let cb = engine.create_input_socket(node, "NodeSocketColor", "B_Color", "B")?;
+            engine.set_socket_color(cb, [0.5, 0.5, 0.5, 1.0])?;
+            engine.create_input_socket(node, "NodeSocketRotation", "A_Rotation", "A")?;
+            engine.create_input_socket(node, "NodeSocketRotation", "B_Rotation", "B")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Result_Float", "Result")?;
+            engine.create_output_socket(node, "NodeSocketVector", "Result_Vector", "Result")?;
             engine.create_output_socket(node, "NodeSocketColor", "Result_Color", "Result")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketRotation",
+                "Result_Rotation",
+                "Result",
+            )?;
+            if engine.document().dna().find("NodeShaderMix").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeShaderMix",
+                    &[
+                        ba_core::dom::StorageField::Int("data_type", 0),
+                        ba_core::dom::StorageField::Int("factor_mode", 0),
+                        ba_core::dom::StorageField::Int("clamp_factor", 1),
+                        ba_core::dom::StorageField::Int("clamp_result", 0),
+                        ba_core::dom::StorageField::Int("blend_type", 0),
+                    ],
+                );
+            }
         }
         "ShaderNodeMixRGB" | "CompositorNodeMixRGB" => {
             let f = engine.create_input_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
@@ -3666,6 +3830,11 @@ fn populate_default_node_sockets(
             engine.set_socket_float(f, 0.5)?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
+            let _ = engine.set_color_ramp(
+                node,
+                "LINEAR",
+                &[(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])],
+            );
         }
         "ShaderNodeTexNoise" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
@@ -3680,9 +3849,23 @@ fn populate_default_node_sockets(
             let lc =
                 engine.create_input_socket(node, "NodeSocketFloat", "Lacunarity", "Lacunarity")?;
             engine.set_socket_float(lc, 2.0)?;
+            engine.create_input_socket(node, "NodeSocketFloat", "Offset", "Offset")?;
+            let gn = engine.create_input_socket(node, "NodeSocketFloat", "Gain", "Gain")?;
+            engine.set_socket_float(gn, 1.0)?;
             engine.create_input_socket(node, "NodeSocketFloat", "Distortion", "Distortion")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            if engine.document().dna().find("NodeTexNoise").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexNoise",
+                    &[
+                        ba_core::dom::StorageField::Int("dimensions", 3),
+                        ba_core::dom::StorageField::Int("type", 1),
+                        ba_core::dom::StorageField::Int("normalize", 1),
+                    ],
+                );
+            }
         }
         "ShaderNodeTexChecker" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
@@ -3697,14 +3880,42 @@ fn populate_default_node_sockets(
         }
         "ShaderNodeTexVoronoi" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+            engine.create_input_socket(node, "NodeSocketFloat", "W", "W")?;
             let sc = engine.create_input_socket(node, "NodeSocketFloat", "Scale", "Scale")?;
             engine.set_socket_float(sc, 5.0)?;
+            engine.create_input_socket(node, "NodeSocketFloat", "Detail", "Detail")?;
+            let rg =
+                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
+            engine.set_socket_float(rg, 0.5)?;
+            let lc =
+                engine.create_input_socket(node, "NodeSocketFloat", "Lacunarity", "Lacunarity")?;
+            engine.set_socket_float(lc, 2.0)?;
+            let sm =
+                engine.create_input_socket(node, "NodeSocketFloat", "Smoothness", "Smoothness")?;
+            engine.set_socket_float(sm, 1.0)?;
+            let ex =
+                engine.create_input_socket(node, "NodeSocketFloat", "Exponent", "Exponent")?;
+            engine.set_socket_float(ex, 0.5)?;
             let rd =
                 engine.create_input_socket(node, "NodeSocketFloat", "Randomness", "Randomness")?;
             engine.set_socket_float(rd, 1.0)?;
             engine.create_output_socket(node, "NodeSocketFloat", "Distance", "Distance")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketVector", "Position", "Position")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "W", "W")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Radius", "Radius")?;
+            if engine.document().dna().find("NodeTexVoronoi").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexVoronoi",
+                    &[
+                        ba_core::dom::StorageField::Int("dimensions", 3),
+                        ba_core::dom::StorageField::Int("feature", 0),
+                        ba_core::dom::StorageField::Int("distance", 0),
+                        ba_core::dom::StorageField::Int("normalize", 0),
+                    ],
+                );
+            }
         }
         "ShaderNodeTexWave" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
@@ -3713,17 +3924,57 @@ fn populate_default_node_sockets(
             engine.create_input_socket(node, "NodeSocketFloat", "Distortion", "Distortion")?;
             let dt = engine.create_input_socket(node, "NodeSocketFloat", "Detail", "Detail")?;
             engine.set_socket_float(dt, 2.0)?;
+            let ds = engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Detail Scale",
+                "Detail Scale",
+            )?;
+            engine.set_socket_float(ds, 1.0)?;
+            let dr = engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Detail Roughness",
+                "Detail Roughness",
+            )?;
+            engine.set_socket_float(dr, 0.5)?;
+            engine.create_input_socket(node, "NodeSocketFloat", "Phase Offset", "Phase Offset")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            if engine.document().dna().find("NodeTexWave").is_some() {
+                let _ = engine.create_node_storage(node, "NodeTexWave", &[]);
+            }
         }
         "ShaderNodeTexGradient" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            if engine.document().dna().find("NodeTexGradient").is_some() {
+                let _ = engine.create_node_storage(node, "NodeTexGradient", &[]);
+            }
         }
         "ShaderNodeTexSky" => {
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            if engine.document().dna().find("NodeTexSky").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexSky",
+                    &[
+                        ba_core::dom::StorageField::Int("sky_model", 2),
+                        ba_core::dom::StorageField::Int("sun_disc", 1),
+                        ba_core::dom::StorageField::Floats("sun_direction", &[0.0, 0.0, 1.0]),
+                        ba_core::dom::StorageField::Floats("turbidity", &[2.2]),
+                        ba_core::dom::StorageField::Floats("ground_albedo", &[0.3]),
+                        ba_core::dom::StorageField::Floats("sun_size", &[0.009512]),
+                        ba_core::dom::StorageField::Floats("sun_intensity", &[1.0]),
+                        ba_core::dom::StorageField::Floats("sun_elevation", &[0.261799]),
+                        ba_core::dom::StorageField::Floats("air_density", &[1.0]),
+                        ba_core::dom::StorageField::Floats("dust_density", &[1.0]),
+                        ba_core::dom::StorageField::Floats("ozone_density", &[1.0]),
+                    ],
+                );
+            }
         }
         "ShaderNodeAmbientOcclusion" => {
             let c = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
@@ -3924,6 +4175,331 @@ fn populate_default_node_sockets(
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
             engine.create_input_socket(node, "NodeSocketColor", "Albedo", "Albedo")?;
             engine.create_output_socket(node, "NodeSocketColor", "Image", "Image")?;
+        }
+        "ShaderNodeGroup" | "GeometryNodeGroup" | "CompositorNodeGroup" => {
+            // Sockets are synchronized dynamically when node.node_tree is assigned.
+        }
+        "ShaderNodeRGBCurve" => {
+            input_float(engine, node, "NodeSocketFloat", "Fac", 1.0, None)?;
+            input_color(engine, node, "Color", [1.0, 1.0, 1.0, 1.0])?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            let _ = engine.init_curve_mapping(node, 4, 0.0, 1.0);
+        }
+        "ShaderNodeVectorCurve" => {
+            input_float(engine, node, "NodeSocketFloat", "Fac", 1.0, None)?;
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            engine.create_output_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+            let _ = engine.init_curve_mapping(node, 3, -1.0, 1.0);
+        }
+        "ShaderNodeFloatCurve" => {
+            input_float(engine, node, "NodeSocketFloat", "Factor", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Value", 1.0, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+            let _ = engine.init_curve_mapping(node, 1, 0.0, 1.0);
+        }
+        "ShaderNodeClamp" => {
+            input_float(engine, node, "NodeSocketFloat", "Value", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Min", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Max", 1.0, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Result", "Result")?;
+        }
+        "ShaderNodeVectorRotate" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "Center", "Center", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "Axis", "Axis", [0.0, 0.0, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Angle", 0.0, None)?;
+            input_vector(engine, node, "Rotation", "Rotation", [0.0, 0.0, 0.0])?;
+            engine.create_output_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+        }
+        "ShaderNodeVectorTransform" => {
+            input_vector(engine, node, "Vector", "Vector", [0.5, 0.5, 0.5])?;
+            engine.create_output_socket(node, "NodeSocketVector", "Vector", "Vector")?;
+            if engine.document().dna().find("NodeShaderVectTransform").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeShaderVectTransform",
+                    &[
+                        ba_core::dom::StorageField::Int("type", 0),
+                        ba_core::dom::StorageField::Int("convert_from", 0),
+                        ba_core::dom::StorageField::Int("convert_to", 1),
+                    ],
+                );
+            }
+        }
+        "ShaderNodeBlackbody" => {
+            input_float(engine, node, "NodeSocketFloat", "Temperature", 1500.0, None)?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+        }
+        "ShaderNodeWavelength" => {
+            input_float(engine, node, "NodeSocketFloat", "Wavelength", 500.0, None)?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+        }
+        "ShaderNodeRGBToBW" => {
+            input_color(engine, node, "Color", [0.5, 0.5, 0.5, 1.0])?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Val", "Val")?;
+        }
+        "ShaderNodeShaderToRGB" => {
+            engine.create_input_socket(node, "NodeSocketShader", "Shader", "Shader")?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
+        }
+        "ShaderNodeWireframe" => {
+            input_float(engine, node, "NodeSocketFloat", "Size", 0.01, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+        }
+        "ShaderNodeBevel" => {
+            input_float(engine, node, "NodeSocketFloat", "Radius", 0.05, None)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            engine.create_output_socket(node, "NodeSocketVector", "Normal", "Normal")?;
+            let _ = engine.set_json(node, "samples", serde_json::json!(4));
+        }
+        "ShaderNodeLightFalloff" => {
+            input_float(engine, node, "NodeSocketFloat", "Strength", 100.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Smooth", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Quadratic", "Quadratic")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Linear", "Linear")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Constant", "Constant")?;
+        }
+        "ShaderNodeHairInfo" => {
+            for out in ["Is Strand", "Intercept", "Length", "Thickness"] {
+                engine.create_output_socket(node, "NodeSocketFloat", out, out)?;
+            }
+            engine.create_output_socket(
+                node,
+                "NodeSocketVector",
+                "Tangent Normal",
+                "Tangent Normal",
+            )?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Random", "Random")?;
+        }
+        "ShaderNodeParticleInfo" => {
+            for out in ["Index", "Random", "Age", "Lifetime"] {
+                engine.create_output_socket(node, "NodeSocketFloat", out, out)?;
+            }
+            engine.create_output_socket(node, "NodeSocketVector", "Location", "Location")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Size", "Size")?;
+            engine.create_output_socket(node, "NodeSocketVector", "Velocity", "Velocity")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketVector",
+                "Angular Velocity",
+                "Angular Velocity",
+            )?;
+        }
+        "ShaderNodeVolumeInfo" => {
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Density", "Density")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Flame", "Flame")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Temperature", "Temperature")?;
+        }
+        "ShaderNodePointInfo" => {
+            engine.create_output_socket(node, "NodeSocketVector", "Position", "Position")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Radius", "Radius")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Random", "Random")?;
+        }
+        "ShaderNodeSubsurfaceScattering" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Scale", 0.05, None)?;
+            input_vector(engine, node, "Radius", "Radius", [1.0, 0.2, 0.1])?;
+            input_float(engine, node, "NodeSocketFloat", "IOR", 1.4, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Roughness", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Anisotropy", 0.0, None)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSSRDF", "BSSRDF")?;
+        }
+        "ShaderNodeHoldout" => {
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "Holdout", "Holdout")?;
+        }
+        "ShaderNodeBsdfMetallic" => {
+            input_color(engine, node, "Base Color", [0.617, 0.577, 0.540, 1.0])?;
+            input_color(engine, node, "Edge Tint", [0.695, 0.726, 0.770, 1.0])?;
+            input_vector(engine, node, "IOR", "IOR", [2.757, 2.513, 2.231])?;
+            input_vector(engine, node, "Extinction", "Extinction", [3.867, 3.404, 3.009])?;
+            input_float(engine, node, "NodeSocketFloat", "Roughness", 0.5, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Anisotropy", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Rotation", 0.0, None)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "Tangent", "Tangent", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfSheen" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Roughness", 0.5, None)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfToon" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Size", 0.5, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Smooth", 0.0, None)?;
+            input_vector(engine, node, "Normal", "Normal", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfHair" => {
+            input_color(engine, node, "Color", [0.8, 0.8, 0.8, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Offset", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "RoughnessU", 0.1, None)?;
+            input_float(engine, node, "NodeSocketFloat", "RoughnessV", 1.0, None)?;
+            input_vector(engine, node, "Tangent", "Tangent", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfHairPrincipled" => {
+            input_color(engine, node, "Color", [0.0175, 0.0058, 0.0021, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Melanin", 0.8, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Melanin Redness", 1.0, None)?;
+            input_color(engine, node, "Tint", [1.0, 1.0, 1.0, 1.0])?;
+            input_vector(
+                engine,
+                node,
+                "Absorption Coefficient",
+                "Absorption Coefficient",
+                [0.2455, 0.52, 1.365],
+            )?;
+            input_float(engine, node, "NodeSocketFloat", "Aspect Ratio", 0.85, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Roughness", 0.3, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Radial Roughness", 0.3, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Coat", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "IOR", 1.55, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Offset", 0.0349, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Random Color", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Random Roughness", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Random", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Reflection", 1.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Transmission", 1.0, None)?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "Secondary Reflection",
+                1.0,
+                None,
+            )?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeBsdfRayPortal" => {
+            input_color(engine, node, "Color", [1.0, 1.0, 1.0, 1.0])?;
+            input_vector(engine, node, "Position", "Position", [0.0, 0.0, 0.0])?;
+            input_vector(engine, node, "Direction", "Direction", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Weight", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+        }
+        "ShaderNodeTexBrick" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_color(engine, node, "Color1", [0.8, 0.8, 0.8, 1.0])?;
+            input_color(engine, node, "Color2", [0.2, 0.2, 0.2, 1.0])?;
+            input_color(engine, node, "Mortar", [0.0, 0.0, 0.0, 1.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Scale", 5.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Mortar Size", 0.02, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Mortar Smooth", 0.1, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Bias", 0.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Brick Width", 0.5, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Row Height", 0.25, None)?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            if engine.document().dna().find("NodeTexBrick").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexBrick",
+                    &[
+                        ba_core::dom::StorageField::Floats("offset", &[0.5]),
+                        ba_core::dom::StorageField::Int("offset_freq", 2),
+                        ba_core::dom::StorageField::Floats("squash", &[1.0]),
+                        ba_core::dom::StorageField::Int("squash_freq", 2),
+                    ],
+                );
+            }
+        }
+        "ShaderNodeTexMagic" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Scale", 5.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Distortion", 1.0, None)?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            if engine.document().dna().find("NodeTexMagic").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexMagic",
+                    &[ba_core::dom::StorageField::Int("depth", 2)],
+                );
+            }
+        }
+        "ShaderNodeTexWhiteNoise" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "W", 0.0, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            let _ = engine.set_json(node, "noise_dimensions", serde_json::json!("3D"));
+        }
+        "ShaderNodeTexGabor" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Scale", 5.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Frequency", 2.0, None)?;
+            input_float(engine, node, "NodeSocketFloat", "Anisotropy", 1.0, None)?;
+            input_float(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "Orientation",
+                std::f32::consts::FRAC_PI_4,
+                None,
+            )?;
+            input_vector(
+                engine,
+                node,
+                "Orientation_001",
+                "Orientation",
+                [1.0, 1.0, 1.0],
+            )?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Phase", "Phase")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Intensity", "Intensity")?;
+            if engine.document().dna().find("NodeTexGabor").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeTexGabor",
+                    &[ba_core::dom::StorageField::Int("type", 0)],
+                );
+            }
+        }
+        "ShaderNodeTexIES" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            input_float(engine, node, "NodeSocketFloat", "Strength", 1.0, None)?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
+            if engine.document().dna().find("NodeShaderTexIES").is_some() {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeShaderTexIES",
+                    &[ba_core::dom::StorageField::Int("mode", 0)],
+                );
+            }
+        }
+        "ShaderNodeTexPointDensity" => {
+            input_vector(engine, node, "Vector", "Vector", [0.0, 0.0, 0.0])?;
+            engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
+            engine.create_output_socket(node, "NodeSocketFloat", "Density", "Density")?;
+            if engine
+                .document()
+                .dna()
+                .find("NodeShaderTexPointDensity")
+                .is_some()
+            {
+                let _ = engine.create_node_storage(
+                    node,
+                    "NodeShaderTexPointDensity",
+                    &[
+                        ba_core::dom::StorageField::Int("point_source", 0),
+                        ba_core::dom::StorageField::Floats("radius", &[0.3]),
+                        ba_core::dom::StorageField::Int("resolution", 100),
+                    ],
+                );
+            }
         }
         _ => {}
     }
@@ -5863,12 +6439,17 @@ pub(super) fn functions() -> HostValue {
         ("gset", global_set),
         ("Vector", vector),
     ];
-    let plain: [(&str, Plain); 40] = [
+    let plain: [(&str, Plain); 45] = [
         ("opbegin", operator_begin),
         ("opend", operator_end),
         ("drvexpr", driver_expression),
         ("mslots", material_slots),
         ("msset", material_slot_set),
+        ("mslink", material_slot_link),
+        ("crget", color_ramp_get),
+        ("crset", color_ramp_set),
+        ("cmget", curve_mapping_get),
+        ("cmset", curve_mapping_set),
         ("fnrefuse", function_refuse),
         ("seti", set_element),
         ("uvnames", uv_names),

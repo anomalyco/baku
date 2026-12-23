@@ -472,7 +472,7 @@ function __object_members(p) {
   __member(p, "users_collection", function () { const out = []; for (const c of __D.collections) { if (c.objects.values().includes(this)) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c !== null && c.objects.values().includes(this)) { out.push(c); } } return out; });
   __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children) { out.push(child); walk(child); } }; walk(this); return out; });
   /* A slot holds a material or none; the object's slots are its data's. */
-  __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return "DATA"; }); return slot; }); });
+  __member(p, "material_slots", function () { const ob = this; return __host.mslots(ob.__h).map((e, i) => { const slot = {}; __member(slot, "material", function () { const now = __host.mslots(ob.__h)[i]; return now === null || now === undefined ? null : __wrap(now); }, function (m) { __host.msset(ob.__h, i, m === null ? null : m === undefined ? undefined : m.__h); }); __member(slot, "name", function () { const m = this.material; return m === null ? "" : m.name; }); __member(slot, "link", function () { return __host.mslink(ob.__h, i); }, function (v) { __host.mslink(ob.__h, i, String(v)); }); return slot; }); });
   __member(p, "active_material", function () { const slots = __host.mslots(this.__h); if (slots.length === 0) return null; const e = slots[Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1)]; return e === null || e === undefined ? null : __wrap(e); }, function (m) { const slots = __host.mslots(this.__h); const h = m === null ? null : m === undefined ? undefined : m.__h; if (slots.length === 0) { __host.msset(this.__h, null, h); return; } __host.msset(this.__h, Math.min(Math.max(__host.get(this.__h, "active_material_index") || 0, 0), slots.length - 1), h); });
 }
 function __scene_members(p) {
@@ -802,6 +802,115 @@ function __mesh_data_install(meshes) {
 }
 function __refused_members(p, type, names) { for (const name of names) { __method(p, name, function () { __host.fnrefuse(type, name); }); } }
 const __PROTOS = new Map();
+function __node_members(p) {
+  __member(p, "color_ramp", function () {
+    if (this.bl_idname !== "ShaderNodeValToRGB") return undefined;
+    const h = this.__h;
+    const read = () => JSON.parse(__host.crget(h));
+    const save = (state) => { __host.crset(h, JSON.stringify(state)); };
+    const makeElem = (idx) => {
+      const el = {};
+      __member(el, "position", () => { const s = read(); return s.elements[idx] ? s.elements[idx].position : 0; }, (v) => { const s = read(); if (s.elements[idx]) { s.elements[idx].position = Number(v); s.elements.sort((a, b) => a.position - b.position); save(s); } });
+      __member(el, "color", () => { const s = read(); return s.elements[idx] ? s.elements[idx].color : [0, 0, 0, 1]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.elements[idx]) { s.elements[idx].color = arr; save(s); } });
+      __hidden(el, "__cr_idx", idx);
+      return el;
+    };
+    const ramp = {};
+    __member(ramp, "interpolation", () => read().interpolation, (v) => { const s = read(); s.interpolation = String(v); save(s); });
+    __member(ramp, "color_mode", () => read().color_mode, (v) => { const s = read(); s.color_mode = String(v); save(s); });
+    __member(ramp, "hue_interpolation", () => read().hue_interpolation, (v) => { const s = read(); s.hue_interpolation = String(v); save(s); });
+    __member(ramp, "elements", () => {
+      const proto = {};
+      __member(proto, "length", () => read().elements.length);
+      __method(proto, "new", (pos) => {
+        const s = read();
+        const pval = Number(pos);
+        s.elements.push({ position: pval, color: [0.5, 0.5, 0.5, 1.0] });
+        s.elements.sort((a, b) => a.position - b.position);
+        save(s);
+        const idx = s.elements.findIndex((e) => Math.abs(e.position - pval) < 1e-6);
+        return makeElem(idx < 0 ? s.elements.length - 1 : idx);
+      });
+      __method(proto, "remove", (el) => {
+        const s = read();
+        if (s.elements.length <= 1) throw __err(Error, "ColorRamp must have at least 1 element", "RNA_VALUE");
+        const idx = typeof el === "number" ? el : el.__cr_idx;
+        if (idx >= 0 && idx < s.elements.length) { s.elements.splice(idx, 1); save(s); }
+      });
+      return __indexed_view(proto, () => read().elements.length, makeElem);
+    });
+    __method(ramp, "evaluate", (pos) => {
+      const s = read();
+      const els = s.elements;
+      if (els.length === 0) return [0, 0, 0, 1];
+      const t = Number(pos);
+      if (t <= els[0].position) return els[0].color.slice();
+      if (t >= els[els.length - 1].position) return els[els.length - 1].color.slice();
+      for (let i = 0; i + 1 < els.length; i++) {
+        const a = els[i], b = els[i + 1];
+        if (t >= a.position && t <= b.position) {
+          if (s.interpolation === "CONSTANT") return a.color.slice();
+          const span = b.position - a.position;
+          const u = span > 1e-12 ? (t - a.position) / span : 0;
+          return [0, 1, 2, 3].map((k) => a.color[k] + (b.color[k] - a.color[k]) * u);
+        }
+      }
+      return els[els.length - 1].color.slice();
+    });
+    return ramp;
+  });
+  __member(p, "mapping", function () {
+    const idn = this.bl_idname;
+    if (idn !== "ShaderNodeRGBCurve" && idn !== "ShaderNodeVectorCurve" && idn !== "ShaderNodeFloatCurve") return undefined;
+    const h = this.__h;
+    const read = () => JSON.parse(__host.cmget(h));
+    const save = (state) => { __host.cmset(h, JSON.stringify(state)); };
+    const makePoint = (ci, pi) => {
+      const pt = {};
+      __member(pt, "location", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? [p0.x, p0.y] : [0, 0]; }, (v) => { const s = read(); const arr = Array.from(__unwrap(v)).map(Number); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].x = arr[0]; s.curves[ci][pi].y = arr[1]; save(s); } });
+      __member(pt, "handle_type", () => { const s = read(); const p0 = s.curves[ci] && s.curves[ci][pi]; return p0 ? p0.handle_type : "AUTO"; }, (v) => { const s = read(); if (s.curves[ci] && s.curves[ci][pi]) { s.curves[ci][pi].handle_type = String(v); save(s); } });
+      __hidden(pt, "__cm_pi", pi);
+      return pt;
+    };
+    const makeCurve = (ci) => {
+      const crv = {};
+      __member(crv, "points", () => {
+        const proto = {};
+        __member(proto, "length", () => (read().curves[ci] || []).length);
+        __method(proto, "new", (x, y) => {
+          const s = read();
+          const pts = s.curves[ci] || [];
+          const nx = Number(x), ny = Number(y);
+          pts.push({ x: nx, y: ny, handle_type: "AUTO" });
+          pts.sort((a, b) => a.x - b.x);
+          s.curves[ci] = pts;
+          save(s);
+          const idx = pts.findIndex((q) => Math.abs(q.x - nx) < 1e-6 && Math.abs(q.y - ny) < 1e-6);
+          return makePoint(ci, idx < 0 ? pts.length - 1 : idx);
+        });
+        __method(proto, "remove", (pt) => {
+          const s = read();
+          const pts = s.curves[ci] || [];
+          const idx = typeof pt === "number" ? pt : pt.__cm_pi;
+          if (idx >= 0 && idx < pts.length) { pts.splice(idx, 1); s.curves[ci] = pts; save(s); }
+        });
+        return __indexed_view(proto, () => (read().curves[ci] || []).length, (pi) => makePoint(ci, pi));
+      });
+      return crv;
+    };
+    const mapping = {};
+    __member(mapping, "use_clip", () => read().use_clip, (v) => { const s = read(); s.use_clip = !!v; save(s); });
+    __member(mapping, "extend", () => read().extend, (v) => { const s = read(); s.extend = String(v); save(s); });
+    __member(mapping, "curves", () => {
+      const proto = {};
+      __member(proto, "length", () => read().curves.length);
+      return __indexed_view(proto, () => read().curves.length, makeCurve);
+    });
+    __method(mapping, "update", () => {});
+    return mapping;
+  });
+}
+
 function __proto(type) {
   let p = __PROTOS.get(type); if (p !== undefined) return p;
   p = Object.create(__SB);
@@ -817,6 +926,7 @@ function __proto(type) {
   else if (type === "DriverVariable") __driver_var_members(p);
   else if (type === "Action") __action_members(p);
   else if (type === "ActionStrip") __strip_members(p);
+  else if (type === "Node") __node_members(p);
   else if (type === "NodeTree" || type === "ShaderNodeTree" || type === "CompositorNodeTree" || type === "GeometryNodeTree") __nodetree_members(p);
   else if (type === "ShapeKey") __shapekey_members(p);
   else if (type === "VertexGroup") __vg_members(p);

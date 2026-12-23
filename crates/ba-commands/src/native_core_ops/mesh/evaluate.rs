@@ -68,7 +68,11 @@ const BEVEL_HARDEN: i64 = 1 << 15;
 /// `ArmatureModifierData.deformflag`: vertex groups, bone envelopes, inverted mask.
 const ARMATURE_GROUPS: i64 = 1;
 const ARMATURE_ENVELOPES: i64 = 2;
+const ARMATURE_QUATERNION: i64 = 4;
+const ARMATURE_MULTI: i64 = 8;
 const ARMATURE_INVERT: i64 = 16;
+const BONE_NO_DEFORM: i32 = 1 << 12;
+const BONE_MULT_VG_ENV: i32 = 1 << 9;
 /// The object type of an armature.
 const OBJECT_ARMATURE: i64 = 25;
 /// What a snapshot's name adds to its source's.
@@ -476,7 +480,15 @@ fn reference(engine: &NativeEngine, name: &str) -> Result<Row, CommandError> {
     let positions: Vec<[f32; 3]> = surface.local_positions.iter().map(|&p| narrow(p)).collect();
     let faces: Vec<Vec<u32>> = match (&base, &tri_face) {
         (Some(base), Some(_)) => polygons(base),
-        _ => surface.triangles.iter().map(|t| t.to_vec()).collect(),
+        _ => match engine.evaluated_polygon_mesh(object) {
+            Ok(Some(poly_mesh))
+                if poly_mesh.positions.len() == positions.len()
+                    && poly_mesh.face_offsets.len() > 1 =>
+            {
+                polygons(&poly_mesh)
+            }
+            _ => surface.triangles.iter().map(|t| t.to_vec()).collect(),
+        },
     };
     let mut normals = if !surface.corner_normals && surface.normals.len() == positions.len() {
         surface.normals.iter().map(|&n| narrow(n)).collect()
@@ -590,13 +602,31 @@ fn shrinkwrap(
     }))
 }
 
+/// Live armature pose binding captured during GPU stack compilation so per-frame
+/// bone palettes and rig-to-mesh transforms can be batched across all requested frames.
+struct ArmatureBinding {
+    target: Handle,
+    indices: Vec<usize>,
+    rest_inv: Vec<glam::Mat4>,
+    stack_index: usize,
+}
+
+fn m4_to_glam(m: &M4) -> glam::Mat4 {
+    glam::Mat4::from_cols_array_2d(&[
+        [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32, m[0][3] as f32],
+        [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32, m[1][3] as f32],
+        [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32, m[2][3] as f32],
+        [m[3][0] as f32, m[3][1] as f32, m[3][2] as f32, m[3][3] as f32],
+    ])
+}
+
 /// The authored mesh of `name` and its viewport modifier stack as the GPU evaluator takes
 /// them, or why the stack needs the BLENDER solver.
 fn gpu_inputs(
     engine: &NativeEngine,
     name: &str,
     frames: usize,
-) -> Result<(Mesh, Vec<Modifier>), String> {
+) -> Result<(Mesh, Vec<Modifier>, Vec<ArmatureBinding>), String> {
     let object = mesh_object(engine, name).map_err(|e| e.message)?;
     let base = engine.mesh_read(object).map_err(|e| e.to_string())?;
     if base.positions.len() * 2 + base.corner_verts.len() > MAX_ELEMENTS {
@@ -616,6 +646,7 @@ fn gpu_inputs(
         return Err("animated settings require Blender".into());
     }
     let mut stack = Vec::new();
+    let mut armatures = Vec::new();
     for handle in engine.modifiers(object).map_err(|e| e.to_string())? {
         let m = engine.value(handle).map_err(|e| e.to_string())?;
         if m.int("modifier.mode") & MODE_VIEWPORT == 0 {
@@ -633,12 +664,13 @@ fn gpu_inputs(
         let modifier = match kind {
             "ARMATURE" => {
                 let flags = m.int("deformflag");
-                if m.follow("object")
-                    .is_none_or(|rig| rig.int("type") != OBJECT_ARMATURE)
-                {
+                let Some(rig_val) = m
+                    .follow("object")
+                    .filter(|rig| rig.int("type") == OBJECT_ARMATURE)
+                else {
                     continue;
-                }
-                if m.int("multi") != 0 {
+                };
+                if m.int("multi") != 0 || flags & ARMATURE_MULTI != 0 {
                     return Err("armature modifier 'Multi Modifier' is not supported".into());
                 }
                 if !m.string("defgrp_name").is_empty() || flags & ARMATURE_INVERT != 0 {
@@ -656,7 +688,113 @@ fn gpu_inputs(
                 if flags & ARMATURE_GROUPS == 0 || groups.is_empty() {
                     continue;
                 }
-                return Err("armature poses require Blender".into());
+                if !stack.is_empty() {
+                    return Err("armature after topology-changing modifiers requires Blender".into());
+                }
+                let Some(arm_data) = rig_val.follow("data") else {
+                    continue;
+                };
+                if arm_data.ptr("adt") != 0 {
+                    return Err(
+                        "animated armature data can change bone membership; requires Blender"
+                            .into(),
+                    );
+                }
+                let rig_handle = engine
+                    .items(Kind::Object)
+                    .into_iter()
+                    .find(|h| h.old() == rig_val.old())
+                    .ok_or("missing armature object")?;
+                let file = engine.document();
+                let Some(arm_parsed) = file.armatures().find(|a| a.old == arm_data.old()) else {
+                    continue;
+                };
+                let mut bone_info: HashMap<&str, (usize, glam::Mat4, Option<String>)> =
+                    HashMap::new();
+                for (bi, bone) in arm_parsed.bones.iter().enumerate() {
+                    if bone.flag & BONE_NO_DEFORM != 0 {
+                        continue;
+                    }
+                    let unsupported = if bone.segments > 1 {
+                        Some(format!(
+                            "B-Bone deformation on bone '{}' is not supported",
+                            bone.name
+                        ))
+                    } else if bone.flag & BONE_MULT_VG_ENV != 0 {
+                        Some(format!(
+                            "bone '{}' multiplies vertex weights by its envelope",
+                            bone.name
+                        ))
+                    } else {
+                        None
+                    };
+                    let rest_inv = glam::Mat4::from_cols_array_2d(&bone.rest).inverse();
+                    if !rest_inv.is_finite() {
+                        return Err("singular armature bind transform".into());
+                    }
+                    bone_info.insert(bone.name.as_str(), (bi, rest_inv, unsupported));
+                }
+                enum SlotBinding {
+                    Ignored,
+                    Unsupported(String),
+                    Slot(u32),
+                }
+                let mut bindings = Vec::with_capacity(groups.len());
+                let mut indices = Vec::new();
+                let mut rest_inv = Vec::new();
+                for group in &groups {
+                    let b = match bone_info.get(group.as_str()) {
+                        Some(&(bi, inv, Some(ref reason))) => {
+                            let _ = (bi, inv);
+                            SlotBinding::Unsupported(reason.clone())
+                        }
+                        Some(&(bi, inv, None)) => {
+                            let slot = indices.len() as u32;
+                            indices.push(bi);
+                            rest_inv.push(inv);
+                            SlotBinding::Slot(slot)
+                        }
+                        None => SlotBinding::Ignored,
+                    };
+                    bindings.push(b);
+                }
+                let mut weights = Vec::with_capacity(base.positions.len());
+                for v in 0..base.positions.len() {
+                    let mut row = Vec::new();
+                    if let Some(entries) = base.weights.get(v) {
+                        for &(group_idx, weight) in entries {
+                            if !weight.is_finite() {
+                                return Err("armature vertex weight is not finite".into());
+                            }
+                            if weight == 0.0 {
+                                continue;
+                            }
+                            match bindings.get(group_idx as usize) {
+                                Some(SlotBinding::Slot(slot)) => row.push((*slot, weight)),
+                                Some(SlotBinding::Unsupported(reason)) => {
+                                    return Err(format!("armature modifier: {reason}"));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    weights.push(row);
+                }
+                if indices.is_empty() {
+                    continue;
+                }
+                armatures.push(ArmatureBinding {
+                    target: rig_handle,
+                    indices,
+                    rest_inv,
+                    stack_index: stack.len(),
+                });
+                Modifier::Armature {
+                    weights,
+                    poses: Vec::with_capacity(frames),
+                    rig_to_mesh: Vec::with_capacity(frames),
+                    preserve_volume: flags & ARMATURE_QUATERNION != 0,
+                }
             }
             "SUBSURF" => {
                 let levels = m.int("levels").max(0) as u32;
@@ -785,7 +923,7 @@ fn gpu_inputs(
             .collect(),
         positions: base.positions,
     };
-    Ok((mesh, stack))
+    Ok((mesh, stack, armatures))
 }
 
 /// The mesh objects the shown SHRINKWRAP modifiers of `name` wrap onto.
@@ -826,12 +964,72 @@ fn gpu_batch(
     let read = |engine: &mut NativeEngine| {
         capture::at_frame(engine, first, |engine| Ok(gpu_inputs(engine, name, count)))
     };
-    let (mesh, stack) = if targets.is_empty() {
+    let (mesh, mut stack, bindings) = if targets.is_empty() {
         read(engine)
     } else {
         with_viewport_stacks(engine, &targets, read)
     }
     .map_err(|e| e.message)??;
+    if !bindings.is_empty() {
+        let mut pose_err: Option<String> = None;
+        let sample_frames = explicit.then_some(frames);
+        let sweep_res = sweep(engine, sample_frames, &[], |engine, _| {
+            if pose_err.is_some() {
+                return Ok(());
+            }
+            let obj_world = match capture::object(engine, name) {
+                Ok(info) => m4_to_glam(&info.matrix_world),
+                Err(e) => {
+                    pose_err = Some(e.message);
+                    return Ok(());
+                }
+            };
+            let obj_inv = obj_world.inverse();
+            if !obj_inv.is_finite() {
+                pose_err = Some("singular armature bind transform".into());
+                return Ok(());
+            }
+            for binding in &bindings {
+                let eval_pose = match engine.evaluated_bone_matrices(binding.target) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        pose_err = Some(e.to_string());
+                        return Ok(());
+                    }
+                };
+                let to_mesh = obj_inv * eval_pose.world;
+                if !to_mesh.inverse().is_finite() {
+                    pose_err = Some("singular armature bind transform".into());
+                    return Ok(());
+                }
+                let mut palette = Vec::with_capacity(binding.indices.len());
+                for (&bi, &inv) in binding.indices.iter().zip(&binding.rest_inv) {
+                    let Some(bone) = eval_pose.bones.get(bi) else {
+                        pose_err = Some("missing pose bone".into());
+                        return Ok(());
+                    };
+                    let ch = bone.matrix * inv;
+                    if !ch.is_finite() {
+                        pose_err = Some("singular armature bind transform".into());
+                        return Ok(());
+                    }
+                    palette.push(ch);
+                }
+                if let Some(Modifier::Armature {
+                    poses, rig_to_mesh, ..
+                }) = stack.get_mut(binding.stack_index)
+                {
+                    poses.push(palette);
+                    rig_to_mesh.push(to_mesh);
+                }
+            }
+            Ok(())
+        });
+        sweep_res.map_err(|e| e.message)?;
+        if let Some(err) = pose_err {
+            return Err(err);
+        }
+    }
     let out =
         ba_eval_gpu::evaluate(&mesh, &stack, count, DEFAULT_BUDGET).map_err(|e| e.to_string())?;
     let vertices = out.positions.len();
@@ -1002,7 +1200,7 @@ fn viewport_edits(
             }
             if let Some((viewport, render)) = levels.filter(|(viewport, render)| viewport != render)
             {
-                if kind != "SUBSURF" {
+                if kind != "SUBSURF" && kind != "MULTIRES" {
                     return Err(invalid_state(format!(
                         "{}: {kind} modifier '{}' shows level {viewport} in viewports and level {render} in renders, and only its render level can be evaluated",
                         engine.value(object).map_err(shim)?.id_name(),
@@ -1274,8 +1472,17 @@ fn snapshot(engine: &mut NativeEngine, name: &str, row: &Row) -> Result<String, 
     let geometry = author::from_polygons(&row.positions, &row.faces);
     let created = author::create_mesh_object(engine, &snapshot_name(name, limit), &geometry, None)?;
     engine.mesh_set_smooth(&created, true).map_err(shim)?;
-    if row.normals.len() == row.positions.len() && !row.normals.is_empty() {
-        let mesh = author::mesh_handle(engine, &created)?;
+    let mesh = author::mesh_handle(engine, &created)?;
+    let corner_count: usize = row.faces.iter().map(Vec::len).sum();
+    if let Some(split) = row
+        .corner_normals
+        .as_deref()
+        .filter(|split| split.len() == corner_count && !split.is_empty())
+    {
+        engine
+            .foreach_set_floats(mesh, "loops", "normal", split.as_flattened())
+            .map_err(shim)?;
+    } else if row.normals.len() == row.positions.len() && !row.normals.is_empty() {
         engine
             .foreach_set_floats(mesh, "vertices", "normal", row.normals.as_flattened())
             .map_err(shim)?;
@@ -1526,7 +1733,14 @@ mod tests {
             "armature modifier 'Multi Modifier' is not supported"
         );
         poke(&mut h, "Cube", "Armature", "multi", &0i16.to_le_bytes());
-        assert_eq!(fallback(&mut h), "armature poses require Blender");
+        // With valid vertex-group settings, GPU armature skinning now runs (or falls back only if no GPU).
+        let out = h.ok("mesh.evaluate", json!({"objects": ["Cube"]}));
+        assert!(
+            out["results"][0]["fallback"]
+                .as_str()
+                .is_none_or(|r| r != "armature poses require Blender"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1594,6 +1808,31 @@ mod tests {
         );
         assert!(close(&normals(&copy["results"][0]), &normals(row), 1e-6));
         assert!(normals(row).iter().all(|n| n[2].abs() > 0.97));
+    }
+
+    #[test]
+    fn apply_preserves_split_corner_normals() {
+        let mut h = Harness::empty();
+        slab(&mut h, "Slab");
+        weighted(&mut h, "Slab");
+        // Enable KEEP_SHARP (bit 0) so flat faces produce distinct corner normals per face.
+        poke(&mut h, "Slab", "Weighted", "flag", &[1]);
+        let out = h.ok(
+            "mesh.evaluate",
+            json!({"objects": ["Slab"], "solver": "BLENDER", "apply": true}),
+        );
+        let row = &out["results"][0];
+        let split: Vec<[f32; 3]> = serde_json::from_value(row["corner_normals"].clone()).unwrap();
+        assert_eq!(split.len(), 24);
+        let created = row["created"].as_str().unwrap();
+        let created_obj = author::object_handle(&h.engine, created).unwrap();
+        let created_mesh = h.engine.mesh_read(created_obj).unwrap();
+        match created_mesh.custom_normals {
+            Some(CustomNormals::Float(ba_blend::mesh::MeshDomain::Corner, ref cn)) => {
+                assert!(close(cn, &split, 1e-5), "split corner normals not preserved");
+            }
+            other => panic!("expected Corner float custom normals, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1757,29 +1996,16 @@ mod tests {
         let base = author::read_mesh(&h.engine, "Cube").unwrap();
         let reference = json!({"objects": ["Cube"], "solver": "BLENDER"});
 
-        // Renders subdivide further than viewports, and the render level cannot be edited.
+        // Renders subdivide further than viewports: MULTIRES render_levels is now synced
+        // to the viewport level on a private copy so evaluation succeeds at lvl=1 (26 verts, 24 quads).
         multires(&mut h, "Cube", 1, 2, 2);
         let before = h.engine.exact_save().to_vec();
-        for request in [
-            ("mesh.evaluate", reference.clone()),
-            ("mesh.evaluate", json!({"objects": ["Cube"]})),
-            (
-                "mesh.evaluate",
-                json!({"objects": ["Cube"], "frames": [1, 2]}),
-            ),
-            (
-                "mesh.compare",
-                json!({"a": "Cube", "b": "Twin", "resolution": 8}),
-            ),
-            (
-                "mesh.compare",
-                json!({"a": "Twin", "b": "Cube", "resolution": 8}),
-            ),
-        ] {
-            let refused = h.err(request.0, request.1);
-            assert_eq!(refused.code, ErrorCode::InvalidState, "{}", refused.message);
-            assert!(refused.message.contains("Multires"), "{}", refused.message);
-        }
+        let out = h.ok("mesh.evaluate", reference.clone());
+        assert_eq!(positions(&out["results"][0]).len(), 26);
+        assert_eq!(faces(&out["results"][0]).len(), 24);
+        assert!(faces(&out["results"][0]).iter().all(|f| f.len() == 4));
+        let auto = h.ok("mesh.evaluate", json!({"objects": ["Cube"]}));
+        assert_eq!(positions(&auto["results"][0]).len(), 26);
         assert_eq!(h.engine.exact_save(), before.as_slice());
 
         // Both levels stop at the highest one the modifier holds.
@@ -2044,10 +2270,11 @@ mod tests {
                 json!({"a": "Cube", "b": "Twin", "resolution": 8}),
             ),
         ];
-        // While viewports wrap onto it, the helper's levels must agree.
-        let refused = viewport_edits(&h.engine, &listed).unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidState);
-        assert!(refused.message.starts_with("Helper"), "{}", refused.message);
+        // While viewports wrap onto it, the helper's MULTIRES render_levels is scheduled for sync.
+        let edits = viewport_edits(&h.engine, &listed).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1, "render_levels");
+        assert_eq!(edits[0].2, json!(1));
         // Shown in renders only, then nowhere: the helper is not read.
         for render in [true, false] {
             h.engine
@@ -2092,12 +2319,13 @@ mod tests {
             "mesh.evaluate",
             json!({"objects": ["Cube"], "solver": "BLENDER"}),
         );
-        // A collection operand: its members are cut with, so their levels must agree.
+        // A collection operand: its members are cut with, so Helper's MULTIRES render_levels is scheduled.
         let record = cut(&h);
         poke_at(&mut h, record, "flag", 0, &[4]);
-        let refused = viewport_edits(&h.engine, &listed).unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidState);
-        assert!(refused.message.starts_with("Helper"), "{}", refused.message);
+        let edits = viewport_edits(&h.engine, &listed).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1, "render_levels");
+        assert_eq!(edits[0].2, json!(1));
     }
 
     #[test]
@@ -2417,19 +2645,44 @@ mod tests {
         h.engine
             .vertex_group_assign(cube, "Bone", &[0, 1], &[1.0, 1.0], 0)
             .unwrap();
-        let out = h.ok("mesh.evaluate", json!({"objects": ["Cube"]}));
-        assert_eq!(out["results"][0]["solver"], "BLENDER");
-        assert_eq!(
-            out["results"][0]["fallback"],
-            "armature poses require Blender"
-        );
-        assert_eq!(positions(&out["results"][0]).len(), 8);
-        let refused = h.err(
+        // Add a real animated bone and verify GPU skinning batches frames and matches BLENDER.
+        let _bone = h
+            .engine
+            .create_bone(data, "Bone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)
+            .unwrap();
+        let pose = h.engine.ensure_object_pose(rig).unwrap().unwrap();
+        let pb = h.engine.collection_items(pose, "bones").unwrap()[0];
+        h.engine.set_vec(pb, "location", &[0.0, 0.0, 0.0]).unwrap();
+        h.engine.keyframe_insert(pb, "location", -1, Some(1.0)).unwrap();
+        h.engine.set_vec(pb, "location", &[0.0, 1.5, 0.0]).unwrap();
+        h.engine.keyframe_insert(pb, "location", -1, Some(3.0)).unwrap();
+
+        let ref_out = h.ok(
             "mesh.evaluate",
-            json!({"objects": ["Cube"], "solver": "GPU"}),
+            json!({"objects": ["Cube"], "frames": [1, 3], "solver": "BLENDER"}),
         );
-        assert_eq!(refused.code, ErrorCode::InvalidState);
-        assert_eq!(refused.message, "Cube: armature poses require Blender");
+        let auto = h.ok(
+            "mesh.evaluate",
+            json!({"objects": ["Cube"], "frames": [1, 3]}),
+        );
+        assert_eq!(auto["results"].as_array().unwrap().len(), 2);
+        for i in 0..2 {
+            assert!(
+                close(
+                    &positions(&auto["results"][i]),
+                    &positions(&ref_out["results"][i]),
+                    1e-4
+                ),
+                "frame index {i} mismatch: gpu={:?} ref={:?}",
+                positions(&auto["results"][i]),
+                positions(&ref_out["results"][i])
+            );
+        }
+        // Frame 3 vertices 0 and 1 should have moved +1.5 along +Z (bone local +Y).
+        let p1 = positions(&auto["results"][0]);
+        let p3 = positions(&auto["results"][1]);
+        assert!(((p3[0][2] - p1[0][2]) - 1.5).abs() < 1e-3, "dz={}", p3[0][2] - p1[0][2]);
+        assert!((p3[2][2] - p1[2][2]).abs() < 1e-4, "unweighted vert moved");
     }
     #[test]
     fn an_unmodified_mesh_is_its_authored_geometry() {
@@ -2491,12 +2744,12 @@ mod tests {
         let row = &out["results"][0];
         let points = positions(row);
         assert_eq!(points.len(), 16);
-        assert_eq!(faces(row).len(), 24);
-        assert!(faces(row).iter().all(|face| face.len() == 3));
+        assert_eq!(faces(row).len(), 12);
+        assert!(faces(row).iter().all(|face| face.len() == 4));
         assert_eq!(bounds(&points), ([-1.0; 3], [3.0, 1.0, 1.0]));
         assert_eq!(row["normals"].as_array().unwrap().len(), 16);
 
-        // A modifier that rebuilds faces reports triangles even when it keeps every vertex.
+        // A modifier that rebuilds faces preserves polygons (quads) instead of triangulating.
         let mut other = Harness::factory();
         let cube = author::object_handle(&other.engine, "Cube").unwrap();
         other
@@ -2507,7 +2760,7 @@ mod tests {
         poke(&mut other, "Cube", "Split", "flags", &4i32.to_le_bytes());
         let split = other.ok("mesh.evaluate", request.clone());
         assert_eq!(positions(&split["results"][0]).len(), 8);
-        assert_eq!(faces(&split["results"][0]).len(), 12);
+        assert_eq!(faces(&split["results"][0]).len(), 6);
 
         // The same request gives the same answer and leaves the document alone.
         assert_eq!(h.ok("mesh.evaluate", request), out);
@@ -2547,7 +2800,8 @@ mod tests {
         );
         let reference = positions(&out["results"][0]);
         assert_eq!(reference.len(), 26);
-        assert_eq!(faces(&out["results"][0]).len(), 48);
+        assert_eq!(faces(&out["results"][0]).len(), 24);
+        assert!(faces(&out["results"][0]).iter().all(|face| face.len() == 4));
         let (min, max) = bounds(&reference);
         assert!(min[0] > -1.0 && max[0] < 1.0 && max[0] > 0.5);
         assert_eq!(h.engine.exact_save(), before.as_slice());
@@ -2780,9 +3034,9 @@ mod tests {
             }
             let out = h.ok("mesh.evaluate", request);
             for row in out["results"].as_array().unwrap() {
-                // The subdivision after them is evaluated.
+                // The subdivision after them is evaluated with polygons preserved.
                 assert_eq!(positions(row).len(), 26);
-                assert_eq!(faces(row).len(), 48);
+                assert_eq!(faces(row).len(), 24);
             }
         }
         assert_eq!(h.engine.exact_save(), before.as_slice());

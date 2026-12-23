@@ -589,9 +589,257 @@ fn load_library(engine: &mut NativeEngine, payload: &Map<String, Json>) -> Resul
     .to_string())
 }
 
-/// What a reopen loses from library override data. The shim's full property and
-/// stale-rule analysis lives in Blender's override evaluator; the native DOM
-/// reports the parts it can determine from the authored blocks here.
+const IDP_FLAG_OVERRIDABLE_LIBRARY: i64 = 1 << 1;
+const IDOVERRIDE_LIBRARY_OP_REPLACE: i64 = 2;
+const LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE: i64 = 1 << 3;
+const LIBOVERRIDE_OP_FLAG_IDPOINTER_ITEM_USE_ID: i64 = 1 << 4;
+const PROP_COLLECTION: i64 = 8;
+
+/// Format a custom property name as Blender's RNA path `["escaped"]`.
+fn idprop_rna_path(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    out.push_str("[\"");
+    for ch in name.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push_str("\"]");
+    out
+}
+
+/// Compare two `IDProperty` DNA records for value equality (scalars, strings, arrays, groups).
+fn idprop_equals(a: ba_blend::Value<'_>, b: ba_blend::Value<'_>) -> bool {
+    let ta = a.int("type");
+    if ta != b.int("type") {
+        return false;
+    }
+    match ta {
+        // IDP_STRING = 0
+        0 => a.data("data.pointer") == b.data("data.pointer"),
+        // IDP_INT = 1, IDP_FLOAT = 2, IDP_BOOLEAN = 10
+        1 | 2 | 10 => a.int("data.val") == b.int("data.val"),
+        // IDP_DOUBLE = 8
+        8 => a.int("data.val") == b.int("data.val") && a.int("data.val2") == b.int("data.val2"),
+        // IDP_ARRAY = 5
+        5 => {
+            a.int("len") == b.int("len")
+                && a.int("subtype") == b.int("subtype")
+                && a.data("data.pointer") == b.data("data.pointer")
+        }
+        // IDP_GROUP = 6
+        6 => {
+            let mut am = std::collections::BTreeMap::new();
+            for item in a.list("data.group") {
+                am.insert(item.string("name"), item);
+            }
+            let mut bm = std::collections::BTreeMap::new();
+            for item in b.list("data.group") {
+                bm.insert(item.string("name"), item);
+            }
+            if am.len() != bm.len() {
+                return false;
+            }
+            am.iter()
+                .all(|(k, av)| bm.get(k).is_some_and(|bv| idprop_equals(*av, *bv)))
+        }
+        // IDP_ID = 9
+        9 => a.ptr("data.pointer") == b.ptr("data.pointer"),
+        _ => a.int("data.val") == b.int("data.val"),
+    }
+}
+
+/// Check if an ID has an F-Curve or driver targeting `rna_path`.
+fn id_has_animation_for_path(id: ba_blend::Value<'_>, rna_path: &str) -> bool {
+    let Some(adt) = id.follow("adt") else {
+        return false;
+    };
+    for drv in adt.list("drivers") {
+        if drv.string("rna_path") == rna_path {
+            return true;
+        }
+    }
+    if let Some(action) = adt.follow("action") {
+        for fc in action.list("curves") {
+            if fc.string("rna_path") == rna_path {
+                return true;
+            }
+        }
+        // Layered Action 4.4+/5.x channelbags
+        for layer in action.array("layer_array") {
+            for strip in layer.array("strip_array") {
+                for bag in strip.array("channelbag_array") {
+                    for fc in bag.array("fcurve_array") {
+                        if fc.string("rna_path") == rna_path {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect custom properties on `local_group` that will revert on reopen (absent from
+/// `ref_group`, or differing without `IDP_FLAG_OVERRIDABLE_LIBRARY` and un-animated).
+fn collect_reset_custom_props(
+    owner_id: ba_blend::Value<'_>,
+    local_group: Option<ba_blend::Value<'_>>,
+    ref_group: Option<ba_blend::Value<'_>>,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    let Some(local) = local_group else {
+        return;
+    };
+    for prop in local.list("data.group") {
+        let name = prop.string("name");
+        if name.is_empty() || name == "_RNA_UI" {
+            continue;
+        }
+        let path = format!("{prefix}{}", idprop_rna_path(name));
+        let ref_prop = ref_group.and_then(|rg| {
+            rg.list("data.group")
+                .find(|rp| rp.string("name") == name)
+        });
+        if let Some(rp) = ref_prop {
+            let overridable = prop.int("flag") & IDP_FLAG_OVERRIDABLE_LIBRARY != 0;
+            if overridable
+                || idprop_equals(prop, rp)
+                || id_has_animation_for_path(owner_id, &path)
+            {
+                continue;
+            }
+        }
+        out.push(path);
+    }
+}
+
+/// Detect stale override operations on `id` (matching Blender's `stale_operations`):
+/// 1) object-linked `material_slots[N].material` ordered before `material_slots[N].link`;
+/// 2) `PROP_COLLECTION` ID-pointer operations whose `subitem_local_id` disagrees with the
+///    item currently stored in the collection (e.g. `materials`).
+fn collect_stale_operations(
+    code: &str,
+    id: ba_blend::Value<'_>,
+    over: ba_blend::Value<'_>,
+    out: &mut Vec<String>,
+) {
+    let mut material_op: HashMap<usize, usize> = HashMap::new();
+    let mut link_op: HashMap<usize, usize> = HashMap::new();
+    for (order, prop) in over.list("properties").enumerate() {
+        let rna_path = prop.string("rna_path");
+        if code == "OB"
+            && let Some(rest) = rna_path.strip_prefix("material_slots[")
+            && let Some((idx_str, field)) = rest.split_once("].")
+            && let Ok(slot) = idx_str.parse::<usize>()
+        {
+            match field {
+                "material" => {
+                    material_op.insert(slot, order);
+                }
+                "link" => {
+                    link_op.insert(slot, order);
+                }
+                _ => {}
+            }
+        }
+        if prop.int("rna_prop_type") != PROP_COLLECTION {
+            continue;
+        }
+        for op in prop.list("operations") {
+            let flag = op.int("flag");
+            let local_id = op.ptr("subitem_local_id");
+            if flag & LIBOVERRIDE_OP_FLAG_IDPOINTER_ITEM_USE_ID == 0
+                || flag & LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE != 0
+                || local_id == 0
+            {
+                continue;
+            }
+            let current_id = resolve_collection_item_id(code, id, rna_path, op);
+            if let Some(actual) = current_id
+                && actual != local_id
+            {
+                out.push(rna_path.to_owned());
+                break;
+            }
+        }
+    }
+    if code == "OB" {
+        let totcol = id.int("totcol").max(0) as usize;
+        let matbits = id.data("matbits");
+        let mut stale_slots: Vec<usize> = link_op
+            .iter()
+            .filter_map(|(&slot, &link_order)| {
+                let mat_order = *material_op.get(&slot)?;
+                let linked_to_ob = matbits
+                    .and_then(|b| b.get(slot))
+                    .is_some_and(|&bit| bit != 0);
+                (mat_order < link_order && slot < totcol && linked_to_ob).then_some(slot)
+            })
+            .collect();
+        stale_slots.sort_unstable();
+        for slot in stale_slots {
+            out.push(format!("material_slots[{slot}].material"));
+        }
+    }
+}
+
+fn resolve_collection_item_id(
+    code: &str,
+    id: ba_blend::Value<'_>,
+    rna_path: &str,
+    op: ba_blend::Value<'_>,
+) -> Option<u64> {
+    if rna_path == "materials" && matches!(code, "ME" | "CU" | "MB") {
+        let totcol = id.int("totcol").max(0) as usize;
+        let mat_bytes = id.data("mat")?;
+        let idx = op.int("subitem_local_index");
+        if idx >= 0 {
+            let i = idx as usize;
+            if i < totcol && (i + 1) * 8 <= mat_bytes.len() {
+                return Some(u64::from_le_bytes(
+                    mat_bytes[i * 8..(i + 1) * 8].try_into().ok()?,
+                ));
+            }
+        } else {
+            let wanted = op.string("subitem_local_name");
+            if !wanted.is_empty() {
+                for i in 0..totcol {
+                    if (i + 1) * 8 > mat_bytes.len() {
+                        break;
+                    }
+                    let ptr = u64::from_le_bytes(mat_bytes[i * 8..(i + 1) * 8].try_into().ok()?);
+                    if ptr != 0
+                        && let Some(mat) = id.get(ptr)
+                        && mat.id_name() == wanted
+                    {
+                        return Some(ptr);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a linked reference ID block from its library file on disk (when present).
+fn resolve_reference_in_libraries<'a, 'b>(
+    resolved: &'a Option<(ba_blend::linked::LinkedGraph, Vec<ba_blend::Blend<'b>>)>,
+    ref_old: u64,
+) -> Option<ba_blend::Value<'a>> {
+    let (graph, files) = resolved.as_ref()?;
+    let loc = graph.id(0, ref_old)?.original.as_ref()?;
+    files.get(loc.file)?.get(loc.old)
+}
+
+/// What a reopen loses from library override data:
+/// - `override_copies`
+/// - `override_properties`
+/// - `override_stale_operations`
+/// - `missing_libraries`
 fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<String> {
     let limit = payload.get("limit").and_then(Json::as_u64).unwrap_or(3) as usize;
     let file = engine.document();
@@ -644,6 +892,24 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
             }
         }
     }
+    let mut copy_olds: HashSet<u64> = HashSet::new();
+    for group in override_groups.values() {
+        let used = group.iter().any(|entry| entry.4 > 0);
+        let active: Vec<&OverrideEntry> = if used {
+            group.iter().filter(|entry| entry.4 > 0).collect()
+        } else {
+            group.iter().collect()
+        };
+        if active.len() < 2 {
+            continue;
+        }
+        let kept = active.iter().min_by_key(|entry| entry.1).unwrap();
+        for entry in &active {
+            if entry.0 != kept.0 {
+                copy_olds.insert(entry.0);
+            }
+        }
+    }
     if !copies.is_empty() {
         let total = copies.len();
         let items: Vec<Json> = copies
@@ -660,6 +926,123 @@ fn reopen_losses(engine: &NativeEngine, payload: &Map<String, Json>) -> Result<S
             .collect();
         out.insert(
             "override_copies".into(),
+            json!({"total": total, "items": items}),
+        );
+    }
+
+    // Resolve external library files once so we can compare override custom properties
+    // against their linked library references.
+    let base_dir = Path::new(&document_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved_libs = file
+        .libraries()
+        .next()
+        .and_then(|_| ba_blend::library::resolve_file_libraries(file, base_dir));
+
+    let mut prop_losses: Vec<(String, String, String)> = Vec::new();
+    let mut stale_losses: Vec<(String, String, String)> = Vec::new();
+    for code in LINKABLE.iter().map(|&(code, _)| code) {
+        let plural = plural_for_code(code).unwrap_or("other");
+        for value in file.ids(code) {
+            if value.ptr("id.lib") != 0 || copy_olds.contains(&value.old()) {
+                continue;
+            }
+            let Some(over) = value.follow("id.override_library") else {
+                continue;
+            };
+            let reference_old = over.ptr("reference");
+            if reference_old == 0 {
+                continue;
+            }
+            let name = value.id_name().to_string();
+
+            // 1. Custom properties that will reset on reopen (ID + pose bones)
+            let ref_value = resolve_reference_in_libraries(&resolved_libs, reference_old)
+                .or_else(|| value.get(reference_old));
+            let mut dropped_props = Vec::new();
+            collect_reset_custom_props(
+                value,
+                value.follow("id.properties"),
+                ref_value.and_then(|rv| rv.follow("id.properties")),
+                "",
+                &mut dropped_props,
+            );
+            if code == "OB"
+                && let Some(pose) = value.follow("pose")
+            {
+                let ref_pose = ref_value.and_then(|rv| rv.follow("pose"));
+                for pchan in pose.list("chanbase") {
+                    let bname = pchan.string("name");
+                    let ref_pchan = ref_pose.and_then(|rp| {
+                        rp.list("chanbase")
+                            .find(|c| c.string("name") == bname)
+                    });
+                    let mut esc = String::with_capacity(bname.len());
+                    for ch in bname.chars() {
+                        if ch == '\\' || ch == '"' {
+                            esc.push('\\');
+                        }
+                        esc.push(ch);
+                    }
+                    let prefix = format!("pose.bones[\"{esc}\"]");
+                    collect_reset_custom_props(
+                        value,
+                        pchan.follow("prop"),
+                        ref_pchan.and_then(|c| c.follow("prop")),
+                        &prefix,
+                        &mut dropped_props,
+                    );
+                }
+            }
+            for prop_path in dropped_props {
+                prop_losses.push((plural.to_string(), name.clone(), prop_path));
+            }
+
+            // 2. Stale override operations
+            let mut stale = Vec::new();
+            collect_stale_operations(code, value, over, &mut stale);
+            for prop_path in stale {
+                stale_losses.push((plural.to_string(), name.clone(), prop_path));
+            }
+        }
+    }
+    if !prop_losses.is_empty() {
+        let total = prop_losses.len();
+        let items: Vec<Json> = prop_losses
+            .iter()
+            .take(limit)
+            .map(|(plural, name, prop)| {
+                json!({
+                    "type": plural_name_singular(plural),
+                    "collection": plural,
+                    "name": name,
+                    "property": prop,
+                })
+            })
+            .collect();
+        out.insert(
+            "override_properties".into(),
+            json!({"total": total, "items": items}),
+        );
+    }
+    if !stale_losses.is_empty() {
+        let total = stale_losses.len();
+        let items: Vec<Json> = stale_losses
+            .iter()
+            .take(limit)
+            .map(|(plural, name, prop)| {
+                json!({
+                    "type": plural_name_singular(plural),
+                    "collection": plural,
+                    "name": name,
+                    "property": prop,
+                })
+            })
+            .collect();
+        out.insert(
+            "override_stale_operations".into(),
             json!({"total": total, "items": items}),
         );
     }
@@ -741,6 +1124,179 @@ fn plural_name_singular(plural: &str) -> &'static str {
 }
 
 impl NativeEngine {
+    /// Synthesize `IDOverrideLibraryProperty` diff operations for local library overrides
+    /// whose fields or overridable custom properties differ from their linked reference
+    /// (`BKE_lib_override_library_main_operations_create` parity on save).
+    pub fn synthesize_override_operations(&mut self) -> Result<usize> {
+        let mut to_add: Vec<(u64, u64, Vec<String>)> = Vec::new();
+        {
+            let file = self.document();
+            if file.ids("LI").next().is_none() {
+                return Ok(0);
+            }
+            let doc_path = self.file_path();
+            let base_dir = Path::new(&doc_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let resolved_libs = ba_blend::library::resolve_file_libraries(file, base_dir);
+
+            for code in LINKABLE.iter().map(|&(code, _)| code) {
+                for value in file.ids(code) {
+                    if value.ptr("id.lib") != 0 {
+                        continue;
+                    }
+                    let Some(over) = value.follow("id.override_library") else {
+                        continue;
+                    };
+                    let ref_old = over.ptr("reference");
+                    if ref_old == 0 {
+                        continue;
+                    }
+                    let Some(ref_val) = resolve_reference_in_libraries(&resolved_libs, ref_old)
+                    else {
+                        continue;
+                    };
+                    let existing: HashSet<String> = over
+                        .list("properties")
+                        .map(|p| p.string("rna_path").to_owned())
+                        .collect();
+                    let mut missing_paths = Vec::new();
+                    let mut check = |rna_path: &str, differs: bool| {
+                        if differs && !existing.contains(rna_path) {
+                            missing_paths.push(rna_path.to_owned());
+                        }
+                    };
+                    match code {
+                        "OB" => {
+                            check("location", value.floats::<3>("loc") != ref_val.floats::<3>("loc"));
+                            check(
+                                "rotation_euler",
+                                value.floats::<3>("rot") != ref_val.floats::<3>("rot"),
+                            );
+                            check(
+                                "rotation_quaternion",
+                                value.floats::<4>("quat") != ref_val.floats::<4>("quat"),
+                            );
+                            let sc_field = if value.field("scale").is_some() {
+                                "scale"
+                            } else {
+                                "size"
+                            };
+                            check(
+                                "scale",
+                                value.floats::<3>(sc_field) != ref_val.floats::<3>(sc_field),
+                            );
+                            let vf = if value.field("visibility_flag").is_some() {
+                                "visibility_flag"
+                            } else {
+                                "restrictflag"
+                            };
+                            check(
+                                "hide_viewport",
+                                (value.int(vf) & 1) != (ref_val.int(vf) & 1),
+                            );
+                            check(
+                                "hide_render",
+                                (value.int(vf) & 4) != (ref_val.int(vf) & 4),
+                            );
+                        }
+                        "MA" => {
+                            check("roughness", value.float("roughness") != ref_val.float("roughness"));
+                            check("metallic", value.float("metallic") != ref_val.float("metallic"));
+                            check(
+                                "diffuse_color",
+                                [value.float("r"), value.float("g"), value.float("b"), value.float("a")]
+                                    != [
+                                        ref_val.float("r"),
+                                        ref_val.float("g"),
+                                        ref_val.float("b"),
+                                        ref_val.float("a"),
+                                    ],
+                            );
+                        }
+                        "CA" => {
+                            check("lens", value.float("lens") != ref_val.float("lens"));
+                            check(
+                                "ortho_scale",
+                                value.float("ortho_scale") != ref_val.float("ortho_scale"),
+                            );
+                        }
+                        "LA" => {
+                            check("energy", value.float("energy") != ref_val.float("energy"));
+                            check(
+                                "color",
+                                [value.float("r"), value.float("g"), value.float("b")]
+                                    != [ref_val.float("r"), ref_val.float("g"), ref_val.float("b")],
+                            );
+                        }
+                        _ => {}
+                    }
+                    // Overridable custom properties that differ from reference
+                    if let (Some(local_grp), Some(ref_grp)) = (
+                        value.follow("id.properties"),
+                        ref_val.follow("id.properties"),
+                    ) {
+                        for prop in local_grp.list("data.group") {
+                            let pname = prop.string("name");
+                            if pname.is_empty() || pname == "_RNA_UI" {
+                                continue;
+                            }
+                            if prop.int("flag") & IDP_FLAG_OVERRIDABLE_LIBRARY == 0 {
+                                continue;
+                            }
+                            if let Some(rp) = ref_grp
+                                .list("data.group")
+                                .find(|rp| rp.string("name") == pname)
+                                && !idprop_equals(prop, rp)
+                            {
+                                let path = idprop_rna_path(pname);
+                                if !existing.contains(&path) {
+                                    missing_paths.push(path);
+                                }
+                            }
+                        }
+                    }
+                    if !missing_paths.is_empty() {
+                        to_add.push((value.old(), over.old(), missing_paths));
+                    }
+                }
+            }
+        }
+        if to_add.is_empty() {
+            return Ok(0);
+        }
+        let total: usize = to_add.iter().map(|(_, _, p)| p.len()).sum();
+        self.edit(move |e| {
+            if e.file.dna().find("IDOverrideLibraryProperty").is_none()
+                || e.file
+                    .dna()
+                    .find("IDOverrideLibraryPropertyOperation")
+                    .is_none()
+            {
+                return Ok(());
+            }
+            for (owner, over_old, paths) in to_add {
+                let over_key = Key::data(owner, over_old);
+                for rna_path in paths {
+                    let mut raw_path = rna_path.into_bytes();
+                    raw_path.push(0);
+                    let path_block = e.raw(owner, &raw_path)?;
+                    let prop = e.add(owner, "IDOverrideLibraryProperty", 1)?;
+                    e.ptr(prop, "rna_path", path_block.old)?;
+                    let op = e.add(owner, "IDOverrideLibraryPropertyOperation", 1)?;
+                    e.int(op, "operation", IDOVERRIDE_LIBRARY_OP_REPLACE)?;
+                    e.int(op, "subitem_reference_index", -1)?;
+                    e.int(op, "subitem_local_index", -1)?;
+                    e.push(prop, "operations", op)?;
+                    e.push(over_key, "properties", prop)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(total)
+    }
+
     pub fn library_json(&mut self, op: &str, payload: &str) -> Result<String> {
         let payload = payload_object(payload)?;
         match op {

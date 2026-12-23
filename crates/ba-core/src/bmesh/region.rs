@@ -1,18 +1,25 @@
 use super::*;
-// Express a displaced corner in its original face's local tangent basis.
-// Keep a distinct basis on each side of a UV seam.
-fn inset_uv(c: &[Corner], i: usize, positions: &[Vec3], delta: Vec3) -> Vec2 {
+
+fn inset_weights(c: &[Corner], i: usize, positions: &[Vec3], delta: Vec3) -> (f32, f32) {
     let b = c[i];
     let a = c[(i + c.len() - 1) % c.len()];
     let d = c[(i + 1) % c.len()];
     let x = positions[a.vertex] - positions[b.vertex];
     let y = positions[d.vertex] - positions[b.vertex];
     let n = x.cross(y);
-    if n.length_squared() == 0. {
-        return b.uv;
+    let n2 = n.length_squared();
+    if n2 == 0. {
+        return (0.0, 0.0);
     }
-    b.uv + ((a.uv - b.uv) * delta.cross(y).dot(n) + (d.uv - b.uv) * x.cross(delta).dot(n))
-        / n.length_squared()
+    (delta.cross(y).dot(n) / n2, x.cross(delta).dot(n) / n2)
+}
+
+fn inset_uv(c: &[Corner], i: usize, positions: &[Vec3], delta: Vec3) -> Vec2 {
+    let b = c[i];
+    let a = c[(i + c.len() - 1) % c.len()];
+    let d = c[(i + 1) % c.len()];
+    let (w1, w2) = inset_weights(c, i, positions, delta);
+    b.uv + (a.uv - b.uv) * w1 + (d.uv - b.uv) * w2
 }
 
 fn miter(v: Vec3, even: bool) -> Vec3 {
@@ -37,7 +44,7 @@ impl Mesh {
                 verts.iter().map(|&i| self.positions[i]).sum::<Vec3>() / verts.len() as f32;
             let mut copies = BTreeMap::new();
             for v in verts {
-                let new = self.add(center + (self.positions[v] - center) * scale + delta);
+                let new = self.add_copy(v, center + (self.positions[v] - center) * scale + delta);
                 copies.insert(v, new);
                 if sel.domain == Domain::Vert {
                     self.edges.push([v, new]);
@@ -49,14 +56,54 @@ impl Mesh {
                     .iter()
                     .flat_map(|f| f.pairs().map(|(a, b)| [a.vertex, b.vertex]))
                     .collect();
+                let mut adj: BTreeMap<[usize; 2], (usize, usize, usize)> = BTreeMap::new();
+                for (fi, f) in self.faces.iter().enumerate() {
+                    let n = f.corners.len();
+                    for ci in 0..n {
+                        let ni = (ci + 1) % n;
+                        adj.entry([f.corners[ci].vertex, f.corners[ni].vertex])
+                            .or_insert((fi, ci, ni));
+                    }
+                }
                 for &i in &sel.ids {
                     let [mut a, mut b] = self.edges[i];
-                    // Boundary strips oppose their neighbor. Explicitly
-                    // extruding an interior edge creates a fin, as in BMesh.
+                    let adj_info = adj.get(&[a, b]).or_else(|| adj.get(&[b, a])).copied();
                     if directed.contains(&[a, b]) && !directed.contains(&[b, a]) {
                         std::mem::swap(&mut a, &mut b);
                     }
-                    self.faces.push(Face::new([a, b, copies[&b], copies[&a]]));
+                    if let Some((fi, ci, ni)) = adj_info {
+                        let f_ref = &self.faces[fi];
+                        let (ca, cb) = if f_ref.corners[ci].vertex == a {
+                            (f_ref.corners[ci], f_ref.corners[ni])
+                        } else {
+                            (f_ref.corners[ni], f_ref.corners[ci])
+                        };
+                        let quad = Face {
+                            corners: vec![
+                                Corner { vertex: a, uv: ca.uv },
+                                Corner { vertex: b, uv: cb.uv },
+                                Corner { vertex: copies[&b], uv: cb.uv },
+                                Corner { vertex: copies[&a], uv: ca.uv },
+                            ],
+                            material: f_ref.material,
+                            smooth: f_ref.smooth,
+                        };
+                        let f_attr = self.attrs.capture_face(fi);
+                        let fc = self.attrs.capture_face_corners(fi, f_ref.corners.len());
+                        let (ea, eb) = if f_ref.corners[ci].vertex == a {
+                            (fc[ci].clone(), fc[ni].clone())
+                        } else {
+                            (fc[ni].clone(), fc[ci].clone())
+                        };
+                        self.faces.push(quad);
+                        self.attrs.push_face(&f_attr, &[ea.clone(), eb.clone(), eb, ea]);
+                    } else {
+                        self.faces.push(Face::new([a, b, copies[&b], copies[&a]]));
+                        let df = self.attrs.default_face();
+                        let dc = self.attrs.default_corner();
+                        self.attrs
+                            .push_face(&df, &[dc.clone(), dc.clone(), dc.clone(), dc]);
+                    }
                 }
             }
             return Ok(());
@@ -73,8 +120,6 @@ impl Mesh {
                 self.offset_region(op, &[i], &all)?;
             }
         } else {
-            // Split by edge connectivity: separate islands need independent
-            // pivot points and vertices even if they touch at a single point.
             let mut incident = BTreeMap::<Edge, Vec<usize>>::new();
             for &i in &sel.ids {
                 for (a, b) in self.faces[i].pairs() {
@@ -157,38 +202,78 @@ impl Mesh {
                     + n.normalize_or_zero() * number(op, "depth", 0.)
             };
             let next = if cap || inward.contains_key(&v) {
-                self.add(q)
+                self.add_copy(v, q)
             } else {
                 self.positions[v] = q;
                 v
             };
             copy.insert(v, next);
         }
+        let mut orig_corners_ca: BTreeMap<usize, Vec<Vec<attrs::AttrElem>>> = BTreeMap::new();
         for &i in ids {
+            let fc = self.attrs.capture_face_corners(i, self.faces[i].corners.len());
+            orig_corners_ca.insert(i, fc);
+        }
+        for &i in ids {
+            let f_attr = self.attrs.capture_face(i);
+            let orig_ca = &orig_corners_ca[&i];
             if cap {
                 let mut bottom = self.faces[i].clone();
                 bottom.corners.reverse();
+                let mut bottom_ca = orig_ca.clone();
+                bottom_ca.reverse();
                 self.faces.push(bottom);
+                self.attrs.push_face(&f_attr, &bottom_ca);
             }
             let source = self.faces[i].corners.clone();
+            let n = source.len();
+            let mut updated_ca = orig_ca.clone();
             for (j, c) in self.faces[i].corners.iter_mut().enumerate() {
                 let v = copy[&c.vertex];
                 if !extrude && v != c.vertex {
-                    c.uv = inset_uv(
-                        &source,
-                        j,
-                        &self.positions,
-                        self.positions[v] - self.positions[c.vertex],
-                    );
+                    let diff = self.positions[v] - self.positions[c.vertex];
+                    c.uv = inset_uv(&source, j, &self.positions, diff);
+                    if !self.attrs.corner_attrs.is_empty() {
+                        let (w1, w2) = inset_weights(&source, j, &self.positions, diff);
+                        let prev = (j + n - 1) % n;
+                        let next = (j + 1) % n;
+                        updated_ca[j] = self.attrs.tangent_corner(
+                            &orig_ca[j],
+                            &orig_ca[prev],
+                            &orig_ca[next],
+                            w1,
+                            w2,
+                        );
+                    }
                 }
                 c.vertex = v;
+            }
+            for (k, attr) in self.attrs.corner_attrs.iter_mut().enumerate() {
+                if let Some(row) = attr.values.get_mut(i) {
+                    for (j, slot) in row.iter_mut().enumerate() {
+                        *slot = updated_ca[j][k];
+                    }
+                }
             }
         }
         for (i, j, a, b) in border {
             let face = &self.faces[i];
             let ring = &face.corners;
-            self.faces
-                .push(face.child([a, b, ring[(j + 1) % ring.len()], ring[j]]));
+            let nj = (j + 1) % ring.len();
+            let quad = face.child([a, b, ring[nj], ring[j]]);
+            let f_attr = self.attrs.capture_face(i);
+            let orig_ca = &orig_corners_ca[&i];
+            let cur_ca = self.attrs.capture_face_corners(i, ring.len());
+            self.faces.push(quad);
+            self.attrs.push_face(
+                &f_attr,
+                &[
+                    orig_ca[j].clone(),
+                    orig_ca[nj].clone(),
+                    cur_ca[nj].clone(),
+                    cur_ca[j].clone(),
+                ],
+            );
         }
         Ok(())
     }
