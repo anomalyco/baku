@@ -42,7 +42,11 @@ impl AnimatedRig {
     /// Enqueue evaluation. Output buffers are reused on the next call; consume
     /// them on the same queue before submitting the next sample.
     pub fn evaluate(&mut self, time: f32) -> Result<(Frame, Vec<Mesh>)> {
-        let frame = self.rig.evaluate(time)?;
+        self.deform(self.rig.evaluate(time)?)
+    }
+
+    /// Evaluate a sampled pose with this player's resident skin streams.
+    pub fn deform(&mut self, frame: Frame) -> Result<(Frame, Vec<Mesh>)> {
         let mut meshes = Vec::with_capacity(self.programs.len());
         for (program, skin) in self.programs.iter_mut().zip(&frame.skins) {
             meshes.push(

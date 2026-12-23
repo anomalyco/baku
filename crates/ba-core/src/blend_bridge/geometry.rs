@@ -5,7 +5,7 @@
 //! Lowering triangulates polygons in corner space, carries UV and material slots, and
 //! expands corner normals only when flat or custom shading needs them.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use ba_blend::{
     mesh::{CustomNormals, Mesh as BlendMesh, MeshDomain},
     writer::Geometry,
@@ -400,6 +400,47 @@ pub(super) fn fan_normals(
         }
     }
     Ok(result)
+}
+
+/// Split triangle fans only at boundaries, non-manifold edges and creases.
+pub fn smooth_by_angle(mesh: &mut ba_scene_graph::Mesh, degrees: f32) -> Result<()> {
+    ensure!(
+        mesh.indices.len() <= i32::MAX as usize / 3
+            && mesh
+                .indices
+                .iter()
+                .flatten()
+                .all(|&i| (i as usize) < mesh.positions.len() && i <= i32::MAX as u32),
+        "invalid smooth topology"
+    );
+    let mut m = BlendMesh {
+        positions: std::mem::take(&mut mesh.positions),
+        corner_verts: mesh.indices.iter().flatten().map(|&i| i as i32).collect(),
+        face_offsets: (0..=mesh.indices.len()).map(|i| (3 * i) as i32).collect(),
+        ..Default::default()
+    };
+    let faces = face_normals(&m, 1);
+    let threshold = degrees.to_radians().cos();
+    let mut edges = HashMap::new();
+    for (f, &[i, j, k]) in mesh.indices.iter().enumerate() {
+        for (a, b) in [(i, j), (j, k), (k, i)] {
+            let (edge, other) = *edges.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                m.edges.push([a as i32, b as i32]);
+                m.sharp_edge.push(false);
+                (m.edges.len() - 1, f)
+            });
+            m.corner_edges.push(edge as i32);
+            if f != other && glam::Vec3::from(faces[f]).dot(faces[other].into()) < threshold {
+                m.sharp_edge[edge] = true;
+            }
+        }
+    }
+    let normals = fan_normals(&m, &faces, None);
+    mesh.positions = m.positions;
+    mesh.normals = normals?;
+    mesh.corner_normals = true;
+    mesh.tri_flags.fill(1);
+    Ok(())
 }
 
 // Face normals do not share reductions. Partition only this independent

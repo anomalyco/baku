@@ -1,0 +1,54 @@
+namespace baku
+
+@derive(Copy) pub struct Asset { pub scene: Scene, pub id: u32 }
+@derive(Copy) pub struct Humanoid { pub asset: Asset }
+
+priv fn load_asset(s: Scene, path: str, kind: u32) -> Asset needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.load_asset(s.handle,cstr(path)?,kind,mut id))? }
+    Asset { scene: s, id }
+}
+pub fn Scene.import_blend(s: Scene, path: str) -> Asset needs { Baku } fails { BaError } {
+    load_asset(s,path,0)?
+}
+pub fn Scene.import_glb(s: Scene, path: str) -> Asset needs { Baku } fails { BaError } {
+    load_asset(s,path,1)?
+}
+/// Requires a staged character with a bound armature or GLB skin.
+pub fn Scene.humanoid(s: Scene, path: str) -> Humanoid needs { Baku } fails { BaError } {
+    Humanoid { asset: load_asset(s,path,if path.ends_with(".glb") { 3 } else { 2 })? }
+}
+pub fn Asset.part(a: Asset, name: str) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.part(a.scene.handle,a.id,cstr(name)?,mut id))? }
+    Obj { scene: a.scene, id }
+}
+priv fn asset_pose(a: Asset, channel: u32, name: str, x: f32, y: f32, z: f32) -> Asset needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.asset_pose(a.scene.handle,a.id,channel,cstr(name)?,x,y,z))? }
+    a
+}
+pub fn Asset.at(a: Asset, x: f32, y: f32, z: f32) -> Asset needs { Baku } fails { BaError } {
+    asset_pose(a,0,"",x,y,z)?
+}
+pub fn Asset.rot(a: Asset, x: f32, y: f32, z: f32) -> Asset needs { Baku } fails { BaError } {
+    asset_pose(a,1,"",x,y,z)?
+}
+pub fn Asset.scale(a: Asset, x: f32, y: f32, z: f32) -> Asset needs { Baku } fails { BaError } {
+    asset_pose(a,2,"",x,y,z)?
+}
+pub fn Humanoid.at(h: Humanoid, x: f32, y: f32, z: f32) -> Humanoid needs { Baku } fails { BaError } {
+    h.asset.at(x,y,z)?
+    h
+}
+pub fn Humanoid.rot(h: Humanoid, x: f32, y: f32, z: f32) -> Humanoid needs { Baku } fails { BaError } {
+    h.asset.rot(x,y,z)?
+    h
+}
+pub fn Humanoid.pose(h: Humanoid, joint: str, x: f32, y: f32, z: f32) -> Humanoid needs { Baku } fails { BaError } {
+    asset_pose(h.asset,3,joint,x,y,z)?
+    h
+}
+pub fn Humanoid.motion(h: Humanoid, path: str, start: u32) -> Humanoid needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.motion(h.asset.scene.handle,h.asset.id,cstr(path)?,start))? }
+    h
+}

@@ -1,0 +1,76 @@
+namespace baku
+
+/// Curved primitives and meshes start with a 60 degree crease threshold.
+pub fn Obj.smooth(o: Obj, angle_deg: f32) -> Obj needs { Baku } fails { BaError } {
+    if angle_deg < 0.0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    expect_ok(Baku.shading(o.scene.handle, o.id, angle_deg))?
+    o
+}
+pub fn Obj.flat(o: Obj) -> Obj needs { Baku } fails { BaError } {
+    expect_ok(Baku.shading(o.scene.handle, o.id, -1.0))?
+    o
+}
+
+priv fn profile(s: Scene, name: str, ring: [f32], path: [f32], n: u32, closed: bool) -> Obj needs { Baku } fails { BaError } {
+    if ring.len % 2 != 0 || path.len % 3 != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.profile(s.handle, cstr(name)?, ring, std.ffi.CSize.from_u64(ring.len / 2),
+            path, std.ffi.CSize.from_u64(path.len / 3), n, if closed { 1 } else { 0 }, mut id))?
+    }
+    Obj { scene: s, id }
+}
+/// Packed radius, Z pairs. Open profiles are capped to the Z axis.
+pub fn Scene.lathe(s: Scene, name: str, rz: [f32], segments: u32, closed: bool) -> Obj needs { Baku } fails { BaError } {
+    if segments < 3 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let empty: Vec<f32> = []
+    profile(s, name, rz, empty, segments, closed)?
+}
+/// Packed XY cross-section and XYZ centerline.
+pub fn Scene.sweep(s: Scene, name: str, xy: [f32], xyz: [f32]) -> Obj needs { Baku } fails { BaError } {
+    profile(s, name, xy, xyz, 0, false)?
+}
+priv fn modify(o: Obj, op: str, x: f32, y: f32, n: u32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.modify(o.scene.handle, o.id, cstr(op)?, x, y, n))? }
+    o
+}
+pub fn Obj.bevel(o: Obj, width: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    modify(o,"bevel",width,0.0,segments)?
+}
+pub fn Scene.rounded_box(s: Scene, name: str, x: f32, y: f32, z: f32, radius: f32, segments: u32) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.rounded_box(s.handle,cstr(name)?,x,y,z,radius,segments,mut id))? }
+    Obj { scene: s, id }
+}
+pub fn Obj.subsurf(o: Obj, levels: u32) -> Obj needs { Baku } fails { BaError } {
+    modify(o,"subsurf",0.0,0.0,levels)?
+}
+pub fn Obj.mirror(o: Obj, axis: str, about: f32) -> Obj needs { Baku } fails { BaError } {
+    modify(o,axis,about,0.0,0)?
+}
+pub fn Obj.displace(o: Obj, height: f32, scale: f32, depth: u32) -> Obj needs { Baku } fails { BaError } {
+    modify(o,"displace",height,scale,depth)?
+}
+/// Union, difference or intersect. The cutter is hidden after success.
+pub fn Obj.boolean(o: Obj, op: str, cutter: Obj) -> Obj needs { Baku } fails { BaError } {
+    same(o.scene,cutter.scene)?
+    provide { std.mem.Arena } { expect_ok(Baku.boolean(o.scene.handle,o.id,cutter.id,cstr(op)?))? }
+    o
+}
+pub fn Scene.lint(s: Scene) needs { Baku } fails { BaError } { expect_ok(Baku.lint(s.handle))? }
+/// Signed world bounding-box gap in metres. Negative means overlapping bounds.
+pub fn clearance(a: Obj, b: Obj) -> f32 needs { Baku } fails { BaError } {
+    same(a.scene,b.scene)?
+    let gap = 0.0f32
+    expect_ok(Baku.clearance(a.scene.handle,a.id,b.id,mut gap))?
+    gap
+}
+
+pub fn Scene.frame(s: Scene, frame: u32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.frame(s.handle,frame))?
+}
+pub fn is_blank(path: str) -> bool needs { Baku } fails { BaError } {
+    let blank = 0u32
+    provide { std.mem.Arena } { expect_ok(Baku.blank(cstr(path)?,mut blank))? }
+    blank != 0
+}

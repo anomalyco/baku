@@ -1178,7 +1178,7 @@ fn displacement_method(blend: &Blend<'_>, m: &Material) -> &'static str {
     }
 }
 
-fn material_graph(
+pub fn material_graph(
     blend: &Blend<'_>,
     m: &Material,
     scene: &mut Scene,
@@ -1245,6 +1245,112 @@ fn material_graph_with_context(
     params.insert("roughness", Value::F32(m.roughness));
     Ok(graph)
 }
+/// Add a homogeneous medium to a compact surface, using the same closure
+/// adapter as imported Principled Volume nodes. Coefficients are per metre.
+pub fn add_medium(
+    graph: &mut MaterialGraph,
+    assets: &mut ba_scene_graph::AssetIndex,
+    absorption: [f32; 3],
+    scatter: [f32; 3],
+    anisotropy: f32,
+) -> Result<()> {
+    let density = (0..3)
+        .map(|i| scatter[i] + absorption[i])
+        .fold(0f32, f32::max);
+    if density == 0. {
+        return Ok(());
+    }
+    let color = scatter.map(|s| s / density);
+    let tint = std::array::from_fn::<_, 3, _>(|i| {
+        let rest = density - scatter[i];
+        if rest > 0. {
+            (1. - (absorption[i] / rest).min(1.)).powi(2)
+        } else {
+            1.
+        }
+    });
+    let volume = medium(assets, color, tint, density, anisotropy, None)?;
+    shader_closure::combine(graph, volume);
+    Ok(())
+}
+
+/// Bind a world-space OpenVDB density grid to its own volume-only shader.
+pub fn add_smoke(
+    scene: &mut Scene,
+    id: ba_scene_graph::Id,
+    name: &str,
+    bytes: Vec<u8>,
+    color: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+) -> Result<()> {
+    let key = volume_grid::binding(scene, u64::from_le_bytes(id[8..].try_into().unwrap()));
+    let volume = medium(
+        &mut scene.assets,
+        color,
+        [0.; 3],
+        density,
+        anisotropy,
+        Some(key),
+    )?;
+    scene.materials.insert(id, volume);
+    scene
+        .assets
+        .0
+        .insert(id, volume_grid::generated(bytes, name, key)?);
+    Ok(())
+}
+
+fn medium(
+    assets: &mut ba_scene_graph::AssetIndex,
+    color: [f32; 3],
+    tint: [f32; 3],
+    density: f32,
+    anisotropy: f32,
+    binding: Option<ba_scene_graph::H>,
+) -> Result<MaterialGraph> {
+    let mut bytes = b"BACL0001".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    for x in color
+        .into_iter()
+        .chain([anisotropy, 0., 0., 1000.])
+        .chain(tint)
+        .chain([1.; 6])
+    {
+        bytes.extend(super::geometry::color_bytes(x));
+    }
+    if let Some(key) = binding {
+        bytes[..8].copy_from_slice(b"BACL0002");
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(b"density");
+        bytes.extend([0u8; 8]);
+        bytes.extend(key);
+    } else {
+        bytes.extend([0u8; 12]);
+    }
+    let mut volume = MaterialGraph {
+        nodes: BTreeMap::new(),
+        links: Vec::new(),
+    };
+    volume.nodes.insert(
+        1,
+        Node {
+            ty: "emission",
+            params: BTreeMap::from([("strength", Value::F32(density))]),
+        },
+    );
+    volume.links.push(ba_scene_graph::shader::Link {
+        src: 1,
+        out: "emission",
+        dst: 0,
+        inlet: "surface",
+    });
+    shader_closure::attach(&mut volume, 1, &mut bytes)
+        .ok_or_else(|| anyhow::anyhow!("invalid medium"))?;
+    assets.intern_encoded(vec![bytes.into()])?;
+    Ok(volume)
+}
+
 pub(super) fn world(w: &ba_blend::scene::World, scene: &mut Scene) -> Result<()> {
     scene.world.shader = scene.resources.material(&MaterialGraph {
         nodes: BTreeMap::from([(

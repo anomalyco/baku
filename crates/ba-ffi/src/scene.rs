@@ -48,6 +48,10 @@ const EPSILON: f32 = 1e-6;
 // across pose changes so a render never reopens a mutable external file.
 #[derive(Default)]
 pub(crate) struct Textures {
+    pub attributes: HashMap<usize, Vec<Vec<u8>>>,
+    pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,
+    pub graphs: HashMap<usize, MaterialGraph>,
+    pub scale: HashMap<usize, [f32; 2]>,
     pub assets: ba_scene_graph::AssetIndex,
     links: Vec<TextureLink>,
     uv_nodes: Vec<UvNode>,
@@ -334,7 +338,7 @@ fn world_radiance(blend: &Blend<'_>, world: &ba_blend::scene::World) -> Result<[
     Ok([r * strength, g * strength, b * strength])
 }
 
-fn import_geometry(
+pub(super) fn import_geometry(
     blend: &Blend<'_>,
     object: &Object,
     mesh: &BlendMesh,
@@ -583,6 +587,48 @@ fn stage_uv_attributes(
         let id = <[u8; 16]>::try_from(&hash[..16]).unwrap();
         assets.0.entry(id).or_insert(data);
     }
+}
+
+/// Bind a stored attribute to the current evaluated positions and entity ID.
+pub(super) fn mesh_attribute(
+    assets: &mut ba_scene_graph::AssetIndex,
+    mesh: &Mesh,
+    index: usize,
+    payload: &[u8],
+) -> Result<()> {
+    let positions: Vec<_> = mesh
+        .positions
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(color_bytes)
+        .collect();
+    let triangles: Vec<_> = mesh
+        .indices
+        .iter()
+        .flatten()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut data = b"BAATTR02".to_vec();
+    data.extend(ba_scene_graph::wire::slab_hash(
+        13,
+        7,
+        12,
+        mesh.positions.len() as u64,
+        &positions,
+    ));
+    data.extend(ba_scene_graph::wire::slab_hash(
+        13,
+        9,
+        12,
+        mesh.indices.len() as u64,
+        &triangles,
+    ));
+    data.extend(id(3, index));
+    data.extend(payload);
+    assets.intern_encoded(vec![data.into()])?;
+    Ok(())
 }
 
 fn color_bytes(value: f32) -> [u8; 4] {
@@ -940,7 +986,7 @@ pub(crate) fn mat4_from_transform(transform: &Transform) -> Result<Mat4> {
     ))
 }
 
-fn transform_from_blend_matrix(matrix: [[f32; 4]; 4]) -> Result<Transform> {
+pub(super) fn transform_from_blend_matrix(matrix: [[f32; 4]; 4]) -> Result<Transform> {
     transform_from_mat4(mat4_from_blend(matrix))
 }
 
@@ -1139,7 +1185,7 @@ fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -
     })
 }
 
-fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
+pub(super) fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
     ensure!(
         shader.base_color.iter().all(|value| value.is_finite()),
         "non-finite base color"
@@ -1224,7 +1270,7 @@ pub(crate) fn atmosphere(graph: &mut ba_scene_graph::Scene, params: [f32; 4]) ->
     Ok(())
 }
 
-fn background_graph(color: [f32; 3]) -> MaterialGraph {
+pub(super) fn background_graph(color: [f32; 3]) -> MaterialGraph {
     MaterialGraph {
         nodes: BTreeMap::from([(
             1,
@@ -1304,12 +1350,40 @@ pub(crate) fn export_frame(
     configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut graph = build_graph(scene, width, height, samples)?;
-    configure(&mut graph)?;
     graph.assets.clone_from(&textures.assets);
+    for bytes in textures.arrays.values() {
+        graph.resources.raw(8, bytes.clone())?;
+    }
+    for (&i, mat) in &textures.graphs {
+        graph.materials.insert(id(5, i), mat.clone());
+    }
+    for (&index, attrs) in &textures.attributes {
+        let mesh = &graph.meshes[&id(4, index)];
+        for attribute in attrs {
+            mesh_attribute(&mut graph.assets, mesh, index, attribute)?;
+        }
+    }
+    configure(&mut graph)?;
+    for mesh in graph.meshes.values_mut() {
+        for (uvs, &slot) in mesh
+            .uv
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&mesh.tri_material)
+        {
+            if let Some([u, v]) = textures.scale.get(&(slot as usize)) {
+                for uv in uvs {
+                    uv[0] *= u;
+                    uv[1] *= v;
+                }
+            }
+        }
+    }
     // The writer shares all material slots. Cycles checks every bound slot
     // for UVs, even on an untextured mesh which never references that slot.
-    if !textures.links.is_empty() {
-        for mesh in graph.meshes.values_mut().filter(|m| m.uv.is_empty()) {
+    if !textures.links.is_empty() || !textures.graphs.is_empty() {
+        for mesh in graph.meshes.values_mut() {
             let mut remap = vec![None; mesh.slots.len()];
             let mut used = Vec::new();
             for slot in &mut mesh.tri_material {
@@ -1320,6 +1394,25 @@ pub(crate) fn export_frame(
                 });
             }
             mesh.slots = used;
+        }
+    }
+    for (index, obj) in scene.meshes.iter().enumerate() {
+        let Some(mesh) = graph.meshes.get(&id(4, index)) else {
+            continue;
+        };
+        if mesh.uv.is_empty()
+            && mesh.slots.iter().any(|slot| {
+                graph.materials.get(slot).is_some_and(|mat| {
+                    mat.nodes.values().any(|node| {
+                        node.ty == "image_texture" && !mat.links.iter().any(|l| l.inlet == "vector")
+                    })
+                })
+            })
+        {
+            bail!(
+                "mesh '{}' has an image map but no UVs; supply Obj.uv per corner",
+                obj.name
+            );
         }
     }
     let mut uv_ids: HashMap<(usize, usize), (u32, &'static str)> = HashMap::new();
@@ -1413,11 +1506,14 @@ fn build_graph(
     ensure!(
         width
             .checked_mul(height)
-            .is_some_and(|pixels| pixels <= 16 << 20 && width <= 16384 && height <= 16384),
+            .is_some_and(|pixels| pixels <= i32::MAX as u32),
         "render dimensions are too large"
     );
     ensure!(samples > 0, "sample count must be positive");
-    ensure!(samples <= 65536, "sample count exceeds BSG1 limit");
+    ensure!(
+        samples <= i32::MAX as u32,
+        "sample count exceeds BSG1 limit"
+    );
     ensure!(
         scene.lens.is_finite() && scene.lens > 0.0,
         "camera lens must be finite and positive"
@@ -1445,10 +1541,6 @@ fn build_graph(
         options: NULL,
     };
 
-    ensure!(
-        scene.meshes.len() <= 4096 && scene.materials.len() <= 1024,
-        "worker scene exceeds geometry or material limit"
-    );
     let fallback = Shader {
         bump_strength: 0.,
         ..Default::default()
@@ -1546,16 +1638,9 @@ fn build_graph(
         },
     );
 
-    let mut mesh_budget = 32_000_000usize;
     for (index, object) in scene.meshes.iter().enumerate() {
         let what = format!("mesh '{}'", object.name);
         let input = &object.geometry;
-        let faces = input.face_offsets.len().saturating_sub(1);
-        let triangles = input.corner_verts.len().saturating_sub(faces * 2);
-        mesh_budget = mesh_budget
-            .checked_sub(input.positions.len())
-            .and_then(|n| n.checked_sub(triangles))
-            .context("worker geometry budget exceeded")?;
         let geometry = export_geometry(input, &material_ids, &what)?;
         let mesh_id = id(4, index);
         graph.meshes.insert(mesh_id, geometry);

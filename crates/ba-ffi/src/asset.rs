@@ -1,0 +1,357 @@
+//! An import owns one contiguous range of mesh handles. Motion changes a
+//! sampled copy, never the bind pose. All paths are resolved at import.
+use super::*;
+use anyhow::{Context, ensure};
+use ba_anim::{bmot::BmotClip, rig::Rig};
+use ba_blend::writer::Shader;
+use ba_geonodes_gpu::{AnimatedRig, Engine};
+use glam::{Mat4, Quat, Vec3};
+use std::path::Path;
+
+mod glb;
+
+struct Player {
+    engine: Engine,
+    rig: AnimatedRig,
+    targets: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Asset {
+    first: usize,
+    names: Vec<String>,
+    placement: Transform,
+    rigs: Vec<Player>,
+    glb: Option<glb::Skeleton>,
+    pose: HashMap<String, Quat>,
+    clip: Option<(u32, BmotClip)>,
+}
+
+impl Asset {
+    pub fn contains(&self, id: u32) -> bool {
+        (self.first..self.first + self.names.len()).contains(&(id as usize))
+    }
+    fn joint(&self, name: &str) -> bool {
+        self.rigs
+            .iter()
+            .any(|p| p.rig.rig().pose().names().contains_key(name))
+            || self.glb.as_ref().is_some_and(|g| g.joint(name))
+    }
+    pub fn sample(&mut self, scene: &mut Scene, frame: u32) -> anyhow::Result<()> {
+        let meshes = &mut scene.meshes[self.first..self.first + self.names.len()];
+        let mut rotations = HashMap::new();
+        let mut placement = scene::mat4_from_transform(&self.placement)?;
+        if let Some((start, clip)) = &self.clip
+            && frame >= *start
+        {
+            let t = (frame - start) as usize;
+            let f = if clip.looping {
+                t % clip.frame_count()
+            } else {
+                t.min(clip.frame_count() - 1)
+            };
+            for (i, name) in clip.joint_names.iter().enumerate() {
+                rotations.insert(
+                    name.as_str(),
+                    Quat::from_array(clip.joint_quat(f, i)).normalize(),
+                );
+            }
+            placement *=
+                Mat4::from_translation(Vec3::from(clip.root_pos[f]) - Vec3::from(clip.root_pos[0]));
+        }
+        rotations.extend(self.pose.iter().map(|(k, &q)| (k.as_str(), q)));
+        for p in &mut self.rigs {
+            let rig = p.rig.rig();
+            let local: Vec<_> = rotations
+                .iter()
+                .filter_map(|(name, q)| rig.pose().names().get(*name).map(|i| (*i, *q)))
+                .collect();
+            let pose = rig.evaluate_pose(frame as f32, &local)?;
+            let (pose, evaluated) = p.rig.deform(pose)?;
+            for ((&slot, mesh), skin) in p.targets.iter().zip(evaluated).zip(pose.skins) {
+                let obj = &mut meshes[slot];
+                let data = p.engine.download(&mesh.positions)?;
+                ensure!(
+                    data.len() == obj.geometry.positions.len(),
+                    "skin topology changed"
+                );
+                obj.geometry.positions =
+                    data.into_iter().map(|v| v.truncate().to_array()).collect();
+                obj.transform = scene::transform_from_mat4(pose.world * skin.to_armature)?;
+            }
+            p.engine.wait()?;
+        }
+        if let Some(g) = &self.glb {
+            g.sample(meshes, &rotations)?;
+        }
+        for obj in meshes {
+            obj.transform = scene::transform_from_mat4(
+                placement * scene::mat4_from_transform(&obj.transform)?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Import {
+    asset: Asset,
+    objects: Vec<MeshObject>,
+    materials: Vec<Shader>,
+    graph: ba_scene_graph::Scene,
+}
+
+impl Import {
+    fn blend(path: &Path) -> anyhow::Result<Self> {
+        let file = ba_blend::Blend::from_reader(fs::File::open(path)?, usize::MAX)?;
+        let mut out = Self::default();
+        let mut ids = HashMap::new();
+        for m in file.materials() {
+            let id = out.materials.len();
+            let graph = ba_core::blend_bridge::material_graph(
+                &file,
+                &m,
+                &mut out.graph,
+                path.parent().unwrap(),
+            )?;
+            out.graph.materials.insert(scene::id(5, id), graph);
+            out.materials.push(Shader {
+                name: m.name,
+                base_color: m.base_color,
+                roughness: m.roughness,
+                metallic: m.metallic,
+                bump_strength: 0.,
+                ..Default::default()
+            });
+            ids.insert(m.old, id);
+        }
+        let mut skins: HashMap<u64, Vec<usize>> = HashMap::new();
+        for o in file.objects().filter(|o| o.visible && o.kind == "MESH") {
+            let mesh = file.mesh(o.data)?;
+            if mesh.face_count() == 0 {
+                continue;
+            }
+            let mut geometry = scene::import_geometry(&file, &o, &mesh, &ids, &out.materials)
+                .with_context(|| o.name.clone())?;
+            if geometry.material_indices.is_empty() {
+                let fallback = *ids.entry(0).or_insert_with(|| {
+                    out.materials.push(Shader {
+                        bump_strength: 0.,
+                        ..Default::default()
+                    });
+                    out.materials.len() - 1
+                });
+                geometry.material_indices = vec![fallback as i32; mesh.face_count()];
+            }
+            for m in o.modifiers.iter().filter(|m| m.kind == "ARMATURE") {
+                if let Some(id) = m.target {
+                    skins.entry(id).or_default().push(out.objects.len());
+                }
+            }
+            out.objects.push(MeshObject {
+                name: o.name,
+                geometry,
+                transform: scene::transform_from_blend_matrix(o.matrix_world)?,
+            });
+        }
+        for o in file.objects().filter(|o| o.kind == "ARMATURE") {
+            let Some(targets) = skins.remove(&o.old) else {
+                continue;
+            };
+            let names: Vec<_> = targets
+                .iter()
+                .map(|&i| out.objects[i].name.as_str())
+                .collect();
+            let rig =
+                Rig::read(&file, &o.name, &names).with_context(|| format!("binding {}", o.name))?;
+            let engine = Engine::auto();
+            out.asset.rigs.push(Player {
+                rig: AnimatedRig::prepare(&engine, rig)?,
+                engine,
+                targets,
+            });
+        }
+        ensure!(skins.is_empty(), "unresolved armature");
+        Ok(out)
+    }
+
+    fn install(mut self, d: &mut Document, require_rig: bool) -> anyhow::Result<u32> {
+        ensure!(!self.objects.is_empty(), "no visible mesh");
+        ensure!(
+            !require_rig
+                || !self.asset.rigs.is_empty()
+                || self.asset.glb.as_ref().is_some_and(|g| g.rigged()),
+            "no bound skin"
+        );
+        let id = d.film.assets.len() as u32;
+        self.asset.first = d.scene.meshes.len();
+        let offset = d.scene.materials.len();
+        for graph in self.graph.materials.values() {
+            for value in graph.nodes.values().flat_map(|node| node.params.values()) {
+                if let ba_scene_graph::shader::Value::Array(hash) = value {
+                    let bytes = self
+                        .graph
+                        .resources
+                        .bytes(*hash)
+                        .context("shader lookup table")?;
+                    d.textures
+                        .arrays
+                        .entry(*hash)
+                        .or_insert_with(|| bytes.to_vec());
+                }
+            }
+        }
+        for (i, mut mat) in self.materials.into_iter().enumerate() {
+            if let Some(graph) = self.graph.materials.remove(&scene::id(5, i)) {
+                d.textures.graphs.insert(offset + i, graph);
+            }
+            mat.name = format!("Asset.{id}.Mat.{i}");
+            d.scene.materials.push(mat);
+        }
+        // Imported point and corner layers reference the original object by
+        // name and bind-position hash. Rebind to the actor on every sample.
+        for (key, data) in self.graph.assets.0 {
+            if data.starts_with(b"BAATTR01") {
+                let n = u32::from_le_bytes(
+                    data.get(72..76)
+                        .context("invalid mesh attribute")?
+                        .try_into()?,
+                ) as usize;
+                let name =
+                    std::str::from_utf8(data.get(76..76 + n).context("invalid attribute owner")?)?;
+                if let Some(i) = self.objects.iter().position(|o| o.name == name) {
+                    d.textures
+                        .attributes
+                        .entry(self.asset.first + i)
+                        .or_default()
+                        .push(data[76 + n..].to_vec());
+                }
+            } else {
+                d.textures.assets.0.insert(key, data);
+            }
+        }
+        for (i, mut obj) in self.objects.into_iter().enumerate() {
+            self.asset.names.push(obj.name);
+            obj.name = format!("Asset.{id}.Mesh.{i}");
+            for slot in &mut obj.geometry.material_indices {
+                *slot += offset as i32;
+            }
+            d.film
+                .smooth
+                .insert(d.scene.meshes.len() as u32, model::AUTO);
+            d.scene.meshes.push(obj);
+        }
+        d.film.assets.push(self.asset);
+        Ok(id)
+    }
+}
+
+/// # Safety
+/// path is a UTF-8 C string. out receives a scene-local asset index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_import(
+    scene: u64,
+    path: *const c_char,
+    kind: u32,
+    out: *mut u32,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let out = pointer(out)?;
+        let path = fs::canonicalize(unsafe { text(path)? }).map_err(io)?;
+        let data = match kind {
+            0 | 2 => Import::blend(&path),
+            1 | 3 => Import::glb(&path),
+            _ => return Err(invalid("import format")),
+        }
+        .map_err(engine)?;
+        let id = data.install(d, kind >= 2).map_err(engine)?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+fn asset(d: &mut Document, id: u32) -> Result<&mut Asset> {
+    d.film
+        .assets
+        .get_mut(id as usize)
+        .ok_or_else(|| invalid("asset index"))
+}
+
+/// # Safety
+/// name is an original mesh name. out receives an ordinary mesh handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_part(
+    scene: u64,
+    id: u32,
+    name: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        with(&SCENES, scene, |d| {
+            let a = asset(d, id)?;
+            let name = unsafe { text(name)? };
+            let i = a
+                .names
+                .iter()
+                .position(|s| *s == name)
+                .ok_or_else(|| invalid("unknown asset mesh"))?;
+            unsafe { pointer(out)?.write((a.first + i) as u32) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// name is a bone name for channel 3, otherwise ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_asset_pose(
+    scene: u64,
+    id: u32,
+    channel: u32,
+    name: *const c_char,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let a = asset(d, id)?;
+        let v = [x, y, z];
+        if !v.into_iter().all(f32::is_finite) {
+            return Err(invalid("nonfinite pose"));
+        }
+        match channel {
+            0 => a.placement.location = v,
+            1 => a.placement.rotation = v,
+            2 if !v.contains(&0.) => a.placement.scale = v,
+            3 => {
+                let bone = unsafe { text(name)? };
+                if !a.joint(&bone) {
+                    return Err(invalid("unknown joint"));
+                }
+                a.pose
+                    .insert(bone, Quat::from_euler(glam::EulerRot::ZYX, z, y, x));
+            }
+            _ => return Err(invalid("invalid pose channel or scale")),
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// path is a readable UTF-8 C string naming a native motion clip.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_motion(
+    scene: u64,
+    id: u32,
+    path: *const c_char,
+    start: u32,
+) -> BaStatus {
+    film::edit(scene, |d| {
+        let a = asset(d, id)?;
+        let clip = BmotClip::read_from_file(unsafe { text(path)? }).map_err(engine)?;
+        if clip.frame_count() == 0 || !clip.joint_names.iter().all(|s| a.joint(s)) {
+            return Err(invalid("motion must target this rig's joint names"));
+        }
+        a.clip = Some((start, clip));
+        Ok(())
+    })
+}

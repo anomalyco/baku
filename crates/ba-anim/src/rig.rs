@@ -809,6 +809,11 @@ impl Rig {
         Ok(out)
     }
     pub fn evaluate(&self, frame: f32) -> Result<Frame> {
+        self.evaluate_pose(frame, &[])
+    }
+
+    /// Local quaternion overrides are applied after action sampling and before constraints.
+    pub fn evaluate_pose(&self, frame: f32, rotations: &[(usize, Quat)]) -> Result<Frame> {
         ensure!(frame.is_finite(), "invalid frame");
         let mut objects = HashMap::<u64, ObjectSpace>::with_capacity(self.objects.len());
         let mut rig_values = Values::new();
@@ -871,6 +876,15 @@ impl Rig {
                 local
             };
             objects.insert(obj.id, ObjectSpace { world, local });
+        }
+        if !rotations.is_empty() {
+            binding::apply_pose(&rig_values, self.pose.names(), &mut channels)?;
+            for &(i,q) in rotations {
+                let channel = channels.get_mut(i).context("unknown bone")?;
+                ensure!(q.is_normalized(), "invalid bone rotation");
+                channel.rotation_mode = 0;
+                channel.rotation_quaternion = q;
+            }
         }
         self.external.sample(frame, &mut objects)?;
         let world = objects.get(&self.id).context("missing rig")?.world;

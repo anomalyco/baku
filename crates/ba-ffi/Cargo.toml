@@ -26,6 +26,8 @@ ba-ui-rpc = { path = "../ba-ui-rpc" }
 anyhow.workspace = true
 blake3.workspace = true
 glam = "0.30"
+ba-native-script = { path = "../ba-native-script" }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 hex = "0.4"
 png = "0.18"
 serde.workspace = true
@@ -41,7 +43,6 @@ libc.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
-ba-native-script = { path = "../ba-native-script" }
 exr.workspace = true
 image.workspace = true
 

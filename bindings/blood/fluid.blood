@@ -1,0 +1,243 @@
+namespace baku
+
+/// Optical coefficients are linear and densities are inverse metres.
+@repr(C)
+pub struct BeerLambert {
+    pub custom: u32 = 1
+    pub ior: f32 = 1.333
+    pub roughness: f32 = 0.02
+    pub transmission: f32 = 1.0
+    pub sss: f32 = 0.0
+    pub base_color: [f32; 3] = [1.0,1.0,1.0]
+    pub absorption_color: [f32; 3] = [1.0,1.0,1.0]
+    pub absorption_density: f32 = 0.0
+    pub scatter_color: [f32; 3] = [1.0,1.0,1.0]
+    pub scatter_density: f32 = 0.0
+    pub anisotropy: f32 = 0.0
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = 0.03
+}
+@derive(Copy) pub enum LiquidPreset { Water, ArterialBlood, ThickBlood, Honey, Oil, Milk, Slime, Ooze, Mercury }
+pub fn liquid(preset: LiquidPreset) -> LiquidLook {
+    let name = match preset {
+        .Water => "water", .ArterialBlood => "blood", .ThickBlood => "thick_blood",
+        .Honey => "honey", .Oil => "oil", .Milk => "milk", .Slime => "slime",
+        .Ooze => "ooze", .Mercury => "mercury"
+    }
+    LiquidLook { preset: name }
+}
+/// Native presets: water, blood (ArterialBlood), thick_blood, honey, oil, milk, slime, ooze, mercury.
+pub struct LiquidLook {
+    pub preset: str = "blood"
+    pub optics: Option<BeerLambert> = .None
+}
+priv fn material_id(s: Scene, material: Option<Mat>) -> u32 fails { BaError } {
+    match material {
+        .None => 4294967295u32,
+        .Some { value } => { same(s,value.scene)?; value.id }
+    }
+}
+@derive(Copy) @repr(C)
+pub struct FluidCollider {
+    pub scene: u64 = 0
+    pub id: u32 = 0
+    pub sticky: u32 = 0
+    pub center: [f32; 3] = [0.0,0.0,0.0]
+    pub half_extents: [f32; 3] = [0.0,0.0,0.0]
+}
+pub fn FluidCollider.box(center: [f32; 3], half_extents: [f32; 3], sticky: bool) -> FluidCollider {
+    FluidCollider { center, half_extents, sticky: if sticky { 1 } else { 0 } }
+}
+pub fn FluidCollider.mesh(o: Obj, sticky: bool) -> FluidCollider {
+    FluidCollider { scene: o.scene.handle, id: o.id, sticky: if sticky { 1 } else { 0 } }
+}
+@derive(Copy) pub struct AirShear {
+    pub rate: f32 = 0.0
+    pub weber: f32 = 3.0
+    pub eject: f32 = 0.2
+}
+pub struct Fluid {
+    pub look: LiquidLook = LiquidLook {}
+    pub material: Option<Mat> = .None
+    pub colliders: Vec<FluidCollider> = []
+    pub shear: AirShear = AirShear {}
+    pub min: [f32; 3] = [-1.0,-1.0,0.0]
+    pub max: [f32; 3] = [1.0,1.0,2.0]
+    pub grid: [u32; 3] = [96,96,96]
+    pub fps: f32 = 24.0
+    pub origin: [f32; 3] = [0.0,0.0,0.25]
+    pub velocity: [f32; 3] = [0.0,0.0,5.0]
+    pub radius: f32 = 0.065
+    pub first: u32 = 0
+    pub last: u32 = 6
+    pub spread: f32 = 0.0
+    pub turbulence: f32 = 0.0
+    pub particles_per_cell: u32 = 8
+    pub jitter: f32 = 0.7
+}
+@repr(C) pub struct BaJet {
+    pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
+    pub origin: [f32; 3], pub velocity: [f32; 3], pub radius: f32, pub first: u32, pub last: u32
+    pub rate: f32, pub weber: f32, pub eject: f32, pub spread: f32, pub turbulence: f32
+}
+pub fn Fluid.at(j: Fluid, x: f32, y: f32, z: f32) -> Fluid { Fluid { origin: [x,y,z], ..j.clone() } }
+pub fn Fluid.air_shear(j: Fluid, rate: f32, weber: f32, eject: f32) -> Fluid {
+    Fluid { shear: AirShear { rate, weber, eject }, ..j.clone() }
+}
+pub fn Scene.jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
+    let jets: [BaJet; 1] = [BaJet {
+        min: j.min, max: j.max, grid: j.grid, fps: j.fps, origin: j.origin, velocity: j.velocity
+        radius: j.radius, first: j.first, last: j.last, rate: j.shear.rate, weber: j.shear.weber
+        eject: j.shear.eject, spread: j.spread, turbulence: j.turbulence
+    }]
+    let look: [BeerLambert; 1] = [j.look.optics.clone() ?? BeerLambert { custom: 0 }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.fluid(s.handle,cstr(j.look.preset)?,material_id(s,j.material)?,jets,look,
+            j.colliders,j.particles_per_cell,j.jitter))?
+    }
+}
+pub fn Scene.blood_jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
+    s.jet(Fluid { look: LiquidLook { preset: "blood", ..j.look.clone() }, ..j.clone() })?
+}
+
+@derive(Copy) pub struct RainOptics {
+    pub tint: [f32; 3] = [1.0,0.035,0.018]
+    pub width: f32 = 2.65
+    pub opacity: f32 = 0.9
+    pub roughness: f32 = 0.15
+    pub glint: f32 = 21.0
+    pub show_streaks: bool = true
+}
+pub struct Puddle {
+    pub preset: str = "blood_pool"
+    pub center: [f32; 2] = [0.0,0.0]
+    pub radius: [f32; 2] = [0.65,0.45]
+    pub z: f32 = 0.0
+    pub depth_mm: f32 = 3.0
+    pub resolution: u32 = 256
+    pub shape_noise: f32 = 0.18
+    pub wet_rim_m: f32 = 0.018
+    pub preroll: u32 = 32
+}
+@derive(Copy) pub struct ShallowWater {
+    pub grid: [u32; 2] = [512,512]
+    pub origin: [f32; 2] = [-4.0,-4.0]
+    pub size: [f32; 2] = [8.0,8.0]
+    pub depth: f32 = 0.45
+    pub z: f32 = 0.0
+    pub drag: f32 = 0.35
+}
+@derive(Copy) pub struct ThinFilm {
+    pub grid: [u32; 2] = [512,512]
+    pub origin: [f32; 3] = [-1.0,0.0,0.0]
+    pub tangent_u: [f32; 3] = [1.0,0.0,0.0]
+    pub tangent_v: [f32; 3] = [0.0,0.0,1.0]
+    pub size: [f32; 2] = [2.0,2.0]
+    pub viscosity: f32 = 0.045
+    pub tension: f32 = 0.058
+}
+pub struct SurfaceDrops {
+    pub preset: str = "glass_rain"
+    pub origin: [f32; 3] = [-1.0,0.0,0.0]
+    pub tangent_u: [f32; 3] = [1.0,0.0,0.0]
+    pub tangent_v: [f32; 3] = [0.0,0.0,1.0]
+    pub size: [f32; 2] = [2.0,2.0]
+    pub count: u32 = 2000
+    pub sliding: u32 = 20
+    pub mist: f32 = 0.0
+}
+pub struct Rain {
+    pub look: LiquidLook = LiquidLook {}
+    pub material: Option<Mat> = .None
+    pub optics: Option<RainOptics> = .None
+    pub pool: Option<Puddle> = .None
+    pub shallow_water: Option<ShallowWater> = .None
+    pub thin_film: Option<ThinFilm> = .None
+    pub surface_drops: Option<SurfaceDrops> = .None
+    pub drops: u32 = 2400
+    pub seed: u32 = 42
+    pub fps: f32 = 24.0
+    pub rate_mm_hr: f32 = 19.0
+    pub min: [f32; 3] = [-2.0,-2.0,0.0]
+    pub max: [f32; 3] = [2.0,2.0,3.0]
+    pub wind: [f32; 2] = [0.25,0.9]
+    pub shutter_angle: f32 = 145.0
+    pub min_mm: f32 = 1.35
+    pub max_mm: f32 = 4.2
+    pub gust: f32 = 0.4
+    pub shear: f32 = 0.2
+    pub splash: f32 = 0.26
+}
+@repr(C) pub struct BaRain {
+    pub drops: u32, pub seed: u32, pub fps: f32, pub rate_mm_hr: f32
+    pub min: [f32; 3], pub max: [f32; 3], pub wind: [f32; 2]
+    pub center: [f32; 2], pub radius: [f32; 2], pub z: f32
+}
+@repr(C) pub struct BaWeather {
+    pub tint: [f32; 3], pub width: f32, pub opacity: f32, pub roughness: f32, pub glint: f32, pub show_streaks: u32, pub override_optics: u32
+    pub shutter_angle: f32, pub min_mm: f32, pub max_mm: f32, pub gust: f32, pub shear: f32, pub splash: f32
+    pub depth_mm: f32, pub resolution: u32, pub shape_noise: f32, pub wet_rim_m: f32, pub preroll: u32
+    pub water_grid: [u32; 2], pub water_origin: [f32; 2], pub water_size: [f32; 2], pub water_depth: f32, pub water_z: f32, pub drag: f32
+    pub film_grid: [u32; 2], pub film_origin: [f32; 3], pub film_u: [f32; 3], pub film_v: [f32; 3], pub film_size: [f32; 2], pub viscosity: f32, pub tension: f32
+    pub surface_origin: [f32; 3], pub surface_u: [f32; 3], pub surface_v: [f32; 3], pub surface_size: [f32; 2], pub count: u32, pub sliding: u32, pub mist: f32
+}
+pub fn Rain.puddle(r: Rain, x: f32, y: f32, z: f32, rx: f32, ry: f32) -> Rain {
+    Rain { pool: .Some { value: Puddle { center: [x,y], radius: [rx,ry], z } }, ..r.clone() }
+}
+pub fn Scene.rain(s: Scene, r: Rain) needs { Baku } fails { BaError } {
+    let o = r.optics ?? RainOptics {}
+    let p = r.pool.clone() ?? Puddle { radius: [0.0,0.0] }
+    let w = r.shallow_water ?? ShallowWater { grid: [0,0] }
+    let f = r.thin_film ?? ThinFilm { grid: [0,0] }
+    let d = r.surface_drops.clone() ?? SurfaceDrops { count: 0 }
+    let cfg: [BaRain; 1] = [BaRain {
+        drops: r.drops, seed: r.seed, fps: r.fps, rate_mm_hr: r.rate_mm_hr
+        min: r.min, max: r.max, wind: r.wind, center: p.center, radius: p.radius, z: p.z
+    }]
+    let look: [BeerLambert; 1] = [r.look.optics.clone() ?? BeerLambert { custom: 0 }]
+    let weather: [BaWeather; 1] = [BaWeather {
+        tint: o.tint, width: o.width, opacity: o.opacity, roughness: o.roughness
+        glint: o.glint, show_streaks: if o.show_streaks { 1 } else { 0 }
+        override_optics: if r.optics.is_some() { 1 } else { 0 }
+        shutter_angle: r.shutter_angle, min_mm: r.min_mm, max_mm: r.max_mm, gust: r.gust, shear: r.shear, splash: r.splash
+        depth_mm: p.depth_mm, resolution: p.resolution, shape_noise: p.shape_noise, wet_rim_m: p.wet_rim_m, preroll: p.preroll
+        water_grid: w.grid, water_origin: w.origin, water_size: w.size, water_depth: w.depth, water_z: w.z, drag: w.drag
+        film_grid: f.grid, film_origin: f.origin, film_u: f.tangent_u, film_v: f.tangent_v, film_size: f.size, viscosity: f.viscosity, tension: f.tension
+        surface_origin: d.origin, surface_u: d.tangent_u, surface_v: d.tangent_v, surface_size: d.size, count: d.count, sliding: d.sliding, mist: d.mist
+    }]
+    provide { std.mem.Arena } {
+        expect_ok(Baku.weather(s.handle,cstr(r.look.preset)?,material_id(s,r.material)?,cfg,look,weather,cstr(p.preset)?,cstr(d.preset)?))?
+    }
+}
+pub fn Scene.blood_rain(s: Scene, r: Rain) needs { Baku } fails { BaError } {
+    s.rain(Rain { look: LiquidLook { preset: "blood", ..r.look.clone() }, ..r.clone() })?
+}
+
+@repr(C) pub struct VdbSmoke {
+    pub min: [f32; 3] = [-1.0,-1.0,0.0]
+    pub max: [f32; 3] = [1.0,1.0,2.0]
+    pub grid: [u32; 3] = [96,96,96]
+    pub fps: f32 = 24.0
+    pub center: [f32; 3] = [0.0,0.0,0.25]
+    pub radius: f32 = 0.12
+    pub first: u32 = 0
+    pub last: u32 = 24
+    pub density: f32 = 1.0
+    pub temperature_k: f32 = 650.0
+    pub speed: f32 = 1.0
+    pub emission_rate: f32 = 1.0
+    pub color: [f32; 3] = [0.5,0.5,0.5]
+    pub density_scale: f32 = 1.0
+    pub anisotropy: f32 = 0.0
+    pub threshold: f32 = 0.001
+}
+@derive(Copy) pub struct Smoke { pub scene: Scene, pub id: u32 }
+pub fn Scene.vdb_smoke(s: Scene, smoke: VdbSmoke) -> Smoke needs { Baku } fails { BaError } {
+    let cfg: [VdbSmoke; 1] = [smoke.clone()]
+    let id = 0u32
+    expect_ok(Baku.smoke(s.handle,cfg,mut id))?
+    Smoke { scene: s, id }
+}
+pub fn Smoke.save_vdb(v: Smoke, path: str, frame: u32) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.vdb(v.scene.handle,v.id,frame,cstr(path)?))? }
+}
