@@ -1165,6 +1165,11 @@ pub(super) fn publish_rain(
             materials
                 .bind(engine, name, layer, looks.get(name).copied())
                 .map_err(error)?;
+            if matches!(layer.as_str(), "shallow_water" | "rain")
+                && let Ok(obj) = engine.find(Kind::Object, name)
+            {
+                let _ = engine.set_bool(obj, "visible_shadow", false);
+            }
             visibility(engine, name, *frame, frame.saturating_add(1)).map_err(error)?;
         }
         let mut patches = engine.field_edits();
@@ -1187,6 +1192,11 @@ pub(super) fn publish_rain(
             let user = material::user_material(engine, name);
             upload_mesh(engine, name, &geometry.surface, geometry.faces.as_deref())?;
             materials.bind(engine, name, layer, user).map_err(error)?;
+            if matches!(layer.as_str(), "shallow_water" | "rain")
+                && let Ok(obj) = engine.find(Kind::Object, name)
+            {
+                let _ = engine.set_bool(obj, "visible_shadow", false);
+            }
         }
     }
     out.decode_ms = round_ms(decoded.as_secs_f64() * 1000.0);
