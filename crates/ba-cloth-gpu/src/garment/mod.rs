@@ -6,6 +6,7 @@
 //! `stages` in order, and takes the new velocity from the distance covered.
 mod assembly;
 mod gpu;
+pub mod measure;
 mod sim;
 mod types;
 pub use sim::Simulation;
