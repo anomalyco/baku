@@ -455,7 +455,7 @@ pub fn resolve_ocio_config(worker: &Path, bundled: &[PathBuf]) -> Option<PathBuf
 
 pub fn discover_binary(requested: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
-        return discover_worker(&[]);
+        return discover_worker(&bundled_dirs_from_exe());
     }
     if is_blood_worker_selector(requested.as_os_str()) {
         let bundled = bundled_dirs_from_exe();
