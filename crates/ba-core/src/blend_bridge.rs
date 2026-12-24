@@ -790,6 +790,7 @@ fn is_settings_asset(data: &[u8]) -> bool {
         || [
             b"BAHAIR01" as &[u8],
             b"BAHAIR02",
+            b"BAHAIR03",
             b"BACNR001",
             b"BALINK01",
             b"BALUV001",
@@ -2513,6 +2514,7 @@ fn lower_impl(
         &nodes_context,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
+    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old));
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {

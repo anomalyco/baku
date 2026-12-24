@@ -783,7 +783,7 @@ impl Document {
                 graph.frame = i32::try_from(frame)?;
                 self.film.objects.export(graph, &light_spreads)?;
                 if let Some(exposure) = exposure {
-                    exposure.export(graph, &sample, &self.film.objects)?;
+                    exposure.export(graph, &sample)?;
                 }
                 for (i, label, weights) in rain {
                     liquid::rain_attribute(graph, i, label, weights)?;

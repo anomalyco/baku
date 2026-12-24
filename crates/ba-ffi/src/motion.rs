@@ -79,7 +79,6 @@ impl Exposure {
         &self,
         g: &mut ba_scene_graph::Scene,
         sample: &film::Sample<'_>,
-        objects: &objects::Objects,
     ) -> anyhow::Result<()> {
         let [open, _, close] = self.frames;
         g.render.shutter = [open, close];
@@ -130,11 +129,6 @@ impl Exposure {
             )?;
         }
         for (i, object) in sample.scene.meshes.iter().enumerate() {
-            // BAHAIR01 consumes keys instead of the proxy vertices. Cycles
-            // accepts transform motion but no deform stream on this proxy.
-            if objects.curves.contains_key(&(i as u32)) {
-                continue;
-            }
             let Some(mesh) = g.meshes.get_mut(&scene::id(4, i)) else {
                 continue;
             };

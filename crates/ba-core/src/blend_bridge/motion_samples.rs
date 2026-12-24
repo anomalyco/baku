@@ -2,6 +2,7 @@
 //! The surface hook runs before BSG1 entities and meshes exist, so bind by a
 //! content-addressed BAMOT001 asset payload consumed by the worker.
 use crate::blend_bridge::{animation, constraints, matrix, members, rigs, shapes, world_transform};
+use crate::dom::frame_data::{self, DeformSample};
 use anyhow::Result;
 use ba_blend::{
     Blend,
@@ -67,9 +68,36 @@ fn deform_positions(
     object: &Object,
     frame: f32,
     skins: &HashMap<u64, Vec<[f32; 3]>>,
+    computed: &DeformSample,
 ) -> Option<Vec<[f32; 3]>> {
     if object.ty != ObjectType::Mesh {
         return None;
+    }
+    if let Some(points) = computed.get(&object.old) {
+        if object.modifiers.iter().all(|m| !m.show_render) {
+            return Some(points.as_ref().clone());
+        }
+        // The worker refits the evaluated surface, so carry the moved cage
+        // through the same stack the still frame used.
+        let mut mesh: Mesh = file.mesh(object.data).ok()?;
+        if mesh.positions.len() != points.len() {
+            return None;
+        }
+        mesh.positions.clone_from(points);
+        mesh.normals.clear();
+        mesh.custom_normals = None;
+        let slots = vec![GEOMETRY; object.material_slots.len().max(1)];
+        let mut budget = usize::MAX;
+        let lowered = crate::blend_bridge::eval::lower(
+            file,
+            &mut mesh,
+            object,
+            &slots,
+            None,
+            &mut budget,
+        )
+        .ok()?;
+        return Some(lowered.positions);
     }
     let mut active = object.modifiers.iter().filter(|m| m.show_render);
     let first = active.next();
@@ -93,7 +121,8 @@ fn sample_frame(
     membership: Option<&HashSet<u64>>,
     frame: f32,
     raw: &[Object],
-) -> Frame {
+) -> Result<Frame> {
+    let computed = frame_data::sample(file, frame)?;
     let mut objects = raw.to_vec();
     let influences = animation::sample(file, &mut objects, frame);
     let rigs::Sample {
@@ -136,11 +165,11 @@ fn sample_frame(
         if let Some(entity) = scene.entities.get(&temp_id(object.old)) {
             transforms.insert(object.old, entity.transform);
         }
-        if let Some(positions) = deform_positions(file, object, frame, &skins) {
+        if let Some(positions) = deform_positions(file, object, frame, &skins, &computed) {
             deform.insert(object.old, positions);
         }
     }
-    Frame { transforms, deform }
+    Ok(Frame { transforms, deform })
 }
 
 fn put_f32(out: &mut Vec<u8>, value: f32) {
@@ -299,7 +328,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
         || open == close
         || !(open <= 0. && close >= 0.)
         || scene.assets.0.values().any(|data| data.starts_with(MAGIC))
-        || file.actions().next().is_none()
+        || (file.actions().next().is_none() && !frame_data::has_bindings(file))
     {
         return Ok(());
     }
@@ -363,7 +392,7 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
     let frames: Vec<Frame> = relative
         .iter()
         .map(|value| sample_frame(file, dir, membership.as_ref(), base_frame + value, &objects))
-        .collect();
+        .collect::<Result<_>>()?;
     let samples = times.len() as u32;
     let mut records = Vec::new();
     for object in &objects {

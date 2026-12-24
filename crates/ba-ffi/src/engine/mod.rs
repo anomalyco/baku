@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod curve_ops;
 pub(crate) mod doc_fallback;
 pub(crate) mod light_cam;
 pub(crate) mod mesh_ops;

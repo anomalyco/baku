@@ -16,6 +16,7 @@ mod edit;
 mod epochs;
 mod fields;
 pub use fields::FieldEdits;
+pub mod frame_data;
 mod shader_nodes;
 pub use shader_nodes::StorageField;
 mod shader_slots;
@@ -1075,6 +1076,7 @@ pub struct NativeEngine {
     transaction_pending_link: Option<PendingLink>,
     defer_eval_depth: usize,
     preserve_plan_rev_depth: usize,
+    frame_eval_active: bool,
 }
 
 struct CacheGuard {
@@ -1171,6 +1173,7 @@ impl NativeEngine {
             transaction_pending_link: None,
             defer_eval_depth: 0,
             preserve_plan_rev_depth: 0,
+            frame_eval_active: false,
         })
     }
     fn has_live_observers(&self) -> bool {
@@ -1311,6 +1314,7 @@ impl NativeEngine {
             }
             self.defer_eval = prev;
         }
+        self.refresh_frame_data()?;
         if let Some(authored) = self.doc.authored.take() {
             let doc = Document::parse(authored.as_bytes(), self.doc.path.clone(), Some(&self.doc))?;
             let graph = (*doc.graph).clone();
@@ -1523,6 +1527,7 @@ impl NativeEngine {
             transaction_pending_link: None,
             defer_eval_depth: 0,
             preserve_plan_rev_depth: 0,
+            frame_eval_active: false,
         };
         let result = run(&mut staged)?;
         let changed = staged.document().as_bytes() != self.document().as_bytes();
@@ -1622,6 +1627,7 @@ impl NativeEngine {
         if in_transaction {
             self.transaction_edits = self.transaction_edits.saturating_add(1);
         }
+        let preserve_authored_rev = preserve_authored_rev || self.frame_eval_active;
         let preserve_plan = preserve_plan_rev || self.preserve_plan_rev_depth > 0;
         let doc = match Document::parse_edit(
             finished,
@@ -1665,6 +1671,7 @@ impl NativeEngine {
     /// Flush any deferred edits and publish the evaluated snapshot, returning
     /// any evaluation error loudly instead of falling back to a prior snapshot.
     pub fn flush_deferred(&mut self) -> Result<()> {
+        self.refresh_frame_data()?;
         if self.doc.dirty {
             let flushed = self.doc.flush_document()?;
             if self.in_transaction {
@@ -1738,16 +1745,41 @@ impl NativeEngine {
         }
         let scene = self.active_scene()?;
         self.writable(scene)?;
-        if self.frame() == frame && self.subframe().to_bits() == subframe.to_bits() {
-            return Ok(());
-        }
-        self.edit_with_revs(true, true, |e| {
-            e.int(scene.key, "r.cfra", frame.into())?;
-            if e.value(scene.key)?.field("r.subframe").is_some() {
-                e.floats(scene.key, "r.subframe", &[subframe])?;
+        let moved = self.frame() != frame || self.subframe().to_bits() != subframe.to_bits();
+        let seek = |engine: &mut Self| {
+            if !moved {
+                return Ok(());
             }
-            Ok(())
-        })
+            engine.edit_with_revs(true, true, |e| {
+                e.int(scene.key, "r.cfra", frame.into())?;
+                if e.value(scene.key)?.field("r.subframe").is_some() {
+                    e.floats(scene.key, "r.subframe", &[subframe])?;
+                }
+                Ok(())
+            })
+        };
+        if self.frame_eval_active || !frame_data::has_bindings(self.document()) {
+            return seek(self);
+        }
+        // Publish the new frame and the data computed for it together.
+        let before = self.doc.clone();
+        let outcome = self.defer_edit_no_flush(|engine| {
+            seek(engine)?;
+            engine.refresh_frame_data()
+        });
+        if let Err(error) = outcome {
+            self.doc = before;
+            self.doc.clear_caches();
+            return Err(error);
+        }
+        if self.defer_eval_depth == 0
+            && !self.defer_eval
+            && !self.in_transaction
+            && self.has_live_observers()
+        {
+            self.flush_deferred()?;
+        }
+        Ok(())
     }
     pub fn scene_set_frame(&mut self, frame: i32) -> Result<()> {
         self.frame_set(frame)

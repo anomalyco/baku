@@ -2,7 +2,8 @@
 //! The worker selects keys only while the proxy's positions and topology match.
 use super::super::geometry::{color_bytes, lower};
 use ba_blend::{Blend, Value};
-use ba_scene_graph::{Scene, wire};
+use ba_scene_graph::{Id, Scene, shader::Value as ShaderValue, wire};
+use std::collections::HashSet;
 
 fn attribute<'a>(cv: Value<'a>, name: &str, ty: i64, count: usize) -> Option<&'a [u8]> {
     let a = cv
@@ -90,6 +91,83 @@ fn strands(file: &Blend<'_>, cv: Value<'_>) -> Option<Vec<u8>> {
     }
     data.extend(indices.into_iter().flat_map(u32::to_le_bytes));
     Some(data)
+}
+
+/// Named strand values the bound material reads, addressed by geometry so a
+/// deforming groom resends only its keys.
+pub(in crate::blend_bridge) fn stage_attributes(
+    file: &Blend<'_>,
+    scene: &mut Scene,
+    objects: &[ba_blend::scene::Object],
+    object_id: &impl Fn(u64) -> Id,
+) {
+    let mut staged = HashSet::new();
+    for object in objects {
+        let Some(cv) = file.get(object.data).filter(|cv| cv.ty() == "Curves") else {
+            continue;
+        };
+        let Some(geometry) = scene.entities.get(&object_id(object.old)).map(|e| e.geometry) else {
+            continue;
+        };
+        let Some(mesh) = scene.meshes.get(&geometry) else {
+            continue;
+        };
+        if !staged.insert(geometry) {
+            continue;
+        }
+        let mut wanted = HashSet::new();
+        let mut uses_uv = false;
+        for node in mesh
+            .slots
+            .iter()
+            .filter_map(|slot| scene.materials.get(slot))
+            .flat_map(|material| material.nodes.values())
+        {
+            uses_uv |= matches!(node.ty, "image_texture" | "normal_map" | "texture_coordinate" | "uvmap");
+            if let Some(ShaderValue::Str(name)) = node.params.get("attribute") {
+                let name = name
+                    .strip_prefix(".cycles.attr.")
+                    .or_else(|| name.strip_prefix(".cycles.uv."))
+                    .unwrap_or(name);
+                wanted.insert(name.to_owned());
+            }
+        }
+        if !uses_uv && wanted.is_empty() {
+            continue;
+        }
+        let Some((points, strands, attributes)) = ba_blend::strands::attributes(cv) else {
+            continue;
+        };
+        // Cycles binds the first per-strand pair as the default UV map.
+        let uv = attributes
+            .iter()
+            .position(|a| a.per_strand && a.width == 2)
+            .filter(|_| uses_uv);
+        let kept: Vec<_> = attributes
+            .iter()
+            .enumerate()
+            .filter(|(index, a)| uv == Some(*index) || wanted.contains(&a.name))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let mut data = b"BAHAIR03".to_vec();
+        data.extend(geometry);
+        data.extend((points as u32).to_le_bytes());
+        data.extend((strands as u32).to_le_bytes());
+        data.extend((kept.len() as u32).to_le_bytes());
+        for (index, a) in kept {
+            data.extend((a.name.len() as u32).to_le_bytes());
+            data.extend(a.name.as_bytes());
+            data.extend([u8::from(a.per_strand), a.width, u8::from(uv == Some(index)), 0]);
+            data.extend(a.values.iter().copied().flat_map(color_bytes));
+        }
+        let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
+        scene
+            .assets
+            .0
+            .insert(h[..16].try_into().unwrap(), data);
+    }
 }
 
 pub(super) fn stage(file: &Blend<'_>, scene: &mut Scene) {

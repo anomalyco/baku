@@ -318,9 +318,18 @@ pub unsafe extern "C" fn ba_scene_save_blend(scene: u64, path: *const c_char) ->
                     "snapshot names must fit the writer's 63-byte ID field",
                 ));
             }
-            let bytes = snapshot
+            let mut bytes = snapshot
                 .encode(ba_blend::Compression::Raw)
                 .map_err(engine)?;
+            if doc
+                .film
+                .objects
+                .curves
+                .keys()
+                .any(|id| !doc.film.hidden.contains(id))
+            {
+                bytes = engine::curve_ops::restore_curves(&bytes, doc, &snapshot)?;
+            }
             fs::write(path, bytes).map_err(io)
         })
     })

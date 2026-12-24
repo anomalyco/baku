@@ -1125,6 +1125,86 @@ pub fn render_proxy(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Me
     }
 }
 
+/// One named attribute of a Curves ID, widened to floats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrandAttribute {
+    pub name: String,
+    /// One tuple per strand when set, otherwise one per control point.
+    pub per_strand: bool,
+    pub width: u8,
+    pub values: Vec<f32>,
+}
+
+/// Control point and strand counts with every numeric attribute of a Curves ID
+/// that is not part of its geometry.
+#[must_use]
+pub fn attributes(id: Value<'_>) -> Option<(usize, usize, Vec<StrandAttribute>)> {
+    if id.ty() != "Curves" {
+        return None;
+    }
+    let endian = id.header().endian;
+    let points =
+        usize::try_from(int_field(&id, &["geometry.point_num", "geometry.point_size"])?).ok()?;
+    let strands =
+        usize::try_from(int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?).ok()?;
+    let storage = match id.field("geometry.attribute_storage") {
+        Some(storage) => read_storage_attrs(id.file(), storage)?,
+        None => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for attr in storage {
+        if matches!(
+            attr.name.as_str(),
+            "position" | "radius" | "curve_type" | "cyclic" | "resolution"
+        ) {
+            continue;
+        }
+        let per_strand = match attr.domain {
+            DOMAIN_POINT => false,
+            DOMAIN_CURVE => true,
+            _ => continue,
+        };
+        let count = if per_strand { strands } else { points };
+        let (width, stride) = match attr.dtype {
+            DT_BOOL | DT_INT8 => (1, 1),
+            DT_INT32 | DT_FLOAT => (1, 4),
+            6 => (2, 8),
+            DT_FLOAT3 => (3, 12),
+            10 | 11 => (4, 16),
+            _ => continue,
+        };
+        validate_attr(&attr, count, stride)?;
+        let decode = |item: &[u8]| -> Vec<f32> {
+            match attr.dtype {
+                DT_BOOL => vec![f32::from(u8::from(item[0] != 0))],
+                DT_INT8 => vec![f32::from(item[0] as i8)],
+                DT_INT32 => item
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| endian.u32(b) as i32 as f32)
+                    .collect(),
+                _ => item.as_chunks::<4>().0.iter().map(|&b| endian.f32(b)).collect(),
+            }
+        };
+        let values: Vec<f32> = if attr.single {
+            decode(attr.bytes.get(..stride)?).repeat(count)
+        } else {
+            attr.bytes.get(..count.checked_mul(stride)?)?.chunks(stride).flat_map(decode).collect()
+        };
+        if !values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        out.push(StrandAttribute {
+            name: attr.name,
+            per_strand,
+            width,
+            values,
+        });
+    }
+    Some((points, strands, out))
+}
+
 /// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`
 /// without a caller-imposed work limit.
 ///

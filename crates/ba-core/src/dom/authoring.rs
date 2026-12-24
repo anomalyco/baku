@@ -758,7 +758,7 @@ impl NativeEngine {
         let name_owned = attr_name.to_owned();
 
         self.edit(move |e| {
-            let (existing_idx, old_ptr, old_num, existing_arr) = {
+            let (existing_idx, old_ptr, old_num, existing_arr, existing_layout) = {
                 let cv = e.value(cv_key)?;
                 let num = usize::try_from(
                     cv.int("geometry.attribute_storage.dna_attributes_num")
@@ -768,6 +768,7 @@ impl NativeEngine {
                 let ptr = cv.ptr("geometry.attribute_storage.dna_attributes");
                 let mut found = None;
                 let mut arr_ptr = 0;
+                let mut layout = None;
                 for (i, a) in cv
                     .array("geometry.attribute_storage.dna_attributes")
                     .take(num)
@@ -776,11 +777,32 @@ impl NativeEngine {
                     if a.string("name") == name_owned {
                         found = Some(i);
                         arr_ptr = a.ptr("data");
+                        layout = (a.int("storage_type") == 0)
+                            .then(|| (a.int("data_type"), a.int("domain")));
                         break;
                     }
                 }
-                (found, ptr, num, arr_ptr)
+                (found, ptr, num, arr_ptr, layout)
             };
+            if existing_idx.is_some() && existing_arr != 0 {
+                let ak = Key::data(owner, existing_arr);
+                let array = e.value(ak)?;
+                let same_layout = array.int("size") == elem_count as i64
+                    && array.int("is_single") == 0
+                    && existing_layout == Some((dtype as i64, dom_id as i64));
+                let stored = array.ptr("data");
+                if same_layout
+                    && stored != 0
+                    && let Ok(bytes) = e.bytes_mut(Key::data(owner, stored))
+                    && bytes.len() == raw_bytes.len()
+                {
+                    bytes.copy_from_slice(&raw_bytes);
+                    return Ok(());
+                }
+                if stored != 0 {
+                    e.delete(Key::data(owner, stored))?;
+                }
+            }
             let data_k = if raw_bytes.is_empty() {
                 0
             } else {
