@@ -315,7 +315,7 @@ impl Stage for Chambers {
 #[cfg(test)]
 mod tests {
     use super::super::testing::{cotton, sheet};
-    use super::super::{Chamber, Garment, Material, Rest, Seam, Simulation};
+    use super::super::{Chamber, Garment, Material, Rest, Seam, Simulation, Wind};
     use super::*;
     use crate::Point;
     use std::f32::consts::PI;
@@ -530,5 +530,55 @@ mod tests {
         assert!(refuse(&g).contains("open at edge"), "{}", refuse(&g));
         g.chambers[0].triangles.push(0);
         assert!(refuse(&g).contains("joins 3 triangles"), "{}", refuse(&g));
+    }
+
+    #[test]
+    fn wind_air_and_sewing_repeat_to_the_bit() {
+        if !gpu() {
+            return;
+        }
+        let mut g = pocket(cotton(), [0.1, 0.2], [10, 20]);
+        g.chambers = chamber(&g, 20., false);
+        // A second pocket on a shorter side, sewn to the first while the wind blows.
+        let mut far = g.clone();
+        let n = g.positions.len() as u32;
+        far.positions.iter_mut().for_each(|p| p[1] += 0.22);
+        let last = |j: u32| 20 * 11 + j;
+        g.positions.extend(&far.positions);
+        g.triangles
+            .extend(far.triangles.iter().map(|f| f.map(|i| i + n)));
+        g.rest = Rest::Shape {
+            positions: g.positions.clone(),
+            warp: [0., 1., 0.],
+        };
+        let mut second = g.seams[0].clone();
+        second.pairs.iter_mut().flatten().for_each(|i| *i += n);
+        let join = Seam {
+            pairs: (0..11).map(|j| [last(j), n + j]).collect(),
+            start_frame: 1,
+            frames: 6,
+        };
+        g.seams.extend([second, join]);
+        let config = Config {
+            damping: 0.5,
+            wind: Wind {
+                velocity: [2., 0.5, 3.],
+                gust: 0.3,
+                turbulence: 0.3,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let run = || {
+            let mut sim = Simulation::new(config.clone(), std::slice::from_ref(&g), &[]).unwrap();
+            let mut bits = vec![];
+            for _ in 0..12 {
+                let points = sim.advance(&Frame::default()).unwrap();
+                bits.extend(points.into_iter().flatten().map(f32::to_bits));
+            }
+            assert!(sim.open_seams().is_empty());
+            bits
+        };
+        assert!(run() == run());
     }
 }

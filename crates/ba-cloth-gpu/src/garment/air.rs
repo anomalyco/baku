@@ -788,4 +788,26 @@ mod tests {
         );
         assert!((side - 5.).abs() < 1e-3, "{side}");
     }
+
+    #[test]
+    fn damping_slows_a_sheet_in_empty_space() {
+        if !gpu() {
+            return;
+        }
+        let (points, faces) = sheet(4, 4, [0.2, 0.2], 0.);
+        let g = Garment::new("sheet", points, faces, cotton());
+        let config = Config {
+            gravity: [0.; 3],
+            air_density: 0.,
+            damping: 2.,
+            ..Default::default()
+        };
+        let mut sim = Simulation::new(config, &[g], &[]).unwrap();
+        sim.set_velocity(&[[1., 0., 0., 0.]; 25]);
+        for _ in 0..24 {
+            sim.advance(&Frame::default()).unwrap();
+        }
+        let v = mean(&sim.velocity().unwrap());
+        assert!((v.x - (-2f32).exp()).abs() < 2e-3, "{v}");
+    }
 }

@@ -190,7 +190,8 @@ impl Assembly {
     }
 
     /// `closed` tells for every seam whether it is one row of vertices by now.
-    /// Triangles keep their numbers and hinges only gain new ones at the end.
+    /// Triangles keep their numbers. A hinge keeps its two triangles, but one across
+    /// a seam goes where a third panel joins it.
     pub fn sewn(garments: &[Garment], closed: &[bool]) -> Result<Self> {
         if garments.is_empty() {
             return Err("cloth needs a garment".into());

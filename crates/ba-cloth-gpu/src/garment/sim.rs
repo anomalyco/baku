@@ -64,7 +64,7 @@ pub(crate) trait Stage: Send + Any {
         vec![]
     }
     /// Takes over from the same stage of the cloth before a seam closed. The cloth
-    /// is then built anew with fewer vertices, the same triangles and more hinges.
+    /// is then built anew with fewer vertices, the same triangles and other hinges.
     fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
         let (from, to) = (before.state(), self.state());
         if from.len() != to.len() || from.iter().zip(&to).any(|(a, b)| a.size() != b.size()) {

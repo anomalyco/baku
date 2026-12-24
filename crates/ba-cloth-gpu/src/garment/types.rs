@@ -34,7 +34,8 @@ pub struct Material {
     pub friction: [f32; 2],
     /// Static and kinetic Coulomb friction, cloth on bodies.
     pub body_friction: [f32; 2],
-    /// Drag coefficients across and along the surface, and lift.
+    /// Drag coefficients across and along the surface, and lift. They count per
+    /// area of cloth, both sides together.
     pub drag: f32,
     pub skin_drag: f32,
     pub lift: f32,
@@ -69,7 +70,12 @@ pub struct Crease {
     pub stiffness: f32,
 }
 
-/// Vertices sewn together in pairs. Zero frames start closed.
+/// Vertices sewn together in pairs. Zero frames from frame 0 start closed.
+///
+/// The edges draw together from `start_frame` on and meet after `frames`. From
+/// then on they are one row of vertices. Where one edge is longer than the
+/// other, it is gathered into it. A pair that something holds apart stays open,
+/// see `Simulation::open_seams`.
 #[derive(Clone, Debug)]
 pub struct Seam {
     pub pairs: Vec<[u32; 2]>,
@@ -78,12 +84,14 @@ pub struct Seam {
 }
 
 /// Air held by a closed set of triangles, such as a quilted pocket of a puffer.
+/// Edges joined by seams count as closed. The triangles may be wound either way;
+/// where they enclose nothing at the start, the first one faces out.
 #[derive(Clone, Debug)]
 pub struct Chamber {
     pub triangles: Vec<u32>,
     /// Overpressure at the starting volume, Pa.
     pub pressure: f32,
-    /// Keeps the amount of air: squeezing raises the pressure.
+    /// Keeps pressure times volume: squeezing raises the pressure.
     pub sealed: bool,
 }
 

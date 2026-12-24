@@ -12,6 +12,8 @@ use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
+use std::any::Any;
+use std::collections::HashMap;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
 
 /// What a pass may leave of the shortest folds. Below 1/3, where they would
@@ -117,6 +119,8 @@ pub(crate) struct Bending {
     buffers: Vec<Buffer>,
     /// Rest angle and last angle per fold.
     states: Buffer,
+    /// The two triangles of every fold.
+    triangles: Vec<[u32; 2]>,
     speeds: Vec<Speed>,
     dt: f32,
     count: usize,
@@ -266,6 +270,7 @@ impl Bending {
             ],
             layout,
             states,
+            triangles: cloth.hinges.iter().map(|h| h.triangles).collect(),
             speeds,
             dt: 0.,
             count: 0,
@@ -353,14 +358,29 @@ impl Stage for Bending {
         vec![&self.states]
     }
 
-    /// Folds keep their numbers; those across the new seams start at rest.
+    /// Folds are known by their two triangles. Those across the new seams start at rest.
     fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
-        let from = before.state();
-        let [from] = from[..] else {
-            return Err("a cloth stage lost its state where a seam closed".into());
-        };
+        let before: &dyn Any = before;
+        let before = before.downcast_ref::<Self>().ok_or("the folds were lost")?;
+        let known: HashMap<[u32; 2], usize> = (0..)
+            .zip(&before.triangles)
+            .map(|(i, &pair)| (pair, i))
+            .collect();
         let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(from, 0, &self.states, 0, from.size());
+        let from: Vec<Option<usize>> = self
+            .triangles
+            .iter()
+            .map(|pair| known.get(pair).copied())
+            .collect();
+        let mut to = 0;
+        for run in from.chunk_by(|a, b| a.map(|a| a + 1) == *b) {
+            if let Some(first) = run[0] {
+                let bytes = |folds: usize| (folds * size_of::<V>()) as u64;
+                let (first, len) = (bytes(first), bytes(run.len()));
+                encoder.copy_buffer_to_buffer(&before.states, first, &self.states, bytes(to), len);
+            }
+            to += run.len();
+        }
         core.ctx.queue.submit([encoder.finish()]);
         Ok(())
     }
