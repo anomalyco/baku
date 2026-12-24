@@ -397,6 +397,13 @@ impl<'a> Blend<'a> {
             .with_root_bound(self.root_bound.clone()))
     }
 
+    /// The ID block a value belongs to, and the block that holds it. Works by
+    /// position, because DATA addresses can repeat under different IDs.
+    pub fn blocks_of(&self, value: Value<'_>) -> Option<(&Block, &Block)> {
+        let start = value.block_start();
+        Some((self.block_at(self.owner(start)?)?, self.block_at(start)?))
+    }
+
     fn block_at(&self, start: usize) -> Option<&Block> {
         if start >= VIRTUAL {
             return self.overlay.added.get(&start).map(|a| &a.block);

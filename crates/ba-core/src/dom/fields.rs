@@ -68,21 +68,16 @@ enum FieldType {
 impl FieldEdits {
     fn stage(&mut self, field: Value<'_>, kind: FieldType, bytes: Vec<u8>) -> Result<()> {
         let invalid = || ShimError::value("expected a field of the current authored document");
-        let file = match self.source.blend() {
-            live if live.is_edited() => self.lazy.laid_out.get().ok_or_else(invalid)?,
-            live => live,
-        };
-        if !std::ptr::eq(field.file(), file) || field.bytes().len() != bytes.len() {
+        // Either view of the document will do: records keep their address in both.
+        let file = field.file();
+        let own = std::ptr::eq(file, self.source.blend())
+            || self.lazy.laid_out.get().is_some_and(|laid_out| std::ptr::eq(file, laid_out));
+        if !own || field.bytes().len() != bytes.len() {
             return Err(invalid());
         }
         // DATA addresses can repeat under different IDs. Resolve by block position, then
         // retain the owner-scoped key and the offset (including any array element index).
-        let start = field.block_start();
-        let blocks = file.blocks();
-        let index = blocks
-            .binary_search_by_key(&start, |block| block.start)
-            .map_err(|_| invalid())?;
-        let block = blocks[index];
+        let (owner, &block) = file.blocks_of(field).ok_or_else(invalid)?;
         let payload = file.payload(&block);
         let expected_slice = payload
             .get(field.offset()..field.offset().saturating_add(bytes.len()))
@@ -91,11 +86,6 @@ impl FieldEdits {
             return Err(invalid());
         }
         let key = if block.code == *b"DATA" {
-            let owner = blocks[..index]
-                .iter()
-                .rev()
-                .find(|b| b.code != *b"DATA")
-                .ok_or_else(invalid)?;
             Key::data(owner.old, block.old)
         } else {
             Key::id(block.old)

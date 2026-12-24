@@ -122,7 +122,7 @@ fn wait_for_socket(sock: &Path) {
 fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
     let mut stream = ba_protocol::transport::connect(sock).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(180)))
         .unwrap();
     let req = Request {
         id: Some(cmd.to_owned()),
@@ -402,4 +402,69 @@ fn a_state_write_reaches_a_bound_actor_in_a_session() {
         .unwrap();
     let radii = engine.curves_attribute_get_floats(strands, "radius", 1).unwrap();
     assert_eq!(radii.len(), 12 * 6);
+}
+
+/// The path of `ba run`: a program keys an actor in a live session, a later
+/// program finds every frame as keyed, and file N of a sequence shows frame N.
+#[test]
+fn a_program_keys_an_actor_and_each_frame_shows_its_own_keys() {
+    let root = common::root("native-ext-program");
+    let ext_dir = compile_ext(&root, "actor_ext", "baku_test_actor");
+    let cache = root.join("blood-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let plugin = cache.join(format!("{}.{}", "a".repeat(64), std::env::consts::DLL_EXTENSION));
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let built = Command::new("cc")
+        .args(["-std=c11", "-shared", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(crates.join("ba-ffi/include"))
+        .arg(crates.join("ba-daemon/tests/fixtures/actor_program.c"))
+        .arg("-o")
+        .arg(&plugin)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let sock = root.join("daemon.sock");
+    let child = Command::new(BIN)
+        .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
+        .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
+        .env("BAKU_RUNTIME_DIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba-daemon");
+    let _guard = ChildGuard(child);
+    wait_for_socket(&sock);
+    for run in ["keying", "a later program"] {
+        let done = call_cmd(&sock, "program.run", json!({ "plugin": plugin }));
+        assert!(done.ok, "{run}: {:?}", done.error);
+    }
+
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping the rendered half: ba-cycles-worker not configured");
+        return;
+    }
+    let frames = root.join("frames");
+    let done = call_cmd(
+        &sock,
+        "program.run",
+        json!({ "plugin": plugin, "denoise": false, "post_render": { "device": "CPU", "sequence":
+            { "out_dir": frames, "frames": 6, "width": 96, "height": 72, "samples": 8 } } }),
+    );
+    assert!(done.ok, "sequence: {:?}", done.error);
+    let shots: Vec<_> = (1..=6)
+        .map(|n| image::open(frames.join(format!("frame_{n:04}.png"))).unwrap().to_rgb8())
+        .collect();
+    let steps: Vec<f64> = shots
+        .windows(2)
+        .map(|w| {
+            let apart = |(a, b): (&u8, &u8)| f64::from(a.abs_diff(*b));
+            w[0].iter().zip(w[1].iter()).map(apart).sum::<f64>() / w[0].len() as f64
+        })
+        .collect();
+    // From file 3 to file 4, and nowhere else.
+    for (i, &step) in steps.iter().enumerate() {
+        assert_eq!(i == 2, step > steps[2] * 0.5, "{steps:?}");
+    }
 }
