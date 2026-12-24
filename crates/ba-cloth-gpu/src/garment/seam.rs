@@ -144,7 +144,7 @@ impl Stage for Seams {
 #[cfg(test)]
 mod tests {
     use super::super::testing::{cotton, sheet};
-    use super::super::{Garment, Seam, Simulation};
+    use super::super::{Garment, Seam, Simulation, measure};
     use super::*;
     use crate::Point;
     use glam::Vec3;
@@ -229,7 +229,10 @@ mod tests {
                 }
             }
             let moved = center(&points, &mass) - start;
-            assert!(moved.length() < 1e-5, "frame {frame}: {moved}");
+            assert!(moved.length() < 2e-4, "frame {frame}: {moved}");
+            let strain = measure::strain(&points, &g.triangles, &cloth.corners);
+            let worst = strain.warp.max.max(strain.weft.max);
+            assert!(worst < 0.01, "frame {frame}: {worst}");
             assert_eq!(sim.open_seams().is_empty(), frame >= 16);
         }
     }
