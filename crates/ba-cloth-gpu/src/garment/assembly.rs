@@ -3,7 +3,7 @@
 use super::{Garment, Material, Rest, RestFold};
 use crate::{Face, Point, Result};
 use glam::{DMat2, DMat3, DVec2, DVec3, Vec2, Vec3};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::SQRT_2;
 use std::ops::Range;
 
@@ -51,6 +51,16 @@ pub(crate) struct SeamPair {
     pub reach: f32,
 }
 
+/// A triangle along the longer edge of an open seam, and the rest shape that it
+/// takes on while the seam closes.
+#[derive(Clone, Debug)]
+pub(crate) struct Ease {
+    pub triangle: u32,
+    pub corners: [Vec2; 3],
+    pub start_frame: u32,
+    pub frames: u32,
+}
+
 /// One side of an edge: a triangle of a garment and its opposite corner.
 #[derive(Clone, Copy)]
 struct Side {
@@ -84,6 +94,7 @@ pub(crate) struct Assembly {
     /// each fold with itself included.
     pub couplings: Vec<Coupling>,
     pub seams: Vec<SeamPair>,
+    pub eases: Vec<Ease>,
     pub chambers: Vec<super::Chamber>,
 }
 
@@ -222,6 +233,7 @@ impl Assembly {
             hinges: vec![],
             couplings: vec![],
             seams: vec![],
+            eases: vec![],
             chambers: vec![],
         };
         let mut first = 0;
@@ -387,44 +399,36 @@ impl Assembly {
                 return Err(bad(format!("crease {a}-{b} is not between two triangles")));
             }
         }
-        let mut joints = vec![];
-        if count < n {
-            let edge_of = |side: &Side| {
-                let t = (side.triangle - first_triangle) as usize;
-                let k = g.triangles[t].iter().position(|&i| i == side.edge[0]);
-                (t, k.expect("a side belongs to its triangle"))
-            };
-            // Where three or more panels meet there is no single fold to resist.
+        // Open edges in rows that a seam has joined, by the vertex numbers in `ids`.
+        let rows = |ids: &[u32]| {
             let mut rows: Vec<Vec<Side>> = vec![];
             let mut row_of: HashMap<[u32; 2], usize> = HashMap::new();
             for (side, mate) in sides.iter().zip(&mates) {
                 if *mate == u32::MAX {
-                    let [a, b] = side.edge;
-                    let row = *row_of.entry(key(id(a), id(b))).or_insert(rows.len());
+                    let [a, b] = side.edge.map(|i| ids[i as usize]);
+                    let row = *row_of.entry(key(a, b)).or_insert(rows.len());
                     if row == rows.len() {
                         rows.push(vec![]);
                     }
                     rows[row].push(*side);
                 }
             }
-            for row in &rows {
-                // The stitches hold the longer edge in folds finer than the mesh.
-                // Its own length would push the shorter one apart instead.
-                let length = |side: &Side| {
-                    let (t, k) = edge_of(side);
-                    lengths[t][k]
-                };
-                let shortest = row.iter().map(length).fold(f32::INFINITY, f32::min);
-                for side in row {
-                    let (t, k) = edge_of(side);
-                    let flat = &mut self.corners[first_triangle as usize + t];
-                    let along = (flat[(k + 1) % 3] - flat[k]).normalize();
-                    let tip = flat[(k + 2) % 3];
-                    for i in [k, (k + 1) % 3] {
-                        let past = (flat[i] - tip).dot(along);
-                        flat[i] += along * past * (shortest / length(side) - 1.);
-                    }
-                }
+            rows.retain(|row| row.len() > 1);
+            rows
+        };
+        if !g.seams.is_empty() {
+            self.ease(
+                g,
+                first_triangle,
+                &rows(&join(n, pairs().map(|p| p.1)).0),
+                &lengths,
+                &own,
+            );
+        }
+        let mut joints = vec![];
+        if count < n {
+            for row in rows(&own) {
+                // Where three or more panels meet there is no single fold to resist.
                 if let [first, second] = &row[..]
                     && id(first.corner) != id(second.corner)
                 {
@@ -469,7 +473,7 @@ impl Assembly {
                     index,
                     start_frame: seam.start_frame,
                     frames: seam.frames,
-                    reach: 3. * thickest,
+                    reach: 0.5 * thickest,
                 });
             }
         }
@@ -479,6 +483,80 @@ impl Assembly {
                 ..c.clone()
             }));
         Ok(joints)
+    }
+
+    /// The stitches hold the longer edge of a seam in folds finer than the mesh. Its
+    /// own length would push the shorter one apart instead. `lengths` are those of
+    /// all edges as cut, `own` numbers vertices that have met alike.
+    fn ease(
+        &mut self,
+        g: &Garment,
+        first_triangle: u32,
+        rows: &[Vec<Side>],
+        lengths: &[[f32; 3]],
+        own: &[u32],
+    ) {
+        // When the last seam at each vertex starts, and the frames it takes.
+        let mut time = vec![[0u32; 2]; g.positions.len()];
+        for s in &g.seams {
+            for &i in s.pairs.iter().flatten() {
+                let now = &mut time[i as usize];
+                if s.start_frame + s.frames > now[0] + now[1] {
+                    *now = [s.start_frame, s.frames];
+                }
+            }
+        }
+        let mut eased: BTreeMap<usize, Ease> = BTreeMap::new();
+        for row in rows {
+            let at = |side: &Side| {
+                let t = (side.triangle - first_triangle) as usize;
+                let k = g.triangles[t].iter().position(|&i| i == side.edge[0]);
+                (t, k.expect("a side belongs to its triangle"))
+            };
+            let length = |side: &Side| {
+                let (t, k) = at(side);
+                lengths[t][k]
+            };
+            let shortest = row.iter().map(length).fold(f32::INFINITY, f32::min);
+            let ends = |side: &Side| {
+                let [a, b] = side.edge.map(|i| own[i as usize]);
+                [a.min(b), a.max(b)]
+            };
+            let met = row.iter().all(|side| ends(side) == ends(&row[0]));
+            for side in row {
+                let (t, k) = at(side);
+                if length(side) <= shortest {
+                    continue;
+                }
+                let triangle = first_triangle as usize + t;
+                let ease = eased.entry(triangle).or_insert(Ease {
+                    triangle: triangle as u32,
+                    corners: self.corners[triangle],
+                    start_frame: 0,
+                    frames: 0,
+                });
+                if !met {
+                    let [start, frames] = time[side.edge[0] as usize];
+                    if start + frames >= ease.start_frame + ease.frames {
+                        (ease.start_frame, ease.frames) = (start, frames.max(1));
+                    }
+                }
+                let flat = &mut ease.corners;
+                let along = (flat[(k + 1) % 3] - flat[k]).normalize();
+                let tip = flat[(k + 2) % 3];
+                for i in [k, (k + 1) % 3] {
+                    let past = (flat[i] - tip).dot(along);
+                    flat[i] += along * past * (shortest / length(side) - 1.);
+                }
+            }
+        }
+        for (t, ease) in eased {
+            if ease.frames == 0 {
+                self.corners[t] = ease.corners;
+            } else {
+                self.eases.push(ease);
+            }
+        }
     }
 
     /// Torques of the folds. A stiffness per edge alone depends on how the mesh is

@@ -1,13 +1,14 @@
 //! In-plane tension, compression and shear: the threads of the cloth.
 use super::assembly::Assembly;
-use super::coarse::{Tension, corners, gradients};
+use super::coarse::{Flat, Tension, corners, gradients};
 use super::gpu::{self, Access};
 use super::patches::Patches;
 use super::sim::{Core, Stage, Tick, V};
 use super::{Frame, Material};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
-use wgpu::{BufferUsages as Usage, ComputePass};
+use std::mem::offset_of;
+use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
 
 /// Triangles and vertices that fit in a patch.
 const ROOM: usize = 192;
@@ -78,6 +79,15 @@ pub(crate) struct Membrane {
     vertices: usize,
     pipeline: wgpu::ComputePipeline,
     colors: Vec<Color>,
+    pub slopes: Vec<Slopes>,
+}
+
+/// Every place that keeps the shape gradients of the triangles, for seams that
+/// ease one edge into another as they close.
+pub(crate) struct Slopes {
+    pub buffer: Buffer,
+    /// Byte offset by triangle.
+    pub at: Vec<u64>,
 }
 
 impl Membrane {
@@ -120,6 +130,13 @@ impl Membrane {
         // Ten vectors per triangle, as in the shader.
         let plans = gpu::storage::<[V; 10]>(ctx, "cloth plans", core.triangles, Usage::empty())?;
         let mut colors = vec![];
+        let place = |stride: usize, offset: usize, k: usize| (k * stride + offset) as u64;
+        let mut slopes = vec![Slopes {
+            buffer: tension.fans[2].clone(),
+            at: (0..core.triangles)
+                .map(|t| place(size_of::<Flat>(), offset_of!(Flat, gradients), t))
+                .collect(),
+        }];
         for (again, mesh) in [first, second].iter().enumerate() {
             let patches: Vec<Patch> = mesh
                 .patches
@@ -149,7 +166,16 @@ impl Membrane {
             let patches = gpu::upload(ctx, "cloth patches", &patches)?;
             let ids = gpu::upload(ctx, "cloth patch vertices", &mesh.vertices)?;
             let rounds = gpu::upload(ctx, "cloth patch rounds", &mesh.rounds)?;
+            let mut at = vec![0; core.triangles];
+            for (k, t) in triangles.iter().enumerate() {
+                at[t.id as usize] =
+                    place(size_of::<Triangle>(), offset_of!(Triangle, gradients), k);
+            }
             let triangles = gpu::upload(ctx, "cloth triangles", &triangles)?;
+            slopes.push(Slopes {
+                buffer: triangles.clone(),
+                at,
+            });
             colors.extend(mesh.colors.iter().map(|range| {
                 let first = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("cloth color"),
@@ -188,6 +214,7 @@ impl Membrane {
             vertices: core.vertices,
             pipeline: gpu::kernel(ctx, &module, "solve", &core.layout, Some(&layout)),
             colors,
+            slopes,
         })
     }
 }

@@ -59,11 +59,12 @@ fn stages(
 ) -> Result<Vec<Box<dyn Stage>>> {
     let tension = coarse::Tension::new(core, cloth)?;
     let membrane = membrane::Membrane::new(core, cloth, &tension)?;
+    let seams = seam::Seams::new(core, config, cloth, &membrane.slopes)?;
     let mut stages: Vec<Box<dyn Stage>> = vec![
         Box::new(bend::Bending::new(core, cloth)?),
         Box::new(tension),
         Box::new(membrane),
-        Box::new(seam::Seams::new(core, config, cloth)?),
+        Box::new(seams),
     ];
     if config.self_collision {
         stages.push(Box::new(cloth_contact::ClothContact::new(core, cloth)?));

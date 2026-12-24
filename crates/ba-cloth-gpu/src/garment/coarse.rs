@@ -58,11 +58,12 @@ fn turning(angle: f32) -> Mat3 {
 /// Rest corners with the same winding everywhere: a mirrored panel is seen from
 /// its other side.
 pub(crate) fn corners(cloth: &Assembly) -> Vec<[Vec2; 3]> {
-    let side = |c: &[Vec2; 3]| {
-        let mirrored = (c[1] - c[0]).perp_dot(c[2] - c[0]) < 0.;
-        c.map(|p| if mirrored { Vec2::new(-p.x, p.y) } else { p })
-    };
-    cloth.corners.iter().map(side).collect()
+    cloth.corners.iter().map(upright).collect()
+}
+
+pub(crate) fn upright(c: &[Vec2; 3]) -> [Vec2; 3] {
+    let mirrored = (c[1] - c[0]).perp_dot(c[2] - c[0]) < 0.;
+    c.map(|p| if mirrored { Vec2::new(-p.x, p.y) } else { p })
 }
 
 pub(crate) fn gradients(corners: &[Vec2; 3]) -> V {
@@ -579,10 +580,10 @@ type Six = [f32; 6];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Flat {
+pub(crate) struct Flat {
     ids: Face,
     area: f32,
-    gradients: V,
+    pub gradients: V,
     /// Turns from the frame of the triangle to those of its three vertices.
     turns: [f32; 3],
     pad: f32,
