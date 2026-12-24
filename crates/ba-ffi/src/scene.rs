@@ -1959,10 +1959,6 @@ pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)>
     let mut total = 0usize;
     for slab in snapshot.slabs() {
         let bytes = slab.bytes();
-        ensure!(
-            total + bytes.len() <= 1 << 30,
-            "arena exceeds standalone worker limit"
-        );
         let padding = if bytes.is_empty() {
             ALIGNMENT
         } else {
@@ -1972,14 +1968,14 @@ pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)>
         total = total
             .checked_add(bytes.len())
             .and_then(|value| value.checked_add(padding))
-            .context("BSG1 arena size overflow")?;
+            .filter(|&value| value as u64 <= ba_scene_graph::wire::MAX_BYTES)
+            .context("BSG1 arena exceeds the format limit")?;
         parts.push(Part {
             bytes,
             start,
             padding,
         });
     }
-    ensure!(total <= 1 << 30, "arena exceeds standalone worker limit");
     let mut arena = Vec::new();
     arena
         .try_reserve_exact(total)
@@ -2247,6 +2243,41 @@ mod tests {
     fn parse_published<'a>(descriptor: &[u8], arena: &'a [u8]) -> Validated<'a> {
         let payloads = arena_payloads(descriptor, arena).expect("arena layout");
         Validated::new(descriptor, payloads).expect("validated BSG1")
+    }
+
+    /// The standalone worker reads arenas of any size the format allows.
+    #[test]
+    #[ignore = "needs 4 GB of memory and 1.5 GB of disk"]
+    fn arenas_above_one_gibibyte_export_and_validate() -> Result<()> {
+        const TRIANGLES: usize = 90_000_000;
+        let mut scene = sample_scene();
+        let geometry = &mut scene.meshes[0].geometry;
+        geometry.corner_verts = [0, 1, 2].repeat(TRIANGLES);
+        geometry.face_offsets = (0..=TRIANGLES as i32).map(|i| i * 3).collect();
+        geometry.uvs.clear();
+        geometry.material_indices.clear();
+        let (descriptor, arena) = export(&scene, 32, 32, 1)?;
+        assert!(arena.len() > 1 << 30, "{} bytes", arena.len());
+
+        if let Some(worker) = std::env::var_os("BA_CYCLES_WORKER") {
+            let dir = tempfile::tempdir()?;
+            let paths = ["scene.bsg", "scene.bin"].map(|name| dir.path().join(name));
+            std::fs::write(&paths[0], descriptor)?;
+            std::fs::write(&paths[1], arena)?;
+            let run = std::process::Command::new(worker)
+                .arg("--scene")
+                .arg(&paths[0])
+                .arg("--arena")
+                .arg(&paths[1])
+                .args(["--device", "CPU", "--validate"])
+                .output()?;
+            ensure!(
+                run.status.success(),
+                "worker: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -56,10 +56,6 @@ const DEVICES: &[&str] = &[
     "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
 ];
 
-/// Slab and arena limits of the worker's scene reader.
-const MAX_SLABS: usize = 262_144;
-const MAX_ARENA: u64 = 1 << 30;
-
 /// How often a running worker is checked for its exit and for cancellation.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -1361,14 +1357,8 @@ fn export_corners(
 /// to 64 bytes, to `arena`.
 fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), String> {
     let descriptor = snapshot.descriptor();
-    if descriptor.len() < 128 || descriptor.len() > 128 + 64 * MAX_SLABS {
-        return Err(format!(
-            "scene descriptor length {} out of range",
-            descriptor.len()
-        ));
-    }
     let slabs = snapshot.slabs().len();
-    if slabs == 0 || slabs > MAX_SLABS {
+    if slabs == 0 || slabs > wire::MAX_ENTRIES {
         return Err(format!("scene slab count {slabs} out of range"));
     }
     let padded = |len: usize| if len == 0 { 64 } else { len.div_ceil(64) * 64 };
@@ -1376,8 +1366,8 @@ fn write_scene(snapshot: &Snapshot, bsg: &Path, arena: &Path) -> Result<(), Stri
         .slabs()
         .map(|slab| padded(slab.bytes().len()) as u64)
         .sum();
-    if total > MAX_ARENA {
-        return Err("scene arena exceeds the worker limit".into());
+    if total > wire::MAX_BYTES {
+        return Err("scene arena exceeds the format limit".into());
     }
     let write = || -> std::io::Result<()> {
         std::fs::write(bsg, &descriptor)?;
