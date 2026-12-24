@@ -13,13 +13,16 @@
 
 static BA_TLS const BaHostApi *BA_TLS_HOST = NULL;
 
+/* The table's slots differ between builds even at one ABI version. `ba` explains this status. */
+#define BA_HOTLOAD_OTHER_BUILD 100
+
 BA_HIDDEN int32_t ba_hotload_bind(uint64_t api_addr) {
   const BaHostApi *api = (const BaHostApi *)(uintptr_t)api_addr;
   if (!api) {
     return BA_INVALID_ARGUMENT;
   }
-  if (api->abi_version != BA_HOST_ABI_VERSION || api->struct_size < (uint32_t)sizeof(BaHostApi)) {
-    return BA_INVALID_HANDLE;
+  if (api->abi_version != BA_HOST_ABI_VERSION || api->struct_size != (uint32_t)sizeof(BaHostApi)) {
+    return BA_HOTLOAD_OTHER_BUILD;
   }
   BA_TLS_HOST = api;
   return BA_OK;

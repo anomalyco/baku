@@ -277,6 +277,8 @@ fn status_name(code: i32) -> &'static str {
         4 => "BA_IO",
         5 => "BA_ENGINE",
         6 => "BA_PANIC",
+        // From hotload_shim.c: the program was compiled by a `ba` of another build.
+        100 => "BA_HOTLOAD_OTHER_BUILD",
         _ => "BA_ERROR",
     }
 }

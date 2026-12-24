@@ -193,6 +193,32 @@ pub fn call_once(
     client.call(&request)
 }
 
+/// `BA_HOTLOAD_OTHER_BUILD` in `bindings/blood/hotload/hotload_shim.c`.
+const HOTLOAD_OTHER_BUILD: i32 = 100;
+
+/// A script is compiled for the host table of this `ba`, so a session of another build cannot
+/// run it. Most often no `ba-daemon` lies beside `ba` and an installed one was started instead.
+fn explain_other_build(mut error: CliError, daemon: Option<&str>, session: &str) -> CliError {
+    let beside = std::env::current_exe().ok().and_then(|exe| {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        Some(exe.with_file_name(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX)))
+    });
+    error.message = format!(
+        "session '{session}' runs on Baku build {}, but this ba is build {} and compiles scripts for its own build only",
+        daemon.unwrap_or("unknown"),
+        crate::output::cli_build(),
+    );
+    error.with_hint(match beside.filter(|path| !path.is_file()) {
+        Some(missing) => format!(
+            "There is no {}, so ba started an installed ba-daemon. Copy the ba-daemon of the same build there, then run: ba daemon restart --session {session}",
+            missing.display()
+        ),
+        None => format!(
+            "Restart the session on this build (save first): ba daemon restart --session {session}"
+        ),
+    })
+}
+
 /// Resolve (and optionally auto-start) the target daemon session and exchange one RPC.
 pub(crate) fn daemon_exchange(
     globals: &crate::args::Globals,
@@ -236,11 +262,30 @@ pub(crate) fn daemon_exchange(
         if let Some(hint) = err.fix_hint {
             ce = ce.with_hint(hint);
         }
+        let other_build = err.details.as_ref().is_some_and(|d| d["status"] == HOTLOAD_OTHER_BUILD);
         if let Some(details) = err.details {
             ce = ce.with_details(details);
+        }
+        if other_build {
+            ce = explain_other_build(ce, resp.build.as_deref(), &globals.session_name());
         }
         Err(ce)
     } else {
         Err(CliError::internal("daemon returned error without body"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_of_another_build_is_named_with_the_way_out() {
+        let error = CliError::new("SCRIPT_ERROR", "Blood script failed with BA_ERROR (100)");
+        let error = explain_other_build(error, Some("0.7.4 (abc)"), "shot");
+        assert!(error.message.contains("session 'shot' runs on Baku build 0.7.4 (abc)"));
+        assert!(error.message.contains(crate::output::cli_build()));
+        let hint = error.fix_hint.unwrap();
+        assert!(hint.contains("ba daemon restart --session shot"), "{hint}");
     }
 }

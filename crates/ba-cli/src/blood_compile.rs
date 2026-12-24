@@ -181,7 +181,8 @@ fn verify_blood_version(blood_bin: &Path) -> Result<()> {
     let ver = String::from_utf8_lossy(&out.stdout);
     ensure!(
         ver.trim_start().starts_with("blood 0.0.20"),
-        "expected Blood 0.0.20, got '{}'",
+        "scripts need Blood 0.0.20, but '{}' is '{}'; set BLOOD to the path of a Blood 0.0.20 compiler",
+        blood_bin.display(),
         ver.trim()
     );
     Ok(())
