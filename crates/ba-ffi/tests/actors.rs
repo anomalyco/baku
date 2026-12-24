@@ -649,6 +649,7 @@ fn millions_of_strand_points_reach_the_scene() {
         ));
     });
     engine.flush_deferred().unwrap();
-    let most = engine.snapshot().meshes.values().map(|m| m.positions.len()).max();
-    assert_eq!(most, Some(2 * points));
+    let records = assets(&engine, b"BAHAIR01");
+    let count = |r: &Vec<u8>| u32::from_le_bytes(r[72..76].try_into().unwrap()) as usize;
+    assert!(records.iter().any(|record| count(record) == points));
 }
