@@ -13,7 +13,7 @@ struct Follower { id: u32, edge: u32, share: f32 }
 @group(1) @binding(1) var<storage, read> rows: array<Row>;
 @group(1) @binding(2) var<storage, read> pairs: array<Pair>;
 @group(1) @binding(3) var<storage, read> followers: array<Follower>;
-@group(1) @binding(4) var<storage, read_write> moves: array<vec4f>;
+@group(1) @binding(4) var<storage, read_write> moves: array<array<vec4f, 2>>; // with the cloth behind, and alone
 
 // Share of the gap that is left, without a jolt at either end.
 fn open(s: f32) -> f32 {
@@ -21,15 +21,24 @@ fn open(s: f32) -> f32 {
     return t * t * t * (t * (t * 6. - 15.) + 10.);
 }
 
+fn at(i: u32) -> vec3f { return x[i].xyz + moves[i][0].xyz + moves[i][1].xyz; }
+
+fn limited(pull: vec3f, most: f32) -> vec3f { return pull * min(1., most / max(length(pull), 1e-30)); }
+
 fn draw(p: Pair) {
     let s = (now.x + u.time.xy - p.start) / p.frames;
     if s.y <= 0. { return; }
-    let w = p.ease[0] + p.ease[1];
-    if w == 0. { return; }
     let a = p.ids[0];
     let b = p.ids[1];
-    var pull = (x[b].xyz + moves[b].xyz) - (x[a].xyz + moves[a].xyz);
+    let w = p.ease[0] + p.ease[1];
+    let alone = x[a].w + x[b].w;
+    if w == 0. { return; }
+    var pull = at(b) - at(a);
     let left = open(s.y);
+    let dt = u.gravity.w;
+    // The most that the thread moves the vertices themselves. It stretches the
+    // cloth beyond its usual pull only as the time runs out.
+    var most = 1e30;
     if left > 0. {
         // Each substep closes its share of the gap as it is, so an edge that was
         // held up catches up gently.
@@ -42,14 +51,15 @@ fn draw(p: Pair) {
         // Edges circling each other would speed up as they close in.
         let across = (pull - along * line) * (1. - keep * keep);
         pull = across + max(along - keep * far, 0.) * line;
-        // The thread stretches the cloth only as the time runs out.
-        let dt = u.gravity.w;
         let rest = 1. - s.y;
-        let most = dt * dt * w * p.force / (rest * rest);
-        pull *= min(1., most / max(length(pull), 1e-30));
+        most = dt * dt * alone * p.force / (rest * rest);
     }
-    moves[a] += vec4f((p.ease[0] / w) * pull, 0.);
-    moves[b] -= vec4f((p.ease[1] / w) * pull, 0.);
+    let together = limited(pull, dt * dt * w * p.force);
+    moves[a][0] += vec4f((p.ease[0] / w) * together, 0.);
+    moves[b][0] -= vec4f((p.ease[1] / w) * together, 0.);
+    let last = limited(pull - together, most);
+    moves[a][1] += vec4f((x[a].w / alone) * last, 0.);
+    moves[b][1] -= vec4f((x[b].w / alone) * last, 0.);
 }
 
 @compute @workgroup_size(64)
@@ -57,8 +67,8 @@ fn close(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= arrayLength(&rows) { return; }
     let row = rows[id.x];
     for (var k = row.start; k < row.start + row.count; k++) {
-        moves[pairs[k].ids[0]] = vec4f(0.);
-        moves[pairs[k].ids[1]] = vec4f(0.);
+        moves[pairs[k].ids[0]] = array<vec4f, 2>();
+        moves[pairs[k].ids[1]] = array<vec4f, 2>();
     }
     // Where several seams meet, each round spreads the pull one pair further.
     for (var round = 0u; round < row.count; round++) {
@@ -70,5 +80,7 @@ fn close(@builtin(global_invocation_id) id: vec3u) {
 fn carry(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= arrayLength(&followers) { return; }
     let f = followers[id.x];
-    x[f.id] = vec4f(x[f.id].xyz + f.share * moves[f.edge].xyz, x[f.id].w);
+    var step = f.share * moves[f.edge][0].xyz;
+    if f.id == f.edge { step += moves[f.edge][1].xyz; }
+    x[f.id] = vec4f(x[f.id].xyz + step, x[f.id].w);
 }

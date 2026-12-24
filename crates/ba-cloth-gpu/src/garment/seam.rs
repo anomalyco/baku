@@ -198,7 +198,7 @@ impl Seams {
             &gpu::upload(ctx, "cloth seam rows", &rows)?,
             &gpu::upload(ctx, "cloth seam pairs", &pairs)?,
             &gpu::upload(ctx, "cloth hems", &followers)?,
-            &gpu::storage::<V>(ctx, "cloth seam moves", core.vertices, Usage::empty())?,
+            &gpu::storage::<[V; 2]>(ctx, "cloth seam moves", core.vertices, Usage::empty())?,
         ];
         let module = gpu::shader(ctx, "cloth seams", include_str!("seam.wgsl"));
         Ok(Self {

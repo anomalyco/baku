@@ -466,7 +466,7 @@ impl Assembly {
                     seam: k,
                     start_frame: seam.start_frame,
                     frames: seam.frames,
-                    reach: 2. * thickest,
+                    reach: 3. * thickest,
                 }));
         }
         self.chambers
