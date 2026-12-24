@@ -1,138 +1,124 @@
 // Sizes of the next dispatches, from what the last ones counted.
+struct Tune {
+    slack: f32, // m that a calm vertex may stray from the straight path of the search
+    every: u32, // substeps from one search to the next
+    recovery: f32, // m/s at which cloth that starts too close moves apart
+    first: u32, // 1 on the first run of a frame, 0 when it runs again
+    tangled: u32, // 1 while cloth starts inside cloth, 2 when it may also get there
+    edges: u32,
+    reach: f32, // m, half the thickness of the thickest cloth
+    heaviest: f32, // inverse mass of the heaviest vertex
+    mean: vec3f, // m per substep, usual way of all cloth
+    // World positions that contacts change lie on one grid, as fine as the largest
+    // coordinate allows. So features that move as one keep their gap to the bit.
+    grid: f32,
+    mode: u32, // what is recorded: 0 searches, 1 also the test for contacts, 2 all
+    leaves: u32, // first leaf of the box hierarchy
+    most: f32, // m, slack that takes a shorter time between searches instead
+    shorter: u32, // 1 when a run has that shorter time
+}
+
 @group(1) @binding(0) var<uniform> tune: Tune;
 @group(1) @binding(1) var<storage, read_write> counts: array<u32>;
 @group(1) @binding(2) var<storage, read_write> sizes: array<vec4u>;
-@group(1) @binding(3) var<uniform> room: vec4u; // pairs, contacts, cuts, slots of the hash table
+@group(1) @binding(3) var<uniform> room: vec4u; // pairs, contacts, cuts, meets
 
 const PAIRS: u32 = 0u;
 const CONTACTS: u32 = 1u;
 const CUTS: u32 = 2u;
-const SEARCH: u32 = 3u;
-const AGE: u32 = 4u;
-const KEPT: u32 = 5u;
-const HORIZON: u32 = 6u;
-const SPREAD: u32 = 7u;
-const TIED: u32 = 14u;
-const ROUND: u32 = 15u;
-const GRID: u32 = 17u;
-const WIDEST: u32 = 18u;
-const STRAYED: u32 = 16u;
-const MEAN: u32 = 8u; // being summed, and as of the search before
-struct Tune {
-    slack: f32, // m that a calm vertex may stray from the straight path of the search
-    path: f32, // m that cloth may move against itself until the next search
-    recovery: f32, // m/s at which cloth that starts too close moves apart
-    first: u32, // 1 on the first run of a frame, 0 when it runs again
-    triangles: u32,
-    edges: u32,
-    reach: f32, // m, half the thickness of the thickest cloth
-    heaviest: f32,
-}
+const LAST: u32 = 3u; // contacts of the substep before
+const KEPT: u32 = 4u;
+const TIED: u32 = 5u; // cuts that have become ties
+const ROUND: u32 = 6u; // of zones
+const NEAR: u32 = 8u;
+const MEETS: u32 = 9u; // pairs of faces whose boxes meet
+const GIVEN_UP: u32 = 7u; // 1 in a run that lost pairs or ended a substep with a crossing
+// Status words. Those that end a run come first.
+const NEED_PAIRS: u32 = 40u;
+const NEED_CONTACTS: u32 = 41u;
+const NEED_CUTS: u32 = 42u;
+const STRAY: u32 = 43u; // vertices that left the space that was searched
+const CROSSING: u32 = 44u; // pairs that the guard could not part
+const MORE: u32 = 45u; // 1 when something came near that this run does not solve
+const ALL_CUTS: u32 = 46u;
+const ALL_TIES: u32 = 47u;
+const ROUNDS: u32 = 48u; // most rounds of zones that were needed
+const TOUCHING: u32 = 49u; // pairs without a side
+const LET_THROUGH: u32 = 50u; // pairs that had to pass because nothing else was possible
+const TANGLES: u32 = 51u; // edges through faces at the start of the last substep
+const SEARCHES: u32 = 52u;
+const MEAN: u32 = 53u; // velocity at the start of the frame, and speed against the mean
+const WIDEST: u32 = 57u; // m, largest coordinate
+const PUSHED: u32 = 58u; // vertices pushed further than was foreseen
+const MOST_NEAR: u32 = 59u;
+const NEED_MEETS: u32 = 61u;
+const WILD: u32 = 62u; // vertices that strayed further than `most`
+const CLOSE: u32 = 60u; // vertices that almost left the space that was searched
 
 fn groups(items: u32) -> vec4u {
     // Nothing that follows a crossing matters: the frame will run again.
-    if (atomicLoad(&status[44]) > 0u) { return vec4u(0u, 1u, 1u, 0u); }
+    if atomicLoad(&status[CROSSING]) > 0u { return vec4u(0u, 1u, 1u, 0u); }
     let n = (items + 63u) / 64u;
     if n <= 65535u { return vec4u(n, 1u, 1u, 0u); }
     return vec4u(65535u, (n + 65534u) / 65535u, 1u, 0u);
 }
 
-/// 0 vertices, 1 edges, 2 slots of the hash table, 3 contacts, when searching.
-@compute @workgroup_size(1)
-fn plan_search() {
-    counts[AGE] += 1u;
-    if u.counts.z == 0u || counts[AGE] >= counts[HORIZON] { counts[SEARCH] += 1u; }
-    let search = min(counts[SEARCH], 1u);
-    counts[STRAYED] = counts[SEARCH];
-    counts[SEARCH] = 0u;
-    var last = min(counts[CONTACTS], room.y);
-    // A frame that runs again starts from the pushes its first run has kept.
-    let again = u.counts.z == 0u && tune.first == 0u;
-    if again { last = 0u; }
-    sizes[0] = groups(search * u.counts.x);
-    sizes[1] = groups(search * tune.edges);
-    sizes[2] = groups(select(search * room.w, 0u, again));
-    sizes[3] = groups(search * last);
-    counts[CONTACTS] = search * last;
-    if search == 1u {
-        // Long enough to pay off, short enough that paths stay near the cloth.
-        let spread = f32(counts[SPREAD]) * 9.5367431640625e-07;
-        var horizon = 1u;
-        if u.counts.z > 0u { horizon = u32(clamp(tune.path / max(spread, 1e-9), 1., 16.)); }
-        counts[HORIZON] = horizon;
-        counts[SPREAD] = 0u;
-        for (var k = 0u; k < 3u; k++) {
-            counts[MEAN + 3u + k] = counts[MEAN + k];
-            counts[MEAN + k] = 0u;
-        }
-        counts[AGE] = 0u;
-        counts[PAIRS] = 0u;
-        counts[KEPT] = 0u;
-        atomicAdd(&status[45], 1u);
+fn limit(count: u32, need: u32, most: u32) {
+    atomicMax(&status[need], counts[count]);
+    if counts[count] > most {
+        fail(FAIL_CAPACITY);
+        counts[count] = most;
+        // What was left out depends on the order. Nothing may be learned from that.
+        counts[GIVEN_UP] = 1u;
     }
 }
 
-/// Spacing of the numbers just below the next power of two.
-fn spacing(widest: u32) -> f32 { return exp2(f32(32u - countLeadingZeros(widest)) - 24.); }
-
-/// 4 pairs.
+/// 0 pairs, 1 contacts, 2 cuts, 3 vertices and 4 near pairs when there are cuts,
+/// 6 near pairs, 7 pairs of faces.
 @compute @workgroup_size(1)
-fn plan_touch() {
-    atomicMax(&status[40], counts[PAIRS]);
-    if counts[PAIRS] > room.x {
-        fail(FAIL_CAPACITY);
-        counts[PAIRS] = room.x;
-    }
-    sizes[4] = groups(counts[PAIRS]);
-    if counts[WIDEST] > 0u { counts[GRID] = bitcast<u32>(spacing(counts[WIDEST])); }
-    counts[WIDEST] = 0u;
-    counts[CONTACTS] = 0u;
-    counts[CUTS] = 0u;
-    counts[TIED] = 0u;
-    counts[ROUND] = 0u;
-}
-
-/// 5 contacts.
-@compute @workgroup_size(1)
-fn plan_solve() {
-    atomicMax(&status[41], counts[CONTACTS]);
-    if counts[CONTACTS] > room.y {
-        fail(FAIL_CAPACITY);
-        counts[CONTACTS] = room.y;
-    }
-    sizes[5] = groups(counts[CONTACTS]);
-}
-
-/// 6 cuts, 7 vertices to move, 8 pairs to check again.
-@compute @workgroup_size(1)
-fn plan_cut() {
-    atomicMax(&status[42], counts[CUTS]);
-    atomicAdd(&status[46], counts[CUTS]);
-    if counts[CUTS] > room.z {
-        fail(FAIL_CAPACITY);
-        counts[CUTS] = room.z;
-    }
+fn plan() {
+    limit(PAIRS, NEED_PAIRS, room.x);
+    limit(CONTACTS, NEED_CONTACTS, room.y);
+    limit(CUTS, NEED_CUTS, room.z);
+    limit(MEETS, NEED_MEETS, room.w);
+    sizes[7] = groups(counts[MEETS]);
+    atomicAdd(&status[ALL_CUTS], counts[CUTS]);
+    if atomicLoad(&status[CROSSING]) > 0u { counts[GIVEN_UP] = 1u; }
     let any_cut = u32(counts[CUTS] > 0u);
-    sizes[6] = groups(counts[CUTS]);
-    sizes[7] = groups(any_cut * u.counts.x);
-    sizes[8] = groups(any_cut * counts[PAIRS]);
+    sizes[0] = groups(counts[PAIRS]);
+    sizes[1] = groups(counts[CONTACTS]);
+    sizes[2] = groups(counts[CUTS]);
+    sizes[3] = groups(any_cut * u.counts.x);
+    sizes[4] = groups(any_cut * counts[NEAR]);
+    sizes[6] = groups(counts[NEAR]);
+    atomicMax(&status[MOST_NEAR], counts[NEAR]);
 }
-/// 6 ties, 7 vertices, 8 pairs to check again, 9 vertices of the first round.
+
+/// 2 ties, 3 vertices, 4 pairs to check again, 5 vertices of the first round.
 /// Ties add up over the rounds: a zone only ever grows.
 @compute @workgroup_size(1)
 fn plan_zones() {
-    atomicMax(&status[42], counts[CUTS]);
-    if counts[CUTS] > room.z {
-        fail(FAIL_CAPACITY);
-        counts[CUTS] = room.z;
-    }
+    limit(CUTS, NEED_CUTS, room.z);
     let fresh = u32(counts[CUTS] > counts[TIED]);
-    atomicAdd(&status[47], counts[CUTS] - counts[TIED]);
-    sizes[6] = groups(fresh * counts[CUTS]);
-    sizes[7] = groups(fresh * u.counts.x);
-    sizes[8] = groups(fresh * counts[PAIRS]);
-    sizes[9] = groups(select(0u, fresh * u.counts.x, counts[TIED] == 0u));
+    atomicAdd(&status[ALL_TIES], counts[CUTS] - counts[TIED]);
+    sizes[2] = groups(fresh * counts[CUTS]);
+    sizes[3] = groups(fresh * u.counts.x);
+    sizes[4] = groups(fresh * counts[NEAR]);
+    sizes[5] = groups(select(0u, fresh * u.counts.x, counts[TIED] == 0u));
     counts[TIED] = counts[CUTS];
     counts[ROUND] += 1u;
-    if fresh == 1u { atomicMax(&status[48], counts[ROUND]); }
+    if fresh == 1u { atomicMax(&status[ROUNDS], counts[ROUND]); }
+}
+
+/// 2 edges through faces.
+@compute @workgroup_size(1)
+fn plan_pull() {
+    atomicStore(&status[TANGLES], counts[CUTS]);
+    limit(CUTS, NEED_CUTS, room.z);
+    sizes[2] = groups(counts[CUTS]);
+    // This run only looked whether there are any.
+    if tune.tangled == 0u {
+        if counts[CUTS] > 0u { fail(FAIL_CAPACITY); }
+        counts[CUTS] = 0u;
+    }
 }

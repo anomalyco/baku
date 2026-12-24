@@ -2,6 +2,10 @@
 struct Goal { start: vec4f, end: vec4f } // start.w = hold weight
 @group(1) @binding(0) var<storage, read> goal: array<Goal>;
 
+// Movement by contacts between cloth in the last substep. They push from the
+// start, so that the threads around share the load.
+@group(1) @binding(1) var<storage, read> pushed: array<vec4f>;
+
 @compute @workgroup_size(256)
 fn predict(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
@@ -25,8 +29,8 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
         let k = 400. * dt * dt * hold / (1. - hold);
         way = mix(way, target_point - p.xyz, k / (1. + k));
     }
-        repair[i] = vec4f(0.);
-    shift(i, p, way);
+    repair[i] = vec4f(0.);
+    shift(i, p, way + u.keep.y * pushed[i].xyz);
 }
 
 @compute @workgroup_size(256)

@@ -168,7 +168,9 @@ var<workgroup> next: array<vec3f, ROOM>;
 // at once.
 @compute @workgroup_size(256)
 fn solve_all(@builtin(local_invocation_index) lane: u32) {
-    let count = arrayLength(&starts) - 1u;
+    // Lists of single numbers are padded at the end. Counted by them, zeros would
+    // be written behind `stress_all`, into whatever buffer lies there.
+    let count = arrayLength(&stress_all);
     for (var i = lane; i < count; i += 256u) {
         let g = gives[i];
         let rate = u.time.z * u.time.z;
