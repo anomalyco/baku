@@ -11,6 +11,7 @@
 #include "imported_bindings.h"
 #include "volume.h"
 #include "scene/mesh.h"
+#include "scene/pointcloud.h"
 #include "scene/integrator.h"
 #include "util/hash.h"
 
@@ -43,6 +44,13 @@ struct ParticleHairAsset {
   Hash hash{};
   uint8_t shape = 0, vis_override = 0;
   uint32_t curves = 0, keys = 0;
+  Bytes body;
+};
+struct ParticlePointCloudAsset {
+  Id entity{}, material{};
+  Hash hash{};
+  uint8_t vis_override = 0, flags = 0;
+  uint32_t points = 0;
   Bytes body;
 };
 using Directory = std::map<Id, Hash>;
@@ -369,6 +377,15 @@ struct Sync {
     bool has_object = false, active = false;
   };
   std::map<Id, ParticleHair> particle_hair;
+  struct ParticlePointCloud {
+    Hash hash{};
+    Id entity{}, material{};
+    ccl::PointCloud *node = nullptr;
+    ccl::Object *object = nullptr;
+    Instance pose{};
+    bool has_object = false, active = false;
+  };
+  std::map<Id, ParticlePointCloud> particle_pointclouds;
   // Cycles doesn't support shader deletion. Reuse vacated slots.
   std::vector<ccl::Shader *> spare;
   Assets images;
@@ -858,6 +875,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
   std::map<Id, ParticleHairAsset> particle_hair_assets;
+  std::map<Id, ParticlePointCloudAsset> particle_pointcloud_assets;
   std::map<Id, uint32_t> actor_order;
   for (auto &[id, h] : images) {
     auto data = store.get(h, 13).bytes;
@@ -901,6 +919,20 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
                   id, ParticleHairAsset{entity, material, h, shape, vis_override, curves, keys,
                                         ph.bytes}).second,
               "duplicate particle hair asset");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAPCLD01")) {
+      Reader pc{data.subspan(8)};
+      const auto entity = pc.id(), material = pc.id();
+      const auto vis_override = pc.u8(), flags = pc.u8();
+      pc.take(2);
+      const auto points = pc.u32();
+      require(points && points <= INT32_MAX && pc.bytes.size() == uint64_t(points) * 16,
+              "invalid particle pointcloud asset");
+      require(particle_pointcloud_assets.emplace(
+                  id, ParticlePointCloudAsset{entity, material, h, vis_override, flags, points,
+                                              pc.bytes}).second,
+              "duplicate particle pointcloud asset");
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BACAM001")) {
@@ -1260,6 +1292,70 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     return true;
   });
 
+  for (auto &entry : sync.particle_pointclouds)
+    entry.second.active = false;
+  for (auto &[asset_id, asset] : particle_pointcloud_assets) {
+    auto &slot = sync.particle_pointclouds[asset_id];
+    slot.active = true;
+    const bool rebuild = !slot.node || slot.hash != asset.hash || slot.entity != asset.entity ||
+                         slot.material != asset.material;
+    const bool shader_changed = !slot.node || changes.shaders || slot.material != asset.material;
+    if (rebuild || shader_changed) {
+      auto mat = materials.find(asset.material);
+      require(mat != materials.end(), "missing particle pointcloud material");
+      Reader r{asset.body};
+      sync_particle_pointcloud(scene, r, slot.node, mat->second.shader, rebuild, shader_changed,
+                               asset.points);
+      slot.hash = asset.hash;
+      slot.entity = asset.entity;
+      slot.material = asset.material;
+      ++changes.meshes;
+    }
+    bool found = false;
+    for (auto &[geometry_id, actors] : objects.meshes) {
+      auto it = actors.find(asset.entity);
+      if (it == actors.end())
+        continue;
+      found = true;
+      Instance pc_pose = it->second;
+      if (asset.flags & 1) {
+        pc_pose.transform = Matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        pc_pose.motion = Hash{};
+      }
+      if (asset.vis_override & 0x80)
+        pc_pose.visibility = uint32_t(asset.vis_override & 0x3f) & ~(it->second.rays.flags >> 4);
+      if (!slot.has_object || !slot.object || slot.pose != pc_pose) {
+        changes.structural |= !slot.has_object || slot.pose.visibility != pc_pose.visibility ||
+                              slot.pose.rays != pc_pose.rays;
+        slot.object = sync_instance(scene, slot.node, pc_pose,
+                                    slot.object);
+        apply_rays(scene, slot.object, pc_pose.rays, false);
+        slot.pose = pc_pose;
+        slot.has_object = true;
+        ++changes.objects;
+      }
+      break;
+    }
+    if (!found && slot.has_object) {
+      remove_object(scene, slot.object);
+      slot.object = nullptr;
+      slot.has_object = false;
+      changes.structural = true;
+      ++changes.objects;
+    }
+  }
+  std::erase_if(sync.particle_pointclouds, [&](const auto &item) {
+    if (item.second.active)
+      return false;
+    if (item.second.object)
+      remove_object(scene, item.second.object);
+    if (item.second.node)
+      remove_geometry(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
+    return true;
+  });
+
   auto actor = [&](Id id) {
     auto entry = objects.standalone.extract(id);
     require(!entry.empty(), "missing light or camera entity");
@@ -1411,6 +1507,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     }
     uint32_t hair_sub = 1;
     for (const auto &[asset_id, slot] : sync.particle_hair) {
+      if (slot.object) {
+        auto it = actor_order.find(slot.entity);
+        rank.emplace(slot.object,
+                     std::pair{it != actor_order.end() ? it->second : kUnranked, hair_sub++});
+      }
+    }
+    for (const auto &[asset_id, slot] : sync.particle_pointclouds) {
       if (slot.object) {
         auto it = actor_order.find(slot.entity);
         rank.emplace(slot.object,

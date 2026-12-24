@@ -67,6 +67,13 @@ pub(crate) fn find<'a>(
                 .or_else(|| soft.follow("pointcache"))
                 .or_else(|| soft.list("ptcaches").next())
         }
+        PointCacheKind::Particles => {
+            let modifier = sim::value(engine, modifier, "reading a particle system modifier")?;
+            modifier.follow("psys").and_then(|psys| {
+                psys.follow("pointcache")
+                    .or_else(|| psys.list("ptcaches").next())
+            })
+        }
     })
 }
 

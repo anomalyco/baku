@@ -197,6 +197,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "flate2",
+ "rayon",
  "ruzstd 0.9.1",
  "serde_json",
  "tempfile",
@@ -355,6 +356,7 @@ dependencies = [
  "image",
  "manifold-rust",
  "memmap2",
+ "rayon",
  "rustix",
  "serde",
  "serde_json",

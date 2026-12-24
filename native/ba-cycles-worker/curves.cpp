@@ -1,5 +1,6 @@
 #include "curves.h"
 #include "scene/hair.h"
+#include "scene/pointcloud.h"
 #include "util/hash.h"
 #include "scene/shader.h"
 #include "scene/scene.h"
@@ -168,6 +169,43 @@ void sync_particle_hair(Scene &scene, Reader &r, Hair *&hair, Shader *shader, bo
     shaders.push_back_slow(shader);
     hair->set_used_shaders(shaders);
     hair->tag_update(&scene, false);
+  }
+}
+
+void sync_particle_pointcloud(Scene &scene, Reader &r, PointCloud *&pc, Shader *shader,
+                              bool rebuild, bool shader_changed, uint32_t points)
+{
+  require(points && points <= INT32_MAX, "invalid particle pointcloud count");
+  if (!pc)
+    pc = scene.create_node<PointCloud>();
+  if (rebuild) {
+    pc->clear(true);
+    pc->resize(int(points));
+    auto *p = pc->get_position_for_write();
+    auto *rad = pc->get_radius_for_write();
+    int *sh = pc->get_shader().data();
+    auto *random = pc->attributes.add(ATTR_STD_POINT_RANDOM)->data_for_write<float>();
+    for (uint32_t i = 0; i < points; ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32(), radius = r.f32();
+      require(std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(radius) &&
+                  radius >= 0,
+              "invalid particle pointcloud point");
+      p[i] = make_float3(x, y, z);
+      rad[i] = radius;
+      sh[i] = 0;
+      random[i] = hash_uint2_to_float(i, 0);
+    }
+    r.end();
+    pc->tag_position_modified();
+    pc->tag_radius_modified();
+    pc->tag_update(&scene, true);
+  }
+  if (rebuild || shader_changed) {
+    shader->tag_used(&scene);
+    ccl::array<Node *> shaders;
+    shaders.push_back_slow(shader);
+    pc->set_used_shaders(shaders);
+    pc->tag_update(&scene, false);
   }
 }
 

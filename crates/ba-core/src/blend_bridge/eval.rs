@@ -69,6 +69,8 @@ mod osd_limit;
 mod particle_geometry;
 #[path = "particle_hair.rs"]
 pub(super) mod particle_hair;
+#[path = "particle_sim.rs"]
+mod particle_sim;
 #[path = "selective_bevel.rs"]
 mod selective_bevel;
 #[path = "shell_order.rs"]
@@ -1406,15 +1408,29 @@ pub(super) fn skip_in_stack(kind: &str) -> bool {
     matches!(kind, "COLLISION" | "PARTICLE_SYSTEM")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn particle_instances(
     file: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut ba_scene_graph::Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
+    frame: f32,
     remaining: &mut usize,
+    nodes: &nodes_mesh::NodesContext,
     dupli_order: &mut std::collections::HashMap<u64, Vec<Id>>,
 ) -> Result<()> {
-    particle_geometry::instances(file, scene, key, objects, remaining, dupli_order)
+    particle_geometry::instances(
+        file,
+        dir,
+        scene,
+        key,
+        objects,
+        frame,
+        remaining,
+        nodes,
+        dupli_order,
+    )
 }
 
 /// Evaluate the emitter mesh at the particle system modifier's position.

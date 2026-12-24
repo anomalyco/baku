@@ -280,7 +280,7 @@ fn point_cache_value<'a>(
     }
 }
 
-fn candidate_point_cache_paths(
+pub(super) fn candidate_point_cache_paths(
     cache_value: Value<'_>,
     object: &Object,
     dir: &Path,

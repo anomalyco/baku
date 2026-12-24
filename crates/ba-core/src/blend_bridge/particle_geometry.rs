@@ -14,18 +14,21 @@ use std::collections::{HashMap, HashSet};
 
 const PART_EMITTER: i64 = 0;
 const PART_HAIR: i64 = 2;
+const PART_DRAW_NOT: i64 = 0;
+const PART_DRAW_HALO: i64 = 1;
+const PART_DRAW_LINE: i64 = 5;
 const PART_DRAW_PATH: i64 = 6;
 const PART_DRAW_OB: i64 = 7;
 const PART_DRAW_GR: i64 = 8;
 const PART_DRAW_GLOBAL_OB: i64 = 1 << 1;
 const PART_DRAW_COUNT_GR: i64 = 1 << 6;
 const PART_DRAW_ROTATE_OB: i64 = 1 << 7;
-const PSYS_GLOBAL_HAIR: i64 = 1 << 1;
+const PART_DRAW_PARENT: i64 = 1 << 8;
 const PART_DRAW_RAND_GR: i64 = 1 << 10;
+const PART_DRAW_VEL_LENGTH: i64 = 1 << 12;
 const PART_DRAW_WHOLE_GR: i64 = 1 << 14;
 const PART_DRAW_NO_SCALE_OB: i64 = 1 << 16;
 const PART_ROT_VEL: i64 = 2;
-const PSYS_HAIR_DYNAMICS: i64 = 1 << 2;
 const PSYS_DISABLED: i64 = 1 << 13;
 const COLLECTION_HIDE_RENDER: i64 = 1 << 3;
 const OB_DUPLI_FLAG_RENDER: u8 = 1 << 1;
@@ -45,21 +48,59 @@ fn instance_collection(part: Value<'_>) -> Option<Value<'_>> {
     }
 }
 
+// Renamed from `dupliweights` to `instance_weights` in dna_rename_defs.h.
+fn instance_weights_field(part: Value<'_>) -> &'static str {
+    if part.field("instance_weights").is_some() {
+        "instance_weights"
+    } else {
+        "dupliweights"
+    }
+}
+
 fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     match part.int("ren_as") {
-        PART_DRAW_OB => ids.push(instance_object(part)),
+        PART_DRAW_OB => {
+            let ob = instance_object(part);
+            if ob != 0 {
+                ids.push(ob);
+            }
+        }
         PART_DRAW_GR => {
-            ensure!(
-                part.int("draw") & PART_DRAW_COUNT_GR == 0,
-                "weighted particle groups"
-            );
-            collection_members(
-                file,
-                instance_collection(part).map_or(0, |v| v.old()),
-                &mut ids,
-                &mut HashSet::new(),
-            )?;
+            let coll_old = instance_collection(part).map_or(0, |v| v.old());
+            let mut members = Vec::new();
+            collection_members(file, coll_old, &mut members, &mut HashSet::new())?;
+            let draw = part.int("draw");
+            if draw & PART_DRAW_COUNT_GR != 0 && draw & PART_DRAW_WHOLE_GR == 0 {
+                let order = collection_order(file, coll_old);
+                let cache: Vec<u64> = order.iter().map(|&(old, _)| old).collect();
+                let member_set: HashSet<u64> = members.iter().copied().collect();
+                let mut weights = part.list(instance_weights_field(part)).peekable();
+                if weights.peek().is_none() {
+                    ids = members;
+                } else {
+                    for weight in weights {
+                        let ptr = weight.ptr("ob");
+                        let old = if ptr != 0 {
+                            ptr
+                        } else {
+                            usize::try_from(weight.int("index"))
+                                .ok()
+                                .and_then(|i| cache.get(i).copied())
+                                .unwrap_or(0)
+                        };
+                        let count = weight.int("count");
+                        if old == 0 || count <= 0 || !member_set.contains(&old) {
+                            continue;
+                        }
+                        for _ in 0..usize::try_from(count)? {
+                            ids.push(old);
+                        }
+                    }
+                }
+            } else {
+                ids = members;
+            }
         }
         _ => {}
     }
@@ -68,56 +109,57 @@ fn prototype_ids(file: &Blend<'_>, part: Value<'_>) -> Result<Vec<u64>> {
 
 pub(in crate::blend_bridge) fn bind(file: &Blend<'_>, objects: &mut [Object]) {
     for object in objects {
-        let mut active = object
+        let mod_olds: Vec<u64> = object
             .modifiers
             .iter()
-            .filter(|m| m.show_render && m.kind != "COLLISION");
-        let Some(m) = active.next() else {
-            continue;
-        };
-        if m.kind != "PARTICLE_SYSTEM" || active.next().is_some() {
-            continue;
-        }
-        let Some(part) = file
-            .get(m.old)
-            .and_then(|m| m.follow("psys"))
-            .and_then(|s| s.follow("part"))
-        else {
-            continue;
-        };
-        let Ok(ids) = prototype_ids(file, part) else {
-            continue;
-        };
-        if ids.is_empty() {
+            .filter(|m| m.show_render && m.kind == "PARTICLE_SYSTEM")
+            .map(|m| m.old)
+            .collect();
+        if mod_olds.is_empty() {
             continue;
         }
         let mut materials: HashSet<_> = object.material_slots.iter().map(|s| s.material).collect();
-        if materials.is_empty() {
-            materials.insert(0);
-            object.material_slots.push(ba_blend::scene::MaterialSlot {
-                index: 0,
-                material: 0,
-                name: String::new(),
-                linked_to_object: true,
-            });
-        }
-        for id in ids {
-            let Some(source) = render_visible_object(file, id) else {
+        for mod_old in mod_olds {
+            let Some(part) = file
+                .get(mod_old)
+                .and_then(|m| m.follow("psys"))
+                .and_then(|s| s.follow("part"))
+            else {
                 continue;
             };
-            for material in source
-                .material_slots
-                .iter()
-                .map(|s| s.material)
-                .chain(source.material_slots.is_empty().then_some(0))
-            {
-                if materials.insert(material) {
-                    object.material_slots.push(ba_blend::scene::MaterialSlot {
-                        index: object.material_slots.len(),
-                        material,
-                        name: String::new(),
-                        linked_to_object: true,
-                    });
+            let Ok(ids) = prototype_ids(file, part) else {
+                continue;
+            };
+            if ids.is_empty() {
+                continue;
+            }
+            if materials.is_empty() {
+                materials.insert(0);
+                object.material_slots.push(ba_blend::scene::MaterialSlot {
+                    index: 0,
+                    material: 0,
+                    name: String::new(),
+                    linked_to_object: true,
+                });
+            }
+            for id in ids {
+                let Some(source) = render_visible_object(file, id) else {
+                    continue;
+                };
+                for material in source
+                    .material_slots
+                    .iter()
+                    .map(|s| s.material)
+                    .chain(source.material_slots.is_empty().then_some(0))
+                {
+                    if materials.insert(material) {
+                        object.material_slots.push(ba_blend::scene::MaterialSlot {
+                            index: object.material_slots.len(),
+                            material,
+                            name: String::new(),
+                            linked_to_object: true,
+                        });
+                    }
                 }
             }
         }
@@ -138,7 +180,6 @@ pub(super) fn lower(
     slots: &[Id],
     remaining: &mut usize,
 ) -> Result<RenderMesh> {
-    ensure!(source.colors.is_empty(), "particle emitter color domain");
     super::charge(
         remaining,
         source.corner_verts.len().max(source.positions.len()),
@@ -162,18 +203,26 @@ pub(super) fn lower(
         mesh.tri_material.clear();
         mesh.tri_flags.clear();
     }
-    if part.int("type") == PART_HAIR && part.int("ren_as") == PART_DRAW_PATH {
-        let hair = ba_blend::strands::particle_paths(modifier, source, remaining)
-            .context("unsupported hair paths")?;
-        let hair = geometry::lower_owned(hair, slots.to_vec())?;
-        append(&mut mesh, &hair, Mat4::IDENTITY)?;
-    } else {
-        ensure!(
-            matches!(part.int("type"), PART_HAIR | PART_EMITTER)
-                && matches!(part.int("ren_as"), PART_DRAW_GR | PART_DRAW_OB),
-            "unsupported particle render mode"
-        );
+    let kind = part.int("type");
+    let ren_as = part.int("ren_as");
+    if kind == PART_HAIR && ren_as == PART_DRAW_PATH {
+        // Native Cycles Curves strands are staged separately by particle_hair::stage
+        // in render mode; keep the legacy parent-tube approximation for direct
+        // mesh-only lowering when applicable.
+        if let Some(hair) = ba_blend::strands::particle_paths(modifier, source, remaining) {
+            let hair = geometry::lower_owned(hair, slots.to_vec())?;
+            append(&mut mesh, &hair, Mat4::IDENTITY)?;
+        }
+    } else if matches!(kind, PART_HAIR | PART_EMITTER)
+        && matches!(ren_as, PART_DRAW_GR | PART_DRAW_OB)
+    {
         particle_instances(owner, system, part, source, &mut mesh, remaining)?;
+    } else if matches!(
+        ren_as,
+        PART_DRAW_NOT | PART_DRAW_HALO | PART_DRAW_LINE | PART_DRAW_PATH
+    ) {
+        // NONE renders only the emitter (respecting show_emitter above);
+        // HALO, LINE and emitter PATH are staged as native Cycles assets.
     }
     Ok(mesh)
 }
@@ -386,9 +435,6 @@ impl Prototype {
             .max(raw.int("totvert"));
         super::charge(remaining, usize::try_from(cost).ok()?).ok()?;
         let mut base = file.mesh(object.data).ok()?;
-        if !base.colors.is_empty() {
-            return None;
-        }
         // Keep duplicates and empty slots in the prototype's domain
         // through modifier evaluation. Only the final binding deduplicates.
         let ids = object
@@ -622,7 +668,7 @@ fn frand_tables() -> &'static ([f32; 1024], [u32; 1024], [u32; 1024]) {
     })
 }
 
-fn psys_frand(system_seed: i64, seed: u32) -> f32 {
+pub(super) fn psys_frand(system_seed: i64, seed: u32) -> f32 {
     let (base, offset, multiplier) = frand_tables();
     let index = system_seed.rem_euclid(1024) as usize;
     let at = offset[index].wrapping_add(seed.wrapping_mul(multiplier[index])) % 1024;
@@ -646,7 +692,7 @@ fn face_normal(mesh: &Mesh, face: usize, fuv: &[f32]) -> Option<Vec3> {
     polygon_normal(&mesh.positions, verts)
 }
 
-fn interp_quat(a: Quat, b: Quat, t: f32) -> Quat {
+pub(super) fn interp_quat(a: Quat, b: Quat, t: f32) -> Quat {
     let mut cosom = a.dot(b);
     let a = if cosom < 0. {
         cosom = -cosom;
@@ -832,31 +878,16 @@ fn particle_instances(
     let file = system.file();
     let draw = part.int("draw");
     let kind = part.int("type");
-    let count = usize::try_from(system.int("totpart"))?;
-    ensure!(
-        system.int("flag") & (PSYS_DISABLED | PSYS_HAIR_DYNAMICS) == 0
-            && system.int("totchild") == 0
-            && part.int("childtype") == 0,
-        "unsupported particle system"
-    );
-    if kind == PART_HAIR {
-        ensure!(
-            part.int("from") == 1
-                && system.int("flag") & PSYS_GLOBAL_HAIR == 0
-                && source
-                    .face_offsets
-                    .windows(2)
-                    .all(|w| matches!(w[1] - w[0], 3 | 4)),
-            "hair instances require local triangle or quad face emission"
-        );
+    if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE) != 0 {
+        return Ok(());
     }
+    let count = usize::try_from(system.int("totpart").max(0))?;
     super::charge(remaining, count)?;
     let emitter = Mat4::from_cols_array_2d(&owner.matrix_world);
     let inverse = emitter.inverse();
-    ensure!(
-        inverse.is_finite() && file.object_world(owner.old).is_some(),
-        "unsupported animated particle emitter"
-    );
+    if !emitter.is_finite() || !inverse.is_finite() || emitter.determinant() == 0. {
+        return Ok(());
+    }
     let collection_offset = instance_collection(part).map(|v| {
         v.floats::<3>(if v.field("instance_offset").is_some() {
             "instance_offset"
@@ -869,12 +900,13 @@ fn particle_instances(
         if render_visible_object(file, old).is_none() {
             continue;
         }
-        prototypes.push(
-            Prototype::new(file, old, owner, &mesh.slots, remaining)
-                .context("unsupported particle prototype")?,
-        );
+        if let Some(proto) = Prototype::new(file, old, owner, &mesh.slots, remaining) {
+            prototypes.push(proto);
+        }
     }
-    ensure!(!prototypes.is_empty(), "missing particle prototypes");
+    if prototypes.is_empty() {
+        return Ok(());
+    }
     // Blender BLI_rng_new_srandom: two warm-up draws, then the seeded stream.
     let reseed = |v: u32| {
         ((v.wrapping_add(u32::from(super::noise_geometry::HASH[(v & 255) as usize])) as u64) << 16)
@@ -888,26 +920,50 @@ fn particle_instances(
     for _ in 0..2 {
         random = reseed(draw_int(&mut random));
     }
-    let mut records = system.array("particles");
-    for particle_index in 0..count {
-        let pa = records
-            .next()
-            .filter(|v| v.ty() == "ParticleData")
-            .context("invalid particle records")?;
-        // PARS_NO_DISP is a viewport-only thinning mask. Render
-        // omission is PARS_UNEXIST plus the saved lifecycle policy.
-        if pa.int("flag") & 1 != 0
-            || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
-        {
-            continue;
+    let mut placements: Vec<(usize, Mat4, f32, f32)> = Vec::new();
+    if kind == PART_EMITTER {
+        let empty_worlds = HashMap::new();
+        let frame = saved_scene_frame(file);
+        let states = super::particle_sim::evaluate_emitter(
+            file,
+            None,
+            owner,
+            system,
+            part,
+            source,
+            emitter,
+            &empty_worlds,
+            frame,
+        );
+        let part_flag = part.int("flag");
+        for st in states {
+            if st.unexist
+                || !visible_state(st.alive, part_flag)
+                || !st.co.is_finite()
+                || !st.size.is_finite()
+                || st.size <= 0.
+            {
+                continue;
+            }
+            let mut m = Mat4::from_quat(st.rot);
+            m.w_axis = Vec4::new(st.co.x, st.co.y, st.co.z, 1.);
+            placements.push((st.index, m, st.size, 1.0));
         }
-        let size = pa.float("size");
-        if !size.is_finite() || size <= 0. {
-            continue;
-        }
-        let (pamat, path_scale) = if kind == PART_HAIR {
-            super::charge(remaining, usize::try_from(pa.int("totkey"))?)?;
-            hair_particle_world(
+    } else {
+        let mut records = system.array("particles");
+        for particle_index in 0..count {
+            let Some(pa) = records.next().filter(|v| v.ty() == "ParticleData") else {
+                break;
+            };
+            if pa.int("flag") & 1 != 0 {
+                continue;
+            }
+            let size = pa.float("size");
+            if !size.is_finite() || size <= 0. {
+                continue;
+            }
+            let _ = normalize_state_quat;
+            if let Some((pamat, path_scale)) = hair_particle_world(
                 pa,
                 source,
                 part,
@@ -915,22 +971,13 @@ fn particle_instances(
                 None,
                 particle_index,
                 system.int("seed"),
-            )
-            .context("missing particle hair transform")?
-        } else {
-            let co = pa.floats::<3>("state.co");
-            let rot = pa.floats::<4>("state.rot");
-            if !co.iter().all(|v| v.is_finite()) {
-                continue;
+            ) {
+                placements.push((particle_index, pamat, size, path_scale));
             }
-            let Some(q) = normalize_state_quat(rot) else {
-                continue;
-            };
-            let mut m = Mat4::from_quat(q);
-            m.w_axis = Vec4::new(co[0], co[1], co[2], 1.);
-            (m, 1.0)
-        };
-        let whole = draw & PART_DRAW_WHOLE_GR != 0;
+        }
+    }
+    let whole = draw & PART_DRAW_WHOLE_GR != 0;
+    for (particle_index, pamat, size, path_scale) in placements {
         if whole && collection_offset.is_some() {
             for proto in &prototypes {
                 let world = place_instance(pamat, proto, draw, size, path_scale, collection_offset);
@@ -947,11 +994,11 @@ fn particle_instances(
                 append(mesh, &proto.mesh, local)?;
             }
         } else {
-            let count = prototypes.len();
+            let pcount = prototypes.len();
             let pick = if draw & PART_DRAW_RAND_GR != 0 {
-                draw_int(&mut random) as usize % count
+                draw_int(&mut random) as usize % pcount
             } else {
-                particle_index % count
+                particle_index % pcount
             };
             let proto = &prototypes[pick];
             let world = place_instance(pamat, proto, draw, size, path_scale, collection_offset);
@@ -1244,12 +1291,58 @@ fn load_proto(
     scene: &mut Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &HashMap<u64, &Object>,
+    worlds: &HashMap<u64, Mat4>,
     old: u64,
     remaining: &mut usize,
 ) -> Option<InstanceProto> {
-    let object = *objects.get(&old)?;
+    let owned;
+    let object = match objects.get(&old) {
+        Some(&o) => o,
+        None => {
+            owned = file.object(old)?;
+            &owned
+        }
+    };
     if object.hide_render || object.ty != ba_blend::scene::ObjectType::Mesh {
         return None;
+    }
+    // Reuse already-lowered scene geometry when the prototype is present in the scene
+    // (also handles objects whose data pointer was remapped during nonmesh::prepare).
+    if let Some(existing) = scene.entities.get(&key(b"OB", old))
+        && existing.geometry != [0; 16]
+        && scene
+            .meshes
+            .get(&existing.geometry)
+            .is_some_and(|m| !m.indices.is_empty())
+    {
+        let t = existing.transform;
+        let ent_world = Mat4::from_cols_array(&[
+            t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7], t[11],
+            1.,
+        ]);
+        let world = worlds
+            .get(&old)
+            .copied()
+            .filter(|m| m.is_finite() && m.determinant() != 0.)
+            .unwrap_or(ent_world);
+        if world.is_finite() && world.determinant() != 0. {
+            let raw = file.get(old);
+            let track = raw
+                .filter(|r| r.field("trackflag").is_some())
+                .map_or(1, |r| r.int("trackflag") as i16);
+            let up = raw
+                .filter(|r| r.field("upflag").is_some())
+                .map_or(2, |r| r.int("upflag") as i16);
+            return Some(InstanceProto {
+                geometry: existing.geometry,
+                name: existing.name,
+                world,
+                translation: world.w_axis.truncate(),
+                track,
+                up,
+                visibility: super::super::visibility(object),
+            });
+        }
     }
     let data = file.get(object.data)?;
     if data.ty() != "Mesh" {
@@ -1314,7 +1407,10 @@ fn load_proto(
     }
     let geometry = key(b"PT", old);
     scene.meshes.entry(geometry).or_insert(mesh);
-    let world = Mat4::from_cols_array_2d(&object.matrix_world);
+    let world = worlds
+        .get(&old)
+        .copied()
+        .unwrap_or_else(|| Mat4::from_cols_array_2d(&object.matrix_world));
     if !world.is_finite() || world.determinant() == 0. {
         return None;
     }
@@ -1363,18 +1459,179 @@ fn emit_instance(
     Ok(())
 }
 
+fn simplify_settings(file: &Blend<'_>) -> (bool, f32) {
+    let render = file
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .or_else(|| file.ids("SC").next())
+        .and_then(|sc| sc.field("r"));
+    match render {
+        Some(r) => (
+            r.int("mode") & (1 << 24) != 0,
+            if r.field("simplify_particles_render").is_some() {
+                r.float("simplify_particles_render")
+            } else {
+                0.
+            },
+        ),
+        None => (false, 0.),
+    }
+}
+
+fn saved_scene_frame(file: &Blend<'_>) -> f32 {
+    file.ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .or_else(|| file.ids("SC").next())
+        .map_or(1.0, |sc| sc.int("r.cfra") as f32 + sc.float("r.subframe"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_emitter_mesh(
+    file: &Blend<'_>,
+    owner: &Object,
+    rest_mesh: &Mesh,
+    modifier_old: u64,
+    use_mod_stack: bool,
+    frame: f32,
+    remaining: &mut usize,
+    nodes: &super::nodes_mesh::NodesContext,
+) -> (Mesh, bool) {
+    let shaped = if file.get(owner.data).is_some_and(|d| d.ptr("key") != 0)
+        && !nodes.skins.contains_key(&owner.old)
+        && let Ok(pos) = crate::blend_bridge::shapes::positions(file, rest_mesh, frame)
+    {
+        let mut m = rest_mesh.clone();
+        m.positions = pos;
+        m.normals.clear();
+        m.custom_normals = None;
+        Some(m)
+    } else {
+        None
+    };
+    let src = shaped.as_ref().unwrap_or(rest_mesh);
+    super::hair_emitter_pair(file, src, owner, modifier_old, use_mod_stack, remaining, nodes)
+        .unwrap_or_else(|_| (src.clone(), true))
+}
+
+fn particle_material_id(
+    owner: &Object,
+    part: Value<'_>,
+    key: &impl Fn(&[u8], u64) -> Id,
+) -> Id {
+    let omat = usize::try_from(part.int("omat").max(1) - 1).unwrap_or(0);
+    let slot = if owner.material_slots.is_empty() {
+        0
+    } else {
+        omat.min(owner.material_slots.len() - 1)
+    };
+    let mat_old = owner.material_slots.get(slot).map_or(0, |s| s.material);
+    key(b"MA", mat_old)
+}
+
+fn sphere_sample(rng: &mut Rng) -> Vec3 {
+    loop {
+        let x = 2.0 * rng.float() - 1.0;
+        let y = 2.0 * rng.float() - 1.0;
+        let z = 2.0 * rng.float() - 1.0;
+        if x * x + y * y + z * z < 1.0 {
+            return Vec3::new(x, y, z);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_picked_instance(
+    scene: &mut Scene,
+    scope: Id,
+    serial: usize,
+    pamat: Mat4,
+    size: f32,
+    path_scale: f32,
+    draw: i64,
+    whole: bool,
+    collection_offset: Option<[f32; 3]>,
+    oblist: &[u64],
+    protos: &HashMap<u64, Option<InstanceProto>>,
+    rng: &mut Rng,
+    owner_emitted: &mut Vec<Id>,
+) -> Result<()> {
+    if !size.is_finite() || size <= 0.0 {
+        return Ok(());
+    }
+    if whole && collection_offset.is_some() {
+        for &old in oblist {
+            let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
+                continue;
+            };
+            let world = place_instance_matrix(
+                pamat,
+                proto.world,
+                proto.translation,
+                proto.track,
+                proto.up,
+                draw,
+                size,
+                path_scale,
+                collection_offset,
+            );
+            emit_instance(
+                scene,
+                super::super::key(scope, b"PR", old),
+                serial as u64,
+                proto,
+                world,
+                owner_emitted,
+            )?;
+        }
+    } else {
+        let pick = member_pick(draw, serial, oblist.len(), rng);
+        let old = oblist[pick];
+        let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        let world = place_instance_matrix(
+            pamat,
+            proto.world,
+            proto.translation,
+            proto.track,
+            proto.up,
+            draw,
+            size,
+            path_scale,
+            collection_offset,
+        );
+        emit_instance(
+            scene,
+            super::super::key(scope, b"PR", old),
+            serial as u64,
+            proto,
+            world,
+            owner_emitted,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn instances(
     file: &Blend<'_>,
+    dir: &std::path::Path,
     scene: &mut Scene,
     key: &impl Fn(&[u8], u64) -> Id,
     objects: &[Object],
+    frame: f32,
     remaining: &mut usize,
+    nodes: &super::nodes_mesh::NodesContext,
     dupli_order: &mut HashMap<u64, Vec<Id>>,
 ) -> Result<()> {
     if file.evaluation() != ba_blend::scene::InstanceMode::Render {
         return Ok(());
     }
     let by_old: HashMap<u64, &Object> = objects.iter().map(|o| (o.old, o)).collect();
+    let (use_simplify, simplify_child) = simplify_settings(file);
+    let curve_shape = super::super::surface::hair_shape::shape(file);
     for owner in objects {
         if owner.hide_render || owner.modifiers.is_empty() {
             continue;
@@ -1402,30 +1659,208 @@ pub(super) fn instances(
             {
                 continue;
             }
-            if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE | PSYS_HAIR_DYNAMICS) != 0 {
+            if system.int("flag") & (PSYS_DISABLED | PSYS_DELETE) != 0 {
                 continue;
             }
             let draw = part.int("draw");
             let ren_as = part.int("ren_as");
             let kind = part.int("type");
-            if !matches!(ren_as, PART_DRAW_OB | PART_DRAW_GR)
-                || !matches!(kind, PART_HAIR | PART_EMITTER)
+            if ren_as == PART_DRAW_NOT || !matches!(kind, PART_HAIR | PART_EMITTER) {
+                continue;
+            }
+            if kind == PART_HAIR && ren_as == PART_DRAW_PATH {
+                // Handled by particle_hair::stage.
+                continue;
+            }
+            let emitter = scene
+                .entities
+                .get(&owner_key)
+                .map(|e| {
+                    let t = e.transform;
+                    Mat4::from_cols_array(&[
+                        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3],
+                        t[7], t[11], 1.,
+                    ])
+                })
+                .or_else(|| nodes.worlds.get(&owner.old).copied())
+                .unwrap_or_else(|| Mat4::from_cols_array_2d(&owner.matrix_world));
+            let inverse = emitter.inverse();
+            if !emitter.is_finite() || !inverse.is_finite() || emitter.determinant() == 0. {
+                continue;
+            }
+            let Some(source) = file.mesh(owner.data).ok() else {
+                continue;
+            };
+            let use_mod_stack = part.int("use_modifier_stack") != 0;
+
+            // Native Cycles PointCloud / Hair assets for emitter HALO, LINE and PATH modes.
+            if kind == PART_EMITTER
+                && matches!(ren_as, PART_DRAW_HALO | PART_DRAW_LINE | PART_DRAW_PATH)
             {
+                let (emit_mesh, _) = resolve_emitter_mesh(
+                    file,
+                    owner,
+                    &source,
+                    modifier.old,
+                    use_mod_stack,
+                    frame,
+                    remaining,
+                    nodes,
+                );
+                let material = particle_material_id(owner, part, key);
+                if ren_as == PART_DRAW_HALO {
+                    let states = super::particle_sim::evaluate_emitter(
+                        file,
+                        Some(dir),
+                        owner,
+                        system,
+                        part,
+                        &emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        frame,
+                    );
+                    let part_flag = part.int("flag");
+                    let mut pts = Vec::with_capacity(states.len());
+                    for st in &states {
+                        if st.unexist
+                            || !visible_state(st.alive, part_flag)
+                            || !st.co.is_finite()
+                            || !st.size.is_finite()
+                            || st.size <= 0.0
+                        {
+                            continue;
+                        }
+                        pts.push([st.co.x, st.co.y, st.co.z, st.size]);
+                    }
+                    super::particle_hair::stage_pointcloud_asset(
+                        scene, owner_key, material, owner, &pts,
+                    );
+                } else if ren_as == PART_DRAW_LINE {
+                    let states = super::particle_sim::evaluate_emitter(
+                        file,
+                        Some(dir),
+                        owner,
+                        system,
+                        part,
+                        &emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        frame,
+                    );
+                    let part_flag = part.int("flag");
+                    let dl = if part.field("draw_line").is_some() {
+                        part.floats::<2>("draw_line")
+                    } else {
+                        [0.5, 0.5]
+                    };
+                    let vel_len = draw & PART_DRAW_VEL_LENGTH != 0;
+                    let rad_scale = if part.field("rad_scale").is_some() {
+                        part.float("rad_scale").max(0.0) * 0.5
+                    } else {
+                        0.005
+                    };
+                    let mut positions = Vec::new();
+                    let mut radii = Vec::new();
+                    let mut offsets = vec![0u32];
+                    let mut emission = Vec::new();
+                    for st in &states {
+                        if st.unexist || !visible_state(st.alive, part_flag) || !st.co.is_finite() {
+                            continue;
+                        }
+                        let dir_v = if vel_len {
+                            st.vel
+                        } else {
+                            st.vel.try_normalize().unwrap_or(Vec3::Z)
+                        };
+                        let p0 = inverse.transform_point3(st.co - dir_v * dl[0]);
+                        let p1 = inverse.transform_point3(st.co + dir_v * dl[1]);
+                        if !p0.is_finite() || !p1.is_finite() {
+                            continue;
+                        }
+                        let r = (st.size * rad_scale).max(1e-4);
+                        positions.push(p0.to_array());
+                        positions.push(p1.to_array());
+                        radii.push(r);
+                        radii.push(r);
+                        offsets.push(positions.len() as u32);
+                        emission.push((st.face, st.fuv));
+                    }
+                    super::particle_hair::stage_curves_asset(
+                        file,
+                        scene,
+                        owner_key,
+                        material,
+                        owner,
+                        curve_shape,
+                        &emit_mesh,
+                        &source,
+                        &positions,
+                        &radii,
+                        &offsets,
+                        &emission,
+                        &[],
+                    );
+                } else {
+                    let ren_step = usize::try_from(part.int("ren_step").clamp(0, 12)).unwrap_or(3);
+                    let segments = 1usize << ren_step;
+                    let trajs = super::particle_sim::evaluate_emitter_trajectories(
+                        file,
+                        owner,
+                        system,
+                        part,
+                        &emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        segments,
+                    );
+                    let mut positions = Vec::with_capacity(trajs.len() * (segments + 1));
+                    let mut radii = Vec::with_capacity(trajs.len() * (segments + 1));
+                    let mut offsets = Vec::with_capacity(trajs.len() + 1);
+                    offsets.push(0u32);
+                    let mut emission = Vec::with_capacity(trajs.len());
+                    for (pts, rads, face, fuv) in trajs {
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let start = positions.len();
+                        let mut ok = true;
+                        for p in &pts {
+                            let lp = inverse.transform_point3(*p);
+                            if !lp.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                            positions.push(lp.to_array());
+                        }
+                        if !ok {
+                            positions.truncate(start);
+                            continue;
+                        }
+                        radii.extend_from_slice(&rads);
+                        offsets.push(positions.len() as u32);
+                        emission.push((face, fuv));
+                    }
+                    super::particle_hair::stage_curves_asset(
+                        file,
+                        scene,
+                        owner_key,
+                        material,
+                        owner,
+                        curve_shape,
+                        &emit_mesh,
+                        &source,
+                        &positions,
+                        &radii,
+                        &offsets,
+                        &emission,
+                        &[],
+                    );
+                }
                 continue;
             }
-            let Ok(totpart) = usize::try_from(system.int("totpart")) else {
-                continue;
-            };
-            if totpart == 0 {
-                continue;
-            }
-            let child_percent = if part.int("childtype") == 0 {
-                0
-            } else {
-                render_child_percent(part)
-            };
-            let totchild = totpart.saturating_mul(usize::try_from(child_percent).unwrap_or(0));
-            if totchild > 0 {
+
+            if !matches!(ren_as, PART_DRAW_OB | PART_DRAW_GR) {
                 continue;
             }
             let whole = draw & PART_DRAW_WHOLE_GR != 0;
@@ -1437,6 +1872,13 @@ pub(super) fn instances(
                     "dupli_ofs"
                 })
             });
+            let is_proto_visible = |old: u64| -> bool {
+                by_old
+                    .get(&old)
+                    .map(|o| !o.hide_render)
+                    .or_else(|| file.object(old).map(|o| !o.hide_render))
+                    .unwrap_or(false)
+            };
             let mut oblist: Vec<u64> = Vec::new();
             if ren_as == PART_DRAW_GR {
                 let Some(collection) = instance_collection(part) else {
@@ -1448,16 +1890,14 @@ pub(super) fn instances(
                 }
                 let visible: Vec<u64> = order
                     .iter()
-                    .filter(|&&(old, shown)| {
-                        shown && by_old.get(&old).is_some_and(|o| !o.hide_render)
-                    })
+                    .filter(|&&(old, shown)| shown && is_proto_visible(old))
                     .map(|&(old, _)| old)
                     .collect();
                 if visible.is_empty() {
                     continue;
                 }
                 if use_count {
-                    let mut weights = part.list("instance_weights").peekable();
+                    let mut weights = part.list(instance_weights_field(part)).peekable();
                     if weights.peek().is_none() {
                         oblist.extend_from_slice(&visible);
                     } else {
@@ -1498,29 +1938,169 @@ pub(super) fn instances(
             }
             let mut protos: HashMap<u64, Option<InstanceProto>> = HashMap::new();
             for &old in &oblist {
-                protos
-                    .entry(old)
-                    .or_insert_with(|| load_proto(file, scene, key, &by_old, old, remaining));
+                protos.entry(old).or_insert_with(|| {
+                    load_proto(file, scene, key, &by_old, nodes.worlds, old, remaining)
+                });
             }
             if protos.values().all(Option::is_none) {
                 continue;
             }
-            let Some(source) = file.mesh(owner.data).ok() else {
-                continue;
+            let psys_seed = system.int("seed");
+            let mut rng = Rng::new_srandom(31415926u32.wrapping_add(psys_seed as u32));
+            let scope = super::super::key(owner_key, b"psys", modifier.old);
+            let owner_emitted = dupli_order.entry(owner.old).or_default();
+
+            let childtype = part.int("childtype");
+            let raw_child = if childtype == 0 {
+                0
+            } else {
+                render_child_percent(part).max(0)
             };
-            let emitter = scene
-                .entities
-                .get(&owner_key)
-                .map(|e| {
-                    let t = e.transform;
-                    Mat4::from_cols_array(&[
-                        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3],
-                        t[7], t[11], 1.,
-                    ])
-                })
-                .unwrap_or_else(|| Mat4::from_cols_array_2d(&owner.matrix_world));
-            let inverse = emitter.inverse();
-            if !inverse.is_finite() || emitter.determinant() == 0. {
+            let child_num = if use_simplify {
+                (simplify_child * raw_child as f32).max(0.0) as usize
+            } else {
+                usize::try_from(raw_child).unwrap_or(0)
+            };
+
+            if kind == PART_EMITTER {
+                let (emit_mesh, _) = resolve_emitter_mesh(
+                    file,
+                    owner,
+                    &source,
+                    modifier.old,
+                    use_mod_stack,
+                    frame,
+                    remaining,
+                    nodes,
+                );
+                let states = super::particle_sim::evaluate_emitter(
+                    file,
+                    Some(dir),
+                    owner,
+                    system,
+                    part,
+                    &emit_mesh,
+                    emitter,
+                    nodes.worlds,
+                    frame,
+                );
+                if states.is_empty() {
+                    continue;
+                }
+                let part_flag = part.int("flag");
+                let has_simple_children = childtype == 1 && child_num > 0;
+                let draw_parent = !has_simple_children || (draw & PART_DRAW_PARENT != 0);
+                if draw_parent {
+                    for st in &states {
+                        if st.unexist || !visible_state(st.alive, part_flag) || !st.co.is_finite() {
+                            continue;
+                        }
+                        let mut pamat = Mat4::from_quat(st.rot);
+                        pamat.w_axis = Vec4::new(st.co.x, st.co.y, st.co.z, 1.);
+                        emit_picked_instance(
+                            scene,
+                            scope,
+                            st.index,
+                            pamat,
+                            st.size,
+                            1.0,
+                            draw,
+                            whole,
+                            collection_offset,
+                            &oblist,
+                            &protos,
+                            &mut rng,
+                            owner_emitted,
+                        )?;
+                    }
+                }
+                if has_simple_children {
+                    let child_seed = if system.field("child_seed").is_some() {
+                        system.int("child_seed")
+                    } else {
+                        0
+                    };
+                    let mut crng = Rng::new_srandom(
+                        31415926u32
+                            .wrapping_add(psys_seed as u32)
+                            .wrapping_add(child_seed as u32),
+                    );
+                    let childrad = if part.field("childrad").is_some() {
+                        part.float("childrad")
+                    } else {
+                        0.2
+                    };
+                    let childflat = if part.field("childflat").is_some() {
+                        part.float("childflat")
+                    } else {
+                        0.0
+                    };
+                    let childsize = if part.field("childsize").is_some() {
+                        part.float("childsize")
+                    } else {
+                        1.0
+                    };
+                    let childrandsize = if part.field("childrandsize").is_some() {
+                        part.float("childrandsize")
+                    } else {
+                        0.0
+                    };
+                    let parent_n = states.len();
+                    let mut ci = 0usize;
+                    for _ in 0..child_num {
+                        for st in &states {
+                            let mut off = sphere_sample(&mut crng) * childrad;
+                            let child_index = ci;
+                            ci += 1;
+                            if st.unexist
+                                || !visible_state(st.alive, part_flag)
+                                || !st.co.is_finite()
+                            {
+                                continue;
+                            }
+                            off.x *= childflat;
+                            let cpos = st.co + st.rot * off;
+                            let mut csize = st.size * childsize;
+                            if childrandsize != 0.0 {
+                                csize *= 1.0
+                                    - childrandsize
+                                        * psys_frand(psys_seed, (child_index + 26) as u32);
+                            }
+                            let mut pamat = Mat4::from_quat(st.rot);
+                            pamat.w_axis = Vec4::new(cpos.x, cpos.y, cpos.z, 1.);
+                            emit_picked_instance(
+                                scene,
+                                scope,
+                                parent_n + child_index,
+                                pamat,
+                                csize,
+                                1.0,
+                                draw,
+                                whole,
+                                collection_offset,
+                                &oblist,
+                                &protos,
+                                &mut rng,
+                                owner_emitted,
+                            )?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // PART_HAIR with OBJECT or COLLECTION instancing.
+            let saved_totpart = if system.ptr("particles") != 0 {
+                usize::try_from(system.int("totpart").max(0)).unwrap_or(0)
+            } else {
+                0
+            };
+            let totpart = if saved_totpart > 0 {
+                saved_totpart
+            } else {
+                usize::try_from(part.int("totpart").max(0)).unwrap_or(0)
+            };
+            if totpart == 0 {
                 continue;
             }
             let has_prior_mods = owner
@@ -1530,64 +2110,49 @@ pub(super) fn instances(
                 .any(|m| {
                     m.show_render && !matches!(m.kind.as_str(), "COLLISION" | "PARTICLE_SYSTEM")
                 });
-            let mut rng = Rng::new_srandom(31415926u32.wrapping_add(system.int("seed") as u32));
-            let scope = super::super::key(owner_key, b"psys", modifier.old);
-            let owner_emitted = dupli_order.entry(owner.old).or_default();
-
-            if kind == PART_HAIR && has_prior_mods {
-                let empty_objs = [];
-                let empty_skins = HashMap::new();
-                let empty_worlds = HashMap::new();
-                let empty_poses = HashMap::new();
-                let empty_nodes = super::NodesContext::new(&empty_objs, &empty_skins, &empty_worlds, &empty_poses);
-                let use_mod_stack = part.int("use_modifier_stack") != 0;
-                let Ok((emit_mesh, deformed_only)) = super::hair_emitter_pair(
+            let has_children = childtype != 0 && child_num > 0;
+            let has_shape_keys = file.get(owner.data).is_some_and(|d| d.ptr("key") != 0);
+            if saved_totpart == 0
+                || has_prior_mods
+                || has_children
+                || has_shape_keys
+                || part.int("from") != 1
+            {
+                let (emit_mesh, deformed_only) = resolve_emitter_mesh(
                     file,
-                    &source,
                     owner,
+                    &source,
                     modifier.old,
                     use_mod_stack,
+                    frame,
                     remaining,
-                    &empty_nodes,
-                ) else {
-                    continue;
-                };
-                let render = file
-                    .ids("GLOB")
-                    .next()
-                    .and_then(|v| v.follow("curscene"))
-                    .or_else(|| file.ids("SC").next())
-                    .and_then(|sc| sc.field("r"));
-                let (use_simplify, simplify_child) = match render {
-                    Some(r) => (
-                        r.int("mode") & (1 << 24) != 0,
-                        if r.field("simplify_particles_render").is_some() {
-                            r.float("simplify_particles_render")
-                        } else {
-                            0.
-                        },
-                    ),
-                    None => (false, 0.),
-                };
+                    nodes,
+                );
                 let obmat_rot = [
                     emitter.x_axis.truncate().to_array(),
                     emitter.y_axis.truncate().to_array(),
                     emitter.z_axis.truncate().to_array(),
                 ];
-                let Some(strands) = ba_blend::hair::particle_dupli_strands(
+                let obmat_inv = inverse.to_cols_array_2d();
+                let Some(strands) = ba_blend::hair::particle_strands_with_options(
                     mv,
                     &emit_mesh,
                     &source,
                     deformed_only,
-                    simplify_child,
-                    use_simplify,
-                    &obmat_rot,
-                    None,
+                    ba_blend::hair::HairEvalOptions {
+                        simplify_child,
+                        use_simplify,
+                        use_render_params: true,
+                        obmat_rot: &obmat_rot,
+                        obmat_inv: Some(&obmat_inv),
+                        frame: Some(frame),
+                        tex_sampler: None,
+                        for_dupli: true,
+                    },
                 ) else {
                     continue;
                 };
                 let rotmode = part.int("rotmode");
-                let psys_seed = system.int("seed");
                 let curves = strands.offsets.len().saturating_sub(1);
                 for curve_idx in 0..curves {
                     let Some(&ds) = strands.dupli.get(curve_idx) else {
@@ -1610,19 +2175,17 @@ pub(super) fn instances(
                     }
                     let vec = delta / length;
                     let mut pamat = if rotmode == PART_ROT_VEL {
-                        let Some(verts) = emit_mesh.face_verts(ds.parent_face) else {
-                            continue;
-                        };
-                        let Some(local_normal) =
-                            face_normal(&emit_mesh, ds.parent_face, &ds.parent_fuv)
-                                .or_else(|| polygon_normal(&emit_mesh.positions, verts))
-                        else {
-                            continue;
-                        };
-                        let Some(mut nor) = emitter.transform_vector3(local_normal).try_normalize()
-                        else {
-                            continue;
-                        };
+                        let local_normal = emit_mesh
+                            .face_verts(ds.parent_face)
+                            .and_then(|verts| {
+                                face_normal(&emit_mesh, ds.parent_face, &ds.parent_fuv)
+                                    .or_else(|| polygon_normal(&emit_mesh.positions, verts))
+                            })
+                            .unwrap_or(Vec3::Z);
+                        let mut nor = emitter
+                            .transform_vector3(local_normal)
+                            .try_normalize()
+                            .unwrap_or(Vec3::Z);
                         if nor.dot(vec).abs() > 0.999_999 {
                             nor = if Vec3::X.dot(vec).abs() > 0.999_999 {
                                 Vec3::new(0., 1., 0.)
@@ -1652,7 +2215,7 @@ pub(super) fn instances(
                             Vec4::new(root.x, root.y, root.z, 1.),
                         )
                     } else {
-                        let Some(q) = hair_birth_rotation(
+                        let q = hair_birth_rotation(
                             &emit_mesh,
                             ds.parent_face,
                             &ds.parent_fuv,
@@ -1660,65 +2223,28 @@ pub(super) fn instances(
                             &emitter,
                             ds.parent_index,
                             psys_seed,
-                        ) else {
-                            continue;
-                        };
+                        )
+                        .unwrap_or(Quat::IDENTITY);
                         let mut m = Mat4::from_quat(q);
                         m.w_axis = Vec4::new(root.x, root.y, root.z, 1.);
                         m
                     };
                     pamat.w_axis.w = 1.;
-                    if whole && collection_offset.is_some() {
-                        for &old in &oblist {
-                            let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
-                                continue;
-                            };
-                            let world = place_instance_matrix(
-                                pamat,
-                                proto.world,
-                                proto.translation,
-                                proto.track,
-                                proto.up,
-                                draw,
-                                ds.size,
-                                length,
-                                collection_offset,
-                            );
-                            emit_instance(
-                                scene,
-                                super::super::key(scope, b"PR", old),
-                                ds.particle_index as u64,
-                                proto,
-                                world,
-                                owner_emitted,
-                            )?;
-                        }
-                    } else {
-                        let pick = member_pick(draw, ds.particle_index, oblist.len(), &mut rng);
-                        let old = oblist[pick];
-                        let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
-                            continue;
-                        };
-                        let world = place_instance_matrix(
-                            pamat,
-                            proto.world,
-                            proto.translation,
-                            proto.track,
-                            proto.up,
-                            draw,
-                            ds.size,
-                            length,
-                            collection_offset,
-                        );
-                        emit_instance(
-                            scene,
-                            super::super::key(scope, b"PR", old),
-                            ds.particle_index as u64,
-                            proto,
-                            world,
-                            owner_emitted,
-                        )?;
-                    }
+                    emit_picked_instance(
+                        scene,
+                        scope,
+                        ds.particle_index,
+                        pamat,
+                        ds.size,
+                        length,
+                        draw,
+                        whole,
+                        collection_offset,
+                        &oblist,
+                        &protos,
+                        &mut rng,
+                        owner_emitted,
+                    )?;
                 }
                 continue;
             }
@@ -1726,110 +2252,53 @@ pub(super) fn instances(
             let emitter_mesh =
                 match super::emitter_mesh(file, &source, owner, modifier.old, remaining) {
                     Ok(mesh) => mesh,
-                    Err(_) => continue,
+                    Err(_) => source.clone(),
                 };
-            let faces = if kind == PART_HAIR {
-                let distribution = if part.int("use_modifier_stack") != 0 {
-                    &emitter_mesh
-                } else {
-                    &source
-                };
-                distribution_faces(part, distribution, totpart, system.int("seed"))
+            let distribution = if use_mod_stack {
+                &emitter_mesh
             } else {
-                None
+                &source
             };
+            let faces = distribution_faces(part, distribution, totpart, psys_seed);
             let mut records = system.array("particles");
             for index in 0..totpart {
                 let pa = records
                     .next()
                     .filter(|v| v.ty() == "ParticleData")
                     .context("invalid particle records")?;
-                if pa.int("flag") & 1 != 0
-                    || (kind == PART_EMITTER && !visible_state(pa.int("alive"), part.int("flag")))
-                {
+                if pa.int("flag") & 1 != 0 {
                     continue;
                 }
                 let size = pa.float("size");
                 if !size.is_finite() {
                     continue;
                 }
-                let (pamat, path_scale) = if kind == PART_HAIR {
-                    match hair_particle_world(
-                        pa,
-                        &emitter_mesh,
-                        part,
-                        &emitter,
-                        faces.as_ref().and_then(|f| f.get(index).copied()),
-                        index,
-                        system.int("seed"),
-                    ) {
-                        Some(value) => value,
-                        None => continue,
-                    }
-                } else {
-                    let co = pa.floats::<3>("state.co");
-                    let rot = pa.floats::<4>("state.rot");
-                    if !co.iter().all(|v| v.is_finite()) {
-                        continue;
-                    }
-                    let Some(q) = normalize_state_quat(rot) else {
-                        continue;
-                    };
-                    let mut m = Mat4::from_quat(q);
-                    m.w_axis = Vec4::new(co[0], co[1], co[2], 1.);
-                    (m, 1.0)
+                let Some((pamat, path_scale)) = hair_particle_world(
+                    pa,
+                    &emitter_mesh,
+                    part,
+                    &emitter,
+                    faces.as_ref().and_then(|f| f.get(index).copied()),
+                    index,
+                    psys_seed,
+                ) else {
+                    continue;
                 };
-                if whole && collection_offset.is_some() {
-                    for &old in &oblist {
-                        let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
-                            continue;
-                        };
-                        let world = place_instance_matrix(
-                            pamat,
-                            proto.world,
-                            proto.translation,
-                            proto.track,
-                            proto.up,
-                            draw,
-                            size,
-                            path_scale,
-                            collection_offset,
-                        );
-                        emit_instance(
-                            scene,
-                            super::super::key(scope, b"PR", old),
-                            index as u64,
-                            proto,
-                            world,
-                            owner_emitted,
-                        )?;
-                    }
-                } else {
-                    let pick = member_pick(draw, index, oblist.len(), &mut rng);
-                    let old = oblist[pick];
-                    let Some(proto) = protos.get(&old).and_then(Option::as_ref) else {
-                        continue;
-                    };
-                    let world = place_instance_matrix(
-                        pamat,
-                        proto.world,
-                        proto.translation,
-                        proto.track,
-                        proto.up,
-                        draw,
-                        size,
-                        path_scale,
-                        collection_offset,
-                    );
-                    emit_instance(
-                        scene,
-                        super::super::key(scope, b"PR", old),
-                        index as u64,
-                        proto,
-                        world,
-                        owner_emitted,
-                    )?;
-                }
+                emit_picked_instance(
+                    scene,
+                    scope,
+                    index,
+                    pamat,
+                    size,
+                    path_scale,
+                    draw,
+                    whole,
+                    collection_offset,
+                    &oblist,
+                    &protos,
+                    &mut rng,
+                    owner_emitted,
+                )?;
             }
         }
     }

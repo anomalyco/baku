@@ -18,7 +18,23 @@ pub enum MeshCacheFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointCacheKind {
     SoftBody = 0,
+    Particles = 1,
     Cloth = 2,
+}
+
+/// Decoded single-frame particle point cache (`.bphys` or embedded `PTCacheMem`).
+#[derive(Clone, Debug, Default)]
+pub struct BphysParticleFrame {
+    pub totpoint: usize,
+    pub indices: Option<Vec<u32>>,
+    pub locations: Option<Vec<[f32; 3]>>,
+    pub velocities: Option<Vec<[f32; 3]>>,
+    /// Quaternions in Blender `[w, x, y, z]` order.
+    pub rotations: Option<Vec<[f32; 4]>>,
+    pub avelocities: Option<Vec<[f32; 3]>>,
+    pub sizes: Option<Vec<f32>>,
+    /// `[time, dietime, lifetime]` per cached particle.
+    pub times: Option<Vec<[f32; 3]>>,
 }
 
 /// Read a regular cache file, validating sample spans in the decoder.
@@ -300,6 +316,8 @@ fn bphys_sizes(data_type: usize) -> Option<usize> {
         1 | 2 | 4 | 6 => 12,
         3 => 16,
         5 => 4,
+        // sizeof(BoidData): float health + float acc[3] + short state_id + short mode
+        7 => 20,
         _ => return None,
     })
 }
@@ -348,9 +366,11 @@ fn read_bphys_field(
     }
 }
 
-/// Decode a baked saved-frame `.bphys` point cache file into positions.
-pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
-    if data.len() < 16 + 8 || &data[0..8] != b"BPHYSICS" {
+fn parse_bphys_fields(
+    data: &[u8],
+    kind: PointCacheKind,
+) -> Option<(usize, [Option<Vec<u8>>; 8])> {
+    if data.len() < 20 || &data[0..8] != b"BPHYSICS" {
         return None;
     }
     let typeflag = u32::from_le_bytes(data[8..12].try_into().ok()?);
@@ -366,10 +386,10 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
     pos += 4;
     let data_types = u32::from_le_bytes(data.get(pos..pos.checked_add(4)?)?.try_into().ok()?);
     pos += 4;
-    if totpoint == 0 {
-        return None;
-    }
     let mut fields: [Option<Vec<u8>>; 8] = std::array::from_fn(|_| None);
+    if totpoint == 0 {
+        return Some((0, fields));
+    }
     if compressed {
         for (j, slot) in fields.iter_mut().enumerate() {
             if data_types & (1 << j) == 0 {
@@ -398,21 +418,119 @@ pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
             }
         }
     }
-    let location = fields[1].as_ref()?;
-    if location.len() != totpoint.checked_mul(12)? {
+    Some((totpoint, fields))
+}
+
+fn decode_vec3(bytes: &[u8], count: usize) -> Option<Vec<[f32; 3]>> {
+    if bytes.len() != count.checked_mul(12)? {
         return None;
     }
-    let mut positions = Vec::new();
-    positions.try_reserve_exact(totpoint).ok()?;
-    for i in 0..totpoint {
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    for i in 0..count {
         let p = i * 12;
-        positions.push([
-            read_f32_at(location, p, false)?,
-            read_f32_at(location, p + 4, false)?,
-            read_f32_at(location, p + 8, false)?,
+        out.push([
+            read_f32_at(bytes, p, false)?,
+            read_f32_at(bytes, p + 4, false)?,
+            read_f32_at(bytes, p + 8, false)?,
         ]);
     }
-    Some(positions)
+    Some(out)
+}
+
+fn decode_vec4(bytes: &[u8], count: usize) -> Option<Vec<[f32; 4]>> {
+    if bytes.len() != count.checked_mul(16)? {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    for i in 0..count {
+        let p = i * 16;
+        out.push([
+            read_f32_at(bytes, p, false)?,
+            read_f32_at(bytes, p + 4, false)?,
+            read_f32_at(bytes, p + 8, false)?,
+            read_f32_at(bytes, p + 12, false)?,
+        ]);
+    }
+    Some(out)
+}
+
+/// Decode a baked saved-frame `.bphys` point cache file into positions.
+pub fn parse_bphys(data: &[u8], kind: PointCacheKind) -> Option<Vec<[f32; 3]>> {
+    let (totpoint, fields) = parse_bphys_fields(data, kind)?;
+    if totpoint == 0 {
+        return None;
+    }
+    decode_vec3(fields[1].as_ref()?, totpoint)
+}
+
+/// Decode a baked particle `.bphys` frame (including empty frames and sparse
+/// indexed records with velocity, rotation, angular velocity, size and times).
+pub fn parse_bphys_particles(data: &[u8]) -> Option<BphysParticleFrame> {
+    let (totpoint, fields) = parse_bphys_fields(data, PointCacheKind::Particles)?;
+    if totpoint == 0 {
+        return Some(BphysParticleFrame::default());
+    }
+    let indices = match fields[0].as_ref() {
+        Some(bytes) => {
+            if bytes.len() != totpoint.checked_mul(4)? {
+                return None;
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(totpoint).ok()?;
+            for i in 0..totpoint {
+                let p = i * 4;
+                out.push(u32::from_le_bytes(bytes[p..p + 4].try_into().ok()?));
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    let sizes = match fields[5].as_ref() {
+        Some(bytes) => {
+            if bytes.len() != totpoint.checked_mul(4)? {
+                return None;
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(totpoint).ok()?;
+            for i in 0..totpoint {
+                out.push(read_f32_at(bytes, i * 4, false)?);
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    let locations = match fields[1].as_deref() {
+        Some(b) => Some(decode_vec3(b, totpoint)?),
+        None => None,
+    };
+    let velocities = match fields[2].as_deref() {
+        Some(b) => Some(decode_vec3(b, totpoint)?),
+        None => None,
+    };
+    let rotations = match fields[3].as_deref() {
+        Some(b) => Some(decode_vec4(b, totpoint)?),
+        None => None,
+    };
+    let avelocities = match fields[4].as_deref() {
+        Some(b) => Some(decode_vec3(b, totpoint)?),
+        None => None,
+    };
+    let times = match fields[6].as_deref() {
+        Some(b) => Some(decode_vec3(b, totpoint)?),
+        None => None,
+    };
+    Some(BphysParticleFrame {
+        totpoint,
+        indices,
+        locations,
+        velocities,
+        rotations,
+        avelocities,
+        sizes,
+        times,
+    })
 }
 
 // ---------------------------------------------------------------------------
