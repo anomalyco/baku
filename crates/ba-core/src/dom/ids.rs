@@ -744,6 +744,8 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
             e.int(key, "pr_type", 1)?;
             e.int(key, "blend_method", 0)?;
             e.int(key, "blend_shadow", 1)?;
+            // Transparent shadows, as in Blender's own new materials: clear surfaces let light through.
+            int_if(e, key, "Material", "blend_flag", 1 << 6)?;
             e.int(key, "flag", 0)?;
             if e.file.dna().find("bNodeTree").is_some() {
                 let tree = super::shader_slots::write_shader_tree(
