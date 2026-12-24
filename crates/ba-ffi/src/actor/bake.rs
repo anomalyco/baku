@@ -17,7 +17,7 @@ const DEFAULT_GUIDES: u32 = 1024;
 const DEFAULT_SUBSTEPS: u32 = 12;
 const DEFAULT_THICKNESS: f32 = 0.003;
 const PIN_COMPLIANCE: f32 = 1e-4;
-/// Square metres between strands of different groups.
+/// Between strands of different groups, in squared extents of the set.
 const GROUPS_APART: f32 = 100.;
 /// Strand attribute whose value splits a set into groups that swing on their own.
 const GROUP_ATTRIBUTE: &str = "sim_group";
@@ -313,10 +313,17 @@ fn choose_guides(
             [strand[0], (strand[strand.len() / 2] - strand[0]) * 0.5]
         })
         .collect();
+    let extent = |k: usize| {
+        let (low, high) = features.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(l, h), f| {
+            (l.min(f[k]), h.max(f[k]))
+        });
+        low.distance_squared(high)
+    };
+    let gap = GROUPS_APART * (extent(0) + extent(1));
     let distance = |a: usize, b: usize| {
         let ([p, d], [q, e]) = (features[a], features[b]);
         let apart = groups.is_some_and(|g| g[a] != g[b]);
-        p.distance_squared(q) + d.distance_squared(e) + if apart { GROUPS_APART } else { 0. }
+        p.distance_squared(q) + d.distance_squared(e) + if apart { gap } else { 0. }
     };
     let mut nearest = vec![[(0u32, f32::INFINITY); 3]; count];
     let mut guides = Vec::with_capacity(wanted);

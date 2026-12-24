@@ -144,10 +144,12 @@ extern "C" {
  *   str pins: a POINT float attribute, 1 follows the evaluator, 0 is free and
  *   values between pull softly. Empty pins hold strand roots, and nothing of a
  *   cloth. u32 guides may follow for strands: how many are simulated, the rest
- *   follow them (0 or absent = the host decides). Strands also spring back to the evaluated shape by their stiffness,
- *   so the authored shape is their rest. Lengths are metres in world space.
+ *   follow them (0 or absent = the host decides). Strands also spring back to
+ *   the evaluated shape by their stiffness, so the authored shape is their rest,
+ *   and their damping works against the evaluated motion, not against still air.
  *   Strands with different values of a STRAND float attribute "sim_group" swing
- *   on their own. Without a bake the record has no effect. */
+ *   on their own. Lengths are metres in world space. Without a bake the record
+ *   has no effect. */
 #define BA_EVAL_EXTRA_SIM           0x314D4953u
 #define BA_EVAL_SIM_CLOTH           1u
 #define BA_EVAL_SIM_STRANDS         2u
