@@ -1,6 +1,7 @@
 //! Retain original Cycles strand keys alongside the editor's triangle proxy.
 //! The worker selects keys only while the proxy's positions and topology match.
-use super::super::geometry::{color_bytes, lower};
+use super::super::geometry::color_bytes;
+use super::strand_proxy;
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Id, Scene, shader::Value as ShaderValue, wire};
 use std::collections::HashSet;
@@ -53,43 +54,21 @@ fn strands(file: &Blend<'_>, cv: Value<'_>) -> Option<Vec<u8>> {
     let p = attribute(cv, "position", 7, n)?.get(..n * 12)?;
     let radius = attribute(cv, "radius", 5, n)?.get(..n * 4)?;
     // A `BAHAIR01` record only binds to a proxy mesh emitted by `nonmesh::collect`.
-    let proxy = ba_blend::strands::render_proxy(file, cv.old())?;
-    let mesh = lower(&proxy, vec![[1; 16]]).ok()?;
-    let mut data = b"BAHAIR01".to_vec();
-    let pos: Vec<_> = mesh
-        .positions
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(color_bytes)
-        .collect();
-    let tri: Vec<_> = mesh
-        .indices
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    data.extend(wire::slab_hash(
-        13,
-        7,
-        12,
-        mesh.positions.len() as u64,
-        &pos,
-    ));
-    data.extend(wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &tri));
+    let (positions, triangles) = strand_proxy::get(file, cv.old())?.binding()?;
+    let mut data = Vec::with_capacity(80 + n * 16 + indices.len() * 4);
+    data.extend(b"BAHAIR01");
+    data.extend(positions);
+    data.extend(triangles);
     data.extend((n as u32).to_le_bytes());
     data.extend((count as u32).to_le_bytes());
-    for block in [p, radius] {
-        for &b in block.as_chunks::<4>().0 {
-            let v = f32::from_bits(endian.u32(b));
-            if !v.is_finite() || v.abs() > 1e10 || (block.len() == n * 4 && v < 0.) {
-                return None;
-            }
-            data.extend(color_bytes(v));
+    for (block, least) in [(p, -1e10), (radius, 0.)] {
+        let values: Vec<f32> = block.as_chunks::<4>().0.iter().map(|&b| endian.f32(b)).collect();
+        if !values.iter().all(|v| (least..=1e10).contains(v)) {
+            return None;
         }
+        data.extend(strand_proxy::encode(&values, color_bytes));
     }
-    data.extend(indices.into_iter().flat_map(u32::to_le_bytes));
+    data.extend(strand_proxy::encode(&indices, u32::to_le_bytes));
     Some(data)
 }
 
@@ -160,7 +139,7 @@ pub(in crate::blend_bridge) fn stage_attributes(
             data.extend((a.name.len() as u32).to_le_bytes());
             data.extend(a.name.as_bytes());
             data.extend([u8::from(a.per_strand), a.width, u8::from(uv == Some(index)), 0]);
-            data.extend(a.values.iter().copied().flat_map(color_bytes));
+            data.extend(strand_proxy::encode(&a.values, color_bytes));
         }
         let h = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
         scene

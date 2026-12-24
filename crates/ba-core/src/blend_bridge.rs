@@ -1897,6 +1897,7 @@ fn lower_impl(
     preserve_materials: bool,
     collect_cache: bool,
 ) -> Result<LoweredScene> {
+    surface::strand_proxy::begin();
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
     let mut warnings = Vec::new();

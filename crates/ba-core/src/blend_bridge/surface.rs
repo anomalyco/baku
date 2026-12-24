@@ -16,6 +16,8 @@ pub(super) mod shader_attributes;
 mod shader_closure;
 #[path = "shader_hair.rs"]
 pub(super) mod shader_hair;
+#[path = "strand_proxy.rs"]
+pub(super) mod strand_proxy;
 #[path = "shader_normals.rs"]
 mod shader_normals;
 #[path = "sky.rs"]

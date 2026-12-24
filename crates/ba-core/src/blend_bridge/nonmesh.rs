@@ -110,7 +110,8 @@ pub(in crate::blend_bridge) fn collect(
             }
             "Curve" if o.object_type == 4 => ba_blend::font::tessellate(file, o.data),
             "Curve" => ba_blend::curves::tessellate(file, o.data),
-            "Curves" => ba_blend::strands::render_proxy(file, o.data),
+            "Curves" => crate::blend_bridge::surface::strand_proxy::get(file, o.data)
+                .map(|proxy| proxy.mesh.clone()),
             "PointCloud" => ba_blend::strands::tessellate(file, o.data),
             "MetaBall" => ba_blend::metaballs::tessellate(file, o.data),
             _ => continue,

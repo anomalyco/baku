@@ -1057,12 +1057,12 @@ fn tessellate_ribbon(
             return None;
         }
     }
+    if !cyclic.contains(&true) {
+        return open_ribbons(positions, radii, offsets);
+    }
     let mut builder = Builder::new();
-    for curve in 0..curves {
-        let start = usize::try_from(offsets[curve]).ok()?;
-        let end = usize::try_from(offsets[curve + 1]).ok()?;
-        let slice = positions.get(start..end)?;
-        let rslice = radii.get(start..end)?;
+    for (curve, range) in offsets.windows(2).map(|w| w[0] as usize..w[1] as usize).enumerate() {
+        let (slice, rslice) = (positions.get(range.clone())?, radii.get(range)?);
         let count = slice.len();
         if count < 2 || rslice.iter().all(|&r| r == 0.0) {
             continue;
@@ -1070,34 +1070,10 @@ fn tessellate_ribbon(
         let is_cyclic = cyclic[curve];
         let spans = if is_cyclic { count } else { count - 1 };
         let base = i32::try_from(builder.positions.len()).ok()?;
-        let mut side = [0.; 3];
-        for i in 0..count {
-            let prev = if i == 0 {
-                slice[if is_cyclic { count - 1 } else { 0 }]
-            } else {
-                slice[i - 1]
-            };
-            let next = if i + 1 == count {
-                slice[if is_cyclic { 0 } else { count - 1 }]
-            } else {
-                slice[i + 1]
-            };
-            let mut tangent = normalize(sub(next, prev))
-                .or_else(|| normalize(sub(slice[i], prev)))
-                .or_else(|| normalize(sub(next, slice[i])))
-                .unwrap_or([1.0, 0.0, 0.0]);
-            if !tangent.iter().all(|v| v.is_finite()) {
-                tangent = [1.0, 0.0, 0.0];
-            }
-            if i == 0 {
-                side = perpendicular(tangent);
-            } else {
-                let projected = sub(side, mul(tangent, dot(side, tangent)));
-                side = normalize(projected).unwrap_or_else(|| perpendicular(tangent));
-            }
-            let offset = mul(side, rslice[i].max(0.0));
-            builder.add_vertex(add(slice[i], offset))?;
-            builder.add_vertex(sub(slice[i], offset))?;
+        let mut vertices = vec![[0.; 3]; 2 * count];
+        ribbon_vertices(slice, rslice, is_cyclic, &mut vertices);
+        for vertex in vertices {
+            builder.add_vertex(vertex)?;
         }
         for i in 0..spans {
             let a0 = base.checked_add(i32::try_from(2 * i).ok()?)?;
@@ -1114,6 +1090,189 @@ fn tessellate_ribbon(
     builder.finish()
 }
 
+/// Strands of `curves` with a proxy: two or more points and some width.
+fn ribbon_strands<'a>(
+    offsets: &'a [i32],
+    radii: &'a [f32],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    offsets
+        .windows(2)
+        .map(|w| w[0] as usize..w[1] as usize)
+        .filter(|range| range.len() >= 2 && radii[range.clone()].iter().any(|&r| r != 0.0))
+}
+
+/// The ribbon of open strands. Its layout follows from the strand lengths, so
+/// every array is sized up front and filled in parallel; the order matches
+/// [`Builder::finish`].
+fn open_ribbons(positions: &[[f32; 3]], radii: &[f32], offsets: &[i32]) -> Option<Mesh> {
+    let strands: Vec<_> = ribbon_strands(offsets, radii).collect();
+    let points: usize = strands.iter().map(ExactSizeIterator::len).sum();
+    let faces = 2 * (points - strands.len());
+    if faces == 0 {
+        return None;
+    }
+    // Blender's mesh indices are signed 32-bit.
+    i32::try_from(faces.checked_mul(3)?).ok()?;
+    let edges = 4 * points - 3 * strands.len();
+    let mut out = Mesh {
+        positions: vec![[0.; 3]; 2 * points],
+        edges: vec![[0; 2]; edges],
+        corner_verts: vec![0; 3 * faces],
+        corner_edges: vec![0; 3 * faces],
+        face_offsets: (0..=faces as i32).map(|f| 3 * f).collect(),
+        material_indices: vec![0; faces],
+        sharp_face: vec![false; faces],
+        normals: vec![[0.; 3]; 2 * points],
+        ..Default::default()
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(points.div_ceil(65_536));
+    let share = points.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest = strands.as_slice();
+        let mut vertices = out.positions.as_mut_slice();
+        let mut normals = out.normals.as_mut_slice();
+        let mut edge_list = out.edges.as_mut_slice();
+        let mut corners = out.corner_verts.as_mut_slice();
+        let mut corner_edges = out.corner_edges.as_mut_slice();
+        let (mut vertex, mut edge) = (0usize, 0usize);
+        while !rest.is_empty() {
+            let mut count = 0;
+            let mut taken = 0;
+            while taken < rest.len() && count < share {
+                count += rest[taken].len();
+                taken += 1;
+            }
+            let (own, next) = rest.split_at(taken);
+            rest = next;
+            let spans = count - taken;
+            let mine = (
+                vertices.split_off_mut(..2 * count)?,
+                normals.split_off_mut(..2 * count)?,
+                edge_list.split_off_mut(..4 * count - 3 * taken)?,
+                corners.split_off_mut(..6 * spans)?,
+                corner_edges.split_off_mut(..6 * spans)?,
+            );
+            let (first_vertex, first_edge) = (vertex as i32, edge as i32);
+            vertex += 2 * count;
+            edge += 4 * count - 3 * taken;
+            let fill = move || {
+                let (vertices, normals, edge_list, corners, corner_edges) = mine;
+                let (mut v, mut e, mut c) = (0usize, 0usize, 0usize);
+                for range in own {
+                    let n = range.len();
+                    ribbon_vertices(
+                        &positions[range.clone()],
+                        &radii[range.clone()],
+                        false,
+                        &mut vertices[v..v + 2 * n],
+                    );
+                    let mut rung = first_edge + e as i32;
+                    let a = first_vertex + v as i32;
+                    edge_list[e] = [a, a + 1];
+                    e += 1;
+                    for span in 0..n - 1 {
+                        let a = a + 2 * span as i32;
+                        let [b, near, far] = [a + 1, a + 2, a + 3];
+                        let new = first_edge + e as i32;
+                        // Rung a-b exists: diagonal, side, side, next rung.
+                        edge_list[e..e + 4]
+                            .copy_from_slice(&[[b, near], [a, near], [b, far], [near, far]]);
+                        e += 4;
+                        corners[c..c + 6].copy_from_slice(&[a, b, near, b, far, near]);
+                        corner_edges[c..c + 6]
+                            .copy_from_slice(&[rung, new, new + 1, new + 2, new + 3, new]);
+                        c += 6;
+                        rung = new + 3;
+                        let at = v + 2 * span;
+                        for [i, j, k] in [[at, at + 1, at + 2], [at + 1, at + 3, at + 2]] {
+                            let p = vertices[i];
+                            let normal = cross(sub(vertices[j], p), sub(vertices[k], p));
+                            if normal.iter().all(|v| v.is_finite()) {
+                                for index in [i, j, k] {
+                                    normals[index] = add(normals[index], normal);
+                                }
+                            }
+                        }
+                    }
+                    for normal in &mut normals[v..v + 2 * n] {
+                        *normal = normalize(*normal).unwrap_or([0.0, 0.0, 1.0]);
+                    }
+                    v += 2 * n;
+                }
+            };
+            if workers == 1 {
+                fill();
+            } else {
+                scope.spawn(fill);
+            }
+        }
+        Some(())
+    })?;
+    out.positions
+        .iter()
+        .all(|p| p.iter().all(|v| v.is_finite()))
+        .then_some(out)
+}
+
+/// Two vertices on either side of each point, carried without twisting.
+fn ribbon_vertices(slice: &[[f32; 3]], radii: &[f32], is_cyclic: bool, out: &mut [[f32; 3]]) {
+    let count = slice.len();
+    let mut side = [0.; 3];
+    for i in 0..count {
+        let prev = if i == 0 {
+            slice[if is_cyclic { count - 1 } else { 0 }]
+        } else {
+            slice[i - 1]
+        };
+        let next = if i + 1 == count {
+            slice[if is_cyclic { 0 } else { count - 1 }]
+        } else {
+            slice[i + 1]
+        };
+        let mut tangent = normalize(sub(next, prev))
+            .or_else(|| normalize(sub(slice[i], prev)))
+            .or_else(|| normalize(sub(next, slice[i])))
+            .unwrap_or([1.0, 0.0, 0.0]);
+        if !tangent.iter().all(|v| v.is_finite()) {
+            tangent = [1.0, 0.0, 0.0];
+        }
+        if i == 0 {
+            side = perpendicular(tangent);
+        } else {
+            let projected = sub(side, mul(tangent, dot(side, tangent)));
+            side = normalize(projected).unwrap_or_else(|| perpendicular(tangent));
+        }
+        let offset = mul(side, radii[i].max(0.0));
+        out[2 * i] = add(slice[i], offset);
+        out[2 * i + 1] = sub(slice[i], offset);
+    }
+}
+
+/// Every byte [`render_proxy`] depends on, for callers that share its result.
+#[must_use]
+pub fn proxy_inputs<'a>(file: &'a crate::Blend<'a>, old: u64) -> Option<Vec<&'a [u8]>> {
+    let id = file.get(old).filter(|id| id.ty() == "Curves")?;
+    let mut out = vec![id.data("geometry.curve_offsets")?];
+    for attr in read_storage_attrs(file, id.field("geometry.attribute_storage")?)? {
+        let tag: &[u8] = match (attr.name.as_str(), attr.single) {
+            ("position", false) => b"p",
+            ("position", true) => b"P",
+            ("radius", false) => b"r",
+            ("radius", true) => b"R",
+            ("curve_type", false) => b"t",
+            ("curve_type", true) => b"T",
+            ("cyclic", false) => b"c",
+            ("cyclic", true) => b"C",
+            ("resolution", false) => b"n",
+            ("resolution", true) => b"N",
+            _ => continue,
+        };
+        out.extend([tag, attr.bytes]);
+    }
+    Some(out)
+}
 /// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
 /// the control points for binding while the renderer evaluates the strands.
 #[must_use]
@@ -1238,6 +1397,43 @@ pub fn tessellate_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_ribbons_match_the_general_builder() {
+        // Enough strands for several workers, with skipped ones between.
+        let (mut positions, mut radii, mut offsets) = (Vec::new(), Vec::new(), vec![0]);
+        for strand in 0..40_000 {
+            let points = 1 + strand % 6;
+            for k in 0..points {
+                let t = k as f32;
+                positions.push([strand as f32 * 0.1, (t * 1.7).sin(), t]);
+                radii.push(if strand % 11 == 0 { 0.0 } else { 0.01 / (1.0 + t) });
+            }
+            offsets.push(positions.len() as i32);
+        }
+        let fast = open_ribbons(&positions, &radii, &offsets).unwrap();
+        let mut builder = Builder::new();
+        for range in ribbon_strands(&offsets, &radii) {
+            let base = builder.positions.len() as i32;
+            let mut vertices = vec![[0.; 3]; 2 * range.len()];
+            ribbon_vertices(&positions[range.clone()], &radii[range.clone()], false, &mut vertices);
+            for v in vertices {
+                builder.add_vertex(v).unwrap();
+            }
+            for i in 0..range.len() as i32 - 1 {
+                let a = base + 2 * i;
+                builder.add_face(a, a + 1, a + 2).unwrap();
+                builder.add_face(a + 1, a + 3, a + 2).unwrap();
+            }
+        }
+        let slow = builder.finish().unwrap();
+        assert_eq!(fast.positions, slow.positions);
+        assert_eq!(fast.edges, slow.edges);
+        assert_eq!(fast.corner_verts, slow.corner_verts);
+        assert_eq!(fast.corner_edges, slow.corner_edges);
+        assert_eq!(fast.face_offsets, slow.face_offsets);
+        assert_eq!(fast.normals, slow.normals);
+    }
 
     fn assert_valid(mesh: &Mesh) {
         assert!(!mesh.positions.is_empty());
