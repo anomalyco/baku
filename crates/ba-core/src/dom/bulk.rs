@@ -5250,8 +5250,8 @@ mod tests {
         let mut raw = engine.exact_save().to_vec();
         let (start, at, width) = {
             let value = engine.value(mesh)?;
-            let block = engine
-                .document()
+            let file = Blend::parse(&raw).map_err(|e| ShimError::value(e.to_string()))?;
+            let block = *file
                 .block(mesh.old())
                 .ok_or_else(|| ShimError::missing("mesh block"))?;
             let table = value

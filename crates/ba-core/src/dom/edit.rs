@@ -1,7 +1,7 @@
 //! A scoped SDNA edit. Only changed payloads are materialized while staging.
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
-use ba_blend::{Blend, Block, Endian, Value};
+use ba_blend::{AddedBlock, Blend, Block, Delta, Endian, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -65,21 +65,8 @@ pub(super) enum CacheOp {
     CollectionDeleted { key: Key },
 }
 
-pub(super) enum EditPayload {
-    /// Zero-copy in-place block payload overrides keyed by `block.start`.
-    /// Empty when every edited block ended up byte-identical to the source.
-    BlockOverrides(Vec<(usize, Vec<u8>)>),
-    Full {
-        bytes: Vec<u8>,
-        blocks: Vec<Block>,
-        owners: Vec<usize>,
-        old_to_new: Vec<Option<usize>>,
-        added_positions: Vec<(u64, usize)>,
-    },
-}
-
 pub(super) struct EditFinish {
-    pub payload: EditPayload,
+    pub delta: Delta,
     pub added: Vec<Key>,
     pub deleted: Vec<Key>,
     pub changed_keys: Vec<Key>,
@@ -552,219 +539,61 @@ impl<'a> Edit<'a> {
     pub fn finish(self) -> Result<Vec<u8>> {
         let file = self.file;
         let finish = self.finish_meta()?;
-        match finish.payload {
-            EditPayload::Full { bytes, .. } => Ok(bytes),
-            EditPayload::BlockOverrides(patches) => {
-                if patches.is_empty() {
-                    Ok(file.as_bytes().to_vec())
-                } else {
-                    let mut out = file.as_bytes().to_vec();
-                    for (start, data) in patches {
-                        out[start..start + data.len()].copy_from_slice(&data);
-                    }
-                    Ok(out)
-                }
-            }
-        }
+        Ok(file.with_edit(finish.delta)?.as_bytes().to_vec())
     }
 
-    pub(super) fn finish_meta(self) -> Result<EditFinish> {
-        // Zero-copy fast path: when no blocks are added or deleted and every
-        // edited block preserves its exact byte length, emit only the tiny
-        // changed block payloads instead of copying the entire .blend buffer.
-        if self.added.is_empty() && self.deleted.is_empty() {
-            let mut patches = Vec::with_capacity(self.changed.len());
-            let mut in_place_ok = true;
-            for (&key, data) in &self.changed {
-                let block = if key.data {
-                    self.file
-                        .get(key.owner)
-                        .and_then(|owner| owner.block(key.old))
-                } else {
-                    self.file.block(key.old)
-                };
-                let Some(b) = block else {
-                    in_place_ok = false;
-                    break;
-                };
-                if b.len != data.len() {
-                    in_place_ok = false;
-                    break;
-                }
-                if self.file.payload(b) != data.as_slice() {
-                    patches.push((b.start, data.clone()));
-                }
-            }
-            if in_place_ok {
-                let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
-                let lazy_safe = self.compute_lazy_safe(&[], &[], &changed_keys);
-                let ops = self.ops.clone();
-                return Ok(EditFinish {
-                    payload: EditPayload::BlockOverrides(patches),
-                    added: Vec::new(),
-                    deleted: Vec::new(),
-                    changed_keys,
-                    ops,
-                    next_addr: self.next,
-                    lazy_safe,
-                });
-            }
-        }
-        let h = self.file.header();
-        let raw = self.file.as_bytes();
-        let added_bytes: usize = self
-            .added
-            .iter()
-            .filter(|&&k| !self.deleted.contains(&k) && !self.deleted.contains(&Key::id(k.owner)))
-            .map(|k| h.block_size() + self.changed.get(k).map_or(0, Vec::len))
-            .sum();
-        let mut out = Vec::with_capacity(raw.len().saturating_add(added_bytes));
-        out.extend_from_slice(&raw[..h.len_bytes()]);
-        let mut new_blocks: Vec<Block> = Vec::with_capacity(self.file.blocks().len() + 8);
-        let mut owners: Vec<usize> = Vec::with_capacity(self.file.blocks().len());
-        let mut old_to_new: Vec<Option<usize>> = vec![None; self.file.blocks().len()];
-        let mut added_positions: Vec<(u64, usize)> = Vec::with_capacity(self.added.len());
-        let mut extra: HashMap<u64, Vec<Key>> = HashMap::new();
-        let mut ids = Vec::new();
-        for &k in &self.added {
-            if !k.data {
-                ids.push(k);
-            } else {
-                extra.entry(k.owner).or_default().push(k);
-            }
-        }
-        let head_size = h.block_size();
-        let mut raw_pos = h.len_bytes();
-        let mut owner = 0;
-        let copy_until = |out: &mut Vec<u8>, raw_pos: &mut usize, target: usize| {
-            if *raw_pos < target {
-                out.extend_from_slice(&raw[*raw_pos..target]);
-                *raw_pos = target;
-            }
-        };
-        for (old_index, b) in self.file.blocks().iter().enumerate() {
-            let old_head = b.start - head_size;
-            let old_end = b.start + b.len;
-            if b.code != *b"DATA" {
-                if let Some(data) = extra.get(&owner) {
-                    let mut any = false;
-                    for &k in data {
-                        if !self.deleted.contains(&k)
-                            && !self.deleted.contains(&Key::id(k.owner))
-                        {
-                            any = true;
-                            break;
-                        }
-                    }
-                    if any {
-                        copy_until(&mut out, &mut raw_pos, old_head);
-                        for &k in data {
-                            if self.deleted.contains(&k)
-                                || self.deleted.contains(&Key::id(k.owner))
-                            {
-                                continue;
-                            }
-                            let block = self.added_blocks[&k];
-                            let start = out.len() + head_size;
-                            out.extend(block.encode(h)?);
-                            out.extend_from_slice(&self.changed[&k]);
-                            let new_index = new_blocks.len();
-                            if block.code != *b"DATA" { owners.push(start); }
-                            new_blocks.push(Block { start, ..block });
-                            added_positions.push((k.old, new_index));
-                        }
-                    }
-                }
-                owner = b.old;
-                if matches!(&b.code, b"DNA1" | b"ENDB") {
-                    copy_until(&mut out, &mut raw_pos, old_head);
-                    for k in ids.drain(..) {
-                        if self.deleted.contains(&k) || self.deleted.contains(&Key::id(k.owner)) {
-                            continue;
-                        }
-                        let block = self.added_blocks[&k];
-                        let start = out.len() + head_size;
-                        out.extend(block.encode(h)?);
-                        out.extend_from_slice(&self.changed[&k]);
-                        let new_index = new_blocks.len();
-                        if block.code != *b"DATA" { owners.push(start); }
-                        new_blocks.push(Block { start, ..block });
-                        added_positions.push((k.old, new_index));
-                        if let Some(data) = extra.get(&k.old) {
-                            for &data_key in data {
-                                if self.deleted.contains(&data_key)
-                                    || self.deleted.contains(&Key::id(data_key.owner))
-                                {
-                                    continue;
-                                }
-                                let data_block = self.added_blocks[&data_key];
-                                let start = out.len() + head_size;
-                                out.extend(data_block.encode(h)?);
-                                out.extend_from_slice(&self.changed[&data_key]);
-                                let data_index = new_blocks.len();
-                                if data_block.code != *b"DATA" { owners.push(start); }
-                                new_blocks.push(Block {
-                                    start,
-                                    ..data_block
-                                });
-                                added_positions.push((data_key.old, data_index));
-                            }
-                        }
-                    }
-                }
-            }
-            let tracked = b.old != 0
-                && !matches!(&b.code, b"REND" | b"TEST" | b"DNA1" | b"ENDB");
-            if tracked {
-                let key = if b.code == *b"DATA" {
-                    Key::data(owner, b.old)
-                } else {
-                    Key::id(b.old)
-                };
-                if self.deleted.contains(&key) || self.deleted.contains(&Key::id(owner)) {
-                    copy_until(&mut out, &mut raw_pos, old_head);
-                    raw_pos = old_end;
-                    continue;
-                }
-                if let Some(changed) = self.changed.get(&key) {
-                    copy_until(&mut out, &mut raw_pos, old_head);
-                    let start = out.len() + head_size;
-                    out.extend_from_slice(&raw[old_head..b.start]);
-                    out.extend_from_slice(changed);
-                    let new_index = new_blocks.len();
-                    if b.code != *b"DATA" { owners.push(start); }
-                    new_blocks.push(Block { start, ..*b });
-                    old_to_new[old_index] = Some(new_index);
-                    raw_pos = old_end;
-                    continue;
-                }
-            }
-            let shift = out.len() as isize - raw_pos as isize;
-            let start = (b.start as isize + shift) as usize;
-            let new_index = new_blocks.len();
-            if b.code != *b"DATA" { owners.push(start); }
-            new_blocks.push(Block { start, ..*b });
-            old_to_new[old_index] = Some(new_index);
-        }
-        copy_until(&mut out, &mut raw_pos, raw.len());
-        out.shrink_to_fit();
-        let added = self.added.clone();
-        let deleted: Vec<Key> = self.deleted.iter().copied().collect();
+    /// The edit as a delta on its document. Edited blocks that ended up equal
+    /// to their source are left out, so an empty delta means nothing changed.
+    pub(super) fn finish_meta(mut self) -> Result<EditFinish> {
         let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
-        let lazy_safe = self.compute_lazy_safe(&added, &deleted, &changed_keys);
-        let ops = self.ops.clone();
+        let gone = |edit: &Self, key: Key| {
+            edit.deleted.contains(&key) || edit.deleted.contains(&Key::id(key.owner))
+        };
+        let mut delta = Delta::default();
+        for &key in &changed_keys {
+            if self.added_blocks.contains_key(&key) || gone(&self, key) {
+                continue;
+            }
+            let block = self.block(key)?;
+            let data = &self.changed[&key];
+            if self.file.payload(&block) != data.as_slice() {
+                delta.patches.push((block.start, data.clone()));
+            }
+        }
+        let deleted: Vec<Key> = self.deleted.iter().copied().collect();
+        // Data goes with its ID, and a block added here never existed.
+        delta.removed = deleted
+            .iter()
+            .filter(|&&key| {
+                !self.added_blocks.contains_key(&key)
+                    && !(key.data && self.deleted.contains(&Key::id(key.owner)))
+            })
+            .map(|key| (key.owner, key.old))
+            .collect();
+        let structural = !self.added.is_empty() || !deleted.is_empty();
+        let lazy_safe = if structural {
+            self.compute_lazy_safe(&self.added, &deleted, &changed_keys)
+        } else {
+            self.compute_lazy_safe(&[], &[], &changed_keys)
+        };
+        for &key in &self.added {
+            if gone(&self, key) {
+                continue;
+            }
+            let block = self.added_blocks[&key];
+            block.encode(self.file.header())?;
+            delta.added.push(AddedBlock {
+                owner: key.data.then_some(key.owner),
+                block,
+                payload: self.changed.remove(&key).unwrap_or_default(),
+            });
+        }
         Ok(EditFinish {
-            payload: EditPayload::Full {
-                bytes: out,
-                blocks: new_blocks,
-                owners,
-                old_to_new,
-                added_positions,
-            },
-            added,
+            delta,
+            added: self.added,
             deleted,
             changed_keys,
-            ops,
+            ops: self.ops,
             next_addr: self.next,
             lazy_safe,
         })

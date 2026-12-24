@@ -1160,10 +1160,7 @@ impl NativeEngine {
             .apply_edit(&ops, &[], &[], old_file, old_file);
         let mut doc = super::Document::parse_edit(finished, &base_doc, false, false)?;
         if let Some(generation) = generation {
-            let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
-            let map = std::sync::Arc::make_mut(&mut lifetimes);
-            map.insert(Key::id(object_old), generation);
-            doc.lifetimes = lifetimes;
+            doc.lifetimes.insert(Key::id(object_old), generation);
         }
         self.doc = doc;
         self.transaction_edits = self.transaction_edits.saturating_add(1);

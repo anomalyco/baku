@@ -197,6 +197,7 @@ name = "ba-blend"
 version = "0.7.5"
 dependencies = [
  "flate2",
+ "im",
  "ruzstd 0.9.1",
  "serde_json",
  "tempfile",
@@ -352,6 +353,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.4",
  "glam",
+ "im",
  "image",
  "manifold-rust",
  "memmap2",

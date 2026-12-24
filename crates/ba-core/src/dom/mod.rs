@@ -399,6 +399,9 @@ struct PendingBindAction {
     need_adt: bool,
 }
 
+/// Persistent, so an edit does not copy the entry of every block.
+type Lifetimes = im::HashMap<Key, u64>;
+
 #[derive(Clone)]
 struct Document {
     file: Arc<crate::blend_bridge::BlendSidecar>,
@@ -416,7 +419,7 @@ struct Document {
     path: PathBuf,
     generation: u64,
     doc_generation: u64,
-    lifetimes: Arc<HashMap<Key, u64>>,
+    lifetimes: Lifetimes,
     object_ids: Arc<std::sync::OnceLock<HashMap<String, ba_scene_graph::Id>>>,
     users_cache: Arc<std::sync::OnceLock<HashMap<u64, i64>>>,
     dirty_images: Arc<HashSet<u64>>,
@@ -648,7 +651,7 @@ impl Document {
         }
         let original = (!bytes.starts_with(b"BLENDER")).then(|| Arc::from(bytes));
         let fresh = generation();
-        let mut lifetimes = HashMap::with_capacity(file.blend().blocks().len());
+        let mut lifetimes = Lifetimes::new();
         for key in keys(file.blend()) {
             let lifetime = previous
                 .and_then(|d| d.lifetimes.get(&key))
@@ -673,7 +676,7 @@ impl Document {
             path,
             generation: previous.map_or(fresh, |d| d.generation),
             doc_generation: fresh,
-            lifetimes: Arc::new(lifetimes),
+            lifetimes,
             object_ids: Arc::new(std::sync::OnceLock::new()),
             users_cache: Arc::new(std::sync::OnceLock::new()),
             dirty_images: previous
@@ -754,31 +757,7 @@ impl Document {
         preserve_plan_rev: bool,
     ) -> Result<Document> {
         let prev_blend = previous.file.blend();
-        let (original, new_blend) = match finished.payload {
-            edit::EditPayload::BlockOverrides(patches) => {
-                let new_blend = prev_blend.with_block_overrides(patches)?;
-                (None, new_blend)
-            }
-            edit::EditPayload::Full {
-                bytes,
-                blocks,
-                owners,
-                old_to_new,
-                added_positions,
-            } => {
-                let original = (!bytes.starts_with(b"BLENDER"))
-                    .then(|| Arc::<[u8]>::from(bytes.as_slice()));
-                let new_blend = Blend::from_edit_parts(
-                    prev_blend,
-                    bytes,
-                    blocks,
-                    owners,
-                    old_to_new,
-                    added_positions,
-                )?;
-                (original, new_blend)
-            }
-        };
+        let new_blend = prev_blend.with_edit(finished.delta)?;
         let mut id_table_changed = false;
         let added: HashSet<Key> = finished.added.iter().copied().collect();
         for &key in &finished.added {
@@ -844,9 +823,9 @@ impl Document {
             previous.file.document_id(),
             Arc::clone(&empty_graph),
         ));
-        let mut lifetimes = Arc::clone(&previous.lifetimes);
+        let mut lifetimes = previous.lifetimes.clone();
         {
-            let map = Arc::make_mut(&mut lifetimes);
+            let map = &mut lifetimes;
             for &key in &finished.deleted {
                 if key.is_data() {
                     map.remove(&key);
@@ -870,7 +849,7 @@ impl Document {
             stacks: previous.stacks.clone(),
             file: sidecar,
             graph: empty_graph,
-            original,
+            original: None,
             path: previous.path.clone(),
             generation: previous.generation,
             lifetimes,
@@ -906,7 +885,7 @@ impl Document {
         let dna = previous.file.blend().dna_arc();
         let blend = Blend::from_bytes_with_dna(bytes, dna)?;
         let fresh = generation();
-        let mut lifetimes = HashMap::with_capacity(blend.blocks().len());
+        let mut lifetimes = Lifetimes::new();
         for key in keys(&blend) {
             let lifetime = previous.lifetimes.get(&key).copied().unwrap_or(fresh);
             lifetimes.insert(key, lifetime);
@@ -933,7 +912,7 @@ impl Document {
             original,
             path: previous.path.clone(),
             generation: previous.generation,
-            lifetimes: Arc::new(lifetimes),
+            lifetimes,
             object_ids: Arc::new(OnceLock::new()),
             users_cache: Arc::new(OnceLock::new()),
             dirty_images: Arc::clone(&previous.dirty_images),
@@ -954,6 +933,16 @@ impl Document {
             return Ok(Arc::clone(doc));
         }
         let mut doc = self.clone();
+        // Evaluation walks whole files; give it one laid out as a file.
+        if self.file.blend().is_edited() {
+            doc.file = Arc::new(crate::blend_bridge::BlendSidecar::from_parts(
+                self.file.blend().compacted()?,
+                self.file.namespace(),
+                self.file.document_id(),
+                Arc::clone(self.file.original()),
+            ));
+        }
+        let file = Arc::clone(&doc.file);
         doc.lazy = Arc::new(LazyDoc::default());
         doc.dirty = false;
         doc.evaluated = None;
@@ -966,19 +955,19 @@ impl Document {
                 .as_ref()
                 .map(|(a, s)| (a.as_slice(), s.as_ref()));
             if let Some(patched) = eval::compute_channel_patches_blend(
-                self.file.blend(),
+                file.blend(),
                 adt_owners.as_deref(),
                 actions_ref,
             )? {
                 let (sampled, graph) = eval::lower_blend_rev(
                     patched,
                     &self.path,
-                    Some(self.file.namespace()),
-                    Some(self.file.document_id()),
+                    Some(file.namespace()),
+                    Some(file.document_id()),
                     Some(&self.eval_cache),
                     Some(self.plan_rev),
                 )?;
-                doc.file = Arc::new(self.file.with_original_and_polygons(
+                doc.file = Arc::new(file.with_original_and_polygons(
                     Arc::clone(&graph),
                     sampled.warnings().to_vec(),
                     sampled.polygons_map(),
@@ -987,7 +976,7 @@ impl Document {
                 doc.graph = graph;
             } else {
                 let (sidecar, graph) = eval::lower_existing_sidecar_rev(
-                    &self.file,
+                    &file,
                     &self.path,
                     Some(&self.eval_cache),
                     Some(self.plan_rev),
@@ -1553,7 +1542,7 @@ impl NativeEngine {
         if self.defer_eval {
             let parsed = Blend::from_reader(bytes.as_slice(), usize::MAX)?;
             let fresh = generation();
-            let mut lifetimes = HashMap::with_capacity(parsed.blocks().len());
+            let mut lifetimes = Lifetimes::new();
             for key in keys(&parsed) {
                 let lifetime = self.doc.lifetimes.get(&key).copied().unwrap_or(fresh);
                 lifetimes.insert(key, lifetime);
@@ -1561,7 +1550,7 @@ impl NativeEngine {
             self.doc.authored = Some(Arc::new(parsed));
             self.doc.original = None;
             self.doc.doc_generation = fresh;
-            self.doc.lifetimes = Arc::new(lifetimes);
+            self.doc.lifetimes = lifetimes;
             return Ok(());
         }
         let lazy = self.in_transaction || !self.has_live_observers();
@@ -1614,11 +1603,7 @@ impl NativeEngine {
                 return Err(error);
             }
         };
-        let unchanged = match &finished.payload {
-            edit::EditPayload::BlockOverrides(patches) => patches.is_empty(),
-            edit::EditPayload::Full { bytes, .. } => bytes.as_slice() == self.document().as_bytes(),
-        };
-        if unchanged {
+        if finished.delta.is_empty() {
             return Ok(result);
         }
         let in_transaction = self.in_transaction;

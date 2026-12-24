@@ -773,6 +773,14 @@ fn collect_variable_children(id_old: u64, channel: Value<'_>) -> Vec<Key> {
     keys
 }
 
+/// The node tree an ID is or embeds.
+fn owned_node_tree(owner: Value<'_>) -> Option<Value<'_>> {
+    if owner.ty() == "bNodeTree" {
+        return Some(owner);
+    }
+    owner.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree")
+}
+
 struct DriverTargetInfo {
     namespace_owner: u64,
     target_key: Key,
@@ -786,64 +794,56 @@ impl NativeEngine {
         if !matches!(ty, "bNode" | "bNodeSocket") {
             return Ok(None);
         }
-        let owner_old = h.owner();
-        let owner_value = self
+        let owner = self
             .document()
-            .get(owner_old)
+            .get(h.owner())
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-        for tree in self.document().node_trees() {
-            let is_top = tree.old == owner_old
-                && self
-                    .document()
-                    .block(tree.old)
-                    .is_some_and(|block| block.code != *b"DATA");
-            let is_embedded = !is_top && owner_value.block(tree.old).is_some();
-            if !is_top && !is_embedded {
+        let Some(tree) = owned_node_tree(owner) else {
+            return Ok(None);
+        };
+        let target_key = if tree.old() == h.owner() {
+            Key::id(tree.old())
+        } else {
+            Key::data(h.owner(), tree.old())
+        };
+        let either = |record: Value<'_>, first: &str, second: &str| {
+            let name = record.string(first);
+            escape_rna_name(if name.is_empty() {
+                record.string(second)
+            } else {
+                name
+            })
+        };
+        for node in tree.list("nodes") {
+            let prefix = || format!("nodes[\"{}\"]", either(node, "name", "label"));
+            if ty == "bNode" {
+                if node.old() == h.old() {
+                    return Ok(Some((target_key, prefix())));
+                }
                 continue;
             }
-            let target_key = if is_top {
-                Key::id(tree.old)
-            } else {
-                Key::data(owner_old, tree.old)
-            };
-            for node in &tree.nodes {
-                let node_name = if node.name.is_empty() {
-                    &node.label
-                } else {
-                    &node.name
-                };
-                let node_prefix = format!("nodes[\"{}\"]", escape_rna_name(node_name));
-                if ty == "bNode" && node.old == h.old() {
-                    return Ok(Some((target_key, node_prefix)));
-                }
-                if ty != "bNodeSocket" {
-                    continue;
-                }
-                if let Some(socket) = node.inputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
+            for side in ["inputs", "outputs"] {
+                if let Some(socket) = node.list(side).find(|socket| socket.old() == h.old()) {
+                    let name = either(socket, "identifier", "name");
                     return Ok(Some((
                         target_key,
-                        format!("{node_prefix}.inputs[\"{}\"]", escape_rna_name(name)),
-                    )));
-                }
-                if let Some(socket) = node.outputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    return Ok(Some((
-                        target_key,
-                        format!("{node_prefix}.outputs[\"{}\"]", escape_rna_name(name)),
+                        format!("{}.{side}[\"{name}\"]", prefix()),
                     )));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Whether an action could animate a node or socket at all. Finding its
+    /// path walks the tree, which most writes can skip.
+    fn node_may_be_animated(&self, h: Handle) -> bool {
+        let animated = |id: Value<'_>| {
+            ba_blend::rig::anim_data(id).is_some_and(|data| data.action != 0)
+        };
+        self.document().get(h.owner()).is_some_and(|owner| {
+            animated(owner) || owned_node_tree(owner).is_some_and(animated)
+        })
     }
 
     /// Resolve the block that holds animation data for `h`, its namespace
@@ -2220,6 +2220,12 @@ impl NativeEngine {
     /// animates. Non-animated writes are ignored. The report's entries are
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
+        let is_node = self
+            .value(h)
+            .is_ok_and(|value| matches!(value.ty(), "bNode" | "bNodeSocket"));
+        if is_node && !self.node_may_be_animated(h) {
+            return;
+        }
         let (owner_id, target_key, full_path) = match self.driver_full_path(h, data_path) {
             Ok(target) => (target.target_key.owner, target.target_key, target.full_path),
             Err(_) => (h.owner(), Key::id(h.owner()), data_path.to_owned()),

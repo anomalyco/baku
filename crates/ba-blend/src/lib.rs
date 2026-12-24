@@ -6,6 +6,7 @@
 pub mod block;
 pub mod buffers;
 pub mod codec;
+mod overlay;
 mod compression;
 pub mod curves;
 pub mod dna;
@@ -33,6 +34,7 @@ pub mod writer;
 
 pub use block::Block;
 pub use codec::Blend;
+pub use overlay::{AddedBlock, Delta};
 pub use compression::Compression;
 pub use dna::Dna;
 pub use header::{Endian, Header};
