@@ -3,7 +3,7 @@
 
 @compute @workgroup_size(64)
 fn release(@builtin(global_invocation_id) id: vec3u) {
-    if id.x < u.counts.x { atomicStore(&zones[OF_ZONE * id.x + CAUGHT], 0); }
+    if id.x < u.counts.x { atomicStore(&zones[OF_ZONE * id.x + CAUGHT], 0u); }
 }
 
 /// Way in which the line that face `f` shares with the plane `n` runs on into it
@@ -42,7 +42,7 @@ fn way_out(edge: vec4u, face: u32) -> vec3f {
 @compute @workgroup_size(64)
 fn cross_faces(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
-    if i >= tune.edges { return; }
+    if i >= tune.edges || (atomicLoad(&status[STATUS_FLAGS]) & FAIL_CAPACITY) != 0u { return; }
     let edge = features[u.counts.x + i];
     let a = origin[edge.x].xyz;
     let b = origin[edge.y].xyz;
@@ -59,7 +59,7 @@ fn cross_faces(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) gro
             if !any(own == vec2u(kin(f.x))) && !any(own == vec2u(kin(f.y))) && !any(own == vec2u(kin(f.z)))
                 && pierces(b - a, origin[f.x].xyz - a, origin[f.y].xyz - a, origin[f.z].xyz - a) {
                 let k = atomicAdd(&counts[CUTS], 1u);
-                if k < arrayLength(&cuts) {
+                if k < tune.room.z {
                     cuts[k] = Cut(vec4u(edge.xy, node.primitive, 0u), way_out(edge, node.primitive), 0.);
                 }
             }
@@ -102,7 +102,7 @@ fn pull(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
     let miss = tune.recovery * u.gravity.w + dot(c.n, way);
     for (var k = 0u; k < 5u; k++) {
         let at = 8u * ids[k];
-        atomicStore(&zones[OF_ZONE * ids[k] + CAUGHT], 1);
+        atomicStore(&zones[OF_ZONE * ids[k] + CAUGHT], 1u);
         if x[ids[k]].w == 0. || miss <= 0. { continue; }
         let side = u32(k > 1u);
         atomicAdd(&sums[at + 7u], 1);

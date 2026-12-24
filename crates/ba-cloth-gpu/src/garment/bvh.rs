@@ -260,6 +260,17 @@ impl Bvh {
             core.dispatch(pass, *nodes, GROUP as u32);
         }
     }
+
+    /// Refits each level with indirect dispatch args stored as consecutive
+    /// 16-byte slots starting at `offset` (at most 4 levels for any `u32` count).
+    pub fn encode_indirect(&self, pass: &mut ComputePass<'_>, sizes: &Buffer, offset: u64) {
+        debug_assert!(self.levels.len() <= 4);
+        pass.set_pipeline(&self.refit);
+        for (k, (group, _)) in self.levels.iter().enumerate() {
+            pass.set_bind_group(1, group, &[]);
+            pass.dispatch_workgroups_indirect(sizes, offset + 16 * k as u64);
+        }
+    }
 }
 
 /// The surface around the primitives, with vertices at the same place joined.

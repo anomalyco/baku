@@ -15,7 +15,7 @@ use super::bvh::{self, Bvh, Motion};
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::guard::Guard;
-use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
+use super::sim::{self, Core, STATUS_WORDS, Stage, Tick, V};
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
@@ -31,8 +31,6 @@ const NEAR: f32 = 0.75;
 const TOP: u32 = 1 << 31;
 /// Frames that have to go well with less before less is recorded.
 pub(crate) const PATIENCE: u32 = 12;
-/// Status words from here on, as named in `pairs.wgsl`.
-const STATUS: usize = 40;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -52,6 +50,13 @@ struct Tune {
     leaves: u32,
     most: f32,
     shorter: u32,
+    /// Capacities: pairs, contacts, cuts, meets.
+    room: [u32; 4],
+    /// Hash table slot counts of `kept[0]` and `kept[1]` (powers of two).
+    places: [u32; 2],
+    /// 1 when `aim` decays `slack` at the start of the frame.
+    decay: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -69,6 +74,8 @@ struct Sides {
 struct Kept {
     list: Buffer,
     places: Buffer,
+    capacity: u32,
+    slots: u32,
 }
 
 /// Buffers that grow with the number of contacts.
@@ -94,6 +101,7 @@ struct Kernels {
     apply: ComputePipeline,
     apply_last: ComputePipeline,
     plan: ComputePipeline,
+    plan_search: ComputePipeline,
     tangle: [ComputePipeline; 5],
 }
 
@@ -107,6 +115,11 @@ pub(crate) mod size {
     pub const FIRST: u64 = 80;
     pub const NEAR: u64 = 96;
     pub const MEETS: u64 = 112;
+    pub const APPLY: u64 = 128;
+    pub const SETTLE: u64 = 144;
+    pub const FENCE: u64 = 160;
+    pub const FIND: u64 = 176;
+    pub const TREE: u64 = 192;
 }
 
 /// Records dispatches of kernels that share the bindings of a frame.
@@ -182,6 +195,11 @@ pub(crate) struct ClothContact {
     plan_layout: wgpu::BindGroupLayout,
     /// Faces, edges, traits, rest neighbours, vertex state and counters, by binding.
     fixed: Vec<Buffer>,
+    /// Start-of-frame checkpoints restored on retry so truncated runs leave nothing behind.
+    slack_saved: Buffer,
+    searched_saved: Buffer,
+    /// True once `slack_saved` already reflects this frame's 0.8 decay.
+    saved_decayed: bool,
     counts: Buffer,
     sizes: Buffer,
     lists: Lists,
@@ -197,11 +215,21 @@ pub(crate) struct ClothContact {
 }
 
 impl Lists {
+    fn alloc(core: &Core, label: &str, count: u32, words: usize) -> Result<Buffer> {
+        gpu::storage::<u32>(
+            &core.ctx,
+            label,
+            count.max(1) as usize * words,
+            Usage::empty(),
+        )
+    }
+
+    fn near_len(pairs: u32, meets: u32) -> u32 {
+        pairs.max(meets.saturating_mul(2))
+    }
+
     fn new(core: &Core, sizes: [u32; 4]) -> Result<Self> {
         let ctx = &core.ctx;
-        let make = |label, count: u32, words: usize| {
-            gpu::storage::<u32>(ctx, label, count as usize * words, Usage::empty())
-        };
         let [pairs, contacts, cuts, meets] = sizes;
         let room = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cloth contact room"),
@@ -212,29 +240,56 @@ impl Lists {
         ctx.queue
             .write_buffer(&room, 0, bytemuck::cast_slice(&sizes));
         Ok(Self {
-            pairs: make("cloth pairs", pairs, 8)?,
-            pushes: make("cloth pushes", pairs, 4)?,
-            near: make("cloth near pairs", pairs.max(2 * meets), 1)?,
-            contacts: make("cloth contacts", contacts, 16)?,
-            cuts: make("cloth cuts", cuts, 8)?,
+            pairs: Self::alloc(core, "cloth pairs", pairs, 8)?,
+            pushes: Self::alloc(core, "cloth pushes", pairs, 4)?,
+            near: Self::alloc(core, "cloth near pairs", Self::near_len(pairs, meets), 1)?,
+            contacts: Self::alloc(core, "cloth contacts", contacts, 16)?,
+            cuts: Self::alloc(core, "cloth cuts", cuts, 8)?,
             room,
             sizes,
         })
+    }
+
+    /// Reallocates only the buffers whose capacity actually grew.
+    fn grow(&mut self, core: &Core, next: [u32; 4]) -> Result<()> {
+        let [old_pairs, old_contacts, old_cuts, old_meets] = self.sizes;
+        let [pairs, contacts, cuts, meets] = next;
+        if pairs > old_pairs {
+            self.pairs = Self::alloc(core, "cloth pairs", pairs, 8)?;
+            self.pushes = Self::alloc(core, "cloth pushes", pairs, 4)?;
+        }
+        let new_near = Self::near_len(pairs, meets);
+        if new_near > Self::near_len(old_pairs, old_meets) {
+            self.near = Self::alloc(core, "cloth near pairs", new_near, 1)?;
+        }
+        if contacts > old_contacts {
+            self.contacts = Self::alloc(core, "cloth contacts", contacts, 16)?;
+        }
+        if cuts > old_cuts {
+            self.cuts = Self::alloc(core, "cloth cuts", cuts, 8)?;
+        }
+        core.ctx
+            .queue
+            .write_buffer(&self.room, 0, bytemuck::cast_slice(&next));
+        self.sizes = next;
+        Ok(())
     }
 }
 
 impl Kept {
     /// Slots of the hash table, at most half of them in use.
     fn places(contacts: u32) -> u32 {
-        (2 * contacts).next_power_of_two().max(64)
+        contacts.saturating_mul(2).next_power_of_two().max(64)
     }
 
     fn new(core: &Core, contacts: u32) -> Result<Self> {
-        let places = Self::places(contacts) as usize;
-        let list = contacts as usize * 8;
+        let slots = Self::places(contacts);
+        let list = contacts.max(1) as usize * 8;
         Ok(Self {
             list: gpu::storage::<u32>(&core.ctx, "cloth kept", list, Usage::empty())?,
-            places: gpu::storage::<u32>(&core.ctx, "cloth places", places, Usage::empty())?,
+            places: gpu::storage::<u32>(&core.ctx, "cloth places", slots as usize, Usage::empty())?,
+            capacity: contacts,
+            slots,
         })
     }
 }
@@ -266,8 +321,10 @@ impl ClothContact {
             state("cloth lifted", 4)?,
             state("cloth searched", 8)?,
             state("cloth sums", 8)?,
-            state("cloth zones", 52)?,
+            state("cloth zones", 36)?,
         ];
+        let slack_saved = state("cloth slack saved", 2)?;
+        let searched_saved = state("cloth searched saved", 8)?;
         let layout = {
             use Access::{Read, Uniform, Write};
             let mut access = vec![Uniform];
@@ -314,6 +371,7 @@ impl ClothContact {
             apply: kernel("apply"),
             apply_last: kernel("apply_last"),
             plan: planner("plan"),
+            plan_search: planner("plan_search"),
             tangle: [
                 untangle("release"),
                 untangle("cross_faces"),
@@ -372,6 +430,10 @@ impl ClothContact {
                 leaves: tree.leaves(),
                 most: 0.5 * length,
                 shorter: 0,
+                room: lists.sizes,
+                places: [kept[0].slots, kept[1].slots],
+                decay: 1,
+                pad: 0,
             },
             path: length,
             drift: [Vec3::ZERO; 2],
@@ -386,6 +448,9 @@ impl ClothContact {
             layout,
             plan_layout,
             fixed,
+            slack_saved,
+            searched_saved,
+            saved_decayed: false,
             counts,
             sizes,
             lists,
@@ -431,9 +496,25 @@ impl ClothContact {
         ((self.path / (self.spread * self.dt).max(1e-9)) as u32).max(1)
     }
 
-    fn tune(&self, core: &Core) {
+    fn tune(&mut self, core: &Core) {
+        self.tune.room = self.lists.sizes;
+        self.tune.places = [self.kept[0].slots, self.kept[1].slots];
         let queue = &core.ctx.queue;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.tune));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_list_sizes(&mut self, core: &Core, sizes: [u32; 4]) -> Result<()> {
+        self.lists = Lists::new(core, sizes)?;
+        self.kept = [Kept::new(core, sizes[1])?, Kept::new(core, sizes[1])?];
+        self.rebind(core);
+        self.tune(core);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_sizes(&self) -> [u32; 4] {
+        self.lists.sizes
     }
 
     fn rebind(&mut self, core: &Core) {
@@ -492,12 +573,14 @@ fn spacing(widest: f32) -> f32 {
 
 /// Mean velocity at the start of the frame and mean speed against it, m/s.
 fn speeds(status: &[u32]) -> [f32; 4] {
-    [13, 14, 15, 16].map(|at| status[STATUS + at] as i32 as f32 * (-22f32).exp2())
+    [0, 1, 2, 3].map(|at| status[sim::STATUS_MEAN + at] as i32 as f32 * (-22f32).exp2())
 }
 
 impl Stage for ClothContact {
     fn begin_frame(&mut self, core: &Core, _: &Frame, dt: f32, _: f32) -> Result<()> {
         self.tune.first = 1;
+        self.tune.decay = 1;
+        self.saved_decayed = false;
         self.tune.shorter = 0;
         let [now, before] = self.drift;
         self.tune.mean = ((2. * now - before) * dt).to_array();
@@ -511,11 +594,27 @@ impl Stage for ClothContact {
             [_, contacts] if contacts >= PATIENCE => 1,
             _ => 2,
         };
-        self.tune(core);
-        if self.kept[0].places.size() < self.kept[1].places.size() {
+        if self.kept[0].capacity < self.kept[1].capacity {
             self.kept[0] = Kept::new(core, self.lists.sizes[1])?;
             self.rebind(core);
         }
+        let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            &self.fixed[4],
+            0,
+            &self.slack_saved,
+            0,
+            self.slack_saved.size(),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.fixed[7],
+            0,
+            &self.searched_saved,
+            0,
+            self.searched_saved.size(),
+        );
+        core.ctx.queue.submit([encoder.finish()]);
+        self.tune(core);
         Ok(())
     }
 
@@ -527,10 +626,11 @@ impl Stage for ClothContact {
         let edges = self.tune.edges as usize;
         if search {
             // The boxes take the paths that `aim` writes.
-            let places = self.kept[start].places.size() as usize / 4;
+            let places = self.kept[start].slots as usize;
             let mut to = self.record(core, pass, start);
             to.items(&k.aim, vertices.max(places));
-            self.tree.encode(core, pass);
+            to.plan(&k.plan_search);
+            self.tree.encode_indirect(pass, &self.sizes, size::TREE);
         }
         let mut to = self.record(core, pass, start);
         if search {
@@ -548,7 +648,7 @@ impl Stage for ClothContact {
                     to.items(come_out, vertices);
                 }
             }
-            to.items(&k.find, core.triangles.div_ceil(4));
+            to.sized(&k.find, size::FIND);
             to.plan(&k.plan);
             to.sized(&k.compare, size::MEETS);
             if self.tune.mode > 0 {
@@ -566,17 +666,17 @@ impl Stage for ClothContact {
             return;
         }
         to.plan(&k.plan);
-        to.vertices(&k.settle);
+        to.sized(&k.settle, size::SETTLE);
         for step in 1..=STEPS {
             to.sized(&k.solve, size::CONTACTS);
-            to.vertices(if step < STEPS {
-                &k.apply
+            if step < STEPS {
+                to.sized(&k.apply, size::APPLY);
             } else {
-                &k.apply_last
-            });
+                to.sized(&k.apply_last, size::SETTLE);
+            }
         }
         let fence = self.fence.as_deref();
-        to.fence(fence, None);
+        to.fence(fence, Some(size::FENCE));
         self.guard.encode(&mut to, &k.plan, fence);
         if let Some(fence) = fence {
             fence.release(core, pass);
@@ -584,74 +684,93 @@ impl Stage for ClothContact {
     }
 
     fn done(&mut self, status: &[u32]) {
-        let word = |at: usize| status[STATUS + at];
-        self.guard.settle(word(6) > 0, word(8) as usize);
-        let used = [word(0), word(1)];
+        self.guard.settle(
+            status[sim::STATUS_ALL_CUTS] > 0,
+            status[sim::STATUS_ROUNDS] as usize,
+        );
+        let used = [
+            status[sim::STATUS_NEED_PAIRS],
+            status[sim::STATUS_NEED_CONTACTS],
+        ];
         for (alone, used) in self.alone.iter_mut().zip(used) {
             *alone = if used == 0 { *alone + 1 } else { 0 };
         }
         let [x, y, z, spread] = speeds(status);
         self.drift = [Vec3::new(x, y, z), self.drift[0]];
         self.spread = spread;
-        self.tune.grid = spacing(word(17) as f32);
+        self.tune.grid = spacing(status[sim::STATUS_WIDEST] as f32);
         self.steady += 1;
-        if self.steady >= PATIENCE && (word(20) as usize) * 256 < self.vertices {
+        if self.steady >= PATIENCE && (status[sim::STATUS_CLOSE] as usize) * 256 < self.vertices {
             self.patience += self.patience / 4 + 1;
         }
         // If the last substep began without crossings, the guard was in force.
-        self.tune.tangled = u32::from(self.tune.tangled == 2 || word(11) > 0);
+        self.tune.tangled = u32::from(self.tune.tangled == 2 || status[sim::STATUS_TANGLES] > 0);
         // Bodies have the last word and may push cloth through cloth.
         self.look = self.fence.is_some();
     }
 
     fn grow(&mut self, core: &Core, status: &[u32]) -> Result<bool> {
         debug_assert_eq!(status.len(), STATUS_WORDS);
-        let word = |at: usize| status[STATUS + at];
         self.tune.first = 0;
-        // The cloth may start this frame faster than the last one did.
-        self.spread = self.spread.max(speeds(status)[3]);
-        self.tune.every = self.tune.every.min(self.covered());
+        let needed = [
+            status[sim::STATUS_NEED_PAIRS],
+            status[sim::STATUS_NEED_CONTACTS],
+            status[sim::STATUS_NEED_CUTS],
+            status[sim::STATUS_NEED_MEETS],
+        ];
         let mut next = self.lists.sizes;
-        for (size, need) in next.iter_mut().zip([0, 1, 2, 21].map(word)) {
+        for (size, need) in next.iter_mut().zip(needed) {
             if need > *size {
-                *size = need + need / 2;
+                *size = size.saturating_mul(2).max(need);
             }
         }
         let whole = next == self.lists.sizes;
+        let body_overflow =
+            status[sim::STATUS_BODY_LINKS] > 0 || status[sim::STATUS_BODY_TOUCHES] > 0;
+        let overflow = !whole || body_overflow;
         let mut grew = !whole;
-        if grew {
+        if !whole {
             if next[1] != self.lists.sizes[1] {
                 self.kept[1] = Kept::new(core, next[1])?;
             }
-            self.lists = Lists::new(core, next)?;
+            self.lists.grow(core, next)?;
             self.rebind(core);
         }
-        if word(3) > 0 {
+        // A run that truncated any list may not change `slack`, `every` or guard rounds.
+        let stray = !overflow && status[sim::STATUS_STRAY] > 0;
+        let pushed = !overflow && status[sim::STATUS_PUSHED] > 0;
+        if !overflow {
+            // The cloth may start this frame faster than the last one did.
+            self.spread = self.spread.max(speeds(status)[3]);
+            self.tune.every = self.tune.every.min(self.covered());
+        }
+        if stray {
             self.steady = 0;
             // The vertices that strayed have more room now. If they are many, the
             // cloth moves too wildly for searches this far apart.
             let many = |count: u32| count as usize * 64 > core.vertices;
-            self.tune.shorter = u32::from(many(word(22)));
-            if many(word(3)) || many(word(22)) {
+            let wild = status[sim::STATUS_WILD];
+            self.tune.shorter = u32::from(many(wild));
+            if many(status[sim::STATUS_STRAY]) || many(wild) {
                 self.tune.every = (self.tune.every / 2).max(1);
                 self.patience = self.tune.every;
             }
             grew = true;
         }
         // Vertices pushed too far have their neighbours looked at now.
-        grew |= word(18) > 0;
-        if word(5) > 0 {
+        grew |= pushed;
+        if !body_overflow && status[sim::STATUS_MORE] > 0 {
             self.tune.mode = 2;
             self.alone = [0; 2];
             grew = true;
         }
-        if self.tune.tangled == 0 && word(11) > 0 {
+        if !body_overflow && self.tune.tangled == 0 && status[sim::STATUS_TANGLES] > 0 {
             self.tune.tangled = 1;
             self.tune.every = 1;
             grew = true;
         }
         // A run that lost pairs says nothing about crossings.
-        if word(4) > 0 && whole {
+        if !overflow && status[sim::STATUS_CROSSING] > 0 {
             // Held cloth can leave no room at all for what is between. That then
             // passes through, and comes out again as soon as it can.
             if !self.guard.insist() {
@@ -660,6 +779,39 @@ impl Stage for ClothContact {
             }
             grew = true;
         }
+        let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            &self.searched_saved,
+            0,
+            &self.fixed[7],
+            0,
+            self.searched_saved.size(),
+        );
+        if stray || pushed {
+            // Keep deterministic `slack` growth and advance the checkpoint in case
+            // the wider search overflows a list on the next attempt.
+            encoder.copy_buffer_to_buffer(
+                &self.fixed[4],
+                0,
+                &self.slack_saved,
+                0,
+                self.slack_saved.size(),
+            );
+            self.saved_decayed = true;
+            self.tune.decay = 0;
+        } else {
+            encoder.copy_buffer_to_buffer(
+                &self.slack_saved,
+                0,
+                &self.fixed[4],
+                0,
+                self.slack_saved.size(),
+            );
+            self.tune.decay = u32::from(!self.saved_decayed);
+        }
+        encoder.clear_buffer(&self.counts, 0, None);
+        encoder.clear_buffer(&self.sizes, 0, None);
+        core.ctx.queue.submit([encoder.finish()]);
         self.tune(core);
         Ok(grew)
     }

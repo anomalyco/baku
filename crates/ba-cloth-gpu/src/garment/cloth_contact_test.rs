@@ -12,7 +12,9 @@ fn gpu() -> bool {
 
 fn status(sim: &Simulation) -> Vec<u32> {
     let core = sim.core();
-    core.ctx.read_buffer_typed(&core.status, 64).unwrap()
+    core.ctx
+        .read_buffer_typed(&core.status, sim::STATUS_WORDS)
+        .unwrap()
 }
 
 struct Scene {
@@ -633,4 +635,140 @@ fn a_wrung_sheet_keeps_its_threads() {
             }
         }
     }
+}
+
+fn contact_mut(sim: &mut Simulation) -> (&sim::Core, &mut cloth_contact::ClothContact) {
+    let core = &sim.core;
+    let contact = sim
+        .stages
+        .iter_mut()
+        .find_map(|s| (&mut **s as &mut dyn std::any::Any).downcast_mut())
+        .expect("no ClothContact stage");
+    (core, contact)
+}
+
+#[test]
+fn retry_after_tiny_initial_capacity_is_deterministic() {
+    if !gpu() {
+        return;
+    }
+    let (one, faces) = sheet(14, 14, [0.2, 0.2], 0.);
+    let (two, more) = sheet(13, 13, [0.2, 0.2], 0.);
+    let two: Vec<Point> = two
+        .iter()
+        .map(|p| [p[0] + 0.02, p[1] * 0.8 + 0.01, 0.08 + 0.6 * p[1]])
+        .collect();
+    let garments = [
+        Garment::new("one", one.clone(), faces, cotton()),
+        Garment::new("two", two.clone(), more, cotton()),
+    ];
+    let config = Config {
+        gravity: [0.; 3],
+        air_density: 0.,
+        ..Default::default()
+    };
+    let run = |sizes: Option<[u32; 4]>| {
+        let mut scene = Scene::new(config.clone(), &garments);
+        if let Some(sizes) = sizes {
+            let (core, contact) = contact_mut(&mut scene.sim);
+            contact.set_list_sizes(core, sizes).unwrap();
+        }
+        let mut velocity = vec![[0.2, 0., 1., 0.]; one.len()];
+        velocity.extend(vec![[-0.2, 0.1, -2., 0.]; two.len()]);
+        scene.sim.set_velocity(&velocity);
+        let mut last = vec![];
+        for _ in 0..4 {
+            last = scene.frame(&[]);
+        }
+        (last, scene.sim.runs)
+    };
+    let (expected, expected_runs) = run(None);
+    let (tiny_a, runs_a) = run(Some([1, 1, 1, 1]));
+    let (tiny_b, runs_b) = run(Some([1, 1, 1, 1]));
+    assert!(
+        runs_a > expected_runs,
+        "expected overflow retries: {runs_a} vs {expected_runs}"
+    );
+    assert_eq!(runs_a, runs_b);
+    assert!(
+        tiny_a == tiny_b,
+        "tiny-capacity retries were not bit-identical"
+    );
+    assert!(
+        tiny_a == expected,
+        "tiny-capacity retry diverged from un-overflowed run"
+    );
+}
+
+#[test]
+fn only_the_overflowing_list_buffer_grows() {
+    if !gpu() {
+        return;
+    }
+    let (low, faces) = sheet(12, 12, [0.2, 0.2], 0.);
+    let (high, more) = sheet(11, 11, [0.16, 0.16], 0.0005);
+    let mut table = Garment::new("table", low.clone(), faces, cotton());
+    table.pins = vec![1.; low.len()];
+    let cloth = Garment::new("cloth", high, more, cotton());
+    let mut scene = Scene::new(Config::default(), &[table, cloth]);
+    let big = 50_000;
+    {
+        let (core, contact) = contact_mut(&mut scene.sim);
+        contact.set_list_sizes(core, [1, big, big, big]).unwrap();
+    }
+    scene.frame(&[]);
+    let after = scene
+        .sim
+        .stage::<cloth_contact::ClothContact>()
+        .list_sizes();
+    assert!(after[0] > 1, "pairs should have grown: {after:?}");
+    assert_eq!(
+        &after[1..],
+        &[big, big, big],
+        "unrelated buffers grew: {after:?}"
+    );
+}
+
+#[test]
+fn large_heavy_rigid_zone_inertia_does_not_overflow() {
+    if !gpu() {
+        return;
+    }
+    // Wide (6 m) heavy sheets at large world coordinates with held vertices.
+    // In the old mm-scaled i32 accumulator, a single held vertex (mass 1000)
+    // 3 m from the zone root gave 4 * 1000 * 3000^2 = 3.6e10 >> i32::MAX.
+    let offset = [2000., -1500., 1000.];
+    let shift = |pts: Vec<Point>| -> Vec<Point> {
+        pts.into_iter()
+            .map(|p| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
+            .collect()
+    };
+    let mut heavy = cotton();
+    heavy.kg_m2 = 5.0;
+    heavy.thickness = 0.01;
+    let (floor, f_faces) = sheet(2, 2, [6., 6.], 0.);
+    let (mid, m_faces) = sheet(3, 3, [5., 5.], 0.015);
+    let (top, t_faces) = sheet(2, 2, [5.5, 5.5], 0.03);
+    let mut g_floor = Garment::new("floor", shift(floor.clone()), f_faces, heavy.clone());
+    g_floor.pins = vec![1.; floor.len()];
+    let g_mid = Garment::new("mid", shift(mid.clone()), m_faces, heavy.clone());
+    let g_top = Garment::new("top", shift(top.clone()), t_faces, heavy);
+    let config = Config {
+        gravity: [0., 0., -9.81],
+        air_density: 0.,
+        substeps: Some(8),
+        ..Default::default()
+    };
+    let mut scene = Scene::new(config, &[g_floor, g_mid, g_top]);
+    let mut vel = vec![[0.; 4]; floor.len()];
+    vel.extend(vec![[0.5, -0.3, -4., 0.]; mid.len()]);
+    vel.extend(vec![[-0.4, 0.2, -12., 0.]; top.len()]);
+    scene.sim.set_velocity(&vel);
+    let mut total_ties = 0u32;
+    for _ in 0..4 {
+        let points = scene.frame(&[]);
+        assert!(points.iter().flatten().all(|v| v.is_finite()));
+        total_ties += status(&scene.sim)[sim::STATUS_ALL_TIES];
+    }
+    assert!(total_ties > 0, "expected rigid-zone ties to be exercised");
 }

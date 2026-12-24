@@ -32,16 +32,16 @@ fn check(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     if turns(p, q, edge, unit(first), unit(last), least) { return; }
     // Cloth that starts in one place has no side yet; its contacts part it.
     if plane.after < -1e29 {
-        atomicAdd(&status[TOUCHING], 1u);
+        atomicAdd(&status[STATUS_TOUCHING], 1u);
         return;
     }
     let k = atomicAdd(&counts[CUTS], 1u);
-    if k >= arrayLength(&cuts) { return; }
+    if k >= tune.room.z { return; }
     if atomicLoad(&counts[TIED]) > 0u {
         // Vertices take the straight way where a turn would take the arc. Too much
         // for a gap that is this small, so the zone stops turning.
-        let own = vec4i(zone_of(ids.x), zone_of(ids.y), zone_of(ids.z), zone_of(ids.w));
-        if all(own == own.xxxx) { atomicStore(&zones[OF_ZONE * u32(own.x) + STIFF], 1); }
+        let own = vec4u(zone_of(ids.x), zone_of(ids.y), zone_of(ids.z), zone_of(ids.w));
+        if all(own == own.xxxx) { atomicStore(&zones[OF_ZONE * own.x + STIFF], 1u); }
     }
     // Leave some room, or the next substep starts from features that touch.
     let room = max(0.5 * min(plane.before, 2. * traits[ids.x].x), 1.5 * least);
@@ -105,15 +105,15 @@ fn yield_way(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) group
 // Zones: features that cuts could not part, and all that is tied to them, move
 // as one for this substep. Nothing in a zone can meet anything else in it.
 
-fn zone_of(i: u32) -> i32 { return atomicLoad(&zones[OF_ZONE * i + ZONE]); }
+fn zone_of(i: u32) -> u32 { return atomicLoad(&zones[OF_ZONE * i + ZONE]); }
 
 @compute @workgroup_size(64)
 fn untie(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
     if i >= u.counts.x { return; }
-    atomicStore(&zones[OF_ZONE * i + ZONE], i32(i));
-    atomicStore(&zones[OF_ZONE * i + TIE], i32(i));
-    atomicStore(&zones[OF_ZONE * i + STIFF], 0);
+    atomicStore(&zones[OF_ZONE * i + ZONE], i);
+    atomicStore(&zones[OF_ZONE * i + TIE], i);
+    atomicStore(&zones[OF_ZONE * i + STIFF], 0u);
 }
 
 @compute @workgroup_size(64)
@@ -122,11 +122,11 @@ fn tie(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
     if i >= atomicLoad(&counts[CUTS]) { return; }
     let c = cuts[i].ids;
     let ids = vec4u(c.x & ~EDGES, c.yzw);
-    let own = vec4i(zone_of(ids.x), zone_of(ids.y), zone_of(ids.z), zone_of(ids.w));
+    let own = vec4u(zone_of(ids.x), zone_of(ids.y), zone_of(ids.z), zone_of(ids.w));
     let least = min(min(own.x, own.y), min(own.z, own.w));
     for (var k = 0u; k < 4u; k++) {
         atomicMin(&zones[OF_ZONE * ids[k] + TIE], least);
-        atomicMin(&zones[OF_ZONE * u32(own[k]) + TIE], least);
+        atomicMin(&zones[OF_ZONE * own[k] + TIE], least);
     }
 }
 
@@ -134,56 +134,59 @@ fn tie(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec
 fn shorten(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
     if i >= u.counts.x { return; }
-    let next = u32(atomicLoad(&zones[OF_ZONE * i + TIE]));
+    let next = atomicLoad(&zones[OF_ZONE * i + TIE]);
     atomicStore(&zones[OF_ZONE * i + ZONE], atomicLoad(&zones[OF_ZONE * next + TIE]));
 }
 
-/// Sums are kept in three digits of 14 bits and more, so that a zone may be as
-/// large as the cloth.
+const ZONE_WORD: f32 = 4294967296.; // 2^32
+const ZONE_FIXED: f32 = 17179869184.; // 2^34, in metres
+
+/// Sums over a zone are whole numbers of 64 bits (two `u32` words, as in
+/// `body.wgsl`), so neither the order nor the size of the zone changes them.
 fn add_total(at: u32, value: f32) {
-    let top = floor(value * 4.);
-    let left = (value * 4. - top) * 16384.;
-    let middle = floor(left);
-    atomicAdd(&zones[at], i32(top));
-    atomicAdd(&zones[at + 1u], i32(middle));
-    atomicAdd(&zones[at + 2u], i32(round((left - middle) * 16384.)));
+    let v = round(value * ZONE_FIXED);
+    let high = floor(v / ZONE_WORD);
+    let low = u32(v - high * ZONE_WORD);
+    let before = atomicAdd(&zones[at], low);
+    let more = bitcast<u32>(i32(high)) + u32(before + low < before);
+    if more != 0u { atomicAdd(&zones[at + 1u], more); }
 }
 
 fn total(at: u32) -> f32 {
-    let low = f32(atomicLoad(&zones[at + 2u])) / 16384.;
-    return 0.25 * (f32(atomicLoad(&zones[at])) + (f32(atomicLoad(&zones[at + 1u])) + low) / 16384.);
+    let low = atomicLoad(&zones[at]);
+    let high = bitcast<i32>(atomicLoad(&zones[at + 1u]));
+    // A small negative sum is nearly a whole word below zero.
+    if high == -1 && low != 0u { return -f32(0u - low) / ZONE_FIXED; }
+    return (f32(high) * ZONE_WORD + f32(low)) / ZONE_FIXED;
 }
 
 fn add_total3(at: u32, value: vec3f) {
     add_total(at, value.x);
-    add_total(at + 3u, value.y);
-    add_total(at + 6u, value.z);
+    add_total(at + 2u, value.y);
+    add_total(at + 4u, value.z);
 }
 
-fn total3(at: u32) -> vec3f { return vec3f(total(at), total(at + 3u), total(at + 6u)); }
-
-/// Lengths are summed in millimetres.
-const FINE: f32 = 1000.;
+fn total3(at: u32) -> vec3f { return vec3f(total(at), total(at + 2u), total(at + 4u)); }
 
 @compute @workgroup_size(64)
 fn gather(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
     if i >= u.counts.x { return; }
     atomicStore(&sums[8u * i + 7u], 0);
-    let zone = u32(zone_of(i));
+    let zone = zone_of(i);
     let m = moved[i];
-    let way = FINE * (m.xyz + lifted[i].xyz);
-    let r = FINE * (origin[i].xyz - origin[zone].xyz);
+    let way = m.xyz + lifted[i].xyz;
+    let r = origin[i].xyz - origin[zone].xyz;
     // Held vertices lead their zone.
     var mass = 1000.;
     if m.w > 0. { mass = tune.heaviest / m.w; }
     let at = OF_ZONE * zone;
     add_total(at, mass);
-    add_total3(at + 3u, mass * way);
-    add_total3(at + 12u, mass * r);
-    add_total3(at + 21u, mass * cross(r, way));
-    add_total3(at + 30u, mass * r * r);
-    add_total3(at + 39u, mass * r * r.yzx);
+    add_total3(at + 2u, mass * way);
+    add_total3(at + 8u, mass * r);
+    add_total3(at + 14u, mass * cross(r, way));
+    add_total3(at + 20u, mass * r * r);
+    add_total3(at + 26u, mass * r * r.yzx);
 }
 
 /// The rigid motion with the momentum and the spin of the zone.
@@ -191,28 +194,38 @@ fn gather(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: 
 fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
     if i >= u.counts.x || moved[i].w == 0. { return; }
-    let zone = u32(zone_of(i));
+    let zone = zone_of(i);
     let at = OF_ZONE * zone;
     let mass = total(at);
+    if !(mass > 0.) { return; }
     // Alone in its zone.
     if zone == i && abs(mass - tune.heaviest / moved[i].w) < 1e-6 { return; }
-    let way = total3(at + 3u) / mass;
-    let center = total3(at + 12u) / mass;
-    let spin = total3(at + 21u) - mass * cross(center, way);
-    let square = total3(at + 30u) - mass * center * center;
-    let mixed = total3(at + 39u) - mass * center * center.yzx; // xy, yz, zx
+    let way = total3(at + 2u) / mass;
+    let center = total3(at + 8u) / mass;
+    let spin = total3(at + 14u) - mass * cross(center, way);
+    let square = max(total3(at + 20u) - mass * center * center, vec3f(0.));
+    let mixed = total3(at + 26u) - mass * center * center.yzx; // xy, yz, zx
     let whole = square.x + square.y + square.z;
-    // A little more inertia than it has, so that a zone in one line has some.
-    let lean = 1e-4 * whole + 1e-9;
-    let a = vec3f(whole - square.x + lean, -mixed.x, -mixed.z);
-    let b = vec3f(-mixed.x, whole - square.y + lean, -mixed.y);
-    let c = vec3f(-mixed.z, -mixed.y, whole - square.z + lean);
-    let bc = cross(b, c);
-    var turn = vec3f(dot(spin, bc), dot(a, cross(spin, c)), dot(a, cross(b, spin))) / dot(a, bc);
-    if atomicLoad(&zones[at + STIFF]) != 0 { turn = vec3f(0.); }
-    let r = FINE * (origin[i].xyz - origin[zone].xyz) - center;
+    var turn = vec3f(0.);
+    if atomicLoad(&zones[at + STIFF]) == 0u && whole > 1e-15 {
+        // Normalize by `whole` so `dot(a, bc)` neither underflows nor overflows f32.
+        let sq = square / whole;
+        let mx = mixed / whole;
+        let sp = spin / whole;
+        // A little more inertia than it has, so that a zone in one line has some.
+        let lean = 1e-4;
+        let a = vec3f(1. - sq.x + lean, -mx.x, -mx.z);
+        let b = vec3f(-mx.x, 1. - sq.y + lean, -mx.y);
+        let c = vec3f(-mx.z, -mx.y, 1. - sq.z + lean);
+        let bc = cross(b, c);
+        let det = dot(a, bc);
+        if det > 1e-8 {
+            turn = vec3f(dot(sp, bc), dot(a, cross(sp, c)), dot(a, cross(b, sp))) / det;
+        }
+    }
+    let r = origin[i].xyz - origin[zone].xyz - center;
     let step = tune.grid;
-    let whole_way = round((way + cross(turn, r)) / FINE / step) * step;
+    let whole_way = round((way + cross(turn, r)) / step) * step;
     moved[i] = vec4f(whole_way - lifted[i].xyz, moved[i].w);
     lifted[i].w = max(lifted[i].w, SHARE);
 }
@@ -221,14 +234,23 @@ fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
 fn clear_totals(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
     if i >= u.counts.x { return; }
-    for (var k = 0u; k < 48u; k++) { atomicStore(&zones[OF_ZONE * i + k], 0); }
+    for (var k = 0u; k < ZONE; k++) { atomicStore(&zones[OF_ZONE * i + k], 0u); }
 }
 
 /// Nothing may be learned from a run that has gone wrong already.
+/// `plan_watch` and `plan_finish` fold `FAIL_CAPACITY` and `STATUS_CROSSING`
+/// into `counts[GIVEN_UP]` in a prior dispatch, so vertices in `watch` and
+/// `finish` never race with each other's `fail(FAIL_CAPACITY)` writes.
 fn given_up() -> bool {
     return atomicLoad(&counts[GIVEN_UP]) > 0u
+        || atomicLoad(&status[STATUS_CROSSING]) > 0u
         // Lists of contacts with bodies that were too short lost some at random.
-        || atomicLoad(&status[4]) > 0u || atomicLoad(&status[5]) > 0u;
+        || atomicLoad(&status[STATUS_BODY_LINKS]) > 0u
+        || atomicLoad(&status[STATUS_BODY_TOUCHES]) > 0u
+        || atomicLoad(&status[STATUS_NEED_PAIRS]) > tune.room.x
+        || atomicLoad(&status[STATUS_NEED_CONTACTS]) > tune.room.y
+        || atomicLoad(&status[STATUS_NEED_CUTS]) > tune.room.z
+        || atomicLoad(&status[STATUS_NEED_MEETS]) > tune.room.w;
 }
 
 /// Whether the search still covered this vertex.
@@ -238,59 +260,35 @@ fn watch_path(i: u32, p: vec3f) {
     let room = searched[i][0].w;
     // More room before it is needed, so that few frames have to run again.
     if away > 0.7 * room {
-        atomicAdd(&status[CLOSE], 1u);
+        atomicAdd(&status[STATUS_CLOSE], 1u);
         let known = abs(slack[i].x);
         let want = max(known + 0.5 * tune.slack, 2. * away - tune.slack);
         slack[i].x = want;
         if want > tune.most && known <= tune.most && tune.every > 1u && away > room {
-            atomicAdd(&status[WILD], 1u);
+            atomicAdd(&status[STATUS_WILD], 1u);
             slack[i].x = -want;
         }
     }
     if away > room {
-        atomicAdd(&status[STRAY], 1u);
-        fail(FAIL_CAPACITY);
+        atomicAdd(&status[STATUS_STRAY], 1u);
+        if u.counts.z + 1u == u.counts.w { fail(FAIL_CAPACITY); }
     }
 }
 
-/// Ends a substep in which nothing was near.
+/// Ends a substep in which nothing was near. `plan_watch` ran strictly before.
 @compute @workgroup_size(256)
 fn watch(@builtin(global_invocation_id) id: vec3u) {
-    if id.x == 0u {
-        if atomicLoad(&counts[PAIRS]) > 0u && tune.mode == 0u {
-            atomicStore(&status[MORE], 1u);
-            fail(FAIL_CAPACITY);
-        }
-        atomicStore(&counts[LAST], 0u);
-    }
     if id.x < u.counts.x { watch_path(id.x, x[id.x].xyz); }
 }
 
-/// Ends the substep. The lift moves the cloth but not its speed.
+/// Ends the substep. The lift moves the cloth but not its speed. `plan_finish`
+/// ran strictly before to record crossings and reset per-substep counters.
 @compute @workgroup_size(256)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if i == 0u {
-        let left = atomicLoad(&counts[CUTS]) - atomicLoad(&counts[TIED]);
-        // While there are crossings, one more is found and undone like the others.
-        if left > 0u && atomicLoad(&status[TANGLES]) == 0u {
-            if tune.tangled == 2u {
-                atomicAdd(&status[LET_THROUGH], left);
-            } else {
-                atomicMax(&status[CROSSING], left);
-                fail(FAIL_CAPACITY);
-            }
-        }
-        atomicStore(&counts[LAST], atomicLoad(&counts[CONTACTS]));
-        atomicStore(&counts[CONTACTS], 0u);
-        atomicStore(&counts[NEAR], 0u);
-        atomicStore(&counts[CUTS], 0u);
-        atomicStore(&counts[TIED], 0u);
-        atomicStore(&counts[ROUND], 0u);
-    }
     if i >= u.counts.x { return; }
     var p = x[i].xyz;
-    if lifted[i].w > 0. && moved[i].w > 0. {
+    if atomicLoad(&counts[SETTLED]) != 0u && lifted[i].w > 0. && moved[i].w > 0. {
         let way = way_of(i);
         // What a body or the guard took back must not add up from substep to
         // substep: there is no way for it to go.
@@ -298,10 +296,11 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         let shove = distance(origin[i].xyz + way, p);
         // Pairs further apart than this were not looked at.
         let foreseen = tune.reach + slack[i].y;
-        if shove > 0.7 * foreseen && !given_up() { slack[i].y = 2. * shove; }
-        if shove > foreseen && !given_up() {
-            atomicAdd(&status[PUSHED], 1u);
-            fail(FAIL_CAPACITY);
+        let bad = given_up();
+        if shove > 0.7 * foreseen && !bad { slack[i].y = 2. * shove; }
+        if shove > foreseen && !bad {
+            atomicAdd(&status[STATUS_PUSHED], 1u);
+            if u.counts.z + 1u == u.counts.w { fail(FAIL_CAPACITY); }
         }
         p = origin[i].xyz + way;
         x[i] = vec4f(p, moved[i].w);

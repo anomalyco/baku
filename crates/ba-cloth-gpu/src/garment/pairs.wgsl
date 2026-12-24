@@ -31,6 +31,10 @@ struct Tune {
     leaves: u32, // first leaf of the box hierarchy
     most: f32, // m, slack that takes a shorter time between searches instead
     shorter: u32, // 1 when a run has that shorter time
+    room: vec4u, // capacities: pairs, contacts, cuts, meets
+    places: vec2u, // hash table slots of kept[0] and kept[1]
+    decay: u32, // 1 when `aim` decays `slack` at the start of the frame
+    pad: u32,
 }
 struct Pair {
     ids: vec4u,
@@ -68,15 +72,15 @@ struct Face { ids: vec3u, corners: u32, sides: vec3u } // bits of the vertices t
 @group(1) @binding(15) var<storage, read> nodes: array<BvhNode>;
 @group(1) @binding(16) var<storage, read_write> kept: array<array<vec4u, 2>>; // ids and push of contacts during a search
 @group(1) @binding(17) var<storage, read_write> places: array<atomic<u32>>; // hash table into `kept`
-@group(1) @binding(18) var<storage, read_write> zones: array<atomic<i32>>; // `OF_ZONE` per vertex: three for each sum over its zone, then as below
+@group(1) @binding(18) var<storage, read_write> zones: array<atomic<u32>>; // `OF_ZONE` per vertex: two words for each 64-bit sum over its zone, then as below
 @group(1) @binding(19) var<storage, read_write> near: array<u32>; // pairs that the guard has to look at; before that, faces that may meet
 @group(1) @binding(20) var<storage, read_write> pushed: array<vec4f>; // movement by all pushes of the last substep, already part of `x`; mark of `moved` as they left it
 
-const ZONE: u32 = 48u; // lowest vertex that this one is tied to
-const TIE: u32 = 49u; // the same while it is being lowered
-const STIFF: u32 = 50u; // 1 when this zone may not turn
-const CAUGHT: u32 = 51u; // 1 at the vertices of an edge or face that cross
-const OF_ZONE: u32 = 52u;
+const ZONE: u32 = 32u; // lowest vertex that this one is tied to
+const TIE: u32 = 33u; // the same while it is being lowered
+const STIFF: u32 = 34u; // 1 when this zone may not turn
+const CAUGHT: u32 = 35u; // 1 at the vertices of an edge or face that cross
+const OF_ZONE: u32 = 36u;
 
 const PAIRS: u32 = 0u;
 const CONTACTS: u32 = 1u;
@@ -85,30 +89,10 @@ const LAST: u32 = 3u; // contacts of the substep before
 const KEPT: u32 = 4u;
 const TIED: u32 = 5u; // cuts that have become ties
 const ROUND: u32 = 6u; // of zones
+const GIVEN_UP: u32 = 7u; // 1 in a run that lost pairs or ended a substep with a crossing
 const NEAR: u32 = 8u;
 const MEETS: u32 = 9u; // pairs of faces whose boxes meet
-const GIVEN_UP: u32 = 7u; // 1 in a run that lost pairs or ended a substep with a crossing
-// Status words. Those that end a run come first.
-const NEED_PAIRS: u32 = 40u;
-const NEED_CONTACTS: u32 = 41u;
-const NEED_CUTS: u32 = 42u;
-const STRAY: u32 = 43u; // vertices that left the space that was searched
-const CROSSING: u32 = 44u; // pairs that the guard could not part
-const MORE: u32 = 45u; // 1 when something came near that this run does not solve
-const ALL_CUTS: u32 = 46u;
-const ALL_TIES: u32 = 47u;
-const ROUNDS: u32 = 48u; // most rounds of zones that were needed
-const TOUCHING: u32 = 49u; // pairs without a side
-const LET_THROUGH: u32 = 50u; // pairs that had to pass because nothing else was possible
-const TANGLES: u32 = 51u; // edges through faces at the start of the last substep
-const SEARCHES: u32 = 52u;
-const MEAN: u32 = 53u; // velocity at the start of the frame, and speed against the mean
-const WIDEST: u32 = 57u; // m, largest coordinate
-const PUSHED: u32 = 58u; // vertices pushed further than was foreseen
-const MOST_NEAR: u32 = 59u;
-const NEED_MEETS: u32 = 61u;
-const WILD: u32 = 62u; // vertices that strayed further than `most`
-const CLOSE: u32 = 60u; // vertices that almost left the space that was searched
+const SETTLED: u32 = 10u; // 1 when `settle` ran in this substep
 
 fn item(group: vec3u, groups: vec3u, local: u32) -> u32 {
     return (group.y * groups.x + group.x) * 64u + local;
@@ -117,7 +101,7 @@ fn item(group: vec3u, groups: vec3u, local: u32) -> u32 {
 fn caught(ids: vec4u) -> bool {
     if tune.tangled == 0u { return false; }
     for (var k = 0u; k < 4u; k++) {
-        if atomicLoad(&zones[OF_ZONE * ids[k] + CAUGHT]) != 0 { return true; }
+        if atomicLoad(&zones[OF_ZONE * ids[k] + CAUGHT]) != 0u { return true; }
     }
     return false;
 }

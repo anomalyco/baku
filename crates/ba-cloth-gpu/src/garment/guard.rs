@@ -21,6 +21,7 @@ const FENCED: usize = 2;
 const TIES: usize = 4;
 
 pub(crate) struct Guard {
+    plan_watch: ComputePipeline,
     watch: ComputePipeline,
     check: ComputePipeline,
     cut: ComputePipeline,
@@ -32,6 +33,7 @@ pub(crate) struct Guard {
     clear_totals: ComputePipeline,
     gather: ComputePipeline,
     carry: ComputePipeline,
+    plan_finish: ComputePipeline,
     finish: ComputePipeline,
     /// Rounds of cuts and of zones that are recorded.
     rounds: [usize; 2],
@@ -50,6 +52,7 @@ impl Guard {
         let module = gpu::shader(&core.ctx, "cloth guard", &source);
         let kernel = |entry| gpu::kernel(&core.ctx, &module, entry, &core.layout, Some(layout));
         Self {
+            plan_watch: planner("plan_watch"),
             watch: kernel("watch"),
             check: kernel("check"),
             cut: kernel("cut"),
@@ -61,6 +64,7 @@ impl Guard {
             clear_totals: kernel("clear_totals"),
             gather: kernel("gather"),
             carry: kernel("carry"),
+            plan_finish: planner("plan_finish"),
             finish: kernel("finish"),
             rounds: [0; 2],
             unused: [0; 2],
@@ -85,17 +89,12 @@ impl Guard {
     /// when that did not help before.
     pub fn insist(&mut self) -> bool {
         self.unused = [0; 2];
-        match self.rounds {
-            [0, _] => self.rounds[0] = CUTS,
-            [_, 0] => self.rounds[1] = 2,
-            [_, zones] if zones < 32 => self.rounds[1] = 4 * zones,
-            _ => return false,
-        }
-        true
+        next_rounds(&mut self.rounds)
     }
 
     /// Ends a substep in which nothing was near.
     pub fn watch(&self, to: &mut Record) {
+        to.plan(&self.plan_watch);
         to.vertices(&self.watch);
     }
 
@@ -127,6 +126,46 @@ impl Guard {
             }
             to.sized(&self.check, size::AGAIN);
         }
+        to.plan(&self.plan_finish);
         to.vertices(&self.finish);
+    }
+}
+
+fn next_rounds(rounds: &mut [usize; 2]) -> bool {
+    match *rounds {
+        [0, zones] => {
+            rounds[0] = CUTS;
+            rounds[1] = (2 * zones).max(4);
+        }
+        [_, zones] if zones < 32 => rounds[1] = (2 * zones).max(4),
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insist_jumps_zones_to_at_least_four_and_doubles() {
+        let mut rounds = [0, 0];
+        assert!(next_rounds(&mut rounds));
+        assert_eq!(rounds, [CUTS, 4]);
+        assert!(next_rounds(&mut rounds));
+        assert_eq!(rounds, [CUTS, 8]);
+        assert!(next_rounds(&mut rounds));
+        assert_eq!(rounds, [CUTS, 16]);
+        assert!(next_rounds(&mut rounds));
+        assert_eq!(rounds, [CUTS, 32]);
+        assert!(!next_rounds(&mut rounds));
+
+        let mut cuts_only = [CUTS, 0];
+        assert!(next_rounds(&mut cuts_only));
+        assert_eq!(cuts_only, [CUTS, 4]);
+
+        let mut kept_zones = [0, 3];
+        assert!(next_rounds(&mut kept_zones));
+        assert_eq!(kept_zones, [CUTS, 6]);
     }
 }
