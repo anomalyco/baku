@@ -1,0 +1,21 @@
+# Baku Contributor & Agent Rules
+
+## Zero JSON — Forbidden Everywhere
+- **JSON is forbidden in Baku — everywhere.** Do not introduce JSON on the wire, in IPC/RPC protocols, in frame/plate/render/sim caches, in receipts or manifests, in scene/motion/physics/mesh/hair/cloth/snow/fluid data, or in new configs or internal APIs.
+- Use **packed, versioned, little-endian binary formats** for all wire protocols, caches, manifests, receipts, and data (`baku.bin-rpc/1` `BKU1`/`BKU2`, `BSG1`, `BAHAIR03`, `BSC1`, `BEV2`, `.bmot`, `.bfluid`, `.bsnow`, `BPRF`, etc.).
+- Use **TOML** (`extension.toml`) only where human-edited configuration is required.
+- Never expand legacy JSON surfaces; only retain JSON where an external third-party standard strictly requires it (for example glTF or MCP wire envelopes).
+
+## Pure Blood, Zero Python / JS
+- Blood (`ba run *.blood` / `program.run`, `bindings/blood/`, `bindings/blood/baku_client/`, `libba_ffi`) is the sole scripting and native client language.
+- Do not add JavaScript, Psychoscript, or Python scripts/bridges/tooling.
+
+## Code Is the Spec
+- Do not create or commit spec files, internal research notes, audit ledgers, or benchmark writeups into the repository. The code and tests are the spec.
+
+## Parity & Correctness
+- **Blender >= 5.0 parity only:** target strict Blender / Cycles 5.3 parity. Do not add legacy pre-5.0 shims.
+- **No arbitrary caps or workarounds:** never invent artificial size, dimension, resolution, count, or budget ceilings that do not exist in stock Blender/Cycles. Keep only real safety checks (integer overflow, slice/file bounds, pointer cycle detection, path confinement).
+- **Generic engine core:** keep domain/character logic out of Baku core; expose generic extension hooks (`ba-ext` v2 / `BEV2`) instead.
+- **C ABI stability:** never reorder, remove, or repurpose existing `BaHostApi` slots; append new slots only.
+- **Never weaken existing test assertions** to make a test pass; fix the root cause.
