@@ -40,6 +40,7 @@ impl NativeEngine {
                 dna.field(record, head).is_some()
             })
             .collect();
+        let textured = ty.starts_with("NodeTex") && dna.field(record, "base").is_some();
         self.writable(node)?;
         let (owner, key) = (node.key.owner, node.key);
         self.edit(|e| {
@@ -52,6 +53,18 @@ impl NativeEngine {
                     StorageField::Int(path, value) => e.int(storage, path, *value)?,
                     StorageField::Floats(path, values) => e.floats(storage, path, values)?,
                 }
+            }
+            if textured {
+                // Blender applies these to every texture lookup; zeros would sample a single point in black.
+                e.floats(storage, "base.tex_mapping.size", &[1.0; 3])?;
+                e.floats(storage, "base.tex_mapping.max", &[1.0; 3])?;
+                for (axis, at) in ["projx", "projy", "projz"].into_iter().zip(1..) {
+                    e.int(storage, &format!("base.tex_mapping.{axis}"), at)?;
+                }
+                for level in ["bright", "contrast", "saturation"] {
+                    e.floats(storage, &format!("base.color_mapping.{level}"), &[1.0])?;
+                }
+                e.floats(storage, "base.color_mapping.blend_color", &[0.8; 3])?;
             }
             e.ptr(key, "storage", storage.old)
         })
