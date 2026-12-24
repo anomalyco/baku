@@ -618,10 +618,10 @@ pub(super) fn describe(
             Definition::new("hair_info")
                 .out("Is Strand", "is_strand")
                 .out("Intercept", "intercept")
-                .out("Length", "length")
+                .out("Length", "size")
                 .out("Thickness", "thickness")
                 .out("Tangent Normal", "tangent_normal")
-                .out("Random", "random"),
+                .out("Random", "index"),
         ),
         "ShaderNodeObjectInfo" => Some(
             Definition::new("object_info")
