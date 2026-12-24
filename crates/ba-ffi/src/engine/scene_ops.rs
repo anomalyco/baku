@@ -370,8 +370,10 @@ pub(crate) fn export_bsg1(
             ..Default::default()
         })
         .map_err(|error| invalid(&format!("invalid BSG1 render settings: {error}")))?;
+    // The standalone worker takes the same reduced scene as the live one: no parents, no entity it cannot draw.
+    let view = ba_core::cycles_live::render_view(&snapshot).map_err(crate::engine)?;
     let (descriptor_bytes, arena_bytes) =
-        crate::scene::encode_snapshot(&snapshot).map_err(crate::engine)?;
+        crate::scene::encode_snapshot(&view).map_err(crate::engine)?;
     std::fs::write(arena, arena_bytes).map_err(crate::io)?;
     std::fs::write(descriptor, descriptor_bytes).map_err(crate::io)?;
     Ok(())

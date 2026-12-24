@@ -984,12 +984,10 @@ fn lights_are_canonical(snapshot: &Snapshot) -> bool {
 /// The worker accepts only bound shapes, light actors and (unless it reads
 /// profile-v2 snapshots) one active camera. Project that subset on a private
 /// pin; never delete reusable data from MVCC.
-#[cfg(test)]
-fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
+pub fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
     render_view_with(snapshot, false)
 }
 
-#[cfg(test)]
 fn render_view_with(
     snapshot: &Snapshot,
     strip_profile_v2: bool,
