@@ -103,6 +103,26 @@ impl BlendSidecar {
             polygons: Arc::new(HashMap::new()),
         }
     }
+    /// Apply an incremental SDNA block delta to this sidecar without lowering.
+    /// Mutates the underlying `Blend` in place when uniquely owned, avoiding
+    /// copy-on-write cloning of overlay metadata across consecutive edits.
+    pub(crate) fn apply_delta_unlowered(
+        &mut self,
+        delta: ba_blend::BlockDelta,
+        empty_graph: Arc<Snapshot>,
+    ) -> ba_blend::Result<()> {
+        if let Some(blend) = Arc::get_mut(&mut self.blend) {
+            blend.apply_delta_in_place(delta)?;
+        } else {
+            self.blend = Arc::new(self.blend.with_delta(delta)?);
+        }
+        self.original = empty_graph;
+        self.warnings.clear();
+        if !self.polygons.is_empty() {
+            self.polygons = Arc::new(HashMap::new());
+        }
+        Ok(())
+    }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
         Self {

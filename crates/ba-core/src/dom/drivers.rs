@@ -786,60 +786,81 @@ impl NativeEngine {
         if !matches!(ty, "bNode" | "bNodeSocket") {
             return Ok(None);
         }
+        let file = self.document();
         let owner_old = h.owner();
-        let owner_value = self
-            .document()
+        let owner_value = file
             .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-        for tree in self.document().node_trees() {
-            let is_top = tree.old == owner_old
-                && self
-                    .document()
-                    .block(tree.old)
-                    .is_some_and(|block| block.code != *b"DATA");
-            let is_embedded = !is_top && owner_value.block(tree.old).is_some();
-            if !is_top && !is_embedded {
-                continue;
-            }
-            let target_key = if is_top {
-                Key::id(tree.old)
-            } else {
-                Key::data(owner_old, tree.old)
-            };
-            for node in &tree.nodes {
-                let node_name = if node.name.is_empty() {
-                    &node.label
-                } else {
-                    &node.name
-                };
-                let node_prefix = format!("nodes[\"{}\"]", escape_rna_name(node_name));
-                if ty == "bNode" && node.old == h.old() {
-                    return Ok(Some((target_key, node_prefix)));
-                }
-                if ty != "bNodeSocket" {
+        let search_tree = |tree: ba_blend::Value<'_>, target_key: Key| -> Option<(Key, String)> {
+            for node in tree.list("nodes") {
+                if ty == "bNode" {
+                    if node.old() == h.old() {
+                        let raw = node.string("name");
+                        let node_name = if raw.is_empty() {
+                            node.string("label")
+                        } else {
+                            raw
+                        };
+                        return Some((
+                            target_key,
+                            format!("nodes[\"{}\"]", escape_rna_name(node_name)),
+                        ));
+                    }
                     continue;
                 }
-                if let Some(socket) = node.inputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    return Ok(Some((
-                        target_key,
-                        format!("{node_prefix}.inputs[\"{}\"]", escape_rna_name(name)),
-                    )));
+                for list in ["inputs", "outputs"] {
+                    if let Some(socket) = node.list(list).find(|socket| socket.old() == h.old()) {
+                        let raw_node = node.string("name");
+                        let node_name = if raw_node.is_empty() {
+                            node.string("label")
+                        } else {
+                            raw_node
+                        };
+                        let ident = socket.string("identifier");
+                        let sock_name = if ident.is_empty() {
+                            socket.string("name")
+                        } else {
+                            ident
+                        };
+                        return Some((
+                            target_key,
+                            format!(
+                                "nodes[\"{}\"].{list}[\"{}\"]",
+                                escape_rna_name(node_name),
+                                escape_rna_name(sock_name)
+                            ),
+                        ));
+                    }
                 }
-                if let Some(socket) = node.outputs.iter().find(|socket| socket.old == h.old()) {
-                    let name = if socket.identifier.is_empty() {
-                        &socket.name
-                    } else {
-                        &socket.identifier
-                    };
-                    return Ok(Some((
-                        target_key,
-                        format!("{node_prefix}.outputs[\"{}\"]", escape_rna_name(name)),
-                    )));
+            }
+            None
+        };
+        if owner_value.ty() == "bNodeTree" {
+            return Ok(search_tree(owner_value, Key::id(owner_old)));
+        }
+        let mut checked_old = 0u64;
+        if let Some(tree) = owner_value
+            .follow("nodetree")
+            .filter(|tree| tree.ty() == "bNodeTree" && owner_value.has_local_block(tree.old()))
+        {
+            checked_old = tree.old();
+            if let Some(found) = search_tree(tree, Key::data(owner_old, tree.old())) {
+                return Ok(Some(found));
+            }
+        }
+        // Fallback for IDs with other embedded bNodeTree DATA blocks (never scans the whole file).
+        if let Some(tree_sdna) = file.dna().find("bNodeTree") {
+            for data_old in file.owned_data_olds(owner_old) {
+                if data_old == checked_old {
+                    continue;
+                }
+                if file
+                    .local_block_meta(owner_old, data_old)
+                    .is_some_and(|m| m.sdna == tree_sdna)
+                    && let Some(tree) = owner_value.local_get(data_old)
+                    && let Some(found) = search_tree(tree, Key::data(owner_old, data_old))
+                {
+                    return Ok(Some(found));
                 }
             }
         }
@@ -2220,6 +2241,23 @@ impl NativeEngine {
     /// animates. Non-animated writes are ignored. The report's entries are
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
+        let file = self.document();
+        if file.ids("AC").next().is_none() {
+            return;
+        }
+        if let Some(owner) = file.get(h.owner()) {
+            let owner_ty = owner.ty();
+            if matches!(owner_ty, "Material" | "World" | "Lamp" | "Tex" | "bNodeTree") {
+                let owner_has_adt = owner.ptr("adt") != 0;
+                let tree_has_adt = owner_ty != "bNodeTree"
+                    && owner
+                        .follow("nodetree")
+                        .is_some_and(|t| t.ptr("adt") != 0);
+                if !owner_has_adt && !tree_has_adt {
+                    return;
+                }
+            }
+        }
         let (owner_id, target_key, full_path) = match self.driver_full_path(h, data_path) {
             Ok(target) => (target.target_key.owner, target.target_key, target.full_path),
             Err(_) => (h.owner(), Key::id(h.owner()), data_path.to_owned()),

@@ -1095,8 +1095,8 @@ impl NativeEngine {
         if base_doc.next_addr != object_old {
             return Ok(false);
         }
-        let block = match self.document().block(object_old) {
-            Some(block) if block.code == *b"OB\0\0" && block.old == object_old => *block,
+        let block = match self.document().id_block_meta(object_old) {
+            Some(block) if block.code == *b"OB\0\0" && block.old == object_old => block,
             _ => return Ok(false),
         };
         let data = {
@@ -1152,7 +1152,9 @@ impl NativeEngine {
             }
         }
         let generation = self.doc.lifetimes.get(&Key::id(object_old)).copied();
-        let payload = self.document().payload(&block).to_vec();
+        let Some(payload) = self.document().id_payload(object_old).map(<[u8]>::to_vec) else {
+            return Ok(false);
+        };
         let mut editor = Edit::with_cache(
             base_doc.file.blend(),
             std::sync::Arc::clone(&base_doc.cache),
@@ -1169,10 +1171,7 @@ impl NativeEngine {
             .apply_edit(&ops, &[], &[], old_file, old_file);
         let mut doc = super::Document::parse_edit(finished, &base_doc, false, false)?;
         if let Some(generation) = generation {
-            let mut lifetimes = std::sync::Arc::clone(&doc.lifetimes);
-            let map = std::sync::Arc::make_mut(&mut lifetimes);
-            map.insert(Key::id(object_old), generation);
-            doc.lifetimes = lifetimes;
+            std::sync::Arc::make_mut(&mut doc.lifetimes).insert(Key::id(object_old), generation);
         }
         self.doc = doc;
         self.transaction_edits = self.transaction_edits.saturating_add(1);

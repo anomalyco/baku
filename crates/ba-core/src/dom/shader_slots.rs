@@ -155,8 +155,7 @@ fn write_raw_field(
     }
     let existing = edit
         .value(owner_key)?
-        .block(old)
-        .copied()
+        .local_block_meta(old)
         .filter(|block| block.code == *b"DATA" && block.sdna == 0 && block.len == bytes.len());
     if existing.is_some() {
         let dst = edit.bytes_mut(Key::data(owner_id, old))?;
@@ -329,6 +328,7 @@ fn write_object_table(
     if materials.len() > MAX_MATERIAL_SLOTS || materials.len() != bits.len() {
         return Err(ShimError::value("invalid object material slot table"));
     }
+    edit.allow_lazy_object_slots();
     let key = Key::id(object_id);
     let pointers = encode_pointers(edit.file.header(), materials);
     write_raw_field(edit, key, object_id, "mat", &pointers)?;
@@ -471,7 +471,7 @@ fn has_material_index_attribute(edit: &Edit, mesh_id: u64) -> Result<bool> {
 fn attribute_array_is_typed(edit: &Edit, mesh_key: Key, old: u64) -> bool {
     edit.value(mesh_key)
         .ok()
-        .and_then(|value| value.block(old).copied())
+        .and_then(|value| value.local_block_meta(old))
         .is_some_and(|block| {
             block.sdna != 0
                 && edit

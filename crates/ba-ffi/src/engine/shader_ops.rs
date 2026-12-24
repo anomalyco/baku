@@ -4862,10 +4862,7 @@ pub(crate) fn material_name(ctx: &mut EngineCtx<'_>, mat_id: u32) -> Result<Stri
 }
 
 fn material_name_exists(engine: &NativeEngine, name: &str) -> bool {
-    engine
-        .items(Kind::Material)
-        .into_iter()
-        .any(|material| read_id_name(engine, material) == name)
+    engine.document().has_id_name("MA", name)
 }
 
 fn validate_ba_material(mat: &crate::film::BaMaterial) -> Result<()> {

@@ -1471,7 +1471,7 @@ impl<'a> Blend<'a> {
     /// Decode a single object by BHead address. Do not rescan and decode
     /// every other object's modifiers and parent hierarchy for each target.
     pub fn object(&self, old: u64) -> Option<Object> {
-        let block = self.global(old)?;
+        let block = self.global_raw(old)?;
         if &block.code[..2] != b"OB" {
             return None;
         }

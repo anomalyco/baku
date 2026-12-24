@@ -57,7 +57,7 @@ impl PackedFile {
             return Some(&[]);
         }
         blend
-            .payload(blend.local_data(self.owner_start, self.data)?)
+            .payload_raw(blend.local_data_raw(self.owner_start, self.data)?)
             .get(..self.size)
     }
 
@@ -76,7 +76,7 @@ fn packed_at(owner: Value<'_>, old: u64) -> Option<PackedFile> {
         return None;
     }
     Some(PackedFile {
-        owner_start: owner.block_start(),
+        owner_start: owner.raw_start(),
         old: v.old(),
         size: usize::try_from(v.int("size")).ok()?,
         seek: as_i32(v, "seek"),

@@ -54,18 +54,33 @@ impl Block {
         })
     }
 
-    /// Encode just this block's 32-byte `LargeBHead8` header bytes.
-    pub fn encode(&self, header: Header) -> Result<Vec<u8>> {
+    /// Validate that this block's header fields fit in `LargeBHead8`.
+    pub fn validate_header(&self, header: Header) -> Result<()> {
+        header.validate()?;
+        let _ = i32_bits(self.sdna, "struct index too large for block header")?;
+        let _ = i64_bits(self.len, "block length too large for 64-bit field")?;
+        let _ = i64_bits(self.count, "struct count too large for 64-bit field")?;
+        Ok(())
+    }
+
+    /// Append this block's 32-byte `LargeBHead8` header bytes into `out`.
+    pub fn encode_into(&self, header: Header, out: &mut Vec<u8>) -> Result<()> {
         header.validate()?;
         let sdna = i32_bits(self.sdna, "struct index too large for block header")?;
         let len = i64_bits(self.len, "block length too large for 64-bit field")?;
         let count = i64_bits(self.count, "struct count too large for 64-bit field")?;
-        let mut out = Vec::with_capacity(header.block_size());
         out.extend_from_slice(&self.code);
         out.extend_from_slice(&sdna.to_le_bytes());
         out.extend_from_slice(&self.old.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encode just this block's 32-byte `LargeBHead8` header bytes.
+    pub fn encode(&self, header: Header) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(header.block_size());
+        self.encode_into(header, &mut out)?;
         Ok(out)
     }
 }

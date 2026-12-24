@@ -1642,6 +1642,12 @@ impl NativeEngine {
             let Some(tree) = tree else {
                 return Ok(None);
             };
+            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            if adt.ptr("drivers.first") == 0 {
+                return Ok(None);
+            }
             let prefix = if ty == "bNode" {
                 tree.list("nodes")
                     .find(|node| node.old() == h.old())
@@ -1685,9 +1691,6 @@ impl NativeEngine {
                 found
             };
             let Some(prefix) = prefix else {
-                return Ok(None);
-            };
-            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
                 return Ok(None);
             };
             return Ok(Some((adt, join_rna_path(&prefix, path))));

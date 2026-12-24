@@ -33,7 +33,7 @@ mod write_shader;
 pub mod writer;
 
 pub use block::Block;
-pub use codec::Blend;
+pub use codec::{AddedBlockSpec, Blend, BlockDelta, BlockMeta};
 pub use compression::Compression;
 pub use dna::Dna;
 pub use header::{Endian, Header};
