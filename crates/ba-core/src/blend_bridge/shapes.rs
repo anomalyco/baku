@@ -157,6 +157,34 @@ impl PreparedShapes {
     }
 }
 
+/// Evaluate a mesh's shape keys for `object_old` at `frame`, honoring
+/// `Object.show_only_shape_key` (`OB_SHAPE_LOCK = 1`).
+pub(super) fn positions_for_object(
+    blend: &Blend<'_>,
+    object_old: u64,
+    mesh: &Mesh,
+    frame: f32,
+) -> Result<Vec<[f32; 3]>> {
+    if let Some(ob) = blend.get(object_old).filter(|v| v.ty() == "Object")
+        && ob.int("shapeflag") & 1 != 0
+    {
+        let mesh_value = blend
+            .get(mesh.old)
+            .filter(|v| v.ty() == "Mesh")
+            .context("missing mesh for shape keys")?;
+        let keys = shape::shape_keys(mesh_value)
+            .context("invalid shape key data")?
+            .context("mesh has no shape keys")?;
+        let idx = usize::try_from((ob.int("shapenr") - 1).max(0)).unwrap_or(0);
+        if let Some(block) = keys.blocks.get(idx)
+            && block.positions.len() == mesh.positions.len()
+        {
+            return Ok(block.positions.clone());
+        }
+    }
+    positions(blend, mesh, frame)
+}
+
 /// Evaluate a mesh's shape keys at `frame` and return vertex positions.
 pub(super) fn positions(blend: &Blend<'_>, mesh: &Mesh, frame: f32) -> Result<Vec<[f32; 3]>> {
     ensure!(frame.is_finite(), "invalid shape key animation frame");

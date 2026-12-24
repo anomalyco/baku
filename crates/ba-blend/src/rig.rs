@@ -119,6 +119,8 @@ pub struct Armature {
     pub old: u64,
     /// ID name without the `AR` prefix.
     pub name: String,
+    /// Raw `bArmature.flag` bitfield (bit 0 = `ARM_RESTPOS`).
+    pub flag: i32,
     /// All bones in depth-first order: roots and children follow their ListBase order.
     pub bones: Vec<Bone>,
     /// Indices into [`Self::bones`] for the root bones.
@@ -343,7 +345,7 @@ pub struct ActionGroup {
 }
 
 /// Settings of the first cycles F-Modifier on an F-Curve (`FMod_Cycles`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Cycles {
     /// Extrapolation before the keyframe range (`eFMod_Cycles_Mode`).
     pub before_mode: i32,
@@ -353,6 +355,18 @@ pub struct Cycles {
     pub before_cycles: i32,
     /// Repeat count after the range (0 = unlimited).
     pub after_cycles: i32,
+    /// Raw `FModifier.flag` bitfield (range restrict = 1 << 4, use influence = 1 << 5).
+    pub flag: i32,
+    /// Modifier influence when `FMODIFIER_FLAG_USEINFLUENCE` is set.
+    pub influence: f32,
+    /// Restricted range start frame.
+    pub sfra: f32,
+    /// Restricted range end frame.
+    pub efra: f32,
+    /// Restricted range blend-in length.
+    pub blendin: f32,
+    /// Restricted range blend-out length.
+    pub blendout: f32,
 }
 
 /// An F-Curve with its RNA path, array index and keyframes.
@@ -524,6 +538,7 @@ fn parse_armature(v: Value<'_>) -> Armature {
     Armature {
         old: v.old(),
         name: v.id_name().to_owned(),
+        flag: as_i32(v, "flag"),
         bones,
         roots,
     }
@@ -642,35 +657,38 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
 }
 
 fn parse_cycles(v: Value<'_>) -> Option<Cycles> {
-    for modifier in v.list("modifiers") {
-        if modifier.ty() != "FModifier"
-            || as_i32(modifier, "type") != FMODIFIER_TYPE_CYCLES
-            || modifier.int("flag") & 9 != 0
-        {
-            continue;
-        }
-        let old = modifier.ptr("data");
-        if old == 0 {
-            continue;
-        }
-        let Some(data) = modifier.get(old) else {
-            continue;
-        };
-        // `FModifier.data` is a void pointer; accept the 5.3 block type or a
-        // layout that visibly contains the cycles fields.
-        if data.ty() != "FMod_Cycles"
-            && (data.field("before_mode").is_none() || data.field("after_mode").is_none())
-        {
-            continue;
-        }
-        return Some(Cycles {
-            before_mode: as_i32(data, "before_mode"),
-            after_mode: as_i32(data, "after_mode"),
-            before_cycles: as_i32(data, "before_cycles"),
-            after_cycles: as_i32(data, "after_cycles"),
-        });
+    // Blender only evaluates a CYCLES F-Modifier when it is first in the stack.
+    let modifier = v.list("modifiers").next()?;
+    if modifier.ty() != "FModifier"
+        || as_i32(modifier, "type") != FMODIFIER_TYPE_CYCLES
+        || modifier.int("flag") & 9 != 0
+    {
+        return None;
     }
-    None
+    let old = modifier.ptr("data");
+    if old == 0 {
+        return None;
+    }
+    let data = modifier.get(old)?;
+    // `FModifier.data` is a void pointer; accept the 5.3 block type or a
+    // layout that visibly contains the cycles fields.
+    if data.ty() != "FMod_Cycles"
+        && (data.field("before_mode").is_none() || data.field("after_mode").is_none())
+    {
+        return None;
+    }
+    Some(Cycles {
+        before_mode: as_i32(data, "before_mode"),
+        after_mode: as_i32(data, "after_mode"),
+        before_cycles: as_i32(data, "before_cycles"),
+        after_cycles: as_i32(data, "after_cycles"),
+        flag: as_i32(modifier, "flag"),
+        influence: modifier.float("influence"),
+        sfra: modifier.float("sfra"),
+        efra: modifier.float("efra"),
+        blendin: modifier.float("blendin"),
+        blendout: modifier.float("blendout"),
+    })
 }
 
 fn parse_slot(v: Value<'_>) -> ActionSlot {
@@ -1340,8 +1358,8 @@ mod tests {
             "FCurve",
             &mut fcurve,
             "modifiers",
-            noise_old,
             cycles_modifier_old,
+            noise_old,
         );
         fx.pointer("FCurve", &mut fcurve, "bezt", bezt_old);
         fx.int32("FCurve", &mut fcurve, "totvert", 2);
@@ -1382,9 +1400,9 @@ mod tests {
         bezt.extend_from_slice(&bezt2);
 
         let mut noise = fx.record("FModifier");
-        fx.pointer("FModifier", &mut noise, "next", cycles_modifier_old);
         fx.int16("FModifier", &mut noise, "type", 5);
         let mut cycles_modifier = fx.record("FModifier");
+        fx.pointer("FModifier", &mut cycles_modifier, "next", noise_old);
         fx.pointer("FModifier", &mut cycles_modifier, "data", cycles_data_old);
         fx.int16("FModifier", &mut cycles_modifier, "type", 4);
         fx.float("FModifier", &mut cycles_modifier, "influence", 1.0);
@@ -1457,6 +1475,8 @@ mod tests {
                 after_mode: 3,
                 before_cycles: 4,
                 after_cycles: 5,
+                influence: 1.0,
+                ..Default::default()
             })
         );
         assert_eq!(curve.keys().len(), 2);

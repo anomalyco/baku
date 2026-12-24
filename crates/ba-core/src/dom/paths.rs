@@ -733,7 +733,7 @@ impl NativeEngine {
             }
             Leaf::Pointer { handle, key } => {
                 let spec = {
-                    let v = self.live_value(handle)?;
+                    let v = self.value(handle)?;
                     pointer_write_spec(v, &key)
                 };
                 if let Some(spec) = spec {
@@ -763,7 +763,7 @@ impl NativeEngine {
                 self.check_driven(handle, &relative)?;
                 if let Some(key) = steps_are_fields(&steps)
                     && let Some(spec) = {
-                        let v = self.live_value(handle)?;
+                        let v = self.value(handle)?;
                         pointer_write_spec(v, &key)
                     }
                 {
@@ -862,7 +862,7 @@ impl NativeEngine {
 
     /// Follow a pointer property from a handle; a null pointer is None.
     pub fn ptr(&self, h: Handle, key: &str) -> Result<Option<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         if value.ty() == "bConstraint" && matches!(key, "target" | "pole_target") {
             let data_field = if key == "pole_target" {
                 "poletar"
@@ -873,7 +873,7 @@ impl NativeEngine {
             if data_old == 0 {
                 return Ok(None);
             }
-            let data = self.live_value(self.handle(Key::data(h.owner(), data_old))?)?;
+            let data = self.value(self.handle(Key::data(h.owner(), data_old))?)?;
             if data.field(data_field).is_none() {
                 return Ok(None);
             }
@@ -894,7 +894,7 @@ impl NativeEngine {
             if light_linking == 0 {
                 return Ok(None);
             }
-            let link = self.live_value(self.handle(Key::data(h.owner(), light_linking))?)?;
+            let link = self.value(self.handle(Key::data(h.owner(), light_linking))?)?;
             let address = link.ptr(key);
             if address == 0 {
                 return Ok(None);
@@ -942,7 +942,7 @@ impl NativeEngine {
     /// Set or clear a pointer property with type, cycle, linked and driver checks.
     pub fn set_ptr(&mut self, h: Handle, key: &str, target: Option<Handle>) -> Result<()> {
         let spec = {
-            let value = self.live_value(h)?;
+            let value = self.value(h)?;
             pointer_write_spec(value, key).ok_or_else(|| {
                 ShimError::read_only(format!(
                     "{}.{key} is not a writable pointer property",
@@ -953,7 +953,7 @@ impl NativeEngine {
         self.writable(h)?;
         self.check_driven(h, key)?;
         if let Some(target) = target {
-            self.live_value(target)?;
+            self.value(target)?;
             self.paths_validate_pointer_target(h, target, spec.check)?;
             if target.key == h.key {
                 return Err(ShimError::value("a pointer cannot point at itself"));
@@ -962,19 +962,19 @@ impl NativeEngine {
                 return Err(ShimError::value("pointer would create a parent cycle"));
             }
         }
-        let value_ty = self.live_value(h)?.ty().to_owned();
+        let value_ty = self.value(h)?.ty().to_owned();
         if target.is_none()
             && matches!(spec.check, TargetCheck::ObjectData)
-            && self.live_value(h)?.int("type") != 0
+            && self.value(h)?.int("type") != 0
         {
             return Err(ShimError::value("only Empty objects may clear Object.data"));
         }
         let direct_collection = value_ty == "Object"
             && matches!(key, "receiver_collection" | "blocker_collection")
-            && self.live_value(h)?.field(key).is_none();
+            && self.value(h)?.field(key).is_none();
         let constraint_data =
             if value_ty == "bConstraint" && matches!(key, "target" | "pole_target") {
-                let data_old = self.live_value(h)?.ptr("data");
+                let data_old = self.value(h)?.ptr("data");
                 if data_old == 0 {
                     return Err(ShimError::missing("constraint has no typed data"));
                 }
@@ -989,7 +989,7 @@ impl NativeEngine {
             };
         let new_mesh = if value_ty == "Object" && key == "data" {
             match target {
-                Some(target) if self.live_value(target)?.ty() == "Mesh" => Some(target.old()),
+                Some(target) if self.value(target)?.ty() == "Mesh" => Some(target.old()),
                 _ => None,
             }
         } else {
@@ -1019,12 +1019,22 @@ impl NativeEngine {
             });
         }
         let field = spec.field;
-        let old_address = self.live_value(h)?.ptr(&field);
+        let old_address = self.value(h)?.ptr(&field);
         let update_object_data_users =
             matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
         let preserve_plan = value_ty == "Scene" && key == "camera";
+        let reset_parentinv = value_ty == "Object" && key == "parent";
         self.edit_with_revs(false, preserve_plan, move |e| {
             e.ptr(key_owner, &field, address)?;
+            if reset_parentinv
+                && e.value(key_owner)
+                    .is_ok_and(|v| v.field("parentinv").is_some())
+            {
+                const IDENT4: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ];
+                e.floats(key_owner, "parentinv", &IDENT4)?;
+            }
             if update_object_data_users {
                 if old_address != 0 {
                     let old_key = Key::id(old_address);
@@ -1060,7 +1070,7 @@ impl NativeEngine {
     /// List the handles in a collection property, including nested lists and
     /// pointer arrays (objects, collections, nodes, sockets, modifiers, F-Curves).
     pub fn collection_items(&self, h: Handle, key: &str) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         self.paths_collection_items_opt(h, key)?.ok_or_else(|| {
             ShimError::missing(format!("{} has no collection property '{key}'", value.ty()))
         })
@@ -1188,7 +1198,7 @@ impl NativeEngine {
                     while pos < steps.len() {
                         match &steps[pos] {
                             Step::Field(key) => {
-                                let value_ty = self.live_value(handle)?.ty();
+                                let value_ty = self.value(handle)?.ty();
                                 let is_slot_list = (key == "material_slots"
                                     && value_ty == "Object")
                                     || (key == "materials" && value_ty == "Mesh");
@@ -1236,7 +1246,7 @@ impl NativeEngine {
                                         prefix.push('.');
                                     }
                                     prefix.push_str(part);
-                                    if pointer_field_name(self.live_value(handle)?, &prefix).is_some() {
+                                    if pointer_field_name(self.value(handle)?, &prefix).is_some() {
                                         if j + 1 == steps.len() {
                                             return Ok(Leaf::Pointer {
                                                 handle,
@@ -1293,7 +1303,7 @@ impl NativeEngine {
                 let handles: Vec<Handle> = if let Some(kind) = kind {
                     self.items(kind)
                 } else {
-                    self.live_document()
+                    self.document()
                         .ids(code)
                         .filter_map(|v| self.handle(Key::id(v.old())).ok())
                         .collect()
@@ -1329,11 +1339,9 @@ impl NativeEngine {
     }
 
     fn paths_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
-        let value = self.live_value(h)?;
-        let document = self.live_document();
-        let is_id = document
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let value = self.value(h)?;
+        let document = self.document();
+        let is_id = document.id_block_meta(h.old()).is_some();
         if is_id && value.id_name() == wanted {
             return Ok(true);
         }
@@ -1346,11 +1354,8 @@ impl NativeEngine {
     }
 
     fn paths_handle_name_json(&self, h: Handle) -> Result<Json> {
-        let value = self.live_value(h)?;
-        let is_id = self
-            .live_document()
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let value = self.value(h)?;
+        let is_id = self.document().id_block_meta(h.old()).is_some();
         if is_id {
             let name = value.id_name();
             return Ok(if name.is_empty() {
@@ -1374,11 +1379,8 @@ impl NativeEngine {
         let Some(target) = self.ptr(h, key)? else {
             return Ok(Json::Null);
         };
-        let target_value = self.live_value(target)?;
-        let is_id = self
-            .live_document()
-            .block(target.old())
-            .is_some_and(|block| block.code != *b"DATA");
+        let target_value = self.value(target)?;
+        let is_id = self.document().id_block_meta(target.old()).is_some();
         if is_id || target_value.field("id.name").is_some() {
             let name = target_value.id_name();
             return Ok(if name.is_empty() {
@@ -1391,7 +1393,7 @@ impl NativeEngine {
             return Ok(Json::String(name));
         }
         if let Ok(owner_handle) = self.handle(Key::id(target.owner())) {
-            let owner_value = self.live_value(owner_handle)?;
+            let owner_value = self.value(owner_handle)?;
             let name = owner_value.id_name();
             if !name.is_empty() {
                 return Ok(Json::String(name.to_owned()));
@@ -1406,7 +1408,7 @@ impl NativeEngine {
     }
 
     fn paths_get_dna_json(&self, handle: Handle, path: &str) -> Result<Option<Json>> {
-        let value = self.live_value(handle)?;
+        let value = self.value(handle)?;
         let Some(field) = value.field(path) else {
             return Ok(None);
         };
@@ -1604,7 +1606,7 @@ impl NativeEngine {
     }
 
     fn paths_use_autopack(&self) -> bool {
-        self.live_document()
+        self.document()
             .ids("GLOB")
             .next()
             .is_some_and(|glob| glob.int("fileflags") & G_FILE_AUTOPACK != 0)
@@ -1628,7 +1630,7 @@ impl NativeEngine {
 
         let mut edits: Vec<(Key, &'static str, String)> = Vec::new();
         {
-            let file = self.live_document();
+            let file = self.document();
             let mut consider = |key: Key, field: &'static str, stored: &str| {
                 if let Some(remapped) = remap_blender_relative(stored, &from_norm, &to_norm)
                     && remapped != stored
@@ -1771,7 +1773,7 @@ impl NativeEngine {
                 continue;
             }
             let (source, filepath, is_linked) = {
-                let v = self.live_value(handle)?;
+                let v = self.value(handle)?;
                 let fp = if v.field("filepath").is_some() {
                     v.string("filepath").to_owned()
                 } else {
@@ -1796,7 +1798,7 @@ impl NativeEngine {
         // 2. Pack unpacked external fonts (VF) and sounds (SO)
         let mut generic_packs: Vec<(u64, Vec<u8>)> = Vec::new();
         {
-            let file = self.live_document();
+            let file = self.document();
             for code in ["VF", "SO"] {
                 for id in file.ids(code) {
                     if id.ptr("id.lib") != 0 || id.ptr("packedfile") != 0 {
@@ -1839,7 +1841,7 @@ impl NativeEngine {
     fn paths_set_use_autopack(&mut self, enabled: bool) -> Result<()> {
         let (old, current) = {
             let glob = self
-                .live_document()
+                .document()
                 .ids("GLOB")
                 .next()
                 .ok_or_else(|| ShimError::missing("no FileGlobal"))?;
@@ -1862,7 +1864,7 @@ impl NativeEngine {
         if let Ok(handle) = self.handle(Key::id(address)) {
             return Ok(handle);
         }
-        if let Some(found) = owner_of_data(self.live_document(), address)
+        if let Some(found) = owner_of_data(self.document(), address)
             && let Ok(handle) = self.handle(Key::data(found, address))
         {
             return Ok(handle);
@@ -1876,20 +1878,17 @@ impl NativeEngine {
         if h.owner() != h.old() {
             return Ok(false);
         }
-        let document = self.live_document();
-        Ok(document
-            .block(h.old())
-            .is_some_and(|block| block.code != *b"DATA"))
+        let document = self.document();
+        Ok(document.id_block_meta(h.old()).is_some())
     }
 
     fn paths_effective_kind(&self, h: Handle) -> Result<Kind> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let kind = Kind::from_type(value.ty());
         if kind != Kind::Other {
             return Ok(kind);
         }
-        if let Some(block) = self.live_document().block(h.old())
-            && block.code != *b"DATA"
+        if let Some(block) = self.document().id_block_meta(h.old())
             && let Ok(code) = std::str::from_utf8(&block.code[..2])
             && let Some(kind) = kind_from_code(code)
         {
@@ -1932,7 +1931,7 @@ impl NativeEngine {
                 }
             }
             TargetCheck::SdnaType(expected) => {
-                let got = self.live_value(target)?.ty();
+                let got = self.value(target)?.ty();
                 if got != expected {
                     return Err(ShimError::value(format!(
                         "pointer expects {expected}, got {got}"
@@ -1943,11 +1942,11 @@ impl NativeEngine {
                 if !self.paths_is_id_handle(target)? {
                     return Err(ShimError::value("Object.data expects a datablock ID"));
                 }
-                let object_type = self.live_value(source)?.int("type");
+                let object_type = self.value(source)?.int("type");
                 let code = object_data_code(object_type)?;
                 let block = self
-                    .live_document()
-                    .block(target.old())
+                    .document()
+                    .block_meta(target.old())
                     .ok_or_else(|| ShimError::missing("missing target block"))?;
                 if block.code[0] != code.as_bytes()[0] || block.code[1] != code.as_bytes()[1] {
                     return Err(ShimError::value(format!(
@@ -2002,7 +2001,7 @@ impl NativeEngine {
                 "pointer to {expected} cannot be resolved by string {name:?}"
             ))),
             TargetCheck::ObjectData => {
-                let object_type = self.live_value(source)?.int("type");
+                let object_type = self.value(source)?.int("type");
                 let code = object_data_code(object_type)?;
                 self.paths_find_code_by_name(code, name)
             }
@@ -2010,7 +2009,7 @@ impl NativeEngine {
     }
 
     fn paths_find_code_by_name(&self, code: &str, name: &str) -> Result<Handle> {
-        let document = self.live_document();
+        let document = self.document();
         let mut linked = None;
         for value in document.ids(code) {
             if value.id_name() != name {
@@ -2032,7 +2031,7 @@ impl NativeEngine {
     }
 
     fn paths_find_any_id(&self, name: &str) -> Result<Handle> {
-        let document = self.live_document();
+        let document = self.document();
         let mut linked = None;
         for &(_, code, _) in DATA_COLLECTIONS {
             for value in document.ids(code) {
@@ -2054,7 +2053,7 @@ impl NativeEngine {
     }
 
     fn paths_collection_items_opt(&self, h: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
-        let ty = self.live_value(h)?.ty();
+        let ty = self.value(h)?.ty();
         let items = match (ty, key) {
             ("Scene", "objects") => Some(self.paths_scene_objects(h)?),
             ("Scene", "view_layers") => Some(self.paths_list_handles(h, "view_layers")?),
@@ -2063,7 +2062,7 @@ impl NativeEngine {
             }
             ("Collection" | "Group", "objects") => Some(self.paths_collection_objects(h)?),
             ("Collection" | "Group", "all_objects") => {
-                Some(self.paths_collection_tree_objects(self.live_value(h)?)?)
+                Some(self.paths_collection_tree_objects(self.value(h)?)?)
             }
             ("Collection" | "Group", "children") => Some(self.paths_collection_children(h)?),
             ("LayerCollection", "children") => {
@@ -2078,7 +2077,7 @@ impl NativeEngine {
                 if !defbase.is_empty() {
                     Some(defbase)
                 } else if let Some(data) = self
-                    .live_value(h)?
+                    .value(h)?
                     .follow("data")
                     .filter(|d| d.ty() == "Mesh" && d.field("vertex_group_names").is_some())
                 {
@@ -2142,7 +2141,7 @@ impl NativeEngine {
     }
 
     fn paths_list_handles(&self, h: Handle, field: &str) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let owner = h.owner();
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -2160,15 +2159,12 @@ impl NativeEngine {
         if let Ok(handle) = self.handle(Key::data(owner, old)) {
             return Ok(handle);
         }
-        if let Some(found) = owner_of_data(self.live_document(), old)
+        if let Some(found) = owner_of_data(self.document(), old)
             && let Ok(handle) = self.handle(Key::data(found, old))
         {
             return Ok(handle);
         }
-        let is_id = self
-            .live_document()
-            .block(old)
-            .is_some_and(|block| block.code != *b"DATA");
+        let is_id = self.document().id_block_meta(old).is_some();
         if is_id {
             return self.handle(Key::id(old));
         }
@@ -2183,7 +2179,7 @@ impl NativeEngine {
         field: &str,
         count_field: &str,
     ) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let owner = h.owner();
         let mut out = Vec::new();
         for old in pointer_values(value, field, count_field) {
@@ -2193,7 +2189,7 @@ impl NativeEngine {
     }
 
     fn paths_scene_objects(&self, h: Handle) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let master = value.ptr("master_collection");
         if master == 0 {
             return Ok(self.items(Kind::Object));
@@ -2237,7 +2233,7 @@ impl NativeEngine {
     }
 
     fn paths_collection_objects(&self, h: Handle) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let data = self.doc.collection_data(h.key, value);
         let mut out = Vec::with_capacity(data.objects.len());
         for &object in &data.objects {
@@ -2255,7 +2251,7 @@ impl NativeEngine {
     }
 
     fn paths_collection_children(&self, h: Handle) -> Result<Vec<Handle>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let data = self.doc.collection_data(h.key, value);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -2270,7 +2266,7 @@ impl NativeEngine {
     fn paths_object_children(&self, h: Handle) -> Result<Vec<Handle>> {
         let old = h.old();
         let mut out = Vec::new();
-        for value in self.live_document().ids("OB") {
+        for value in self.document().ids("OB") {
             if value.ptr("parent") == old {
                 out.push(self.handle(Key::id(value.old()))?);
             }
@@ -2311,7 +2307,7 @@ impl NativeEngine {
             }
         }
         let mut olds = Vec::new();
-        if let Some(action) = self.live_document().get(h.old()) {
+        if let Some(action) = self.document().get(h.old()) {
             let layers = pointer_values(action, "layer_array", "layer_array_num");
             let strip_data = pointer_values(
                 action,
@@ -2387,10 +2383,10 @@ impl NativeEngine {
 
     fn paths_action_strip_channelbags(&self, h: Handle) -> Result<Vec<Handle>> {
         let action_old = h.owner();
-        let Some(action) = self.live_document().get(action_old) else {
+        let Some(action) = self.document().get(action_old) else {
             return Ok(Vec::new());
         };
-        let strip = self.live_value(h)?;
+        let strip = self.value(h)?;
         let data_index = strip.int("data_index");
         if data_index < 0 {
             return Ok(Vec::new());

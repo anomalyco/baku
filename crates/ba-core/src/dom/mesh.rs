@@ -754,7 +754,7 @@ fn set_optional_ptr(
 
 impl NativeEngine {
     fn mesh_target_read(&self, h: Handle) -> Result<Handle> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         if value.ty() == "Mesh" {
             return Ok(h);
         }
@@ -775,7 +775,7 @@ impl NativeEngine {
                 ));
             }
             let data = self.handle(Key::id(data_old))?;
-            if self.live_value(data)?.ty() != "Mesh" {
+            if self.value(data)?.ty() != "Mesh" {
                 return Err(ShimError::new(
                     super::BA_ERR_INVALID_STATE,
                     super::RNA_INVALID,
@@ -806,7 +806,7 @@ impl NativeEngine {
     /// Read the authored mesh attached to an object or mesh handle.
     pub fn mesh_read(&self, h: Handle) -> Result<ba_blend::mesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
-        Ok(self.live_document().mesh(mesh.old())?)
+        Ok(self.document().mesh(mesh.old())?)
     }
 
     /// Read generic boolean, integer, float and vector attributes of a mesh.
@@ -815,7 +815,7 @@ impl NativeEngine {
         h: Handle,
     ) -> Result<Vec<ba_blend::mesh::GenericAttribute>> {
         let mesh = self.mesh_read(h)?;
-        let (attributes, _) = self.live_document().generic_attributes(&mesh)?;
+        let (attributes, _) = self.document().generic_attributes(&mesh)?;
         Ok(attributes)
     }
 
@@ -850,7 +850,7 @@ impl NativeEngine {
     /// data-block (deep object copies do not clone the separate Key ID).
     pub fn mesh_detach_shape_keys(&mut self, h: Handle) -> Result<()> {
         let mesh = self.mesh_target_write(h)?;
-        if self.live_value(mesh)?.ptr("key") == 0 {
+        if self.value(mesh)?.ptr("key") == 0 {
             return Ok(());
         }
         let mesh_key = mesh.key;
@@ -860,6 +860,46 @@ impl NativeEngine {
     /// Replace a mesh's geometry, dropping old custom attributes whose domain
     /// counts change (used by callers such as `object.join` that immediately
     /// rewrite merged attributes for the new topology).
+    /// Clear vertex group names and deform-weight pointers on a mesh prior to
+    /// a topology-changing rewrite that immediately re-populates merged groups
+    /// (such as `object.join`).
+    pub fn mesh_clear_vertex_groups(&mut self, h: Handle) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        let (names, has_vdata, has_dvert) = {
+            let me = self.value(mesh)?;
+            let has_vdata = me
+                .field("vdata")
+                .is_some_and(|c| c.int("totlayer") > 0 || c.ptr("layers") != 0);
+            if has_vdata && !vdata_only_holds_weights(me)? {
+                return Err(ShimError::unsupported(
+                    "mesh rewrite does not support legacy CustomData layers",
+                ));
+            }
+            let names: Vec<u64> = me.list("vertex_group_names").map(|g| g.old()).collect();
+            (names, has_vdata, me.ptr("dvert") != 0)
+        };
+        if names.is_empty() && !has_vdata && !has_dvert {
+            return Ok(());
+        }
+        let mesh_key = mesh.key;
+        self.edit(move |e| {
+            for old in names {
+                let k = Key::data(mesh_key.owner, old);
+                e.unlink(mesh_key, "vertex_group_names", k)?;
+                e.delete(k)?;
+            }
+            if has_dvert {
+                e.ptr(mesh_key, "dvert", 0)?;
+            }
+            if has_vdata {
+                e.int(mesh_key, "vdata.totlayer", 0)?;
+                e.int(mesh_key, "vdata.maxlayer", 0)?;
+                e.ptr(mesh_key, "vdata.layers", 0)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn mesh_replace_dropping_attrs(
         &mut self,
         h: Handle,
@@ -947,7 +987,7 @@ impl NativeEngine {
                 self.replace_geometry_on(mesh, &geometry, false)
             }
             Err(error) if error.code == super::BA_ERR_NOT_FOUND => {
-                let doc = self.live_document();
+                let doc = self.document();
                 let object_name = super::unique_name(doc, Kind::Object, obj_name)?;
                 let mesh_name = super::unique_name(doc, Kind::Mesh, obj_name)?;
                 self.transaction(move |engine| {
@@ -962,8 +1002,8 @@ impl NativeEngine {
     }
 
     fn build_smooth_plan(&self, mesh: Handle, smooth: bool) -> Result<RewritePlan> {
-        let doc = self.live_document();
-        let me = self.live_value(mesh)?;
+        let doc = self.document();
+        let me = self.value(mesh)?;
         if me.ty() != "Mesh" {
             return Err(ShimError::invalid("expected a Mesh datablock"));
         }
@@ -1065,7 +1105,7 @@ impl NativeEngine {
     pub fn mesh_set_smooth(&mut self, obj: &str, smooth: bool) -> Result<()> {
         let object = self.object_handle(obj)?;
         let mesh = self.mesh_target_write(object)?;
-        let faces = self.live_value(mesh)?.int("totpoly").max(0) as usize;
+        let faces = self.value(mesh)?.int("totpoly").max(0) as usize;
         if faces == 0 {
             return Ok(());
         }
@@ -1081,8 +1121,8 @@ impl NativeEngine {
         extra_attrs: Vec<OutAttr>,
         preserve_bmesh_layers: bool,
     ) -> Result<RewritePlan> {
-        let doc = self.live_document();
-        let me = self.live_value(mesh)?;
+        let doc = self.document();
+        let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
         let material_slots = me.int("totcol").max(0);
         let built = build_geometry(geometry, material_slots)?;
@@ -1696,18 +1736,22 @@ fn decode_attr_elems(
 ) -> Option<Vec<crate::bmesh::attrs::AttrElem>> {
     use crate::bmesh::attrs::AttrElem;
     let elem_size: usize = match data_type {
-        DT_BOOL => 1,
-        DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
+        DT_BOOL | 1 => 1,
+        2 | DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
         DT_INT32_2D | DT_FLOAT2 => 8,
         DT_FLOAT3 => 12,
-        DT_COLOR_FLOAT => 16,
+        DT_COLOR_FLOAT | 11 | 13 => 16,
+        8 => 64,
         _ => return None,
     };
+    let read_i16 = |s: &[u8]| endian.u16(s.try_into().unwrap()) as i16;
     let read_i32 = |s: &[u8]| endian.u32(s.try_into().unwrap()) as i32;
     let read_f32 = |s: &[u8]| f32::from_bits(endian.u32(s.try_into().unwrap()));
     let parse_one = |chunk: &[u8]| -> AttrElem {
         match data_type {
             DT_BOOL => AttrElem::Bool(chunk[0] != 0),
+            1 => AttrElem::Int8(chunk[0] as i8),
+            2 => AttrElem::Int16_2([read_i16(&chunk[0..2]), read_i16(&chunk[2..4])]),
             DT_INT32 => AttrElem::Int(read_i32(&chunk[0..4])),
             DT_INT32_2D => AttrElem::Int2([read_i32(&chunk[0..4]), read_i32(&chunk[4..8])]),
             DT_FLOAT => AttrElem::Float(read_f32(&chunk[0..4])),
@@ -1718,12 +1762,19 @@ fn decode_attr_elems(
                 read_f32(&chunk[8..12]),
             ]),
             DT_COLOR_BYTE => AttrElem::ColorByte([chunk[0], chunk[1], chunk[2], chunk[3]]),
-            DT_COLOR_FLOAT => AttrElem::ColorFloat([
+            DT_COLOR_FLOAT | 11 | 13 => AttrElem::ColorFloat([
                 read_f32(&chunk[0..4]),
                 read_f32(&chunk[4..8]),
                 read_f32(&chunk[8..12]),
                 read_f32(&chunk[12..16]),
             ]),
+            8 => {
+                let mut m = [0.0f32; 16];
+                for (k, slot) in m.iter_mut().enumerate() {
+                    *slot = read_f32(&chunk[k * 4..k * 4 + 4]);
+                }
+                AttrElem::Float4x4(m)
+            }
             _ => unreachable!(),
         }
     };
@@ -1763,6 +1814,15 @@ fn encode_attr_elems(
     for &el in elems {
         match (data_type, el) {
             (DT_BOOL, AttrElem::Bool(b)) => out.push(u8::from(b)),
+            (1, AttrElem::Int8(v)) => out.push(v as u8),
+            (2, AttrElem::Int16_2([a, b])) => {
+                for v in [a, b] {
+                    match endian {
+                        Endian::Little => out.extend_from_slice(&v.to_le_bytes()),
+                        Endian::Big => out.extend_from_slice(&v.to_be_bytes()),
+                    }
+                }
+            }
             (DT_INT32, AttrElem::Int(v)) => put_i32(&mut out, v),
             (DT_INT32_2D, AttrElem::Int2([a, b])) => {
                 put_i32(&mut out, a);
@@ -1779,8 +1839,13 @@ fn encode_attr_elems(
                 put_f32(&mut out, c);
             }
             (DT_COLOR_BYTE, AttrElem::ColorByte(rgba)) => out.extend_from_slice(&rgba),
-            (DT_COLOR_FLOAT, AttrElem::ColorFloat(rgba)) => {
+            (DT_COLOR_FLOAT | 11 | 13, AttrElem::ColorFloat(rgba)) => {
                 for c in rgba {
+                    put_f32(&mut out, c);
+                }
+            }
+            (8, AttrElem::Float4x4(m)) => {
+                for c in m {
                     put_f32(&mut out, c);
                 }
             }
@@ -2045,8 +2110,8 @@ fn encode_bmesh_extra_attrs(mesh: &crate::bmesh::Mesh, endian: Endian) -> Result
 }
 impl NativeEngine {
     fn mesh_summary_for(&self, mesh: Handle) -> Result<MeshSummary> {
-        let doc = self.live_document();
-        let me = self.live_value(mesh)?;
+        let doc = self.document();
+        let me = self.value(mesh)?;
         let schema = require_modern_mesh(doc, me)?;
         mesh_summary(doc, me, &schema)
     }
@@ -2056,10 +2121,10 @@ impl NativeEngine {
     /// vertex group weights, and shape keys so topology edits preserve and interpolate them.
     pub fn bmesh_read(&self, h: Handle) -> Result<crate::bmesh::Mesh> {
         let mesh = self.mesh_target_read(h)?;
-        let doc = self.live_document();
+        let doc = self.document();
         let authored = doc.mesh(mesh.old())?;
         let mut out = blend_mesh_to_bmesh(&authored)?;
-        populate_bmesh_attrs(doc, self.live_value(mesh)?, &authored, &mut out)?;
+        populate_bmesh_attrs(doc, self.value(mesh)?, &authored, &mut out)?;
         Ok(out)
     }
 
@@ -2073,7 +2138,7 @@ impl NativeEngine {
     fn bmesh_write_on(&mut self, target: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
         let summary = self.mesh_summary_for(target)?;
         let geometry = bmesh_to_geometry(mesh, &summary)?;
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let extra_attrs = encode_bmesh_extra_attrs(mesh, endian)?;
         let preserve = !mesh.attrs.is_empty();
         let plan = self.build_replace_plan(target, &geometry, false, extra_attrs, preserve)?;
@@ -2090,11 +2155,11 @@ impl NativeEngine {
     }
 
     fn write_bmesh_shape_keys(&mut self, mesh_handle: Handle, mesh: &crate::bmesh::Mesh) -> Result<()> {
-        let key_old = self.live_value(mesh_handle)?.ptr("key");
+        let key_old = self.value(mesh_handle)?.ptr("key");
         if key_old == 0 {
             return Ok(());
         }
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let new_verts = mesh.positions.len();
         let updates: Vec<(u64, Vec<u8>)> = mesh
             .attrs

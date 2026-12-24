@@ -431,8 +431,8 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         width,
         height,
         samples: integer(params, "samples", 16),
-        margin: integer(params, "margin", 0),
-        margin_type: text("margin_type", "EXTEND"),
+        margin: integer(params, "margin", 16),
+        margin_type: text("margin_type", "ADJACENT_FACES"),
         material_slots,
         normal_space: text("normal_space", "TANGENT"),
         normal_r: text("normal_r", "POS_X"),
@@ -2121,8 +2121,8 @@ mod tests {
                 width: 1024,
                 height: 1024,
                 samples: 16,
-                margin: 0,
-                margin_type: "EXTEND".into(),
+                margin: 16,
+                margin_type: "ADJACENT_FACES".into(),
                 material_slots: Vec::new(),
                 normal_space: "TANGENT".into(),
                 normal_r: "POS_X".into(),
@@ -2165,7 +2165,7 @@ mod tests {
                 height: 256,
                 samples: 4,
                 margin: 8,
-                margin_type: "EXTEND".into(),
+                margin_type: "ADJACENT_FACES".into(),
                 material_slots: Vec::new(),
                 normal_space: "TANGENT".into(),
                 normal_r: "POS_X".into(),
@@ -2700,6 +2700,8 @@ mod tests {
                 "AO",
                 "--bake-margin",
                 "3",
+                "--bake-margin-type",
+                "ADJACENT_FACES",
                 "--out-png",
                 "/maps/.stage/bake.png",
             ]
@@ -2728,7 +2730,9 @@ mod tests {
                 "--bake-type",
                 "COMBINED",
                 "--bake-margin",
-                "0",
+                "16",
+                "--bake-margin-type",
+                "ADJACENT_FACES",
                 "--out-exr",
                 "c.exr",
             ]
@@ -2886,11 +2890,11 @@ mod tests {
             let exported = export(&engine, &request(&out, params)).unwrap();
             let argv = std::fs::read_to_string(tools.join("argv")).unwrap();
             let argv: Vec<&str> = argv.lines().collect();
-            assert_eq!(argv.len(), 14);
+            assert_eq!(argv.len(), 16);
             assert!(argv[1].ends_with("/scene.bsg") && argv[3].ends_with("/scene.bin"));
             assert_eq!([argv[0], argv[2]], ["--scene", "--arena"]);
             assert_eq!(
-                argv[4..13],
+                argv[4..15],
                 [
                     "--device",
                     "CPU",
@@ -2900,12 +2904,14 @@ mod tests {
                     "AO",
                     "--bake-margin",
                     "1",
+                    "--bake-margin-type",
+                    "ADJACENT_FACES",
                     "--out-png",
                 ]
             );
             // The worker bakes into the scratch folder of the command, beside the scene, and
             // keeps its temporary files there.
-            let baked = Path::new(argv[13]);
+            let baked = Path::new(argv[15]);
             let scratch = Path::new(argv[1]).parent().unwrap();
             assert_eq!(baked.file_name().unwrap(), "bake.png");
             assert_eq!(baked.parent().unwrap(), scratch);
@@ -3021,7 +3027,7 @@ mod tests {
             assert_eq!(result["device"], "METAL");
             assert_eq!(
                 (result["samples"].as_u64(), result["margin"].as_u64()),
-                (Some(16), Some(0))
+                (Some(16), Some(16))
             );
             assert_eq!(host.slots, 1);
             let path = base.join("new/deep/light.exr");
@@ -3033,8 +3039,10 @@ mod tests {
             let argv = std::fs::read_to_string(tools.join("argv")).unwrap();
             let argv: Vec<&str> = argv.lines().collect();
             assert_eq!(argv[5], "METAL");
-            assert_eq!(argv[12], "--out-exr");
-            assert!(argv[13].ends_with("/bake.exr"));
+            assert_eq!(argv[12], "--bake-margin-type");
+            assert_eq!(argv[13], "ADJACENT_FACES");
+            assert_eq!(argv[14], "--out-exr");
+            assert!(argv[15].ends_with("/bake.exr"));
             assert_eq!(
                 host.events,
                 [("before", path.clone(), false), ("after", path, true)]

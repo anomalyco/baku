@@ -298,7 +298,7 @@ fn store(engine: &mut NativeEngine, object: Handle, name: &str, v: &[f32]) -> Do
 fn clear_keys(engine: &mut NativeEngine, object: Handle, name: &str, width: usize) -> DomResult<()> {
     let path = data_path(name);
     let frames: Vec<f32> = {
-        let action = own_action(engine.live_document(), engine.live_value(object)?);
+        let action = own_action(engine.document(), engine.value(object)?);
         keys(action.as_ref(), &path, width)
             .into_iter()
             .map(|key| key.0)
@@ -421,8 +421,8 @@ pub(super) fn key(
     let (object, _) = claim(ctx, entity, name, kind)?;
     let n = width(kind);
     let path = data_path(name);
-    let value = ctx.engine.live_value(object).map_err(shim_err)?;
-    let action = own_action(ctx.engine.live_document(), value);
+    let value = ctx.engine.value(object).map_err(shim_err)?;
+    let action = own_action(ctx.engine.document(), value);
     let old = keys(action.as_ref(), &path, n);
     if stored(value, name, n).is_none() {
         store(ctx.engine, object, name, &fresh[0].1[..n]).map_err(shim_err)?;
@@ -469,13 +469,13 @@ fn interpolate(
         return Ok(());
     }
     let mut edits = engine.field_edits();
-    let value = engine.live_value(object)?;
+    let value = engine.value(object)?;
     let data = ba_blend::rig::anim_data(value).ok_or_else(|| fail("keyed object lost its action"))?;
     let action = engine
-        .live_document()
+        .document()
         .get(data.action)
         .ok_or_else(|| fail("keyed object lost its action"))?;
-    let parsed = own_action(engine.live_document(), value)
+    let parsed = own_action(engine.document(), value)
         .ok_or_else(|| fail("keyed object has an unreadable action"))?;
     for curve in curves(&parsed, path) {
         let raw = action
@@ -523,8 +523,8 @@ pub unsafe extern "C" fn ba_actor_channel_get(
         let value = engine::with_engine(scene, |ctx| {
             let (object, binding) = bound(ctx, &entity)?;
             let actor = describe(&binding.eval_id).map_err(shim_err)?;
-            let blend = ctx.engine.live_document();
-            let value = ctx.engine.live_value(object).map_err(shim_err)?;
+            let blend = ctx.engine.document();
+            let value = ctx.engine.value(object).map_err(shim_err)?;
             let hash = channel_hash(&name);
             sample(blend, value, &binding, &actor, frame, scene_fps(blend))
                 .map_err(shim_err)?

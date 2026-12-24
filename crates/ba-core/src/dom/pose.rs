@@ -41,7 +41,7 @@ impl NativeEngine {
     /// bones in depth-first order. Does not touch the document when the pose already matches.
     pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
         let (armature, up_to_date) = {
-            let obj = self.live_value(object)?;
+            let obj = self.value(object)?;
             if obj.ty() != "Object" {
                 return Ok(None);
             }
@@ -52,7 +52,7 @@ impl NativeEngine {
             let bones = self.bones(arm_handle)?;
             let mut bone_specs = Vec::with_capacity(bones.len());
             for &b in &bones {
-                let bv = self.live_value(b)?;
+                let bv = self.value(b)?;
                 let name = bv.string("name").to_owned();
                 let parent_name = bv
                     .follow("parent")
@@ -96,7 +96,7 @@ impl NativeEngine {
         let bones = self.bones(armature)?;
         let mut bone_specs = Vec::with_capacity(bones.len());
         for b in bones {
-            let bv = self.live_value(b)?;
+            let bv = self.value(b)?;
             let name = bv.string("name").to_owned();
             let parent_name = bv
                 .follow("parent")
@@ -192,6 +192,19 @@ impl NativeEngine {
                     if has_custom_scale_xyz {
                         e.floats(ch, "custom_scale_xyz", &[1.0, 1.0, 1.0])?;
                     }
+                    if let Some(s) = e.file.dna().find("bPoseChannel") {
+                        if e.file.dna().field(s, "scale_in").is_some() {
+                            e.floats(ch, "scale_in", &[1.0, 1.0, 1.0])?;
+                        }
+                        if e.file.dna().field(s, "scale_out").is_some() {
+                            e.floats(ch, "scale_out", &[1.0, 1.0, 1.0])?;
+                        }
+                        if e.file.dna().field(s, "limitmin").is_some() {
+                            let p = std::f32::consts::PI;
+                            e.floats(ch, "limitmin", &[-p, -p, -p])?;
+                            e.floats(ch, "limitmax", &[p, p, p])?;
+                        }
+                    }
                     e.floats(ch, "chan_mat", &IDENTITY4)?;
                     e.floats(ch, "pose_mat", &IDENTITY4)?;
                     e.floats(ch, "constinv", &IDENTITY4)?;
@@ -217,7 +230,7 @@ impl NativeEngine {
             .items(super::Kind::Object)
             .into_iter()
             .filter(|&ob| {
-                self.live_value(ob)
+                self.value(ob)
                     .is_ok_and(|v| v.ptr("id.lib") == 0 && v.ptr("data") == arm_old)
             })
             .collect();
@@ -234,13 +247,13 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        let object = self.live_value(armature)?;
+        let object = self.value(armature)?;
         let data = object
             .follow("data")
             .filter(|data| object.ty() == "Object" && data.ty() == "bArmature")
             .ok_or_else(|| ShimError::invalid("expected an armature object"))?;
         let name = object.id_name();
-        let file = self.live_document();
+        let file = self.document();
         // The evaluator binds the rig by name.
         if file
             .ids("OB")

@@ -802,6 +802,9 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeBsdfTransparent" => 138,
         "ShaderNodeAmbientOcclusion" => 140,
         "ShaderNodeNewGeometry" => 141,
+        "ShaderNodeVectorCurve" => 110,
+        "ShaderNodeRGBCurve" => 111,
+        "ShaderNodeFloatCurve" => 709,
         "ShaderNodeCameraData" => 114,
         "ShaderNodeTexImage" => 143,
         "ShaderNodeTexEnvironment" => 144,
@@ -817,7 +820,7 @@ fn legacy_node_type(idname: &str) -> i16 {
         "ShaderNodeBump" => 170,
         "ShaderNodeBrightContrast" => 171,
         "ShaderNodeLightPath" => 172,
-        "ShaderNodeFresnel" => 173,
+        "ShaderNodeFresnel" => 127,
         "ShaderNodeLayerWeight" => 174,
         "ShaderNodeObjectInfo" => 175,
         "ShaderNodeVolumeScatter" => 181,
@@ -1089,12 +1092,41 @@ fn init_constraint_defaults(e: &mut Edit<'_>, key: Key, kind_id: i32) -> Result<
         .map_or("", |spec| spec.ty);
     match kind_id {
         1 => {
-            e.int(key, "flag", 511)?;
+            e.int(key, "flag", 1023)?;
             floats_if(e, key, ty, "invmat", &IDENTITY4)?;
         }
         2 => {
-            e.int(key, "reserved1", 4)?;
+            e.int(key, "reserved1", 5)?;
             e.int(key, "reserved2", 1)?;
+        }
+        4 => {
+            int_if(e, key, ty, "trackflag", 1)?;
+            int_if(e, key, ty, "upflag", 2)?;
+        }
+        12 => {
+            int_if(e, key, ty, "type", 20)?;
+            int_if(e, key, ty, "mix_mode", 1)?;
+        }
+        13 => {
+            int_if(e, key, ty, "trackflag", 1)?;
+            int_if(e, key, ty, "lockflag", 2)?;
+        }
+        15 => {
+            int_if(e, key, ty, "plane", 1)?;
+            floats_if(e, key, ty, "bulge", &[1.0_f32])?;
+            floats_if(e, key, ty, "bulge_min", &[1.0_f32])?;
+            floats_if(e, key, ty, "bulge_max", &[1.0_f32])?;
+        }
+        16 => {
+            int_if(e, key, ty, "minmaxflag", 2)?;
+        }
+        20 => {
+            int_if(e, key, ty, "projAxis", 2)?;
+            int_if(e, key, ty, "projAxisSpace", 1)?;
+        }
+        24 => {
+            int_if(e, key, ty, "flag", 1)?;
+            floats_if(e, key, ty, "volume", &[1.0_f32])?;
         }
         3 => {
             e.int(key, "flag", 1 | 16 | 32)?;
@@ -1163,7 +1195,7 @@ impl NativeEngine {
     fn tree_link_infos(&self, tree: Handle) -> Result<Vec<LinkInfo>> {
         let mut infos = Vec::new();
         for handle in self.collection_items(tree, "links")? {
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             if value.ty() != "bNodeLink" {
                 return Err(ShimError::invalid("tree links contain a non-link record"));
             }
@@ -1214,7 +1246,7 @@ impl NativeEngine {
             let Ok(handle) = self.handle(key) else {
                 continue;
             };
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             if value.ty() != "bNodeSocket" {
                 continue;
             }
@@ -1248,7 +1280,7 @@ impl NativeEngine {
         let mut socket_set = HashSet::new();
         let mut data_delete = HashSet::new();
         for &node in nodes {
-            let value = self.live_value(node)?;
+            let value = self.value(node)?;
             if value.ty() != "bNode" {
                 return Err(ShimError::invalid("expected a node"));
             }
@@ -1259,7 +1291,7 @@ impl NativeEngine {
             }
             for list in ["inputs", "outputs"] {
                 for socket in self.collection_items(node, list)? {
-                    let socket_value = self.live_value(socket)?;
+                    let socket_value = self.value(socket)?;
                     if socket_value.ty() != "bNodeSocket" {
                         return Err(ShimError::invalid(
                             "node socket list contains a non-socket record",
@@ -1311,7 +1343,7 @@ impl NativeEngine {
             if !seen.insert(handle.key) {
                 continue;
             }
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             if value.ty() != "Bone" {
                 return Err(ShimError::invalid(
                     "armature bone list contains a non-bone record",
@@ -1328,7 +1360,7 @@ impl NativeEngine {
 
     /// List an object's modifier records in ListBase order.
     pub fn modifiers(&self, object: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(object)?.ty() != "Object" {
+        if self.value(object)?.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
         self.collection_items(object, "modifiers")
@@ -1337,7 +1369,7 @@ impl NativeEngine {
     /// Find a modifier on an object by its (unique) name.
     pub fn find_modifier(&self, object: Handle, name: &str) -> Result<Handle> {
         for handle in self.modifiers(object)? {
-            if self.live_value(handle)?.string("modifier.name") == name {
+            if self.value(handle)?.string("modifier.name") == name {
                 return Ok(handle);
             }
         }
@@ -1346,7 +1378,7 @@ impl NativeEngine {
 
     /// Return the canonical modifier kind name for a modifier record.
     pub fn modifier_kind(&self, modifier: Handle) -> Result<&'static str> {
-        let value = self.live_value(modifier)?;
+        let value = self.value(modifier)?;
         let base = value
             .field("modifier")
             .ok_or_else(|| ShimError::invalid("expected a modifier record"))?;
@@ -1358,7 +1390,7 @@ impl NativeEngine {
     pub fn create_modifier(&mut self, object: Handle, kind: &str, name: &str) -> Result<Handle> {
         let spec = modifier_spec(kind)?;
         text_arg(name, MAX_TEXT, "modifier name")?;
-        if self.live_value(object)?.ty() != "Object" {
+        if self.value(object)?.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
         self.writable(object)?;
@@ -1386,7 +1418,7 @@ impl NativeEngine {
 
     /// Unlink and delete one modifier record from an object.
     pub fn remove_modifier(&mut self, object: Handle, modifier: Handle) -> Result<()> {
-        if self.live_value(object)?.ty() != "Object" {
+        if self.value(object)?.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
         self.writable(object)?;
@@ -1410,7 +1442,7 @@ impl NativeEngine {
 
     /// List an Object's or pose channel's constraint records.
     pub fn constraints(&self, owner: Handle) -> Result<Vec<Handle>> {
-        let ty = self.live_value(owner)?.ty();
+        let ty = self.value(owner)?.ty();
         if !matches!(ty, "Object" | "bPoseChannel") {
             return Err(ShimError::invalid("expected an Object or pose channel"));
         }
@@ -1420,7 +1452,7 @@ impl NativeEngine {
     /// Find a constraint on an Object or pose channel by name.
     pub fn find_constraint(&self, owner: Handle, name: &str) -> Result<Handle> {
         for handle in self.constraints(owner)? {
-            if self.live_value(handle)?.string("name") == name {
+            if self.value(handle)?.string("name") == name {
                 return Ok(handle);
             }
         }
@@ -1429,7 +1461,7 @@ impl NativeEngine {
 
     /// Return the canonical constraint kind name.
     pub fn constraint_kind(&self, constraint: Handle) -> Result<&'static str> {
-        let value = self.live_value(constraint)?;
+        let value = self.value(constraint)?;
         if value.ty() != "bConstraint" {
             return Err(ShimError::invalid("expected a constraint"));
         }
@@ -1446,7 +1478,7 @@ impl NativeEngine {
     ) -> Result<Handle> {
         let spec = constraint_spec(kind)?;
         text_arg(name, MAX_TEXT, "constraint name")?;
-        let owner_ty = self.live_value(owner_handle)?.ty();
+        let owner_ty = self.value(owner_handle)?.ty();
         if !matches!(owner_ty, "Object" | "bPoseChannel") {
             return Err(ShimError::invalid("expected an Object or pose channel"));
         }
@@ -1481,12 +1513,12 @@ impl NativeEngine {
 
     /// Unlink and delete a constraint and its typed data block.
     pub fn remove_constraint(&mut self, owner_handle: Handle, constraint: Handle) -> Result<()> {
-        let owner_ty = self.live_value(owner_handle)?.ty();
+        let owner_ty = self.value(owner_handle)?.ty();
         if !matches!(owner_ty, "Object" | "bPoseChannel") {
             return Err(ShimError::invalid("expected an Object or pose channel"));
         }
         self.writable(owner_handle)?;
-        let value = self.live_value(constraint)?;
+        let value = self.value(constraint)?;
         if value.ty() != "bConstraint" {
             return Err(ShimError::invalid("expected a constraint"));
         }
@@ -1515,7 +1547,7 @@ impl NativeEngine {
 
     /// Ensure an Object has an allocated `SoftBody` (`Object.soft`) with Blender defaults.
     pub fn ensure_object_softbody(&mut self, object: Handle) -> Result<Handle> {
-        if self.live_value(object)?.ty() != "Object" {
+        if self.value(object)?.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
         self.writable(object)?;
@@ -1580,7 +1612,7 @@ impl NativeEngine {
 
     /// Return the embedded shader node tree of a Material or World, if present.
     pub fn node_tree(&self, owner: Handle) -> Result<Option<Handle>> {
-        let ty = self.live_value(owner)?.ty();
+        let ty = self.value(owner)?.ty();
         if !matches!(ty, "Material" | "World" | "Scene") {
             return Err(ShimError::invalid("expected a Material, World or Scene"));
         }
@@ -1591,13 +1623,13 @@ impl NativeEngine {
     /// World through `nodetree`, enabling `use_nodes`.
     pub fn create_node_tree(&mut self, owner: Handle, name: &str) -> Result<Handle> {
         text_arg(name, 255, "node tree name")?;
-        let owner_ty = self.live_value(owner)?.ty();
+        let owner_ty = self.value(owner)?.ty();
         if !matches!(owner_ty, "Material" | "World" | "Scene") {
             return Err(ShimError::invalid("expected a Material, World or Scene"));
         }
         let is_scene = owner_ty == "Scene";
         self.writable(owner)?;
-        if self.live_value(owner)?.ptr("nodetree") != 0 {
+        if self.value(owner)?.ptr("nodetree") != 0 {
             return Err(ShimError::value("owner already has a node tree"));
         }
         let id_owner = owner.key.owner;
@@ -1612,6 +1644,7 @@ impl NativeEngine {
         let key = self.edit(move |e| {
             let tree = e.add(id_owner, "bNodeTree", 1)?;
             e.string(tree, "id.name", &full_name)?;
+            e.int(tree, "id.flag", 1024)?;
             e.int(tree, "id.us", 1)?;
             e.string(tree, "idname", tree_idname)?;
             e.int(tree, "type", tree_type)?;
@@ -1660,7 +1693,7 @@ impl NativeEngine {
 
     /// List a tree's nodes in ListBase order.
     pub fn nodes(&self, tree: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.collection_items(tree, "nodes")
@@ -1668,7 +1701,7 @@ impl NativeEngine {
 
     /// List a tree's links in ListBase order.
     pub fn links(&self, tree: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.collection_items(tree, "links")
@@ -1677,7 +1710,7 @@ impl NativeEngine {
     /// Find a node by name (or user label).
     pub fn find_node(&self, tree: Handle, name: &str) -> Result<Handle> {
         for handle in self.nodes(tree)? {
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             if value.string("name") == name || value.string("label") == name {
                 return Ok(handle);
             }
@@ -1687,7 +1720,7 @@ impl NativeEngine {
 
     /// List a node's input sockets.
     pub fn inputs(&self, node: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(node)?.ty() != "bNode" {
+        if self.value(node)?.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         self.collection_items(node, "inputs")
@@ -1695,7 +1728,7 @@ impl NativeEngine {
 
     /// List a node's output sockets.
     pub fn outputs(&self, node: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(node)?.ty() != "bNode" {
+        if self.value(node)?.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         self.collection_items(node, "outputs")
@@ -1711,7 +1744,7 @@ impl NativeEngine {
     /// Find a socket on a node by identifier, display name, or idname.
     pub fn find_socket(&self, node: Handle, name: &str) -> Result<Handle> {
         for handle in self.sockets(node)? {
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             if value.string("identifier") == name
                 || value.string("name") == name
                 || value.string("idname") == name
@@ -1741,7 +1774,7 @@ impl NativeEngine {
         if !location.iter().all(|value| value.is_finite()) {
             return Err(ShimError::value("non-finite node location"));
         }
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
@@ -1782,6 +1815,12 @@ impl NativeEngine {
                 "ShaderNodeBsdfGlass" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
                     (4, 0)
                 }
+                "ShaderNodeBsdfMetallic" => (4, 1),
+                "ShaderNodeBsdfSheen" | "ShaderNodeDisplacement" => (1, 0),
+                "ShaderNodeSubsurfaceScattering" => (6, 0),
+                "ShaderNodeAmbientOcclusion" => (16, 0),
+                "ShaderNodeBevel" => (4, 0),
+                "ShaderNodeTexWhiteNoise" => (3, 0),
                 "ShaderNodeBsdfRefraction" => (0, 0),
                 _ => (0, 0),
             };
@@ -1825,7 +1864,7 @@ impl NativeEngine {
         text_arg(idname, MAX_TEXT, "socket idname")?;
         text_arg(identifier, MAX_TEXT, "socket identifier")?;
         text_arg(name, MAX_TEXT, "socket name")?;
-        if self.live_value(node)?.ty() != "bNode" {
+        if self.value(node)?.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         self.writable(node)?;
@@ -1900,7 +1939,7 @@ impl NativeEngine {
         expected: &str,
         index: Option<i32>,
     ) -> Result<Key> {
-        let value = self.live_value(socket)?;
+        let value = self.value(socket)?;
         if value.ty() != "bNodeSocket" {
             return Err(ShimError::invalid("expected a socket"));
         }
@@ -1916,7 +1955,7 @@ impl NativeEngine {
         }
         let key = Key::data(socket.key.owner, old);
         let handle = self.handle(key)?;
-        let target = self.live_value(handle)?;
+        let target = self.value(handle)?;
         if target.ty() != expected {
             return Err(ShimError::invalid(format!(
                 "expected {expected}, got {}",
@@ -1941,13 +1980,13 @@ impl NativeEngine {
         if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
             return Err(ShimError::value("non-finite float socket range"));
         }
-        let value = self.live_value(socket)?;
+        let value = self.value(socket)?;
         let old = value.ptr("default_value");
         if old == 0 {
             return Err(ShimError::missing("socket has no default value"));
         }
         let key = Key::data(socket.key.owner, old);
-        let target = self.live_value(self.handle(key)?)?;
+        let target = self.value(self.handle(key)?)?;
         if target.ty() != "bNodeSocketValueFloat" {
             return Err(ShimError::invalid("float socket has no float default value"));
         }
@@ -2099,14 +2138,14 @@ impl NativeEngine {
         to_node: Handle,
         to_socket: Handle,
     ) -> Result<Handle> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
-        if self.live_value(from_node)?.ty() != "bNode"
-            || self.live_value(to_node)?.ty() != "bNode"
-            || self.live_value(from_socket)?.ty() != "bNodeSocket"
-            || self.live_value(to_socket)?.ty() != "bNodeSocket"
+        if self.value(from_node)?.ty() != "bNode"
+            || self.value(to_node)?.ty() != "bNode"
+            || self.value(from_socket)?.ty() != "bNodeSocket"
+            || self.value(to_socket)?.ty() != "bNodeSocket"
         {
             return Err(ShimError::invalid(
                 "link endpoints must be nodes and sockets",
@@ -2145,11 +2184,11 @@ impl NativeEngine {
         {
             return Err(ShimError::invalid("to socket is not an input of to node"));
         }
-        let from_value = self.live_value(from_socket)?;
+        let from_value = self.value(from_socket)?;
         if from_value.int("in_out") & 2 == 0 {
             return Err(ShimError::invalid("from socket is not an output"));
         }
-        let to_value = self.live_value(to_socket)?;
+        let to_value = self.value(to_socket)?;
         if to_value.int("in_out") & 1 == 0 {
             return Err(ShimError::invalid("to socket is not an input"));
         }
@@ -2179,11 +2218,11 @@ impl NativeEngine {
 
     /// Delete a link and repair the endpoint sockets' flags and link pointer.
     pub fn remove_link(&mut self, tree: Handle, link: Handle) -> Result<()> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
-        if self.live_value(link)?.ty() != "bNodeLink" {
+        if self.value(link)?.ty() != "bNodeLink" {
             return Err(ShimError::invalid("expected a node link"));
         }
         let infos = self.tree_link_infos(tree)?;
@@ -2211,11 +2250,11 @@ impl NativeEngine {
     /// Remove a socket from a node, deleting links that touched it and its
     /// default-value block when present.
     pub fn remove_socket(&mut self, tree: Handle, node: Handle, socket: Handle) -> Result<()> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
-        if self.live_value(node)?.ty() != "bNode" || self.live_value(socket)?.ty() != "bNodeSocket" {
+        if self.value(node)?.ty() != "bNode" || self.value(socket)?.ty() != "bNodeSocket" {
             return Err(ShimError::invalid("expected a node and socket"));
         }
         if !self
@@ -2234,7 +2273,7 @@ impl NativeEngine {
         } else {
             return Err(ShimError::missing("socket is not on this node"));
         };
-        let socket_value = self.live_value(socket)?;
+        let socket_value = self.value(socket)?;
         let default_old = socket_value.ptr("default_value");
         let owner = tree.key.owner;
         let infos = self.tree_link_infos(tree)?;
@@ -2325,11 +2364,11 @@ impl NativeEngine {
     /// Remove a node from a tree, together with its sockets, storage,
     /// default-value blocks, and every link that referenced it.
     pub fn remove_node(&mut self, tree: Handle, node: Handle) -> Result<()> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
-        if self.live_value(node)?.ty() != "bNode" {
+        if self.value(node)?.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         if !self
@@ -2345,7 +2384,7 @@ impl NativeEngine {
 
     /// Detach and delete an owner's entire node tree and all of its records.
     pub fn remove_node_tree(&mut self, owner: Handle) -> Result<()> {
-        let ty = self.live_value(owner)?.ty();
+        let ty = self.value(owner)?.ty();
         if !matches!(ty, "Material" | "World") {
             return Err(ShimError::invalid("expected a Material or World"));
         }
@@ -2353,7 +2392,7 @@ impl NativeEngine {
         let Some(tree) = self.ptr(owner, "nodetree")? else {
             return Ok(());
         };
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("nodetree does not point to a node tree"));
         }
         let nodes = self.collection_items(tree, "nodes")?;
@@ -2364,7 +2403,7 @@ impl NativeEngine {
 
     /// Root bones in `bArmature.bonebase` order.
     pub fn root_bones(&self, armature: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(armature)?.ty() != "bArmature" {
+        if self.value(armature)?.ty() != "bArmature" {
             return Err(ShimError::invalid("expected an armature"));
         }
         self.collection_items(armature, "bonebase")
@@ -2377,7 +2416,7 @@ impl NativeEngine {
 
     /// Direct child bones in `Bone.childbase` order.
     pub fn bone_children(&self, bone: Handle) -> Result<Vec<Handle>> {
-        if self.live_value(bone)?.ty() != "Bone" {
+        if self.value(bone)?.ty() != "Bone" {
             return Err(ShimError::invalid("expected a bone"));
         }
         self.collection_items(bone, "childbase")
@@ -2386,7 +2425,7 @@ impl NativeEngine {
     /// Find a bone by its unique name within an armature.
     pub fn find_bone(&self, armature: Handle, name: &str) -> Result<Handle> {
         for handle in self.bones(armature)? {
-            if self.live_value(handle)?.string("name") == name {
+            if self.value(handle)?.string("name") == name {
                 return Ok(handle);
             }
         }
@@ -2406,17 +2445,17 @@ impl NativeEngine {
         text_arg(name, MAX_TEXT, "bone name")?;
         finite3(head, "bone head")?;
         finite3(tail, "bone tail")?;
-        if self.live_value(armature)?.ty() != "bArmature" {
+        if self.value(armature)?.ty() != "bArmature" {
             return Err(ShimError::invalid("expected an armature"));
         }
         self.writable(armature)?;
         let all_bones = self.collect_bone_tree(armature)?;
         let mut existing_names = Vec::with_capacity(all_bones.len());
         for &bone in &all_bones {
-            existing_names.push(self.live_value(bone)?.string("name").to_owned());
+            existing_names.push(self.value(bone)?.string("name").to_owned());
         }
         if let Some(parent_handle) = parent {
-            if self.live_value(parent_handle)?.ty() != "Bone" {
+            if self.value(parent_handle)?.ty() != "Bone" {
                 return Err(ShimError::invalid("parent is not a bone"));
             }
             if !all_bones
@@ -2443,7 +2482,7 @@ impl NativeEngine {
         }
         let arm_orientation = vec_roll_to_mat3(arm_vec, 0.0);
         let (local_head, local_tail, local_orientation) = if let Some(parent_handle) = parent {
-            let parent_value = self.live_value(parent_handle)?;
+            let parent_value = self.value(parent_handle)?;
             let parent_tail = parent_value.floats::<3>("arm_tail");
             let parent_rot = mat3_from_arm_mat(&parent_value.floats::<16>("arm_mat"));
             let parent_rot_inv = mat3_transpose(&parent_rot);
@@ -2492,6 +2531,16 @@ impl NativeEngine {
             e.int(bone, "segments", 1)?;
             e.int(bone, "inherit_scale_mode", 0)?;
             e.int(bone, "flag", 0)?;
+            floats_if(e, bone, "Bone", "dist", &[0.25_f32])?;
+            floats_if(e, bone, "Bone", "weight", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "rad_head", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "rad_tail", &[0.05_f32])?;
+            floats_if(e, bone, "Bone", "xwidth", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "zwidth", &[0.1_f32])?;
+            floats_if(e, bone, "Bone", "ease1", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "ease2", &[1.0_f32])?;
+            floats_if(e, bone, "Bone", "scale_in", &[1.0_f32, 1.0, 1.0])?;
+            floats_if(e, bone, "Bone", "scale_out", &[1.0_f32, 1.0, 1.0])?;
             if let Some(parent_key) = parent_key {
                 e.push(parent_key, "childbase", bone)?;
             } else {
@@ -2504,11 +2553,11 @@ impl NativeEngine {
 
     /// Remove a bone and its descendant subtree, keeping both bone lists valid.
     pub fn remove_bone(&mut self, armature: Handle, bone: Handle) -> Result<()> {
-        if self.live_value(armature)?.ty() != "bArmature" {
+        if self.value(armature)?.ty() != "bArmature" {
             return Err(ShimError::invalid("expected an armature"));
         }
         self.writable(armature)?;
-        if self.live_value(bone)?.ty() != "Bone" {
+        if self.value(bone)?.ty() != "Bone" {
             return Err(ShimError::invalid("expected a bone"));
         }
         let all_bones = self.collect_bone_tree(armature)?;
@@ -2529,7 +2578,7 @@ impl NativeEngine {
         }
         let mut links = Vec::with_capacity(removal.len());
         for &handle in &removal {
-            let parent = self.live_value(handle)?.ptr("parent");
+            let parent = self.value(handle)?.ptr("parent");
             links.push((handle.key, parent));
         }
         let owner = armature.key.owner;
@@ -2556,7 +2605,7 @@ impl NativeEngine {
         &self,
         bone: Handle,
     ) -> Result<([f32; 3], [f32; 3], f32, f32, bool, Option<Handle>)> {
-        let v = self.live_value(bone)?;
+        let v = self.value(bone)?;
         if v.ty() != "Bone" {
             return Err(ShimError::invalid("expected a bone"));
         }
@@ -2684,7 +2733,7 @@ impl NativeEngine {
             return Err(ShimError::value("non-finite bone roll"));
         }
         let (flag, parent_old) = {
-            let v = self.live_value(bone)?;
+            let v = self.value(bone)?;
             if v.ty() != "Bone" {
                 return Err(ShimError::invalid("expected a bone"));
             }
@@ -2706,7 +2755,7 @@ impl NativeEngine {
 
     pub fn set_edit_bone_use_connect(&mut self, bone: Handle, connect: bool) -> Result<()> {
         let (arm_head, arm_tail, arm_roll, old_flag, parent_old) = {
-            let v = self.live_value(bone)?;
+            let v = self.value(bone)?;
             if v.ty() != "Bone" {
                 return Err(ShimError::invalid("expected a bone"));
             }
@@ -2740,7 +2789,7 @@ impl NativeEngine {
 
     pub fn set_edit_bone_parent(&mut self, bone: Handle, parent: Option<Handle>) -> Result<()> {
         let (arm_head, arm_tail, arm_roll, old_flag, old_parent) = {
-            let v = self.live_value(bone)?;
+            let v = self.value(bone)?;
             if v.ty() != "Bone" {
                 return Err(ShimError::invalid("expected a bone"));
             }
@@ -2755,11 +2804,11 @@ impl NativeEngine {
         self.writable(bone)?;
         let owner = bone.owner();
         let armature = self.handle(Key::id(owner))?;
-        if self.live_value(armature)?.ty() != "bArmature" {
+        if self.value(armature)?.ty() != "bArmature" {
             return Err(ShimError::invalid("expected an armature owner"));
         }
         if let Some(p) = parent {
-            if self.live_value(p)?.ty() != "Bone" || p.owner() != owner {
+            if self.value(p)?.ty() != "Bone" || p.owner() != owner {
                 return Err(ShimError::value("parent bone belongs to another armature"));
             }
             let mut cursor = Some(p);
@@ -2769,7 +2818,7 @@ impl NativeEngine {
                     return Err(ShimError::value("bone parent cycle"));
                 }
                 depth += 1;
-                let p_old = self.live_value(cur)?.ptr("parent");
+                let p_old = self.value(cur)?.ptr("parent");
                 cursor = if p_old == 0 {
                     None
                 } else {
@@ -2818,7 +2867,7 @@ impl NativeEngine {
         &self,
         tree: Handle,
     ) -> Result<Vec<(String, String, String, String, bool)>> {
-        let view = self.live_value(tree)?;
+        let view = self.value(tree)?;
         if view.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
@@ -2837,7 +2886,7 @@ impl NativeEngine {
             if addr == 0 || !seen.insert(addr) {
                 continue;
             }
-            let Some(item) = self.live_document().get(addr) else {
+            let Some(item) = self.document().get(addr) else {
                 continue;
             };
             match item.ty() {
@@ -2881,7 +2930,7 @@ impl NativeEngine {
         socket_type: &str,
         description: &str,
     ) -> Result<(String, String, String, bool)> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         self.writable(tree)?;
@@ -3001,7 +3050,7 @@ impl NativeEngine {
                 .into_iter()
                 .filter(|&n| {
                     engine
-                        .live_value(n)
+                        .value(n)
                         .is_ok_and(|v| v.string("idname") == target_idname)
                 })
                 .collect();
@@ -3131,6 +3180,7 @@ mod tests {
     fn shader_node_socket_link_crud_and_deep_removal() {
         let mut engine = NativeEngine::new().unwrap();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine
             .create_node_tree(material, "Shader Nodetree")
             .unwrap();
@@ -3380,6 +3430,7 @@ mod tests {
     fn vector_socket_writes_match_sdna_field_width() {
         let mut engine = NativeEngine::new().unwrap();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine.create_node(tree, "ShaderNodeBump", "Bump").unwrap();
         let sock = engine
@@ -3610,6 +3661,7 @@ mod tests {
                 .create_node(material, "ShaderNodeMath", "Bad")
                 .is_err()
         );
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         assert!(engine.create_node_tree(material, "Again").is_err());
         assert!(engine.create_node(tree, "ShaderNodeMath", "").is_err());

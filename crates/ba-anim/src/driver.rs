@@ -376,11 +376,13 @@ impl Drivers {
 }
 
 /// Blender 5.3 F-Curve modifier stack for a driver curve (`fmodifier.cc`).
-struct DriverModifiers {
+#[derive(Clone, Debug)]
+pub(crate) struct DriverModifiers {
     stack: Vec<DriverMod>,
     integer: bool,
 }
 
+#[derive(Clone, Debug)]
 struct DriverMod {
     flag: i64,
     influence: f32,
@@ -391,13 +393,14 @@ struct DriverMod {
     kind: DriverModKind,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct EnvelopePoint {
     min: f32,
     max: f32,
     time: f32,
 }
 
+#[derive(Clone, Debug)]
 enum DriverModKind {
     Generator {
         mode: i64,
@@ -477,7 +480,7 @@ impl DriverMod {
 }
 
 impl DriverModifiers {
-    fn read(curve: Value<'_>) -> Option<Self> {
+    pub(crate) fn read(curve: Value<'_>) -> Option<Self> {
         if curve.int("flag") & FCURVE_MOD_OFF != 0 {
             return None;
         }
@@ -616,6 +619,55 @@ impl DriverModifiers {
     }
 
     /// Mirrors Blender's `evaluate_fcurve_driver` + `evaluate_fcurve_ex`.
+    pub(crate) fn from_noise(noise: Vec<crate::fmodifier::Noise>) -> Self {
+        Self {
+            stack: noise
+                .into_iter()
+                .map(|n| DriverMod {
+                    flag: i64::from(n.flag),
+                    influence: n.influence,
+                    sfra: n.sfra,
+                    efra: n.efra,
+                    blendin: n.blendin,
+                    blendout: n.blendout,
+                    kind: DriverModKind::Noise {
+                        modern: n,
+                        legacy: false,
+                    },
+                })
+                .collect(),
+            integer: false,
+        }
+    }
+
+    pub(crate) fn as_noise(&self) -> Option<Vec<crate::fmodifier::Noise>> {
+        let mut out = Vec::with_capacity(self.stack.len());
+        for m in &self.stack {
+            match &m.kind {
+                DriverModKind::Noise {
+                    modern,
+                    legacy: false,
+                } => out.push(*modern),
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) fn evaluate_fcurve(
+        &self,
+        curve: &ba_blend::rig::FCurve,
+        frame: f32,
+    ) -> anyhow::Result<f32> {
+        if curve.cycles.is_some() {
+            let mut bare = curve.clone();
+            bare.cycles = None;
+            self.evaluate_driver_curve(frame, Some(&bare))
+        } else {
+            self.evaluate_driver_curve(frame, Some(curve))
+        }
+    }
+
     fn evaluate_driver_curve(
         &self,
         evaltime: f32,
@@ -670,6 +722,9 @@ impl DriverModifiers {
                     before_cycles,
                     after_cycles,
                 } => {
+                    if idx != 0 {
+                        continue;
+                    }
                     let (nt, ofs) = eval_cycles_time(
                         remap,
                         devaltime,

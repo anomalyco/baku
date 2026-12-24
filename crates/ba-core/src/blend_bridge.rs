@@ -103,6 +103,26 @@ impl BlendSidecar {
             polygons: Arc::new(HashMap::new()),
         }
     }
+    /// Apply an incremental SDNA block delta to this sidecar without lowering.
+    /// Mutates the underlying `Blend` in place when uniquely owned, avoiding
+    /// copy-on-write cloning of overlay metadata across consecutive edits.
+    pub(crate) fn apply_delta_unlowered(
+        &mut self,
+        delta: ba_blend::BlockDelta,
+        empty_graph: Arc<Snapshot>,
+    ) -> ba_blend::Result<()> {
+        if let Some(blend) = Arc::get_mut(&mut self.blend) {
+            blend.apply_delta_in_place(delta)?;
+        } else {
+            self.blend = Arc::new(self.blend.with_delta(delta)?);
+        }
+        self.original = empty_graph;
+        self.warnings.clear();
+        if !self.polygons.is_empty() {
+            self.polygons = Arc::new(HashMap::new());
+        }
+        Ok(())
+    }
     /// Share the parsed SDNA stream while updating the evaluated snapshot.
     pub fn with_original(&self, original: Arc<Snapshot>, warnings: Vec<String>) -> Self {
         Self {
@@ -1907,7 +1927,6 @@ fn lower_impl(
     preserve_materials: bool,
     collect_cache: bool,
 ) -> Result<LoweredScene> {
-    surface::strand_proxy::begin();
     let key = |domain: &[u8], address| key(namespace, domain, address);
     let seeded = seed.is_some();
     let mut warnings = Vec::new();
@@ -1989,14 +2008,6 @@ fn lower_impl(
         cache_warnings,
     } = rigs::evaluate(blend, dir, &objects, frame);
     warnings.extend(cache_warnings);
-    for o in &objects {
-        if !linked.contains_key(&o.data) && ba_blend::strands::has_strands(blend, o.data) {
-            warnings.push(format!(
-                "Curves '{}' were left out: their data is damaged or too large",
-                o.name
-            ));
-        }
-    }
     // Resolve instance bindings first. Decode one source mesh at a time,
     // sharing its polygon buffers across all object material overrides.
     let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();
@@ -2082,6 +2093,15 @@ fn lower_impl(
                     scene.render.camera = id;
                 }
             }
+            ObjectType::Mesh
+                if blend.get(o.data).is_some_and(|v| v.ty() == "Curves") =>
+            {
+                // `nonmesh::collect` omits empty or zero-radius Curves; surface
+                // malformed or overflowing Curves data-blocks loudly instead of
+                // dropping the object silently.
+                ba_blend::strands::try_render_proxy(blend, o.data)
+                    .with_context(|| format!("Object '{}': invalid Curves data", o.name))?;
+            }
             ObjectType::Light if entity.visibility != 0 && lights.contains_key(&o.data) => {
                 light_objects.push((id, &lights[&o.data]));
             }
@@ -2152,6 +2172,7 @@ fn lower_impl(
         axes = cached.axes.clone();
     }
     surface::settings(blend, &mut scene, dir)?;
+    surface::shader_hair::stage_with_proxies(blend, &mut scene, &linked)?;
     apply_light_settings(blend, &mut scene, &|old| key(b"OB", old));
     let mut materials = std::mem::take(&mut scene.materials);
     surface::shader_attributes::stage_evaluated(
@@ -2307,7 +2328,12 @@ fn lower_impl(
                 .iter()
                 .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions(blend, &mesh, frame) {
+            let locked_owner = pending
+                .iter()
+                .filter_map(|(_, _, owner, _, _)| *owner)
+                .find(|o| blend.get(o.old).is_some_and(|v| v.int("shapeflag") & 1 != 0))
+                .map_or(0, |o| o.old);
+            match shapes::positions_for_object(blend, locked_owner, &mesh, frame) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -2552,7 +2578,7 @@ fn lower_impl(
         &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
-    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old));
+    surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old))?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {
         let mut base_order = Vec::new();
         if let Some(sc) = source {
@@ -3565,7 +3591,7 @@ pub fn evaluate_polygon_mesh(
     let skin = skins.get(&owner.old).cloned();
     if skin.is_none()
         && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+        && let Ok(positions) = shapes::positions_for_object(blend, owner.old, &mesh, frame)
     {
         mesh.positions = positions;
         mesh.normals.clear();

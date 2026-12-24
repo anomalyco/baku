@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 exr.workspace = true
-im = "15.1"
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }

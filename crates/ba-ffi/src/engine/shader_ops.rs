@@ -98,7 +98,7 @@ fn add_storage(
     ty: &str,
     fields: &[StorageField<'_>],
 ) -> Result<()> {
-    if engine.live_document().dna().find(ty).is_some() {
+    if engine.document().dna().find(ty).is_some() {
         engine
             .create_node_storage(node, ty, fields)
             .map_err(shim_err)?;
@@ -558,7 +558,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -584,7 +584,7 @@ fn create_node_template(
                 "Rotation",
                 Def::F(0.0),
             )?;
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.45))?;
+            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.5))?;
             add_input(
                 engine,
                 node,
@@ -626,7 +626,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -673,7 +673,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
         }
@@ -692,7 +692,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(0.05),
+                Def::F(0.005),
             )?;
             add_input(
                 engine,
@@ -709,7 +709,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Roughness",
                 "Roughness",
-                Def::F(0.5),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -755,7 +755,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Smooth",
                 "Smooth",
-                Def::F(0.5),
+                Def::F(0.0),
             )?;
             add_input(
                 engine,
@@ -807,25 +807,25 @@ fn create_node_template(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "RoughnessU",
-                "RoughnessU",
-                Def::F(0.2),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "RoughnessV",
-                "RoughnessV",
-                Def::F(0.2),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
                 "Offset",
                 "Offset",
                 Def::F(0.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "RoughnessU",
+                "RoughnessU",
+                Def::F(0.1),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketFloat",
+                "RoughnessV",
+                "RoughnessV",
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -877,9 +877,33 @@ fn create_node_template(
                 engine,
                 node,
                 "NodeSocketColor",
-                "Color",
-                "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                "Base Color",
+                "Base Color",
+                Def::C([0.617, 0.577, 0.54, 1.0]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketColor",
+                "Edge Tint",
+                "Edge Tint",
+                Def::C([0.695, 0.726, 0.77, 1.0]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketVector",
+                "IOR",
+                "IOR",
+                Def::V([2.757, 2.513, 2.231]),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketVector",
+                "Extinction",
+                "Extinction",
+                Def::V([3.867, 3.404, 3.009]),
             )?;
             add_input(
                 engine,
@@ -921,23 +945,6 @@ fn create_node_template(
                 "Tangent",
                 Def::V([0.0; 3]),
             )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketColor",
-                "Edge Tint",
-                "Edge Tint",
-                Def::C([1.0; 4]),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketVector",
-                "IOR",
-                "IOR",
-                Def::V([1.45; 3]),
-            )?;
-            add_input(engine, node, "NodeSocketVector", "K", "K", Def::V([0.0; 3]))?;
             add_input(
                 engine,
                 node,
@@ -1009,7 +1016,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeMixShader" => {
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.5))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.5))?;
             add_input(
                 engine,
                 node,
@@ -1168,10 +1175,26 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
+                "NodeSocketString",
+                "Color Attribute",
+                "Color Attribute",
+                Def::S(""),
+            )?;
+            add_input(
+                engine,
+                node,
                 "NodeSocketFloat",
                 "Density",
                 "Density",
                 Def::F(1.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketString",
+                "Density Attribute",
+                "Density Attribute",
+                Def::S("density"),
             )?;
             add_input(
                 engine,
@@ -1192,18 +1215,18 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketColor",
-                "Emission Color",
-                "Emission Color",
-                Def::C([1.0; 4]),
-            )?;
-            add_input(
-                engine,
-                node,
                 "NodeSocketFloat",
                 "Emission Strength",
                 "Emission Strength",
                 Def::F(0.0),
+            )?;
+            add_input(
+                engine,
+                node,
+                "NodeSocketColor",
+                "Emission Color",
+                "Emission Color",
+                Def::C([1.0; 4]),
             )?;
             add_input(
                 engine,
@@ -1228,22 +1251,6 @@ fn create_node_template(
                 "Temperature",
                 "Temperature",
                 Def::F(1000.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketString",
-                "Density Attribute",
-                "Density Attribute",
-                Def::S("density"),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketString",
-                "Color Attribute",
-                "Color Attribute",
-                Def::S(""),
             )?;
             add_input(
                 engine,
@@ -1471,7 +1478,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Exponent",
                 "Exponent",
-                Def::F(1.0),
+                Def::F(0.5),
             )?;
             add_input(
                 engine,
@@ -1557,7 +1564,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Detail",
                 "Detail",
-                Def::F(0.0),
+                Def::F(2.0),
             )?;
             add_input(
                 engine,
@@ -1626,7 +1633,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color1",
                 "Color1",
-                Def::C([0.8, 0.0, 0.0, 1.0]),
+                Def::C([0.8, 0.8, 0.8, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1634,7 +1641,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color2",
                 "Color2",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.2, 0.2, 0.2, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1684,22 +1691,6 @@ fn create_node_template(
                 "Row Height",
                 "Row Height",
                 Def::F(0.25),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Offset",
-                "Offset",
-                Def::F(0.5),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Squash",
-                "Squash",
-                Def::F(1.0),
             )?;
             add_output(
                 engine,
@@ -1752,7 +1743,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color2",
                 "Color2",
-                Def::C([0.8, 0.0, 0.0, 1.0]),
+                Def::C([0.2, 0.2, 0.2, 1.0]),
             )?;
             add_input(
                 engine,
@@ -1872,30 +1863,30 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Anisotropy",
                 "Anisotropy",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketFloat",
                 "Orientation 2D",
-                "Orientation 2D",
-                Def::F(0.0),
+                "Orientation",
+                Def::F(std::f32::consts::FRAC_PI_4),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketVector",
                 "Orientation 3D",
-                "Orientation 3D",
-                Def::V([0.0; 3]),
+                "Orientation",
+                Def::V([std::f32::consts::SQRT_2, std::f32::consts::SQRT_2, 0.0]),
             )?;
             add_output(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "Intensity",
-                "Intensity",
+                "Value",
+                "Value",
                 Def::F(0.0),
             )?;
             add_output(
@@ -1910,8 +1901,8 @@ fn create_node_template(
                 engine,
                 node,
                 "NodeSocketFloat",
-                "Value",
-                "Value",
+                "Intensity",
+                "Intensity",
                 Def::F(0.0),
             )?;
             add_storage(
@@ -2023,14 +2014,6 @@ fn create_node_template(
                 "Color",
                 Def::C([0.0, 0.0, 0.0, 1.0]),
             )?;
-            add_output(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Alpha",
-                "Alpha",
-                Def::F(1.0),
-            )?;
             add_storage(
                 engine,
                 node,
@@ -2070,9 +2053,9 @@ fn create_node_template(
                     StorageField::Floats("ground_albedo", &[0.3]),
                     StorageField::Floats("sun_size", &[0.009512]),
                     StorageField::Floats("sun_intensity", &[1.0]),
-                    StorageField::Floats("sun_elevation", &[0.0]),
+                    StorageField::Floats("sun_elevation", &[0.261_799_4]),
                     StorageField::Floats("sun_rotation", &[0.0]),
-                    StorageField::Floats("altitude", &[0.0]),
+                    StorageField::Floats("altitude", &[100.0]),
                     StorageField::Floats("air_density", &[1.0]),
                     StorageField::Floats("dust_density", &[1.0]),
                     StorageField::Floats("ozone_density", &[1.0]),
@@ -2112,7 +2095,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeValToRGB" => {
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.5))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.5))?;
             add_output(
                 engine,
                 node,
@@ -2524,7 +2507,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Factor_Float",
                 "Factor",
-                Def::F(0.5),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -2558,7 +2541,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "A_Color",
                 "A",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.5, 0.5, 0.5, 1.0]),
             )?;
             add_input(
                 engine,
@@ -2566,7 +2549,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "B_Color",
                 "B",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([0.5, 0.5, 0.5, 1.0]),
             )?;
             add_output(
                 engine,
@@ -2606,7 +2589,7 @@ fn create_node_template(
                 &[
                     StorageField::Int("data_type", data_type),
                     StorageField::Int("factor_mode", factor_mode),
-                    StorageField::Int("clamp_factor", 0),
+                    StorageField::Int("clamp_factor", 1),
                     StorageField::Int("clamp_result", 0),
                     StorageField::Int("blend_type", 0),
                 ],
@@ -2646,7 +2629,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Value",
                 "Value",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -2880,7 +2863,7 @@ fn create_node_template(
                 "Value",
                 Def::F(1.0),
             )?;
-            add_input(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(1.0))?;
+            add_input(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(1.0))?;
             add_input(
                 engine,
                 node,
@@ -2905,14 +2888,14 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
                 node,
                 "NodeSocketFloat",
                 "Bright",
-                "Bright",
+                "Brightness",
                 Def::F(0.0),
             )?;
             add_input(
@@ -2939,7 +2922,7 @@ fn create_node_template(
                 "NodeSocketColor",
                 "Color",
                 "Color",
-                Def::C([0.8, 0.8, 0.8, 1.0]),
+                Def::C([1.0, 1.0, 1.0, 1.0]),
             )?;
             add_input(
                 engine,
@@ -2984,7 +2967,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Strength",
                 "Strength",
-                Def::F(1.0),
+                Def::F(100.0),
             )?;
             add_input(
                 engine,
@@ -3020,7 +3003,7 @@ fn create_node_template(
             )?;
         }
         "ShaderNodeFresnel" => {
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.45))?;
+            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.5))?;
             add_input(
                 engine,
                 node,
@@ -3029,7 +3012,7 @@ fn create_node_template(
                 "Normal",
                 Def::V([0.0; 3]),
             )?;
-            add_output(engine, node, "NodeSocketFloat", "Fac", "Fac", Def::F(0.0))?;
+            add_output(engine, node, "NodeSocketFloat", "Fac", "Factor", Def::F(0.0))?;
         }
         "ShaderNodeLayerWeight" => {
             add_input(
@@ -3080,7 +3063,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Distance",
                 "Distance",
-                Def::F(0.1),
+                Def::F(0.001),
             )?;
             add_input(
                 engine,
@@ -3096,7 +3079,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Height",
                 "Height",
-                Def::F(0.0),
+                Def::F(1.0),
             )?;
             add_input(
                 engine,
@@ -3193,7 +3176,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(1.0),
+                Def::F(0.01),
             )?;
             add_input(
                 engine,
@@ -3201,7 +3184,7 @@ fn create_node_template(
                 "NodeSocketVector",
                 "Normal",
                 "Normal",
-                Def::V([0.0, 0.0, 1.0]),
+                Def::V([0.0, 0.0, 0.0]),
             )?;
             add_output(
                 engine,
@@ -3216,10 +3199,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketVector",
+                "NodeSocketColor",
                 "Vector",
                 "Vector",
-                Def::V([0.0; 3]),
+                Def::C([0.8, 0.8, 0.8, 1.0]),
             )?;
             add_input(
                 engine,
@@ -3235,7 +3218,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Scale",
                 "Scale",
-                Def::F(1.0),
+                Def::F(0.01),
             )?;
             add_output(
                 engine,
@@ -3526,7 +3509,7 @@ fn create_node_template(
                 "NodeSocketFloat",
                 "Temperature",
                 "Temperature",
-                Def::F(1500.0),
+                Def::F(6500.0),
             )?;
             add_output(
                 engine,
@@ -3598,10 +3581,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketFloat",
-                "Angle",
-                "Angle",
-                Def::F(0.0),
+                "NodeSocketVector",
+                "Center",
+                "Center",
+                Def::V([0.0; 3]),
             )?;
             add_input(
                 engine,
@@ -3614,10 +3597,10 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
-                "NodeSocketVector",
-                "Center",
-                "Center",
-                Def::V([0.0; 3]),
+                "NodeSocketFloat",
+                "Angle",
+                "Angle",
+                Def::F(0.0),
             )?;
             add_input(
                 engine,
@@ -3640,10 +3623,18 @@ fn create_node_template(
             add_input(
                 engine,
                 node,
+                "NodeSocketInt",
+                "LightIndex",
+                "LightIndex",
+                Def::None,
+            )?;
+            add_input(
+                engine,
+                node,
                 "NodeSocketVector",
                 "Vector",
                 "Vector",
-                Def::V([0.0; 3]),
+                Def::V([0.5, 0.5, 0.5]),
             )?;
             add_output(
                 engine,
@@ -3712,14 +3703,14 @@ fn norm_name(text: &str) -> String {
 
 fn node_idname(engine: &NativeEngine, node: Handle) -> Result<String> {
     Ok(engine
-        .live_value(node)
+        .value(node)
         .map_err(shim_err)?
         .string("idname")
         .to_owned())
 }
 
 fn storage_int(engine: &NativeEngine, node: Handle, field: &str) -> Option<i64> {
-    let value = engine.live_value(node).ok()?;
+    let value = engine.value(node).ok()?;
     let storage = value.follow("storage")?;
     let field_value = storage.field(field)?;
     Some(field_value.int(""))
@@ -3991,7 +3982,7 @@ fn resolve_io_socket(
     );
     for candidate in &candidates {
         for &socket in &sockets {
-            let value = engine.live_value(socket).map_err(shim_err)?;
+            let value = engine.value(socket).map_err(shim_err)?;
             if value.string("identifier") == candidate || value.string("name") == candidate {
                 return Ok(Some(socket));
             }
@@ -3999,7 +3990,7 @@ fn resolve_io_socket(
     }
     let candidate_norms: Vec<String> = candidates.iter().map(|s| norm_name(s)).collect();
     for &socket in &sockets {
-        let value = engine.live_value(socket).map_err(shim_err)?;
+        let value = engine.value(socket).map_err(shim_err)?;
         let identifier = norm_name(value.string("identifier"));
         let name = norm_name(value.string("name"));
         if candidate_norms
@@ -4023,7 +4014,7 @@ fn required_output(engine: &NativeEngine, node: Handle, key: &str) -> Result<Han
 }
 
 fn socket_float_value(engine: &NativeEngine, socket: Handle) -> Result<f32> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4036,7 +4027,7 @@ fn socket_float_value(engine: &NativeEngine, socket: Handle) -> Result<f32> {
 }
 
 fn socket_vec3_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 3]> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4045,7 +4036,7 @@ fn socket_vec3_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 3]> 
 }
 
 fn socket_color_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 4]> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4058,29 +4049,29 @@ fn socket_color_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 4]>
 }
 
 fn socket_is_color(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 2)
 }
 
 fn socket_is_vector(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 1)
 }
 
 fn socket_is_bool(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 4)
 }
 
 fn socket_is_int(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 6)
 }
 
 fn has_incoming_link(engine: &NativeEngine, tree: Handle, socket: Handle) -> Result<bool> {
     let old = socket.old();
     for link in engine.links(tree).map_err(shim_err)? {
-        if engine.live_value(link).map_err(shim_err)?.ptr("tosock") == old {
+        if engine.value(link).map_err(shim_err)?.ptr("tosock") == old {
             return Ok(true);
         }
     }
@@ -4094,7 +4085,7 @@ fn incoming_link(
 ) -> Result<Option<(Handle, u64)>> {
     let old = socket.old();
     for link in engine.links(tree).map_err(shim_err)? {
-        let value = engine.live_value(link).map_err(shim_err)?;
+        let value = engine.value(link).map_err(shim_err)?;
         if value.ptr("tosock") == old {
             return Ok(Some((link, value.ptr("fromnode"))));
         }
@@ -4106,7 +4097,7 @@ fn unlink_incoming(engine: &mut NativeEngine, tree: Handle, socket: Handle) -> R
     let old = socket.old();
     let mut remove = Vec::new();
     for link in engine.links(tree).map_err(shim_err)? {
-        if engine.live_value(link).map_err(shim_err)?.ptr("tosock") == old {
+        if engine.value(link).map_err(shim_err)?.ptr("tosock") == old {
             remove.push(link);
         }
     }
@@ -4127,7 +4118,7 @@ fn output_has_cycle(
     }
     let mut adjacency: HashMap<u64, Vec<u64>> = HashMap::new();
     for link in engine.links(tree).map_err(shim_err)? {
-        let value = engine.live_value(link).map_err(shim_err)?;
+        let value = engine.value(link).map_err(shim_err)?;
         adjacency
             .entry(value.ptr("fromnode"))
             .or_default()
@@ -4238,7 +4229,7 @@ fn ordered_shader_nodes(engine: &NativeEngine, tree: Handle) -> Result<Vec<Handl
     let mut principled = None;
     let mut others = Vec::new();
     for node in engine.nodes(tree).map_err(shim_err)? {
-        let value = engine.live_value(node).map_err(shim_err)?;
+        let value = engine.value(node).map_err(shim_err)?;
         let idname = value.string("idname");
         let name = value.string("name");
         if matches!(idname, "ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld") {
@@ -4254,7 +4245,7 @@ fn ordered_shader_nodes(engine: &NativeEngine, tree: Handle) -> Result<Vec<Handl
     if principled.is_none()
         && let Some(index) = others.iter().position(|&node| {
             engine
-                .live_value(node)
+                .value(node)
                 .is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
         })
     {
@@ -4279,7 +4270,7 @@ fn resolve_shader_node(
             .ok_or_else(|| invalid("material has no output node"));
     }
     if let Some(&node) = ctx.map.shader_nodes.get(&(mat_id, node_id)) {
-        ctx.engine.live_value(node).map_err(shim_err)?;
+        ctx.engine.value(node).map_err(shim_err)?;
         return Ok(node);
     }
     if node_id == 1 {
@@ -4763,7 +4754,7 @@ fn set_image_alpha_metadata(engine: &mut NativeEngine, image: Handle, alpha: &st
 }
 
 fn read_image_handle(engine: &NativeEngine, node: Handle) -> Result<Option<Handle>> {
-    let old = engine.live_value(node).map_err(shim_err)?.ptr("id");
+    let old = engine.value(node).map_err(shim_err)?.ptr("id");
     if old == 0 {
         return Ok(None);
     }
@@ -4815,12 +4806,11 @@ fn set_node_image(engine: &mut NativeEngine, node: Handle, path: &str) -> Result
     let image = engine
         .create_packed_image(&name, &resolved, &bytes)
         .map_err(shim_err)?;
-    let space = match node_idprop(engine, node, "baku_colorspace")? {
-        Some(JsonValue::String(space)) => space,
+    match node_idprop(engine, node, "baku_colorspace")? {
+        Some(JsonValue::String(space)) => set_image_colorspace(engine, image, &space)?,
         Some(_) => return Err(invalid("invalid node color space")),
-        None => "sRGB".to_owned(),
-    };
-    set_image_colorspace(engine, image, &space)?;
+        None => {}
+    }
     if let Some(alpha) = node_idprop(engine, node, "baku_alpha_type")? {
         if let Some(alpha) = alpha.as_str() {
             set_image_alpha_metadata(engine, image, alpha)?;
@@ -4840,7 +4830,7 @@ pub(crate) fn find_principled_bsdf(
         return Ok(None);
     };
     for node in engine.nodes(tree).map_err(shim_err)? {
-        if engine.live_value(node).map_err(shim_err)?.string("idname") == "ShaderNodeBsdfPrincipled" {
+        if engine.value(node).map_err(shim_err)?.string("idname") == "ShaderNodeBsdfPrincipled" {
             return Ok(Some((node, tree)));
         }
     }
@@ -4862,10 +4852,7 @@ pub(crate) fn material_name(ctx: &mut EngineCtx<'_>, mat_id: u32) -> Result<Stri
 }
 
 fn material_name_exists(engine: &NativeEngine, name: &str) -> bool {
-    engine
-        .items(Kind::Material)
-        .into_iter()
-        .any(|material| read_id_name(engine, material) == name)
+    engine.document().has_id_name("MA", name)
 }
 
 fn validate_ba_material(mat: &crate::film::BaMaterial) -> Result<()> {
@@ -5376,7 +5363,7 @@ pub(crate) fn install_material_graph(
         .into_iter()
         .find(|&node| {
             engine
-                .live_value(node)
+                .value(node)
                 .is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
         });
     let mut handles: HashMap<u32, Handle> = HashMap::new();
@@ -5619,14 +5606,14 @@ fn material_color_param(param: u32) -> Result<(&'static str, bool, Option<&'stat
 
 fn material_has_tree(engine: &NativeEngine, mat: Handle) -> Result<bool> {
     Ok(engine
-        .live_value(mat)
+        .value(mat)
         .map_err(shim_err)?
         .follow("nodetree")
         .is_some_and(|tree| tree.ty() == "bNodeTree"))
 }
 
 fn material_use_nodes(engine: &NativeEngine, mat: Handle) -> Result<bool> {
-    let value = engine.live_value(mat).map_err(shim_err)?;
+    let value = engine.value(mat).map_err(shim_err)?;
     Ok(value.field("use_nodes").is_none() || value.int("use_nodes") != 0)
 }
 
@@ -6192,7 +6179,7 @@ pub(crate) fn shader_set_str(
 }
 
 fn socket_is_string(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.live_value(socket).map_err(shim_err)?;
+    let value = engine.value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 7)
 }
 
@@ -6340,7 +6327,7 @@ pub(crate) fn shader_set_ramp<R: RgbaStops + ?Sized>(
                 "ShaderNodeVectorCurve" => 3,
                 _ => 1,
             };
-            if ctx.engine.live_value(node).map_err(shim_err)?.ptr("storage") == 0 {
+            if ctx.engine.value(node).map_err(shim_err)?.ptr("storage") == 0 {
                 let (low, high) = if idname == "ShaderNodeVectorCurve" {
                     (-1.0, 1.0)
                 } else {
@@ -6393,8 +6380,8 @@ pub(crate) fn shader_link(
     let dst_node = resolve_shader_node(ctx, mat_id, tree, dst_id)?;
     let from = required_output(ctx.engine, src_node, out_name)?;
     let to = required_input(ctx.engine, dst_node, in_name)?;
-    let from_type = ctx.engine.live_value(from).map_err(shim_err)?.int("type");
-    let to_type = ctx.engine.live_value(to).map_err(shim_err)?.int("type");
+    let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
+    let to_type = ctx.engine.value(to).map_err(shim_err)?.int("type");
     if (from_type == 3) != (to_type == 3) {
         return Err(invalid("incompatible shader sockets"));
     }
@@ -6425,7 +6412,7 @@ pub(crate) fn shader_output(
     let src_node = resolve_shader_node(ctx, mat_id, tree, src_id)?;
     let from = required_output(ctx.engine, src_node, out_name)?;
     let to = required_input(ctx.engine, output, input_name)?;
-    let from_type = ctx.engine.live_value(from).map_err(shim_err)?.int("type");
+    let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
     if matches!(slot_norm.as_str(), "surface" | "volume") && from_type != 3 {
         return Err(invalid("incompatible shader sockets"));
     }

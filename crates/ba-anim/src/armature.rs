@@ -853,6 +853,7 @@ mod tests {
         Armature {
             old: 0,
             name: "Armature".to_owned(),
+            flag: 0,
             bones,
             roots,
         }

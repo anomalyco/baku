@@ -372,7 +372,7 @@ mod cases {
             }
             f.data_mut(32)?[0] = (i % 2) as u8;
             let mut scene = Scene::default();
-            shader_hair::stage(&f, &mut scene);
+            shader_hair::stage(&f, &mut scene)?;
             hair_shape::stage(&f, &mut scene);
             let keys = scene
                 .assets

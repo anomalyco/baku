@@ -114,18 +114,50 @@ impl HandleTable {
     }
 }
 
+pub(super) fn default_id_name(code: &str) -> &'static str {
+    match code {
+        "SC" => "Scene",
+        "OB" => "Object",
+        "ME" => "Mesh",
+        "MA" => "Material",
+        "NT" => "NodeTree",
+        "CA" => "Camera",
+        "LA" => "Light",
+        "GR" => "Collection",
+        "AR" => "Armature",
+        "AC" => "Action",
+        "IM" => "Image",
+        "WO" => "World",
+        "TX" => "Text",
+        "VF" => "Font",
+        "VO" => "Volume",
+        "CF" => "CacheFile",
+        "CV" => "Curves",
+        "PT" => "PointCloud",
+        "KE" => "Key",
+        "CU" => "Curve",
+        "MB" => "Metaball",
+        "LT" => "Lattice",
+        "LI" => "Library",
+        _ => "ID",
+    }
+}
+
 pub(super) fn unique_name(file: &Blend<'_>, kind: Kind, name: &str) -> Result<String> {
-    if name.is_empty() || name.contains('\0') || kind.code().is_empty() {
+    if name.contains('\0') || kind.code().is_empty() {
         return Err(ShimError::value("expected a named ID"));
     }
+    let base = if name.is_empty() {
+        default_id_name(kind.code())
+    } else {
+        name
+    };
     let max = file
         .dna()
         .find("ID")
         .and_then(|i| file.dna().field(i, "name"))
         .map_or(63, |f| f.size.saturating_sub(3));
-    if name.len() > max {
-        return Err(ShimError::range("datablock name too long"));
-    }
-    file.unique_name(kind.code(), name, max)
+    let truncated = &base[..base.floor_char_boundary(max.min(base.len()))];
+    file.unique_name(kind.code(), truncated, max)
         .ok_or_else(|| ShimError::range("no free datablock name"))
 }

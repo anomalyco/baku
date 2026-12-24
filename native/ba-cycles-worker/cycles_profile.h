@@ -43,6 +43,12 @@ struct CyclesProfile {
   int denoiser_input_passes = 3;
   bool use_animated_seed = false;
   std::string display_device;
+  float pixel_aspect_x = 1.0f, pixel_aspect_y = 1.0f;
+  bool world_use_shadows = true, world_use_caustics = false;
+  int world_max_bounces = 1024;
+  bool cam_is_pano = false;
+  uint8_t pano_type = 2;
+  float fisheye_fov = 3.14159265f, fisheye_lens = 10.5f;
 
   bool operator==(const CyclesProfile &) const = default;
 
@@ -106,7 +112,8 @@ struct CyclesProfile {
 
 inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
 {
-  require(r.u32() == 1, "unsupported Cycles profile version");
+  const uint32_t version = r.u32();
+  require(version == 1 || version == 2, "unsupported Cycles profile version");
   const uint32_t flags = r.u32();
   require(flags <= 31, "invalid Cycles profile flags");
   const float adaptive_threshold = r.f32();
@@ -123,6 +130,32 @@ inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
   const uint8_t denoiser_input_passes = r.u8();
   const float dither_intensity = r.f32();
   std::string display_device = r.text();
+  float pixel_aspect_x = 1.0f, pixel_aspect_y = 1.0f;
+  bool world_use_shadows = true, world_use_caustics = false;
+  uint32_t world_max_bounces = 1024;
+  bool cam_is_pano = false;
+  uint8_t pano_type = 2;
+  float fisheye_fov = 3.14159265f, fisheye_lens = 10.5f;
+  if (version == 2) {
+    pixel_aspect_x = r.f32();
+    pixel_aspect_y = r.f32();
+    const uint8_t world_flags = r.u8();
+    world_max_bounces = r.u32();
+    const uint8_t pano_flag = r.u8();
+    pano_type = r.u8();
+    fisheye_fov = r.f32();
+    fisheye_lens = r.f32();
+    require(std::isfinite(pixel_aspect_x) && pixel_aspect_x > 0.0f &&
+                std::isfinite(pixel_aspect_y) && pixel_aspect_y > 0.0f,
+            "invalid pixel aspect ratio");
+    require(world_flags <= 3 && world_max_bounces < INT32_MAX, "invalid world Cycles settings");
+    require(pano_flag <= 1 && pano_type <= 6 && std::isfinite(fisheye_fov) && fisheye_fov > 0.0f &&
+                std::isfinite(fisheye_lens) && fisheye_lens > 0.0f,
+            "invalid panorama camera settings");
+    world_use_shadows = (world_flags & 1u) != 0;
+    world_use_caustics = (world_flags & 2u) != 0;
+    cam_is_pano = pano_flag != 0;
+  }
   r.end();
   auto valid = [](float n) { return std::isfinite(n) && n >= 0.0f; };
   require(valid(adaptive_threshold) && valid(scrambling_distance) &&
@@ -157,5 +190,14 @@ inline void read_cycles_profile_v2(Reader r, CyclesProfile &p)
   p.denoiser_input_passes = int(denoiser_input_passes);
   p.dither = dither_intensity;
   p.display_device = display_device;
+  p.pixel_aspect_x = pixel_aspect_x;
+  p.pixel_aspect_y = pixel_aspect_y;
+  p.world_use_shadows = world_use_shadows;
+  p.world_use_caustics = world_use_caustics;
+  p.world_max_bounces = int(world_max_bounces);
+  p.cam_is_pano = cam_is_pano;
+  p.pano_type = pano_type;
+  p.fisheye_fov = fisheye_fov;
+  p.fisheye_lens = fisheye_lens;
 }
 } // namespace ba

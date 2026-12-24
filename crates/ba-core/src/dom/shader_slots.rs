@@ -74,7 +74,7 @@ fn is_material(blend: &Blend<'_>, old: u64) -> bool {
 fn resolve_material(engine: &NativeEngine, old: u64) -> Option<Handle> {
     if old == 0
         || engine
-            .live_document()
+            .document()
             .get(old)
             .is_none_or(|v| v.ty() != "Material")
     {
@@ -155,8 +155,7 @@ fn write_raw_field(
     }
     let existing = edit
         .value(owner_key)?
-        .block(old)
-        .copied()
+        .local_block_meta(old)
         .filter(|block| block.code == *b"DATA" && block.sdna == 0 && block.len == bytes.len());
     if existing.is_some() {
         let dst = edit.bytes_mut(Key::data(owner_id, old))?;
@@ -329,6 +328,7 @@ fn write_object_table(
     if materials.len() > MAX_MATERIAL_SLOTS || materials.len() != bits.len() {
         return Err(ShimError::value("invalid object material slot table"));
     }
+    edit.allow_lazy_object_slots();
     let key = Key::id(object_id);
     let pointers = encode_pointers(edit.file.header(), materials);
     write_raw_field(edit, key, object_id, "mat", &pointers)?;
@@ -471,7 +471,7 @@ fn has_material_index_attribute(edit: &Edit, mesh_id: u64) -> Result<bool> {
 fn attribute_array_is_typed(edit: &Edit, mesh_key: Key, old: u64) -> bool {
     edit.value(mesh_key)
         .ok()
-        .and_then(|value| value.block(old).copied())
+        .and_then(|value| value.local_block_meta(old))
         .is_some_and(|block| {
             block.sdna != 0
                 && edit
@@ -831,7 +831,7 @@ fn add_socket(
     Ok(key)
 }
 
-fn write_shader_tree(
+pub(super) fn write_shader_tree(
     edit: &mut Edit,
     material_id: u64,
     base_color: [f32; 4],
@@ -840,6 +840,7 @@ fn write_shader_tree(
 ) -> Result<Key> {
     let tree = edit.add(material_id, "bNodeTree", 1)?;
     edit.string(tree, "id.name", "NTShader Nodetree")?;
+    edit.int(tree, "id.flag", 1024)?;
     edit.int(tree, "id.us", 1)?;
     edit.string(tree, "idname", "ShaderNodeTree")?;
     edit.int(tree, "type", 0)?;
@@ -1074,8 +1075,8 @@ impl NativeEngine {
     /// Material slots of a mesh or object, in slot order. Empty and dangling
     /// references are reported as `None`.
     pub fn material_slots(&self, handle: Handle) -> Result<Vec<Option<Handle>>> {
-        let blend = self.live_document();
-        let value = self.live_value(handle)?;
+        let blend = self.document();
+        let value = self.value(handle)?;
         let materials = match self.kind(handle)? {
             Kind::Mesh | Kind::Curves | Kind::Volume => mesh_materials_value(blend, value),
             Kind::Object => object_materials_value(blend, value),
@@ -1088,7 +1089,7 @@ impl NativeEngine {
     }
 
     fn object_mesh_handle(&self, object: Handle) -> Result<Option<Handle>> {
-        let value = self.live_value(object)?;
+        let value = self.value(object)?;
         let mesh_old = value
             .follow("data")
             .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
@@ -1124,6 +1125,30 @@ impl NativeEngine {
         })
     }
 
+    /// Append an empty (unassigned) material slot, matching Blender's
+    /// `materials.append(None)`.
+    pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        }
+        self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            self.writable(mesh)?;
+        }
+        self.check_driven(handle, "material_slots")?;
+        let object_id = handle.old();
+        self.edit(|edit| match kind {
+            Kind::Mesh | Kind::Curves | Kind::Volume => {
+                append_mesh_slot_edit(edit, object_id, 0)
+            }
+            Kind::Object => append_object_slot_edit(edit, object_id, 0),
+            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+        })
+    }
+
     /// Clear all material slots on a geometry or object.
     pub fn clear_materials(&mut self, handle: Handle) -> Result<()> {
         let count = self.material_slots(handle)?.len();
@@ -1143,7 +1168,7 @@ impl NativeEngine {
         if kind == Kind::Object
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
-            let mesh_count = mesh_slots_edit_from_blend(self.live_document(), mesh.old()).len();
+            let mesh_count = mesh_slots_edit_from_blend(self.document(), mesh.old()).len();
             if index < mesh_count {
                 self.writable(mesh)?;
             }
@@ -1177,7 +1202,7 @@ impl NativeEngine {
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
             let linked_slot = {
-                let value = self.live_value(handle)?;
+                let value = self.value(handle)?;
                 value
                     .data("matbits")
                     .and_then(|bits| bits.get(index))
@@ -1206,7 +1231,7 @@ impl NativeEngine {
         if self.kind(handle)? != Kind::Object {
             return Ok("DATA");
         }
-        let value = self.live_value(handle)?;
+        let value = self.value(handle)?;
         let linked = value
             .data("matbits")
             .and_then(|bits| bits.get(index))
@@ -1299,7 +1324,7 @@ impl NativeEngine {
         }
         self.writable(handle)?;
         self.check_driven(handle, "use_nodes")?;
-        let value = self.live_value(handle)?;
+        let value = self.value(handle)?;
         let has_tree = value
             .follow("nodetree")
             .is_some_and(|tree| tree.ty() == "bNodeTree");
@@ -1344,7 +1369,7 @@ impl NativeEngine {
         if self.kind(mesh)? != Kind::Mesh {
             return Err(ShimError::value("expected a mesh"));
         }
-        let mesh = self.live_document().mesh(mesh.old())?;
+        let mesh = self.document().mesh(mesh.old())?;
         Ok(mesh
             .material_indices
             .into_iter()
@@ -1359,7 +1384,7 @@ impl NativeEngine {
         }
         self.writable(mesh)?;
         self.check_driven(mesh, &format!("polygons[{face}].material_index"))?;
-        let slot_count = mesh_slots_edit_from_blend(self.live_document(), mesh.old()).len();
+        let slot_count = mesh_slots_edit_from_blend(self.document(), mesh.old()).len();
         if (slot_count == 0 && slot != 0) || (slot_count != 0 && slot >= slot_count) {
             return Err(range_error("material slot index out of range"));
         }
@@ -1493,6 +1518,9 @@ mod tests {
     fn enable_nodes_creates_one_embedded_shader_tree() -> Result<()> {
         let mut engine = factory()?;
         let material = engine.create(Kind::Material, "Shiny")?;
+        assert_eq!(engine.value(material)?.int("use_nodes"), 1);
+        assert!(engine.value(material)?.follow("nodetree").is_some());
+        engine.remove_node_tree(material)?;
         assert_eq!(engine.value(material)?.int("use_nodes"), 0);
         assert!(engine.value(material)?.follow("nodetree").is_none());
 

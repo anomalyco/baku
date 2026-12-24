@@ -1,6 +1,6 @@
 //! Checked, borrowed SDNA field views (64-bit little-endian Blender 5.0+).
 //! Dotted paths descend through inline structs only. Use `follow` to explicitly cross a pointer.
-use crate::{Blend, Block, Header};
+use crate::{Blend, Block, BlockMeta, Header};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
@@ -15,17 +15,35 @@ pub struct Value<'a> {
     pointer: bool,
 }
 impl<'a> Value<'a> {
+    /// Construct a view from a block with a serialized (real) `start` offset
+    /// (such as one returned by `Blend::blocks()`).
     pub(crate) fn new(file: &'a Blend<'a>, b: &Block, i: usize) -> Option<Self> {
+        let raw_start = file.raw_start_of_real(b.start)?;
+        Self::new_with_raw_start(file, b, raw_start, i)
+    }
+    /// Construct a view from an internal block whose `start` is already a raw token.
+    pub(crate) fn from_raw(file: &'a Blend<'a>, b: &Block, i: usize) -> Option<Self> {
+        Self::new_with_raw_start(file, b, b.start, i)
+    }
+    fn new_with_raw_start(
+        file: &'a Blend<'a>,
+        b: &Block,
+        raw_start: usize,
+        i: usize,
+    ) -> Option<Self> {
         if b.sdna == 0 {
             return None;
         }
         let st = file.dna().structure(b.sdna)?;
         let offset = i.checked_mul(st.size)?;
-        let data = file.payload(b).get(offset..)?.get(..st.size)?;
+        let data = file
+            .payload_by_raw_start(raw_start, b.len)
+            .get(offset..)?
+            .get(..st.size)?;
         Some(Self {
             file,
             old: b.old,
-            start: b.start,
+            start: raw_start,
             offset,
             data,
             ty: &st.name,
@@ -33,8 +51,11 @@ impl<'a> Value<'a> {
             pointer: false,
         })
     }
-    pub fn block_start(self) -> usize {
+    pub(crate) fn raw_start(self) -> usize {
         self.start
+    }
+    pub fn block_start(self) -> usize {
+        self.file.real_start(self.start)
     }
     /// Owning stream. Serialized addresses are meaningful only in this file.
     pub fn file(self) -> &'a Blend<'a> {
@@ -152,18 +173,31 @@ impl<'a> Value<'a> {
             .get(2..)
             .unwrap_or_default()
     }
-    /// Resolve an address in this ID's DATA namespace.
+    /// Resolve an address in this ID's DATA namespace with its serialized file offset.
     pub fn block(self, old: u64) -> Option<&'a Block> {
-        self.file.local_data(self.start, old)
+        self.file.local_data_real(self.start, old)
+    }
+    /// Resolve a DATA block's metadata in this ID's namespace in O(1) without
+    /// materializing serialized file offsets.
+    pub fn local_block_meta(self, old: u64) -> Option<BlockMeta> {
+        self.file.local_data_raw(self.start, old).map(BlockMeta::from)
+    }
+    /// Whether a DATA block exists in this ID's namespace (O(1), no layout materialization).
+    pub fn has_local_block(self, old: u64) -> bool {
+        self.file.local_data_raw(self.start, old).is_some()
+    }
+    /// Resolve a typed DATA value strictly inside this ID's DATA namespace in O(1).
+    pub fn local_get(self, old: u64) -> Option<Self> {
+        Self::from_raw(self.file, self.file.local_data_raw(self.start, old)?, 0)
     }
     pub fn get(self, old: u64) -> Option<Self> {
-        Self::new(self.file, self.file.resolve(self.start, old)?, 0)
+        Self::from_raw(self.file, self.file.resolve_raw(self.start, old)?, 0)
     }
     pub fn follow(self, name: &str) -> Option<Self> {
         let field = self.field(name)?;
         let old = field.ptr("");
-        if let Some(b) = self.file.global(old)
-            && let Some(target) = Self::new(self.file, b, 0)
+        if let Some(b) = self.file.global_raw(old)
+            && let Some(target) = Self::from_raw(self.file, b, 0)
             && (target.ty() == field.ty || field.ty == "ID" || target.ty() == "ID")
         {
             return Some(target);
@@ -173,15 +207,15 @@ impl<'a> Value<'a> {
     pub fn data(self, name: &str) -> Option<&'a [u8]> {
         Some(
             self.file
-                .payload(self.file.local_data(self.start, self.ptr(name))?),
+                .payload_raw(self.file.local_data_raw(self.start, self.ptr(name))?),
         )
     }
     pub fn array(self, name: &str) -> impl Iterator<Item = Self> {
         self.file
-            .local_data(self.start, self.ptr(name))
+            .local_data_raw(self.start, self.ptr(name))
             .into_iter()
             .filter(|b| b.sdna != 0)
-            .flat_map(move |b| (0..b.count).filter_map(move |i| Self::new(self.file, b, i)))
+            .flat_map(move |b| (0..b.count).filter_map(move |i| Self::from_raw(self.file, b, i)))
     }
     pub fn pointers(self, name: &str) -> impl Iterator<Item = u64> {
         self.data(name)

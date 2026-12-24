@@ -181,7 +181,7 @@ impl NativeEngine {
         &self,
         object: super::Handle,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
-        let value = self.live_value(object)?;
+        let value = self.value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
             return Err(ShimError::invalid("expected a mesh object"));
         }
@@ -192,7 +192,7 @@ impl NativeEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         Ok(blend_bridge::evaluate_polygon_mesh(
-            self.live_document(),
+            self.document(),
             dir,
             object.old(),
         ))
@@ -689,6 +689,16 @@ fn channel_field(
         ("Object", "scale") => Some(("size", at, ANY)),
         ("Object", "delta_location") => Some(("dloc", at, ANY)),
         ("Object", "delta_rotation_euler") => Some(("drot", at, ANY)),
+        ("Object", "delta_rotation_quaternion") => Some(("dquat", at, ANY)),
+        ("Object", "rotation_axis_angle") => {
+            if at == 0 {
+                Some(("rotAngle", 0, ANY))
+            } else if at <= 3 {
+                Some(("rotAxis", at - 1, ANY))
+            } else {
+                None
+            }
+        }
         ("Object", "delta_scale") => Some(("dscale", at, ANY)),
         ("Camera", "lens") => scalar("lens", [1., f32::MAX]),
         ("Camera", "ortho_scale") => scalar("ortho_scale", [1e-6, f32::MAX]),

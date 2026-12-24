@@ -57,7 +57,7 @@ pub unsafe extern "C" fn ba_actor_apply(
                     info.slot_id, binding.slot_id
                 )));
             }
-            let value = ctx.engine.live_value(object).map_err(shim_err)?;
+            let value = ctx.engine.value(object).map_err(shim_err)?;
             Ok(id_bytes(value, &host::ext_state_idprop_key(&binding.slot_id)).unwrap_or_default())
         })?;
         let ApplyResult { state, channels } = registry

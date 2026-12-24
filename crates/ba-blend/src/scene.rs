@@ -125,7 +125,8 @@ fn quat_matrix(q: [f32; 4]) -> Mat3 {
             f64::from(q[3] / norm),
         ]
     } else {
-        [1.0, 0.0, 0.0, 0.0]
+        // Match Blender's normalize_qt_qt fallback for a zero quaternion.
+        [0.0, 1.0, 0.0, 0.0]
     };
     let s = std::f64::consts::SQRT_2;
     let q0 = s * n[0];
@@ -1471,7 +1472,7 @@ impl<'a> Blend<'a> {
     /// Decode a single object by BHead address. Do not rescan and decode
     /// every other object's modifiers and parent hierarchy for each target.
     pub fn object(&self, old: u64) -> Option<Object> {
-        let block = self.global(old)?;
+        let block = self.global_raw(old)?;
         if &block.code[..2] != b"OB" {
             return None;
         }

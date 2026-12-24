@@ -666,11 +666,6 @@ fn an_edited_document_is_the_file_it_saves() {
     let parsed = ba_blend::Blend::parse(bytes).unwrap();
     assert_eq!(file.blocks(), parsed.blocks());
     assert_eq!(bytes, engine.exact_save());
-    let live = engine.live_document();
-    for block in parsed.blocks().iter().filter(|b| b.code != *b"DATA" && b.sdna != 0) {
-        let copy = live.block(block.old).unwrap();
-        assert_eq!(live.payload(copy), parsed.payload(block));
-    }
     let name = engine.value(object).unwrap().field("id.name").unwrap().bytes();
     assert!(bytes.as_ptr_range().contains(&name.as_ptr()));
 }

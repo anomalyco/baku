@@ -234,6 +234,37 @@ pub(super) fn describe(_file: &Blend<'_>, n: &Node) -> Option<Definition> {
                     .out("BSDF", "BSDF"),
             )
         }
+        "ShaderNodeBsdfMetallic" => {
+            let distribution = match n.custom1 {
+                GLOSSY_BECKMANN => "beckmann",
+                GLOSSY_GGX => "ggx",
+                GLOSSY_MULTI_GGX => "multi_ggx",
+                _ => return None,
+            };
+            let fresnel_type = match n.custom2 {
+                0 => "physical_conductor",
+                1 => "f82",
+                _ => "f82",
+            };
+            Some(
+                Definition::new("metallic_bsdf")
+                    .input("Base Color", "color")
+                    .input("Edge Tint", "edge_tint")
+                    .input("IOR", "ior")
+                    .input("Extinction", "k")
+                    .input("Roughness", "roughness")
+                    .input("Anisotropy", "anisotropy")
+                    .input("Rotation", "rotation")
+                    .input("Normal", "normal")
+                    .input("Tangent", "tangent")
+                    .input("Thin Film Thickness", "thin_film_thickness")
+                    .input("Thin Film IOR", "thin_film_ior")
+                    .param("distribution", Value::Enum(distribution.to_owned()))
+                    .param("fresnel_type", Value::Enum(fresnel_type.to_owned()))
+                    .out("BSDF", "BSDF"),
+            )
+        }
+        "ShaderNodeHoldout" => Some(Definition::new("holdout").out("Holdout", "holdout")),
         "ShaderNodeEmission" => Some(
             Definition::new("emission")
                 .input("Color", "color")

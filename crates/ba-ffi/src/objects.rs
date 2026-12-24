@@ -139,30 +139,56 @@ impl Objects {
             let Some(mesh) = g.meshes.get(&scene::id(4, id as usize)) else {
                 continue;
             };
-            let mut bytes = b"BAHAIR01".to_vec();
-            scene::mesh_hashes(&mut bytes, mesh);
             let points = curves
                 .frames
                 .get((g.frame as usize).min(curves.frames.len().saturating_sub(1)))
                 .unwrap_or(&curves.rest);
-            bytes.extend((points.len() as u32).to_le_bytes());
-            bytes.extend(((curves.offsets.len() - 1) as u32).to_le_bytes());
-            bytes.extend(
-                points
-                    .iter()
-                    .flatten()
-                    .chain(&curves.radii)
-                    .copied()
-                    .flat_map(scene::color_bytes),
-            );
-            bytes.extend(curves.offsets.iter().copied().flat_map(u32::to_le_bytes));
+            let strand_count = curves.offsets.len().saturating_sub(1);
+            let hair_len = (8usize + 64 + 8)
+                .checked_add(
+                    points
+                        .len()
+                        .checked_mul(16)
+                        .ok_or_else(|| anyhow::anyhow!("BAHAIR01 point size overflow"))?,
+                )
+                .and_then(|v| v.checked_add(curves.offsets.len().checked_mul(4)?))
+                .ok_or_else(|| anyhow::anyhow!("BAHAIR01 payload size overflow"))?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(hair_len)?;
+            bytes.extend_from_slice(b"BAHAIR01");
+            scene::mesh_hashes(&mut bytes, mesh);
+            bytes.extend_from_slice(&u32::try_from(points.len())?.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(strand_count)?.to_le_bytes());
+            for p in points {
+                for &v in p {
+                    bytes.extend_from_slice(&scene::color_bytes(v));
+                }
+            }
+            for &r in &curves.radii {
+                bytes.extend_from_slice(&scene::color_bytes(r));
+            }
+            for &off in &curves.offsets {
+                bytes.extend_from_slice(&off.to_le_bytes());
+            }
             g.assets.intern_encoded(vec![bytes.into()])?;
             if !curves.attributes.is_empty() {
-                let mut table = b"BAHAIR03".to_vec();
-                table.extend(scene::id(4, id as usize));
-                table.extend((points.len() as u32).to_le_bytes());
-                table.extend(((curves.offsets.len() - 1) as u32).to_le_bytes());
-                table.extend((curves.attributes.len() as u32).to_le_bytes());
+                let mut table_len = 8usize + 16 + 12;
+                for (name, (_, _, values)) in &curves.attributes {
+                    let entry_len = 8usize
+                        .checked_add(name.len())
+                        .and_then(|v| v.checked_add(values.len().checked_mul(4)?))
+                        .ok_or_else(|| anyhow::anyhow!("BAHAIR03 attribute '{name}' overflow"))?;
+                    table_len = table_len
+                        .checked_add(entry_len)
+                        .ok_or_else(|| anyhow::anyhow!("BAHAIR03 payload size overflow"))?;
+                }
+                let mut table = Vec::new();
+                table.try_reserve_exact(table_len)?;
+                table.extend_from_slice(b"BAHAIR03");
+                table.extend_from_slice(&scene::id(4, id as usize));
+                table.extend_from_slice(&u32::try_from(points.len())?.to_le_bytes());
+                table.extend_from_slice(&u32::try_from(strand_count)?.to_le_bytes());
+                table.extend_from_slice(&u32::try_from(curves.attributes.len())?.to_le_bytes());
                 // Cycles binds the first per-strand pair as the default UV map.
                 let uv = curves
                     .attributes
@@ -171,15 +197,17 @@ impl Objects {
                     .filter(|(_, a)| a.0 && a.1 == 2)
                     .map(|(name, _)| name);
                 for (name, (per_strand, width, values)) in &curves.attributes {
-                    table.extend((name.len() as u32).to_le_bytes());
-                    table.extend(name.as_bytes());
-                    table.extend([
+                    table.extend_from_slice(&u32::try_from(name.len())?.to_le_bytes());
+                    table.extend_from_slice(name.as_bytes());
+                    table.extend_from_slice(&[
                         u8::from(*per_strand),
                         *width,
                         u8::from(uv == Some(name)),
                         0,
                     ]);
-                    table.extend(values.iter().copied().flat_map(scene::color_bytes));
+                    for &v in values {
+                        table.extend_from_slice(&scene::color_bytes(v));
+                    }
                 }
                 g.assets.intern_encoded(vec![table.into()])?;
             }
@@ -567,7 +595,7 @@ pub extern "C" fn ba_object_set_visibility(
 
 fn ribbon(points: &[[f32; 3]], radii: &[f32], offsets: &[u32]) -> Vec<[f32; 3]> {
     // Two vertices around each key. BAHAIR01 replaces them with Cycles strands.
-    let mut verts = vec![];
+    let mut verts = Vec::with_capacity(points.len() * 2);
     for w in offsets.windows(2) {
         for i in w[0]..w[1] {
             let p = Vec3::from(points[i as usize]);
@@ -608,11 +636,6 @@ impl<'a> StrandGeometry<'a> {
             || offsets.windows(2).any(|w| w[1].saturating_sub(w[0]) < 2)
         {
             return Err(invalid("strand counts or offsets"));
-        }
-        if !ba_blend::strands::proxy_fits(points, strands) {
-            return Err(invalid(&format!(
-                "{points} strand points are more than one object can index: split the strands"
-            )));
         }
         if !positions.iter().flatten().all(|v| v.is_finite())
             || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
@@ -724,13 +747,26 @@ pub unsafe extern "C" fn ba_scene_curves_uv(
     film::edit(scene, |d| {
         film::check_material(d, mat)?;
         add(&mut |name, data| {
-            let mut indices = vec![];
+            let segments = data.positions.len() - (data.offsets.len() - 1);
+            let corner_count = segments
+                .checked_mul(6)
+                .filter(|&c| i32::try_from(c).is_ok())
+                .ok_or_else(|| invalid("strand point count exceeds 32-bit proxy index limit"))?;
+            let vert_count = data
+                .positions
+                .len()
+                .checked_mul(2)
+                .filter(|&v| i32::try_from(v).is_ok())
+                .ok_or_else(|| invalid("strand point count exceeds 32-bit proxy index limit"))?;
+            let _ = vert_count;
+            let mut indices = Vec::new();
+            indices
+                .try_reserve_exact(corner_count)
+                .map_err(|_| invalid("out of memory allocating strand proxy indices"))?;
             for w in data.offsets.windows(2) {
                 for i in w[0]..w[1] - 1 {
-                    let k = i
-                        .checked_mul(2)
-                        .ok_or_else(|| invalid("strand point count"))?;
-                    indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
+                    let k = i * 2;
+                    indices.extend_from_slice(&[k, k + 1, k + 2, k + 2, k + 1, k + 3]);
                 }
             }
             let verts = ribbon(data.positions, data.radii, data.offsets);

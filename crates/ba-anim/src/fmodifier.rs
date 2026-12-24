@@ -35,8 +35,46 @@ pub struct Noise {
     pub modification: i16,
 }
 
-/// Value modifier stacks keyed by the address of their F-Curve block.
-pub type Stacks = HashMap<u64, Vec<Noise>>;
+/// Full Blender 5.3 F-Modifier stack for an F-Curve (Generator, FnGenerator,
+/// Envelope, Cycles, Noise including legacy, Limits, and Stepped).
+#[derive(Clone, Debug)]
+pub struct ModifierStack(pub(crate) crate::driver::DriverModifiers);
+
+impl ModifierStack {
+    /// Construct a modifier stack from non-legacy Noise modifiers.
+    pub fn from_noise(noise: Vec<Noise>) -> Self {
+        Self(crate::driver::DriverModifiers::from_noise(noise))
+    }
+
+    /// Extract the underlying Noise list when every entry is a non-legacy Noise modifier.
+    pub fn as_noise(&self) -> Option<Vec<Noise>> {
+        self.0.as_noise()
+    }
+
+    /// Evaluate `curve` at `frame` with this modifier stack applied.
+    pub fn evaluate(&self, curve: &FCurve, frame: f32) -> anyhow::Result<f32> {
+        self.0.evaluate_fcurve(curve, frame)
+    }
+}
+
+/// Read the full F-Modifier stack of `curve` from `file`.
+pub fn modifier_stack(file: &Blend<'_>, curve: &FCurve) -> Option<ModifierStack> {
+    let v = file.get(curve.old)?;
+    if v.ty() != "FCurve" || v.int("array_index") != i64::from(curve.array_index) {
+        return None;
+    }
+    for m in v.list("modifiers") {
+        if m.ty() != "FModifier" || m.follow("data").is_none() {
+            return None;
+        }
+    }
+    crate::driver::DriverModifiers::read(v)
+        .map(ModifierStack)
+        .or_else(|| noise_stack(file, curve).map(ModifierStack::from_noise))
+}
+
+/// F-Modifier stacks keyed by the address of their F-Curve block.
+pub type Stacks = HashMap<u64, ModifierStack>;
 
 /// The modifier stack of `curve` when every entry is a supported Noise.
 pub fn noise_stack(file: &Blend<'_>, curve: &FCurve) -> Option<Vec<Noise>> {
@@ -50,6 +88,10 @@ pub fn noise_stack(file: &Blend<'_>, curve: &FCurve) -> Option<Vec<Noise>> {
             return None;
         }
         let data = modifier.follow("data")?;
+        if modifier.int("type") == 4 && data.ty() == "FMod_Cycles" {
+            // CYCLES is handled in the time/offset pass; do not discard Noise.
+            continue;
+        }
         if modifier.int("type") != FMODIFIER_TYPE_NOISE
             || data.ty() != "FMod_Noise"
             || data.int("legacy_noise") != 0
@@ -81,7 +123,7 @@ pub fn stacks<'a>(file: &Blend<'_>, actions: impl IntoIterator<Item = &'a Action
     actions
         .into_iter()
         .flat_map(Action::all_fcurves)
-        .filter_map(|c| Some((c.old, noise_stack(file, c)?)))
+        .filter_map(|c| Some((c.old, modifier_stack(file, c)?)))
         .collect()
 }
 

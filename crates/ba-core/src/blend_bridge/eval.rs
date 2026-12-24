@@ -1638,7 +1638,7 @@ pub(super) fn target_mesh(
         let mut mesh = file.mesh(object.data)?;
         let skin = nodes.skins.get(&object_old).cloned();
         if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-            mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+            mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?;
             mesh.normals.clear();
             mesh.custom_normals = None;
         }
@@ -1712,7 +1712,7 @@ pub(super) fn target_geometry(
     let mut mesh = file.mesh(object.data)?;
     let skin = nodes.skins.get(&object_old).cloned();
     if skin.is_none() && file.get(mesh.old).is_some_and(|v| v.ptr("key") != 0) {
-        mesh.positions = super::shapes::positions(file, &mesh, nodes_mesh::saved_frame(file)?)?;
+        mesh.positions = super::shapes::positions_for_object(file, object_old, &mesh, nodes_mesh::saved_frame(file)?)?;
         mesh.normals.clear();
         mesh.custom_normals = None;
     }

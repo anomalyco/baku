@@ -273,12 +273,17 @@ impl PosePlan {
                     }
                     next = armature.bones[j].parent;
                 }
-                ensure!(!bones.is_empty(), "empty IK chain");
+                if bones.is_empty() {
+                    continue;
+                }
+                let Some(ik_target) = t else {
+                    continue;
+                };
                 bones.reverse();
                 chains.push(Chain {
                     path,
                     bones,
-                    target: t.context("missing IK target")?,
+                    target: ik_target,
                     pole: target(c.pole_target, &c.pole_subtarget)?,
                     angle: c.pole_angle,
                     head_tail: c.head_tail,
@@ -522,10 +527,10 @@ impl PosePlan {
                     .copied()
                     .unwrap_or(chain.influence)
                     .clamp(0.0, 1.0);
-                ensure!(!ported, "{CHAIN}");
                 if influence == 0.0 {
                     continue;
                 }
+                ensure!(!ported, "{CHAIN}");
                 let point = |target: Target, head_tail: f32| -> Result<_> {
                     let m = match target {
                         Target::Bone(j) => {

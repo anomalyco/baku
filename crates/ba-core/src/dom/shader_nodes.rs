@@ -20,14 +20,14 @@ impl NativeEngine {
         ty: &str,
         fields: &[StorageField<'_>],
     ) -> Result<()> {
-        let view = self.live_value(node)?;
+        let view = self.value(node)?;
         if view.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         if view.ptr("storage") != 0 {
             return Err(ShimError::invalid("the node already has storage"));
         }
-        let dna = self.live_document().dna();
+        let dna = self.document().dna();
         let record = dna
             .find(ty)
             .ok_or_else(|| ShimError::unsupported(format!("this document has no {ty}")))?;
@@ -64,7 +64,7 @@ impl NativeEngine {
         interpolation: &str,
         stops: &[(f32, [f32; 4])],
     ) -> Result<()> {
-        let view = self.live_value(node)?;
+        let view = self.value(node)?;
         if view.ty() != "bNode" || view.string("idname") != "ShaderNodeValToRGB" {
             return Err(ShimError::invalid("expected a ShaderNodeValToRGB node"));
         }
@@ -90,9 +90,9 @@ impl NativeEngine {
             }
         };
         let storage_old = view.ptr("storage");
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let (elem_size, max_stops, offsets) = {
-            let dna = self.live_document().dna();
+            let dna = self.document().dna();
             let band = dna
                 .find("ColorBand")
                 .ok_or_else(|| ShimError::unsupported("this document has no ColorBand"))?;
@@ -161,7 +161,7 @@ impl NativeEngine {
         &self,
         node: Handle,
     ) -> Result<(String, String, String, Vec<(f32, [f32; 4])>)> {
-        let view = self.live_value(node)?;
+        let view = self.value(node)?;
         if view.ty() != "bNode" || view.string("idname") != "ShaderNodeValToRGB" {
             return Err(ShimError::invalid("expected a ShaderNodeValToRGB node"));
         }
@@ -242,7 +242,7 @@ impl NativeEngine {
             }
         };
         self.set_color_ramp(node, interpolation, stops)?;
-        let st_old = self.live_value(node)?.ptr("storage");
+        let st_old = self.value(node)?.ptr("storage");
         if st_old != 0 {
             let sk = Key::data(node.key.owner, st_old);
             self.edit(move |e| {
@@ -263,14 +263,14 @@ impl NativeEngine {
         min_v: f32,
         max_v: f32,
     ) -> Result<()> {
-        let view = self.live_value(node)?;
+        let view = self.value(node)?;
         if view.ty() != "bNode" {
             return Err(ShimError::invalid("expected a node"));
         }
         if view.ptr("storage") != 0 {
             return Ok(());
         }
-        let dna = self.live_document().dna();
+        let dna = self.document().dna();
         if dna.find("CurveMapping").is_none() || dna.find("CurveMapPoint").is_none() {
             return Ok(());
         }
@@ -280,7 +280,7 @@ impl NativeEngine {
         self.writable(node)?;
         self.edit(move |e| {
             let cm_struct = e.add(owner, "CurveMapping", 1)?;
-            e.int(cm_struct, "flag", 1)?; // CUMA_DO_CLIP
+            e.int(cm_struct, "flag", 1 | 16)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
             e.floats(cm_struct, "curr.xmin", &[min_v])?;
             e.floats(cm_struct, "curr.xmax", &[max_v])?;
             e.floats(cm_struct, "curr.ymin", &[min_v])?;
@@ -341,7 +341,7 @@ impl NativeEngine {
         &self,
         node: Handle,
     ) -> Result<(bool, String, Vec<Vec<(f32, f32, i16)>>)> {
-        let view = self.live_value(node)?;
+        let view = self.value(node)?;
         let idname = view.string("idname");
         let default_curves = match idname {
             "ShaderNodeRGBCurve" => 4,
@@ -357,10 +357,10 @@ impl NativeEngine {
         };
         let flag = cm.int("flag");
         let use_clip = flag & 1 != 0;
-        let extend = if flag & 2 != 0 {
-            "HORIZONTAL"
-        } else {
+        let extend = if flag & 16 != 0 {
             "EXTRAPOLATED"
+        } else {
+            "HORIZONTAL"
         };
         let mut curves = Vec::with_capacity(default_curves);
         if let Some(cm_arr) = cm.field("cm") {
@@ -391,8 +391,8 @@ impl NativeEngine {
             "EXTRAPOLATED" => false,
             _ => return Err(ShimError::value(format!("invalid extend '{extend}'"))),
         };
-        if self.live_value(node)?.ptr("storage") == 0 {
-            let idname = self.live_value(node)?.string("idname").to_owned();
+        if self.value(node)?.ptr("storage") == 0 {
+            let idname = self.value(node)?.string("idname").to_owned();
             let (n, lo, hi) = match idname.as_str() {
                 "ShaderNodeRGBCurve" => (4, 0.0, 1.0),
                 "ShaderNodeVectorCurve" => (3, -1.0, 1.0),
@@ -400,7 +400,7 @@ impl NativeEngine {
             };
             self.init_curve_mapping(node, n, lo, hi)?;
         }
-        let st_old = self.live_value(node)?.ptr("storage");
+        let st_old = self.value(node)?.ptr("storage");
         if st_old == 0 {
             return Err(ShimError::unsupported("CurveMapping storage unavailable"));
         }
@@ -410,12 +410,12 @@ impl NativeEngine {
         self.edit(move |e| {
             let cm_key = Key::data(owner, st_old);
             let old_flag = e.value(cm_key)?.int("flag");
-            let mut next_flag = old_flag & !3;
+            let mut next_flag = old_flag & !(1 | 16);
             if use_clip {
                 next_flag |= 1;
             }
-            if extend_horiz {
-                next_flag |= 2;
+            if !extend_horiz {
+                next_flag |= 16;
             }
             e.int(cm_key, "flag", next_flag)?;
             let pt_size = e
@@ -493,12 +493,12 @@ impl NativeEngine {
         };
         let iface = self.tree_interface_sockets(tree)?;
         let existing_in: Vec<String> = self
-            .live_value(node)?
+            .value(node)?
             .list("inputs")
             .map(|s| s.string("identifier").to_owned())
             .collect();
         let existing_out: Vec<String> = self
-            .live_value(node)?
+            .value(node)?
             .list("outputs")
             .map(|s| s.string("identifier").to_owned())
             .collect();
@@ -516,7 +516,7 @@ impl NativeEngine {
 
     /// The material's id in the evaluated frame, where it is drawn.
     pub fn material_frame_id(&self, material: Handle) -> Result<Option<Id>> {
-        let name = self.live_value(material)?.id_name().to_owned();
+        let name = self.value(material)?.id_name().to_owned();
         if self.doc.dirty {
             return Ok(self.doc.flush_document()?.evaluated().material_id(&name));
         }

@@ -1,7 +1,7 @@
 //! A scoped SDNA edit. Only changed payloads are materialized while staging.
 //! DATA blocks must follow their ID, and their addresses are only unique within it.
 use super::{Kind, Result, ShimError};
-use ba_blend::{AddedBlock, Blend, Block, Delta, Endian, Value};
+use ba_blend::{AddedBlockSpec, Blend, BlockDelta, BlockMeta, Endian, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -43,8 +43,7 @@ impl Key {
             return Ok(owner);
         }
         owner
-            .block(self.old)
-            .and_then(|_| owner.get(self.old))
+            .local_get(self.old)
             .ok_or_else(|| ShimError::removed("missing owned DATA"))
     }
 }
@@ -66,26 +65,27 @@ pub(super) enum CacheOp {
 }
 
 pub(super) struct EditFinish {
-    pub delta: Delta,
+    pub delta: BlockDelta,
     pub added: Vec<Key>,
     pub deleted: Vec<Key>,
     pub changed_keys: Vec<Key>,
     pub ops: Vec<CacheOp>,
     pub next_addr: u64,
     /// Whether this edit only touches records whose evaluation can be deferred
-    /// cheaply (objects, collection membership and view-layer bases).
+    /// cheaply until the evaluated snapshot is observed.
     pub lazy_safe: bool,
 }
 
 pub(super) struct Edit<'a> {
     pub file: &'a Blend<'static>,
     cache: Option<Arc<super::DomCache>>,
-    added_blocks: HashMap<Key, Block>,
+    added_blocks: HashMap<Key, BlockMeta>,
     changed: HashMap<Key, Vec<u8>>,
     added: Vec<Key>,
     deleted: HashSet<Key>,
     ops: Vec<CacheOp>,
     next: u64,
+    lazy_object_slots: bool,
 }
 
 impl<'a> Edit<'a> {
@@ -114,6 +114,7 @@ impl<'a> Edit<'a> {
             deleted: HashSet::new(),
             ops: Vec::new(),
             next,
+            lazy_object_slots: false,
         }
     }
 
@@ -141,9 +142,14 @@ impl<'a> Edit<'a> {
         {
             return Err(ShimError::removed("unknown DATA owner"));
         }
-        if len > 512 << 20 || count == 0 {
+        if i64::try_from(len).is_err() || i64::try_from(count).is_err() || count == 0 {
             return Err(ShimError::range("invalid block size"));
         }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len)
+            .map_err(|_| ShimError::range("out of memory allocating block"))?;
+        payload.resize(len, 0);
         let old = self.next;
         self.next = old
             .checked_add(8)
@@ -151,17 +157,16 @@ impl<'a> Edit<'a> {
         let key = owner.map_or_else(|| Key::id(old), |id| Key::data(id, old));
         self.added_blocks.insert(
             key,
-            Block {
+            BlockMeta {
                 code,
                 old,
                 sdna,
                 count,
                 len,
-                start: 0,
             },
         );
         self.added.push(key);
-        self.changed.insert(key, vec![0; len]);
+        self.changed.insert(key, payload);
         Ok(key)
     }
 
@@ -234,7 +239,8 @@ impl<'a> Edit<'a> {
     }
 
     pub fn raw(&mut self, owner: u64, bytes: &[u8]) -> Result<Key> {
-        let key = self.insert(Some(owner), *b"DATA", 0, 1, bytes.len().next_multiple_of(4))?;
+        let padded = bytes.len().checked_next_multiple_of(4).ok_or_else(|| ShimError::range("block size overflow"))?;
+        let key = self.insert(Some(owner), *b"DATA", 0, 1, padded)?;
         self.bytes_mut(key)?[..bytes.len()].copy_from_slice(bytes);
         Ok(key)
     }
@@ -245,7 +251,7 @@ impl<'a> Edit<'a> {
         Ok(())
     }
 
-    fn block(&self, key: Key) -> Result<Block> {
+    fn block(&self, key: Key) -> Result<BlockMeta> {
         if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
             return Err(ShimError::removed("block no longer exists"));
         }
@@ -253,36 +259,43 @@ impl<'a> Edit<'a> {
             return Ok(*block);
         }
         if key.data {
-            let owner = self
+            if self.file.id_block_meta(key.owner).is_none() {
+                return Err(ShimError::removed("missing owning ID"));
+            }
+            return self
                 .file
-                .get(key.owner)
-                .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-            return owner
-                .block(key.old)
-                .copied()
+                .local_block_meta(key.owner, key.old)
                 .ok_or_else(|| ShimError::removed("block no longer exists"));
         }
-        let block = self
-            .file
-            .block(key.old)
-            .filter(|b| !matches!(&b.code, b"REND" | b"TEST" | b"DNA1" | b"ENDB"))
-            .copied()
-            .ok_or_else(|| ShimError::removed("block no longer exists"))?;
-        Ok(block)
+        self.file
+            .id_block_meta(key.old)
+            .ok_or_else(|| ShimError::removed("block no longer exists"))
+    }
+    fn existing_payload(&self, key: Key) -> Result<&[u8]> {
+        if key.data {
+            self.file
+                .local_payload(key.owner, key.old)
+                .ok_or_else(|| ShimError::removed("block no longer exists"))
+        } else {
+            self.file
+                .id_payload(key.old)
+                .ok_or_else(|| ShimError::removed("block no longer exists"))
+        }
     }
     pub fn bytes(&self, key: Key) -> Result<&[u8]> {
-        let b = self.block(key)?;
-        Ok(self
-            .changed
-            .get(&key)
-            .map_or_else(|| self.file.payload(&b), Vec::as_slice))
+        let _ = self.block(key)?;
+        if let Some(buf) = self.changed.get(&key) {
+            return Ok(buf.as_slice());
+        }
+        self.existing_payload(key)
     }
     pub fn bytes_mut(&mut self, key: Key) -> Result<&mut [u8]> {
-        let b = self.block(key)?;
-        Ok(self
-            .changed
-            .entry(key)
-            .or_insert_with(|| self.file.payload(&b).to_vec()))
+        let _ = self.block(key)?;
+        if !self.changed.contains_key(&key) {
+            let copy = self.existing_payload(key)?.to_vec();
+            self.changed.insert(key, copy);
+        }
+        Ok(self.changed.get_mut(&key).unwrap().as_mut_slice())
     }
 
     fn range(&self, key: Key, path: &str) -> Result<std::ops::Range<usize>> {
@@ -447,6 +460,12 @@ impl<'a> Edit<'a> {
         self.set_links(parent, Some(list), [first, last])
     }
 
+    /// Mark this edit as touching `Object` records solely to update material
+    /// slot tables (`mat`, `matbits`, `totcol`, `actcol`), which can safely
+    /// defer scene evaluation when no live observer is attached.
+    pub(super) fn allow_lazy_object_slots(&mut self) {
+        self.lazy_object_slots = true;
+    }
     pub(super) fn note_object_created(&mut self, old: u64) {
         self.ops.push(CacheOp::ObjectCreated { old });
     }
@@ -539,58 +558,79 @@ impl<'a> Edit<'a> {
     pub fn finish(self) -> Result<Vec<u8>> {
         let file = self.file;
         let finish = self.finish_meta()?;
-        Ok(file.with_edit(finish.delta)?.as_bytes().to_vec())
+        if finish.delta.is_empty() {
+            return Ok(file.as_bytes().to_vec());
+        }
+        let next = file.with_delta(finish.delta)?;
+        Ok(next.as_bytes().to_vec())
     }
 
-    /// The edit as a delta on its document. Edited blocks that ended up equal
-    /// to their source are left out, so an empty delta means nothing changed.
     pub(super) fn finish_meta(mut self) -> Result<EditFinish> {
-        let changed_keys: Vec<Key> = self.changed.keys().copied().collect();
-        let gone = |edit: &Self, key: Key| {
-            edit.deleted.contains(&key) || edit.deleted.contains(&Key::id(key.owner))
-        };
-        let mut delta = Delta::default();
-        for &key in &changed_keys {
-            if self.added_blocks.contains_key(&key) || gone(&self, key) {
-                continue;
-            }
-            let block = self.block(key)?;
-            let data = &self.changed[&key];
-            if self.file.payload(&block) != data.as_slice() {
-                delta.patches.push((block.start, data.clone()));
-            }
-        }
-        let deleted: Vec<Key> = self.deleted.iter().copied().collect();
-        // Data goes with its ID, and a block added here never existed.
-        delta.removed = deleted
-            .iter()
-            .filter(|&&key| {
-                !self.added_blocks.contains_key(&key)
-                    && !(key.data && self.deleted.contains(&Key::id(key.owner)))
-            })
-            .map(|key| (key.owner, key.old))
-            .collect();
-        let structural = !self.added.is_empty() || !deleted.is_empty();
-        let lazy_safe = if structural {
-            self.compute_lazy_safe(&self.added, &deleted, &changed_keys)
-        } else {
-            self.compute_lazy_safe(&[], &[], &changed_keys)
-        };
+        let mut delta = BlockDelta::default();
+        let mut added = Vec::with_capacity(self.added.len());
+        let mut deleted = Vec::with_capacity(self.deleted.len());
+        let mut changed_keys = Vec::with_capacity(self.changed.len());
+
         for &key in &self.added {
-            if gone(&self, key) {
+            if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
+                self.changed.remove(&key);
                 continue;
             }
-            let block = self.added_blocks[&key];
-            block.encode(self.file.header())?;
-            delta.added.push(AddedBlock {
+            let meta = self.added_blocks[&key];
+            let payload = self
+                .changed
+                .remove(&key)
+                .ok_or_else(|| ShimError::removed("missing staged block payload"))?;
+            delta.added.push(AddedBlockSpec {
                 owner: key.data.then_some(key.owner),
-                block,
-                payload: self.changed.remove(&key).unwrap_or_default(),
+                code: meta.code,
+                old: meta.old,
+                sdna: meta.sdna,
+                count: meta.count,
+                payload,
             });
+            added.push(key);
         }
+
+        for &key in &self.deleted {
+            if self.added_blocks.contains_key(&key) {
+                continue;
+            }
+            if key.data {
+                if self.deleted.contains(&Key::id(key.owner)) {
+                    continue;
+                }
+                delta.deleted_data.push((key.owner, key.old));
+            } else {
+                delta.deleted_ids.push(key.old);
+            }
+            deleted.push(key);
+        }
+
+        let remaining_changed = std::mem::take(&mut self.changed);
+        for (key, data) in remaining_changed {
+            if self.deleted.contains(&key) || self.deleted.contains(&Key::id(key.owner)) {
+                continue;
+            }
+            let existing = self.existing_payload(key)?;
+            if existing.len() != data.len() {
+                return Err(ShimError::range("edited block length mismatch"));
+            }
+            if existing == data.as_slice() {
+                continue;
+            }
+            if key.data {
+                delta.changed_data.push((key.owner, key.old, data));
+            } else {
+                delta.changed_ids.push((key.old, data));
+            }
+            changed_keys.push(key);
+        }
+
+        let lazy_safe = self.compute_lazy_safe(&added, &deleted, &changed_keys);
         Ok(EditFinish {
             delta,
-            added: self.added,
+            added,
             deleted,
             changed_keys,
             ops: self.ops,
@@ -600,20 +640,27 @@ impl<'a> Edit<'a> {
     }
 
     fn compute_lazy_safe(&self, added: &[Key], deleted: &[Key], changed_keys: &[Key]) -> bool {
-        let allowed_added = |ty: &str| {
+        let is_shader_or_media = |ty: &str| {
             matches!(
                 ty,
-                "Object"
-                    | "Mesh"
-                    | "Attribute"
-                    | "AttributeArray"
-                    | "Collection"
-                    | "CollectionObject"
-                    | "Base"
-                    | "ViewLayer"
-            )
+                "Material"
+                    | "bNodeTree"
+                    | "bNode"
+                    | "bNodeSocket"
+                    | "bNodeLink"
+                    | "ColorBand"
+                    | "CurveMapping"
+                    | "CurveMapPoint"
+                    | "Image"
+                    | "PackedFile"
+                    | "ImagePackedFile"
+                    | "IDProperty"
+                    | "IDPropertyData"
+                    | "IDPropertyUIData"
+            ) || ty.starts_with("bNodeSocketValue")
+                || ty.starts_with("Node")
         };
-        let allowed_existing = |ty: &str| {
+        let allowed_common = |ty: &str| {
             matches!(
                 ty,
                 "Mesh"
@@ -623,14 +670,26 @@ impl<'a> Edit<'a> {
                     | "CollectionObject"
                     | "Base"
                     | "ViewLayer"
-            )
+            ) || is_shader_or_media(ty)
         };
-        let owner_is_mesh = |owner: u64| {
+        let owner_type = |owner: u64| -> Option<&str> {
             self.added_blocks
                 .get(&Key::id(owner))
                 .and_then(|b| self.file.dna().structure(b.sdna))
-                .is_some_and(|s| s.name == "Mesh")
-                || self.file.get(owner).is_some_and(|v| v.ty() == "Mesh")
+                .map(|s| s.name.as_str())
+                .or_else(|| {
+                    self.file
+                        .id_block_meta(owner)
+                        .and_then(|b| self.file.dna().structure(b.sdna))
+                        .map(|s| s.name.as_str())
+                })
+        };
+        let lazy_obj = self.lazy_object_slots;
+        let owner_allows_raw = |owner: u64| {
+            owner_type(owner).is_some_and(|ty| {
+                matches!(ty, "Mesh" | "Material" | "bNodeTree" | "Image")
+                    || (lazy_obj && ty == "Object")
+            })
         };
         let mut safe = true;
         let mut check = |key: Key| {
@@ -638,7 +697,7 @@ impl<'a> Edit<'a> {
                 return;
             }
             if let Some(block) = self.added_blocks.get(&key) {
-                if key.data && block.sdna == 0 && owner_is_mesh(key.owner) {
+                if key.data && block.sdna == 0 && owner_allows_raw(key.owner) {
                     return;
                 }
                 let ty = self
@@ -646,22 +705,22 @@ impl<'a> Edit<'a> {
                     .dna()
                     .structure(block.sdna)
                     .map(|s| s.name.as_str());
-                if !ty.is_some_and(allowed_added) {
+                if !ty.is_some_and(|t| t == "Object" || allowed_common(t)) {
                     safe = false;
                 }
             } else if let Ok(value) = key.value(self.file) {
-                if !allowed_existing(value.ty()) {
+                let ty = value.ty();
+                if !allowed_common(ty) && !(lazy_obj && ty == "Object") {
                     safe = false;
                 }
             } else if key.data
-                && owner_is_mesh(key.owner)
+                && owner_allows_raw(key.owner)
                 && self
                     .file
-                    .get(key.owner)
-                    .and_then(|id| id.block(key.old))
+                    .local_block_meta(key.owner, key.old)
                     .is_some_and(|b| b.sdna == 0)
             {
-                // Raw mesh attribute payload block being updated or deleted.
+                // Raw mesh/material/node-tree/image payload block being updated or deleted.
             } else {
                 safe = false;
             }

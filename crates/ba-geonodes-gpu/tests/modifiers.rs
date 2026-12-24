@@ -416,3 +416,17 @@ fn cpu_plans_are_deterministic_and_weld_dense_inputs() -> Result<()> {
     assert_eq!(welded.vertex_count(), 1);
     Ok(())
 }
+#[test]
+fn f_c24_armature_dqs_preserves_bone_scale() -> anyhow::Result<()> {
+    let cpu = Engine::cpu();
+    let mesh = Mesh::new(&cpu, &[Vec3::new(1.0, 0.0, 0.0)], Topology::default(), &[])?;
+    let out = Armature {
+        bones: vec![Mat4::from_scale(Vec3::splat(2.0))],
+        weights: vec![vec![(0, 1.0)]],
+        dual_quaternion: true,
+    }
+    .apply(&cpu, &mesh)?;
+    let pos = cpu.download(&out.positions)?;
+    assert!((pos[0].truncate() - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4, "pos={pos:?}");
+    Ok(())
+}

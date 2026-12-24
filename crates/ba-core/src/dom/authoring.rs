@@ -113,14 +113,18 @@ fn unique_child_name_in(base: &str, max_len: usize, existing: &[String]) -> Stri
     if !existing.iter().any(|s| s == trimmed) {
         return trimmed.to_owned();
     }
+    let stem = trimmed
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(trimmed, |(s, _)| s);
     for n in 1..100_000 {
         let suffix = format!(".{n:03}");
         let keep = max_len.saturating_sub(suffix.len());
-        let mut end = trimmed.len().min(keep);
-        while !trimmed.is_char_boundary(end) {
+        let mut end = stem.len().min(keep);
+        while !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let cand = format!("{}{suffix}", &trimmed[..end]);
+        let cand = format!("{}{suffix}", &stem[..end]);
         if !existing.iter().any(|s| s == &cand) {
             return cand;
         }
@@ -131,14 +135,14 @@ fn unique_child_name_in(base: &str, max_len: usize, existing: &[String]) -> Stri
 impl NativeEngine {
     /// Update an FCurve's `data_path` (`rna_path` string allocation).
     pub fn set_fcurve_data_path(&mut self, curve: Handle, path: &str) -> Result<()> {
-        if self.live_value(curve)?.ty() != "FCurve" {
+        if self.value(curve)?.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
         if path.is_empty() || path.contains('\0') || path.len() > 4096 {
             return Err(ShimError::value("invalid animation data path"));
         }
         let owner = curve.owner();
-        if let Some(owner_val) = self.live_document().get(owner)
+        if let Some(owner_val) = self.document().get(owner)
             && owner_val.ptr("id.lib") != 0
         {
             return Err(ShimError::linked("cannot edit linked data"));
@@ -161,7 +165,7 @@ impl NativeEngine {
     // ---- Timeline markers ----
 
     pub fn timeline_marker_new(&mut self, scene: Handle, name: &str, frame: i32) -> Result<Handle> {
-        if self.live_value(scene)?.ty() != "Scene" {
+        if self.value(scene)?.ty() != "Scene" {
             return Err(ShimError::invalid("expected a Scene"));
         }
         if name.contains('\0') || name.len() >= 64 {
@@ -182,10 +186,10 @@ impl NativeEngine {
     }
 
     pub fn timeline_marker_remove(&mut self, scene: Handle, marker: Handle) -> Result<()> {
-        if self.live_value(scene)?.ty() != "Scene" {
+        if self.value(scene)?.ty() != "Scene" {
             return Err(ShimError::invalid("expected a Scene"));
         }
-        if self.live_value(marker)?.ty() != "TimeMarker" {
+        if self.value(marker)?.ty() != "TimeMarker" {
             return Err(ShimError::invalid("expected a TimelineMarker"));
         }
         self.writable(scene)?;
@@ -215,7 +219,7 @@ impl NativeEngine {
         if base.contains('\0') || base.len() >= 64 {
             return Err(ShimError::value("vertex group name must be 1..63 bytes without NUL"));
         }
-        let obj_v = self.live_value(h)?;
+        let obj_v = self.value(h)?;
         let (target_owner, target_key, list_field, act_field) = if obj_v.ty() == "Object" {
             self.writable(h)?;
             if obj_v.int("type") != 1 {
@@ -249,7 +253,7 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected a mesh Object"));
         };
         let existing: Vec<String> = self
-            .live_value(target_key.value(self.live_document()).ok().map_or(h, |_| {
+            .value(target_key.value(self.document()).ok().map_or(h, |_| {
                 self.handle(target_key).unwrap_or(h)
             }))?
             .list(list_field)
@@ -272,7 +276,7 @@ impl NativeEngine {
     }
 
     pub fn vertex_group_active_index(&self, object: Handle) -> Result<i32> {
-        let v = self.live_value(object)?;
+        let v = self.value(object)?;
         if v.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -293,7 +297,7 @@ impl NativeEngine {
     }
 
     pub fn set_vertex_group_active_index(&mut self, object: Handle, index: i32) -> Result<()> {
-        let v = self.live_value(object)?;
+        let v = self.value(object)?;
         if v.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -336,7 +340,7 @@ impl NativeEngine {
         name: &str,
         from_mix: bool,
     ) -> Result<Handle> {
-        let ob = self.live_value(object)?;
+        let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -350,12 +354,12 @@ impl NativeEngine {
         self.writable(mesh_h)?;
         let mesh_geom = self.mesh_read(mesh_h)?;
         let base_positions = mesh_geom.positions;
-        let existing_key_old = self.live_value(mesh_h)?.ptr("key");
+        let existing_key_old = self.value(mesh_h)?.ptr("key");
 
         let mut points = base_positions.clone();
         if from_mix
             && existing_key_old != 0
-            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.live_value(mesh_h)?)
+            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.value(mesh_h)?)
             && sk.relative
             && !sk.blocks.is_empty()
         {
@@ -379,7 +383,7 @@ impl NativeEngine {
             }
         }
 
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let flat: Vec<f32> = points.iter().flatten().copied().collect();
         let raw_bytes = write_f32_bytes(endian, &flat);
         let totelem = points.len() as i64;
@@ -421,17 +425,12 @@ impl NativeEngine {
                 e.ptr(mesh_key, "key", k.old)?;
                 (k, Vec::new(), 0, 1)
             };
-            let base_name = if totkey == 0 && requested == "Key" {
-                "Basis"
-            } else {
-                requested.as_str()
-            };
-            let unique_kb = unique_child_name_in(base_name, 63, &existing_names);
+            let unique_kb = unique_child_name_in(requested.as_str(), 63, &existing_names);
             let kb = e.add(key_id.old, "KeyBlock", 1)?;
             e.string(kb, "name", &unique_kb)?;
             e.floats(kb, "pos", &[0.1 * (totkey as f32)])?;
-            e.floats(kb, "curval", &[0.0])?;
-            e.int(kb, "type", 1)?; // KEY_CARDINAL
+            e.floats(kb, "curval", &[1.0])?;
+            e.int(kb, "type", 0)?; // KEY_LINEAR
             e.int(kb, "relative", 0)?;
             e.int(kb, "totelem", totelem)?;
             e.int(kb, "uid", uid)?;
@@ -456,11 +455,11 @@ impl NativeEngine {
     }
 
     pub fn shape_key_remove(&mut self, object: Handle, key_block: Handle) -> Result<()> {
-        let ob = self.live_value(object)?;
+        let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
-        if self.live_value(key_block)?.ty() != "KeyBlock" {
+        if self.value(key_block)?.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a ShapeKey"));
         }
         self.writable(object)?;
@@ -471,7 +470,7 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::invalid("Object has no Mesh"))?;
         let mesh_h = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_h)?;
-        let key_old = self.live_value(mesh_h)?.ptr("key");
+        let key_old = self.value(mesh_h)?.ptr("key");
         if key_old == 0 || key_block.owner() != key_old {
             return Err(ShimError::missing("ShapeKey does not belong to this object"));
         }
@@ -530,7 +529,7 @@ impl NativeEngine {
     }
 
     pub fn shape_key_clear(&mut self, object: Handle) -> Result<()> {
-        let ob = self.live_value(object)?;
+        let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -540,7 +539,7 @@ impl NativeEngine {
         };
         let mesh_h = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_h)?;
-        let key_old = self.live_value(mesh_h)?.ptr("key");
+        let key_old = self.value(mesh_h)?.ptr("key");
         if key_old == 0 {
             return Ok(());
         }
@@ -557,7 +556,7 @@ impl NativeEngine {
     }
 
     pub fn key_block_points(&self, kb: Handle) -> Result<Vec<[f32; 3]>> {
-        let v = self.live_value(kb)?;
+        let v = self.value(kb)?;
         if v.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a KeyBlock"));
         }
@@ -566,7 +565,7 @@ impl NativeEngine {
             return Ok(Vec::new());
         }
         let bytes = v.data("data").ok_or_else(|| ShimError::missing("KeyBlock data"))?;
-        let floats = read_f32s(self.live_document().header().endian, bytes);
+        let floats = read_f32s(self.document().header().endian, bytes);
         Ok(floats.as_chunks::<3>().0.iter().take(count).copied().collect())
     }
 
@@ -587,7 +586,7 @@ impl NativeEngine {
         if !flat.iter().all(|c| c.is_finite()) {
             return Err(ShimError::value("non-finite shape key coordinate"));
         }
-        let v = self.live_value(kb)?;
+        let v = self.value(kb)?;
         if v.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a KeyBlock"));
         }
@@ -602,7 +601,7 @@ impl NativeEngine {
         let owner_h = self.handle(Key::id(kb.owner()))?;
         self.writable(owner_h)?;
         let data_old = v.ptr("data");
-        let raw = write_f32_bytes(self.live_document().header().endian, flat);
+        let raw = write_f32_bytes(self.document().header().endian, flat);
         let kb_key = kb.key;
         let key_owner = kb.owner();
         self.edit(move |e| {
@@ -626,7 +625,7 @@ impl NativeEngine {
     // ---- Hair Curves (`CV` / `Curves`) ----
 
     pub fn curves_add(&mut self, curves: Handle, sizes: &[i32]) -> Result<()> {
-        let v = self.live_value(curves)?;
+        let v = self.value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -645,9 +644,12 @@ impl NativeEngine {
         }
         let curve_num = sizes.len() as i64;
         let point_num = i64::from(total);
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let off_bytes = write_i32_bytes(endian, &offsets);
-        let pos_bytes = vec![0u8; (total as usize) * 12];
+        let pos_len = (total as usize).checked_mul(12).ok_or_else(|| ShimError::range("curve positions size overflow"))?;
+        let mut pos_bytes = Vec::new();
+        pos_bytes.try_reserve_exact(pos_len).map_err(|_| ShimError::range("out of memory allocating curve positions"))?;
+        pos_bytes.resize(pos_len, 0);
         let cv_key = curves.key;
         let owner = curves.old();
         self.edit(move |e| {
@@ -694,7 +696,7 @@ impl NativeEngine {
     }
 
     pub fn curves_point_count(&self, curves: Handle) -> Result<usize> {
-        let v = self.live_value(curves)?;
+        let v = self.value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -707,7 +709,7 @@ impl NativeEngine {
     }
 
     pub fn curves_curve_count(&self, curves: Handle) -> Result<usize> {
-        let v = self.live_value(curves)?;
+        let v = self.value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -735,10 +737,10 @@ impl NativeEngine {
             "CURVE" => self.curves_curve_count(curves)?,
             _ => return Err(ShimError::value("Curves domain must be POINT or CURVE")),
         };
-        if values.len() != elem_count * width {
+        let expected = elem_count.checked_mul(width).ok_or_else(|| ShimError::range("curves attribute size overflow"))?;
+        if values.len() != expected {
             return Err(ShimError::value(format!(
-                "Curves attribute '{attr_name}' expected {} floats, got {}",
-                elem_count * width,
+                "Curves attribute '{attr_name}' expected {expected} floats, got {}",
                 values.len()
             )));
         }
@@ -751,7 +753,7 @@ impl NativeEngine {
         };
         let dom_id: u64 = if domain == "CURVE" { 4 } else { 0 };
         self.writable(curves)?;
-        let endian = self.live_document().header().endian;
+        let endian = self.document().header().endian;
         let raw_bytes = write_f32_bytes(endian, values);
         let cv_key = curves.key;
         let owner = curves.old();
@@ -870,7 +872,7 @@ impl NativeEngine {
         attr_name: &str,
         width: usize,
     ) -> Result<Vec<f32>> {
-        let cv = self.live_value(curves)?;
+        let cv = self.value(curves)?;
         if cv.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -893,7 +895,7 @@ impl NativeEngine {
                     let bytes = arr
                         .data("data")
                         .ok_or_else(|| ShimError::missing("Curves attribute data"))?;
-                    let mut out = read_f32s(self.live_document().header().endian, bytes);
+                    let mut out = read_f32s(self.document().header().endian, bytes);
                     out.truncate(size * width);
                     return Ok(out);
                 }
@@ -911,16 +913,16 @@ impl NativeEngine {
             return Err(ShimError::value("expected a World"));
         }
         self.writable(world)?;
-        let has_tree = self.live_value(world)?.ptr("nodetree") != 0;
+        let has_tree = self.value(world)?.ptr("nodetree") != 0;
         if has_tree {
-            if self.live_value(world)?.field("use_nodes").is_some() {
+            if self.value(world)?.field("use_nodes").is_some() {
                 let key = world.key;
                 self.edit(move |e| e.int(key, "use_nodes", 1))?;
             }
             return Ok(());
         }
         let rgb = {
-            let v = self.live_value(world)?;
+            let v = self.value(world)?;
             [v.float("horr"), v.float("horg"), v.float("horb"), 1.0]
         };
         let tree = self.ensure_node_tree(world, "World Nodetree")?;
@@ -943,9 +945,9 @@ impl NativeEngine {
             return Err(ShimError::value("expected a Scene"));
         }
         self.writable(scene)?;
-        let has_tree = self.live_value(scene)?.ptr("nodetree") != 0;
+        let has_tree = self.value(scene)?.ptr("nodetree") != 0;
         if has_tree {
-            if self.live_value(scene)?.field("use_nodes").is_some() {
+            if self.value(scene)?.field("use_nodes").is_some() {
                 let key = scene.key;
                 self.edit(move |e| e.int(key, "use_nodes", 1))?;
             }
@@ -963,12 +965,12 @@ impl NativeEngine {
     }
 
     pub fn node_tree_active_get(&self, tree: Handle) -> Result<Option<Handle>> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         let nodes = self.nodes(tree)?;
         for &n in &nodes {
-            if self.live_value(n)?.int("flag") & (1 << 4) != 0 {
+            if self.value(n)?.int("flag") & (1 << 4) != 0 {
                 return Ok(Some(n));
             }
         }
@@ -976,7 +978,7 @@ impl NativeEngine {
     }
 
     pub fn node_tree_active_set(&mut self, tree: Handle, active: Option<Handle>) -> Result<()> {
-        if self.live_value(tree)?.ty() != "bNodeTree" {
+        if self.value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         let owner_h = self.handle(Key::id(tree.owner()))?;
@@ -992,7 +994,7 @@ impl NativeEngine {
             .map(|&n| {
                 let is_target = active == Some(n);
                 let is_tex = self
-                    .live_value(n)
+                    .value(n)
                     .is_ok_and(|v| v.string("idname").contains("Tex"));
                 (n.key, is_target, is_tex)
             })
@@ -1021,7 +1023,7 @@ impl NativeEngine {
     // ---- EditBone use_deform ----
 
     pub fn edit_bone_use_deform_get(&self, bone: Handle) -> Result<bool> {
-        let v = self.live_value(bone)?;
+        let v = self.value(bone)?;
         if v.ty() != "Bone" {
             return Err(ShimError::invalid("expected a Bone"));
         }
@@ -1029,7 +1031,7 @@ impl NativeEngine {
     }
 
     pub fn edit_bone_use_deform_set(&mut self, bone: Handle, use_deform: bool) -> Result<()> {
-        let v = self.live_value(bone)?;
+        let v = self.value(bone)?;
         if v.ty() != "Bone" {
             return Err(ShimError::invalid("expected a Bone"));
         }
@@ -1050,7 +1052,7 @@ impl NativeEngine {
     // ---- Object bounds, dimensions and local ray_cast ----
 
     fn object_local_positions(&self, object: Handle, evaluated: bool) -> Result<Vec<[f32; 3]>> {
-        let ob = self.live_value(object)?;
+        let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -1111,9 +1113,10 @@ impl NativeEngine {
         } else {
             flat = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         }
-        // `get_json("matrix_world")` is row-major [r0c0, r0c1, r0c2, r0c3, r1c0, ...].
+        // `get_json("matrix_world")` is column-major [c0r0, c0r1, c0r2, c0r3, c1r0, ...].
         let col_len = |c: usize| -> f32 {
-            (flat[c] * flat[c] + flat[4 + c] * flat[4 + c] + flat[8 + c] * flat[8 + c]).sqrt()
+            let b = c * 4;
+            (flat[b] * flat[b] + flat[b + 1] * flat[b + 1] + flat[b + 2] * flat[b + 2]).sqrt()
         };
         Ok([
             local[0] * col_len(0),
@@ -1130,7 +1133,7 @@ impl NativeEngine {
         distance: f32,
         evaluated: bool,
     ) -> Result<(bool, [f32; 3], [f32; 3], i32)> {
-        let ob = self.live_value(object)?;
+        let ob = self.value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -1141,7 +1144,7 @@ impl NativeEngine {
             return Ok((false, [0.0; 3], [0.0; 3], -1));
         }
         let dir = dir_raw / dir_len;
-        let max_t = distance * dir_len;
+        let max_t = distance;
 
         let mut best_t = f32::INFINITY;
         let mut best_n = Vec3::ZERO;
@@ -1291,7 +1294,7 @@ impl NativeEngine {
             }
         }
         let scaled = super::media::ImagePixels::new(new_w, new_h, out)?;
-        let is_float = self.live_value(image)?.int("gen_flag") & 1 != 0
+        let is_float = self.value(image)?.int("gen_flag") & 1 != 0
             || scaled.rgba.iter().any(|&v| !(0.0..=1.0).contains(&v));
         let key = image.key;
         self.edit(move |e| {
@@ -1311,7 +1314,7 @@ impl NativeEngine {
     // ---- ID.copy() and D.orphans_purge() ----
 
     pub fn copy_id(&mut self, source: Handle) -> Result<Handle> {
-        let src_val = self.live_value(source)?;
+        let src_val = self.value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
             return Err(ShimError::invalid("copy() requires a top-level ID data-block"));
         }
@@ -1376,46 +1379,60 @@ impl NativeEngine {
 
             let ptr_size = e.file.header().pointer_size;
             let endian = e.file.header().endian;
-            let pointer_offsets = |dna: &ba_blend::Dna, sdna: usize, count: usize| -> Vec<usize> {
-                let mut offs = Vec::new();
-                fn walk(
-                    dna: &ba_blend::Dna,
-                    sdna: usize,
-                    base: usize,
-                    ptr_size: usize,
-                    out: &mut Vec<usize>,
-                ) {
-                    let Some(st) = dna.structure(sdna) else {
-                        return;
-                    };
-                    for f in &st.fields {
-                        if f.pointer {
-                            for k in 0..f.count {
-                                out.push(base + f.offset + k * ptr_size);
-                            }
-                        } else if let Some(sub) = dna.find(dna.type_name(f.ty)) {
-                            let sub_size = dna.structure(sub).map_or(0, |s| s.size);
-                            if sub_size > 0 {
+            let pointer_offsets =
+                |dna: &ba_blend::Dna, sdna: usize, count: usize| -> Vec<(usize, bool)> {
+                    let mut offs = Vec::new();
+                    fn walk(
+                        dna: &ba_blend::Dna,
+                        sdna: usize,
+                        base: usize,
+                        ptr_size: usize,
+                        out: &mut Vec<(usize, bool)>,
+                    ) {
+                        let Some(st) = dna.structure(sdna) else {
+                            return;
+                        };
+                        for f in &st.fields {
+                            if f.pointer {
+                                let is_ptr_array = dna.field_name(f).starts_with("**");
                                 for k in 0..f.count {
-                                    walk(dna, sub, base + f.offset + k * sub_size, ptr_size, out);
+                                    out.push((base + f.offset + k * ptr_size, is_ptr_array));
+                                }
+                            } else if let Some(sub) = dna.find(dna.type_name(f.ty)) {
+                                let sub_size = dna.structure(sub).map_or(0, |s| s.size);
+                                if sub_size > 0 {
+                                    for k in 0..f.count {
+                                        walk(
+                                            dna,
+                                            sub,
+                                            base + f.offset + k * sub_size,
+                                            ptr_size,
+                                            out,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                let stride = dna.structure(sdna).map_or(0, |s| s.size);
-                for c in 0..count {
-                    walk(dna, sdna, c * stride, ptr_size, &mut offs);
-                }
-                offs
-            };
+                    let stride = dna.structure(sdna).map_or(0, |s| s.size);
+                    for c in 0..count {
+                        walk(dna, sdna, c * stride, ptr_size, &mut offs);
+                    }
+                    offs
+                };
 
+            // Track raw (sdna == 0) DATA blocks referenced by pointer-to-pointer (`**`)
+            // fields so raw geometry/index/pixel buffers are never rewritten as pointers.
+            let mut ptr_array_blocks: HashSet<u64> = HashSet::new();
             let id_offs = pointer_offsets(e.file.dna(), id_block.sdna, id_block.count);
             {
                 let buf = e.bytes_mut(new_id)?;
-                for off in id_offs {
+                for (off, is_ptr_array) in id_offs {
                     if let Some(slice) = buf.get_mut(off..off + ptr_size) {
                         let old_ptr = read_uint_slice(endian, slice);
+                        if is_ptr_array && old_ptr != 0 {
+                            ptr_array_blocks.insert(old_ptr);
+                        }
                         if let Some(&mapped) = remap.get(&old_ptr) {
                             write_uint_slice(endian, slice, mapped)?;
                         }
@@ -1427,17 +1444,21 @@ impl NativeEngine {
                 if b.sdna != 0 {
                     let offs = pointer_offsets(e.file.dna(), b.sdna, b.count);
                     let buf = e.bytes_mut(dk)?;
-                    for off in offs {
+                    for (off, is_ptr_array) in offs {
                         if let Some(slice) = buf.get_mut(off..off + ptr_size) {
                             let old_ptr = read_uint_slice(endian, slice);
+                            if is_ptr_array && old_ptr != 0 {
+                                ptr_array_blocks.insert(old_ptr);
+                            }
                             if let Some(&mapped) = remap.get(&old_ptr) {
                                 write_uint_slice(endian, slice, mapped)?;
                             }
                         }
                     }
-                } else {
-                    // Raw pointer tables (e.g. `mat` array of Material*, `curve_offsets`, etc.):
-                    // Only remap addresses that match an owned DATA block (`!= src_old`).
+                }
+            }
+            for &(dk, b) in &cloned_data {
+                if b.sdna == 0 && ptr_array_blocks.contains(&b.old) {
                     let buf = e.bytes_mut(dk)?;
                     if buf.len().is_multiple_of(ptr_size) {
                         for chunk in buf.chunks_exact_mut(ptr_size) {
@@ -1453,32 +1474,47 @@ impl NativeEngine {
                 }
             }
 
-            // Reset ID header identity fields on the copy: local, unlinked, fresh name.
+            // Reset ID header identity fields on the copy: local, unlinked, no fake user, fresh name.
             e.string(new_id, "id.name", &full_name)?;
             e.ptr(new_id, "id.next", 0)?;
             e.ptr(new_id, "id.prev", 0)?;
             e.ptr(new_id, "id.lib", 0)?;
-            let has_newid = e
-                .file
-                .dna()
-                .find("ID")
-                .and_then(|s| e.file.dna().field(s, "newid"))
-                .is_some();
-            if has_newid {
-                e.ptr(new_id, "id.newid", 0)?;
-            }
-            let has_orig_id = e
-                .file
-                .dna()
-                .find("ID")
-                .and_then(|s| e.file.dna().field(s, "orig_id"))
-                .is_some();
-            if has_orig_id {
-                e.ptr(new_id, "id.orig_id", 0)?;
+            let src_flag = e.value(Key::id(src_old)).map_or(0, |v| v.int("id.flag"));
+            e.int(new_id, "id.flag", src_flag & !(1 << 9))?;
+            if let Some(id_sdna) = e.file.dna().find("ID") {
+                if e.file.dna().field(id_sdna, "newid").is_some() {
+                    e.ptr(new_id, "id.newid", 0)?;
+                }
+                if e.file.dna().field(id_sdna, "orig_id").is_some() {
+                    e.ptr(new_id, "id.orig_id", 0)?;
+                }
+                if e.file.dna().field(id_sdna, "session_uid").is_some() {
+                    e.int(new_id, "id.session_uid", 0)?;
+                }
             }
             e.int(new_id, "id.us", 0)?;
             Ok(new_id)
         })?;
+        // Clone owned shape-key (Key) datablock on Mesh/Curve/Lattice so the copy
+        // never aliases the source's Key (matching Blender's ID.copy()).
+        let src_key_ptr = self
+            .value(source)
+            .ok()
+            .filter(|v| v.field("key").is_some() && matches!(v.ty(), "Mesh" | "Curve" | "Lattice"))
+            .map_or(0, |v| v.ptr("key"));
+        if src_key_ptr != 0
+            && let Ok(src_key_h) = self.handle(Key::id(src_key_ptr))
+        {
+            let cloned_key = self.copy_id(src_key_h)?;
+            let cloned_key_old = cloned_key.old();
+            let cloned_key_k = cloned_key.key;
+            self.edit(move |e| {
+                e.ptr(new_key, "key", cloned_key_old)?;
+                e.ptr(cloned_key_k, "from", new_key.old)?;
+                e.int(cloned_key_k, "id.us", 1)?;
+                Ok(())
+            })?;
+        }
         self.handle(new_key)
     }
 
@@ -1491,156 +1527,41 @@ impl NativeEngine {
         let mut total_removed = 0usize;
         loop {
             let to_delete: Vec<u64> = {
-                let file = self.live_document();
-                let dna = file.dna();
-                let ptr_size = file.header().pointer_size;
-                let endian = file.header().endian;
-
-                let mut all_ids: HashMap<u64, ([u8; 4], bool, bool)> = HashMap::new();
+                let file = self.document();
+                let users = super::users::compute_id_users(file);
+                let mut dead = Vec::new();
                 for b in file.blocks() {
-                    if b.code != *b"DATA"
-                        && b.old != 0
-                        && !matches!(
-                            &b.code,
-                            b"GLOB" | b"REND" | b"TEST" | b"DNA1" | b"ENDB" | b"USER"
-                        )
-                        && let Some(v) = file.get(b.old)
-                        && v.field("id.name").is_some()
+                    if b.code == *b"DATA"
+                        || b.old == 0
+                        || b.code[2..] != [0, 0]
+                        || matches!(&b.code[..2], b"SC" | b"WM" | b"SR" | b"WS" | b"SN")
                     {
-                        let linked = v.ptr("id.lib") != 0;
-                        let fake_user = v.int("id.flag") & 512 != 0;
-                        all_ids.insert(b.old, (b.code, linked, fake_user));
-                    }
-                }
-
-                // Build outgoing ID references per top-level block owner.
-                let mut edges: HashMap<u64, HashSet<u64>> = HashMap::new();
-                let mut current_owner = 0u64;
-                for b in file.blocks() {
-                    if b.code != *b"DATA" {
-                        current_owner = b.old;
-                    }
-                    if current_owner == 0 || matches!(&b.code, b"DNA1" | b"ENDB") {
                         continue;
                     }
-                    let payload = file.payload(b);
-                    let out = edges.entry(current_owner).or_default();
-                    if b.sdna != 0 {
-                        // Scan every pointer-aligned slot inside typed blocks for target IDs.
-                        for chunk in payload.chunks_exact(ptr_size) {
-                            let target = read_uint_slice(endian, chunk);
-                            if target != 0 && target != current_owner && all_ids.contains_key(&target)
-                            {
-                                // Ignore `id.next` / `id.prev` list links at offsets 0..2*ptr_size on ID headers,
-                                // and ignore `Key.from` back-pointers so unused mesh+key pairs don't keep each other alive.
-                                out.insert(target);
-                            }
+                    let Some(v) = file.get(b.old) else {
+                        continue;
+                    };
+                    let (linked, fake_user) = if v.ty() == "ID" {
+                        (v.ptr("lib") != 0, v.int("flag") & 512 != 0)
+                    } else if v.field("id.name").is_some() {
+                        (v.ptr("id.lib") != 0, v.int("id.flag") & 512 != 0)
+                    } else {
+                        continue;
+                    };
+                    if fake_user || users.get(&b.old).copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
+                    if &b.code[..2] == b"LI" {
+                        if do_linked_ids {
+                            dead.push(b.old);
                         }
-                    } else if payload.len().is_multiple_of(ptr_size) {
-                        for chunk in payload.chunks_exact(ptr_size) {
-                            let target = read_uint_slice(endian, chunk);
-                            if target != 0 && target != current_owner && all_ids.contains_key(&target)
-                            {
-                                out.insert(target);
-                            }
-                        }
+                        continue;
+                    }
+                    if (linked && do_linked_ids) || (!linked && do_local_ids) {
+                        dead.push(b.old);
                     }
                 }
-                // Strip ID listbase `id.next` / `id.prev` and `Key.from` from `edges` using exact SDNA fields!
-                for (&id_old, &(code, _, _)) in &all_ids {
-                    if let Some(v) = file.get(id_old)
-                        && let Some(set) = edges.get_mut(&id_old)
-                    {
-                        set.remove(&v.ptr("id.next"));
-                        set.remove(&v.ptr("id.prev"));
-                        if &code[..2] == b"KE" {
-                            set.remove(&v.ptr("from"));
-                        }
-                    }
-                }
-                let _ = dna;
-
-                let is_root = |code: &[u8; 4], fake_user: bool| -> bool {
-                    fake_user
-                        || matches!(
-                            &code[..2],
-                            b"SC" | b"WM" | b"SR" | b"WS" | b"SN" | b"BR" | b"PAL"
-                        )
-                };
-
-                let mut live: HashSet<u64> = HashSet::new();
-                if do_recursive {
-                    let mut stack: Vec<u64> = all_ids
-                        .iter()
-                        .filter(|(_, (code, _, fake))| is_root(code, *fake))
-                        .map(|(&old, _)| old)
-                        .collect();
-                    // Glob curscene etc.
-                    for b in file.blocks() {
-                        if &b.code == b"GLOB"
-                            && let Some(es) = edges.get(&b.old)
-                        {
-                            stack.extend(es.iter().copied());
-                        }
-                    }
-                    while let Some(node) = stack.pop() {
-                        if !live.insert(node) {
-                            continue;
-                        }
-                        if let Some(v) = file.get(node) {
-                            let lib = v.ptr("id.lib");
-                            if lib != 0 && live.insert(lib) {
-                                stack.push(lib);
-                            }
-                        }
-                        if let Some(es) = edges.get(&node) {
-                            for &next in es {
-                                if !live.contains(&next) {
-                                    stack.push(next);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // Single pass: any ID referenced by any existing non-deleted block stays alive.
-                    for (&old, &(code, _, fake)) in &all_ids {
-                        if is_root(&code, fake) {
-                            live.insert(old);
-                        }
-                    }
-                    for (&src, es) in &edges {
-                        if all_ids.contains_key(&src) || file.get(src).is_some() {
-                            for &t in es {
-                                live.insert(t);
-                            }
-                            if let Some(v) = file.get(src)
-                                && v.field("id.lib").is_some()
-                                && v.ptr("id.lib") != 0
-                            {
-                                live.insert(v.ptr("id.lib"));
-                            }
-                        }
-                    }
-                }
-
-                all_ids
-                    .into_iter()
-                    .filter_map(|(old, (code, linked, _))| {
-                        if live.contains(&old) {
-                            return None;
-                        }
-                        if &code[..2] == b"LI" {
-                            return do_linked_ids.then_some(old);
-                        }
-                        if linked && !do_linked_ids {
-                            return None;
-                        }
-                        if !linked && !do_local_ids {
-                            return None;
-                        }
-                        Some(old)
-                    })
-                    .collect()
+                dead
             };
 
             if to_delete.is_empty() {
@@ -1648,6 +1569,10 @@ impl NativeEngine {
             }
             let count = to_delete.len();
             self.edit(move |e| {
+                let gone: HashSet<(u64, u64)> = to_delete.iter().map(|&old| (old, old)).collect();
+                for &old in &to_delete {
+                    let _ = super::ids::clear_pointers(e, old, &gone)?;
+                }
                 for old in to_delete {
                     e.delete(Key::id(old))?;
                 }

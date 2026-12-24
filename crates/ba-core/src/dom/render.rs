@@ -321,7 +321,7 @@ impl NativeEngine {
         let Ok(scene) = self.active_scene() else {
             return false;
         };
-        let Ok(val) = self.live_value(scene) else {
+        let Ok(val) = self.value(scene) else {
             return false;
         };
         crate::compositor::scene_has_active_compositor(val)
@@ -331,10 +331,10 @@ impl NativeEngine {
     /// compositing is disabled or no compositor tree is bound.
     pub fn scene_compositor(&self) -> Option<crate::compositor::CompositorGraph> {
         let scene = self.active_scene().ok()?;
-        let val = self.live_value(scene).ok()?;
+        let val = self.value(scene).ok()?;
         let fp = self.file_path();
         let path = (!fp.is_empty()).then(|| std::path::Path::new(fp.as_str()));
-        crate::compositor::extract_scene_compositor(self.live_document(), val, path)
+        crate::compositor::extract_scene_compositor(self.document(), val, path)
     }
 
     pub fn render_preview(

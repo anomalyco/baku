@@ -1,6 +1,6 @@
 //! Writable RNA properties map to explicit SDNA fields. Never expose raw
 //! pointers, length fields, internal flags or cache state as numeric setters.
-use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
+use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value as Record};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -145,14 +145,18 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     if !existing.iter().any(|name| name == base) {
         return base.to_owned();
     }
+    let stem = base
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(base, |(s, _)| s);
     let mut index = 1usize;
     loop {
         let suffix = format!(".{index:03}");
-        let mut end = base.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
-        while end > 0 && !base.is_char_boundary(end) {
+        let mut end = stem.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
+        while end > 0 && !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let candidate = format!("{}{suffix}", &base[..end]);
+        let candidate = format!("{}{suffix}", &stem[..end]);
         if !existing.iter().any(|name| name == &candidate) {
             return candidate;
         }
@@ -160,26 +164,49 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     }
 }
 
-fn unique_name_for_code(file: &Blend<'_>, code: &str, name: &str) -> Result<String> {
-    if name.is_empty() || name.contains('\0') || code.is_empty() {
+fn unique_name_for_code(
+    file: &Blend<'_>,
+    code: &str,
+    name: &str,
+    exclude_old: u64,
+    lib_old: u64,
+) -> Result<String> {
+    if name.contains('\0') || code.is_empty() {
         return Err(ShimError::value("expected a named ID"));
     }
-    let used: std::collections::HashSet<_> = file.ids(code).map(|v| v.id_name()).collect();
+    let base = if name.is_empty() {
+        super::types::default_id_name(code)
+    } else {
+        name
+    };
+    let used: std::collections::HashSet<_> = file
+        .ids(code)
+        .filter(|v| {
+            if v.old() == exclude_old {
+                return false;
+            }
+            let vlib = if v.ty() == "ID" {
+                v.ptr("lib")
+            } else {
+                v.ptr("id.lib")
+            };
+            vlib == lib_old
+        })
+        .map(|v| v.id_name())
+        .collect();
     let max = file
         .dna()
         .find("ID")
         .and_then(|i| file.dna().field(i, "name"))
         .map_or(63, |f| f.size.saturating_sub(3));
-    if name.len() > max {
-        return Err(ShimError::range("datablock name too long"));
+    let truncated = &base[..base.floor_char_boundary(max.min(base.len()))];
+    if !used.contains(truncated) {
+        return Ok(truncated.into());
     }
-    if !used.contains(name) {
-        return Ok(name.into());
-    }
-    let stem = name
+    let stem = truncated
         .rsplit_once('.')
         .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(name, |(s, _)| s);
+        .map_or(truncated, |(s, _)| s);
     for i in 1..=used.len() + 1 {
         let suffix = format!(".{i:03}");
         let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
@@ -489,6 +516,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "rotation_quaternion") => Vector("quat", 4),
         ("Object", "delta_location") => Vector("dloc", 3),
         ("Object", "delta_rotation_euler") => Vector("drot", 3),
+        ("Object", "delta_rotation_quaternion") => Vector("dquat", 4),
         ("Object", "delta_scale") => Vector("dscale", 3),
         ("Object", "rotation_mode") => Enum(
             "rotmode",
@@ -574,7 +602,22 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Camera", "sensor_height") => Number("sensor_y", 1., MAX),
         ("Camera", "shift_x") => Number("shiftx", -MAX, MAX),
         ("Camera", "shift_y") => Number("shifty", -MAX, MAX),
-        ("Camera", "type") => Enum("type", &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2)]),
+        ("Camera", "type") => Enum(
+            "type",
+            &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2), ("CUSTOM", 3)],
+        ),
+        ("Camera", "panorama_type") => Enum(
+            "panorama_type",
+            &[
+                ("EQUIRECTANGULAR", 0),
+                ("FISHEYE_EQUIDISTANT", 1),
+                ("FISHEYE_EQUISOLID", 2),
+                ("MIRRORBALL", 3),
+                ("FISHEYE_LENS_POLYNOMIAL", 4),
+                ("EQUIANGULAR_CUBEMAP_FACE", 5),
+                ("CENTRAL_CYLINDRICAL", 6),
+            ],
+        ),
         ("Camera", "sensor_fit") => Enum(
             "sensor_fit",
             &[("AUTO", 0), ("HORIZONTAL", 1), ("VERTICAL", 2)],
@@ -612,7 +655,17 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Lamp" | "Light", "use_shadow") => Bit("mode", 1),
         ("Lamp" | "Light", "spread") => Number("area_spread", 0., std::f64::consts::PI),
         ("Lamp" | "Light", "temperature") => Number("temperature", 0., MAX),
+        ("Lamp" | "Light", "shape") => Enum(
+            "area_shape",
+            &[("SQUARE", 0), ("RECTANGLE", 1), ("DISK", 4), ("ELLIPSE", 5)],
+        ),
+        ("Lamp" | "Light", "use_soft_falloff") => Bit("mode", 1 << 21),
         ("Lamp" | "Light", "use_temperature") => Bit("mode", 1 << 24),
+        ("Lamp" | "Light", "normalize") => InvBit("mode", 1 << 25),
+        ("Lamp" | "Light", "diffuse_factor") => Number("diff_fac", 0., MAX),
+        ("Lamp" | "Light", "specular_factor") => Number("spec_fac", 0., MAX),
+        ("Lamp" | "Light", "transmission_factor") => Number("transmission_fac", 0., MAX),
+        ("Lamp" | "Light", "volume_factor") => Number("volume_fac", 0., MAX),
         ("Lamp" | "Light", "exposure") => Number("exposure", -MAX, MAX),
         ("World", "color") => Color(&["horr", "horg", "horb"]),
         ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
@@ -690,7 +743,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bConstraint", "influence") => Number("enforce", 0., 1.),
         ("bConstraint", "head_tail") => Number("headtail", 0., 1.),
-        ("bConstraint", "mute") => Bit("flag", 1 << 10),
+        ("bConstraint", "mute") => Bit("flag", 1 << 9),
         ("FCurve", "mute") => Bit("flag", 1 << 4),
         ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
         ("TimeMarker", "frame") => Int("frame", -1_048_574, 1_048_574),
@@ -1101,6 +1154,143 @@ fn matrix_euler(rotation: &Mat3, mode: i32) -> [f32; 3] {
 
 type DecomposedTransform = ([f32; 3], [f32; 3], [f32; 3], Quat, ([f32; 3], f32));
 
+fn euler_to_mat3_mode(e: [f32; 3], mode: i32) -> Mat3 {
+    let rx = Mat3::from_rotation_x(e[0]);
+    let ry = Mat3::from_rotation_y(e[1]);
+    let rz = Mat3::from_rotation_z(e[2]);
+    // Blender extrinsic Euler rotation orders (ROT_MODE_XYZ = 1 .. ROT_MODE_ZYX = 6).
+    match mode {
+        2 => ry * rz * rx, // XZY
+        3 => rz * rx * ry, // YXZ
+        4 => rx * rz * ry, // YZX
+        5 => ry * rx * rz, // ZXY
+        6 => rx * ry * rz, // ZYX
+        _ => rz * ry * rx, // XYZ
+    }
+}
+
+fn quat_wxyz_to_mat3(q: [f32; 4]) -> Mat3 {
+    let quat = Quat::from_xyzw(q[1], q[2], q[3], q[0]);
+    if quat.length_squared() > 0.0 && quat.is_finite() {
+        Mat3::from_quat(quat.normalize())
+    } else {
+        Mat3::from_quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0))
+    }
+}
+
+fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> Mat3 {
+    let v = Vec3::from_array(axis);
+    if v.length_squared() > 1e-20 && v.is_finite() && angle.is_finite() {
+        Mat3::from_axis_angle(v.normalize(), angle)
+    } else {
+        Mat3::IDENTITY
+    }
+}
+
+fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
+    let mut loc = v.floats::<3>("loc");
+    let mut scale = if v.field("scale").is_some() {
+        v.floats::<3>("scale")
+    } else {
+        v.floats::<3>("size")
+    };
+    let mode = if v.field("rotmode").is_some() {
+        v.int("rotmode") as i32
+    } else {
+        1
+    };
+    let mut rot = match mode {
+        0 => quat_wxyz_to_mat3(v.floats::<4>("quat")),
+        -1 => axis_angle_to_mat3(v.floats::<3>("rotAxis"), v.float("rotAngle")),
+        _ => euler_to_mat3_mode(v.floats::<3>("rot"), mode),
+    };
+    if with_deltas {
+        if v.field("dloc").is_some() {
+            let d = v.floats::<3>("dloc");
+            for i in 0..3 {
+                loc[i] += d[i];
+            }
+        }
+        if v.field("dscale").is_some() {
+            let d = v.floats::<3>("dscale");
+            for i in 0..3 {
+                scale[i] *= d[i];
+            }
+        }
+        let drot = match mode {
+            0 if v.field("dquat").is_some() => quat_wxyz_to_mat3(v.floats::<4>("dquat")),
+            -1 if v.field("drotAxis").is_some() && v.field("drotAngle").is_some() => {
+                axis_angle_to_mat3(v.floats::<3>("drotAxis"), v.float("drotAngle"))
+            }
+            _ if v.field("drot").is_some() => euler_to_mat3_mode(v.floats::<3>("drot"), mode),
+            _ => Mat3::IDENTITY,
+        };
+        rot = drot * rot;
+    }
+    let scaled = Mat3::from_cols(
+        rot.x_axis * scale[0],
+        rot.y_axis * scale[1],
+        rot.z_axis * scale[2],
+    );
+    Mat4::from_mat3_translation(scaled, Vec3::from_array(loc))
+}
+
+fn decompose_object_matrix(
+    object: Record<'_>,
+    local: &Mat4,
+    mode: i32,
+    strip_deltas: bool,
+) -> Result<DecomposedTransform> {
+    if !strip_deltas {
+        return decompose_matrix(local, mode);
+    }
+    let (mut loc, mut scale, _, quat, _) = decompose_matrix(local, mode)?;
+    if object.field("dloc").is_some() {
+        let dloc = object.floats::<3>("dloc");
+        for i in 0..3 {
+            loc[i] -= dloc[i];
+        }
+    }
+    if object.field("dscale").is_some() {
+        let dscale = object.floats::<3>("dscale");
+        for i in 0..3 {
+            if dscale[i].abs() > 1e-20 && dscale[i].is_finite() {
+                scale[i] /= dscale[i];
+            }
+        }
+    }
+    let drot = match mode {
+        0 if object.field("dquat").is_some() => quat_wxyz_to_mat3(object.floats::<4>("dquat")),
+        -1 if object.field("drotAxis").is_some() && object.field("drotAngle").is_some() => {
+            axis_angle_to_mat3(object.floats::<3>("drotAxis"), object.float("drotAngle"))
+        }
+        _ if object.field("drot").is_some() => {
+            euler_to_mat3_mode(object.floats::<3>("drot"), mode)
+        }
+        _ => Mat3::IDENTITY,
+    };
+    let rot_mat = drot.transpose() * Mat3::from_quat(quat);
+    let mut out_quat = Quat::from_mat3(&rot_mat);
+    if !out_quat.is_finite() {
+        out_quat = Quat::IDENTITY;
+    } else if out_quat.length_squared() > 0.0 {
+        out_quat = out_quat.normalize();
+    }
+    let euler = matrix_euler(&rot_mat, mode);
+    let (axis, angle) = out_quat.to_axis_angle();
+    let (axis, angle) = if axis.is_finite() && angle.is_finite() {
+        let axis = if axis.length_squared() > 1e-20 {
+            axis.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        (axis, angle)
+    } else {
+        ([0.0, 1.0, 0.0], 0.0)
+    };
+    Ok((loc, scale, euler, out_quat, (axis, angle)))
+}
+
 fn decompose_matrix(matrix: &Mat4, mode: i32) -> Result<DecomposedTransform> {
     let translation = [matrix.w_axis.x, matrix.w_axis.y, matrix.w_axis.z];
     let mut columns = [
@@ -1308,8 +1498,8 @@ const CYCLES_DENOISER: &[(&str, i64)] = &[
 ];
 
 const CYCLES_PREVIEW_DENOISER: &[(&str, i64)] = &[
-    ("NONE", 0),
     ("AUTO", 0),
+    ("NONE", 0),
     ("OPTIX", 2),
     ("OPENIMAGEDENOISE", 4),
     ("DLSS", 8),
@@ -1429,7 +1619,7 @@ fn cycles_enum_spec(key: &str) -> Option<(&'static [(&'static str, i64)], &'stat
     Some(match key {
         "device" => (CYCLES_DEVICE, "CPU"),
         "denoiser" => (CYCLES_DENOISER, "OPENIMAGEDENOISE"),
-        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "NONE"),
+        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "AUTO"),
         "denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "ACCURATE"),
         "preview_denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "FAST"),
         "denoising_quality" => (CYCLES_DENOISING_QUALITY, "HIGH"),
@@ -1626,10 +1816,10 @@ const SHADER_VECTOR_MATH_OPS: &[(&str, i64)] = &[
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
         let h = self.driver_base(h, path);
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let ty = value.ty();
         if matches!(ty, "bNode" | "bNodeSocket") {
-            let Some(owner) = self.live_document().get(h.key.owner) else {
+            let Some(owner) = self.document().get(h.key.owner) else {
                 return Ok(None);
             };
             let tree = if owner.ty() == "bNodeTree" {
@@ -1642,6 +1832,12 @@ impl NativeEngine {
             let Some(tree) = tree else {
                 return Ok(None);
             };
+            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
+                return Ok(None);
+            };
+            if adt.ptr("drivers.first") == 0 {
+                return Ok(None);
+            }
             let prefix = if ty == "bNode" {
                 tree.list("nodes")
                     .find(|node| node.old() == h.old())
@@ -1687,9 +1883,6 @@ impl NativeEngine {
             let Some(prefix) = prefix else {
                 return Ok(None);
             };
-            let Some(adt) = tree.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
-                return Ok(None);
-            };
             return Ok(Some((adt, join_rna_path(&prefix, path))));
         }
         if ty == "bNodeTree" {
@@ -1700,13 +1893,13 @@ impl NativeEngine {
         }
         if ty == "bPoseChannel" {
             let owner_old = if self
-                .live_document()
+                .document()
                 .get(h.key.owner)
                 .is_some_and(|owner| owner.ty() == "Object")
             {
                 h.key.owner
             } else {
-                self.live_document()
+                self.document()
                     .ids("OB")
                     .find(|object| {
                         object
@@ -1717,7 +1910,7 @@ impl NativeEngine {
                     .old()
             };
             let owner = self
-                .live_document()
+                .document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
@@ -1727,7 +1920,7 @@ impl NativeEngine {
             return Ok(Some((adt, join_rna_path(&prefix, path))));
         }
         let owner_handle = self.handle(Key::id(h.key.owner))?;
-        let owner = self.live_value(owner_handle)?;
+        let owner = self.value(owner_handle)?;
         let prefix = if h.key.old == h.key.owner {
             String::new()
         } else if ty.ends_with("ModifierData") {
@@ -1785,7 +1978,7 @@ impl NativeEngine {
         let owner_handle = self.handle(Key::id(h.key.owner))?;
         match ty {
             "bNode" | "bNodeSocket" => {
-                let owner = self.live_value(owner_handle)?;
+                let owner = self.value(owner_handle)?;
                 let tree = if owner.ty() == "bNodeTree" {
                     Some(owner)
                 } else {
@@ -1826,13 +2019,13 @@ impl NativeEngine {
                 let mut names = Vec::new();
                 for bone in self.collection_items(owner_handle, "bones")? {
                     if bone.key != h.key {
-                        names.push(self.live_value(bone)?.string("name").to_owned());
+                        names.push(self.value(bone)?.string("name").to_owned());
                     }
                 }
                 Ok(Some(names))
             }
             _ if ty.ends_with("ModifierData") => {
-                let owner = self.live_value(owner_handle)?;
+                let owner = self.value(owner_handle)?;
                 let names = owner
                     .list("modifiers")
                     .filter(|item| item.old() != h.old())
@@ -1841,7 +2034,7 @@ impl NativeEngine {
                 Ok(Some(names))
             }
             "bConstraint" => {
-                let owner = self.live_value(owner_handle)?;
+                let owner = self.value(owner_handle)?;
                 let constraints: Vec<_> = owner.list("constraints").collect();
                 if constraints.iter().any(|item| item.old() == h.old()) {
                     return Ok(Some(
@@ -1884,7 +2077,7 @@ impl NativeEngine {
         path: &str,
         index: Option<i32>,
     ) -> Result<()> {
-        self.live_value(h)?;
+        self.value(h)?;
         let Some((adt, full_path)) = self.driven_adt_and_path(h, path)? else {
             return Ok(());
         };
@@ -1909,7 +2102,7 @@ impl NativeEngine {
     }
     pub fn get_json(&self, h: Handle, path: &str) -> Result<Value> {
         use Field::*;
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         let kind = Kind::from_type(v.ty());
         match (kind, path) {
             (Kind::Socket, "default_value") => return socket_default(v),
@@ -1969,11 +2162,30 @@ impl NativeEngine {
                     ]));
                 }
                 return Ok(json!(
-                    self.live_document()
+                    self.document()
                         .object_world(h.old())
                         .ok_or_else(|| ShimError::missing("object world"))?
                         .as_flattened()
                 ));
+            }
+            (Kind::Object, "matrix_basis") => {
+                let m = object_basis_matrix(v, false);
+                return Ok(json!(m.to_cols_array()));
+            }
+            (Kind::Object, "matrix_local") => {
+                let local = object_basis_matrix(v, true);
+                let m = if v.ptr("parent") != 0 && v.field("parentinv").is_some() {
+                    let values = v.floats::<16>("parentinv");
+                    let pinv = if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    };
+                    pinv * local
+                } else {
+                    local
+                };
+                return Ok(json!(m.to_cols_array()));
             }
             (Kind::Object, "rotation_axis_angle") => {
                 let axis = if v.field("rotAxis").is_some() {
@@ -1986,7 +2198,7 @@ impl NativeEngine {
                 } else {
                     0.0
                 };
-                return Ok(json!([axis[0], axis[1], axis[2], angle]));
+                return Ok(json!([angle, axis[0], axis[1], axis[2]]));
             }
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
@@ -2098,7 +2310,7 @@ impl NativeEngine {
                 | "use_face_collision" | "use_edge_collision" | "vertex_group_goal",
             ) => {
                 let owner_v = self
-                    .live_document()
+                    .document()
                     .get(h.owner())
                     .ok_or_else(|| ShimError::removed("missing SoftBody owner"))?;
                 let sf = owner_v.int("softflag");
@@ -2221,7 +2433,7 @@ impl NativeEngine {
         use Field::*;
         self.writable(h)?;
         self.check_driven_indexed(h, path, index)?;
-        let kind = Kind::from_type(self.live_value(h)?.ty());
+        let kind = Kind::from_type(self.value(h)?.ty());
         if kind == Kind::Node && self.set_node_extra(h, path, &value)? {
             self.note_animated_write(h, path, -1);
             return Ok(());
@@ -2234,7 +2446,7 @@ impl NativeEngine {
             self.note_animated_write(h, path, -1);
             return Ok(());
         }
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         let has_use_nodes = v.field("use_nodes").is_some();
         let key = h.key;
         let string = || {
@@ -2308,7 +2520,7 @@ impl NativeEngine {
             (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
             (Kind::Object, "matrix_world") => {
                 let target = object_matrix(&value)?;
-                let object = self.live_value(h)?;
+                let object = self.value(h)?;
                 let parent_old = object.ptr("parent");
                 let rotation_mode = if object.field("rotmode").is_some() {
                     object.int("rotmode") as i32
@@ -2351,7 +2563,60 @@ impl NativeEngine {
                     return Err(ShimError::value("non-finite transform value"));
                 }
                 let (location, scale, euler, quat, (axis, angle)) =
-                    decompose_matrix(&local, rotation_mode)?;
+                    decompose_object_matrix(object, &local, rotation_mode, true)?;
+                let key = h.key;
+                return self.edit(move |e| {
+                    e.floats(key, "loc", &location)?;
+                    e.floats(key, scale_key, &scale)?;
+                    match rotation_mode {
+                        0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
+                        -1 if has_rot_axis => {
+                            e.floats(key, "rotAxis", &axis)?;
+                            e.floats(key, "rotAngle", &[angle])?;
+                        }
+                        _ => e.floats(key, "rot", &euler)?,
+                    }
+                    Ok(())
+                });
+            }
+            (Kind::Object, "matrix_local" | "matrix_basis") => {
+                let target = object_matrix(&value)?;
+                let object = self.value(h)?;
+                let with_deltas = path == "matrix_local";
+                let rotation_mode = if object.field("rotmode").is_some() {
+                    object.int("rotmode") as i32
+                } else {
+                    1
+                };
+                let has_rot_axis =
+                    object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
+                let scale_key = if object.field("scale").is_some() {
+                    "scale"
+                } else {
+                    "size"
+                };
+                let local = if with_deltas
+                    && object.ptr("parent") != 0
+                    && object.field("parentinv").is_some()
+                {
+                    let values = object.floats::<16>("parentinv");
+                    let pinv = if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    };
+                    let det = pinv.determinant();
+                    if !det.is_finite() || det.abs() <= 1e-30 {
+                        return Err(ShimError::value(
+                            "matrix_local parent inverse is not invertible",
+                        ));
+                    }
+                    pinv.inverse() * target
+                } else {
+                    target
+                };
+                let (location, scale, euler, quat, (axis, angle)) =
+                    decompose_object_matrix(object, &local, rotation_mode, with_deltas)?;
                 let key = h.key;
                 return self.edit(move |e| {
                     e.floats(key, "loc", &location)?;
@@ -2371,8 +2636,8 @@ impl NativeEngine {
                 let values = vector(&value, 4)?;
                 let key = h.key;
                 return self.edit(move |e| {
-                    e.floats(key, "rotAxis", &values[..3])?;
-                    e.floats(key, "rotAngle", &values[3..])?;
+                    e.floats(key, "rotAngle", &values[..1])?;
+                    e.floats(key, "rotAxis", &values[1..])?;
                     Ok(())
                 });
             }
@@ -2421,12 +2686,12 @@ impl NativeEngine {
             }
             (_, "name") => {
                 let name = string()?;
-                if name.is_empty() {
+                let k = name_path(v);
+                if name.is_empty() && k != "id.name" {
                     return Err(ShimError::value("empty name"));
                 }
-                let k = name_path(v);
                 let new = if k == "id.name" {
-                    if name == v.id_name() {
+                    if !name.is_empty() && name == v.id_name() {
                         return Ok(());
                     }
                     let code = if kind.code().is_empty() {
@@ -2438,11 +2703,12 @@ impl NativeEngine {
                     } else {
                         kind.code().to_owned()
                     };
-                    let unique = if kind.code().is_empty() {
-                        unique_name_for_code(self.live_document(), &code, name)?
-                    } else {
-                        unique_name(self.live_document(), kind, name)?
-                    };
+                    let lib_old = v.ptr("id.lib");
+                    let unique =
+                        unique_name_for_code(self.document(), &code, name, h.old(), lib_old)?;
+                    if unique == v.id_name() {
+                        return Ok(());
+                    }
                     format!("{code}{unique}")
                 } else if v.field(k).is_some()
                     && v.ptr(k) == 0
@@ -2789,7 +3055,7 @@ impl NativeEngine {
     /// scene's system properties when they hold the add-on's group, else its custom
     /// properties. `None` for a setting that was never stored.
     pub fn scene_cycles_setting(&self, scene: Handle, key: &str) -> Result<Option<Value>> {
-        let id = self.live_value(scene)?;
+        let id = self.value(scene)?;
         if let Some(group) = system_group(id, "cycles") {
             return Ok(group_member(group, key).and_then(member_json));
         }
@@ -2893,7 +3159,7 @@ impl NativeEngine {
     /// What a Cycles material setting `key` is stored as, in the material's system
     /// properties when it has the add-on's group, else among its custom properties.
     pub fn material_cycles_setting(&self, material: Handle, key: &str) -> Result<Option<Value>> {
-        let id = self.live_value(material)?;
+        let id = self.value(material)?;
         if let Some(group) = system_group(id, "cycles") {
             return Ok(group_member(group, key).and_then(member_json));
         }
@@ -3006,7 +3272,7 @@ impl NativeEngine {
         key: &str,
         stored: Value,
     ) -> Result<()> {
-        if system_group(self.live_value(id)?, group_name).is_none() {
+        if system_group(self.value(id)?, group_name).is_none() {
             let mut group = self
                 .idprop_get(id, group_name)
                 .ok()
@@ -3047,7 +3313,7 @@ impl NativeEngine {
         }
         let owner = id.owner();
         let (group, member, text) = {
-            let group = system_group(self.live_value(id)?, group_name)
+            let group = system_group(self.value(id)?, group_name)
                 .ok_or_else(|| ShimError::missing(format!("ID.{group_name}")))?;
             let member = group_member(group, key);
             if let Some(member) = member
@@ -3148,7 +3414,7 @@ impl NativeEngine {
     }
 
     fn get_scene_cycles_curves(&self, scene: Handle, key: &str) -> Result<Value> {
-        let id = self.live_value(scene)?;
+        let id = self.value(scene)?;
         let raw = if let Some(group) = system_group(id, "cycles_curves") {
             group_member(group, key).and_then(member_json)
         } else {
@@ -3202,7 +3468,7 @@ impl NativeEngine {
     }
 
     fn get_node_extra(&self, h: Handle, path: &str) -> Result<Option<Value>> {
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         let idname = v.string("idname");
         match (idname, path) {
             (_, "select") => Ok(Some(json!(v.int("flag") & 1 != 0))),
@@ -3734,7 +4000,7 @@ impl NativeEngine {
     }
 
     fn set_node_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         let idname = v.string("idname").to_owned();
         let node_key = h.key;
         let owner = h.owner();
@@ -3759,7 +4025,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderAttribute", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "name", &s))?;
                 Ok(true)
@@ -3779,7 +4045,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderAttribute", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "type", code))?;
                 Ok(true)
@@ -3792,7 +4058,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderVertexColor", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "layer_name", &s))?;
                 Ok(true)
@@ -3805,7 +4071,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderUVMap", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "uv_map", &s))?;
                 Ok(true)
@@ -3836,7 +4102,7 @@ impl NativeEngine {
                     _ => "base.tex_mapping.size",
                 };
                 if self
-                    .live_value(h)?
+                    .value(h)?
                     .follow("storage")
                     .is_none_or(|s| s.field(field).is_none())
                 {
@@ -3890,7 +4156,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("CompositorNodeGlare", "glare_type" | "quality" | "threshold" | "size" | "mix") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeGlare").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeGlare").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeGlare",
@@ -3902,7 +4168,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4004,7 +4270,7 @@ impl NativeEngine {
             ("ShaderNodeMapRange", "clamp") => {
                 let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
                 if storage_old == 0 {
-                    if self.live_document().dna().find("NodeMapRange").is_none() {
+                    if self.document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4017,7 +4283,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "clamp", i64::from(flag)))?;
                 Ok(true)
@@ -4032,7 +4298,7 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.live_document().dna().find("NodeMapRange").is_none() {
+                    if self.document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4045,7 +4311,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "interpolation_type", code))?;
                 Ok(true)
@@ -4058,7 +4324,7 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.live_document().dna().find("NodeMapRange").is_none() {
+                    if self.document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4071,7 +4337,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "data_type", code))?;
                 Ok(true)
@@ -4133,12 +4399,12 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.live_document().dna().find("NodeShaderHairPrincipled").is_none() {
+                    if self.document().dna().find("NodeShaderHairPrincipled").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(h, "NodeShaderHairPrincipled", &[])?;
                 }
-                let storage = Key::data(owner, self.live_value(h)?.ptr("storage"));
+                let storage = Key::data(owner, self.value(h)?.ptr("storage"));
                 let field = path.to_owned();
                 self.edit(move |e| e.int(storage, &field, code))?;
                 Ok(true)
@@ -4172,7 +4438,7 @@ impl NativeEngine {
                     ),
                 };
                 if storage_old == 0 {
-                    if self.live_document().dna().find("NodeTexNoise").is_none() {
+                    if self.document().dna().find("NodeTexNoise").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4185,7 +4451,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, field, code))?;
                 Ok(true)
@@ -4194,7 +4460,7 @@ impl NativeEngine {
                 "ShaderNodeMix",
                 "data_type" | "blend_type" | "factor_mode" | "clamp_factor" | "clamp_result",
             ) => {
-                if storage_old == 0 && self.live_document().dna().find("NodeShaderMix").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeShaderMix").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeShaderMix",
@@ -4207,7 +4473,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4253,14 +4519,14 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeNormalMap", "space" | "uv_map" | "convention" | "base") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeShaderNormalMap").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeShaderNormalMap").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeShaderNormalMap",
                         &[super::StorageField::Int("space", 0)],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4339,14 +4605,14 @@ impl NativeEngine {
                     "HSL" => 2,
                     _ => return Err(ShimError::value(path)),
                 };
-                if storage_old == 0 && self.live_document().dna().find("NodeCombSepColor").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeCombSepColor").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeCombSepColor",
                         &[super::StorageField::Int("mode", code)],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 self.edit(move |e| {
                     e.int(node_key, "custom1", code)?;
                     if st_old != 0 {
@@ -4384,7 +4650,7 @@ impl NativeEngine {
             }
             ("ShaderNodeVectorTransform", "vector_type" | "convert_from" | "convert_to") => {
                 if storage_old == 0
-                    && self.live_document().dna().find("NodeShaderVectTransform").is_some()
+                    && self.document().dna().find("NodeShaderVectTransform").is_some()
                 {
                     self.create_node_storage(
                         h,
@@ -4396,7 +4662,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4426,7 +4692,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexVoronoi", "voronoi_dimensions" | "feature" | "distance" | "normalize") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexVoronoi").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexVoronoi").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexVoronoi",
@@ -4438,7 +4704,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4487,10 +4753,10 @@ impl NativeEngine {
                 "ShaderNodeTexWave",
                 "wave_type" | "bands_direction" | "rings_direction" | "wave_profile",
             ) => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexWave").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexWave").is_some() {
                     self.create_node_storage(h, "NodeTexWave", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4528,10 +4794,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexGradient", "gradient_type") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexGradient").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexGradient").is_some() {
                     self.create_node_storage(h, "NodeTexGradient", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4565,7 +4831,7 @@ impl NativeEngine {
                 | "turbidity"
                 | "ground_albedo",
             ) => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexSky").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexSky").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexSky",
@@ -4575,7 +4841,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4608,10 +4874,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexEnvironment", "projection" | "interpolation") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexEnvironment").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexEnvironment").is_some() {
                     self.create_node_storage(h, "NodeTexEnvironment", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4641,7 +4907,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexBrick", "offset" | "offset_frequency" | "squash" | "squash_frequency") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexBrick").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexBrick").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexBrick",
@@ -4653,7 +4919,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4676,14 +4942,14 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexMagic", "turbulence_depth") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexMagic").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexMagic").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexMagic",
                         &[super::StorageField::Int("depth", 2)],
                     )?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4704,10 +4970,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexGabor", "gabor_type") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeTexGabor").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeTexGabor").is_some() {
                     self.create_node_storage(h, "NodeTexGabor", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4721,10 +4987,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexIES", "mode" | "filepath") => {
-                if storage_old == 0 && self.live_document().dna().find("NodeShaderTexIES").is_some() {
+                if storage_old == 0 && self.document().dna().find("NodeShaderTexIES").is_some() {
                     self.create_node_storage(h, "NodeShaderTexIES", &[])?;
                 }
-                let st_old = self.live_value(h)?.ptr("storage");
+                let st_old = self.value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4926,7 +5192,7 @@ impl NativeEngine {
     }
 
     fn set_constraint_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         let data_old = v.ptr("data");
         let Some(data) = v.follow("data") else {
             return Ok(false);
@@ -5041,13 +5307,13 @@ impl NativeEngine {
     ) -> Result<()> {
         self.writable(modifier)?;
         self.check_driven(modifier, "object")?;
-        if self.live_value(modifier)?.ty() != "DataTransferModifierData" {
+        if self.value(modifier)?.ty() != "DataTransferModifierData" {
             return Err(ShimError::invalid("expected DataTransferModifierData"));
         }
         let target_old = match source {
             None => 0,
             Some(target) => {
-                let tv = self.live_value(target)?;
+                let tv = self.value(target)?;
                 if tv.ty() != "Object" || tv.int("type") != 1 {
                     return Err(ShimError::value(
                         "DataTransferModifier.object expects a mesh Object",
@@ -5085,7 +5351,7 @@ impl NativeEngine {
                 let src_old = v.ptr("ob_source");
                 if src_old == 0 {
                     Value::Null
-                } else if let Some(src) = self.live_document().get(src_old) {
+                } else if let Some(src) = self.document().get(src_old) {
                     json!(src.id_name())
                 } else {
                     Value::Null
@@ -5213,14 +5479,14 @@ impl NativeEngine {
         if obj_old == 0 {
             return Vec::new();
         }
-        let Some(obj) = self.live_document().get(obj_old) else {
+        let Some(obj) = self.document().get(obj_old) else {
             return Vec::new();
         };
         let mesh_old = obj.ptr("data");
         if mesh_old == 0 {
             return Vec::new();
         }
-        let Ok(mesh) = self.live_document().mesh(mesh_old) else {
+        let Ok(mesh) = self.document().mesh(mesh_old) else {
             return Vec::new();
         };
         match slot {
@@ -5243,7 +5509,7 @@ impl NativeEngine {
     }
 
     fn set_modifier_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.live_value(h)?;
+        let v = self.value(h)?;
         if v.ty() != "DataTransferModifierData" {
             return Ok(false);
         }
@@ -5889,20 +6155,20 @@ mod tests {
     fn use_nodes_toggles_material_and_world() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
-        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
-        engine.set_bool(mat, "use_nodes", true)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 1);
         engine.set_bool(mat, "use_nodes", false)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 0);
+        engine.set_bool(mat, "use_nodes", true)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         let world = engine.create(Kind::World, "W")?;
-        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
-        engine.set_bool(world, "use_nodes", true)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         assert!(engine.node_tree(world)?.is_some());
         engine.set_bool(world, "use_nodes", false)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        engine.set_bool(world, "use_nodes", true)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         Ok(())
     }
 
@@ -5925,6 +6191,7 @@ mod tests {
         assert_eq!(engine.value(c2)?.string("name"), "CL.001");
 
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let _n1 = engine.create_node(tree, "ShaderNodeBump", "N")?;
         let n2 = engine.create_node(tree, "ShaderNodeBump", "N")?;
@@ -5956,6 +6223,7 @@ mod tests {
     fn socket_default_write_notes_animated_write() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "MatTree")?;
         let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
         let socket = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
@@ -6048,6 +6316,7 @@ mod tests {
         };
         assert!(has_location || (has_locx && has_locy));
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let node = engine.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
         assert_eq!(engine.get_json(node, "location")?, json!([1.0, 2.0]));

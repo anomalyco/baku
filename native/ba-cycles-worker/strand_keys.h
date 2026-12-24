@@ -19,6 +19,7 @@ struct StrandKeys {
 struct StrandAttributes {
   Hash hash{};
   uint32_t keys = 0, strands = 0;
+  bool has_active_uv = false;
   Bytes body;
 };
 
@@ -29,7 +30,28 @@ inline StrandAttributes read_strand_attributes(Hash hash, Reader r)
   result.keys = r.u32();
   result.strands = r.u32();
   result.body = r.bytes;
-  require(result.strands && result.keys >= result.strands, "invalid strand attribute counts");
+  require(result.strands && result.keys <= INT32_MAX && result.strands <= result.keys / 2,
+          "invalid strand attribute counts");
+  // Validate table headers and payload extents upfront so malformed BAHAIR03
+  // records fail loudly even when no shader requests a given attribute.
+  Reader scan{result.body};
+  const auto count = scan.u32();
+  for (uint32_t a = 0; a < count; ++a) {
+    const auto name = scan.text();
+    const auto domain = scan.u8(), width = scan.u8(), active_uv = scan.u8();
+    scan.u8();
+    require(!name.empty() && domain <= 1 && width >= 1 && width <= 4 && active_uv <= 1,
+            "invalid strand attribute");
+    if (active_uv) {
+      require(domain == 1 && width == 2, "strand UVs need one pair per strand");
+      result.has_active_uv = true;
+    }
+    const size_t n = domain ? size_t(result.strands) : size_t(result.keys);
+    const size_t stride = size_t(width) * 4;
+    require(n <= scan.bytes.size() / stride, "truncated strand attribute");
+    scan.take(n * stride);
+  }
+  scan.end();
   return result;
 }
 
@@ -50,7 +72,7 @@ inline void sync_strand_attributes(ccl::Scene &scene, ccl::Hair *hair, const Str
             "invalid strand attribute");
     const size_t n = domain ? hair->num_curves() : hair->num_keys();
     require(n <= r.bytes.size() / (size_t(width) * 4), "truncated strand attribute");
-    const Bytes data = r.take(n * width * 4);
+    const Bytes data = r.take(n * size_t(width) * 4);
     const auto element = domain ? ATTR_ELEMENT_CURVE : ATTR_ELEMENT_CURVE_KEY;
     const auto fill = [&](Attribute *attr) {
       Reader values{data};
@@ -174,7 +196,7 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
   if (hair->need_attribute(&scene, ATTR_STD_VERTEX_NORMAL)) {
     // Huang's elliptical cross-section needs the transported curve frame.
     std::vector<std::array<float, 3>> positions(keys);
-    std::vector<uint32_t> offsets(count + 1);
+    std::vector<uint32_t> offsets(size_t(count) + 1);
     for (uint32_t i = 0; i < keys; ++i)
       positions[i] = {p[i].x, p[i].y, p[i].z};
     for (uint32_t i = 0; i < count; ++i)

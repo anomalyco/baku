@@ -611,28 +611,27 @@ pub(super) fn mesh_attribute(
 }
 
 pub(super) fn mesh_hashes(data: &mut Vec<u8>, mesh: &Mesh) {
-    let positions: Vec<_> = mesh
-        .positions
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(color_bytes)
-        .collect();
-    let triangles: Vec<_> = mesh
-        .indices
-        .iter()
-        .flatten()
-        .copied()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    data.extend(ba_scene_graph::wire::slab_hash(
+    let mut positions = Vec::with_capacity(mesh.positions.len() * 12);
+    for p in &mesh.positions {
+        for &v in p {
+            positions.extend_from_slice(&color_bytes(v));
+        }
+    }
+    data.extend_from_slice(&ba_scene_graph::wire::slab_hash(
         13,
         7,
         12,
         mesh.positions.len() as u64,
         &positions,
     ));
-    data.extend(ba_scene_graph::wire::slab_hash(
+    drop(positions);
+    let mut triangles = Vec::with_capacity(mesh.indices.len() * 12);
+    for tri in &mesh.indices {
+        for &idx in tri {
+            triangles.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    data.extend_from_slice(&ba_scene_graph::wire::slab_hash(
         13,
         9,
         12,
@@ -1687,30 +1686,40 @@ fn build_graph(
 
 pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     let descriptor = snapshot.descriptor();
+    let align = ALIGNMENT as u64;
+    let mut total = 0u64;
+    for slab in snapshot.slabs() {
+        let len = u64::try_from(slab.bytes().len()).context("BSG1 slab size overflow")?;
+        let rounded = if len == 0 {
+            align
+        } else {
+            len.checked_add(align - 1)
+                .map(|v| v / align * align)
+                .context("BSG1 arena size overflow")?
+        };
+        total = total
+            .checked_add(rounded)
+            .filter(|&v| v <= ba_scene_graph::wire::MAX_BYTES)
+            .context("arena exceeds BSG1 worker limit")?;
+    }
+    let total_usize = usize::try_from(total).context("BSG1 arena exceeds platform address space")?;
     let mut arena = Vec::new();
+    arena
+        .try_reserve_exact(total_usize)
+        .context("allocating BSG1 arena")?;
+    let zeros = [0u8; ALIGNMENT];
     for slab in snapshot.slabs() {
         let bytes = slab.bytes();
-        let needed = bytes
-            .len()
-            .checked_add(ALIGNMENT)
-            .context("BSG1 arena size overflow")?;
-        ensure!(
-            arena.len() + bytes.len() <= 1 << 30,
-            "arena exceeds standalone worker limit"
-        );
-        arena.try_reserve(needed).context("allocating BSG1 arena")?;
         arena.extend_from_slice(bytes);
         let padding = if bytes.is_empty() {
             ALIGNMENT
         } else {
             (ALIGNMENT - bytes.len() % ALIGNMENT) % ALIGNMENT
         };
-        arena.resize(arena.len() + padding, 0);
+        if padding > 0 {
+            arena.extend_from_slice(&zeros[..padding]);
+        }
     }
-    ensure!(
-        arena.len() <= 1 << 30,
-        "arena exceeds standalone worker limit"
-    );
     let payloads = arena_payloads(&descriptor, &arena)?;
     Validated::new(&descriptor, payloads)
         .map_err(|error| anyhow!("invalid BSG1 output: {error}"))?;

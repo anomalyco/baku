@@ -408,7 +408,10 @@ pub(super) fn describe(
                 .input("Color", "color")
                 .input("Distance", "distance")
                 .input("Normal", "normal")
-                .param("samples", Value::I32(i32::from(n.custom1).clamp(1, 128)))
+                .param(
+                    "samples",
+                    Value::I32(if n.custom1 == 0 { 16 } else { i32::from(n.custom1).clamp(1, 128) }),
+                )
                 .param("inside", Value::Bool(n.custom2 & 1 != 0))
                 .param("only_local", Value::Bool(n.custom2 & 2 != 0))
                 .out("Color", "color")
@@ -418,7 +421,10 @@ pub(super) fn describe(
             Definition::new("bevel")
                 .input("Radius", "radius")
                 .input("Normal", "normal")
-                .param("samples", Value::I32(i32::from(n.custom1).clamp(1, 128)))
+                .param(
+                    "samples",
+                    Value::I32(if n.custom1 == 0 { 4 } else { i32::from(n.custom1).clamp(1, 128) }),
+                )
                 .out("Normal", "bevel"),
         ),
         "ShaderNodeMapping" => {
@@ -643,6 +649,31 @@ pub(super) fn describe(
                 .out("Size", "size")
                 .out("Velocity", "velocity"),
         ),
+        "ShaderNodeVectorTransform" => {
+            let storage = file.get(n.old).and_then(|v| v.follow("storage"));
+            let transform_type = match storage.map_or(0, |s| s.int("type")) {
+                0 => "vector",
+                1 => "point",
+                2 => "normal",
+                _ => return None,
+            };
+            let space = |code: i64| match code {
+                0 => Some("world"),
+                1 => Some("object"),
+                2 => Some("camera"),
+                _ => None,
+            };
+            let convert_from = space(storage.map_or(0, |s| s.int("convert_from")))?;
+            let convert_to = space(storage.map_or(1, |s| s.int("convert_to")))?;
+            Some(
+                Definition::new("vector_transform")
+                    .input("Vector", "vector")
+                    .param("transform_type", Value::Enum(transform_type.to_owned()))
+                    .param("convert_from", Value::Enum(convert_from.to_owned()))
+                    .param("convert_to", Value::Enum(convert_to.to_owned()))
+                    .out("Vector", "vector"),
+            )
+        }
         "ShaderNodeDisplacement" => {
             let space = if n.custom1 == 1 { "object" } else { "world" };
             Some(

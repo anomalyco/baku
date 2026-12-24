@@ -342,7 +342,7 @@ impl MaterialGraph {
         params.insert("roughness", Value::F32(0.5));
         params.insert("ior", Value::F32(1.5));
         params.insert("alpha", Value::F32(1.0));
-        params.insert("emission_color", Value::F3([0.0; 3]));
+        params.insert("emission_color", Value::F3([1.0; 3]));
         params.insert("emission_strength", Value::F32(0.0));
         params.insert("transmission", Value::F32(0.0));
         params.insert("coat", Value::F32(0.0));

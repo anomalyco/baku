@@ -81,7 +81,7 @@ fn pointer_offsets(
 
 /// Clears every pointer to the data-block at `target` outside that data-block and the
 /// records in `skip`, which are already gone. Returns how many were cleared.
-fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
+pub(in crate::dom) fn clear_pointers(e: &mut Edit<'_>, target: u64, skip: &HashSet<(u64, u64)>) -> Result<usize> {
     let file = e.file;
     let dna = file.dna();
     let header = file.header();
@@ -146,7 +146,7 @@ fn clear_material_slots(e: &mut Edit<'_>, target: u64) -> Result<usize> {
     let header = e.file.header();
     let pointer_size = header.pointer_size;
     let mut hits: Vec<(Key, Vec<usize>)> = Vec::new();
-    for code in ["OB", "ME"] {
+    for code in ["OB", "ME", "CU", "CV", "VO", "MB"] {
         for value in e.file.ids(code) {
             let count = value.int("totcol");
             if count <= 0 {
@@ -217,7 +217,7 @@ impl NativeEngine {
     pub fn remove_unlinking(&mut self, handle: Handle) -> Result<usize> {
         self.writable(handle)?;
         let kind = {
-            let value = self.live_value(handle)?;
+            let value = self.value(handle)?;
             Kind::from_type(value.ty())
         };
         if handle.key.owner != handle.key.old {
@@ -243,6 +243,9 @@ impl NativeEngine {
                 | Kind::Text
                 | Kind::Font
                 | Kind::Volume
+                | Kind::CacheFile
+                | Kind::Curves
+                | Kind::PointCloud
                 | Kind::Library
         );
         if !supported {
@@ -253,15 +256,50 @@ impl NativeEngine {
         }
         let key = handle.key;
         let old = handle.old();
-        if matches!(kind, Kind::Scene)
-            && let Ok(active) = self.active_scene()
-            && active.old() == old
-        {
-            return Err(ShimError::invalid("cannot remove the active scene"));
+        let mut replacement_scene = 0u64;
+        if matches!(kind, Kind::Scene) {
+            let other = self
+                .document()
+                .ids("SC")
+                .map(|sc| sc.old())
+                .find(|&sc_old| sc_old != old);
+            if let Some(next_sc) = other {
+                if self.active_scene().is_ok_and(|a| a.old() == old) {
+                    replacement_scene = next_sc;
+                }
+            } else {
+                return Err(ShimError::invalid("cannot remove the last scene"));
+            }
+        }
+        // In Blender 5.3, removing an object-data ID with do_unlink=True also
+        // removes every Object whose data points to it (non-Empty objects
+        // cannot exist with data = NULL).
+        let mut removed_owner_refs = 0usize;
+        if matches!(
+            kind,
+            Kind::Mesh
+                | Kind::Camera
+                | Kind::Light
+                | Kind::Armature
+                | Kind::Volume
+                | Kind::Curves
+                | Kind::PointCloud
+        ) {
+            let owners: Vec<u64> = self
+                .document()
+                .ids("OB")
+                .filter(|ob| ob.ptr("data") == old)
+                .map(|ob| ob.old())
+                .collect();
+            for ob_old in owners {
+                if let Ok(ob_h) = self.handle(Key::id(ob_old)) {
+                    removed_owner_refs += self.remove_unlinking(ob_h)?;
+                }
+            }
         }
         if matches!(kind, Kind::Collection) {
             let is_master = self
-                .live_document()
+                .document()
                 .ids("SC")
                 .any(|scene| scene.ptr("master_collection") == old);
             if is_master {
@@ -376,7 +414,25 @@ impl NativeEngine {
                 }
                 _ => {}
             }
+            if replacement_scene != 0 {
+                let glob_old = e.file.ids("GLOB").next().map(|g| g.old());
+                if let Some(g_old) = glob_old {
+                    e.ptr(Key::id(g_old), "curscene", replacement_scene)?;
+                    let next_vl = e
+                        .file
+                        .get(replacement_scene)
+                        .and_then(|s| s.list("view_layers").next())
+                        .map_or(0, |vl| vl.old());
+                    if e.value(Key::id(g_old))
+                        .is_ok_and(|g| g.field("cur_view_layer").is_some())
+                    {
+                        e.ptr(Key::id(g_old), "cur_view_layer", next_vl)?;
+                    }
+                    gone.insert((g_old, g_old));
+                }
+            }
             cleared += clear_pointers(e, old, &gone)?;
+            cleared += removed_owner_refs;
             if matches!(kind, Kind::Mesh)
                 && let Ok(mesh_val) = e.value(key)
             {

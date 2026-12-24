@@ -283,7 +283,7 @@ pub(crate) fn add_mesh(
         sharp_face: Vec::new(),
         sharp_edge: Vec::new(),
     };
-    create_mesh(ctx, name, &geometry, true)
+    create_mesh(ctx, name, &geometry, false)
 }
 
 pub(crate) fn primitive(
@@ -296,7 +296,7 @@ pub(crate) fn primitive(
     segments: u32,
 ) -> Result<u32> {
     let geometry = writer_geo_to_dom(&primitive_geometry(kind, a, b, c, segments)?);
-    create_mesh(ctx, name, &geometry, kind >= 2)
+    create_mesh(ctx, name, &geometry, false)
 }
 
 pub(crate) fn rounded_box(
@@ -607,7 +607,8 @@ pub(crate) fn bevel(
             "clamp_overlap": true,
         }),
     )?;
-    shading(ctx, id, AUTO_SMOOTH_DEGREES)
+    ctx.mark_edited();
+    Ok(())
 }
 
 pub(crate) fn subdivide(ctx: &mut EngineCtx<'_>, id: u32, cuts: u32, smoothness: f32) -> Result {
@@ -1181,11 +1182,7 @@ pub(crate) fn modify(ctx: &mut EngineCtx<'_>, id: u32, op: &str, x: f32, y: f32,
         _ => return Err(invalid("unknown modifier or axis")),
     };
     replace_with_triangles(ctx, mesh_h, &old, result)?;
-    if matches!(op, "bevel" | "subsurf") {
-        shading(ctx, id, AUTO_SMOOTH_DEGREES)?;
-    } else {
-        ctx.mark_edited();
-    }
+    ctx.mark_edited();
     Ok(())
 }
 
@@ -1224,7 +1221,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         return Ok(());
     }
     let (active_uv, default_uv, active_color, default_color) = {
-        let value = dom(ctx.engine.live_value(target_mesh))?;
+        let value = dom(ctx.engine.value(target_mesh))?;
         (
             value.string("active_uv_map_attribute").to_owned(),
             value.string("default_uv_map_attribute").to_owned(),
@@ -1257,7 +1254,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             return Err(invalid("join transform is not finite"));
         }
         let mesh = dom(ctx.engine.mesh_read(mesh_h))?;
-        let materials = dom(ctx.engine.material_slots(mesh_h))?;
+        let materials = dom(ctx.engine.material_slots(obj_h))?;
         let mut uv_layers: Vec<(String, Vec<[f32; 2]>)> = mesh
             .uv_maps
             .iter()
@@ -1350,16 +1347,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         && snapshots
             .iter()
             .any(|snapshot| !snapshot.mesh.material_indices.is_empty());
-    let mut slot_map: Vec<i32> = Vec::with_capacity(merged_materials.len());
-    let mut append_materials: Vec<Handle> = Vec::new();
-    for material in &merged_materials {
-        if let Some(handle) = material {
-            slot_map.push(append_materials.len() as i32);
-            append_materials.push(*handle);
-        } else {
-            slot_map.push(0);
-        }
-    }
+    let slot_map: Vec<i32> = (0..merged_materials.len() as i32).collect();
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut edges: Vec<[i32; 2]> = Vec::new();
     let mut sharp_edge: Vec<bool> = Vec::new();
@@ -1482,9 +1470,32 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
             }
         }
     }
-    dom(ctx.engine.clear_materials(target_mesh))?;
-    for material in &append_materials {
-        dom(ctx.engine.append_material(target_mesh, *material))?;
+    // Snapshot and merge vertex groups across all joined objects before replacing geometry.
+    let mut vg_order: Vec<String> = Vec::new();
+    let mut vg_data: HashMap<String, (Vec<i32>, Vec<f32>)> = HashMap::new();
+    let mut vg_vert_base = 0i32;
+    for snapshot in &snapshots {
+        if let Ok(names) = ctx.engine.mesh_vertex_group_names(snapshot.object) {
+            for gname in names {
+                if !vg_data.contains_key(&gname) {
+                    vg_order.push(gname.clone());
+                    vg_data.insert(gname.clone(), (Vec::new(), Vec::new()));
+                }
+                if let Ok(weights) = ctx
+                    .engine
+                    .mesh_vertex_group_weights(snapshot.object, &gname)
+                {
+                    let entry = vg_data.get_mut(&gname).unwrap();
+                    for (vi, w) in weights.into_iter().enumerate() {
+                        if w > 0.0 {
+                            entry.0.push(vg_vert_base + vi as i32);
+                            entry.1.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        vg_vert_base += snapshot.mesh.positions.len() as i32;
     }
     let geometry = MeshGeometry {
         positions,
@@ -1496,9 +1507,31 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         sharp_face,
         sharp_edge,
     };
-    dom(ctx
-        .engine
-        .mesh_replace_dropping_attrs(target_mesh, &geometry))?;
+    let merged_mats_ref = &merged_materials;
+    let vg_batch: Vec<(String, Vec<i32>, Vec<f32>)> = vg_order
+        .into_iter()
+        .map(|name| {
+            let (idx, w) = vg_data.remove(&name).unwrap_or_default();
+            (name, idx, w)
+        })
+        .collect();
+    dom(ctx.engine.transaction(|eng| {
+        if !vg_batch.is_empty() {
+            eng.mesh_clear_vertex_groups(target_mesh)?;
+        }
+        eng.mesh_replace_dropping_attrs(target_mesh, &geometry)?;
+        eng.clear_materials(target_mesh)?;
+        for material in merged_mats_ref {
+            match material {
+                Some(handle) => eng.append_material(target_mesh, *handle)?,
+                None => eng.append_empty_material_slot(target_mesh)?,
+            }
+        }
+        if !vg_batch.is_empty() {
+            eng.vertex_groups_assign_batch(snapshots[0].object, &vg_batch)?;
+        }
+        Ok(())
+    }))?;
     for (name, flat) in &merged_uvs {
         dom(ctx.engine.mesh_attribute_set(
             target_mesh,
@@ -1538,10 +1571,34 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                     {
                         match &source.data {
                             JoinAttributeData::Ints(values) if values.len() == count => {
-                                merged.extend_from_slice(values);
+                                if *domain == MeshAttributeDomain::Corner
+                                    && snapshot.relative.determinant() < 0.0
+                                {
+                                    for window in snapshot.mesh.face_offsets.windows(2) {
+                                        let s = window[0].max(0) as usize;
+                                        let e = (window[1].max(0) as usize).min(count);
+                                        for c in (s..e).rev() {
+                                            merged.push(values[c]);
+                                        }
+                                    }
+                                } else {
+                                    merged.extend_from_slice(values);
+                                }
                             }
                             JoinAttributeData::Floats(values) if values.len() == count => {
-                                merged.extend(values.iter().map(|&value| value as i32));
+                                if *domain == MeshAttributeDomain::Corner
+                                    && snapshot.relative.determinant() < 0.0
+                                {
+                                    for window in snapshot.mesh.face_offsets.windows(2) {
+                                        let s = window[0].max(0) as usize;
+                                        let e = (window[1].max(0) as usize).min(count);
+                                        for c in (s..e).rev() {
+                                            merged.push(values[c] as i32);
+                                        }
+                                    }
+                                } else {
+                                    merged.extend(values.iter().map(|&value| value as i32));
+                                }
                             }
                             _ => merged.resize(merged.len() + count, 0),
                         }
@@ -1568,10 +1625,42 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
                     {
                         match &source.data {
                             JoinAttributeData::Floats(values) if values.len() == count => {
-                                merged.extend_from_slice(values);
+                                if *domain == MeshAttributeDomain::Corner
+                                    && snapshot.relative.determinant() < 0.0
+                                {
+                                    let corners = count / width.max(1);
+                                    for window in snapshot.mesh.face_offsets.windows(2) {
+                                        let s = window[0].max(0) as usize;
+                                        let e = (window[1].max(0) as usize).min(corners);
+                                        for c in (s..e).rev() {
+                                            merged.extend_from_slice(
+                                                &values[c * width..(c + 1) * width],
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    merged.extend_from_slice(values);
+                                }
                             }
                             JoinAttributeData::Ints(values) if values.len() == count => {
-                                merged.extend(values.iter().map(|&value| value as f32));
+                                if *domain == MeshAttributeDomain::Corner
+                                    && snapshot.relative.determinant() < 0.0
+                                {
+                                    let corners = count / width.max(1);
+                                    for window in snapshot.mesh.face_offsets.windows(2) {
+                                        let s = window[0].max(0) as usize;
+                                        let e = (window[1].max(0) as usize).min(corners);
+                                        for c in (s..e).rev() {
+                                            merged.extend(
+                                                values[c * width..(c + 1) * width]
+                                                    .iter()
+                                                    .map(|&v| v as f32),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    merged.extend(values.iter().map(|&value| value as f32));
+                                }
                             }
                             _ => merged.resize(merged.len() + count, 0.0),
                         }
@@ -1930,7 +2019,7 @@ fn shape_key_block_by_name(
 ) -> Result<Handle> {
     let blocks = shape_key_blocks(engine, mesh_h)?;
     for block in blocks {
-        let name = dom(engine.live_value(block))?.string("name").to_owned();
+        let name = dom(engine.value(block))?.string("name").to_owned();
         if name == key_name {
             return Ok(block);
         }
@@ -1953,7 +2042,7 @@ pub(crate) fn add_shape_key(
         return Err(invalid("shape key point count"));
     }
     for block in shape_key_blocks(ctx.engine, mesh_h)? {
-        if dom(ctx.engine.live_value(block))?.string("name") == name {
+        if dom(ctx.engine.value(block))?.string("name") == name {
             return Err(invalid("duplicate shape key"));
         }
     }

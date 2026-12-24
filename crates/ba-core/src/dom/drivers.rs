@@ -773,14 +773,6 @@ fn collect_variable_children(id_old: u64, channel: Value<'_>) -> Vec<Key> {
     keys
 }
 
-/// The node tree an ID is or embeds.
-fn owned_node_tree(owner: Value<'_>) -> Option<Value<'_>> {
-    if owner.ty() == "bNodeTree" {
-        return Some(owner);
-    }
-    owner.follow("nodetree").filter(|tree| tree.ty() == "bNodeTree")
-}
-
 struct DriverTargetInfo {
     namespace_owner: u64,
     target_key: Key,
@@ -789,61 +781,90 @@ struct DriverTargetInfo {
 
 impl NativeEngine {
     fn node_tree_path(&self, h: Handle) -> Result<Option<(Key, String)>> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let ty = value.ty();
         if !matches!(ty, "bNode" | "bNodeSocket") {
             return Ok(None);
         }
-        let owner = self
-            .live_document()
-            .get(h.owner())
+        let file = self.document();
+        let owner_old = h.owner();
+        let owner_value = file
+            .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
-        let Some(tree) = owned_node_tree(owner) else {
-            return Ok(None);
-        };
-        let target_key = if tree.old() == h.owner() {
-            Key::id(tree.old())
-        } else {
-            Key::data(h.owner(), tree.old())
-        };
-        let either = |record: Value<'_>, first: &str, second: &str| {
-            let name = record.string(first);
-            escape_rna_name(if name.is_empty() {
-                record.string(second)
-            } else {
-                name
-            })
-        };
-        for node in tree.list("nodes") {
-            let prefix = || format!("nodes[\"{}\"]", either(node, "name", "label"));
-            if ty == "bNode" {
-                if node.old() == h.old() {
-                    return Ok(Some((target_key, prefix())));
+        let search_tree = |tree: ba_blend::Value<'_>, target_key: Key| -> Option<(Key, String)> {
+            for node in tree.list("nodes") {
+                if ty == "bNode" {
+                    if node.old() == h.old() {
+                        let raw = node.string("name");
+                        let node_name = if raw.is_empty() {
+                            node.string("label")
+                        } else {
+                            raw
+                        };
+                        return Some((
+                            target_key,
+                            format!("nodes[\"{}\"]", escape_rna_name(node_name)),
+                        ));
+                    }
+                    continue;
                 }
-                continue;
+                for list in ["inputs", "outputs"] {
+                    if let Some(socket) = node.list(list).find(|socket| socket.old() == h.old()) {
+                        let raw_node = node.string("name");
+                        let node_name = if raw_node.is_empty() {
+                            node.string("label")
+                        } else {
+                            raw_node
+                        };
+                        let ident = socket.string("identifier");
+                        let sock_name = if ident.is_empty() {
+                            socket.string("name")
+                        } else {
+                            ident
+                        };
+                        return Some((
+                            target_key,
+                            format!(
+                                "nodes[\"{}\"].{list}[\"{}\"]",
+                                escape_rna_name(node_name),
+                                escape_rna_name(sock_name)
+                            ),
+                        ));
+                    }
+                }
             }
-            for side in ["inputs", "outputs"] {
-                if let Some(socket) = node.list(side).find(|socket| socket.old() == h.old()) {
-                    let name = either(socket, "identifier", "name");
-                    return Ok(Some((
-                        target_key,
-                        format!("{}.{side}[\"{name}\"]", prefix()),
-                    )));
+            None
+        };
+        if owner_value.ty() == "bNodeTree" {
+            return Ok(search_tree(owner_value, Key::id(owner_old)));
+        }
+        let mut checked_old = 0u64;
+        if let Some(tree) = owner_value
+            .follow("nodetree")
+            .filter(|tree| tree.ty() == "bNodeTree" && owner_value.has_local_block(tree.old()))
+        {
+            checked_old = tree.old();
+            if let Some(found) = search_tree(tree, Key::data(owner_old, tree.old())) {
+                return Ok(Some(found));
+            }
+        }
+        // Fallback for IDs with other embedded bNodeTree DATA blocks (never scans the whole file).
+        if let Some(tree_sdna) = file.dna().find("bNodeTree") {
+            for data_old in file.owned_data_olds(owner_old) {
+                if data_old == checked_old {
+                    continue;
+                }
+                if file
+                    .local_block_meta(owner_old, data_old)
+                    .is_some_and(|m| m.sdna == tree_sdna)
+                    && let Some(tree) = owner_value.local_get(data_old)
+                    && let Some(found) = search_tree(tree, Key::data(owner_old, data_old))
+                {
+                    return Ok(Some(found));
                 }
             }
         }
         Ok(None)
-    }
-
-    /// Whether an action could animate a node or socket at all. Finding its
-    /// path walks the tree, which most writes can skip.
-    fn node_may_be_animated(&self, h: Handle) -> bool {
-        let animated = |id: Value<'_>| {
-            ba_blend::rig::anim_data(id).is_some_and(|data| data.action != 0)
-        };
-        self.live_document().get(h.owner()).is_some_and(|owner| {
-            animated(owner) || owned_node_tree(owner).is_some_and(animated)
-        })
     }
 
     /// Resolve the block that holds animation data for `h`, its namespace
@@ -884,7 +905,7 @@ impl NativeEngine {
                 None => {
                     record.owner() == h.owner()
                         && record.old() != record.owner()
-                        && self.live_value(record)?.ty() != "bNodeTree"
+                        && self.value(record)?.ty() != "bNodeTree"
                 }
             };
         if !inside {
@@ -911,7 +932,7 @@ impl NativeEngine {
         let Ok(owner) = self.handle(target.target_key) else {
             return Vec::new();
         };
-        let Ok(value) = self.live_value(owner) else {
+        let Ok(value) = self.value(owner) else {
             return Vec::new();
         };
         value
@@ -945,7 +966,7 @@ impl NativeEngine {
     }
 
     fn driver_record_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let ty = value.ty();
         if h.old() == h.owner() || ty == "bNodeTree" || value.field("adt").is_some() {
             return Ok(DriverTargetInfo {
@@ -964,7 +985,7 @@ impl NativeEngine {
         if ty == "Bone" {
             let armature_old = h.owner();
             let object = self
-                .live_document()
+                .document()
                 .ids("OB")
                 .find(|object| object.ptr("data") == armature_old)
                 .ok_or_else(|| ShimError::missing("no object using this armature"))?;
@@ -979,13 +1000,13 @@ impl NativeEngine {
         if ty == "bPoseChannel" {
             let owner_old = h.owner();
             let object_old = if self
-                .live_document()
+                .document()
                 .get(owner_old)
                 .is_some_and(|object| object.ty() == "Object")
             {
                 owner_old
             } else {
-                self.live_document()
+                self.document()
                     .ids("OB")
                     .find(|object| {
                         object
@@ -1005,7 +1026,7 @@ impl NativeEngine {
         if ty.ends_with("ModifierData") {
             let owner_old = h.owner();
             let owner = self
-                .live_document()
+                .document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let item = owner
@@ -1027,7 +1048,7 @@ impl NativeEngine {
         if ty == "bConstraint" {
             let owner_old = h.owner();
             let owner = self
-                .live_document()
+                .document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let name = value.string("name");
@@ -1068,7 +1089,7 @@ impl NativeEngine {
         }
         let id_old = h.owner();
         let owner = self
-            .live_document()
+            .document()
             .get(id_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
         let dna = owner.file().dna();
@@ -1105,7 +1126,7 @@ impl NativeEngine {
     }
 
     fn driver_channel_key(&self, h: Handle) -> Result<Key> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let key = match value.ty() {
             "ChannelDriver" => Key::data(h.owner(), h.old()),
             "FCurve" => {
@@ -1121,7 +1142,7 @@ impl NativeEngine {
                 ));
             }
         };
-        let channel = key.value(self.live_document())?;
+        let channel = key.value(self.document())?;
         if channel.ty() != "ChannelDriver" {
             return Err(ShimError::missing("invalid ChannelDriver"));
         }
@@ -1163,7 +1184,7 @@ impl NativeEngine {
                 if let Some(key) = simple_custom_property_path(&leaf) {
                     self.idprop_get(record, &key)?
                 } else {
-                    let value = self.live_value(record)?;
+                    let value = self.value(record)?;
                     // A bone handle stands for its pose channel; a bone
                     // reached through its armature is the rest bone.
                     let posed = (value.ty() != "Bone" || record.key == h.key)
@@ -1366,7 +1387,7 @@ impl NativeEngine {
     pub fn driver_set_expression(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.writable(curve)?;
         let channel_key = self.driver_channel_key(curve)?;
-        let names = Self::variable_names(channel_key.value(self.live_document())?);
+        let names = Self::variable_names(channel_key.value(self.document())?);
         Self::validate_stored_expression(expression, &names)?;
         self.edit(move |e| e.string(channel_key, "expression", expression))
     }
@@ -1392,7 +1413,7 @@ impl NativeEngine {
     }
 
     pub fn driver_type_name(&self, curve: Handle) -> Result<&'static str> {
-        let channel = self.driver_channel_key(curve)?.value(self.live_document())?;
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
         Ok(match channel.int("type") {
             0 => "AVERAGE",
             1 => "SCRIPTED",
@@ -1420,7 +1441,7 @@ impl NativeEngine {
     }
 
     pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
-        let channel = self.driver_channel_key(curve)?.value(self.live_document())?;
+        let channel = self.driver_channel_key(curve)?.value(self.document())?;
         if channel.int("flag") & (1 << 5) != 0 {
             return Ok(false);
         }
@@ -1436,7 +1457,7 @@ impl NativeEngine {
 
     pub fn driver_variables(&self, curve: Handle) -> Result<Vec<Handle>> {
         let channel_key = self.driver_channel_key(curve)?;
-        let channel = channel_key.value(self.live_document())?;
+        let channel = channel_key.value(self.document())?;
         let mut out = Vec::new();
         for v in channel.list("variables") {
             out.push(self.handle(Key::data(channel_key.owner, v.old()))?);
@@ -1445,7 +1466,7 @@ impl NativeEngine {
     }
 
     pub fn driver_variable_type_name(&self, variable: Handle) -> Result<&'static str> {
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1460,7 +1481,7 @@ impl NativeEngine {
     }
 
     pub fn driver_target_count(&self, variable: Handle) -> Result<usize> {
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1478,7 +1499,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1496,7 +1517,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1516,7 +1537,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1631,7 +1652,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1699,7 +1720,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1756,7 +1777,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1824,7 +1845,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1921,7 +1942,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.live_value(variable)?;
+        let var = self.value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1968,7 +1989,7 @@ impl NativeEngine {
         };
         let id_old = var_key.owner;
         let children = {
-            let var = self.live_value(variable)?;
+            let var = self.value(variable)?;
             let mut keys = Vec::new();
             if let Some(targets) = var.field("targets") {
                 for target in 0..DRIVER_TARGETS {
@@ -2040,7 +2061,7 @@ impl NativeEngine {
         if let Some(id) = id
             && let Some(id_handle) = id
         {
-            let value = self.live_value(id_handle)?;
+            let value = self.value(id_handle)?;
             if id_handle.old() != id_handle.owner() {
                 return Err(ShimError::invalid(format!(
                     "driver target must be a datablock, not {}",
@@ -2048,7 +2069,7 @@ impl NativeEngine {
                 )));
             }
             let block = self
-                .live_document()
+                .document()
                 .block(id_handle.old())
                 .ok_or_else(|| ShimError::removed("missing driver target ID"))?;
             target_idtype = Some(i32::from(u16::from_le_bytes([
@@ -2103,7 +2124,7 @@ impl NativeEngine {
     }
 
     fn driver_variable_key(&self, variable: Handle) -> Result<Key> {
-        let value = self.live_value(variable)?;
+        let value = self.value(variable)?;
         if value.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -2113,7 +2134,7 @@ impl NativeEngine {
     fn variable_parent(&self, variable: Handle) -> Result<Option<VariableParent>> {
         let var_old = variable.old();
         let owner_old = variable.owner();
-        let file = self.live_document();
+        let file = self.document();
         let owner = file
             .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
@@ -2178,7 +2199,7 @@ impl NativeEngine {
     }
 
     fn active_action_name(&self, target_key: Key, data_path: &str, index: i32) -> Option<String> {
-        let file = self.live_document();
+        let file = self.document();
         let target = target_key.value(file).ok()?;
         let data = ba_blend::rig::anim_data(target)?;
         let action_old = data.action;
@@ -2193,7 +2214,7 @@ impl NativeEngine {
     }
 
     fn id_label(&self, id_old: u64) -> String {
-        let Some(id) = self.live_document().get(id_old) else {
+        let Some(id) = self.document().get(id_old) else {
             return "an ID".to_owned();
         };
         let kind = match id.ty() {
@@ -2220,11 +2241,22 @@ impl NativeEngine {
     /// animates. Non-animated writes are ignored. The report's entries are
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
-        let is_node = self
-            .live_value(h)
-            .is_ok_and(|value| matches!(value.ty(), "bNode" | "bNodeSocket"));
-        if is_node && !self.node_may_be_animated(h) {
+        let file = self.document();
+        if file.ids("AC").next().is_none() {
             return;
+        }
+        if let Some(owner) = file.get(h.owner()) {
+            let owner_ty = owner.ty();
+            if matches!(owner_ty, "Material" | "World" | "Lamp" | "Tex" | "bNodeTree") {
+                let owner_has_adt = owner.ptr("adt") != 0;
+                let tree_has_adt = owner_ty != "bNodeTree"
+                    && owner
+                        .follow("nodetree")
+                        .is_some_and(|t| t.ptr("adt") != 0);
+                if !owner_has_adt && !tree_has_adt {
+                    return;
+                }
+            }
         }
         let (owner_id, target_key, full_path) = match self.driver_full_path(h, data_path) {
             Ok(target) => (target.target_key.owner, target.target_key, target.full_path),
@@ -2608,6 +2640,7 @@ mod tests {
     fn embedded_node_tree_driver_targets_tree_animdata() {
         let mut engine = factory_engine();
         let mat = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(mat).unwrap();
         let tree = engine.create_node_tree(mat, "MatTree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2758,6 +2791,7 @@ mod tests {
     fn animated_write_tracks_embedded_tree_socket() {
         let mut engine = factory_engine();
         let mat = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(mat).unwrap();
         let tree = engine.create_node_tree(mat, "MatTree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2822,6 +2856,7 @@ mod tests {
         }
 
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2874,6 +2909,7 @@ mod tests {
     fn node_drivers_alias_indexed_and_named_socket_paths() {
         let mut engine = factory_engine();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2919,6 +2955,7 @@ mod tests {
         }
         assert_eq!(engine.exact_save(), before);
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2941,6 +2978,7 @@ mod tests {
     fn driven_checks_see_node_drivers_from_the_tree_and_its_owner() {
         let mut engine = factory_engine();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")

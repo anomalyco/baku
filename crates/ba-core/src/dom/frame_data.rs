@@ -70,7 +70,7 @@ impl NativeEngine {
     /// Refresh bound data for the current frame. The author's revision is kept:
     /// the data is a function of the document and its frame.
     pub fn refresh_frame_data(&mut self) -> Result<()> {
-        if self.frame_eval_active || !has_bindings(self.live_document()) {
+        if self.frame_eval_active || !has_bindings(self.document()) {
             return Ok(());
         }
         let evaluator = installed()?;

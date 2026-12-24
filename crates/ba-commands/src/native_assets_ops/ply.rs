@@ -47,8 +47,16 @@ impl ScalarType {
         }
     }
 
-    fn is_integer(self) -> bool {
-        !matches!(self, Self::F32 | Self::F64)
+    fn color_scale(self) -> f64 {
+        match self {
+            Self::I8 => 1.0 / 127.0,
+            Self::U8 => 1.0 / 255.0,
+            Self::I16 => 1.0 / 32767.0,
+            Self::U16 => 1.0 / 65535.0,
+            Self::I32 => 1.0 / 2_147_483_647.0,
+            Self::U32 => 1.0 / 4_294_967_295.0,
+            Self::F32 | Self::F64 => 1.0,
+        }
     }
 
     fn read_bin(self, bytes: &[u8], pos: &mut usize, le: bool) -> Result<f64, String> {
@@ -91,6 +99,22 @@ struct Element {
     props: Vec<Property>,
 }
 
+pub(super) fn srgb_to_linear(c: f32) -> f32 {
+    if c < 0.040_45 {
+        if c < 0.0 { 0.0 } else { c * (1.0 / 12.92) }
+    } else {
+        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+    }
+}
+
+pub(super) fn linear_to_srgb(c: f32) -> f32 {
+    if c < 0.003_130_8 {
+        if c < 0.0 { 0.0 } else { c * 12.92 }
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// Write all meshes of `model` (world space, Z-up) as a Binary Little-Endian or ASCII PLY.
 pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
@@ -99,48 +123,78 @@ pub fn write(model: &Model, ascii: bool) -> Result<Vec<u8>, String> {
     let mut colors: Vec<[u8; 4]> = Vec::new();
     let mut faces: Vec<Vec<u32>> = Vec::new();
 
-    let has_normals = model.meshes.iter().any(|m| !m.normals.is_empty());
+    // Match Blender 5.3 wm.ply_export defaults: export_normals = false, export_colors = SRGB.
+    let has_normals = false;
     let has_uvs = model.meshes.iter().any(|m| !m.uvs.is_empty());
     let has_colors = model.meshes.iter().any(|m| !m.colors.is_empty());
+    let _ = &mut normals;
 
     for source in &model.meshes {
         let mut mesh = source.clone();
         mesh.bake();
-        let base = positions.len() as u32;
         let vcount = mesh.positions.len();
-        positions.extend_from_slice(&mesh.positions);
-
-        let mut v_norm = vec![[0.0f32; 3]; vcount];
-        let mut v_uv = vec![[0.0f32; 2]; vcount];
-        let mut v_col = vec![[255u8; 4]; vcount];
-        for (c_idx, &v) in mesh.corners.iter().enumerate() {
-            let vi = v as usize;
-            if vi >= vcount {
+        // Split vertices across UV / color seams so per-corner attributes are preserved.
+        let mut dedup: std::collections::HashMap<(u32, [u32; 2], [u8; 4]), u32> =
+            std::collections::HashMap::with_capacity(vcount);
+        let mut used_vert = vec![false; vcount];
+        for face in mesh.faces() {
+            if face.len() < 3 {
                 continue;
             }
-            if has_normals && let Some(&n) = mesh.normals.get(c_idx) {
-                v_norm[vi] = n;
+            let mut ring = Vec::with_capacity(face.len());
+            for c_idx in face {
+                let v = mesh.corners[c_idx];
+                let vi = v as usize;
+                if vi >= vcount {
+                    continue;
+                }
+                used_vert[vi] = true;
+                let uv = if has_uvs {
+                    mesh.uvs.get(c_idx).copied().unwrap_or([0.0, 0.0])
+                } else {
+                    [0.0, 0.0]
+                };
+                let col = if has_colors
+                    && let Some((_, cols)) = mesh.colors.first()
+                    && let Some(&c) = cols.get(c_idx)
+                {
+                    [
+                        (linear_to_srgb(c[0]).clamp(0.0, 1.0) * 255.0) as u8,
+                        (linear_to_srgb(c[1]).clamp(0.0, 1.0) * 255.0) as u8,
+                        (linear_to_srgb(c[2]).clamp(0.0, 1.0) * 255.0) as u8,
+                        (c[3].clamp(0.0, 1.0) * 255.0) as u8,
+                    ]
+                } else {
+                    [255u8; 4]
+                };
+                let key = (v, [uv[0].to_bits(), uv[1].to_bits()], col);
+                let out_idx = *dedup.entry(key).or_insert_with(|| {
+                    let idx = positions.len() as u32;
+                    positions.push(mesh.positions[vi]);
+                    if has_uvs {
+                        uvs.push(uv);
+                    }
+                    if has_colors {
+                        colors.push(col);
+                    }
+                    idx
+                });
+                ring.push(out_idx);
             }
-            if has_uvs && let Some(&uv) = mesh.uvs.get(c_idx) {
-                v_uv[vi] = uv;
-            }
-            if has_colors && let Some((_, cols)) = mesh.colors.first() && let Some(&c) = cols.get(c_idx) {
-                v_col[vi] = c.map(|ch| (ch.clamp(0.0, 1.0) * 255.0).round() as u8);
-            }
-        }
-        if has_normals {
-            normals.extend(v_norm);
-        }
-        if has_uvs {
-            uvs.extend(v_uv);
-        }
-        if has_colors {
-            colors.extend(v_col);
-        }
-        for face in mesh.faces() {
-            let ring: Vec<u32> = mesh.corners[face].iter().map(|&v| v + base).collect();
             if ring.len() >= 3 {
                 faces.push(ring);
+            }
+        }
+        // Preserve any loose vertices not referenced by a face.
+        for (vi, &used) in used_vert.iter().enumerate() {
+            if !used {
+                positions.push(mesh.positions[vi]);
+                if has_uvs {
+                    uvs.push([0.0, 0.0]);
+                }
+                if has_colors {
+                    colors.push([255u8; 4]);
+                }
             }
         }
     }
@@ -336,7 +390,7 @@ pub fn read(bytes: &[u8], default_name: &str) -> Result<Model, String> {
                                         .parse()
                                         .map_err(|_| "PLY: invalid number")?;
                                     ti += 1;
-                                    let scale_c = if ty.is_integer() { 1.0 / 255.0 } else { 1.0 };
+                                    let scale_c = ty.color_scale();
                                     match name.as_str() {
                                         "x" => pos[0] = v as f32,
                                         "y" => pos[1] = v as f32,
@@ -353,11 +407,15 @@ pub fn read(bytes: &[u8], default_name: &str) -> Result<Model, String> {
                                         }
                                         "t" | "v" | "texture_v" => uv[1] = v as f32,
                                         "red" | "r" => {
-                                            col[0] = (v * scale_c) as f32;
+                                            col[0] = srgb_to_linear((v * scale_c) as f32);
                                             has_colors = true;
                                         }
-                                        "green" | "g" => col[1] = (v * scale_c) as f32,
-                                        "blue" | "b" => col[2] = (v * scale_c) as f32,
+                                        "green" | "g" => {
+                                            col[1] = srgb_to_linear((v * scale_c) as f32)
+                                        }
+                                        "blue" | "b" => {
+                                            col[2] = srgb_to_linear((v * scale_c) as f32)
+                                        }
                                         "alpha" | "a" => col[3] = (v * scale_c) as f32,
                                         _ => {}
                                     }
@@ -435,7 +493,7 @@ pub fn read(bytes: &[u8], default_name: &str) -> Result<Model, String> {
                             match prop {
                                 Property::Scalar { name, ty } => {
                                     let v = ty.read_bin(body, &mut pos, le)?;
-                                    let scale_c = if ty.is_integer() { 1.0 / 255.0 } else { 1.0 };
+                                    let scale_c = ty.color_scale();
                                     match name.as_str() {
                                         "x" => p[0] = v as f32,
                                         "y" => p[1] = v as f32,
@@ -452,11 +510,15 @@ pub fn read(bytes: &[u8], default_name: &str) -> Result<Model, String> {
                                         }
                                         "t" | "v" | "texture_v" => uv[1] = v as f32,
                                         "red" | "r" => {
-                                            col[0] = (v * scale_c) as f32;
+                                            col[0] = srgb_to_linear((v * scale_c) as f32);
                                             has_colors = true;
                                         }
-                                        "green" | "g" => col[1] = (v * scale_c) as f32,
-                                        "blue" | "b" => col[2] = (v * scale_c) as f32,
+                                        "green" | "g" => {
+                                            col[1] = srgb_to_linear((v * scale_c) as f32)
+                                        }
+                                        "blue" | "b" => {
+                                            col[2] = srgb_to_linear((v * scale_c) as f32)
+                                        }
                                         "alpha" | "a" => col[3] = (v * scale_c) as f32,
                                         _ => {}
                                     }

@@ -938,8 +938,6 @@ pub(in crate::blend_bridge) fn stage_evaluated(
     let mut stage_objects: Vec<_> = objects
         .iter()
         .filter(|o| membership.is_none_or(|ids| ids.contains(&o.old)))
-        // Strands read named values from their own table, not from the proxy.
-        .filter(|o| file.get(o.data).is_none_or(|data| data.ty() != "Curves"))
         .cloned()
         .collect();
     let original_data: Vec<u64> = stage_objects.iter().map(|o| o.data).collect();

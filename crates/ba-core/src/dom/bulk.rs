@@ -59,6 +59,7 @@ fn attr_layout(data_type: i64) -> Option<AttrLayout> {
         DT_FLOAT => (Scalar::Float, 1, 4),
         DT_FLOAT2 => (Scalar::Float, 2, 8),
         DT_FLOAT3 => (Scalar::Float, 3, 12),
+        8 => (Scalar::Float, 16, 64),
         DT_BYTE_COLOR => (Scalar::Float, 4, 4),
         DT_FLOAT_COLOR | DT_QUATERNION => (Scalar::Float, 4, 16),
         13 => (Scalar::Float, 4, 16),
@@ -4006,7 +4007,7 @@ impl NativeEngine {
     }
 
     fn pointcloud_old(&self, h: Handle) -> Result<(u64, ba_blend::Endian)> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         let pc = match value.ty() {
             "PointCloud" => value,
             "Object" => {
@@ -4043,7 +4044,7 @@ impl NativeEngine {
     /// Number of points stored on a native `PointCloud` datablock or `POINTCLOUD` object.
     pub fn pointcloud_point_count(&self, h: Handle) -> Result<usize> {
         let (pc_old, _) = self.pointcloud_old(h)?;
-        let pc = self.live_value(self.handle(Key::id(pc_old))?)?;
+        let pc = self.value(self.handle(Key::id(pc_old))?)?;
         usize::try_from(pc.int("totpoint").max(0))
             .map_err(|_| ShimError::invalid("invalid PointCloud totpoint"))
     }
@@ -4051,7 +4052,7 @@ impl NativeEngine {
     /// Names of all attributes stored in `PointCloud.attribute_storage`.
     pub fn pointcloud_attribute_names(&self, h: Handle) -> Result<Vec<String>> {
         let (pc_old, _) = self.pointcloud_old(h)?;
-        let pc = self.live_value(self.handle(Key::id(pc_old))?)?;
+        let pc = self.value(self.handle(Key::id(pc_old))?)?;
         let listed = usize::try_from(pc.int("attribute_storage.dna_attributes_num").max(0))
             .unwrap_or(0);
         Ok(pc
@@ -4296,7 +4297,7 @@ impl NativeEngine {
     ) -> Result<()> {
         let mesh_old = mesh.old();
         let (cleanup, layer) = {
-            let value = self.live_value(mesh)?;
+            let value = self.value(mesh)?;
             let old_verts = value.int("verts_num").max(value.int("totvert")).max(0) as usize;
             dvert_cleanup_and_layer(value, old_verts)?
         };
@@ -4598,7 +4599,7 @@ fn set_weight(entries: &mut Vec<(u32, f32)>, group: u32, value: f32) {
 
 impl NativeEngine {
     fn mesh_and_object(&self, h: Handle) -> Result<(Value<'_>, Option<Value<'_>>)> {
-        let value = self.live_value(h)?;
+        let value = self.value(h)?;
         match value.ty() {
             "Mesh" => Ok((value, None)),
             "Object" => {
@@ -5250,8 +5251,8 @@ mod tests {
         let mut raw = engine.exact_save().to_vec();
         let (start, at, width) = {
             let value = engine.value(mesh)?;
-            let file = Blend::parse(&raw).map_err(|e| ShimError::value(e.to_string()))?;
-            let block = *file
+            let block = engine
+                .document()
                 .block(mesh.old())
                 .ok_or_else(|| ShimError::missing("mesh block"))?;
             let table = value

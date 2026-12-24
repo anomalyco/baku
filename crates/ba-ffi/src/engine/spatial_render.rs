@@ -332,7 +332,7 @@ pub(crate) fn glare(ctx: &mut EngineCtx<'_>, cfg: &BaGlareConfig) -> Result {
 
 fn marker_label(ctx: &EngineCtx<'_>, frame: u32) -> Option<String> {
     let scene = ctx.engine.active_scene().ok()?;
-    let value = ctx.engine.live_value(scene).ok()?;
+    let value = ctx.engine.value(scene).ok()?;
     let f = i64::from(frame);
     for marker in value.list("timeline_markers") {
         if marker.int("frame") == f {
@@ -1534,7 +1534,7 @@ pub(crate) fn armature_set_bone_pose(
     let obj = ctx.resolve_object(obj_id)?;
     let is_armature = ctx
         .engine
-        .live_value(obj)
+        .value(obj)
         .ok()
         .and_then(|v| v.follow("data").map(|d| d.ty() == "bArmature"))
         .unwrap_or(false);

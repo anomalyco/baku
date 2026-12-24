@@ -48,6 +48,8 @@ impl NativeEngine {
                     DT_BYTE_COLOR => "BYTE_COLOR",
                     DT_FLOAT_COLOR => "FLOAT_COLOR",
                     DT_QUATERNION => "QUATERNION",
+                    12 => "STRING",
+                    13 => "FLOAT4",
                     _ => return None,
                 };
                 Some(MeshAttributeInfo {

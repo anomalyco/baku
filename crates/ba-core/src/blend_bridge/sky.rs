@@ -25,9 +25,9 @@ pub(super) fn environment(
         read("ground_albedo", 0.3),
         read("sun_size", 0.009512),
         read("sun_intensity", 1.),
-        read("sun_elevation", 0.),
+        read("sun_elevation", 0.261_799_4),
         read("sun_rotation", 0.),
-        read("altitude", 0.),
+        read("altitude", 100.),
         read("air_density", 1.),
         read("dust_density", read("aerosol_density", 1.)),
         read("ozone_density", 1.),
@@ -63,9 +63,9 @@ pub(super) fn material(file: &Blend<'_>, node: &BlenderNode) -> Option<Definitio
             .param("sun_disc", Value::Bool(storage.int("sun_disc") != 0))
             .param("sun_size", Value::F32(read("sun_size", 0.009512)))
             .param("sun_intensity", Value::F32(read("sun_intensity", 1.)))
-            .param("sun_elevation", Value::F32(read("sun_elevation", 0.)))
+            .param("sun_elevation", Value::F32(read("sun_elevation", 0.261_799_4)))
             .param("sun_rotation", Value::F32(read("sun_rotation", 0.)))
-            .param("altitude", Value::F32(read("altitude", 0.)))
+            .param("altitude", Value::F32(read("altitude", 100.)))
             .param("air_density", Value::F32(read("air_density", 1.)))
             .param(
                 "aerosol_density",

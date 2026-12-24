@@ -6,7 +6,22 @@ use super::{BlenderNode, Definition, Value};
 pub(super) fn constant(n: &BlenderNode) -> Option<Definition> {
     let input = n.inputs.first()?;
     let value = input.float();
-    if input.linked || !value.is_finite() {
+    if input.linked {
+        return match n.idname.as_str() {
+            "ShaderNodeBlackbody" => Some(
+                Definition::new("blackbody")
+                    .input("Temperature", "temperature")
+                    .output_at(0, "color"),
+            ),
+            "ShaderNodeWavelength" => Some(
+                Definition::new("wavelength")
+                    .input("Wavelength", "wavelength")
+                    .output_at(0, "color"),
+            ),
+            _ => None,
+        };
+    }
+    if !value.is_finite() {
         return None;
     }
     let color = match n.idname.as_str() {

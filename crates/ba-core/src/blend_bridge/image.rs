@@ -154,6 +154,12 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
     {
         return Ok(bytes);
     }
+    if bytes.len() >= 29 && bytes.starts_with(b"#?RGBE\n") {
+        let mut out = Vec::with_capacity(bytes.len() + 4);
+        out.extend_from_slice(b"#?RADIANCE\n");
+        out.extend_from_slice(&bytes[b"#?RGBE\n".len()..]);
+        return Ok(Cow::Owned(out));
+    }
     if bytes.starts_with(&[0x76, 0x2f, 0x31, 1]) {
         ensure!(
             texture_exr::layout(&bytes).is_some(),
@@ -169,11 +175,30 @@ fn normalized<'a>(bytes: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>> {
         ensure!(width > 0 && height > 0, "unsupported image dimensions");
         return Ok(bytes);
     }
+    if let Ok(fmt) = image::guess_format(bytes.as_ref())
+        && matches!(
+            fmt,
+            image::ImageFormat::Tiff | image::ImageFormat::Bmp | image::ImageFormat::WebP
+        )
+    {
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes.as_ref()), fmt);
+        reader.limits(image::Limits::no_limits());
+        let decoded = reader.decode()?;
+        let (w, h) = (decoded.width(), decoded.height());
+        ensure!(w > 0 && h > 0, "unsupported image dimensions");
+        let rgba = decoded.to_rgba8();
+        return Ok(Cow::Owned(encode_png(
+            rgba.as_raw(),
+            w,
+            h,
+            ExtendedColorType::Rgba8,
+        )?));
+    }
     if let Ok(png) = tga_to_png(bytes.as_ref()) {
         return Ok(Cow::Owned(png));
     }
     Err(anyhow::anyhow!(
-        "expected packed or relative PNG, Radiance, EXR, JPEG or TGA image"
+        "expected packed or relative PNG, Radiance, EXR, JPEG, TIFF, BMP, WebP or TGA image"
     ))
 }
 
@@ -233,6 +258,41 @@ fn generated_grid(width: usize, height: usize) -> Vec<u8> {
     pixels
 }
 
+fn generated_color_grid(width: usize, height: usize) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    let tile = 32usize;
+    let block = 128usize;
+    for y in 0..height {
+        for x in 0..width {
+            let bx = x / block;
+            let by = y / block;
+            let h = (((bx * 3 + by * 5) % 12) as f32) / 12.0;
+            let [br, bg, bb] = hsv_to_rgb(h);
+            let checker = ((x / tile) + (y / tile)).is_multiple_of(2);
+            let sub = ((x / 8) + (y / 8)).is_multiple_of(2);
+            let scale = match (checker, sub) {
+                (true, true) => 0.85_f32,
+                (true, false) => 0.72,
+                (false, true) => 0.55,
+                (false, false) => 0.42,
+            };
+            let is_line = x.is_multiple_of(tile) || y.is_multiple_of(tile);
+            let rgb = if is_line {
+                [220, 220, 220]
+            } else {
+                [
+                    (f32::from(br) * scale) as u8,
+                    (f32::from(bg) * scale) as u8,
+                    (f32::from(bb) * scale) as u8,
+                ]
+            };
+            let at = (y * width + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
+    pixels
+}
+
 fn generated(blend: &Blend<'_>, image: &ba_blend::library::Image) -> Result<Vec<u8>> {
     let raw = blend.get(image.old).context("missing generated image")?;
     let width = raw.field("gen_x").map_or(0, |v| v.int(""));
@@ -240,15 +300,29 @@ fn generated(blend: &Blend<'_>, image: &ba_blend::library::Image) -> Result<Vec<
     ensure!(width > 0 && height > 0, "invalid generated image size");
     let width = usize::try_from(width)?;
     let height = usize::try_from(height)?;
+    let w32 = u32::try_from(width)?;
+    let h32 = u32::try_from(height)?;
     match raw.field("gen_type").map_or(0, |v| v.int("")) {
+        0 => {
+            let c = if raw.field("gen_color").is_some() {
+                raw.floats::<4>("gen_color")
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let px = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let mut pixels = Vec::with_capacity(width * height * 4);
+            for _ in 0..width * height {
+                pixels.extend_from_slice(&px);
+            }
+            encode_png(&pixels, w32, h32, ExtendedColorType::Rgba8)
+        }
         1 => {
             let pixels = generated_grid(width, height);
-            encode_png(
-                &pixels,
-                u32::try_from(width)?,
-                u32::try_from(height)?,
-                ExtendedColorType::Rgba8,
-            )
+            encode_png(&pixels, w32, h32, ExtendedColorType::Rgba8)
+        }
+        2 => {
+            let pixels = generated_color_grid(width, height);
+            encode_png(&pixels, w32, h32, ExtendedColorType::Rgba8)
         }
         _ => Err(anyhow::anyhow!("unsupported generated image type")),
     }

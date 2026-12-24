@@ -67,7 +67,7 @@ impl Scope {
                 // F-Curve addresses key the stacks and are only unique in
                 // one file. Linked actions must not share one.
                 for curve in action.all_fcurves() {
-                    let stack = crate::fmodifier::noise_stack(source.file(), curve);
+                    let stack = crate::fmodifier::modifier_stack(source.file(), curve);
                     let fresh = self.curves.insert(curve.old);
                     ensure!(
                         fresh || stack.is_none() && !self.stacks.contains_key(&curve.old),
@@ -896,7 +896,14 @@ impl Rig {
                 .iter()
                 .zip(self.pose.channels())
                 .all(|(now, stored)| same_channel(now, stored));
-        let bones = if self.pose.saved_only() {
+        let bones = if self.pose.armature().flag & 1 != 0 {
+            self.pose
+                .armature()
+                .bones
+                .iter()
+                .map(|bone| Mat4::from_cols_array_2d(&bone.rest))
+                .collect()
+        } else if self.pose.saved_only() {
             ensure!(saved_ready, "saved pose is stale");
             self.pose
                 .saved_matrices()
