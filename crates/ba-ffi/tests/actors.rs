@@ -658,7 +658,7 @@ fn millions_of_strand_points_reach_the_scene() {
 #[test]
 fn an_edited_document_is_the_file_it_saves() {
     let mut engine = NativeEngine::new().unwrap();
-    on(&mut engine, |s| hair(s));
+    on(&mut engine, hair);
     let file = engine.document();
     let parsed = ba_blend::Blend::parse(file.as_bytes()).unwrap();
     assert_eq!(file.blocks(), parsed.blocks());
