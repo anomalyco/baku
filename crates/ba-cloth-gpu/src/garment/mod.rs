@@ -12,6 +12,7 @@ mod geometry;
 mod gpu;
 pub mod measure;
 mod membrane;
+mod seam;
 mod sim;
 mod types;
 pub use sim::Simulation;
@@ -30,11 +31,14 @@ fn forces(_core: &Core, _config: &Config, _cloth: &Assembly) -> Result<Vec<Box<d
 /// bending, tension, seams, contact.
 fn stages(
     core: &Core,
-    _config: &Config,
+    config: &Config,
     cloth: &Assembly,
     _bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
-    Ok(vec![Box::new(membrane::Membrane::new(core, cloth)?)])
+    Ok(vec![
+        Box::new(membrane::Membrane::new(core, cloth)?),
+        Box::new(seam::Seams::new(core, config, cloth)?),
+    ])
 }
 
 #[cfg(test)]

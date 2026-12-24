@@ -1,10 +1,12 @@
 //! Substep loop. Stages own their buffers and kernels and run in a fixed order.
-use super::assembly::Assembly;
+use super::assembly::{Assembly, SeamPair, closed_from_start};
 use super::gpu::{self, Access};
-use super::{Body, Config, Frame, Garment};
+use super::{Body, Config, Frame, Garment, seam};
 use crate::{Point, Result};
 use ba_fluid_gpu::gpu_context::GpuContext;
 use bytemuck::{Pod, Zeroable};
+use glam::Vec4;
+use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
@@ -51,7 +53,7 @@ pub(crate) struct Tick {
 ///
 /// Stages never read back during a frame. State that outlives a frame is listed
 /// in `state`, so that a frame can be run again after a buffer had to grow.
-pub(crate) trait Stage: Send {
+pub(crate) trait Stage: Send + Any {
     /// Uploads what this frame needs. `seconds` is the time at its start.
     fn begin_frame(&mut self, core: &Core, frame: &Frame, dt: f32, seconds: f32) -> Result<()>;
     /// Bind group 0 is set. Set group 1 and pipelines, then dispatch.
@@ -59,6 +61,20 @@ pub(crate) trait Stage: Send {
     /// Buffers of fixed size to save and restore with the cloth state.
     fn state(&self) -> Vec<&Buffer> {
         vec![]
+    }
+    /// Takes over from the same stage of the cloth before a seam closed. The cloth
+    /// is then built anew with fewer vertices, the same triangles and more hinges.
+    fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
+        let (from, to) = (before.state(), self.state());
+        if from.len() != to.len() || from.iter().zip(&to).any(|(a, b)| a.size() != b.size()) {
+            return Err("a cloth stage lost its state where a seam closed".into());
+        }
+        let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
+        for (from, to) in from.into_iter().zip(to) {
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+        }
+        core.ctx.queue.submit([encoder.finish()]);
+        Ok(())
     }
     /// Called with the status words after `FAIL_CAPACITY`. True when something grew.
     fn grow(&mut self, _core: &Core, _status: &[u32]) -> Result<bool> {
@@ -69,8 +85,17 @@ pub(crate) trait Stage: Send {
 pub struct Simulation {
     core: Core,
     config: Config,
+    garments: Vec<Garment>,
+    /// As of the last frame.
+    bodies: Vec<Body>,
     ranges: Vec<Range<usize>>,
-    body_vertices: usize,
+    /// Vertex of the solver for every vertex given, and back for targets.
+    vertex_of: Vec<u32>,
+    target_of: Vec<u32>,
+    masses: Vec<f32>,
+    /// Per seam of all garments.
+    closed: Vec<bool>,
+    seams: Vec<SeamPair>,
     goal: Buffer,
     goals: Vec<[V; 2]>,
     own: wgpu::BindGroup,
@@ -142,7 +167,19 @@ impl Simulation {
         for body in bodies {
             body.validate()?;
         }
-        let assembly = Assembly::new(garments)?;
+        let closed = closed_from_start(garments);
+        let assembly = Assembly::sewn(garments, &closed)?;
+        Self::build(ctx, config, garments, bodies, closed, &assembly)
+    }
+
+    fn build(
+        ctx: Arc<GpuContext>,
+        config: Config,
+        garments: &[Garment],
+        bodies: &[Body],
+        closed: Vec<bool>,
+        assembly: &Assembly,
+    ) -> Result<Self> {
         let n = assembly.positions.len();
         let positions: Vec<V> = assembly
             .positions
@@ -180,9 +217,18 @@ impl Simulation {
         let stride = size_of::<Substep>()
             .next_multiple_of(ctx.device.limits().min_uniform_buffer_offset_alignment as usize);
         let uniform = substeps(&ctx, stride, 1);
+        let mut given = 0;
+        let ranges = garments.iter().map(|g| {
+            given += g.positions.len();
+            given - g.positions.len()..given
+        });
         let mut sim = Self {
-            ranges: assembly.ranges.clone(),
-            body_vertices: bodies.iter().map(|b| b.positions.len()).sum(),
+            ranges: ranges.collect(),
+            vertex_of: assembly.vertex_of.clone(),
+            target_of: assembly.target_of.clone(),
+            masses: assembly.inverse_mass.iter().map(|w| 1. / w).collect(),
+            closed,
+            seams: assembly.seams.clone(),
             own: gpu::bind(&ctx, &layout, &[&goal]),
             goal,
             goals,
@@ -191,8 +237,10 @@ impl Simulation {
             shared: core.share(&uniform),
             uniform,
             stride,
-            forces: super::forces(&core, &config, &assembly)?,
-            stages: super::stages(&core, &config, &assembly, bodies)?,
+            forces: super::forces(&core, &config, assembly)?,
+            stages: super::stages(&core, &config, assembly, bodies)?,
+            garments: garments.to_vec(),
+            bodies: bodies.to_vec(),
             checkpoint: vec![],
             frame: 0,
             core,
@@ -242,7 +290,7 @@ impl Simulation {
         for (i, g) in self.goals.iter_mut().enumerate() {
             let hold = g[0][3];
             g[0] = [g[1][0], g[1][1], g[1][2], hold];
-            if let Some(t) = frame.targets.get(i) {
+            if let Some(t) = frame.targets.get(self.target_of[i] as usize) {
                 g[1][..3].copy_from_slice(t);
             }
         }
@@ -318,10 +366,11 @@ impl Simulation {
     /// Runs one frame and returns the vertices of all garments in the world.
     pub fn advance(&mut self, frame: &Frame) -> Result<Vec<Point>> {
         if !frame.targets.is_empty() {
-            crate::points(frame.targets, self.core.vertices)?;
+            crate::points(frame.targets, self.vertex_of.len())?;
         }
         if !frame.bodies.is_empty() {
-            crate::points(frame.bodies, self.body_vertices)?;
+            let count = self.bodies.iter().map(|b| b.positions.len()).sum();
+            crate::points(frame.bodies, count)?;
         }
         let count = self.config.substeps.unwrap_or(40);
         self.begin(frame, count)?;
@@ -345,12 +394,98 @@ impl Simulation {
             if status[0] & FAIL_STATE != 0 {
                 return Err(format!("cloth became unstable in frame {}", self.frame + 1));
             }
-            let points: Vec<V> = ctx
+            let mut points: Vec<V> = ctx
                 .read_buffer_typed(&self.core.position, self.core.vertices)
                 .map_err(|e| e.to_string())?;
             self.frame += 1;
-            return Ok(points.iter().map(|p| [p[0], p[1], p[2]]).collect());
+            let mut left = frame.bodies;
+            for body in &mut self.bodies {
+                if !left.is_empty() {
+                    let (own, rest) = left.split_at(body.positions.len());
+                    body.positions.copy_from_slice(own);
+                    left = rest;
+                }
+            }
+            if let Some(closed) = seam::met(&self.seams, &self.closed, self.frame, &points) {
+                points = self.sew(closed, &points)?;
+            }
+            let at = |i: &u32| {
+                let [x, y, z, _] = points[*i as usize];
+                [x, y, z]
+            };
+            return Ok(self.vertex_of.iter().map(at).collect());
         }
+    }
+
+    /// Seam pairs that have not closed yet, as vertices of all garments in order.
+    pub fn open_seams(&self) -> Vec<[u32; 2]> {
+        let mut given = vec![0; self.core.vertices];
+        for (i, &k) in self.vertex_of.iter().enumerate().rev() {
+            given[k as usize] = i as u32;
+        }
+        let pairs = self.seams.iter();
+        pairs.map(|s| s.ids.map(|k| given[k as usize])).collect()
+    }
+
+    /// Builds the cloth anew with these seams closed: joined vertices meet at
+    /// their center of mass and keep their momentum.
+    fn sew(&mut self, closed: Vec<bool>, points: &[V]) -> Result<Vec<V>> {
+        let ctx = self.core.ctx.clone();
+        let velocities: Vec<V> = ctx
+            .read_buffer_typed(&self.core.velocity, self.core.vertices)
+            .map_err(|e| e.to_string())?;
+        let assembly = Assembly::sewn(&self.garments, &closed)?;
+        let mut next = Self::build(
+            ctx,
+            self.config.clone(),
+            &self.garments,
+            &self.bodies,
+            closed,
+            &assembly,
+        )?;
+        let n = next.core.vertices;
+        let (mut x, mut v) = (vec![Vec4::ZERO; n], vec![Vec4::ZERO; n]);
+        let mut mass = vec![0f32; n];
+        let mut joined = vec![false; self.core.vertices];
+        for (&old, &new) in self.vertex_of.iter().zip(&next.vertex_of) {
+            let (old, new) = (old as usize, new as usize);
+            if !std::mem::replace(&mut joined[old], true) {
+                mass[new] += self.masses[old];
+                let share = self.masses[old] / mass[new];
+                let away = Vec4::from(points[old]) - x[new];
+                x[new] += away * share;
+                let faster = Vec4::from(velocities[old]) - v[new];
+                v[new] += faster * share;
+            }
+        }
+        for (i, x) in x.iter_mut().enumerate() {
+            let held = next.goals[i][0][3] == 1.;
+            x.w = if held { 0. } else { 1. / next.masses[i] };
+        }
+        let x: Vec<V> = x.iter().map(|x| x.to_array()).collect();
+        let v: Vec<V> = v.iter().map(|v| v.to_array()).collect();
+        for (goal, &i) in next.goals.iter_mut().zip(&next.target_of) {
+            let last = self.goals[self.vertex_of[i as usize] as usize][1];
+            goal[0][..3].copy_from_slice(&last[..3]);
+            goal[1] = last;
+        }
+        next.core
+            .ctx
+            .queue
+            .write_buffer(&next.core.position, 0, bytemuck::cast_slice(&x));
+        next.core
+            .ctx
+            .queue
+            .write_buffer(&next.core.velocity, 0, bytemuck::cast_slice(&v));
+        for (new, old) in next.forces.iter_mut().zip(&self.forces) {
+            new.resume(&next.core, &**old)?;
+        }
+        for (new, old) in next.stages.iter_mut().zip(&self.stages) {
+            new.resume(&next.core, &**old)?;
+        }
+        next.frame = self.frame;
+        *self = next;
+        Ok(x)
     }
 }
 
