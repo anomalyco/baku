@@ -81,23 +81,25 @@ impl Bku2Client {
     }
 }
 
-fn compile_test_ext(out_dir: &Path) -> PathBuf {
+fn compile_ext(out_dir: &Path, source: &str, library: &str) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ext_crate = manifest_dir.parent().unwrap().join("ba-ext");
     let include_dir = ext_crate.join("include");
-    let src_dir = ext_crate.join("testdata/test_ext");
-    let ext_dir = out_dir.join("test_ext");
+    let src_dir = ext_crate.join("testdata").join(source);
+    let ext_dir = out_dir.join("extensions").join(source);
     std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::copy(src_dir.join("extension.toml"), ext_dir.join("extension.toml")).unwrap();
     let out_lib = ext_dir.join(format!(
-        "{}baku_test_ext.{}",
+        "{}{library}.{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_EXTENSION
     ));
     let st = Command::new("cc")
         .args(["-shared", "-fPIC", "-O2", "-I"])
         .arg(&include_dir)
-        .arg(src_dir.join("test_ext.c"))
+        .arg("-I")
+        .arg(manifest_dir.parent().unwrap().join("ba-ffi/include"))
+        .arg(src_dir.join(format!("{source}.c")))
         .arg("-o")
         .arg(&out_lib)
         .arg("-lm")
@@ -140,7 +142,7 @@ fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
 #[test]
 fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
     let root = common::root("native-ext-v2");
-    let ext_dir = compile_test_ext(&root);
+    let ext_dir = compile_ext(&root, "test_ext", "baku_test_ext");
     let sock = root.join("daemon.sock");
     let blend_path = root.join("persisted.blend");
 
@@ -318,4 +320,97 @@ fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
         bku2::decode_ext_state_get_reply(rep.value.as_deref().unwrap()).unwrap();
     assert!(found);
     assert!((f32::from_le_bytes(bytes[4..8].try_into().unwrap()) - 4.25).abs() < 1e-5);
+}
+
+/// A saved actor opens in a daemon that hosts its extension: it follows the
+/// frame, and a state write over RPC reaches its parts before the reply.
+#[test]
+fn a_bound_actor_follows_frames_and_state_writes_in_a_session() {
+    use ba_ffi::{BaStatus, ba_actor_bind, ba_actor_channel_keys, last_error_string};
+    let root = common::root("native-ext-actor");
+    let ext_dir = compile_ext(&root, "actor_ext", "baku_test_actor");
+    let blend_path = root.join("actor.blend");
+    ba_ffi::load_extension_paths(std::slice::from_ref(&ext_dir)).unwrap();
+    let mut engine = ba_core::dom::NativeEngine::new().unwrap();
+    let (statuses, _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let bound = ba_actor_bind(
+            scene,
+            c"Leaner".as_ptr(),
+            c"baku.test_actor.eval".as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        );
+        let (frames, values) = ([1f32, 11.], [0f32, 0., 0., 0., 1., 0., 0., 0.]);
+        let keyed = ba_actor_channel_keys(
+            scene,
+            c"Leaner".as_ptr(),
+            c"sway".as_ptr(),
+            0,
+            frames.as_ptr(),
+            values.as_ptr(),
+            std::ptr::null(),
+            frames.len(),
+            0,
+        );
+        [bound, keyed]
+    });
+    assert_eq!(statuses, [BaStatus::Ok; 2], "{}", last_error_string());
+    engine.save(&blend_path).unwrap();
+
+    let sock = root.join("daemon.sock");
+    let child = Command::new(BIN)
+        .args(["--socket", sock.to_str().unwrap(), "--no-gpu", "--idle-shutdown", "0"])
+        .env("BA_EXTENSIONS_DIR", ext_dir.parent().unwrap())
+        .env("BAKU_RUNTIME_DIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba-daemon");
+    let _guard = ChildGuard(child);
+    wait_for_socket(&sock);
+    let opened = call_cmd(&sock, "session.open", json!({ "path": blend_path }));
+    assert!(opened.ok, "session.open failed: {:?}", opened.error);
+
+    let run = call_cmd(
+        &sock,
+        "script.run",
+        json!({
+            "code": r#"
+                const widest = () => {
+                    const vertices = D.objects.get("Leaner.Body").data.vertices;
+                    const co = new Float32Array(vertices.length * 3);
+                    vertices.foreach_get("co", co);
+                    return co.reduce((most, v, i) => i % 3 ? most : Math.max(most, v), -Infinity);
+                };
+                C.scene.frame_set(1);
+                const rest = widest();
+                C.scene.frame_set(11);
+                const leaning = widest();
+                const slot = "baku.test_actor.v1";
+                const state = ba.ext.getState("Leaner", slot);
+                new DataView(state.buffer, state.byteOffset, state.byteLength).setUint32(4, 12, true);
+                ba.ext.setState("Leaner", slot, state);
+                return { rest, leaning };
+            "#
+        }),
+    );
+    assert!(run.ok, "script.run failed: {:?}", run.error);
+    let result = run.result.unwrap();
+    let out = if result["result"].is_null() { &result["value"] } else { &result["result"] };
+    let number = |key: &str| out[key].as_f64().unwrap_or_else(|| panic!("{key} in {out}"));
+    assert!((number("rest") - 1.).abs() < 1e-3, "{out}");
+    assert!(number("leaning") > number("rest") + 0.2, "{out}");
+
+    let saved = call_cmd(&sock, "session.save", json!({ "path": blend_path }));
+    assert!(saved.ok, "session.save failed: {:?}", saved.error);
+    let engine = ba_core::dom::NativeEngine::open(&blend_path).unwrap();
+    let strands = engine
+        .find(ba_core::dom::Kind::Object, "Leaner.Strands")
+        .and_then(|object| engine.ptr(object, "data"))
+        .unwrap()
+        .unwrap();
+    let radii = engine.curves_attribute_get_floats(strands, "radius", 1).unwrap();
+    assert_eq!(radii.len(), 12 * 6);
 }

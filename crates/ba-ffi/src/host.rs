@@ -2146,14 +2146,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_api_vtable_covers_all_105_symbols_and_protects_live_scene() {
+    fn host_api_vtable_covers_every_symbol_and_protects_live_scene() {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 246 function pointers.
+        // 8-byte header (abi_version + struct_size) + 263 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 246 * size_of::<usize>(),
+            8 + 263 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 
