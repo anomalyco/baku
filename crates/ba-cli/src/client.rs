@@ -199,9 +199,9 @@ const HOTLOAD_OTHER_BUILD: i32 = 100;
 /// A script is compiled for the host table of this `ba`, so a session of another build cannot
 /// run it. Most often no `ba-daemon` lies beside `ba` and an installed one was started instead.
 fn explain_other_build(mut error: CliError, daemon: Option<&str>, session: &str) -> CliError {
-    let beside = std::env::current_exe().ok().and_then(|exe| {
+    let beside = std::env::current_exe().ok().map(|exe| {
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        Some(exe.with_file_name(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX)))
+        exe.with_file_name(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX))
     });
     error.message = format!(
         "session '{session}' runs on Baku build {}, but this ba is build {} and compiles scripts for its own build only",
