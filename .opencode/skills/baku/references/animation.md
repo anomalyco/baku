@@ -1,41 +1,38 @@
 # Animation
 
-## Actions, slots and keys
+## Keys and interpolation
 
-```js
-ob.animation_data_create();
-ob.animation_data.action = D.actions.new('walk');
-const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
-fc.keyframe_points.add(n);
-fc.keyframe_points.foreach_set('co', co);   // 2n floats: frame, value, frame, value, ...
-fc.update();                                // recalculates handles once, at the end
+Blood keys object, light and camera channels directly. Frames are absolute integers from zero; keys interpolate and hold at both ends.
+
+```blood
+let lid = s.box("Lid", 0.4, 0.4, 0.1)?.at(0.0, 0.0, 0.5)?
+let _ = lid.key_loc(0, 0.0, 0.0, 0.5)?.key_loc(12, 0.0, 0.0, 0.9)?.key_rot(12, 0.0, 0.0, 0.6)?
+
+let key = s.find_light("Key")?
+let _ = key.key_energy(0, 140.0)?.key_energy(12, 260.0)?.key_temperature(12, 3400.0)?.interp(.Bezier)?
+
+s.camera_key_loc(0, 1.35, -2.65, 1.35)?
+s.camera_key_target(12, 0.0, 0.0, 0.42)?
+s.camera_key_lens(12, 55.0)?
+s.camera_shutter(0.5)?
 ```
 
-- `fcurve_ensure_for_datablock` makes the action's slot and binds it. An action that already has slots binds none: set `ob.animation_data.action_slot = act.slots[0]` (`action_suitable_slots` lists candidates). A slot's name is where it was made, not what it is bound to.
-- Blender 5.x actions have no `act.fcurves`: read curves at `act.layers.get(0).strips.get(0).channelbag(act.slots.get(0)).fcurves`.
-- For a few keys, `ob.keyframe_insert('location', {index: 0, frame: 12})` keys the current value.
-- New keys are BEZIER (CONSTANT on booleans): set `keyframe_points[i].interpolation` for anything else. Handles you write survive `update()` only as FREE handles.
-- Hide over time with keyed `hide_render` (what renders obey) or `hide_viewport`, never with scale.
-- A write to an animated property holds only until the next frame change, and `warnings` names it: key the value to keep it.
+- Channels: `o.interp(channel, mode)?` takes `0` all, `1` location, `2` rotation, `3` scale, `4` shape keys. Modes are `.Linear`, `.Bezier` (default) and `.Step`; lights use `light.interp(mode)`, cameras `s.camera_interp(mode)`.
+- Shape keys: `let lift = p.shape_key("Lift", xyz)?` creates one in basis order; `lift.key(0, 0.0)?.key(12, 1.0)?` keys its weight, `lift.set(0.5)?` sets a static weight and clears its animation. `o.key_shape_key_named(name, frame, value)?` keys by name.
+- Camera optics: `s.camera_key_loc/target/lens/dof(...)`, `s.camera_shutter(...)`, `s.camera_ex(baku.CameraEx { ... })?`. `Camera.exposure(0.5)` or `Camera.interval(0.0, 0.5)` sets a per-shot shutter; `Film { shutter: 0.25 }` overrides it, zero inherits it.
+- A transform write (`o.at`, `o.rot`, `o.scale`) sets the static pose and is overridden on frames that carry keys. Key the value to keep the change. Call `s.frame(f)?` before measuring anything that depends on animation.
+- `s.shot(baku.Shot { frame: 0, name: "Hero", camera })?` cuts on its frame; `s.beat(baku.Beat { frame: 6, name: "Impact" })?` labels one frame. Put `.glide()` on the destination camera to interpolate its pose from the previous shot.
 
 ## Keyed render settings
 
-For a keyed `C.scene.render.motion_blur_shutter`, use `C.scene.frame_set(N); await ba.render.frame({path})` for each frame. Both `render.frame({frame: N})` alone and `render.sequence` use the last evaluated shutter. If it changes between shots, set the first frame of each shot and render that range separately.
+Shutter is a property of the camera and the `Film` you render with. Render each frame with `s.render(film, path, frame)?` (or `s.render_sequence(film, dir, opts)?` for a range); set `s.camera_shutter(...)` or the shot's exposure before the shot's first frame so a cut never shares one shot's shutter with the next.
 
-## Per-frame shader values
+## Animated shader values
 
-EEVEE bakes a keyed Value node, or a keyed unlinked socket, into the compiled shader. When a key makes a node drop out (multiply or divide by 0, Mix Shader factor 0 or 1, a Switch), that frame recompiles the shader: 30-60 s instead of a few. Read every animated shader value from a keyed scene property through an Attribute node instead:
+Material writes (`m.set_emission(...)`, `mat.update(...)`, node edits) are static and do not create keys. For time-varying light or colour:
 
-```js
-const sc = C.scene;
-sc['pulse'] = 0.5;                                   // create it as a FLOAT
-sc['pulse'] = 0;   sc.keyframe_insert('["pulse"]', {frame: 1});
-sc['pulse'] = 1;   sc.keyframe_insert('["pulse"]', {frame: 48});
-const nt = mat.node_tree;
-const at = nt.nodes.new('ShaderNodeAttribute');
-at.attribute_type = 'VIEW_LAYER';
-at.attribute_name = 'pulse';
-nt.links.new(at.outputs.get('Fac'), emission.inputs.get('Strength'));
-```
+- key a light (`key_energy`, `key_color`, `key_temperature`, `key_spread`) or a camera;
+- key a shape key or object transform and read the moving geometry in the shader;
+- for per-frame painted variation, write vertex colours with `o.attr_set_colors(...)` / `o.attribute(...)` and read them through an `attribute` node.
 
-One property per animated value; the shader compiles once for the whole range. For a colour, key a 0-1 property and read it into the `Factor` of a Mix node (`data_type = 'RGBA'`) between the two colours. A property created from a whole number is an INT and rounds every key.
+One authored value per effect, evaluated at the frame you render.

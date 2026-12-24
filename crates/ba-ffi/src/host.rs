@@ -13,6 +13,7 @@ use ba_core::dom::{Handle, Kind, NativeEngine, Result as DomResult, mesh::MeshGe
 use glam::{Mat4, Vec3};
 use serde_json::{Value as JsonValue, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char},
     path::{Path, PathBuf},
@@ -888,6 +889,78 @@ pub struct BaHostApi {
     ) -> BaStatus,
     pub scene_couple_snow_liquid:
         unsafe extern "C" fn(u64, *const BaSnowLiquidCoupling) -> BaStatus,
+    pub scene_bake_ex: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const u32,
+        usize,
+        *const c_char,
+    ) -> BaStatus,
+    pub mesh_uv_layers: unsafe extern "C" fn(
+        u64,
+        u32,
+        *mut c_char,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub mesh_uv_add: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub mesh_uv_remove: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub mesh_uv_set_active:
+        unsafe extern "C" fn(u64, u32, *const c_char, u32) -> BaStatus,
+    pub mesh_uv_smart_project:
+        unsafe extern "C" fn(u64, u32, *const c_char, f32, f32) -> BaStatus,
+    pub mesh_uv_lightmap_pack:
+        unsafe extern "C" fn(u64, u32, *const c_char, f32) -> BaStatus,
+    pub mesh_attr_names: unsafe extern "C" fn(
+        u64,
+        u32,
+        *mut c_char,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub mesh_attr_add:
+        unsafe extern "C" fn(u64, u32, *const c_char, u32, u32) -> BaStatus,
+    pub mesh_attr_remove: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub mesh_attr_set_colors: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub mesh_attr_read_colors: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        *mut f32,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub object_set_material_slot:
+        unsafe extern "C" fn(u64, u32, u32, u32) -> BaStatus,
+    pub object_clear_materials: unsafe extern "C" fn(u64, u32) -> BaStatus,
+    pub image_save_ex: unsafe extern "C" fn(u64, u32, *const c_char) -> BaStatus,
+    pub image_pack: unsafe extern "C" fn(u64, u32) -> BaStatus,
+    pub scene_save_blend_ex: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) -> BaStatus,
+    pub scene_export_asset_ex:
+        unsafe extern "C" fn(u64, *const c_char, *const c_char) -> BaStatus,
+    pub scene_purge_orphans: unsafe extern "C" fn(u64, *mut u32) -> BaStatus,
+    pub object_poly_count:
+        unsafe extern "C" fn(u64, u32, *mut u64, *mut u64, *mut u64) -> BaStatus,
+    pub scene_snow_materialize:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char, *mut u32) -> BaStatus,
+    pub scene_snow_bake_maps:
+        unsafe extern "C" fn(u64, u32, u32, *const c_char) -> BaStatus,
+    pub scene_find_image:
+        unsafe extern "C" fn(u64, *const c_char, *mut u32) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1165,6 +1238,29 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     actor_bake_info: ba_actor_bake_info,
     scene_render_ex: ba_scene_render_ex,
     scene_couple_snow_liquid: ba_scene_couple_snow_liquid,
+    scene_bake_ex: ba_scene_bake_ex,
+    mesh_uv_layers: ba_mesh_uv_layers,
+    mesh_uv_add: ba_mesh_uv_add,
+    mesh_uv_remove: ba_mesh_uv_remove,
+    mesh_uv_set_active: ba_mesh_uv_set_active,
+    mesh_uv_smart_project: ba_mesh_uv_smart_project,
+    mesh_uv_lightmap_pack: ba_mesh_uv_lightmap_pack,
+    mesh_attr_names: ba_mesh_attr_names,
+    mesh_attr_add: ba_mesh_attr_add,
+    mesh_attr_remove: ba_mesh_attr_remove,
+    mesh_attr_set_colors: ba_mesh_attr_set_colors,
+    mesh_attr_read_colors: ba_mesh_attr_read_colors,
+    object_set_material_slot: ba_object_set_material_slot,
+    object_clear_materials: ba_object_clear_materials,
+    image_save_ex: ba_image_save_ex,
+    image_pack: ba_image_pack,
+    scene_save_blend_ex: ba_scene_save_blend_ex,
+    scene_export_asset_ex: ba_scene_export_asset_ex,
+    scene_purge_orphans: ba_scene_purge_orphans,
+    object_poly_count: ba_object_poly_count,
+    scene_snow_materialize: ba_scene_snow_materialize,
+    scene_snow_bake_maps: ba_scene_snow_bake_maps,
+    scene_find_image: ba_scene_find_image,
 };
 
 #[unsafe(no_mangle)]
@@ -1238,6 +1334,66 @@ where
         .unwrap_or(None);
     let _dir_guard = DirGuard(prev_dir);
     worker::with_live_render_full(live_render, f)
+}
+
+pub type HostBakeFn =
+    dyn FnMut(&mut ba_core::dom::NativeEngine, &serde_json::Value) -> anyhow::Result<serde_json::Value>;
+pub type HostExportFn =
+    dyn FnMut(&mut ba_core::dom::NativeEngine, &serde_json::Value) -> anyhow::Result<serde_json::Value>;
+
+thread_local! {
+    static HOST_BAKE_HOOK: Cell<Option<*mut HostBakeFn>> = const { Cell::new(None) };
+    static HOST_EXPORT_HOOK: Cell<Option<*mut HostExportFn>> = const { Cell::new(None) };
+}
+
+struct HostPipelineGuard {
+    bake: Option<*mut HostBakeFn>,
+    export: Option<*mut HostExportFn>,
+}
+
+impl Drop for HostPipelineGuard {
+    fn drop(&mut self) {
+        let _ = HOST_BAKE_HOOK.try_with(|slot| slot.set(self.bake));
+        let _ = HOST_EXPORT_HOOK.try_with(|slot| slot.set(self.export));
+    }
+}
+
+pub fn with_host_pipeline_ops<T>(
+    bake: Option<&mut HostBakeFn>,
+    export: Option<&mut HostExportFn>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let next_bake = bake.map(|callback| callback as *mut HostBakeFn);
+    let next_export = export.map(|callback| callback as *mut HostExportFn);
+    let prev_bake = HOST_BAKE_HOOK.with(|slot| slot.replace(next_bake));
+    let prev_export = HOST_EXPORT_HOOK.with(|slot| slot.replace(next_export));
+    let _guard = HostPipelineGuard {
+        bake: prev_bake,
+        export: prev_export,
+    };
+    f()
+}
+
+pub(crate) fn try_host_bake(
+    engine: &mut ba_core::dom::NativeEngine,
+    params: &serde_json::Value,
+) -> Option<anyhow::Result<serde_json::Value>> {
+    let hook = HOST_BAKE_HOOK.with(|slot| slot.get())?;
+    // SAFETY: `hook` points to a live `&mut HostBakeFn` installed on this thread by
+    // `with_host_pipeline_ops`; its RAII guard restores the previous slot when the call ends.
+    let callback = unsafe { &mut *hook };
+    Some(callback(engine, params))
+}
+
+pub(crate) fn try_host_export(
+    engine: &mut ba_core::dom::NativeEngine,
+    params: &serde_json::Value,
+) -> Option<anyhow::Result<serde_json::Value>> {
+    let hook = HOST_EXPORT_HOOK.with(|slot| slot.get())?;
+    // SAFETY: `hook` points to a live `&mut HostExportFn` installed on this thread by
+    // `with_host_pipeline_ops`; its RAII guard restores the previous slot when the call ends.
+    let callback = unsafe { &mut *hook };
+    Some(callback(engine, params))
 }
 
 #[derive(Clone)]
@@ -2203,10 +2359,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 272 function pointers.
+        // 8-byte header (abi_version + struct_size) + 295 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 272 * size_of::<usize>(),
+            8 + 295 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -29,7 +29,7 @@ Sessions
 The loop
   1. Reuse first: ba extension list --query "<task>", asset libraries, Blender Cloth
      (bake.physics {kind:"CLOTH"}) and ba fluid presets. Never hand-build complex anatomy,
-     footwear, tailored garments or fluids with JS vertex math.
+     footwear, tailored garments or fluids with hand-written vertex math.
   2. Open once: session.open {path} or session.reset {width,height,fps}. Old references go stale.
      Run ba edit init at the project root (project.json), with shots/<id>/ and assets/ below it. Open by ID (ba session.open --path s09b); use read_only: true for parallel inspection or old-take A/B renders.
      ba edit verify checks scenes, rigs and .bfluid frames. For fluid shots just render (scene/Cycles or EEVEE): missing frames rebuild from the pinned recipe.
@@ -60,9 +60,9 @@ The loop
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
   4. Inspect multiple custom 3D viewpoints without creating cameras or modifying the scene:
-     await ba.render.contact_sheet({path,cols:2,preset:"workbench",views:[{label:"Hero",location,target,lens:50},{label:"Top",location:[0,0,6],target}]})
+     Run ba render.contact_sheet {path,cols:2,preset:"workbench",views:[{label:"Hero",location,target,lens:50},{label:"Top",location:[0,0,6],target}]} (or Blood s.views).
      Each view can set frame (default current); label_position:"above". Omit views to tile existing shots or cameras.
-     One angle: await ba.render.frame({path,view:{location:[0,-5,2],target:[0,0,0]}}).
+     One angle: render.frame {path,view:{location:[0,-5,2],target:[0,0,0]}} (Blood: s.render).
      World XYZ, 50 mm lens, up:[0,0,1] (+Y at the poles), clip_start:0.1, clip_end:1000 by default.
      For disk grids use {path,images:["target.png","round3.png"]} instead of PIL; inspect cells.json.
   5. Submit render.sequence {out_dir,frame_start,frame_end,background:true}, then job.wait {job_id}.
@@ -79,29 +79,29 @@ Trusting edits
   the data, never throw to probe.
 
 Actions, slots, keys
-  ob.animation_data_create(); ob.animation_data.action = D.actions.new('a');
-  const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
-  fc.keyframe_points.add(n); fc.keyframe_points.foreach_set('co', co); fc.update();
-  (co: frame, value per key; update recalculates handles once, at the end)
-  fcurve_ensure_for_datablock makes the action's slot and binds it. An action that already has
-  slots binds none: set animation_data.action_slot = act.slots[0] (action_suitable_slots lists
-  candidates); a slot's name is history, not a binding. 5.x actions have no act.fcurves:
-  act.layers.get(0).strips.get(0).channelbag(act.slots.get(0)).fcurves.
+  Blood keys channels directly: o.key_loc(frame,x,y,z)?, o.key_rot(frame,rx,ry,rz)?,
+  o.key_scale(frame,sx,sy,sz)?, o.key_shape_key_named(name,frame,value)?, o.interp(channel,mode)?
+  with .Linear, .Bezier (default) or .Step; lights use key_energy/key_color/key_temperature/interp
+  and cameras use s.camera_key_loc/target/lens/dof, s.camera_shutter and s.camera_interp.
+  Frames are absolute integers from zero; keys interpolate and hold at both ends.
+  At the raw blend layer, fcurve_ensure_for_datablock makes the action's slot and binds it.
+  An action that already has slots binds none: set animation_data.action_slot or choose from
+  action_suitable_slots; a slot's name is history, not a binding. 5.x actions store F-curves in
+  act.layers, strips and channelbags rather than act.fcurves.
   New keys are BEZIER (CONSTANT on booleans); written handles survive update only as FREE.
   Hide over time with hide_render or hide_viewport keys, not scale.
-  Keys on C.scene.render.* reach a render only after C.scene.frame_set(N), as in stock:
-  render.frame({frame}) alone and render.sequence use the value of the last evaluation.
+  Keys on render settings reach a render only after s.frame(N) (or frame_set): render.frame
+  alone and render.sequence use the value of the last evaluation.
 
 Append from a library .blend
-  Across shots, save each shot then D.libraries.load('//../../assets/hero.blend', {collections:['Hero'], link:true, override:true}).
-  Animate the rig and its shape-key controls per shot. Edit the master once; reopen shots to pick up changes.
-  D.libraries.load(LIB, {assets_only: true}) lists assets and .catalogs; with no 2nd arg it dumps
-  every data-block; empty or flag-only selectors throw. Not bpy.ops.wm.append.
-  const got = D.libraries.load(LIB, {collections: ['Hero']});   // independent copy
-  C.scene.collection.children.link(got.collections[0]);
-  not_in_scene names what stayed in the file only.
-  D.libraries.catalog(asset, 'cast/ada') sets a catalog; D.libraries.catalog(asset) reads it
-  (null when unmarked).
+  Across shots, save each shot then link a master object or collection:
+  let linked = s.link_asset("//../../assets/hero.blend", "Hero", true)?
+  make_override:true creates editable overrides immediately; loading the open .blend into itself
+  is refused. Animate the rig and its shape-key controls per shot. Edit the master once; reopen
+  shots to pick up changes.
+  Use s.import_blend(path)? for an independent appended copy. Library loading lists assets and
+  .catalogs; an empty or flag-only selector is refused, and not_in_scene names what stayed in the
+  file only. Catalog assets in the master (cast/ada) and reopen shots to pick up the change.
 
 Blender 5.3 itself
   prefer named sockets; 5.x names: Subsurface Weight, Specular IOR Level, Emission
@@ -117,74 +117,74 @@ Blender 5.3 itself
   keyed FLOAT scene custom property (an INT one rounds the curve): create it non-integer, then
   key it: C.scene['pulse'] = 0.5; C.scene['pulse'] = 1; C.scene.keyframe_insert('["pulse"]').
   Compositor (5.3): render.frame / render.sequence {bloom:true} for one call. For a persistent graph:
-    const t=D.node_groups.new("Comp","CompositorNodeTree"); C.scene.compositing_node_group=t; C.scene.render.use_compositing=true;
-    t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"}); const g=t.nodes.new("CompositorNodeGlare"); g.inputs.get("Type").default_value="Bloom";
-    t.links.new(t.nodes.new("CompositorNodeRLayers").outputs[0],g.inputs[0]); t.links.new(g.outputs[0],t.nodes.new("NodeGroupOutput").inputs[0]);
+    create a CompositorNodeTree node group, assign it as the scene's compositing_node_group and
+    enable use_compositing; add an Image output socket (NodeSocketColor), then a Glare node with
+    Type Bloom, Render Layers output to Glare and Glare to Group Output.
     Link Image Coordinates / Image Info's Image input or it returns constants. Check with scene.validate.
-  drivers: expression ≤ 255 bytes, simple only; drivers.new is AVERAGE until
+  drivers: expression <= 255 bytes, simple only; drivers.new is AVERAGE until
   driver.type = 'SCRIPTED'.
-  ID props: JS 0.0 === 0 makes an IDP_INT; start a float control non-integer.
+  ID props: a 0.0 equal to 0 makes an IDP_INT; start a float control non-integer.
   Geometry Nodes inputs: mod.properties.inputs[sock.identifier].value; mod['Socket_2'] is gone.
 
-bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
-  coll.get(name)    for keys that clash with collection methods (keys, get, find, new, length),
-                    which win; a missing key is null. coll.items() gives [name, item]
-  identity          same data, same JS object: ob === D.objects.get(ob.name); compare .name
-                    across reloads
-  temp_override     WM operator's 2nd arg: {active_object | object, selected_objects,
-                    edit_object, particle_system}; for mode use bpy.ops.object.mode_set
-  bl_ops override   a native bl_ops operator's 2nd arg is the same object and also takes the
-                    screen pointers its poll reads: {id, asset, animated_id, nla_strip,
-                    constraint, space_data, area}. A headless session has none of those itself,
-                    so the operator that needs one (poselib.paste_asset needs an Asset Browser's
-                    space_data and area) is given it here; schema.describe's poll_error names
-                    the override it takes and marks it not headless_safe.
-  no overloading    @ is matmul: m.matmul(n | v), q.matmul(r | v); * is mul, per component or
-                    by a number: v.mul(u | s), q.mul(r | s); v.add(u), v.sub(u) take Vectors;
-                    v.div(s), v.dot(u), v.cross(u); v * 2 throws, 'at ' + v is the repr
-  len(v)            v.toArray().length (v.length is the magnitude, as bpy)
-  mathutils         Vector([1,2,3]), Matrix(ob.matrix_world), Euler, Quaternion, Color, called
-                    as functions. Vector also accepts new. matrix_world is a Matrix (m[r][c],
-                    .translation, .decompose(), .inverted()); m[r][c] = x and .translation = v
-                    write through to ob, as bpy;
-                    assign a Matrix or 16 floats; rotation_euler.order = 'ZYX' sets rotation_mode
-  f(k=v)            f({k: v})
-  several outputs   a JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast(...)
-  ob.typo = v       refused near a property name; ob['typo'] = v sets an ID property, as bpy
-  ob.keys()         custom-property names (Object.keys(ob) is empty); delete ob['k'] or ob.pop('k')
-  ob['k'] = 2.0     a new property is INT; an existing FLOAT stays FLOAT; null stores None
-  ctrl['k'] = v     tags the owner for drivers
-  foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
-  fs.read_bytes(path, {offset, length}) reads a Uint8Array (default: whole file); fs.write_bytes(path, viewOrBuffer) writes under root with rollback.
-  const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
-  bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
-  bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
-  bulk.mesh_distance {object:'Cube',positions} world XYZ Float32Array to signed distances in metres
-  bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
-                    mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
-                    Optional: Int32Array material_indices per face, Float32Array uvs per corner,
-                    Float32Array linear RGBA colors (color_domain:"CORNER" or "POINT"). ba describe bulk.<name>
-  bl_ops.warnings() the warnings a bl_ops JavaScript operator just reported (a mesh with no
-                    UV map, a skipped file), read after the call, which bpy.ops has no report
-                    list to reach. They also reach the run's result.warnings, as a
-                    host-dispatched operator's (exporter, importer) do, so reading them is
-                    optional: use it when the program must branch on one.
-  ba.mesh.evaluate({objects:["Cube"],frames:[1,10]}) returns local geometry; AUTO falls back to Blender, GPU refuses unsupported stacks.
-  Replayable sculpting:
-    Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
-    replaying. Pin coordinates and curve points are in metres, object-local by default. For world
-    viewport picks use space:"world". Edit the original mesh in object mode (shared data is shared).
-    await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[
-      {op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"},
-      {op:"crease",curve:[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],radius:0.009,strength:0.002}]})
-    Choose at or curve. Edge distance from the nearest sampled vertices keeps folds separate;
-    topology_aware:false deliberately crosses gaps. A mask_group scales movement by vertex weight.
-    Use metres for inflate, deflate, ridge, crease and clay; grab takes delta:[dx,dy,dz] instead.
-    Flatten, pinch and smooth take strength 0..1. For smooth, preserve_volume:true uses Taubin
-    smoothing to reduce shrinkage. Check vertices_affected, max_displacement_mm and bounds_delta.
-    CLI: ba mesh.sculpt_strokes --object Head --strokes '[{"op":"pinch","at":[0,0,0],"radius":0.03,"strength":0.4}]'
-    MCP: ba_describe {command:"mesh.sculpt_strokes",full:true}; ba_exec {command:"mesh.sculpt_strokes",params:{object,strokes}}.
-    Pass a pooled session beside params; omit session on legacy connections.
+Blood API
+  Entry: use baku; pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { ... }
+  let is mutable, dot paths address handles, ? propagates baku.BaError and edits are atomic with rollback.
+  Units are metres, Z up, XYZ Euler radians, scene-linear RGB (baku.srgb converts swatches).
+  Scene: s.scene_info(), s.object(name), s.find_object(name), s.objects(pattern), s.scene_objects(),
+    s.materials(), s.find_material(name), s.find_image(name), s.lights(), s.cameras(), s.camera(name),
+    s.collections(), s.collection(name); s.object_remove(o), s.purge_orphans(), s.lint().
+  Objects & meshes: s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,u,v),
+    s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
+    s.rounded_box(name,x,y,z,radius,segs), s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed),
+    s.sweep(name,xy,xyz). Transforms: o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz),
+    o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz), o.on(target), o.place_on(target), o.align_to(...).
+    Modeling/LOD: o.bevel(width,segs), o.subdivide(cuts,smoothness), o.solidify(thickness,offset),
+    o.subsurf(levels), o.mirror(axis,about), o.array(count,offset), o.boolean("difference"|"union"|"intersect",other),
+    o.boolean_op(op,other), o.join([other]), o.apply_modifiers(), o.merge_by_distance(d),
+    o.recalc_normals(false), o.smooth(35.0), o.flat(), o.smooth_verts(factor,iters),
+    o.remesh(voxel_size), o.decimate(ratio), o.poly_count(), o.mesh_counts(), o.bounds().
+  UVs & attributes: o.uv_layers(), o.uv_add("UVMap"), o.uv_remove(name), o.uv_set_active(name),
+    o.uv_set_active_render(name), o.uv_named(name,uv_per_corner), o.uv_unwrap(name,"box"|"smart"|"angle",margin),
+    o.uv_smart_project(66.0, 0.02), o.uv_lightmap_pack(0.02); o.attr_names(),
+    o.attr_add("COLOR_1", .Corner, .FloatColor), o.attr_remove(name),
+    o.attr_set_colors("COLOR_1", .Corner, rgba), o.attr_read_colors("COLOR_1"),
+    o.attribute(name, domain, width, values).
+  Materials & images: let m = s.material("Steel", baku.pbr(r,g,b,metallic,roughness))?;
+    m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(r,g,b,strength),
+    m.set_ior(v), m.set_subsurface(v), m.albedo_map(path), m.normal_map(path,strength),
+    m.roughness_map(path), m.metallic_map(path), m.emission_map(path), m.uv_scale(u,v), m.update(spec).
+    o.material_slots(), o.set_material_slot(idx, mat), o.clear_material_slot(idx), o.clear_materials().
+    Images: s.image_load(path, colorspace), s.image_from_rgba8(...), s.image_from_rgba32f(...),
+    s.image_udim("Tiles",[baku.Tile { number: 1001, image: a }], baku.ColorSpace {})?,
+    s.find_image(name), s.image_save(img, path), s.image_pack(img), img.save_png(path).
+    Graph: let g = s.graph("Mat")?; g.bsdf().vec("base_color", rgb)?.float("roughness", 0.4)?;
+    g.output("surface", node, "BSDF")?; g.make_grime(...)?; g.make_worn_metal(...)?.
+  Baking: baku.BakeOptions with baku.BakeType (.Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow, .Emit, .Environment, .Normal, .Roughness, .Uv, .Position),
+    baku.BakePassFilter (.Direct, .Indirect, .Color, .Diffuse, .Glossy, .Transmission, .Emit),
+    baku.BakeNormalSpace (.Tangent, .Object, .World), baku.BakeMarginType (.Extend, .AdjacentFaces),
+    baku.BakeFormat (.Auto, .Exr32, .Png16, .Png8). o.bake(opts), s.bake_object(target, opts),
+    s.bake_selected_to_active(target, [high], opts); options carry kind, pass_filter, uv_layer, width,
+    height, samples, device, margin, margin_type, normal_space, format, path, frame, image_name,
+    material_slots and selected-to-active cage settings.
+  Assets: let prop = s.import_asset(path)?; prop.part("Body")?; prop.at/rot/scale;
+    s.import_blend(path)?, s.import_glb(path)?, s.humanoid(path)?, s.link_asset(path,name,override)?;
+    s.export_asset(frame, path)? and s.export_asset_ex(path, baku.ExportOptions { animations: true,
+    animation_mode: .Actions, vertex_colors: .Material, all_vertex_colors: true, draco: false,
+    selected_only: false })?; AnimationMode: .Actions, .NlaTracks, .ActiveActions, .Scene;
+    vertex color layers COLOR_0, COLOR_1, COLOR_2.
+  Snow & fluid: s.snow(baku.Snow { materials: [baku.snow_powder()], solids: [...], last_frame: 48 })?,
+    s.couple_snow_liquid(true)?, s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })?,
+    s.snow_materialize(idx, frame, "SnowMesh")?,
+    s.snow_bake_maps(idx, frame, baku.SnowBakeOptions { output_dir: "maps", format: .Exr32,
+      width: 1024, height: 1024, normal_space: .Tangent, target: "", margin_px: 4 })? (height, normal,
+      delta, stain, soak); s.jet(fluid)?, s.blood_jet(fluid)?, s.liquid(fluid)?, s.blood_rain(rain)?,
+    s.rain(rain)?, s.vdb_smoke(baku.VdbSmoke {})?, s.smoke_ex(...)?.
+  Animation: o.key_loc(frame,x,y,z)?, o.key_rot(...)?, o.key_scale(...)?, o.interp(channel, .Bezier|.Linear|.Step)?,
+    o.key_shape_key_named(name, frame, value)?, light.key_energy/key_color/key_temperature/interp,
+    s.camera_key_loc/target/lens/dof/interp, s.shot(baku.Shot { frame, name, camera })?,
+    s.beat(baku.Beat { frame, name })?; save with s.save_blend_current(path)?,
+    s.save_blend(path, frame)?, s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true })?.
+  Errors: a script error is three lines: file:line:col, message, hint. Prefer ba describe <command> --full.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
@@ -218,7 +218,7 @@ Errors, jobs, config
 
 extensions
   Default extensions ship in the binary. ba ext list and ba.extensions.list().items report
-  origin, enabled and shadows_default. Use await ba.extensions.use("baku.blood-motion") for
+  origin, enabled and shadows_default. Use ba.extensions.use("baku.blood-motion") for
   its API. An explicitly bound project (BAKU_EXTENSIONS=DIR or ba mcp --extensions DIR)
   wins by ID with its own grants. Never bind from script root.
   ba ext disable ID or ba ext disable --all-defaults; reverse with enable. Add --project DIR
@@ -232,8 +232,8 @@ extensions
   Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
   ext:<32hex> selector, import, entrypoint, minimal example and effects.
   Invoke native v2 extensions via `ba ext call` or `ext.v2.call`.
-    const {module, input} = params; const {submit} = await import(module); return await submit(input)
-  or: return await ba.extensions.use(params).
+    The v2 bridge receives params with module and input and returns the extension result;
+    the Code Mode entry is ba.extensions.use(params).
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
   CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
 
@@ -268,13 +268,12 @@ edit
   resolved events, associated linear RGBA HALF EXRs and stereo 48 kHz PCM24 WAVs starting at
   sample zero (fades, automation, pan, ducking; before mastering). sources.json maps clips to
   selected shot takes with handles. Render scene handles to the shared store first.
-  Blood Motion default extension: use the exported directory as root and run
-    const bm = await ba.extensions.use("baku.blood-motion");
-    return bm.toBloodMotionEdit(".", {out:"edit.json"});
-  For 3D passes use a fresh root, set Cycles and run:
-    const {importCamera, renderTake} = await ba.extensions.use("baku.blood-motion");
-    importCamera(JSON.parse(fs.read("solve.json"))); // solved bm.camera/1, key each absolute frame
-    return await renderTake({range:[1,3],rate:[30000,1001],passes:["beauty","shadow_mult","indirect_add"]});
+  Blood Motion default extension: use the exported directory as root and call
+    ba.extensions.use("baku.blood-motion").toBloodMotionEdit(".", {out:"edit.json"})
+  For 3D passes use a fresh root, set Cycles and call the extension API:
+    let bm = ba.extensions.use("baku.blood-motion")
+    bm.importCamera(JSON.parse(fs.read("solve.json"))); // solved bm.camera/1, key each absolute frame
+    bm.renderTake({range:[1,3],rate:[30000,1001],passes:["beauty","shadow_mult","indirect_add"]});
   For radial camera-move supply {map:cameraMapReceipt} as importCamera's second argument, then
   warp the padded pinhole EXRs with that camera-map. renderPass("normal",{frame:1,path}) encodes
   linear XY about 0.5; "stmap" exports UV+coverage in FLOAT32; "aov.Name" uses an existing AOV.
@@ -366,7 +365,7 @@ farm
 physics
   Garments, capes, mesh necklaces and curtains: ba bake.physics --kind CLOTH automatically uses GPU keys when supported; ba.cloth.solve({objects,frames,preset}) forces GPU.
   Soft bodies: ba bake.physics --kind SOFT_BODY uses AUTO (GPU when supported, otherwise BLENDER), GPU or BLENDER; ba.softbody.solve({objects,frames,preset}) or ba softbody presets lists flesh|muscle|cushion_foam|silicone_rubber|jelly|firm_rubber.
-  Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.
+  Start with ba fluid presets instead of a custom harness.
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   CLI, no Blender: ba fluid solve|bench|presets. Blood programs use `bindings/blood/fluid.blood`.
@@ -388,8 +387,10 @@ physics
   Rigid: ba rigid solve / rigid.solve bakes RIGIDBODY (or RIGID_BODY) with to_keyframes true and solver AUTO|BULLET|GPU; ba rigid presets / rigid.presets lists rigid_preset preview|balanced|quality.
   V5 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
   arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk, mercury or custom.
-  ba.fluid.solve({scenario:"blood_spray",preset:"blood",viscosity:.012,surface_tension:.045,
-    optics:{roughness:.031,micro_ripple_scale:.0065},frames:48,sequence_dir:"take"})
+  Blood: s.blood_jet(baku.Fluid { look: baku.liquid(.ArterialBlood), min: [-1.0,-1.0,0.0],
+    max: [2.0,1.0,1.8], grid: [192,128,128], velocity: [2.7,0.0,3.0], radius: 0.073, last: 13 })?
+  CLI: ba fluid solve --scene blood_spray --preset blood --frames 48 --out-dir take \
+    --recipe '{"viscosity":0.012,"surface_tension":0.045,"optics":{"roughness":0.031,"micro_ripple_scale":0.0065}}'
   Only specified fields change. Raw: omit scenario and preset or use preset:"custom".
   Physics: rest_density, viscosity, shear_thinning_index, yield_stress, surface_tension,
   flip_ratio, adhesion and whitewater. optics: absorption:[r,g,b] (m⁻¹), ior, roughness,
@@ -429,7 +430,7 @@ physics
   Start with a high-level scenario (scenario: "wall_splat_rivulets" | "lake_splash" |
   "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume" | "rain") or 1 clean connected emitter strictly OUTSIDE
   all solid colliders — NEVER stack overlapping spheres or spawn inside a wall (fails closed with fix_hint).
-  const take = ba.fluid.solve({scenario:"wall_splat_rivulets",frames:24,sequence_dir:"splat"});
+  Blood: s.jet(baku.Fluid { look: baku.liquid(.Water), origin: [0.0,0.0,1.0], velocity: [2.0,0.0,0.0], radius: 0.06, last: 23, min: [-1.0,-1.0,0.0], max: [2.0,1.0,2.0], grid: [160,144,128] })?; CLI: ba fluid solve --scene wall_splat_rivulets --frames 24 --out-dir splat.
   For a flood, author the set BEFORE solving: a visible object is not a collider. Include the
   floor, side returns, lintel, both leaves and a moving cart. Use metres and voxel_mm <= 25:
   tighten domain bounds or increase resolution. meshing:{surface_scale:2} refines the surface.
@@ -466,15 +467,20 @@ physics
   or auto_material:false. wetting: receiver-local runoff;
   thin_film: closed rivulets with thickness (m) and wet_mask; shallow_water: waves with height (m)
   and foam crest mask. Both .ba_mseq grids rebuild smooth meshes. Gas: vdb_dir for .vdb volumes.
-  ba fluid solve --scene lake_splash --out-dir /abs/lake → ba.fluid.import_sequence({sequence_dir:"/abs/lake"}).
-  Seek one mesh: ba.fluid.load_sequence_frame({object:"Wave",sequence_dir:"/abs/lake",layer:"shallow_water",frame:8}).
-  See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
+  CLI: ba fluid solve --scene lake_splash --out-dir /abs/lake. In Blood replay the cache with s.sequence("/abs/lake", .None)?;
+  import or seek cached frames with the fluid bake CLI (ba describe fluid.solve --full).
+  See bake.physics (full) for layers, preroll, stride, materials and playback. No hand-written mesh arrays needed.
+  Baking and game-asset export: ba bake --object Hero --path lm.exr --type DIFFUSE --uv-map Lightmap;
+  snow maps via ba bake.snow; asset.export --export_animation_mode ACTIONS (ba asset.export --path model.glb --export_animations true --export_animation_mode ACTIONS).
 
 CLI
   Mesh: ba mesh.remesh --object Hero --voxel_size_mm 1; ba mesh.boolean --a A --b B --op difference; ba mesh.decimate --object Hero --ratio 0.5 (ba mesh <verb> ... routes too); ba describe mesh.remesh|mesh.boolean|mesh.decimate.
   Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
-  Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
+  Texture projection: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. In Blood use prop.texture_project("Lightmap", [...], 1024, 12)?; MCP: ba_describe {command:"texture.project"}.
+  Bake: ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU; ba describe bake.cycles --full lists BakeOptions and all 12 types.
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
+  Snow maps: ba bake.snow bakes porous-snow maps for a snow index and frame; ba describe bake.snow --full lists fields.
+  Assets: ba asset.import --path model.glb; ba asset.export --path model.glb --export_animations true --export_animation_mode ACTIONS.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.
@@ -516,29 +522,25 @@ ba --session s1 program.run --path scene.blood --render /path/to/r1.png
   Config keys: {config_keys}
 
 shape
-  Native JS. Z up, metres, degrees. Shapes are centered; chains return new shapes. Only .commit(name) adds to the scene.
-  ba --session demo run scene.blood --render still.png --size 960x960 --spp 32
-  ba --session demo render.frame --width 960 --height 960 --samples 32 --path still.png   # optional: --device GPU
-  ba --session demo export.glb --path model.glb   # or: ba --session demo session.save --path scene.blend
-  const s=ba.shape; s.box(sx,sy=sx,sz=sy), cyl(r,h,{axis:"z"}), cone(r0,r1,h), sphere(r), icosphere(r,subdiv),
-  torus(R,r), pipe(ro,ri,h), polygon(n,r,h), plane(sx,sy). Final options object on any builder:
-  {rot:[rx,ry,rz],z0:bottom,at:[x,y,z] or [[x,y,z],...],segs,rings,mat} — rotate, ground, then offset/copy.
-  revolve([[radius,z],...]) around Z; repeat first to close a ring. extrude2d(pointsXY,z0,z1,{holes:[ringXY,...]}).
-  tube(pathXYZ,r or radii,{closed,caps}), arcTube(center,rx,rz,startDeg,endDeg,r) in XZ. spline(pointsXYorXYZ,samples=8) per span.
-  sweep(profileXY,pathXYZ,{closed,scale,twistDeg}), loft(ringsXYZ,{closed,capStart,capEnd}). Match ring counts and winding.
-  Caps default on. For watertight parts keep caps, or .solidify(t) open surfaces. Use .stats() before committing.
-  sdf([{type:"sphere",at:[0,0,0],r:1},{type:"box",size:[1,2,1],op:"subtract",k:.1}],{res:40,bounds:[minXYZ,maxXYZ]})
-  Types also capsule(a,b,r), ellipsoid(r:xyz), torus(R,r). op: union|subtract|intersect. k blends seams. Bounds optional.
-  .add(b) .cut(b) .intersect(b) also take {at,rot,z0}. Overlap solids; extend cutters through. .join([b,c]) just groups.
-  .bevel(mask,w,segs=1) .fillet(mask,w,segs=4) masks: vertical horizontal top_rim bottom_rim outer_rim rim convex all
-  .shell(t,{openTop:true}) .solidify(t) .subsurf(levels) .smooth(angleDeg=35) .flat() .move(x,y,z) .rot(rx,ry,rz,origin?)
-  .scale(sx,sy?,sz?) .mirror(axis) .array(n,stepXYZ) .radial(n,r=0,axis="z") .z0(z) .on(base,{gap:0})
-  .align(axis,"min"|"center"|"max",shapeOrNumber) axis "x"|"y"|"z". .stats(): verts tris watertight volume bbox.min/max boundary_edges non_manifold
-  .mat(preset or spec) or ba.mat(preset,{color:[r,g,b],metallic,roughness,clearcoat,transmission,emission,bump}) linear RGB
-  steel brushed_steel chrome aluminum gold brass copper glass tinted_glass water plastic rubber leather crimson_clearcoat
-  ceramic wood walnut oak marble concrete terracotta fabric carbon neon
-  ba.studio("product"|"daylight"|"dramatic",{rulers:true}) adds ground + lights (or s.rulers(true): labeled X/Y/Z meter rulers on ortho views, 3/4 hero stays clean). ba.camera.frame(shape|array|"all",{azimuth,elevation,fov,fill})
-  Front is −Y, azimuth 0 faces front; fill 0..1. Use ba.session.reset({width,height}) to match the output aspect.
+  Blood modeling, LODs, UVs, vertex colors & attributes (Z up, metres, XYZ Euler radians).
+  Entry: use baku; pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } { ... }
+  ba --session demo run model.blood --render still.png --size 960x960 --spp 32 --device GPU
+  ba --session demo run model.blood --save scene.blend --out model.glb
+  let body = s.box("Body", 0.8, 0.5, 0.4)?.at(0.0, 0.0, 0.2)?.bevel(0.02, 3)?.smooth(35.0)?
+  let low = body.decimate(0.35)?.remesh(0.01)?.merge_by_distance(0.0002)?.recalc_normals(false)?
+  body.join([low])?.apply_modifiers()?; body.poly_count()?; body.mesh_counts()?; body.bounds()?
+  Primitives: s.box, s.plane, s.sphere, s.cylinder, s.cone, s.tube, s.rounded_box, s.mesh,
+  s.lathe, s.sweep; transforms o.at, o.rot, o.scale, o.move_by, o.rotate_by, o.on, o.place_on,
+  o.align_to. CSG o.boolean("difference"|"union"|"intersect", cutter), o.boolean_op, o.bevel,
+  o.subdivide, o.solidify, o.subsurf, o.mirror, o.array, o.smooth, o.flat, o.remesh, o.decimate.
+  UVs: o.uv_layers(), o.uv_add("Lightmap"), o.uv_remove(name), o.uv_set_active("Lightmap"),
+  o.uv_set_active_render("Lightmap"), o.uv_named(name, uv), o.uv_unwrap(name, "box"|"smart"|"angle", margin),
+  o.uv_smart_project(66.0, 0.02), o.uv_lightmap_pack(0.02).
+  Colors & attributes: o.attr_names(), o.attr_add("COLOR_1", .Corner, .FloatColor), o.attr_remove(name),
+  o.attr_set_colors("COLOR_1", .Corner, rgba), o.attr_read_colors("COLOR_1"), o.attribute(name, domain, width, values).
+  Inventory: s.scene_objects(), s.object_remove(obj), s.purge_orphans(), s.object(name), s.objects(pattern).
+  Bake quick reference: o.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)? then o.bake(baku.BakeOptions { kind: .Diffuse, uv_layer: "Lightmap", width: 2048, height: 2048, samples: 192, device: "GPU", image_name: "HeroDiffuse", margin: 6, format: .Auto })?; s.bake_selected_to_active(low, [high], opts)?.
+  Materials, baking, assets & snow: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | qa.
 
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.

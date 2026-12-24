@@ -169,11 +169,42 @@ pub(crate) unsafe fn requested(worker: *const c_char) -> Result<Option<String>> 
 /// An explicit path wins. Otherwise the environment overrides, the worker
 /// bundled with this library, `PATH` and the locations around the host
 /// executable are searched, in that order.
+fn installed_home_worker() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    if home.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("baku")
+        .join("current")
+        .join("lib")
+        .join("cycles")
+        .join(ba_core::cycles_live::executable_name());
+    ba_core::cycles_live::is_executable_file(&candidate).then_some(candidate)
+}
+
 pub(crate) fn resolve(requested: Option<String>) -> Result<PathBuf> {
     match requested {
         Some(path) => Ok(PathBuf::from(path)),
-        None => ba_core::cycles_live::discover_worker(&BUNDLED)
-            .map_err(|error| (BaStatus::Io, format!("{error:#}"))),
+        None => {
+            let env_selected = [
+                "BA_CORE_CYCLES_WORKER",
+                "BA_CYCLES_WORKER",
+                "BA_CCL_WORKER",
+                "BA_BLOOD_CYCLES",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+            match ba_core::cycles_live::discover_worker(&BUNDLED) {
+                Ok(path) => Ok(path),
+                Err(error) if !env_selected => {
+                    installed_home_worker().ok_or_else(|| (BaStatus::Io, format!("{error:#}")))
+                }
+                Err(error) => Err((BaStatus::Io, format!("{error:#}"))),
+            }
+        }
     }
 }
 
@@ -194,7 +225,7 @@ pub(super) fn png(
     path: &std::path::Path,
 ) -> Result {
     use crate::{engine, invalid, io};
-    if !matches!(device, "CPU" | "METAL" | "OPTIX") {
+    if !matches!(device, "CPU" | "METAL" | "OPTIX" | "CUDA" | "HIP" | "ONEAPI") {
         return Err(invalid("invalid device"));
     }
     let descriptor = dir.join("scene.bsg");
@@ -474,7 +505,7 @@ where
 pub(crate) fn normalize_device(raw: &str) -> Result<String> {
     let up = raw.trim().to_ascii_uppercase();
     match up.as_str() {
-        "CPU" | "OPTIX" | "METAL" => return Ok(up),
+        "CPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => return Ok(up),
         "GPU" | "AUTO" => {}
         _ => return Err(crate::invalid("invalid device")),
     }
@@ -516,16 +547,12 @@ pub(crate) fn normalize_device(raw: &str) -> Result<String> {
             detected
         }
     };
-    let want = if cfg!(target_os = "macos") {
-        "METAL"
-    } else {
-        "OPTIX"
-    };
-    if list.iter().any(|d| d == want) {
-        Ok(want.to_owned())
-    } else {
-        Ok("CPU".to_owned())
+    for want in ["METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"] {
+        if list.iter().any(|d| d == want) {
+            return Ok(want.to_owned());
+        }
     }
+    Ok("CPU".to_owned())
 }
 
 pub(super) fn render_snapshot_full(

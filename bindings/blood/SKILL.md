@@ -19,7 +19,7 @@ Write `use baku` once; the same `bindings/blood` API powers both workflows:
 1. **Agents (`ba run *.blood`)** — compile `.blood` scripts with `blood 0.0.20` into BLAKE3-cached shared libraries (`<runtime>/blood-cache/<blake3>.so` / `.dylib`) and `dlopen` them directly inside a warm `ba-daemon` session against the live in-memory `NativeEngine`:
    - Zero boilerplate — no `main`, no CLI flag parsing, no `Scene.new()` / `close()`.
    - Direct in-place `.blend` editing — zero scene conversion, zero full-scene reload, resident GPU fluids/cloth/hair stay solved, and persistent warm `ba-cycles-worker --serve` stays hot across calls.
-   - Transactional and atomic — `checkpoint()` captures engine state before mutating anything, edits stage via `defer_edit_no_flush` and commit via one incremental `flush_deferred()` (preserving `EvalCache` + `delta_arena`), and `BaHostApi` ABI v3 exposes 272 slots. Any compile or runtime error restores the checkpoint bit-for-bit (`details.rolled_back == true`).
+   - Transactional and atomic — `checkpoint()` captures engine state before mutating anything, edits stage via `defer_edit_no_flush` and commit via one incremental `flush_deferred()` (preserving `EvalCache` + `delta_arena`), and `BaHostApi` ABI v3 exposes 295 slots. Any compile or runtime error restores the checkpoint bit-for-bit (`details.rolled_back == true`).
 2. **External Blood programs & Blood Motion (`bindings/blood` `baku` library)** — link the `baku` package (`bindings/blood/package.blood` + `libba_ffi`) directly from your own Blood application using `Scene.new()`, `Scene.open_blend(path)`, or `Scene.open_native(path)` to open huge production `.blend` files directly in the native engine without import or reconstruction.
 
 ## Ergonomic Script Entrypoint (`ba run *.blood`)
@@ -169,12 +169,17 @@ Available both in `ba run *.blood` (via `BaHostApi` ABI v3) and in external Bloo
 2. **Pre-authoring Meta MHR 127 / GNM v3.0 characters with `baku.humanoid`:**
    - Export the posed/animated character `.blend`/`.glb` and load it with `s.humanoid(...)` / `s.import_blend(...)`, **OR** invoke `baku.humanoid` in `--session s01` first and then run `ba run light_and_blood.blood --session s01` — the warm session's `NativeEngine` already holds those meshes, UVs, materials, lights, and cameras, so `s.object(name)`, `s.find_light(name)`, `s.camera(name)`, and `FluidCollider.mesh(...)` see them immediately.
 
-## Psychoscript retirement (`ba script` deprecated)
+## Game assets, UVs, attributes & baking
 
-`ba script` is deprecated. Use `ba run *.blood` as the scripting and modeling interface for both scratch scenes and multi-GB live `.blend` sessions.
+Use typed `use baku` calls for asset housekeeping and baking in the same warm session:
 
-- Before: `ba script edit.psy` with `bpy`/Psychoscript helpers -> After: `pub fn run(s: baku.Scene)` in `edit.blood`, run with `ba run edit.blood --session s01`.
-- Before: `bpy`/Psychoscript scene mutation -> After: typed `use baku` calls (`o.move_by(...)`, `m.set_roughness(...)`, `s.select(...)`, `s.add_camera(...)`, `s.link_asset(...)`).
+- **Baking:** `o.bake(baku.BakeOptions { ... })?` or `s.bake_object(target, baku.BakeOptions { ... })?` bakes one object; `s.bake_selected_to_active(target, sources, baku.BakeOptions { ... })?` bakes high-poly `sources` onto `target`. `BakeOptions` carries `kind: BakeType`, `pass_filter: Vec<BakePassFilter>`, `uv_layer`, `width`, `height`, `samples`, `margin`, `margin_type: BakeMarginType`, `normal_space: BakeNormalSpace`, `normal_swizzle`, `material_slots`, `device`, `format: BakeFormat`, `path`, `image_name`, `frame: Option<u32>`, `unwrap` and selected-to-active cage settings (`use_cage`, `cage_object`, `cage_extrusion`, `max_ray_distance`). `BakeType` has all 12 passes: `.Combined`, `.Diffuse`, `.Glossy`, `.Transmission`, `.Ao`, `.Shadow`, `.Emit`, `.Environment`, `.Normal`, `.Roughness`, `.Uv`, `.Position`; `BakePassFilter` picks `.Direct`, `.Indirect`, `.Color`, `.Diffuse`, `.Glossy`, `.Transmission`, `.Emit`; `BakeNormalSpace` `.Tangent`/`.Object`/`.World`; `BakeMarginType` `.Extend`/`.AdjacentFaces`; `BakeFormat` `.Auto`/`.Exr32`/`.Png16`/`.Png8`. On the CLI use `ba bake` (`ba bake --help` / `ba describe bake.cycles`).
+- **UVs:** `o.uv_layers()`, `o.uv_add(name)`, `o.uv_remove(name)`, `o.uv_set_active(name)`, `o.uv_set_active_render(name)`, `o.uv_smart_project(...)`, `o.uv_lightmap_pack(...)`; `o.uv_named(...)` and `o.uv_unwrap(name, method, margin)` remain available for explicit data and named unwraps.
+- **Attributes & vertex colours:** `o.attr_names()`, `o.attr_add(name, domain, kind)`, `o.attr_remove(name)`, `o.attr_set_colors(name, rgba)`, `o.attr_read_colors(name)`; `AttrKind` selects the attribute element type. Read attributes in shaders through an `attribute` node.
+- **Material slots & images:** `o.material_slots()`, `o.set_material_slot(index, mat)`, `o.clear_material_slot(index)`, `o.clear_materials()`, `s.find_image(name)`, `s.image_save(image, path)`, `s.image_pack(image)`, and `s.save_blend_ex(path, baku.SaveBlendOptions { ... })?` for save options beyond `s.save_blend_current(path)?`.
+- **Asset I/O:** `s.import_asset(path)?` and `s.export_asset_ex(path, baku.ExportOptions { ... })?`; `ExportOptions` carries `selected_only`, `draco`, `VertexColorMode` and `AnimationMode` (`.Actions`, `.NlaTracks`, `.ActiveActions`, `.Scene`).
+- **Cleanup & counts:** `s.object_remove(o)`, `s.purge_orphans()`, `s.scene_objects()`, `o.poly_count()`, `o.mesh_counts()`, `s.object_bounds(o)` / `o.bounds()`, `s.object_poly_count(name)`.
+- **Snow export:** `let snow = s.snow(baku.Snow { ... })?` then `s.snow_materialize(snow, frame, "Snow")?` materializes the solved cover at that frame and `s.snow_bake_maps(snow, frame, baku.SnowBakeOptions { ... })?` writes its maps; on the CLI use `ba bake.snow`.
 
 ## Native GPU liquids & blood optics
 
@@ -216,7 +221,8 @@ Available both in `ba run *.blood` (via `BaHostApi` ABI v3) and in external Bloo
 | World lighting & sky | `s.world_fog(...)`, `s.world_sky(...)`, `s.world_hdri(...)` | Volumetric world haze, Nishita sky and HDRI environments |
 | Direct cameras & F-curves | `s.camera(name)`, `s.active_camera()`, `s.add_camera(name, cfg)`, `s.camera_ex(...)`, `s.camera_key_loc/target/lens/dof(...)`, `s.camera_shutter(...)`, `s.camera_interp(...)`, `obj.key_scale(...)`, `obj.interp(...)`, `obj.constraint(.TrackTo, ...)` | Full optical camera, Bezier/Step/Linear curves & constraints |
 | Dynamics & fire VDB | `s.force_field(...)`, `obj.cloth_vgroup/cloth_ex/soft_body_vgroup/hair_ex`, `s.smoke_ex(SmokeEx { preset: BA_GAS_FIRE, ... })` | Pin vertex groups, wind/turbulence/vortex fields & blackbody fire VDB |
-| OCIO, glare, EXR, bake & I/O | `s.color_config(...)`, `s.glare(...)`, `s.render_exr(...)`, `obj.bake_selected(...)`, `s.import_asset/export_asset`, `s.link_asset(blend_path, name, make_override)` | AgX/Filmic/ACES, bloom, GPU bake, asset linking & GLB/FBX/OBJ/STL/PLY/USD/BVH/BLEND |
+| OCIO, glare, EXR & I/O | `s.color_config(...)`, `s.glare(...)`, `s.render_exr(...)`, `s.import_asset/export_asset`, `s.link_asset(blend_path, name, make_override)` | AgX/Filmic/ACES, bloom, asset linking & GLB/FBX/OBJ/STL/PLY/USD/BVH/BLEND |
+| Bake, UVs, attributes & cleanup | `o.bake(BakeOptions)`, `s.bake_object`, `s.bake_selected_to_active`, `o.uv_layers/uv_add/uv_remove/uv_set_active/uv_set_active_render/uv_smart_project/uv_lightmap_pack`, `o.attr_names/attr_add/attr_remove/attr_set_colors/attr_read_colors`, `o.set_material_slot/clear_material_slot/clear_materials`, `s.find_image/image_save/image_pack`, `s.save_blend_ex`, `s.export_asset_ex`, `s.object_remove/purge_orphans/scene_objects`, `o.poly_count/mesh_counts`, `s.object_bounds/object_poly_count`, `s.snow_materialize/snow_bake_maps` | Full game-asset, UV, colour, bake and cleanup pipeline in one warm session |
 
 ## Physical contracts
 

@@ -2785,7 +2785,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 272 * std::mem::size_of::<usize>()
+        8 + 295 * std::mem::size_of::<usize>()
     );
 }
 
@@ -3825,4 +3825,604 @@ fn direct_engine_snow_liquid_auto_coupling_and_opt_out() {
         has_stain_restored,
         "checkpoint rollback must restore coupled snow state"
     );
+}
+
+fn assert_uv_atlas(geometry: &MeshGeometry, label: &str) {
+    let corner_count = geometry.corner_verts.len();
+    assert_eq!(
+        geometry.uvs.len(),
+        corner_count,
+        "{label}: expected one UV per corner"
+    );
+    for (index, uv) in geometry.uvs.iter().enumerate() {
+        assert!(
+            uv[0].is_finite() && uv[1].is_finite(),
+            "{label}: non-finite UV {index}: {uv:?}"
+        );
+        assert!(
+            (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]),
+            "{label}: UV {index} outside [0, 1]: {uv:?}"
+        );
+    }
+    let mut boxes = Vec::new();
+    let mut total_area = 0.0f32;
+    for (face_index, window) in geometry.face_offsets.windows(2).enumerate() {
+        let start = window[0] as usize;
+        let end = window[1] as usize;
+        assert!(
+            end > start && end <= geometry.uvs.len(),
+            "{label}: invalid face {face_index} corner range {start}..{end}"
+        );
+        let face = &geometry.uvs[start..end];
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let mut area = 0.0f32;
+        for (corner, uv) in face.iter().enumerate() {
+            let next = face[(corner + 1) % face.len()];
+            min[0] = min[0].min(uv[0]);
+            min[1] = min[1].min(uv[1]);
+            max[0] = max[0].max(uv[0]);
+            max[1] = max[1].max(uv[1]);
+            area += uv[0] * next[1] - next[0] * uv[1];
+        }
+        let area = area.abs() * 0.5;
+        assert!(
+            area > 1e-5,
+            "{label}: face {face_index} has zero UV area ({area})"
+        );
+        total_area += area;
+        boxes.push((min, max));
+    }
+    assert!(
+        total_area <= 1.0 + 1e-3,
+        "{label}: UV area {total_area} exceeds the unit square"
+    );
+    for i in 0..boxes.len() {
+        for j in i + 1..boxes.len() {
+            let overlap_x =
+                (boxes[i].1[0].min(boxes[j].1[0]) - boxes[i].0[0].max(boxes[j].0[0])).max(0.0);
+            let overlap_y =
+                (boxes[i].1[1].min(boxes[j].1[1]) - boxes[i].0[1].max(boxes[j].0[1])).max(0.0);
+            assert!(
+                overlap_x <= 1e-4 || overlap_y <= 1e-4,
+                "{label}: UV faces {i} and {j} overlap by {overlap_x} x {overlap_y}"
+            );
+        }
+    }
+}
+
+fn read_mesh_colors(scene: u64, object: u32, name: &str) -> Vec<f32> {
+    let name = CString::new(name).unwrap();
+    let mut probe = [0.0f32; 1];
+    let mut required = 0usize;
+    let status = unsafe {
+        ba_mesh_attr_read_colors(
+            scene,
+            object,
+            name.as_ptr(),
+            probe.as_mut_ptr(),
+            probe.len(),
+            &mut required,
+        )
+    };
+    assert_eq!(
+        status,
+        BaStatus::BufferTooSmall,
+        "sizing query for {:?}: {}",
+        name,
+        ba_ffi::last_error_string()
+    );
+    assert!(
+        required > 1,
+        "sizing query must report the full float count for {:?}",
+        name
+    );
+    let mut values = vec![0.0f32; required];
+    let mut written = 0usize;
+    ok(
+        unsafe {
+            ba_mesh_attr_read_colors(
+                scene,
+                object,
+                name.as_ptr(),
+                values.as_mut_ptr(),
+                values.len(),
+                &mut written,
+            )
+        },
+        "mesh_attr_read_colors",
+    );
+    assert_eq!(written, required);
+    values.truncate(written);
+    values
+}
+
+fn read_glb_json(path: &std::path::Path) -> serde_json::Value {
+    let bytes = std::fs::read(path).expect("read GLB");
+    assert!(bytes.starts_with(b"glTF"), "GLB magic missing");
+    assert!(bytes.len() >= 20, "GLB header truncated");
+    let chunk_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let chunk_type = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    assert_eq!(chunk_type, 0x4E4F534A, "first GLB chunk must be JSON");
+    let end = 20usize
+        .checked_add(chunk_len)
+        .expect("GLB chunk length overflow");
+    assert!(end <= bytes.len(), "GLB JSON chunk truncated");
+    serde_json::from_slice(&bytes[20..end]).expect("parse GLB JSON")
+}
+
+#[test]
+fn direct_engine_game_asset_pipeline_primitives() {
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = dir.path().join("source.png");
+    let png_bytes = write_test_png(&png_path, 4, 4, 7);
+    let png_text = png_path.to_str().unwrap().to_owned();
+
+    let mut engine = NativeEngine::new().unwrap();
+    let cube_mesh = engine.create(Kind::Mesh, "CubeMesh").unwrap();
+    engine.mesh_replace(cube_mesh, &cube_geometry()).unwrap();
+    engine.create_object("Cube", Some(cube_mesh)).unwrap();
+    let orphan_mesh = engine.create(Kind::Mesh, "OrphanMesh").unwrap();
+    engine.mesh_replace(orphan_mesh, &cube_geometry()).unwrap();
+    engine.create_object("Orphan", Some(orphan_mesh)).unwrap();
+    let packed_now = engine.create(Kind::Image, "PackedByOp").unwrap();
+    engine.set_image_filepath(packed_now, &png_text).unwrap();
+    let auto_packed = engine.create(Kind::Image, "AutoPacked").unwrap();
+    engine.set_image_filepath(auto_packed, &png_text).unwrap();
+    engine.flush_deferred().unwrap();
+
+    let color0: Vec<f32> = (0..24)
+        .flat_map(|i| {
+            [
+                (i % 5) as f32 * 0.25,
+                (i % 4) as f32 * 0.25,
+                (i % 3) as f32 * 0.25,
+                1.0,
+            ]
+        })
+        .collect();
+    let color1: Vec<f32> = (0..24)
+        .flat_map(|i| {
+            [
+                1.0 - (i % 2) as f32 * 0.5,
+                0.5,
+                (i % 3) as f32 * 0.25,
+                1.0,
+            ]
+        })
+        .collect();
+    let color2: Vec<f32> = (0..8)
+        .flat_map(|i| [(i % 2) as f32, 0.0, 0.5, 1.0])
+        .collect();
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        let layers = read_nul_names("mesh_uv_layers", |out, cap, len| {
+            ba_mesh_uv_layers(scene, cube, out.cast(), cap, len)
+        });
+        assert!(!layers.iter().any(|name| name == "Lightmap"));
+        let lightmap = c"Lightmap";
+        let backup = c"Backup";
+        ok(
+            ba_mesh_uv_add(scene, cube, lightmap.as_ptr()),
+            "mesh_uv_add Lightmap",
+        );
+        assert_ne!(
+            ba_mesh_uv_add(scene, cube, lightmap.as_ptr()),
+            BaStatus::Ok,
+            "duplicate UV layer must be rejected"
+        );
+        ok(
+            ba_mesh_uv_add(scene, cube, backup.as_ptr()),
+            "mesh_uv_add Backup",
+        );
+        let layers = read_nul_names("mesh_uv_layers", |out, cap, len| {
+            ba_mesh_uv_layers(scene, cube, out.cast(), cap, len)
+        });
+        assert!(layers.iter().any(|name| name == "Lightmap"), "{layers:?}");
+        assert!(layers.iter().any(|name| name == "Backup"), "{layers:?}");
+        ok(
+            ba_mesh_uv_set_active(scene, cube, lightmap.as_ptr(), 0),
+            "mesh_uv_set_active edit",
+        );
+        ok(
+            ba_mesh_uv_set_active(scene, cube, lightmap.as_ptr(), 1),
+            "mesh_uv_set_active render",
+        );
+        ok(
+            ba_mesh_uv_smart_project(scene, cube, lightmap.as_ptr(), 66.0, 0.02),
+            "mesh_uv_smart_project",
+        );
+    });
+    let cube_mesh_handle = engine.find(Kind::Mesh, "CubeMesh").unwrap();
+    let geometry = engine.mesh_geometry(cube_mesh_handle).unwrap();
+    assert_uv_atlas(&geometry, "smart project");
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        ok(
+            ba_mesh_uv_lightmap_pack(scene, cube, c"Lightmap".as_ptr(), 0.02),
+            "mesh_uv_lightmap_pack",
+        );
+    });
+    let geometry = engine.mesh_geometry(cube_mesh_handle).unwrap();
+    assert_uv_atlas(&geometry, "lightmap pack");
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        for (name, domain, kind) in [
+            ("attr_float", 0u32, 0u32),
+            ("attr_int", 0, 1),
+            ("attr_bool", 2, 2),
+            ("attr_float2", 1, 3),
+            ("attr_vec", 0, 4),
+            ("attr_float_color", 0, 5),
+            ("attr_byte_color", 1, 6),
+        ] {
+            let name = CString::new(name).unwrap();
+            ok(
+                ba_mesh_attr_add(scene, cube, name.as_ptr(), domain, kind),
+                "mesh_attr_add",
+            );
+        }
+        let names = read_nul_names("mesh_attr_names", |out, cap, len| {
+            ba_mesh_attr_names(scene, cube, out.cast(), cap, len)
+        });
+        for expected in [
+            "Lightmap",
+            "attr_float",
+            "attr_int",
+            "attr_bool",
+            "attr_float2",
+            "attr_vec",
+            "attr_float_color",
+            "attr_byte_color",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "mesh_attr_names missing {expected}: {names:?}"
+            );
+        }
+        ok(
+            ba_mesh_attr_set_colors(scene, cube, c"COLOR_0".as_ptr(), 1, color0.as_ptr(), 24),
+            "mesh_attr_set_colors COLOR_0",
+        );
+        ok(
+            ba_mesh_attr_set_colors(scene, cube, c"COLOR_1".as_ptr(), 1, color1.as_ptr(), 24),
+            "mesh_attr_set_colors COLOR_1",
+        );
+        ok(
+            ba_mesh_attr_set_colors(scene, cube, c"COLOR_2".as_ptr(), 0, color2.as_ptr(), 8),
+            "mesh_attr_set_colors COLOR_2",
+        );
+        let names = read_nul_names("mesh_attr_names", |out, cap, len| {
+            ba_mesh_attr_names(scene, cube, out.cast(), cap, len)
+        });
+        for expected in ["COLOR_0", "COLOR_1", "COLOR_2"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "mesh_attr_names missing {expected}: {names:?}"
+            );
+        }
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_0"), color0);
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_1"), color1);
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_2"), color2);
+        ok(
+            ba_mesh_attr_remove(scene, cube, c"attr_int".as_ptr()),
+            "mesh_attr_remove",
+        );
+        let names = read_nul_names("mesh_attr_names", |out, cap, len| {
+            ba_mesh_attr_names(scene, cube, out.cast(), cap, len)
+        });
+        assert!(!names.iter().any(|name| name == "attr_int"));
+        ok(
+            ba_mesh_uv_remove(scene, cube, c"Backup".as_ptr()),
+            "mesh_uv_remove Backup",
+        );
+        let layers = read_nul_names("mesh_uv_layers", |out, cap, len| {
+            ba_mesh_uv_layers(scene, cube, out.cast(), cap, len)
+        });
+        assert!(!layers.iter().any(|name| name == "Backup"), "{layers:?}");
+        assert!(layers.iter().any(|name| name == "Lightmap"), "{layers:?}");
+    });
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        let material = BaMaterial {
+            rgb: [0.5, 0.25, 0.125],
+            metallic: 0.0,
+            roughness: 0.5,
+            emission: [0.0; 3],
+            strength: 0.0,
+            transmission: 0.0,
+            bump: 0.0,
+            noise_scale: 1.0,
+        };
+        let mut mat_a = 0u32;
+        let mut mat_b = 0u32;
+        ok(
+            ba_scene_material(scene, c"SlotA".as_ptr(), &material, &mut mat_a),
+            "material SlotA",
+        );
+        ok(
+            ba_scene_material(scene, c"SlotB".as_ptr(), &material, &mut mat_b),
+            "material SlotB",
+        );
+        ok(
+            ba_object_clear_materials(scene, cube),
+            "object_clear_materials initial",
+        );
+        ok(
+            ba_object_set_material_slot(scene, cube, 0, mat_a),
+            "object_set_material_slot 0",
+        );
+        ok(
+            ba_object_set_material_slot(scene, cube, 1, mat_b),
+            "object_set_material_slot append 1",
+        );
+        assert_eq!(object_material_slots(scene, cube), vec![mat_a, mat_b]);
+        ok(
+            ba_object_set_material_slot(scene, cube, 0, BA_INVALID_ID),
+            "object_set_material_slot clear 0",
+        );
+        assert_eq!(
+            object_material_slots(scene, cube),
+            vec![BA_INVALID_ID, mat_b]
+        );
+        assert_ne!(
+            ba_object_set_material_slot(scene, cube, 3, mat_a),
+            BaStatus::Ok,
+            "out-of-range material slot must be rejected"
+        );
+        ok(
+            ba_object_clear_materials(scene, cube),
+            "object_clear_materials",
+        );
+        assert!(object_material_slots(scene, cube).is_empty());
+        ok(
+            ba_object_set_material_slot(scene, cube, 0, mat_a),
+            "object_set_material_slot restore 0",
+        );
+        ok(
+            ba_object_set_material_slot(scene, cube, 1, mat_b),
+            "object_set_material_slot restore 1",
+        );
+
+        let mut verts = 0u64;
+        let mut faces = 0u64;
+        let mut tris = 0u64;
+        ok(
+            ba_object_poly_count(scene, cube, &mut verts, &mut faces, &mut tris),
+            "object_poly_count",
+        );
+        assert_eq!((verts, faces, tris), (8, 6, 12));
+
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let mut image_id = 0u32;
+        ok(
+            ba_image_from_rgba8(
+                scene,
+                c"LightmapImage".as_ptr(),
+                2,
+                2,
+                rgba.as_ptr(),
+                c"sRGB".as_ptr(),
+                c"straight".as_ptr(),
+                &mut image_id,
+            ),
+            "image_from_rgba8",
+        );
+        let mut found = 0u32;
+        ok(
+            ba_scene_find_image(scene, c"LightmapImage".as_ptr(), &mut found),
+            "scene_find_image",
+        );
+        assert_eq!(found, image_id);
+        let mut missing = 0u32;
+        assert_ne!(
+            ba_scene_find_image(scene, c"NoSuchImage".as_ptr(), &mut missing),
+            BaStatus::Ok,
+            "missing image must fail"
+        );
+        let png_out = CString::new(dir.path().join("saved.png").to_str().unwrap()).unwrap();
+        let exr_out = CString::new(dir.path().join("saved.exr").to_str().unwrap()).unwrap();
+        let png_direct =
+            CString::new(dir.path().join("saved_png.png").to_str().unwrap()).unwrap();
+        ok(
+            ba_image_save_ex(scene, image_id, png_out.as_ptr()),
+            "image_save_ex PNG",
+        );
+        ok(
+            ba_image_save_ex(scene, image_id, exr_out.as_ptr()),
+            "image_save_ex EXR",
+        );
+        ok(
+            ba_image_save_png(scene, image_id, png_direct.as_ptr()),
+            "image_save_png on NativeEngine",
+        );
+        let mut pack_id = 0u32;
+        ok(
+            ba_scene_find_image(scene, c"PackedByOp".as_ptr(), &mut pack_id),
+            "scene_find_image PackedByOp",
+        );
+        ok(ba_image_pack(scene, pack_id), "image_pack");
+        let mut auto_id = 0u32;
+        ok(
+            ba_scene_find_image(scene, c"AutoPacked".as_ptr(), &mut auto_id),
+            "scene_find_image AutoPacked",
+        );
+    });
+    for name in ["saved.png", "saved_png.png"] {
+        let bytes = std::fs::read(dir.path().join(name)).unwrap();
+        assert!(
+            bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            "{name} must start with the PNG signature"
+        );
+    }
+    let exr = std::fs::read(dir.path().join("saved.exr")).unwrap();
+    assert!(
+        exr.starts_with(&[0x76, 0x2f, 0x31, 0x01]),
+        "saved.exr must start with the OpenEXR magic"
+    );
+    let packed_now_handle = engine.find(Kind::Image, "PackedByOp").unwrap();
+    assert_eq!(
+        engine.image_packed_bytes(packed_now_handle).unwrap().as_deref(),
+        Some(png_bytes.as_slice())
+    );
+    let auto_packed_handle = engine.find(Kind::Image, "AutoPacked").unwrap();
+    assert!(
+        engine.image_packed_bytes(auto_packed_handle).unwrap().is_none(),
+        "AutoPacked must stay unpacked until save autopack"
+    );
+
+    let glb_path = dir.path().join("selected.glb");
+    let glb_c = CString::new(glb_path.to_str().unwrap()).unwrap();
+    let export_opts = CString::new(
+        r#"{"animations":false,"vertex_colors":"ACTIVE","all_vertex_colors":true,"selected_only":true,"apply_modifiers":true,"cameras":false,"lights":false,"y_up":true}"#,
+    )
+    .unwrap();
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        let selected = [cube];
+        ok(
+            ba_scene_set_selected(scene, selected.as_ptr(), selected.len(), cube),
+            "scene_set_selected",
+        );
+        ok(
+            ba_scene_export_asset_ex(scene, glb_c.as_ptr(), export_opts.as_ptr()),
+            "scene_export_asset_ex GLB",
+        );
+    });
+    let glb = read_glb_json(&glb_path);
+    let glb_text = serde_json::to_string(&glb).unwrap();
+    assert!(
+        glb_text.contains("COLOR_0"),
+        "GLB must carry COLOR_0: {glb_text}"
+    );
+    assert!(
+        glb_text.contains("COLOR_1"),
+        "GLB must carry COLOR_1: {glb_text}"
+    );
+    let node_names: Vec<&str> = glb["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["name"].as_str())
+        .collect();
+    assert!(node_names.contains(&"Cube"), "GLB nodes: {node_names:?}");
+    assert!(
+        !node_names.contains(&"Orphan"),
+        "selected_only export leaked unselected object: {node_names:?}"
+    );
+
+    let saved_path = dir.path().join("pipeline_saved.blend");
+    let saved_c = CString::new(saved_path.to_str().unwrap()).unwrap();
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        ok(
+            ba_scene_save_blend_ex(scene, saved_c.as_ptr(), 1, 1, 0, 0),
+            "scene_save_blend_ex",
+        );
+    });
+    assert_eq!(
+        engine
+            .image_packed_bytes(engine.find(Kind::Image, "AutoPacked").unwrap())
+            .unwrap()
+            .as_deref(),
+        Some(png_bytes.as_slice()),
+        "save autopack must pack external images"
+    );
+    let mut reloaded = NativeEngine::open(&saved_path).expect("reload saved blend");
+    assert!(reloaded.find(Kind::Object, "Cube").is_ok());
+    assert!(reloaded.find(Kind::Material, "SlotA").is_ok());
+    assert!(reloaded.find(Kind::Material, "SlotB").is_ok());
+    let reloaded_auto = reloaded.find(Kind::Image, "AutoPacked").unwrap();
+    assert_eq!(
+        reloaded.image_packed_bytes(reloaded_auto).unwrap().as_deref(),
+        Some(png_bytes.as_slice())
+    );
+    let ((), _) = ba_ffi::with_engine_scene(&mut reloaded, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        let names = read_nul_names("reloaded mesh_attr_names", |out, cap, len| {
+            ba_mesh_attr_names(scene, cube, out.cast(), cap, len)
+        });
+        assert!(names.iter().any(|name| name == "COLOR_0"), "{names:?}");
+        assert!(names.iter().any(|name| name == "COLOR_1"), "{names:?}");
+        assert!(names.iter().any(|name| name == "COLOR_2"), "{names:?}");
+        let layers = read_nul_names("reloaded mesh_uv_layers", |out, cap, len| {
+            ba_mesh_uv_layers(scene, cube, out.cast(), cap, len)
+        });
+        assert!(layers.iter().any(|name| name == "Lightmap"), "{layers:?}");
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_0"), color0);
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_1"), color1);
+        assert_eq!(read_mesh_colors(scene, cube, "COLOR_2"), color2);
+        let mut verts = 0u64;
+        let mut faces = 0u64;
+        let mut tris = 0u64;
+        ok(
+            ba_object_poly_count(scene, cube, &mut verts, &mut faces, &mut tris),
+            "reloaded object_poly_count",
+        );
+        assert_eq!((verts, faces, tris), (8, 6, 12));
+        let slots = object_material_slots(scene, cube);
+        assert_eq!(slots.len(), 2, "slots: {slots:?}");
+        assert!(slots.iter().all(|&slot| slot != BA_INVALID_ID));
+    });
+
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let orphan = find_id(scene, "Orphan");
+        ok(ba_object_delete(scene, orphan), "delete Orphan");
+        let mut removed = 0u32;
+        ok(
+            ba_scene_purge_orphans(scene, &mut removed),
+            "scene_purge_orphans",
+        );
+        assert!(removed >= 1, "expected at least one orphan removed, got {removed}");
+    });
+    assert!(engine.find(Kind::Object, "Orphan").is_err());
+    assert!(engine.find(Kind::Mesh, "OrphanMesh").is_err());
+
+    let bake_path = dir.path().join("bake_out.exr");
+    let bake_path_text = bake_path.to_str().unwrap();
+    let bad_bake_options = [
+        (
+            "bad bake type",
+            CString::new(format!(
+                r#"{{"type":"BOGUS","path":"{bake_path_text}"}}"#
+            ))
+            .unwrap(),
+        ),
+        (
+            "missing path and image_name",
+            CString::new(r#"{"type":"DIFFUSE"}"#).unwrap(),
+        ),
+        (
+            "invalid normal space",
+            CString::new(format!(
+                r#"{{"type":"NORMAL","normal_space":"TANGENTT","path":"{bake_path_text}"}}"#
+            ))
+            .unwrap(),
+        ),
+        (
+            "invalid format",
+            CString::new(format!(
+                r#"{{"type":"DIFFUSE","format":"tiff","path":"{bake_path_text}"}}"#
+            ))
+            .unwrap(),
+        ),
+    ];
+    let ((), _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let cube = find_id(scene, "Cube");
+        for (label, opts) in &bad_bake_options {
+            let status =
+                ba_scene_bake_ex(scene, cube, std::ptr::null(), 0, opts.as_ptr());
+            assert_eq!(
+                status,
+                BaStatus::InvalidArgument,
+                "{label}: {}",
+                ba_ffi::last_error_string()
+            );
+        }
+    });
 }

@@ -86,7 +86,9 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("rigid.solve", NativeSolver),
     ("rigid.presets", Control),
     ("snow.solve", NativeSolver),
+    ("bake.cycles", CyclesJob),
     ("bake.maps", NativeBake),
+    ("bake.snow", NativeBake),
     ("render.frame", CyclesJob),
     ("render.contact_sheet", CyclesJob),
     ("render.sequence", CyclesJob),
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn exact_registry() {
         for (rows, specs, count) in [
-            (COMMANDS, specs::all_specs(), 73),
+            (COMMANDS, specs::all_specs(), 75),
             (HELPERS, specs::script_functions(), 9),
         ] {
             let mut registered: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();

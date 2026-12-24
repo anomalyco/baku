@@ -44,6 +44,32 @@ pub fn Scene.image_udim(s: Scene, name: str, tiles: [Tile], color: ColorSpace) -
 pub fn Image.save_png(im: Image, path: str) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.image_save(im.scene.handle,im.id,cstr(path)?))? }
 }
+/// Save this image to a file, choosing the format from the path extension.
+pub fn Image.save(im: Image, path: str) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.image_save_ex(im.scene.handle,im.id,cstr(path)?))? }
+}
+/// Pack this image into the scene file.
+pub fn Image.pack(im: Image) needs { Baku } fails { BaError } {
+    expect_ok(Baku.image_pack(im.scene.handle, im.id))?
+}
+/// Find an image datablock by name.
+pub fn Scene.find_image(s: Scene, name: str) -> Option<Image> needs { Baku } fails { BaError } {
+    let id = 0u32
+    let st = provide { std.mem.Arena } { Baku.scene_find_image(s.handle, cstr(name)?, mut id) }
+    if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
+    expect_ok(st)?
+    Option.Some { value: Image { scene: s, id } }
+}
+/// Save an image belonging to this scene.
+pub fn Scene.image_save(s: Scene, img: Image, path: str) needs { Baku } fails { BaError } {
+    same(s, img.scene)?
+    img.save(path)?
+}
+/// Pack an image belonging to this scene.
+pub fn Scene.image_pack(s: Scene, img: Image) needs { Baku } fails { BaError } {
+    same(s, img.scene)?
+    img.pack()?
+}
 pub fn ShaderNode.image_id(n: ShaderNode, im: Image) -> ShaderNode needs { Baku } fails { BaError } {
     same(n.mat.scene,im.scene)?
     expect_ok(Baku.shader_image_id(im.scene.handle,n.mat.id,n.id,im.id))?
@@ -63,6 +89,61 @@ pub fn Obj.uv_named(o: Obj, name: str, uv: [f32]) -> Obj needs { Baku } fails { 
 }
 pub fn Obj.uv_unwrap(o: Obj, name: str, method: str, margin: f32) -> Obj needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.uv_unwrap(o.scene.handle,o.id,cstr(name)?,cstr(method)?,margin))? }
+    o
+}
+/// List all UV layer names on this mesh.
+pub fn Obj.uv_layers(o: Obj) -> Vec<str> needs { Baku } fails { BaError } {
+    fetch_nul_list { (mut buf, mut n) -> i32 => {
+        let view: [u8] = std.Vec.view_of_mut(mut buf)
+        Baku.mesh_uv_layers(o.scene.handle, o.id, mut view, mut n)
+    } }?
+}
+/// Add a UV layer to this mesh.
+pub fn Obj.uv_add(o: Obj, name: str) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.mesh_uv_add(o.scene.handle,o.id,cstr(name)?))? }
+    o
+}
+/// Remove a UV layer from this mesh.
+pub fn Obj.uv_remove(o: Obj, name: str) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.mesh_uv_remove(o.scene.handle,o.id,cstr(name)?))? }
+    o
+}
+/// Make a UV layer active for editing.
+pub fn Obj.uv_set_active(o: Obj, name: str) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.mesh_uv_set_active(o.scene.handle,o.id,cstr(name)?,0u32))? }
+    o
+}
+/// Make a UV layer active for rendering.
+pub fn Obj.uv_set_active_render(o: Obj, name: str) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(Baku.mesh_uv_set_active(o.scene.handle,o.id,cstr(name)?,1u32))? }
+    o
+}
+/// Smart-project the active UV layer.
+pub fn Obj.uv_smart_project(o: Obj, angle_deg: f32, island_margin: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_uv_smart_project(o.scene.handle,o.id,cstr("")?,angle_deg,island_margin))?
+    }
+    o
+}
+/// Smart-project a named UV layer.
+pub fn Obj.uv_smart_project_named(o: Obj, name: str, angle_deg: f32, island_margin: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_uv_smart_project(o.scene.handle,o.id,cstr(name)?,angle_deg,island_margin))?
+    }
+    o
+}
+/// Lightmap-pack the active UV layer.
+pub fn Obj.uv_lightmap_pack(o: Obj, margin: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_uv_lightmap_pack(o.scene.handle,o.id,cstr("")?,margin))?
+    }
+    o
+}
+/// Lightmap-pack a named UV layer.
+pub fn Obj.uv_lightmap_pack_named(o: Obj, name: str, margin: f32) -> Obj needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.mesh_uv_lightmap_pack(o.scene.handle,o.id,cstr(name)?,margin))?
+    }
     o
 }
 pub fn ShaderNode.uv_map(n: ShaderNode, name: str) -> ShaderNode needs { Baku } fails { BaError } {

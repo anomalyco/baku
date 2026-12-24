@@ -55,6 +55,21 @@ const NORMAL_SWIZZLES: &[&str] = &["POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", 
 const DEVICES: &[&str] = &[
     "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
 ];
+const FORMATS: &[&str] = &["auto", "exr32", "png16", "png8"];
+
+/// The image encoding of a bake result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputFormat {
+    Exr32,
+    Png16,
+    Png8,
+}
+
+impl OutputFormat {
+    fn is_exr(self) -> bool {
+        matches!(self, Self::Exr32)
+    }
+}
 
 /// How often a running worker is checked for its exit and for cancellation.
 const POLL: Duration = Duration::from_millis(10);
@@ -74,14 +89,15 @@ pub fn params_schema() -> Value {
     for (k, v) in [
         ("object", json!({"type": "string", "minLength": 1})),
         ("path", json!({"type": "string", "minLength": 1})),
-        ("type", json!({"type": "string", "enum": PASSES})),
-        ("resolution", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
+        ("image_name", json!({"type": "string", "minLength": 1})),
+        ("type", json!({"type": "string", "enum": PASSES, "default": "COMBINED"})),
+        ("resolution", json!({"type": "integer", "minimum": 1, "maximum": 16384, "default": 1024})),
         ("width", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
         ("height", json!({"type": "integer", "minimum": 1, "maximum": 16384})),
-        ("samples", json!({"type": "integer", "minimum": 1, "maximum": 65536})),
-        ("margin", json!({"type": "integer", "minimum": 0, "maximum": 16384})),
-        ("margin_type", json!({"type": "string", "enum": MARGIN_TYPES})),
-        ("device", json!({"type": "string", "enum": DEVICES})),
+        ("samples", json!({"type": "integer", "minimum": 1, "maximum": 65536, "default": 16})),
+        ("margin", json!({"type": "integer", "minimum": 0, "maximum": 16384, "default": 16})),
+        ("margin_type", json!({"type": "string", "enum": MARGIN_TYPES, "default": "ADJACENT_FACES"})),
+        ("device", json!({"type": "string", "enum": DEVICES, "default": "AUTO"})),
         (
             "pass_filter",
             json!({
@@ -98,10 +114,24 @@ pub fn params_schema() -> Value {
             "material_slots",
             json!({"type": "array", "items": {"type": "integer", "minimum": 0}}),
         ),
-        ("normal_space", json!({"type": "string", "enum": NORMAL_SPACES})),
-        ("normal_r", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
-        ("normal_g", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
-        ("normal_b", json!({"type": "string", "enum": NORMAL_SWIZZLES})),
+        ("normal_space", json!({"type": "string", "enum": NORMAL_SPACES, "default": "TANGENT"})),
+        ("normal_r", json!({"type": "string", "enum": NORMAL_SWIZZLES, "default": "POS_X"})),
+        ("normal_g", json!({"type": "string", "enum": NORMAL_SWIZZLES, "default": "POS_Y"})),
+        ("normal_b", json!({"type": "string", "enum": NORMAL_SWIZZLES, "default": "POS_Z"})),
+        (
+            "normal_swizzle",
+            json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {"type": "string", "enum": NORMAL_SWIZZLES}
+                    }
+                ]
+            }),
+        ),
         ("use_selected_to_active", json!({"type": "boolean"})),
         (
             "source_objects",
@@ -124,13 +154,15 @@ pub fn params_schema() -> Value {
             }),
         ),
         ("unwrap", json!({"type": "boolean"})),
+        ("format", json!({"type": "string", "enum": FORMATS, "default": "auto"})),
+        ("frame", json!({"type": "integer", "minimum": 0})),
     ] {
         properties.insert(k.to_owned(), v);
     }
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["object", "path"],
+        "required": ["object"],
         "properties": Value::Object(properties),
     })
 }
@@ -141,11 +173,12 @@ pub fn result_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": [
-            "path", "object", "type", "texels", "bytes", "width", "height", "resolution",
+            "object", "type", "texels", "bytes", "width", "height", "resolution",
             "device", "samples", "margin", "uv"
         ],
         "properties": {
             "path": {"type": "string"},
+            "image_name": {"type": "string", "minLength": 1},
             "object": {"type": "string"},
             "type": {"type": "string", "enum": PASSES},
             "texels": {"type": "integer", "minimum": 1},
@@ -170,8 +203,10 @@ fn params_hint() -> &'static str {
 struct Request {
     object: String,
     /// The destination image, resolved by the host.
-    path: PathBuf,
-    exr: bool,
+    path: Option<PathBuf>,
+    /// The scene Image datablock to create or update with the baked pixels.
+    image_name: Option<String>,
+    format: OutputFormat,
     pass: String,
     pass_filter: String,
     resolution: u32,
@@ -196,6 +231,8 @@ struct Request {
     /// One UV pair per triangle corner, for a mesh without a UV map.
     uv: Option<Vec<[f32; 2]>>,
     unwrap: bool,
+    /// The frame to evaluate the scene at during export.
+    frame: Option<u32>,
 }
 
 fn integer(params: &Value, key: &str, default: u32) -> u32 {
@@ -207,13 +244,13 @@ fn integer(params: &Value, key: &str, default: u32) -> u32 {
 }
 
 fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
-    for (key, message) in [
-        ("object", "missing bake object"),
-        ("path", "missing bake path"),
-    ] {
-        if params.get(key).and_then(Value::as_str).is_none() {
-            return Err(invalid(message, params_hint()));
-        }
+    if params.get("object").and_then(Value::as_str).is_none() {
+        return Err(invalid("missing bake object", params_hint()));
+    }
+    let has_path = params.get("path").and_then(Value::as_str).is_some();
+    let has_image_name = params.get("image_name").and_then(Value::as_str).is_some();
+    if !has_path && !has_image_name {
+        return Err(invalid("missing bake path", params_hint()));
     }
     let problems = ba_spec::validate_params(params, &params_schema());
     if !problems.is_empty() {
@@ -229,19 +266,153 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
             .unwrap_or(default)
             .to_owned()
     };
-    let requested = PathBuf::from(text("path", ""));
+    let requested = params
+        .get("path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let image_name = params
+        .get("image_name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let extension = |wanted: &str| {
-        requested
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+        requested.as_ref().is_some_and(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+        })
     };
-    let exr = extension("exr");
-    if !exr && !extension("png") {
-        return Err(invalid(
-            "expected .png or .exr output",
-            "Give path a .png or .exr file name.",
-        ));
-    }
+    let requested_format = text("format", "auto");
+    let format = match requested_format.as_str() {
+        "auto" => {
+            if requested.is_none() || extension("exr") {
+                OutputFormat::Exr32
+            } else if extension("png") {
+                OutputFormat::Png16
+            } else {
+                return Err(invalid(
+                    "expected .png or .exr output",
+                    "Give path a .png or .exr file name.",
+                ));
+            }
+        }
+        "exr32" => {
+            if requested.is_some() && !extension("exr") {
+                return Err(invalid(
+                    "expected .exr output for format exr32",
+                    "Give path a .exr file name, or use format png16/png8 for .png.",
+                ));
+            }
+            OutputFormat::Exr32
+        }
+        "png16" => {
+            if requested.is_some() && !extension("png") {
+                return Err(invalid(
+                    "expected .png output for format png16",
+                    "Give path a .png file name, or use format exr32 for .exr.",
+                ));
+            }
+            OutputFormat::Png16
+        }
+        "png8" => {
+            if requested.is_some() && !extension("png") {
+                return Err(invalid(
+                    "expected .png output for format png8",
+                    "Give path a .png file name, or use format exr32 for .exr.",
+                ));
+            }
+            OutputFormat::Png8
+        }
+        other => {
+            return Err(invalid(
+                format!(
+                    "Invalid bake parameters: params.format: '{other}' is not one of {}",
+                    FORMATS.join(", ")
+                ),
+                params_hint(),
+            ));
+        }
+    };
+    let parse_swizzle_axis = |axis: &str| -> Result<String, CommandError> {
+        let axis = axis.trim();
+        if NORMAL_SWIZZLES.contains(&axis) {
+            Ok(axis.to_owned())
+        } else {
+            Err(invalid(
+                format!(
+                    "Invalid bake parameters: params.normal_swizzle: unknown axis '{axis}' (use {})",
+                    NORMAL_SWIZZLES.join(", ")
+                ),
+                params_hint(),
+            ))
+        }
+    };
+    let normal_swizzle = match params.get("normal_swizzle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+            let [r, g, b] = parts.as_slice() else {
+                return Err(invalid(
+                    "Invalid bake parameters: params.normal_swizzle: expected three comma-separated axes",
+                    params_hint(),
+                ));
+            };
+            Some([
+                parse_swizzle_axis(r)?,
+                parse_swizzle_axis(g)?,
+                parse_swizzle_axis(b)?,
+            ])
+        }
+        Some(Value::Array(items)) => {
+            let mut axes: [String; 3] = [
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            if items.len() != axes.len() {
+                return Err(invalid(
+                    "Invalid bake parameters: params.normal_swizzle: expected three axes",
+                    params_hint(),
+                ));
+            }
+            for (slot, item) in axes.iter_mut().zip(items) {
+                let value = item.as_str().ok_or_else(|| {
+                    invalid(
+                        "Invalid bake parameters: params.normal_swizzle: entries must be strings",
+                        params_hint(),
+                    )
+                })?;
+                *slot = parse_swizzle_axis(value)?;
+            }
+            Some(axes)
+        }
+        Some(_) => {
+            return Err(invalid(
+                "Invalid bake parameters: params.normal_swizzle: expected a string or array",
+                params_hint(),
+            ));
+        }
+    };
+    let frame = match params.get("frame") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let number = value.as_f64().ok_or_else(|| {
+                invalid(
+                    "Invalid bake parameters: params.frame: expected a non-negative integer",
+                    params_hint(),
+                )
+            })?;
+            if !number.is_finite()
+                || number < 0.0
+                || number.fract() != 0.0
+                || number > f64::from(i32::MAX)
+            {
+                return Err(invalid(
+                    "Invalid bake parameters: params.frame: expected a non-negative integer",
+                    params_hint(),
+                ));
+            }
+            Some(number as u32)
+        }
+    };
     let uv = match params.get("uv") {
         None | Some(Value::Null) => None,
         Some(uv) => {
@@ -417,10 +588,47 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
     let resolution = integer(params, "resolution", 1024);
     let width = integer(params, "width", resolution);
     let height = integer(params, "height", resolution);
+    let mut normal_r = text("normal_r", "POS_X");
+    let mut normal_g = text("normal_g", "POS_Y");
+    let mut normal_b = text("normal_b", "POS_Z");
+    if let Some(swizzle) = normal_swizzle {
+        for (key, axis, supplied) in [
+            (
+                "normal_r",
+                &swizzle[0],
+                params.get("normal_r").and_then(Value::as_str),
+            ),
+            (
+                "normal_g",
+                &swizzle[1],
+                params.get("normal_g").and_then(Value::as_str),
+            ),
+            (
+                "normal_b",
+                &swizzle[2],
+                params.get("normal_b").and_then(Value::as_str),
+            ),
+        ] {
+            if let Some(supplied) = supplied
+                && supplied != axis
+            {
+                return Err(invalid(
+                    format!(
+                        "Invalid bake parameters: params.normal_swizzle: disagrees with {key} ('{supplied}' vs '{axis}')"
+                    ),
+                    params_hint(),
+                ));
+            }
+        }
+        normal_r = swizzle[0].clone();
+        normal_g = swizzle[1].clone();
+        normal_b = swizzle[2].clone();
+    }
     Ok(Request {
         object: text("object", ""),
-        path: destination(host, &requested)?,
-        exr,
+        path: requested.map(|path| destination(host, &path)).transpose()?,
+        image_name,
+        format,
         pass: text("type", "COMBINED"),
         pass_filter,
         resolution,
@@ -431,9 +639,9 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         margin_type: text("margin_type", "ADJACENT_FACES"),
         material_slots,
         normal_space: text("normal_space", "TANGENT"),
-        normal_r: text("normal_r", "POS_X"),
-        normal_g: text("normal_g", "POS_Y"),
-        normal_b: text("normal_b", "POS_Z"),
+        normal_r,
+        normal_g,
+        normal_b,
         use_selected_to_active,
         source_objects,
         use_cage,
@@ -456,6 +664,7 @@ fn parse(host: &dyn Host, params: &Value) -> Result<Request, CommandError> {
         uv_map,
         uv,
         unwrap,
+        frame,
     })
 }
 
@@ -1475,7 +1684,7 @@ fn arguments_with_projection(
         }
     }
     args.push(
-        if request.exr {
+        if request.format.is_exr() {
             "--out-exr"
         } else {
             "--out-png"
@@ -1524,7 +1733,11 @@ fn worker_candidates(
             candidates.push(prefix.join("lib/cycles").join(name));
         }
     }
-    candidates.extend(home.map(|home| home.join(".local/share/baku/current/bin").join(name)));
+    if let Some(home) = home {
+        let current = home.join(".local/share/baku/current");
+        candidates.push(current.join("bin").join(name));
+        candidates.push(current.join("lib/cycles").join(name));
+    }
     candidates.extend(
         std::env::split_paths(&path.unwrap_or_default())
             .filter(|dir| dir.is_absolute())
@@ -1727,7 +1940,7 @@ fn check_image(path: &Path, request: &Request) -> Result<(), String> {
     if image.width() != request.width || image.height() != request.height {
         return Err("wrong lightmap dimensions".into());
     }
-    if request.exr {
+    if request.format.is_exr() {
         if !image
             .as_rgba32f()
             .is_some_and(|pixels| pixels.as_raw().iter().all(|value| value.is_finite()))
@@ -1738,6 +1951,24 @@ fn check_image(path: &Path, request: &Request) -> Result<(), String> {
         return Err("expected raw RGBA16 lightmap".into());
     }
     Ok(())
+}
+
+/// Convert a raw RGBA16 PNG to an 8-bit RGBA PNG, rounding instead of truncating.
+fn convert_png_to_8_bit(input: &Path, output: &Path) -> Result<(), String> {
+    let image = image::open(input).map_err(|error| error.to_string())?;
+    let rgba16 = image
+        .as_rgba16()
+        .ok_or_else(|| "expected raw RGBA16 lightmap".to_owned())?;
+    let (width, height) = rgba16.dimensions();
+    let mut rgba8 = Vec::with_capacity(width as usize * height as usize * 4);
+    for &value in rgba16.as_raw() {
+        rgba8.push(((u32::from(value) * 255 + 32767) / 65535) as u8);
+    }
+    let converted = image::RgbaImage::from_raw(width, height, rgba8)
+        .ok_or_else(|| "invalid RGBA8 lightmap buffer".to_owned())?;
+    image::DynamicImage::ImageRgba8(converted)
+        .save(output)
+        .map_err(|error| error.to_string())
 }
 
 /// Put the checked image `image` in place of `path` through a staging folder beside it.
@@ -1801,9 +2032,11 @@ fn bake_export(
     let scratch = lease.path().join("tmp");
     std::fs::create_dir(&scratch).map_err(|error| unstaged(&error))?;
     // The worker tells the format from a lower-case extension.
-    let output = lease
-        .path()
-        .join(if request.exr { "bake.exr" } else { "bake.png" });
+    let raw_output = lease.path().join(if request.format.is_exr() {
+        "bake.exr"
+    } else {
+        "bake.png"
+    });
     if ctx.host.cancelled() {
         return Err(cancelled());
     }
@@ -1820,7 +2053,7 @@ fn bake_export(
             exported.cage,
             &bsg,
             &arena,
-            &output,
+            &raw_output,
         );
         if corners.is_some() {
             // The image and its option stay last.
@@ -1840,7 +2073,16 @@ fn bake_export(
     if covered == 0 {
         return Err(worker_error("bake wrote 0 texels"));
     }
-    check_image(&output, request).map_err(|error| worker_error(&error))?;
+    check_image(&raw_output, request).map_err(|error| worker_error(&error))?;
+    let output = if request.format == OutputFormat::Png8 {
+        let converted = lease.path().join("bake8.png");
+        convert_png_to_8_bit(&raw_output, &converted).map_err(|error| {
+            worker_error(&format!("could not convert the lightmap to 8-bit PNG: {error}"))
+        })?;
+        converted
+    } else {
+        raw_output
+    };
     let bytes = std::fs::metadata(&output)
         .map_err(|error| worker_error(&error.to_string()))?
         .len();
@@ -1852,6 +2094,57 @@ fn bake_export(
     })
 }
 
+/// Store bytes as the named scene Image datablock, creating it or replacing the pixels
+/// and filepath of the existing one.
+fn store_baked_image(
+    engine: &mut NativeEngine,
+    name: &str,
+    filepath: &str,
+    bytes: &[u8],
+) -> Result<(), CommandError> {
+    let failed = |what: &str, error: &dyn std::fmt::Display| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not {what} image '{name}': {error}"),
+        )
+        .with_hint("Check that the scene image datablock is local and writable.")
+    };
+    match engine.find(ba_core::dom::Kind::Image, name) {
+        Ok(handle) => {
+            if !filepath.is_empty() {
+                engine
+                    .set_image_filepath(handle, filepath)
+                    .map_err(|error| failed("update the filepath of", &error))?;
+            }
+            engine
+                .set_image_packed_bytes(handle, bytes)
+                .map_err(|error| failed("update", &error))?;
+            engine.image_mark_painted(handle, false);
+            Ok(())
+        }
+        Err(error) if error.protocol_code() == ErrorCode::NotFound => {
+            engine
+                .create_packed_image(name, filepath, bytes)
+                .map_err(|error| failed("create", &error))?;
+            Ok(())
+        }
+        Err(error) => Err(failed("find", &error)),
+    }
+}
+
+fn target_frame(frame: Option<u32>) -> Result<Option<i32>, CommandError> {
+    frame
+        .map(|frame| {
+            i32::try_from(frame).map_err(|_| {
+                invalid(
+                    "Invalid bake parameters: params.frame: frame is outside the scene range",
+                    params_hint(),
+                )
+            })
+        })
+        .transpose()
+}
+
 /// Bake one map of a mesh object at its face corners: the linear RGBA of each authored
 /// corner, transparent black for a corner no triangle uses. `params` are those of `handle`;
 /// the image they name is not written.
@@ -1861,8 +2154,13 @@ pub(crate) fn bake_corners(
 ) -> Result<Vec<[f32; 4]>, CommandError> {
     let mut request = parse(&*ctx.host, params)?;
     // Colours are read back as floats, and corners have no margin.
-    (request.exr, request.margin) = (true, 0);
-    let (exported, corners) = export_corners(ctx.engine, &mut request)?;
+    (request.format, request.margin) = (OutputFormat::Exr32, 0);
+    let frame = target_frame(request.frame)?;
+    let (exported, corners) = crate::native_core_ops::geom::capture::at_frame(
+        ctx.engine,
+        frame,
+        |engine| export_corners(engine, &mut request),
+    )?;
     let binary = find_worker(&*ctx.host)?;
     let baked = bake_export(ctx, &request, &binary, &exported, Some(&corners))?;
     let unread = |error: &dyn std::fmt::Display| {
@@ -1881,26 +2179,66 @@ pub(crate) fn bake_corners(
 pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let request = parse(&*ctx.host, params)?;
     let binary = find_worker(&*ctx.host)?;
-    let exported = export(ctx.engine, &request)?;
+    let frame = target_frame(request.frame)?;
+    let exported = crate::native_core_ops::geom::capture::at_frame(
+        ctx.engine,
+        frame,
+        |engine| export(engine, &request),
+    )?;
     let baked = bake_export(ctx, &request, &binary, &exported, None)?;
 
-    ctx.host.before_write(&request.path)?;
-    let published = publish(&*ctx.host, &baked.output, &request.path);
-    // The host hears the end of the write whether or not it happened.
-    ctx.host.after_write(&request.path);
-    published.map_err(|error| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Could not write bake '{}': {error}", request.path.display()),
-        )
-        .with_hint("Check that the output directory is writable and has free space.")
-    })?;
-    Ok(json!({
-        "path": request.path.to_string_lossy(),
+    let mut published_bytes = baked.bytes;
+    if let Some(path) = &request.path {
+        ctx.host.before_write(path)?;
+        let published = publish(&*ctx.host, &baked.output, path);
+        // The host hears the end of the write whether or not it happened.
+        ctx.host.after_write(path);
+        published.map_err(|error| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not write bake '{}': {error}", path.display()),
+            )
+            .with_hint("Check that the output directory is writable and has free space.")
+        })?;
+        published_bytes = std::fs::metadata(path)
+            .map_err(|error| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not measure bake '{}': {error}", path.display()),
+                )
+                .with_hint("Check that the published image file is readable.")
+            })?
+            .len();
+    }
+    if let Some(name) = &request.image_name {
+        let bytes = match &request.path {
+            Some(path) => std::fs::read(path),
+            None => std::fs::read(&baked.output),
+        }
+        .map_err(|error| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not read the baked image for '{name}': {error}"),
+            )
+            .with_hint("Check that the temporary directory and output path are readable.")
+        })?;
+        let filepath = request
+            .path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        store_baked_image(ctx.engine, name, &filepath, &bytes)?;
+    }
+    let bytes = if request.path.is_some() {
+        published_bytes
+    } else {
+        baked.bytes
+    };
+    let mut result = json!({
         "object": request.object,
         "type": request.pass,
         "texels": baked.texels,
-        "bytes": baked.bytes,
+        "bytes": bytes,
         "width": request.width,
         "height": request.height,
         "resolution": request.width.max(request.height),
@@ -1908,7 +2246,14 @@ pub fn handle(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Value, Comm
         "samples": request.samples,
         "margin": request.margin,
         "uv": if exported.generated { "generated" } else { "mesh" },
-    }))
+    });
+    if let Some(path) = &request.path {
+        result["path"] = json!(path.to_string_lossy());
+    }
+    if let Some(name) = &request.image_name {
+        result["image_name"] = json!(name);
+    }
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {
@@ -2076,7 +2421,12 @@ mod tests {
             ("uv", json!("auto")),
             ("uv", json!([[0.5, 1e11]])),
             ("uv", json!([[-1e39, 0.5]])),
-            ("frame", json!(3)),
+            ("format", json!("bogus")),
+            ("image_name", json!("")),
+            ("frame", json!(-1)),
+            ("normal_swizzle", json!("POS_X,POS_Y")),
+            ("normal_swizzle", json!(["POS_X", "POS_Y"])),
+            ("normal_swizzle", json!("POS_X,BOGUS,POS_Z")),
         ] {
             let mut params = json!({"object": "Cube", "path": "a.png"});
             params[key] = value;
@@ -2103,8 +2453,9 @@ mod tests {
             request(&base, json!({"object": "Cube", "path": "maps/Light.PNG"})),
             Request {
                 object: "Cube".into(),
-                path: base.join("maps/Light.PNG"),
-                exr: false,
+                path: Some(base.join("maps/Light.PNG")),
+                image_name: None,
+                format: OutputFormat::Png16,
                 pass: "COMBINED".into(),
                 pass_filter: String::new(),
                 resolution: 1024,
@@ -2133,6 +2484,7 @@ mod tests {
                 uv_map: None,
                 uv: None,
                 unwrap: false,
+                frame: None,
             }
         );
         assert_eq!(
@@ -2146,8 +2498,9 @@ mod tests {
             ),
             Request {
                 object: "Cube".into(),
-                path: base.join("ao.exr"),
-                exr: true,
+                path: Some(base.join("ao.exr")),
+                image_name: None,
+                format: OutputFormat::Exr32,
                 pass: "AO".into(),
                 pass_filter: String::new(),
                 resolution: 256,
@@ -2171,12 +2524,159 @@ mod tests {
                 uv_map: None,
                 uv: Some(vec![[0., 0.5], [1., 0.], [0.25, 1.]]),
                 unwrap: true,
+                frame: None,
             }
         );
         for pass in PASSES {
             let params = json!({"object": "Cube", "path": "a.png", "type": pass});
             assert_eq!(request(&base, params).pass, *pass);
         }
+    }
+
+    #[test]
+    fn swizzle_format_image_name_and_frame_are_parsed() {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let host = DirectHost::rooted(&base);
+        let with_swizzle = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "normal.png", "type": "NORMAL",
+                "normal_swizzle": "POS_X, NEG_Y, POS_Z",
+            }),
+        );
+        assert_eq!(
+            (
+                with_swizzle.normal_r.as_str(),
+                with_swizzle.normal_g.as_str(),
+                with_swizzle.normal_b.as_str(),
+            ),
+            ("POS_X", "NEG_Y", "POS_Z")
+        );
+        assert_eq!(with_swizzle.format, OutputFormat::Png16);
+        let from_array = request(
+            &base,
+            json!({
+                "object": "Cube", "path": "normal.exr", "type": "NORMAL",
+                "normal_swizzle": ["POS_Z", "NEG_X", "POS_Y"], "normal_g": "NEG_X",
+            }),
+        );
+        assert_eq!(
+            (
+                from_array.normal_r.as_str(),
+                from_array.normal_g.as_str(),
+                from_array.normal_b.as_str(),
+            ),
+            ("POS_Z", "NEG_X", "POS_Y")
+        );
+        assert_eq!(from_array.format, OutputFormat::Exr32);
+        let error = parse(
+            &host,
+            &json!({
+                "object": "Cube", "path": "normal.png",
+                "normal_swizzle": "POS_X,NEG_Y,POS_Z", "normal_r": "POS_Y",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.message.contains("normal_swizzle"), "{}", error.message);
+
+        for (format, path) in [
+            ("exr32", "map.png"),
+            ("png16", "map.exr"),
+            ("png8", "map.exr"),
+        ] {
+            let error = parse(
+                &host,
+                &json!({"object": "Cube", "path": path, "format": format}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{format} {path}");
+        }
+        let png8 = request(
+            &base,
+            json!({"object": "Cube", "path": "map.png", "format": "png8"}),
+        );
+        assert_eq!(png8.format, OutputFormat::Png8);
+        let image_only = request(
+            &base,
+            json!({"object": "Cube", "image_name": "Lightmap"}),
+        );
+        assert_eq!(image_only.path, None);
+        assert_eq!(image_only.image_name.as_deref(), Some("Lightmap"));
+        assert_eq!(image_only.format, OutputFormat::Exr32);
+        assert_eq!(image_only.frame, None);
+        let png8_image = request(
+            &base,
+            json!({
+                "object": "Cube", "image_name": "Lightmap", "format": "png8", "frame": 3,
+            }),
+        );
+        assert_eq!(png8_image.format, OutputFormat::Png8);
+        assert_eq!(png8_image.frame, Some(3));
+        let both = request(
+            &base,
+            json!({"object": "Cube", "path": "map.png", "image_name": "Map"}),
+        );
+        assert_eq!(both.path, Some(base.join("map.png")));
+        assert_eq!(both.image_name.as_deref(), Some("Map"));
+    }
+
+    #[test]
+    fn png8_conversion_rounds_sixteen_bit_values() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("raw16.png");
+        let output = root.path().join("bake8.png");
+        let raw16: Vec<u16> = vec![
+            0, 128, 257, 32768, 65535, 65535, 32768, 257, 128, 0, 65407, 514, 32767, 32768,
+            1, 65535,
+        ];
+        let buffer = image::ImageBuffer::from_raw(2, 2, raw16).unwrap();
+        image::DynamicImage::ImageRgba16(buffer)
+            .save(&input)
+            .unwrap();
+        convert_png_to_8_bit(&input, &output).unwrap();
+        let converted = image::open(&output).unwrap();
+        let rgba8 = converted.as_rgba8().expect("8-bit RGBA PNG");
+        assert_eq!((rgba8.width(), rgba8.height()), (2, 2));
+        assert_eq!(
+            rgba8.as_raw().as_slice(),
+            &[0u8, 0, 1, 128, 255, 255, 128, 1, 0, 0, 255, 2, 127, 128, 0, 255]
+        );
+    }
+
+    #[test]
+    fn image_name_creates_and_updates_a_packed_scene_image() {
+        let mut engine = testing::factory();
+        let first = ImagePixels::new(2, 2, [1.0, 0.0, 0.0, 1.0].repeat(4))
+            .unwrap()
+            .encoded("PNG")
+            .unwrap();
+        store_baked_image(&mut engine, "Baked", "maps/baked.png", &first).unwrap();
+        let handle = engine.find(Kind::Image, "Baked").unwrap();
+        assert_eq!(engine.image_filepath(handle).unwrap(), "maps/baked.png");
+        let pixels = engine.image_pixels(handle).unwrap();
+        assert_eq!((pixels.width, pixels.height), (2, 2));
+        assert_eq!(pixels.rgba, [1.0, 0.0, 0.0, 1.0].repeat(4));
+        assert_eq!(engine.image_packed_bytes(handle).unwrap(), Some(first.clone()));
+        let count = engine.items(Kind::Image).len();
+
+        let second = ImagePixels::new(1, 2, [0.0, 1.0, 0.0, 1.0].repeat(2))
+            .unwrap()
+            .encoded("PNG")
+            .unwrap();
+        store_baked_image(&mut engine, "Baked", "maps/second.png", &second).unwrap();
+        assert_eq!(engine.items(Kind::Image).len(), count);
+        let updated = engine.find(Kind::Image, "Baked").unwrap();
+        assert_eq!(updated, handle);
+        assert_eq!(engine.image_filepath(updated).unwrap(), "maps/second.png");
+        let pixels = engine.image_pixels(updated).unwrap();
+        assert_eq!((pixels.width, pixels.height), (1, 2));
+        assert_eq!(pixels.rgba, [0.0, 1.0, 0.0, 1.0].repeat(2));
+        assert_eq!(engine.image_packed_bytes(updated).unwrap(), Some(second));
+        store_baked_image(&mut engine, "Baked", "", &first).unwrap();
+        assert_eq!(engine.image_filepath(updated).unwrap(), "maps/second.png");
+        assert_eq!(engine.image_packed_bytes(updated).unwrap(), Some(first));
     }
 
     #[test]
@@ -2567,6 +3067,9 @@ mod tests {
                 absolute("home")
                     .join(".local/share/baku/current/bin")
                     .join(name),
+                absolute("home")
+                    .join(".local/share/baku/current/lib/cycles")
+                    .join(name),
                 absolute("opt").join(name),
                 absolute("usr").join(name),
             ]
@@ -2926,6 +3429,65 @@ mod tests {
             assert_eq!(
                 std::fs::metadata(tools.join("scene.bin")).unwrap().len(),
                 arena
+            );
+        }
+
+        #[test]
+        fn a_png8_bake_converts_and_stores_the_named_image() {
+            let root = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(root.path()).unwrap();
+            let tools = base.join("tools");
+            let out = base.join("out");
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            png16(&tools.join("answer.png"), 16);
+            let worker = answering(&tools, &tools.join("answer.png"), "echo '{\"texels\":256}'");
+            let mut engine = testing::factory();
+            let mut host = TestHost::new(&out, Some(worker));
+            host.gpu = false;
+            let params = json!({
+                "object": "Cube", "path": "map.png", "format": "png8",
+                "image_name": "Lightmap", "resolution": 16, "device": "CPU",
+            });
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            let problems = ba_spec::validate_params(&result, &result_schema());
+            assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+            let path = out.join("map.png");
+            assert_eq!(result["path"], json!(path.to_string_lossy()));
+            assert_eq!(result["image_name"], "Lightmap");
+            assert_eq!(
+                result["bytes"].as_u64().unwrap(),
+                std::fs::metadata(&path).unwrap().len()
+            );
+            let converted = image::open(&path).unwrap();
+            let rgba8 = converted.as_rgba8().expect("8-bit RGBA PNG");
+            assert_eq!(rgba8.get_pixel(0, 0).0, [4, 8, 12, 255]);
+            let image = engine.find(Kind::Image, "Lightmap").unwrap();
+            assert_eq!(
+                engine.image_filepath(image).unwrap(),
+                path.to_string_lossy()
+            );
+            assert_eq!(
+                engine.image_packed_bytes(image).unwrap(),
+                Some(std::fs::read(&path).unwrap())
+            );
+            let pixels = engine.image_pixels(image).unwrap();
+            assert_eq!((pixels.width, pixels.height), (16, 16));
+            assert!((pixels.rgba[0] - 4.0 / 255.0).abs() < 1e-6);
+
+            let count = engine.items(Kind::Image).len();
+            let params = json!({
+                "object": "Cube", "path": "map2.png", "format": "png8",
+                "image_name": "Lightmap", "resolution": 16, "device": "CPU",
+            });
+            let result = run(&mut engine, &mut host, &params).unwrap();
+            assert_eq!(result["image_name"], "Lightmap");
+            assert_eq!(engine.items(Kind::Image).len(), count);
+            let updated = engine.find(Kind::Image, "Lightmap").unwrap();
+            assert_eq!(updated, image);
+            assert_eq!(
+                engine.image_filepath(updated).unwrap(),
+                out.join("map2.png").to_string_lossy()
             );
         }
 

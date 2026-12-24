@@ -10,7 +10,7 @@ Compile `.blood` scripts with `blood 0.0.20` into BLAKE3-cached shared libraries
 Every run is transactional and in-place:
 - `checkpoint()` captures engine state atomically before the script mutates anything.
 - Edits are staged with `defer_edit_no_flush` and committed by a single incremental `flush_deferred()`, preserving the `EvalCache` + `delta_arena` fast path.
-- `BaHostApi` ABI v3 exposes 246 slots, including the 75 new scene/object/material/light/camera C ABI functions.
+- `BaHostApi` ABI v3 exposes 295 slots, including the scene/object/material/light/camera and game-asset/bake C ABI functions.
 - A compile error or runtime trap restores the checkpoint and leaves the session bit-for-bit unchanged.
 
 ## One Blood API, two runtimes
@@ -55,7 +55,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
 
 > **Blood return-type rule:** `pub fn run(s: baku.Scene)` returns `()`. Fluent builder methods (`s.box(...)`, `o.at(...)`, `o.mat(...)`, `mat.update(...)`, `node.float(...)`) return their handle (`Obj`, `Mat`, `ShaderNode`) for chaining — bind `let _ = ...` or end `run` with `s.lint()?` (which returns `()`).
 
-## Direct scene, object, material, light & camera API (zero `bpy`)
+## Direct scene, object, material, light & camera API
 
 - **Scene queries:** `s.scene_info()`, `s.object(name)`, `s.find_object(name)`, `s.objects(pattern)`, `s.selected()`, `s.select(...)`, `s.collection(name)`, `s.collections()`, `s.materials()`, `s.lights()`, `s.cameras()`, `s.current_frame()`, `s.frame_range(start, end)`, `s.fps(n)`, `s.save_blend_current(path)`, `s.clearance(a, b)`.
 - **Object inspection & transforms:** `o.name()`, `o.kind()`, `o.bounds()`, `o.pos()`, `o.rotation()`, `o.scale_vec()`, `o.move_by(...)`, `o.rotate_by(...)`, `o.scale_uniform(...)`, `o.place_on(target)`, `o.align_to(...)`, `o.parent_obj()`, `o.unparent()`, `o.children()`, `o.duplicate(name)`, `o.instance(name)`, `o.delete()`, `o.hide()`, `o.show()`, `o.is_hidden()`, `o.material_slots()`, `o.modifiers()`, `o.shape_keys()`, `o.attributes()`.
@@ -126,23 +126,14 @@ Inside `.blood` scripts you also have direct zero-JSON FFI calls to `baku.visual
 
 ## Characters, Rigged Assets & `baku.humanoid` Interop
 
-Two clean character paths are available in `ba run *.blood`:
+Rigged assets and `.bmot` motion load directly into the live scene:
 
-1. **Direct Blood SDK rigged asset & `.bmot` import inside `scene.blood` (built-in, always available):**
-   - `let prop = s.import_blend("prop.blend")?` or `let prop = s.import_glb("prop.glb")?`
-   - `let body_mesh = prop.part("Body")?` (returns an `Obj` usable with `FluidCollider.mesh(body_mesh, true)` for sticky wet blood collisions, `baku.clearance_exact`, decals, materials, etc.!)
-   - `let actor = s.humanoid("rigged_character.blend")?` (or `.glb`)
-   - `let _ = actor.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 3.14159)?.pose("clavicle_l", 0.1, 0.0, -0.2)?.motion("walk.bmot", 0)?`
-2. **Pre-authoring Meta MHR 127 / GNM v3.0 characters with `baku.humanoid` v2 (`extensions/baku-humanoid`):**
-   - `baku.humanoid` v2 (`linux:~/work/creator-humanoid/extensions/baku-humanoid`) is a verified JS Baku extension (no standalone Blood package port yet).
-   - You can either export the posed/animated character `.blend`/`.glb` and load it with `s.humanoid(...)` / `s.import_blend(...)`, **OR** invoke `baku.humanoid` directly in `--session s01` first (`ba --session s01 ...`) and then run `ba run light_and_blood.blood --session s01` — the warm session's `NativeEngine` already holds those meshes, UVs, materials, lights, and cameras, so `s.object(name)`, `s.find_object(name)`, `s.find_light(name)`, `s.camera(name)`, and `FluidCollider.mesh(...)` see them immediately. Standalone binaries open huge production `.blend` files through `Scene.open_native(path)`.
+- `let prop = s.import_blend("prop.blend")?` or `let prop = s.import_glb("prop.glb")?`
+- `let body_mesh = prop.part("Body")?` (returns an `Obj` usable with `FluidCollider.mesh(body_mesh, true)` for sticky wet blood collisions, `baku.clearance_exact`, decals and materials)
+- `let actor = s.humanoid("rigged_character.blend")?` (or `.glb`)
+- `let _ = actor.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 3.14159)?.pose("clavicle_l", 0.1, 0.0, -0.2)?.motion("walk.bmot", 0)?`
 
-## Psychoscript retirement (`ba script` deprecated)
-
-`ba script` is deprecated. Use `ba run *.blood` as the scripting and modeling interface for both scratch scenes and multi-GB live `.blend` sessions.
-
-- Before: `ba script edit.psy` with `bpy`/Psychoscript helpers → After: `pub fn run(s: baku.Scene)` in `edit.blood`, run with `ba run edit.blood --session s01`.
-- Before: `bpy`/Psychoscript scene mutation → After: typed `use baku` calls (`o.move_by(...)`, `m.set_roughness(...)`, `s.select(...)`, `s.add_camera(...)`, `s.link_asset(...)`).
+A staged character authored elsewhere opens the same way: export the posed or animated `.blend`/`.glb` and load it with `s.humanoid(...)` / `s.import_blend(...)`, or load it into `--session s01` first and then run `ba run light_and_blood.blood --session s01` — the warm session's `NativeEngine` already holds those meshes, UVs, materials, lights and cameras, so `s.object(name)`, `s.find_object(name)`, `s.find_light(name)`, `s.camera(name)` and `FluidCollider.mesh(...)` see them immediately. Standalone binaries open huge production `.blend` files through `Scene.open_native(path)`.
 
 ## Warm-Delta API Quick Card (`baku.*`)
 

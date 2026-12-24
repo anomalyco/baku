@@ -1450,6 +1450,10 @@ fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<Materi
     Ok(g)
 }
 
+pub(crate) fn snow_material_graph(d: &mut Document) -> Result<MaterialGraph> {
+    built_snow_graph(d, snow_recipe::GRAIN, snow_recipe::SPARKLE)
+}
+
 fn built_flake_graph() -> Result<MaterialGraph> {
     use ba_scene_graph::MaterialGraph;
     use ba_scene_graph::shader::Value::*;
@@ -1793,6 +1797,16 @@ impl Source {
             }
         }
         self.solve(target)
+    }
+
+    pub(crate) fn frame_for_export(&mut self, frame: u32) -> anyhow::Result<SnowFrame> {
+        if frame > self.last_frame {
+            return Err(anyhow::anyhow!(
+                "snow frame {frame} exceeds last_frame {}",
+                self.last_frame
+            ));
+        }
+        self.frame(frame)
     }
 
     pub fn append(

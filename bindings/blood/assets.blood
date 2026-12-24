@@ -58,9 +58,118 @@ pub fn Scene.import_asset(s: Scene, path: str) -> Asset needs { Baku } fails { B
     provide { std.mem.Arena } { expect_ok(Baku.import_asset(s.handle, cstr(path)?, mut id))? }
     Asset { scene: s, id }
 }
+@derive(Copy, Eq) pub enum AnimationMode { Actions, NlaTracks, ActiveActions, Scene }
+priv fn animation_mode_str(m: AnimationMode) -> str {
+    match m {
+        .Actions => "ACTIONS",
+        .NlaTracks => "NLA_TRACKS",
+        .ActiveActions => "ACTIVE_ACTIONS",
+        .Scene => "SCENE",
+    }
+}
+
+@derive(Copy, Eq) pub enum VertexColorMode { Material, Active, Name, None }
+priv fn vertex_color_mode_str(m: VertexColorMode) -> str {
+    match m {
+        .Material => "MATERIAL",
+        .Active => "ACTIVE",
+        .Name => "NAME",
+        .None => "NONE",
+    }
+}
+
+/// Options for `Scene.export_asset_ex`.
+pub struct ExportOptions {
+    pub animations: bool = true
+    pub animation_mode: AnimationMode = .Actions
+    pub vertex_colors: VertexColorMode = .Material
+    pub vertex_color_name: str = ""
+    pub all_vertex_colors: bool = true
+    pub draco: bool = false
+    pub meshopt: bool = false
+    pub selected_only: bool = false
+    pub apply_modifiers: bool = true
+    pub frame: Option<u32> = .None
+    pub frame_start: Option<i32> = .None
+    pub frame_end: Option<i32> = .None
+    pub max_texture_edge: u32 = 0
+    pub tangents: bool = false
+    pub cameras: bool = true
+    pub lights: bool = true
+    pub y_up: bool = true
+    pub objects: Vec<str> = []
+}
+
+priv fn export_options_json(opts: ExportOptions) -> str {
+    let out: str = "{\"animations\":"
+    out.push_bool(opts.animations)
+    out.push(",\"animation_mode\":")
+    out.push(json_str(animation_mode_str(opts.animation_mode)))
+    out.push(",\"vertex_colors\":")
+    out.push(json_str(vertex_color_mode_str(opts.vertex_colors)))
+    if !opts.vertex_color_name.is_empty() {
+        out.push(",\"vertex_color_name\":")
+        out.push(json_str(opts.vertex_color_name))
+    }
+    out.push(",\"all_vertex_colors\":")
+    out.push_bool(opts.all_vertex_colors)
+    out.push(",\"draco\":")
+    out.push_bool(opts.draco)
+    out.push(",\"meshopt\":")
+    out.push_bool(opts.meshopt)
+    out.push(",\"selected_only\":")
+    out.push_bool(opts.selected_only)
+    out.push(",\"apply_modifiers\":")
+    out.push_bool(opts.apply_modifiers)
+    match opts.frame {
+        .Some(frame) => {
+            out.push(",\"frame\":")
+            out.push_u64(frame.to_u64())
+        }
+        .None => ()
+    }
+    match opts.frame_start {
+        .Some(frame_start) => {
+            out.push(",\"frame_start\":")
+            out.push_i64(frame_start.to_i64())
+        }
+        .None => ()
+    }
+    match opts.frame_end {
+        .Some(frame_end) => {
+            out.push(",\"frame_end\":")
+            out.push_i64(frame_end.to_i64())
+        }
+        .None => ()
+    }
+    out.push(",\"max_texture_edge\":")
+    out.push_u64(opts.max_texture_edge.to_u64())
+    out.push(",\"tangents\":")
+    out.push_bool(opts.tangents)
+    out.push(",\"cameras\":")
+    out.push_bool(opts.cameras)
+    out.push(",\"lights\":")
+    out.push_bool(opts.lights)
+    out.push(",\"y_up\":")
+    out.push_bool(opts.y_up)
+    if !opts.objects.is_empty() {
+        out.push(",\"objects\":")
+        out.push(json_str_array(opts.objects.view_of()))
+    }
+    out.push("}")
+    out
+}
+
 /// Universal asset export auto-detecting format by extension (.blend, .glb, .fbx, .obj, .stl, .ply, .usd/.usda, .bvh).
 pub fn Scene.export_asset(s: Scene, frame: u32, path: str) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { expect_ok(Baku.export_asset(s.handle, frame, cstr(path)?))? }
+}
+/// Universal asset export with explicit options serialized as JSON.
+pub fn Scene.export_asset_ex(s: Scene, path: str, opts: ExportOptions) needs { Baku } fails { BaError } {
+    let json = export_options_json(opts)
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_export_asset_ex(s.handle, cstr(path)?, .Some { value: cstr(json)? }))?
+    }
 }
 /// Link a named object or collection from another `.blend` library into this scene.
 pub fn Scene.link_asset(s: Scene, blend_path: str, name: str, make_override: bool) -> Vec<Obj> needs { Baku } fails { BaError } {

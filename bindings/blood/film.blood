@@ -193,6 +193,26 @@ pub fn Scene.fps_ex(s: Scene, fps: u32, fps_base: f32) needs { Baku } fails { Ba
 pub fn Scene.save_blend_current(s: Scene, path: str) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } { scene_save_blend(s.handle, cstr(path)?)? }
 }
+/// Options for `Scene.save_blend_ex`.
+@derive(Copy) pub struct SaveBlendOptions {
+    pub relative_remap: bool = true
+    pub autopack: bool = false
+    pub compress: bool = false
+    pub copy: bool = false
+}
+/// Save the scene as a `.blend` with explicit remap, pack, compression and copy options.
+pub fn Scene.save_blend_ex(s: Scene, path: str, opts: SaveBlendOptions) needs { Baku } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_save_blend_ex(
+            s.handle,
+            cstr(path)?,
+            if opts.relative_remap { 1u32 } else { 0u32 },
+            if opts.autopack { 1u32 } else { 0u32 },
+            if opts.compress { 1u32 } else { 0u32 },
+            if opts.copy { 1u32 } else { 0u32 }
+        ))?
+    }
+}
 pub fn Scene.object(s: Scene, name: str) -> Obj needs { Baku } fails { BaError } {
     let id = 0u32
     provide { std.mem.Arena } { expect_ok(Baku.scene_find_object(s.handle, cstr(name)?, mut id))? }
@@ -204,6 +224,10 @@ pub fn Scene.find_object(s: Scene, name: str) -> Option<Obj> needs { Baku } fail
     if st == BA_INVALID_HANDLE || st == BA_INVALID_ARGUMENT { return Option.None }
     expect_ok(st)?
     Option.Some { value: Obj { scene: s, id } }
+}
+/// Every object in the scene.
+pub fn Scene.scene_objects(s: Scene) -> Vec<Obj> needs { Baku } fails { BaError } {
+    s.objects("*")?
 }
 pub fn Scene.objects(s: Scene, pattern: str) -> Vec<Obj> needs { Baku } fails { BaError } {
     let ids = provide { std.mem.Arena } {

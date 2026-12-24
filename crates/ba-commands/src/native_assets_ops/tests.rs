@@ -2256,7 +2256,10 @@ fn gltf_cameras_and_lights_are_imported_and_round_trip() {
         .or_else(|| engine.idprop_get(bulb_light, "gltf_light_range").ok())
         .and_then(|v| v.as_f64())
         .unwrap();
-    assert!((range - 9.0).abs() < 1e-4, "expected range 9.0, got {range}");
+    assert!(
+        (range - 9.0).abs() < 1e-4,
+        "expected range 9.0, got {range}"
+    );
     let number = |engine: &NativeEngine, kind: Kind, name: &str, key: &str| {
         let data = engine.find(kind, name).unwrap();
         engine.get_json(data, key).unwrap().as_f64().unwrap()
@@ -3366,7 +3369,10 @@ fn f_c06_usd_defaults_y_up_and_centimeters() {
     model.meshes[0].bake();
     let p = &model.meshes[0].positions;
     assert!((p[1][0] - 1.0).abs() < 1e-4, "p={p:?}");
-    assert!(p[2][1].abs() < 1e-4 && (p[2][2] - 1.0).abs() < 1e-4, "p={p:?}");
+    assert!(
+        p[2][1].abs() < 1e-4 && (p[2][2] - 1.0).abs() < 1e-4,
+        "p={p:?}"
+    );
 }
 
 #[test]
@@ -3392,4 +3398,736 @@ fn f_c25_stl_ear_clips_concave_ngon() {
         let nz = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
         assert!(nz > 0.99, "triangle {i} inverted: nz={nz}");
     }
+}
+
+// ---- Worker 3: multi-action glTF export and performance ----
+
+#[allow(clippy::too_many_arguments)]
+fn test_add_f32_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    values: &[f32],
+    kind: &str,
+    width: usize,
+    bounds: bool,
+    target: Option<u32>,
+) -> usize {
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let offset = bin.len();
+    bin.reserve(values.len() * 4);
+    for value in values {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut view = json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": values.len() * 4
+    });
+    if let Some(target) = target {
+        view["target"] = json!(target);
+    }
+    views.push(view);
+    let view_index = views.len() - 1;
+    let count = values.len() / width;
+    let mut accessor = json!({
+        "bufferView": view_index,
+        "componentType": 5126,
+        "count": count,
+        "type": kind
+    });
+    if bounds && count > 0 {
+        let mut min = vec![f32::INFINITY; width];
+        let mut max = vec![f32::NEG_INFINITY; width];
+        for chunk in values.chunks_exact(width) {
+            for (component, &value) in chunk.iter().enumerate() {
+                min[component] = min[component].min(value);
+                max[component] = max[component].max(value);
+            }
+        }
+        accessor["min"] = json!(min);
+        accessor["max"] = json!(max);
+    }
+    accessors.push(accessor);
+    accessors.len() - 1
+}
+
+fn test_add_u16_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    values: &[u16],
+    kind: &str,
+    width: usize,
+    target: Option<u32>,
+) -> usize {
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let offset = bin.len();
+    bin.reserve(values.len() * 2);
+    for value in values {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut view = json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": values.len() * 2
+    });
+    if let Some(target) = target {
+        view["target"] = json!(target);
+    }
+    views.push(view);
+    let view_index = views.len() - 1;
+    accessors.push(json!({
+        "bufferView": view_index,
+        "componentType": 5123,
+        "count": values.len() / width,
+        "type": kind
+    }));
+    accessors.len() - 1
+}
+
+fn big_skinned_glb() -> Vec<u8> {
+    const JOINTS: usize = 53;
+    const CLIPS: usize = 55;
+    const PRIMS: usize = 3;
+    const VERTS: usize = 360;
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut materials = Vec::new();
+    let mut primitives = Vec::new();
+    for prim in 0..PRIMS {
+        materials.push(json!({
+            "name": format!("Mat{prim}"),
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.8
+            }
+        }));
+        let mut positions = Vec::with_capacity(VERTS * 3);
+        let mut joints = Vec::with_capacity(VERTS * 4);
+        let mut weights = Vec::with_capacity(VERTS * 4);
+        let mut indices = Vec::with_capacity(VERTS);
+        for vertex in 0..VERTS {
+            let joint = (vertex * JOINTS / VERTS) as u16;
+            let x = prim as f32 * 0.6 + (vertex % 7) as f32 * 0.05;
+            let y = vertex as f32 * JOINTS as f32 / VERTS as f32;
+            let z = (vertex % 5) as f32 * 0.05;
+            positions.extend([x, y, z]);
+            joints.extend([joint, 0, 0, 0]);
+            weights.extend([1.0_f32, 0.0, 0.0, 0.0]);
+            indices.push(vertex as u16);
+        }
+        let position = test_add_f32_accessor(
+            &mut bin,
+            &mut views,
+            &mut accessors,
+            &positions,
+            "VEC3",
+            3,
+            true,
+            Some(34962),
+        );
+        let joint_accessor = test_add_u16_accessor(
+            &mut bin,
+            &mut views,
+            &mut accessors,
+            &joints,
+            "VEC4",
+            4,
+            Some(34962),
+        );
+        let weight_accessor = test_add_f32_accessor(
+            &mut bin,
+            &mut views,
+            &mut accessors,
+            &weights,
+            "VEC4",
+            4,
+            false,
+            Some(34962),
+        );
+        let index_accessor = test_add_u16_accessor(
+            &mut bin,
+            &mut views,
+            &mut accessors,
+            &indices,
+            "SCALAR",
+            1,
+            Some(34963),
+        );
+        primitives.push(json!({
+            "attributes": {
+                "POSITION": position,
+                "JOINTS_0": joint_accessor,
+                "WEIGHTS_0": weight_accessor
+            },
+            "indices": index_accessor,
+            "material": prim
+        }));
+    }
+    let mut ibm = Vec::with_capacity(JOINTS * 16);
+    for joint in 0..JOINTS {
+        let mut matrix = [
+            1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        matrix[13] = -(joint as f32);
+        ibm.extend_from_slice(&matrix);
+    }
+    let ibm_accessor = test_add_f32_accessor(
+        &mut bin,
+        &mut views,
+        &mut accessors,
+        &ibm,
+        "MAT4",
+        16,
+        false,
+        None,
+    );
+    let times = [0.0_f32, 1.0 / 24.0];
+    let time_accessor = test_add_f32_accessor(
+        &mut bin,
+        &mut views,
+        &mut accessors,
+        &times,
+        "SCALAR",
+        1,
+        true,
+        None,
+    );
+    let mut animations = Vec::with_capacity(CLIPS);
+    for clip in 0..CLIPS {
+        let mut samplers = Vec::with_capacity(JOINTS * 3);
+        let mut channels = Vec::with_capacity(JOINTS * 3);
+        for joint in 0..JOINTS {
+            let clip_f = clip as f32;
+            let joint_f = joint as f32;
+            let base_t = [
+                0.01 * clip_f,
+                if joint == 0 {
+                    0.0
+                } else {
+                    1.0 + 0.001 * joint_f
+                },
+                0.0,
+            ];
+            let translation = [
+                base_t[0],
+                base_t[1],
+                base_t[2],
+                base_t[0] + 0.5,
+                base_t[1],
+                base_t[2],
+            ];
+            let angle0 = 0.01 * clip_f + 0.001 * joint_f;
+            let angle1 = angle0 + 0.2;
+            let rotation = [
+                0.0_f32,
+                (angle0 * 0.5).sin(),
+                0.0,
+                (angle0 * 0.5).cos(),
+                0.0,
+                (angle1 * 0.5).sin(),
+                0.0,
+                (angle1 * 0.5).cos(),
+            ];
+            let base_s = [1.0 + 0.01 * clip_f, 1.0 + 0.001 * joint_f, 1.0];
+            let scale = [
+                base_s[0],
+                base_s[1],
+                base_s[2],
+                base_s[0] + 0.02,
+                base_s[1],
+                base_s[2],
+            ];
+            for (path, kind, width, values) in [
+                ("translation", "VEC3", 3_usize, translation.as_slice()),
+                ("rotation", "VEC4", 4_usize, rotation.as_slice()),
+                ("scale", "VEC3", 3_usize, scale.as_slice()),
+            ] {
+                let output = test_add_f32_accessor(
+                    &mut bin,
+                    &mut views,
+                    &mut accessors,
+                    values,
+                    kind,
+                    width,
+                    false,
+                    None,
+                );
+                samplers.push(json!({
+                    "input": time_accessor,
+                    "output": output,
+                    "interpolation": "LINEAR"
+                }));
+                channels.push(json!({
+                    "sampler": samplers.len() - 1,
+                    "target": {"node": 1 + joint, "path": path}
+                }));
+            }
+        }
+        animations.push(json!({
+            "name": format!("Clip_{clip:02}"),
+            "channels": channels,
+            "samplers": samplers
+        }));
+    }
+    let mut nodes = vec![json!({"mesh": 0, "skin": 0, "name": "Body"})];
+    for joint in 0..JOINTS {
+        let mut node = json!({"name": format!("J{joint:02}")});
+        if joint > 0 {
+            node["translation"] = json!([0.0, 1.0, 0.0]);
+        }
+        if joint + 1 < JOINTS {
+            node["children"] = json!([joint + 2]);
+        }
+        nodes.push(node);
+    }
+    let joints: Vec<usize> = (0..JOINTS).map(|joint| joint + 1).collect();
+    let root = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": nodes,
+        "meshes": [{"name": "Body", "primitives": primitives}],
+        "materials": materials,
+        "skins": [{
+            "name": "Rig",
+            "joints": joints,
+            "inverseBindMatrices": ibm_accessor,
+            "skeleton": 1
+        }],
+        "animations": animations,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}]
+    });
+    gltf::pack(&root, &bin).unwrap()
+}
+
+fn two_clip_object_gltf() -> Vec<u8> {
+    use base64::Engine;
+    let mut document: Value = serde_json::from_slice(&pbr_gltf()).unwrap();
+    let times = [0.0_f32, 1.0];
+    let first = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let second = [0.0_f32, 1.0, 0.0, 0.0, 2.0, 0.0];
+    let mut data = Vec::new();
+    let views = {
+        let mut add = |values: &[f32]| -> (usize, usize) {
+            let offset = data.len();
+            for value in values {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            (offset, values.len() * 4)
+        };
+        [add(&times), add(&first), add(&second)]
+    };
+    document["buffers"].as_array_mut().unwrap().push(json!({
+        "byteLength": data.len(),
+        "uri": format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&data)
+        )
+    }));
+    let view_base = document["bufferViews"].as_array().unwrap().len();
+    let accessor_base = document["accessors"].as_array().unwrap().len();
+    for (offset, length) in views {
+        document["bufferViews"].as_array_mut().unwrap().push(json!({
+            "buffer": 1,
+            "byteOffset": offset,
+            "byteLength": length
+        }));
+    }
+    let accessors = document["accessors"].as_array_mut().unwrap();
+    accessors.push(json!({
+        "bufferView": view_base,
+        "componentType": 5126,
+        "count": 2,
+        "type": "SCALAR",
+        "min": [0.0],
+        "max": [1.0]
+    }));
+    accessors.push(json!({
+        "bufferView": view_base + 1,
+        "componentType": 5126,
+        "count": 2,
+        "type": "VEC3"
+    }));
+    accessors.push(json!({
+        "bufferView": view_base + 2,
+        "componentType": 5126,
+        "count": 2,
+        "type": "VEC3"
+    }));
+    document["animations"] = json!([
+        {
+            "name": "Walk",
+            "samplers": [{
+                "input": accessor_base,
+                "output": accessor_base + 1,
+                "interpolation": "LINEAR"
+            }],
+            "channels": [{
+                "sampler": 0,
+                "target": {"node": 0, "path": "translation"}
+            }]
+        },
+        {
+            "name": "Jump",
+            "samplers": [{
+                "input": accessor_base,
+                "output": accessor_base + 2,
+                "interpolation": "LINEAR"
+            }],
+            "channels": [{
+                "sampler": 0,
+                "target": {"node": 0, "path": "translation"}
+            }]
+        }
+    ]);
+    document.to_string().into_bytes()
+}
+
+#[test]
+fn gltf_export_55_clips_53_joints_multi_action_is_fast_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("characters.glb");
+    std::fs::write(&source, big_skinned_glb()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["actions"].as_array().unwrap().len(),
+        55
+    );
+    assert_eq!(
+        imported["datablocks"]["armatures"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let out = dir.path().join("out.glb");
+    let started = std::time::Instant::now();
+    let exported = run(
+        &mut engine,
+        "asset.export",
+        json!({
+            "path": text(&out),
+            "export_animations": true,
+            "export_animation_mode": "ACTIONS"
+        }),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    println!("55-clip glTF export took {:.3}s", elapsed.as_secs_f64());
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "glTF multi-action export was too slow: {:.3}s (result elapsed_ms={})",
+        elapsed.as_secs_f64(),
+        exported["elapsed_ms"]
+    );
+    let bytes = std::fs::read(&out).unwrap();
+    let container = gltf::container(&bytes).unwrap();
+    assert_eq!(container.json["animations"].as_array().unwrap().len(), 55);
+    assert_eq!(
+        container.json["skins"][0]["joints"]
+            .as_array()
+            .unwrap()
+            .len(),
+        53
+    );
+    assert_eq!(
+        container.json["meshes"][0]["primitives"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let document = ::gltf::Gltf::from_slice(&bytes).unwrap();
+    let total_channels: usize = document
+        .animations()
+        .map(|animation| animation.channels().count())
+        .sum();
+    assert_eq!(total_channels, 55 * 53 * 3);
+    let blob = document.blob.clone().unwrap();
+    let animation = document
+        .animations()
+        .find(|animation| animation.name() == Some("Clip_05"))
+        .expect("Clip_05 animation");
+    let translation = animation
+        .channels()
+        .find(|channel| {
+            channel.target().node().name() == Some("J05")
+                && channel.target().property() == ::gltf::animation::Property::Translation
+        })
+        .unwrap();
+    let reader = translation.reader(|_| Some(blob.as_slice()));
+    let times: Vec<f32> = reader.read_inputs().unwrap().collect();
+    let Some(::gltf::animation::util::ReadOutputs::Translations(values)) = reader.read_outputs()
+    else {
+        panic!("expected translation output");
+    };
+    let values: Vec<[f32; 3]> = values.collect();
+    assert_eq!(times.len(), 2);
+    assert!(times[0].abs() < 1e-6);
+    assert!((times[1] - 1.0 / 24.0).abs() < 1e-5);
+    let expected_t0 = [0.05_f32, 1.005, 0.0];
+    let expected_t1 = [0.55_f32, 1.005, 0.0];
+    for axis in 0..3 {
+        assert!(
+            (values[0][axis] - expected_t0[axis]).abs() < 1e-3,
+            "t0 {values:?}"
+        );
+        assert!(
+            (values[1][axis] - expected_t1[axis]).abs() < 1e-3,
+            "t1 {values:?}"
+        );
+    }
+    let rotation = animation
+        .channels()
+        .find(|channel| {
+            channel.target().node().name() == Some("J05")
+                && channel.target().property() == ::gltf::animation::Property::Rotation
+        })
+        .unwrap();
+    let reader = rotation.reader(|_| Some(blob.as_slice()));
+    let Some(::gltf::animation::util::ReadOutputs::Rotations(values)) = reader.read_outputs()
+    else {
+        panic!("expected rotation output");
+    };
+    let rotations: Vec<[f32; 4]> = values.into_f32().collect();
+    let angle0 = 0.01_f32 * 5.0 + 0.001 * 5.0;
+    let expected_q0 = [0.0_f32, (angle0 * 0.5).sin(), 0.0, (angle0 * 0.5).cos()];
+    let dot: f32 = rotations[0]
+        .iter()
+        .zip(expected_q0)
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!((dot.abs() - 1.0).abs() < 1e-3, "rotation {rotations:?}");
+    let scale = animation
+        .channels()
+        .find(|channel| {
+            channel.target().node().name() == Some("J05")
+                && channel.target().property() == ::gltf::animation::Property::Scale
+        })
+        .unwrap();
+    let reader = scale.reader(|_| Some(blob.as_slice()));
+    let Some(::gltf::animation::util::ReadOutputs::Scales(values)) = reader.read_outputs() else {
+        panic!("expected scale output");
+    };
+    let scales: Vec<[f32; 3]> = values.collect();
+    assert!((scales[0][0] - 1.05).abs() < 1e-3, "scale {scales:?}");
+    assert!((scales[1][0] - 1.07).abs() < 1e-3, "scale {scales:?}");
+}
+
+#[test]
+fn gltf_animation_modes_active_scene_and_nla() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("two_clips.gltf");
+    std::fs::write(&source, two_clip_object_gltf()).unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let imported = run(&mut engine, "asset.import", json!({"path": text(&source)})).unwrap();
+    assert_eq!(
+        imported["datablocks"]["actions"].as_array().unwrap().len(),
+        2
+    );
+    let export = |engine: &mut NativeEngine, name: &str, mut params: Value| -> (Value, Value) {
+        let path = dir.path().join(name);
+        params["path"] = json!(text(&path));
+        let result = run(engine, "asset.export", params).unwrap();
+        let container = gltf::container(&std::fs::read(&path).unwrap()).unwrap();
+        (result, container.json)
+    };
+    let (_, default_json) = export(
+        &mut engine,
+        "default.glb",
+        json!({"export_animations": true}),
+    );
+    assert_eq!(default_json["animations"].as_array().unwrap().len(), 2);
+    let (_, actions_json) = export(
+        &mut engine,
+        "actions.glb",
+        json!({"export_animations": true, "export_animation_mode": "ACTIONS"}),
+    );
+    let actions = actions_json["animations"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    let mut names: Vec<&str> = actions
+        .iter()
+        .filter_map(|animation| animation["name"].as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Jump", "Walk"]);
+    let (_, active_json) = export(
+        &mut engine,
+        "active.glb",
+        json!({"export_animations": true, "export_animation_mode": "ACTIVE_ACTIONS"}),
+    );
+    let active = active_json["animations"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["name"], "Walk_Tri");
+    let (_, scene_json) = export(
+        &mut engine,
+        "scene.glb",
+        json!({
+            "export_animations": true,
+            "export_animation_mode": "SCENE",
+            "frame_start": 0,
+            "frame_end": 24
+        }),
+    );
+    let scene = scene_json["animations"].as_array().unwrap();
+    assert_eq!(scene.len(), 1);
+    assert_eq!(scene[0]["name"], "Animation");
+    assert!(
+        scene[0]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|channel| channel["target"]["path"] == "translation")
+    );
+    let (result, nla_json) = export(
+        &mut engine,
+        "nla.glb",
+        json!({"export_animations": true, "export_animation_mode": "NLA_TRACKS"}),
+    );
+    assert!(
+        nla_json
+            .get("animations")
+            .and_then(Value::as_array)
+            .is_none_or(|animations| animations.is_empty())
+    );
+    assert!(result.get("warnings").is_none(), "{result}");
+}
+
+#[test]
+fn gltf_vertex_colors_round_trip_and_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = NativeEngine::new().unwrap();
+    let mesh_data = engine.create(Kind::Mesh, "Painted").unwrap();
+    let _object = engine.create_object("Painted", Some(mesh_data)).unwrap();
+    engine
+        .mesh_replace(
+            mesh_data,
+            &ba_core::dom::mesh::MeshGeometry {
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                edges: Vec::new(),
+                face_offsets: vec![0, 4],
+                corner_verts: vec![0, 1, 2, 3],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                material_indices: Vec::new(),
+                sharp_face: Vec::new(),
+                sharp_edge: Vec::new(),
+            },
+        )
+        .unwrap();
+    let palette = [
+        ("COLOR_0", [1.0_f32, 0.0, 0.0, 1.0]),
+        ("COLOR_1", [0.0, 1.0, 0.0, 1.0]),
+        ("COLOR_2", [0.0, 0.0, 1.0, 1.0]),
+    ];
+    for (name, color) in palette {
+        let mut flat = Vec::new();
+        for _ in 0..4 {
+            flat.extend_from_slice(&color);
+        }
+        engine
+            .mesh_attribute_set(
+                mesh_data,
+                name,
+                ba_core::dom::MeshAttributeDomain::Corner,
+                ba_core::dom::MeshAttributeType::FloatColor,
+                ba_core::dom::MeshAttributeValues::Floats(&flat),
+            )
+            .unwrap();
+    }
+    let out = dir.path().join("colors.glb");
+    run(
+        &mut engine,
+        "asset.export",
+        json!({"path": text(&out), "objects": ["Painted"]}),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    let container = gltf::container(&bytes).unwrap();
+    let attributes = &container.json["meshes"][0]["primitives"][0]["attributes"];
+    for index in 0..3 {
+        assert!(
+            attributes.get(format!("COLOR_{index}").as_str()).is_some(),
+            "missing COLOR_{index}: {attributes}"
+        );
+    }
+    let mut imported = NativeEngine::new().unwrap();
+    run(&mut imported, "asset.import", json!({"path": text(&out)})).unwrap();
+    let object = imported.find(Kind::Object, "Painted").unwrap();
+    let mesh = imported.mesh_read(object).unwrap();
+    assert_eq!(mesh.colors.len(), 3);
+    for (layer, (_, expected)) in mesh.colors.iter().zip(palette) {
+        assert!(layer.values.len() >= 4, "{layer:?}");
+        for (got, want) in layer.values[0].iter().zip(expected) {
+            assert!(
+                (*got - want).abs() < 1e-4,
+                "{}: {:?}",
+                layer.name,
+                layer.values[0]
+            );
+        }
+    }
+    let none = dir.path().join("none.glb");
+    run(
+        &mut engine,
+        "asset.export",
+        json!({
+            "path": text(&none),
+            "objects": ["Painted"],
+            "export_vertex_color": "NONE"
+        }),
+    )
+    .unwrap();
+    let none_json = gltf::container(&std::fs::read(&none).unwrap())
+        .unwrap()
+        .json;
+    let none_attributes = &none_json["meshes"][0]["primitives"][0]["attributes"];
+    for index in 0..3 {
+        assert!(
+            none_attributes
+                .get(format!("COLOR_{index}").as_str())
+                .is_none(),
+            "unexpected COLOR_{index}: {none_attributes}"
+        );
+    }
+    let named = dir.path().join("named.glb");
+    run(
+        &mut engine,
+        "asset.export",
+        json!({
+            "path": text(&named),
+            "objects": ["Painted"],
+            "export_vertex_color": "NAME",
+            "export_vertex_color_name": "COLOR_1",
+            "export_all_vertex_colors": false
+        }),
+    )
+    .unwrap();
+    let named_bytes = std::fs::read(&named).unwrap();
+    let named_json = gltf::container(&named_bytes).unwrap().json;
+    let named_attributes = &named_json["meshes"][0]["primitives"][0]["attributes"];
+    assert!(named_attributes.get("COLOR_0").is_some());
+    assert!(named_attributes.get("COLOR_1").is_none());
+    let mut named_engine = NativeEngine::new().unwrap();
+    run(
+        &mut named_engine,
+        "asset.import",
+        json!({"path": text(&named)}),
+    )
+    .unwrap();
+    let named_object = named_engine.find(Kind::Object, "Painted").unwrap();
+    let named_mesh = named_engine.mesh_read(named_object).unwrap();
+    assert_eq!(named_mesh.colors.len(), 1);
+    assert!((named_mesh.colors[0].values[0][1] - 1.0).abs() < 1e-4);
 }

@@ -527,35 +527,62 @@ pub(crate) fn shading(ctx: &mut EngineCtx<'_>, id: u32, angle_deg: f32) -> Resul
     let name = ctx.object_name_str(obj_h);
     let smooth = angle_deg != -1.0;
     dom(ctx.engine.mesh_set_smooth(&name, smooth))?;
-    if smooth && !geometry.edges.is_empty() {
-        let cos_threshold = angle_deg.to_radians().cos();
-        let mut edge_lookup: HashMap<(i32, i32), usize> =
-            HashMap::with_capacity(geometry.edges.len());
-        for (index, &[a, b]) in geometry.edges.iter().enumerate() {
-            edge_lookup.entry((a.min(b), a.max(b))).or_insert(index);
-        }
-        let mut normals: Vec<Option<Vec3>> = vec![None; geometry.edges.len()];
-        let mut flags = vec![0i32; geometry.edges.len()];
-        for (face, window) in geometry.face_offsets.windows(2).enumerate() {
+    let edge_pairs: Vec<[i32; 2]> = if !geometry.edges.is_empty() {
+        geometry.edges.clone()
+    } else {
+        let mut seen = BTreeSet::new();
+        for window in geometry.face_offsets.windows(2) {
             let start = window[0] as usize;
             let end = window[1] as usize;
             if window[0] < 0 || end > geometry.corner_verts.len() || end <= start {
                 continue;
             }
-            let normal = face_normal(&geometry, face);
             let corners = &geometry.corner_verts[start..end];
             for (index, &a) in corners.iter().enumerate() {
                 let b = corners[(index + 1) % corners.len()];
-                let Some(&edge) = edge_lookup.get(&(a.min(b), a.max(b))) else {
+                if a != b {
+                    seen.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        seen.into_iter().map(|(a, b)| [a, b]).collect()
+    };
+    if !smooth {
+        let attributes = dom(ctx.engine.mesh_attributes(mesh_h))?;
+        if attributes.iter().any(|attr| attr.name == "sharp_edge") {
+            dom(ctx.engine.mesh_attribute_remove(mesh_h, "sharp_edge"))?;
+        }
+    } else {
+        let count = edge_pairs.len();
+        let mut flags = vec![0i32; count];
+        if angle_deg < 180.0 && count > 0 {
+            let cos_threshold = angle_deg.to_radians().cos();
+            let mut edge_lookup: HashMap<(i32, i32), usize> = HashMap::with_capacity(count);
+            for (index, &[a, b]) in edge_pairs.iter().enumerate() {
+                edge_lookup.entry((a.min(b), a.max(b))).or_insert(index);
+            }
+            let mut normals: Vec<Option<Vec3>> = vec![None; count];
+            for (face, window) in geometry.face_offsets.windows(2).enumerate() {
+                let start = window[0] as usize;
+                let end = window[1] as usize;
+                if window[0] < 0 || end > geometry.corner_verts.len() || end <= start {
                     continue;
-                };
-                match normals[edge] {
-                    Some(previous) => {
-                        if previous.dot(normal) < cos_threshold {
-                            flags[edge] = 1;
+                }
+                let normal = face_normal(&geometry, face);
+                let corners = &geometry.corner_verts[start..end];
+                for (index, &a) in corners.iter().enumerate() {
+                    let b = corners[(index + 1) % corners.len()];
+                    let Some(&edge) = edge_lookup.get(&(a.min(b), a.max(b))) else {
+                        continue;
+                    };
+                    match normals[edge] {
+                        Some(previous) => {
+                            if previous.dot(normal) < cos_threshold {
+                                flags[edge] = 1;
+                            }
                         }
+                        None => normals[edge] = Some(normal),
                     }
-                    None => normals[edge] = Some(normal),
                 }
             }
         }
@@ -885,24 +912,64 @@ pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Resul
 }
 
 pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
-    if !ratio.is_finite() || !(0.001..=1.0).contains(&ratio) {
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
         return Err(invalid("decimate ratio must be in (0, 1]"));
     }
     let (_, mesh_h) = ctx.resolve_mesh_object(id)?;
     let old = dom(ctx.engine.mesh_geometry(mesh_h))?;
     let triangles = dom_to_triangles(&old)?;
-    let target_tris = ((triangles.indices.len() as f32) * ratio).round().max(4.0) as usize;
+    let input_tris = triangles.indices.len();
+    if input_tris == 0 {
+        return Err(invalid("mesh has no triangles to decimate"));
+    }
+    let target_tris = ((input_tris as f64) * f64::from(ratio))
+        .round()
+        .clamp(1.0, input_tris as f64) as usize;
+    let face_count = old.face_offsets.len().saturating_sub(1);
+    let has_materials = old.material_indices.len() == face_count
+        && old.material_indices.iter().any(|&material| material >= 0);
+    let mut tri_materials = Vec::new();
+    if has_materials {
+        for (face, window) in old.face_offsets.windows(2).enumerate() {
+            let start = window[0] as usize;
+            let end = window[1] as usize;
+            let count = end.saturating_sub(start).saturating_sub(2);
+            let material = u32::try_from(old.material_indices[face].max(0))
+                .map_err(|_| invalid("material index out of range"))?;
+            for _ in 0..count {
+                tri_materials.push(material);
+            }
+        }
+    }
+    let has_uv = !old.uvs.is_empty() && old.uvs.len() == old.corner_verts.len();
+    let mut tri_uvs = Vec::new();
+    if has_uv {
+        for window in old.face_offsets.windows(2) {
+            let start = window[0] as usize;
+            let end = window[1] as usize;
+            if end <= start + 2 {
+                continue;
+            }
+            for k in 1..(end - start - 1) {
+                tri_uvs.push([
+                    old.uvs[start],
+                    old.uvs[start + k],
+                    old.uvs[start + k + 1],
+                ]);
+            }
+        }
+    }
     let input = RemeshMesh {
         positions: triangles.positions,
         triangles: triangles.indices,
-        materials: Vec::new(),
-        uvs: Vec::new(),
+        materials: if has_materials { tri_materials } else { Vec::new() },
+        uvs: if has_uv { tri_uvs } else { Vec::new() },
     };
     let decimated = engine_result(ba_remesh_gpu::decimate_best_effort(
         &input,
         RemeshDecimate {
             target_tris,
-            preserve_uv_seams: false,
+            preserve_uv_seams: has_uv,
             preserve_boundaries: true,
             preserve_sharp: true,
         },
@@ -911,7 +978,33 @@ pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
         positions: decimated.positions,
         indices: decimated.triangles,
     };
-    replace_with_triangles(ctx, mesh_h, &old, out)?;
+    let mut new = geometry_from_triangles(out)?;
+    let faces = new.face_offsets.len().saturating_sub(1);
+    if faces > 0 && decimated.materials.len() == faces {
+        new.material_indices = decimated
+            .materials
+            .iter()
+            .map(|&material| {
+                i32::try_from(material).map_err(|_| invalid("material index out of range"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+    } else if let Some(&material) = old.material_indices.first() {
+        new.material_indices = vec![material; faces];
+    }
+    if has_uv && decimated.uvs.len() == faces {
+        let mut uvs = Vec::with_capacity(faces * 3);
+        for triangle in &decimated.uvs {
+            uvs.extend_from_slice(triangle);
+        }
+        new.uvs = uvs;
+    } else if old.corner_verts == new.corner_verts && old.face_offsets == new.face_offsets {
+        new.uvs = old.uvs.clone();
+    }
+    if old.sharp_face.len() == faces && faces > 0 {
+        new.sharp_face = old.sharp_face.clone();
+    }
+    dom(ctx.engine.mesh_replace_dropping_attrs(mesh_h, &new))?;
+    clear_custom_normal(ctx, mesh_h)?;
     ctx.mark_edited();
     Ok(())
 }

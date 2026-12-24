@@ -1,15 +1,19 @@
-//! Tiered, self-contained CLI documentation for the unified native `ba.shape` API.
+//! Tiered, self-contained CLI documentation for Blood 0.0.20 direct-engine workflows.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
 const MANIFEST: &str = r##"Baku guide topics (run: ba guide <topic>)
-  blood      Blood 0.0.20 SDK (ba run *.blood, program.run, Scene, Obj, ShaderGraph, Fluid, Snow, Film)
+  blood      Blood 0.0.20 SDK (ba run *.blood, program.run, Scene, Obj, MatGraph, Fluid, Snow, Film)
   run        Single-command `ba run` workflow flags & examples
-  shaders    Cycles shader node graphs & wiring
-  materials  PBR presets, decals, studio & framing
-  rig        Skeletal rigging, skinning, IK & pose
-  scene      Groups, pivots, instancing, keyframes, physics & doc edits
+  shape      Blood modeling, LODs, UVs, vertex colors & attributes (aliases: model, modeling, lod, uv)
+  materials  PBR materials, slots, images, UDIMs & packed saves (aliases: mat, lookdev, studio)
+  shaders    Blood MatGraph Cycles shader node graphs & wiring (aliases: shader, graph, nodes)
+  bake       BakeOptions, Cycles bakes, lightmaps & ba bake / ba bake.maps / ba bake.snow (aliases: baking, lightmap, lightmaps)
+  assets     Game-asset import/export, animation & vertex-color modes (aliases: asset, export, import, gltf, pipeline)
+  snow       GPU MPM snow, porous snow-liquid coupling, materialize & snow bake maps
+  fluid      GPU APIC/FLIP fluids, smoke, rain & Beer-Lambert optics (aliases: liquid, smoke, rain)
+  rig        Skeletal rigging, humanoid staging, armature pose & IK
+  scene      Groups, animation, physics, cameras, lighting & rendering
   qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
-  shape      Legacy geometry & placement reference
   all        Concatenation of all topics
 "##;
 
@@ -27,7 +31,7 @@ ENTRYPOINT & RETURN-TYPE RULE:
 
   pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
       // Builders (s.box, o.at, m.set_roughness, l.energy) return their handle for chaining.
-      // Bind unused handles with `let _ = ...` or end `run` with `s.lint()? ` (returns ()).
+      // Bind unused handles with `let _ = ...` or end `run` with `s.lint()?` (returns ()).
       s.sky(0.08, 0.11, 0.16)?
       let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
       let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275)?.mat(steel)?
@@ -35,40 +39,53 @@ ENTRYPOINT & RETURN-TYPE RULE:
       s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(1.35, -2.65, 1.35).look_at(0.0, 0.0, 0.42) })?
       s.lint()?
   }
+  Units are metres, Z up, XYZ Euler radians, scene-linear RGB (baku.srgb converts swatches).
+  `let` is mutable; dot paths address handles; `?` propagates baku.BaError.
 
-SCENE (`baku.Scene` — Z-up, metres, XYZ Euler radians, scene-linear RGB; `baku.srgb(r,g,b)` converts swatches):
+SCENE (baku.Scene):
   World/Color: s.sky(r,g,b), s.atmosphere(elev,rot,aerosol,strength), s.hdri(path,strength,rot),
-               s.world_fog(...), s.world_sky(...), s.color_config(baku.ColorConfig { view_transform: "AgX", ... })
-  Inventory:   s.scene_info(), s.object(name), s.objects(pattern), s.find_material(name),
-               s.find_light(name), s.camera(name), s.active_camera(), s.materials(), s.lights(), s.cameras()
+               s.world_fog(baku.WorldFog { ... }), s.world_sky(baku.WorldSky { ... }),
+               s.color_config(baku.ColorConfig { view_transform: "AgX", ... })
+  Inventory:   s.scene_info(), s.scene_objects(), s.object(name), s.find_object(name), s.objects(pattern),
+               s.find_material(name), s.find_light(name), s.camera(name), s.active_camera(),
+               s.materials(), s.lights(), s.cameras(), s.collections(), s.collection(name)
+  Cleanup:     s.object_remove(obj), s.purge_orphans()
   Timeline:    s.frame(f), s.current_frame(), s.frame_range(start, end), s.fps(24)
-  Cameras:     s.shot(baku.Shot { frame, name, camera }), s.add_camera(name, cam), s.camera_ex(...)
+  Cameras:     s.shot(baku.Shot { frame, name, camera }), s.add_camera(name, cam), s.camera_ex(...),
+               camera(lens_mm).at(x,y,z).look_at(tx,ty,tz).dof(focus_m,fstop).exposure(dur).glide()
   Lights:      s.light(baku.area(watts, size).at(x,y,z).look_at(tx,ty,tz).color(r,g,b).temperature(k))
                s.light(baku.point(w, r)) | baku.sun(irrad, angle) | baku.spot(w, angle, blend)
                LightHandle: .at/.look_at/.energy/.color/.temperature/.spread/.shadow/.key_energy/.key_color
                Ray visibility: RAY_CAMERA(1), RAY_DIFFUSE(2), RAY_GLOSSY(4), RAY_TRANSMISSION(8),
                RAY_VOLUME(16), RAY_SHADOW(32), RAY_ALL(63); .hide_from_camera() / .show_in_camera() / .ray_visibility(mask)
-  Persistence: s.save_blend_current("shot.blend"), s.save_blend("frame.blend", frame), s.open_native("scene.blend")
+  Persistence: s.save_blend_current("shot.blend"), s.save_blend("frame.blend", frame),
+               s.save_blend_ex(path, baku.SaveBlendOptions { relative_remap: true, autopack: true }),
+               s.open_native("scene.blend")
   QA:          s.lint(), s.clearance(a, b), baku.clearance_exact(a, b), s.overlaps([a, b])
 
-OBJ (`baku.Obj`):
+OBJ (baku.Obj):
   Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,u,v),
-               s.cylinder(name,r,h,segs), s.cone(name,r0,r1,h,segs), s.torus(name,R,r,u,v), s.capsule(name,r,h,segs)
+               s.cylinder(name,r,h,segs), s.cone(name,r,h,segs), s.tube(name,outer,inner,h,segs),
+               s.mesh(name,xyz,indices), s.lathe(name,rz,segs,closed), s.sweep(name,xy,xyz)
   Transform:   o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz), o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz),
-               o.on(target), o.place_on(target, gap), o.align_to(target, axis_mask, mode)
-  Look & ops:  o.mat(m), o.visibility(baku.Visibility { rays: baku.RAY_ALL, holdout: false, shadow_catcher: false }),
+               o.scale_uniform(f), o.on(target), o.place_on(target), o.place_on_gap(target,gap),
+               o.align_to(target, axis_mask, .Center|.Min|.Max|.MinToMax|.MaxToMin)
+  Look & ops:  o.mat(m), o.visibility(baku.Visibility { rays: RAY_ALL, holdout: false, shadow_catcher: false }),
                o.hide(), o.show(), o.parent(p), o.unparent(), o.duplicate(name), o.instance(name), o.delete(),
-               o.bevel_ex(...), o.subdivide(...), o.solidify(...), o.boolean_op(...), o.remesh(...), o.decimate(...)
+               o.bevel(width,segs), o.bevel_ex(...), o.subdivide(...), o.solidify(...), o.boolean_op(...),
+               o.remesh(voxel_size), o.decimate(ratio), o.join([other]), o.apply_modifiers(),
+               o.merge_by_distance(d), o.recalc_normals(false), o.smooth(35.0), o.flat()
+  Modeling, UVs, attributes & baking: `ba guide shape | materials | bake | assets`
 
-SHADER GRAPH (`baku.MatGraph` & `baku.ShaderNode` — 134 Cycles nodes):
+SHADER GRAPH (baku.MatGraph & baku.ShaderNode — 134 Cycles nodes):
   let g = s.graph("WornMetal")?          // or existing_mat.graph()
   let noise = g.node("noise_texture")?.float("scale", 12.0)?.float("detail", 6.0)?
   let ramp = g.node("color_ramp")?.ramp([0.0, 1.0], [0.1,0.1,0.1,1.0, 0.8,0.8,0.8,1.0])?.input("fac", noise, "fac")?
   let _ = g.bsdf().input("roughness", ramp, "color")?
   // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
-  // In-place Principled tweaks: m.set_base_color(r,g,b,a), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
+  // In-place Principled tweaks: m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
 
-FLUID (`baku.Fluid` — native GPU APIC/FLIP + Beer-Lambert optics):
+FLUID (baku.Fluid — native GPU APIC/FLIP + Beer-Lambert optics):
   Leave `material: .None` for automatic multi-node Beer-Lambert blood/water shading.
   let burst = baku.Fluid {
       min: [-1.0, -1.0, 0.0], max: [1.5, 1.0, 1.8], grid: [160, 144, 128],
@@ -77,13 +94,16 @@ FLUID (`baku.Fluid` — native GPU APIC/FLIP + Beer-Lambert optics):
   s.blood_jet(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
   // Also: s.liquid(fluid), s.jet(preset, fluid), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
 
-SNOW (`baku.Snow` — native GPU MPM snow):
+SNOW (baku.Snow — native GPU MPM snow):
   Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
   Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
   Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
   Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03)
+  Coupling: s.couple_snow_liquid(true), s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })
+  Export:  s.snow_materialize(idx, frame, "SnowMesh"), s.snow_bake_maps(idx, frame, baku.SnowBakeOptions { ... })
+  See `ba guide snow`.
 
-FILM, BEATS, SEQUENCE & RENDER_VIDEO (`baku.Film`):
+FILM, BEATS, SEQUENCE & RENDER_VIDEO (baku.Film):
   let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
   s.render(film, "hero.png", 0)?
   s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
@@ -96,204 +116,496 @@ BUNDLED BLOOD SDK FILES (inspect exact signatures, structs and defaults):
   Installed release: ~/.local/share/baku/current/skills/baku/SKILL.md
                      ~/.local/share/baku/current/bindings/blood/{film,objects,shader,fluid,snow,model,assets,texture,vision,baku}.blood
   Source checkout:   bindings/blood/SKILL.md and bindings/blood/*.blood
-  CLI help:          ba guide run | ba describe program.run --full
+  CLI help:          ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | scene | qa
+                     ba describe program.run --full
 "##;
 
-const CORE: &str = r##"shape — Baku unified native modeling & scene API (Z-up, meters, degrees, sRGB colors)
-Pure immutable values: Shape, Mat, Anchor. Scene handle: Part (from .put()/.set()).
-Thrown errors roll back the entire script atomically. Default `ba run` is strictly native.
-Global: `ba.shape` (alias `shape`; also `ba.mat`, `ba.studio`, `ba.camera.frame`). Destructure:
-  const { box, rbox, cyl, cone, sphere, capsule, dome, wedge, torus, pipe,
-    cushion, gear, text3d, strut, revolve, extrude, loft, sweep, tube, arcTube,
-    sheet, sdf, sketch, spline, bezier, path, stack, V, seq, lerp, clamp,
-    cm, mm, mat, studio, frame, doc } = ba.shape;
+const CORE: &str = r##"shape — Blood modeling, LODs, UVs, vertex colors & attributes (Z up, metres, XYZ Euler radians)
 
-QUICK START (run: ba run [--in file.blend|model.glb|part.obj|part.stl] scene.js --render hero.png --spp 32 --out model.glb)
-  const { rbox, cyl, studio, frame, doc, cm, mm } = ba.shape;
-  doc.clear();
-  const base = rbox(cm(32), cm(24), cm(3), { xy: cm(2), top: mm(5) }).z0(0).mat("walnut").put("Base");
-  cyl(cm(7), cm(14), { segs: 64 }).fillet("top_rim", mm(6), 6).on(base).mat("brushed_brass").put("Drum");
-  studio("product");
-  frame("all", { azimuth: 32, elevation: 20, fill: 0.82 });
+ENTRY:
+  use baku;
 
-SOLIDS (bbox-centered at origin; trailing opts: { at, rot, z0, mat, segs, rings })
-  Option order: construct -> rot(XYZ deg) -> z0(world min Z) -> at([x,y,z] or [[...]]).
-  box(w, d, h) | rbox(w, d, h, r | { xy, top, bottom } | { xz } | { yz }) [omitted top/bottom default 0; xz/yz for upright panels]
-  cyl(r, h, { axis: "z" }) | cone(r0, r1, h, { axis: "z" }) [r0 at -h/2, r1 at +h/2]
-  sphere(r) | icosphere(r, subdiv) | capsule(r, h, { axis: "z" }) | dome(r, h)
-  torus(R, r, { axis: "z" }) | pipe(ro, ri, h, { axis: "z" })
-  wedge(w, d, h) [low at front -Y, full height at back +Y] | polygon(n, r, h) | plane(w, d)
-  cushion(w, d, h, { puff: 0.25, bottomFlat: true }) | gear(teeth, { module: 0.01, h: 0.02, bore: 0 })
-  text3d(str, { size: 0.1, depth: 0.02, align: "center" }) | strut(pA, pB, r) [points or Anchors]
+  pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+      let clay = s.material("Clay", baku.pbr(0.6, 0.25, 0.1, 0.0, 0.5))?
+      let body = s.box("Body", 0.8, 0.5, 0.4)?.at(0.0, 0.0, 0.2)?.mat(clay)?
+      let _ = body.bevel(0.02, 3)?.smooth(35.0)?
+      s.lint()?
+  }
+  Edits mutate the live object and return its handle for chaining; `?` propagates baku.BaError.
 
-FREEFORM (verbatim local coordinates; call .z0(0) to ground)
-  extrude(pts2d, h, { z0: 0, holes: [] }) | revolve(ptsRZ, { segs: 48, flutes: 0, fluteDepth /* meters, e.g. mm(3) */: 0 }) [auto-oriented CW/CCW]
-  loft(rings, { loop: false, capStart: true, capEnd: true }) // [[x,y,z],...], { z, pts }, or { z, rx, ry, n }
-  tube(ptsOrAnchors, r, { segs: 24, closed: false })         // r: number | number[] | (t) => number
-  arcTube({ center, rx, rz, a0, a1, plane: "xz", ease: 0 }, r, { segs: 40, radial: 24 })
-  sweep(pts2d, path3d, { scale: 1, twist: 0, closed: false }) | sheet(grid3d, { thickness: 0.01, wrapU: false })
-  sdf(ops, { res: 56 }) // ops: { op: "union"|"sub"|"int", k: 0.01, type, at: [x,y,z] } +
-                        //   sphere: { r } | ellipsoid: { r: [rx,ry,rz] } | capsule: { a, b, r } | box: { size: [w,d,h] } | torus: { R, r }
-  2D: sketch.rect(w,h), sketch.rrect(w,h,r,segs), sketch.circle(r,segs), sketch.ellipse(rx,ry,segs),
-      sketch.stadium(w,h), sketch.slot(len,w), sketch.poly(n,r), sketch.star(n,ro,ri), sketch.arc(cx,cy,r,a0,a1,segs)
-  Curves: spline(pts, segs, { closed: false }) | bezier(pts, segs) | path(pts, { mode: "catmull", segs: 32 })
+SOLIDS & TRANSFORMS
+  s.box(name,x,y,z), s.plane(name,x,y), s.sphere(name,r,segments), s.cylinder(name,r,h,segments),
+  s.cone(name,r,h,segments), s.tube(name,outer,inner,h,segments), s.rounded_box(name,x,y,z,r,segments),
+  s.mesh(name,xyz,indices), s.lathe(name,rz,segments,closed), s.sweep(name,xy,xyz)
+  o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz), o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz),
+  o.scale_uniform(factor), o.on(target), o.place_on(target), o.place_on_gap(target,gap),
+  o.align_to(target, axis_mask, .Center|.Min|.Max|.MinToMax|.MaxToMin), o.parent(p), o.unparent()
 
-OPS (every op returns ONE new Shape; auto-smooth 35 deg preserved)
-  .move(dx, dy, dz) [or [dx,dy,dz]] | .at([x,y,z]) [centers shape at p] | .rot(rx, ry, rz, origin) [pivots on [0,0,0]] | .scale(s) | .z0(z) | .smooth(deg) | .flat()
-  .mirror(axis, { about: 0 }) [orig + copy] | .flip(axis, { about: 0 }) [copy only]
-  .array(n, [dx, dy, dz]) | .radial(n, { r: 0, axis: "z" }) | .grid(nx, ny, dx, dy)
-  .add(b, opts) [CSG union] | .cut(b, opts) [CSG sub] | .intersect(b, opts) | .join(b) [fast merge]
-  .bevel(mask, w, segs) | .fillet(mask, r, segs) // all, vertical, horizontal, top_rim, bottom_rim, rim, outer_rim, convex (not on already-rounded rbox)
-  .shell(t, { open: "top" }) | .solidify(t) | .subsurf(levels) | .cleave(axis, at, { keep: "+" })
-  .deform("bend"|"twist"|"taper", { axis: "x", towards: "+z", angle: 0, factor: 1 })
-  .recess(face, { shape: "rect"|"circle"|"slot", w, h, r, depth, offset: [0, 0], through: false })
-  .hole(face, { r, depth: "through", offset: [0, 0] }) | .louver(face, { count, w, h, depth, gap, offset: [0, 0] })
-  .mat(presetOrHexOrMat, opts) | .decal("img.png", { face: "front", at: [0.5, 0.5], size, rot: 0, alpha: 1 })
+MODELING, LODS & CLEANUP
+  o.bevel(width, segments), o.bevel_ex(width, segments, profile, affect_verts),
+  o.subdivide(cuts, smoothness), o.extrude(offset, scale), o.solidify(thickness, offset),
+  o.subsurf(levels), o.mirror(axis, about), o.array(count, offset), o.displace(height, scale, depth),
+  o.shrinkwrap(target, offset), o.boolean("difference"|"union"|"intersect", cutter),
+  o.boolean_op(op, cutter), o.join([other]), o.apply_modifiers(), o.clear_modifiers(),
+  o.add_modifier(name, baku.ModifierSpec { ... }), o.remove_modifier(name),
+  o.set_modifier_param(mod, param, value), o.merge_by_distance(distance), o.recalc_normals(false),
+  o.smooth(35.0), o.flat(), o.smooth_verts(factor, iterations), o.remesh(voxel_size),
+  obj.decimate(ratio), obj.update_mesh(xyz, normals, indices)
+  Canonical obj forms: obj.remesh(voxel_size), obj.join([other]), obj.apply_modifiers(),
+  obj.merge_by_distance(d), obj.recalc_normals(false), obj.smooth(35.0), obj.flat(),
+  obj.bevel(width, segments), obj.poly_count(), obj.mesh_counts(), obj.bounds()
+  Queries: o.poly_count(), o.mesh_counts(), o.bounds() -> baku.Bounds { min, max } with .size()/.center(),
+           o.pos(), o.rotation(), o.scale_vec(), o.name(), o.kind(), o.attributes(), o.modifiers(),
+           o.shape_keys(), o.material_slots()
+  Scene inventory: s.scene_objects(), s.object(name), s.find_object(name), s.objects(pattern),
+           s.object_remove(obj), s.purge_orphans(), s.scene_info()
 
-ANCHORS & ZERO-TRIG PLACEMENT (u = right, v = up when viewing a face)
-  Built-in: top, bottom, front (-Y), back (+Y), left (-X), right (+X), center, +++..--- corners.
-  .anchor(name) | .withAnchor(name, pos, { dir, up }) | .face(side, { u: 0.5, v: 0.5 })
-  .on(target, { to: "top", from: "bottom", offset: [0, 0], gap: 0, embed: 0, spin: 0, orient: "keep" })
-  .against(target, side, opts) [places opposite face against target's `side`]
-  .attach(anchor, { from: "bottom", offset: [0, 0], gap: 0, embed: 0, spin: 0, orient: "oppose" })
-  .align(axis, "min"|"center"|"max", ref) | .aim(target, { roll: 0 }) | stack(shapes, { axis: "z", gap: 0 })
-  .put(name, { replace: false, unique: false, parent }) -> Part [use unique: true in loops] | .set(name) -> Part | .commit(name) -> Shape
+UV LAYERS
+  obj.uv_layers(), obj.uv_add("Lightmap"), obj.uv_remove(name), obj.uv_set_active("Lightmap"),
+  obj.uv_set_active_render("Lightmap"), obj.uv_named("DetailUV", uv_per_corner),
+  obj.uv_unwrap("Lightmap", "angle", 0.02), obj.uv_smart_project(66.0, 0.02),
+  obj.uv_lightmap_pack(0.02)
+  uv_named takes two floats per face corner, including seams. Unwrap methods: "box" (repeating
+  axis projections), "smart" (signed projections; concave parts can overlap) and "angle"
+  (separate face-local charts for baking). Margin is a fraction of each chart cell, 0..<0.5.
+  Finish topology before UVs and keep the bake layer active for render.
 
-More: ba guide materials | scene | qa | run | all  (or: ba guide --list)
+VERTEX COLORS & ATTRIBUTES
+  obj.attr_names(), obj.attr_add("COLOR_1", .Corner, .FloatColor), obj.attr_remove(name),
+  obj.attr_set_colors("COLOR_1", .Corner, rgba), obj.attr_read_colors("COLOR_1")
+  Domains: .Point, .Corner, .Face. Element types: .Float, .FloatVector, .FloatColor.
+  Raw uploads: o.attribute(name, domain, width, [values]); read names with o.attributes().
+  Shape keys: let lift = o.shape_key("Lift", xyz)?; lift.set(0.5)?; lift.key(12, 1.0)?
+  Vertex color layers COLOR_0, COLOR_1 and COLOR_2 export through glTF ExportOptions.vertex_colors.
+
+BAKE & EXPORT QUICK REFERENCE
+  let low = obj.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)?
+  low.bake(baku.BakeOptions { kind: .Diffuse, pass_filter: [.Direct, .Indirect], uv_layer: "Lightmap",
+      width: 2048, height: 2048, samples: 192, device: "GPU", margin: 6,
+      format: .Auto, image_name: "HeroDiffuse", material_slots: [0] })?
+  See `ba guide bake` for all BakeType passes, lightmaps and selected-to-active; see `ba guide assets`
+  for s.import_asset, s.export_asset_ex and animation/vertex-color modes.
+
+More: ba guide materials | shaders | bake | assets | snow | fluid | rig | scene | qa | run | all
 "##;
 
-const MATERIALS: &str = r##"(For custom Cycles node graphs run `ba guide shaders`; for skeletal rigging run `ba guide rig`.)
-ba.shape materials, decals & studio (all colors sRGB by default; linear() escape hatch)
-Colors: "#rrggbb", "#rgb", sRGB [r, g, b] in 0..1, rgb(r, g, b) in 0..255, or linear(r, g, b).
-Shorthand: shape.mat("walnut") | shape.mat("#c81d25") | shape.mat("enamel", { color: "#14453d", coat: 0.85 })
-Presetless mat({ ... }) and "#hex" default to matte_plastic (roughness 0.48, metallic 0).
+const MATERIALS: &str = r##"materials — Blood PBR materials, slots, images, UDIMs & packed saves
 
-36 PRESETS (mat.presets lists all 36):
-  Metals (10):  steel, brushed_steel, chrome, aluminum, brushed_aluminum,
-                gold, brass, brushed_brass, copper, cast_iron
-  Glass (4):    glass, frosted_glass, tinted_glass, water
-  Soft (7):     matte_plastic, gloss_plastic, rubber, leather, fabric, velvet, carbon
-  Coatings (4): car_paint, enamel, ceramic, matte_ceramic
-  Natural (9):  wood, walnut, oak, plywood, marble, concrete, terracotta, stone, wax
-  Emissive (2): neon (strength 8), emissive (strength 4)
+PBR MATERIALS (scene-linear values; baku.srgb decodes display swatches once):
+  let finish = baku.Pbr { base_color: baku.srgb(0.42, 0.49, 0.54), metallic: 0.9, roughness: 0.32,
+      coat: 0.6, coat_roughness: 0.09, ior: 1.5, specular: 0.5 }
+  let steel = s.material("Scuffed steel", finish)?
+      .albedo_map("steel.png")?.normal_map("n.png", 0.45)?
+      .roughness_map("r.png")?.metallic_map("m.png")?.uv_scale(5.0, 3.0)?
+  let box = s.box("Housing", 1.0, 0.5, 0.8)?.mat(steel)?
+  baku.pbr(r,g,b,metallic,roughness) is the shorthand; .emit(r,g,b,strength) and .noise(scale,bump)
+  extend it. Pbr fields: base_color, metallic, roughness, ior, specular, coat, coat_roughness,
+  transmission, sss, aniso, emission, emission_strength, volume_absorption_color/density,
+  volume_scatter_color/density, volume_anisotropy, thin_wall, bump, noise_scale.
+  Map channels for mat.map_image(channel, image, strength): 0 base color, 1 normal, 2 roughness,
+  3 metallic, 4 emission. Graph materials: `ba guide shaders`.
 
-OPTIONS (all optional; angles in degrees, lengths in meters):
-  color, color2          sRGB tint and secondary vein/grain/pattern color
-  metallic, roughness    0..1
-  roughVar               0..1 procedural roughness breakup
-  coat, coatRough        0..1 clearcoat weight and roughness (default 0.03)
-  coatTint               sRGB clearcoat tint
-  transmission, ior      transmission 0..1, IOR 1..3
-  alpha                  0..1 opacity
-  sss, sssScale          subsurface weight 0..1, scale in meters (default 0.008)
-  sheen, sheenTint       fabric/velvet grazing sheen 0..1 and tint
-  aniso, anisoRot        anisotropy 0..1, rotation in degrees
-  thinFilm, thinFilmIor  iridescence thickness in nm (0..2000), IOR 1..3
-  emission               number (strength), "#hex", or { color, strength }
-  bump, round            bump micro-relief 0..1 (distance 2 mm); round shader bevel radius (m)
-  pattern                none, noise, wood, marble, brushed, pebble, stripes, wave, checker, voronoi, carbon
-  scale                  features/repeats per meter (applies to pattern and map)
-  dirt, dirtColor, dirtDist  local AO crevice darkening (0..1, color, ray distance in m)
-  wear                   0..1 subtle roughness/edge breakup
-  map                    PNG albedo path (sRGB, confined to --root)
+IN-PLACE TWEAKS (no node rebuild):
+  m.set_base_color(r,g,b), m.set_metallic(v), m.set_roughness(v), m.set_emission(r,g,b,strength),
+  m.set_ior(v), m.set_subsurface(v), m.set_alpha(v), m.set_coat(v), m.set_transmission(v),
+  m.set_sheen(v), m.set_anisotropic(v), m.update(spec), m.name()
 
-DECALS (planar UV0 patch offset along face normal; path confined to --root):
-  s.decal("logo.png", { face: "front", at: [0.5, 0.5], size: 0.05, rot: 0, alpha: 1, offset: 0.0005, roughness: 0.25, coat: 0.3 })
-  Scalar `size` sets width in meters and auto-preserves the PNG aspect ratio. Pass [w, h] for explicit size.
-  Decal meshes are tagged automatically so QA and framing skip them.
+MATERIAL SLOTS
+  obj.material_slots() -> [Option<Mat>]
+  obj.set_material_slot(idx, mat)
+  obj.clear_material_slot(idx)
+  obj.clear_materials()
+  Slot order maps to mesh material indices; finish topology and UVs before assigning slots.
 
-STUDIO, WORLD, LIGHTS & FRAMING (zero-trig; call after or before committing parts):
-  studio(preset, opts)   presets: product, daylight, dramatic, warm, dark, clay
-                         opts: { floor: true | false | "#hex" | Mat, world: true | false, exposure: 0, fillRatio: 0.42 }
-                         Idempotent. Adds high-contrast camera-hidden 3-point softboxes, soft gradient world, floor, AgX.
-  world(opts)            { color, strength } or { top, horizon, bottom, strength } (overrides studio world)
-  light(kind, opts)      kind: "area" | "point" | "sun"
-                         opts: { name, at, look: [x,y,z]|Anchor|Part|Shape, color, power, size, angle }
-                         (sun `power` is irradiance e.g. 3; area/point `power` is watts)
-  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
-  frame(target, opts)    target: "all" | Part | Shape | array; opts: azimuth, elevation, view, fov, fill, offset, dof: { focus: "auto"|"Part"|m, fstop }, exclude: [...]
-                         opts: { view: "hero"|"front"|"back"|"left"|"right"|"top"|"iso", azimuth, elevation, fov, fill, offset: [dx,dy,dz] }
-                         Explicit azimuth/elevation override the view preset.
-  camera({ at, look, fov: 36, lens })
+IMAGES, UDIMS & PACKING
+  let img = s.image_load("albedo.png", baku.ColorSpace {})?
+  let raw = s.image_from_rgba8("Bands", 2, 1, [255,85,12,255, 0,110,120,255], baku.ColorSpace {})?
+  let hdr = s.image_from_rgba32f("Lamp", 1, 1, [4.0,0.7,0.2,1.0],
+      baku.ColorSpace { space: "Linear Rec.709", alpha: "premul" })?
+  let found = s.find_image(name)?
+  s.image_save(img, path)?
+  s.image_pack(img)?
+  img.save_png(path)?
+  UDIMs: let tiles = s.image_udim("Tiles", [baku.Tile { number: 1001, image: img },
+      baku.Tile { number: 1012, image: raw }], baku.ColorSpace {})?
+  UV (0,0) starts tile 1001; +1 U advances one tile and +1 V advances ten tiles. Use distinct
+  tile numbers and single-image sources; the set shares color/alpha interpretation.
+
+SAVE & PACK
+  s.save_blend_current("shot.blend")?
+  s.save_blend("frame.blend", 12)?
+  s.save_blend_ex("shot.blend", baku.SaveBlendOptions { relative_remap: true, autopack: true })?
+
+More: ba guide shaders | bake | assets | shape | scene | all
 "##;
 
-const SCENE: &str = r##"ba.shape scene hierarchy, animation, GPU physics, sky/DOF & native import
-Destructure from `ba.shape`: group, inst, key, turntable, timeline, cloth, fluid, rigid, physics, sky, frame, camera, doc, compare.
+const SHADERS: &str = r##"shaders — Blood MatGraph Cycles shader node graphs & wiring
 
-GROUPS & INSTANCING:
-  group(name, children, { pivot: "center" | "bottom" | [x,y,z] | Anchor, at: [0,0,0], rot: [0,0,0], replace: false })
-    Captures children at their current world poses with group rest frame rot=[0,0,0].
-    Any `rot`/`at` passed is an active delta from rest around `pivot` (no double rotation).
-  inst(shapeOrName, transforms, { prefix: "Inst", mat }) -> Part[]
-    transforms: [{ at, rot, scale, mat }, ...] or [[x,y,z], ...]. Writes prefix_0, prefix_1, ...
+EXAMPLE:
+  let g = s.graph("PatinatedBronze")?
+  let noise = g.noise(18.0, 6.0, 0.55)?
+  let ramp = g.color_ramp([baku.RampStop { pos: 0.0, color: [0.10,0.10,0.10,1.0] },
+      baku.RampStop { pos: 1.0, color: [0.80,0.80,0.80,1.0] }])?.input("fac", noise, "fac")?
+  let ao = g.node("ambient_occlusion")?.int("samples", 8)?.float("distance", 0.15)?.input("color", ramp, "color")?
+  let rough = g.map_range(0.3, 0.7, 0.22, 0.58, true)?.input("value", noise, "fac")?
+  let bump = g.bump(0.12, 0.003)?.input("height", noise, "fac")?
+  let bsdf = g.bsdf().vec("base_color", [0.42,0.49,0.54])?.float("metallic", 0.88)?
+      .input("base_color", ao, "color")?.input("roughness", rough, "result")?.input("normal", bump, "normal")?
+  let _ = g.output("surface", bsdf, "BSDF")?
+  // Existing material: let g = existing.graph() then edit g.bsdf(); g.mat is the material.
+  // Volume: g.volume(g.node("volume_absorption")?.vec("color", [0.94,0.1,0.1])?.float("density", 12.0)?, "volume")?
+  // Displacement: g.displacement_out(g.node("displacement")?.float("scale", 0.002)?, "displacement")?
 
-ANIMATION (Euler XYZ extrinsic in degrees; `ease` governs outgoing segment):
-  timeline({ fps: 24, start: 1, end: 24, frame: 1 })
-  key(target, frame, { at, rot, scale }, { ease: "inOut" | "linear" | "step" })
-    Strictly absolute in target's rest/local space (use `doc.update` for relative deltas).
-    target: Part | Group | "camera" | name.
-  turntable(frames, { fps: 24, target: "all", azimuth: 32, elevation: 18, fov: 36, fill: 0.82, turns: 1, loop: true })
-    Orbits the camera (never geometry). With loop: true, steps by 360*turns/frames (no duplicate seam frame).
-    Also sets timeline start=1, end=frames, fps.
+NODE ACCESS & SOCKET EDITING
+  s.graph("Mat") creates a material graph; existing.graph() edits a PBR material.
+  g.bsdf() addresses the original Principled node; g.node("kind") creates/adds a Cycles node.
+  Every setter returns its node: .float(key,v), .int(key,v), .flag(key,v), .vec(key,v), .text(key,v),
+  .image(path), .ramp(pos, rgba), .input(inlet, source, outlet), .uv_map(name), .image_id(img).
+  Closures wire with .input("closure1"|"closure2", node, "BSDF") and outputs with
+  g.output("surface"|"volume"|"displacement", node, outlet); g.surface/g.volume/g.displacement_out
+  are the named shorthands. g.mat assigns the material to objects with o.mat(g.mat).
 
-NATIVE GPU PHYSICS (runs directly inside `ba run` / `ba_run`, zero daemon fallback):
-  plane(0.9, 0.9, { segs: 48 }).z0(0.85).put("Drape");
-  cloth("Drape", { preset: "linen"|"silk"|"cotton_twill"|"wool_coat"|"denim"|"leather"|"jersey", frames: 60, colliders: ["Pedestal"], thickness: 0.008, substeps: 16, pin: "top"|"corners" })
-  fluid({ preset: "water"|"honey"|"oil"|"milk", resolution: 48, frames: 24, center: [0,0,0.5], size: 0.6, colliders: ["Bowl"], mat: "water" })
-  rigid([{ name: "Box", mass: 1.0 }, { name: "Table", static: true }], { frames: 60, floorZ: 0 })
-  (Also works via `ba.cloth.solve`, `ba.fluid.solve`, `ba.rigid.solve`, or auto-solved `physics(target, { kind, frames })`.)
+BUILDERS & TEXTURES
+  Closures: g.principled(), g.principled_volume(density,anisotropy,color),
+    g.principled_hair(melanin,roughness), g.glass(ior,roughness), g.emission(color,strength),
+    g.transparent(color), g.mix_shader(fac), g.add_shader()
+  Inputs: g.tex_coord(), g.mapping(loc,rot,scale), g.geometry(), g.light_path(), g.attribute(name),
+    g.fresnel(ior), g.layer_weight(blend), g.ao(distance,samples), g.bevel_node(radius,samples)
+  Textures: g.noise(scale,detail,roughness), g.voronoi(scale,feature), g.wave(scale,wave_type),
+    g.brick(scale), g.checker(scale), g.white_noise(), g.gabor(scale,frequency),
+    g.image_tex(path,colorspace), g.image_tex_id(img,colorspace)
+  Math/Color: g.color_ramp(stops), g.bump(strength,distance), g.displacement(scale,midlevel),
+    g.normal_map(strength,space), g.math(op), g.vector_math(op), g.mix_color(blend_type,fac),
+    g.map_range(from_min,from_max,to_min,to_max,clamp), g.clamp(min,max), g.blackbody(K)
+  Look helpers: g.make_grime(base_rgb,grime_rgb,amount,scale),
+    g.make_worn_metal(base_rgb,edge_rgb,roughness,wear,scale), g.make_glass(tint,ior,roughness),
+    g.make_emissive(rgb,strength), g.make_weathering(base,dust,dirt,amount,scale),
+    g.make_parallax_window(interior_path,depth,tint,emission_strength)
+  Socket names are case-sensitive; use .text for strings/enums and .input for links.
+  Check graphs with s.lint()? before rendering.
 
-NATIVE IMPORT, SKY & DOF:
-  doc.import("model.glb" | "scene.blend" | "part.obj" | "part.stl", { prefix, at, scale })  // or CLI: ba run --in a.blend --in b.glb edit.js
-  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
-  frame("all", { azimuth: 32, elevation: 18, dof: { focus: "auto" | "Part" | 1.5, fstop: 2.0 }, exclude: ["Sea"] })
-
-SURGICAL LIVE EDITS (on a persistent --session; never rebuilds unrelated parts!):
-  doc.list(prefix)               -> [{ name, kind, mat, visible, bbox }]
-  doc.has(name) | doc.get(name)  -> boolean | Part
-  doc.update(name, { at, move, rot, rotBy, scale, pivot, mat, visible })
-  doc.replace(name, newShape)    swaps geometry while preserving name and existing material (unless newShape sets .mat)
-  doc.toShape(name)              reads a live part back into an immutable Shape for CSG
-  doc.cut(name, cutterShape) | doc.add(name, addShape)   in-place boolean without rebuilding
-  doc.remove(name) | doc.rename(oldName, newName) | doc.ungroup(name) | doc.clearKeys(target)
-  doc.clear() | doc.bounds(nameOrNames) -> { min, max, size, center } | doc.info() | doc.import(path, opts)
+More: ba guide materials | bake | shape | scene | all
 "##;
 
-const QA: &str = r##"ba.shape inline QA, contact sheets & self-teaching error codes
-INLINE QA (auto-appended to `ba run` and `ba program.run` JSON):
-  qa({ groundZ, allowFloating: [], pairs: [["A", "B"]] })
-    Returns: { ok, geometryOk, parts, watertight, open: [{ name, boundaryEdges }],
-      nonManifold, nonWatertight, triangles, defaultMat, lights, bbox, floating, clearances, warnings }
-    - Studio floor, lights, cameras, and decal patches are excluded from counts and checks.
-    - `floating` uses a 3D AABB contact-graph rooted at grounded parts (cantilevered/pinned parts pass).
-    - `clearances` evaluates explicit `pairs`; negative `gap_m` = penetration depth.
-      Thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
-  clearance(a, b) -> { a, b, gap_m, status }
+const BAKE: &str = r##"bake — Blood Cycles bakes, lightmaps & selected-to-active
 
-NATIVE IMPORT, SKY, DOF & GPU PHYSICS (all pure-Rust inside ba run / ba_run, zero daemon fallback):
-  doc.import("model.glb" | "scene.blend" | "part.obj" | "part.stl", { prefix, at, scale })  // or CLI: ba run --in a.blend --in b.glb edit.js
-  sky("nishita", { sunElevation: 14, sunRotation: 35, air: 1, dust: 1.2, ozone: 1.2, strength: 0.35 })
-  frame("all", { azimuth: 32, elevation: 18, dof: { focus: "auto" | "Part" | 1.5, fstop: 2.0 } })
-  plane(0.9, 0.9, { segs: 48 }).z0(0.85).put("Cloth"); cloth("Cloth", { preset: "linen"|"silk"|"cotton_twill"|"wool_coat"|"denim"|"leather"|"jersey", frames: 60, colliders: [...] })
-  fluid({ preset: "water"|"honey"|"oil"|"milk", resolution: 48, frames: 24, center: [0,0,0.5], size: 0.6, colliders: [...] })
-  rigid([{ name: "Box", mass: 1.0 }, { name: "Table", static: true }], { frames: 60 })  // also ba.cloth.solve / ba.fluid.solve / ba.rigid.solve
+BAKE OPTIONS EXAMPLE:
+  let target = s.object("Hero")?
+  let high = s.object("HeroHigh")?
+  let opts = baku.BakeOptions {
+      kind: .Diffuse,
+      pass_filter: [.Direct, .Indirect],
+      uv_layer: "Lightmap",
+      width: 2048,
+      height: 2048,
+      samples: 192,
+      device: "GPU",
+      margin: 6,
+      margin_type: .AdjacentFaces,
+      normal_space: .Tangent,
+      format: .Auto,
+      image_name: "HeroDiffuse",
+      material_slots: [0],
+  }
+  obj.bake(opts)?
+  s.bake_object(target, opts)?
+  s.bake_selected_to_active(target, [high], opts)?
 
-MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; native on ba-core, attaches PNGs):
-  ba run scene.js --views four_angles|orbit|ortho3 --render sheet.png --spp 16
-  Visual QA:  render.contact_sheet | image.diff (PSNR/SSIM + diff heatmap) | image.stats
-  Audits:     scene.lint | scene.overlaps | scene.validate | scene.inspect | spatial.clearance | spatial.section | mesh.compare | mesh.inspect
-  Versions:   snapshot.save | snapshot.diff | snapshot.restore | camera.fit | camera.project
+BAKE ENUMS
+  baku.BakeType:       .Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow, .Emit,
+                       .Environment, .Normal, .Roughness, .Uv, .Position
+  baku.BakePassFilter: .Direct, .Indirect, .Color, .Diffuse, .Glossy, .Transmission, .Emit
+  baku.BakeNormalSpace: .Tangent, .Object, .World
+  baku.BakeMarginType: .Extend, .AdjacentFaces
+  baku.BakeFormat:     .Auto, .Exr32, .Png16, .Png8
+  BakeOptions fields: kind (BakeType), pass_filter, uv_layer, width, height, samples, device,
+  margin, margin_type, normal_space, format, path, image_name, material_slots, frame, unwrap, and
+  selected-to-active cage settings (use_cage, cage_object, cage_extrusion, max_ray_distance).
+  image_name names the baked image; material_slots limits slots; path writes a file.
+  obj.bake(opts) and s.bake_object(target, opts) bake one object; s.bake_selected_to_active
+  projects high-poly [high] sources onto the low target. All require a UV mesh and freeze shutter
+  motion; use a lit scene for Combined/Diffuse/Glossy.
 
-ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-pasteable fix):
-  BA1xx  Lookdev/Material/Decal (BA101 color, BA102 preset, BA103 mat key, BA104 range, BA105 image path)
-  BA2xx  Scene/Identity/Camera  (BA201 duplicate name, BA202 missing part, BA203 anchor, BA204 empty scene, BA205 frame/camera)
-  BA3xx  Geometry/Ops           (BA301 op/key, BA302 dim/count/axis, BA303 empty boolean, BA304 fillet radius,
-                                 BA305 degenerate/solid, BA306 edge mask, BA307 face selector, BA308 disjoint cut warn)
-  BA4xx  CLI/Discovery/Worker   (BA401 guide topic, BA402 strict native violation, BA403 missing worker, BA404 view preset)
-  BA5xx  QA Warnings            (BA501 floating, BA502 intersecting, BA504 open/non-watertight mesh, BA505 scale, BA506 zero lights)
+LIGHTMAP WORKFLOW:
+  let low = s.object("HeroLow")?
+  low.uv_unwrap("Lightmap", "angle", 0.02)?.uv_lightmap_pack(0.02)?
+  low.uv_set_active_render("Lightmap")?
+  low.bake(baku.BakeOptions { kind: .Combined, pass_filter: [.Direct, .Indirect], uv_layer: "Lightmap",
+      width: 2048, height: 2048, samples: 192, device: "GPU", margin: 6, format: .Auto,
+      image_name: "HeroLightmap", material_slots: [0] })?
+  Color textures use image_name/material_slots or path; save the material or .blend after baking
+  to keep packed images, and verify the pass against a lit render.
+
+CLI:
+  ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT \
+    --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU
+  ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]'
+  ba bake.snow bakes porous-snow maps for a snow index and frame; run ba describe bake.snow --full.
+  ba describe bake.cycles --full lists every BakeOptions field.
+
+More: ba guide materials | snow | assets | shape | all
 "##;
 
-const CLI: &str = r##"ba run — single-command Blood 0.0.20 direct-engine workflow
+const ASSETS: &str = r##"assets — Blood game-asset import/export, animation & vertex-color modes
+
+IMPORT:
+  let prop = s.import_asset("props/crate.glb")?
+  let body = prop.part("Body")?
+  let _ = prop.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?.scale(1.0, 1.0, 1.0)?
+  s.import_asset auto-detects .blend, .glb/.gltf, .fbx, .obj, .stl, .ply, .usd/.usda and .bvh.
+  Also: s.import_blend(path), s.import_glb(path), s.humanoid(path), s.link_asset(blend_path,name,override).
+  Asset parts return ordinary Obj handles usable with materials, clearance, decals and colliders.
+
+EXPORT:
+  let _ = s.export_asset_ex("model.glb", baku.ExportOptions {
+      animations: true,
+      animation_mode: .Actions,
+      vertex_colors: .Material,
+      all_vertex_colors: true,
+      draco: false,
+      selected_only: false,
+  })?
+  s.export_asset(frame, path) writes by extension using defaults.
+  ExportOptions carries selected_only, draco, animations, animation_mode, vertex_colors and
+  all_vertex_colors. AnimationMode values: .Actions, .NlaTracks, .ActiveActions, .Scene.
+  Vertex color layers COLOR_0, COLOR_1 and COLOR_2 export through vertex_colors; .Material
+  writes the material-visible color, all_vertex_colors exports every stored layer.
+
+CLI:
+  ba asset.import --path hero.glb
+  ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS
+
+More: ba guide shape | materials | bake | snow | scene | all
+"##;
+
+const SNOW: &str = r##"snow — Blood native GPU MPM snow, porous snow-liquid coupling & snow maps
+
+BUILD (declare after all solids are keyed; frame n matches film frame n):
+  let idx = s.snow(baku.Snow {
+      materials: [baku.snow_powder()],
+      cell: 0.014,
+      min: [-0.9, -0.6, -0.05], max: [0.9, 0.7, 1.1],
+      last_frame: 48u32,
+      solids: [
+          baku.SnowSolid.plane_z(0.0).with_grip(0.6, 300.0),
+          baku.SnowSolid.mesh(body).with_grip(0.35, 60.0),
+      ],
+      covers: [baku.SnowCover.on([ground, body], 0.09).within([-0.85, -0.55], [0.85, 0.65])],
+      wind: .Some { value: baku.SnowWind { velocity: [0.8, 0.2, 0.0] } },
+      fall: .Some { value: baku.SnowFall { flakes: 6000u32, accumulation: 1.0 } },
+  })?
+  Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
+  Solids: baku.SnowSolid.mesh(o).with_grip(friction,adhesion) | .plane_z(z) | .plane(point,normal) |
+          .box(center,half_extents) | .sphere(center,r) | .capsule(a,b,r) |
+          .cylinder(center,r,half_height); .with_shell(shell) adds a bonded crust.
+  Stats & look: s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03).
+  Set cache: "path" to solve once and replay; leave look alone for the built-in snow shader.
+
+SNOW-LIQUID COUPLING (two-way GPU, auto-enabled when snow and liquid overlap):
+  s.couple_snow_liquid(true)?
+  s.snow_liquid_coupling(baku.SnowLiquidCoupling { momentum_transfer: 1.2, wet_rate: 3.5,
+      melt_rate: 1.0, porosity_drag: 12.0, stain_absorption: 9.0, stain_wicking: 0.2,
+      liquid_temp_c: 37.0 })?
+  Infiltration uses Darcy-Richards permeability; Stefan enthalpy melts warm liquid into 0 C
+  meltwater, refreezes sub-zero liquid into snow_glaze, darkens wet snow (snow_state.b) and
+  stains pigmented liquid (snow_stain). Disable with s.couple_snow_liquid(false)?.
+
+MATERIALIZE & BAKE MAPS:
+  let mesh = s.snow_materialize(idx, frame, "SnowMesh")?
+  let maps = s.snow_bake_maps(idx, frame, baku.SnowBakeOptions {
+      output_dir: "maps", maps: ["height", "normal", "delta", "stain", "soak"],
+      format: .Exr32, width: 1024, height: 1024,
+      normal_space: .Tangent, target: "", margin_px: 4,
+  })?
+  Maps: height, normal, delta, stain, soak. target selects an object or "" for the snow surface.
+  CLI: ba bake.snow bakes porous-snow maps (formats and fields: ba describe bake.snow --full).
+
+More: ba guide bake | fluid | assets | scene | all
+"##;
+
+const FLUID: &str = r##"fluid — Blood native GPU APIC/FLIP liquids, smoke, rain & Beer-Lambert optics
+
+LIQUID JET / BLOOD JET (leave material: .None for automatic multi-node Beer-Lambert optics):
+  let jet = baku.Fluid {
+      look: baku.liquid(.ArterialBlood),
+      origin: [0.0, 0.0, 0.26], velocity: [2.7, 0.0, 3.0], radius: 0.073, last: 13,
+      min: [-1.0, -1.0, -0.25], max: [2.0, 1.0, 1.75], grid: [192, 128, 128],
+      colliders: [baku.FluidCollider.mesh(plate, true),
+                  baku.FluidCollider.box([0.0, 0.0, -0.08], [1.9, 1.1, 0.08], true)],
+      shear: baku.AirShear { rate: 170.0, weber: 1.5, eject: 0.32 },
+  }
+  s.jet(jet)?
+  s.blood_jet(jet)?
+  Presets: baku.liquid(.Water|.ArterialBlood|.ThickBlood|.Honey|.Oil|.Milk|.Slime|.Ooze|.Mercury);
+  a custom look is baku.BeerLambert { ... } in look.optics. Fluid preset names also accept
+  "water", "blood", "thick_blood", "slime", "goo", "honey", "oil", "milk", "mercury".
+  Multi-emitter: s.liquid(baku.Fluid { emitters: [baku.FluidEmitter.jet(origin, velocity, radius, first, last)],
+      colliders: [baku.FluidCollider.mesh(obj, true).with_adhesion(24.0)] })?; emitters also offer
+      .box, .sphere, .cylinder, .mesh, .mesh_surface, .crown_ring and .wall_splat.
+  Leave material: .None; ArterialBlood/ThickBlood build the complete blood shader graph.
+  Registry colliders explicitly; mesh colliders freeze their world pose. Frame 0 is initial state.
+
+RAIN, RECEIVERS & GLASS (leave material: .None; receivers are native layers):
+  s.blood_rain(baku.Rain {
+      drops: 12000, wind: [-0.9, 0.15], shutter_angle: 145.0,
+      optics: .Some { value: baku.RainOptics { width: 2.65, opacity: 0.9, glint: 21.0 } },
+      pool: .Some { value: baku.Puddle { center: [0.2, -0.4], radius: [0.84, 0.45], z: 0.001 } },
+  })?
+  s.rain(baku.Rain { ... })?
+  Receivers: pool/puddle (road_z, depth_mm, wet rim, preroll; also "blood_pool", "asphalt_puddle"),
+  shallow_water (grid, origin_xy, size_xy, depth, surface_z), thin_film (wall runoff) and
+  surface_drops (glass_rain, blood_on_glass, oil_beads; pane origin/tangents/count/sliding).
+  Use puddle instead of shallow_water and surface_drops instead of thin_film per field.
+
+SMOKE, FIRE & REPLAY:
+  s.vdb_smoke(baku.VdbSmoke { ... })?            // smoke.save_vdb(path, frame)?
+  s.smoke_ex(baku.SmokeEx { ... }, [emitters], [collider_ids])?
+  s.sequence("take", .None)?                      // replay recorded liquid/spray frames
+  CLI: ba fluid solve --scene rain --frames 8 --out-dir /tmp/rain-cache; ba fluid presets.
+  See ba describe fluid.solve --full for raw physics/optics fields and receiver recipes.
+
+More: ba guide snow | scene | bake | qa | all
+"##;
+
+const RIG: &str = r##"rig — Blood skeletal rigging, humanoid staging, armature pose & IK
+
+STAGE REAL CHARACTERS (never build humans or tailored garments from primitives):
+  1. Author a staged .blend or .glb with visible meshes, active UVs, materials, skin weights and
+     the bound armature; keep props separate.
+  2. Load it:
+     let actor = s.humanoid("rigged/hero.glb")?.at(0.0, 0.2, 0.0)?.rot(0.0, 0.0, 0.0)?
+     let boot = actor.asset.part("Boot.L")?
+  3. Pose and animate:
+     actor.motion("walk.bmot", 0)?
+     actor.pose("clavicle_l", 0.1, 0.0, -0.2)?
+  Humanoid.pose takes local bone angles in radians; a static pose overrides that joint's motion.
+  .motion(path, start) reads matching-name BMOT rotations and root displacement relative to the
+  first sample. Match clip and film fps (one clip sample advances per frame). Retarget other
+  skeletons before import. Local blend actions sample at the film frame.
+
+DIRECT ARMATURE POSE & IK (needs Baku, BakuExt):
+  let rig = s.object("HeroRig")?
+  s.armature_set_bone_pose(rig, "upper_arm_l", 12, [0.0, 0.0, 0.3826834, 0.9238795])?
+  s.armature_set_bone_pose_loc(rig, "root", 12, [0.0, 0.0, 0.0, 1.0], [0.0, 0.4, 0.0])?
+  s.solve_fullbody_ik(rig, 12, "hand_r", 3, [0.65, -0.25, 0.95], 24)?
+  Bone poses are quaternion xyzw per frame; IK solves the chain ending at end_bone (chain_len
+  bones, max iterations) to target_xyz.
+
+ASSET INTEROP:
+  let prop = s.import_asset("rigged/prop.fbx")?
+  let grip = prop.part("Handle")?
+  See ba guide assets for s.import_blend, s.import_glb, s.link_asset and s.export_asset_ex.
+  Keep the prop separate from the character mesh; check hand, foot and garment contact with
+  s.clearance(hand, prop) and s.overlaps([...]) from two views before rendering.
+
+More: ba guide assets | scene | qa | all
+"##;
+
+const SCENE: &str = r##"scene — Blood scene hierarchy, animation, physics, cameras, lighting & rendering
+
+HIERARCHY & COLLECTIONS
+  s.collection(name), s.collections(), s.find_collection(name), c.objects(), c.all_objects()
+  o.parent(p), o.unparent(), o.parent_obj(), o.children(), o.duplicate(name), o.instance(name),
+  o.delete(), o.hide(), o.show(), o.is_hidden()
+
+ANIMATION (frames are absolute integers from zero; keys interpolate and hold endpoints):
+  s.frame(f), s.current_frame(), s.frame_range(start, end), s.fps(24)
+  o.key_loc(frame,x,y,z), o.key_rot(frame,rx,ry,rz), o.key_scale(frame,sx,sy,sz),
+  o.key_shape_key_named(name, frame, value), o.interp(channel, .Linear|.Bezier|.Step)
+    (channel 0 all, 1 location, 2 rotation, 3 scale, 4 shape keys)
+  Light keys: light.key_energy/key_color/key_temperature/key_spread/interp
+  Camera keys: s.camera_key_loc/target/lens/dof, s.camera_shutter, s.camera_interp
+  Shape keys: let lift = o.shape_key("Lift", xyz)?; lift.set(0.5)?; lift.key(12, 1.0)?
+  Shots & beats: s.shot(baku.Shot { frame, name, camera })?, s.beat(baku.Beat { frame, name })?
+  Camera: camera(lens_mm).at(eye).look_at(target).dof(focus_m, fstop).exposure(dur).interval(a,b).glide()
+  A static transform write sets the pose and is overridden on frames carrying keys; call s.frame(f)?
+  before measuring animated geometry.
+
+CAMERAS, LIGHTING & WORLD
+  s.add_camera(name, cam), s.camera(name), s.active_camera(), s.cameras(), s.camera_ex(baku.CameraEx { ... })
+  s.sky(r,g,b), s.atmosphere(elev,rot,aerosol,strength), s.hdri(path,strength,rot)
+  s.world_fog(baku.WorldFog { ... }), s.world_sky(baku.WorldSky { ... }), s.world_hdri(path,strength,rot,tint)
+  s.light(baku.area(watts, side).at(x,y,z).look_at(tx,ty,tz).temperature(k))?
+  s.light(baku.point(watts, radius)) | baku.sun(irradiance, angle) | baku.spot(watts, angle, blend)
+  LightHandle: .at, .look_at, .energy, .color, .temperature, .spread, .shadow,
+    .ray_visibility(mask), .hide_from_camera(), .show_in_camera(), .key_energy, .key_color
+  Ray bits: RAY_CAMERA 1, RAY_DIFFUSE 2, RAY_GLOSSY 4, RAY_TRANSMISSION 8, RAY_VOLUME 16,
+    RAY_SHADOW 32, RAY_ALL 63.
+  s.color_config(baku.ColorConfig { view_transform: "AgX", look: "", exposure: 0.0, gamma: 1.0 })
+
+GPU PHYSICS (native in ba run / program.run):
+  rigid:  let bodies: [baku.Body; 2] = [floor.body(0,[2.0,2.0,0.05],0.0), ball.body(1,[0.2,0.0,0.0],0.5)]
+          s.rigid(baku.Rigid { frames: 48 }, bodies)?
+  cloth:  flag.cloth(baku.Cloth { frames: 48, wind: [0.0,-3.0,0.0] }, pins, [floor.id, ball.id])?
+          pin weight per point; presets 0-6 cotton twill, denim, wool coat, silk, leather, jersey, linen.
+  soft:   o.soft_body(baku.Cloth { frames: 48 }, baku.SoftBody { resolution: 8, material: 4 }, pins, ids)?
+          presets 0-5 flesh, muscle, foam, silicone, jelly, firm rubber.
+  hair:   s.curves("Line", material, xyz, radii, offsets)?; strands.hair(baku.Hair { ... }, spheres)?
+  fields: s.force_field(baku.ForceField { ... })?; s.clear_force_fields()?
+  Fluid, rain, smoke and snow: ba guide fluid | snow.
+
+RENDERING & OUTPUT
+  let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
+  s.render(film, "hero.png", frame)?
+  s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
+  s.views("four_angles", film, "scale.png", baku.Views { rulers: true, targets: [pedestal] })?
+  s.render_sequence(film, "frames/", baku.SequenceOptions { start_frame: 1, end_frame: 48 })?
+  s.render_video(film, "out.mp4", baku.RenderVideoOptions { start_frame: 1, end_frame: 48,
+      preset: baku.BA_VIDEO_PREVIEW, denoise: true })?
+  s.beats(film, "out_beats/", [baku.BeatMark { label: "impact", frame: 6 }], baku.BeatsOptions { ... })?
+  s.render_aovs(film, frame, "beauty,normal,depth,albedo", "check.exr")?  // AO/clay overrides too
+  s.save_blend_current("shot.blend")?, s.save_blend("frame.blend", frame)?, s.open_native("scene.blend")
+
+More: ba guide shape | materials | shaders | bake | assets | snow | fluid | rig | qa | all
+"##;
+
+const QA: &str = r##"qa — Blood inline QA, clearance, contact sheets & error codes
+
+INLINE QA INSIDE BLOOD PROGRAMS:
+  s.lint()?                               // validates scene export before save/render
+  s.clearance(a, b)                       // signed clearance report (metres)
+  baku.clearance(a, b)                    // fast AABB signed distance in metres
+  baku.clearance_exact(a, b)?             // welded-BVH surface distance and witnesses
+  s.overlaps([a, b])?                     // mesh intersections, excluding mere touch
+  let segs = o.section(origin, normal)?   // world-space slice segments
+  baku.image_stats("after.png")?          // mean/min/max/std luma, clipped_pct, is_blank
+  baku.visual_diff("before.png", "after.png", "diff.png")?
+  baku.is_blank("frame.png")?
+  Framing: s.camera_fit(targets, film, azimuth, elevation, fill, lens)?, cam.project(film, xyz)?,
+  cam.unproject(film, xyd)?; s.frame(f)? selects the sample frame before measuring.
+
+CLI & MCP CHECKS (same params/results as commands):
+  ba lint --frames 1:48 --step 2 --near-gap-mm 5 --save-baseline before.json
+  ba spatial.clearance --a Foot --b Floor --frame 12
+  ba spatial.section --object Pipe --axis z --value 1
+  ba scene.inspect --type_filter MESH --name_prefix Hero
+  ba scene.validate ; ba scene.overlaps --objects A,B --exact true
+  ba camera.fit --points '[...]' --reference target.png --render last.png
+  ba render.contact_sheet --path check.png --cols 2 --preset workbench --views '[...]'
+  ba image stats frame.png --box 0,0,399,299 --luma-above 200
+  ba image diff A.png B.png ; ba image diff --sequence 'frame_*.exr'
+  MCP: ba_describe {command:"spatial.clearance", full:true}; ba_exec {command, params}.
+  Advisory JSON only: no render depends on lint; --fail-on error|warning makes findings exit 6.
+  Contact thresholds: < -0.0005 intersecting | <= 0.0005 contact | <= 0.005 near | else clear.
+  Thresholds use metres; clearance measures surfaces, not whole-body bounding boxes.
+
+ERROR CODES (single-line diagnostics with got, help and copy-pasteable fix):
+  BA1xx  Lookdev/Material (BA101 color, BA102 preset, BA103 material key, BA104 range, BA105 image path)
+  BA2xx  Scene/Identity/Camera (BA201 duplicate name, BA202 missing part, BA203 anchor, BA204 empty scene,
+         BA205 frame/camera)
+  BA3xx  Geometry/Ops (BA301 op/key, BA302 dim/count/axis, BA303 empty boolean, BA304 bevel radius,
+         BA305 degenerate/solid, BA306 edge mask, BA307 face selector, BA308 disjoint cut)
+  BA4xx  CLI/Discovery/Worker (BA401 guide topic, BA402 native strict violation, BA403 missing worker,
+         BA404 view preset)
+  BA5xx  QA warnings (BA501 floating, BA502 intersecting, BA504 open/non-watertight mesh, BA505 scale,
+         BA506 zero lights)
+  First difference: inspect error.details.first_difference (kind, name, section, block) and run scene.validate.
+  Compositor search cue: compositing_node_group; see ba search compositor.
+
+More: ba guide scene | bake | assets | snow | fluid | all
+"##;
+
+const RUN: &str = r##"run — single-command Blood 0.0.20 direct-engine workflow
 Usage: ba run <program.blood | -> [options]
   Compiles Blood 0.0.20 source into a BLAKE3-cached cdylib, executes `pub fn run(s: baku.Scene)`
   atomically in-place on NativeEngine (with rollback on error), appends inline QA, and optionally
@@ -322,6 +634,11 @@ Examples:
   ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU
   ba run scene.blood --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
   ba run --session desk relight.blood --render edited.png --frames 4 --out-dir frames --device GPU
+  ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU
+  ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]'
+  ba bake.snow --snow-index 0 --frame 12 --output-dir maps --format exr32 --width 1024 --height 1024
+  ba asset.import --path hero.glb
+  ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS
 "##;
 
 pub fn manifest() -> &'static str {
@@ -331,79 +648,43 @@ pub fn manifest() -> &'static str {
 pub fn lookup(name: &str) -> Option<String> {
     match name.to_ascii_lowercase().as_str() {
         "blood" | "baku" | "sdk" | "program" => Some(BLOOD.to_owned()),
-        "shape" => Some(CORE.to_owned()),
+        "run" | "cli" => Some(RUN.to_owned()),
+        "shape" | "model" | "modeling" | "lod" | "uv" => Some(CORE.to_owned()),
         "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
         "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
+        "bake" | "baking" | "lightmap" | "lightmaps" => Some(BAKE.to_owned()),
+        "assets" | "asset" | "export" | "import" | "gltf" | "pipeline" => Some(ASSETS.to_owned()),
+        "snow" => Some(SNOW.to_owned()),
+        "fluid" | "liquid" | "smoke" | "rain" => Some(FLUID.to_owned()),
         "rig" | "rigging" | "armature" | "skin" | "ik" | "pose" => Some(RIG.to_owned()),
         "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
-        "run" => Some(CLI.to_owned()),
         "all" => Some(format!(
-            "{BLOOD}\n{CLI}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{RIG}\n{SCENE}\n{QA}"
+            "{BLOOD}\n{RUN}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{BAKE}\n{ASSETS}\n{SNOW}\n{FLUID}\n{RIG}\n{SCENE}\n{QA}"
         )),
         _ => None,
     }
 }
-const SHADERS: &str = r##"shaders — declarative Cycles shader graph builder (`mat.graph` & `world.graph`)
-Compiles straight to real Blender 5.3 `bNodeTree` SDNA (and BSG1 Cycles nodes).
-Hex/sRGB strings (`"#rrggbb"`) are automatically converted to linear RGBA.
-
-EXAMPLE:
-  const bronze = mat.graph(n => {
-    const ao = n.ambientOcclusion({ distance: 0.04, samples: 8 }).ao;
-    const ns = n.noise({ scale: 18, detail: 6, vector: n.texCoord().object }).fac;
-    const col = n.mix("#1f6e5c", "#8c6239", n.mapRange(ao, { fromMin: 0.2, fromMax: 0.85 }));
-    const rough = n.mapRange(ns, { fromMin: 0.3, fromMax: 0.7, toMin: 0.22, toMax: 0.58 });
-    const bump = n.bump(ns, { strength: 0.12, distance: 0.003, normal: n.bevel(0.004) });
-    return { surface: n.principled({ color: col, metallic: 0.88, roughness: rough, normal: bump }), displacement: n.displacement(ns, { scale: 0.002 }) };
-  }, { name: "PatinatedBronze", displacement: "both" }); // "bump" | "true" | "both"
-
-  // Volume + LightPath + Blackbody:
-  const glow = mat.graph(n => n.mixShader(n.glass({ color: "#80e0ff", ior: 1.5 }), n.transparent("#c0f4ff"), n.lightPath().isShadowRay));
-  const filament = mat.graph(n => n.emission(n.blackbody(2400), 18));
-  const haze = mat.graph(n => ({ volume: n.volumePrincipled({ color: "#d8c8b0", density: 0.08, anisotropy: 0.4 }) }));
-  world.graph(n => n.background(n.sky({ sunElevation: 4, sunRotation: 30, dust: 1.8 }), 0.3));
-
-NODES (`n.*` — unknown node/socket throws BA104/BA103 with fuzzy suggestions):
-  BSDFs:   principled, mixShader(a,b,fac), addShader(a,b), diffuse, glossy, glass, refraction,
-           transparent, translucent, emission(col,str), anisotropic, toon, hair, holdout, preset(name,overrides)
-  Volume:  volumePrincipled, volumeAbsorption, volumeScatter
-  Inputs:  texCoord, mapping, geometry, objectInfo, lightPath, layerWeight, fresnel,
-           ambientOcclusion (alias ao), bevel, cameraData, attribute(name), uvMap(name), vertexColor(name)
-  Texture: noise, voronoi, wave, brick, checker, gradient, image(path), sky(opts)
-  Math/Col:colorRamp(fac, [[pos, col], ...]), mix(a,b,fac,{blend,clamp}), math(op,a,b),
-           vectorMath(op,a,b,scale), mapRange(val,{fromMin,fromMax,toMin,toMax,clamp}), clamp(val,min,max),
-           separateXYZ, combineXYZ, separateColor, combineColor, hueSat, brightContrast, gamma, invert,
-           blackbody(K), bump(h,opts), normalMap(col,opts), displacement(h,opts), rgb(col), value(v), background
-"##;
-
-const RIG: &str = r##"rig — declarative skeletal rigging, skinning, IK & pose animation
-Compiles straight to real Blender 5.3 SDNA: `bArmature`, `Bone`, `bPose`, `bPoseChannel`,
-`bConstraint` (IK, TrackTo, DampedTrack, CopyRotation, LimitRotation), `ArmatureModifierData`,
-`bDeformGroup` + `MDeformVert` weights, and `bAction`/`ActionSlot` pose F-curves. Zero EDIT/POSE switching!
-
-EXAMPLE:
-  const { rig, capsule, key, doc } = ba.shape;
-  const r = rig("Hero", {
-    root:    { head: [0, 0, 0], tail: [0, 0, 0.4] },
-    spine:   { parent: "root", tail: [0, 0, 0.85] },       // omitted head -> parent.tail (connected!)
-    arm_L:   { parent: "spine", head: [0.2, 0, 0.8], tail: [0.5, 0, 0.8], connect: false },
-    fore_L:  { parent: "arm_L", tail: [0.8, 0, 0.8] },
-  });
-  bodyPart.skin(r, "auto");                                // smooth top-4 capsule weights
-  // or rigid: armPart.skin(r, "arm_L"); or region: p.skin(r, { spine: { zMin: 0.4 }, root: { zMax: 0.45 } });
-  r.ik("fore_L", { target: [0.65, -0.25, 0.95], chainLen: 2, pole: [0.4, 0.4, 0.8], poleAngle: 0 });
-  r.constrain("spine", "limit_rotation", { x: [-30, 30], z: [-45, 45] });
-  r.pose({ spine: { rot: [10, 0, 5] } });                  // Euler XYZ degrees
-  key(r, 1, { arm_L: { rot: [0, 0, 0] } });
-  key(r, 4, { arm_L: { rot: [35, 0, -25] }, fore_L: { rot: [45, 0, 0] } });
-  // NOTE: A static IK target overrides FK key(r, f, ...) on that chain; animate the target EMPTY `key("Hero_IK_fore_L", f, { at })` or omit IK on FK-keyed bones.
-  // Render with: ba run scene.blood --frames 4 --out-dir frames --render final.png --device GPU
-"##;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOPICS: &[&str] = &[
+        "blood",
+        "run",
+        "shape",
+        "materials",
+        "shaders",
+        "bake",
+        "assets",
+        "snow",
+        "fluid",
+        "rig",
+        "scene",
+        "qa",
+        "all",
+    ];
 
     #[test]
     fn manifest_leads_with_blood_and_blood_guide_covers_sdk() {
@@ -442,5 +723,58 @@ mod tests {
         let run_doc = lookup("run").expect("ba guide run must exist");
         assert!(run_doc.contains("scene.blood"));
         assert!(!run_doc.contains("scene.js"));
+        for alias in ["model", "modeling", "lod", "uv"] {
+            assert!(lookup(alias).is_some(), "shape alias {alias} missing");
+        }
+        for alias in ["baking", "lightmap", "lightmaps"] {
+            assert!(lookup(alias).is_some(), "bake alias {alias} missing");
+        }
+        for alias in ["asset", "export", "import", "gltf", "pipeline"] {
+            assert!(lookup(alias).is_some(), "asset alias {alias} missing");
+        }
+        for alias in ["liquid", "smoke", "rain"] {
+            assert!(lookup(alias).is_some(), "fluid alias {alias} missing");
+        }
+        let all = lookup("all").expect("ba guide all must exist");
+        for topic in TOPICS {
+            if *topic != "all" {
+                assert!(
+                    all.contains(lookup(topic).unwrap().as_str()),
+                    "all missing {topic}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_guide_topic_contains_dead_js() {
+        let forbidden = [
+            "ba.shape",
+            "bpy.ops",
+            "script.run",
+            "ba script",
+            "scene.js",
+            "D.objects",
+            "await ba.",
+            "const ",
+            "JavaScript",
+            "javascript",
+            "```js",
+        ];
+        let mut texts = vec![("manifest", manifest().to_owned())];
+        for topic in TOPICS {
+            texts.push((
+                topic,
+                lookup(topic).unwrap_or_else(|| panic!("missing {topic}")),
+            ));
+        }
+        for (label, text) in texts {
+            for needle in forbidden {
+                assert!(
+                    !text.contains(needle),
+                    "guide {label} contains dead JS residue {needle:?}"
+                );
+            }
+        }
     }
 }

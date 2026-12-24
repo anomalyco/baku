@@ -23,6 +23,7 @@
 //!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;
+use serde_json::Value;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
@@ -119,7 +120,110 @@ const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--
 
 /// Usage of ba bake: one material map of a scene object to an image file.
 /// Distinct from bake.maps, the high-to-low projection baker.
-pub const BAKE_USAGE: &str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image.\n  --object NAME        object to bake\n  --path FILE          output image path (.png or .exr)\n  --type TYPE          COMBINED (default), DIFFUSE, EMIT, AO or NORMAL\n  --resolution N       square image size in pixels (default 1024)\n  --samples N          samples per pixel (default 16)\n  --margin N           margin around UV islands in pixels (default 0)\n  --device DEVICE      AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --pass-filter CSV    comma-separated passes: DIRECT,INDIRECT,COLOR\n  --pass-direct BOOL   include direct lighting (--no-pass-direct to omit)\n  --pass-indirect BOOL include indirect lighting (--no-pass-indirect to omit)\n  --pass-color BOOL    multiply by surface color (--no-pass-color to omit)\n  --uv-map NAME        target UV layer to bake into (defaults to active UV)\n  --unwrap true        unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS      supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_normal.exr --type NORMAL --resolution 1024 --samples 16 --margin 0 --device CPU\n";
+pub const BAKE_USAGE: &str = "Usage: ba bake --object NAME --path FILE.png|.exr [OPTIONS]\n\nBake one map of a scene object's material to an image (Cycles bake through ba-cycles-worker).\n  --object NAME           object to bake\n  --path FILE             output image path (.png or .exr)\n  --type TYPE             COMBINED (default), DIFFUSE, GLOSSY, TRANSMISSION, AO, SHADOW, EMIT,\n                          ENVIRONMENT, NORMAL, ROUGHNESS, UV or POSITION\n  --resolution N          square image size in pixels (default 1024; up to 16384)\n  --width N               image width in pixels (up to 16384)\n  --height N              image height in pixels (up to 16384)\n  --samples N             samples per pixel (default 16)\n  --margin N              margin around UV islands in pixels (default 16)\n  --margin-type TYPE      EXTEND or ADJACENT_FACES (default ADJACENT_FACES)\n  --device DEVICE         AUTO (default), GPU, CPU, METAL, OPTIX, CUDA, HIP or ONEAPI\n  --pass-filter CSV       comma-separated passes: DIRECT,INDIRECT,COLOR,DIFFUSE,GLOSSY,TRANSMISSION,EMIT\n  --pass-direct BOOL      include direct lighting (--no-pass-direct to omit)\n  --pass-indirect BOOL    include indirect lighting (--no-pass-indirect to omit)\n  --pass-color BOOL       multiply by surface color (--no-pass-color to omit)\n  --normal-space SPACE    TANGENT (default), OBJECT or WORLD (NORMAL bakes)\n  --normal-r AXIS         swizzle for red: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-g AXIS         swizzle for green: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-b AXIS         swizzle for blue: POS_X, POS_Y, POS_Z, NEG_X, NEG_Y or NEG_Z\n  --normal-swizzle AXES   comma-separated swizzle, e.g. POS_X,NEG_Y,POS_Z\n  --material-slots CSV    material slot indices to bake (e.g. 0,1)\n  --selected-to-active    bake from source objects onto this object (high-to-low)\n  --sources CSV           source objects for --selected-to-active (alias --high)\n  --use-cage BOOL         cast rays through a cage mesh (default false)\n  --cage-object NAME      cage mesh object for --use-cage\n  --cage-extrusion N      cage extrusion distance (default 0.1)\n  --max-ray-distance N    maximum ray distance for selected-to-active and cage rays\n  --uv-map NAME           target UV layer to bake into (defaults to active UV)\n  --format FORMAT         auto (default), exr32, png16 or png8\n  --image-name NAME       output image name\n  --frame N               frame to evaluate before baking\n  --unwrap true           unwrap first; only for meshes missing UVs\n  --uv JSON_PAIRS         supply one [u,v] pair per triangle corner instead\n\nExamples:\n  ba bake --object Hero --path hero_ao.png --type AO\n  ba bake --object Hero --path hero_lightmap.exr --type COMBINED --samples 128 --resolution 1024 --margin 16 --margin-type ADJACENT_FACES --device GPU\n  ba bake --object Hero --path hero_normal.png --type NORMAL --selected-to-active --sources High --cage-object Cage --cage-extrusion 0.05 --normal-space TANGENT --normal-swizzle POS_X,NEG_Y,POS_Z --format png8\n";
+
+/// Normalize flag spellings for `ba bake`, `ba bake.cycles` and `ba bake.snow` before typed
+/// coercion.
+///
+/// Kebab-case flags become the canonical snake_case parameter names. For `bake` and
+/// `bake.cycles` (`cycles_bake`), ergonomic aliases are rewritten too: `--no-pass-direct`,
+/// `--no-pass-indirect` and `--no-pass-color` become `--pass_*=false`;
+/// `--selected-to-active` becomes `--use_selected_to_active`; and `--sources` or `--high`
+/// becomes `--source_objects`. Comma-separated values for `--source_objects`,
+/// `--material_slots` and `--pass_filter` become JSON arrays because `params::coerce_params`
+/// reads array flags as JSON.
+pub fn normalize_bake_tokens(tokens: &[String], cycles_bake: bool) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            normalized.extend(tokens[index..].iter().cloned());
+            break;
+        }
+        let Some(rest) = token.strip_prefix("--") else {
+            normalized.push(token.clone());
+            index += 1;
+            continue;
+        };
+        let (raw_name, inline) = match rest.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (rest, None),
+        };
+        let mut name = raw_name.replace('-', "_");
+        if cycles_bake {
+            match name.as_str() {
+                "no_pass_direct" if inline.is_none() => {
+                    normalized.push("--pass_direct=false".to_owned());
+                    index += 1;
+                    continue;
+                }
+                "no_pass_indirect" if inline.is_none() => {
+                    normalized.push("--pass_indirect=false".to_owned());
+                    index += 1;
+                    continue;
+                }
+                "no_pass_color" if inline.is_none() => {
+                    normalized.push("--pass_color=false".to_owned());
+                    index += 1;
+                    continue;
+                }
+                "selected_to_active" => name = "use_selected_to_active".to_owned(),
+                "sources" | "high" => name = "source_objects".to_owned(),
+                _ => {}
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "source_objects" | "material_slots" | "pass_filter"
+        ) {
+            let next = if inline.is_none() {
+                tokens
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+            } else {
+                None
+            };
+            let raw = inline.or(next.map(String::as_str));
+            if let Some(raw) = raw
+                && !raw.trim_start().starts_with('[')
+            {
+                normalized.push(format!("--{name}={}", csv_array_value(&name, raw)));
+                index += if inline.is_none() { 2 } else { 1 };
+                continue;
+            }
+        }
+        match inline {
+            Some(value) => normalized.push(format!("--{name}={value}")),
+            None => normalized.push(format!("--{name}")),
+        }
+        index += 1;
+    }
+    normalized
+}
+
+/// Read a comma-separated flag value as a JSON array: integer arrays for `material_slots`,
+/// string arrays for object names and pass names. Text starting with `[` is left to JSON.
+fn csv_array_value(name: &str, raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if name == "material_slots"
+        && let Some(numbers) = parts
+            .iter()
+            .map(|part| part.parse::<i64>().ok().map(Value::from))
+            .collect::<Option<Vec<_>>>()
+    {
+        return Value::Array(numbers).to_string();
+    }
+    let strings: Vec<Value> = parts
+        .into_iter()
+        .map(|part| Value::String(part.to_owned()))
+        .collect();
+    Value::Array(strings).to_string()
+}
 
 /// Usage of "ba rigid <presets|solve>": the rigid-body solve verbs route to rigid.solve and
 /// rigid.presets through the session daemon.
@@ -1503,6 +1607,135 @@ mod tests {
             Invocation::SubHelp(text) => assert!(text.contains("--unwrap true")),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn bake_usage_documents_blender_bake_types_and_options() {
+        for needle in [
+            "COMBINED",
+            "DIFFUSE",
+            "GLOSSY",
+            "TRANSMISSION",
+            "AO",
+            "SHADOW",
+            "EMIT",
+            "ENVIRONMENT",
+            "NORMAL",
+            "ROUGHNESS",
+            "UV",
+            "POSITION",
+            "--pass-filter",
+            "--resolution",
+            "--width",
+            "--height",
+            "--samples",
+            "--margin",
+            "--margin-type",
+            "ADJACENT_FACES",
+            "--normal-space",
+            "--normal-swizzle",
+            "--normal-r",
+            "--normal-g",
+            "--normal-b",
+            "--device",
+            "--material-slots",
+            "--selected-to-active",
+            "--sources",
+            "--use-cage",
+            "--cage-object",
+            "--cage-extrusion",
+            "--max-ray-distance",
+            "--uv-map",
+            "--format",
+            "png8",
+            "--image-name",
+            "--frame",
+            "--unwrap true",
+            "--uv",
+        ] {
+            assert!(BAKE_USAGE.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn bake_flag_normalization_rewrites_aliases_and_csv_arrays() {
+        let tokens: Vec<String> = [
+            "--object",
+            "Hero",
+            "--pass-filter",
+            "DIRECT,INDIRECT",
+            "--no-pass-direct",
+            "--no-pass-indirect",
+            "--no-pass-color",
+            "--selected-to-active",
+            "--selected-to-active=false",
+            "--sources",
+            "High,HighDetail",
+            "--high=Alt",
+            "--material-slots",
+            "0,1",
+            "--margin-type",
+            "ADJACENT_FACES",
+            "--normal-space",
+            "TANGENT",
+            "--normal-swizzle",
+            "POS_X,NEG_Y,POS_Z",
+            "--cage-extrusion",
+            "0.05",
+            "--cage-object",
+            "Cage",
+            "--format",
+            "png8",
+        ]
+        .iter()
+        .map(|token| (*token).to_owned())
+        .collect();
+        let normalized = normalize_bake_tokens(&tokens, true);
+        assert_eq!(
+            normalized,
+            vec![
+                "--object",
+                "Hero",
+                "--pass_filter=[\"DIRECT\",\"INDIRECT\"]",
+                "--pass_direct=false",
+                "--pass_indirect=false",
+                "--pass_color=false",
+                "--use_selected_to_active",
+                "--use_selected_to_active=false",
+                "--source_objects=[\"High\",\"HighDetail\"]",
+                "--source_objects=[\"Alt\"]",
+                "--material_slots=[0,1]",
+                "--margin_type",
+                "ADJACENT_FACES",
+                "--normal_space",
+                "TANGENT",
+                "--normal_swizzle",
+                "POS_X,NEG_Y,POS_Z",
+                "--cage_extrusion",
+                "0.05",
+                "--cage_object",
+                "Cage",
+                "--format",
+                "png8",
+            ]
+        );
+        // JSON arrays pass through untouched.
+        let json = normalize_bake_tokens(
+            &["--sources".to_owned(), "[\"A\",\"B\"]".to_owned()],
+            true,
+        );
+        assert_eq!(json, vec!["--source_objects", "[\"A\",\"B\"]"]);
+        // bake.snow gets kebab-case normalization only, without bake.cycles aliases.
+        let snow = normalize_bake_tokens(
+            &[
+                "--output-dir".to_owned(),
+                "snow".to_owned(),
+                "--high".to_owned(),
+                "X".to_owned(),
+            ],
+            false,
+        );
+        assert_eq!(snow, vec!["--output_dir", "snow", "--high", "X"]);
     }
 
     #[cfg(windows)]

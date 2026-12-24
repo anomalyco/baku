@@ -1,19 +1,22 @@
 //! glTF 2.0 Skins (Armatures & inverseBindMatrices & JOINTS_n/WEIGHTS_n),
 //! Morph Targets (Shape Keys), KHR_materials_variants, and skeletal/morph animations.
 
-use super::failed;
+use super::{animation::KdTree3, failed};
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_protocol::CommandError;
-use glam::{DMat4, DQuat, DVec3, Mat4, Vec3};
-use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use glam::{DMat4, DQuat, DVec3};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 
 /// Info about one exported glTF skin so animation export can target its joint nodes.
 #[derive(Clone, Debug)]
 pub struct ExportedSkin {
     pub armature_obj: Handle,
+    pub armature_name: String,
     /// (joint_index_in_skin, gltf_node_index, bone_name, parent_joint_index)
     pub joints: Vec<(usize, usize, String, Option<usize>)>,
+    /// Rest-pose local transform (relative to the parent joint) per joint index.
+    pub rest_local: Vec<DMat4>,
 }
 
 /// Info about one exported morphed mesh so animation export can target its node weights.
@@ -77,15 +80,17 @@ fn append_accessor_f32(
     bounds: bool,
     target: Option<u32>,
 ) -> usize {
-    let mut raw = Vec::with_capacity(values.len() * 4);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let offset = bin.len();
+    bin.reserve(values.len() * 4);
     for &v in values {
-        raw.extend_from_slice(&v.to_le_bytes());
+        bin.extend_from_slice(&v.to_le_bytes());
     }
-    let offset = append_bytes(bin, &raw);
+    let byte_length = values.len() * 4;
     let mut view = json!({
         "buffer": 0,
         "byteOffset": offset,
-        "byteLength": raw.len()
+        "byteLength": byte_length
     });
     if let Some(t) = target {
         view["target"] = json!(t);
@@ -115,11 +120,7 @@ fn append_accessor_f32(
     push_array(json, "accessors", acc)
 }
 
-fn append_accessor_u16_vec4(
-    json: &mut Value,
-    bin: &mut Vec<u8>,
-    values: &[[u16; 4]],
-) -> usize {
+fn append_accessor_u16_vec4(json: &mut Value, bin: &mut Vec<u8>, values: &[[u16; 4]]) -> usize {
     let mut raw = Vec::with_capacity(values.len() * 8);
     for quad in values {
         for &v in quad {
@@ -174,24 +175,17 @@ fn read_vec3_accessor(json: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f
     Some(out)
 }
 
-fn object_world_matrix(engine: &NativeEngine, object: Handle) -> DMat4 {
-    let snapshot = engine.snapshot();
-    if let Ok(scene) = ba_core::scene::rebuild(&snapshot) {
-        let name = engine
-            .value(object)
-            .map(|v| v.id_name().to_owned())
-            .unwrap_or_default();
-        for ent in scene.entities.values() {
-            if ent.name != ba_scene_graph::NULL
-                && super::scene::resource_name(snapshot.bytes(ent.name)).as_deref() == Some(&name)
-            {
-                let t = ent.transform.map(f64::from);
-                return DMat4::from_cols_array(&[
-                    t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7],
-                    t[11], 1.,
-                ]);
-            }
-        }
+fn object_world_matrix(
+    engine: &NativeEngine,
+    object: Handle,
+    world: &HashMap<String, DMat4>,
+) -> DMat4 {
+    let name = engine
+        .value(object)
+        .map(|v| v.id_name().to_owned())
+        .unwrap_or_default();
+    if let Some(&matrix) = world.get(&name) {
+        return matrix;
     }
     // Fallback to authored location/rotation/scale if entity not in BSG1 (e.g. armature).
     let loc = engine
@@ -235,7 +229,11 @@ fn decompose_trs(m: DMat4) -> ([f64; 3], [f64; 4], [f64; 3]) {
     } else {
         DQuat::IDENTITY
     };
-    let trans = if trans.is_finite() { trans } else { DVec3::ZERO };
+    let trans = if trans.is_finite() {
+        trans
+    } else {
+        DVec3::ZERO
+    };
     let scale = if scale.is_finite() { scale } else { DVec3::ONE };
     (trans.to_array(), rot.to_array(), scale.to_array())
 }
@@ -244,10 +242,7 @@ pub type ShapeKeyBlock = (String, Vec<[f32; 3]>, f32);
 pub type ShapeKeysData = (Vec<[f32; 3]>, Vec<ShapeKeyBlock>);
 
 /// Read all KeyBlocks of a mesh datablock: returns `(basis_points, Vec<(name, points, curval)>)`.
-pub fn read_shape_keys(
-    engine: &NativeEngine,
-    mesh_data: Handle,
-) -> Option<ShapeKeysData> {
+pub fn read_shape_keys(engine: &NativeEngine, mesh_data: Handle) -> Option<ShapeKeysData> {
     let data_rec = engine.value(mesh_data).ok()?;
     let key_old = data_rec.ptr("key");
     if key_old == 0 {
@@ -285,37 +280,80 @@ pub fn read_shape_keys(
     Some((basis, blocks))
 }
 
-/// Map each glTF primitive vertex (in glTF world space) back to its authored Blender mesh vertex index.
-fn map_prim_to_authored(
-    prim_positions: &[[f32; 3]],
-    authored_world_gltf: &[[f32; 3]],
-) -> Vec<usize> {
-    // Exact bit-pattern lookup first (fast O(1) for unposed vertices), nearest fallback if posed/deformed.
-    let mut exact: HashMap<[u32; 3], usize> = HashMap::with_capacity(authored_world_gltf.len());
-    for (i, p) in authored_world_gltf.iter().enumerate() {
-        let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
-        exact.entry(key).or_insert(i);
+fn bit_key(p: [f32; 3]) -> [u32; 3] {
+    p.map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+}
+
+fn exact_positions(points: &[[f32; 3]]) -> HashMap<[u32; 3], usize> {
+    let mut exact = HashMap::with_capacity(points.len());
+    for (index, point) in points.iter().enumerate() {
+        exact.entry(bit_key(*point)).or_insert(index);
     }
-    prim_positions
-        .iter()
-        .map(|p| {
-            let key = p.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
-            if let Some(&idx) = exact.get(&key) {
-                return idx;
-            }
-            let pv = Vec3::from_array(*p);
-            let mut best = 0usize;
-            let mut best_d2 = f32::INFINITY;
-            for (i, ap) in authored_world_gltf.iter().enumerate() {
-                let d2 = pv.distance_squared(Vec3::from_array(*ap));
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best = i;
+    exact
+}
+
+fn affine_gltf(affine: ba_scene_graph::Affine, to_gltf: DMat4) -> DMat4 {
+    let t = affine.map(f64::from);
+    let matrix = DMat4::from_cols_array(&[
+        t[0], t[4], t[8], 0., t[1], t[5], t[9], 0., t[2], t[6], t[10], 0., t[3], t[7], t[11], 1.,
+    ]);
+    to_gltf * matrix
+}
+
+/// One per-mesh lookup mapping glTF primitive vertices back to authored Blender vertices.
+struct MeshVertexLookup {
+    authored: Vec<[f32; 3]>,
+    authored_exact: HashMap<[u32; 3], usize>,
+    authored_tree: KdTree3,
+    evaluated: Option<(HashMap<[u32; 3], usize>, KdTree3)>,
+    counts_match: bool,
+}
+
+impl MeshVertexLookup {
+    fn new(authored: Vec<[f32; 3]>, evaluated: Option<Vec<[f32; 3]>>) -> Self {
+        let counts_match = evaluated
+            .as_ref()
+            .is_some_and(|positions| positions.len() == authored.len());
+        let evaluated = evaluated.map(|positions| {
+            let exact = exact_positions(&positions);
+            let tree = KdTree3::new(&positions);
+            (exact, tree)
+        });
+        let authored_exact = exact_positions(&authored);
+        let authored_tree = KdTree3::new(&authored);
+        Self {
+            authored,
+            authored_exact,
+            authored_tree,
+            evaluated,
+            counts_match,
+        }
+    }
+
+    fn map(&self, prim_positions: &[[f32; 3]]) -> Vec<usize> {
+        if self.authored.is_empty() {
+            return Vec::new();
+        }
+        let last = self.authored.len() - 1;
+        prim_positions
+            .iter()
+            .map(|&point| {
+                let key = bit_key(point);
+                if let Some((exact, tree)) = &self.evaluated {
+                    let found = exact.get(&key).copied().or_else(|| tree.nearest(point));
+                    if self.counts_match
+                        && let Some(index) = found
+                    {
+                        return index.min(last);
+                    }
                 }
-            }
-            best
-        })
-        .collect()
+                if let Some(&index) = self.authored_exact.get(&key) {
+                    return index;
+                }
+                self.authored_tree.nearest(point).unwrap_or(0)
+            })
+            .collect()
+    }
 }
 
 /// Attach skins (armatures + inverseBindMatrices + JOINTS_n/WEIGHTS_n), morph targets (shape keys),
@@ -328,6 +366,7 @@ pub fn attach(
 ) -> Result<RigExports, CommandError> {
     let mut out = RigExports::default();
     let to_gltf = basis(y_up);
+    let world_matrices = super::animation::named_world_matrices(engine)?;
     let node_count = json["nodes"].as_array().map_or(0, Vec::len);
     type JointMeta = (usize, usize, String, Option<usize>);
     type BoneMeta = (Handle, String, [f32; 3], [f32; 3], Option<Handle>);
@@ -359,7 +398,7 @@ pub fn attach(
         let Ok(authored) = engine.mesh_read(obj) else {
             continue;
         };
-        let obj_world = object_world_matrix(engine, obj);
+        let obj_world = object_world_matrix(engine, obj, &world_matrices);
         let obj_world_gltf = to_gltf * obj_world;
         let authored_world_gltf: Vec<[f32; 3]> = authored
             .positions
@@ -369,6 +408,38 @@ pub fn attach(
                     .transform_point3(DVec3::from_array(p.map(f64::from)))
                     .as_vec3()
                     .to_array()
+            })
+            .collect();
+        let evaluated = engine.evaluated_mesh_named(&obj_name).map_err(|e| {
+            failed(format!(
+                "glTF export failed to read evaluated mesh '{obj_name}': {}",
+                e.message
+            ))
+        })?;
+        let matrix = affine_gltf(evaluated.transform, to_gltf);
+        let evaluated_world: Option<Vec<[f32; 3]>> = Some(
+            evaluated
+                .positions
+                .iter()
+                .map(|p| {
+                    matrix
+                        .transform_point3(DVec3::from_array(p.map(f64::from)))
+                        .as_vec3()
+                        .to_array()
+                })
+                .collect(),
+        );
+        let lookup = MeshVertexLookup::new(authored_world_gltf.clone(), evaluated_world);
+        let prim_count = json["meshes"][mesh_idx]["primitives"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let vmaps: Vec<Option<Vec<usize>>> = (0..prim_count)
+            .map(|p_idx| {
+                let pos_acc =
+                    json["meshes"][mesh_idx]["primitives"][p_idx]["attributes"]["POSITION"]
+                        .as_u64()? as usize;
+                let prim_pos = read_vec3_accessor(json, bin, pos_acc)?;
+                Some(lookup.map(&prim_pos))
             })
             .collect();
 
@@ -406,7 +477,7 @@ pub fn attach(
                     }
                 }
                 let index_of = |h: Handle| bone_handles.iter().position(|&x| x.old() == h.old());
-                let arm_world = object_world_matrix(engine, arm_obj);
+                let arm_world = object_world_matrix(engine, arm_obj, &world_matrices);
                 let arm_world_gltf = to_gltf * arm_world;
 
                 let mut world_mats_gltf = Vec::with_capacity(bone_meta.len());
@@ -419,10 +490,12 @@ pub fn attach(
 
                 // Allocate a glTF node for each joint
                 let mut joint_node_indices = Vec::with_capacity(bone_meta.len());
+                let mut rest_locals = Vec::with_capacity(bone_meta.len());
                 for (ji, (_, bname, _, _, _)) in bone_meta.iter().enumerate() {
-                    let parent_world = parent_indices[ji]
-                        .map_or(DMat4::IDENTITY, |pi| world_mats_gltf[pi]);
+                    let parent_world =
+                        parent_indices[ji].map_or(DMat4::IDENTITY, |pi| world_mats_gltf[pi]);
                     let local = parent_world.inverse() * world_mats_gltf[ji];
+                    rest_locals.push(local);
                     let (t, r, s) = decompose_trs(local);
                     let mut jnode = json!({"name": bname});
                     if t.iter().any(|&v| v.abs() > 1e-7) {
@@ -491,12 +564,19 @@ pub fn attach(
                     .iter()
                     .enumerate()
                     .map(|(ji, (_, bname, _, _, _))| {
-                        (ji, joint_node_indices[ji], bname.clone(), parent_indices[ji])
+                        (
+                            ji,
+                            joint_node_indices[ji],
+                            bname.clone(),
+                            parent_indices[ji],
+                        )
                     })
                     .collect();
                 out.skins.push(ExportedSkin {
                     armature_obj: arm_obj,
+                    armature_name: arm_name.clone(),
                     joints: joint_info.clone(),
+                    rest_local: rest_locals,
                 });
                 exported_skins_by_arm.insert(arm_old, (skin_idx, joint_info.clone()));
                 (skin_idx, joint_info)
@@ -507,7 +587,8 @@ pub fn attach(
                 .iter()
                 .map(|(ji, _, bname, _)| (bname.as_str(), *ji as u16))
                 .collect();
-            let mut per_vert_weights: Vec<Vec<(u16, f32)>> = vec![Vec::new(); authored.positions.len()];
+            let mut per_vert_weights: Vec<Vec<(u16, f32)>> =
+                vec![Vec::new(); authored.positions.len()];
             if let Ok(vg_names) = engine.mesh_vertex_group_names(obj) {
                 for vg in vg_names {
                     let Some(&joint_id) = bone_name_to_joint.get(vg.as_str()) else {
@@ -536,21 +617,10 @@ pub fn attach(
             }
             let num_sets = max_influences.div_ceil(4).max(1);
             // Attach JOINTS_n and WEIGHTS_n to every primitive of this mesh (and restore rest positions!)
-            let prim_count = json["meshes"][mesh_idx]["primitives"]
-                .as_array()
-                .map_or(0, Vec::len);
             for p_idx in 0..prim_count {
-                let Some(pos_acc) = json["meshes"][mesh_idx]["primitives"][p_idx]["attributes"]
-                    ["POSITION"]
-                    .as_u64()
-                    .map(|i| i as usize)
-                else {
+                let Some(vmap) = vmaps.get(p_idx).and_then(Option::as_ref) else {
                     continue;
                 };
-                let Some(prim_pos) = read_vec3_accessor(json, bin, pos_acc) else {
-                    continue;
-                };
-                let vmap = map_prim_to_authored(&prim_pos, &authored_world_gltf);
                 // Write rest-pose positions into a fresh POSITION accessor so the skin binds cleanly
                 let rest_pos_flat: Vec<f32> = vmap
                     .iter()
@@ -564,7 +634,7 @@ pub fn attach(
                 for set in 0..num_sets {
                     let mut j_quads = Vec::with_capacity(vmap.len());
                     let mut w_floats = Vec::with_capacity(vmap.len() * 4);
-                    for &av in &vmap {
+                    for &av in vmap {
                         let list = &per_vert_weights[av];
                         let mut jq = [0u16; 4];
                         let mut wq = [0.0f32; 4];
@@ -597,37 +667,25 @@ pub fn attach(
         if let Some((basis_pts, keys)) = read_shape_keys(engine, mesh_data)
             && basis_pts.len() == authored.positions.len()
         {
-            let prim_count = json["meshes"][mesh_idx]["primitives"]
-                .as_array()
-                .map_or(0, Vec::len);
             let mut weights = Vec::with_capacity(keys.len());
             let mut names = Vec::with_capacity(keys.len());
             for (kname, _, curval) in &keys {
                 names.push(kname.clone());
                 weights.push(*curval);
             }
+            let basis_world_gltf: Vec<[f32; 3]> = basis_pts
+                .iter()
+                .map(|p| {
+                    obj_world_gltf
+                        .transform_point3(DVec3::from_array(p.map(f64::from)))
+                        .as_vec3()
+                        .to_array()
+                })
+                .collect();
             for p_idx in 0..prim_count {
-                let Some(pos_acc) = json["meshes"][mesh_idx]["primitives"][p_idx]["attributes"]
-                    ["POSITION"]
-                    .as_u64()
-                    .map(|i| i as usize)
-                else {
+                let Some(vmap) = vmaps.get(p_idx).and_then(Option::as_ref) else {
                     continue;
                 };
-                let Some(prim_pos) = read_vec3_accessor(json, bin, pos_acc) else {
-                    continue;
-                };
-                let vmap = map_prim_to_authored(&prim_pos, &authored_world_gltf);
-                // Restore Basis rest positions so morph deltas are relative to Basis!
-                let basis_world_gltf: Vec<[f32; 3]> = basis_pts
-                    .iter()
-                    .map(|p| {
-                        obj_world_gltf
-                            .transform_point3(DVec3::from_array(p.map(f64::from)))
-                            .as_vec3()
-                            .to_array()
-                    })
-                    .collect();
                 let basis_flat: Vec<f32> =
                     vmap.iter().flat_map(|&av| basis_world_gltf[av]).collect();
                 let new_pos_acc =
@@ -638,7 +696,7 @@ pub fn attach(
                 let mut targets = Vec::with_capacity(keys.len());
                 for (_, kpts, _) in &keys {
                     let mut deltas = Vec::with_capacity(vmap.len() * 3);
-                    for &av in &vmap {
+                    for &av in vmap {
                         let b = basis_pts[av];
                         let k = kpts.get(av).copied().unwrap_or(b);
                         let d_local = DVec3::new(
@@ -672,10 +730,8 @@ pub fn attach(
         if let Ok(Value::Object(vmap)) = engine.idprop_get(mesh_data, "gltf2_variants")
             && !vmap.is_empty()
         {
-            let prim_count = json["meshes"][mesh_idx]["primitives"]
-                .as_array()
-                .map_or(0, Vec::len);
-            let mut prim_mappings: Vec<BTreeMap<usize, Vec<usize>>> = vec![BTreeMap::new(); prim_count];
+            let mut prim_mappings: Vec<BTreeMap<usize, Vec<usize>>> =
+                vec![BTreeMap::new(); prim_count];
             let mut any_mapping = false;
             for (vname, val) in vmap {
                 let vi = match variant_names.iter().position(|n| n == &vname) {
@@ -710,8 +766,8 @@ pub fn attach(
                     if !json["meshes"][mesh_idx]["primitives"][p_idx]["extensions"].is_object() {
                         json["meshes"][mesh_idx]["primitives"][p_idx]["extensions"] = json!({});
                     }
-                    json["meshes"][mesh_idx]["primitives"][p_idx]["extensions"]
-                        ["KHR_materials_variants"] = json!({"mappings": mappings});
+                    json["meshes"][mesh_idx]["primitives"][p_idx]["extensions"]["KHR_materials_variants"] =
+                        json!({"mappings": mappings});
                 }
                 out.modified = true;
             }
@@ -719,10 +775,7 @@ pub fn attach(
     }
 
     if !variant_names.is_empty() {
-        let variants_json: Vec<Value> = variant_names
-            .iter()
-            .map(|n| json!({"name": n}))
-            .collect();
+        let variants_json: Vec<Value> = variant_names.iter().map(|n| json!({"name": n})).collect();
         if !json["extensions"].is_object() {
             json["extensions"] = json!({});
         }
@@ -738,219 +791,6 @@ pub fn attach(
         json["buffers"][0]["byteLength"] = json!(bin.len());
     }
     Ok(out)
-}
-
-/// Sample skeletal bone poses and shape key weights over `first..=last` and append
-/// joint TRS + morph `weights` channels to `json["animations"]`.
-pub fn append_rig_animations(
-    engine: &mut NativeEngine,
-    json: &mut Value,
-    bin: &mut Vec<u8>,
-    rig: &RigExports,
-    (first, last): (i64, i64),
-    y_up: bool,
-) -> Result<bool, CommandError> {
-    if rig.skins.is_empty() && rig.morphs.is_empty() {
-        return Ok(false);
-    }
-    let dom = |e: ba_core::dom::ShimError| failed(format!("glTF rig animation failed: {}", e.message));
-    let scene = engine.active_scene().map_err(dom)?;
-    let fps = engine
-        .get_json(scene, "render.fps")
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(24.0)
-        / engine
-            .get_json(scene, "render.fps_base")
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0);
-    let to_gltf = basis(y_up);
-    let frame_count = (last - first + 1).max(0) as usize;
-    if frame_count == 0 {
-        return Ok(false);
-    }
-
-    // Sample evaluated bone poses and shape key values across frames!
-    let checkpoint = engine.checkpoint();
-    let mut bone_samples: Vec<Vec<HashMap<String, DMat4>>> =
-        vec![Vec::with_capacity(frame_count); rig.skins.len()];
-    let mut morph_samples: Vec<Vec<Vec<f32>>> =
-        vec![Vec::with_capacity(frame_count); rig.morphs.len()];
-
-    let sampled: Result<(), CommandError> = (first..=last).try_for_each(|f| {
-        let fi = i32::try_from(f).map_err(|_| failed("frame out of range"))?;
-        engine.frame_set(fi).map_err(dom)?;
-        for (si, skin) in rig.skins.iter().enumerate() {
-            let mut map = HashMap::new();
-            if let Ok(pose) = engine.evaluated_bone_matrices(skin.armature_obj) {
-                let arm_world = pose.world.as_dmat4();
-                for eb in pose.bones {
-                    map.insert(eb.name, to_gltf * arm_world * eb.matrix.as_dmat4());
-                }
-            }
-            bone_samples[si].push(map);
-        }
-        for (mi, morph) in rig.morphs.iter().enumerate() {
-            let weights = sample_morph_weights_at(engine, morph.mesh_data, &morph.target_names, f as f64);
-            morph_samples[mi].push(weights);
-        }
-        Ok(())
-    });
-    engine.restore(&checkpoint).map_err(dom)?;
-    sampled?;
-
-    let origin = first.min(0);
-    let times: Vec<f32> = (first..=last)
-        .map(|f| ((f - origin) as f64 / fps) as f32)
-        .collect();
-    let mut times_acc: Option<usize> = None;
-    let mut get_times_acc = |json: &mut Value, bin: &mut Vec<u8>| -> usize {
-        *times_acc
-            .get_or_insert_with(|| append_accessor_f32(json, bin, &times, "SCALAR", 1, true, None))
-    };
-
-    let mut new_channels: Vec<Value> = Vec::new();
-    let mut new_samplers: Vec<Value> = Vec::new();
-
-    // Ensure animation[0] exists if we add channels
-    let existing_samplers = json["animations"][0]["samplers"]
-        .as_array()
-        .map_or(0, Vec::len);
-
-    // 1. Skeletal bone TRS channels
-    for (si, skin) in rig.skins.iter().enumerate() {
-        let frames = &bone_samples[si];
-        if frames.is_empty() {
-            continue;
-        }
-        let name_of_joint: HashMap<usize, &str> = skin
-            .joints
-            .iter()
-            .map(|(ji, _, bname, _)| (*ji, bname.as_str()))
-            .collect();
-        for &(ji, gltf_node, ref bname, parent_ji) in &skin.joints {
-            let mut trans = Vec::with_capacity(frames.len() * 3);
-            let mut rots = Vec::with_capacity(frames.len() * 4);
-            let mut scls = Vec::with_capacity(frames.len() * 3);
-            let mut prev_q = DQuat::IDENTITY;
-            let mut first_trs = None;
-            let mut moved_t = false;
-            let mut moved_r = false;
-            let mut moved_s = false;
-            for frame_map in frames {
-                let Some(&bone_w) = frame_map.get(bname) else {
-                    continue;
-                };
-                let parent_w = parent_ji
-                    .and_then(|pi| name_of_joint.get(&pi).and_then(|pn| frame_map.get(*pn)))
-                    .copied()
-                    .unwrap_or(DMat4::IDENTITY);
-                let local = parent_w.inverse() * bone_w;
-                let (t, mut r, s) = decompose_trs(local);
-                let mut q = DQuat::from_array(r);
-                if first_trs.is_some() && q.dot(prev_q) < 0.0 {
-                    q = -q;
-                    r = q.to_array();
-                }
-                prev_q = q;
-                if let Some((ft, fq, fs)) = first_trs {
-                    if t.iter().zip(ft).any(|(a, b): (&f64, f64)| (a - b).abs() > 1e-5) {
-                        moved_t = true;
-                    }
-                    if q.dot(fq).abs() < 1.0 - 1e-7 {
-                        moved_r = true;
-                    }
-                    if s.iter().zip(fs).any(|(a, b): (&f64, f64)| (a - b).abs() > 1e-5) {
-                        moved_s = true;
-                    }
-                } else {
-                    first_trs = Some((t, q, s));
-                }
-                trans.extend(t.map(|v| v as f32));
-                rots.extend(r.map(|v| v as f32));
-                scls.extend(s.map(|v| v as f32));
-            }
-            if trans.len() != frames.len() * 3 {
-                continue;
-            }
-            let _ = ji;
-            for (path, kind, width, moved, vals) in [
-                ("translation", "VEC3", 3, moved_t, trans),
-                ("rotation", "VEC4", 4, moved_r, rots),
-                ("scale", "VEC3", 3, moved_s, scls),
-            ] {
-                if !moved {
-                    continue;
-                }
-                let in_acc = get_times_acc(json, bin);
-                let out_acc = append_accessor_f32(json, bin, &vals, kind, width, false, None);
-                let sampler_id = existing_samplers + new_samplers.len();
-                new_samplers.push(json!({
-                    "input": in_acc,
-                    "output": out_acc,
-                    "interpolation": "LINEAR"
-                }));
-                new_channels.push(json!({
-                    "sampler": sampler_id,
-                    "target": {"node": gltf_node, "path": path}
-                }));
-            }
-        }
-    }
-
-    // 2. Morph target weight channels
-    for (mi, morph) in rig.morphs.iter().enumerate() {
-        let frames = &morph_samples[mi];
-        let k = morph.target_names.len();
-        if frames.is_empty() || k == 0 {
-            continue;
-        }
-        let first_w = &frames[0];
-        let changed = frames.iter().skip(1).any(|w| {
-            w.iter()
-                .zip(first_w)
-                .any(|(a, b)| (a - b).abs() > 1e-5)
-        });
-        if !changed {
-            continue;
-        }
-        let flat: Vec<f32> = frames.iter().flatten().copied().collect();
-        let in_acc = get_times_acc(json, bin);
-        let out_acc = append_accessor_f32(json, bin, &flat, "SCALAR", 1, false, None);
-        let sampler_id = existing_samplers + new_samplers.len();
-        new_samplers.push(json!({
-            "input": in_acc,
-            "output": out_acc,
-            "interpolation": "LINEAR"
-        }));
-        new_channels.push(json!({
-            "sampler": sampler_id,
-            "target": {"node": morph.gltf_node, "path": "weights"}
-        }));
-    }
-
-    if new_channels.is_empty() {
-        return Ok(false);
-    }
-
-    if !json["animations"].is_array() || json["animations"].as_array().unwrap().is_empty() {
-        json["animations"] = json!([{"name": "Animation", "channels": [], "samplers": []}]);
-    }
-    json["animations"][0]["channels"]
-        .as_array_mut()
-        .unwrap()
-        .extend(new_channels);
-    json["animations"][0]["samplers"]
-        .as_array_mut()
-        .unwrap()
-        .extend(new_samplers);
-    bin.resize(bin.len().next_multiple_of(4), 0);
-    if !json["buffers"].is_array() {
-        json["buffers"] = json!([{}]);
-    }
-    json["buffers"][0]["byteLength"] = json!(bin.len());
-    Ok(true)
 }
 
 /// Evaluate shape key weights at frame `frame` (reading evaluated KeyBlock `curval` and
@@ -1008,7 +848,6 @@ pub fn sample_morph_weights_at(
             }
         }
     }
-    let _ = BTreeSet::<usize>::new();
     out
 }
 
@@ -1027,10 +866,10 @@ fn eval_keyframes_linear(keys: &[ba_blend::rig::Keyframe], frame: f32) -> Option
         .clamp(1, keys.len() - 1);
     let (t0, v0) = (keys[idx - 1].co[0], keys[idx - 1].co[1]);
     let (t1, v1) = (keys[idx].co[0], keys[idx].co[1]);
-    let s = if t1 > t0 { (frame - t0) / (t1 - t0) } else { 0.0 };
+    let s = if t1 > t0 {
+        (frame - t0) / (t1 - t0)
+    } else {
+        0.0
+    };
     Some(v0 + (v1 - v0) * s)
 }
-
-/// Suppress dead_code warning if helpers are used by other modules.
-#[allow(dead_code)]
-fn _keep_types(_: BTreeMap<usize, usize>, _: Map<String, Value>, _: Mat4) {}

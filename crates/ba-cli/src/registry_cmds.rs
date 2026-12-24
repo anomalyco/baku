@@ -730,7 +730,7 @@ mod tests {
             "Actions, slots, keys",
             "Append from a library .blend",
             "Blender 5.3 itself",
-            "bpy to JS",
+            "Blood API",
             "Errors, jobs, config",
             "extensions",
             "edit",
@@ -765,5 +765,38 @@ mod tests {
         assert!(STUDIO.contains("scene.blood"));
         assert!(STUDIO.contains("use baku;"));
         assert!(!STUDIO.contains("ba.session.reset()"));
+    }
+
+    #[test]
+    fn full_guide_and_all_topics_contain_no_dead_js() {
+        let forbidden = [
+            "ba.shape",
+            "bpy.ops",
+            "script.run",
+            "ba script",
+            "scene.js",
+            "D.objects",
+            "await ba.",
+        ];
+        let mut texts = vec![
+            ("STUDIO".to_owned(), STUDIO.to_owned()),
+            ("guide".to_owned(), ba_spec::guide::guide()),
+            ("mcp_primer".to_owned(), ba_spec::guide::mcp_primer().to_owned()),
+        ];
+        let names: Vec<String> = topics()
+            .map(|(name, _)| name.to_owned())
+            .chain(["CLI", "shape", "Renders"].into_iter().map(str::to_owned))
+            .collect();
+        for name in names {
+            texts.push((name.clone(), topic(&name).unwrap_or_else(|e| panic!("{name}: {e:?}"))));
+        }
+        for (label, text) in texts {
+            for needle in forbidden {
+                assert!(
+                    !text.contains(needle),
+                    "{label} contains dead JS residue {needle:?}"
+                );
+            }
+        }
     }
 }

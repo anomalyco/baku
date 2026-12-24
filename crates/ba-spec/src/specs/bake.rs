@@ -285,8 +285,236 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene,
         },
         maps_spec(),
+        cycles_spec(),
+        snow_bake_spec(),
         snow_spec(),
     ]
+}
+
+fn cycles_spec() -> CommandSpec {
+    let passes = [
+        "COMBINED",
+        "DIFFUSE",
+        "GLOSSY",
+        "TRANSMISSION",
+        "EMIT",
+        "NORMAL",
+        "AO",
+        "ROUGHNESS",
+        "SHADOW",
+        "UV",
+        "ENVIRONMENT",
+        "POSITION",
+    ];
+    let pass_filters = [
+        "DIRECT",
+        "INDIRECT",
+        "COLOR",
+        "DIFFUSE",
+        "GLOSSY",
+        "TRANSMISSION",
+        "SUBSURFACE",
+        "AO",
+        "EMIT",
+        "NONE",
+    ];
+    let margin_types = ["EXTEND", "ADJACENT_FACES"];
+    let normal_spaces = ["TANGENT", "OBJECT", "WORLD"];
+    let normal_swizzles = ["POS_X", "POS_Y", "POS_Z", "NEG_X", "NEG_Y", "NEG_Z"];
+    let devices = [
+        "AUTO", "GPU", "CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI",
+    ];
+    let formats = ["auto", "exr32", "png16", "png8"];
+    CommandSpec {
+        name: "bake.cycles".into(),
+        category: "bake".into(),
+        summary: "Bakes one Cycles material map of a mesh object into a .png/.exr file and/or a named scene Image datablock.".into(),
+        description: "The target object is evaluated and exported to the standalone ba-cycles-worker, which bakes the requested pass in the object's UV space. Give path, image_name, or both; path alone writes a file, image_name alone packs the result into a named scene Image, and both write the file and update the Image to match it. format auto uses exr32 for .exr paths and png16 for .png paths; png8 converts the worker's RGBA16 result to RGBA8. frame evaluates the scene at that frame for the bake and leaves the session frame unchanged.".into(),
+        side_effects: "Writes or overwrites the output image file, creates or updates the named scene Image datablock when image_name is given, and marks the scene dirty when the image datablock changes.".into(),
+        cost_hint: "Cycles ray tracing grows with resolution, samples, pass complexity and scene size; GPU devices wait for a GPU slot.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to bake."},
+                "path": {"type": "string", "minLength": 1, "description": "Output image path (.png or .exr); optional when image_name is given."},
+                "image_name": {"type": "string", "minLength": 1, "description": "Create or update this scene Image datablock with the baked pixels."},
+                "type": {"type": "string", "enum": passes, "default": "COMBINED", "description": "Bake pass."},
+                "resolution": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 1024, "description": "Square image size in pixels when width/height are omitted."},
+                "width": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Image width in pixels; defaults to resolution."},
+                "height": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Image height in pixels; defaults to resolution."},
+                "samples": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 16, "description": "Samples per texel."},
+                "margin": {"type": "integer", "minimum": 0, "maximum": 16384, "default": 16, "description": "Margin in pixels around UV islands."},
+                "margin_type": {"type": "string", "enum": margin_types, "default": "ADJACENT_FACES", "description": "How the margin is filled."},
+                "device": {"type": "string", "enum": devices, "default": "AUTO", "description": "Cycles device for the worker."},
+                "pass_filter": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string", "enum": pass_filters}}
+                    ],
+                    "description": "Comma-separated string or array of pass filters."
+                },
+                "pass_direct": {"type": "boolean", "description": "Include direct lighting in the pass filter."},
+                "pass_indirect": {"type": "boolean", "description": "Include indirect lighting in the pass filter."},
+                "pass_color": {"type": "boolean", "description": "Include surface color in the pass filter."},
+                "material_slots": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Material slot indices to bake."},
+                "normal_space": {"type": "string", "enum": normal_spaces, "default": "TANGENT", "description": "Normal map space for NORMAL bakes."},
+                "normal_r": {"type": "string", "enum": normal_swizzles, "default": "POS_X", "description": "Swizzle axis for red."},
+                "normal_g": {"type": "string", "enum": normal_swizzles, "default": "POS_Y", "description": "Swizzle axis for green."},
+                "normal_b": {"type": "string", "enum": normal_swizzles, "default": "POS_Z", "description": "Swizzle axis for blue."},
+                "normal_swizzle": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "items": {"type": "string", "enum": normal_swizzles}
+                        }
+                    ],
+                    "description": "Three-axis normal swizzle, e.g. POS_X,NEG_Y,POS_Z or a three-item array."
+                },
+                "use_selected_to_active": {"type": "boolean", "description": "Bake from source_objects onto the target."},
+                "source_objects": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Source objects for selected-to-active baking."},
+                "use_cage": {"type": "boolean", "description": "Cast rays through a cage mesh."},
+                "cage_object": {"type": "string", "minLength": 1, "description": "Cage mesh object."},
+                "cage_extrusion": {"type": "number", "minimum": 0.0, "description": "Cage extrusion distance."},
+                "max_ray_distance": {"type": "number", "minimum": 0.0, "description": "Maximum ray distance for selected-to-active and cage rays."},
+                "uv_map": {"type": "string", "minLength": 1, "description": "Target UV layer to bake into."},
+                "uv_layer": {"type": "string", "minLength": 1, "description": "Alias of uv_map."},
+                "uv": {
+                    "type": "array",
+                    "items": {
+                        "type": "array", "minItems": 2, "maxItems": 2,
+                        "items": {"type": "number", "minimum": -1e10, "maximum": 1e10}
+                    },
+                    "description": "One [u, v] pair per triangle corner for a mesh without UVs."
+                },
+                "unwrap": {"type": "boolean", "description": "Unwrap the mesh before baking when it has no UV map."},
+                "format": {"type": "string", "enum": formats, "default": "auto", "description": "Output encoding: auto, exr32, png16 or png8."},
+                "frame": {"type": "integer", "minimum": 0, "description": "Frame to evaluate for the bake; omitted uses the current frame."}
+            },
+            "required": ["object"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Published image path when path was requested."},
+                "image_name": {"type": "string", "minLength": 1, "description": "Scene Image datablock created or updated when image_name was requested."},
+                "object": {"type": "string"},
+                "type": {"type": "string", "enum": passes},
+                "texels": {"type": "integer", "minimum": 1},
+                "bytes": {"type": "integer", "minimum": 1},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1},
+                "resolution": {"type": "integer", "minimum": 1},
+                "device": {"type": "string", "enum": devices},
+                "samples": {"type": "integer", "minimum": 1},
+                "margin": {"type": "integer", "minimum": 0},
+                "uv": {"type": "string", "enum": ["mesh", "generated"]}
+            },
+            "required": [
+                "object", "type", "texels", "bytes", "width", "height", "resolution",
+                "device", "samples", "margin", "uv"
+            ],
+            "additionalProperties": false
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({"object": "Cube", "path": "cube_ao.png", "type": "AO"}),
+                note: "Bake an ambient occlusion map to a PNG".into()
+            },
+            CommandExample {
+                params: json!({"object": "Cube", "image_name": "Lightmap", "type": "COMBINED", "format": "exr32"}),
+                note: "Bake into a named packed scene Image".into()
+            },
+            CommandExample {
+                params: json!({"object": "Cube", "path": "cube_normal.png", "type": "NORMAL", "format": "png8", "normal_swizzle": "POS_X,NEG_Y,POS_Z"}),
+                note: "Bake an 8-bit normal map with a channel swizzle".into()
+            }
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::When("image_name".into()),
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn snow_bake_spec() -> CommandSpec {
+    let snow_maps = ["height", "normal", "delta", "stain", "soak"];
+    let formats = ["exr32", "png16", "png8"];
+    let normal_spaces = ["tangent", "world"];
+    let vec3 = json!({
+        "type": "array",
+        "items": {"type": "number"},
+        "minItems": 3,
+        "maxItems": 3
+    });
+    CommandSpec {
+        name: "bake.snow".into(),
+        category: "bake".into(),
+        summary: "Bakes porous-snow height, normal, delta, stain and soak maps from the session's solved snow overlay or cached snow frames.".into(),
+        description: "With snow_index and no cache_dir, the session's Blood snow overlay is sampled at frame, optionally relative to initial_frame, and baked through the target object's UV layout when target is named. With cache_dir, frames saved under that directory are read instead. Width/height default from resolution (512), format defaults to exr32, normal_space to tangent and margin_px to 4. region_min and region_max bound a world-space projection when no target object is named.".into(),
+        side_effects: "Writes one image file per requested map under output_dir/{map}.{ext}; does not modify the scene document.".into(),
+        cost_hint: "CPU rasterization grows with map resolution, map count and the number of snow particles; cached solves are not re-run.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "output_dir": {"type": "string", "minLength": 1, "description": "Directory receiving the baked map files."},
+                "cache_dir": {"type": "string", "minLength": 1, "description": "Directory of cached snow frames; omit to bake from the session's snow overlay."},
+                "snow_index": {"type": "integer", "minimum": 0, "description": "Index of the session's snow source to bake."},
+                "frame": {"type": "integer", "minimum": 0, "description": "Snow frame to bake."},
+                "initial_frame": {"type": "integer", "minimum": 0, "default": 0, "description": "Reference frame for delta melt and movement maps."},
+                "maps": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": snow_maps},
+                    "default": snow_maps,
+                    "description": "Maps to bake; omitted bakes all five."
+                },
+                "format": {"type": "string", "enum": formats, "default": "exr32", "description": "Output encoding: exr32, png16 or png8."},
+                "resolution": {"type": "integer", "minimum": 1, "default": 512, "description": "Square map size in pixels when width/height are omitted."},
+                "width": {"type": "integer", "minimum": 1, "description": "Map width in pixels; defaults to resolution."},
+                "height": {"type": "integer", "minimum": 1, "description": "Map height in pixels; defaults to resolution."},
+                "normal_space": {"type": "string", "enum": normal_spaces, "default": "tangent", "description": "Normal map space."},
+                "region_min": vec3.clone(),
+                "region_max": vec3,
+                "target": {"type": "string", "minLength": 1, "description": "Mesh object whose UV layout receives the maps."},
+                "uv_map": {"type": "string", "minLength": 1, "description": "UV layer on target to project into."},
+                "margin_px": {"type": "integer", "minimum": 0, "default": 4, "description": "Margin around covered UV islands in pixels."}
+            },
+            "required": ["output_dir", "frame"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Written map paths in request order."},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1},
+                "covered": {"type": "integer", "minimum": 0},
+                "height_min": {"type": "number"},
+                "height_max": {"type": "number"},
+                "delta_max_abs": {"type": "number"},
+                "melt_max": {"type": "number"}
+            },
+            "required": ["paths", "width", "height", "covered", "height_min", "height_max", "delta_max_abs", "melt_max"],
+            "additionalProperties": false
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({"output_dir": "snow_maps", "frame": 1, "snow_index": 0}),
+                note: "Bake all snow maps from the session's solved snow overlay".into()
+            },
+            CommandExample {
+                params: json!({"output_dir": "snow_maps", "cache_dir": "snow_frames", "frame": 1, "maps": ["height", "normal"], "format": "png16"}),
+                note: "Bake height and normal maps from cached snow frames".into()
+            }
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
 }
 
 fn maps_spec() -> CommandSpec {

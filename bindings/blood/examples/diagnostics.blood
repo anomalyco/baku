@@ -92,7 +92,7 @@ pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     if baku.clearance(ball,floor)? >= 0.9 { fail baku.BaError { status: baku.BA_ENGINE } }
     s.lint()?
     verify_sdk_subsystems()?
-    flag.bake(f,7,"DIFFUSE",4,"","flag.png")?
+    flag.bake_film(f,7,"DIFFUSE",4,"","flag.png")?
     s.render_aovs(f,7,"beauty,normal,depth,albedo","diagnostics.exr")?
     s.render_aovs(f,7,"ao","ao.png")?
     s.render_aovs(f,7,"clay","clay.png")?

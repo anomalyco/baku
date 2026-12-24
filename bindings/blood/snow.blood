@@ -542,6 +542,111 @@ pub fn Scene.flake_material(s: Scene, name: str) -> Mat needs { Baku } fails { B
     flake_look(s, name)?
 }
 
+@derive(Copy, Eq) pub enum SnowNormalSpace { Tangent, World }
+priv fn snow_normal_space_str(s: SnowNormalSpace) -> str {
+    match s {
+        .Tangent => "tangent",
+        .World => "world",
+    }
+}
+
+@derive(Copy, Eq) pub enum SnowMapFormat { Exr32, Png16, Png8 }
+priv fn snow_map_format_str(f: SnowMapFormat) -> str {
+    match f {
+        .Exr32 => "exr32",
+        .Png16 => "png16",
+        .Png8 => "png8",
+    }
+}
+
+/// Options for `Scene.snow_bake_maps`.
+pub struct SnowBakeOptions {
+    pub output_dir: str = "snow_maps"
+    pub maps: Vec<str> = []
+    pub format: SnowMapFormat = .Exr32
+    pub width: u32 = 512
+    pub height: u32 = 512
+    pub initial_frame: u32 = 0
+    pub normal_space: SnowNormalSpace = .Tangent
+    pub region_min: Option<[f32; 3]> = .None
+    pub region_max: Option<[f32; 3]> = .None
+    pub target: str = ""
+    pub uv_map: str = ""
+    pub margin_px: u32 = 4
+}
+
+priv fn snow_bake_options_json(opts: SnowBakeOptions) -> str {
+    let out: str = "{\"output_dir\":"
+    out.push(json_str(opts.output_dir))
+    if !opts.maps.is_empty() {
+        out.push(",\"maps\":")
+        out.push(json_str_array(opts.maps.view_of()))
+    }
+    out.push(",\"format\":")
+    out.push(json_str(snow_map_format_str(opts.format)))
+    out.push(",\"width\":")
+    out.push_u64(opts.width.to_u64())
+    out.push(",\"height\":")
+    out.push_u64(opts.height.to_u64())
+    out.push(",\"initial_frame\":")
+    out.push_u64(opts.initial_frame.to_u64())
+    out.push(",\"normal_space\":")
+    out.push(json_str(snow_normal_space_str(opts.normal_space)))
+    match opts.region_min {
+        .Some(min) => {
+            out.push(",\"region_min\":[")
+            out.push(json_f32(min[0]))
+            out.push(",")
+            out.push(json_f32(min[1]))
+            out.push(",")
+            out.push(json_f32(min[2]))
+            out.push("]")
+        }
+        .None => ()
+    }
+    match opts.region_max {
+        .Some(max) => {
+            out.push(",\"region_max\":[")
+            out.push(json_f32(max[0]))
+            out.push(",")
+            out.push(json_f32(max[1]))
+            out.push(",")
+            out.push(json_f32(max[2]))
+            out.push("]")
+        }
+        .None => ()
+    }
+    if !opts.target.is_empty() {
+        out.push(",\"target\":")
+        out.push(json_str(opts.target))
+    }
+    if !opts.uv_map.is_empty() {
+        out.push(",\"uv_map\":")
+        out.push(json_str(opts.uv_map))
+    }
+    out.push(",\"margin_px\":")
+    out.push_u64(opts.margin_px.to_u64())
+    out.push("}")
+    out
+}
+
+/// Materialize snow as a mesh object at `frame`.
+pub fn Scene.snow_materialize(s: Scene, snow_index: u32, frame: u32, name: str) -> Obj needs { Baku } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_snow_materialize(s.handle, snow_index, frame, cstr(name)?, mut id))?
+    }
+    Obj { scene: s, id }
+}
+
+/// Bake snow height, normal, delta, stain and soak maps.
+pub fn Scene.snow_bake_maps(s: Scene, snow_index: u32, frame: u32, opts: SnowBakeOptions) needs { Baku } fails { BaError } {
+    let json = snow_bake_options_json(opts)
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_snow_bake_maps(s.handle, snow_index, frame, .Some { value: cstr(json)? }))?
+    }
+}
+
 test "snow ABI layouts match baku.h" {
     assert std.mem.size_of<SnowMaterial>() == 76u64
     assert std.mem.size_of<SnowConfig>() == 68u64

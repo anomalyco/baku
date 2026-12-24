@@ -385,6 +385,28 @@ Like asset.export this may be submitted as a background job: background: true re
                         "type": "boolean",
                         "description": "Include animation; omitted uses the exporter default. Rejected for STL."
                     },
+                    "export_animation_mode": {
+                        "type": "string",
+                        "enum": ["ACTIONS", "NLA_TRACKS", "ACTIVE_ACTIONS", "SCENE"],
+                        "default": "ACTIONS",
+                        "description": "glTF animation export mode, defaulting to ACTIONS as in Blender 5.3 io_scene_gltf2: ACTIONS exports every compatible action as its own animation; ACTIVE_ACTIONS exports only actions bound to exported objects, armatures and shape keys; NLA_TRACKS exports one animation per non-muted NLA track; SCENE bakes the active animation over the frame range as one combined animation."
+                    },
+                    "export_vertex_color": {
+                        "type": "string",
+                        "enum": ["MATERIAL", "ACTIVE", "NAME", "NONE"],
+                        "default": "MATERIAL",
+                        "description": "glTF vertex color export: MATERIAL exports the attribute materials use, ACTIVE the active/default attribute, NAME the attribute named by export_vertex_color_name, NONE no color attributes."
+                    },
+                    "export_all_vertex_colors": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "glTF only: export all color attributes ordered COLOR_0, COLOR_1, ... instead of only the selected one."
+                    },
+                    "export_vertex_color_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "glTF only: color attribute to export as COLOR_0 when export_vertex_color is NAME."
+                    },
                     "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
                     "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
                     "max_texture_edge": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "glTF only: textures longer than this are scaled down to it, aspect kept (colour in linear light with its alpha, normal maps renormalised; a lossy WebP is re-encoded losslessly and may grow); the scene's images are untouched."},

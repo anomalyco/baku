@@ -1,25 +1,23 @@
-# Scene: libraries and cameras
+# Scene: libraries, assets and cameras
 
-## Append or link from a library .blend
+## Assets, libraries and collections
 
-```js
-const got = D.libraries.load(LIB, {collections: ['Hero']});   // editable copies
-C.scene.collection.children.link(got.collections[0]);          // nothing is placed for you
-const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override: true});
-// linked, with an editable override already in the scene; not_in_scene names what stayed in the file only
+```blood
+let prop = s.import_asset("props/crate.fbx")?
+let body = prop.part("Body")?
+let hero = s.humanoid("rigged/hero.glb")?.at(0.0, 0.2, 0.0)?
+let linked = s.link_asset("master.blend", "Set_Dressing", true)?
 ```
 
-- Always name what to load (`collections`, `objects`, `materials`, ...). To see what a file holds, `D.libraries.load(LIB, {assets_only: true})` lists its assets and catalogs; with no second argument it lists every data-block. An empty selector throws. Not `bpy.ops.wm.append`.
-- `LIB` must be another file: loading the open `.blend` into itself is refused ("cannot use current file as library").
-- Edits to override data Blender keeps no override for are lost on reopen (a `copy()` of it, a custom property not marked `property_overridable_library_set('["k"]', true)`); `session.save` reports them in `problems`. Make such data local, or mark the property.
-- Catalogs: `D.libraries.catalog(asset, 'cast/ada')` sets one, `D.libraries.catalog(asset)` reads it (`null` when unmarked). Catalogs live in a file beside the `.blend`: save, mark, save again.
+- `s.import_blend(path)?`, `s.import_glb(path)?` and `s.import_asset(path)?` (auto-detects `.blend`, `.glb`/`.gltf`, `.fbx`, `.obj`, `.stl`, `.ply`, `.usd`/`.usda`, `.bvh`) return an `Asset`; `asset.part("Name")?` returns an `Obj` usable with materials, clearance, decals and `FluidCollider.mesh(body, true)`. `s.humanoid(path)?` loads a rigged character (`Humanoid.at/rot/pose/motion`).
+- `s.export_asset(frame, path)?` and `s.export_asset_ex(path, baku.ExportOptions { ... })?` write by extension; `ExportOptions` carries `selected_only`, `draco`, `VertexColorMode` and `AnimationMode` (`.Actions`, `.NlaTracks`, `.ActiveActions`, `.Scene`).
+- `s.link_asset(blend_path, name, make_override)?` links a named object or collection from another `.blend` library and returns `Vec<Obj>`; `make_override: true` creates editable overrides immediately. Loading the open `.blend` into itself is refused.
+- Edits to linked data without an override are lost on reopen. Use `s.save_blend_current(path)?` for the live engine, or `s.save_blend_ex(path, baku.SaveBlendOptions { ... })?` to control packing and error reporting.
+- `s.collections()`, `s.collection(name)`, `s.find_collection(name)`, `c.objects()` and `c.all_objects()` traverse the scene hierarchy.
 
 ## Match a target image's camera
 
-1. **Place it from points:** pick 4 or more world points you can see in the target (6 or more, not on one plane, to solve the lens too) and the pixels they show at, from the top left at render size:
-   `await ba.camera.fit({points: [{world: [0, 0, 0], pixel: [256, 300]}, {object: 'Lamp', pixel: [80, 120]}, ...], solve: 'pose', apply: true})`
-2. **Sharpen from images:** render the current camera, then `await ba.camera.fit({reference: '/abs/target.png', render: '/abs/round.png', solve: 'pose', apply: true})`. It refines a camera that is already close; repeat render and fit.
-3. **Judge by the render:** `ba.render.frame({path, reference: '//target.png'})` measures the corrected view. `reference.guide.geometry` only reports an offset when matches span the frame. `to_ref.shift_px` moves content right/down; `cw_deg` is clockwise. `camera.fit`'s `rms_px` describes the solve, not whether the view matches.
-4. **Separate light from local changes:** compare `stats.mean_luma` with `guide.target_luma`. `to_ref.ev_approx` is an approximate exposure change, positive to brighten. `hotspot.crop_px` is `[x,y,width,height]` from the render's top left. `detail8` compares fine luma detail `[render,target]` at the coarser resolution. Check samples and texture before chasing a noisy residual with more lighting edits.
-
-`camera.project` does not trace mirrors.
+1. **Fit from targets:** `let cam = s.camera_fit(targets, film, azimuth, elevation, fill, lens)?` frames a set of objects from a spherical direction and returns the fitted `Camera`. `s.camera_ex(baku.CameraEx { ... })?` keys an explicit pose; `cam.project(film, xyz)?` and `cam.unproject(film, xyd)?` convert between world points and render pixels (no mirror tracing).
+2. **Judge by the render:** render the frame, then compare against the reference with `baku.image_diff(reference, render, heatmap)?`, `baku.image_stats(path)?` and `baku.visual_diff(...)?` ([Read the metrics](diagnosis.md)). Move content right/down and check the diff bbox before changing the lens.
+3. **Spatial checks without a render:** `s.overlaps([a, b])?`, `baku.clearance_exact(a, b)?` / `s.clearance(a, b)` and `obj.section(origin, normal)?` measure contacts, coverage and slices on the real mesh.
+4. **Separate light from local changes:** compare `image_stats(...).mean_luma`, `clipped_pct` and `std_luma` before chasing a residual with more lighting edits. Render the same frame with `s.render_aovs(film, frame, "ao", "ao.png")?` and `"clay"` overrides to see geometry without materials.

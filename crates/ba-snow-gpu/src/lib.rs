@@ -7,6 +7,7 @@
 //! so mass is conserved between the two.
 
 pub mod air;
+pub mod bake_maps;
 pub mod cache;
 pub mod config;
 pub mod coupling;

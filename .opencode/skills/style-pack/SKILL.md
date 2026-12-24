@@ -7,7 +7,7 @@ description: Build, extend or review a style pack (a "style kit" in a shared kit
 
 A **style pack** is one folder that gives any agent a finished look: build a scene in it in minutes, render it headless in under a minute, and hand the saved `.blend` to the next agent without anything silently breaking. This skill is how to build one, extend one and use one. It was distilled from six packs built in two days (three of them invented from scratch by one agent and then extended) and from an analysis of 40 agent-hours of scene building. Every rule says why; the references hold the evidence and the detail.
 
-Load your kit's base skill first (craft, kit APIs, API pitfalls, costs), and the `baku` skill for driving Blender through Baku (`ba`: sessions, scripts, renders, the GPU queue). Use a separate Blender for `build.py` and system Python for kit tools; `ba script` runs Psychoscript. Paths below are relative to the kit root; module and tool names (`bkit`, `scenekit`, `tools/build_digest.py`, ...) are examples of a kit's parts: use your kit's own.
+Load your kit's base skill first (craft, kit APIs, API pitfalls, costs), and the `baku` skill for driving Blood through Baku (`ba`: sessions, Blood scripts, renders, the GPU queue). Use a separate Blender for `build.py` and system Python for kit tools; `ba run` compiles and runs `*.blood` scripts. Paths below are relative to the kit root; module and tool names (`bkit`, `scenekit`, `tools/build_digest.py`, ...) are examples of a kit's parts: use your kit's own.
 
 ## What a pack is, and what it is not
 

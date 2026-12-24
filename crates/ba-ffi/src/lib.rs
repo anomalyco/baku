@@ -5,6 +5,7 @@
 
 pub mod actor;
 mod asset;
+mod bake_ex;
 mod dynamics;
 mod engine;
 mod eval;
@@ -12,6 +13,7 @@ pub mod ext;
 pub mod farm;
 mod film;
 mod fluid;
+mod game_ops;
 pub mod host;
 mod liquid;
 mod model;
@@ -23,6 +25,7 @@ mod physical;
 mod scene;
 mod shader;
 mod smoke;
+pub mod snow_export;
 mod coupling;
 mod snow;
 pub use coupling::{BaSnowLiquidCoupling, ba_scene_couple_snow_liquid};
@@ -33,13 +36,23 @@ mod workbench;
 mod worker;
 pub use actor::*;
 pub use asset::*;
+pub use bake_ex::ba_scene_bake_ex;
 pub use dynamics::*;
 pub use engine::*;
 pub use ext::*;
 pub use farm::*;
 pub use film::*;
 pub use fluid::*;
+pub use game_ops::{
+    ba_image_pack, ba_image_save_ex, ba_mesh_attr_add, ba_mesh_attr_names,
+    ba_mesh_attr_read_colors, ba_mesh_attr_remove, ba_mesh_attr_set_colors, ba_mesh_uv_add,
+    ba_mesh_uv_layers, ba_mesh_uv_lightmap_pack, ba_mesh_uv_remove, ba_mesh_uv_set_active,
+    ba_mesh_uv_smart_project, ba_object_clear_materials, ba_object_poly_count,
+    ba_object_set_material_slot, ba_scene_export_asset_ex, ba_scene_find_image,
+    ba_scene_purge_orphans, ba_scene_save_blend_ex,
+};
 pub use host::*;
+pub use host::{HostBakeFn, HostExportFn, with_host_pipeline_ops};
 pub use liquid::*;
 pub use model::*;
 pub use objects::*;
@@ -49,6 +62,10 @@ pub use physical::*;
 pub use shader::*;
 pub use smoke::*;
 pub use snow::*;
+pub use snow_export::{
+    ba_scene_snow_bake_maps, ba_scene_snow_materialize, bake_overlay_snow_maps,
+    bake_snow_maps_from_meshes,
+};
 pub use spatial::*;
 pub use texture::*;
 pub use vision::*;

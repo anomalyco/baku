@@ -1414,6 +1414,67 @@ typedef struct {
 } BaSnowLiquidCoupling;
 BaStatus ba_scene_couple_snow_liquid(BaScene scene, const BaSnowLiquidCoupling *cfg);
 
+/* Bake a map for target_id using Cycles, optionally from source_ids in selected-to-active mode.
+ * opts_json is a UTF-8 JSON object (nullable or empty for defaults); it selects pass type,
+ * resolution, samples, margin, normal swizzle, cage, device, format, output path or image_name,
+ * frame and UV layer. A relative path resolves against the host base directory. */
+BaStatus ba_scene_bake_ex(BaScene scene, uint32_t target_id, const uint32_t *source_ids,
+                          size_t source_count, const char *opts_json);
+/* Write the mesh's UV layer names as a NUL-separated list into out. out_len receives bytes. */
+BaStatus ba_mesh_uv_layers(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+/* Add a named UV layer to the mesh. Duplicate names are rejected. */
+BaStatus ba_mesh_uv_add(BaScene scene, uint32_t id, const char *name);
+/* Remove the named UV layer; the active/base layer is kept. */
+BaStatus ba_mesh_uv_remove(BaScene scene, uint32_t id, const char *name);
+/* Make the named UV layer active; set_render also makes it the render layer. */
+BaStatus ba_mesh_uv_set_active(BaScene scene, uint32_t id, const char *name, uint32_t set_render);
+/* Smart-project the named UV layer using angle_deg and island_margin. */
+BaStatus ba_mesh_uv_smart_project(BaScene scene, uint32_t id, const char *name, float angle_deg,
+                                  float island_margin);
+/* Pack the named UV layer into the unit square for lightmapping with margin in UV space. */
+BaStatus ba_mesh_uv_lightmap_pack(BaScene scene, uint32_t id, const char *name, float margin);
+/* Write mesh attribute names as a NUL-separated list into out. out_len receives bytes. */
+BaStatus ba_mesh_attr_names(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+/* Add a mesh attribute: domain 0 point, 1 corner, 2 face, 3 edge; kind 0 float, 1 int,
+ * 2 bool, 3 float2, 4 float vector, 5 float color, 6 byte color. */
+BaStatus ba_mesh_attr_add(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                          uint32_t kind);
+/* Remove the named mesh attribute. */
+BaStatus ba_mesh_attr_remove(BaScene scene, uint32_t id, const char *name);
+/* Write count RGBA colors to the named color attribute on the given domain. */
+BaStatus ba_mesh_attr_set_colors(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                                 const float *rgba, size_t count);
+/* Read color attribute values into out_rgba (cap_floats floats); out_floats receives the
+ * required float count, returning BA_BUFFER_TOO_SMALL when cap_floats is too small. */
+BaStatus ba_mesh_attr_read_colors(BaScene scene, uint32_t id, const char *name, float *out_rgba,
+                                  size_t cap_floats, size_t *out_floats);
+/* Set material slot to mat_id on the object; UINT32_MAX clears the slot. */
+BaStatus ba_object_set_material_slot(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
+/* Clear every material slot on the object. */
+BaStatus ba_object_clear_materials(BaScene scene, uint32_t id);
+/* Save the image to path; the format is chosen from the extension (.png or .exr). */
+BaStatus ba_image_save_ex(BaScene scene, uint32_t id, const char *path);
+/* Pack the image's pixels into the scene document. */
+BaStatus ba_image_pack(BaScene scene, uint32_t id);
+/* Save the scene to path with relative path remapping, autopack, compression and copy flags. */
+BaStatus ba_scene_save_blend_ex(BaScene scene, const char *path, uint32_t relative_remap,
+                                uint32_t autopack, uint32_t compress, uint32_t copy);
+/* Export the scene as an asset (GLB and other formats) with a UTF-8 JSON options object. */
+BaStatus ba_scene_export_asset_ex(BaScene scene, const char *path, const char *opts_json);
+/* Remove unused orphan data-blocks and write the removed count to out_removed. */
+BaStatus ba_scene_purge_orphans(BaScene scene, uint32_t *out_removed);
+/* Count the object's evaluated mesh vertices, faces and triangles. */
+BaStatus ba_object_poly_count(BaScene scene, uint32_t id, uint64_t *out_verts,
+                              uint64_t *out_faces, uint64_t *out_tris);
+/* Materialize the snow system at frame into a mesh object named name and write its ID. */
+BaStatus ba_scene_snow_materialize(BaScene scene, uint32_t snow_index, uint32_t frame,
+                                   const char *name, uint32_t *out_id);
+/* Bake snow maps for the snow system at frame according to the JSON options object. */
+BaStatus ba_scene_snow_bake_maps(BaScene scene, uint32_t snow_index, uint32_t frame,
+                                 const char *opts_json);
+/* Find an image data-block by name and write its ID. */
+BaStatus ba_scene_find_image(BaScene scene, const char *name, uint32_t *out_id);
+
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -1924,6 +1985,38 @@ typedef struct BaHostApi {
                               const uint32_t *frames, size_t count, uint32_t denoise,
                               const char *png);
   BaStatus (*scene_couple_snow_liquid)(BaScene scene, const BaSnowLiquidCoupling *cfg);
+  BaStatus (*scene_bake_ex)(BaScene scene, uint32_t target_id, const uint32_t *source_ids,
+      size_t source_count, const char *opts_json);
+  BaStatus (*mesh_uv_layers)(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+  BaStatus (*mesh_uv_add)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_uv_remove)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_uv_set_active)(BaScene scene, uint32_t id, const char *name, uint32_t set_render);
+  BaStatus (*mesh_uv_smart_project)(BaScene scene, uint32_t id, const char *name, float angle_deg,
+      float island_margin);
+  BaStatus (*mesh_uv_lightmap_pack)(BaScene scene, uint32_t id, const char *name, float margin);
+  BaStatus (*mesh_attr_names)(BaScene scene, uint32_t id, char *out, size_t cap, size_t *out_len);
+  BaStatus (*mesh_attr_add)(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+      uint32_t kind);
+  BaStatus (*mesh_attr_remove)(BaScene scene, uint32_t id, const char *name);
+  BaStatus (*mesh_attr_set_colors)(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+      const float *rgba, size_t count);
+  BaStatus (*mesh_attr_read_colors)(BaScene scene, uint32_t id, const char *name, float *out_rgba,
+      size_t cap_floats, size_t *out_floats);
+  BaStatus (*object_set_material_slot)(BaScene scene, uint32_t id, uint32_t slot, uint32_t mat_id);
+  BaStatus (*object_clear_materials)(BaScene scene, uint32_t id);
+  BaStatus (*image_save_ex)(BaScene scene, uint32_t id, const char *path);
+  BaStatus (*image_pack)(BaScene scene, uint32_t id);
+  BaStatus (*scene_save_blend_ex)(BaScene scene, const char *path, uint32_t relative_remap,
+      uint32_t autopack, uint32_t compress, uint32_t copy);
+  BaStatus (*scene_export_asset_ex)(BaScene scene, const char *path, const char *opts_json);
+  BaStatus (*scene_purge_orphans)(BaScene scene, uint32_t *out_removed);
+  BaStatus (*object_poly_count)(BaScene scene, uint32_t id, uint64_t *out_verts,
+      uint64_t *out_faces, uint64_t *out_tris);
+  BaStatus (*scene_snow_materialize)(BaScene scene, uint32_t snow_index, uint32_t frame,
+      const char *name, uint32_t *out_id);
+  BaStatus (*scene_snow_bake_maps)(BaScene scene, uint32_t snow_index, uint32_t frame,
+      const char *opts_json);
+  BaStatus (*scene_find_image)(BaScene scene, const char *name, uint32_t *out_id);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

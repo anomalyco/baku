@@ -1,0 +1,293 @@
+namespace baku
+
+/// Escape a string as the body of a JSON string literal (without quotes).
+priv fn json_escape(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len() + 8u64)
+    let start = 0u64
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c < 0x20u8 {
+            if i > start {
+                b.push_str_range(s, start, i - start)
+            }
+            if c == '"' {
+                b.push_str("\\\"")
+            } else if c == '\\' {
+                b.push_str("\\\\")
+            } else if c == '\n' {
+                b.push_str("\\n")
+            } else if c == '\r' {
+                b.push_str("\\r")
+            } else if c == '\t' {
+                b.push_str("\\t")
+            } else {
+                b.push_str("\\u00")
+                b.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+                b.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
+            }
+            start = i + 1
+        }
+    }
+    if s.len() > start {
+        b.push_str_range(s, start, s.len() - start)
+    }
+    b.finish()
+}
+
+/// Return a JSON string literal with quotes and escaping applied.
+priv fn json_str(s: str) -> str {
+    let out: str = "\""
+    out.push(json_escape(s))
+    out.push("\"")
+    out
+}
+
+/// Return a JSON array literal of strings.
+priv fn json_str_array(items: [str]) -> str {
+    let out: str = "["
+    let first = true
+    for item in items {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(json_str(item))
+    }
+    out.push("]")
+    out
+}
+
+/// Return a compact JSON number for a finite float.
+priv fn json_f32(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+@derive(Copy, Eq)
+pub enum BakeType {
+    Combined,
+    Diffuse,
+    Glossy,
+    Transmission,
+    Ao,
+    Shadow,
+    Emit,
+    Environment,
+    Normal,
+    Roughness,
+    Uv,
+    Position,
+}
+
+pub fn BakeType.as_str(t: BakeType) -> str {
+    match t {
+        .Combined => "COMBINED",
+        .Diffuse => "DIFFUSE",
+        .Glossy => "GLOSSY",
+        .Transmission => "TRANSMISSION",
+        .Ao => "AO",
+        .Shadow => "SHADOW",
+        .Emit => "EMIT",
+        .Environment => "ENVIRONMENT",
+        .Normal => "NORMAL",
+        .Roughness => "ROUGHNESS",
+        .Uv => "UV",
+        .Position => "POSITION",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BakePassFilter {
+    Direct,
+    Indirect,
+    Color,
+    Diffuse,
+    Glossy,
+    Transmission,
+    Emit,
+}
+
+pub fn BakePassFilter.as_str(f: BakePassFilter) -> str {
+    match f {
+        .Direct => "DIRECT",
+        .Indirect => "INDIRECT",
+        .Color => "COLOR",
+        .Diffuse => "DIFFUSE",
+        .Glossy => "GLOSSY",
+        .Transmission => "TRANSMISSION",
+        .Emit => "EMIT",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BakeNormalSpace { Tangent, Object, World }
+
+pub fn BakeNormalSpace.as_str(s: BakeNormalSpace) -> str {
+    match s {
+        .Tangent => "TANGENT",
+        .Object => "OBJECT",
+        .World => "WORLD",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BakeMarginType { Extend, AdjacentFaces }
+
+pub fn BakeMarginType.as_str(m: BakeMarginType) -> str {
+    match m {
+        .Extend => "EXTEND",
+        .AdjacentFaces => "ADJACENT_FACES",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BakeFormat { Auto, Exr32, Png16, Png8 }
+
+pub fn BakeFormat.as_str(f: BakeFormat) -> str {
+    match f {
+        .Auto => "auto",
+        .Exr32 => "exr32",
+        .Png16 => "png16",
+        .Png8 => "png8",
+    }
+}
+
+/// Options for `ba_scene_bake_ex` / Cycles texture baking.
+pub struct BakeOptions {
+    pub kind: BakeType = .Combined
+    pub pass_filter: Vec<BakePassFilter> = []
+    pub uv_layer: str = ""
+    pub width: u32 = 1024
+    pub height: u32 = 1024
+    pub samples: u32 = 16
+    pub margin: u32 = 16
+    pub margin_type: BakeMarginType = .AdjacentFaces
+    pub normal_space: BakeNormalSpace = .Tangent
+    pub normal_swizzle: str = "POS_X,POS_Y,POS_Z"
+    pub material_slots: Vec<u32> = []
+    pub cage_extrusion: f32 = 0.0
+    pub max_ray_distance: f32 = 0.0
+    pub use_cage: bool = false
+    pub cage_object: str = ""
+    pub device: str = "AUTO"
+    pub format: BakeFormat = .Auto
+    pub path: str = ""
+    pub image_name: str = ""
+    pub frame: Option<u32> = .None
+    pub unwrap: bool = false
+}
+
+/// Serialize bake options to the JSON accepted by `ba_scene_bake_ex`.
+pub fn BakeOptions.to_json(opts: BakeOptions, selected_to_active: bool) -> str {
+    let out: str = "{\"type\":"
+    out.push(json_str(opts.kind.as_str()))
+    if !opts.pass_filter.is_empty() {
+        out.push(",\"pass_filter\":\"")
+        let first = true
+        for f in opts.pass_filter {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(f.as_str())
+        }
+        out.push("\"")
+    }
+    if !opts.uv_layer.is_empty() {
+        out.push(",\"uv_layer\":")
+        out.push(json_str(opts.uv_layer))
+    }
+    out.push(",\"width\":")
+    out.push_u64(opts.width.to_u64())
+    out.push(",\"height\":")
+    out.push_u64(opts.height.to_u64())
+    out.push(",\"samples\":")
+    out.push_u64(opts.samples.to_u64())
+    out.push(",\"margin\":")
+    out.push_u64(opts.margin.to_u64())
+    out.push(",\"margin_type\":")
+    out.push(json_str(opts.margin_type.as_str()))
+    out.push(",\"normal_space\":")
+    out.push(json_str(opts.normal_space.as_str()))
+    if !opts.normal_swizzle.is_empty() {
+        out.push(",\"normal_swizzle\":")
+        out.push(json_str(opts.normal_swizzle))
+    }
+    if !opts.material_slots.is_empty() {
+        out.push(",\"material_slots\":[")
+        let first = true
+        for slot in opts.material_slots {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push_u64(slot.to_u64())
+        }
+        out.push("]")
+    }
+    out.push(",\"use_selected_to_active\":")
+    out.push_bool(selected_to_active)
+    out.push(",\"use_cage\":")
+    out.push_bool(opts.use_cage)
+    if !opts.cage_object.is_empty() {
+        out.push(",\"cage_object\":")
+        out.push(json_str(opts.cage_object))
+    }
+    out.push(",\"cage_extrusion\":")
+    out.push(json_f32(opts.cage_extrusion))
+    out.push(",\"max_ray_distance\":")
+    out.push(json_f32(opts.max_ray_distance))
+    out.push(",\"device\":")
+    out.push(json_str(opts.device))
+    out.push(",\"format\":")
+    out.push(json_str(opts.format.as_str()))
+    if !opts.path.is_empty() {
+        out.push(",\"path\":")
+        out.push(json_str(opts.path))
+    }
+    if !opts.image_name.is_empty() {
+        out.push(",\"image_name\":")
+        out.push(json_str(opts.image_name))
+    }
+    match opts.frame {
+        .Some(frame) => {
+            out.push(",\"frame\":")
+            out.push_u64(frame.to_u64())
+        }
+        .None => ()
+    }
+    out.push(",\"unwrap\":")
+    out.push_bool(opts.unwrap)
+    out.push("}")
+    out
+}
+
+/// Bake a texture map on this object using target-only baking.
+pub fn Obj.bake(o: Obj, opts: BakeOptions) needs { Baku } fails { BaError } {
+    let json = opts.to_json(false)
+    let source_ids: [u32; 0] = []
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_bake_ex(o.scene.handle, o.id, source_ids, .Some { value: cstr(json)? }))?
+    }
+}
+
+/// Bake a texture map onto `target` in this scene.
+pub fn Scene.bake_object(s: Scene, target: Obj, opts: BakeOptions) needs { Baku } fails { BaError } {
+    same(s, target.scene)?
+    target.bake(opts)?
+}
+
+/// Bake selected-to-active from `sources` onto `target` in this scene.
+pub fn Scene.bake_selected_to_active(s: Scene, target: Obj, sources: [Obj], opts: BakeOptions) needs { Baku } fails { BaError } {
+    same(s, target.scene)?
+    let ids: Vec<u32> = []
+    for o in sources {
+        same(s, o.scene)?
+        ids.push(o.id)
+    }
+    let json = opts.to_json(true)
+    provide { std.mem.Arena } {
+        expect_ok(Baku.scene_bake_ex(s.handle, target.id, ids.view_of(), .Some { value: cstr(json)? }))?
+    }
+}

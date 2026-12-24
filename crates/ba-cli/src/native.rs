@@ -330,30 +330,9 @@ fn worker_status() -> Value {
 }
 
 pub fn bake_spec() -> ba_spec::CommandSpec {
-    let mut spec = ba_spec::SpecRegistry::find_command("bake.maps").unwrap();
+    let mut spec = ba_spec::SpecRegistry::find_command("bake.cycles")
+        .expect("bake.cycles spec");
     spec.name = "bake".into();
-    spec.params_schema = json!({
-        "type":"object","additionalProperties":false,"required":["object","path"],
-        "properties":{
-            "object":{"type":"string","minLength":1},
-            "path":{"type":"string","minLength":1},
-            "type":{"type":"string","enum":["COMBINED","DIFFUSE","GLOSSY","TRANSMISSION","EMIT","NORMAL","AO","ROUGHNESS","SHADOW","UV","ENVIRONMENT"]},
-            "resolution":{"type":"integer","minimum":1,"maximum":4096},
-            "width":{"type":"integer","minimum":1,"maximum":16384},
-            "height":{"type":"integer","minimum":1,"maximum":16384},
-            "samples":{"type":"integer","minimum":1,"maximum":65536},
-            "margin":{"type":"integer","minimum":0,"maximum":16384},
-            "device":{"type":"string","enum":["AUTO","GPU","CPU","METAL","OPTIX","CUDA","HIP","ONEAPI"]},
-            "pass_filter":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string","enum":["DIRECT","INDIRECT","COLOR"]}}]},
-            "pass_direct":{"type":"boolean"},
-            "pass_indirect":{"type":"boolean"},
-            "pass_color":{"type":"boolean"},
-            "uv_map":{"type":"string","minLength":1},
-            "uv_layer":{"type":"string","minLength":1},
-            "uv":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},
-            "unwrap":{"type":"boolean"}
-        }
-    });
     spec
 }
 
@@ -485,4 +464,137 @@ pub fn dispatch(
         return error.exit;
     }
     daemon()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn bake_spec_accepts_all_bake_types_and_541_flags() {
+        let spec = bake_spec();
+        assert_eq!(spec.name, "bake");
+        for ty in [
+            "COMBINED",
+            "DIFFUSE",
+            "GLOSSY",
+            "TRANSMISSION",
+            "AO",
+            "SHADOW",
+            "EMIT",
+            "ENVIRONMENT",
+            "NORMAL",
+            "ROUGHNESS",
+            "UV",
+            "POSITION",
+        ] {
+            let params = ba_cli::params::coerce_params(
+                &spec,
+                &tokens(&["--object", "Hero", "--path", "hero.exr", "--type", ty]),
+            )
+            .unwrap_or_else(|error| panic!("{ty}: {}", error.message));
+            assert_eq!(params["type"], ty);
+        }
+        let raw = tokens(&[
+            "--object",
+            "Hero",
+            "--path",
+            "hero_lightmap.png",
+            "--type",
+            "POSITION",
+            "--resolution",
+            "2048",
+            "--width",
+            "4096",
+            "--height",
+            "2048",
+            "--samples",
+            "64",
+            "--margin",
+            "16",
+            "--margin-type",
+            "ADJACENT_FACES",
+            "--normal-space",
+            "TANGENT",
+            "--normal-r",
+            "POS_X",
+            "--normal-g",
+            "NEG_Y",
+            "--normal-b",
+            "POS_Z",
+            "--normal-swizzle",
+            "POS_X,NEG_Y,POS_Z",
+            "--material-slots",
+            "0,1",
+            "--pass-filter",
+            "DIRECT,INDIRECT,COLOR,DIFFUSE,GLOSSY,TRANSMISSION,EMIT",
+            "--selected-to-active",
+            "--sources",
+            "High,HighDetail",
+            "--use-cage",
+            "--cage-object",
+            "Cage",
+            "--cage-extrusion",
+            "0.05",
+            "--max-ray-distance",
+            "0.2",
+            "--uv-map",
+            "UVMap",
+            "--format",
+            "png8",
+            "--image-name",
+            "hero_lightmap",
+            "--frame",
+            "1",
+            "--device",
+            "CPU",
+        ]);
+        let normalized = ba_cli::args::normalize_bake_tokens(&raw, true);
+        let params = ba_cli::params::coerce_params(&spec, &normalized)
+            .unwrap_or_else(|error| panic!("541 bake flags: {}", error.message));
+        assert_eq!(params["type"], "POSITION");
+        assert_eq!(params["width"], 4096);
+        assert_eq!(params["height"], 2048);
+        assert_eq!(params["margin"], 16);
+        assert_eq!(params["margin_type"], "ADJACENT_FACES");
+        assert_eq!(params["normal_space"], "TANGENT");
+        assert_eq!(params["normal_r"], "POS_X");
+        assert_eq!(params["normal_g"], "NEG_Y");
+        assert_eq!(params["normal_b"], "POS_Z");
+        assert_eq!(params["normal_swizzle"], "POS_X,NEG_Y,POS_Z");
+        assert_eq!(params["material_slots"], serde_json::json!([0, 1]));
+        assert_eq!(
+            params["pass_filter"],
+            serde_json::json!([
+                "DIRECT",
+                "INDIRECT",
+                "COLOR",
+                "DIFFUSE",
+                "GLOSSY",
+                "TRANSMISSION",
+                "EMIT"
+            ])
+        );
+        assert_eq!(
+            params["use_selected_to_active"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            params["source_objects"],
+            serde_json::json!(["High", "HighDetail"])
+        );
+        assert_eq!(params["use_cage"], serde_json::json!(true));
+        assert_eq!(params["cage_object"], "Cage");
+        assert_eq!(params["cage_extrusion"], 0.05);
+        assert_eq!(params["max_ray_distance"], 0.2);
+        assert_eq!(params["uv_map"], "UVMap");
+        assert_eq!(params["format"], "png8");
+        assert_eq!(params["image_name"], "hero_lightmap");
+        assert_eq!(params["frame"], 1);
+        assert_eq!(params["device"], "CPU");
+    }
 }

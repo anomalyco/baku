@@ -87,7 +87,7 @@ test "bad physics and worker requests fail before submission" {
         let bodies: [Body; 2] = [p.body(0,[0.5,0.5,0.02],0.0),p.body(0,[0.5,0.5,0.02],1.0)]
         let rigid = try { s.rigid(Rigid { frames: 3 },bodies)?; BA_OK } catch { BaError { status } => status }
         assert rigid == BA_INVALID_ARGUMENT
-        let bake = try { p.bake(Film {},0,"BAD",2,"","bad.png")?; BA_OK } catch { BaError { status } => status }
+        let bake = try { p.bake_film(Film {},0,"BAD",2,"","bad.png")?; BA_OK } catch { BaError { status } => status }
         assert bake == BA_INVALID_ARGUMENT
         let pass = try { s.render_aovs(Film {},0,"bad","bad.exr")?; BA_OK } catch { BaError { status } => status }
         assert pass == BA_INVALID_ARGUMENT
@@ -493,3 +493,189 @@ test "ray-visibility constants, light camera helpers, and Film.denoise" {
         s.lint()?
     }
 }
+
+test "BakeOptions serializes all types, pass filters and escaped strings" {
+    let types: [BakeType; 12] = [
+        .Combined, .Diffuse, .Glossy, .Transmission, .Ao, .Shadow,
+        .Emit, .Environment, .Normal, .Roughness, .Uv, .Position,
+    ]
+    let names: [str; 12] = [
+        "COMBINED", "DIFFUSE", "GLOSSY", "TRANSMISSION", "AO", "SHADOW",
+        "EMIT", "ENVIRONMENT", "NORMAL", "ROUGHNESS", "UV", "POSITION",
+    ]
+    for i in 0..types.len() {
+        let name = names[i]
+        assert types[i].as_str() == name
+        let json = BakeOptions { kind: types[i] }.to_json(false)
+        assert json.contains("\"type\":\"$name\"")
+    }
+    assert BakePassFilter.Direct.as_str() == "DIRECT"
+    assert BakePassFilter.Indirect.as_str() == "INDIRECT"
+    assert BakeNormalSpace.Object.as_str() == "OBJECT"
+    assert BakeMarginType.Extend.as_str() == "EXTEND"
+    assert BakeFormat.Png8.as_str() == "png8"
+
+    let opts = BakeOptions {
+        kind: .Normal,
+        pass_filter: [.Direct, .Indirect, .Color],
+        uv_layer: "Lightmap",
+        width: 256,
+        height: 128,
+        samples: 8,
+        margin: 4,
+        margin_type: .Extend,
+        normal_space: .World,
+        normal_swizzle: "POS_X,POS_Y,POS_Z",
+        material_slots: [0, 2],
+        cage_extrusion: 0.05,
+        max_ray_distance: 1.5,
+        use_cage: true,
+        cage_object: "Cage",
+        device: "CPU",
+        format: .Png16,
+        path: "out/a.png",
+        image_name: "Lightmap",
+        frame: .Some(12),
+        unwrap: true,
+    }
+    let json = opts.to_json(true)
+    assert json.contains("\"type\":\"NORMAL\"")
+    assert json.contains("\"pass_filter\":\"DIRECT,INDIRECT,COLOR\"")
+    assert json.contains("\"uv_layer\":\"Lightmap\"")
+    assert json.contains("\"width\":256")
+    assert json.contains("\"height\":128")
+    assert json.contains("\"samples\":8")
+    assert json.contains("\"margin\":4")
+    assert json.contains("\"margin_type\":\"EXTEND\"")
+    assert json.contains("\"normal_space\":\"WORLD\"")
+    assert json.contains("\"material_slots\":[0,2]")
+    assert json.contains("\"use_selected_to_active\":true")
+    assert json.contains("\"use_cage\":true")
+    assert json.contains("\"cage_object\":\"Cage\"")
+    assert json.contains("\"cage_extrusion\":0.05")
+    assert json.contains("\"max_ray_distance\":1.5")
+    assert json.contains("\"device\":\"CPU\"")
+    assert json.contains("\"format\":\"png16\"")
+    assert json.contains("\"path\":\"out/a.png\"")
+    assert json.contains("\"image_name\":\"Lightmap\"")
+    assert json.contains("\"frame\":12")
+    assert json.contains("\"unwrap\":true")
+
+    let escaped_input = "a\"b\\c\nd\re\tf"
+    let escaped = json_escape(escaped_input)
+    assert escaped == "a\\\"b\\\\c\\nd\\re\\tf"
+    assert json_str(escaped_input) == "\"a\\\"b\\\\c\\nd\\re\\tf\""
+    let control = "ctl"
+    control.push_scalar(1u32)
+    assert json_escape(control) == "ctl\\u0001"
+    let evil = BakeOptions { uv_layer: escaped_input }.to_json(false)
+    assert evil.contains("\"uv_layer\":\"a\\\"b\\\\c\\nd\\re\\tf\"")
+}
+
+test "ExportOptions serializes all animation and vertex color modes" {
+    let modes: [AnimationMode; 4] = [.Actions, .NlaTracks, .ActiveActions, .Scene]
+    let names: [str; 4] = ["ACTIONS", "NLA_TRACKS", "ACTIVE_ACTIONS", "SCENE"]
+    for i in 0..modes.len() {
+        let name = names[i]
+        let json = export_options_json(ExportOptions { animation_mode: modes[i] })
+        assert json.contains("\"animation_mode\":\"$name\"")
+    }
+    let colors: [VertexColorMode; 4] = [.Material, .Active, .Name, .None]
+    let color_names: [str; 4] = ["MATERIAL", "ACTIVE", "NAME", "NONE"]
+    for i in 0..colors.len() {
+        let name = color_names[i]
+        let json = export_options_json(ExportOptions { vertex_colors: colors[i] })
+        assert json.contains("\"vertex_colors\":\"$name\"")
+    }
+    let json = export_options_json(ExportOptions {
+        animations: false,
+        animation_mode: .NlaTracks,
+        vertex_colors: .Name,
+        vertex_color_name: "Paint\"A",
+        all_vertex_colors: false,
+        draco: true,
+        meshopt: true,
+        selected_only: true,
+        apply_modifiers: false,
+        frame: .Some(7),
+        frame_start: .Some(-2),
+        frame_end: .Some(40),
+        max_texture_edge: 1024,
+        tangents: true,
+        cameras: false,
+        lights: false,
+        y_up: false,
+        objects: ["Hero", "Prop"],
+    })
+    assert json.contains("\"animations\":false")
+    assert json.contains("\"vertex_color_name\":\"Paint\\\"A\"")
+    assert json.contains("\"all_vertex_colors\":false")
+    assert json.contains("\"draco\":true")
+    assert json.contains("\"meshopt\":true")
+    assert json.contains("\"selected_only\":true")
+    assert json.contains("\"apply_modifiers\":false")
+    assert json.contains("\"frame\":7")
+    assert json.contains("\"frame_start\":-2")
+    assert json.contains("\"frame_end\":40")
+    assert json.contains("\"max_texture_edge\":1024")
+    assert json.contains("\"tangents\":true")
+    assert json.contains("\"cameras\":false")
+    assert json.contains("\"lights\":false")
+    assert json.contains("\"y_up\":false")
+    assert json.contains("\"objects\":[\"Hero\",\"Prop\"]")
+}
+
+test "SnowBakeOptions serializes formats, spaces, regions and maps" {
+    let defaults = snow_bake_options_json(SnowBakeOptions {})
+    assert defaults.contains("\"output_dir\":\"snow_maps\"")
+    assert !defaults.contains("\"maps\"")
+    assert defaults.contains("\"format\":\"exr32\"")
+    assert defaults.contains("\"width\":512")
+    assert defaults.contains("\"height\":512")
+    assert defaults.contains("\"initial_frame\":0")
+    assert defaults.contains("\"normal_space\":\"tangent\"")
+    assert defaults.contains("\"margin_px\":4")
+
+    let formats: [SnowMapFormat; 3] = [.Exr32, .Png16, .Png8]
+    let format_names: [str; 3] = ["exr32", "png16", "png8"]
+    for i in 0..formats.len() {
+        let name = format_names[i]
+        let json = snow_bake_options_json(SnowBakeOptions { format: formats[i] })
+        assert json.contains("\"format\":\"$name\"")
+    }
+    let spaces: [SnowNormalSpace; 2] = [.Tangent, .World]
+    let space_names: [str; 2] = ["tangent", "world"]
+    for i in 0..spaces.len() {
+        let name = space_names[i]
+        let json = snow_bake_options_json(SnowBakeOptions { normal_space: spaces[i] })
+        assert json.contains("\"normal_space\":\"$name\"")
+    }
+
+    let custom = snow_bake_options_json(SnowBakeOptions {
+        output_dir: "maps/cached",
+        maps: ["height", "normal", "stain"],
+        format: .Png16,
+        width: 256,
+        height: 128,
+        initial_frame: 3,
+        normal_space: .World,
+        region_min: .Some([-1.0, -2.0, 0.0]),
+        region_max: .Some([1.5, 2.0, 3.0]),
+        target: "Ground",
+        uv_map: "UVMap",
+        margin_px: 8,
+    })
+    assert custom.contains("\"output_dir\":\"maps/cached\"")
+    assert custom.contains("\"maps\":[\"height\",\"normal\",\"stain\"]")
+    assert custom.contains("\"format\":\"png16\"")
+    assert custom.contains("\"width\":256")
+    assert custom.contains("\"height\":128")
+    assert custom.contains("\"initial_frame\":3")
+    assert custom.contains("\"normal_space\":\"world\"")
+    assert custom.contains("\"region_min\":[")
+    assert custom.contains("\"region_max\":[")
+    assert custom.contains("\"target\":\"Ground\"")
+    assert custom.contains("\"uv_map\":\"UVMap\"")
+    assert custom.contains("\"margin_px\":8")
+}
+

@@ -506,9 +506,10 @@ fn albedo(d: &mut Document, img: RgbaImage, out: NonNull<u32>) -> Result {
 pub unsafe extern "C" fn ba_image_save_png(scene: u64, id: u32, path: *const c_char) -> BaStatus {
     if crate::engine::is_engine_scene(scene) {
         return boundary(|| {
-            Err(engine(
-                "image export is not supported on direct engine scenes",
-            ))
+            let out_path = unsafe { path_text(path)? };
+            crate::engine::with_engine(scene, |ctx| {
+                crate::game_ops::save_engine_image(ctx, id, &out_path)
+            })
         });
     }
     boundary(|| {

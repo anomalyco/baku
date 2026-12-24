@@ -397,7 +397,12 @@ impl HandlerRegistry {
                         ctx.state.inputs.rebase(ctx.engine)
                     }
                     "asset.load" | "asset.import" => ctx.state.inputs.imported(ctx.engine),
-                    "session.save" | "program.run" | "bake.physics" | "bake.maps"
+                    "session.save"
+                    | "program.run"
+                    | "bake.physics"
+                    | "bake.maps"
+                    | "bake.cycles"
+                    | "bake.snow"
                         if render_executor::enabled() =>
                     {
                         ctx.state.inputs.refresh(ctx.engine)
@@ -465,7 +470,10 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
+    ("bake.cycles", "path"),
     ("bake.maps", "directory"),
+    ("bake.snow", "cache_dir"),
+    ("bake.snow", "output_dir"),
     ("camera.fit", "reference"),
     ("camera.fit", "render"),
     ("config.set", "cache_dir"),

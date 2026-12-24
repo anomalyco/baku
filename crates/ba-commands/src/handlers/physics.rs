@@ -6,7 +6,7 @@
 use super::{gpu, jobs};
 use crate::native_physics_bake_ops::{self as native, DirectHost, Host, NativeContext};
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError, GpuMode};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -114,11 +114,112 @@ macro_rules! command {
     }};
 }
 
+/// `bake.snow`: use the session's Blood snow overlay when a snow index is named without a
+/// cache directory, and the cached-frame path otherwise.
+fn handle_bake_snow(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    if params.get("snow_index").is_some() && params.get("cache_dir").is_none() {
+        run_snow_overlay(ctx, params)
+    } else {
+        run(ctx, "bake.snow", params)
+    }
+}
+
+fn run_snow_overlay(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let CommandContext {
+        engine,
+        state,
+        config,
+        ..
+    } = ctx;
+    let Some(mut blood) = state.blood_scene.take() else {
+        return Err(
+            CommandError::new(
+                ErrorCode::InvalidState,
+                "bake.snow with snow_index needs a Blood snow scene overlay in this session",
+            )
+            .with_hint(
+                "Run a Blood program that solves snow in this session, or pass cache_dir to bake cached snow frames.",
+            ),
+        );
+    };
+    let gpu = !matches!(config.gpu, GpuMode::Off)
+        && gpu::state(engine.gpu_enabled(), true)["enabled"] == true;
+    let position = state.files.next_seq();
+    let overlay_checkpoint = blood.overlay.checkpoint();
+    let mut host = SessionHost {
+        state,
+        config,
+        gpu,
+        tracked: Vec::new(),
+        finished: Vec::new(),
+    };
+    let mut outcome = None;
+    let committed = engine.transaction(|engine| {
+        let result = native::snow_bake::handle_with_overlay(
+            engine,
+            &mut blood.overlay,
+            &mut host,
+            params,
+        );
+        let failed = result.is_err();
+        outcome = Some(result);
+        if failed {
+            Err(ba_core::dom::ShimError::invalid("command failed"))
+        } else {
+            Ok(())
+        }
+    });
+    let result = match outcome {
+        Some(Err(error)) => {
+            blood.overlay.restore(&overlay_checkpoint);
+            Err(error)
+        }
+        Some(Ok(value)) => match committed {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                blood.overlay.restore(&overlay_checkpoint);
+                Err(native::scene::shim(
+                    "publishing the snow bake's changes",
+                    error,
+                ))
+            }
+        },
+        None => {
+            blood.overlay.restore(&overlay_checkpoint);
+            Err(native::scene::internal("The snow bake command did not run"))
+        }
+    };
+    let SessionHost {
+        state,
+        tracked,
+        finished,
+        ..
+    } = host;
+    if result.is_ok() {
+        for key in finished.iter().chain(tracked.iter().map(|(_, key)| key)) {
+            state.after_file_write(key);
+        }
+    } else {
+        let store = state.file_store();
+        state.files.abandon_since(&store, position);
+    }
+    state.blood_scene = Some(blood);
+    result
+}
+
 /// The entries of `native_physics_bake_ops::COMMANDS` that are commands of the session.
 const COMMANDS: &[(&str, HandlerFn)] = &[
     command!("bake.clear"),
+    command!("bake.cycles"),
     command!("bake.maps"),
     command!("bake.physics"),
+    ("bake.snow", handle_bake_snow as HandlerFn),
     command!("rigid.presets"),
     command!("rigid.solve"),
     command!("snow.solve"),

@@ -9,6 +9,10 @@
 //! 4. Any non-`BA_OK` status, Blood runtime trap (`blood_cdylib_last_trap() != 0`), or panic
 //!    atomically restores both the engine overlay and `ctx.engine` and surfaces `ba_last_error()`.
 
+use crate::native_assets_ops::{NativeContext as AssetContext, files::DirectFiles};
+use crate::native_physics_bake_ops::{
+    DirectHost, GpuHooks, Host as BakeHost, NativeContext as BakeContext, cycles_bake,
+};
 use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_core::{
     SceneStore,
@@ -16,7 +20,7 @@ use ba_core::{
     dom::NativeEngine,
 };
 use ba_ffi::{BA_HOST_API, BaBloodEntryFn, BaStatus};
-use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
 use serde_json::{Map, Value, json};
 use std::{
@@ -37,6 +41,20 @@ pub struct BloodSceneState {
 pub struct BloodRenderer {
     store: SceneStore,
     live: Option<LiveRenderer>,
+}
+
+struct BloodBakeHost {
+    gpu: bool,
+}
+
+impl BakeHost for BloodBakeHost {
+    fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
+        DirectHost::default().resolve(path, write)
+    }
+
+    fn gpu_enabled(&self) -> bool {
+        self.gpu
+    }
 }
 
 impl Default for BloodRenderer {
@@ -564,6 +582,8 @@ pub fn handle_with_runtime(
     let start_doc_gen = ctx.engine.doc_generation();
     let start_authored_rev = ctx.engine.authored_rev();
     let start_frame = ctx.engine.frame();
+    let gpu_enabled = !matches!(ctx.config.gpu, GpuMode::Off)
+        && super::gpu::state(ctx.engine.gpu_enabled(), true)["enabled"] == true;
 
     let rollback = |ctx: &mut CommandContext<'_>| -> Option<String> {
         if !had_state {
@@ -616,49 +636,80 @@ pub fn handle_with_runtime(
             })
         };
         engine.defer_edit_no_flush(|eng| {
+            let mut bake_hook =
+                move |engine: &mut NativeEngine, params: &Value| -> anyhow::Result<Value> {
+                    let mut host = BloodBakeHost { gpu: gpu_enabled };
+                    let mut hooks = GpuHooks::default();
+                    let mut context = BakeContext {
+                        engine: &mut *engine,
+                        host: &mut host,
+                        hooks: &mut hooks,
+                    };
+                    cycles_bake::handle(&mut context, params)
+                        .map_err(|error| anyhow::Error::msg(error.message))
+                };
+            let mut export_hook =
+                |engine: &mut NativeEngine, params: &Value| -> anyhow::Result<Value> {
+                    let mut files = DirectFiles;
+                    let mut context = AssetContext {
+                        engine: &mut *engine,
+                        files: &mut files,
+                    };
+                    crate::native_assets_ops::export::asset_export(&mut context, params)
+                        .map_err(|error| anyhow::Error::msg(error.message))
+                };
             Ok(ba_ffi::with_host_context_full(
                 cwd.clone(),
                 Some(&mut hook),
                 || {
-                    ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
-                        // Optional `--in` asset imports execute inside the checkpointed transaction.
-                        if let Some(inputs) = params.get("inputs").and_then(Value::as_array) {
-                            for item in inputs {
-                                let Some(inp) = item.as_str() else {
-                                    continue;
-                                };
-                                let lower = inp.to_ascii_lowercase();
-                                let kind = if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                                    1u32
-                                } else {
-                                    0u32
-                                };
-                                let Ok(c_inp) = CString::new(inp) else {
-                                    return Err(CommandError::new(
-                                        ErrorCode::ValidationError,
-                                        "input path contains NUL",
-                                    ));
-                                };
-                                let mut asset_id = 0u32;
-                                let st = unsafe {
-                                    ba_ffi::ba_scene_import(
-                                        scene_handle,
-                                        c_inp.as_ptr(),
-                                        kind,
-                                        &mut asset_id,
-                                    )
-                                };
-                                if st != BaStatus::Ok {
-                                    let msg = ba_ffi::last_error_string();
-                                    return Err(CommandError::new(
-                                        ErrorCode::ValidationError,
-                                        format!("failed to import '{inp}': {msg}"),
-                                    ));
+                    ba_ffi::with_host_pipeline_ops(
+                        Some(&mut bake_hook as &mut ba_ffi::HostBakeFn),
+                        Some(&mut export_hook as &mut ba_ffi::HostExportFn),
+                        || {
+                            ba_ffi::with_engine_scene_overlay(eng, overlay, |scene_handle| {
+                                // Optional `--in` asset imports execute inside the checkpointed transaction.
+                                if let Some(inputs) = params.get("inputs").and_then(Value::as_array)
+                                {
+                                    for item in inputs {
+                                        let Some(inp) = item.as_str() else {
+                                            continue;
+                                        };
+                                        let lower = inp.to_ascii_lowercase();
+                                        let kind = if lower.ends_with(".glb")
+                                            || lower.ends_with(".gltf")
+                                        {
+                                            1u32
+                                        } else {
+                                            0u32
+                                        };
+                                        let Ok(c_inp) = CString::new(inp) else {
+                                            return Err(CommandError::new(
+                                                ErrorCode::ValidationError,
+                                                "input path contains NUL",
+                                            ));
+                                        };
+                                        let mut asset_id = 0u32;
+                                        let st = unsafe {
+                                            ba_ffi::ba_scene_import(
+                                                scene_handle,
+                                                c_inp.as_ptr(),
+                                                kind,
+                                                &mut asset_id,
+                                            )
+                                        };
+                                        if st != BaStatus::Ok {
+                                            let msg = ba_ffi::last_error_string();
+                                            return Err(CommandError::new(
+                                                ErrorCode::ValidationError,
+                                                format!("failed to import '{inp}': {msg}"),
+                                            ));
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        dlopen_and_invoke(&plugin_path, scene_handle)
-                    })
+                                dlopen_and_invoke(&plugin_path, scene_handle)
+                            })
+                        },
+                    )
                 },
             ))
         })
@@ -783,10 +834,7 @@ pub fn handle_with_runtime(
     let mut post_render_ms = 0.0f64;
     if let Some(post) = params.get("post_render").and_then(Value::as_object) {
         let t_render = Instant::now();
-        let req_device = post
-            .get("device")
-            .and_then(Value::as_str)
-            .unwrap_or("CPU");
+        let req_device = post.get("device").and_then(Value::as_str).unwrap_or("CPU");
         let resolved_device = ba_ffi::normalize_render_device(req_device)
             .map_err(|m| CommandError::new(ErrorCode::ValidationError, m))?;
         let default_frame = ctx.engine.frame().max(0) as u32;

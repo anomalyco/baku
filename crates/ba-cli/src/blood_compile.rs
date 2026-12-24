@@ -33,6 +33,7 @@ const SDK_BLOOD_FILES: &[(&str, &str)] = &[
     ("vision.blood", include_str!("../../../bindings/blood/vision.blood")),
     ("objects.blood", include_str!("../../../bindings/blood/objects.blood")),
     ("snow.blood", include_str!("../../../bindings/blood/snow.blood")),
+    ("bake.blood", include_str!("../../../bindings/blood/bake.blood")),
 ];
 
 const WORKSPACE_MANIFEST: &str = "Workspace { members: [\"baku\", \"ba_script\"] }\n";

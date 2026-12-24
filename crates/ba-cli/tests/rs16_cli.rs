@@ -2026,8 +2026,8 @@ fn help_summary_and_guide_aliases() {
         let edit = run(&[alias, "EdIt"]);
         assert!(edit.starts_with("edit\n") && guide.contains(&edit));
         assert_eq!(
-            run(&[alias, "bpy", "to", "JS"]),
-            run(&["guide", "BPY TO JS"])
+            run(&[alias, "Blood", "API"]),
+            run(&["guide", "BLOOD API"])
         );
 
         let unknown = ba(runtime.path(), &[alias, "missing"]);
@@ -2037,7 +2037,7 @@ fn help_summary_and_guide_aliases() {
         let hint = error["error"]["fix_hint"].as_str().unwrap();
         for cue in [
             "Model",
-            "bpy to JS",
+            "Blood API",
             "CLI",
             "physics",
             "ba commands",

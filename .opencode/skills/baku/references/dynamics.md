@@ -41,6 +41,28 @@ flag.cloth(baku.Cloth { frames: 48, wind: [0.0,-3.0,0.0] },[0.0,0.0,1.0,1.0],[fl
 
 ## Bake textures and inspect the film
 
-`flag.bake(film,7,"DIFFUSE",4,"","flag.png")?` requires a UV mesh and freezes shutter motion. Types: `COMBINED`, `DIFFUSE`, `GLOSSY`, `TRANSMISSION`, `EMIT`, `NORMAL`, `AO`, `ROUGHNESS`, `SHADOW`, `UV`, `ENVIRONMENT`. Margin is pixels; the filter is empty for worker defaults or a CSV of `DIRECT,INDIRECT,COLOR`. Use a lit scene for diffuse. Output is linear EXR or 16-bit PNG.
+```blood
+flag.bake(baku.BakeOptions {
+    kind: .Diffuse,
+    pass_filter: [.Direct, .Indirect],
+    width: 1024,
+    height: 1024,
+    samples: 8,
+    device: "GPU",
+    frame: .Some { value: 7u32 },
+    margin: 4,
+    format: .Png16,
+    path: "flag.png",
+    image_name: "Flag_Diffuse",
+})?
+```
+
+`Obj.bake(opts)` and `s.bake_object(target, opts)` bake one object into an image; `s.bake_selected_to_active(target, sources, opts)` bakes high-poly `sources` onto `target`. All require a UV mesh (or `unwrap: true`) and freeze shutter motion. `BakeOptions` carries `kind: BakeType`, `pass_filter: Vec<BakePassFilter>`, `uv_layer`, `width`, `height`, `samples`, `margin`, `margin_type: BakeMarginType`, `normal_space: BakeNormalSpace`, `normal_swizzle`, `material_slots`, `device`, `format: BakeFormat`, `path`, `image_name`, `frame: Option<u32>`, `unwrap` and selected-to-active cage settings.
+
+- `BakeType` has all 12 passes: `.Combined`, `.Diffuse`, `.Glossy`, `.Transmission`, `.Ao`, `.Shadow`, `.Emit`, `.Environment`, `.Normal`, `.Roughness`, `.Uv`, `.Position`.
+- `BakePassFilter` selects `.Direct`, `.Indirect`, `.Color`, `.Diffuse`, `.Glossy`, `.Transmission`, `.Emit`; `BakeNormalSpace` picks `.Tangent`, `.Object` or `.World`; `BakeMarginType` picks `.Extend` or `.AdjacentFaces`; `BakeFormat` picks `.Auto`, `.Exr32`, `.Png16` or `.Png8`.
+- `image_name` creates or updates a named scene image datablock and `material_slots` limits the bake to chosen material slots. On the CLI use `ba bake`. Use a lit scene for diffuse.
+
+Snow export: `let snow = s.snow(baku.Snow { ... })?` then `let mesh = s.snow_materialize(snow, frame, "Snow")?` materializes the solved cover as a mesh with `snow_state`, `snow_stain` and `snow_glaze` color attributes at that frame, and `s.snow_bake_maps(snow, frame, baku.SnowBakeOptions { ... })?` writes its `height`, `normal`, `delta`, `stain` and `soak` maps; on the CLI use `ba bake.snow`.
 
 `s.render_aovs(film,7,"beauty,normal,depth,albedo","check.exr")?` requests a multilayer EXR. Other worker channels: `alpha`, `emission`, `diffuse_direct`, `glossy_direct`, `transmittance`, `holdout`. Use separate `s.render_aovs(film,7,"ao","ao.png")?` and `"clay"` calls for material overrides. These also accept EXR. Render the same frame to compare contacts against lighting. `examples/diagnostics.blood` runs the GPU solves, a bake and all three diagnostics in the caller's directory.

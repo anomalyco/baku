@@ -118,6 +118,51 @@ const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "max_ray_distance",
         "ba_bake_gpu::Settings deserializes remaining fields with deny_unknown_fields in parse_settings",
     ),
+    (
+        "bake.snow",
+        "height",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "margin_px",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "normal_space",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "region_max",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "region_min",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "resolution",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "target",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "uv_map",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
+    (
+        "bake.snow",
+        "width",
+        "ba_ffi::snow_export::parse_bake_options parses the remaining snow bake options from bake_opts",
+    ),
 ];
 
 /// String literals and identifiers (called or passed by name) of one function body or

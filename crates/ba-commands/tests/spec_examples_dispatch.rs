@@ -26,6 +26,8 @@ const SIDE_EFFECTING: &[&str] = &[
     "rigid.solve",
     "snow.solve",
     "bake.maps",
+    "bake.cycles",
+    "bake.snow",
     "mesh.remesh",
     "mesh.boolean",
     "image.save",

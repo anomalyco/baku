@@ -300,7 +300,7 @@ fn job(
     let png = path.ends_with(".png");
     if !png && !path.ends_with(".exr")
         || cfg.columns != 0
-        || !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL")
+        || !matches!(device.as_str(), "CPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI")
         || png && bake.is_none() && diagnostic.is_none()
     {
         return Err(invalid("expected single frame; named AOVs require EXR"));
@@ -486,6 +486,7 @@ pub unsafe extern "C" fn ba_scene_bake(
                 | "SHADOW"
                 | "UV"
                 | "ENVIRONMENT"
+                | "POSITION"
         ) {
             return Err(invalid("bake type"));
         }

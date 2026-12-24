@@ -5484,6 +5484,9 @@ pub(crate) fn install_material_graph(
             if idname == "ShaderNodeValToRGB" && key == "color_ramp" {
                 continue;
             }
+            if idname == "ShaderNodeAttribute" && matches!(key, "missing" | "missing_alpha") {
+                continue;
+            }
             let value = match (node.ty, key, value) {
                 ("attribute", "attribute", GraphValue::Str(name)) => {
                     GraphValue::Str(

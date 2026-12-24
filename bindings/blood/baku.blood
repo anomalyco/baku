@@ -249,6 +249,15 @@ pub const BA_BAKE_PNG8: u32 = 0u32;
 pub const BA_BAKE_PNG16: u32 = 1u32;
 pub const BA_BAKE_EXR32: u32 = 2u32;
 
+/// Mesh attribute data kinds (`ba_mesh_attr_add`).
+pub const BA_ATTR_FLOAT: u32 = 0u32;
+pub const BA_ATTR_INT: u32 = 1u32;
+pub const BA_ATTR_BOOL: u32 = 2u32;
+pub const BA_ATTR_FLOAT2: u32 = 3u32;
+pub const BA_ATTR_FLOAT_VECTOR: u32 = 4u32;
+pub const BA_ATTR_FLOAT_COLOR: u32 = 5u32;
+pub const BA_ATTR_BYTE_COLOR: u32 = 6u32;
+
 @derive(Copy) @repr(C)
 pub struct BaModifierSpec {
     pub kind: u32
@@ -687,6 +696,29 @@ pub extern service Baku {
     fn camera_set_dof(scene: u64, id: u32, focus_m: f32, fstop: f32) -> i32 = "ba_camera_set_dof";
     fn camera_set_shift(scene: u64, id: u32, shift_x: f32, shift_y: f32) -> i32 = "ba_camera_set_shift";
     fn camera_frame_object(scene: u64, cam_id: u32, obj_id: u32, margin: f32) -> i32 = "ba_camera_frame_object";
+    fn scene_bake_ex(scene: u64, target_id: u32, source_ids: [u32], opts_json: Option<std.ffi.CStr>) -> i32 = "ba_scene_bake_ex";
+    fn mesh_uv_layers(scene: u64, id: u32, mut out: [u8], mut out_len: u64) -> i32 = "ba_mesh_uv_layers";
+    fn mesh_uv_add(scene: u64, id: u32, name: std.ffi.CStr) -> i32 = "ba_mesh_uv_add";
+    fn mesh_uv_remove(scene: u64, id: u32, name: std.ffi.CStr) -> i32 = "ba_mesh_uv_remove";
+    fn mesh_uv_set_active(scene: u64, id: u32, name: std.ffi.CStr, set_render: u32) -> i32 = "ba_mesh_uv_set_active";
+    fn mesh_uv_smart_project(scene: u64, id: u32, name: std.ffi.CStr, angle_deg: f32, island_margin: f32) -> i32 = "ba_mesh_uv_smart_project";
+    fn mesh_uv_lightmap_pack(scene: u64, id: u32, name: std.ffi.CStr, margin: f32) -> i32 = "ba_mesh_uv_lightmap_pack";
+    fn mesh_attr_names(scene: u64, id: u32, mut out: [u8], mut out_len: u64) -> i32 = "ba_mesh_attr_names";
+    fn mesh_attr_add(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, kind: u32) -> i32 = "ba_mesh_attr_add";
+    fn mesh_attr_remove(scene: u64, id: u32, name: std.ffi.CStr) -> i32 = "ba_mesh_attr_remove";
+    fn mesh_attr_set_colors(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, @ptr rgba: [f32], count: std.ffi.CSize) -> i32 = "ba_mesh_attr_set_colors";
+    fn mesh_attr_read_colors(scene: u64, id: u32, name: std.ffi.CStr, mut out_rgba: [f32], mut out_floats: u64) -> i32 = "ba_mesh_attr_read_colors";
+    fn object_set_material_slot(scene: u64, id: u32, slot: u32, mat_id: u32) -> i32 = "ba_object_set_material_slot";
+    fn object_clear_materials(scene: u64, id: u32) -> i32 = "ba_object_clear_materials";
+    fn image_save_ex(scene: u64, id: u32, path: std.ffi.CStr) -> i32 = "ba_image_save_ex";
+    fn image_pack(scene: u64, id: u32) -> i32 = "ba_image_pack";
+    fn scene_save_blend_ex(scene: u64, path: std.ffi.CStr, relative_remap: u32, autopack: u32, compress: u32, copy: u32) -> i32 = "ba_scene_save_blend_ex";
+    fn scene_export_asset_ex(scene: u64, path: std.ffi.CStr, opts_json: Option<std.ffi.CStr>) -> i32 = "ba_scene_export_asset_ex";
+    fn scene_purge_orphans(scene: u64, mut out_removed: u32) -> i32 = "ba_scene_purge_orphans";
+    fn object_poly_count(scene: u64, id: u32, mut out_verts: u64, mut out_faces: u64, mut out_tris: u64) -> i32 = "ba_object_poly_count";
+    fn scene_snow_materialize(scene: u64, snow_index: u32, frame: u32, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_snow_materialize";
+    fn scene_snow_bake_maps(scene: u64, snow_index: u32, frame: u32, opts_json: Option<std.ffi.CStr>) -> i32 = "ba_scene_snow_bake_maps";
+    fn scene_find_image(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_find_image";
 }
 
 

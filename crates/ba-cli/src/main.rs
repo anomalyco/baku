@@ -222,6 +222,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             out::print_text(include_str!("lint_help.txt"));
             return 0;
         }
+        if command == "bake" {
+            out::print_text(args::BAKE_USAGE);
+            return 0;
+        }
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
@@ -236,30 +240,15 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return error.exit;
     };
 
-    // The lightmap bake command accepts kebab-case flags as well as the canonical
-    // snake_case parameter names (--uv-map, --pass-filter, --width, ...).
+    // The bake commands accept kebab-case flags as well as the canonical snake_case
+    // parameter names (--uv-map, --pass-filter, --width, ...). bake and bake.cycles also
+    // accept the ergonomic aliases (--sources/--high, --selected-to-active, --no-pass-*).
     let normalized;
-    let tokens = if command == "bake" {
-        normalized = tokens
-            .iter()
-            .map(|token| {
-                let Some(rest) = token.strip_prefix("--") else {
-                    return token.clone();
-                };
-                match rest {
-                    "no-pass-direct" | "no_pass_direct" => "--pass_direct=false".to_owned(),
-                    "no-pass-indirect" | "no_pass_indirect" => "--pass_indirect=false".to_owned(),
-                    "no-pass-color" | "no_pass_color" => "--pass_color=false".to_owned(),
-                    _ => {
-                        if let Some((name, value)) = rest.split_once('=') {
-                            format!("--{}={value}", name.replace('-', "_"))
-                        } else {
-                            format!("--{}", rest.replace('-', "_"))
-                        }
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
+    let tokens = if matches!(command, "bake" | "bake.cycles" | "bake.snow") {
+        normalized = args::normalize_bake_tokens(
+            tokens,
+            matches!(command, "bake" | "bake.cycles"),
+        );
         normalized.as_slice()
     } else {
         tokens
@@ -322,14 +311,18 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     }
     if matches!(
         command,
-        "bake"
-            | "session.open"
-            | "session.save"
-            | "export.glb"
-            | "render.frame"
-            | "render.sequence"
+        "session.open" | "session.save" | "export.glb" | "render.frame" | "render.sequence"
     ) {
         for key in ["path", "out_dir"] {
+            if let Some(path) = params[key].as_str()
+                && path.starts_with('~')
+            {
+                params[key] = serde_json::json!(ba_protocol::platform::expand_home(path));
+            }
+        }
+    }
+    if matches!(command, "bake" | "bake.cycles" | "bake.snow") {
+        for key in ["path", "out_dir", "output_dir", "cache_dir"] {
             if let Some(path) = params[key].as_str()
                 && path.starts_with('~')
             {
@@ -344,22 +337,30 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     if command == "program.run" {
         return run_cmd::exec_program_run_command(globals, &params);
     }
-    if command == "bake"
+    if matches!(command, "bake" | "bake.cycles")
         && let Some(path) = params["path"].as_str()
-        && let Ok(path) = std::path::absolute(path)
+        && !path.is_empty()
+        && !path.starts_with("//")
+        && !std::path::Path::new(path).is_absolute()
+        && let Ok(absolute) = std::path::absolute(path)
     {
-        params["path"] = serde_json::json!(path);
+        params["path"] = Value::String(absolute.to_string_lossy().into_owned());
     }
-    native::dispatch(globals, command, &params, status, || {
-        if command == "bake" {
-            let err = CliError::new(
-                "UNSUPPORTED",
-                "ba bake standalone lightmap fallback is no longer routed through script.run; use ba bake.maps or program.run",
-            );
-            out::print_error(&err, globals.pretty);
-            return err.exit;
+    if command == "bake.snow" {
+        for key in ["output_dir", "cache_dir"] {
+            if let Some(path) = params[key].as_str()
+                && !path.is_empty()
+                && !path.starts_with("//")
+                && !std::path::Path::new(path).is_absolute()
+                && let Ok(absolute) = std::path::absolute(path)
+            {
+                params[key] = Value::String(absolute.to_string_lossy().into_owned());
+            }
         }
-        daemon_command(globals, command, params.clone(), &spec, status)
+    }
+    let wire_cmd = if command == "bake" { "bake.cycles" } else { command };
+    native::dispatch(globals, wire_cmd, &params, status, || {
+        daemon_command(globals, wire_cmd, params.clone(), &spec, status)
     })
 }
 
