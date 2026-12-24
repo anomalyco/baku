@@ -1410,8 +1410,16 @@ mod tests {
             }
             shot.points
         };
-        run(true);
-        assert!(run(false) == run(false), "two runs differ");
+        for self_collision in [true, false] {
+            let a = run(self_collision);
+            let b = run(self_collision);
+            let a_bytes: &[u8] = bytemuck::cast_slice(&a);
+            let b_bytes: &[u8] = bytemuck::cast_slice(&b);
+            assert!(
+                a_bytes == b_bytes,
+                "two 96-frame runs differ (self_collision={self_collision})"
+            );
+        }
     }
 
     /// Prints the cost of a large moving body in a large garment. Needs

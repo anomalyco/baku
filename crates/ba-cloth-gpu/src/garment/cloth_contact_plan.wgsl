@@ -81,6 +81,12 @@ fn limit(count: u32, need: u32, most: u32) {
 /// 11 face-quad search, 12..16 BVH refit levels.
 @compute @workgroup_size(1)
 fn plan_search() {
+    // Once many vertices strayed far with `every > 1`, the frame will retry
+    // with a shorter search interval and clamped slack; do not launch a wider
+    // search using the un-clamped slack from the doomed window.
+    if tune.every > 1u && atomicLoad(&status[STATUS_WILD]) > u.counts.x / 64u {
+        fail(FAIL_CAPACITY);
+    }
     let run = !aborted();
     sizes[11] = groups((u.counts.y + 3u) / 4u);
     var n = u.counts.y;

@@ -261,13 +261,14 @@ fn watch_path(i: u32, p: vec3f) {
     // More room before it is needed, so that few frames have to run again.
     if away > 0.7 * room {
         atomicAdd(&status[STATUS_CLOSE], 1u);
+        let was_wild = slack[i].x < 0.;
         let known = abs(slack[i].x);
         let want = max(known + 0.5 * tune.slack, 2. * away - tune.slack);
-        slack[i].x = want;
-        if want > tune.most && known <= tune.most && tune.every > 1u && away > room {
+        let wild = want > tune.most && tune.every > 1u && (was_wild || away > room);
+        if wild && !was_wild {
             atomicAdd(&status[STATUS_WILD], 1u);
-            slack[i].x = -want;
         }
+        slack[i].x = select(want, -want, wild);
     }
     if away > room {
         atomicAdd(&status[STATUS_STRAY], 1u);
