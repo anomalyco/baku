@@ -1,292 +1,211 @@
-//! P-SCR: script layer confinement, module resolution and safety invariants.
+//! P-SCR: `program.run` trusted-cache confinement and parameter validation invariants.
 //!
-//! - **P-SCR-1**: `script_modules::Loader` loads every regular file inside any configured root
-//!   and refuses every specifier reaching outside all roots (symlinks pointing out, `..` escapes,
-//!   prefix-colliding sibling dirs, absolute paths) as well as any file when no roots are
-//!   configured.
-//! - **P-SCR-3**: `script_fs::Roots` confines `read`, `write`, `list` and `exists` to `root`
-//!   (rw) and `modules` (ro): escapes (`..`, absolute paths, NUL bytes, prefix-colliding siblings,
-//!   symlinks pointing outside, symlinks into read-only module dirs, dangling symlinks) never
-//!   read or touch files outside `root`.
-//! - **P-SCR-4**: `script_modules::Loader` preserves dotted module stems (`./a.v2` -> `a.v2.js`,
-//!   never `a.js`) and refuses lexical escapes even when the target does not exist.
+//! PR #522 removed the Psychoscript VM (`script.run`, `script_modules::Loader`, and
+//! `native_script_ops::fs::Jail`) and replaced it with `program.run`, which only loads
+//! pre-compiled shared libraries inside canonical `<runtime>/blood-cache/<64-lower-hex>.<dll>`.
+//!
+//! - **P-SCR-1**: `program.run` refuses every plugin path outside canonical
+//!   `<runtime>/blood-cache/` (symlinks pointing out, `..` escapes, prefix-colliding sibling
+//!   directories, absolute paths outside the cache, and missing cache directories).
+//! - **P-SCR-2**: `program.run` refuses every entry inside `blood-cache/` whose filename is not
+//!   exactly 64 lowercase ASCII hex digits followed by the platform DLL extension, or that is a
+//!   directory rather than a regular file.
+//! - **P-SCR-3**: `blood::validate` strictly enforces the `program.run` RPC parameter contract
+//!   (rejects missing/empty `plugin`, daemon-side `code`/`path`, combined `plugin` + `code`/`path`,
+//!   non-object payloads, and unknown keys) without mutating the scene.
 
-use ba_commands::native_script_ops::fs::Jail as FsRoots;
-use ba_commands::handlers::script_modules::{Loader, Roots, SourceLimits};
-use psychoscript_std::modules::{LoadedModule, ModuleLoader};
+use ba_commands::handlers::blood::{self, BLOOD_CACHE_SUBDIR};
+use ba_commands::{CommandContext, HandlerRegistry, NativeEngine, SessionState};
+use ba_protocol::{BaConfig, ErrorCode};
+use ba_spec::SpecRegistry;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use tear_pbt::prelude::*;
 
-/// The write hook of a test: no restore point, nothing to keep.
-#[allow(clippy::result_large_err)]
-fn untracked(_: &Path) -> Result<(), ba_protocol::CommandError> {
-    Ok(())
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
-/// The cap each module file is read under. A P-SCR fixture is a handful of bytes; the value is
-/// only the bound a run names (config.script_max_source_bytes).
-const MODULE_MAX_SOURCE_BYTES: usize = 64 << 20;
-
-static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nonce = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ba-tear-pbt-scr-{tag}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+fn valid_name(byte: u8) -> String {
+    let hex = format!("{byte:02x}").repeat(32);
+    format!("{hex}.{}", std::env::consts::DLL_EXTENSION)
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn seg_gen() -> Gen<&'static str> {
-    r#gen::constant_from(vec!["alpha", "mod.v2", "sub_1", "a-b"])
-}
-
-#[tear_pbt::test]
-fn p_scr_1_import_confine_enforces_roots() {
-    let dir = TempDir::new("confine");
-    let root = dir.path().join("mods");
-    let sibling = dir.path().join("mods-evil");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&sibling).unwrap();
-
-    let outside_file = sibling.join("secret.js");
-    fs::write(&outside_file, "export const s = 1;\n").unwrap();
-
-    #[cfg(unix)]
-    let escape_link = root.join("link_out.js");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
-
-    let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
-    let loader = Loader::new(
-        &roots,
-        None,
-        SourceLimits {
-            entry: MODULE_MAX_SOURCE_BYTES,
-            module: MODULE_MAX_SOURCE_BYTES,
-        },
-    );
-    let unrooted = Loader::new(
-        &Roots::default(),
-        None,
-        SourceLimits {
-            entry: MODULE_MAX_SOURCE_BYTES,
-            module: MODULE_MAX_SOURCE_BYTES,
-        },
-    );
-    let id_of = |loaded: Result<Option<LoadedModule>, String>| match loaded {
-        Ok(Some(LoadedModule::Source { id, .. } | LoadedModule::Compiled { id, .. })) => Ok(id),
-        other => Err(format!("{other:?}")),
+fn run_plugin(runtime: &Path, plugin: &str) -> Result<Value, ba_protocol::CommandError> {
+    let mut engine = NativeEngine::new().expect("engine");
+    let before = sha256(engine.exact_save());
+    let mut state = SessionState::new("pbt-scr");
+    let mut config = BaConfig::default();
+    let specs = SpecRegistry::load_all();
+    let names = HandlerRegistry::new().names();
+    let mut ctx = CommandContext {
+        engine: &mut engine,
+        state: &mut state,
+        config: &mut config,
+        registry: &specs,
+        registered_commands: &names,
     };
+    let res = blood::handle_with_runtime(&mut ctx, &json!({ "plugin": plugin }), Some(runtime));
+    assert_eq!(
+        sha256(engine.exact_save()),
+        before,
+        "rejected program.run must leave engine bytes identical"
+    );
+    res
+}
 
-    property(r#gen::tuple((seg_gen(), seg_gen())), |_cx, (sub, stem)| {
-        let inside_dir = root.join(sub);
-        fs::create_dir_all(&inside_dir).unwrap();
-        let inside_file = inside_dir.join(format!("{stem}.js"));
-        fs::write(&inside_file, "export const ok = true;\n").unwrap();
+#[tear_pbt::test]
+fn p_scr_1_program_run_confines_plugins_to_trusted_cache() {
+    property(r#gen::u8_range(0..=255), |_cx, seed| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime = tmp.path().join("rt");
+        let cache = runtime.join(BLOOD_CACHE_SUBDIR);
+        let sibling = runtime.join(format!("{BLOOD_CACHE_SUBDIR}-evil"));
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
 
-        for spec in [format!("./{sub}/{stem}.js"), format!("{sub}/{stem}.js")] {
-            let got = id_of(loader.load(None, &spec));
-            prop_assert!(
-                got == Ok(format!("{sub}/{stem}.js")),
-                "P-SCR-1: inside file {spec:?} refused: {got:?}"
-            );
-            prop_assert!(
-                unrooted.load(None, &spec).ok().flatten().is_none(),
-                "P-SCR-1: no roots loaded {spec:?}"
-            );
+        let name = valid_name(seed);
+        let outside_file = outside.join(&name);
+        let sibling_file = sibling.join(&name);
+        fs::write(&outside_file, b"not-a-dll").unwrap();
+        fs::write(&sibling_file, b"not-a-dll").unwrap();
+
+        // Missing blood-cache directory fails closed.
+        let err = run_plugin(&runtime, outside_file.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+
+        fs::create_dir_all(&cache).unwrap();
+
+        // Direct path outside cache is rejected.
+        let err = run_plugin(&runtime, outside_file.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+        prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+
+        // Prefix-colliding sibling directory is rejected.
+        let err = run_plugin(&runtime, sibling_file.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+        prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+
+        // Lexical `..` escape starting inside blood-cache is rejected.
+        let escaped = cache
+            .join("..")
+            .join(format!("{BLOOD_CACHE_SUBDIR}-evil"))
+            .join(&name);
+        let err = run_plugin(&runtime, escaped.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+        prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+
+        // Symlink inside blood-cache pointing outside is rejected after canonicalization.
+        #[cfg(unix)]
+        {
+            let link = cache.join(&name);
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let err = run_plugin(&runtime, link.to_str().unwrap()).unwrap_err();
+            prop_assert_eq!(err.code, ErrorCode::ValidationError);
+            prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+
+            let dangling = cache.join(valid_name(seed.wrapping_add(1)));
+            std::os::unix::fs::symlink(outside.join("missing.so"), &dangling).unwrap();
+            let err = run_plugin(&runtime, dangling.to_str().unwrap()).unwrap_err();
+            prop_assert_eq!(err.code, ErrorCode::NotFound);
         }
 
-        let sibling_file = sibling.join(format!("{stem}.js"));
-        fs::write(&sibling_file, "export const no = 1;\n").unwrap();
-        let mut escapes = vec![
-            format!("../mods-evil/{stem}.js"),
-            format!("./{sub}/../../mods-evil/{stem}.js"),
-            sibling_file.to_string_lossy().into_owned(),
-            inside_file.to_string_lossy().into_owned(),
-        ];
-        if cfg!(unix) {
-            escapes.push("./link_out.js".to_string());
-        }
-        for spec in &escapes {
-            prop_assert!(
-                loader.load(None, spec).is_err(),
-                "P-SCR-1: escape accepted {spec:?}"
-            );
-            prop_assert!(
-                unrooted.load(None, spec).is_err(),
-                "P-SCR-1: no roots accepted {spec:?}"
-            );
-        }
+        // Nested subdirectory inside blood-cache is rejected.
+        let nested_dir = cache.join("sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join(&name);
+        fs::write(&nested_file, b"not-a-dll").unwrap();
+        let err = run_plugin(&runtime, nested_file.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+        prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
     })
+    .property_id("P-SCR-1")
+    .seed(0x0522_0001)
     .check();
 }
 
 #[tear_pbt::test]
-fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
-    let dir = TempDir::new("fs-confine");
-    let root = dir.path().join("root");
-    let sibling = dir.path().join("root-evil");
-    let mods = dir.path().join("mods");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&sibling).unwrap();
-    fs::create_dir_all(&mods).unwrap();
-
-    let outside = sibling.join("secret.txt");
-    fs::write(&outside, "SECRET").unwrap();
-    let mod_file = mods.join("lib.txt");
-    fs::write(&mod_file, "MODULE_RO").unwrap();
-
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, root.join("sym_out.txt")).unwrap();
-        std::os::unix::fs::symlink(&sibling, root.join("sym_dir")).unwrap();
-        std::os::unix::fs::symlink(&mod_file, root.join("sym_mod.txt")).unwrap();
-        std::os::unix::fs::symlink(sibling.join("dangling.txt"), root.join("sym_dangling.txt"))
-            .unwrap();
-    }
-
-    let fs_roots = FsRoots::new(
-        Some(fs::canonicalize(&root).unwrap()),
-        vec![fs::canonicalize(&mods).unwrap()],
-        1024 * 1024,
-    );
-
-    property(
-        r#gen::tuple((seg_gen(), seg_gen(), r#gen::alphanumeric().max_len(32))),
-        |_cx, (sub, stem, payload)| {
-            // Valid write/read/exists/list inside root round-trips cleanly.
-            let rel = format!("{sub}/{stem}.txt");
-            let written = fs_roots.write("write", &rel, payload.as_bytes(), &mut untracked);
-            prop_assert!(written.is_ok(), "P-SCR-3: valid write failed: {written:?}");
-            prop_assert!(fs_roots.exists(&rel).unwrap());
-            prop_assert_eq!(fs_roots.read(&rel).unwrap(), payload);
-
-            // Module files are readable, never writable.
-            prop_assert_eq!(fs_roots.read("lib.txt").unwrap(), "MODULE_RO");
-            prop_assert!(
-                fs_roots
-                    .write("write", "../mods/lib.txt", b"overwrite", &mut untracked)
-                    .is_err(),
-                "P-SCR-3: wrote into module path"
-            );
-            prop_assert_eq!(fs::read_to_string(&mod_file).unwrap(), "MODULE_RO");
-
-            // Escapes via '..', absolute paths, prefix-colliding sibling, NUL bytes are refused.
-            let escapes = [
-                format!("../root-evil/{stem}.txt"),
-                format!("{sub}/../../root-evil/secret.txt"),
-                outside.to_string_lossy().into_owned(),
-                format!("{stem}\0bad.txt"),
-            ];
-            for bad in &escapes {
-                prop_assert!(
-                    fs_roots.read(bad).is_err(),
-                    "P-SCR-3: read escape succeeded for {bad:?}"
-                );
-                prop_assert!(
-                    fs_roots.write("write", bad, b"pwn", &mut untracked).is_err(),
-                    "P-SCR-3: write escape succeeded for {bad:?}"
-                );
-            }
-
-            #[cfg(unix)]
-            {
-                for sym in ["sym_out.txt", "sym_dir/secret.txt", "sym_mod.txt"] {
-                    prop_assert!(
-                        fs_roots.read(sym).is_err() || sym == "sym_mod.txt",
-                        "P-SCR-3: symlink escape read succeeded for {sym:?}"
-                    );
-                    prop_assert!(
-                        fs_roots.write("write", sym, b"pwn", &mut untracked).is_err(),
-                        "P-SCR-3: symlink escape write succeeded for {sym:?}"
-                    );
-                }
-                // Writing to a dangling symlink must never create the outside target.
-                let _ = fs_roots.write("write", "sym_dangling.txt", b"safe", &mut untracked);
-                prop_assert!(
-                    !sibling.join("dangling.txt").exists(),
-                    "P-SCR-3: dangling symlink write created outside file"
-                );
-                // Recreate dangling symlink if atomic rename replaced it inside root.
-                let _ = fs::remove_file(root.join("sym_dangling.txt"));
-                let _ = std::os::unix::fs::symlink(
-                    sibling.join("dangling.txt"),
-                    root.join("sym_dangling.txt"),
-                );
-            }
-            prop_assert_eq!(fs::read_to_string(&outside).unwrap(), "SECRET");
-        },
-    )
+fn p_scr_2_program_run_enforces_strict_blake3_plugin_filename() {
+    let ext = std::env::consts::DLL_EXTENSION;
+    let bad_names = vec![
+        format!("{}.{ext}", "a".repeat(63)),
+        format!("{}.{ext}", "a".repeat(65)),
+        format!("{}.{ext}", "A".repeat(64)),
+        format!("{}g.{ext}", "a".repeat(63)),
+        format!("{}.bin", "a".repeat(64)),
+        format!("{}.{ext}.bak", "a".repeat(64)),
+        format!("plugin.{ext}"),
+        "a".repeat(64),
+    ];
+    property(r#gen::constant_from(bad_names), |_cx, bad| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime = tmp.path().join("rt");
+        let cache = runtime.join(BLOOD_CACHE_SUBDIR);
+        fs::create_dir_all(&cache).unwrap();
+        let candidate = cache.join(&bad);
+        fs::write(&candidate, b"not-a-dll").unwrap();
+        let err = run_plugin(&runtime, candidate.to_str().unwrap()).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+        prop_assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
+    })
+    .property_id("P-SCR-2")
+    .seed(0x0522_0002)
     .check();
+
+    // A directory bearing a valid 64-hex plugin name must also be refused.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let runtime = tmp.path().join("rt");
+    let cache = runtime.join(BLOOD_CACHE_SUBDIR);
+    let dir_as_plugin = cache.join(valid_name(0xab));
+    fs::create_dir_all(&dir_as_plugin).unwrap();
+    let err = run_plugin(&runtime, dir_as_plugin.to_str().unwrap()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert!(err.message.contains("PERMISSION_DENIED"), "{}", err.message);
 }
 
 #[tear_pbt::test]
-fn p_scr_4_dotted_module_resolution_and_lexical_escape() {
-    let dir = TempDir::new("mod-dotted");
-    let root = dir.path().join("mods");
-    fs::create_dir_all(&root).unwrap();
-    let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
-    let loader = Loader::new(
-        &roots,
-        None,
-        SourceLimits {
-            entry: MODULE_MAX_SOURCE_BYTES,
-            module: MODULE_MAX_SOURCE_BYTES,
-        },
-    );
-
-    property(
-        r#gen::tuple((
-            r#gen::constant_from(vec!["foo", "kit", "mesh", "rig"]),
-            r#gen::constant_from(vec!["v1", "v2", "min", "2026"]),
-        )),
-        |_cx, (base, suffix)| {
-            let plain = root.join(format!("{base}.js"));
-            let dotted = root.join(format!("{base}.{suffix}.js"));
-            fs::write(&plain, "export const v = 'plain';\n").unwrap();
-            fs::write(&dotted, "export const v = 'dotted';\n").unwrap();
-
-            let loaded = loader.load(None, &format!("./{base}.{suffix}"));
-            let id = match &loaded {
-                Ok(Some(LoadedModule::Source { id, .. } | LoadedModule::Compiled { id, .. })) => {
-                    id.clone()
-                }
-                other => format!("{other:?}"),
-            };
-            prop_assert!(
-                id == format!("{base}.{suffix}.js"),
-                "P-SCR-4: ./{base}.{suffix} resolved wrongly: {id}"
-            );
-
-            // Lexical escape out of root must be refused even when target doesn't exist.
-            let esc = loader.load(None, &format!("../../outside_{base}_{suffix}"));
-            prop_assert!(esc.is_err(), "P-SCR-4: escape import accepted");
-            prop_assert!(
-                esc.err()
-                    .unwrap_or_default()
-                    .contains("outside the module paths"),
-                "P-SCR-4: escape error did not report refusal"
-            );
-        },
-    )
+fn p_scr_3_program_run_validate_rejects_invalid_and_legacy_params() {
+    let invalid = vec![
+        json!(null),
+        json!([]),
+        json!("plugin.so"),
+        json!({}),
+        json!({ "plugin": "" }),
+        json!({ "plugin": "   " }),
+        json!({ "code": "use baku\npub fn run(s: baku.Scene) {}" }),
+        json!({ "path": "/tmp/scene.blood" }),
+        json!({ "plugin": "/tmp/a.so", "code": "x" }),
+        json!({ "plugin": "/tmp/a.so", "path": "/tmp/x.blood" }),
+        json!({ "plugin": "/tmp/a.so", "unknown_key": 1 }),
+        json!({ "plugin": "/tmp/a.so", "max_heap_mb": 64 }),
+        json!({ "plugin": "/tmp/a.so", "module_paths": [] }),
+    ];
+    property(r#gen::constant_from(invalid), |_cx, params| {
+        let err = blood::validate(&params).unwrap_err();
+        prop_assert_eq!(err.code, ErrorCode::ValidationError);
+    })
+    .property_id("P-SCR-3")
+    .seed(0x0522_0003)
     .check();
+
+    // Valid daemon RPC payload passes validation unchanged.
+    let ok_params = json!({
+        "plugin": format!("/tmp/{}", valid_name(0x11)),
+        "cwd": "/tmp",
+        "inputs": [],
+        "denoise": false,
+        "include_qa": true,
+    });
+    assert_eq!(blood::validate(&ok_params).unwrap(), ok_params);
+
+    // Removed `script.run` command must fail admission cleanly as UnknownCommand.
+    let reg = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let err = reg
+        .admit("script.run", &json!({ "code": "return 1;" }), &specs)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnknownCommand);
 }

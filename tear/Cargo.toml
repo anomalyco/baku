@@ -48,18 +48,20 @@ ba-frames = { path = "../crates/ba-frames" }
 ba-core = { path = "../crates/ba-core", default-features = false }
 ba-blend = { path = "../crates/ba-blend" }
 ba-scene-graph = { path = "../crates/ba-scene-graph" }
-ba-native-script = { path = "../crates/ba-native-script", default-features = false }
+ba-anim = { path = "../crates/ba-anim" }
+ba-ffi = { path = "../crates/ba-ffi", default-features = false }
+ba-geonodes-gpu = { path = "../crates/ba-geonodes-gpu" }
+ba-shape = { path = "../crates/ba-shape" }
 anyhow = "1"
 tempfile = "3"
 hound = "3.5"
 crc32fast = "1"
 ba-ext = { path = "../crates/ba-ext", features = ["test-hooks"] }
 http = "1"
-ba-commands = { path = "../crates/ba-commands", features = ["farm", "script"] }
+ba-commands = { path = "../crates/ba-commands", features = ["farm"] }
 blake3 = "1"
 ba-daemon = { path = "../crates/ba-daemon", features = ["test-hooks"] }
 ba-mcp = { path = "../crates/ba-mcp" }
-psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"] }
 ba-cli = { path = "../crates/ba-cli", features = ["test-hooks"] }
 sha2 = "0.10"
 tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
