@@ -764,7 +764,8 @@ pub unsafe extern "C" fn ba_curves_update(
     radius: *const f32,
     count: usize,
 ) -> BaStatus {
-    let read = || -> Result<(&[[f32; 3]], Option<&[f32]>)> {
+    type CurveUpdate<'a> = (&'a [[f32; 3]], Option<&'a [f32]>);
+    let read = || -> Result<CurveUpdate<'_>> {
         let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), count)? };
         let radii = if radius.is_null() {
             None
