@@ -792,6 +792,13 @@ impl Simulation {
         self.checkpoint = self.live().iter().map(|b| self.twin(b)).collect();
     }
 
+    /// Drops one stage, to measure or test the others.
+    pub(crate) fn drop_stage(&mut self, name: &str) {
+        self.forces.retain(|s| s.name() != name);
+        self.stages.retain(|s| s.name() != name);
+        self.checkpoint = self.live().iter().map(|b| self.twin(b)).collect();
+    }
+
     pub(crate) fn set_velocity(&self, velocity: &[V]) {
         let queue = &self.core.ctx.queue;
         queue.write_buffer(&self.core.velocity, 0, bytemuck::cast_slice(velocity));

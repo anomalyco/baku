@@ -11,6 +11,11 @@ fn bvh_overlaps(node: BvhNode, lo: vec3f, hi: vec3f) -> bool {
     return all(node.lo <= hi) && all(node.hi >= lo);
 }
 
+// How close `p` can be to anything in the box.
+fn bvh_distance(node: BvhNode, p: vec3f) -> f32 {
+    return length(max(max(node.lo - p, p - node.hi), vec3f(0.)));
+}
+
 // The node to visit after `n`, 0 when the walk is over. Children of n are
 // 4n+1 to 4n+4, so the way back up follows from the index and needs no stack.
 fn bvh_next(n: u32, enter: bool) -> u32 {

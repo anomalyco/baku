@@ -2,7 +2,6 @@
 const NONE: u32 = 0xffffffffu;
 struct Setup {
     shells: u32,
-    window: u32, // substeps between two searches
     links: u32, // room for links and touches
     touches: u32,
     gap: f32, // largest of all bodies
@@ -11,17 +10,21 @@ struct Setup {
     layers: u32, // 1 when contacts between cloth follow
     longest: f32, // cloth edge
     reach: f32, // largest half thickness of the cloth
+    leaves: u32, // first leaf of the tree of triangles
+    grain: f32, // typical body edge
+    turn: u32, // substeps between two searches for all touches
 }
 // What the last search promises about a vertex: as long as it stays within
 // `reach` of `at` moving on by `drift` per substep, its links are complete.
 struct Watch {
     at: vec3f,
-    reach: f32,
+    reach: f32, // negative once it has left it
     drift: vec3f,
     since: u32, // substep of the search
     head: u32, // first link
     clear: f32, // no body was closer than this
-    far: u32, // 1 when no triangle at this vertex can meet a body within `reach`
+    far: u32, // 1 when nothing can come near a triangle at this vertex
+    near: u32, // closest body triangle
 }
 struct Ridge {
     a: u32,
@@ -42,4 +45,11 @@ struct Link {
     side: f32, // of a sheet: 1 along its normals, -1 behind, 0 around its border
     next: u32,
     plane: vec4f, // what the vertex may not pass in this substep: normal, offset
+}
+struct Touch {
+    plane: vec4f, // parts the two features in this substep
+    next: vec3u, // by corner of the cloth: next plane of that vertex, as 3 touch + corner
+    side: u32, // 4 cloth triangle + edge, 3 for the triangle itself
+    ridge: u32,
+    since: u32, // substep of the search
 }

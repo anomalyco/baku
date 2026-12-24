@@ -65,6 +65,12 @@ fn at(i: u32, n: f32) -> vec3f {
     return start[i].xyz + (end[i].xyz - start[i].xyz) * t;
 }";
 
+/// The way of vertex `i` in the whole frame.
+const WAY_PATH: &str = "
+@group(1) @binding(3) var<storage, read> start: array<vec4f>;
+@group(1) @binding(4) var<storage, read> end: array<vec4f>;
+fn at(i: u32, n: f32) -> vec3f { return end[i].xyz - start[i].xyz; }";
+
 /// Every vertex with its own path and margin: `own[i][0]` is the start and, in
 /// w, room on every side. `own[i][1]` is the way per substep and the number of
 /// substeps.
@@ -79,6 +85,13 @@ fn room(i: u32) -> f32 { return 0.; }";
 #[derive(Clone, Copy)]
 pub(crate) enum Motion<'a> {
     Own(&'a Buffer),
+    /// Boxes of what the primitives move from the start to the end of a frame, not
+    /// of where they are. Next to a tree over the same primitives, whose nodes have
+    /// the same numbers, they tell where each box is at any time.
+    Way {
+        start: &'a Buffer,
+        end: &'a Buffer,
+    },
     Cloth {
         substeps: f32,
     },
@@ -112,7 +125,8 @@ struct Level {
 /// WGSL with a function `kept(primitive: u32) -> bool` for the index in the
 /// caller's list. Primitives that are not kept have an empty box until the next
 /// refit. The source may call `at(vertex, substeps)` and binds its buffers, for
-/// reading, in group 1 after those of the motion: from 5 on for `Motion::Frame`,
+/// reading, in group 1 after those of the motion: from 5 on for `Motion::Frame`
+/// and `Motion::Way`,
 /// from 3 on for `Motion::Cloth`.
 pub(crate) struct Keep<'a> {
     pub source: &'a str,
@@ -121,6 +135,8 @@ pub(crate) struct Keep<'a> {
 
 pub(crate) struct Bvh {
     pub nodes: Buffer,
+    /// Node of the first leaf.
+    pub first_leaf: u32,
     refit: wgpu::ComputePipeline,
     /// Bind group and number of nodes of every dispatch, from the leaves up.
     levels: Vec<(wgpu::BindGroup, usize)>,
@@ -161,7 +177,9 @@ impl Bvh {
                 [a, b, c, i]
             })
             .collect();
-        let mut first = 0;
+        // The root is never a leaf and brothers are always four, so a walk may take
+        // all children of a node at once.
+        let mut first = 1;
         while 3 * first + 1 < count {
             first = 4 * first + 1;
         }
@@ -171,11 +189,12 @@ impl Bvh {
             hi: [-3e38; 3],
             unused: 0,
         };
-        let nodes = vec![empty; first + count.max(1)];
+        let nodes = vec![empty; first + count.max(1).next_multiple_of(4)];
         let nodes = gpu::upload(ctx, label, &nodes)?;
         let order = gpu::upload(ctx, label, &order)?;
         let (path, mut given, substeps) = match motion {
             Motion::Own(paths) => ([OWN_PATH, ""], vec![paths], 1.),
+            Motion::Way { start, end } => ([WAY_PATH, NO_ROOM], vec![start, end], 0.),
             Motion::Cloth { substeps } => ([CLOTH_PATH, NO_ROOM], vec![], substeps),
             Motion::Frame {
                 start,
@@ -221,6 +240,7 @@ impl Bvh {
         }
         Ok(Self {
             nodes,
+            first_leaf: first as u32,
             refit: gpu::kernel(ctx, &module, "refit", &core.layout, Some(&layout)),
             levels,
         })

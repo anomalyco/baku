@@ -16,25 +16,26 @@ struct Shell {
 @group(1) @binding(0) var<uniform> setup: Setup;
 @group(1) @binding(1) var<storage, read> start: array<vec4f>; // body vertices, w = 1 on a border
 @group(1) @binding(2) var<storage, read> end: array<vec4f>;
-@group(1) @binding(3) var<storage, read> tris: array<vec4u>; // w = shell
-@group(1) @binding(4) var<storage, read> across: array<vec4u>; // triangle beyond each edge
-@group(1) @binding(5) var<storage, read> fans: array<u32>; // ranges by vertex, then the triangles
-@group(1) @binding(6) var<storage, read> shells: array<Shell>;
-@group(1) @binding(7) var<storage, read> ridges: array<Ridge>;
-@group(1) @binding(8) var<storage, read> boxes: array<BvhNode>;
+@group(1) @binding(3) var<storage, read> tris: array<Triangle>;
+@group(1) @binding(4) var<storage, read> fans: array<u32>; // ranges by vertex, then the triangles
+@group(1) @binding(5) var<storage, read> shells: array<Shell>;
+@group(1) @binding(6) var<storage, read> ridges: array<Ridge>;
+// Boxes of the triangles at the start of the frame and of what they move in it,
+// then the same for sharp edges and corners.
+@group(1) @binding(7) var<storage, read> boxes: array<BvhNode>;
+@group(1) @binding(8) var<storage, read> ways: array<BvhNode>;
 @group(1) @binding(9) var<storage, read> ridge_boxes: array<BvhNode>;
-@group(1) @binding(10) var<storage, read> cover: array<vec4f>; // half thickness, static and kinetic friction, inverse mass
-@group(1) @binding(11) var<storage, read> cloth: array<vec4u>; // w = edges this triangle answers for
-@group(1) @binding(12) var<storage, read_write> watch: array<Watch>;
-@group(1) @binding(13) var<storage, read_write> links: array<Link>;
-@group(1) @binding(14) var<storage, read_write> fresh: array<Link>;
-@group(1) @binding(15) var<storage, read_write> touches: array<vec2u>;
-@group(1) @binding(16) var<storage, read_write> used: array<atomic<u32>, 2>;
-@group(1) @binding(17) var<storage, read_write> sums: array<array<atomic<u32>, 24>>;
-@group(1) @binding(18) var<storage, read_write> carry: array<vec4f>; // way of the body next to a vertex, w = 1 where it is pressed, 2 from both sides, 3 where it is held between them
-@group(1) @binding(19) var<storage, read_write> heads: array<atomic<u32>>; // first plane of a vertex
-@group(1) @binding(20) var<storage, read_write> planes: array<vec4f>; // by touch: normal, offset
-@group(1) @binding(21) var<storage, read_write> nexts: array<u32>; // by touch and corner
+@group(1) @binding(10) var<storage, read> ridge_ways: array<BvhNode>;
+@group(1) @binding(11) var<storage, read> cover: array<vec4f>; // half thickness, static and kinetic friction, inverse mass
+@group(1) @binding(12) var<storage, read> cloth: array<vec4u>; // w = edges this triangle answers for
+@group(1) @binding(13) var<storage, read_write> watch: array<Watch>;
+@group(1) @binding(14) var<storage, read_write> used: array<atomic<u32>, 4>; // links, touches, vertices to search for, longest cloth edge at the start of the frame
+@group(1) @binding(15) var<storage, read_write> sums: array<array<atomic<u32>, 24>>;
+@group(1) @binding(16) var<storage, read_write> carry: array<vec4f>; // way of the body next to a vertex, w = 1 where it is pressed, 2 from both sides, 3 where it is held between them
+@group(1) @binding(17) var<storage, read_write> heads: array<atomic<u32>>; // first plane of every vertex, last search of every cloth triangle, vertices to search for
+@group(1) @binding(18) var<storage, read_write> links: array<Link>;
+@group(1) @binding(19) var<storage, read_write> fresh: array<Link>;
+@group(1) @binding(20) var<storage, read_write> touches: array<Touch>;
 
 const WORD: f32 = 4294967296.;
 const FIXED: f32 = 1099511627776.; // 1e-12
@@ -49,6 +50,9 @@ fn gather(i: u32, k: u32, value: f32) {
     let more = bitcast<u32>(i32(high)) + u32(before + low < before);
     if more != 0u { atomicAdd(&sums[i][k + 12u], more); }
 }
+fn touched(i: u32, k: u32) -> bool {
+    return (atomicLoad(&sums[i][k]) | atomicLoad(&sums[i][k + 12u])) != 0u;
+}
 fn gathered(i: u32, k: u32) -> f32 {
     let low = atomicLoad(&sums[i][k]);
     let high = bitcast<i32>(atomicLoad(&sums[i][k + 12u]));
@@ -59,6 +63,7 @@ fn gathered(i: u32, k: u32) -> f32 {
     return (f32(high) * WORD + f32(low)) / FIXED;
 }
 
+struct Triangle { ids: vec4u, across: vec4u } // w = shell; triangle beyond each edge
 struct Face { a: vec3f, b: vec3f, c: vec3f }
 struct Hit { w: vec3f, tri: u32, d: f32, tiny: f32 }
 struct Contact { n: vec3f, d: f32, q: vec3f }
@@ -66,7 +71,7 @@ struct Contact { n: vec3f, d: f32, q: vec3f }
 // Exact where the body stands still, which `mix` is not.
 fn flesh(i: u32, t: f32) -> vec3f { return start[i].xyz + (end[i].xyz - start[i].xyz) * t; }
 fn face(t: u32, time: f32) -> Face {
-    let f = tris[t];
+    let f = tris[t].ids;
     return Face(flesh(f.x, time), flesh(f.y, time), flesh(f.z, time));
 }
 fn weigh(f: Face, w: vec3f) -> vec3f { return f.a + w.y * (f.b - f.a) + w.z * (f.c - f.a); }
@@ -104,13 +109,13 @@ fn around(h: Hit, p: vec3f, time: f32) -> Hit {
     let n = zeros(h.w);
     var best = h;
     if n == 1u {
-        let t = across[h.tri][edge_of(h.w)];
+        let t = tris[h.tri].across[edge_of(h.w)];
         if t != NONE {
             let other = near(p, time, t);
             if other.d < h.d - h.tiny { best = other; }
         }
     } else if n == 2u {
-        let v = tris[h.tri][corner_of(h.w)];
+        let v = tris[h.tri].ids[corner_of(h.w)];
         for (var k = fans[v]; k < fans[v + 1u]; k++) {
             let other = near(p, time, fans[k]);
             if other.d < best.d - h.tiny { best = other; }
@@ -137,13 +142,13 @@ fn outward(tri: u32, w: vec3f, time: f32) -> vec3f {
     let n = normal(face(tri, time));
     let z = zeros(w);
     if z == 1u {
-        let t = across[tri][edge_of(w)];
+        let t = tris[tri].across[edge_of(w)];
         if t != NONE { return unit(n + normal(face(t, time))); }
     } else if z == 2u {
-        let v = tris[tri][corner_of(w)];
+        let v = tris[tri].ids[corner_of(w)];
         var sum = vec3f(0.);
         for (var k = fans[v]; k < fans[v + 1u]; k++) {
-            let ids = tris[fans[k]];
+            let ids = tris[fans[k]].ids;
             let f = face(fans[k], time);
             let p = flesh(v, time);
             var arms = array<vec3f, 2>(f.b - p, f.c - p);
@@ -159,8 +164,8 @@ fn outward(tri: u32, w: vec3f, time: f32) -> vec3f {
 
 fn on_border(tri: u32, w: vec3f) -> bool {
     let z = zeros(w);
-    if z == 1u { return across[tri][edge_of(w)] == NONE; }
-    return z == 2u && start[tris[tri][corner_of(w)]].w == 1.;
+    if z == 1u { return tris[tri].across[edge_of(w)] == NONE; }
+    return z == 2u && start[tris[tri].ids[corner_of(w)]].w == 1.;
 }
 
 fn contact(p: vec3f, time: f32, tri: u32, w: vec3f, side: f32) -> Contact {
@@ -183,7 +188,7 @@ fn follow(link: Link, p: vec3f, time: f32) -> Followed {
     let h = slide(p, time, link.tri);
     next.tri = h.tri;
     next.w = h.w;
-    if shells[tris[h.tri].w].solid == 0u {
+    if shells[tris[h.tri].ids.w].solid == 0u {
         if on_border(h.tri, h.w) {
             next.side = 0.;
         } else if link.side == 0. {
@@ -227,14 +232,28 @@ fn add(link: Link, head: u32) -> u32 {
     return slot;
 }
 
-fn closest_in(shell: u32, p: vec3f, time: f32) -> Hit {
-    var best = near(p, time, shells[shell].first);
+// A tree over positions and one over the ways of the same primitives give boxes
+// that travel with a limb instead of sweeping over all that it passes.
+fn moved_box(node: BvhNode, way: BvhNode, time: f32) -> BvhNode {
+    return BvhNode(node.lo + way.lo * time, node.primitive, node.hi + way.hi * time, 0u);
+}
+// Whether the box could come within `room` of `lo`–`hi`, which moves by `drift`
+// per substep, until the end of the frame.
+fn comes_near(node: BvhNode, way: BvhNode, lo: vec3f, hi: vec3f, drift: vec3f, left: f32) -> bool {
+    let a = moved_box(node, way, u.time.x);
+    let b = moved_box(node, way, u.time.x + (u.time.y - u.time.x) * left);
+    let by = drift * left;
+    return all(min(a.lo, b.lo - by) <= hi) && all(max(a.hi, b.hi - by) >= lo);
+}
+
+fn closest_in(shell: u32, p: vec3f, time: f32, guess: u32) -> Hit {
+    var best = near(p, time, select(shells[shell].first, guess, tris[guess].ids.w == shell));
     var n = 0u;
     loop {
-        let node = boxes[n];
-        let hit = bvh_overlaps(node, p - best.d, p + best.d);
+        let node = moved_box(boxes[n], ways[n], time);
+        let hit = bvh_distance(node, p) < best.d;
         let inner = node.primitive == BVH_INNER;
-        if hit && !inner && tris[node.primitive].w == shell {
+        if hit && !inner && tris[node.primitive].ids.w == shell {
             let h = near(p, time, node.primitive);
             if h.d < best.d { best = h; }
         }
@@ -244,49 +263,88 @@ fn closest_in(shell: u32, p: vec3f, time: f32) -> Hit {
     return best;
 }
 
-fn substeps_left() -> f32 {
-    let k = u.counts.z;
-    return f32(min((k / setup.window + 1u) * setup.window, u.counts.w) - k);
-}
+fn substeps_left() -> f32 { return f32(u.counts.w - u.counts.z); }
 
 @compute @workgroup_size(1)
 fn renew() {
-    atomicStore(&used[0], 0u);
+    if u.counts.z == 0u {
+        atomicStore(&used[0], 0u);
+        atomicStore(&used[3], bitcast<u32>(setup.longest));
+    }
     atomicStore(&used[1], 0u);
 }
 
-// Finds the links of a vertex from the start of this substep to the next search.
+@compute @workgroup_size(256)
+fn measure(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= u.counts.y { return; }
+    let ids = cloth[id.x];
+    let a = origin[ids.x].xyz;
+    let b = origin[ids.y].xyz;
+    let c = origin[ids.z].xyz;
+    let most = max(distance(a, b), max(distance(b, c), distance(c, a)));
+    // Positive numbers are in the order of their bits.
+    if most > setup.longest { atomicMax(&used[3], bitcast<u32>(most)); }
+}
+// With some room to stretch before the next frame.
+fn longest_edge() -> f32 { return 1.25 * bitcast<f32>(atomicLoad(&used[3])); }
+
+fn near_children(n: u32, p: vec3f, room: f32, drift: vec3f, left: f32, clear: f32) -> u32 {
+    var open = 0u;
+    for (var k = 0u; k < 4u; k++) {
+        let node = boxes[4u * n + 1u + k];
+        let way = ways[4u * n + 1u + k];
+        let hit = comes_near(node, way, p - room, p + room, drift, left)
+            || bvh_distance(moved_box(node, way, u.time.x), p) < clear;
+        open |= u32(hit) << k;
+    }
+    return open;
+}
+
+// The first search of a frame takes every vertex, later ones those on the list.
+fn wanted_vertex(slot: u32) -> u32 {
+    if u.counts.z == 0u { return min(slot, u.counts.x); }
+    if slot >= atomicLoad(&used[2]) { return u.counts.x; }
+    return atomicLoad(&heads[u.counts.x + u.counts.y + slot]);
+}
+
+// Finds the links of a vertex from the start of this substep to the end of the
+// frame, or until it strays.
 @compute @workgroup_size(64)
 fn seek(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
+    let i = wanted_vertex(id.x);
     if i >= u.counts.x { return; }
     let k = u.counts.z;
     let now = u.time.x;
+    let old = watch[i];
     let left = substeps_left();
     let p = origin[i].xyz;
     let half_cloth = cover[i].x;
     let widest = setup.gap + half_cloth;
-    let old = watch[i];
     var drift = vec3f(0.);
     if old.head != NONE {
         let l = links[old.head];
         drift = weigh(face(l.tri, u.time.y), l.w) - weigh(face(l.tri, now), l.w);
+    } else {
+        // Where a body may come by, its own frame of reference leaves the fewest
+        // triangles that could.
+        let h = near(p, now, old.near);
+        if h.d < widest + setup.travel * left { drift = weigh(face(h.tri, u.time.y), h.w) - weigh(face(h.tri, now), h.w); }
     }
     let dt = u.gravity.w;
-    let ahead = left * dt;
     let step = x[i].xyz - p;
     // Contacts between cloth move it further, by about their thickness.
     let spare = half_cloth * select(0.25, 2., setup.layers == 1u);
-    // Fast cloth is searched for again before the window ends, or its reach would
+    // Fast cloth is searched for again before the frame ends, or its reach would
     // take in the whole body.
-    let speed = 1.5 * length(step - drift);
-    let reach = min(speed * left, max(speed, 0.5 * setup.longest)) + length(u.gravity.xyz) * ahead * ahead + spare;
+    let speed = 1.25 * length(step - drift);
+    let fall = length(u.gravity.xyz) * dt * dt;
+    let reach = min((speed + fall * left) * left, max(speed + fall, 2. * min(setup.longest, setup.grain))) + spare;
     var head = NONE;
     var clear = 0.;
     if k > 0u { clear = old.clear - distance(p, old.at) - setup.travel * f32(k - old.since); }
-    let lost = k == 0u || distance(p, old.at + old.drift * f32(k - old.since)) > old.reach;
+    let lost = k == 0u || distance(p, old.at + old.drift * f32(k - old.since)) > -old.reach;
     if old.head == NONE && !lost && clear > widest + reach + setup.travel * left {
-        watch[i] = watch_free(p, reach, clear, left);
+        watch[i] = watch_free(p, reach, drift, clear, left, old.near);
         return;
     }
     let held = x[i].w == 0.;
@@ -298,19 +356,38 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     clear = widest + reach;
-    if k == 0u { clear += setup.longest + 1.5 * (length(step) + setup.travel) * f32(u.counts.w); }
-    let lo = min(p, p + drift * left) - widest - reach;
-    let hi = max(p, p + drift * left) + widest + reach;
-    var n = 0u;
+    if k == 0u { clear += longest_edge() + 1.5 * (length(step) + setup.travel) * f32(u.counts.w); }
+    // The triangle that was closest before is a good first guess.
+    var closest = old.near;
+    clear = min(clear, near(p, now, closest).d);
+    let room = widest + reach;
+    // Takes four brothers at a time. Those still to visit are kept as four bits for
+    // each level above; node numbers have 32 bits, so there are 16 levels at most.
+    var above = vec2u(0u);
+    var parent = 0u;
+    var open = near_children(0u, p, room, drift, left, clear);
     loop {
-        let node = boxes[n];
-        let hit = bvh_overlaps(node, min(lo, p - clear), max(hi, p + clear));
-        let inner = node.primitive == BVH_INNER;
-        if hit && !inner {
-            let t = node.primitive;
+        if open == 0u {
+            if parent == 0u { break; }
+            parent = (parent - 1u) / 4u;
+            open = above.x & 15u;
+            above = vec2u(above.x >> 4u | above.y << 28u, above.y >> 4u);
+            continue;
+        }
+        let child = 4u * parent + 1u + countTrailingZeros(open);
+        open &= open - 1u;
+        if child < setup.leaves {
+            above = vec2u(above.x << 4u | open, above.y << 4u | above.x >> 28u);
+            parent = child;
+            open = near_children(child, p, room, drift, left, clear);
+        } else {
+            let t = boxes[child].primitive;
             let h = near(p, now, t);
-            clear = min(clear, h.d);
-            let ids = tris[t];
+            if h.d < clear {
+                clear = h.d;
+                closest = t;
+            }
+            let ids = tris[t].ids;
             let share = u.time.y - u.time.x;
             var faster = 0.;
             for (var c = 0u; c < 3u; c++) {
@@ -328,8 +405,6 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
                 }
             }
         }
-        n = bvh_next(n, hit && inner);
-        if n == 0u { break; }
     }
     if lost && !held {
         // Cloth that no link followed in may be inside.
@@ -339,31 +414,34 @@ fn seek(@builtin(global_invocation_id) id: vec3u) {
             var tied = false;
             for (var l = head; l != NONE; l = fresh[l].next) {
                 let other = fresh[l];
-                if tris[other.tri].w == s { tied |= contact(p, now, other.tri, other.w, 1.).d < 0.; }
+                if tris[other.tri].ids.w == s { tied |= contact(p, now, other.tri, other.w, 1.).d < 0.; }
             }
             if tied { continue; }
-            let h = closest_in(s, p, now);
+            let h = closest_in(s, p, now, closest);
             if contact(p, now, h.tri, h.w, 1.).d < 0. {
                 head = add(Link(h.w, h.tri, vec3f(0.), h.tri, 0., 1., NONE, vec4f(0.)), head);
             }
         }
     }
     if head == NONE {
-        watch[i] = watch_free(p, reach, clear, left);
+        watch[i] = watch_free(p, reach, drift, clear, left, closest);
     } else {
-        watch[i] = Watch(p, reach, drift, k, head, clear, 0u);
+        watch[i] = Watch(p, reach, drift, k, head, clear, 0u, closest);
     }
 }
 
-fn watch_free(p: vec3f, reach: f32, clear: f32, left: f32) -> Watch {
-    let room = clear - setup.gap - setup.reach - setup.longest - setup.travel * left;
-    return Watch(p, max(reach, room), vec3f(0.), u.counts.z, NONE, clear, u32(room >= reach));
+fn watch_free(p: vec3f, reach: f32, drift: vec3f, clear: f32, left: f32, closest: u32) -> Watch {
+    let room = clear - setup.gap - setup.reach - longest_edge() - setup.travel * left;
+    // Far away it is known for as long as it stays there, whichever way it moves.
+    if room >= reach { return Watch(p, room, vec3f(0.), u.counts.z, NONE, clear, 1u, closest); }
+    return Watch(p, reach, drift, u.counts.z, NONE, clear, 0u, closest);
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(64)
 fn adopt(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= u.counts.x { return; }
-    for (var l = watch[id.x].head; l != NONE; l = fresh[l].next) { links[l] = fresh[l]; }
+    let i = wanted_vertex(id.x);
+    if i >= u.counts.x { return; }
+    for (var l = watch[i].head; l != NONE; l = fresh[l].next) { links[l] = fresh[l]; }
 }
 
 // Finds the sharp body edges and corners near a cloth triangle.
@@ -371,28 +449,43 @@ fn adopt(@builtin(global_invocation_id) id: vec3u) {
 fn brink(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.counts.y { return; }
     let ids = cloth[id.x];
-    let left = substeps_left();
+    // Until all of them are searched for again.
+    let left = min(substeps_left(), f32(setup.turn - u.counts.z % setup.turn));
     let now = u.time.x;
     let w = array<Watch, 3>(watch[ids.x], watch[ids.y], watch[ids.z]);
-    if w[0].far + w[1].far + w[2].far > 0u { return; }
+    let all_again = u.counts.z % setup.turn == 0u;
+    if !all_again && all(vec3u(w[0].since, w[1].since, w[2].since) != vec3u(u.counts.z)) { return; }
+    // Whatever it touched before is found again.
+    atomicStore(&heads[u.counts.x + id.x], u.counts.z);
     let p = array<vec3f, 3>(origin[ids.x].xyz, origin[ids.y].xyz, origin[ids.z].xyz);
     let drift = (w[0].drift + w[1].drift + w[2].drift) / 3.;
     let half_cloth = max(cover[ids.x].x, max(cover[ids.y].x, cover[ids.z].x));
     var reach = 0.;
-    for (var k = 0u; k < 3u; k++) { reach = max(reach, w[k].reach + distance(w[k].drift, drift) * left); }
+    for (var k = 0u; k < 3u; k++) {
+        let strayed = distance(p[k], w[k].at + w[k].drift * f32(u.counts.z - w[k].since));
+        reach = max(reach, w[k].reach + strayed + distance(w[k].drift, drift) * left);
+    }
     let near_by = setup.gap + half_cloth + reach;
     let size = max(distance(p[0], p[1]), max(distance(p[1], p[2]), distance(p[2], p[0])));
-    let clear = min(w[0].clear, min(w[1].clear, w[2].clear));
-    if clear > near_by + (setup.travel + length(drift)) * left + 0.58 * size { return; }
+    var clear = 1e30;
+    var most = 0.;
+    for (var k = 0u; k < 3u; k++) {
+        let since = f32(u.counts.z - w[k].since);
+        let own = w[k].clear - distance(p[k], w[k].at) - setup.travel * since;
+        clear = min(clear, own);
+        most = max(most, own);
+    }
+    // Every point is that close to its nearest corner, and to any of them.
+    if max(clear - 0.58 * size, most - size) > near_by + (setup.travel + length(drift)) * left { return; }
     let from_ = min(p[0], min(p[1], p[2]));
     let to_ = max(p[0], max(p[1], p[2]));
-    let lo = min(from_, from_ + drift * left) - near_by;
-    let hi = max(to_, to_ + drift * left) + near_by;
+    let lo = from_ - near_by;
+    let hi = to_ + near_by;
     let share = u.time.y - u.time.x;
     var n = 0u;
     loop {
         let node = ridge_boxes[n];
-        let hit = bvh_overlaps(node, lo, hi);
+        let hit = comes_near(node, ridge_ways[n], lo, hi, drift, left);
         let inner = node.primitive == BVH_INNER;
         if hit && !inner {
             let r = ridges[node.primitive];
@@ -401,7 +494,7 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
             if r.b == NONE {
                 let c = closest_on_triangle(a, p[0], p[1], p[2]);
                 let q = weigh(Face(p[0], p[1], p[2]), c);
-                if distance(a, q) <= near_by + faster * left { note(vec2u(4u * id.x + 3u, node.primitive)); }
+                if distance(a, q) <= near_by + faster * left { note(4u * id.x + 3u, node.primitive); }
             } else {
                 let b = flesh(r.b, now);
                 faster = max(faster, distance((end[r.b].xyz - start[r.b].xyz) * share, drift));
@@ -411,7 +504,7 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
                     let e = p[(k + 1u) % 3u];
                     let s = closest_on_segments(c, e, a, b);
                     let gap = distance(c + s.x * (e - c), a + s.y * (b - a));
-                    if gap <= near_by + faster * left { note(vec2u(4u * id.x + k, node.primitive)); }
+                    if gap <= near_by + faster * left { note(4u * id.x + k, node.primitive); }
                 }
             }
         }
@@ -420,14 +513,14 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
     }
 }
 
-fn note(touch: vec2u) {
+fn note(side: u32, ridge: u32) {
     let slot = atomicAdd(&used[1], 1u);
     if slot >= setup.touches {
         atomicMax(&status[BODY_TOUCHES], slot + 1u);
         fail(FAIL_CAPACITY);
         return;
     }
-    touches[slot] = touch;
+    touches[slot] = Touch(vec4f(0.), vec3u(NONE), side, ridge, u.counts.z);
 }
 
 // Distance to restore from `depth`. A shallow gap closes at once, a deep one over
@@ -547,7 +640,7 @@ fn stop(@builtin(global_invocation_id) id: vec3u) {
     let tiny = 2e-7 * max(1., length(still));
     var p = x[i].xyz;
     var share = 1.;
-    if first != NONE {
+    if first != NONE || w.head != NONE {
         for (var n = 0u; n < 8u; n++) {
             let c = worst_plane(p, first, w.head);
             let d = dot(p, c.xyz) - c.w;
@@ -587,9 +680,10 @@ fn stop(@builtin(global_invocation_id) id: vec3u) {
 fn meet(i: u32, last: bool) {
     if i >= min(atomicLoad(&used[1]), setup.touches) { return; }
     let touch = touches[i];
-    let r = ridges[touch.y];
-    let ids = cloth[touch.x / 4u].xyz;
-    let k = touch.x % 4u;
+    if atomicLoad(&heads[u.counts.x + touch.side / 4u]) != touch.since { return; }
+    let r = ridges[touch.ridge];
+    let ids = cloth[touch.side / 4u].xyz;
+    let k = touch.side % 4u;
     let shell = shells[r.shell];
     if k == 3u { corner(ids, r, shell, i, last); } else { edge(vec3u(ids[k], ids[(k + 1u) % 3u], ids[(k + 2u) % 3u]), r, shell, i, last); }
 }
@@ -601,8 +695,8 @@ fn part(touch: u32, ids: vec3u, count: u32, gap: vec3f, q: vec3f, before: Face, 
     let l = length(gap);
     if l == 0. { return; }
     let n = turned(gap / l, before, after);
-    planes[touch] = vec4f(n, dot(q, n) + min(l, 0.25 * full));
-    for (var k = 0u; k < count; k++) { nexts[3u * touch + k] = atomicExchange(&heads[ids[k]], 3u * touch + k); }
+    touches[touch].plane = vec4f(n, dot(q, n) + min(l, 0.25 * full));
+    for (var k = 0u; k < count; k++) { touches[touch].next[k] = atomicExchange(&heads[ids[k]], 3u * touch + k); }
 }
 
 // Corners outside but not the part of the cloth between them: that part, from
@@ -718,7 +812,7 @@ fn corner(ids: vec3u, r: Ridge, shell: Shell, touch: u32, last: bool) {
 fn spiked(corner: u32, p: vec3f, f: Face, time: f32) -> bool {
     let n = normal(f);
     for (var k = fans[corner]; k < fans[corner + 1u]; k++) {
-        let ids = tris[fans[k]];
+        let ids = tris[fans[k]].ids;
         for (var c = 0u; c < 3u; c++) {
             if ids[c] == corner { continue; }
             let q = flesh(ids[c], time);
@@ -728,7 +822,7 @@ fn spiked(corner: u32, p: vec3f, f: Face, time: f32) -> bool {
     return false;
 }
 
-fn full_gap(link: Link, half_cloth: f32) -> f32 { return shells[tris[link.tri].w].gap + half_cloth; }
+fn full_gap(link: Link, half_cloth: f32) -> f32 { return shells[tris[link.tri].ids.w].gap + half_cloth; }
 
 struct Relieved { p: vec3f, missing: f32 }
 // Moves `p` the least way that restores the distance to every linked surface,
@@ -766,20 +860,23 @@ struct Held { way: vec3f, p: vec3f, yes: bool }
 // Two surfaces that leave less room than the cloth needs hold it as long as
 // friction keeps it from squirting out of the wedge between them. It goes where
 // they go on average and lies in the middle.
-fn squeezed(p: vec3f, head: u32, half_cloth: f32, still: f32) -> Held {
+fn squeezed(p: vec3f, head: u32, half_cloth: f32, still: f32, again: bool) -> Held {
     var out = Held(vec3f(0.), p, false);
     var least = 0.;
     for (var a = head; a != NONE; a = links[a].next) {
         let one = links[a];
         for (var b = one.next; b != NONE; b = links[b].next) {
             let two = links[b];
+            // It comes between them from outside of both. Otherwise they are the two
+            // sides of something thin.
+            if !again && min(one.depth, two.depth) < 0. { continue; }
             let way = 0.5 * (one.moved + two.moved);
             let c = contact(p + way, u.time.y, one.tri, one.w, one.side);
             let e = contact(p + way, u.time.y, two.tri, two.w, two.side);
             let short_c = full_gap(one, half_cloth) - c.d;
             let short_e = full_gap(two, half_cloth) - e.d;
             let facing = -dot(c.n, e.n);
-            let grip = still * 0.5 * (shells[tris[one.tri].w].friction + shells[tris[two.tri].w].friction);
+            let grip = still * 0.5 * (shells[tris[one.tri].ids.w].friction + shells[tris[two.tri].ids.w].friction);
             if -short_c - short_e >= least || facing <= 0. || 1. - facing > grip * grip * (1. + facing) { continue; }
             least = -short_c - short_e;
             let axis = unit(c.n - e.n);
@@ -795,7 +892,10 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
     if i >= u.counts.x || x[i].w == 0. { return; }
     var p = x[i].xyz;
     var s: array<f32, 12>;
-    for (var k = 0u; k < 12u; k++) { s[k] = gathered(i, k); }
+    if touched(i, 6u) || touched(i, 10u) {
+        for (var k = 0u; k < 12u; k++) { s[k] = gathered(i, k); }
+    }
+    let again = carry[i].w == 3.;
     carry[i] = vec4f(watch[i].drift, 0.);
     if s[10] > 0. { carry[i] = vec4f(vec3f(s[7], s[8], s[9]) / s[10], 0.); }
     let pushed = s[6] > 0.;
@@ -818,7 +918,14 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
     for (var l = head; l != NONE; l = links[l].next) {
         var link = links[l];
         var c = contact(from_, u.time.x, link.tri, link.w, link.side);
-        if c.d < 0. && shells[tris[link.tri].w].solid == 0u && any(link.plane != vec4f(0.)) {
+        if c.d < 0. {
+            // Other cloth may have moved it since, away from this point.
+            let f = follow(link, from_, u.time.x);
+            link = f.link;
+            links[l] = link;
+            c = f.contact;
+        }
+        if c.d < 0. && shells[tris[link.tri].ids.w].solid == 0u && any(link.plane != vec4f(0.)) {
             // Nothing passed the sheet, so the closest point went around an edge.
             link.side = -link.side;
             links[l].side = link.side;
@@ -842,7 +949,7 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
         let beyond = dot(p - q, n);
         if c.d >= 0. && beyond < 0. { p += n * (min(c.d, full) - beyond); }
     }
-    let held = squeezed(from_, head, half_cloth, cover[i].y);
+    let held = squeezed(from_, head, half_cloth, cover[i].y, again);
     if held.yes {
         for (var l = head; l != NONE; l = links[l].next) {
             links[l] = follow(links[l], held.p, u.time.y).link;
@@ -868,7 +975,7 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
                 if dot(way, m) > 0. { share += max(dot(n, m), 0.); }
             }
             let slip = p - from_ - link.moved;
-            let grip = cover[i].yz * shells[tris[link.tri].w].friction;
+            let grip = cover[i].yz * shells[tris[link.tri].ids.w].friction;
             p -= stick(slip - n * dot(slip, n), along / share, grip.x, grip.y);
         }
     } else if !shallow {
