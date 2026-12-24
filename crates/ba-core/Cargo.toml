@@ -9,7 +9,6 @@ publish = false
 anyhow.workspace = true
 exr.workspace = true
 image = { workspace = true, features = ["exr", "pnm", "tiff", "hdr", "bmp", "tga"] }
-rayon = "1"
 ba-anim = { path = "../ba-anim" }
 ba-blend = { path = "../ba-blend" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
@@ -20,7 +19,6 @@ blake3.workspace = true
 getrandom.workspace = true
 glam = "0.30"
 memmap2 = "0.9"
-rayon = "1"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
 rayon = "1"
 serde.workspace = true
