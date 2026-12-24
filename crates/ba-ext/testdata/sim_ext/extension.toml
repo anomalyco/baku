@@ -1,0 +1,11 @@
+[extension]
+schema = "baku.extension/2"
+id = "baku.test_sim"
+version = "1.0.0"
+name = "Test simulation"
+summary = "Sphere with hanging cloth and strands"
+license = "Apache-2.0"
+
+[native]
+abi_version = 2
+library = "baku_test_sim"

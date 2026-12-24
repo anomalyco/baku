@@ -947,3 +947,12 @@ BA_HIDDEN BaStatus ba_actor_apply(BaScene scene, const char *entity, const char 
     float frame, uint32_t flags) {
   BA_REQ_API(); return BA_TLS_HOST->actor_apply(scene, entity, library_id, item_id, frame, flags);
 }
+BA_HIDDEN BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *options, const char *path_opt) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake(scene, entity, options, path_opt);
+}
+BA_HIDDEN BaStatus ba_actor_bake_clear(BaScene scene, const char *entity) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake_clear(scene, entity);
+}
+BA_HIDDEN BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake_info(scene, entity, out);
+}

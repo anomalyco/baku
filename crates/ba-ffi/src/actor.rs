@@ -19,9 +19,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod bake;
+mod bake_cache;
 mod channels;
 mod library;
 mod parts;
+pub use bake::*;
 pub use channels::*;
 pub use library::*;
 
@@ -56,6 +59,7 @@ pub(crate) struct Binding {
     /// Channels set or keyed on the object, in first-use order.
     pub channels: Vec<(String, u32)>,
     pub parts: Vec<Part>,
+    pub(crate) bake: Option<bake::Bake>,
 }
 
 fn fail(message: impl Into<String>) -> ShimError {
@@ -75,7 +79,7 @@ impl Binding {
             out.extend(s.as_bytes());
         };
         out.extend(BINDING_MAGIC.to_le_bytes());
-        out.extend(1u32.to_le_bytes());
+        out.extend(2u32.to_le_bytes());
         out.extend(self.applied.to_le_bytes());
         text(&mut out, &self.eval_id);
         text(&mut out, &self.slot_id);
@@ -92,6 +96,14 @@ impl Binding {
             out.extend(p.points.to_le_bytes());
             out.extend(p.topology.to_le_bytes());
             out.extend(p.extras.to_le_bytes());
+        }
+        u32s(&mut out, usize::from(self.bake.is_some()));
+        if let Some(bake) = &self.bake {
+            text(&mut out, &bake.path);
+            out.extend(bake.key.to_le_bytes());
+            out.extend(bake.inputs.to_le_bytes());
+            out.extend(bake.first.to_le_bytes());
+            out.extend(bake.last.to_le_bytes());
         }
         out
     }
@@ -121,7 +133,7 @@ impl Binding {
         }
         let mut r = R(bytes);
         let (magic, version) = (r.u32()?, r.u32()?);
-        if magic != BINDING_MAGIC || version != 1 {
+        if magic != BINDING_MAGIC || !(1..=2).contains(&version) {
             return Err(fail(format!("unsupported actor binding version {version}")));
         }
         let mut out = Self {
@@ -145,6 +157,15 @@ impl Binding {
                 points: r.u32()?,
                 topology: r.u64()?,
                 extras: r.u64()?,
+            });
+        }
+        if version >= 2 && r.u32()? != 0 {
+            out.bake = Some(bake::Bake {
+                path: r.text()?,
+                key: r.u64()?,
+                inputs: r.u64()?,
+                first: r.u32()? as i32,
+                last: r.u32()? as i32,
             });
         }
         Ok(out)
@@ -348,17 +369,20 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
         let value = engine.value(object)?;
         request(blend, value, &binding, &actor, time).map_err(named)?
     };
+    let bake = binding.bake.as_ref().map_or(0, |bake| bake.key);
+    let applied = digest(&[&request.key.to_le_bytes(), &bake.to_le_bytes()]).max(1);
     let intact = binding
         .parts
         .iter()
         .all(|part| parts::find(engine, part).is_some());
-    if intact && binding.applied == request.key {
+    if intact && binding.applied == applied {
         return Ok(());
     }
     let held = resident(&binding, |part| parts::find(engine, part).is_some());
     let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+    let output = bake::displace(&binding, output, time).map_err(named)?;
     parts::apply(engine, object, &entity, &mut binding, &output).map_err(named)?;
-    binding.applied = request.key;
+    binding.applied = applied;
     write_binding(engine, object, &binding)
 }
 
@@ -396,6 +420,7 @@ impl FrameEvaluator for ActorHost {
             let request = request(blend, object, &binding, &actor, frame).map_err(named)?;
             let held = resident(&binding, |_| true);
             let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+            let output = bake::displace(&binding, output, frame).map_err(named)?;
             for part in &binding.parts {
                 let points = match part.kind {
                     PartKind::Mesh => output
@@ -462,7 +487,7 @@ pub(crate) fn state_changed(scene: u64, entity: &str, slot_id: &str, state: &[u8
     if actor.flags & ba_ext::native_v2::BA_EXT_ACTOR_SETUP_ON_STATE != 0 {
         run_setup(&eval_id, scene, entity, state)?;
     }
-    Ok(())
+    engine::with_engine(scene, |ctx| bake::drop_misfit(ctx, entity))
 }
 
 /// Report the host call that made a setup callback give up, not only its status.
@@ -543,6 +568,7 @@ pub unsafe extern "C" fn ba_actor_bind(
                 ..previous.clone().unwrap_or_default()
             };
             binding.applied = 0;
+            binding.bake = None;
             let key = host::ext_state_idprop_key(&slot_id);
             if let Some(state) = state {
                 ctx.engine
@@ -779,6 +805,13 @@ mod tests {
                 topology: 3,
                 extras: 4,
             }],
+            bake: Some(bake::Bake {
+                path: "/tmp/a.bsc".into(),
+                key: 5,
+                inputs: 6,
+                first: -3,
+                last: 9,
+            }),
         };
         let bytes = binding.encode();
         assert_eq!(Binding::decode(&bytes).unwrap(), binding);

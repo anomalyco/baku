@@ -149,6 +149,49 @@ pub fn Actor.apply_key(a: Actor, library_id: str, item_id: str, frame: f32) -> A
     a.clone()
 }
 
+// Secondary motion of the parts that ask for it, simulated over a frame range
+// and played back at any frame. Needs a GPU.
+@derive(Copy) @repr(C) pub struct ActorBake {
+    pub struct_size: u32 = 32
+    pub first: i32 = 1
+    pub last: i32 = 1
+    pub settle: u32 = 12
+    pub guides: u32 = 0
+    pub wind: [f32; 3] = [0.0,0.0,0.0]
+}
+@derive(Copy) @repr(C) pub struct ActorBakeInfo {
+    pub baked: u32 = 0
+    pub current: u32 = 0
+    pub first: i32 = 0
+    pub last: i32 = 0
+    pub parts: u32 = 0
+    pub reserved: u32 = 0
+    pub bytes: u64 = 0
+}
+pub fn Actor.bake(a: Actor, first: i32, last: i32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.bake_with(ActorBake { first, last })?
+}
+pub fn Actor.bake_with(a: Actor, options: ActorBake) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(BakuExt.actor_bake(a.scene.handle,cstr(a.entity)?,[options],.None))? }
+    a.clone()
+}
+// Keep the bake at a path of your own, such as one a render farm shares.
+pub fn Actor.bake_to(a: Actor, options: ActorBake, path: str) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.actor_bake(a.scene.handle,cstr(a.entity)?,[options],.Some { value: cstr(path)? }))?
+    }
+    a.clone()
+}
+pub fn Actor.bake_clear(a: Actor) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(BakuExt.actor_bake_clear(a.scene.handle,cstr(a.entity)?))? }
+    a.clone()
+}
+pub fn Actor.bake_info(a: Actor) -> ActorBakeInfo needs { Baku, BakuExt } fails { BaError } {
+    let out: [ActorBakeInfo; 1] = [ActorBakeInfo {}]
+    provide { std.mem.Arena } { expect_ok(BakuExt.actor_bake_info(a.scene.handle,cstr(a.entity)?,mut out))? }
+    out[0]
+}
+
 pub fn ext_library(library_id: str) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
     let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
     let n = 0u64

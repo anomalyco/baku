@@ -137,11 +137,15 @@ extern "C" {
 #define BA_EVAL_DOMAIN_STRAND       3u /* curves */
 
 /* Extra "SIM1": secondary motion baked by the host (ba_actor_bake).
- *   u32 kind (BA_EVAL_SIM_*); u32 flags; u32 substeps (0 = default);
- *   f32 stiffness 0..1, damping 0..1, gravity (1 = scene), thickness metres,
- *   friction, mass (kg/m2 for cloth, kg/m3 for strands);
- *   str pins: a POINT attribute, 1 follows the evaluator and 0 is free.
- *   Empty pins hold strand roots, and nothing of a cloth. */
+ *   u32 kind (BA_EVAL_SIM_*); u32 flags; u32 substeps (8..20, 0 = 12);
+ *   f32 stiffness 0..1, damping 0..1, gravity (1 = 9.81 m/s2 down), thickness
+ *   metres (0 = 0.003), friction, mass (kg/m2 for cloth, kg/m3 for strands,
+ *   0 = default);
+ *   str pins: a POINT float attribute, 1 follows the evaluator, 0 is free and
+ *   values between pull softly. Empty pins hold strand roots, and nothing of a
+ *   cloth. Strands also spring back to the evaluated shape by their stiffness,
+ *   so the authored shape is their rest. Lengths are metres in world space.
+ *   Without a bake the record has no effect. */
 #define BA_EVAL_EXTRA_SIM           0x314D4953u
 #define BA_EVAL_SIM_CLOTH           1u
 #define BA_EVAL_SIM_STRANDS         2u

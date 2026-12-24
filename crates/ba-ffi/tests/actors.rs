@@ -54,6 +54,7 @@ fn extensions() -> &'static Path {
         for (name, source) in [
             ("baku_test_actor", "actor_ext/actor_ext.c"),
             ("baku_test_ext", "test_ext/test_ext.c"),
+            ("baku_test_sim", "sim_ext/sim_ext.c"),
         ] {
             let package = c(build(dir.path(), name, source).to_str().unwrap());
             let mut id = [0u8; 64];
@@ -502,4 +503,123 @@ fn a_version_2_evaluator_binds_and_a_failed_bind_leaves_nothing() {
     engine.frame_set(50).unwrap();
     let after = vertices(&engine, "Box.TestBox");
     assert!(after[4][2] > before[4][2] + 0.3);
+}
+
+const SIM: *const c_char = c"baku.test_sim.eval".as_ptr();
+
+fn swing(engine: &mut NativeEngine) {
+    extensions();
+    on(engine, |s| unsafe {
+        let actor = c"Swinger".as_ptr();
+        ok(ba_actor_bind(s, actor, SIM, std::ptr::null(), 0, std::ptr::null_mut()));
+        let (frames, values) = ([1f32, 9., 17.], [[0f32; 4], [0.9, 0., 0., 0.], [0.; 4]]);
+        ok(ba_actor_channel_keys(
+            s,
+            actor,
+            c"shift".as_ptr(),
+            0,
+            frames.as_ptr(),
+            values.as_flattened().as_ptr(),
+            std::ptr::null(),
+            3,
+            1,
+        ));
+    });
+}
+
+fn bake(engine: &mut NativeEngine, first: i32, last: i32, path: Option<&Path>) -> BaStatus {
+    let options = BaActorBake {
+        struct_size: size_of::<BaActorBake>() as u32,
+        first,
+        last,
+        settle: 12,
+        guides: 500,
+        wind: [0.; 3],
+    };
+    let path = path.map(|p| c(p.to_str().unwrap()));
+    let path = path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+    on(engine, |s| unsafe { ba_actor_bake(s, c"Swinger".as_ptr(), &options, path) })
+}
+
+fn bake_info(engine: &mut NativeEngine) -> BaActorBakeInfo {
+    let mut out = BaActorBakeInfo::default();
+    on(engine, |s| ok(unsafe { ba_actor_bake_info(s, c"Swinger".as_ptr(), &mut out) }));
+    out
+}
+
+#[test]
+fn a_refused_bake_leaves_the_actor_alone() {
+    let mut engine = NativeEngine::new().unwrap();
+    swing(&mut engine);
+    assert_eq!(bake_info(&mut engine), BaActorBakeInfo::default());
+    assert_ne!(bake(&mut engine, 5, 4, None), BaStatus::Ok);
+    bind(&mut engine, "Leaner", 4);
+    engine.frame_set(9).unwrap();
+    assert!(widest(&vertices(&engine, "Swinger.Ball")) > 1.8);
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn baked_motion_plays_in_any_order_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("take.bsc");
+    let mut engine = NativeEngine::new().unwrap();
+    swing(&mut engine);
+    engine.frame_set(9).unwrap();
+    let still = vertices(&engine, "Swinger.Sheet");
+    let still_strands = strand_points(&engine, "Swinger.Fibres");
+    engine.frame_set(3).unwrap();
+    ok(bake(&mut engine, 1, 24, Some(&path)));
+    assert_eq!(engine.frame(), 3);
+    let info = bake_info(&mut engine);
+    assert_eq!((info.baked, info.current, info.first, info.last, info.parts), (1, 1, 1, 24, 2));
+    assert_eq!(info.bytes, std::fs::metadata(&path).unwrap().len());
+
+    let third = vertices(&engine, "Swinger.Sheet");
+    engine.frame_set(9).unwrap();
+    let moved = vertices(&engine, "Swinger.Sheet");
+    let gap = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>().sqrt())
+            .fold(0., f32::max)
+    };
+    // The hem lags while the pinned ring follows.
+    assert!(gap(&moved, &still) > 0.05, "{}", gap(&moved, &still));
+    assert!(gap(&moved[..96], &still[..96]) < 1e-4);
+    // Nothing sinks into the sphere, whose centre is at 0.9 here.
+    let depth = |p: &[f32]| 1. - ((p[0] - 0.9).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt();
+    let deepest = moved.iter().map(|p| depth(p)).fold(f32::MIN, f32::max);
+    assert!(deepest < 0.01, "{deepest}");
+    let strands = strand_points(&engine, "Swinger.Fibres");
+    let mut swung = 0f32;
+    let split = |s: &[f32]| s.as_chunks::<42>().0.to_vec();
+    for (now, then) in split(&strands).iter().zip(&split(&still_strands)) {
+        let step = |s: &[f32], k: usize| {
+            (0..3).map(|i| (s[k * 3 + 3 + i] - s[k * 3 + i]).powi(2)).sum::<f32>().sqrt()
+        };
+        for k in 0..13 {
+            assert!((step(now, k) - step(then, k)).abs() < 1e-4);
+        }
+        swung = swung.max((now[39] - then[39]).abs());
+    }
+    assert!(swung > 0.05, "{swung}");
+
+    let bytes = engine.exact_save();
+    let mut again = NativeEngine::from_bytes(bytes).unwrap();
+    again.frame_set(20).unwrap();
+    again.frame_set(3).unwrap();
+    assert_eq!(vertices(&again, "Swinger.Sheet"), third);
+
+    // Between frames the motion blends, and an edit is reported.
+    engine.frame_set_subframe(9, 0.5).unwrap();
+    let between = vertices(&engine, "Swinger.Sheet");
+    assert!(gap(&between, &moved) > 0. && gap(&between, &moved) < 0.3);
+    on(&mut engine, |s| unsafe {
+        let v = [0.5f32, 0., 0., 0.];
+        ok(ba_actor_channel_set(s, c"Swinger".as_ptr(), c"shift".as_ptr(), 0, v.as_ptr(), 0));
+    });
+    assert_eq!(bake_info(&mut engine).current, 0);
+    on(&mut engine, |s| ok(unsafe { ba_actor_bake_clear(s, c"Swinger".as_ptr()) }));
+    assert_eq!(bake_info(&mut engine).baked, 0);
 }

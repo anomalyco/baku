@@ -23,7 +23,7 @@ description: Author, light, simulate and visually verify 3D films in Blood 0.0.2
 
 Write `use baku` once; the same source runs in both runtimes:
 
-- **Warm `ba run *.blood`** executes in-place against the live `NativeEngine` — zero scene conversion, zero full-scene reload, and resident GPU fluids/cloth/hair stay solved. Each run is transactional: atomic `checkpoint()`, edits staged via `defer_edit_no_flush`, then one incremental `flush_deferred()`; the `EvalCache` + `delta_arena` fast path is preserved and `BaHostApi` ABI v3 exposes 263 slots. Any compile or runtime error restores the checkpoint.
+- **Warm `ba run *.blood`** executes in-place against the live `NativeEngine` — zero scene conversion, zero full-scene reload, and resident GPU fluids/cloth/hair stay solved. Each run is transactional: atomic `checkpoint()`, edits staged via `defer_edit_no_flush`, then one incremental `flush_deferred()`; the `EvalCache` + `delta_arena` fast path is preserved and `BaHostApi` ABI v3 exposes 266 slots. Any compile or runtime error restores the checkpoint.
 - **Standalone compiled `baku-lib` binaries** use the exact same `use baku` API: `Scene.new()` for an empty scene, `Scene.open_blend(path)` for a stock Blender 5.3 `.blend`, and `Scene.open_native(path)` to open huge production `.blend` files directly in the native engine without import or reconstruction.
 
 ```blood

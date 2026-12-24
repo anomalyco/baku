@@ -10,7 +10,7 @@ Compile `.blood` scripts with `blood 0.0.20` into BLAKE3-cached shared libraries
 Every run is transactional and in-place:
 - `checkpoint()` captures engine state atomically before the script mutates anything.
 - Edits are staged with `defer_edit_no_flush` and committed by a single incremental `flush_deferred()`, preserving the `EvalCache` + `delta_arena` fast path.
-- `BaHostApi` ABI v3 exposes 263 slots, including the 75 new scene/object/material/light/camera C ABI functions.
+- `BaHostApi` ABI v3 exposes 266 slots, including the 75 new scene/object/material/light/camera C ABI functions.
 - A compile error or runtime trap restores the checkpoint and leaves the session bit-for-bit unchanged.
 
 ## One Blood API, two runtimes

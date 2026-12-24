@@ -27,6 +27,9 @@ pub extern service BakuExt {
     fn channel_get(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr, frame: f32, @ptr mut out: [ChannelValue]) -> i32 = "ba_actor_channel_get";
     fn channel_clear(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr) -> i32 = "ba_actor_channel_clear";
     fn actor_apply(scene: u64, entity: std.ffi.CStr, library_id: std.ffi.CStr, item_id: std.ffi.CStr, frame: f32, flags: u32) -> i32 = "ba_actor_apply";
+    fn actor_bake(scene: u64, entity: std.ffi.CStr, @ptr options: [ActorBake], path: Option<std.ffi.CStr>) -> i32 = "ba_actor_bake";
+    fn actor_bake_clear(scene: u64, entity: std.ffi.CStr) -> i32 = "ba_actor_bake_clear";
+    fn actor_bake_info(scene: u64, entity: std.ffi.CStr, @ptr mut out: [ActorBakeInfo]) -> i32 = "ba_actor_bake_info";
     fn armature_set_bone_pose(scene: u64, obj: u32, bone: std.ffi.CStr, frame: u32, @ptr quat: [f32], @ptr loc: Option<[f32]>) -> i32 = "ba_armature_set_bone_pose";
     fn anim_solve_fullbody_ik(scene: u64, obj: u32, frame: u32, end_bone: std.ffi.CStr, chain_len: u32, @ptr target: [f32], @ptr pole: Option<[f32]>, iters: u32) -> i32 = "ba_anim_solve_fullbody_ik";
 }

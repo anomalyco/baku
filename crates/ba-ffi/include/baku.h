@@ -1365,7 +1365,7 @@ BaStatus ba_actor_update(BaScene scene, const char *entity);
 BaStatus ba_actor_parts(BaScene scene, const char *entity, uint32_t *ids, size_t cap,
                         size_t *out_len);
 BaStatus ba_actor_part(BaScene scene, const char *entity, const char *part, uint32_t *id);
-/* Complete BEV2 bytes at any time, without changing the scene. */
+/* Complete BEV2 bytes at any time, without changing the scene or adding a bake. */
 BaStatus ba_actor_eval(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap,
                        size_t *out_len);
 
@@ -1403,6 +1403,35 @@ enum { BA_APPLY_KEY = 1 };
  * otherwise they are held. */
 BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id,
                         const char *item_id, float frame, uint32_t flags);
+
+/* Simulate the parts that carry a SIM1 record (ba_ext_v2.h) from first to last
+ * and play the result back from then on, at any frame and inside a shutter. The
+ * parts collide with the actor's COLLIDER meshes. Frames outside the range hold
+ * its ends. Needs a GPU and runs to completion; the scene keeps its frame.
+ * Playback adds displacements to the evaluator's pose, so small later edits
+ * keep the motion. An edit that changes a baked part's layout drops the bake,
+ * as does binding again. Zeroed options take their defaults. */
+typedef struct {
+  uint32_t struct_size; /* sizeof(BaActorBake) */
+  int32_t first, last;
+  uint32_t settle; /* frames simulated in the first pose before recording */
+  uint32_t guides; /* strands simulated per set (default 1024); the rest follow */
+  float wind[3];   /* m/s, world space */
+} BaActorBake;
+typedef struct {
+  uint32_t baked;
+  uint32_t current; /* 1 while state and channels over the range are the baked ones */
+  int32_t first, last;
+  uint32_t parts, reserved;
+  uint64_t bytes;
+} BaActorBakeInfo;
+/* path_opt: where to keep the bake; NULL uses the runtime folder. A renderer on
+ * another machine needs the file at the same path. */
+BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *options,
+                       const char *path_opt);
+/* Back to the evaluator's own motion. The file stays, so undo works. */
+BaStatus ba_actor_bake_clear(BaScene scene, const char *entity);
+BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out);
 
 typedef struct BaHostApi {
   uint32_t abi_version;
@@ -1789,6 +1818,9 @@ typedef struct BaHostApi {
   BaStatus (*actor_channel_clear)(BaScene scene, const char *entity, const char *name);
   BaStatus (*actor_apply)(BaScene scene, const char *entity, const char *library_id, const char *item_id,
       float frame, uint32_t flags);
+  BaStatus (*actor_bake)(BaScene scene, const char *entity, const BaActorBake *options, const char *path_opt);
+  BaStatus (*actor_bake_clear)(BaScene scene, const char *entity);
+  BaStatus (*actor_bake_info)(BaScene scene, const char *entity, BaActorBakeInfo *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */
