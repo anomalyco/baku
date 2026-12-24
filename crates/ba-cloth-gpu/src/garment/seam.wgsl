@@ -9,7 +9,8 @@ struct Pair {
 }
 struct Row { start: u32, count: u32 }
 struct Follower { id: u32, edge: u32, share: f32 }
-@group(1) @binding(0) var<uniform> now: vec4f; // frame at the start of this frame
+struct SeamParams { frame: f32, rows: u32, followers: u32, pad: u32 }
+@group(1) @binding(0) var<uniform> now: SeamParams; // frame at the start of this frame and element counts
 @group(1) @binding(1) var<storage, read> rows: array<Row>;
 @group(1) @binding(2) var<storage, read> pairs: array<Pair>;
 @group(1) @binding(3) var<storage, read> followers: array<Follower>;
@@ -26,7 +27,7 @@ fn at(i: u32) -> vec3f { return x[i].xyz + moves[i][0].xyz + moves[i][1].xyz; }
 fn limited(pull: vec3f, most: f32) -> vec3f { return pull * min(1., most / max(length(pull), 1e-30)); }
 
 fn draw(p: Pair) {
-    let s = (now.x + u.time.xy - p.start) / p.frames;
+    let s = (now.frame + u.time.xy - p.start) / p.frames;
     if s.y <= 0. { return; }
     let a = p.ids[0];
     let b = p.ids[1];
@@ -64,7 +65,7 @@ fn draw(p: Pair) {
 
 @compute @workgroup_size(64)
 fn close(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&rows) { return; }
+    if id.x >= now.rows { return; }
     let row = rows[id.x];
     for (var k = row.start; k < row.start + row.count; k++) {
         moves[pairs[k].ids[0]] = array<vec4f, 2>();
@@ -78,9 +79,9 @@ fn close(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn carry(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&followers) { return; }
+    if id.x >= now.followers { return; }
     let f = followers[id.x];
     var step = f.share * moves[f.edge][0].xyz;
     if f.id == f.edge { step += moves[f.edge][1].xyz; }
-    x[f.id] = vec4f(x[f.id].xyz + step, x[f.id].w);
+    shift(f.id, x[f.id], step);
 }

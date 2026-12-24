@@ -287,6 +287,7 @@ impl Air {
             Access::Read,
             Access::Read,
             Access::Read,
+            Access::Uniform,
         ];
         let layout = gpu::layout(ctx, "cloth lee", &access, false);
         let source = format!(
@@ -295,6 +296,11 @@ impl Air {
             include_str!("lee.wgsl")
         );
         let module = gpu::shader(ctx, "cloth lee", &source);
+        let counts = gpu::uniform(
+            ctx,
+            "cloth lee counts",
+            &[self.patches.middle.len() as u32, 0, 0, 0],
+        );
         let buffers = [
             &self.params,
             &scene.surface,
@@ -305,9 +311,12 @@ impl Air {
             &scene.body_points,
             &scene.body_speeds,
             &gpu::upload(ctx, "cloth lee patches", &self.patches.middle)?,
+            &counts,
         ];
+        let hide = gpu::kernel(ctx, &module, "hide", &core.layout, Some(&layout));
+        gpu::flush_pipeline_cache(ctx);
         Ok(Lee {
-            hide: gpu::kernel(ctx, &module, "hide", &core.layout, Some(&layout)),
+            hide,
             bind: gpu::bind(ctx, &layout, &buffers),
             cloth,
             body,

@@ -2,6 +2,7 @@
 @group(1) @binding(0) var<storage, read> body: array<vec4f>;
 @group(1) @binding(1) var<storage, read> ridges: array<Ridge>;
 @group(1) @binding(2) var<storage, read_write> sharp: array<u32>;
+@group(1) @binding(3) var<uniform> edge_counts: vec4u;
 
 fn is_sharp(r: Ridge) -> bool {
     if r.right == NONE { return true; }
@@ -16,6 +17,6 @@ fn is_sharp(r: Ridge) -> bool {
 
 @compute @workgroup_size(64)
 fn sharpen(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&ridges) || ridges[id.x].b == NONE { return; }
+    if id.x >= edge_counts.x || ridges[id.x].b == NONE { return; }
     sharp[id.x] = u32(is_sharp(ridges[id.x]));
 }

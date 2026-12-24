@@ -136,6 +136,8 @@ pub(crate) struct Tick {
 pub(crate) trait Stage: Send + Any {
     /// Uploads what this frame needs. `seconds` is the time at its start.
     fn begin_frame(&mut self, core: &Core, frame: &Frame, dt: f32, seconds: f32) -> Result<()>;
+    /// Records GPU-side copies needed before the first run of a frame.
+    fn prepare(&self, _encoder: &mut wgpu::CommandEncoder) {}
     /// Bind group 0 is set. Set group 1 and pipelines, then dispatch.
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick);
     /// Buffers of fixed size to save and restore with the cloth state.
@@ -396,7 +398,12 @@ impl Simulation {
             own: gpu::bind(&ctx, &layout, &[&goal, &core.pushed]),
             goal,
             goals,
-            result: gpu::storage::<V>(&ctx, "cloth result", STATUS_WORDS / 4 + n, Usage::empty())?,
+            result: ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cloth result"),
+                size: ((STATUS_WORDS / 4 + n) * size_of::<V>()) as u64,
+                usage: Usage::MAP_READ | Usage::COPY_DST,
+                mapped_at_creation: false,
+            }),
             clock: None,
             fence: kernel("fence"),
             dispatches: vec![],
@@ -422,6 +429,7 @@ impl Simulation {
             config,
         };
         sim.checkpoint = sim.live().iter().map(|b| sim.twin(b)).collect();
+        gpu::flush_pipeline_cache(&sim.core.ctx);
         Ok(sim)
     }
 
@@ -637,6 +645,11 @@ impl Simulation {
         let ctx = &self.core.ctx;
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.core.status, 0, None);
+        if !restore {
+            for stage in self.forces.iter().chain(&self.stages) {
+                stage.prepare(&mut encoder);
+            }
+        }
         for (live, kept) in self.live().into_iter().zip(&self.checkpoint) {
             let (from, to) = if restore { (kept, live) } else { (live, kept) };
             encoder.copy_buffer_to_buffer(from, 0, to, 0, live.size());
@@ -717,14 +730,14 @@ impl Simulation {
             let mut points: Vec<V> = self
                 .core
                 .ctx
-                .read_buffer_typed(&self.result, STATUS_WORDS / 4 + self.core.vertices)
+                .map_read_typed(&self.result, STATUS_WORDS / 4 + self.core.vertices)
                 .map_err(|e| e.to_string())?;
             let status: Vec<u32> = points
                 .drain(..STATUS_WORDS / 4)
                 .flatten()
                 .map(f32::to_bits)
                 .collect();
-            if status[0] & FAIL_CAPACITY != 0 {
+            if status[STATUS_FLAGS] & FAIL_CAPACITY != 0 {
                 let mut grew = false;
                 for stage in self.forces.iter_mut().chain(&mut self.stages) {
                     grew |= stage.grow(&self.core, &status)?;
@@ -739,7 +752,7 @@ impl Simulation {
                 }
                 continue;
             }
-            if status[0] & FAIL_STATE != 0 {
+            if status[STATUS_FLAGS] & FAIL_STATE != 0 {
                 return Err(format!("cloth became unstable in frame {}", self.frame + 1));
             }
             for stage in self.forces.iter_mut().chain(&mut self.stages) {
@@ -914,4 +927,57 @@ fn only_fast_cloth_gets_more_substeps_and_without_a_ceiling() {
     assert_eq!(choose(0.0045, frame, 0.1), 40);
     assert_eq!(choose(0.0045, frame, 0.45), 100);
     assert_eq!(choose(0.0045, frame, 4.5), 1000);
+}
+
+#[test]
+fn status_indices_match_core_wgsl() {
+    let expected = [
+        ("STATUS_FLAGS", STATUS_FLAGS),
+        ("STATUS_BODY_LINKS", STATUS_BODY_LINKS),
+        ("STATUS_BODY_TOUCHES", STATUS_BODY_TOUCHES),
+        ("STATUS_BEND_URGE", STATUS_BEND_URGE),
+        ("STATUS_NEED_PAIRS", STATUS_NEED_PAIRS),
+        ("STATUS_NEED_CONTACTS", STATUS_NEED_CONTACTS),
+        ("STATUS_NEED_CUTS", STATUS_NEED_CUTS),
+        ("STATUS_STRAY", STATUS_STRAY),
+        ("STATUS_CROSSING", STATUS_CROSSING),
+        ("STATUS_MORE", STATUS_MORE),
+        ("STATUS_ALL_CUTS", STATUS_ALL_CUTS),
+        ("STATUS_ALL_TIES", STATUS_ALL_TIES),
+        ("STATUS_ROUNDS", STATUS_ROUNDS),
+        ("STATUS_TOUCHING", STATUS_TOUCHING),
+        ("STATUS_LET_THROUGH", STATUS_LET_THROUGH),
+        ("STATUS_TANGLES", STATUS_TANGLES),
+        ("STATUS_SEARCHES", STATUS_SEARCHES),
+        ("STATUS_MEAN", STATUS_MEAN),
+        ("STATUS_WIDEST", STATUS_WIDEST),
+        ("STATUS_PUSHED", STATUS_PUSHED),
+        ("STATUS_MOST_NEAR", STATUS_MOST_NEAR),
+        ("STATUS_CLOSE", STATUS_CLOSE),
+        ("STATUS_NEED_MEETS", STATUS_NEED_MEETS),
+        ("STATUS_WILD", STATUS_WILD),
+    ];
+    let mut parsed = Vec::new();
+    for line in include_str!("core.wgsl").lines() {
+        let Some(rest) = line.trim().strip_prefix("const STATUS_") else {
+            continue;
+        };
+        let (name_tail, rhs) = rest.split_once('=').expect("STATUS_ const has '='");
+        let name = format!("STATUS_{}", name_tail.split(':').next().unwrap().trim());
+        let value = rhs
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .strip_suffix('u')
+            .expect("STATUS_ const has 'u' suffix")
+            .parse::<usize>()
+            .expect("STATUS_ const is a usize");
+        parsed.push((name, value));
+    }
+    let expected: Vec<(String, usize)> = expected
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    assert_eq!(parsed, expected);
 }

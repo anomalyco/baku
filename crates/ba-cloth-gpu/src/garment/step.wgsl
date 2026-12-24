@@ -38,13 +38,20 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if i >= u.counts.x { return; }
     let p = x[i].xyz;
-    if !all(abs(p) < vec3f(1e6)) {
+    let r = repair[i].xyz;
+    let vel = (p - origin[i].xyz - r) * u.time.z;
+    let exp_mask = vec3u(0x7f800000u);
+    let finite = all((bitcast<vec3u>(p) & exp_mask) != exp_mask)
+        && all((bitcast<vec3u>(r) & exp_mask) != exp_mask)
+        && all((bitcast<vec3u>(vel) & exp_mask) != exp_mask);
+    if !finite || !all(abs(p) < vec3f(1e6)) {
         fail(FAIL_STATE);
         x[i] = origin[i];
         v[i] = vec4f(0.);
+        repair[i] = vec4f(0.);
         return;
     }
-    v[i] = vec4f((p - origin[i].xyz - repair[i].xyz) * u.time.z, 0.);
+    v[i] = vec4f(vel, 0.);
 }
 
 // Does nothing, but shares its buffers with every stage, so that it only starts

@@ -273,6 +273,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "glam",
+ "naga",
  "serde",
  "wgpu",
 ]

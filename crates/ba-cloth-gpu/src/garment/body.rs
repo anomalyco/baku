@@ -8,7 +8,7 @@ use super::assembly::Assembly;
 use super::bvh::{self, Bvh, Keep, Motion};
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
-use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
+use super::sim::{Core, STATUS_BODY_LINKS, STATUS_BODY_TOUCHES, Stage, Tick, V};
 use super::{Body, Config, Frame};
 use crate::{Face, Point, Result};
 use bytemuck::{Pod, Zeroable};
@@ -24,9 +24,6 @@ const NONE: u32 = u32::MAX;
 const TURN: u32 = 8;
 /// Time in which cloth put on inside a body comes out, s.
 const RECOVERY: f32 = 0.08;
-/// Status words with the room that links and touches would have needed.
-const LINKS: usize = 4;
-const TOUCHES: usize = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -426,6 +423,8 @@ pub(crate) struct Bodies {
     moving: bool,
     /// Whether they show the body where it is now.
     fitted: bool,
+    /// Whether `prepare` must copy `end` into `start` (no new pose was uploaded).
+    copy_end: bool,
     lists: Lists,
 }
 
@@ -598,13 +597,11 @@ impl Bodies {
         ]
         .concat();
         let layout = gpu::layout(ctx, "cloth on bodies", &access, false);
-        let status = format!("const BODY_LINKS = {LINKS}u; const BODY_TOUCHES = {TOUCHES}u;\n");
         let source = [
             bvh::WGSL,
             include_str!("geometry.wgsl"),
             data,
             include_str!("body_planes.wgsl"),
-            &status,
             include_str!("body.wgsl"),
         ]
         .concat();
@@ -615,12 +612,17 @@ impl Bodies {
         let source = [data, include_str!("body_plan.wgsl")].concat();
         let module = gpu::shader(ctx, "body plan", &source);
         let planned = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&plan_layout));
-        let access = [Access::Read, Access::Read, Access::Write];
+        let access = [Access::Read, Access::Read, Access::Write, Access::Uniform];
         let edge_layout = gpu::layout(ctx, "body edges", &access, false);
         let source = [data, include_str!("body_sharp.wgsl")].concat();
         let module = gpu::shader(ctx, "body edges", &source);
         let sharpen = gpu::kernel(ctx, &module, "sharpen", &core.layout, Some(&edge_layout));
-        let edges = gpu::bind(ctx, &edge_layout, &[&end, &ridges, &sharp]);
+        let edge_counts = gpu::uniform(
+            ctx,
+            "body edge counts",
+            &[surface.ridges.len() as u32, 0, 0, 0],
+        );
+        let edges = gpu::bind(ctx, &edge_layout, &[&end, &ridges, &sharp, &edge_counts]);
         let kernels = Kernels {
             sharpen,
             check: planned("check"),
@@ -665,6 +667,7 @@ impl Bodies {
             edges,
             moving: true,
             fitted: false,
+            copy_end: false,
             lists,
         })
     }
@@ -761,11 +764,6 @@ impl Lists {
 impl Stage for Bodies {
     fn begin_frame(&mut self, core: &Core, frame: &Frame, dt: f32, _: f32) -> Result<()> {
         let ctx = &core.ctx;
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.end, 0, &self.start, 0, self.end.size());
-        let links = &self.lists.links;
-        encoder.copy_buffer_to_buffer(links, 0, &self.lists.kept, 0, links.size());
-        ctx.queue.submit([encoder.finish()]);
         for s in &mut self.surface.shells {
             (s.lo, s.hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         }
@@ -783,6 +781,12 @@ impl Stage for Bodies {
         self.setup.travel = 0.;
         self.setup.recovery = 1. - (-dt / RECOVERY).exp();
         if !frame.bodies.is_empty() {
+            // `queue.write_buffer` runs before the frame's command encoder, so
+            // upload the previous pose into `start` directly instead of issuing
+            // a separate submit to copy `end` -> `start` before overwriting `end`.
+            let start = homogeneous(&self.surface.points, &self.surface.border);
+            ctx.queue
+                .write_buffer(&self.start, 0, bytemuck::cast_slice(&start));
             let far = self.surface.points.iter().zip(frame.bodies);
             let far = far.map(|(&a, &b)| Vec3::from(a).distance_squared(b.into()));
             self.setup.travel = far.fold(0., f32::max).sqrt() / substeps;
@@ -790,11 +794,22 @@ impl Stage for Bodies {
             let end = homogeneous(frame.bodies, &self.surface.border);
             ctx.queue
                 .write_buffer(&self.end, 0, bytemuck::cast_slice(&end));
+            self.copy_end = false;
+        } else {
+            self.copy_end = true;
         }
         self.moving = self.setup.travel > 0. || !self.fitted;
         self.fitted = self.setup.travel == 0.;
         self.write_setup(core);
         Ok(())
+    }
+
+    fn prepare(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.copy_end {
+            encoder.copy_buffer_to_buffer(&self.end, 0, &self.start, 0, self.end.size());
+        }
+        let links = &self.lists.links;
+        encoder.copy_buffer_to_buffer(links, 0, &self.lists.kept, 0, links.size());
     }
 
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick) {
@@ -904,7 +919,7 @@ impl Stage for Bodies {
     }
 
     fn grow(&mut self, core: &Core, status: &[u32]) -> Result<bool> {
-        let needed = [LINKS, TOUCHES].map(|k| status[k] as usize);
+        let needed = [STATUS_BODY_LINKS, STATUS_BODY_TOUCHES].map(|k| status[k] as usize);
         let room = [0, 1].map(|k| {
             let now = self.lists.room[k];
             if needed[k] > now {
@@ -942,8 +957,6 @@ impl Bodies {
         Ok(())
     }
 }
-
-const _: () = assert!(LINKS < STATUS_WORDS && TOUCHES < STATUS_WORDS);
 
 #[cfg(test)]
 mod tests {

@@ -15,9 +15,14 @@ fn worst_plane(p: vec3f, first: u32, head: u32) -> vec4f {
     return worst;
 }
 fn before(a: vec4f, b: vec4f) -> bool {
-    if a.x != b.x { return a.x < b.x; }
-    if a.y != b.y { return a.y < b.y; }
-    return a.z < b.z;
+    // Total order over raw bits so ties (including w, signed zero and NaN)
+    // resolve identically regardless of list order.
+    let ua = bitcast<vec4u>(a);
+    let ub = bitcast<vec4u>(b);
+    if ua.x != ub.x { return ua.x < ub.x; }
+    if ua.y != ub.y { return ua.y < ub.y; }
+    if ua.z != ub.z { return ua.z < ub.z; }
+    return ua.w < ub.w;
 }
 
 // Share of the way from `still` to `p` that stays within the reach of the last
@@ -27,8 +32,11 @@ fn within_reach(i: u32, still: vec3f, p: vec3f) -> f32 {
     let a = still - w.at - w.drift * f32(u.counts.z + 1u - w.since);
     let b = p - still;
     let bb = dot(b, b);
-    if bb == 0. || distance(a, -b) <= w.reach { return 1.; }
+    if !(bb > 1e-30) { return select(0., 1., bb >= 0.); }
+    if distance(a, -b) <= w.reach { return 1.; }
     let ab = dot(a, b);
     let root = sqrt(max(ab * ab + bb * (w.reach * w.reach - dot(a, a)), 0.));
-    return clamp((root - ab) / bb, 0., 1.);
+    let t = (root - ab) / bb;
+    if !(t >= 0.) { return 0.; }
+    return min(t, 1.);
 }

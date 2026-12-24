@@ -17,10 +17,12 @@ struct Size { area: vec4f, volume: vec4f } // a third of A n; volume and its rat
 @group(1) @binding(8) var<storage, read_write> slopes: array<vec4f>;
 @group(1) @binding(9) var<storage, read_write> sums: array<vec4f>;
 @group(1) @binding(10) var<storage, read_write> pressure: array<f32>;
+struct Counts { walls: u32, nodes: u32, parts: u32, pockets: u32, skins: u32, pad0: u32, pad1: u32, pad2: u32 }
+@group(1) @binding(11) var<uniform> counts: Counts;
 
 @compute @workgroup_size(64)
 fn measure(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&walls) { return; }
+    if id.x >= counts.walls { return; }
     let wall = walls[id.x];
     let anchor = x[pockets[wall.pocket].anchor].xyz;
     let a = x[wall.ids[0]].xyz - anchor;
@@ -33,7 +35,7 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&nodes) { return; }
+    if id.x >= counts.nodes { return; }
     let node = nodes[id.x];
     var slope = vec3f(0.);
     for (var k = node.start; k < node.end; k++) { slope += sizes[corners[k]].area.xyz; }
@@ -43,7 +45,7 @@ fn gather(@builtin(global_invocation_id) id: vec3u) {
 // Sums run in the order of the mesh, never in the order of arrival.
 @compute @workgroup_size(64)
 fn add(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&parts) { return; }
+    if id.x >= counts.parts { return; }
     let part = parts[id.x];
     var sum = vec4f(0.);
     for (var k = part.wall; k < part.wall_end; k++) {
@@ -57,7 +59,7 @@ fn add(@builtin(global_invocation_id) id: vec3u) {
 // have blown up by then. Taking today's would let small pockets explode.
 @compute @workgroup_size(64)
 fn balance(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&pockets) { return; }
+    if id.x >= counts.pockets { return; }
     let pocket = pockets[id.x];
     if pocket.is_sealed == 0u { return; }
     var sum = vec4f(0.);
@@ -70,7 +72,7 @@ fn balance(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn inflate(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&skins) { return; }
+    if id.x >= counts.skins { return; }
     let skin = skins[id.x];
     var force = vec3f(0.);
     for (var k = skin.start; k < skin.end; k++) {

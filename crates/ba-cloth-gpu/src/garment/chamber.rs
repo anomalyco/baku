@@ -250,12 +250,12 @@ impl Chambers {
             parts.clear();
         }
 
-        use Access::{Read, Write};
+        use Access::{Read, Uniform, Write};
         let layout = gpu::layout(
             ctx,
             "cloth chambers",
             &[
-                Read, Read, Read, Read, Read, Read, Read, Write, Write, Write, Write,
+                Read, Read, Read, Read, Read, Read, Read, Write, Write, Write, Write, Uniform,
             ],
             false,
         );
@@ -266,6 +266,20 @@ impl Chambers {
         let pocket_buffer = gpu::upload(ctx, "cloth pockets", &pockets)?;
         let still: Vec<f32> = pockets.iter().map(|p| p.amount).collect();
         let pressure = gpu::upload(ctx, "cloth pressure", &still)?;
+        let counts = gpu::uniform(
+            ctx,
+            "cloth chamber counts",
+            &[
+                walls.len() as u32,
+                nodes.len() as u32,
+                parts.len() as u32,
+                pockets.len() as u32,
+                skins.len() as u32,
+                0,
+                0,
+                0,
+            ],
+        );
         let buffers = [
             &pocket_buffer,
             &gpu::upload(ctx, "cloth walls", &walls)?,
@@ -278,6 +292,7 @@ impl Chambers {
             &scratch("cloth wall pushes", nodes.len())?,
             &scratch("cloth pocket sums", parts.len())?,
             &pressure,
+            &counts,
         ];
         Ok(Self {
             bind: (!pockets.is_empty()).then(|| gpu::bind(ctx, &layout, &buffers)),

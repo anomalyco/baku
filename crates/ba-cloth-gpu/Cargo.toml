@@ -13,6 +13,7 @@ ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 blake3.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 serde.workspace = true
 wgpu = "30"
 

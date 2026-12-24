@@ -26,6 +26,9 @@
 //! pool) while an idle application still releases the GPU once the last
 //! [`std::sync::Arc`] is dropped.
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -226,6 +229,61 @@ impl GpuAdapterSummary {
     }
 }
 
+struct PersistentPipelineCache {
+    cache: wgpu::PipelineCache,
+    path: PathBuf,
+    saved_hash: Option<blake3::Hash>,
+    dirty: bool,
+}
+
+impl PersistentPipelineCache {
+    fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let Some(data) = self.cache.get_data() else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        let hash = blake3::hash(&data);
+        if self.saved_hash == Some(hash) {
+            return;
+        }
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        if tmp.write_all(&data).is_ok() && tmp.persist(&self.path).is_ok() {
+            self.saved_hash = Some(hash);
+        }
+    }
+}
+
+fn pipeline_cache_dir(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })?;
+    Some(base.join("baku").join(name))
+}
+
 /// The shared `wgpu` device and queue used by every GPU fluid pipeline.
 ///
 /// Construct one through [`GpuContext::acquire`]; the struct is cheap to clone
@@ -238,6 +296,24 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     /// Description of the adapter/device, for diagnostics and capacity planning.
     pub summary: GpuAdapterSummary,
+    /// Raw adapter metadata (backend, driver, pipeline cache key).
+    pub adapter_info: wgpu::AdapterInfo,
+    /// Reusable `MAP_READ` staging buffer for blocking read-backs, grown as needed.
+    readback_staging: Mutex<Option<wgpu::Buffer>>,
+    /// Persistent pipeline caches keyed by caller namespace.
+    pipeline_caches: Mutex<HashMap<String, PersistentPipelineCache>>,
+}
+
+impl Drop for GpuContext {
+    fn drop(&mut self) {
+        let caches = self
+            .pipeline_caches
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for entry in caches.values_mut() {
+            entry.flush();
+        }
+    }
 }
 
 impl GpuContext {
@@ -307,6 +383,7 @@ impl GpuContext {
             }
         };
         let info = adapter.get_info();
+        let adapter_info = info.clone();
         let adapter_limits = adapter.limits();
         let required_limits = negotiate_limits(&adapter_limits);
 
@@ -321,8 +398,12 @@ impl GpuContext {
             }
         }
         // Bake and compositor timings share this device, irrespective of which
-        // consumer created it first.
-        required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        // consumer created it first. Passthrough shaders and pipeline caching
+        // are likewise enabled opportunistically when the adapter supports them.
+        required_features |= adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::PASSTHROUGH_SHADERS
+                | wgpu::Features::PIPELINE_CACHE);
         let descriptor = wgpu::DeviceDescriptor {
             label: Some(DEVICE_LABEL),
             required_features,
@@ -372,6 +453,9 @@ impl GpuContext {
             device,
             queue,
             summary,
+            adapter_info,
+            readback_staging: Mutex::new(None),
+            pipeline_caches: Mutex::new(HashMap::new()),
         })
     }
 
@@ -443,12 +527,21 @@ impl GpuContext {
             return decode(&[]);
         }
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ba-fluid-gpu read-back staging"),
-            size: copy_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let mut slot = self
+            .readback_staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Take ownership out of the slot while mapping so an error or panic
+        // never leaves a mapped or map-pending buffer behind for the next call.
+        let staging = match slot.take() {
+            Some(buf) if buf.size() >= copy_size => buf,
+            _ => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ba-fluid-gpu read-back staging"),
+                size: copy_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
 
         let mut encoder = self
             .device
@@ -457,9 +550,14 @@ impl GpuContext {
             });
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, copy_size);
         self.queue.submit(Some(encoder.finish()));
-        self.with_staging_bytes(&staging, copy_size, |view| {
-            decode(&view[..output_len.min(view.len())])
-        })
+
+        match self.with_mapped_staging(&staging, copy_size, output_len, decode) {
+            Ok(result) => {
+                *slot = Some(staging);
+                result
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Map an already submitted staging copy, e.g. several disjoint mesh
@@ -470,6 +568,20 @@ impl GpuContext {
         copy_size: u64,
         decode: impl FnOnce(&[u8]) -> FluidResult<T>,
     ) -> FluidResult<T> {
+        self.with_mapped_staging(staging, copy_size, usize::MAX, decode)?
+    }
+
+    /// Maps `staging[..copy_size]`, runs `decode` on up to `output_len` bytes,
+    /// and unmaps `staging` before returning. The outer `Err` signals a poll or
+    /// mapping failure; the inner `FluidResult` is `decode`'s outcome after a
+    /// clean unmap.
+    fn with_mapped_staging<T>(
+        &self,
+        staging: &wgpu::Buffer,
+        copy_size: u64,
+        output_len: usize,
+        decode: impl FnOnce(&[u8]) -> FluidResult<T>,
+    ) -> Result<FluidResult<T>, FluidError> {
         let slice = staging.slice(..copy_size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -521,15 +633,139 @@ impl GpuContext {
             }
         }
 
-        let view = slice.get_mapped_range().map_err(|error| {
-            FluidError::GpuExecution(format!(
-                "mapped range of {copy_size} bytes was unavailable: {error}"
-            ))
-        })?;
-        let result = decode(&view);
+        let view = match slice.get_mapped_range() {
+            Ok(view) => view,
+            Err(error) => {
+                staging.unmap();
+                return Err(FluidError::GpuExecution(format!(
+                    "mapped range of {copy_size} bytes was unavailable: {error}"
+                )));
+            }
+        };
+        let result = decode(&view[..output_len.min(view.len())]);
         drop(view);
         staging.unmap();
-        result
+        Ok(result)
+    }
+
+    /// Returns a persistent [`wgpu::PipelineCache`] for `name` (stored under
+    /// `$XDG_CACHE_HOME/baku/<name>/<key>` or `~/.cache/baku/<name>/<key>`),
+    /// marking it dirty so a subsequent [`Self::save_pipeline_cache`] persists
+    /// any newly compiled pipelines.
+    #[must_use]
+    pub fn pipeline_cache(&self, name: &str) -> Option<wgpu::PipelineCache> {
+        if !self
+            .device
+            .features()
+            .contains(wgpu::Features::PIPELINE_CACHE)
+        {
+            return None;
+        }
+        let mut caches = self
+            .pipeline_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = caches.get_mut(name) {
+            entry.dirty = true;
+            return Some(entry.cache.clone());
+        }
+        let key = wgpu::util::pipeline_cache_key(&self.adapter_info)?;
+        let path = pipeline_cache_dir(name)?.join(key);
+        let existing = std::fs::read(&path).ok().filter(|bytes| !bytes.is_empty());
+        let saved_hash = existing.as_deref().map(blake3::hash);
+        // SAFETY: `path` is keyed by `wgpu::util::pipeline_cache_key` and written
+        // atomically only from `PipelineCache::get_data`; `fallback: true` lets
+        // wgpu discard stale or incompatible cache blobs cleanly.
+        let cache = unsafe {
+            self.device
+                .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some(name),
+                    data: existing.as_deref(),
+                    fallback: true,
+                })
+        };
+        caches.insert(
+            name.to_owned(),
+            PersistentPipelineCache {
+                cache: cache.clone(),
+                path,
+                saved_hash,
+                dirty: true,
+            },
+        );
+        Some(cache)
+    }
+
+    /// Atomically writes the named pipeline cache to disk if new pipelines were
+    /// added since it was last loaded or saved.
+    pub fn save_pipeline_cache(&self, name: &str) {
+        let mut caches = self
+            .pipeline_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = caches.get_mut(name) {
+            entry.flush();
+        }
+    }
+
+    /// Blocking, type-checked read-back of `count` `Pod` elements from a
+    /// caller-owned `MAP_READ` buffer whose copy has already been submitted on
+    /// this context's queue.
+    pub fn map_read_typed<T: Pod>(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> FluidResult<Vec<T>> {
+        if !staging.usage().contains(wgpu::BufferUsages::MAP_READ) {
+            return Err(FluidError::GpuExecution(format!(
+                "mapped read-back buffer was not created with BufferUsages::MAP_READ (usage: {:?})",
+                staging.usage()
+            )));
+        }
+        let stride = u64::try_from(std::mem::size_of::<T>()).unwrap_or(u64::MAX);
+        if stride == 0 {
+            return Err(FluidError::InvalidConfig(format!(
+                "read-back of {count} zero-sized elements is not a GPU buffer layout"
+            )));
+        }
+        let needed = stride.checked_mul(count as u64).ok_or_else(|| {
+            FluidError::InvalidConfig(format!(
+                "read-back of {count} elements of {stride} bytes overflows a u64 byte count"
+            ))
+        })?;
+        if needed > staging.size() {
+            return Err(FluidError::BufferOverflow {
+                kind: "map_read_typed",
+                needed,
+                capacity: staging.size(),
+            });
+        }
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        let output_len = usize::try_from(needed).map_err(|_| {
+            FluidError::GpuExecution(format!(
+                "read-back of {needed} bytes exceeds the platform address space"
+            ))
+        })?;
+        let alignment = wgpu::COPY_BUFFER_ALIGNMENT;
+        let map_size = needed.saturating_add(alignment - 1) & !(alignment - 1);
+        if map_size > staging.size() {
+            return Err(FluidError::GpuExecution(format!(
+                "mapped read-back of {needed} bytes requires a four-byte aligned buffer"
+            )));
+        }
+        match self.with_mapped_staging(staging, map_size, output_len, |bytes| {
+            let mut values = vec![T::zeroed(); count];
+            bytemuck::cast_slice_mut(&mut values).copy_from_slice(bytes);
+            Ok(values)
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                staging.unmap();
+                Err(error)
+            }
+        }
     }
 
     /// Blocking, type-checked read-back of `count` `Pod` elements from `src`.

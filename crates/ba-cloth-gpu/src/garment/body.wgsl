@@ -223,7 +223,7 @@ fn known(head: u32, q: vec3f, time: f32) -> bool {
 fn add(link: Link, head: u32) -> u32 {
     let slot = atomicAdd(&used[0], 1u);
     if slot >= setup.links {
-        atomicMax(&status[BODY_LINKS], slot + 1u);
+        atomicMax(&status[STATUS_BODY_LINKS], slot + 1u);
         fail(FAIL_CAPACITY);
         return head;
     }
@@ -516,7 +516,7 @@ fn brink(@builtin(global_invocation_id) id: vec3u) {
 fn note(side: u32, ridge: u32) {
     let slot = atomicAdd(&used[1], 1u);
     if slot >= setup.touches {
-        atomicMax(&status[BODY_TOUCHES], slot + 1u);
+        atomicMax(&status[STATUS_BODY_TOUCHES], slot + 1u);
         fail(FAIL_CAPACITY);
         return;
     }

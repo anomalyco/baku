@@ -13,6 +13,7 @@ struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32, lee: 
 @group(1) @binding(6) var<storage, read> body_points: array<vec4f>;
 @group(1) @binding(7) var<storage, read> body_speeds: array<vec4f>;
 @group(1) @binding(8) var<storage, read> patches: array<u32>; // the triangle that looks upwind for each
+@group(1) @binding(9) var<uniform> counts: vec4u;
 
 fn crosses(node: BvhNode, p: vec3f, inverse: vec3f) -> bool {
     // Empty boxes are turned inside out, and too large to multiply.
@@ -41,7 +42,7 @@ fn blocks(p: vec3f, way: vec3f, a: vec3f, b: vec3f, c: vec3f) -> f32 {
 
 @compute @workgroup_size(64)
 fn hide(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&patches) { return; }
+    if id.x >= counts.x { return; }
     let ids = surface[patches[id.x]].ids;
     let p = (x[ids[0]].xyz + x[ids[1]].xyz + x[ids[2]].xyz) / 3.;
     let way = -air.wind.xyz / air.wind.w;

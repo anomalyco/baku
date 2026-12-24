@@ -42,6 +42,15 @@ struct Follower {
     share: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    frame: f32,
+    rows: u32,
+    followers: u32,
+    pad: u32,
+}
+
 pub(crate) struct Seams {
     close: wgpu::ComputePipeline,
     carry: wgpu::ComputePipeline,
@@ -247,12 +256,17 @@ impl Seams {
 
 impl Stage for Seams {
     fn begin_frame(&mut self, core: &Core, _: &Frame, _: f32, seconds: f32) -> Result<()> {
-        let now = [(seconds * self.fps).round(), 0., 0., 0.];
+        let now = Params {
+            frame: (seconds * self.fps).round(),
+            rows: self.rows as u32,
+            followers: self.followers as u32,
+            pad: 0,
+        };
         core.ctx
             .queue
-            .write_buffer(&self.now, 0, bytemuck::cast_slice(&now));
+            .write_buffer(&self.now, 0, bytemuck::bytes_of(&now));
         for e in &self.easings {
-            let s = (now[0] + 1. - e.start) / e.frames;
+            let s = (now.frame + 1. - e.start) / e.frames;
             if s > 0. {
                 let [from, to] = e.corners;
                 let rest = [0, 1, 2].map(|k| to[k].lerp(from[k], open(s)));
