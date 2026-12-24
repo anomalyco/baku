@@ -8,6 +8,7 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
     if i >= u.counts.x { return; }
     let p = x[i];
     origin[i] = p;
+    repair[i] = vec4f(0.);
     let g = goal[i];
     let hold = g.start.w;
     var target_point = g.end.xyz;
@@ -38,5 +39,5 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         v[i] = vec4f(0.);
         return;
     }
-    v[i] = vec4f((p - origin[i].xyz) * u.time.z, 0.);
+    v[i] = vec4f((p - origin[i].xyz - repair[i].xyz) * u.time.z, 0.);
 }

@@ -31,11 +31,12 @@ pub(crate) struct Core {
     pub ctx: Arc<GpuContext>,
     pub vertices: usize,
     pub triangles: usize,
-    /// Bind group 0: substep uniform, `x`, `origin`, `v`, `status`.
+    /// Bind group 0: substep uniform, `x`, `origin`, `v`, `status`, `repair`.
     pub layout: wgpu::BindGroupLayout,
     pub position: Buffer,
     pub origin: Buffer,
     pub velocity: Buffer,
+    pub repair: Buffer,
     pub status: Buffer,
 }
 
@@ -126,7 +127,13 @@ impl Core {
                 size: wgpu::BufferSize::new(size_of::<Substep>() as u64),
             }),
         }];
-        let state = [&self.position, &self.origin, &self.velocity, &self.status];
+        let state = [
+            &self.position,
+            &self.origin,
+            &self.velocity,
+            &self.status,
+            &self.repair,
+        ];
         entries.extend((1..).zip(state).map(|(binding, b)| wgpu::BindGroupEntry {
             binding,
             resource: b.as_entire_binding(),
@@ -188,7 +195,7 @@ impl Simulation {
             .zip(&assembly.pins)
             .map(|((p, w), pin)| [p[0], p[1], p[2], if *pin == 1. { 0. } else { *w }])
             .collect();
-        let write = [Access::Write; 4];
+        let write = [Access::Write; 5];
         let core = Core {
             vertices: n,
             triangles: assembly.triangles.len(),
@@ -201,6 +208,7 @@ impl Simulation {
             position: gpu::upload(&ctx, "cloth position", &positions)?,
             origin: gpu::upload(&ctx, "cloth origin", &positions)?,
             velocity: gpu::storage::<V>(&ctx, "cloth velocity", n, Usage::empty())?,
+            repair: gpu::storage::<V>(&ctx, "cloth repair", n, Usage::empty())?,
             status: gpu::storage::<u32>(&ctx, "cloth status", STATUS_WORDS, Usage::empty())?,
             ctx: ctx.clone(),
         };

@@ -9,6 +9,8 @@ struct Substep {
 @group(0) @binding(2) var<storage, read_write> origin: array<vec4f>; // position at the start of the substep
 @group(0) @binding(3) var<storage, read_write> v: array<vec4f>; // velocity
 @group(0) @binding(4) var<storage, read_write> status: array<atomic<u32>>;
+// Part of the way from `origin` to `x` that mends a position and is no speed.
+@group(0) @binding(5) var<storage, read_write> repair: array<vec4f>;
 
 const FAIL_STATE: u32 = 1u;
 const FAIL_CAPACITY: u32 = 2u;

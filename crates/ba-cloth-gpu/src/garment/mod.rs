@@ -9,9 +9,9 @@
 mod assembly;
 #[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
 mod bvh;
+pub mod cache;
 #[cfg(test)]
 mod geometry;
-pub mod cache;
 mod gpu;
 pub mod measure;
 mod membrane;
