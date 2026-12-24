@@ -444,6 +444,171 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
+        ActorMsg::BinRpc { call, reply, gone } => {
+            use ba_ui_rpc::binary::{Call, RenderedFrame, Response as BinResp};
+            let is_render = matches!(*call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
+            if is_render {
+                handlers::session::work_started();
+            }
+            let _ = actor.engine.flush_deferred_eval();
+            let res = if gone.load(Ordering::SeqCst) {
+                Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "Cancelled before it ran: the client disconnected",
+                ))
+            } else {
+                cmd_jobs::with_request_cancel(gone, || match *call {
+                    Call::SessionInfo {
+                        want_digest,
+                        camera,
+                        ..
+                    } => handlers::session::session_info_binary(
+                        &actor.engine,
+                        &mut actor.state,
+                        want_digest,
+                        camera.as_deref(),
+                    )
+                    .map(|info| BinResp::SessionInfo {
+                        session_id: info.session_id,
+                        pid: info.pid,
+                        producer_generation: info.producer_generation,
+                        scene: info.scene,
+                        filepath: info.filepath,
+                        dirty: info.dirty,
+                        sequence_digest: info.sequence_digest,
+                    }),
+                    Call::RenderFrame {
+                        frame,
+                        width,
+                        height,
+                        percentage,
+                        samples,
+                        engine,
+                        device,
+                        file_format,
+                        film_transparent,
+                        camera,
+                        scene,
+                        passes,
+                        path,
+                        use_cache,
+                        ..
+                    } => {
+                        let names = actor.handlers.names();
+                        let mut ctx = CommandContext {
+                            engine: &mut actor.engine,
+                            state: &mut actor.state,
+                            config: &mut actor.config,
+                            registry: &actor.specs,
+                            registered_commands: &names,
+                        };
+                        handlers::render::render_frame_binary(
+                            &mut ctx,
+                            &handlers::render::BinaryRenderFrameReq {
+                                frame,
+                                width,
+                                height,
+                                percentage,
+                                samples,
+                                engine,
+                                device,
+                                file_format,
+                                film_transparent,
+                                camera,
+                                scene,
+                                passes,
+                                path,
+                                use_cache,
+                            },
+                        )
+                        .map(|r| BinResp::RenderFrame {
+                            path: r.path,
+                            frame: r.frame,
+                            width: r.width,
+                            height: r.height,
+                            file_format: r.file_format,
+                            bytes: r.bytes,
+                            producer_generation: r.producer_generation,
+                            cached: r.cached,
+                        })
+                    }
+                    Call::RenderSequence {
+                        start,
+                        end,
+                        step,
+                        frames,
+                        width,
+                        height,
+                        percentage,
+                        samples,
+                        engine,
+                        device,
+                        file_format,
+                        film_transparent,
+                        camera,
+                        scene,
+                        passes,
+                        output_dir,
+                        use_cache,
+                        ..
+                    } => {
+                        let names = actor.handlers.names();
+                        let mut ctx = CommandContext {
+                            engine: &mut actor.engine,
+                            state: &mut actor.state,
+                            config: &mut actor.config,
+                            registry: &actor.specs,
+                            registered_commands: &names,
+                        };
+                        handlers::render::render_sequence_binary(
+                            &mut ctx,
+                            &handlers::render::BinaryRenderSequenceReq {
+                                start,
+                                end,
+                                step,
+                                frames,
+                                width,
+                                height,
+                                percentage,
+                                samples,
+                                engine,
+                                device,
+                                file_format,
+                                film_transparent,
+                                camera,
+                                scene,
+                                passes,
+                                output_dir,
+                                use_cache,
+                            },
+                        )
+                        .map(|r| BinResp::RenderSequence {
+                            sequence_digest: r.sequence_digest,
+                            producer_generation: r.producer_generation,
+                            cached_count: r.cached_count,
+                            rendered_count: r.rendered_count,
+                            frames: r
+                                .frames
+                                .into_iter()
+                                .map(|f| RenderedFrame {
+                                    frame: f.frame,
+                                    path: f.path,
+                                    cached: f.cached,
+                                })
+                                .collect(),
+                        })
+                    }
+                    _ => Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        "Unsupported binary RPC opcode",
+                    )),
+                })
+            };
+            let _ = reply.send(res);
+            if is_render {
+                handlers::session::work_finished();
+            }
+        }
         ActorMsg::ExtV2 { op, reply } => {
             handlers::session::work_started();
             let res = crate::server::bku2_ext::execute_on_actor(
@@ -865,8 +1030,17 @@ pub(crate) fn run(
     // Whatever comes in from here on is refused unrun, and so is every request still queued.
     shared.stop_requested.store(true, Ordering::SeqCst);
     while let Ok(msg) = rx.try_recv() {
-        if let ActorMsg::Dispatch { req, reply, .. } = msg {
-            let _ = reply.send(refused(&req));
+        match msg {
+            ActorMsg::Dispatch { req, reply, .. } => {
+                let _ = reply.send(refused(&req));
+            }
+            ActorMsg::BinRpc { reply, .. } => {
+                let _ = reply.send(Err(CommandError::new(
+                    ErrorCode::SessionStopping,
+                    "Daemon shut down before the request could run",
+                )));
+            }
+            _ => {}
         }
     }
     while let Some(job) = actor.queue.take_next() {

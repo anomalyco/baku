@@ -1,7 +1,10 @@
 //! The session's idle clock and the facts the daemon records about itself for `session.info`.
 //! The session commands themselves are `crate::native_core_ops::session`.
 
-pub use crate::native_core_ops::session::{capture_status_snapshot, saved_file_state};
+pub use crate::native_core_ops::session::{
+    BinarySessionInfo, active_scene_name, cached_sequence_digest, capture_status_snapshot,
+    saved_file_state, session_info_binary,
+};
 
 use serde_json::{Value, json};
 use std::path::Path;

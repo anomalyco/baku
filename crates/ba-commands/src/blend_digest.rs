@@ -1352,8 +1352,6 @@ pub fn digest_exact(
         blocks,
         dna,
         groups,
-        owner,
-        id_by_old,
         ..
     } = &scene;
     let uncacheable = uncacheable(blocks, dna);
@@ -1368,6 +1366,82 @@ pub fn digest_exact(
     }
     let referrers = canon.referrers;
 
+    let (local, owned_by_cam) = isolated_cameras(&scene, &referrers, cameras);
+
+    let mut global = DefaultHasher::new();
+    let mut datablocks = 0;
+    for (gi, g) in groups.iter().enumerate() {
+        if is_ui(g) || local.contains(&gi) {
+            continue;
+        }
+        global.write_u64(group_hash[gi]);
+        datablocks += 1;
+    }
+
+    let mut out = BTreeMap::new();
+    for (cam, owned) in owned_by_cam {
+        let Some(owned) = owned else {
+            out.insert(
+                cam,
+                CameraDigest {
+                    isolated: false,
+                    local: 0,
+                },
+            );
+            continue;
+        };
+        let mut h = DefaultHasher::new();
+        for gi in &owned {
+            h.write_u64(group_hash[*gi]);
+        }
+        datablocks += owned.len();
+        out.insert(
+            cam,
+            CameraDigest {
+                isolated: true,
+                local: h.finish(),
+            },
+        );
+    }
+
+    Ok(SceneDigest {
+        global: global.finish(),
+        cameras: out,
+        uncacheable,
+        datablocks,
+    })
+}
+
+/// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
+/// render (scene and render settings, colour management, worlds, lights, cameras, meshes,
+/// materials, node trees, actions, drivers), the scene's camera and marker routing, including
+/// the timeline markers that switch cameras, and every camera, isolated or not. UI datablocks
+/// are left out, and so are the frame a request asks for and the render output path: both are
+/// the request's, not the take's.
+///
+/// The canonical form is [`producer_digest`]'s, but references, IDProperty members and nested
+/// IDProperty groups are written in full (names, ordinals, 32-byte digests) instead of 64-bit
+/// hashes, and datablocks are hashed in name order, so this identity can be persisted and
+/// compared across saves, runs and machines rather than only within one process.
+///
+/// A scene that depends on external nodes, bakes, strips or evaluation
+/// history has no whole-take identity and is rejected. Other external files (textures, caches,
+/// fonts) are not visible here: checking them is the caller's job.
+/// Compute which requested camera objects are isolated from the rest of the
+/// scene, returning `(all_local_group_indices, per_camera_owned_groups)`.
+fn isolated_cameras(
+    scene: &Parsed<'_>,
+    referrers: &[BTreeSet<usize>],
+    cameras: &[String],
+) -> (BTreeSet<usize>, BTreeMap<String, Option<BTreeSet<usize>>>) {
+    let Parsed {
+        blocks,
+        dna,
+        groups,
+        owner,
+        id_by_old,
+        ..
+    } = scene;
     // Collections containing each object and parents of each collection (membership links).
     let mut containers: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     for (bi, b) in blocks.iter().enumerate() {
@@ -1447,7 +1521,7 @@ pub fn digest_exact(
                 && !named_in_expression(cam)
                 && containers.get(gi).is_none_or(|cs| {
                     cs.iter()
-                        .all(|c| plain(*c, groups, &referrers, &containers, &mut BTreeSet::new()))
+                        .all(|c| plain(*c, groups, referrers, &containers, &mut BTreeSet::new()))
                 })
         });
         seeds.insert(cam.clone(), isolated);
@@ -1471,29 +1545,12 @@ pub fn digest_exact(
         }
     }
 
-    let mut global = DefaultHasher::new();
-    let mut datablocks = 0;
-    for (gi, g) in groups.iter().enumerate() {
-        if is_ui(g) || local.contains(&gi) {
-            continue;
-        }
-        global.write_u64(group_hash[gi]);
-        datablocks += 1;
-    }
-
-    let mut out = BTreeMap::new();
+    let mut owned_by_cam = BTreeMap::new();
     for (cam, seed) in seeds {
         let Some(seed) = seed else {
-            out.insert(
-                cam,
-                CameraDigest {
-                    isolated: false,
-                    local: 0,
-                },
-            );
+            owned_by_cam.insert(cam, None);
             continue;
         };
-        // The camera plus the local datablocks reachable from it.
         let mut owned = BTreeSet::from([seed]);
         loop {
             let before = owned.len();
@@ -1506,43 +1563,144 @@ pub fn digest_exact(
                 break;
             }
         }
-        let mut h = DefaultHasher::new();
-        for gi in &owned {
-            h.write_u64(group_hash[*gi]);
-        }
-        datablocks += owned.len();
-        out.insert(
-            cam,
-            CameraDigest {
-                isolated: true,
-                local: h.finish(),
-            },
-        );
+        owned_by_cam.insert(cam, Some(owned));
     }
-
-    Ok(SceneDigest {
-        global: global.finish(),
-        cameras: out,
-        uncacheable,
-        datablocks,
-    })
+    (local, owned_by_cam)
 }
 
-/// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
-/// render (scene and render settings, colour management, worlds, lights, cameras, meshes,
-/// materials, node trees, actions, drivers), the scene's camera and marker routing, including
-/// the timeline markers that switch cameras, and every camera, isolated or not. UI datablocks
-/// are left out, and so are the frame a request asks for and the render output path: both are
-/// the request's, not the take's.
-///
-/// The canonical form is [`producer_digest`]'s, but references, IDProperty members and nested
-/// IDProperty groups are written in full (names, ordinals, 32-byte digests) instead of 64-bit
-/// hashes, and datablocks are hashed in name order, so this identity can be persisted and
-/// compared across saves, runs and machines rather than only within one process.
-///
-/// A scene that depends on external nodes, bakes, strips or evaluation
-/// history has no whole-take identity and is rejected. Other external files (textures, caches,
-/// fonts) are not visible here: checking them is the caller's job.
+/// Persistent SHA-256 sequence digests split into a shared global digest and
+/// per-camera isolated digests so editing `Cam_A` preserves `Cam_B`'s cached
+/// plates in the same `.blend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SequenceCameraDigests {
+    pub global: [u8; 32],
+    pub cameras: BTreeMap<String, [u8; 32]>,
+}
+
+impl SequenceCameraDigests {
+    /// Combined SHA-256 identity for rendering through `camera`.
+    pub(crate) fn for_camera(&self, camera: &str) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"baku.take.camera.v1\0");
+        h.update(self.global);
+        h.update((camera.len() as u64).to_le_bytes());
+        h.update(camera.as_bytes());
+        match self.cameras.get(camera) {
+            Some(local) => {
+                h.update([1]);
+                h.update(local);
+            }
+            None => {
+                h.update([0]);
+            }
+        }
+        h.finalize().into()
+    }
+}
+
+/// Discover all non-embedded camera object names (`Object.type == OB_CAMERA (11)`).
+fn all_camera_names(scene: &Parsed<'_>) -> Vec<String> {
+    const OB_CAMERA: i16 = 11;
+    let Some((type_off, type_len)) = scene.dna.member("Object", &["type"]) else {
+        return Vec::new();
+    };
+    if type_len < 2 {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for g in &scene.groups {
+        if &g.code != b"OB" || g.embedded {
+            continue;
+        }
+        let Some(first) = scene.blocks.get(g.blocks.start) else {
+            continue;
+        };
+        if let Some(raw) = read_u16(&first.data, type_off)
+            && (raw as i16) == OB_CAMERA
+            && let Some(name) = g.name.get(2..)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Compute persistent SHA-256 global + per-isolated-camera sequence digests.
+pub(crate) fn sequence_camera_digests(bytes: &[u8]) -> Result<SequenceCameraDigests, String> {
+    let save = ExactSave::from(bytes);
+    let scene = parse_scene(&save)?;
+    if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
+        return Err(format!("Cannot identify a take: {why}"));
+    }
+    let Parsed { dna, groups, .. } = &scene;
+    let mut canon = scene.canon(false);
+    if let Some(fp) = dna.member("Scene", &["r", "filepath"]) {
+        canon.scene_zero.push(fp);
+    }
+    canon.referrers = vec![BTreeSet::new(); groups.len()];
+    let mut group_hash = vec![[0u8; 32]; groups.len()];
+    for (gi, g) in groups.iter().enumerate() {
+        if !is_ui(g) {
+            group_hash[gi] = canon.hash_group::<Strong>(gi, true);
+        }
+    }
+    let referrers = canon.referrers;
+    let cam_names = all_camera_names(&scene);
+    let (local, owned_by_cam) = isolated_cameras(&scene, &referrers, &cam_names);
+
+    let library = |gi: usize| groups[gi].library.map(|lib| groups[lib].name.as_str());
+    let sort_key = |gi: usize| (groups[gi].code, groups[gi].name.as_str(), library(gi));
+
+    let mut global_order: Vec<usize> = (0..groups.len())
+        .filter(|&gi| !is_ui(&groups[gi]) && !local.contains(&gi))
+        .collect();
+    global_order.sort_by_key(|&gi| sort_key(gi));
+    let mut gh = Strong::sink();
+    gh.write(b"baku.take.global.v1");
+    for gi in global_order {
+        Strong::write_hash(&mut gh, group_hash[gi]);
+    }
+    let global = Strong::finish(gh);
+
+    let mut cameras = BTreeMap::new();
+    for (cam, owned) in owned_by_cam {
+        let Some(owned) = owned else {
+            continue;
+        };
+        let mut order: Vec<usize> = owned.into_iter().collect();
+        order.sort_by_key(|&gi| sort_key(gi));
+        let mut ch = Strong::sink();
+        ch.write(b"baku.take.camlocal.v1");
+        for gi in order {
+            Strong::write_hash(&mut ch, group_hash[gi]);
+        }
+        cameras.insert(cam, Strong::finish(ch));
+    }
+    Ok(SequenceCameraDigests { global, cameras })
+}
+
+/// Fold a sealed binary simulation-cache manifest digest into a sequence digest.
+pub(crate) fn fold_sim_manifest(base: [u8; 32], sim_digest: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"baku.take.sim.v1\0");
+    h.update(base);
+    h.update(sim_digest);
+    h.finalize().into()
+}
+
+/// Format a 32-byte digest as 64 lowercase hex characters.
+pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
     let save = ExactSave::from(bytes);
     let scene = parse_scene(&save)?;

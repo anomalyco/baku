@@ -28,6 +28,19 @@
 //! 0c ExtOverlay        s extension:str selection:[str]
 //! 0d AnimKeysList      s
 //! 0e AnimKeysEdit      s operation:str input:V
+//! 0f SessionInfo       s want_digest:bool camera:str?
+//! 10 RenderFrame       s frame:i32 width:u32 height:u32 percentage:u32
+//!                      samples:u32 engine:u8(0=CYCLES,1=EEVEE)
+//!                      device:u8(0=AUTO,1=CPU,2=GPU,3=OPTIX,4=METAL)
+//!                      file_format:u8(0=PNG,1=OPEN_EXR,2=OPEN_EXR_MULTILAYER)
+//!                      film_transparent:bool camera:str? scene:str?
+//!                      passes:[str] path:str? use_cache:bool
+//! 1a RenderSequence    s start:i32? end:i32? step:i32? frames:[i32]
+//!                      width:u32 height:u32 percentage:u32 samples:u32
+//!                      engine:u8 device:u8 file_format:u8 film_transparent:bool
+//!                      camera:str? scene:str? passes:[str] output_dir:str?
+//!                      use_cache:bool
+//!                      (0x11..=0x19 and 0x1c..=0x1e are reserved by binary::bridge.)
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
 //! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a
@@ -151,6 +164,12 @@
 //! 8d active_clip:str tracks:[(actor:str clip:str length:i32 fps:f32
 //! looping:bool keys:[(frame:i32 author:u8 ease_in:u8 ease_out:u8)]
 //! sparkline:[f32])]. 8e ok:bool revision:u64 output:V.
+//! 8f session_id:str pid:u32 producer_generation:u64 scene:str filepath:str
+//! dirty:bool sequence_digest:str?.
+//! 90 path:str frame:i32 width:u32 height:u32 file_format:u8 bytes:u64
+//! producer_generation:u64 cached:bool.
+//! 9a sequence_digest:str producer_generation:u64 cached_count:u32
+//! rendered_count:u32 frames:[(frame:i32 path:str cached:bool)].
 //! ```
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};
@@ -516,6 +535,10 @@ impl Response {
             }
             Self::Preview { mime } => {
                 check(*mime < 2 && (1..=PNG).contains(&n))?;
+                0
+            }
+            Self::RenderFrame { file_format, .. } => {
+                check(n == 0 && *file_format <= 2)?;
                 0
             }
             Self::PlaybackPack { pack } => {

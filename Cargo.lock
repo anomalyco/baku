@@ -488,6 +488,7 @@ dependencies = [
  "anyhow",
  "ba-protocol",
  "blake3",
+ "exr",
  "fs2",
  "futures-lite",
  "getrandom 0.4.4",

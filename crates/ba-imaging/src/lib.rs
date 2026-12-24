@@ -46,8 +46,9 @@ pub use stats::{
     compute_image_stats_from_rgb8, tile_luma,
 };
 pub use exr_io::{
-    ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass, ExrWindow, encode_exr_multilayer,
-    encode_exr_single,
+    COLOR_INTEROP_ID_ATTR, EXR_MAGIC, ExrChannels, ExrCodec, ExrDepth, ExrOptions, ExrPass,
+    ExrWindow, LIN_REC709_SCENE, VerifiedExr, encode_exr_multilayer, encode_exr_single,
+    rec709_chromaticities, verify_exr,
 };
 pub use thumbnail::{
     PngChannels, decode_rgba8, decode_tga, encode_png_from_linear16, encode_png_rgb8,

@@ -43,7 +43,7 @@ or remote QUIC farm peers (via the local broker's 32-byte `.cap` + flag `2`):
 |---|---|---|---|
 | `0x0f` | `0x8f` | `PlateClient.session_info` | `session_id`, `pid`, `producer_generation`, `scene`, `filepath`, `dirty`, optional `sequence_digest` |
 | `0x10` | `0x90` | `PlateClient.render_frame` | Single-frame `PNG` / `OPEN_EXR` / `OPEN_EXR_MULTILAYER` render with receipt validation |
-| `0x11` | `0x91` | `PlateClient.render_sequence` | Contiguous (`start`/`end`/`step`) or sparse (`frames`) batch render with `cached_count`, `rendered_count`, and `sequence_digest` |
+| `0x1a` | `0x9a` | `PlateClient.render_sequence` | Contiguous (`start`/`end`/`step`) or sparse (`frames`) batch render with `cached_count`, `rendered_count`, and `sequence_digest` |
 
 `0x81` empty heartbeat replies are skipped automatically (resetting the
 per-frame `poll()` silence timeout), and `0x80` error replies map cleanly into
@@ -132,7 +132,7 @@ pub fn main() -> u8 {
 
 - `plate_client.blood` — Pure-binary `baku.bin-rpc/1` (`BKU1`) typed
   `PlateClient` (`0x0f`/`0x8f` `SessionInfo`, `0x10`/`0x90` `RenderFrame`,
-  `0x11`/`0x91` `RenderSequence`), `ErrorCode` / `PlateError`, `poll()`-based
+  `0x1a`/`0x9a` `RenderSequence`), `ErrorCode` / `PlateError`, `poll()`-based
   `AF_UNIX` transport with heartbeat skipping and configurable timeout,
   two-tier `PlateTracker` (`(pid, producer_generation)` + `sequence_digest` +
   `BKU2` watch push invalidation), and `coalesce_runs` / `coalesce_runs_step`

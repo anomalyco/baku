@@ -66,9 +66,14 @@ impl Routed {
     }
     fn class(&self) -> StreamClass {
         match self {
-            Self::Legacy(Query::Preview { .. }) | Self::Binary(_, binary::Call::Preview { .. }) => {
-                StreamClass::Output
-            }
+            Self::Legacy(Query::Preview { .. })
+            | Self::Binary(
+                _,
+                binary::Call::Preview { .. }
+                    | Call::RenderFrame { .. }
+                    | Call::RenderSequence { .. },
+            ) => StreamClass::Output,
+            Self::Binary(_, Call::SessionInfo { .. }) => StreamClass::Control,
             Self::Legacy(Query::PlaybackPack { .. })
             | Self::Binary(_, binary::Call::PlaybackPack { .. }) => StreamClass::Bulk,
             Self::Binary(
@@ -132,21 +137,21 @@ impl Routed {
                 )?
                 .context("closed")?;
                 let (peer, q) = Query::parse(req, None)?;
-                Ok(LocalPreface::Routed(peer, Self::Legacy(q)))
+                Ok(LocalPreface::Routed(peer, Box::new(Self::Legacy(q))))
             }
             binary::Preface::Binary => {
                 reply.binary = Some(0);
                 let r = binary::Request::read(&mut reply.socket, LIMIT - 16)?;
                 reply.binary = Some(r.id);
                 ensure!(r.token.is_none(), "invalid route");
-                Ok(LocalPreface::Routed(r.peer, Self::Binary(r.id, r.call)))
+                Ok(LocalPreface::Routed(r.peer, Box::new(Self::Binary(r.id, r.call))))
             }
         }
     }
     #[cfg(test)]
     fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
         match Self::local_preface(reply)? {
-            LocalPreface::Routed(peer, q) => Ok((peer, q)),
+            LocalPreface::Routed(peer, q) => Ok((peer, *q)),
             LocalPreface::Bku2 => anyhow::bail!("expected BKU1 or legacy request"),
         }
     }
@@ -469,7 +474,7 @@ impl Service {
     ) -> Result<()> {
         let (peer, q) = match Routed::local_preface(reply)? {
             LocalPreface::Bku2 => return self.client_bku2(reply.socket, ep, rt, names, control),
-            LocalPreface::Routed(peer, q) => (peer, q),
+            LocalPreface::Routed(peer, q) => (peer, *q),
         };
         if q.requires_control() && !control {
             reply.fail("PERMISSION_DENIED");
@@ -833,7 +838,7 @@ pub(crate) fn bku2_prio_to_stream_class(prio: u8) -> StreamClass {
 
 enum LocalPreface {
     Bku2,
-    Routed(Option<String>, Routed),
+    Routed(Option<String>, Box<Routed>),
 }
 
 async fn read_bku2_chunk_quic(

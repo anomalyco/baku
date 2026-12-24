@@ -50,6 +50,38 @@ pub(crate) struct SceneAccess {
     pub stale: Option<PathBuf>,
 }
 
+/// O(1) stamp identifying an exact in-memory scene revision. Combines the
+/// session's mutation generation with the engine's own document and authored
+/// revisions so both dispatched writes and direct engine edits invalidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DigestStamp {
+    pub producer_generation: u64,
+    pub doc_generation: u64,
+    pub authored_rev: u64,
+}
+
+impl DigestStamp {
+    pub(crate) fn of(state: &SessionState, engine: &ba_core::dom::NativeEngine) -> Self {
+        Self {
+            producer_generation: state.producer_generation,
+            doc_generation: engine.doc_generation(),
+            authored_rev: engine.authored_rev(),
+        }
+    }
+}
+
+/// Per-session in-memory cache of expensive `.blend` content digests, keyed by
+/// [`DigestStamp`] so a multi-GB scene is hashed at most once per edit.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DigestCache {
+    pub scene: Option<(DigestStamp, crate::blend_digest::SceneDigest)>,
+    pub producer: Option<(DigestStamp, u64)>,
+    pub sequence: Option<(DigestStamp, [u8; 32])>,
+    pub sequence_cameras: Option<(DigestStamp, crate::blend_digest::SequenceCameraDigests)>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
 pub struct SessionState {
     pub(crate) access: SceneAccess,
     /// Render replicas publish files; the submitting session owns edit commits.
@@ -68,6 +100,8 @@ pub struct SessionState {
     /// Changes on a scene write or restart. A producer that observed an intervening
     /// revision may not publish even if the final scene digest matches again.
     pub(crate) producer_generation: u64,
+    /// Cached scene/producer/sequence digests for the current edit revision.
+    pub(crate) digest_cache: DigestCache,
     /// Counts scripts that touched the live scene, including rolled-back
     /// writes. A read-only inspector can preserve the watch snapshot.
     pub script_touch_epoch: u64,
@@ -168,6 +202,7 @@ impl SessionState {
                 &std::hash::RandomState::new(),
                 std::time::SystemTime::now(),
             ),
+            digest_cache: DigestCache::default(),
             script_touch_epoch: 0,
             command_count: 0,
             inputs: Default::default(),

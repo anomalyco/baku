@@ -209,7 +209,14 @@ fn unlink_entry(dir: &Path, key: OutboxKey) {
     let _ = fs::remove_file(meta_path(dir, key));
 }
 
+fn is_supported_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_MAGIC) || bytes.starts_with(&crate::png::EXR_MAGIC)
+}
+
 fn validate_png_header(png: &[u8], recipe: Recipe) -> Result<()> {
+    if png.starts_with(&crate::png::EXR_MAGIC) {
+        return crate::png::validate_exr_header(png, recipe.dimensions());
+    }
     ensure!(png.starts_with(PNG_MAGIC), "invalid outbox PNG payload");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_limits(png::Limits { bytes: usize::MAX });
@@ -476,7 +483,7 @@ impl Outbox {
         let bytes = read_regular_bounded(&png_path(&self.dir, key), meta.len)
             .context("reading outbox PNG")?;
         if bytes.len() as u64 != meta.len
-            || !bytes.starts_with(PNG_MAGIC)
+            || !is_supported_magic(&bytes)
             || sha256(&bytes) != meta.sha256
         {
             self.remove(key);

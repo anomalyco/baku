@@ -119,13 +119,124 @@ fn camera_names(engine: &NativeEngine) -> Result<Vec<String>, CommandError> {
         .collect())
 }
 
+/// Active scene datablock name in O(1) with zero save, hash, or JSON work.
+pub fn active_scene_name(engine: &NativeEngine) -> String {
+    engine
+        .active_scene()
+        .ok()
+        .and_then(|h| engine.value(h).ok())
+        .map(|v| {
+            let raw = v.string("id.name");
+            raw.strip_prefix("SC").unwrap_or(raw).to_owned()
+        })
+        .unwrap_or_default()
+}
+
+/// Typed, zero-JSON result of the `BKU1` `0x0f` `SessionInfo` opcode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinarySessionInfo {
+    pub session_id: String,
+    pub pid: u32,
+    pub producer_generation: u64,
+    pub scene: String,
+    pub filepath: String,
+    pub dirty: bool,
+    pub sequence_digest: Option<String>,
+}
+
+/// Compute (or return from `SessionState::digest_cache`) the persistent SHA-256
+/// sequence digest for the live scene, optionally isolated to `camera`.
+pub fn cached_sequence_digest(
+    engine: &NativeEngine,
+    state: &mut crate::SessionState,
+    camera: Option<&str>,
+) -> Result<[u8; 32], String> {
+    let stamp = crate::state::DigestStamp::of(state, engine);
+    if let Some(cam) = camera {
+        if let Some((cached_stamp, ref digests)) = state.digest_cache.sequence_cameras
+            && cached_stamp == stamp
+        {
+            state.digest_cache.hits += 1;
+            return Ok(digests.for_camera(cam));
+        }
+        let digests =
+            crate::blend_digest::sequence_camera_digests(engine.document().as_bytes())?;
+        let out = digests.for_camera(cam);
+        state.digest_cache.sequence_cameras = Some((stamp, digests));
+        state.digest_cache.misses += 1;
+        return Ok(out);
+    }
+    if let Some((cached_stamp, digest)) = state.digest_cache.sequence
+        && cached_stamp == stamp
+    {
+        state.digest_cache.hits += 1;
+        return Ok(digest);
+    }
+    let digest = crate::blend_digest::sequence_digest(engine.document().as_bytes())?;
+    state.digest_cache.sequence = Some((stamp, digest));
+    state.digest_cache.misses += 1;
+    Ok(digest)
+}
+
+/// Serve `BKU1` `0x0f` `SessionInfo` directly with zero JSON.
+pub fn session_info_binary(
+    engine: &NativeEngine,
+    state: &mut crate::SessionState,
+    want_digest: bool,
+    camera: Option<&str>,
+) -> Result<BinarySessionInfo, CommandError> {
+    if let Some(cam) = camera {
+        let handle = engine.find(ba_core::dom::Kind::Object, cam).map_err(|_| {
+            CommandError::new(ErrorCode::NotFound, format!("Camera '{cam}' not found"))
+        })?;
+        let val = engine.value(handle).map_err(shim)?;
+        let kind = ba_blend::scene::ObjectType::from_raw(val.int("type") as i16).as_str();
+        if kind != "CAMERA" {
+            return Err(validation(format!(
+                "Object '{cam}' is a {kind}, not a camera"
+            )));
+        }
+    }
+    let sequence_digest = if want_digest {
+        super::snapshot::require_digestible(engine)?;
+        cached_sequence_digest(engine, state, camera)
+            .ok()
+            .map(|d| crate::blend_digest::hex32(&d))
+    } else {
+        None
+    };
+    Ok(BinarySessionInfo {
+        session_id: state.session_id.clone(),
+        pid: std::process::id(),
+        producer_generation: state.producer_generation,
+        scene: active_scene_name(engine),
+        filepath: engine.file_path(),
+        dirty: state.dirty,
+        sequence_digest,
+    })
+}
+
 /// The contact-sheet tile cache's content digest of the scene (`crate::blend_digest`): one hash
 /// for the scene and one per camera digested on its own, as 16 hex digits.
-fn scene_digest(engine: &NativeEngine) -> Result<Value, CommandError> {
+fn scene_digest(
+    engine: &NativeEngine,
+    state: &mut crate::SessionState,
+) -> Result<Value, CommandError> {
     super::snapshot::require_digestible(engine)?;
-    let cameras = camera_names(engine)?;
-    let digest = crate::blend_digest::digest_blend(engine.document().as_bytes(), &cameras)
-        .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
+    let stamp = crate::state::DigestStamp::of(state, engine);
+    let digest = if let Some((cached_stamp, ref cached)) = state.digest_cache.scene
+        && cached_stamp == stamp
+    {
+        state.digest_cache.hits += 1;
+        cached.clone()
+    } else {
+        let cameras = camera_names(engine)?;
+        let computed = crate::blend_digest::digest_blend(engine.document().as_bytes(), &cameras)
+            .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
+        state.digest_cache.scene = Some((stamp, computed.clone()));
+        state.digest_cache.misses += 1;
+        computed
+    };
     let cameras: Map<String, Value> = digest
         .cameras
         .iter()
@@ -139,13 +250,24 @@ fn scene_digest(engine: &NativeEngine) -> Result<Value, CommandError> {
 /// and the session's render class. No renderer has run for this session, so `gpu` hashes the
 /// class.
 fn producer(
-    ctx: &NativeCommandContext<'_>,
+    ctx: &mut NativeCommandContext<'_>,
     info: &Value,
     filepath: &str,
 ) -> Result<Value, CommandError> {
     super::snapshot::require_digestible(ctx.engine)?;
-    let digest = crate::blend_digest::producer_digest(ctx.engine.document().as_bytes())
-        .map_err(invalid_state)?;
+    let stamp = crate::state::DigestStamp::of(ctx.state, ctx.engine);
+    let digest = if let Some((cached_stamp, cached)) = ctx.state.digest_cache.producer
+        && cached_stamp == stamp
+    {
+        ctx.state.digest_cache.hits += 1;
+        cached
+    } else {
+        let computed = crate::blend_digest::producer_digest(ctx.engine.document().as_bytes())
+            .map_err(invalid_state)?;
+        ctx.state.digest_cache.producer = Some((stamp, computed));
+        ctx.state.digest_cache.misses += 1;
+        computed
+    };
     let raw = ctx.engine.external_paths_json().map_err(shim)?;
     let paths: Vec<PathBuf> = serde_json::from_str(&raw).map_err(|e| {
         CommandError::new(
@@ -213,6 +335,8 @@ pub fn capture_status_snapshot(
         "idle_seconds": crate::handlers::session::idle_seconds(),
         "gpu": gpu_state(engine, config),
         "command_count": state.command_count,
+        "producer_generation": state.producer_generation,
+        "scene": active_scene_name(engine),
         "registered_commands": registered_commands.len(),
         "commands": registered_commands,
         "dirty": state.dirty,
@@ -251,6 +375,8 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
         "idle_seconds": crate::handlers::session::idle_seconds(),
         "gpu": gpu_state(ctx.engine, ctx.config),
         "command_count": ctx.state.command_count,
+        "producer_generation": ctx.state.producer_generation,
+        "scene": active_scene_name(ctx.engine),
         "registered_commands": ctx.registered_commands.len(),
         "commands": ctx.registered_commands,
         "dirty": ctx.state.dirty,
@@ -278,7 +404,7 @@ fn handle_info(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Val
         info["runtime_fs"] = json!(fs);
     }
     if bool_param(params, "digest", false) {
-        info["digest"] = scene_digest(ctx.engine)?;
+        info["digest"] = scene_digest(ctx.engine, ctx.state)?;
     }
     if bool_param(params, "producer", false) {
         info["producer"] = producer(ctx, &info, &filepath)?;
@@ -324,6 +450,7 @@ fn handle_reset(ctx: &mut NativeCommandContext<'_>, params: &Value) -> Result<Va
     ba_bake_gpu::release_idle();
     ba_eval_gpu::release_idle();
     ctx.state.metal_tile_cap = None;
+    ctx.state.digest_cache = Default::default();
     ctx.state.replica_sync = None;
     ctx.state.blood_scene = None;
     ctx.state.loaded_source = None;
@@ -822,5 +949,45 @@ mod tests {
         );
         assert!(h.state.shutdown_requested);
         assert!(h.state.dirty, "stopping saves nothing and discards nothing");
+    }
+
+    #[test]
+    fn info_exposes_producer_generation_scene_and_caches_digests() {
+        let mut h = Harness::factory();
+        let a = h.ok("session.info", json!({}));
+        let gen0 = a["producer_generation"].as_u64().expect("producer_generation");
+        assert_eq!(gen0, h.state.producer_generation());
+        assert_eq!(a["scene"], "Scene");
+        assert_eq!((h.state.digest_cache.hits, h.state.digest_cache.misses), (0, 0));
+
+        // Read-only calls never bump producer_generation.
+        let b = h.ok("session.info", json!({"digest": true}));
+        assert_eq!(b["producer_generation"].as_u64(), Some(gen0));
+        assert_eq!((h.state.digest_cache.hits, h.state.digest_cache.misses), (0, 1));
+        let c = h.ok("session.info", json!({"digest": true}));
+        assert_eq!(c["digest"], b["digest"]);
+        assert_eq!(c["producer_generation"].as_u64(), Some(gen0));
+        assert_eq!((h.state.digest_cache.hits, h.state.digest_cache.misses), (1, 1));
+
+        // producer_digest is also cached across unchanged generations.
+        let p1 = h.ok("session.info", json!({"producer": true}))["producer"].clone();
+        let p2 = h.ok("session.info", json!({"producer": true}))["producer"].clone();
+        assert_eq!(p1, p2);
+        assert_eq!((h.state.digest_cache.hits, h.state.digest_cache.misses), (2, 2));
+
+        // Binary session_info_binary caches sequence_digest and returns zero-JSON typed info.
+        let s1 = session_info_binary(&h.engine, &mut h.state, true, None).unwrap();
+        let s2 = session_info_binary(&h.engine, &mut h.state, true, None).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(s1.scene, "Scene");
+        assert_eq!(s1.producer_generation, gen0);
+        assert_eq!(s1.sequence_digest.as_ref().map(String::len), Some(64));
+        assert_eq!((h.state.digest_cache.hits, h.state.digest_cache.misses), (3, 3));
+
+        // A mutating command bumps producer_generation and invalidates the cache.
+        h.ok("session.reset", json!({}));
+        let after = h.ok("session.info", json!({"digest": true}));
+        assert_ne!(after["producer_generation"].as_u64(), Some(gen0));
+        assert_ne!(after["digest"], b["digest"]);
     }
 }

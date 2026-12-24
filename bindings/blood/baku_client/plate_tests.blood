@@ -127,7 +127,7 @@ test "BKU1 SessionInfo (0x0f/0x8f) binary codec matches exact packed LE layout a
     assert (try decode_session_info_req(bad_req.view_of())).is_err()
 }
 
-test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum tags, and receipt validation" {
+test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x1a/0x9a) codecs, enum tags, and receipt validation" {
     // Exact enum wire tags
     assert RenderEngine.Cycles.to_tag() == 0 && RenderEngine.Eevee.to_tag() == 1
     assert RenderEngine.from_tag(0) == .Some(.Cycles) && RenderEngine.from_tag(1) == .Some(.Eevee)
@@ -208,7 +208,7 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum t
     let bad_kind = f_rec.clone(); bad_kind.file_format = .OpenExr
     assert (try bad_kind.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
 
-    // RenderSequence 0x11: contiguous range and sparse frames
+    // RenderSequence 0x1a: contiguous range and sparse frames
     let s_range = RenderSequenceReq.range(-5, 12, 2)
     s_range.session = "shotA"
     s_range.width = 1280
@@ -220,7 +220,7 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum t
     s_range.scene = .Some("Main")
     s_range.output_dir = .Some("/tmp/seq")
     let .Ok(srw) = try encode_render_sequence_req(s_range, route) else { assert false; return }
-    assert srw.view_of()[4] == 0x11
+    assert srw.view_of()[4] == 0x1a
     let .Ok((srr, srq)) = try decode_render_sequence_req(srw.view_of()) else { assert false; return }
     assert srr == route && srq == s_range
 
@@ -248,7 +248,7 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum t
     assert (try encode_render_sequence_req(big_req, Bku1Route { id: 1, peer: .Some("home") })).is_err()
     assert (try encode_render_sequence_req(big_req, Bku1Route { id: 1 })).is_ok()
 
-    // RenderSequence reply 0x91 + validation
+    // RenderSequence reply 0x9a + validation
     let s_rec = RenderSequenceReceipt {
         sequence_digest: "cafebabe00112233",
         producer_generation: 100,
@@ -262,7 +262,7 @@ test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum t
     }
     let .Ok(srep) = try encode_render_sequence_reply(12, s_rec) else { assert false; return }
     let srep_v = srep.view_of()
-    assert srep_v[0] == 0x91
+    assert srep_v[0] == 0x9a
     let .Ok(got_srec) = try decode_render_sequence_body(srep_v[12 .. srep_v.len]) else { assert false; return }
     assert got_srec == s_rec && got_srec.total_count() == 3
     assert (try got_srec.validate()).is_ok()

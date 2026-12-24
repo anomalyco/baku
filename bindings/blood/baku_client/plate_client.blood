@@ -28,8 +28,8 @@ pub const OP_SESSION_INFO: u8 = 0x0f
 pub const OP_SESSION_INFO_REPLY: u8 = 0x8f
 pub const OP_RENDER_FRAME: u8 = 0x10
 pub const OP_RENDER_FRAME_REPLY: u8 = 0x90
-pub const OP_RENDER_SEQUENCE: u8 = 0x11
-pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x91
+pub const OP_RENDER_SEQUENCE: u8 = 0x1a
+pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x9a
 
 // ---------------------------------------------------------------------------
 // Typed enums
@@ -814,7 +814,7 @@ pub fn decode_render_frame_body(body: [u8]) -> RenderFrameReceipt fails { WireEr
 }
 
 // ---------------------------------------------------------------------------
-// 0x11 / 0x91 RenderSequence codecs
+// 0x1a / 0x9a RenderSequence codecs (0x11..=0x19 are reserved by binary::bridge)
 // ---------------------------------------------------------------------------
 
 pub fn encode_render_sequence_req(req: RenderSequenceReq, route: Bku1Route) -> std.bytes.Bytes fails { WireError } {
@@ -1281,9 +1281,9 @@ pub fn PlateClient.render_sequence_on_fd(mut cl: PlateClient, fd: i32, req: Rend
     let id = route.id
     let send_req = req.clone()
     if send_req.session == "" { send_req.session = cl.session.clone() }
-    let wire = encode_render_sequence_req(send_req, route) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x11)" }
+    let wire = encode_render_sequence_req(send_req, route) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x1a)" }
     let body = bku1_call_fd(fd, wire.view_of(), id, OP_RENDER_SEQUENCE_REPLY, cl.timeout_ms)?
-    let receipt = decode_render_sequence_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed RenderSequence (0x91) reply" }
+    let receipt = decode_render_sequence_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed RenderSequence (0x9a) reply" }
     receipt.validate()?
     receipt
 }
@@ -1292,7 +1292,7 @@ pub fn PlateClient.render_sequence(mut cl: PlateClient, req: RenderSequenceReq) 
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { PlateError } {
     let check_req = req.clone()
     if check_req.session == "" { check_req.session = cl.session.clone() }
-    let _ = encode_render_sequence_req(check_req, Bku1Route {}) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x11)" }
+    let _ = encode_render_sequence_req(check_req, Bku1Route {}) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x1a)" }
     let raw = cl.open_stream()?
     defer { let _ = SceneSocket.close_fd(raw) }
     cl.render_sequence_on_fd(raw, check_req)?

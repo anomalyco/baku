@@ -83,6 +83,12 @@ pub(crate) enum ActorMsg {
         op: bku2_ext::ExtV2Rpc,
         reply: Sender<Result<bku2_ext::ExtV2RpcReply, (String, String)>>,
     },
+    /// Zero-JSON `BKU1` session-info / render RPC (`0x0f`, `0x10`, `0x1a`).
+    BinRpc {
+        call: Box<ba_ui_rpc::binary::Call>,
+        reply: Sender<Result<ba_ui_rpc::binary::Response, CommandError>>,
+        gone: Arc<AtomicBool>,
+    },
     Wake,
 }
 
@@ -667,6 +673,90 @@ pub(crate) fn peer_closed(_stream: &Stream) -> bool {
     false
 }
 
+fn send_bin_response(
+    out: &mut crate::observe::Reply<'_>,
+    id: u32,
+    resp: &ba_ui_rpc::binary::Response,
+) -> io::Result<()> {
+    use std::io::Write;
+    let bytes = resp.prefix(id, 0)?;
+    out.send(|mut socket| {
+        socket.write_all(&bytes)?;
+        socket.flush()
+    })
+}
+
+fn serve_bin_rpc(
+    out: &mut crate::observe::Reply<'_>,
+    id: u32,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    call: ba_ui_rpc::binary::Call,
+) -> io::Result<()> {
+    use ba_ui_rpc::binary::{Call, Response as BinResp};
+    let is_render = matches!(call, Call::RenderFrame { .. } | Call::RenderSequence { .. });
+    let _guard = is_render
+        .then(|| InFlight::new(shared))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let (reply, rx) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    {
+        let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stopping() || shared.parking() {
+            return send_bin_response(
+                out,
+                id,
+                &BinResp::Error {
+                    code: "SESSION_STOPPING".into(),
+                    message: "Session is stopping or parking".into(),
+                    fix_hint: String::new(),
+                },
+            );
+        }
+        if is_render {
+            shared.claim("render.binary");
+        }
+        tx.send(ActorMsg::BinRpc {
+            call: Box::new(call),
+            reply,
+            gone: gone.clone(),
+        })
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    }
+    let mut last = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(resp)) => return send_bin_response(out, id, &resp),
+            Ok(Err(err)) => {
+                let body = err.to_body();
+                return send_bin_response(
+                    out,
+                    id,
+                    &BinResp::Error {
+                        code: body.code.as_str().to_owned(),
+                        message: body.message,
+                        fix_hint: body.fix_hint.unwrap_or_default(),
+                    },
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_closed(out.socket)
+                    || (last.elapsed() >= KEEPALIVE_INTERVAL
+                        && send_bin_response(out, id, &BinResp::Heartbeat {}).is_err())
+                {
+                    shared.client_gone(&gone);
+                    return Ok(());
+                }
+                if last.elapsed() >= KEEPALIVE_INTERVAL {
+                    last = Instant::now();
+                }
+            }
+        }
+    }
+}
+
 fn binary_session(
     mut socket: &Stream,
     shared: &Shared,
@@ -737,6 +827,11 @@ fn binary_session(
                 operation,
                 input: input.into_input(),
             },
+            call @ (Call::SessionInfo { .. }
+            | Call::RenderFrame { .. }
+            | Call::RenderSequence { .. }) => {
+                return serve_bin_rpc(&mut out, req.id, shared, tx, call);
+            }
             other => {
                 return crate::observe::binary_read(
                     &mut out,

@@ -12,7 +12,7 @@
 use super::super::{gpu, jobs};
 use super::{
     EncodeSettings, FrameCb, RgbaImage, TempDir, cancelled_render, encode_render_output,
-    frame_png_path, invalid, io_err, native_render_one, render_tiles_cb, rna_bool, rna_i32,
+    invalid, io_err, native_render_one, render_tiles_cb, rna_bool, rna_i32,
     rna_str, scene_display_view, unique_path,
     write_bytes,
 };
@@ -115,6 +115,53 @@ fn sequence_png_profile(eng: &NativeEngine) -> Result<SequencePng, &'static str>
             "RGB"
         },
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequenceProfile {
+    Png(SequencePng),
+    Exr {
+        format: ba_frames::FrameFormat,
+        depth: &'static str,
+        mode: &'static str,
+    },
+}
+
+impl SequenceProfile {
+    fn format(self) -> ba_frames::FrameFormat {
+        match self {
+            Self::Png(_) => ba_frames::FrameFormat::Png,
+            Self::Exr { format, .. } => format,
+        }
+    }
+}
+
+fn sequence_profile(eng: &NativeEngine) -> Result<SequenceProfile, &'static str> {
+    let fmt = rna_str(eng, "scene.render.image_settings.file_format");
+    match fmt.as_deref() {
+        Some("OPEN_EXR") | Some("OPEN_EXR_MULTILAYER") => {
+            let format = if fmt.as_deref() == Some("OPEN_EXR_MULTILAYER") {
+                ba_frames::FrameFormat::OpenExrMultilayer
+            } else {
+                ba_frames::FrameFormat::OpenExr
+            };
+            let depth = match rna_str(eng, "scene.render.image_settings.color_depth").as_deref() {
+                Some("16") => "16",
+                _ => "32",
+            };
+            let mode = match rna_str(eng, "scene.render.image_settings.color_mode").as_deref() {
+                Some("BW") => "BW",
+                Some("RGB") => "RGB",
+                _ => "RGBA",
+            };
+            Ok(SequenceProfile::Exr {
+                format,
+                depth,
+                mode,
+            })
+        }
+        _ => sequence_png_profile(eng).map(SequenceProfile::Png),
+    }
 }
 
 fn png_ihdr_profile(png: &[u8]) -> Option<(u8, u8)> {
@@ -260,40 +307,122 @@ fn render_sequence_unit(
     [width, height]: [u32; 2],
     frame: i32,
 ) -> Result<Vec<u8>, CommandError> {
-    let profile = sequence_png_profile(eng).map_err(|_| {
+    let profile = sequence_profile(eng).map_err(|_| {
         invalid(
-            "Farm sequences require 8- or 16-bit RGB or RGBA PNG output",
-            "Set scene.render.image_settings.color_depth to 8 or 16 and color_mode to RGB or RGBA.",
+            "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
+            "Set scene.render.image_settings.color_depth to 8 or 16 and color_mode to RGB or RGBA, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
         )
     })?;
-    let out = native_render_one(
-        eng,
-        Some("CYCLES"),
-        Some(frame),
-        width as i32,
-        height as i32,
-        100,
-        recipe.samples as i32,
-        Some(recipe.device.backend()),
-    )?;
-    on_farm_frame(frame, 1, 1, 1.0);
-    let depth = if profile.depth == 16 { "16" } else { "8" };
-    let compression = rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
-    let (display_view, _) = scene_display_view(eng);
-    encode_render_output(
-        &out,
-        &EncodeSettings {
-            format: "PNG",
-            color_mode: profile.mode,
-            color_depth: depth,
-            jpeg_quality: 90,
-            png_compression: compression,
-            exr_codec: "ZIP",
-            uncropped_exr_border: None,
-            display_view: &display_view,
-            extra_exr_passes: &[],
-        },
-    )
+    let (display_view, wb_active) = scene_display_view(eng);
+    match profile {
+        SequenceProfile::Png(png_profile) => {
+            let out = native_render_one(
+                eng,
+                Some("CYCLES"),
+                Some(frame),
+                width as i32,
+                height as i32,
+                100,
+                recipe.samples as i32,
+                Some(recipe.device.backend()),
+            )?;
+            on_farm_frame(frame, 1, 1, 1.0);
+            let depth = if png_profile.depth == 16 { "16" } else { "8" };
+            let compression =
+                rna_i32(eng, "scene.render.image_settings.compression").unwrap_or(15);
+            encode_render_output(
+                &out,
+                &EncodeSettings {
+                    format: "PNG",
+                    color_mode: png_profile.mode,
+                    color_depth: depth,
+                    jpeg_quality: 90,
+                    png_compression: compression,
+                    exr_codec: "ZIP",
+                    uncropped_exr_border: None,
+                    display_view: &display_view,
+                    extra_exr_passes: &[],
+                },
+            )
+        }
+        SequenceProfile::Exr {
+            format,
+            depth,
+            mode,
+        } => {
+            let explicit = super::scene_exr_passes_override(eng)?;
+            let (vl_name, requested) = match format {
+                ba_frames::FrameFormat::OpenExrMultilayer => {
+                    super::resolve_exr_aov_passes(eng, explicit.as_deref())
+                }
+                ba_frames::FrameFormat::OpenExr => match explicit {
+                    Some(list) => (super::active_view_layer_aov_passes(eng).0, list),
+                    None => (String::new(), Vec::new()),
+                },
+                ba_frames::FrameFormat::Png => unreachable!(),
+            };
+            let exr_codec = rna_str(eng, "scene.render.image_settings.exr_codec")
+                .unwrap_or_else(|| "ZIP".into());
+            let can_single_pass = !requested.is_empty()
+                && !super::bloom::is_active()
+                && !(super::compositor_io::is_active() && eng.has_active_compositor())
+                && !wb_active;
+            let (out, extra_exr_passes) = if can_single_pass {
+                super::render_cycles_exr_single_pass(
+                    eng,
+                    frame,
+                    width,
+                    height,
+                    recipe.samples as i32,
+                    -1,
+                    Some(recipe.device.backend()),
+                    true,
+                    None,
+                    &vl_name,
+                    &requested,
+                    &display_view,
+                )?
+            } else {
+                let out = native_render_one(
+                    eng,
+                    Some("CYCLES"),
+                    Some(frame),
+                    width as i32,
+                    height as i32,
+                    100,
+                    recipe.samples as i32,
+                    Some(recipe.device.backend()),
+                )?;
+                let extra = super::collect_extra_exr_passes(
+                    eng,
+                    &out,
+                    width,
+                    height,
+                    recipe.samples as i32,
+                    None,
+                    &vl_name,
+                    &requested,
+                    Some(recipe.device.backend()),
+                )?;
+                (out, extra)
+            };
+            on_farm_frame(frame, 1, 1, 1.0);
+            encode_render_output(
+                &out,
+                &EncodeSettings {
+                    format: format.as_str(),
+                    color_mode: mode,
+                    color_depth: depth,
+                    jpeg_quality: 90,
+                    png_compression: 15,
+                    exr_codec: &exr_codec,
+                    uncropped_exr_border: None,
+                    display_view: &display_view,
+                    extra_exr_passes: &extra_exr_passes,
+                },
+            )
+        }
+    }
 }
 
 /// One contact-sheet tile through the pixel path, encoded as a lossless RGBA PNG.
@@ -363,8 +492,8 @@ pub(crate) struct FarmLane<'a> {
     eng: &'a mut NativeEngine,
     recipe: Recipe,
     dims: [u32; 2],
-    /// Requested sequence PNG profile; Tile stays on its own RGBA8 encoder/check.
-    expected_png: Option<SequencePng>,
+    /// Requested sequence output profile (PNG or EXR); Tile stays on its own RGBA8 encoder/check.
+    expected: Option<SequenceProfile>,
     frames: Vec<i32>,
     dir: PathBuf,
     elapsed_ms: Vec<u64>,
@@ -398,11 +527,11 @@ impl<'a> FarmLane<'a> {
                 "Check free space in the session scratch directory.",
             )
         })?;
-        let expected_png = if recipe.product == Product::Sequence {
-            Some(sequence_png_profile(eng).map_err(|_| {
+        let expected = if recipe.product == Product::Sequence {
+            Some(sequence_profile(eng).map_err(|_| {
                 invalid(
-                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output",
-                    "Select RGB or RGBA with 8- or 16-bit depth after choosing PNG output.",
+                    "Farm sequences require 8- or 16-bit RGB or RGBA PNG output, or OPEN_EXR / OPEN_EXR_MULTILAYER",
+                    "Select RGB or RGBA with 8- or 16-bit depth for PNG, or choose OPEN_EXR / OPEN_EXR_MULTILAYER.",
                 )
             })?)
         } else {
@@ -414,7 +543,7 @@ impl<'a> FarmLane<'a> {
             eng,
             recipe,
             dims,
-            expected_png,
+            expected,
             frames,
             dir,
             elapsed_ms: vec![0; count],
@@ -444,64 +573,95 @@ impl<'a> FarmLane<'a> {
         Ok(ordinal)
     }
 
-    /// Check `png` and stage it as the unit's image. Only checked bytes are staged.
-    fn stage(&mut self, ordinal: usize, png: &[u8]) -> Result<(), CommandError> {
-        if png.len() > MAX_RETURNED_BYTES {
+    fn ext(&self) -> &'static str {
+        self.expected
+            .map_or("png", |p| p.format().extension())
+    }
+
+    /// Check `bytes` and stage it as the unit's image. Only checked bytes are staged.
+    fn stage(&mut self, ordinal: usize, bytes: &[u8]) -> Result<(), CommandError> {
+        if bytes.len() > MAX_RETURNED_BYTES {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
                 format!(
                     "A farm result is {} bytes, above the {} byte cap",
-                    png.len(),
+                    bytes.len(),
                     MAX_RETURNED_BYTES
                 ),
             )
             .with_hint("Lower the resolution or render the frames locally."));
         }
-        render_plan::checked_png(png, self.dims).map_err(|e| {
-            CommandError::new(
-                ErrorCode::ValidationError,
-                format!(
-                    "A farm result for frame {} is not a valid image: {e}",
-                    self.frames[ordinal]
-                ),
-            )
-            .with_hint("The unit was not committed; the farm retries it or fails the run.")
-        })?;
-        if let Some(expected) = self.expected_png {
-            let Some((depth, color_type)) = png_ihdr_profile(png) else {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "A farm result for frame {} has no readable PNG header",
-                        self.frames[ordinal]
-                    ),
+        match self.expected {
+            Some(SequenceProfile::Exr { format, .. }) => {
+                render_plan::checked_exr(
+                    bytes,
+                    self.dims,
+                    format == ba_frames::FrameFormat::OpenExrMultilayer,
                 )
-                .with_hint("The unit was not committed; the farm retries it or fails the run."));
-            };
-            if depth != expected.depth || color_type != expected.color_type {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "A farm result for frame {} is {}-bit {} PNG, but the scene requests {}-bit {} output",
-                        self.frames[ordinal],
-                        depth,
-                        png_color_name(color_type),
-                        expected.depth,
-                        expected.mode
-                    ),
-                )
-                .with_hint(
-                    "The unit was not committed; render with the scene's PNG bit depth and colour mode, or keep it local.",
-                ));
+                .map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "A farm result for frame {} is not a valid EXR: {e}",
+                            self.frames[ordinal]
+                        ),
+                    )
+                    .with_hint("The unit was not committed; the farm retries it or fails the run.")
+                })?;
+            }
+            other => {
+                render_plan::checked_png(bytes, self.dims).map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "A farm result for frame {} is not a valid image: {e}",
+                            self.frames[ordinal]
+                        ),
+                    )
+                    .with_hint("The unit was not committed; the farm retries it or fails the run.")
+                })?;
+                if let Some(SequenceProfile::Png(expected)) = other {
+                    let Some((depth, color_type)) = png_ihdr_profile(bytes) else {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!(
+                                "A farm result for frame {} has no readable PNG header",
+                                self.frames[ordinal]
+                            ),
+                        )
+                        .with_hint(
+                            "The unit was not committed; the farm retries it or fails the run.",
+                        ));
+                    };
+                    if depth != expected.depth || color_type != expected.color_type {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!(
+                                "A farm result for frame {} is {}-bit {} PNG, but the scene requests {}-bit {} output",
+                                self.frames[ordinal],
+                                depth,
+                                png_color_name(color_type),
+                                expected.depth,
+                                expected.mode
+                            ),
+                        )
+                        .with_hint(
+                            "The unit was not committed; render with the scene's PNG bit depth and colour mode, or keep it local.",
+                        ));
+                    }
+                }
             }
         }
-        write_bytes(&self.dir.join(format!("{ordinal:010}.png")), png)?;
+        write_bytes(
+            &self.dir.join(format!("{ordinal:010}.{}", self.ext())),
+            bytes,
+        )?;
         self.staged[ordinal] = true;
         Ok(())
     }
 
     fn read(&self, ordinal: usize) -> Result<Vec<u8>, CommandError> {
-        let path = self.dir.join(format!("{ordinal:010}.png"));
+        let path = self.dir.join(format!("{ordinal:010}.{}", self.ext()));
         std::fs::read(&path).map_err(|e| {
             io_err(
                 format!(
@@ -690,6 +850,7 @@ pub(super) struct SequenceFarm {
     pub worker: Option<Worker>,
     pub scene: Bundle,
     recipe: Recipe,
+    format: ba_frames::FrameFormat,
     session: String,
     stage: TempDir,
     pub audio: Option<PathBuf>,
@@ -720,14 +881,27 @@ impl SequenceFarm {
             .iter()
             .map(|&frame| {
                 (
-                    frame_png_path(self.directory(), frame),
-                    frame_png_path(dir, frame),
+                    ba_frames::path_for(self.directory(), frame, self.format),
+                    ba_frames::path_for(dir, frame, self.format),
                 )
             })
             .collect();
-        let cached = self.directory().join("frames.json").is_file();
-        if cached {
+        let cached_json = self.directory().join("frames.json").is_file();
+        let cached_bin = self
+            .directory()
+            .join(ba_frames::binary::MANIFEST_FILE)
+            .is_file();
+        let cached = cached_json || cached_bin;
+        if cached_json {
             for name in ["frame-report.json", "frames.json"] {
+                files.push((self.directory().join(name), dir.join(name)));
+            }
+        }
+        if cached_bin {
+            for name in [
+                ba_frames::binary::REPORT_FILE,
+                ba_frames::binary::MANIFEST_FILE,
+            ] {
                 files.push((self.directory().join(name), dir.join(name)));
             }
         }
@@ -865,8 +1039,11 @@ impl SequenceFarm {
                 .binary_search(&frame)
                 .map_err(|_| anyhow::anyhow!("frame {frame} outside the pending farm plan"))?;
             std::fs::copy(
-                batch.stage.path().join(format!("{index:010}.png")),
-                frame_png_path(stage, frame),
+                batch
+                    .stage
+                    .path()
+                    .join(format!("{index:010}.{}", self.format.extension())),
+                ba_frames::path_for(stage, frame, self.format),
             )?;
             times.push(batch.elapsed_ms[index] as f64);
         }
@@ -920,10 +1097,7 @@ pub(super) fn prepare_sequence(
         if let Some(reason) = unsupported_scene(eng) {
             return Err(reason);
         }
-        sequence_png(
-            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
-            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
-        )?;
+        sequence_profile(eng)?;
         let device = effective_device(eng).ok_or("unknown_device")?;
         let recipe = render_plan::recipe(
             Product::Sequence,
@@ -997,10 +1171,14 @@ pub(super) fn prepare_sequence(
             Ok::<_, CommandError>(file)
         })
         .transpose()?;
+    let format = sequence_profile(ctx.engine)
+        .map(SequenceProfile::format)
+        .unwrap_or(ba_frames::FrameFormat::Png);
     Ok(Some(SequenceFarm {
         worker,
         scene,
         recipe,
+        format,
         session: session.clone(),
         stage,
         audio,
@@ -1228,10 +1406,7 @@ pub(super) fn preflight_sequence(
         if let Some(reason) = unsupported_scene(eng) {
             return Err(reason);
         }
-        sequence_png(
-            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
-            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
-        )?;
+        sequence_profile(eng)?;
         let local_device = match selected_device {
             Some(device) => device,
             None => effective_device(eng).ok_or("unknown_device")?,
@@ -1496,6 +1671,80 @@ fn sequence_lane_rejects_silent_png_bit_depth_or_mode_downconversion() {
             tile.verified(unit(0), &rgba8, 1).unwrap();
             assert_eq!(tile.read(0).unwrap(), rgba8);
         }
+    });
+}
+
+#[test]
+fn sequence_lane_accepts_valid_exr_and_rejects_png_or_unnamed_multilayer() {
+    with_farm_plan(|ctx| {
+        let dir = tempfile::tempdir().unwrap();
+        let px = vec![[0.5f32, 0.25, 0.1, 1.0]; 8 * 8];
+        let single_exr = ba_imaging::encode_exr_single(
+            &px,
+            ba_imaging::ExrOptions {
+                depth: ba_imaging::ExrDepth::Half,
+                channels: ba_imaging::ExrChannels::Rgba,
+                codec: ba_imaging::ExrCodec::Zip,
+                window: ba_imaging::ExrWindow::full(8, 8),
+            },
+        )
+        .unwrap();
+        let multi_exr = ba_imaging::encode_exr_multilayer(
+            &[ba_imaging::ExrPass {
+                name: "ViewLayer.Combined",
+                channels: vec![
+                    ("R", vec![0.5; 64]),
+                    ("G", vec![0.25; 64]),
+                    ("B", vec![0.1; 64]),
+                    ("A", vec![1.0; 64]),
+                ],
+            }],
+            ba_imaging::ExrDepth::Half,
+            ba_imaging::ExrCodec::Zip,
+            ba_imaging::ExrWindow::full(8, 8),
+        )
+        .unwrap();
+        let png = ba_imaging::encode_png_rgba8(
+            8,
+            8,
+            &vec![10u8; 8 * 8 * 4],
+            ba_imaging::PngChannels::Rgba,
+        )
+        .unwrap();
+        let recipe = Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 8,
+            height: 8,
+            percentage: 100,
+            samples: 1,
+        };
+        let unit = Unit {
+            ordinal: 0,
+            frame: 1,
+            recipe_index: 0,
+        };
+        ctx.engine
+            .rna_set_str("scene.render.image_settings.file_format", "OPEN_EXR")
+            .unwrap();
+        let mut lane =
+            FarmLane::new(ctx.engine, recipe, vec![1], dir.path().join("exr")).unwrap();
+        assert!(lane.verified(unit, &png, 1).is_err());
+        assert!(lane.verified(unit, &single_exr[..single_exr.len() - 1], 1).is_err());
+        lane.verified(unit, &single_exr, 1).unwrap();
+        assert_eq!(lane.read(0).unwrap(), single_exr);
+
+        ctx.engine
+            .rna_set_str(
+                "scene.render.image_settings.file_format",
+                "OPEN_EXR_MULTILAYER",
+            )
+            .unwrap();
+        let mut ml_lane =
+            FarmLane::new(ctx.engine, recipe, vec![1], dir.path().join("ml")).unwrap();
+        assert!(ml_lane.verified(unit, &single_exr, 1).is_err());
+        ml_lane.verified(unit, &multi_exr, 1).unwrap();
+        assert_eq!(ml_lane.read(0).unwrap(), multi_exr);
     });
 }
 

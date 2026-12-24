@@ -1,6 +1,6 @@
 //! Explicit maintenance of a dedicated frame store. Keep newest receipts
 //! first, charging shared blobs only once. No walk on the render hot path.
-use crate::{Receipt, Store};
+use crate::{Store, binary, read_receipt_file};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -59,9 +59,14 @@ impl Store {
             .try_lock()
             .context("frame store in use; prune while idle")?;
         self.sweep();
-        let blobs = entries(&self.root.join("blobs"), ".png")?;
+        let blobs_dir = self.root.join("blobs");
+        let mut blobs = entries(&blobs_dir, ".png")?;
+        blobs.extend(entries(&blobs_dir, ".exr")?);
+        let frames_dir = self.root.join("frames");
+        let mut receipt_paths = entries(&frames_dir, ".json")?;
+        receipt_paths.extend(entries(&frames_dir, &format!(".{}", binary::RECEIPT_EXT))?);
         let mut receipts = Vec::new();
-        for path in entries(&self.root.join("frames"), ".json")? {
+        for path in receipt_paths {
             let meta = path.metadata()?;
             receipts.push((meta.modified()?, path, meta.len()));
         }
@@ -69,7 +74,7 @@ impl Store {
         let mut keep = BTreeSet::new();
         let mut bytes = 0;
         for (_, path, len) in receipts.into_iter().rev() {
-            let receipt = serde_json::from_slice::<Receipt>(&fs::read(&path)?).ok();
+            let receipt = read_receipt_file(&path).ok();
             if let Some(r) = receipt
                 && path.file_stem().and_then(|s| s.to_str()) == Some(&r.key)
                 && let Ok(blob) = self.blob(&r)

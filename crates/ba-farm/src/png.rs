@@ -18,6 +18,133 @@ const MAE_MILLI_LIMIT: u32 = 2_000;
 const MAX_SAMPLE_LIMIT: u8 = 32;
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
+/// OpenEXR file magic bytes (`0x76, 0x2f, 0x31, 0x01`).
+pub const EXR_MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
+
+/// Validate an OpenEXR header and its `displayWindow` dimensions without
+/// decompressing pixel data (used by the worker outbox).
+pub fn validate_exr_header(data: &[u8], dimensions: Option<[u32; 2]>) -> Result<()> {
+    ensure!(
+        data.len() >= 8 && data.starts_with(&EXR_MAGIC) && data[4] == 2,
+        "invalid EXR header magic or version"
+    );
+    let meta = exr::prelude::MetaData::read_from_buffered(io::Cursor::new(data), true)
+        .context("malformed EXR header")?;
+    ensure!(!meta.headers.is_empty(), "EXR contains no headers");
+    let first = meta.headers[0].shared_attributes.display_window;
+    let w = u32::try_from(first.size.x()).context("EXR width overflow")?;
+    let h = u32::try_from(first.size.y()).context("EXR height overflow")?;
+    ensure!(w > 0 && h > 0, "EXR dimensions must be non-zero");
+    if let Some([ew, eh]) = dimensions {
+        ensure!(
+            w == ew && h == eh,
+            "EXR dimensions mismatch: got {w}x{h}, expected {ew}x{eh}"
+        );
+    }
+    for (idx, hdr) in meta.headers.iter().enumerate() {
+        ensure!(!hdr.deep, "deep EXR layer {idx} is not supported");
+        ensure!(
+            hdr.shared_attributes.display_window == first,
+            "EXR layer {idx} displayWindow mismatch"
+        );
+        let dw = hdr.data_window();
+        ensure!(
+            dw.size.x() > 0 && dw.size.y() > 0,
+            "EXR layer {idx} has empty dataWindow"
+        );
+        ensure!(
+            !hdr.channels.list.is_empty(),
+            "EXR layer {idx} has no channels"
+        );
+    }
+    Ok(())
+}
+
+type DecodedExr = exr::prelude::Image<
+    exr::prelude::Layers<exr::prelude::AnyChannels<exr::prelude::FlatSamples>>,
+>;
+
+fn decode_exr(data: &[u8], dimensions: [u32; 2]) -> Result<DecodedExr> {
+    use exr::prelude::{ReadChannels, ReadLayers};
+    validate_exr_header(data, Some(dimensions))?;
+    exr::prelude::read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .all_channels()
+        .all_layers()
+        .all_attributes()
+        .pedantic()
+        .from_buffered(io::Cursor::new(data))
+        .context("decoding EXR frame")
+}
+
+/// Validate and fully decode a returned OpenEXR frame (single- or multi-layer).
+pub fn validate_exr(data: &[u8], dimensions: [u32; 2]) -> Result<()> {
+    decode_exr(data, dimensions).map(|_| ())
+}
+
+fn compare_exr(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Result<Metrics> {
+    let r = decode_exr(reference, dimensions).context("decoding the reference EXR")?;
+    let c = decode_exr(candidate, dimensions).context("decoding the candidate EXR")?;
+    ensure!(
+        r.layer_data.len() == c.layer_data.len(),
+        "reference and candidate EXR layer counts differ"
+    );
+    let mut histogram = [0u64; 256];
+    let mut total = 0u128;
+    let mut samples = 0u64;
+    for (rl, cl) in r.layer_data.iter().zip(&c.layer_data) {
+        ensure!(
+            rl.attributes.layer_name == cl.attributes.layer_name
+                && rl.size == cl.size
+                && rl.channel_data.list.len() == cl.channel_data.list.len(),
+            "reference and candidate EXR layer layouts differ"
+        );
+        for (rc, cc) in rl.channel_data.list.iter().zip(&cl.channel_data.list) {
+            ensure!(
+                rc.name == cc.name
+                    && std::mem::discriminant(&rc.sample_data) == std::mem::discriminant(&cc.sample_data),
+                "reference and candidate EXR channel layouts differ"
+            );
+            for (a, b) in rc
+                .sample_data
+                .values_as_f32()
+                .zip(cc.sample_data.values_as_f32())
+            {
+                let diff = if a.to_bits() == b.to_bits() {
+                    0u8
+                } else if !a.is_finite() || !b.is_finite() {
+                    255u8
+                } else {
+                    // Normalize HDR differences relative to max(1, |ref|, |cand|) onto 0..=255.
+                    let denom = 1.0f64.max(f64::from(a).abs()).max(f64::from(b).abs());
+                    let rel = (f64::from(a) - f64::from(b)).abs() / denom;
+                    (rel * 255.0).ceil().clamp(1.0, 255.0) as u8
+                };
+                total += u128::from(diff);
+                histogram[diff as usize] += 1;
+                samples += 1;
+            }
+        }
+    }
+    ensure!(samples > 0, "EXR contains no samples");
+    let max = histogram.iter().rposition(|&n| n > 0).unwrap_or(0) as u8;
+    let p99_99 = percentile(&histogram, u32::from(max), samples) as u8;
+    let outliers_gt32 = histogram[usize::from(MAX_SAMPLE_LIMIT) + 1..]
+        .iter()
+        .sum::<u64>()
+        .min(u64::from(u32::MAX)) as u32;
+    let mae_milli = (total * 1000)
+        .div_ceil(u128::from(samples))
+        .min(u128::from(u32::MAX)) as u32;
+    Ok(Metrics {
+        mae_milli,
+        max,
+        p99_99,
+        outliers_gt32,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Rgb8,
@@ -118,6 +245,10 @@ pub fn inspect(data: &[u8], dimensions: [u32; 2]) -> Result<ImageInfo> {
 /// conversions: the sample values and channel count are preserved, while
 /// unrelated text, time, physical-size and unknown chunks are removed.
 pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
+    if data.starts_with(&EXR_MAGIC) {
+        validate_exr(data, dimensions)?;
+        return Ok(data.to_vec());
+    }
     let decoded = decode(data, dimensions)?;
     let mut out = Vec::new();
     {
@@ -182,6 +313,11 @@ impl Metrics {
 /// bit depth are not interchangeable, and alpha differences count when both
 /// carry alpha.
 pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Result<Metrics> {
+    match (reference.starts_with(&EXR_MAGIC), candidate.starts_with(&EXR_MAGIC)) {
+        (true, true) => return compare_exr(reference, candidate, dimensions),
+        (true, false) | (false, true) => bail!("reference and candidate image formats differ (EXR vs PNG)"),
+        (false, false) => {}
+    }
     let reference = decode(reference, dimensions).context("decoding the reference PNG")?;
     let candidate = decode(candidate, dimensions).context("decoding the candidate PNG")?;
     ensure!(

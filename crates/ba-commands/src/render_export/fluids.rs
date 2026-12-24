@@ -1008,6 +1008,43 @@ impl Local {
         Ok(Some(Self { tracks }))
     }
 
+    /// Pure-binary SHA-256 digest of every track's sealed on-disk manifest.
+    /// Returns `None` if any track lacks a validated manifest (e.g. loose VDB
+    /// or unindexed `.bfluid`), keeping unmanifested simulations uncached.
+    pub(crate) fn manifest_digest(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        if self.tracks.is_empty() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"baku.sim.fluid.v1\0");
+        h.update((self.tracks.len() as u64).to_le_bytes());
+        for (source, loc, seq) in &self.tracks {
+            seq.as_ref()?;
+            let manifest_bytes = fs::read(loc.dir.join(MANIFEST)).ok()?;
+            let manifest_hash = Sha256::digest(&manifest_bytes);
+            h.update((source.name.len() as u64).to_le_bytes());
+            h.update(source.name.as_bytes());
+            h.update((source.raw.len() as u64).to_le_bytes());
+            h.update(source.raw.as_bytes());
+            let layer_tag = format!("{:?}", source.layer);
+            h.update((layer_tag.len() as u64).to_le_bytes());
+            h.update(layer_tag.as_bytes());
+            match &source.frames {
+                Some(frames) => {
+                    h.update([1]);
+                    h.update((frames.len() as u64).to_le_bytes());
+                    for &f in frames {
+                        h.update(f.to_le_bytes());
+                    }
+                }
+                None => h.update([0]),
+            }
+            h.update(manifest_hash);
+        }
+        Some(h.finalize().into())
+    }
+
     pub(crate) fn render<T>(
         &self,
         engine: &mut NativeEngine,

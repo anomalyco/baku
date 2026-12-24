@@ -97,6 +97,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "gpu": details,
                     "producer":{"type":"object","properties":{"content":{"type":"string","description":"Hash of the scene, its files, config, environment and build: the reusable part of a recipe key."},"gpu":{"type":"string","description":"Hash of the GPU renderer that last ran this session's renders (device, driver, runtimes, Cycles devices), or of the session's class when none has."},"fence":{"type":"string","description":"Hash of the scene's edit generation and file identities: a recipe record must match its probe's."},"renderer":{"type":["object","string"],"description":"What gpu hashes: the renderer's GPU, driver, runtimes and Cycles devices, or the session's class."}},"required":["content","gpu","fence","renderer"]},
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.* and config.* are not counted."},
+                    "producer_generation": {"type": "integer", "minimum": 0, "description": "Monotonic/wrapping scene-mutation generation (O(1), no save or hash). Changes only on scene/config writes or daemon restart, never on reads."},
+                    "scene": {"type": "string", "description": "Active scene datablock name (O(1), no save or hash)."},
                     "registered_commands": {"type": "integer"},
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
                     "dirty": {"type": "boolean", "description": "Scene has unsaved edits."},
@@ -154,6 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "idle_seconds", "command_count",
+                    "producer_generation", "scene",
                     "registered_commands", "commands", "dirty", "filepath",
                     "current_snapshot", "snapshots_count", "snapshots", "build", "gpu"
                 ]

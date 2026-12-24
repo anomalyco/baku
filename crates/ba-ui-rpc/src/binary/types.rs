@@ -23,7 +23,45 @@ variants!(Call {
     10 => Lint { session: String, include_static: bool, top: u32, rig: bool },
     12 => ExtOverlay { session: String, id: String, selection: Vec<String> },
     13 => AnimKeysList { session: String },
-    14 => AnimKeysEdit { session: String, operation: String, input: BinVal }
+    14 => AnimKeysEdit { session: String, operation: String, input: BinVal },
+    0x0f => SessionInfo { session: String, want_digest: bool, camera: Option<String> },
+    0x10 => RenderFrame {
+        session: String,
+        frame: i32,
+        width: u32,
+        height: u32,
+        percentage: u32,
+        samples: u32,
+        engine: u8,
+        device: u8,
+        file_format: u8,
+        film_transparent: bool,
+        camera: Option<String>,
+        scene: Option<String>,
+        passes: Vec<String>,
+        path: Option<String>,
+        use_cache: bool,
+    },
+    0x1a => RenderSequence {
+        session: String,
+        start: Option<i32>,
+        end: Option<i32>,
+        step: Option<i32>,
+        frames: Vec<i32>,
+        width: u32,
+        height: u32,
+        percentage: u32,
+        samples: u32,
+        engine: u8,
+        device: u8,
+        file_format: u8,
+        film_transparent: bool,
+        camera: Option<String>,
+        scene: Option<String>,
+        passes: Vec<String>,
+        output_dir: Option<String>,
+        use_cache: bool,
+    }
 });
 impl Call {
     pub fn session(&self) -> Option<&str> {
@@ -49,7 +87,10 @@ impl Call {
             | Self::Lint { session, .. }
             | Self::ExtOverlay { session, .. }
             | Self::AnimKeysList { session }
-            | Self::AnimKeysEdit { session, .. } => Some(session),
+            | Self::AnimKeysEdit { session, .. }
+            | Self::SessionInfo { session, .. }
+            | Self::RenderFrame { session, .. }
+            | Self::RenderSequence { session, .. } => Some(session),
         }
     }
     pub fn requires_control(&self) -> bool {
@@ -60,6 +101,8 @@ impl Call {
                 | Self::AnimKeysEdit { .. }
                 | Self::EditApply { .. }
                 | Self::EditBuild { .. }
+                | Self::RenderFrame { .. }
+                | Self::RenderSequence { .. }
         )
     }
     pub(super) fn valid(&self) -> bool {
@@ -108,6 +151,78 @@ impl Call {
             }
             Self::AnimKeysList { .. } => true,
             Self::AnimKeysEdit { operation, .. } => !operation.is_empty(),
+            Self::SessionInfo { camera, .. } => {
+                camera.as_ref().is_none_or(|c| !c.is_empty() && !c.contains('\0'))
+            }
+            Self::RenderFrame {
+                frame,
+                width,
+                height,
+                percentage,
+                samples,
+                engine,
+                device,
+                file_format,
+                camera,
+                scene,
+                passes,
+                path,
+                ..
+            } => {
+                let ok_opt = |v: &Option<String>| {
+                    v.as_ref().is_none_or(|s| !s.is_empty() && !s.contains('\0'))
+                };
+                (-1_048_574..=1_048_574).contains(frame)
+                    && (*width == 0 || (4..=65_536).contains(width))
+                    && (*height == 0 || (4..=65_536).contains(height))
+                    && (*percentage == 0 || (1..=32_767).contains(percentage))
+                    && (*samples == 0 || (1..=16_777_216).contains(samples))
+                    && *engine <= 1
+                    && *device <= 4
+                    && *file_format <= 2
+                    && ok_opt(camera)
+                    && ok_opt(scene)
+                    && ok_opt(path)
+                    && passes.iter().all(|p| !p.is_empty() && !p.contains('\0'))
+            }
+            Self::RenderSequence {
+                start,
+                end,
+                step,
+                frames,
+                width,
+                height,
+                percentage,
+                samples,
+                engine,
+                device,
+                file_format,
+                camera,
+                scene,
+                passes,
+                output_dir,
+                ..
+            } => {
+                let ok_opt = |v: &Option<String>| {
+                    v.as_ref().is_none_or(|s| !s.is_empty() && !s.contains('\0'))
+                };
+                let ok_frame = |f: &i32| (-1_048_574..=1_048_574).contains(f);
+                start.as_ref().is_none_or(ok_frame)
+                    && end.as_ref().is_none_or(ok_frame)
+                    && step.as_ref().is_none_or(|s| (1..=1_048_574).contains(s))
+                    && frames.iter().all(ok_frame)
+                    && (*width == 0 || (4..=65_536).contains(width))
+                    && (*height == 0 || (4..=65_536).contains(height))
+                    && (*percentage == 0 || (1..=32_767).contains(percentage))
+                    && (*samples == 0 || (1..=16_777_216).contains(samples))
+                    && *engine <= 1
+                    && *device <= 4
+                    && *file_format <= 2
+                    && ok_opt(camera)
+                    && ok_opt(scene)
+                    && ok_opt(output_dir)
+                    && passes.iter().all(|p| !p.is_empty() && !p.contains('\0'))
+            }
             Self::Lint { top, .. } => (0..=1000).contains(top),
             _ => true,
         }
@@ -208,6 +323,7 @@ record!(AnimTrack {
     sparkline: Vec<f32>
 });
 record!(Finding { severity: u8, code: u32, message: u32, triangle: i32, objects: Vec<u32> });
+record!(RenderedFrame { frame: i32, path: String, cached: bool });
 variants!(Control {
     0 => Slider { id: String, label: String, op: String, param: String, value: f32, min: f32, max: f32, step: f32, unit: Option<String> },
     1 => Toggle { id: String, label: String, op: String, param: String, value: bool },
@@ -263,7 +379,33 @@ variants!(Response {
         handles: Vec<OverlayHandle>
     },
     0x8d => AnimKeysList { active_clip: String, tracks: Vec<AnimTrack> },
-    0x8e => AnimKeysEdit { ok: bool, revision: u64, output: BinVal }
+    0x8e => AnimKeysEdit { ok: bool, revision: u64, output: BinVal },
+    0x8f => SessionInfo {
+        session_id: String,
+        pid: u32,
+        producer_generation: u64,
+        scene: String,
+        filepath: String,
+        dirty: bool,
+        sequence_digest: Option<String>,
+    },
+    0x90 => RenderFrame {
+        path: String,
+        frame: i32,
+        width: u32,
+        height: u32,
+        file_format: u8,
+        bytes: u64,
+        producer_generation: u64,
+        cached: bool,
+    },
+    0x9a => RenderSequence {
+        sequence_digest: String,
+        producer_generation: u64,
+        cached_count: u32,
+        rendered_count: u32,
+        frames: Vec<RenderedFrame>,
+    }
 });
 
 #[derive(Debug, PartialEq, Clone)]

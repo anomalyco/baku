@@ -1,0 +1,307 @@
+//! Live integration test for the zero-JSON `BKU1` (`baku.bin-rpc/1`) opcodes:
+//! `0x0f/0x8f` `SessionInfo`, `0x10/0x90` `RenderFrame`, `0x1a/0x9a` `RenderSequence`.
+
+mod common;
+
+use ba_supervisor::{DaemonLauncher, SessionManager};
+use ba_ui_rpc::binary::{Call, Frame, Response};
+use std::fs;
+use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ba-daemon");
+
+struct Guard {
+    manager: SessionManager,
+    name: String,
+    root: PathBuf,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.manager.stop(&self.name);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn bku1_call(rt: &Path, session: &str, id: u32, call: &Call) -> Response {
+    let (mut sock, token) = ba_supervisor::session::observe_socket(rt, session).unwrap();
+    let wire = call.request(id, Some(&token), None).unwrap();
+    sock.write_all(&wire).unwrap();
+    sock.flush().unwrap();
+    let mut reader = BufReader::new(sock);
+    loop {
+        let frame = Frame::read(&mut reader, id).unwrap();
+        if !matches!(frame.response, Response::Heartbeat {}) {
+            return frame.response;
+        }
+    }
+}
+
+#[test]
+fn live_bku1_session_info_and_render_opcodes() {
+    let root = common::root("bku1r");
+    let rt = root.join("rt");
+    let store = root.join("store");
+    let name = "bku1shot";
+    let mut manager = SessionManager::new(Some(rt.clone()), Default::default());
+    manager.set_init_gpu(false);
+    let mut launcher = DaemonLauncher::new(BIN)
+        .env("BA_OFFLINE", "1")
+        .env("BAKU_GPU", "0")
+        .env("BAKU_FRAME_STORE", store.to_string_lossy().as_ref());
+    if let Ok(worker) = std::env::var("BA_CYCLES_WORKER") {
+        launcher = launcher.env("BA_CYCLES_WORKER", &worker);
+    }
+    manager.set_daemon_launcher(launcher);
+    let factory_path = root.join("factory.blend");
+    let factory_bytes = ba_core::dom::ResetSpec {
+        width: 16,
+        height: 16,
+        samples: 1,
+        fps: 24,
+        factory: true,
+    }
+    .encode()
+    .unwrap();
+    fs::write(&factory_path, factory_bytes).unwrap();
+    let client = manager.ensure_running(name).unwrap();
+    client
+        .call(
+            "session.open",
+            serde_json::json!({"path": factory_path.to_string_lossy()}),
+        )
+        .unwrap();
+    let _guard = Guard {
+        manager,
+        name: name.to_owned(),
+        root: root.clone(),
+    };
+
+    // 1. 0x0f SessionInfo (fast, no digest).
+    let info1 = bku1_call(
+        &rt,
+        name,
+        1,
+        &Call::SessionInfo {
+            session: name.into(),
+            want_digest: false,
+            camera: None,
+        },
+    );
+    let (gen0, pid0) = match info1 {
+        Response::SessionInfo {
+            session_id,
+            pid,
+            producer_generation,
+            scene,
+            dirty,
+            sequence_digest,
+            ..
+        } => {
+            assert_eq!(session_id, name);
+            assert!(pid > 0);
+            assert_eq!(scene, "Scene");
+            assert!(!dirty);
+            assert!(sequence_digest.is_none());
+            (producer_generation, pid)
+        }
+        other => panic!("expected SessionInfo, got {other:?}"),
+    };
+
+    // 2. 0x0f SessionInfo with want_digest=true (and camera="Camera").
+    let info2 = bku1_call(
+        &rt,
+        name,
+        2,
+        &Call::SessionInfo {
+            session: name.into(),
+            want_digest: true,
+            camera: Some("Camera".into()),
+        },
+    );
+    match info2 {
+        Response::SessionInfo {
+            pid,
+            producer_generation,
+            sequence_digest,
+            ..
+        } => {
+            assert_eq!(pid, pid0);
+            assert_eq!(producer_generation, gen0);
+            assert_eq!(sequence_digest.as_ref().map(String::len), Some(64));
+        }
+        other => panic!("expected SessionInfo with digest, got {other:?}"),
+    }
+
+    // 3. 0x10 RenderFrame scene-guard mismatch returns binary 0x80 Error.
+    let bad_frame = bku1_call(
+        &rt,
+        name,
+        3,
+        &Call::RenderFrame {
+            session: name.into(),
+            frame: 1,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 1,
+            engine: 0,
+            device: 1,
+            file_format: 1,
+            film_transparent: false,
+            camera: None,
+            scene: Some("NoSuchScene".into()),
+            passes: vec![],
+            path: None,
+            use_cache: false,
+        },
+    );
+    match bad_frame {
+        Response::Error { code, message, .. } => {
+            assert_eq!(code, "INVALID_STATE");
+            assert!(message.contains("NoSuchScene"), "{message}");
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    // 4. 0x1a RenderSequence scene-guard mismatch returns binary 0x80 Error.
+    let bad_seq = bku1_call(
+        &rt,
+        name,
+        4,
+        &Call::RenderSequence {
+            session: name.into(),
+            start: None,
+            end: None,
+            step: None,
+            frames: vec![1, 3],
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 1,
+            engine: 0,
+            device: 1,
+            file_format: 2,
+            film_transparent: false,
+            camera: None,
+            scene: Some("NoSuchScene".into()),
+            passes: vec!["depth".into()],
+            output_dir: None,
+            use_cache: true,
+        },
+    );
+    assert!(matches!(bad_seq, Response::Error { ref code, .. } if code == "INVALID_STATE"));
+
+    // 5. Real Cycles CPU EXR + multilayer EXR renders + cache hits when worker is present.
+    if ba_core::cycles_live::discover_worker(&[]).is_err() {
+        eprintln!("skipping live Cycles BKU1 render: ba-cycles-worker not configured");
+        return;
+    }
+    let out_dir = root.join("seq");
+    let seq_call = |frames: Vec<i32>| Call::RenderSequence {
+        session: name.into(),
+        start: None,
+        end: None,
+        step: None,
+        frames,
+        width: 16,
+        height: 16,
+        percentage: 100,
+        samples: 1,
+        engine: 0,
+        device: 1,
+        file_format: 2, // OPEN_EXR_MULTILAYER
+        film_transparent: false,
+        camera: Some("Camera".into()),
+        scene: Some("Scene".into()),
+        passes: vec!["beauty".into(), "depth".into()],
+        output_dir: Some(out_dir.to_string_lossy().into_owned()),
+        use_cache: true,
+    };
+    let s1 = bku1_call(&rt, name, 5, &seq_call(vec![1, 3]));
+    let digest1 = match s1 {
+        Response::RenderSequence {
+            sequence_digest,
+            producer_generation,
+            cached_count,
+            rendered_count,
+            frames,
+        } => {
+            assert_eq!(producer_generation, gen0);
+            assert_eq!(cached_count, 0);
+            assert_eq!(rendered_count, 2);
+            assert_eq!(frames.len(), 2);
+            assert!(frames.iter().all(|f| !f.cached && Path::new(&f.path).is_file()));
+            assert_eq!(sequence_digest.len(), 64);
+            sequence_digest
+        }
+        other => panic!("expected RenderSequence, got {other:?}"),
+    };
+
+    // Repeat with [1, 2, 3]: 1 and 3 hit cache, only 2 renders!
+    let s2 = bku1_call(&rt, name, 6, &seq_call(vec![1, 2, 3]));
+    match s2 {
+        Response::RenderSequence {
+            sequence_digest,
+            producer_generation,
+            cached_count,
+            rendered_count,
+            frames,
+        } => {
+            assert_eq!(sequence_digest, digest1);
+            assert_eq!(producer_generation, gen0);
+            assert_eq!(cached_count, 2);
+            assert_eq!(rendered_count, 1);
+            assert_eq!(
+                frames.iter().map(|f| (f.frame, f.cached)).collect::<Vec<_>>(),
+                vec![(1, true), (2, false), (3, true)]
+            );
+        }
+        other => panic!("expected RenderSequence, got {other:?}"),
+    }
+
+    // 0x10 RenderFrame with use_cache=true hits the exact same cached frame 1!
+    let dst = root.join("single_0001.exr");
+    let rf = bku1_call(
+        &rt,
+        name,
+        7,
+        &Call::RenderFrame {
+            session: name.into(),
+            frame: 1,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 1,
+            engine: 0,
+            device: 1,
+            file_format: 2,
+            film_transparent: false,
+            camera: Some("Camera".into()),
+            scene: Some("Scene".into()),
+            passes: vec!["beauty".into(), "depth".into()],
+            path: Some(dst.to_string_lossy().into_owned()),
+            use_cache: true,
+        },
+    );
+    match rf {
+        Response::RenderFrame {
+            path,
+            frame,
+            width,
+            height,
+            file_format,
+            bytes,
+            producer_generation,
+            cached,
+        } => {
+            assert_eq!(path, dst.to_string_lossy());
+            assert_eq!((frame, width, height, file_format), (1, 16, 16, 2));
+            assert!(bytes > 0);
+            assert_eq!(producer_generation, gen0);
+            assert!(cached, "expected verified ba-frames cache hit");
+        }
+        other => panic!("expected RenderFrame, got {other:?}"),
+    }
+}

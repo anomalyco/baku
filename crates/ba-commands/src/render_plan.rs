@@ -181,6 +181,15 @@ pub fn checked_png(png: &[u8], [width, height]: [u32; 2]) -> Result<(), String> 
     Ok(())
 }
 
+/// Check that `exr` strictly validates, fully decodes, and matches `dims`.
+pub fn checked_exr(exr: &[u8], dims: [u32; 2], multilayer: bool) -> Result<(), String> {
+    let info = ba_imaging::verify_exr(exr, Some(dims), |_| {})?;
+    if multilayer && !info.has_named_layers {
+        return Err("the farm returned an unnamed single-layer EXR for OPEN_EXR_MULTILAYER".into());
+    }
+    Ok(())
+}
+
 /// Actionable warning for a farm-eligible render that the farm declined or could not take.
 pub fn local_warning(reason: &str) -> String {
     format!(

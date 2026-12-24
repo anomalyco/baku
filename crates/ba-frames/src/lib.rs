@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+pub mod binary;
+pub use binary::KeyHasher;
 mod compress;
 pub use compress::compress_staged;
 mod png8;
@@ -85,6 +87,75 @@ pub fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Output image format stored and verified by `ba-frames`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum FrameFormat {
+    #[default]
+    #[serde(rename = "PNG")]
+    Png,
+    #[serde(rename = "OPEN_EXR")]
+    OpenExr,
+    #[serde(rename = "OPEN_EXR_MULTILAYER")]
+    OpenExrMultilayer,
+}
+
+impl FrameFormat {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "PNG" => Ok(Self::Png),
+            "OPEN_EXR" => Ok(Self::OpenExr),
+            "OPEN_EXR_MULTILAYER" => Ok(Self::OpenExrMultilayer),
+            other => bail!("unsupported frame format '{other}'"),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::OpenExr => "OPEN_EXR",
+            Self::OpenExrMultilayer => "OPEN_EXR_MULTILAYER",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::OpenExr | Self::OpenExrMultilayer => "exr",
+        }
+    }
+
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Png => 0,
+            Self::OpenExr => 1,
+            Self::OpenExrMultilayer => 2,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Png),
+            1 => Ok(Self::OpenExr),
+            2 => Ok(Self::OpenExrMultilayer),
+            other => bail!("unknown frame format tag {other}"),
+        }
+    }
+
+    pub const fn is_png(self) -> bool {
+        matches!(self, Self::Png)
+    }
+
+    pub const fn is_exr(self) -> bool {
+        matches!(self, Self::OpenExr | Self::OpenExrMultilayer)
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::Png
+    }
+}
+
 /// A global change invalidates the whole take. Only an adapter with a
 /// *proven* local footprint may put dependencies in `mapped` instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +164,12 @@ pub struct Frozen {
     pub scene: String,
     pub renderer: String,
     pub size: [u32; 2],
+    #[serde(default, skip_serializing_if = "FrameFormat::is_default")]
+    pub file_format: FrameFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -131,21 +208,111 @@ impl Frozen {
             size,
             scene: key("scene:v1", scene)?,
             renderer: key("renderer:v1", renderer)?,
+            file_format: FrameFormat::Png,
+            camera: None,
+            passes: Vec::new(),
             mapped: BTreeMap::new(),
         })
     }
 
+    /// Construct a `Frozen` proof from pre-hashed binary digests (zero JSON).
+    pub fn from_digests(size: [u32; 2], scene: String, renderer: String) -> Self {
+        Self {
+            scene,
+            renderer,
+            size,
+            file_format: FrameFormat::Png,
+            camera: None,
+            passes: Vec::new(),
+            mapped: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_format(mut self, file_format: FrameFormat) -> Self {
+        self.file_format = file_format;
+        self
+    }
+
+    pub fn with_camera(mut self, camera: Option<String>) -> Self {
+        self.camera = camera;
+        self
+    }
+
+    /// Attach a canonicalized (sorted, deduplicated) list of requested passes.
+    pub fn with_passes(mut self, passes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut set = std::collections::BTreeSet::new();
+        for p in passes {
+            set.insert(p.into());
+        }
+        self.passes = set.into_iter().collect();
+        self
+    }
+
+    /// True for an unextended PNG proof that preserves exact legacy v1 keys and sidecars.
+    pub fn is_legacy_png(&self) -> bool {
+        self.file_format == FrameFormat::Png && self.camera.is_none() && self.passes.is_empty()
+    }
+
+    /// Deterministic packed-binary SHA-256 digest of the canonical pass list.
+    pub fn passes_digest(&self) -> Option<String> {
+        if self.passes.is_empty() {
+            return None;
+        }
+        let mut sorted = self.passes.clone();
+        sorted.sort();
+        sorted.dedup();
+        let mut h = KeyHasher::new("passes:v1");
+        h.u32(sorted.len() as u32);
+        for p in &sorted {
+            h.str(p);
+        }
+        Some(h.finish_hex())
+    }
+
+    fn take_id(&self) -> Result<String> {
+        if self.is_legacy_png() {
+            return key("take:v1", &(&self.scene, &self.renderer, self.size));
+        }
+        let mut h = KeyHasher::new("take:v2");
+        h.str(&self.scene)
+            .str(&self.renderer)
+            .u32(self.size[0])
+            .u32(self.size[1])
+            .u8(self.file_format.tag())
+            .opt_str(self.camera.as_deref())
+            .opt_str(self.passes_digest().as_deref());
+        Ok(h.finish_hex())
+    }
+
     pub fn frame_key(&self, frame: i32) -> Result<String> {
-        key(
-            "baku.source.png:v1",
-            &(
-                &self.scene,
-                &self.renderer,
-                self.size,
-                frame,
-                self.mapped.get(&frame),
-            ),
-        )
+        if self.is_legacy_png() {
+            return key(
+                "baku.source.png:v1",
+                &(
+                    &self.scene,
+                    &self.renderer,
+                    self.size,
+                    frame,
+                    self.mapped.get(&frame),
+                ),
+            );
+        }
+        let domain = match self.file_format {
+            FrameFormat::Png => "baku.source.png:v2",
+            FrameFormat::OpenExr => "baku.source.exr:v1",
+            FrameFormat::OpenExrMultilayer => "baku.source.exr_multilayer:v1",
+        };
+        let mut h = KeyHasher::new(domain);
+        h.str(&self.scene)
+            .str(&self.renderer)
+            .u32(self.size[0])
+            .u32(self.size[1])
+            .u8(self.file_format.tag())
+            .opt_str(self.camera.as_deref())
+            .opt_str(self.passes_digest().as_deref())
+            .i32(frame)
+            .opt_str(self.mapped.get(&frame).map(String::as_str));
+        Ok(h.finish_hex())
     }
 }
 
@@ -159,6 +326,8 @@ pub struct Receipt {
     pub bytes: u64,
     pub depth: u8,
     pub alpha: bool,
+    #[serde(default, skip_serializing_if = "FrameFormat::is_default")]
+    pub format: FrameFormat,
     pub stats: ImageStats,
 }
 
@@ -183,7 +352,11 @@ pub struct Report {
 }
 
 pub fn path(dir: &Path, frame: i32) -> PathBuf {
-    dir.join(format!("frame_{frame:04}.png"))
+    path_for(dir, frame, FrameFormat::Png)
+}
+
+pub fn path_for(dir: &Path, frame: i32, format: FrameFormat) -> PathBuf {
+    dir.join(format!("frame_{frame:04}.{}", format.extension()))
 }
 
 /// Split on discontinuities *before* applying the chunk cap. Passing a sparse
@@ -385,6 +558,29 @@ fn stats(decoded: image::DynamicImage) -> Result<ImageStats> {
 }
 
 pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
+    if proof.file_format.is_exr() {
+        let mut pixels = Sha256::new();
+        pixels.update(b"pixels:exr:v1");
+        let info = ba_imaging::verify_exr(data, Some(proof.size), |bytes| pixels.update(bytes))
+            .map_err(anyhow::Error::msg)?;
+        if proof.file_format == FrameFormat::OpenExrMultilayer {
+            ensure!(
+                info.has_named_layers,
+                "expected multilayer EXR with named layers"
+            );
+        }
+        return Ok(Receipt {
+            frame,
+            key: proof.frame_key(frame)?,
+            blob: sha256(data),
+            pixels: format!("{:x}", pixels.finalize()),
+            bytes: data.len() as u64,
+            depth: info.depth,
+            alpha: info.alpha,
+            format: proof.file_format,
+            stats: info.stats,
+        });
+    }
     let mut pixels = Sha256::new();
     pixels.update(b"pixels:v1");
     let decoded = match check_png(data, proof.size, true, |bytes| pixels.update(bytes))? {
@@ -402,6 +598,7 @@ pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
         bytes: data.len() as u64,
         depth: data[24],
         alpha,
+        format: FrameFormat::Png,
         stats,
     })
 }
@@ -416,6 +613,36 @@ fn read_png(file: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     src.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn read_frame(file: &Path, format: FrameFormat) -> Result<Vec<u8>> {
+    if format.is_png() {
+        return read_png(file);
+    }
+    let mut src = File::open(file)?;
+    let meta = src.metadata()?;
+    ensure!(meta.is_file() && meta.len() >= 1, "empty or invalid EXR");
+    let len = usize::try_from(meta.len()).context("EXR file size overflow")?;
+    let mut bytes = Vec::with_capacity(len);
+    src.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_receipt_file(path: &Path) -> Result<Receipt> {
+    let raw = fs::read(path)?;
+    if path.extension().is_some_and(|e| e == binary::RECEIPT_EXT) {
+        binary::decode_receipt(&raw)
+    } else {
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
+fn encode_receipt_for(proof: &Frozen, r: &Receipt) -> Result<Vec<u8>> {
+    if proof.is_legacy_png() {
+        Ok(serde_json::to_vec_pretty(r)?)
+    } else {
+        binary::encode_receipt(r)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -496,18 +723,23 @@ impl Store {
         Ok(self
             .root
             .join("blobs")
-            .join(format!("{}.png", receipt.blob)))
+            .join(format!("{}.{}", receipt.blob, receipt.format.extension())))
     }
 
-    fn receipt(&self, key: &str) -> PathBuf {
-        self.root.join("frames").join(format!("{key}.json"))
+    fn receipt(&self, proof: &Frozen, key: &str) -> PathBuf {
+        let ext = if proof.is_legacy_png() {
+            "json"
+        } else {
+            binary::RECEIPT_EXT
+        };
+        self.root.join("frames").join(format!("{key}.{ext}"))
     }
 
     /// Validate content even on a warm hit. No reliance on mtime, directory
     /// entries, filenames, a previous process' trust or symlink identity.
     fn hit(&self, proof: &Frozen, f: i32, path: &Path) -> Result<(Receipt, Vec<u8>)> {
-        let receipt: Receipt = serde_json::from_slice(&fs::read(path)?)?;
-        let bytes = read_png(&self.blob(&receipt)?)?;
+        let receipt = read_receipt_file(path)?;
+        let bytes = read_frame(&self.blob(&receipt)?, proof.file_format)?;
         ensure!(
             receipt == verify(proof, f, &bytes)?,
             "stale receipt at frame {f}"
@@ -548,7 +780,7 @@ impl Store {
             !frames.is_empty() && frames.windows(2).all(|p| p[0] < p[1]),
             "expected ordered unique frames"
         );
-        let id = key("take:v1", &(&proof.scene, &proof.renderer, proof.size))?;
+        let id = proof.take_id()?;
         let _read = self.pin()?;
         let _lease = lock(&self.root.join("leases").join(id))?;
         let mut report = Report {
@@ -585,22 +817,26 @@ impl Store {
                     r.frame == f && r.key == proof.frame_key(f)?,
                     "wrong pinned frame {f}"
                 );
-                let path = self.receipt(&r.key);
+                let path = self.receipt(proof, &r.key);
                 let blob = self.blob(r)?;
-                let pin = key("sealed-receipt:v1", r)?;
+                let pin = if proof.is_legacy_png() {
+                    key("sealed-receipt:v1", r)?
+                } else {
+                    sha256(&binary::encode_receipt(r)?)
+                };
                 let check_receipt = || {
                     versions.verify(&path, &pin, || {
-                        let found: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
+                        let found = read_receipt_file(&path)?;
                         ensure!(found == *r, "different receipt");
                         Ok(())
                     })
                 };
                 let check_blob = || {
                     versions.verify(&blob, &r.blob, || {
-                        let bytes = read_png(&blob)?;
+                        let bytes = read_frame(&blob, proof.file_format)?;
                         ensure!(
                             bytes.len() as u64 == r.bytes && sha256(&bytes) == r.blob,
-                            "changed PNG"
+                            "changed frame blob"
                         );
                         Ok(())
                     })
@@ -621,7 +857,7 @@ impl Store {
                     replace(&blob, &bytes)?;
                     check_blob()?;
                 }
-                replace(&path, &serde_json::to_vec_pretty(r)?)?;
+                replace(&path, &encode_receipt_for(proof, r)?)?;
                 check_receipt()?;
                 Ok((r.clone(), Some(rejected)))
             },
@@ -709,7 +945,7 @@ impl Store {
                 && frames.windows(2).all(|pair| pair[0] < pair[1]),
             "expected ordered unique frames, positive step and chunk size"
         );
-        let id = key("take:v1", &(&proof.scene, &proof.renderer, proof.size))?;
+        let id = proof.take_id()?;
         let _read = self.pin()?;
         let _lease = lock(&self.root.join("leases").join(id))?;
         sweep(&self.root);
@@ -724,7 +960,7 @@ impl Store {
             4,
             frames,
             |f| -> Result<_> {
-                let path = self.receipt(&proof.frame_key(f)?);
+                let path = self.receipt(proof, &proof.frame_key(f)?);
                 match self.hit(proof, f, &path) {
                     Ok((r, bytes)) => {
                         let copied = match out {
@@ -771,14 +1007,20 @@ impl Store {
                     4,
                     run,
                     |f| -> Result<Option<Receipt>> {
-                        let data = read_png(&path(&stage.frames, f))
-                            .and_then(|bytes| Ok((verify(proof, f, &bytes)?, bytes)));
+                        let data = read_frame(
+                            &path_for(&stage.frames, f, proof.file_format),
+                            proof.file_format,
+                        )
+                        .and_then(|bytes| Ok((verify(proof, f, &bytes)?, bytes)));
                         let (r, bytes) = match data {
                             Ok(data) => data,
                             Err(_) if attempt == 0 => return Ok(None),
                             Err(e) => {
                                 return Err(e).with_context(|| {
-                                    format!("{} after retry", frame_error(out, f))
+                                    format!(
+                                        "{} after retry",
+                                        frame_error(out, f, proof.file_format)
+                                    )
                                 });
                             }
                         };
@@ -787,7 +1029,7 @@ impl Store {
                             if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
                                 atomic(&blob, &bytes)?;
                             }
-                            json(&self.receipt(&r.key), &r)?;
+                            atomic(&self.receipt(proof, &r.key), &encode_receipt_for(proof, &r)?)?;
                         }
                         if let Some(out) = out {
                             materialize(out, &r, &bytes)?;
@@ -816,15 +1058,23 @@ impl Store {
             frames: verified.into_values().collect(),
         };
         if let Some(dir) = out.filter(|_| exact_take) {
-            json(&dir.join("frame-report.json"), &report)?;
-            json(&dir.join("frames.json"), &manifest)?;
+            if proof.is_legacy_png() {
+                json(&dir.join("frame-report.json"), &report)?;
+                json(&dir.join("frames.json"), &manifest)?;
+            } else {
+                atomic(&dir.join(binary::REPORT_FILE), &binary::encode_report(&report)?)?;
+                atomic(
+                    &dir.join(binary::MANIFEST_FILE),
+                    &binary::encode_manifest(&manifest)?,
+                )?;
+            }
         }
         Ok((manifest, report))
     }
 }
 
 fn materialize(dir: &Path, r: &Receipt, bytes: &[u8]) -> Result<bool> {
-    let dst = path(dir, r.frame);
+    let dst = path_for(dir, r.frame, r.format);
     if file_hash(&dst).ok().as_ref() == Some(&r.blob) {
         return Ok(false);
     }
@@ -833,7 +1083,7 @@ fn materialize(dir: &Path, r: &Receipt, bytes: &[u8]) -> Result<bool> {
 }
 
 /// Retire only our own delivery sidecars. A cold job may target a directory
-/// containing unrelated, user-authored JSON of the same name.
+/// containing unrelated, user-authored files of the same name.
 pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     fn recognized<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<bool> {
         let meta = match fs::symlink_metadata(path) {
@@ -843,6 +1093,13 @@ pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         Ok(meta.is_file()
             && serde_json::from_reader::<_, T>(std::io::BufReader::new(File::open(path)?)).is_ok())
     }
+    fn recognized_bin(path: &Path, check: fn(&[u8]) -> bool) -> std::io::Result<bool> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        Ok(meta.is_file() && fs::read(path).is_ok_and(|b| check(&b)))
+    }
     let mut files = Vec::new();
     let manifest = dir.join("frames.json");
     let report = dir.join("frame-report.json");
@@ -851,6 +1108,14 @@ pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     }
     if recognized::<Report>(&report)? {
         files.push(report);
+    }
+    let bin_manifest = dir.join(binary::MANIFEST_FILE);
+    let bin_report = dir.join(binary::REPORT_FILE);
+    if recognized_bin(&bin_manifest, |b| binary::decode_manifest(b).is_ok())? {
+        files.push(bin_manifest);
+    }
+    if recognized_bin(&bin_report, |b| binary::decode_report(b).is_ok())? {
+        files.push(bin_report);
     }
     Ok(files)
 }
@@ -864,9 +1129,12 @@ pub fn retire_delivery(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn frame_error(out: Option<&Path>, f: i32) -> String {
+fn frame_error(out: Option<&Path>, f: i32, format: FrameFormat) -> String {
     match out {
-        Some(dir) => format!("invalid rendered frame {f}: {}", path(dir, f).display()),
+        Some(dir) => format!(
+            "invalid rendered frame {f}: {}",
+            path_for(dir, f, format).display()
+        ),
         None => format!("invalid rendered frame {f}"),
     }
 }
@@ -890,6 +1158,29 @@ pub fn render_once_with_progress(
     frames: &[i32],
     step: i32,
     chunk: usize,
+    render: impl FnMut(&[i32], &Path) -> Result<()>,
+    notify: impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<Vec<ImageStats>> {
+    render_once_with_format(
+        out,
+        size,
+        FrameFormat::Png,
+        frames,
+        step,
+        chunk,
+        render,
+        notify,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_once_with_format(
+    out: &Path,
+    size: Option<[u32; 2]>,
+    format: FrameFormat,
+    frames: &[i32],
+    step: i32,
+    chunk: usize,
     mut render: impl FnMut(&[i32], &Path) -> Result<()>,
     mut notify: impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<Vec<ImageStats>> {
@@ -902,7 +1193,7 @@ pub fn render_once_with_progress(
     for run in runs(frames, step, chunk) {
         render(run, &stage.frames)?;
     }
-    // The owner can release GPU admission before even opening a PNG.
+    // The owner can release GPU admission before even opening a frame.
     notify(Event::Rendered)?;
     let mut result = Vec::with_capacity(frames.len());
     parallel(
@@ -911,7 +1202,18 @@ pub fn render_once_with_progress(
         frames,
         |f| {
             let inspect = || -> Result<ImageStats> {
-                let bytes = read_png(&path(&stage.frames, f))?;
+                let bytes = read_frame(&path_for(&stage.frames, f, format), format)?;
+                if format.is_exr() {
+                    let info = ba_imaging::verify_exr(&bytes, size, |_| {})
+                        .map_err(anyhow::Error::msg)?;
+                    if format == FrameFormat::OpenExrMultilayer {
+                        ensure!(
+                            info.has_named_layers,
+                            "expected multilayer EXR with named layers"
+                        );
+                    }
+                    return Ok(info.stats);
+                }
                 let expected = match size {
                     Some(size) => size,
                     None => {
@@ -928,15 +1230,15 @@ pub fn render_once_with_progress(
                 };
                 stats(decoded)
             };
-            inspect().with_context(|| frame_error(Some(out), f))
+            inspect().with_context(|| frame_error(Some(out), f, format))
         },
         |f, s| {
             notify(Event::Verified(f))?;
             if result.is_empty() {
                 retire_delivery(out)?;
             }
-            let public = path(out, f);
-            fs::rename(path(&stage.frames, f), &public)
+            let public = path_for(out, f, format);
+            fs::rename(path_for(&stage.frames, f, format), &public)
                 .with_context(|| format!("publish {}", public.display()))?;
             result.push(s);
             Ok(())
