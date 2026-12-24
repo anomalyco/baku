@@ -179,7 +179,7 @@ impl EngineOverlay {
     }
 }
 
-fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &str) -> Result {
+pub(crate) fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &str) -> Result {
     let Ok(object) = engine.find(Kind::Object, name) else {
         return Ok(());
     };

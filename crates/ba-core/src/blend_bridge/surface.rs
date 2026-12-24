@@ -15,7 +15,7 @@ pub(super) mod shader_attributes;
 #[path = "shader_closure.rs"]
 mod shader_closure;
 #[path = "shader_hair.rs"]
-mod shader_hair;
+pub(super) mod shader_hair;
 #[path = "shader_normals.rs"]
 mod shader_normals;
 #[path = "sky.rs"]

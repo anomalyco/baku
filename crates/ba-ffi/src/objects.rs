@@ -10,6 +10,8 @@ pub(super) struct Strands {
     pub offsets: Vec<u32>,
     pub radii: Vec<f32>,
     pub frames: Vec<Vec<[f32; 3]>>,
+    /// Per strand or per point, tuple width, values.
+    pub attributes: BTreeMap<String, (bool, u8, Vec<f32>)>,
 }
 #[derive(Clone)]
 pub(super) struct Morph {
@@ -27,6 +29,7 @@ pub(super) struct Objects {
     pub creases: HashMap<u32, Vec<f32>>,
     pub sharp_edges: HashMap<u32, std::collections::HashSet<[u32; 2]>>,
     pub curves: BTreeMap<u32, Strands>,
+    pub curve_shape: Option<[u8; 2]>,
     pub(super) visibility: BTreeMap<u32, (u32, u32)>,
     pub cloth: HashMap<u32, Vec<Vec<[f32; 3]>>>,
     pub rigid: HashMap<u32, Vec<ba_rigid_gpu::Pose>>,
@@ -154,6 +157,37 @@ impl Objects {
             );
             bytes.extend(curves.offsets.iter().copied().flat_map(u32::to_le_bytes));
             g.assets.intern_encoded(vec![bytes.into()])?;
+            if !curves.attributes.is_empty() {
+                let mut table = b"BAHAIR03".to_vec();
+                table.extend(scene::id(4, id as usize));
+                table.extend((points.len() as u32).to_le_bytes());
+                table.extend(((curves.offsets.len() - 1) as u32).to_le_bytes());
+                table.extend((curves.attributes.len() as u32).to_le_bytes());
+                // Cycles binds the first per-strand pair as the default UV map.
+                let uv = curves
+                    .attributes
+                    .get_key_value(crate::engine::curve_ops::SURFACE_UV)
+                    .or_else(|| curves.attributes.iter().find(|(_, a)| a.0 && a.1 == 2))
+                    .filter(|(_, a)| a.0 && a.1 == 2)
+                    .map(|(name, _)| name);
+                for (name, (per_strand, width, values)) in &curves.attributes {
+                    table.extend((name.len() as u32).to_le_bytes());
+                    table.extend(name.as_bytes());
+                    table.extend([
+                        u8::from(*per_strand),
+                        *width,
+                        u8::from(uv == Some(name)),
+                        0,
+                    ]);
+                    table.extend(values.iter().copied().flat_map(scene::color_bytes));
+                }
+                g.assets.intern_encoded(vec![table.into()])?;
+            }
+        }
+        if let Some(shape) = self.curve_shape {
+            let mut record = b"BAHAIR02".to_vec();
+            record.extend(shape);
+            g.assets.intern_encoded(vec![record.into()])?;
         }
         // BALIT002 carries the two Cycles-only object flags, keyed by entity ID.
         let mut rays = b"BALIT002".to_vec();
@@ -532,7 +566,7 @@ pub extern "C" fn ba_object_set_visibility(
 }
 
 fn ribbon(points: &[[f32; 3]], radii: &[f32], offsets: &[u32]) -> Vec<[f32; 3]> {
-    // Ribbon for snapshot saves. BAHAIR01 replaces it with true Cycles keys.
+    // Two vertices around each key. BAHAIR01 replaces them with Cycles strands.
     let mut verts = vec![];
     for w in offsets.windows(2) {
         for i in w[0]..w[1] {
@@ -550,6 +584,63 @@ fn ribbon(points: &[[f32; 3]], radii: &[f32], offsets: &[u32]) -> Vec<[f32; 3]> 
     verts
 }
 
+/// Checked strand arrays borrowed from a caller.
+pub(crate) struct StrandGeometry<'a> {
+    pub positions: &'a [[f32; 3]],
+    pub radii: &'a [f32],
+    pub offsets: &'a [u32],
+    pub surface_uv: Option<&'a [[f32; 2]]>,
+}
+
+impl<'a> StrandGeometry<'a> {
+    pub fn new(
+        positions: &'a [[f32; 3]],
+        radii: &'a [f32],
+        offsets: &'a [u32],
+        surface_uv: Option<&'a [[f32; 2]]>,
+    ) -> Result<Self> {
+        let (points, strands) = (positions.len(), offsets.len().saturating_sub(1));
+        if strands == 0
+            || radii.len() != points
+            || i32::try_from(points).is_err()
+            || offsets[0] != 0
+            || offsets[strands] as usize != points
+            || offsets.windows(2).any(|w| w[1].saturating_sub(w[0]) < 2)
+        {
+            return Err(invalid("strand counts or offsets"));
+        }
+        if !positions.iter().flatten().all(|v| v.is_finite())
+            || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
+        {
+            return Err(invalid("strand points must be finite and radii not negative"));
+        }
+        if surface_uv
+            .is_some_and(|uv| uv.len() != strands || !uv.iter().flatten().all(|v| v.is_finite()))
+        {
+            return Err(invalid("strand UVs need one finite pair per strand"));
+        }
+        Ok(Self {
+            positions,
+            radii,
+            offsets,
+            surface_uv,
+        })
+    }
+}
+
+fn check_strand_attribute(name: &str, components: usize, values: &[f32]) -> Result {
+    if matches!(
+        name,
+        "" | "position" | "radius" | "curve_type" | "cyclic" | "resolution"
+    ) {
+        return Err(invalid("strand geometry is not a named attribute"));
+    }
+    if !(1..=4).contains(&components) || !values.iter().all(|v| v.is_finite()) {
+        return Err(invalid("strand attributes have 1 to 4 finite components"));
+    }
+    Ok(())
+}
+
 /// # Safety
 /// Each of the count points has an xyz triple and radius. offsets has strands+1 elements.
 #[unsafe(no_mangle)]
@@ -564,104 +655,235 @@ pub unsafe extern "C" fn ba_scene_curves(
     strands: usize,
     out: *mut u32,
 ) -> BaStatus {
+    unsafe {
+        ba_scene_curves_uv(
+            scene,
+            name,
+            mat,
+            xyz,
+            radius,
+            count,
+            offsets,
+            strands,
+            std::ptr::null(),
+            out,
+        )
+    }
+}
+
+/// # Safety
+/// As `ba_scene_curves`; surface_uv is null or has a UV pair per strand.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_curves_uv(
+    scene: u64,
+    name: *const c_char,
+    mat: u32,
+    xyz: *const f32,
+    radius: *const f32,
+    count: usize,
+    offsets: *const u32,
+    strands: usize,
+    surface_uv: *const f32,
+    out: *mut u32,
+) -> BaStatus {
+    let add = |f: &mut dyn FnMut(String, &StrandGeometry<'_>) -> Result<u32>| -> Result {
+        let out = pointer(out)?;
+        let ends = strands
+            .checked_add(1)
+            .ok_or_else(|| invalid("strand counts or offsets"))?;
+        let data = unsafe {
+            StrandGeometry::new(
+                slice(xyz.cast::<[f32; 3]>(), count)?,
+                slice(radius, count)?,
+                slice(offsets, ends)?,
+                if surface_uv.is_null() {
+                    None
+                } else {
+                    Some(slice(surface_uv.cast::<[f32; 2]>(), strands)?)
+                },
+            )?
+        };
+        let id = f(unsafe { text(name)? }, &data)?;
+        unsafe { out.write(id) };
+        Ok(())
+    };
     if crate::engine::is_engine_scene(scene) {
         return boundary(|| {
-            let out = pointer(out)?;
-            let id = crate::engine::with_engine(scene, |ctx| {
-                let _ = ctx.resolve_material(mat)?;
-                if strands == 0
-                    || strands > count / 2
-                    || count > MAX_VERTICES / 2
-                    || count - strands > MAX_TRIANGLES / 2
-                {
-                    return Err(invalid("strand counts"));
-                }
-                let (points, radii, offsets) = unsafe {
-                    (
-                        slice(xyz.cast::<[f32; 3]>(), count)?,
-                        slice(radius, count)?,
-                        slice(offsets, strands + 1)?,
-                    )
-                };
-                if offsets[0] != 0
-                    || offsets[strands] as usize != count
-                    || offsets.windows(2).any(|w| w[1].saturating_sub(w[0]) < 2)
-                    || !points.iter().flatten().all(|v| v.is_finite())
-                    || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
-                {
-                    return Err(invalid("strand data"));
-                }
-                let verts = ribbon(points, radii, offsets);
-                let mut indices = vec![];
-                for w in offsets.windows(2) {
-                    for i in w[0]..w[1] - 1 {
-                        let k = 2 * i;
-                        indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
-                    }
-                }
-                let mut geo = film::triangles(verts, indices)?;
-                let faces = geo.face_offsets.len().saturating_sub(1);
-                geo.material_indices = vec![0; faces];
-                let geometry = crate::engine::mesh_ops::writer_geo_to_dom(&geo);
-                let name = unsafe { text(name)? };
-                let existing = ctx.engine.items(ba_core::dom::Kind::Object);
-                for object in existing {
-                    ctx.intern_object(object);
-                }
-                let id = ctx.make_mesh_object(&name, &geometry, false)?;
-                crate::engine::object_ops::assign_material(ctx, id, mat)?;
-                Ok(id)
-            })?;
-            unsafe { out.write(id) };
-            Ok(())
+            add(&mut |name, data| {
+                crate::engine::with_engine(scene, |ctx| {
+                    crate::engine::curve_ops::add(ctx, &name, mat, data)
+                })
+            })
         });
     }
     film::edit(scene, |d| {
-        let out = pointer(out)?;
         film::check_material(d, mat)?;
-        if strands == 0
-            || strands > count / 2
-            || count > MAX_VERTICES / 2
-            || count - strands > MAX_TRIANGLES / 2
-        {
-            return Err(invalid("strand counts"));
-        }
-        let (points, radii, offsets) = unsafe {
-            (
-                slice(xyz.cast::<[f32; 3]>(), count)?,
-                slice(radius, count)?,
-                slice(offsets, strands + 1)?,
-            )
-        };
-        if offsets[0] != 0
-            || offsets[strands] as usize != count
-            || offsets.windows(2).any(|w| w[1].saturating_sub(w[0]) < 2)
-            || !points.iter().flatten().all(|v| v.is_finite())
-            || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
-        {
-            return Err(invalid("strand data"));
-        }
-        let verts = ribbon(points, radii, offsets);
-        let mut indices = vec![];
-        for w in offsets.windows(2) {
-            for i in w[0]..w[1] - 1 {
-                let k = 2 * i;
-                indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
+        add(&mut |name, data| {
+            let mut indices = vec![];
+            for w in data.offsets.windows(2) {
+                for i in w[0]..w[1] - 1 {
+                    let k = i
+                        .checked_mul(2)
+                        .ok_or_else(|| invalid("strand point count"))?;
+                    indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
+                }
             }
+            let verts = ribbon(data.positions, data.radii, data.offsets);
+            let mut geo = film::triangles(verts, indices)?;
+            geo.material_indices = vec![mat as i32; geo.face_offsets.len() - 1];
+            let id = film::insert_mesh(d, name, geo, false)?;
+            let mut attributes = BTreeMap::new();
+            if let Some(uv) = data.surface_uv {
+                attributes.insert(
+                    crate::engine::curve_ops::SURFACE_UV.to_owned(),
+                    (true, 2, uv.as_flattened().to_vec()),
+                );
+            }
+            d.film.objects.curves.insert(
+                id,
+                Strands {
+                    rest: data.positions.to_vec(),
+                    radii: data.radii.to_vec(),
+                    offsets: data.offsets.to_vec(),
+                    frames: vec![],
+                    attributes,
+                },
+            );
+            Ok(id)
+        })
+    })
+}
+
+/// # Safety
+/// xyz has count triples; radius is null (unchanged) or has count values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_curves_update(
+    scene: u64,
+    id: u32,
+    xyz: *const f32,
+    radius: *const f32,
+    count: usize,
+) -> BaStatus {
+    let read = || -> Result<(&[[f32; 3]], Option<&[f32]>)> {
+        let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), count)? };
+        let radii = if radius.is_null() {
+            None
+        } else {
+            Some(unsafe { slice(radius, count)? })
+        };
+        if !positions.iter().flatten().all(|v| v.is_finite())
+            || radii.is_some_and(|r| !r.iter().all(|v| v.is_finite() && *v >= 0.))
+        {
+            return Err(invalid("strand points must be finite and radii not negative"));
         }
-        let mut geo = film::triangles(verts, indices)?;
-        geo.material_indices = vec![mat as i32; geo.face_offsets.len() - 1];
-        let id = film::insert_mesh(d, unsafe { text(name)? }, geo, false)?;
-        d.film.objects.curves.insert(
-            id,
-            Strands {
-                rest: points.to_vec(),
-                radii: radii.to_vec(),
-                offsets: offsets.to_vec(),
-                frames: vec![],
-            },
-        );
-        unsafe { out.write(id) };
+        Ok((positions, radii))
+    };
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let (positions, radii) = read()?;
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::curve_ops::update(ctx, id, positions, radii)
+            })
+        });
+    }
+    film::edit(scene, |d| {
+        let (positions, radii) = read()?;
+        let curves = d
+            .film
+            .objects
+            .curves
+            .get_mut(&id)
+            .ok_or_else(|| invalid("not a curves object"))?;
+        if curves.rest.len() != positions.len() {
+            return Err(invalid("curves update must keep the point count"));
+        }
+        curves.rest = positions.to_vec();
+        curves.frames.clear();
+        if let Some(radii) = radii {
+            curves.radii = radii.to_vec();
+        }
+        let verts = ribbon(&curves.rest, &curves.radii, &curves.offsets);
+        film::mesh(d, id)?.geometry.positions = verts;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// data has count tuples of `components` floats. domain is 0 per point, 1 per strand.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_curves_set_attribute(
+    scene: u64,
+    id: u32,
+    name: *const c_char,
+    domain: u32,
+    components: u32,
+    data: *const f32,
+    count: usize,
+) -> BaStatus {
+    let read = || -> Result<(String, usize, &[f32])> {
+        let name = unsafe { text(name)? };
+        let width = components as usize;
+        let len = count
+            .checked_mul(width)
+            .ok_or_else(|| invalid("attribute overflow"))?;
+        let values = unsafe { slice(data, len)? };
+        check_strand_attribute(&name, width, values)?;
+        if domain > 1 {
+            return Err(invalid("strand attributes live on points or strands"));
+        }
+        Ok((name, width, values))
+    };
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            let (name, width, values) = read()?;
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::curve_ops::set_attribute(ctx, id, &name, domain == 1, width, values)
+            })
+        });
+    }
+    film::edit(scene, |d| {
+        let (name, width, values) = read()?;
+        let curves = d
+            .film
+            .objects
+            .curves
+            .get_mut(&id)
+            .ok_or_else(|| invalid("not a curves object"))?;
+        let expected = if domain == 1 {
+            curves.offsets.len() - 1
+        } else {
+            curves.rest.len()
+        };
+        if count != expected {
+            return Err(invalid("strand attribute count"));
+        }
+        curves
+            .attributes
+            .insert(name, (domain == 1, width as u8, values.to_vec()));
+        Ok(())
+    })
+}
+
+/// Scene-wide strand cross-section: 0 rounded ribbon, 1 round tube, 2 linear tube.
+#[unsafe(no_mangle)]
+pub extern "C" fn ba_scene_curves_shape(scene: u64, shape: u32, subdivisions: u32) -> BaStatus {
+    let check = || {
+        if shape > 2 || subdivisions > 24 {
+            return Err(invalid("curve shape is 0..2 and subdivisions 0..24"));
+        }
+        Ok(())
+    };
+    if crate::engine::is_engine_scene(scene) {
+        return boundary(|| {
+            check()?;
+            crate::engine::with_engine(scene, |ctx| {
+                crate::engine::curve_ops::set_shape(ctx, shape, subdivisions)
+            })
+        });
+    }
+    film::edit(scene, |d| {
+        check()?;
+        d.film.objects.curve_shape = Some([shape as u8, subdivisions as u8]);
         Ok(())
     })
 }

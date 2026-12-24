@@ -1340,6 +1340,20 @@ impl NativeEngine {
             let child = if let Some(existing) =
                 find_child_edit(e, &layout, header, owner_old, root_key, &key_owned)?
             {
+                // Same-length bytes keep every block, so the edit stays a patch.
+                let current = e.value(existing)?;
+                let pointer = current.ptr("data.pointer");
+                if !bytes_owned.is_empty()
+                    && pointer != 0
+                    && current.int("type") == i64::from(IDP_STRING)
+                    && current.int("subtype") == i64::from(IDP_STRING_SUB_BYTE)
+                    && current.int("len") == i64::from(byte_len)
+                    && let Ok(stored) = e.bytes_mut(Key::data(owner_old, pointer))
+                    && stored.len() == bytes_owned.len()
+                {
+                    stored.copy_from_slice(&bytes_owned);
+                    return Ok(());
+                }
                 clear_property(e, &layout, header, owner_old, existing)?;
                 existing
             } else {
