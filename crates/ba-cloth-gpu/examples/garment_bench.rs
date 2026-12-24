@@ -1,6 +1,7 @@
 //! Time per frame and strain of the garment solver on three scenes:
 //! `garment_bench [hang|corners|sphere|twist|all] [frames] [thousand triangles ...]`.
-//! `GARMENT_DUMP=dir` writes the points of every frame, `GARMENT_SUBSTEPS=n` fixes the substeps.
+//! `GARMENT_DUMP=dir` writes the points of every frame, `GARMENT_SUBSTEPS=n` fixes the substeps,
+//! `BA_CLOTH_TIMINGS=1` splits the GPU time of the last frame by stage.
 use ba_cloth_gpu::garment::{Body, Config, Frame, Garment, Material, Simulation};
 use ba_cloth_gpu::{Face, Point};
 use glam::{Mat2, Vec2, Vec3};
@@ -162,6 +163,7 @@ fn main() {
             }
             let config = Config {
                 substeps,
+                air_density: std::env::var("AIR").map_or(1.2, |s| s.parse().unwrap()),
                 ..Default::default()
             };
             let start = Instant::now();
@@ -231,9 +233,18 @@ fn main() {
                     std::fs::write(path, bytemuck::cast_slice(&last)).unwrap();
                 }
             }
+            let parts = sim.timings().unwrap();
+            if !parts.is_empty() {
+                print!("  GPU ms {:.2}:", parts.iter().map(|p| p.1).sum::<f32>());
+                for (name, ms) in parts {
+                    print!(" {name} {ms:.2}");
+                }
+                println!();
+            }
             times.sort_by(f32::total_cmp);
             println!(
-                "  ms per frame: median {:.2}, p90 {:.2}",
+                "  ms per frame: best {:.2}, median {:.2}, p90 {:.2}",
+                times[0],
                 times[times.len() / 2],
                 times[times.len() * 9 / 10]
             );

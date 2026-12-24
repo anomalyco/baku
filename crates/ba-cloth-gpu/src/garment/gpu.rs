@@ -101,7 +101,12 @@ pub(crate) fn kernel(
             layout: Some(&layout),
             module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            // Clearing the memory of every workgroup takes longer than most kernels.
+            // They write what they read.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         })
 }

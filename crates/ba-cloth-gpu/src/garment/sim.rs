@@ -79,6 +79,10 @@ pub(crate) trait Stage: Send + Any {
     }
     /// Called with the status words of every frame that went well.
     fn done(&mut self, _status: &[u32]) {}
+    /// Name in the timings.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>().rsplit("::").next().unwrap()
+    }
     /// Called with the status words after `FAIL_CAPACITY`. True when something grew.
     fn grow(&mut self, _core: &Core, _status: &[u32]) -> Result<bool> {
         Ok(false)
@@ -112,9 +116,22 @@ pub struct Simulation {
     /// Corrections of the new position, in order.
     pub(super) stages: Vec<Box<dyn Stage>>,
     checkpoint: Vec<Buffer>,
+    /// Status and positions, read back together once per frame.
+    result: Buffer,
+    clock: Option<Clock>,
+    /// Milliseconds the CPU took to record the last frame.
+    encoding: f32,
     frame: u32,
     #[cfg(test)]
     pub(crate) runs: u32,
+}
+
+/// Times every part of every substep when `BA_CLOTH_TIMINGS` is set. The parts
+/// then run in passes of their own, which costs a little.
+struct Clock {
+    queries: wgpu::QuerySet,
+    ticks: Buffer,
+    names: Vec<&'static str>,
 }
 
 impl Core {
@@ -244,6 +261,9 @@ impl Simulation {
             own: gpu::bind(&ctx, &layout, &[&goal]),
             goal,
             goals,
+            result: gpu::storage::<V>(&ctx, "cloth result", STATUS_WORDS / 4 + n, Usage::empty())?,
+            clock: None,
+            encoding: 0.,
             predict: kernel("predict"),
             finish: kernel("finish"),
             shared: core.share(&uniform),
@@ -340,7 +360,99 @@ impl Simulation {
         Ok(())
     }
 
-    fn run(&self, count: u32, restore: bool) {
+    /// Forces, free flight, corrections and the new velocity, in order.
+    fn parts(&self) -> Vec<&'static str> {
+        let forces = self.forces.iter().map(|s| s.name());
+        let stages = self.stages.iter().map(|s| s.name());
+        forces
+            .chain(["Flight"])
+            .chain(stages)
+            .chain(["Finish"])
+            .collect()
+    }
+
+    fn encode(&self, pass: &mut ComputePass<'_>, part: usize, tick: Tick) {
+        let own = |pipeline, pass: &mut ComputePass<'_>| {
+            pass.set_bind_group(1, &self.own, &[]);
+            pass.set_pipeline(pipeline);
+            self.core.dispatch(pass, self.core.vertices, 256);
+        };
+        let first = self.forces.len();
+        if part < first {
+            self.forces[part].encode(&self.core, pass, tick);
+        } else if part == first {
+            own(&self.predict, pass);
+        } else if let Some(stage) = self.stages.get(part - first - 1) {
+            stage.encode(&self.core, pass, tick);
+        } else {
+            own(&self.finish, pass);
+        }
+    }
+
+    fn start_clock(&mut self, count: u32) -> Result<()> {
+        if std::env::var_os("BA_CLOTH_TIMINGS").is_none() {
+            return Ok(());
+        }
+        let ctx = &self.core.ctx;
+        let stamps = 2 * self.parts().len() as u32 * count;
+        if !ctx
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return Err("this GPU cannot time its work".into());
+        }
+        if stamps > wgpu::QUERY_SET_MAX_QUERIES {
+            return Err("too many substeps to time".into());
+        }
+        if self
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.queries.count() == stamps)
+        {
+            return Ok(());
+        }
+        self.clock = Some(Clock {
+            queries: ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("cloth clock"),
+                ty: wgpu::QueryType::Timestamp,
+                count: stamps,
+            }),
+            ticks: ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cloth clock"),
+                size: 8 * stamps as u64,
+                usage: Usage::QUERY_RESOLVE | Usage::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            names: self.parts(),
+        });
+        Ok(())
+    }
+
+    /// GPU milliseconds of each part of the last frame. Empty unless
+    /// `BA_CLOTH_TIMINGS` is set.
+    pub fn timings(&self) -> Result<Vec<(&'static str, f32)>> {
+        let Some(clock) = &self.clock else {
+            return Ok(vec![]);
+        };
+        let ctx = &self.core.ctx;
+        let ticks: Vec<u64> = ctx
+            .read_buffer_typed(&clock.ticks, clock.queries.count() as usize)
+            .map_err(|e| e.to_string())?;
+        let ms = ctx.queue.get_timestamp_period() * 1e-6;
+        let mut out: Vec<(&str, f32)> = clock.names.iter().map(|name| (*name, 0.)).collect();
+        // A pass may start its clock while earlier work still runs, so only the ends count.
+        let ends = ticks.iter().skip(1).step_by(2);
+        let ends: Vec<u64> = ticks.iter().take(1).chain(ends).copied().collect();
+        for (k, pair) in ends.windows(2).enumerate() {
+            out[k % clock.names.len()].1 += pair[1].saturating_sub(pair[0]) as f32 * ms;
+        }
+        out.push(("Encode (CPU)", self.encoding));
+        Ok(out)
+    }
+
+    fn run(&mut self, count: u32, restore: bool) {
+        let start = std::time::Instant::now();
         let ctx = &self.core.ctx;
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.core.status, 0, None);
@@ -348,31 +460,44 @@ impl Simulation {
             let (from, to) = if restore { (kept, live) } else { (live, kept) };
             encoder.copy_buffer_to_buffer(from, 0, to, 0, live.size());
         }
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        let vertices = self.core.vertices;
-        for index in 0..count {
-            let offset = index * self.stride as u32;
-            let tick = Tick {
-                index,
-                count,
-                offset,
-            };
-            pass.set_bind_group(0, &self.shared, &[offset]);
-            for stage in &self.forces {
-                stage.encode(&self.core, &mut pass, tick);
+        let parts = self.parts().len();
+        let ticks = (0..count).map(|index| Tick {
+            index,
+            count,
+            offset: index * self.stride as u32,
+        });
+        if let Some(clock) = &self.clock {
+            for tick in ticks {
+                for part in 0..parts {
+                    let stamp = 2 * (tick.index * parts as u32 + part as u32);
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: None,
+                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                            query_set: &clock.queries,
+                            beginning_of_pass_write_index: Some(stamp),
+                            end_of_pass_write_index: Some(stamp + 1),
+                        }),
+                    });
+                    pass.set_bind_group(0, &self.shared, &[tick.offset]);
+                    self.encode(&mut pass, part, tick);
+                }
             }
-            pass.set_bind_group(1, &self.own, &[]);
-            pass.set_pipeline(&self.predict);
-            self.core.dispatch(&mut pass, vertices, 256);
-            for stage in &self.stages {
-                stage.encode(&self.core, &mut pass, tick);
+            encoder.resolve_query_set(&clock.queries, 0..clock.queries.count(), &clock.ticks, 0);
+        } else {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for tick in ticks {
+                pass.set_bind_group(0, &self.shared, &[tick.offset]);
+                for part in 0..parts {
+                    self.encode(&mut pass, part, tick);
+                }
             }
-            pass.set_bind_group(1, &self.own, &[]);
-            pass.set_pipeline(&self.finish);
-            self.core.dispatch(&mut pass, vertices, 256);
         }
-        drop(pass);
+        let (status, position) = (&self.core.status, &self.core.position);
+        encoder.copy_buffer_to_buffer(status, 0, &self.result, 0, status.size());
+        let points = (self.core.vertices * size_of::<V>()) as u64;
+        encoder.copy_buffer_to_buffer(position, 0, &self.result, status.size(), points);
         ctx.queue.submit([encoder.finish()]);
+        self.encoding = start.elapsed().as_secs_f32() * 1000.;
     }
 
     /// Runs one frame and returns the vertices of all garments in the world.
@@ -385,13 +510,20 @@ impl Simulation {
             crate::points(frame.bodies, count)?;
         }
         let count = self.config.substeps.unwrap_or(40);
+        self.start_clock(count)?;
         self.begin(frame, count)?;
         self.run(count, false);
         loop {
-            let ctx = &self.core.ctx;
-            let status: Vec<u32> = ctx
-                .read_buffer_typed(&self.core.status, STATUS_WORDS)
+            let mut points: Vec<V> = self
+                .core
+                .ctx
+                .read_buffer_typed(&self.result, STATUS_WORDS / 4 + self.core.vertices)
                 .map_err(|e| e.to_string())?;
+            let status: Vec<u32> = points
+                .drain(..STATUS_WORDS / 4)
+                .flatten()
+                .map(f32::to_bits)
+                .collect();
             if status[0] & FAIL_CAPACITY != 0 {
                 let mut grew = false;
                 for stage in self.forces.iter_mut().chain(&mut self.stages) {
@@ -413,9 +545,6 @@ impl Simulation {
             for stage in self.forces.iter_mut().chain(&mut self.stages) {
                 stage.done(&status);
             }
-            let mut points: Vec<V> = ctx
-                .read_buffer_typed(&self.core.position, self.core.vertices)
-                .map_err(|e| e.to_string())?;
             self.frame += 1;
             let mut left = frame.bodies;
             for body in &mut self.bodies {

@@ -1,20 +1,45 @@
 //! In-plane tension, compression and shear: the threads of the cloth.
 use super::assembly::Assembly;
+use super::coarse::{Tension, corners, gradients};
 use super::gpu::{self, Access};
+use super::patches::Patches;
 use super::sim::{Core, Stage, Tick, V};
 use super::{Frame, Material};
-use crate::{Face, Result};
+use crate::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::Mat2;
 use wgpu::{BufferUsages as Usage, ComputePass};
+
+/// Triangles and vertices that fit in a patch.
+const ROOM: usize = 192;
+const ROOM_VERTICES: usize = 160;
+/// Threads of a workgroup, and sweeps over a patch each time it is loaded.
+const WIDTH: usize = 32;
+const SWEEPS: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Patch {
+    vertices: u32,
+    vertex_count: u32,
+    rounds: u32,
+    round_count: u32,
+    triangles: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Triangle {
-    ids: Face,
+    /// Corners within the patch, 8 bits each.
+    corners: u32,
     material: u32,
+    /// Global id.
+    id: u32,
+    pad: u32,
     /// Shape gradients of the second and third corner, 1/m.
     gradients: V,
+    /// `Tension::turns`.
+    turns: [f32; 3],
+    pad_turns: f32,
 }
 
 #[repr(C)]
@@ -42,99 +67,125 @@ impl From<&Material> for Fabric {
     }
 }
 
-/// Sweeps over the whole cloth per substep.
-const SWEEPS: usize = 4;
-
 struct Color {
-    items: usize,
-    /// For the first sweep of a substep and for the later ones.
-    binds: [wgpu::BindGroup; 2],
+    patches: u32,
+    bind: wgpu::BindGroup,
 }
 
 pub(crate) struct Membrane {
+    spin: wgpu::ComputePipeline,
+    spin_bind: wgpu::BindGroup,
+    vertices: usize,
     pipeline: wgpu::ComputePipeline,
     colors: Vec<Color>,
 }
 
-/// Groups in which no two items share a vertex, in input order.
-fn color(faces: &[Face], vertices: usize) -> Vec<Vec<u32>> {
-    let mut used: Vec<Vec<u64>> = vec![vec![]; vertices];
-    let mut colors: Vec<Vec<u32>> = vec![];
-    for (t, face) in faces.iter().enumerate() {
-        let taken = |c: usize| {
-            face.iter().any(|&i| {
-                used[i as usize]
-                    .get(c / 64)
-                    .is_some_and(|w| w >> (c % 64) & 1 == 1)
-            })
-        };
-        let c = (0..).find(|&c| !taken(c)).unwrap();
-        if c == colors.len() {
-            colors.push(vec![]);
-        }
-        colors[c].push(t as u32);
-        for &i in face {
-            let words = &mut used[i as usize];
-            words.resize(words.len().max(c / 64 + 1), 0);
-            words[c / 64] |= 1 << (c % 64);
-        }
-    }
-    colors
-}
-
 impl Membrane {
-    pub fn new(core: &Core, cloth: &Assembly) -> Result<Self> {
+    pub fn new(core: &Core, cloth: &Assembly, tension: &Tension) -> Result<Self> {
         let ctx = &core.ctx;
+        let source = [
+            &format!("const ROOM = {ROOM}u;const ROOM_VERTICES = {ROOM_VERTICES}u;"),
+            &format!("const WIDTH = {WIDTH}u;const SWEEPS = {SWEEPS}u;\n"),
+            include_str!("strain.wgsl"),
+            include_str!("membrane.wgsl"),
+        ]
+        .concat();
+        let module = gpu::shader(ctx, "cloth membrane", &source);
         let layout = gpu::layout(
             ctx,
             "cloth membrane",
-            &[Access::Uniform, Access::Read, Access::Read, Access::Write],
+            &[
+                &[Access::Uniform][..],
+                &[Access::Read; 5],
+                &[Access::Write],
+                &[Access::Read],
+                &[Access::Write],
+            ]
+            .concat(),
             false,
         );
-        let module = gpu::shader(ctx, "cloth membrane", include_str!("membrane.wgsl"));
+        let flat = corners(cloth);
+        let first = Patches::new(
+            &cloth.positions,
+            &cloth.triangles,
+            ROOM,
+            ROOM,
+            ROOM_VERTICES,
+        );
+        let second = first.between(&cloth.positions, &cloth.triangles, ROOM, ROOM_VERTICES);
         let fabrics: Vec<Fabric> = cloth.materials.iter().map(Fabric::from).collect();
         let fabrics = gpu::upload(ctx, "cloth fabrics", &fabrics)?;
-        let triangle = |t: u32| {
-            let t = t as usize;
-            let [a, b, c] = cloth.corners[t];
-            let inverse = Mat2::from_cols(b - a, c - a).inverse().transpose();
-            Triangle {
-                ids: cloth.triangles[t],
-                material: cloth.triangle_material[t],
-                gradients: [
-                    inverse.x_axis.x,
-                    inverse.x_axis.y,
-                    inverse.y_axis.x,
-                    inverse.y_axis.y,
-                ],
-            }
-        };
-        let groups = color(&cloth.triangles, cloth.positions.len());
-        let order: Vec<Triangle> = groups.iter().flatten().map(|&t| triangle(t)).collect();
-        let triangles = gpu::upload(ctx, "cloth triangles", &order)?;
-        let pushes = gpu::storage::<V>(ctx, "cloth thread pushes", order.len(), Usage::empty())?;
-        let mut start = 0;
+        let totals =
+            gpu::storage::<[V; 2]>(ctx, "cloth thread pulls", core.triangles, Usage::empty())?;
+        // Ten vectors per triangle, as in the shader.
+        let plans = gpu::storage::<[V; 10]>(ctx, "cloth plans", core.triangles, Usage::empty())?;
         let mut colors = vec![];
-        for group in &groups {
-            let binds = [1, 0].map(|first| {
-                let range = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        for (again, mesh) in [first, second].iter().enumerate() {
+            let patches: Vec<Patch> = mesh
+                .patches
+                .iter()
+                .map(|p| Patch {
+                    vertices: p.vertices.start,
+                    vertex_count: p.vertices.len() as u32,
+                    rounds: p.rounds.start,
+                    round_count: p.rounds.len() as u32,
+                    triangles: p.triangles.start,
+                })
+                .collect();
+            let triangles: Vec<Triangle> = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.corners)
+                .map(|(&t, [i, j, k])| Triangle {
+                    corners: i | j << 8 | k << 16,
+                    material: cloth.triangle_material[t as usize],
+                    id: t,
+                    pad: 0,
+                    gradients: gradients(&flat[t as usize]),
+                    turns: tension.turns[t as usize],
+                    pad_turns: 0.,
+                })
+                .collect();
+            let patches = gpu::upload(ctx, "cloth patches", &patches)?;
+            let ids = gpu::upload(ctx, "cloth patch vertices", &mesh.vertices)?;
+            let rounds = gpu::upload(ctx, "cloth patch rounds", &mesh.rounds)?;
+            let triangles = gpu::upload(ctx, "cloth triangles", &triangles)?;
+            colors.extend(mesh.colors.iter().map(|range| {
+                let first = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("cloth color"),
                     size: 16,
                     usage: Usage::UNIFORM | Usage::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let slice = [start, group.len() as u32, first, 0];
+                let start = [range.start, again as u32, 0, 0];
                 ctx.queue
-                    .write_buffer(&range, 0, bytemuck::cast_slice(&slice));
-                gpu::bind(ctx, &layout, &[&range, &triangles, &fabrics, &pushes])
-            });
-            start += group.len() as u32;
-            colors.push(Color {
-                items: group.len(),
-                binds,
-            });
+                    .write_buffer(&first, 0, bytemuck::cast_slice(&start));
+                Color {
+                    patches: range.len() as u32,
+                    bind: gpu::bind(
+                        ctx,
+                        &layout,
+                        &[
+                            &first,
+                            &patches,
+                            &ids,
+                            &rounds,
+                            &triangles,
+                            &fabrics,
+                            &totals,
+                            &tension.loads,
+                            &plans,
+                        ],
+                    ),
+                }
+            }));
         }
+        let spin = gpu::layout(ctx, "cloth spin", &[Access::Read; 4], false);
+        let [starts, fans, flats] = &tension.fans;
         Ok(Self {
+            spin_bind: gpu::bind(ctx, &spin, &[starts, fans, flats, &totals]),
+            spin: gpu::kernel(ctx, &module, "spin", &core.layout, Some(&spin)),
+            vertices: core.vertices,
             pipeline: gpu::kernel(ctx, &module, "solve", &core.layout, Some(&layout)),
             colors,
         })
@@ -150,12 +201,13 @@ impl Stage for Membrane {
         pass.set_pipeline(&self.pipeline);
         // The error a sweep leaves depends on its order. Another order in the next
         // substep would turn that error into speed, so the order never changes.
-        for sweep in 0..SWEEPS {
-            for color in &self.colors {
-                pass.set_bind_group(1, &color.binds[sweep.min(1)], &[]);
-                core.dispatch(pass, color.items, 64);
-            }
+        for color in &self.colors {
+            pass.set_bind_group(1, &color.bind, &[]);
+            pass.dispatch_workgroups(color.patches, 1, 1);
         }
+        pass.set_pipeline(&self.spin);
+        pass.set_bind_group(1, &self.spin_bind, &[]);
+        core.dispatch(pass, self.vertices, 64);
     }
 }
 
@@ -165,7 +217,7 @@ mod tests {
     use super::super::{Config, Frame, Garment, Simulation};
     use super::*;
     use crate::Point;
-    use glam::Vec3;
+    use glam::{Mat2, Vec3};
 
     /// Warp and weft strain of every triangle.
     fn strains(cloth: &Assembly, points: &[Point]) -> Vec<[f32; 2]> {
@@ -227,7 +279,7 @@ mod tests {
             .map(f32::abs)
             .collect();
         let p99 = percentile(worst, 0.99);
-        assert!(p99 < 0.02, "{p99}");
+        assert!(p99 < 0.002, "{p99}");
     }
 
     #[test]
@@ -262,7 +314,7 @@ mod tests {
         }
         let all: Vec<f32> = strains(&cloth, &points).into_iter().flatten().collect();
         let (low, high) = (percentile(all.clone(), 0.01), percentile(all, 0.99));
-        assert!(low > -0.02 && high < 0.05, "{low} {high}");
+        assert!(low > -0.02 && high < 0.02, "{low} {high}");
     }
 
     #[test]
@@ -286,7 +338,7 @@ mod tests {
             air_density: 0.,
             ..Default::default()
         };
-        let spin = Vec3::new(0.5, 1.5, 0.8);
+        let spin = Vec3::new(2., 7., 3.);
         let drift = Vec3::new(0.3, 0., 0.1);
         let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
         let start: Vec<V> = g

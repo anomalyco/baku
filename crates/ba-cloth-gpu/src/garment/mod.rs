@@ -16,6 +16,7 @@ mod chamber;
 mod cloth_contact;
 #[cfg(test)]
 mod cloth_contact_test;
+mod coarse;
 mod fabrics;
 #[cfg(test)]
 mod geometry;
@@ -23,6 +24,7 @@ mod gpu;
 mod guard;
 pub mod measure;
 mod membrane;
+mod patches;
 mod seam;
 mod sim;
 mod types;
@@ -55,9 +57,12 @@ fn stages(
     cloth: &Assembly,
     _bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
+    let tension = coarse::Tension::new(core, cloth)?;
+    let membrane = membrane::Membrane::new(core, cloth, &tension)?;
     let mut stages: Vec<Box<dyn Stage>> = vec![
         Box::new(bend::Bending::new(core, cloth)?),
-        Box::new(membrane::Membrane::new(core, cloth)?),
+        Box::new(tension),
+        Box::new(membrane),
         Box::new(seam::Seams::new(core, config, cloth)?),
     ];
     if config.self_collision {
