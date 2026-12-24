@@ -4105,6 +4105,34 @@ fn frame_files(
     })
 }
 
+fn overlay_active(ctx: &CommandContext<'_>) -> bool {
+    ctx.state.blood_scene.as_ref().is_some_and(|bs| {
+        bs.overlay.has_liquids()
+            || bs.overlay.has_materialized_objects()
+            || bs.overlay.has_garments()
+    })
+}
+
+/// Puts the fluids and garments of a Blood script in place for `frame`. The caller restores
+/// the document.
+fn stage_overlay(ctx: &mut CommandContext<'_>, frame: i32) -> Result<(), CommandError> {
+    if !overlay_active(ctx) {
+        return Ok(());
+    }
+    let Some(bs) = ctx.state.blood_scene.as_mut() else {
+        return Ok(());
+    };
+    let frame = frame.max(0) as u32;
+    let failed = |m| CommandError::new(ErrorCode::BlenderError, m);
+    let mut changed = ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, frame)
+        .map_err(failed)?;
+    changed |= ba_ffi::engine_dress_garments(ctx.engine, &bs.overlay, frame).map_err(failed)?;
+    if changed {
+        ctx.engine.flush_deferred().map_err(render_err)?;
+    }
+    Ok(())
+}
+
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
@@ -4225,16 +4253,7 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             "Pass file_format: \"OPEN_EXR_MULTILAYER\" or omit 'passes'.",
         ));
     }
-    if let Some(bs) = ctx.state.blood_scene.as_mut()
-        && (bs.overlay.has_liquids() || bs.overlay.has_materialized_objects())
-    {
-        let target_f = frame.max(0) as u32;
-        let changed = ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, target_f)
-            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-        if changed {
-            ctx.engine.flush_deferred().map_err(render_err)?;
-        }
-    }
+    stage_overlay(ctx, frame)?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -4729,6 +4748,10 @@ fn handle_contact_sheet_scene(
     let (chosen, source, cameras) = sheet_source(ctx.engine, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(ctx.engine, params, scene_start, scene_end)?;
+    if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
+        // Tiles are kept by the document, which does not show what its garments do.
+        ctx.state.shot_tiles = Default::default();
+    }
     let frames = match &shot_plan {
         Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
         None => resolve_frames(params, scene_start, scene_end)?,
@@ -4900,11 +4923,7 @@ fn handle_contact_sheet_scene(
     // Farm: dispatch only the tiles the cache misses, in grid order, one indivisible frame each.
     // A preview preset, a warm-up render or a per-cell camera override stays local; the
     // composition, labels and cells.json never leave this actor.
-    let overlay_active = ctx
-        .state
-        .blood_scene
-        .as_ref()
-        .is_some_and(|bs| bs.overlay.has_liquids() || bs.overlay.has_materialized_objects());
+    let overlay_active = overlay_active(ctx);
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
@@ -4978,18 +4997,7 @@ fn handle_contact_sheet_scene(
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
             if overlay_active && batch.len() == 1 {
-                let target_f = batch[0].max(0) as u32;
-                if let Some(bs) = ctx.state.blood_scene.as_mut() {
-                    let changed = ba_ffi::engine_materialize_overlay(
-                        ctx.engine,
-                        &mut bs.overlay,
-                        target_f,
-                    )
-                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-                    if changed {
-                        ctx.engine.flush_deferred().map_err(render_err)?;
-                    }
-                }
+                stage_overlay(ctx, batch[0])?;
             }
             let eng: &mut NativeEngine = ctx.engine;
             #[cfg(feature = "farm")]
@@ -7720,6 +7728,13 @@ fn render_sequence(
     params: &Value,
     console: &mut render_console::Console,
 ) -> Result<Value, CommandError> {
+    if (ctx.state.blood_scene.as_ref()).is_some_and(|bs| bs.overlay.has_garments()) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "render.sequence cannot see the garments of the session's Blood script",
+        )
+        .with_hint("Render with ba run --frames, or s.render_sequence in the script."));
+    }
     let checkpoint = ctx.engine.checkpoint();
     let prev_overlay = ctx
         .state
@@ -8660,9 +8675,7 @@ fn dispatch_render(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
-            let overlay_active = ctx.state.blood_scene.as_ref().is_some_and(|bs| {
-                bs.overlay.has_liquids() || bs.overlay.has_materialized_objects()
-            });
+            let overlay_active = overlay_active(ctx);
             if matches!(op, Operation::Frame)
                 && (p["reference"].is_string()
                     || p["path"].as_str().is_some_and(|s| s.contains('#')))
@@ -8674,8 +8687,7 @@ fn dispatch_render(
                     .get("frame")
                     .and_then(Value::as_i64)
                     .map(|f| f as i32)
-                    .unwrap_or_else(|| ctx.engine.frame())
-                    .max(0) as u32;
+                    .unwrap_or_else(|| ctx.engine.frame());
                 let cp = ctx.engine.checkpoint();
                 let prev_state = ctx
                     .state
@@ -8683,17 +8695,7 @@ fn dispatch_render(
                     .as_ref()
                     .map(|bs| bs.overlay.save_materialized_state());
                 let res = (|| {
-                    if let Some(bs) = ctx.state.blood_scene.as_mut() {
-                        let changed = ba_ffi::engine_materialize_overlay(
-                            ctx.engine,
-                            &mut bs.overlay,
-                            target_f,
-                        )
-                        .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
-                        if changed {
-                            ctx.engine.flush_deferred().map_err(render_err)?;
-                        }
-                    }
+                    stage_overlay(ctx, target_f)?;
                     render_executor::dispatch(ctx, op, p)
                 })();
                 let _ = ctx.engine.restore(&cp);

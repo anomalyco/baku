@@ -364,6 +364,11 @@ impl Session {
         self.store.as_deref()
     }
 
+    /// GPU of the live simulation, if one was needed so far.
+    pub fn adapter(&self) -> Option<String> {
+        self.sim.as_ref().map(Simulation::adapter)
+    }
+
     pub fn report(&self) -> Report {
         self.report
     }

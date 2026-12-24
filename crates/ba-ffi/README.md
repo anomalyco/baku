@@ -93,7 +93,7 @@ and scene-local ordinals directly to Rust.
 |---|---|
 | ba-core, ba-scene-graph | BSG1 snapshots, transforms, rig sampling, procedural graphs, image/IES data, stop ramps, point/corner/face attributes, morph tracks, ray masks, holdout and shadow catcher, projected decals, camera/object/deform motion |
 | ba-fluid-gpu | Live jets, colliders, spray, sequence playback, Beer–Lambert layers, velocity blur, rain, shore masks, shallow water, films, beads, smoke/VDB and wake masks |
-| ba-cloth-gpu | Cloth and volumetric soft-body bakes, weights, animated mesh colliders, presets or custom materials |
+| ba-cloth-gpu | Cloth and volumetric soft-body bakes, weights, animated mesh colliders, presets or custom materials; layered garments on evaluated bodies |
 | ba-rigid-gpu | Multi-body world bakes with dynamic and keyed bodies, box/sphere/capsule/hull/mesh shapes |
 | ba-hair-gpu | Optional rod dynamics for Cycles curves, wind, sphere contact and fibre settings |
 | ba-cycles-worker | Beauty, contact sheets, named multilayer EXR passes, AO/clay overrides and UV baking |

@@ -36,6 +36,33 @@ pub fn ext_state_idprop_key(slot_id: &str) -> String {
 
 pub type BaBloodEntryFn = unsafe extern "C" fn(*const BaHostApi, u64) -> i32;
 
+type SceneGarments = unsafe extern "C" fn(
+    u64,
+    *const BaGarmentConfig,
+    *const BaGarment,
+    usize,
+    *const BaGarmentMaterial,
+    usize,
+    *const BaGarmentZone,
+    usize,
+    *const BaGarmentSeam,
+    usize,
+    *const BaGarmentCrease,
+    usize,
+    *const BaGarmentChamber,
+    usize,
+    *const BaGarmentBody,
+    usize,
+    *const BaGarmentWind,
+    *const f32,
+    usize,
+    *const u32,
+    usize,
+    *const c_char,
+    *const c_char,
+    *mut u32,
+) -> BaStatus;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct BaHostApi {
@@ -979,6 +1006,10 @@ pub struct BaHostApi {
         *mut usize,
     ) -> BaStatus,
     pub scene_set_render_engine: unsafe extern "C" fn(u64, *const c_char) -> BaStatus,
+    pub scene_garments: SceneGarments,
+    pub scene_garment_stats: unsafe extern "C" fn(u64, u32, *mut BaGarmentStats) -> BaStatus,
+    pub garment_material:
+        unsafe extern "C" fn(*const c_char, *mut BaGarmentMaterial) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1283,6 +1314,9 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     host_arg_get: ba_host_arg_get,
     host_arg_at: ba_host_arg_at,
     scene_set_render_engine: ba_scene_set_render_engine,
+    scene_garments: ba_scene_garments,
+    scene_garment_stats: ba_scene_garment_stats,
+    garment_material: ba_garment_material,
 };
 
 #[unsafe(no_mangle)]
@@ -2260,6 +2294,7 @@ impl LiveScene {
                 "shots": doc.film.shots.len(),
                 "fluid_sources": doc.film.liquids.len(),
                 "snow_sources": doc.film.snow.len(),
+                "garment_sources": doc.film.garments.len(),
                 "smoke_sources": doc.film.smoke.len(),
                 "assets": doc.film.assets.len(),
                 "bounds": bounds,
@@ -2519,10 +2554,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 299 function pointers.
+        // 8-byte header (abi_version + struct_size) + 302 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 299 * size_of::<usize>(),
+            8 + 302 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

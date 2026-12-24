@@ -1,0 +1,70 @@
+/// A pleated wool skirt swings out as its wearer turns, and winds up when she stops.
+/// The wardrobe is declared last: it samples the keyed bodies when it is created.
+namespace baku.first_garment
+
+priv fn skirt(s: baku.Scene, pleats: u32, rows: u32) -> baku.Obj needs { baku.Baku } fails { baku.BaError } {
+    // Every pleat has four columns, two out and two in, deeper towards the hem.
+    let around = pleats * 4u32
+    let points: Vec<f32> = []
+    let faces: Vec<u32> = []
+    for row in 0u32..rows + 1u32 {
+        let t = row.to_f32() / rows.to_f32()
+        for column in 0u32..around {
+            let angle = 6.2831853 * column.to_f32() / around.to_f32()
+            let out = if column % 4u32 < 2u32 { 1.0 } else { -1.0 }
+            let radius = 0.155 + 0.13 * t + out * (0.002 + 0.02 * t)
+            points.push(radius * std.f32.cos(angle))
+            points.push(radius * std.f32.sin(angle))
+            points.push(0.08 - 0.5 * t)
+            if row < rows {
+                let next = (column + 1u32) % around
+                let a = row * around + column
+                let b = row * around + next
+                for corner in [a, a + around, b + around, a, b + around, b] { faces.push(corner) }
+            }
+        }
+    }
+    s.mesh("Skirt", points, faces)?
+}
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.12, 0.13, 0.15)?
+    s.light(baku.area(90.0, 1.2).at(-1.6, -1.8, 2.2).look_at(0.0, 0.0, 0.7))?
+    s.light(baku.area(50.0, 0.8).at(1.9, 0.6, 1.6).look_at(0.0, 0.0, 0.7).temperature(4200.0))?
+    let floor = s.material("Floor", baku.Pbr { base_color: [0.30, 0.29, 0.28], roughness: 0.75 })?
+    let form = s.material("Form", baku.Pbr { base_color: [0.62, 0.56, 0.50], roughness: 0.6 })?
+    let wool = s.material("Wool", baku.Pbr { base_color: [0.10, 0.03, 0.045], roughness: 0.85 })?
+    s.plane("Ground", 8.0, 8.0)?.mat(floor)?
+
+    let hips = s.sphere("Hips", 0.15, 64)?.at(0.0, 0.0, 0.9)?.mat(form)?
+    let left = s.cylinder("Left", 0.055, 0.86, 48)?.at(-0.075, 0.0, -0.47)?.mat(form)?.parent(hips)?
+    let right = s.cylinder("Right", 0.055, 0.86, 48)?.at(0.075, 0.0, -0.47)?.mat(form)?.parent(hips)?
+
+    let rows = 36u32
+    let pleats = 36u32
+    let dress = skirt(s, pleats, rows)?.mat(wool)?.parent(hips)?
+    let waist: Vec<f32> = []
+    for v in 0u32..(rows + 1u32) * pleats * 4u32 { waist.push(if v < pleats * 8u32 { 1.0 } else { 0.0 }) }
+
+    // One turn, gathering speed and slowing down.
+    for frame in 0u32..73u32 {
+        let t = std.f32.min(frame.to_f32() / 44.0, 1.0)
+        hips.key_rot(frame, 0.0, 0.0, 6.2831853 * t * t * (3.0 - 2.0 * t))?
+    }
+
+    let _ = s.wardrobe(baku.Wardrobe {
+        garments: [dress.garment(baku.Fabric.wool_suiting()).pinned_by(waist).pressed(0.5, 4.0)],
+        bodies: [baku.GarmentBody.mesh(hips), baku.GarmentBody.mesh(left), baku.GarmentBody.mesh(right)],
+        settle: 24u32,
+        last_frame: 72u32,
+    })?
+
+    s.shot(baku.Shot {
+        frame: 0,
+        name: "Turn",
+        camera: baku.camera(55.0).at(0.4, -2.5, 1.0).look_at(0.0, 0.0, 0.66).exposure(0.5),
+    })?
+    s.beat(baku.Beat { frame: 4, name: "Rest" })?
+    s.beat(baku.Beat { frame: 26, name: "Flare" })?
+    s.beat(baku.Beat { frame: 46, name: "Wind up" })?
+}

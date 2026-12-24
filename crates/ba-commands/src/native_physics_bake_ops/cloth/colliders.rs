@@ -91,7 +91,7 @@ pub(crate) fn validate(engine: &NativeEngine, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn thickness_outer(engine: &NativeEngine, name: &str) -> Result<f32> {
+pub(crate) fn thickness_outer(engine: &NativeEngine, name: &str) -> Result<f32> {
     let object = scene::object(engine, name)?;
     let settings = sim::value(engine, object, "reading collision settings")?.follow("pd");
     Ok(settings.map_or(DEFAULT_THICKNESS_OUTER, |settings| {

@@ -578,7 +578,7 @@ impl<S> Layer<S> {
         layer
     }
 
-    fn store(&mut self, points: Vec<Point>, targets: Vec<Point>) {
+    pub(crate) fn store(&mut self, points: Vec<Point>, targets: Vec<Point>) {
         for (index, &pin) in self.pins.iter().enumerate() {
             if pin >= 1. {
                 self.max_pin_delta = self
@@ -594,6 +594,40 @@ impl<S> Layer<S> {
         self.samples.push(points);
         if self.keep_goals {
             self.goals.push(targets);
+        }
+    }
+
+    /// The same layer with what its solver leaves behind.
+    pub(crate) fn with_solver<T>(self, solver: T) -> Layer<T> {
+        let Self {
+            subject,
+            mesh,
+            solver: _,
+            contact,
+            rest,
+            pins,
+            max_pin_delta,
+            stretch,
+            previous,
+            samples,
+            goals,
+            keep_goals,
+            ms,
+        } = self;
+        Layer {
+            subject,
+            mesh,
+            solver,
+            contact,
+            rest,
+            pins,
+            max_pin_delta,
+            stretch,
+            previous,
+            samples,
+            goals,
+            keep_goals,
+            ms,
         }
     }
 

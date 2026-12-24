@@ -1,0 +1,437 @@
+namespace baku
+
+pub const BA_GARMENT_REST_MESH: u32 = 0u32
+pub const BA_GARMENT_REST_POSE: u32 = 1u32
+pub const BA_GARMENT_REST_UV: u32 = 2u32
+pub const BA_GARMENT_FOLDS_AUTO: u32 = 0u32
+pub const BA_GARMENT_FOLDS_FLAT: u32 = 1u32
+pub const BA_GARMENT_FOLDS_SHAPE: u32 = 2u32
+pub const BA_GARMENT_ZONE_PIN: u32 = 0u32
+pub const BA_GARMENT_ZONE_ELASTIC: u32 = 1u32
+pub const BA_GARMENT_ZONE_STIFFEN: u32 = 2u32
+
+/// Measured properties of a cloth, SI units. Mirrors `BaGarmentMaterial` in baku.h.
+/// Start from `garment_material(name)` and change what differs.
+@derive(Copy) @repr(C)
+pub struct GarmentMaterial {
+    pub kg_m2: f32 = 0.0
+    pub stretch: [f32; 2] = [0.0, 0.0]
+    pub shear: f32 = 0.0
+    pub poisson: f32 = 0.0
+    pub max_stretch: [f32; 2] = [0.0, 0.0]
+    pub bend: [f32; 3] = [0.0, 0.0, 0.0]
+    pub bend_hardening: f32 = 0.0
+    pub crease_angle: f32 = 0.0
+    pub crease_rate: f32 = 0.0
+    pub damping: [f32; 2] = [0.0, 0.0]
+    pub thickness: f32 = 0.0
+    pub friction: [f32; 2] = [0.0, 0.0]
+    pub body_friction: [f32; 2] = [0.0, 0.0]
+    pub drag: f32 = 0.0
+    pub skin_drag: f32 = 0.0
+    pub lift: f32 = 0.0
+}
+/// Values of a built-in fabric.
+pub fn garment_material(name: str) -> GarmentMaterial needs { Baku } fails { BaError } {
+    let out: [GarmentMaterial; 1] = [GarmentMaterial {}]
+    provide { std.mem.Arena } { expect_ok(Baku.garment_material(cstr(name)?, mut out))? }
+    out[0]
+}
+
+/// What a garment is made of: a built-in fabric by name, or your own values.
+pub struct Fabric {
+    pub name: str = "cotton_poplin"
+    pub custom: Option<GarmentMaterial> = .None
+}
+/// Slick, heavy for its thickness, falls in liquid folds.
+pub fn Fabric.silk_charmeuse() -> Fabric { Fabric { name: "silk_charmeuse" } }
+/// Light, sheer and crisp; floats.
+pub fn Fabric.chiffon() -> Fabric { Fabric { name: "chiffon" } }
+/// Shirts: light with clean, sharp folds.
+pub fn Fabric.cotton_poplin() -> Fabric { Fabric { name: "cotton_poplin" } }
+/// Stretches and clings.
+pub fn Fabric.knit_jersey() -> Fabric { Fabric { name: "knit_jersey" } }
+/// Thick, soft, round folds.
+pub fn Fabric.heavy_fleece() -> Fabric { Fabric { name: "heavy_fleece" } }
+/// Crisp, and creases stay.
+pub fn Fabric.linen() -> Fabric { Fabric { name: "linen" } }
+/// Drapes evenly and recovers from creases.
+pub fn Fabric.wool_suiting() -> Fabric { Fabric { name: "wool_suiting" } }
+/// Stiff and heavy.
+pub fn Fabric.heavy_denim() -> Fabric { Fabric { name: "heavy_denim" } }
+/// Thick, few large folds, hardly any direction.
+pub fn Fabric.leather() -> Fabric { Fabric { name: "leather" } }
+pub fn Fabric.of(m: GarmentMaterial) -> Fabric { Fabric { custom: .Some { value: m } } }
+
+priv fn Fabric.values(f: Fabric) -> GarmentMaterial needs { Baku } fails { BaError } {
+    match f.custom {
+        .Some { value } => value,
+        .None => garment_material(f.name)?,
+    }
+}
+
+/// Mirrors `BaGarmentConfig` in baku.h.
+@repr(C)
+pub struct GarmentConfig {
+    pub fps: f32 = 24.0
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub air_density: f32 = 1.2
+    pub damping: f32 = 0.0
+    pub substeps: u32 = 0u32
+    pub self_collision: u32 = 1u32
+    pub settle_frames: u32 = 0u32
+    pub last_frame: u32 = 24u32
+}
+/// Mirrors `BaGarment` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentMesh {
+    pub id: u32 = 0u32
+    pub material: u32 = 0u32
+    pub layer: u32 = 0u32
+    pub rest: u32 = 0u32
+    pub folds: u32 = 0u32
+    pub warp: [f32; 3] = [0.0, 0.0, 1.0]
+    pub uv_scale: [f32; 2] = [0.0, 0.0]
+    pub smooth: u32 = 1u32
+    pub first_face_material: u32 = 0u32
+    pub face_material_count: u32 = 0u32
+}
+/// Mirrors `BaGarmentZone` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentZone {
+    pub garment: u32 = 0u32
+    pub kind: u32 = 0u32
+    pub group: u32 = 4294967295u32
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub value: [f32; 2] = [1.0, 1.0]
+}
+/// Mirrors `BaGarmentSeam` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentSeam {
+    pub garment: u32 = 0u32
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub start_frame: u32 = 0u32
+    pub frames: u32 = 0u32
+}
+/// Mirrors `BaGarmentCrease` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentCrease {
+    pub garment: u32 = 0u32
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub keep_angle: u32 = 0u32
+    pub angle: f32 = 0.0
+    pub min_angle: f32 = 0.0
+    pub stiffness: f32 = 1.0
+}
+/// Mirrors `BaGarmentChamber` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentChamber {
+    pub garment: u32 = 0u32
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub pressure: f32 = 0.0
+    pub sealed: u32 = 1u32
+}
+/// A mesh the cloth collides with, sampled every frame. Mirrors `BaGarmentBody` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentBody {
+    pub id: u32 = 0u32
+    pub friction: f32 = 1.0
+    pub gap: f32 = 0.001
+}
+pub fn GarmentBody.mesh(o: Obj) -> GarmentBody { GarmentBody { id: o.id } }
+/// Multiplies the friction of the fabric on this body.
+pub fn GarmentBody.with_friction(b: GarmentBody, friction: f32) -> GarmentBody { GarmentBody { friction, ..b } }
+/// Distance kept between the body and the cloth, metres.
+pub fn GarmentBody.with_gap(b: GarmentBody, gap: f32) -> GarmentBody { GarmentBody { gap, ..b } }
+
+/// Wind in m/s with slow gusts and eddies, relative to its speed. Mirrors `BaGarmentWind` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentWind {
+    pub velocity: [f32; 3] = [0.0, 0.0, 0.0]
+    pub gust: f32 = 0.25
+    pub turbulence: f32 = 0.35
+    pub eddy: f32 = 0.5
+    pub seed: u32 = 1u32
+}
+/// Mirrors `BaGarmentStats` in baku.h.
+@derive(Copy) @repr(C)
+pub struct GarmentStats {
+    pub frame: u32 = 0u32
+    pub vertices: u32 = 0u32
+    pub triangles: u32 = 0u32
+    pub solved: u32 = 0u32
+    pub loaded: u32 = 0u32
+    pub damaged: u32 = 0u32
+    pub crossings: u32 = 0u32
+    pub inside: u32 = 0u32
+    pub warp: [f32; 2] = [0.0, 0.0]
+    pub weft: [f32; 2] = [0.0, 0.0]
+    pub solve_ms: f32 = 0.0
+}
+
+priv struct GarmentPaint { zone: GarmentZone, group: str = "", weights: Vec<f32> = [] }
+priv struct GarmentStitch { seam: GarmentSeam, pairs: Vec<u32> = [] }
+priv struct GarmentPress { crease: GarmentCrease, edges: Vec<u32> = [] }
+priv struct GarmentAir { chamber: GarmentChamber, faces: Vec<u32> = [] }
+
+/// One mesh and how it is worn. Build it from `obj.garment(fabric)`.
+pub struct Garment {
+    pub obj: Obj
+    pub fabric: Fabric
+    pub mesh: GarmentMesh = GarmentMesh {}
+    priv panels: Vec<Fabric> = []
+    priv faces: Vec<u32> = []
+    priv paints: Vec<GarmentPaint> = []
+    priv stitches: Vec<GarmentStitch> = []
+    priv presses: Vec<GarmentPress> = []
+    priv airs: Vec<GarmentAir> = []
+}
+priv fn u32s(items: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in items { out.push(i) }
+    out
+}
+priv fn f32s(items: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in items { out.push(i) }
+    out
+}
+
+pub fn Obj.garment(o: Obj, fabric: Fabric) -> Garment { Garment { obj: o, fabric: fabric.clone() } }
+/// Worn order: a higher layer stays outside every lower one.
+pub fn Garment.layer(g: Garment, layer: u32) -> Garment {
+    Garment { mesh: GarmentMesh { layer, ..g.mesh }, ..g.clone() }
+}
+/// Direction of the lengthwise threads, in the object's space.
+pub fn Garment.warp(g: Garment, x: f32, y: f32, z: f32) -> Garment {
+    Garment { mesh: GarmentMesh { warp: [x, y, z], ..g.mesh }, ..g.clone() }
+}
+/// Takes the UV map as the sewing pattern, `u` and `v` metres per UV unit, warp
+/// along v. Zeros match the area of the mesh.
+pub fn Garment.pattern(g: Garment, u: f32, v: f32) -> Garment {
+    Garment { mesh: GarmentMesh { rest: BA_GARMENT_REST_UV, uv_scale: [u, v], ..g.mesh }, ..g.clone() }
+}
+/// Free of tension as it is posed at frame 0, instead of as it was modelled.
+pub fn Garment.fitted(g: Garment) -> Garment {
+    Garment { mesh: GarmentMesh { rest: BA_GARMENT_REST_POSE, ..g.mesh }, ..g.clone() }
+}
+/// Wants to lie flat, whatever shape it was modelled in.
+pub fn Garment.unfolded(g: Garment) -> Garment {
+    Garment { mesh: GarmentMesh { folds: BA_GARMENT_FOLDS_FLAT, ..g.mesh }, ..g.clone() }
+}
+/// Keeps the normals of the mesh instead of smooth ones.
+pub fn Garment.faceted(g: Garment) -> Garment {
+    Garment { mesh: GarmentMesh { smooth: 0u32, ..g.mesh }, ..g.clone() }
+}
+/// Several fabrics in one garment: for every face the number of its fabric.
+pub fn Garment.panels(g: Garment, fabrics: [Fabric], faces: [u32]) -> Garment {
+    let list: Vec<Fabric> = []
+    for f in fabrics { list.push(f.clone()) }
+    Garment { panels: list, faces: u32s(faces), ..g.clone() }
+}
+
+priv fn Garment.paint(g: Garment, kind: u32, value: [f32; 2], group: str, weights: [f32]) -> Garment {
+    let next = g.clone()
+    next.paints.push(GarmentPaint { zone: GarmentZone { kind, value }, group: group.clone(), weights: f32s(weights) })
+    next
+}
+/// Vertices of the group follow the object and its rig; weights between 0 and 1 hold softly.
+pub fn Garment.pinned(g: Garment, group: str) -> Garment {
+    g.paint(BA_GARMENT_ZONE_PIN, [1.0, 1.0], group, [])
+}
+/// The same with one weight per vertex.
+pub fn Garment.pinned_by(g: Garment, weights: [f32]) -> Garment {
+    g.paint(BA_GARMENT_ZONE_PIN, [1.0, 1.0], "", weights)
+}
+/// Elastic and ribbing: rest size along warp and weft, 0.8 pulls in by a fifth.
+/// An empty group takes the whole garment.
+pub fn Garment.elastic(g: Garment, group: str, warp: f32, weft: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_ELASTIC, [warp, weft], group, [])
+}
+pub fn Garment.elastic_by(g: Garment, weights: [f32], warp: f32, weft: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_ELASTIC, [warp, weft], "", weights)
+}
+/// Interfacing, hems and bands: bending stiffness times `factor`.
+pub fn Garment.stiffened(g: Garment, group: str, factor: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_STIFFEN, [factor, 1.0], group, [])
+}
+pub fn Garment.stiffened_by(g: Garment, weights: [f32], factor: f32) -> Garment {
+    g.paint(BA_GARMENT_ZONE_STIFFEN, [factor, 1.0], "", weights)
+}
+/// Sews vertices together, two numbers per stitch, closing over `frames` from
+/// `start`. Zero frames start closed. No pairs sew along edges without faces.
+pub fn Garment.sewn(g: Garment, pairs: [u32], start: u32, frames: u32) -> Garment {
+    let next = g.clone()
+    next.stitches.push(GarmentStitch { seam: GarmentSeam { start_frame: start, frames }, pairs: u32s(pairs) })
+    next
+}
+priv fn Garment.press(g: Garment, crease: GarmentCrease, edges: [u32]) -> Garment {
+    let next = g.clone()
+    next.presses.push(GarmentPress { crease, edges: u32s(edges) })
+    next
+}
+/// Presses a fold of `angle` radians along edges, two vertices per edge.
+pub fn Garment.pleated(g: Garment, edges: [u32], angle: f32, stiffness: f32) -> Garment {
+    g.press(GarmentCrease { angle, stiffness }, edges)
+}
+/// Presses every modelled fold of at least `min_angle` radians as it is.
+pub fn Garment.pressed(g: Garment, min_angle: f32, stiffness: f32) -> Garment {
+    g.press(GarmentCrease { keep_angle: 1u32, min_angle, stiffness }, [])
+}
+/// Air at `pressure` Pa inside a closed set of faces, or inside the whole
+/// garment without any. The amount of air stays.
+pub fn Garment.filled(g: Garment, faces: [u32], pressure: f32) -> Garment {
+    let next = g.clone()
+    next.airs.push(GarmentAir { chamber: GarmentChamber { pressure }, faces: u32s(faces) })
+    next
+}
+
+/// Garments that are solved together, and what is around them. Declared last:
+/// bodies and pins are sampled from frame 0 to `last_frame` when it is.
+pub struct Wardrobe {
+    pub garments: Vec<Garment> = []
+    pub bodies: Vec<GarmentBody> = []
+    pub wind: Option<GarmentWind> = .None
+    pub fps: f32 = 24.0
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub air_density: f32 = 1.2
+    pub damping: f32 = 0.0
+    /// 0 picks them from the speed and the mesh.
+    pub substeps: u32 = 0u32
+    pub self_collision: bool = true
+    /// Frames to come to rest before frame 0.
+    pub settle: u32 = 0u32
+    pub last_frame: u32 = 24u32
+    /// Folder that keeps solved frames.
+    pub cache: str = ""
+}
+
+pub fn Scene.wardrobe(s: Scene, w: Wardrobe) -> u32 needs { Baku } fails { BaError } {
+    let config: [GarmentConfig; 1] = [GarmentConfig {
+        fps: w.fps, gravity: w.gravity, air_density: w.air_density, damping: w.damping,
+        substeps: w.substeps, self_collision: if w.self_collision { 1u32 } else { 0u32 },
+        settle_frames: w.settle, last_frame: w.last_frame,
+    }]
+    let meshes: Vec<GarmentMesh> = []
+    let materials: Vec<GarmentMaterial> = []
+    let zones: Vec<GarmentZone> = []
+    let seams: Vec<GarmentSeam> = []
+    let creases: Vec<GarmentCrease> = []
+    let chambers: Vec<GarmentChamber> = []
+    let weights: Vec<f32> = []
+    let indices: Vec<u32> = []
+    let names = ""
+    let lines = 0u32
+    for g in w.garments {
+        same(s, g.obj.scene)?
+        let garment = meshes.len().to_u32()
+        let material = materials.len().to_u32()
+        materials.push(g.fabric.values()?)
+        for f in g.panels { materials.push(f.values()?) }
+        let first_face = indices.len().to_u32()
+        for f in g.faces { indices.push(material + 1u32 + f) }
+        meshes.push(GarmentMesh {
+            id: g.obj.id, material, first_face_material: first_face,
+            face_material_count: g.faces.len().to_u32(), ..g.mesh
+        })
+        for p in g.paints {
+            let first = weights.len().to_u32()
+            for v in p.weights { weights.push(v) }
+            let group = 4294967295u32
+            if !p.group.is_empty() {
+                group = lines
+                lines = lines + 1u32
+                names = "$names${p.group}\n"
+            }
+            zones.push(GarmentZone { garment, group, first, count: p.weights.len().to_u32(), ..p.zone })
+        }
+        for t in g.stitches {
+            let first = indices.len().to_u32()
+            for v in t.pairs { indices.push(v) }
+            seams.push(GarmentSeam { garment, first, count: t.pairs.len().to_u32() / 2u32, ..t.seam })
+        }
+        for p in g.presses {
+            let first = indices.len().to_u32()
+            for v in p.edges { indices.push(v) }
+            creases.push(GarmentCrease { garment, first, count: p.edges.len().to_u32() / 2u32, ..p.crease })
+        }
+        for a in g.airs {
+            let first = indices.len().to_u32()
+            for v in a.faces { indices.push(v) }
+            chambers.push(GarmentChamber { garment, first, count: a.faces.len().to_u32(), ..a.chamber })
+        }
+    }
+    let wind_val = w.wind ?? GarmentWind {}
+    let wind_arr: [GarmentWind; 1] = [wind_val]
+    let wind: Option<[GarmentWind]> = if w.wind.is_some() { .Some { value: wind_arr } } else { .None }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.garments(s.handle, config, meshes, materials, zones, seams, creases, chambers,
+            w.bodies, wind, weights, indices, opt_cstr(names)?, opt_cstr(w.cache)?, mut id))?
+    }
+    id
+}
+
+/// Strain, crossings and cost of the frame that was evaluated last.
+pub fn Scene.wardrobe_stats(s: Scene, index: u32) -> GarmentStats needs { Baku } fails { BaError } {
+    let stats: [GarmentStats; 1] = [GarmentStats {}]
+    expect_ok(Baku.garment_stats(s.handle, index, mut stats))?
+    stats[0]
+}
+
+test "garment ABI layouts match baku.h" {
+    assert std.mem.size_of<GarmentMaterial>() == 92u64
+    assert std.mem.size_of<GarmentConfig>() == 40u64
+    assert std.mem.size_of<GarmentMesh>() == 52u64
+    assert std.mem.size_of<GarmentZone>() == 28u64
+    assert std.mem.size_of<GarmentSeam>() == 20u64
+    assert std.mem.size_of<GarmentCrease>() == 28u64
+    assert std.mem.size_of<GarmentChamber>() == 20u64
+    assert std.mem.size_of<GarmentBody>() == 12u64
+    assert std.mem.size_of<GarmentWind>() == 28u64
+    assert std.mem.size_of<GarmentStats>() == 52u64
+}
+
+test "every fabric constructor names a fabric of the engine" {
+    provide { Baku } {
+        let all = [
+            Fabric.silk_charmeuse(), Fabric.chiffon(), Fabric.cotton_poplin(), Fabric.knit_jersey(),
+            Fabric.heavy_fleece(), Fabric.linen(), Fabric.wool_suiting(), Fabric.heavy_denim(), Fabric.leather(),
+        ]
+        for f in all {
+            let m = garment_material(f.name)?
+            assert m.kg_m2 > 0.0 && m.thickness > 0.0
+        }
+        let own = Fabric.of(GarmentMaterial { kg_m2: 0.5, ..garment_material("linen")? })
+        assert own.values()?.kg_m2 == 0.5
+        let bad = try { garment_material("cardboard")?; BA_OK } catch { BaError { status } => status }
+        assert bad == BA_INVALID_ARGUMENT
+    }
+}
+
+test "a wardrobe is declared, and refused with its scene untouched" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let sheet = s.plane("Sheet", 1.0, 1.0)?.at(0.0, 0.0, 1.0)?.vertex_group("Pin", [1.0, 1.0, 0.0, 0.0])?
+        let lining = s.plane("Lining", 1.0, 1.0)?.at(0.0, 0.0, 0.9)?
+        let table = s.box("Table", 1.0, 1.0, 0.2)?
+        let coat = sheet.garment(Fabric.linen()).layer(1u32).pinned("Pin").stiffened("Pin", 3.0).elastic("", 1.0, 0.9)
+        let wrong = Wardrobe { garments: [coat.clone(), lining.garment(Fabric.chiffon()).pinned("Nope")], last_frame: 2u32 }
+        let status = try { s.wardrobe(wrong)?; BA_OK } catch { BaError { status } => status }
+        assert status == BA_INVALID_ARGUMENT
+        let index = s.wardrobe(Wardrobe {
+            garments: [coat.clone(), lining.garment(Fabric.chiffon()).pinned_by([1.0, 0.0, 0.0, 0.0]).warp(0.0, 1.0, 0.0)],
+            bodies: [GarmentBody.mesh(table).with_friction(0.8).with_gap(0.002)],
+            wind: .Some { value: GarmentWind { velocity: [2.0, 0.0, 0.0] } },
+            last_frame: 2u32,
+        })?
+        assert index == 0u32
+        let twice = try { s.wardrobe(Wardrobe { garments: [coat] })?; BA_OK } catch { BaError { status } => status }
+        assert twice == BA_INVALID_ARGUMENT
+    }
+}

@@ -123,6 +123,7 @@ pub(super) struct Timeline {
     pub liquids: Vec<Arc<Mutex<liquid::Source>>>,
     pub snow: Vec<Arc<Mutex<snow::Source>>>,
     pub snow_liquid_coupling: Option<ba_snow_gpu::SnowLiquidCoupling>,
+    pub garments: Vec<Arc<Mutex<garment::Source>>>,
 }
 
 pub(super) struct Sample<'a> {
@@ -439,6 +440,12 @@ impl Timeline {
             || self.objects.curves.values().any(|c| !c.frames.is_empty())
         {
             self.objects.sample(scene.to_mut(), frame, &self.interp)?;
+        }
+        for source in &self.garments {
+            let mut guard = source
+                .lock()
+                .map_err(|_| engine("garment source poisoned"))?;
+            guard.dress(scene.to_mut(), frame)?;
         }
         if !self.modifiers.is_empty() {
             model::evaluate_modifiers(

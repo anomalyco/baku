@@ -2134,10 +2134,15 @@ pub(crate) fn add_shape_key(
     if geometry.positions.len() != xyz.len() {
         return Err(invalid("shape key point count"));
     }
-    for block in shape_key_blocks(ctx.engine, mesh_h)? {
+    let blocks = shape_key_blocks(ctx.engine, mesh_h)?;
+    for &block in &blocks {
         if dom(ctx.engine.value(block))?.string("name") == name {
             return Err(invalid("duplicate shape key"));
         }
+    }
+    if blocks.is_empty() {
+        // The first key of a mesh is what the others are relative to and has no weight.
+        dom(ctx.engine.shape_key_add(obj_h, "Basis", false))?;
     }
     let block = dom(ctx.engine.shape_key_add(obj_h, name, false))?;
     let flat: Vec<f32> = xyz.iter().flatten().copied().collect();

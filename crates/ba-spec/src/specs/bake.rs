@@ -981,8 +981,9 @@ fn cloth_options() -> Value {
     "description":"Fixed topology. Use ba.cloth.solve({objects,frames,preset}) or ba cloth solve; see cloth.presets. Keyed or shared meshes are copied for playback; the source mesh is retained. Uses scene gravity, fps, Pin or vertex_group_mass and modifier values unless overridden. Bakes absolute keys, disables upstream modifiers and removes CLOTH for portable rendering. Save the result as a new file.",
     "properties":{
         "relax_pins":{"type":"boolean","description":"Allow prescribed anchors to yield to the strain limit and contact. Omit for automatic release when fully pinned edges exceed 105% rest length."},
-        "preset":{"type":"string","enum":["cotton_twill","denim","wool_coat","silk","leather","jersey","linen"]},
-        "substeps":{"type":"integer","minimum":8,"maximum":20},
+        "method":{"type":"string","enum":["LAYERS","GARMENT"],"default":"LAYERS","description":"LAYERS solves the garments one after the other, each a collider of the next. GARMENT solves all of them together in the garment engine: woven cloth that hardly stretches, layers that push both ways in request order. It takes preset, substeps, wind and thickness only."},
+        "preset":{"type":"string","enum":["cotton_twill","denim","wool_coat","silk","leather","jersey","linen","silk_charmeuse","chiffon","cotton_poplin","knit_jersey","heavy_fleece","wool_suiting","heavy_denim"],"description":"LAYERS: cotton_twill, denim, wool_coat, silk, leather, jersey, linen. GARMENT: silk_charmeuse, chiffon, cotton_poplin (default), knit_jersey, heavy_fleece, linen, wool_suiting, heavy_denim, leather."},
+        "substeps":{"type":"integer","minimum":1,"description":"8 to 20 with LAYERS. GARMENT picks them from speed and mesh when left out."},
         "iterations":{"type":"integer","minimum":1,"maximum":2},
         "wind":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "thickness":{"type":"number","description":"Total external contact gap in metres."},

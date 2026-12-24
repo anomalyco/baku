@@ -2785,7 +2785,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 299 * std::mem::size_of::<usize>()
+        8 + 302 * std::mem::size_of::<usize>()
     );
 }
 
@@ -4577,4 +4577,478 @@ fn heavy_scene_mesh_swap_and_60_camera_target_keys_complete_fast() {
         edit_ms < 5_000.0,
         "expected mesh swap + 60 camera_key_target calls in ms, took {edit_ms:.2} ms"
     );
+}
+
+/// A sheet of `n` by `n` quads in the XZ plane, 1 m by 1 m, standing on z = 1.
+fn sheet_geometry(n: usize) -> MeshGeometry {
+    let mut positions = vec![];
+    let mut uvs = vec![];
+    let mut corner_verts = vec![];
+    let step = |i: usize| i as f32 / n as f32;
+    for j in 0..=n {
+        for i in 0..=n {
+            positions.push([step(i) - 0.5, 0.2, 1.0 + step(j)]);
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            for [a, b] in [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]] {
+                corner_verts.push((b * (n + 1) + a) as i32);
+                uvs.push([step(a), step(b)]);
+            }
+        }
+    }
+    let faces = n * n;
+    MeshGeometry {
+        positions,
+        edges: vec![],
+        face_offsets: (0..=faces as i32).map(|f| f * 4).collect(),
+        corner_verts,
+        uvs,
+        material_indices: vec![0; faces],
+        sharp_face: vec![true; faces],
+        sharp_edge: vec![],
+    }
+}
+
+/// A body with a spine that bows over ten frames, and a sheet on the same rig
+/// that is pinned along its upper edge and gets thickness and subdivision.
+fn garment_test_engine() -> (NativeEngine, EngineOverlay) {
+    let mut engine = NativeEngine::new().unwrap();
+    let data = engine.create(Kind::Armature, "RigData").unwrap();
+    let lower = engine
+        .create_bone(data, "Lower", [0.0; 3], [0.0, 0.0, 1.0], None)
+        .unwrap();
+    engine
+        .create_bone(data, "Upper", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], Some(lower))
+        .unwrap();
+    let rig = engine.create_object("Rig", Some(data)).unwrap();
+    engine.sync_armature_poses(data).unwrap();
+    let pose = engine.ptr(rig, "pose").unwrap().unwrap();
+    for bone in engine.collection_items(pose, "bones").unwrap() {
+        if engine.get_json(bone, "name").unwrap().as_str() == Some("Upper") {
+            engine.set_str(bone, "rotation_mode", "XYZ").unwrap();
+            for (frame, bow) in [(0.0, 0.0), (10.0, 0.8)] {
+                engine.set_vec(bone, "rotation_euler", &[bow, 0.0, 0.0]).unwrap();
+                engine
+                    .keyframe_insert(bone, "rotation_euler", -1, Some(frame))
+                    .unwrap();
+            }
+        }
+    }
+    let mut torso = cube_geometry();
+    for p in &mut torso.positions {
+        *p = [p[0] * 0.1, p[1] * 0.05, 1.5 + p[2] * 0.4];
+    }
+    let sheet = sheet_geometry(8);
+    for (name, geometry) in [("Torso", &torso), ("Cape", &sheet)] {
+        let object = create_mesh_object(&mut engine, name, geometry);
+        let count = geometry.positions.len();
+        engine
+            .vertex_group_assign(object, "Upper", &[], &vec![1.0; count], 0)
+            .unwrap();
+        let skin = engine.create_modifier(object, "ARMATURE", "Skin").unwrap();
+        engine.set_ptr(skin, "object", Some(rig)).unwrap();
+    }
+    let cape = engine.find(Kind::Object, "Cape").unwrap();
+    let top: Vec<f32> = (0..81).map(|i| if i >= 72 { 1.0 } else { 0.0 }).collect();
+    engine.vertex_group_assign(cape, "Pin", &[], &top, 0).unwrap();
+    engine.flush_deferred().unwrap();
+    (engine, EngineOverlay::default())
+}
+
+struct TestWardrobe {
+    config: BaGarmentConfig,
+    garments: Vec<BaGarment>,
+    zones: Vec<BaGarmentZone>,
+    bodies: Vec<BaGarmentBody>,
+    names: &'static std::ffi::CStr,
+    cache: Option<CString>,
+}
+
+impl TestWardrobe {
+    fn cape(scene: u64, last_frame: u32) -> Self {
+        Self {
+            config: BaGarmentConfig {
+                substeps: 10,
+                last_frame,
+                ..Default::default()
+            },
+            garments: vec![BaGarment {
+                id: find_id(scene, "Cape"),
+                ..Default::default()
+            }],
+            zones: vec![BaGarmentZone {
+                garment: 0,
+                kind: BA_GARMENT_ZONE_PIN,
+                group: 0,
+                first: 0,
+                count: 0,
+                value: [1.0; 2],
+            }],
+            bodies: vec![BaGarmentBody {
+                id: find_id(scene, "Torso"),
+                friction: 1.0,
+                gap: 0.001,
+            }],
+            names: c"Pin",
+            cache: None,
+        }
+    }
+
+    fn declare(&self, scene: u64) -> (BaStatus, u32) {
+        let mut fabric = [std::mem::MaybeUninit::<BaGarmentMaterial>::uninit()];
+        let mut out = u32::MAX;
+        let status = unsafe {
+            ok(
+                ba_garment_material(c"cotton_poplin".as_ptr(), fabric[0].as_mut_ptr()),
+                "garment material",
+            );
+            ba_scene_garments(
+                scene,
+                &self.config,
+                self.garments.as_ptr(),
+                self.garments.len(),
+                fabric.as_ptr().cast(),
+                1,
+                self.zones.as_ptr(),
+                self.zones.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                self.bodies.as_ptr(),
+                self.bodies.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                self.names.as_ptr(),
+                self.cache.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+}
+
+fn on_scene<T>(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    f: impl FnOnce(u64) -> T,
+) -> T {
+    engine
+        .defer_edit_no_flush(|eng| Ok(with_engine_scene_overlay(eng, overlay, f).0))
+        .unwrap()
+}
+
+/// World positions of an evaluated mesh.
+fn world_points(snapshot: &ba_scene_graph::Snapshot, name: &str) -> Vec<glam::Vec3> {
+    let entity = snapshot_entity_named(snapshot, name).unwrap();
+    let t = entity.transform;
+    let view = snapshot.mesh_view(entity.geometry).unwrap();
+    (0..view.positions.len())
+        .map(|i| {
+            let [x, y, z] = view.position(i).unwrap();
+            glam::Vec3::from_array(std::array::from_fn(|r| {
+                t[r * 4] * x + t[r * 4 + 1] * y + t[r * 4 + 2] * z + t[r * 4 + 3]
+            }))
+        })
+        .collect()
+}
+
+fn garment_stats(engine: &mut NativeEngine, overlay: &mut EngineOverlay) -> BaGarmentStats {
+    let mut stats = BaGarmentStats::default();
+    on_scene(engine, overlay, |scene| {
+        ok(
+            unsafe { ba_scene_garment_stats(scene, 0, &mut stats) },
+            "garment stats",
+        );
+    });
+    stats
+}
+
+#[test]
+fn direct_engine_garment_follows_its_rig_and_leaves_the_document_alone() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let skinned: Vec<_> = [0, 6, 10]
+        .map(|f| world_points(&export_scene_snapshot(&mut engine, &mut overlay, f), "Cape"))
+        .into();
+    engine.frame_set(0).unwrap();
+    let before = engine.exact_save().to_vec();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        assert_eq!(TestWardrobe::cape(scene, 10).declare(scene), (BaStatus::Ok, 0));
+    });
+    assert_eq!(engine.exact_save(), before, "sampling the bodies left edits behind");
+    assert_eq!(overlay.garment_source_count(), 1);
+    assert_eq!(overlay.total_garment_sim_steps(), 0, "nothing was rendered yet");
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["garment_sources"], 1);
+
+    let start = export_scene_snapshot(&mut engine, &mut overlay, 0);
+    for (a, b) in world_points(&start, "Cape").iter().zip(&skinned[0]) {
+        assert!(a.distance(*b) < 1e-5, "frame 0 is the starting pose");
+    }
+    let six = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 6), "Cape");
+    assert_eq!(overlay.total_garment_sim_steps(), 6);
+    for i in 72..81 {
+        assert!(six[i].distance(skinned[1][i]) < 1e-4, "pin {i} left the rig");
+    }
+    assert!(skinned[1][76].distance(skinned[0][76]) > 0.2, "the rig did not move");
+    assert!(six[4].distance(skinned[1][4]) > 0.05, "the free edge is still skinned");
+    assert!(six.iter().all(|p| p.is_finite()));
+
+    // Forward continues, backward is known, and other frames stay possible.
+    let ten = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 10), "Cape");
+    assert_eq!(overlay.total_garment_sim_steps(), 10);
+    let again = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 6), "Cape");
+    assert_eq!(again, six);
+    assert_eq!(overlay.total_garment_sim_steps(), 10, "a backward seek was solved again");
+    assert_ne!(ten, six);
+    let stats = garment_stats(&mut engine, &mut overlay);
+    assert_eq!((stats.frame, stats.vertices, stats.triangles), (6, 81, 128));
+    assert_eq!((stats.solved, stats.loaded, stats.damaged), (10, 0, 0));
+    assert!(stats.warp[0] <= stats.warp[1] && stats.warp[1] < 0.1, "{stats:?}");
+
+    engine.frame_set(0).unwrap();
+    assert_eq!(engine.exact_save(), before, "rendering changed the document");
+
+    // The same script again on the warm session continues the same solve.
+    on_scene(&mut engine, &mut overlay, |scene| {
+        assert_eq!(TestWardrobe::cape(scene, 10).declare(scene), (BaStatus::Ok, 0));
+    });
+    assert_eq!(overlay.garment_source_count(), 1);
+    assert_eq!(overlay.total_garment_sim_steps(), 10);
+    // Another wind of the script is another solve.
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut other = TestWardrobe::cape(scene, 10);
+        other.config.gravity = [0.0, 0.0, -1.6];
+        assert_eq!(other.declare(scene), (BaStatus::Ok, 0));
+    });
+    assert_eq!(overlay.garment_source_count(), 1);
+    assert_eq!(overlay.total_garment_sim_steps(), 0);
+}
+
+#[test]
+fn direct_engine_garment_modifiers_after_the_cloth_see_the_solved_cloth() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let cape = engine.find(Kind::Object, "Cape").unwrap();
+    let on = |engine: &mut NativeEngine, overlay: &mut EngineOverlay| {
+        on_scene(engine, overlay, |scene| {
+            assert_eq!(TestWardrobe::cape(scene, 4).declare(scene).0, BaStatus::Ok);
+        });
+        world_points(&export_scene_snapshot(engine, overlay, 4), "Cape")
+    };
+    let bare = on(&mut engine, &mut overlay);
+    let solid = engine.create_modifier(cape, "SOLIDIFY", "Thickness").unwrap();
+    engine
+        .set_json(solid, "thickness", serde_json::json!(0.02))
+        .unwrap();
+    let thick = on(&mut engine, &mut overlay);
+    assert_eq!(thick.len(), 2 * bare.len());
+    assert_eq!(overlay.total_garment_sim_steps(), 4, "thickness is no input of the solve");
+    for (i, p) in bare.iter().enumerate() {
+        let near = thick.iter().map(|q| q.distance(*p)).fold(f32::MAX, f32::min);
+        assert!(near < 0.021, "vertex {i} is {near} from the thick cloth");
+    }
+    engine.create_modifier(cape, "SUBSURF", "Smooth").unwrap();
+    let fine = on(&mut engine, &mut overlay);
+    assert!(fine.len() > 3 * thick.len());
+    // A rig after them would move the vertices they made, which no pin can follow.
+    let late = engine.create_modifier(cape, "LATTICE", "Late").unwrap();
+    let _ = late;
+    engine.frame_set(0).unwrap();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        assert_eq!(
+            TestWardrobe::cape(scene, 4).declare(scene).0,
+            BaStatus::InvalidArgument
+        );
+        assert!(ba_ffi::last_error_string().contains("Cape"));
+    });
+}
+
+#[test]
+fn direct_engine_garment_declaration_that_fails_changes_nothing() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        assert_eq!(TestWardrobe::cape(scene, 3).declare(scene).0, BaStatus::Ok);
+    });
+    let good = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 3), "Cape");
+    let before = engine.exact_save().to_vec();
+    type Spoil = fn(&mut TestWardrobe);
+    let spoilers: [(Spoil, &str); 8] = [
+        (|w| w.names = c"Nope", "Nope"),
+        (|w| w.zones[0].group = 7, "vertex group"),
+        (|w| w.zones[0].garment = 3, "garment 3"),
+        (|w| w.garments[0].material = 9, "material 9"),
+        (|w| w.garments[0].rest = 9, "rest"),
+        (|w| w.bodies[0].id = w.garments[0].id, "body"),
+        (|w| w.bodies[0].gap = -1.0, "Torso"),
+        (|w| w.config.fps = 0.0, "settings"),
+    ];
+    for (spoil, word) in spoilers {
+        on_scene(&mut engine, &mut overlay, |scene| {
+            let mut wrong = TestWardrobe::cape(scene, 3);
+            spoil(&mut wrong);
+            assert_eq!(wrong.declare(scene), (BaStatus::InvalidArgument, u32::MAX));
+            let said = ba_ffi::last_error_string();
+            assert!(said.contains(word), "{said}");
+        });
+        assert_eq!(engine.exact_save(), before, "{word}");
+        assert_eq!(overlay.garment_source_count(), 1, "{word}");
+    }
+    assert_eq!(
+        world_points(&export_scene_snapshot(&mut engine, &mut overlay, 3), "Cape"),
+        good
+    );
+    assert_eq!(overlay.total_garment_sim_steps(), 3);
+
+    let checkpoint = overlay.checkpoint();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut other = TestWardrobe::cape(scene, 3);
+        other.config.damping = 1.0;
+        assert_eq!(other.declare(scene).0, BaStatus::Ok);
+        assert_eq!(TestWardrobe::cape(scene, 3).declare(scene).0, BaStatus::InvalidArgument);
+    });
+    overlay.restore(&checkpoint);
+    assert_eq!(overlay.total_garment_sim_steps(), 3);
+}
+
+#[test]
+fn direct_engine_garment_frames_come_from_the_cache_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let solve = |last: u32| {
+        let (mut engine, mut overlay) = garment_test_engine();
+        on_scene(&mut engine, &mut overlay, |scene| {
+            let mut w = TestWardrobe::cape(scene, 5);
+            w.cache = Some(CString::new(folder.path().to_str().unwrap()).unwrap());
+            assert_eq!(w.declare(scene).0, BaStatus::Ok);
+        });
+        let points = world_points(&export_scene_snapshot(&mut engine, &mut overlay, last), "Cape");
+        (points, garment_stats(&mut engine, &mut overlay))
+    };
+    let (first, stats) = solve(5);
+    assert_eq!((stats.solved, stats.loaded), (5, 0));
+    let (second, stats) = solve(5);
+    assert_eq!((stats.solved, stats.loaded), (0, 1));
+    assert_eq!(first, second);
+    let shot = std::fs::read_dir(folder.path()).unwrap().next().unwrap().unwrap().path();
+    let file = shot.join("cloth_000005.bcloth");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    let (third, stats) = solve(5);
+    assert_eq!((stats.solved, stats.damaged), (5, 1));
+    assert_eq!(first, third);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn direct_engine_garment_blurs_by_the_motion_of_the_cloth() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        ok(ba_camera_set_shutter(scene, 0.5), "camera shutter");
+        assert_eq!(TestWardrobe::cape(scene, 6).declare(scene).0, BaStatus::Ok);
+    });
+    // The last frame blurs too.
+    let poses = [5, 6].map(|f| export_scene_snapshot(&mut engine, &mut overlay, f));
+    let points = poses.each_ref().map(|s| world_points(s, "Cape"));
+    let entity = snapshot_entity_named(&poses[1], "Cape").unwrap();
+    let motion = poses[1].mesh_view(entity.geometry).unwrap().record.deform;
+    assert_ne!(motion, ba_scene_graph::NULL, "the cloth has no deformation blur");
+    let bytes = |h| poses[1].bytes(h).unwrap();
+    let floats = |b: &[u8]| -> Vec<f32> {
+        b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    };
+    // The motion record ends with the hashes of its times and of its samples.
+    let record = bytes(motion);
+    let values = bytes(record[record.len() - 32..].try_into().unwrap());
+    let samples: Vec<Vec<f32>> = values
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|h| floats(bytes(*h)))
+        .collect();
+    assert_eq!(samples.len(), 3);
+    for (i, p) in points[1].iter().enumerate() {
+        let at = |s: usize| glam::Vec3::from_slice(&samples[s][3 * i..]);
+        assert!(at(1).distance(*p) < 1e-5, "the middle of the exposure is the frame");
+        let open = p.lerp(points[0][i], 0.25);
+        assert!(at(0).distance(open) < 1e-5, "vertex {i}");
+    }
+    assert!(samples[0] != samples[2]);
+}
+
+#[test]
+fn direct_engine_garments_share_meshes_and_become_bodies() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let cape = engine.find(Kind::Object, "Cape").unwrap();
+    let data = engine.ptr(cape, "data").unwrap();
+    let twin = engine.create_object("Twin", data).unwrap();
+    engine.set_vec(twin, "location", &[3.0, 0.0, 0.0]).unwrap();
+    engine.flush_deferred().unwrap();
+    let rest = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 4), "Twin");
+    let before = engine.exact_save().to_vec();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        assert_eq!(TestWardrobe::cape(scene, 4).declare(scene), (BaStatus::Ok, 0));
+        // The solved cape is what the second garment meets.
+        let mut second = TestWardrobe::cape(scene, 4);
+        second.bodies[0].id = second.garments[0].id;
+        second.garments[0].id = find_id(scene, "Twin");
+        second.names = c"Pin";
+        second.zones.clear();
+        assert_eq!(second.declare(scene), (BaStatus::Ok, 1));
+    });
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 4);
+    let twin = world_points(&snapshot, "Twin");
+    // Free fall for four frames, while the other user of the mesh hangs.
+    assert!(twin[40].z < rest[40].z - 0.1, "the twin did not fall");
+    let cape = world_points(&snapshot, "Cape");
+    assert!(cape[76].z > 1.5, "the cape fell with its twin");
+    assert_eq!(engine.exact_save(), before);
+}
+#[test]
+fn direct_engine_garment_pins_follow_shape_keys_of_a_mirrored_mesh() {
+    let (mut engine, mut overlay) = garment_test_engine();
+    let flag = create_mesh_object(&mut engine, "Flag", &sheet_geometry(8));
+    engine.set_vec(flag, "scale", &[-1.0, 1.0, 1.0]).unwrap();
+    engine.set_vec(flag, "location", &[2.0, 0.0, 0.0]).unwrap();
+    engine.flush_deferred().unwrap();
+    let raised: Vec<[f32; 3]> = (sheet_geometry(8).positions.iter())
+        .map(|p| [p[0], p[1] + 0.5, p[2]])
+        .collect();
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let id = find_id(scene, "Flag");
+        let mut key = 0;
+        unsafe {
+            ok(
+                ba_mesh_add_shape_key(scene, id, c"Out".as_ptr(), raised.as_ptr().cast(), 81, &mut key),
+                "shape key",
+            );
+        }
+        for (frame, value) in [(0, 0.0), (5, 1.0)] {
+            ok(ba_mesh_key_shape_key(scene, id, key, frame, value), "key shape key");
+        }
+        let top: Vec<f32> = (0..81).map(|i| (i >= 72) as u32 as f32).collect();
+        ok(
+            unsafe { ba_mesh_set_vertex_group(scene, id, c"Pin".as_ptr(), top.as_ptr(), 81) },
+            "vertex group",
+        );
+    });
+    let moved = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 5), "Flag");
+    on_scene(&mut engine, &mut overlay, |scene| {
+        let mut w = TestWardrobe::cape(scene, 5);
+        w.garments[0].id = find_id(scene, "Flag");
+        assert_eq!(w.declare(scene).0, BaStatus::Ok);
+    });
+    let solved = world_points(&export_scene_snapshot(&mut engine, &mut overlay, 5), "Flag");
+    for i in 72..81 {
+        assert!(solved[i].distance(moved[i]) < 1e-4, "pin {i} left its shape key");
+    }
+    assert!((moved[4].y - 0.7).abs() < 1e-4, "the key did not move the mesh");
+    assert!(solved[4].y < 0.65, "the hem still wears the shape key");
+    let stats = garment_stats(&mut engine, &mut overlay);
+    assert!(stats.warp[1] < 0.1 && stats.warp[0] > -0.2, "{stats:?}");
 }

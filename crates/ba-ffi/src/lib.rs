@@ -12,6 +12,7 @@ mod eval;
 pub mod ext;
 pub mod farm;
 mod film;
+mod garment;
 mod fluid;
 mod game_ops;
 pub mod host;
@@ -44,6 +45,7 @@ pub use engine::*;
 pub use ext::*;
 pub use farm::*;
 pub use film::*;
+pub use garment::*;
 pub use fluid::*;
 pub use game_ops::{
     ba_image_pack, ba_image_save_ex, ba_mesh_attr_add, ba_mesh_attr_names,

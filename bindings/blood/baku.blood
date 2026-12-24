@@ -589,6 +589,13 @@ pub extern service Baku {
     fn snow_contact(scene: u64, index: u32, solid: u32, @ptr mut out: [f32]) -> i32 = "ba_scene_snow_contact";
     fn snow_material(name: std.ffi.CStr, @ptr mut out: [SnowMaterial]) -> i32 = "ba_snow_material";
     fn couple_snow_liquid(scene: u64, @ptr cfg: Option<[SnowLiquidCoupling]>) -> i32 = "ba_scene_couple_snow_liquid";
+    fn garments(scene: u64, @ptr cfg: [GarmentConfig], garments: [GarmentMesh],
+                materials: [GarmentMaterial], zones: [GarmentZone], seams: [GarmentSeam],
+                creases: [GarmentCrease], chambers: [GarmentChamber], bodies: [GarmentBody],
+                @ptr wind: Option<[GarmentWind]>, weights: [f32], indices: [u32],
+                names: Option<std.ffi.CStr>, cache: Option<std.ffi.CStr>, mut out: u32) -> i32 = "ba_scene_garments";
+    fn garment_stats(scene: u64, index: u32, @ptr mut stats: [GarmentStats]) -> i32 = "ba_scene_garment_stats";
+    fn garment_material(name: std.ffi.CStr, @ptr mut out: [GarmentMaterial]) -> i32 = "ba_garment_material";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";

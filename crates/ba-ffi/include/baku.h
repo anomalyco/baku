@@ -1486,6 +1486,90 @@ BaStatus ba_host_arg_at(uint32_t index, uint8_t *out_key, size_t key_cap,
 /* Set the active scene's render engine (CYCLES, BLENDER_EEVEE, BLENDER_WORKBENCH). */
 BaStatus ba_scene_set_render_engine(BaScene scene, const char *engine_name);
 
+/* Garments: meshes deformed by the GPU cloth engine over the film, all of one
+ * call solved together so that layers push both ways. Declare them last: bodies
+ * and pins are sampled from frame 0 to last_frame + 1 (rigid, skinned,
+ * shape-keyed or simulated, with a constant triangle list). Film frame 0 is the
+ * start; frames are solved when a render first asks for them. Modifiers up to
+ * the last one that carries the mesh (armature, lattice, hook, ...) move the
+ * pins, all later ones (solidify, subdivision, ...) run on the solved cloth.
+ * SI units. Lists are spans of two shared pools, weights and indices. */
+enum { BA_GARMENT_REST_MESH = 0, BA_GARMENT_REST_POSE = 1, BA_GARMENT_REST_UV = 2 };
+enum { BA_GARMENT_FOLDS_AUTO = 0, BA_GARMENT_FOLDS_FLAT = 1, BA_GARMENT_FOLDS_SHAPE = 2 };
+enum { BA_GARMENT_ZONE_PIN = 0, BA_GARMENT_ZONE_ELASTIC = 1, BA_GARMENT_ZONE_STIFFEN = 2 };
+typedef struct {
+  float kg_m2, stretch[2], shear, poisson, max_stretch[2]; /* warp, weft; N/m */
+  float bend[3], bend_hardening; /* warp, weft, bias; N m */
+  float crease_angle, crease_rate; /* radians, 1/s; INFINITY never creases */
+  float damping[2], thickness;
+  float friction[2], body_friction[2]; /* static, kinetic */
+  float drag, skin_drag, lift;
+} BaGarmentMaterial;
+typedef struct {
+  float fps, gravity[3], air_density, damping;
+  uint32_t substeps; /* 0 picks them from the speed and the mesh */
+  uint32_t self_collision;
+  uint32_t settle_frames; /* solved before frame 0 with everything held still */
+  uint32_t last_frame;
+} BaGarmentConfig;
+typedef struct {
+  uint32_t id, material, layer; /* a higher layer stays outside every lower one */
+  uint32_t rest;  /* the modelled mesh, the pose at frame 0 or the UV map as pattern */
+  uint32_t folds; /* AUTO is FLAT for a UV pattern, else SHAPE */
+  float warp[3];     /* thread direction in the object's space; a UV pattern has it along v */
+  float uv_scale[2]; /* metres per UV unit; 0, 0 matches the area of the mesh */
+  uint32_t smooth;   /* smooth normals instead of the modelled ones */
+  uint32_t first_face_material, face_material_count; /* indices: one per face, or none */
+} BaGarment;
+typedef struct {
+  uint32_t garment, kind;
+  uint32_t group; /* line of names; UINT32_MAX uses weights, or 1 everywhere without any */
+  uint32_t first, count; /* weights: one per vertex, 0 to 1 */
+  float value[2]; /* pin strength; warp and weft size; stiffness factor */
+} BaGarmentZone;
+typedef struct {
+  uint32_t garment, first, count; /* indices: vertex pairs; count 0 sews edges without faces */
+  uint32_t start_frame, frames;   /* 0, 0 starts closed */
+} BaGarmentSeam;
+typedef struct {
+  uint32_t garment, first, count; /* indices: edges; count 0 takes all folded by min_angle */
+  uint32_t keep_angle; /* keeps the modelled fold instead of angle */
+  float angle, min_angle, stiffness; /* radians; relative to the fabric */
+} BaGarmentCrease;
+typedef struct {
+  uint32_t garment, first, count; /* indices: faces; count 0 takes the whole garment */
+  float pressure; /* Pa above the air around it */
+  uint32_t sealed;
+} BaGarmentChamber;
+typedef struct { uint32_t id; float friction, gap; } BaGarmentBody;
+typedef struct { float velocity[3], gust, turbulence, eddy; uint32_t seed; } BaGarmentWind;
+typedef struct {
+  uint32_t frame, vertices, triangles;
+  uint32_t solved, loaded, damaged; /* frames so far; damaged ones were solved again */
+  uint32_t crossings, inside; /* crossing triangle pairs, vertices inside bodies */
+  float warp[2], weft[2]; /* 1st and 99th percentile of the strain */
+  float solve_ms;
+} BaGarmentStats;
+/* names holds vertex group names, one per line. wind, names and cache_dir may be
+ * null. Cached frames live in a folder named by the first 16 hex digits of the
+ * BLAKE3 of every input and the solver. */
+BaStatus ba_scene_garments(BaScene scene, const BaGarmentConfig *cfg,
+                           const BaGarment *garments, size_t garment_count,
+                           const BaGarmentMaterial *materials, size_t material_count,
+                           const BaGarmentZone *zones, size_t zone_count,
+                           const BaGarmentSeam *seams, size_t seam_count,
+                           const BaGarmentCrease *creases, size_t crease_count,
+                           const BaGarmentChamber *chambers, size_t chamber_count,
+                           const BaGarmentBody *bodies, size_t body_count,
+                           const BaGarmentWind *wind,
+                           const float *weights, size_t weight_count,
+                           const uint32_t *indices, size_t index_count,
+                           const char *names, const char *cache_dir, uint32_t *out);
+/* Measures the frame evaluated last. */
+BaStatus ba_scene_garment_stats(BaScene scene, uint32_t index, BaGarmentStats *stats);
+/* silk_charmeuse, chiffon, cotton_poplin, knit_jersey, heavy_fleece, linen,
+ * wool_suiting, heavy_denim, leather. */
+BaStatus ba_garment_material(const char *name, BaGarmentMaterial *out);
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
@@ -2035,6 +2119,20 @@ typedef struct BaHostApi {
       size_t *out_key_len, uint8_t *out_val, size_t val_cap,
       size_t *out_val_len);
   BaStatus (*scene_set_render_engine)(BaScene scene, const char *engine_name);
+  BaStatus (*scene_garments)(BaScene scene, const BaGarmentConfig *cfg,
+                             const BaGarment *garments, size_t garment_count,
+                             const BaGarmentMaterial *materials, size_t material_count,
+                             const BaGarmentZone *zones, size_t zone_count,
+                             const BaGarmentSeam *seams, size_t seam_count,
+                             const BaGarmentCrease *creases, size_t crease_count,
+                             const BaGarmentChamber *chambers, size_t chamber_count,
+                             const BaGarmentBody *bodies, size_t body_count,
+                             const BaGarmentWind *wind,
+                             const float *weights, size_t weight_count,
+                             const uint32_t *indices, size_t index_count,
+                             const char *names, const char *cache_dir, uint32_t *out);
+  BaStatus (*scene_garment_stats)(BaScene scene, uint32_t index, BaGarmentStats *stats);
+  BaStatus (*garment_material)(const char *name, BaGarmentMaterial *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

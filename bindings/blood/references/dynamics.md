@@ -34,6 +34,7 @@ flag.cloth(baku.Cloth { frames: 48, wind: [0.0,-3.0,0.0] },[0.0,0.0,1.0,1.0],[fl
 ```
 
 - Cloth: one pin weight per point. `fabric` 0–6: cotton twill, denim, wool coat, silk, leather, jersey, linen. `4294967295` uses custom mass, compliance, drag, lift and friction. Use a tessellated mesh for wrinkles.
+- Garments: `s.wardrobe(baku.Wardrobe { garments: [obj.garment(baku.Fabric.linen()).pinned("Shoulders")], bodies: [baku.GarmentBody.mesh(torso)], last_frame: 48u32 })?` solves woven cloth with two-way layers, seams, pleats and wind. Frames are solved when a render asks for them; exposure uses the motion of the solved cloth. See `cloth.blood` and `examples/first_garment.blood`.
 - `o.soft_body(clothSettings,baku.SoftBody { resolution: 8, material: 4 },pins,colliderIds)?` generates a tetrahedral cage for a closed mesh. Presets 0–5: flesh, muscle, foam, silicone, jelly, firm rubber. `4294967295` selects custom SI coefficients.
 - Rigid shape 0 box (world half extents), 1 sphere (radius), 2 capsule (radius, half segment), 3 hull, 4 triangle mesh. Mass 0 follows a static or keyed pose. Dynamic objects must be unparented and unkeyed. Velocity is m/s; angular velocity is rad/s.
 - `s.curves("Line",material,[0.0,0.0,0.0, 0.0,0.0,0.3, 0.04,0.0,0.6],[0.01,0.006,0.001],[0,3])?` creates native Cycles strand keys. Offsets begin at zero, end at total keys and delimit strands of at least two points. Radius is per point. Wire `hair_bsdf` or `principled_hair_bsdf` to `surface`.

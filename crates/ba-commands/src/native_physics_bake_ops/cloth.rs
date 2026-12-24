@@ -7,6 +7,7 @@
 //! [`point_cache`]), so the document keeps its modifier and its mesh.
 
 pub(crate) mod colliders;
+mod garment;
 pub(crate) mod point_cache;
 pub(crate) mod sim;
 
@@ -19,9 +20,22 @@ use glam::Vec3;
 use serde_json::{Value, json};
 use sim::{CLOTH, Layer, Mesh, Outcome, Selection, Subject, failed};
 
+/// How the garments of a request are solved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Method {
+    /// One solver per garment, each a collider of the next.
+    #[default]
+    Layers,
+    /// The garment engine: one solve with contacts both ways.
+    Garment,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
+    #[serde(default)]
+    method: Method,
     preset: Option<String>,
     substeps: Option<u32>,
     iterations: Option<u32>,
@@ -171,6 +185,16 @@ pub(crate) fn bake_staged(
         ));
     }
     let (start, end) = (request.frame_start as i32, request.frame_end as i32);
+    if options.method == Method::Garment {
+        return sim::bake(
+            ctx,
+            CLOTH,
+            request,
+            batch,
+            |ctx, selection| garment::solve(ctx, selection, &options, start, end),
+            garment::metrics,
+        );
+    }
     sim::bake(
         ctx,
         CLOTH,
@@ -291,6 +315,27 @@ fn material(
     Ok((fabric, s, group))
 }
 
+/// Weights of the pin group, by default the one named `Pin`; none pins nothing.
+fn pin_weights(
+    engine: &NativeEngine,
+    object: ba_core::dom::Handle,
+    mut group: String,
+    count: usize,
+) -> sim::Result<Vec<f32>> {
+    if group.is_empty() {
+        let groups = engine
+            .mesh_vertex_group_names(object)
+            .map_err(|error| scene::shim("reading vertex group names", error))?;
+        if !groups.iter().any(|name| name == "Pin") {
+            return Ok(vec![0.; count]);
+        }
+        group = "Pin".into();
+    }
+    engine
+        .vertex_group_weights(object, &group, count)
+        .map_err(|error| scene::shim(&format!("reading vertex group '{group}'"), error))
+}
+
 /// Whether a garment collides with collision objects and earlier garments.
 fn collides(engine: &NativeEngine, subject: &Subject) -> sim::Result<bool> {
     let modifier = sim::modifier(engine, &subject.name, subject.modifier())?;
@@ -339,7 +384,7 @@ fn solve(
         let mesh = Mesh::simulated(engine, &subject.name, CLOTH)?;
         let mut rest = Vec::with_capacity(mesh.n);
         let world = mesh.sample(engine, &mut rest)?;
-        let (mut fabric, s, mut group) = material(engine, subject, bodies.margin, options)?;
+        let (mut fabric, s, group) = material(engine, subject, bodies.margin, options)?;
         if options.preset.is_none() {
             let area = mesh
                 .triangles
@@ -352,21 +397,7 @@ fn solve(
             fabric.kg_m2 *= mesh.n as f32 / area;
         }
         let object = scene::object(engine, &subject.name)?;
-        if group.is_empty() {
-            let groups = engine
-                .mesh_vertex_group_names(object)
-                .map_err(|error| scene::shim("reading vertex group names", error))?;
-            if groups.iter().any(|name| name == "Pin") {
-                group = "Pin".into();
-            }
-        }
-        let pins = if group.is_empty() {
-            vec![0.; mesh.n]
-        } else {
-            engine
-                .vertex_group_weights(object, &group, mesh.n)
-                .map_err(|error| scene::shim(&format!("reading vertex group '{group}'"), error))?
-        };
+        let pins = pin_weights(engine, object, group, mesh.n)?;
         let topology =
             Topology::new(&rest, &mesh.triangles, &mesh.sides, &pins, fabric).map_err(failed)?;
         let mut settings = s;

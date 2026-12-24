@@ -26,7 +26,8 @@ pub(crate) mod shader_ops;
 pub(crate) mod spatial_render;
 pub use doc_fallback::*;
 pub use overlay::{
-    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_materialize_overlay,
+    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_dress_garments,
+    engine_materialize_overlay,
     engine_qa_summary, engine_qa_summary_with_overlay,
 };
 
@@ -1086,20 +1087,30 @@ impl EngineCtx<'_> {
             .map(|target| i32::try_from(target).map_err(|_| invalid("frame outside scene range")))
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
-        let checkpoint = need_switch.then(|| self.engine.checkpoint());
-        let prev_mat = need_switch
+        // Garments are put in place for this snapshot only: the document keeps
+        // the mesh and the modifiers as they were authored.
+        let garments = self.overlay.garments();
+        let transient = need_switch || !garments.is_empty();
+        let checkpoint = transient.then(|| self.engine.checkpoint());
+        let prev_mat = transient
             .then(|| {
                 (self.overlay.has_liquids() || self.overlay.has_materialized_objects())
                     .then(|| self.overlay.save_materialized_state())
             })
             .flatten();
-        let result = (|| -> Result<(Arc<ba_scene_graph::Snapshot>, HashMap<String, ba_scene_graph::Id>)> {
+        type Rendered = (
+            Arc<ba_scene_graph::Snapshot>,
+            HashMap<String, ba_scene_graph::Id>,
+            crate::garment::Exposed,
+        );
+        let result = (|| -> Result<Rendered> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
             }
             if self.overlay.has_liquids() || self.overlay.has_materialized_objects() {
                 overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
             }
+            crate::garment::dress(self.engine, &garments, render_frame)?;
             self.engine.flush_deferred_eval().map_err(shim_err)?;
             self.engine.flush_deferred().map_err(shim_err)?;
             let mut materials = HashMap::new();
@@ -1111,7 +1122,14 @@ impl EngineCtx<'_> {
                     }
                 }
             }
-            Ok((self.engine.snapshot(), materials))
+            let snapshot = self.engine.snapshot();
+            let exposed = match garments.is_empty() {
+                true => vec![],
+                false => {
+                    crate::garment::expose(self.engine, &garments, render_frame, &snapshot)?
+                }
+            };
+            Ok((snapshot, materials, exposed))
         })();
         if let Some(checkpoint) = checkpoint {
             let restored = self.engine.restore(&checkpoint).map_err(shim_err);
@@ -1120,8 +1138,14 @@ impl EngineCtx<'_> {
             }
             restored?;
         }
-        let (snapshot, engine_materials) = result?;
-        overlay::merge_overlay_snapshot(self.overlay, snapshot, render_frame, &engine_materials)
+        let (snapshot, engine_materials, exposed) = result?;
+        overlay::merge_overlay_snapshot(
+            self.overlay,
+            snapshot,
+            render_frame,
+            &engine_materials,
+            exposed,
+        )
     }
 }
 
