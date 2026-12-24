@@ -8,6 +8,7 @@ use super::Frame;
 use super::assembly::{Assembly, join};
 use super::body::Fence;
 use super::bvh::{self, Bvh, Motion};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::guard::Guard;
 use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
@@ -16,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::collections::HashMap;
 use std::sync::Arc;
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass, ComputePipeline};
+use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline};
 
 /// Solver steps per substep. They start from the pushes of the last substep.
 const STEPS: usize = 4;

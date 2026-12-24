@@ -8,13 +8,14 @@
 //! reach s² times as far as one and keep the stiffness of every smooth bend exact.
 use super::Frame;
 use super::assembly::{Assembly, Hinge};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
 use std::any::Any;
 use std::collections::HashMap;
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 /// What a pass may leave of the shortest folds. Below 1/3, where they would
 /// start to swing from substep to substep.

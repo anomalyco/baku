@@ -3,6 +3,7 @@
 //! seam costs nothing, cannot open and bends like the cloth around it.
 use super::assembly::{Assembly, SeamPair, join};
 use super::coarse::{gradients, upright};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::membrane::Slopes;
 use super::sim::{Core, Stage, Tick, V};
@@ -12,7 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec4};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 /// Strain that the thread may put into the edges while the seam is closing.
 const PULL: f32 = 0.005;

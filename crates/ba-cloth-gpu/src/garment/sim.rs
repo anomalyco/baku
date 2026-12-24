@@ -1,5 +1,6 @@
 //! Substep loop. Stages own their buffers and kernels and run in a fixed order.
 use super::assembly::{Assembly, SeamPair, closed_from_start};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::{Body, Config, Frame, Garment, seam};
 use crate::{Point, Result};
@@ -9,7 +10,7 @@ use glam::Vec4;
 use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 pub(crate) type V = [f32; 4];
 pub(crate) const STATUS_WORDS: usize = 64;
@@ -24,6 +25,7 @@ struct Substep {
     gravity: V,
     time: V,
     counts: [u32; 4],
+    keep: V,
 }
 
 /// Cloth state shared by all stages. Garments are concatenated in input order.
@@ -38,6 +40,8 @@ pub(crate) struct Core {
     pub velocity: Buffer,
     pub repair: Buffer,
     pub status: Buffer,
+    /// Movement of each vertex by the pull of its threads in the last substep.
+    pub pulled: Buffer,
 }
 
 /// One substep as seen by a stage that is encoding its dispatches.
@@ -119,11 +123,17 @@ pub struct Simulation {
     /// Status and positions, read back together once per frame.
     result: Buffer,
     clock: Option<Clock>,
+    /// Ends the measured time of a stage: it waits for all that came before.
+    fence: wgpu::ComputePipeline,
+    /// Dispatches of each part in the last frame.
+    dispatches: Vec<u32>,
     /// Milliseconds the CPU took to record the last frame.
     encoding: f32,
     /// Usual edge length, and the longest way of a vertex in the last frame.
     edge: f32,
     way: f32,
+    /// Length of the last substep, 0 before the first.
+    dt: f32,
     last: Vec<V>,
     frame: u32,
     #[cfg(test)]
@@ -131,11 +141,19 @@ pub struct Simulation {
 }
 
 /// Times every part of every substep when `BA_CLOTH_TIMINGS` is set. The parts
-/// then run in passes of their own, which costs a little.
+/// then run in passes of their own with a wait after each, which costs a little.
 struct Clock {
     queries: wgpu::QuerySet,
     ticks: Buffer,
-    names: Vec<&'static str>,
+}
+
+/// What one stage cost in the last frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub name: &'static str,
+    /// On the GPU. 0 unless `BA_CLOTH_TIMINGS` is set.
+    pub ms: f32,
+    pub dispatches: u32,
 }
 
 impl Core {
@@ -173,17 +191,17 @@ impl Core {
     }
 }
 
-/// Speed at which a pull must cross the mesh, m/s. At 24 frames per second a
-/// sheet hung by two corners keeps its corners whole from 40 substeps on with
-/// 14 mm edges and from 120 on with 4.5 mm.
-const REACH: f32 = 13.5;
-/// Steps per second that falling and swinging need, however coarse the mesh.
+/// Steps per second that falling, swinging and folding need. A finer mesh needs
+/// no more: pulls cross the cloth on the coarse levels, not edge by edge.
 const RATE: f32 = 960.;
+/// Share of the pull that a substep takes over from the last one. All of it would
+/// make the cloth ring: what is wrong in it has to fade.
+const KEEP: f32 = 0.7;
 
 /// Substeps for a frame of `seconds` in which nothing moves further than `way`:
-/// enough for pulls to spread, and for everything to move less than an edge at a time.
+/// more than usual only where things would pass more than an edge in one step.
 fn choose(edge: f32, seconds: f32, way: f32) -> u32 {
-    let steps = ((REACH * seconds).max(way) / edge).max(RATE * seconds);
+    let steps = (way / edge).max(RATE * seconds);
     // Rounding must not add a step to a whole number.
     (steps - 1e-3).ceil().max(1.) as u32
 }
@@ -266,6 +284,7 @@ impl Simulation {
             velocity: gpu::storage::<V>(&ctx, "cloth velocity", n, Usage::empty())?,
             repair: gpu::storage::<V>(&ctx, "cloth repair", n, Usage::empty())?,
             status: gpu::storage::<u32>(&ctx, "cloth status", STATUS_WORDS, Usage::empty())?,
+            pulled: gpu::storage::<V>(&ctx, "cloth pulled", n, Usage::empty())?,
             ctx: ctx.clone(),
         };
         let goals: Vec<[V; 2]> = assembly
@@ -298,9 +317,12 @@ impl Simulation {
             goals,
             result: gpu::storage::<V>(&ctx, "cloth result", STATUS_WORDS / 4 + n, Usage::empty())?,
             clock: None,
+            fence: kernel("fence"),
+            dispatches: vec![],
             encoding: 0.,
             edge: usual_edge(assembly),
             way: 0.,
+            dt: 0.,
             last: positions,
             predict: kernel("predict"),
             finish: kernel("finish"),
@@ -333,7 +355,7 @@ impl Simulation {
 
     fn live(&self) -> Vec<&Buffer> {
         let stages = self.forces.iter().chain(&self.stages);
-        [&self.core.position, &self.core.velocity]
+        [&self.core.position, &self.core.velocity, &self.core.pulled]
             .into_iter()
             .chain(stages.flat_map(|s| s.state()))
             .collect()
@@ -369,6 +391,13 @@ impl Simulation {
             self.uniform = substeps(&self.core.ctx, self.stride, count);
             self.shared = self.core.share(&self.uniform);
         }
+        // Pulls are kept times the squared time step, so they change with it.
+        let change = if self.dt > 0. {
+            (dt / self.dt).powi(2)
+        } else {
+            1.
+        };
+        self.dt = dt;
         let mut params = vec![0u8; bytes];
         let [gx, gy, gz] = self.config.gravity;
         for (k, slot) in params.chunks_exact_mut(self.stride).enumerate() {
@@ -386,6 +415,7 @@ impl Simulation {
                     k as u32,
                     count,
                 ],
+                keep: [if k == 0 { KEEP * change } else { KEEP }, 0., 0., 0.],
             };
             slot[..size_of::<Substep>()].copy_from_slice(bytemuck::bytes_of(&step));
         }
@@ -450,7 +480,7 @@ impl Simulation {
             return Ok(());
         }
         let ctx = &self.core.ctx;
-        let stamps = 2 * self.parts().len() as u32 * count;
+        let stamps = self.parts().len() as u32 * count + 1;
         if !ctx
             .device
             .features()
@@ -480,31 +510,40 @@ impl Simulation {
                 usage: Usage::QUERY_RESOLVE | Usage::COPY_SRC,
                 mapped_at_creation: false,
             }),
-            names: self.parts(),
         });
         Ok(())
     }
 
-    /// GPU milliseconds of each part of the last frame. Empty unless
-    /// `BA_CLOTH_TIMINGS` is set.
-    pub fn timings(&self) -> Result<Vec<(&'static str, f32)>> {
-        let Some(clock) = &self.clock else {
-            return Ok(vec![]);
-        };
-        let ctx = &self.core.ctx;
-        let ticks: Vec<u64> = ctx
-            .read_buffer_typed(&clock.ticks, clock.queries.count() as usize)
-            .map_err(|e| e.to_string())?;
-        let ms = ctx.queue.get_timestamp_period() * 1e-6;
-        let mut out: Vec<(&str, f32)> = clock.names.iter().map(|name| (*name, 0.)).collect();
-        // A pass may start its clock while earlier work still runs, so only the ends count.
-        let ends = ticks.iter().skip(1).step_by(2);
-        let ends: Vec<u64> = ticks.iter().take(1).chain(ends).copied().collect();
-        for (k, pair) in ends.windows(2).enumerate() {
-            out[k % clock.names.len()].1 += pair[1].saturating_sub(pair[0]) as f32 * ms;
+    /// What every part of the last frame cost. Milliseconds are those of the GPU
+    /// and need `BA_CLOTH_TIMINGS`.
+    pub fn costs(&self) -> Result<Vec<Part>> {
+        let mut out: Vec<Part> = self
+            .parts()
+            .into_iter()
+            .zip(&self.dispatches)
+            .map(|(name, &dispatches)| Part {
+                name,
+                ms: 0.,
+                dispatches,
+            })
+            .collect();
+        if let Some(clock) = &self.clock {
+            let ctx = &self.core.ctx;
+            let ticks: Vec<u64> = ctx
+                .read_buffer_typed(&clock.ticks, clock.queries.count() as usize)
+                .map_err(|e| e.to_string())?;
+            let ms = ctx.queue.get_timestamp_period() * 1e-6;
+            let count = out.len();
+            for (k, pair) in ticks.windows(2).enumerate() {
+                out[k % count].ms += pair[1].saturating_sub(pair[0]) as f32 * ms;
+            }
         }
-        out.push(("Encode (CPU)", self.encoding));
         Ok(out)
+    }
+
+    /// Milliseconds the CPU took to record the last frame.
+    pub fn recording(&self) -> f32 {
+        self.encoding
     }
 
     fn run(&mut self, count: u32, restore: bool) {
@@ -522,29 +561,43 @@ impl Simulation {
             count,
             offset: index * self.stride as u32,
         });
+        let mut dispatches = vec![0; parts];
         if let Some(clock) = &self.clock {
+            let stamp = |encoder: &mut wgpu::CommandEncoder, index| {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &clock.queries,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(index),
+                    }),
+                });
+                pass.set_bind_group(0, &self.shared, &[0]);
+                pass.set_bind_group(1, &self.own, &[]);
+                pass.set_pipeline(&self.fence);
+                pass.dispatch_workgroups(1, 1, 1);
+            };
+            stamp(&mut encoder, 0);
             for tick in ticks {
-                for part in 0..parts {
-                    let stamp = 2 * (tick.index * parts as u32 + part as u32);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                            query_set: &clock.queries,
-                            beginning_of_pass_write_index: Some(stamp),
-                            end_of_pass_write_index: Some(stamp + 1),
-                        }),
-                    });
+                for (part, count) in dispatches.iter_mut().enumerate() {
+                    let pass = encoder.begin_compute_pass(&Default::default());
+                    let mut pass = ComputePass::new(pass);
                     pass.set_bind_group(0, &self.shared, &[tick.offset]);
                     self.encode(&mut pass, part, tick);
+                    *count += pass.dispatches;
+                    drop(pass);
+                    stamp(&mut encoder, tick.index * parts as u32 + part as u32 + 1);
                 }
             }
             encoder.resolve_query_set(&clock.queries, 0..clock.queries.count(), &clock.ticks, 0);
         } else {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = ComputePass::new(encoder.begin_compute_pass(&Default::default()));
             for tick in ticks {
                 pass.set_bind_group(0, &self.shared, &[tick.offset]);
-                for part in 0..parts {
+                for (part, count) in dispatches.iter_mut().enumerate() {
+                    let before = pass.dispatches;
                     self.encode(&mut pass, part, tick);
+                    *count += pass.dispatches - before;
                 }
             }
         }
@@ -553,6 +606,7 @@ impl Simulation {
         let points = (self.core.vertices * size_of::<V>()) as u64;
         encoder.copy_buffer_to_buffer(position, 0, &self.result, status.size(), points);
         ctx.queue.submit([encoder.finish()]);
+        self.dispatches = dispatches;
         self.encoding = start.elapsed().as_secs_f32() * 1000.;
     }
 
@@ -649,6 +703,9 @@ impl Simulation {
         let velocities: Vec<V> = ctx
             .read_buffer_typed(&self.core.velocity, self.core.vertices)
             .map_err(|e| e.to_string())?;
+        let pulled: Vec<V> = ctx
+            .read_buffer_typed(&self.core.pulled, self.core.vertices)
+            .map_err(|e| e.to_string())?;
         let assembly = Assembly::sewn(&self.garments, &closed)?;
         let mut next = Self::build(
             ctx,
@@ -660,6 +717,8 @@ impl Simulation {
         )?;
         let n = next.core.vertices;
         let (mut x, mut v) = (vec![Vec4::ZERO; n], vec![Vec4::ZERO; n]);
+        // The same pull moves the joint mass less: by the mean, as with speed.
+        let mut p = vec![Vec4::ZERO; n];
         let mut mass = vec![0f32; n];
         let mut joined = vec![false; self.core.vertices];
         for (&old, &new) in self.vertex_of.iter().zip(&next.vertex_of) {
@@ -671,6 +730,8 @@ impl Simulation {
                 x[new] += away * share;
                 let faster = Vec4::from(velocities[old]) - v[new];
                 v[new] += faster * share;
+                let further = Vec4::from(pulled[old]) - p[new];
+                p[new] += further * share;
             }
         }
         for (i, x) in x.iter_mut().enumerate() {
@@ -679,6 +740,11 @@ impl Simulation {
         }
         let x: Vec<V> = x.iter().map(|x| x.to_array()).collect();
         let v: Vec<V> = v.iter().map(|v| v.to_array()).collect();
+        let p: Vec<V> = p.iter().map(|p| p.to_array()).collect();
+        next.core
+            .ctx
+            .queue
+            .write_buffer(&next.core.pulled, 0, bytemuck::cast_slice(&p));
         for (goal, &i) in next.goals.iter_mut().zip(&next.target_of) {
             let last = self.goals[self.vertex_of[i as usize] as usize][1];
             goal[0][..3].copy_from_slice(&last[..3]);
@@ -700,6 +766,7 @@ impl Simulation {
         }
         next.frame = self.frame;
         next.way = self.way;
+        next.dt = self.dt;
         next.last.copy_from_slice(&x);
         *self = next;
         Ok(x)
@@ -738,11 +805,10 @@ impl Simulation {
 }
 
 #[test]
-fn finer_and_faster_cloth_gets_more_substeps_without_a_ceiling() {
+fn only_fast_cloth_gets_more_substeps_and_without_a_ceiling() {
     let frame = 1. / 24.;
-    assert_eq!(choose(0.014, frame, 0.), 41);
-    assert_eq!(choose(0.0045, frame, 0.), 125);
-    assert_eq!(choose(0.0045, frame, 0.45), 125);
+    assert_eq!(choose(0.014, frame, 0.1), 40);
+    assert_eq!(choose(0.0045, frame, 0.1), 40);
+    assert_eq!(choose(0.0045, frame, 0.45), 100);
     assert_eq!(choose(0.0045, frame, 4.5), 1000);
-    assert_eq!(choose(1., frame, 0.), 40);
 }

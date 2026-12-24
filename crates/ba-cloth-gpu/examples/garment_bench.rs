@@ -1,10 +1,12 @@
 //! Time per frame and strain of the garment solver on three scenes:
 //! `garment_bench [hang|corners|sphere|twist|all] [frames] [thousand triangles ...]`.
 //! `GARMENT_DUMP=dir` writes the points of every frame, `GARMENT_SUBSTEPS=n` fixes the substeps,
+//! `GARMENT_TRACE=40` makes 40 frames of one, with one substep each,
 //! `BA_CLOTH_TIMINGS=1` splits the GPU time of the last frame by stage.
 use ba_cloth_gpu::garment::{Body, Config, Frame, Garment, Material, Simulation};
 use ba_cloth_gpu::{Face, Point};
-use glam::{Mat2, Vec2, Vec3};
+use glam::{Mat2, Quat, Vec2, Vec3};
+use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
 fn cotton() -> Material {
@@ -29,20 +31,38 @@ fn cotton() -> Material {
     }
 }
 
-/// Square of cloth, 1 m wide, with a trace of unevenness so that it can buckle.
-fn square(n: usize, upright: bool) -> Garment {
+/// The fabric of `cloth_baseline`.
+fn twill() -> Material {
+    Material {
+        name: "cotton_twill".into(),
+        kg_m2: 0.24,
+        stretch: [9000., 7000.],
+        shear: 350.,
+        bend: [1.6e-5, 1.1e-5, 0.9e-5],
+        thickness: 0.0006,
+        ..cotton()
+    }
+}
+
+/// Sheet of cloth 1 m high, with a trace of unevenness so that it can buckle.
+fn sheet(width: f32, triangles: usize, upright: bool, material: Material) -> (Garment, usize) {
+    let edge = (2. * width / triangles as f32).sqrt();
+    let [nx, ny] = [width, 1.].map(|s| (s / edge).round() as usize);
     let mut points = vec![];
-    for j in 0..=n {
-        for i in 0..=n {
-            let [x, y] = [i, j].map(|k| k as f32 / n as f32 - 0.5);
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let [x, y] = [
+                (i as f32 / nx as f32 - 0.5) * width,
+                j as f32 / ny as f32 - 0.5,
+            ];
             let bump = 1e-4 * (((i * 7919 + j * 104729) % 101) as f32 / 101. - 0.5);
             points.push(if upright { [x, bump, y] } else { [x, y, bump] });
         }
     }
-    let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    let at = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
     let mut faces: Vec<Face> = vec![];
-    for j in 0..n {
-        for i in 0..n {
+    for j in 0..ny {
+        for i in 0..nx {
             let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
             if (i + j) % 2 == 0 {
                 faces.extend([[a, b, c], [a, c, d]]);
@@ -51,15 +71,29 @@ fn square(n: usize, upright: bool) -> Garment {
             }
         }
     }
-    let mut g = Garment::new("sheet", points, faces, cotton());
+    let mut g = Garment::new("sheet", points, faces, material);
     let flat = |i: u32| {
-        let [i, j] = [i as usize % (n + 1), i as usize / (n + 1)];
-        [i as f32 / n as f32, j as f32 / n as f32]
+        let [i, j] = [i as usize % (nx + 1), i as usize / (nx + 1)];
+        [i as f32 / nx as f32 * width, j as f32 / ny as f32]
     };
     g.rest = ba_cloth_gpu::garment::Rest::Pattern {
         corners: g.triangles.iter().map(|t| t.map(flat)).collect(),
     };
-    g
+    g.folds = ba_cloth_gpu::garment::RestFold::Flat;
+    (g, nx + 1)
+}
+
+/// Ends of the twist after `time` frames, as in `cloth_baseline`: two turns, and
+/// near enough to each other that the cloth can follow without stretching.
+fn twisted(flat: Vec2, time: f32) -> Point {
+    let t = (time / 84.).clamp(0., 1.);
+    let turn = 2. * TAU * t * t * (3. - 2. * t);
+    let half = 0.5 * turn.min(PI);
+    let reach = (1. - (0.5 * half.sin()).powi(2)).sqrt();
+    let height = 0.99 * reach - 0.18 * ((turn - PI) / (4. * PI - PI)).max(0.);
+    let side = flat.y.signum();
+    let bar = Quat::from_rotation_z(0.5 * side * turn) * (Vec3::X * flat.x);
+    (bar + Vec3::Z * (0.5 * side * height)).into()
 }
 
 fn ball(radius: f32, center: Vec3) -> Body {
@@ -133,26 +167,30 @@ fn main() {
         .ok()
         .map(|s| s.parse().unwrap());
     let dump = std::env::var("GARMENT_DUMP").ok();
+    // Frames of one substep each, to follow every step.
+    let trace: usize = std::env::var("GARMENT_TRACE").map_or(1, |s| s.parse().unwrap());
     for scene in ["hang", "corners", "sphere", "twist"] {
         if wanted != "all" && wanted != scene {
             continue;
         }
         for &size in &sizes {
-            let n = (size as f32 * 500.).sqrt().round() as usize;
-            let mut g = square(n, scene != "sphere");
-            let row = n + 1;
-            let count = row * row;
+            let (width, material) = match scene {
+                "twist" => (0.5, twill()),
+                _ => (1., cotton()),
+            };
+            let (mut g, row) = sheet(width, size * 1000, scene != "sphere", material);
+            let count = g.positions.len();
             g.pins = vec![0.; count];
             let mut bodies = vec![];
             match scene {
-                "hang" => g.pins[row * n..].fill(1.),
+                "hang" => g.pins[count - row..].fill(1.),
                 "corners" => {
-                    g.pins[row * n] = 1.;
+                    g.pins[count - row] = 1.;
                     g.pins[count - 1] = 1.;
                 }
                 "twist" => {
                     g.pins[..row].fill(1.);
-                    g.pins[row * n..].fill(1.);
+                    g.pins[count - row..].fill(1.);
                 }
                 _ => {
                     for p in &mut g.positions {
@@ -162,7 +200,8 @@ fn main() {
                 }
             }
             let config = Config {
-                substeps,
+                fps: 24. * trace as f32,
+                substeps: if trace > 1 { Some(1) } else { substeps },
                 self_collision: std::env::var_os("GARMENT_NO_CONTACT").is_none(),
                 air_density: std::env::var("AIR").map_or(1.2, |s| s.parse().unwrap()),
                 ..Default::default()
@@ -179,20 +218,22 @@ fn main() {
             let mut last = g.positions.clone();
             let mut targets = g.positions.clone();
             let mut times = vec![];
-            for frame in 1..=frames {
+            let mut worst = [0f32; 4];
+            let mut broken = 0;
+            for frame in 1..=frames * trace {
                 if scene == "twist" {
-                    // Three turns, ends drawing together as twisted cloth needs.
-                    let share = (frame as f32 / 96.).min(1.);
-                    let angle = std::f32::consts::TAU * 1.5 * share;
+                    // Between frames the ends move in a straight line, as the solver does it.
+                    let whole = ((frame - 1) / trace) as f32;
+                    let part = ((frame - 1) % trace + 1) as f32 / trace as f32;
                     for (i, target) in targets.iter_mut().enumerate() {
                         if g.pins[i] == 1. {
-                            let p = g.positions[i];
-                            let a = angle * p[2].signum();
-                            *target = [
-                                p[0] * a.cos() - p[1] * a.sin(),
-                                p[0] * a.sin() + p[1] * a.cos(),
-                                p[2] * (1. - 0.35 * share),
-                            ];
+                            let p = Vec2::new(g.positions[i][0], g.positions[i][2]);
+                            let b = Vec3::from(twisted(p, whole + 1.));
+                            let a = match whole {
+                                0. => g.positions[i].into(),
+                                _ => Vec3::from(twisted(p, whole)),
+                            };
+                            *target = a.lerp(b, part).into();
                         }
                     }
                 }
@@ -211,11 +252,34 @@ fn main() {
                     .sum::<f32>()
                     / count as f32)
                     .sqrt()
-                    * 24.;
+                    * 24.
+                    * trace as f32;
                 last = points;
-                if frame % 24 == 0 || frame == frames {
-                    let all = strains(&g, &last);
-                    print!("  frame {frame:4} rms {:8.2} mm/s", rms * 1000.);
+                let every = frame % trace == 0;
+                let all = if every {
+                    strains(&g, &last)
+                } else {
+                    Default::default()
+                };
+                if every {
+                    let ends = |s: &[f32], q: f32| {
+                        let k = ((s.len() - 1) as f32 * q) as usize;
+                        s[k].max(-s[s.len() - 1 - k])
+                    };
+                    let any = |s: &[f32]| ends(s, 1.);
+                    let now = [
+                        ends(&all[0], 0.99),
+                        ends(&all[1], 0.99),
+                        ends(&all[0], 0.999).max(ends(&all[1], 0.999)),
+                        any(&all[0]).max(any(&all[1])),
+                    ];
+                    broken += usize::from(now[3] > 0.1);
+                    for (w, n) in worst.iter_mut().zip(now) {
+                        *w = w.max(100. * n);
+                    }
+                }
+                if every && (frame % (12 * trace) == 0 || frame == frames * trace) {
+                    print!("  frame {:4} rms {:8.2} mm/s", frame / trace, rms * 1000.);
                     for (name, s) in ["warp", "weft", "area"].iter().zip(&all) {
                         let at = |q: f32| 100. * s[((s.len() - 1) as f32 * q) as usize];
                         print!(
@@ -230,18 +294,34 @@ fn main() {
                     println!();
                 }
                 if let Some(dir) = &dump {
-                    let path = format!("{dir}/{scene}-{size}-{frame:04}.f32");
+                    let path = format!("{dir}/{scene}-{size}-{frame:05}.f32");
                     std::fs::write(path, bytemuck::cast_slice(&last)).unwrap();
                 }
             }
-            let parts = sim.timings().unwrap();
-            if !parts.is_empty() {
-                print!("  GPU ms {:.2}:", parts.iter().map(|p| p.1).sum::<f32>());
-                for (name, ms) in parts {
-                    print!(" {name} {ms:.2}");
-                }
-                println!();
+            println!(
+                "  worst frame: p99 warp {:.2} weft {:.2}, p99.9 {:.2}, any triangle {:.2}; frames with one past 10 %: {broken}",
+                worst[0], worst[1], worst[2], worst[3]
+            );
+            let parts = sim.costs().unwrap();
+            let steps = parts
+                .iter()
+                .find(|p| p.name == "Flight")
+                .map_or(1, |p| p.dispatches);
+            print!(
+                "  last frame: {steps} substeps, recorded in {:.2} ms, GPU {:.2} ms, {:.1} dispatches per substep:",
+                sim.recording(),
+                parts.iter().map(|p| p.ms).sum::<f32>(),
+                parts.iter().map(|p| p.dispatches).sum::<u32>() as f32 / steps as f32
+            );
+            for p in parts {
+                print!(
+                    " {} {:.1} ({:.2} ms)",
+                    p.name,
+                    p.dispatches as f32 / steps as f32,
+                    p.ms
+                );
             }
+            println!();
             times.sort_by(f32::total_cmp);
             println!(
                 "  ms per frame: best {:.2}, median {:.2}, p90 {:.2}",

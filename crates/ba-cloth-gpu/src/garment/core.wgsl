@@ -3,6 +3,7 @@ struct Substep {
     gravity: vec4f, // w = dt
     time: vec4f, // frame fraction at the start and end of the substep, 1/dt, seconds at its end
     counts: vec4u, // vertices, triangles, index of the substep, substeps in this frame
+    keep: vec4f, // x = share of the last substep's pull that this one starts with
 }
 @group(0) @binding(0) var<uniform> u: Substep;
 @group(0) @binding(1) var<storage, read_write> x: array<vec4f>; // position, inverse mass (0 = held)

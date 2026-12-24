@@ -8,9 +8,10 @@
 use super::body::Fence;
 use super::cloth_contact::size;
 use super::gpu;
+use super::gpu::ComputePass;
 use super::sim::Core;
 use crate::Result;
-use wgpu::{BindGroup, Buffer, ComputePass, ComputePipeline};
+use wgpu::{BindGroup, Buffer, ComputePipeline};
 
 /// Rounds of cuts before zones.
 const CUTS: usize = 2;

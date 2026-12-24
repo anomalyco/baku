@@ -1,6 +1,7 @@
 //! Air: pressure, friction and lift of every triangle against the wind.
 use super::assembly::Assembly;
 use super::bvh::{self, Bvh, Motion};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
 use super::{Body, Config, Frame, Wind};
@@ -8,7 +9,7 @@ use crate::{Face, Point, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use std::any::Any;
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 /// Eddies of half the size each, down to an eighth of the largest.
 const OCTAVES: usize = 4;

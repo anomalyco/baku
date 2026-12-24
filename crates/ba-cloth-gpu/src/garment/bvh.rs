@@ -37,6 +37,7 @@
 //!
 //! The order of the visits is the same in every run. An empty tree has one box
 //! that meets nothing.
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::Core;
 use crate::{Face, Point, Result};
@@ -44,7 +45,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 pub(crate) const WGSL: &str = include_str!("bvh.wgsl");
 const NONE: u32 = u32::MAX;

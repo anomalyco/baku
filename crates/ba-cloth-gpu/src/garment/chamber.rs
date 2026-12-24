@@ -1,6 +1,7 @@
 //! Air held by closed parts of the cloth: balloons, cushions, quilted pockets.
 use super::air::around;
 use super::assembly::{Assembly, join};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
 use super::{Config, Frame};
@@ -9,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::any::Any;
 use std::collections::HashMap;
-use wgpu::{Buffer, ComputePass};
+use wgpu::Buffer;
 
 /// Items that one invocation adds up.
 const PART: usize = 64;

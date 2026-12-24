@@ -8,7 +8,14 @@ struct Block { m: array<f32, 9>, node: u32 }
 @group(1) @binding(1) var<storage, read> fans: array<u32>; // triangle and corner
 @group(1) @binding(2) var<storage, read> flats: array<Flat>;
 
-@group(1) @binding(4) var<storage, read_write> bends_out: array<Sum>;
+@group(1) @binding(3) var<storage, read> kept: array<Pull>; // before `u.keep`
+@group(1) @binding(5) var<storage, read_write> bends_out: array<Sum>;
+// Movement by the pull of all threads at the end of the last substep, along the
+// threads as they lay then. A steady load is thus found once and not in every
+// substep anew. It joins the cloth only after bending, which would fight it.
+@group(1) @binding(4) var<storage, read> pulled: array<vec4f>;
+
+fn pulled_on(i: u32) -> vec3f { return x[i].xyz + u.keep.x * pulled[i].xyz; }
 
 fn slopes(g: vec4f, corner: u32) -> vec2f {
     switch corner {
@@ -29,14 +36,14 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
         let corner = fans[k] & 3u;
         let t = flats[fans[k] >> 2u];
         let turn = t.turns[corner];
-        let s = strain(x[t.ids[0]].xyz, x[t.ids[1]].xyz, x[t.ids[2]].xyz, t.gradients);
+        let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
         // Strain that the pull kept from the last substep does not explain.
         let p = kept[fans[k] >> 2u];
         let push = vec3f(
             dot(p.warp, s.warp),
             dot(p.weft, s.weft),
             (dot(p.warp, s.by_warp) + dot(p.weft, s.by_weft)) / (dot(s.by_warp, s.by_warp) + dot(s.by_weft, s.by_weft)),
-        ) * (u.time.z * u.time.z / t.area);
+        ) * (u.keep.x * u.time.z * u.time.z / t.area);
         let give = vec3f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y, t.give.w * push.z);
         strains += t.area / 3. * turned(s.value + give, turn, 0.5);
         weft += t.area * (cos(turn) * s.weft - sin(turn) * s.warp);
@@ -54,7 +61,7 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
         let corner = fans[k] & 3u;
         let t = flats[fans[k] >> 2u];
         let turn = t.turns[corner];
-        let s = strain(x[t.ids[0]].xyz, x[t.ids[1]].xyz, x[t.ids[2]].xyz, t.gradients);
+        let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
         let own_weft = cos(turn) * flat_weft + sin(turn) * flat_warp;
         let own_warp = cos(turn) * flat_warp - sin(turn) * flat_weft;
         let g = slopes(t.gradients, corner);
@@ -81,11 +88,15 @@ fn full(line: vec3f, mixed: vec3f) -> mat3x3f {
     return mat3x3f(line.x, mixed.x, mixed.y, mixed.x, line.y, mixed.z, mixed.y, mixed.z, line.z);
 }
 
+var<workgroup> parts: array<Sum, 64>;
+
+// One workgroup per node: a node has some eighty entries, too many to add up one
+// after the other.
 @compute @workgroup_size(64)
-fn gather_nodes(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&sums_out) || id.x + 1u >= arrayLength(&starts) { return; }
+fn gather(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let i = group.x;
     var sum: Sum;
-    for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
+    for (var k = starts[i] + lane; k < starts[i + 1u]; k += 64u) {
         let e = entries[k];
         let own = sums_in[e.id];
         sum.strain += e.weight * turned(own.strain, e.turn, 0.5);
@@ -97,14 +108,27 @@ fn gather_nodes(@builtin(global_invocation_id) id: vec3u) {
         sum.line += e.weight * vec3f(m[0][0], m[1][1], m[2][2]);
         sum.mixed += e.weight * vec3f(m[0][1], m[0][2], m[1][2]);
     }
-    sums_out[id.x] = sum;
+    parts[lane] = sum;
+    // Always in the same order, so that the same strains give the same bits.
+    for (var stride = 1u; stride < 64u; stride *= 2u) {
+        workgroupBarrier();
+        if lane % (2u * stride) == 0u {
+            let other = parts[lane + stride];
+            sum.strain += other.strain;
+            sum.line += other.line;
+            sum.mixed += other.mixed;
+            parts[lane] = sum;
+        }
+    }
+    if lane == 0u { sums_out[i] = sum; }
 }
 
 @group(1) @binding(1) var<storage, read> blocks: array<Block>;
 @group(1) @binding(2) var<storage, read> gives: array<array<f32, 6>>;
 @group(1) @binding(3) var<storage, read> sums: array<Sum>;
 @group(1) @binding(4) var<storage, read> stress_in: array<vec4f>;
-@group(1) @binding(5) var<storage, read_write> stress_out: array<vec4f>;
+@group(1) @binding(5) var<storage, read> pace: array<f32>;
+@group(1) @binding(6) var<storage, read_write> stress_out: array<vec4f>;
 
 fn block(b: Block) -> mat3x3f {
     return mat3x3f(b.m[0], b.m[1], b.m[2], b.m[3], b.m[4], b.m[5], b.m[6], b.m[7], b.m[8]);
@@ -131,39 +155,49 @@ fn ease(@builtin(global_invocation_id) id: vec3u) {
         left -= m * stress_in[b.node].xyz;
         if b.node == i { own += m; }
     }
-    stress_out[i] = vec4f(stress + EASE * solve3(own, left), 0.);
+    stress_out[i] = vec4f(stress + pace[0] * solve3(own, left), 0.);
 }
 
-@group(1) @binding(4) var<storage, read> round_starts: array<u32>;
-@group(1) @binding(5) var<storage, read> order: array<u32>;
-@group(1) @binding(6) var<storage, read_write> stress_all: array<vec4f>;
-var<workgroup> local: array<vec3f, ROOM>;
+@group(1) @binding(4) var<storage, read> paces: array<f32>;
+@group(1) @binding(5) var<storage, read_write> stress_all: array<vec4f>;
+struct Node { stress: vec3f, first: u32, strain: vec3f, last: u32, line: vec3f, mixed: vec3f }
+var<workgroup> node: array<Node, ROOM>;
+var<workgroup> next: array<vec3f, ROOM>;
 
-@compute @workgroup_size(64)
+// The coarsest level, all of it in one workgroup: many cheap steps of all nodes
+// at once.
+@compute @workgroup_size(256)
 fn solve_all(@builtin(local_invocation_index) lane: u32) {
-    let rounds = arrayLength(&round_starts) - 1u;
     let count = arrayLength(&starts) - 1u;
-    for (var k = lane; k < count; k += 64u) { local[k] = vec3f(0.); }
-    for (var sweep = 0u; sweep < SWEEPS; sweep++) {
-        for (var step = 0u; step < 2u * rounds; step++) {
-            var round = step;
-            if step >= rounds { round = 2u * rounds - 1u - step; }
-            workgroupBarrier();
-            for (var n = round_starts[round] + lane; n < round_starts[round + 1u]; n += 64u) {
-                let i = order[n];
-                if starts[i] == starts[i + 1u] { continue; }
-                var own = own_response(i);
-                var left = -sums[i].strain;
-                for (var k = starts[i]; k < starts[i + 1u]; k++) {
-                    let b = blocks[k];
-                    if b.node == i { own += block(b); } else { left -= block(b) * local[b.node]; }
-                }
-                local[i] = solve3(own, left);
+    for (var i = lane; i < count; i += 256u) {
+        let g = gives[i];
+        let rate = u.time.z * u.time.z;
+        let s = sums[i];
+        var line = s.line + rate * vec3f(g[0], g[1], g[2]);
+        var mixed = s.mixed + rate * vec3f(g[3], g[4], g[5]);
+        node[i] = Node(vec3f(0.), starts[i], s.strain, starts[i + 1u], line, mixed);
+    }
+    for (var step = 0u; step < STEPS; step++) {
+        workgroupBarrier();
+        for (var i = lane; i < count; i += 256u) {
+            let n = node[i];
+            if n.first == n.last { continue; }
+            var own = full(n.line, n.mixed);
+            var left = -n.strain - own * n.stress;
+            for (var k = n.first; k < n.last; k++) {
+                let b = blocks[k];
+                let m = block(b);
+                left -= m * node[b.node].stress;
+                if b.node == i { own += m; }
             }
+            next[i] = n.stress + paces[step] * solve3(own, left);
+        }
+        workgroupBarrier();
+        for (var i = lane; i < count; i += 256u) {
+            if node[i].first != node[i].last { node[i].stress = next[i]; }
         }
     }
-    workgroupBarrier();
-    for (var k = lane; k < count; k += 64u) { stress_all[k] = vec4f(local[k], 0.); }
+    for (var i = lane; i < count; i += 256u) { stress_all[i] = vec4f(node[i].stress, 0.); }
 }
 
 @group(1) @binding(2) var<storage, read> stress_above: array<vec4f>;
@@ -203,33 +237,5 @@ fn pull(@builtin(global_invocation_id) id: vec3u) {
         let g = slopes(t.gradients, corner);
         move_by += g.x * p.weft + g.y * p.warp;
     }
-    shift(id.x, p, p.w * move_by);
-}
-
-// Starts from the pull at the end of the last substep, along the threads as they
-// lay then. A steady load is thus found once and not in every substep anew.
-@group(1) @binding(3) var<storage, read> kept: array<Pull>;
-@compute @workgroup_size(64)
-fn resume(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= u.counts.x { return; }
-    let p = x[id.x];
-    if p.w == 0. { return; }
-    var move_by = vec3f(0.);
-    for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
-        let g = slopes(flats[fans[k] >> 2u].gradients, fans[k] & 3u);
-        let pull = kept[fans[k] >> 2u];
-        move_by += g.x * pull.weft + g.y * pull.warp;
-    }
-    shift(id.x, p, p.w * move_by);
-}
-
-@group(1) @binding(0) var<storage, read> step_change: array<f32>;
-@group(1) @binding(1) var<storage, read_write> fading: array<Pull>;
-// All of the old pull would make the cloth ring: what is wrong in it has to fade.
-@compute @workgroup_size(64)
-fn fade(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= u.counts.y { return; }
-    var part = KEEP;
-    if u.counts.z == 0u { part *= step_change[0]; }
-    fading[id.x] = Pull(part * fading[id.x].weft, part * fading[id.x].warp);
+    shift(id.x, p, p.w * move_by + u.keep.x * pulled[id.x].xyz);
 }

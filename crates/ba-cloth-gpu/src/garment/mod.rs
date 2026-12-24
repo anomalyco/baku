@@ -29,7 +29,7 @@ mod seam;
 mod sim;
 mod types;
 pub use assembly::fold_angle;
-pub use sim::Simulation;
+pub use sim::{Part, Simulation};
 pub use types::*;
 
 use crate::Result;

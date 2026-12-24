@@ -6,6 +6,7 @@
 //! than it allowed for, the search runs again at once. See `body.wgsl`.
 use super::assembly::Assembly;
 use super::bvh::{self, Bvh, Keep, Motion};
+use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
 use super::{Body, Config, Frame};
@@ -15,7 +16,7 @@ use glam::{DVec3, Vec3};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+use wgpu::{Buffer, BufferUsages as Usage};
 
 const NONE: u32 = u32::MAX;
 /// Substeps between two searches.
@@ -372,12 +373,12 @@ impl Fence {
     /// Sets the kernel, for groups of 64 vertices. Replaces bind group 1.
     pub fn set(&self, pass: &mut ComputePass<'_>) {
         pass.set_pipeline(&self.fence);
-        pass.set_bind_group(1, &*self.own.lock().unwrap(), &[]);
+        pass.set_bind_group(1, &self.own.lock().unwrap(), &[]);
     }
 
     pub fn release(&self, core: &Core, pass: &mut ComputePass<'_>) {
         pass.set_pipeline(&self.release);
-        pass.set_bind_group(1, &*self.own.lock().unwrap(), &[]);
+        pass.set_bind_group(1, &self.own.lock().unwrap(), &[]);
         core.dispatch(pass, core.vertices, 64);
     }
 }
@@ -1349,9 +1350,10 @@ mod tests {
                 shot.step(Some(torso(rings, around, f as f32).0));
                 let total = start.elapsed().as_secs_f32() * 1e3;
                 if f % 8 == 0 {
-                    let parts = shot.sim.timings().unwrap();
-                    let part = |name: &str| parts.iter().find(|p| p.0 == name).map_or(0., |p| p.1);
-                    let all: f32 = parts.iter().map(|p| p.1).sum();
+                    let parts = shot.sim.costs().unwrap();
+                    let part =
+                        |name: &str| parts.iter().find(|p| p.name == name).map_or(0., |p| p.ms);
+                    let all: f32 = parts.iter().map(|p| p.ms).sum();
                     println!(
                         "frame {f}: bodies {:.2} ms, release {:.2} ms, all stages {all:.1} ms, whole {total:.1} ms",
                         part("Bodies"),

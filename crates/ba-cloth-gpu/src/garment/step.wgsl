@@ -25,7 +25,7 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
         let k = 400. * dt * dt * hold / (1. - hold);
         way = mix(way, target_point - p.xyz, k / (1. + k));
     }
-    repair[i] = vec4f(0.);
+        repair[i] = vec4f(0.);
     shift(i, p, way);
 }
 
@@ -42,3 +42,8 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     }
     v[i] = vec4f((p - origin[i].xyz - repair[i].xyz) * u.time.z, 0.);
 }
+
+// Does nothing, but shares its buffers with every stage, so that it only starts
+// once they are done.
+@compute @workgroup_size(1)
+fn fence() { fail(0u); }

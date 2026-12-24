@@ -11,6 +11,53 @@ pub(crate) enum Access {
     Write,
 }
 
+/// Records the work of a frame and counts it. Setting what is already set and
+/// starting no groups at all costs time too, so neither is passed on.
+pub(crate) struct ComputePass<'a> {
+    pass: wgpu::ComputePass<'a>,
+    pipeline: Option<wgpu::ComputePipeline>,
+    groups: [Option<(wgpu::BindGroup, Vec<u32>)>; 2],
+    pub dispatches: u32,
+}
+
+impl<'a> ComputePass<'a> {
+    pub fn new(pass: wgpu::ComputePass<'a>) -> Self {
+        Self {
+            pass,
+            pipeline: None,
+            groups: [None, None],
+            dispatches: 0,
+        }
+    }
+
+    pub fn set_pipeline(&mut self, pipeline: &wgpu::ComputePipeline) {
+        if self.pipeline.as_ref() != Some(pipeline) {
+            self.pass.set_pipeline(pipeline);
+            self.pipeline = Some(pipeline.clone());
+        }
+    }
+
+    pub fn set_bind_group(&mut self, index: u32, group: &wgpu::BindGroup, offsets: &[u32]) {
+        let last = &mut self.groups[index as usize];
+        if !matches!(last, Some((g, o)) if g == group && o == offsets) {
+            self.pass.set_bind_group(index, group, offsets);
+            *last = Some((group.clone(), offsets.to_vec()));
+        }
+    }
+
+    pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
+        if x * y * z > 0 {
+            self.pass.dispatch_workgroups(x, y, z);
+            self.dispatches += 1;
+        }
+    }
+
+    pub fn dispatch_workgroups_indirect(&mut self, sizes: &Buffer, offset: u64) {
+        self.pass.dispatch_workgroups_indirect(sizes, offset);
+        self.dispatches += 1;
+    }
+}
+
 /// Bindings are numbered in order. `dynamic` gives binding 0 an offset.
 pub(crate) fn layout(
     ctx: &GpuContext,
