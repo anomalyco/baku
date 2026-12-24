@@ -1,0 +1,803 @@
+//! Persistent writer overlay state, fluid materialization into `NativeEngine`
+//! and bit-exact snapshot merging for direct-engine scenes.
+
+use super::shim_err;
+use crate::{BaStatus, Document, Result, engine, film, invalid};
+use ba_blend::writer::Scene as WriterScene;
+use ba_core::dom::{
+    Handle, Kind, MeshAttributeDomain, MeshAttributeType, MeshAttributeValues, NativeEngine,
+    ShimError,
+};
+use ba_scene_graph::Snapshot;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+/// Opaque snapshot of the materialized overlay objects and material cache.
+#[derive(Clone, Default)]
+pub struct EngineOverlayState {
+    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_objects: Vec<String>,
+    pub(crate) materialized_materials: HashMap<(u64, u32), String>,
+    pub(crate) materialized_mat_indices: HashMap<String, usize>,
+    pub(crate) materialized_mesh_materials: HashMap<String, Vec<String>>,
+}
+
+/// Legacy writer side-channel state attached to an engine-backed scene.
+#[derive(Clone, Default)]
+pub struct EngineOverlay {
+    pub(crate) doc: Option<Document>,
+    pub(crate) obj_map: HashMap<Handle, u32>,
+    pub(crate) mat_map: HashMap<Handle, u32>,
+    pub(crate) overlay_to_engine_mat: HashMap<u32, String>,
+    pub(crate) liquid_sources_gen: u64,
+    pub(crate) liquid_turn_prepared: bool,
+    pub(crate) prev_liquids: Vec<Arc<Mutex<crate::liquid::Source>>>,
+    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_objects: Vec<String>,
+    pub(crate) materialized_materials: HashMap<(u64, u32), String>,
+    pub(crate) materialized_mat_indices: HashMap<String, usize>,
+    pub(crate) materialized_mesh_materials: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone)]
+pub struct EngineOverlayCheckpoint {
+    pub(crate) doc: Option<Document>,
+    pub(crate) obj_map: HashMap<Handle, u32>,
+    pub(crate) mat_map: HashMap<Handle, u32>,
+    pub(crate) overlay_to_engine_mat: HashMap<u32, String>,
+    pub(crate) liquid_sources_gen: u64,
+    pub(crate) liquid_turn_prepared: bool,
+    pub(crate) prev_liquids: Vec<Arc<Mutex<crate::liquid::Source>>>,
+    pub(crate) materialized_key: Option<(u64, u32)>,
+    pub(crate) materialized_objects: Vec<String>,
+    pub(crate) materialized_materials: HashMap<(u64, u32), String>,
+    pub(crate) materialized_mat_indices: HashMap<String, usize>,
+    pub(crate) materialized_mesh_materials: HashMap<String, Vec<String>>,
+}
+
+impl EngineOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.doc.is_none()
+            && self.obj_map.is_empty()
+            && self.mat_map.is_empty()
+            && self.materialized_objects.is_empty()
+    }
+
+    pub fn has_liquids(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.film.liquids.is_empty())
+    }
+
+    pub fn has_materialized_objects(&self) -> bool {
+        !self.materialized_objects.is_empty()
+    }
+
+    pub fn fluid_source_count(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map_or(0, |doc| doc.film.liquids.len())
+    }
+
+    pub fn smoke_source_count(&self) -> usize {
+        self.doc.as_ref().map_or(0, |doc| doc.film.smoke.len())
+    }
+
+    pub fn total_liquid_sim_steps(&self) -> u64 {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
+        doc.film
+            .liquids
+            .iter()
+            .map(|source| {
+                source
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .sim_steps()
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub fn save_materialized_state(&self) -> EngineOverlayState {
+        EngineOverlayState {
+            materialized_key: self.materialized_key,
+            materialized_objects: self.materialized_objects.clone(),
+            materialized_materials: self.materialized_materials.clone(),
+            materialized_mat_indices: self.materialized_mat_indices.clone(),
+            materialized_mesh_materials: self.materialized_mesh_materials.clone(),
+        }
+    }
+
+    pub fn restore_materialized_state(&mut self, state: EngineOverlayState) {
+        self.materialized_key = state.materialized_key;
+        self.materialized_objects = state.materialized_objects;
+        self.materialized_materials = state.materialized_materials;
+        self.materialized_mat_indices = state.materialized_mat_indices;
+        self.materialized_mesh_materials = state.materialized_mesh_materials;
+    }
+
+    pub fn checkpoint(&self) -> EngineOverlayCheckpoint {
+        EngineOverlayCheckpoint {
+            doc: self.doc.clone(),
+            obj_map: self.obj_map.clone(),
+            mat_map: self.mat_map.clone(),
+            overlay_to_engine_mat: self.overlay_to_engine_mat.clone(),
+            liquid_sources_gen: self.liquid_sources_gen,
+            liquid_turn_prepared: self.liquid_turn_prepared,
+            prev_liquids: self.prev_liquids.clone(),
+            materialized_key: self.materialized_key,
+            materialized_objects: self.materialized_objects.clone(),
+            materialized_materials: self.materialized_materials.clone(),
+            materialized_mat_indices: self.materialized_mat_indices.clone(),
+            materialized_mesh_materials: self.materialized_mesh_materials.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, checkpoint: impl std::borrow::Borrow<EngineOverlayCheckpoint>) {
+        let checkpoint = checkpoint.borrow();
+        self.doc = checkpoint.doc.clone();
+        self.obj_map = checkpoint.obj_map.clone();
+        self.mat_map = checkpoint.mat_map.clone();
+        self.overlay_to_engine_mat = checkpoint.overlay_to_engine_mat.clone();
+        self.liquid_sources_gen = checkpoint.liquid_sources_gen;
+        self.liquid_turn_prepared = checkpoint.liquid_turn_prepared;
+        self.prev_liquids = checkpoint.prev_liquids.clone();
+        self.materialized_key = checkpoint.materialized_key;
+        self.materialized_objects = checkpoint.materialized_objects.clone();
+        self.materialized_materials = checkpoint.materialized_materials.clone();
+        self.materialized_mat_indices = checkpoint.materialized_mat_indices.clone();
+        self.materialized_mesh_materials = checkpoint.materialized_mesh_materials.clone();
+    }
+
+    pub(crate) fn ensure_doc(&mut self) -> &mut Document {
+        self.doc.get_or_insert_with(Document::default)
+    }
+
+    pub(crate) fn begin_turn(&mut self) {
+        self.liquid_turn_prepared = false;
+        self.prev_liquids.clear();
+    }
+
+    pub(crate) fn end_turn(&mut self) {
+        self.liquid_turn_prepared = false;
+        self.prev_liquids.clear();
+    }
+
+    pub(crate) fn prepare_liquid_turn(&mut self) {
+        if self.liquid_turn_prepared {
+            return;
+        }
+        let previous = self
+            .doc
+            .as_mut()
+            .map(|doc| std::mem::take(&mut doc.film.liquids))
+            .unwrap_or_default();
+        self.prev_liquids = previous;
+        self.liquid_turn_prepared = true;
+    }
+}
+
+fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &str) -> Result {
+    let Ok(object) = engine.find(Kind::Object, name) else {
+        return Ok(());
+    };
+    let data = engine.ptr(object, "data").map_err(shim_err)?;
+    engine.remove_object_unlinking(object).map_err(shim_err)?;
+    if let Some(mesh) = data
+        && engine.kind(mesh).map_err(shim_err)? == Kind::Mesh
+    {
+        let users = engine.value(mesh).map_err(shim_err)?.int("id.us");
+        if users == 0 {
+            engine.remove(mesh).map_err(shim_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn writer_mesh_geometry(
+    geometry: &ba_blend::writer::Geometry,
+) -> ba_core::dom::Result<ba_core::dom::mesh::MeshGeometry> {
+    let face_count = geometry.face_offsets.len().saturating_sub(1);
+    if face_count == 0 || geometry.positions.is_empty() {
+        return Err(ShimError::invalid("fluid mesh is empty"));
+    }
+    Ok(ba_core::dom::mesh::MeshGeometry {
+        positions: geometry.positions.clone(),
+        edges: geometry.edges.clone(),
+        face_offsets: geometry.face_offsets.clone(),
+        corner_verts: geometry.corner_verts.clone(),
+        uvs: geometry.uvs.clone(),
+        material_indices: Vec::new(),
+        sharp_face: vec![false; face_count],
+        sharp_edge: Vec::new(),
+    })
+}
+
+type SampledLiquids = (
+    ba_blend::writer::Scene,
+    Vec<(usize, Vec<[f32; 3]>)>,
+    Vec<(usize, &'static str, Vec<f32>)>,
+);
+
+/// Sample the overlay's liquid sources at `frame` without touching engine state.
+fn sample_overlay_liquids(
+    engine: &NativeEngine,
+    overlay: &EngineOverlay,
+    frame: u32,
+) -> Result<SampledLiquids> {
+    let doc = overlay
+        .doc
+        .as_ref()
+        .ok_or_else(|| invalid("overlay has no liquid document"))?;
+    let active_scene = engine.active_scene().map_err(shim_err)?;
+    let camera_location = match engine.ptr(active_scene, "camera").map_err(shim_err)? {
+        Some(camera) => {
+            let value = engine
+                .get_json(camera, "location")
+                .map_err(shim_err)?;
+            let array = value
+                .as_array()
+                .ok_or_else(|| invalid("active camera location is not an array"))?;
+            if array.len() < 3 {
+                return Err(invalid("active camera location has fewer than 3 components"));
+            }
+            [
+                array[0]
+                    .as_f64()
+                    .ok_or_else(|| invalid("active camera location is not numeric"))?
+                    as f32,
+                array[1]
+                    .as_f64()
+                    .ok_or_else(|| invalid("active camera location is not numeric"))?
+                    as f32,
+                array[2]
+                    .as_f64()
+                    .ok_or_else(|| invalid("active camera location is not numeric"))?
+                    as f32,
+            ]
+        }
+        None => [0.0; 3],
+    };
+    let mut base = WriterScene {
+        materials: doc.scene.materials.clone(),
+        ..Default::default()
+    };
+    base.camera.location = camera_location;
+    let liquids = doc.film.liquids.clone();
+    let mut sample = film::Sample {
+        scene: Cow::Owned(base),
+        normals: Vec::new(),
+        rain: Vec::new(),
+        velocity: HashMap::new(),
+    };
+    for (index, source) in liquids.iter().enumerate() {
+        let mut guard = source
+            .lock()
+            .map_err(|_| (BaStatus::Engine, "fluid source poisoned".to_owned()))?;
+        guard.append(frame, index, &mut sample).map_err(crate::engine)?;
+    }
+    let film::Sample {
+        scene,
+        normals,
+        rain,
+        ..
+    } = sample;
+    Ok((scene.into_owned(), normals, rain))
+}
+
+pub(crate) fn materialize_overlay_to_engine(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+) -> Result<bool> {
+    if !overlay.has_liquids() {
+        if !overlay.materialized_objects.is_empty() {
+            let stale = std::mem::take(&mut overlay.materialized_objects);
+            for name in stale {
+                remove_object_and_orphan_mesh(engine, &name)?;
+            }
+            overlay.materialized_key = None;
+            overlay.materialized_mesh_materials.clear();
+        }
+        return Ok(false);
+    }
+    if overlay.materialized_key == Some((overlay.liquid_sources_gen, frame))
+        && overlay
+            .materialized_objects
+            .iter()
+            .all(|name| engine.find(Kind::Object, name).is_ok())
+    {
+        return Ok(false);
+    }
+    let (sample, normals, rain) = sample_overlay_liquids(engine, overlay, frame)?;
+
+    let mut referenced: HashSet<usize> = HashSet::new();
+    for mesh in &sample.meshes {
+        for &material in &mesh.geometry.material_indices {
+            if material < 0 {
+                return Err(invalid("fluid mesh has a negative material index"));
+            }
+            referenced.insert(material as usize);
+        }
+    }
+    let mut material_handles: HashMap<usize, Handle> = HashMap::new();
+    let mut material_names: HashMap<usize, String> = HashMap::new();
+    for index in referenced {
+        if let Some(name) = overlay.overlay_to_engine_mat.get(&(index as u32)).cloned() {
+            let handle = engine
+                .find(Kind::Material, &name)
+                .map_err(|_| invalid(&format!("missing engine material '{name}'")))?;
+            material_handles.insert(index, handle);
+            material_names.insert(index, name);
+            continue;
+        }
+        let doc = overlay
+            .doc
+            .as_ref()
+            .ok_or_else(|| invalid("overlay has no document"))?;
+        let graph = doc
+            .textures
+            .graphs
+            .get(&index)
+            .ok_or_else(|| invalid(&format!("missing overlay material graph {index}")))?;
+        let meta = doc.textures.optics_meta.get(&index).cloned();
+        let engine_name = overlay
+            .materialized_materials
+            .get(&(index as u64, 0))
+            .cloned()
+            .unwrap_or_else(|| {
+                doc.scene
+                    .materials
+                    .get(index)
+                    .map(|material| material.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("Liquid.{index}.Body"))
+            });
+        let handle = match engine.find(Kind::Material, &engine_name) {
+            Ok(handle) => {
+                if !overlay
+                    .materialized_materials
+                    .contains_key(&(index as u64, 0))
+                {
+                    super::shader_ops::install_material_graph(
+                        engine,
+                        handle,
+                        graph,
+                        meta.as_ref(),
+                    )?;
+                }
+                handle
+            }
+            Err(_) => {
+                let handle = engine
+                    .create(Kind::Material, &engine_name)
+                    .map_err(shim_err)?;
+                super::shader_ops::install_material_graph(
+                    engine,
+                    handle,
+                    graph,
+                    meta.as_ref(),
+                )?;
+                handle
+            }
+        };
+        overlay
+            .materialized_materials
+            .insert((index as u64, 0), engine_name.clone());
+        overlay
+            .materialized_mat_indices
+            .insert(engine_name.clone(), index);
+        material_handles.insert(index, handle);
+        material_names.insert(index, engine_name);
+    }
+
+    let mut wanted: Vec<String> = Vec::with_capacity(sample.meshes.len());
+    let mut mesh_materials: HashMap<String, Vec<String>> = HashMap::new();
+    let outcome = engine.defer_edit_no_flush(|eng| -> ba_core::dom::Result<()> {
+        for (mesh_index, object) in sample.meshes.iter().enumerate() {
+            let name = object.name.clone();
+            let face_count = object.geometry.face_offsets.len().saturating_sub(1);
+            let mut geometry = writer_mesh_geometry(&object.geometry)?;
+            if object.geometry.material_indices.len() != face_count && face_count > 0 {
+                return Err(ShimError::invalid(format!(
+                    "fluid mesh '{name}' material index count does not match face count"
+                )));
+            }
+            let mut unique: Vec<usize> = Vec::new();
+            let mut slot_of: HashMap<usize, i32> = HashMap::new();
+            let mut remapped = Vec::with_capacity(face_count);
+            for &raw in object.geometry.material_indices.iter().take(face_count) {
+                if raw < 0 {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' has negative material index"
+                    )));
+                }
+                let doc_index = raw as usize;
+                if !material_handles.contains_key(&doc_index) {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' references unknown material {doc_index}"
+                    )));
+                }
+                let slot = if let Some(&slot) = slot_of.get(&doc_index) {
+                    slot
+                } else {
+                    let slot = i32::try_from(unique.len())
+                        .map_err(|_| ShimError::invalid("too many fluid material slots"))?;
+                    unique.push(doc_index);
+                    slot_of.insert(doc_index, slot);
+                    slot
+                };
+                remapped.push(slot);
+            }
+            geometry.material_indices = remapped;
+
+            let existing = eng.find(Kind::Object, &name).ok();
+            let (object_h, mesh_h) = match existing {
+                Some(object) if super::object_kind_code(eng, object) == super::BA_OBJ_MESH => {
+                    let data = eng
+                        .ptr(object, "data")?
+                        .ok_or_else(|| ShimError::invalid(format!("fluid object '{name}' has no mesh data")))?;
+                    if eng.kind(data)? != Kind::Mesh {
+                        return Err(ShimError::invalid(format!(
+                            "fluid object '{name}' data is not a mesh"
+                        )));
+                    }
+                    (object, data)
+                }
+                Some(_) => {
+                    return Err(ShimError::invalid(format!(
+                        "fluid object '{name}' already exists and is not a mesh"
+                    )));
+                }
+                None => {
+                    let mesh = eng.create(Kind::Mesh, &name)?;
+                    let object = match eng.create_object(&name, Some(mesh)) {
+                        Ok(object) => object,
+                        Err(error) => {
+                            let _ = eng.remove(mesh);
+                            return Err(error);
+                        }
+                    };
+                    (object, mesh)
+                }
+            };
+            eng.set_json(object_h, "location", serde_json::json!([0.0, 0.0, 0.0]))?;
+            eng.set_json(
+                object_h,
+                "rotation_euler",
+                serde_json::json!([0.0, 0.0, 0.0]),
+            )?;
+            eng.set_json(object_h, "rotation_mode", serde_json::json!("XYZ"))?;
+            eng.set_json(object_h, "scale", serde_json::json!([1.0, 1.0, 1.0]))?;
+
+            eng.clear_materials(mesh_h)?;
+            eng.mesh_replace_dropping_attrs(mesh_h, &geometry)?;
+            for &doc_index in &unique {
+                let material = *material_handles
+                    .get(&doc_index)
+                    .ok_or_else(|| ShimError::invalid("missing fluid material handle"))?;
+                eng.append_material(mesh_h, material)?;
+            }
+
+            if let Some((_, values)) = normals.iter().find(|(index, _)| *index == mesh_index) {
+                if values.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' has non-finite custom normals"
+                    )));
+                }
+                let (domain, expected) = if values.len() == geometry.positions.len() {
+                    (MeshAttributeDomain::Point, geometry.positions.len())
+                } else if values.len() == geometry.corner_verts.len() {
+                    (MeshAttributeDomain::Corner, geometry.corner_verts.len())
+                } else {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' normal count matches neither vertices nor corners"
+                    )));
+                };
+                if values.len() != expected {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' normal count mismatch"
+                    )));
+                }
+                let flat: Vec<f32> = values.iter().flatten().copied().collect();
+                eng.mesh_attribute_set(
+                    mesh_h,
+                    "custom_normal",
+                    domain,
+                    MeshAttributeType::FloatVector,
+                    MeshAttributeValues::Floats(&flat),
+                )?;
+            }
+            let mut shadow_disabled = false;
+            for (index, label, weights) in &rain {
+                if *index != mesh_index {
+                    continue;
+                }
+                if weights.len() != geometry.positions.len()
+                    || weights.iter().any(|value| !value.is_finite())
+                {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' has invalid precipitation weights"
+                    )));
+                }
+                let attribute = label.strip_prefix(".cycles.attr.").unwrap_or(label);
+                if attribute.is_empty() {
+                    return Err(ShimError::invalid(format!(
+                        "fluid mesh '{name}' has an empty attribute label"
+                    )));
+                }
+                eng.mesh_attribute_set(
+                    mesh_h,
+                    attribute,
+                    MeshAttributeDomain::Point,
+                    MeshAttributeType::Float,
+                    MeshAttributeValues::Floats(weights),
+                )?;
+                shadow_disabled = true;
+            }
+            if shadow_disabled {
+                eng.set_json(object_h, "visible_shadow", serde_json::json!(false))?;
+            }
+            let slot_names: Vec<String> = unique
+                .iter()
+                .map(|doc_index| {
+                    material_names
+                        .get(doc_index)
+                        .cloned()
+                        .ok_or_else(|| ShimError::invalid("missing fluid material name"))
+                })
+                .collect::<ba_core::dom::Result<Vec<_>>>()?;
+            wanted.push(name.clone());
+            mesh_materials.insert(name, slot_names);
+        }
+        Ok(())
+    });
+    outcome.map_err(shim_err)?;
+
+    let wanted_set: HashSet<String> = wanted.iter().cloned().collect();
+    let stale: Vec<String> = overlay
+        .materialized_objects
+        .iter()
+        .filter(|name| !wanted_set.contains(*name))
+        .cloned()
+        .collect();
+    for name in stale {
+        remove_object_and_orphan_mesh(engine, &name)?;
+    }
+    overlay.materialized_objects = wanted;
+    overlay.materialized_mesh_materials = mesh_materials;
+    overlay.materialized_key = Some((overlay.liquid_sources_gen, frame));
+    Ok(true)
+}
+
+fn decode_string_slab(bytes: &[u8]) -> Result<String> {
+    if bytes.len() < 8 {
+        return Err((BaStatus::Engine, "truncated string slab".to_owned()));
+    }
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if count == 0 {
+        return Err((BaStatus::Engine, "empty string slab".to_owned()));
+    }
+    let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let end = 8usize
+        .checked_add(length)
+        .ok_or_else(|| (BaStatus::Engine, "string slab length overflow".to_owned()))?;
+    let text = bytes
+        .get(8..end)
+        .ok_or_else(|| (BaStatus::Engine, "truncated string slab".to_owned()))?;
+    std::str::from_utf8(text)
+        .map(str::to_owned)
+        .map_err(|error| (BaStatus::Engine, format!("invalid string slab: {error}")))
+}
+
+pub(crate) fn merge_overlay_snapshot(
+    overlay: &mut EngineOverlay,
+    snapshot: Arc<Snapshot>,
+    frame: u32,
+) -> Result<Arc<Snapshot>> {
+    let has_liquids = overlay.has_liquids();
+    let materialized_objects = overlay.materialized_objects.clone();
+    let materialized_materials = overlay.materialized_mesh_materials.clone();
+    let materialized_mat_indices = overlay.materialized_mat_indices.clone();
+    let has_effects = overlay.doc.as_ref().is_some_and(|doc| {
+        doc.film.atmosphere.is_some()
+            || doc.film.color_config.is_some()
+            || !doc.film.smoke.is_empty()
+            || (has_liquids && !materialized_objects.is_empty())
+    });
+    if !has_effects {
+        return Ok(snapshot);
+    }
+    let mut scene = ba_core::scene::rebuild(&snapshot)
+        .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    let mut changed = false;
+    let doc = overlay.ensure_doc();
+    if let Some(params) = doc.film.atmosphere {
+        crate::scene::atmosphere(&mut scene, params).map_err(engine)?;
+        changed = true;
+    }
+    if let Some(color) = &doc.film.color_config {
+        let view = scene
+            .resources
+            .string(&color.view_transform)
+            .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+        let look = if color.look.is_empty() || color.look == "None" {
+            ba_scene_graph::NULL
+        } else {
+            scene
+                .resources
+                .string(&color.look)
+                .map_err(|error| (BaStatus::Engine, error.to_string()))?
+        };
+        scene.color.view = view;
+        scene.color.look = look;
+        scene.color.exposure = color.exposure;
+        scene.color.gamma = color.gamma;
+        changed = true;
+    }
+    for (index, source) in doc.film.smoke.iter().enumerate() {
+        let mut guard = source
+            .lock()
+            .map_err(|_| (BaStatus::Engine, "smoke source poisoned".to_owned()))?;
+        guard
+            .append(&mut scene, index, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+        changed = true;
+    }
+    if has_liquids && !materialized_objects.is_empty() {
+        for (id, bytes) in &doc.textures.assets.0 {
+            scene
+                .assets
+                .0
+                .entry(*id)
+                .or_insert_with(|| bytes.clone());
+        }
+        for bytes in doc.textures.arrays.values() {
+            scene
+                .resources
+                .raw(8, bytes.clone())
+                .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+        }
+        let object_names: HashSet<String> = materialized_objects.into_iter().collect();
+        let mut targets: Vec<(String, ba_scene_graph::Id)> = Vec::new();
+        for entity in scene.entities.values() {
+            if entity.name == ba_scene_graph::NULL {
+                continue;
+            }
+            let bytes = scene
+                .resources
+                .bytes(entity.name)
+                .ok_or_else(|| (BaStatus::Engine, "missing entity name slab".to_owned()))?;
+            let name = decode_string_slab(bytes)?;
+            if object_names.contains(&name) {
+                targets.push((name, entity.geometry));
+            }
+        }
+        for (name, geometry) in targets {
+            let slot_names = materialized_materials.get(&name).ok_or_else(|| {
+                (
+                    BaStatus::Engine,
+                    format!("missing material slot mapping for {name}"),
+                )
+            })?;
+            let mesh = scene.meshes.get(&geometry).ok_or_else(|| {
+                (
+                    BaStatus::Engine,
+                    format!("missing mesh record for {name}"),
+                )
+            })?;
+            if mesh.slots.len() != slot_names.len() {
+                return Err((
+                    BaStatus::Engine,
+                    format!(
+                        "material slot count mismatch for {name}: snapshot {} vs overlay {}",
+                        mesh.slots.len(),
+                        slot_names.len()
+                    ),
+                ));
+            }
+            let slots = mesh.slots.clone();
+            for (slot, slot_name) in slots.iter().zip(slot_names.iter()) {
+                let Some(&index) = materialized_mat_indices.get(slot_name) else {
+                    continue;
+                };
+                let graph = doc.textures.graphs.get(&index).ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        format!("missing overlay material graph {index}"),
+                    )
+                })?;
+                let published =
+                    crate::shader::publish(graph, index, &doc.textures, &mut scene.assets)
+                        .map_err(|error| {
+                            (BaStatus::Engine, format!("publishing material: {error:#}"))
+                        })?;
+                scene.materials.insert(*slot, published);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(snapshot);
+    }
+    scene.frame = i32::try_from(frame).unwrap_or(i32::MAX);
+    let built = scene
+        .build()
+        .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+    Ok(Arc::new(built))
+}
+
+pub fn engine_qa_summary(engine: &NativeEngine) -> serde_json::Value {
+    engine_qa_summary_with_overlay(engine, None)
+}
+
+pub fn engine_qa_summary_with_overlay(
+    engine: &NativeEngine,
+    overlay: Option<&EngineOverlay>,
+) -> serde_json::Value {
+    let blend = engine.document();
+    let mut object_count = 0u64;
+    let mut mesh_count = 0u64;
+    let mut light_count = 0u64;
+    let mut camera_count = 0u64;
+    let mut total_vertices = 0u64;
+    let mut total_faces = 0u64;
+    let mut total_loops = 0u64;
+    for object in blend.ids("OB") {
+        object_count += 1;
+        match object.int("type") {
+            1 => {
+                mesh_count += 1;
+                if let Some(mesh) = object.follow("data").filter(|mesh| mesh.ty() == "Mesh") {
+                    let vertices = mesh.int("totvert").max(mesh.int("verts_num")).max(0) as u64;
+                    let faces = mesh.int("totpoly").max(mesh.int("faces_num")).max(0) as u64;
+                    let loops = mesh.int("totloop").max(mesh.int("corners_num")).max(0) as u64;
+                    total_vertices += vertices;
+                    total_faces += faces;
+                    total_loops += loops;
+                }
+            }
+            10 => light_count += 1,
+            11 => camera_count += 1,
+            _ => {}
+        }
+    }
+    let triangles = total_loops.saturating_sub(total_faces.saturating_mul(2));
+    let shots = engine
+        .active_scene()
+        .ok()
+        .and_then(|scene| engine.collection_items(scene, "timeline_markers").ok())
+        .map_or(0u64, |markers| markers.len() as u64);
+    let fluid_sources = overlay.map_or(0, |overlay| overlay.fluid_source_count() as u64);
+    let smoke_sources = overlay.map_or(0, |overlay| overlay.smoke_source_count() as u64);
+    let assets = overlay
+        .and_then(|overlay| overlay.doc.as_ref())
+        .map_or(0u64, |doc| doc.film.assets.len() as u64);
+    serde_json::json!({
+        "frame": engine.frame(),
+        "objects": object_count,
+        "meshes": mesh_count,
+        "vertices": total_vertices,
+        "faces": total_faces,
+        "triangles": triangles,
+        "materials": blend.ids("MA").count(),
+        "lights": light_count,
+        "cameras": camera_count,
+        "collections": blend.ids("GR").count(),
+        "shots": shots,
+        "fluid_sources": fluid_sources,
+        "smoke_sources": smoke_sources,
+        "assets": assets,
+        "bounds": serde_json::Value::Null,
+    })
+}
+
+pub fn engine_materialize_overlay(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+) -> std::result::Result<bool, String> {
+    materialize_overlay_to_engine(engine, overlay, frame).map_err(|(_, message)| message)
+}

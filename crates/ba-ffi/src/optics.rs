@@ -20,6 +20,14 @@ use ba_scene_graph::{
 };
 use std::collections::BTreeMap;
 
+#[derive(Clone, Default)]
+pub(crate) struct OpticsMatMeta {
+    pub absorption: [f32; 3],
+    pub scatter: [f32; 3],
+    pub anisotropy: f32,
+    pub ramp_stops: Vec<(f32, [f32; 4])>,
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct BaLiquidLook {
@@ -550,6 +558,46 @@ impl Layers {
             .materials
             .push(p.shader(format!("Liquid.{body_index}.Body")));
         d.textures.graphs.insert(body_index, body_graph);
+        let base_rgb: [f32; 3] = l.base_color[..3].try_into().unwrap();
+        let turbid = l.clear_fraction < 1.0;
+        let ramp_stops = if l.heterogeneity_strength > 0.0 && turbid {
+            vec![
+                (
+                    0.0,
+                    [
+                        l.color_deep[0],
+                        l.color_deep[1],
+                        l.color_deep[2],
+                        1.0,
+                    ],
+                ),
+                (0.5, [base_rgb[0], base_rgb[1], base_rgb[2], 1.0]),
+                (
+                    1.0,
+                    [
+                        l.color_thin[0],
+                        l.color_thin[1],
+                        l.color_thin[2],
+                        1.0,
+                    ],
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        d.textures.optics_meta.insert(
+            body_index,
+            OpticsMatMeta {
+                absorption: l
+                    .volume_absorption_color
+                    .map(|c| (1.0 - c) * l.volume_absorption_density),
+                scatter: l
+                    .volume_scatter_color
+                    .map(|c| c * l.volume_scatter_density),
+                anisotropy: l.volume_anisotropy,
+                ramp_stops,
+            },
+        );
         let body = body_index as u32;
 
         // Airborne splash / spray droplets: thin-wall vivid translucent ruby for blood,

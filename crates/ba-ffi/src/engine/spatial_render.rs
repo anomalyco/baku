@@ -358,6 +358,7 @@ pub(crate) fn prepare_render_frames(
         .glare
         .or_else(|| ctx.overlay.doc.as_ref().and_then(|doc| doc.film.glare));
     let checkpoint = ctx.engine.checkpoint();
+    let prev_mat = ctx.overlay.save_materialized_state();
     let outcome = (|| -> Result<Vec<(Arc<Snapshot>, String)>> {
         let mut snapshots = Vec::with_capacity(frames.len());
         for &frame in frames {
@@ -372,6 +373,7 @@ pub(crate) fn prepare_render_frames(
         Ok(snapshots)
     })();
     let restored = dom(ctx.engine.restore(&checkpoint));
+    ctx.overlay.restore_materialized_state(prev_mat);
     match outcome {
         Ok(snapshots) => {
             restored?;
@@ -488,6 +490,7 @@ fn prepare_views_impl(
         }
     };
     let checkpoint = ctx.engine.checkpoint();
+    let prev_mat = ctx.overlay.save_materialized_state();
     let outcome = (|| -> Result<PreparedViews> {
         let target_snapshot = ctx.snapshot_for_render(Some(frame))?;
         let mut selected = HashSet::new();
@@ -610,6 +613,7 @@ fn prepare_views_impl(
         })
     })();
     let restored = dom(ctx.engine.restore(&checkpoint));
+    ctx.overlay.restore_materialized_state(prev_mat);
     match outcome {
         Ok(prepared) => {
             restored?;

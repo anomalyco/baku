@@ -32,14 +32,51 @@ pub struct BaColliderConfig {
 
 fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
     let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
-    if let Some(&mapped) = ctx.overlay.obj_map.get(&obj) {
-        return Ok(mapped);
+    let has_modifiers = !ctx
+        .engine
+        .modifiers(obj)
+        .map_err(engine::shim_err)?
+        .is_empty();
+    let dom_geo = if has_modifiers {
+        ctx.engine.flush_deferred().map_err(engine::shim_err)?;
+        match ctx.engine.evaluated_polygon_mesh(obj) {
+            Ok(Some(mesh)) => ba_core::dom::mesh::MeshGeometry {
+                positions: mesh.positions,
+                edges: mesh.edges,
+                face_offsets: mesh.face_offsets,
+                corner_verts: mesh.corner_verts,
+                uvs: mesh.uvs.as_ref().to_vec(),
+                material_indices: mesh.material_indices,
+                sharp_face: mesh.sharp_face,
+                sharp_edge: mesh.sharp_edge,
+            },
+            Ok(None) | Err(_) => ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?,
+        }
+    } else {
+        ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?
+    };
+    let name = ctx.object_name_str(obj);
+    if dom_geo.positions.is_empty() || dom_geo.face_offsets.len() <= 1 {
+        return Err(invalid(&format!(
+            "fluid collider/emitter mesh '{name}' is empty"
+        )));
     }
-    let dom_geo = ctx.engine.mesh_geometry(mesh_h).map_err(engine::shim_err)?;
     let geometry = engine::mesh_ops::dom_to_writer_geo(&dom_geo);
     let matrix = ctx.world_matrix(obj);
     let transform = scene::transform_from_mat4(matrix).map_err(engine)?;
-    let name = ctx.object_name_str(obj);
+    if let Some(&mapped) = ctx.overlay.obj_map.get(&obj) {
+        let doc = ctx.overlay.ensure_doc();
+        let slot = doc
+            .scene
+            .meshes
+            .get_mut(mapped as usize)
+            .ok_or_else(|| invalid("overlay mesh mapping is stale"))?;
+        slot.name = name;
+        slot.geometry = geometry;
+        slot.transform = transform;
+        doc.edited = true;
+        return Ok(mapped);
+    }
     let mapped;
     {
         let doc = ctx.overlay.ensure_doc();
@@ -55,6 +92,101 @@ fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> 
     }
     ctx.overlay.obj_map.insert(obj, mapped);
     Ok(mapped)
+}
+
+fn ensure_overlay_material(
+    ctx: &mut engine::EngineCtx<'_>,
+    mat_id: u32,
+) -> Result<u32> {
+    if mat_id == u32::MAX {
+        return Ok(u32::MAX);
+    }
+    let mat_h = ctx.resolve_material(mat_id)?;
+    if let Some(&mapped) = ctx.overlay.mat_map.get(&mat_h) {
+        return Ok(mapped);
+    }
+    let mat_name = engine::read_id_name(ctx.engine, mat_h);
+    let idx = {
+        let doc = ctx.overlay.ensure_doc();
+        let idx = u32::try_from(doc.scene.materials.len())
+            .map_err(|_| invalid("too many overlay materials"))?;
+        doc.scene.materials.push(ba_blend::writer::Shader {
+            name: mat_name.clone(),
+            ..Default::default()
+        });
+        doc.edited = true;
+        idx
+    };
+    ctx.overlay.mat_map.insert(mat_h, idx);
+    ctx.overlay.overlay_to_engine_mat.insert(idx, mat_name);
+    Ok(idx)
+}
+
+pub(super) fn edit_liquid_document(
+    scene: u64,
+    refs: &[u32],
+    material: u32,
+    f: impl FnOnce(
+        &mut Document,
+        &std::collections::HashMap<u32, u32>,
+        u32,
+        &[Arc<Mutex<crate::liquid::Source>>],
+    ) -> Result,
+) -> Result {
+    if engine::is_engine_scene(scene) {
+        engine::with_engine(scene, |ctx| {
+            let mut map = std::collections::HashMap::new();
+            for &id in refs {
+                let local = ensure_overlay_mesh(ctx, id)?;
+                map.insert(id, local);
+            }
+            let local_mat = ensure_overlay_material(ctx, material)?;
+            let prepared_now = !ctx.overlay.liquid_turn_prepared;
+            if prepared_now {
+                ctx.overlay.prepare_liquid_turn();
+            }
+            let saved_liquids = if prepared_now {
+                ctx.overlay.prev_liquids.clone()
+            } else {
+                ctx.overlay
+                    .doc
+                    .as_ref()
+                    .map(|doc| doc.film.liquids.clone())
+                    .unwrap_or_default()
+            };
+            let prev_liquids = ctx.overlay.prev_liquids.clone();
+            let outcome = {
+                let doc = ctx.overlay.ensure_doc();
+                f(doc, &map, local_mat, &prev_liquids)
+            };
+            match outcome {
+                Ok(()) => {
+                    let doc = ctx.overlay.ensure_doc();
+                    doc.edited = true;
+                    ctx.overlay.liquid_sources_gen =
+                        ctx.overlay.liquid_sources_gen.wrapping_add(1);
+                    ctx.overlay.materialized_key = None;
+                    ctx.mark_edited();
+                    Ok(())
+                }
+                Err(error) => {
+                    let doc = ctx.overlay.ensure_doc();
+                    doc.film.liquids = saved_liquids;
+                    if prepared_now {
+                        ctx.overlay.liquid_turn_prepared = false;
+                        ctx.overlay.prev_liquids.clear();
+                    }
+                    Err(error)
+                }
+            }
+        })
+    } else {
+        with(&SCENES, scene, |doc| {
+            f(doc, &std::collections::HashMap::new(), material, &[])?;
+            doc.edited = true;
+            Ok(())
+        })
+    }
 }
 
 pub(super) fn edit_document(

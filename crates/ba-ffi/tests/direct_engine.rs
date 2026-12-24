@@ -2097,6 +2097,453 @@ fn standalone_document_fallback_and_open_native_parity() {
     );
 }
 
+fn fluid_tub_triangles() -> (Vec<f32>, Vec<u32>) {
+    let segs = 32usize;
+    let r_in = 0.34f32;
+    let r_out = 0.42f32;
+    let z_bot_out = 0.06f32;
+    let z_bot_in = 0.12f32;
+    let z_rim = 0.50f32;
+    let profile = [
+        (r_out, z_bot_out),
+        (r_out, z_rim),
+        (r_in, z_rim),
+        (r_in, z_bot_in),
+    ];
+    let mut verts: Vec<[f32; 3]> = vec![[0.0, 0.0, z_bot_out], [0.0, 0.0, z_bot_in]];
+    for &(r, z) in &profile {
+        for s in 0..segs {
+            let a = std::f32::consts::TAU * (s as f32) / (segs as f32);
+            verts.push([r * a.cos(), r * a.sin(), z]);
+        }
+    }
+    let ring = |k: usize, s: usize| (2 + k * segs + (s % segs)) as u32;
+    let mut tris: Vec<u32> = Vec::new();
+    for s in 0..segs {
+        tris.extend([0, ring(0, s + 1), ring(0, s)]);
+    }
+    for k in 0..3 {
+        for s in 0..segs {
+            let a = ring(k, s);
+            let b = ring(k, s + 1);
+            let c = ring(k + 1, s + 1);
+            let d = ring(k + 1, s);
+            tris.extend([a, b, c, a, c, d]);
+        }
+    }
+    for s in 0..segs {
+        tris.extend([1, ring(3, s), ring(3, s + 1)]);
+    }
+    (verts.into_iter().flatten().collect(), tris)
+}
+
+fn fluid_mesh_stats(engine: &NativeEngine, name: &str) -> Option<(usize, usize)> {
+    let object = engine.find(Kind::Object, name).ok()?;
+    let mesh = engine.ptr(object, "data").ok()??;
+    let geometry = engine.mesh_geometry(mesh).ok()?;
+    Some((
+        geometry.positions.len(),
+        geometry.face_offsets.len().saturating_sub(1),
+    ))
+}
+
+fn fluid_material_node_types(engine: &NativeEngine, object_name: &str) -> Vec<String> {
+    let object = engine.find(Kind::Object, object_name).unwrap();
+    let mesh = engine.ptr(object, "data").unwrap().unwrap();
+    let slots = engine.material_slots(mesh).unwrap();
+    let material = slots
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_else(|| panic!("{object_name} has no material"));
+    let tree = engine.node_tree(material).unwrap().unwrap();
+    engine
+        .nodes(tree)
+        .unwrap()
+        .into_iter()
+        .map(|node| {
+            engine
+                .value(node)
+                .unwrap()
+                .string("idname")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn direct_engine_fluid_lifecycle_materializes_persists_caches_and_rolls_back() {
+    let mut engine = NativeEngine::new().unwrap();
+    let light_data = engine.create(Kind::Light, "FluidTestLight").unwrap();
+    let light_object = engine
+        .create_object("FluidTestLight", Some(light_data))
+        .unwrap();
+    engine
+        .set_vec(light_object, "location", &[2.0, -2.0, 4.0])
+        .unwrap();
+    engine
+        .set_json(light_data, "energy", serde_json::json!(800.0))
+        .unwrap();
+    let camera_data = engine.create(Kind::Camera, "FluidTestCamera").unwrap();
+    let camera_object = engine
+        .create_object("FluidTestCamera", Some(camera_data))
+        .unwrap();
+    engine
+        .set_vec(camera_object, "location", &[0.0, -2.5, 1.6])
+        .unwrap();
+    let scene_h = engine.active_scene().unwrap();
+    engine
+        .set_ptr(scene_h, "camera", Some(camera_object))
+        .unwrap();
+    engine.flush_deferred().unwrap();
+
+    let mut overlay = EngineOverlay::default();
+    let (xyz, indices) = fluid_tub_triangles();
+    let vertex_count = xyz.len() / 3;
+    let triangle_count = indices.len() / 3;
+    let domain = BaLiquidDomain {
+        min: [-0.65, -0.65, 0.0],
+        max: [0.65, 0.65, 1.0],
+        grid: [32, 32, 24],
+        fps: 24.0,
+        particles_per_cell: 8,
+        jitter: 0.7,
+        rate: 85.0,
+        weber: 1.5,
+        eject: 0.25,
+        custom_adhesion: 1,
+        adhesion_strength: 22.0,
+        contact_angle_deg: 26.0,
+        wall_friction: 0.95,
+        yield_stress: 4.5,
+        detach_velocity: 1.4,
+        band_voxels: 2.5,
+        pin_noise: 0.25,
+        custom_splash: 1,
+        splash_enabled: 1,
+        velocity_threshold: 0.9,
+        crest_threshold: 0.06,
+        radius_min_m: 0.0015,
+        radius_max_m: 0.0045,
+        lifetime_s: 2.0,
+        air_drag: 0.25,
+        max_particles: 0,
+        max_whitewater: 0,
+        viscosity: -1.0,
+        surface_tension: -1.0,
+    };
+    let look = BaLiquidLook::default();
+    let emitters = [
+        BaEmitter {
+            kind: BA_EMITTER_BOX,
+            continuous: 0,
+            start_frame: 0,
+            end_frame: 0,
+            p0: [-0.31, -0.31, 0.13],
+            p1: [0.31, 0.31, 0.485],
+            jitter: -1.0,
+            ..Default::default()
+        },
+        BaEmitter {
+            kind: BA_EMITTER_JET,
+            continuous: 1,
+            start_frame: 0,
+            end_frame: 10,
+            p0: [-0.14, 0.0, 0.80],
+            p1: [0.45, 0.0, -3.0],
+            velocity: [0.45, 0.0, -3.0],
+            r0: 0.045,
+            spread: 0.04,
+            turbulence: 0.08,
+            jitter: -1.0,
+            ..Default::default()
+        },
+    ];
+
+    // Turn 1: register the liquid, materialize frame 10, verify PR #487 nodes and wetting.
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let mut tub_id = 0u32;
+                ok(
+                    unsafe {
+                        ba_scene_add_mesh(
+                            scene,
+                            c"Tub".as_ptr(),
+                            xyz.as_ptr(),
+                            vertex_count,
+                            indices.as_ptr(),
+                            triangle_count,
+                            &mut tub_id,
+                        )
+                    },
+                    "add fluid tub",
+                );
+                let obstacles = [BaObstacle {
+                    scene,
+                    id: tub_id,
+                    sticky: 1,
+                    center: [0.0; 3],
+                    half_extents: [0.0; 3],
+                    adhesion: 24.0,
+                    friction: 1.0,
+                }];
+                ok(
+                    unsafe {
+                        ba_scene_liquid(
+                            scene,
+                            c"blood".as_ptr(),
+                            u32::MAX,
+                            &domain,
+                            &look,
+                            emitters.as_ptr(),
+                            emitters.len(),
+                            obstacles.as_ptr(),
+                            obstacles.len(),
+                        )
+                    },
+                    "turn 1 ba_scene_liquid",
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(overlay.fluid_source_count(), 1);
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["fluid_sources"], 1);
+    assert!(
+        engine_materialize_overlay(&mut engine, &mut overlay, 10).unwrap(),
+        "first materialization must do work"
+    );
+    engine.flush_deferred().unwrap();
+
+    let (liquid_vertices, liquid_faces) =
+        fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("Fluid.0.Liquid missing");
+    assert!(liquid_vertices > 0 && liquid_faces > 0);
+    let liquid_nodes = fluid_material_node_types(&engine, "Fluid.0.Liquid");
+    assert!(
+        liquid_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeBsdfPrincipled")
+            .count()
+            >= 2,
+        "expected PR #487 dual-BSDF blood graph, got {liquid_nodes:?}"
+    );
+    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeMixShader"));
+    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeValToRGB"));
+    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeVolumeAbsorption"));
+    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeVolumeScatter"));
+    assert!(liquid_nodes.iter().any(|node| node == "ShaderNodeAddShader"));
+
+    let mut saw_wetting = false;
+    if let Some((vertices, faces)) = fluid_mesh_stats(&engine, "Fluid.0.Spray") {
+        assert!(vertices > 0 && faces > 0);
+    }
+    if let Some((vertices, faces)) = fluid_mesh_stats(&engine, "Fluid.0.Wetting.0") {
+        assert!(vertices > 0 && faces > 0);
+        saw_wetting = true;
+        let object = engine.find(Kind::Object, "Fluid.0.Wetting.0").unwrap();
+        let mesh = engine.ptr(object, "data").unwrap().unwrap();
+        let attributes = engine.mesh_attributes(mesh).unwrap();
+        assert!(
+            attributes.iter().any(|attribute| attribute.name == "wet_mask"),
+            "Wetting.0 must carry a wet_mask attribute"
+        );
+        assert_eq!(
+            engine
+                .get_json(object, "visible_shadow")
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        let wetting_nodes = fluid_material_node_types(&engine, "Fluid.0.Wetting.0");
+        assert!(wetting_nodes.iter().any(|node| node == "ShaderNodeAttribute"));
+    }
+    assert!(saw_wetting, "expected sticky tub to generate Fluid.0.Wetting.0");
+    let steps_after_10 = overlay.total_liquid_sim_steps();
+    assert!(steps_after_10 > 0);
+
+    // Turn 2: warm delta touching only light energy must not resimulate.
+    let light_object = engine.find(Kind::Object, "FluidTestLight").unwrap();
+    let light_data = engine.ptr(light_object, "data").unwrap().unwrap();
+    engine
+        .set_json(light_data, "energy", serde_json::json!(1400.0))
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.fluid_source_count(), 1);
+    engine_materialize_overlay(&mut engine, &mut overlay, 10).unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+    let (vertices, faces) =
+        fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("warm Fluid.0.Liquid missing");
+    assert!(vertices > 0 && faces > 0);
+    let warm_nodes = fluid_material_node_types(&engine, "Fluid.0.Liquid");
+    assert!(
+        warm_nodes
+            .iter()
+            .filter(|node| node.as_str() == "ShaderNodeBsdfPrincipled")
+            .count()
+            >= 2
+    );
+    assert!(warm_nodes.iter().any(|node| node == "ShaderNodeMixShader"));
+
+    // Turn 3: backward seek to frame 2 must hit the solved cache with zero sim steps.
+    engine_materialize_overlay(&mut engine, &mut overlay, 2).unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+    let (back_vertices, back_faces) =
+        fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("frame 2 Fluid.0.Liquid missing");
+    assert!(back_vertices > 0 && back_faces > 0);
+
+    // Turn 4: identical liquid re-registration replaces cleanly and keeps warm cache.
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let tub_id = find_id(scene, "Tub");
+                let obstacles = [BaObstacle {
+                    scene,
+                    id: tub_id,
+                    sticky: 1,
+                    center: [0.0; 3],
+                    half_extents: [0.0; 3],
+                    adhesion: 24.0,
+                    friction: 1.0,
+                }];
+                ok(
+                    unsafe {
+                        ba_scene_liquid(
+                            scene,
+                            c"blood".as_ptr(),
+                            u32::MAX,
+                            &domain,
+                            &look,
+                            emitters.as_ptr(),
+                            emitters.len(),
+                            obstacles.as_ptr(),
+                            obstacles.len(),
+                        )
+                    },
+                    "turn 4 ba_scene_liquid",
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(overlay.fluid_source_count(), 1);
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+    engine_materialize_overlay(&mut engine, &mut overlay, 10).unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+    let (warm_vertices, warm_faces) =
+        fluid_mesh_stats(&engine, "Fluid.0.Liquid").expect("reused Fluid.0.Liquid missing");
+    assert!(warm_vertices > 0 && warm_faces > 0);
+
+    // Turn 5: a failing/aborted fluid turn rolls back overlay + engine byte-identically.
+    engine.flush_deferred().unwrap();
+    let before = engine.exact_save().to_vec();
+    let engine_checkpoint = engine.checkpoint();
+    let overlay_checkpoint = overlay.checkpoint();
+    let other_domain = BaLiquidDomain {
+        min: [-0.5, -0.5, 0.0],
+        max: [0.5, 0.5, 0.8],
+        grid: [24, 24, 20],
+        fps: 24.0,
+        particles_per_cell: 8,
+        jitter: 0.65,
+        ..Default::default()
+    };
+    let other_emitters = [BaEmitter {
+        kind: BA_EMITTER_JET,
+        continuous: 1,
+        start_frame: 0,
+        end_frame: 8,
+        p0: [0.03, -0.02, 0.55],
+        p1: [0.12, 0.0, -3.2],
+        velocity: [0.12, 0.0, -3.2],
+        r0: 0.045,
+        spread: 0.04,
+        turbulence: 0.05,
+        jitter: -1.0,
+        ..Default::default()
+    }];
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let tub_id = find_id(scene, "Tub");
+                let obstacles = [BaObstacle {
+                    scene,
+                    id: tub_id,
+                    sticky: 1,
+                    center: [0.0; 3],
+                    half_extents: [0.0; 3],
+                    adhesion: 18.0,
+                    friction: 0.85,
+                }];
+                ok(
+                    unsafe {
+                        ba_scene_liquid(
+                            scene,
+                            c"blood".as_ptr(),
+                            u32::MAX,
+                            &other_domain,
+                            &look,
+                            other_emitters.as_ptr(),
+                            other_emitters.len(),
+                            obstacles.as_ptr(),
+                            obstacles.len(),
+                        )
+                    },
+                    "turn 5 aborted liquid registration",
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    overlay.restore(&overlay_checkpoint);
+    engine.restore(&engine_checkpoint).unwrap();
+    assert_eq!(overlay.fluid_source_count(), 1);
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+    assert_eq!(engine.exact_save(), before.as_slice());
+
+    // Turn 6: invalid collider handles fail closed without touching previous liquids.
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let bad = [BaObstacle {
+                    scene,
+                    id: 99999,
+                    sticky: 1,
+                    center: [0.0; 3],
+                    half_extents: [0.0; 3],
+                    adhesion: -1.0,
+                    friction: -1.0,
+                }];
+                let status = unsafe {
+                    ba_scene_liquid(
+                        scene,
+                        c"blood".as_ptr(),
+                        u32::MAX,
+                        &domain,
+                        &look,
+                        emitters.as_ptr(),
+                        emitters.len(),
+                        bad.as_ptr(),
+                        bad.len(),
+                    )
+                };
+                assert!(
+                    matches!(status, BaStatus::InvalidArgument | BaStatus::InvalidHandle),
+                    "invalid collider handle must fail closed, got {status:?}: {}",
+                    last_error_string()
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(overlay.fluid_source_count(), 1);
+    assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
+}
+
 #[test]
 fn host_api_v3_layout_and_size() {
     let api = unsafe { &*ba_ffi::ba_host_api() };

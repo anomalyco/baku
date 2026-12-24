@@ -190,11 +190,19 @@ pub(crate) fn set_fps(ctx: &mut EngineCtx<'_>, fps: u32, fps_base: f32) -> Resul
 }
 
 pub(crate) fn find_object(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
+    if name.starts_with("Fluid.") && ctx.overlay.has_liquids() {
+        let frame = ctx.engine.frame().max(0) as u32;
+        super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
+    }
     let object = dom(ctx.engine.find(Kind::Object, name))?;
     Ok(ctx.intern_object(object))
 }
 
 pub(crate) fn find_mesh(ctx: &mut EngineCtx<'_>, name: &str) -> Result<u32> {
+    if name.starts_with("Fluid.") && ctx.overlay.has_liquids() {
+        let frame = ctx.engine.frame().max(0) as u32;
+        super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
+    }
     let id = find_object(ctx, name)?;
     let object = ctx.resolve_object(id)?;
     if object_kind_code(ctx.engine, object) != BA_OBJ_MESH {
@@ -311,6 +319,10 @@ pub(crate) fn cameras(ctx: &mut EngineCtx<'_>) -> Result<Vec<u32>> {
 pub(crate) fn save_blend(ctx: &mut EngineCtx<'_>, path: &str) -> Result {
     if path.is_empty() {
         return Err(invalid("save path must not be empty"));
+    }
+    if ctx.overlay.has_liquids() {
+        let frame = ctx.engine.frame().max(0) as u32;
+        super::overlay::materialize_overlay_to_engine(ctx.engine, ctx.overlay, frame)?;
     }
     dom(ctx.engine.file_save_exact(path))?;
     Ok(())

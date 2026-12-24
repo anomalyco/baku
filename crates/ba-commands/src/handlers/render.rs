@@ -3536,8 +3536,18 @@ fn frame_files(
 /// formats are written by Blender directly.
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay_state = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = handle_frame_inner(ctx, params);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay_state
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -3629,6 +3639,16 @@ fn handle_frame_inner(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         out,
         reference,
     } = frame_files(ctx, params, preview.is_some())?;
+    if let Some(bs) = ctx.state.blood_scene.as_mut()
+        && (bs.overlay.has_liquids() || bs.overlay.has_materialized_objects())
+    {
+        let target_f = frame.max(0) as u32;
+        let changed = ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, target_f)
+            .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+        if changed {
+            ctx.engine.flush_deferred().map_err(render_err)?;
+        }
+    }
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -4075,8 +4095,18 @@ pub fn handle_contact_sheet(
         return contact_sheet_from_images(ctx, params, started);
     }
     let checkpoint = ctx.engine.checkpoint();
+    let prev_overlay_state = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .map(|bs| bs.overlay.save_materialized_state());
     let result = handle_contact_sheet_scene(ctx, params, started);
     let _ = ctx.engine.restore(&checkpoint);
+    if let Some(state) = prev_overlay_state
+        && let Some(bs) = ctx.state.blood_scene.as_mut()
+    {
+        bs.overlay.restore_materialized_state(state);
+    }
     result
 }
 
@@ -4272,12 +4302,22 @@ fn handle_contact_sheet_scene(
     // Farm: dispatch only the tiles the cache misses, in grid order, one indivisible frame each.
     // A preview preset, a warm-up render or a per-cell camera override stays local; the
     // composition, labels and cells.json never leave this actor.
+    let overlay_active = ctx
+        .state
+        .blood_scene
+        .as_ref()
+        .is_some_and(|bs| bs.overlay.has_liquids() || bs.overlay.has_materialized_objects());
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && !external && views.is_none() && isolation.is_none() {
+    let farm_render = if ctx.config.farm
+        && !external
+        && views.is_none()
+        && isolation.is_none()
+        && !overlay_active
+    {
         farm::run_sheet(
             ctx,
             mode,
@@ -4339,6 +4379,20 @@ fn handle_contact_sheet_scene(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
+            if overlay_active && batch.len() == 1 {
+                let target_f = batch[0].max(0) as u32;
+                if let Some(bs) = ctx.state.blood_scene.as_mut() {
+                    let changed = ba_ffi::engine_materialize_overlay(
+                        ctx.engine,
+                        &mut bs.overlay,
+                        target_f,
+                    )
+                    .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                    if changed {
+                        ctx.engine.flush_deferred().map_err(render_err)?;
+                    }
+                }
+            }
             let eng: &mut NativeEngine = ctx.engine;
             #[cfg(feature = "farm")]
             let bound = fluid
@@ -4386,7 +4440,7 @@ fn handle_contact_sheet_scene(
             per_frame_times.extend(intervals);
             Ok(())
         };
-        if !external && cameras.is_empty() && views.is_none() {
+        if !external && cameras.is_empty() && views.is_none() && !overlay_active {
             render(0, &render_frames)?;
         } else {
             for (index, frame) in render_frames.iter().enumerate() {

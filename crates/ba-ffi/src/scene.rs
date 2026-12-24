@@ -53,6 +53,7 @@ pub(crate) struct Textures {
     pub curves: HashMap<(usize, u32), Vec<u8>>,
     pub arrays: HashMap<ba_scene_graph::H, Vec<u8>>,
     pub graphs: HashMap<usize, MaterialGraph>,
+    pub optics_meta: HashMap<usize, crate::optics::OpticsMatMeta>,
     pub scale: HashMap<usize, [f32; 2]>,
     pub assets: ba_scene_graph::AssetIndex,
     links: Vec<TextureLink>,

@@ -718,8 +718,35 @@ pub fn handle_with_runtime(
         return Err(CommandError::new(ErrorCode::ScriptError, msg).with_details(details));
     }
 
-    // Script succeeded: flush the single incremental evaluation pass preserving EvalCache.
-    let edited = ffi_edited
+    // Script succeeded: materialize the fluid/smoke overlay at the target frame before flushing
+    // the single incremental evaluation pass preserving EvalCache.
+    let post_frame = params
+        .get("post_render")
+        .and_then(|p| p.get("views").or_else(|| p.get("still")))
+        .and_then(|v| v.get("frame"))
+        .and_then(Value::as_u64)
+        .map(|f| f as u32);
+    let materialize_frame = post_frame.unwrap_or_else(|| ctx.engine.frame().max(0) as u32);
+    let mut materialized = false;
+    if let Some(bs) = ctx.state.blood_scene.as_mut()
+        && (bs.overlay.has_liquids() || bs.overlay.has_materialized_objects())
+    {
+        match ba_ffi::engine_materialize_overlay(ctx.engine, &mut bs.overlay, materialize_frame) {
+            Ok(changed) => materialized = changed,
+            Err(err) => {
+                let restore_err = rollback(ctx);
+                return Err(CommandError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "failed to materialize Blood fluid overlay at frame {materialize_frame}: {err}"
+                    ),
+                )
+                .with_details(rollback_details(restore_err)));
+            }
+        }
+    }
+    let edited = materialized
+        || ffi_edited
         || ctx.engine.doc_generation() != start_doc_gen
         || ctx.engine.authored_rev() != start_authored_rev
         || ctx.engine.frame() != start_frame;
@@ -959,7 +986,10 @@ pub fn handle_with_runtime(
     }
     let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
     let qa = if include_qa {
-        ba_ffi::engine_qa_summary(ctx.engine)
+        ba_ffi::engine_qa_summary_with_overlay(
+            ctx.engine,
+            ctx.state.blood_scene.as_ref().map(|bs| &bs.overlay),
+        )
     } else {
         Value::Null
     };

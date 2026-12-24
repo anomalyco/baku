@@ -7,6 +7,7 @@ use ba_core::dom::{
     BA_ERR_NOT_FOUND, Handle, Kind, NativeEngine, StorageField,
     media::{ImagePixels, decode_image_pixels, encode_image_pixels},
 };
+use ba_scene_graph::shader::Value as GraphValue;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -5187,6 +5188,375 @@ fn apply_pbr_volume(
     let out_socket = required_output(engine, volume, out_key)?;
     let dst = required_input(engine, output, "Volume")?;
     connect_sockets(engine, tree, volume, out_socket, output, dst, true)
+}
+
+fn graph_volume_present(meta: Option<&crate::optics::OpticsMatMeta>) -> bool {
+    meta.is_some_and(|meta| {
+        meta.absorption.iter().any(|value| *value > 0.0)
+            || meta.scatter.iter().any(|value| *value > 0.0)
+    })
+}
+
+fn graph_helper_node(
+    node: &ba_scene_graph::shader::Node,
+    meta: Option<&crate::optics::OpticsMatMeta>,
+) -> bool {
+    if !graph_volume_present(meta) {
+        return false;
+    }
+    match node.ty {
+        "add_closure" | "emission" => true,
+        "environment_texture" | "image_texture" => node
+            .params
+            .values()
+            .any(|value| matches!(value, GraphValue::Asset(_))),
+        _ => false,
+    }
+}
+
+fn set_graph_node_param(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    node: Handle,
+    idname: &str,
+    key: &str,
+    value: &GraphValue,
+) -> Result {
+    if idname == "ShaderNodeValToRGB" && key == "interpolate" {
+        let GraphValue::Bool(flag) = value else {
+            return Err(invalid("color ramp interpolate must be boolean"));
+        };
+        let interp = if *flag { "LINEAR" } else { "CONSTANT" };
+        let (_, mode, hue, stops) = engine
+            .read_color_ramp(node)
+            .unwrap_or_else(|_| {
+                (
+                    interp.to_owned(),
+                    "RGB".to_owned(),
+                    "NEAR".to_owned(),
+                    vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])],
+                )
+            });
+        return engine
+            .set_color_ramp_full(node, interp, &mode, &hue, &stops)
+            .map_err(shim_err);
+    }
+    if let Some(socket) = resolve_io_socket(engine, node, key, true)? {
+        unlink_incoming(engine, tree, socket)?;
+        return match value {
+            GraphValue::Bool(flag) => {
+                if socket_is_bool(engine, socket)? {
+                    engine.set_socket_bool(socket, *flag).map_err(shim_err)
+                } else if socket_is_int(engine, socket)? {
+                    engine
+                        .set_socket_int(socket, i32::from(*flag))
+                        .map_err(shim_err)
+                } else {
+                    engine
+                        .set_socket_float(socket, f32::from(*flag))
+                        .map_err(shim_err)
+                }
+            }
+            GraphValue::I32(number) => {
+                if socket_is_bool(engine, socket)? {
+                    engine
+                        .set_socket_bool(socket, *number != 0)
+                        .map_err(shim_err)
+                } else if socket_is_int(engine, socket)? {
+                    engine.set_socket_int(socket, *number).map_err(shim_err)
+                } else {
+                    engine
+                        .set_socket_float(socket, *number as f32)
+                        .map_err(shim_err)
+                }
+            }
+            GraphValue::U32(number) => {
+                let number = i32::try_from(*number)
+                    .map_err(|_| invalid("shader integer out of range"))?;
+                if socket_is_bool(engine, socket)? {
+                    engine
+                        .set_socket_bool(socket, number != 0)
+                        .map_err(shim_err)
+                } else if socket_is_int(engine, socket)? {
+                    engine.set_socket_int(socket, number).map_err(shim_err)
+                } else {
+                    engine
+                        .set_socket_float(socket, number as f32)
+                        .map_err(shim_err)
+                }
+            }
+            GraphValue::F32(number) => {
+                if socket_is_int(engine, socket)? {
+                    engine
+                        .set_socket_int(socket, *number as i32)
+                        .map_err(shim_err)
+                } else if socket_is_bool(engine, socket)? {
+                    engine
+                        .set_socket_bool(socket, *number != 0.0)
+                        .map_err(shim_err)
+                } else {
+                    engine.set_socket_float(socket, *number).map_err(shim_err)
+                }
+            }
+            GraphValue::F3(color) => {
+                if socket_is_color(engine, socket)? {
+                    engine
+                        .set_socket_color(socket, [color[0], color[1], color[2], 1.0])
+                        .map_err(shim_err)
+                } else if socket_is_vector(engine, socket)? {
+                    engine.set_socket_vector(socket, *color).map_err(shim_err)
+                } else {
+                    Err(invalid("shader vector parameter has incompatible socket"))
+                }
+            }
+            GraphValue::Enum(text) | GraphValue::Str(text) => {
+                if socket_is_string(engine, socket)? {
+                    engine.set_socket_string(socket, text).map_err(shim_err)
+                } else {
+                    Err(invalid("shader string parameter has incompatible socket"))
+                }
+            }
+            GraphValue::F2(_)
+            | GraphValue::Affine(_)
+            | GraphValue::Asset(_)
+            | GraphValue::Array(_)
+            | GraphValue::U64(_) => Err(invalid("unsupported shader node parameter value")),
+        };
+    }
+    let Some(path) = property_path(idname, key) else {
+        return Err(invalid(&format!(
+            "{idname} has no input or property {key:?}"
+        )));
+    };
+    match value {
+        GraphValue::Bool(flag) => set_node_property(engine, node, path, json!(flag)),
+        GraphValue::I32(number) => set_node_property(engine, node, path, json!(number)),
+        GraphValue::U32(number) => set_node_property(engine, node, path, json!(number)),
+        GraphValue::F32(number) => set_node_property(engine, node, path, json!(number)),
+        GraphValue::Enum(text) | GraphValue::Str(text) => {
+            let text = normalize_property_text(idname, path, text)?;
+            set_node_property(engine, node, path, json!(text))
+        }
+        GraphValue::F3(color) => set_node_property(engine, node, path, json!(color)),
+        GraphValue::F2(_)
+        | GraphValue::Affine(_)
+        | GraphValue::Asset(_)
+        | GraphValue::Array(_)
+        | GraphValue::U64(_) => Err(invalid(&format!(
+            "{idname} has unsupported property {key:?}"
+        ))),
+    }
+}
+
+fn install_graph_volume(
+    engine: &mut NativeEngine,
+    tree: Handle,
+    output: Handle,
+    meta: &crate::optics::OpticsMatMeta,
+) -> Result<()> {
+    let absorption_density = meta
+        .absorption
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+    let scatter_density = meta.scatter.iter().copied().fold(0.0_f32, f32::max);
+    let mut roots: Vec<(Handle, &'static str)> = Vec::new();
+    if absorption_density > 0.0 {
+        let node = create_node_template(
+            engine,
+            tree,
+            "ShaderNodeVolumeAbsorption",
+            "absorption_volume",
+        )?;
+        set_node_color_socket(
+            engine,
+            node,
+            "Color",
+            [
+                (1.0 - meta.absorption[0] / absorption_density).clamp(0.0, 1.0),
+                (1.0 - meta.absorption[1] / absorption_density).clamp(0.0, 1.0),
+                (1.0 - meta.absorption[2] / absorption_density).clamp(0.0, 1.0),
+                1.0,
+            ],
+        )?;
+        set_node_float_socket(engine, node, "Density", absorption_density)?;
+        roots.push((node, "Volume"));
+    }
+    if scatter_density > 0.0 {
+        let node = create_node_template(
+            engine,
+            tree,
+            "ShaderNodeVolumeScatter",
+            "scatter_volume",
+        )?;
+        set_node_color_socket(
+            engine,
+            node,
+            "Color",
+            [
+                meta.scatter[0] / scatter_density,
+                meta.scatter[1] / scatter_density,
+                meta.scatter[2] / scatter_density,
+                1.0,
+            ],
+        )?;
+        set_node_float_socket(engine, node, "Density", scatter_density)?;
+        set_node_float_socket(engine, node, "Anisotropy", meta.anisotropy)?;
+        roots.push((node, "Volume"));
+    }
+    let (volume, out_key) = match roots.as_slice() {
+        [] => return Ok(()),
+        [single] => *single,
+        [first, second] => {
+            let add = create_node_template(engine, tree, "ShaderNodeAddShader", "add_closure")?;
+            connect_named(engine, tree, first.0, first.1, add, "closure1", true)?;
+            connect_named(engine, tree, second.0, second.1, add, "closure2", true)?;
+            (add, "closure")
+        }
+        _ => return Err(invalid("too many volume media roots")),
+    };
+    let from = required_output(engine, volume, out_key)?;
+    let to = required_input(engine, output, "Volume")?;
+    connect_sockets(engine, tree, volume, from, output, to, true)
+}
+
+pub(crate) fn install_material_graph(
+    engine: &mut NativeEngine,
+    mat_h: Handle,
+    graph: &ba_scene_graph::MaterialGraph,
+    meta: Option<&crate::optics::OpticsMatMeta>,
+) -> Result {
+    if engine.kind(mat_h).map_err(shim_err)? != Kind::Material {
+        return Err(invalid("expected a material"));
+    }
+    if engine.node_tree(mat_h).map_err(shim_err)?.is_some() {
+        engine.remove_node_tree(mat_h).map_err(shim_err)?;
+    }
+    engine.enable_nodes(mat_h).map_err(shim_err)?;
+    let tree = engine
+        .node_tree(mat_h)
+        .map_err(shim_err)?
+        .ok_or_else(|| invalid("material has no shader node tree"))?;
+    let output = material_output_node(engine, tree)?
+        .ok_or_else(|| invalid("material has no output node"))?;
+    let existing_principled = ordered_shader_nodes(engine, tree)?
+        .into_iter()
+        .find(|&node| {
+            engine
+                .value(node)
+                .is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
+        });
+    let mut handles: HashMap<u32, Handle> = HashMap::new();
+    let mut skipped: HashSet<u32> = HashSet::new();
+    for (&id, node) in &graph.nodes {
+        if graph_helper_node(node, meta) {
+            skipped.insert(id);
+        }
+    }
+    let mut ids: Vec<u32> = graph.nodes.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        if skipped.contains(&id) {
+            continue;
+        }
+        let node = &graph.nodes[&id];
+        let idname = blender_idname(node.ty)?;
+        let handle = if id == 1
+            && node.ty == "principled_bsdf"
+            && let Some(existing) = existing_principled
+        {
+            existing
+        } else {
+            create_node_template(engine, tree, &idname, node.ty)?
+        };
+        if idname == "ShaderNodeMix" {
+            set_node_property(engine, handle, "data_type", json!("RGBA"))?;
+        }
+        for (&key, value) in &node.params {
+            if idname == "ShaderNodeValToRGB" && key == "color_ramp" {
+                continue;
+            }
+            let value = match (node.ty, key, value) {
+                ("attribute", "attribute", GraphValue::Str(name)) => {
+                    GraphValue::Str(
+                        name.strip_prefix(".cycles.attr.")
+                            .unwrap_or(name)
+                            .to_owned(),
+                    )
+                }
+                _ => value.clone(),
+            };
+            set_graph_node_param(engine, tree, handle, &idname, key, &value)?;
+        }
+        if idname == "ShaderNodeValToRGB"
+            && let Some(meta) = meta
+            && !meta.ramp_stops.is_empty()
+        {
+            engine
+                .set_color_ramp(handle, "LINEAR", &meta.ramp_stops)
+                .map_err(shim_err)?;
+        }
+        handles.insert(id, handle);
+    }
+    for link in &graph.links {
+        if skipped.contains(&link.src) || (link.dst != 0 && skipped.contains(&link.dst)) {
+            continue;
+        }
+        let src = *handles
+            .get(&link.src)
+            .ok_or_else(|| invalid("shader link source node was not created"))?;
+        if link.dst == 0 {
+            let inlet = match link.inlet {
+                "surface" => "Surface",
+                "volume" => "Volume",
+                "displacement" => "Displacement",
+                other => {
+                    return Err(invalid(&format!(
+                        "unsupported material output inlet {other:?}"
+                    )));
+                }
+            };
+            let from = required_output(engine, src, link.out)?;
+            let to = required_input(engine, output, inlet)?;
+            connect_sockets(engine, tree, src, from, output, to, true)?;
+            continue;
+        }
+        let dst = *handles
+            .get(&link.dst)
+            .ok_or_else(|| invalid("shader link destination node was not created"))?;
+        connect_named(engine, tree, src, link.out, dst, link.inlet, true)?;
+    }
+    if let Some(meta) = meta
+        && graph_volume_present(Some(meta))
+    {
+        // Reconnect a skipped add_closure surface root directly to Material Output.
+        let has_surface = graph.links.iter().any(|link| {
+            link.dst == 0
+                && link.inlet == "surface"
+                && !skipped.contains(&link.src)
+        });
+        if !has_surface {
+            for link in &graph.links {
+                if link.dst != 0 || link.inlet != "surface" || !skipped.contains(&link.src) {
+                    continue;
+                }
+                if let Some(inner) = graph
+                    .links
+                    .iter()
+                    .find(|inner| inner.dst == link.src && inner.inlet == "closure1")
+                {
+                    let src = *handles
+                        .get(&inner.src)
+                        .ok_or_else(|| invalid("shader surface root was not created"))?;
+                    let from = required_output(engine, src, inner.out)?;
+                    let to = required_input(engine, output, "Surface")?;
+                    connect_sockets(engine, tree, src, from, output, to, true)?;
+                }
+            }
+        }
+        install_graph_volume(engine, tree, output, meta)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn create_material(

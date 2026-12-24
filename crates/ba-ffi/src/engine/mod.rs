@@ -8,7 +8,6 @@ use super::*;
 use ba_core::dom::mesh::MeshGeometry;
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char};
@@ -20,10 +19,15 @@ pub(crate) mod doc_fallback;
 pub(crate) mod light_cam;
 pub(crate) mod mesh_ops;
 pub(crate) mod object_ops;
+pub(crate) mod overlay;
 pub(crate) mod scene_ops;
 pub(crate) mod shader_ops;
 pub(crate) mod spatial_render;
 pub use doc_fallback::*;
+pub use overlay::{
+    EngineOverlay, EngineOverlayCheckpoint, EngineOverlayState, engine_materialize_overlay,
+    engine_qa_summary, engine_qa_summary_with_overlay,
+};
 
 // Object kinds for `ba_object_kind`.
 pub const BA_OBJ_UNKNOWN: u32 = 0;
@@ -166,46 +170,6 @@ pub struct EngineHandleMap {
     pub cameras_seeded: bool,
 }
 
-/// Legacy writer side-channel state attached to an engine-backed scene.
-#[derive(Clone, Default)]
-pub struct EngineOverlay {
-    pub(crate) doc: Option<Document>,
-    pub(crate) obj_map: HashMap<Handle, u32>,
-    pub(crate) mat_map: HashMap<Handle, u32>,
-}
-
-#[derive(Clone)]
-pub struct EngineOverlayCheckpoint {
-    pub(crate) doc: Option<Document>,
-    pub(crate) obj_map: HashMap<Handle, u32>,
-    pub(crate) mat_map: HashMap<Handle, u32>,
-}
-
-impl EngineOverlay {
-    pub fn is_empty(&self) -> bool {
-        self.doc.is_none() && self.obj_map.is_empty() && self.mat_map.is_empty()
-    }
-
-    pub fn checkpoint(&self) -> EngineOverlayCheckpoint {
-        EngineOverlayCheckpoint {
-            doc: self.doc.clone(),
-            obj_map: self.obj_map.clone(),
-            mat_map: self.mat_map.clone(),
-        }
-    }
-
-    pub fn restore(&mut self, checkpoint: impl Borrow<EngineOverlayCheckpoint>) {
-        let checkpoint = checkpoint.borrow();
-        self.doc = checkpoint.doc.clone();
-        self.obj_map = checkpoint.obj_map.clone();
-        self.mat_map = checkpoint.mat_map.clone();
-    }
-
-    pub(crate) fn ensure_doc(&mut self) -> &mut Document {
-        self.doc.get_or_insert_with(Document::default)
-    }
-}
-
 pub(crate) const ENGINE_HANDLE_BASE: u64 = 1u64 << 62;
 pub(crate) static NEXT_ENGINE_HANDLE: AtomicU64 = AtomicU64::new(ENGINE_HANDLE_BASE);
 
@@ -237,6 +201,11 @@ impl Drop for PopGuard {
     fn drop(&mut self) {
         let _ = ACTIVE_ENGINE.try_with(|stack| {
             if let Ok(mut stack) = stack.try_borrow_mut() {
+                if let Some(entry) = stack.get(self.depth) {
+                    // SAFETY: the active engine overlay remains borrowed by this
+                    // thread's scene scope until after the guard is popped.
+                    unsafe { (&mut *entry.overlay).end_turn() };
+                }
                 stack.truncate(self.depth);
             }
         });
@@ -250,6 +219,7 @@ fn with_engine_scene_inner<T>(
 ) -> (T, bool) {
     let mut edited = false;
     let scene = NEXT_ENGINE_HANDLE.fetch_add(1, Ordering::Relaxed);
+    overlay.begin_turn();
     let depth = ACTIVE_ENGINE.with(|stack| {
         let mut stack = stack
             .try_borrow_mut()
@@ -945,132 +915,33 @@ impl EngineCtx<'_> {
             .transpose()?;
         let need_switch = target.is_some_and(|target| target != self.engine.frame());
         let checkpoint = need_switch.then(|| self.engine.checkpoint());
+        let prev_mat = need_switch
+            .then(|| {
+                (self.overlay.has_liquids() || self.overlay.has_materialized_objects())
+                    .then(|| self.overlay.save_materialized_state())
+            })
+            .flatten();
         let result = (|| -> Result<Arc<ba_scene_graph::Snapshot>> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
+            }
+            if self.overlay.has_liquids() || self.overlay.has_materialized_objects() {
+                overlay::materialize_overlay_to_engine(self.engine, self.overlay, render_frame)?;
             }
             self.engine.flush_deferred_eval().map_err(shim_err)?;
             self.engine.flush_deferred().map_err(shim_err)?;
             Ok(self.engine.snapshot())
         })();
         if let Some(checkpoint) = checkpoint {
-            self.engine.restore(&checkpoint).map_err(shim_err)?;
+            let restored = self.engine.restore(&checkpoint).map_err(shim_err);
+            if let Some(prev) = prev_mat {
+                self.overlay.restore_materialized_state(prev);
+            }
+            restored?;
         }
         let snapshot = result?;
-        merge_overlay_snapshot(self.overlay, snapshot, render_frame)
+        overlay::merge_overlay_snapshot(self.overlay, snapshot, render_frame)
     }
-}
-
-fn merge_overlay_snapshot(
-    overlay: &mut EngineOverlay,
-    snapshot: Arc<ba_scene_graph::Snapshot>,
-    frame: u32,
-) -> Result<Arc<ba_scene_graph::Snapshot>> {
-    let has_effects = overlay.doc.as_ref().is_some_and(|doc| {
-        doc.film.atmosphere.is_some()
-            || doc.film.color_config.is_some()
-            || !doc.film.smoke.is_empty()
-    });
-    if !has_effects {
-        return Ok(snapshot);
-    }
-    let mut scene = ba_core::scene::rebuild(&snapshot)
-        .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-    let mut changed = false;
-    let doc = overlay.ensure_doc();
-    if let Some(params) = doc.film.atmosphere {
-        crate::scene::atmosphere(&mut scene, params).map_err(engine)?;
-        changed = true;
-    }
-    if let Some(color) = &doc.film.color_config {
-        let view = scene
-            .resources
-            .string(&color.view_transform)
-            .map_err(|error| (BaStatus::Engine, error.to_string()))?;
-        let look = if color.look.is_empty() || color.look == "None" {
-            ba_scene_graph::NULL
-        } else {
-            scene
-                .resources
-                .string(&color.look)
-                .map_err(|error| (BaStatus::Engine, error.to_string()))?
-        };
-        scene.color.view = view;
-        scene.color.look = look;
-        scene.color.exposure = color.exposure;
-        scene.color.gamma = color.gamma;
-        changed = true;
-    }
-    for (index, source) in doc.film.smoke.iter().enumerate() {
-        let mut guard = source
-            .lock()
-            .map_err(|_| (BaStatus::Engine, "smoke source poisoned".to_owned()))?;
-        guard
-            .append(&mut scene, index, frame)
-            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-        changed = true;
-    }
-    if !changed {
-        return Ok(snapshot);
-    }
-    scene.frame = i32::try_from(frame).unwrap_or(i32::MAX);
-    let built = scene
-        .build()
-        .map_err(|error| (BaStatus::Engine, error.to_string()))?;
-    Ok(Arc::new(built))
-}
-
-pub fn engine_qa_summary(engine: &NativeEngine) -> serde_json::Value {
-    let blend = engine.document();
-    let mut object_count = 0u64;
-    let mut mesh_count = 0u64;
-    let mut light_count = 0u64;
-    let mut camera_count = 0u64;
-    let mut total_vertices = 0u64;
-    let mut total_faces = 0u64;
-    let mut total_loops = 0u64;
-    for object in blend.ids("OB") {
-        object_count += 1;
-        match object.int("type") {
-            1 => {
-                mesh_count += 1;
-                if let Some(mesh) = object.follow("data").filter(|mesh| mesh.ty() == "Mesh") {
-                    let vertices = mesh.int("totvert").max(mesh.int("verts_num")).max(0) as u64;
-                    let faces = mesh.int("totpoly").max(mesh.int("faces_num")).max(0) as u64;
-                    let loops = mesh.int("totloop").max(mesh.int("corners_num")).max(0) as u64;
-                    total_vertices += vertices;
-                    total_faces += faces;
-                    total_loops += loops;
-                }
-            }
-            10 => light_count += 1,
-            11 => camera_count += 1,
-            _ => {}
-        }
-    }
-    let triangles = total_loops.saturating_sub(total_faces.saturating_mul(2));
-    let shots = engine
-        .active_scene()
-        .ok()
-        .and_then(|scene| engine.collection_items(scene, "timeline_markers").ok())
-        .map_or(0u64, |markers| markers.len() as u64);
-    serde_json::json!({
-        "frame": engine.frame(),
-        "objects": object_count,
-        "meshes": mesh_count,
-        "vertices": total_vertices,
-        "faces": total_faces,
-        "triangles": triangles,
-        "materials": blend.ids("MA").count(),
-        "lights": light_count,
-        "cameras": camera_count,
-        "collections": blend.ids("GR").count(),
-        "shots": shots,
-        "fluid_sources": 0u64,
-        "smoke_sources": 0u64,
-        "assets": 0u64,
-        "bounds": serde_json::Value::Null,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -595,12 +595,26 @@ impl Source {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn sim_steps(&self) -> u64 {
+    pub(crate) fn sim_steps(&self) -> u64 {
         match &self.input {
             Input::Jet { sim_steps, .. } => *sim_steps,
             _ => 0,
         }
+    }
+
+    pub(crate) fn sim_config_hash(&self) -> Option<[u8; 32]> {
+        match &self.input {
+            Input::Jet { sim_config_hash, .. } => Some(*sim_config_hash),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_layers(&mut self, layers: Layers) {
+        self.layers = layers;
+    }
+
+    pub(crate) fn layers(&self) -> Layers {
+        self.layers
     }
 
     pub fn append(
@@ -610,7 +624,7 @@ impl Source {
         sample: &mut film::Sample<'_>,
     ) -> anyhow::Result<()> {
         let eye = sample.scene.camera.location;
-        let layers = self.layers;
+        let layers = self.layers();
         let fps = match &self.input {
             Input::Jet { sim, .. } => sim.domain().unwrap().fps,
             Input::Rain(r) => r.0.fps,
@@ -1000,18 +1014,22 @@ pub unsafe extern "C" fn ba_scene_liquid(
         };
         let mut refs = Vec::new();
         for em in emitters {
-            if em.scene == scene
-                && matches!(em.kind, BA_EMITTER_MESH_VOLUME | BA_EMITTER_MESH_SURFACE)
-            {
+            if matches!(em.kind, BA_EMITTER_MESH_VOLUME | BA_EMITTER_MESH_SURFACE) {
+                if em.scene != scene {
+                    return Err(bad_handle());
+                }
                 refs.push(em.id);
             }
         }
         for collider in obstacles {
-            if collider.scene == scene && collider.scene != 0 {
+            if collider.scene != 0 {
+                if collider.scene != scene {
+                    return Err(bad_handle());
+                }
                 refs.push(collider.id);
             }
         }
-        dynamics::edit_document(scene, &refs, |d, map| {
+        dynamics::edit_liquid_document(scene, &refs, material, |d, map, material, prev_liquids| {
         let mut domain = DomainConfig {
             resolution: cfg.grid,
             domain_min: cfg.min,
@@ -1319,6 +1337,21 @@ pub unsafe extern "C" fn ba_scene_liquid(
         config_hasher.update(&[u8::from(has_prefill)]);
         let sim_config_hash = *config_hasher.finalize().as_bytes();
         let layers = Layers::resolve(d, material, &look, None)?;
+        let mut reused = None;
+        for source in prev_liquids {
+            let mut guard = source
+                .lock()
+                .map_err(|_| engine("fluid source poisoned"))?;
+            if guard.sim_config_hash() == Some(sim_config_hash) {
+                guard.set_layers(layers);
+                reused = Some(Arc::clone(source));
+                break;
+            }
+        }
+        if let Some(source) = reused {
+            d.film.liquids.push(source);
+            return Ok(());
+        }
         Source::install(
             d,
             layers,
@@ -1366,7 +1399,7 @@ pub unsafe extern "C" fn ba_scene_weather(
     puddle: *const c_char,
     surface: *const c_char,
 ) -> BaStatus {
-    dynamics::edit_scene(scene, &[], |d, _| {
+    boundary(|| dynamics::edit_liquid_document(scene, &[], material, |d, _, material, _| {
         let r = unsafe { pointer(rain.cast_mut())?.read() };
         let preset =
             LiquidPreset::parse(&unsafe { text(preset)? }).ok_or_else(|| invalid("rain look"))?;
@@ -1492,7 +1525,7 @@ pub unsafe extern "C" fn ba_scene_weather(
             .map_err(engine)?;
         let layers = Layers::resolve(d, material, &look, Some(&cfg))?;
         Source::install(d, layers, Input::Rain(Box::new((cfg, field, mesher))))
-    })
+    }))
 }
 
 /// # Safety
@@ -1503,7 +1536,7 @@ pub unsafe extern "C" fn ba_scene_sequence(
     material: u32,
     directory: *const c_char,
 ) -> BaStatus {
-    dynamics::edit_scene(scene, &[], |d, _| {
+    boundary(|| dynamics::edit_liquid_document(scene, &[], material, |d, _, material, _| {
         let path = fs::canonicalize(unsafe { path_text(directory)? }).map_err(io)?;
         let seq = Sequence::open(&path).map_err(engine)?;
         if !seq.layers.contains_key(&Layer::Liquid) && !seq.layers.contains_key(&Layer::Spray) {
@@ -1519,7 +1552,7 @@ pub unsafe extern "C" fn ba_scene_sequence(
         };
         let layers = Layers::resolve(d, material, &look, None)?;
         Source::install(d, layers, Input::Cache(path, Box::new(seq)))
-    })
+    }))
 }
 
 #[cfg(test)]
