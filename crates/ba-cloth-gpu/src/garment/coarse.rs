@@ -25,19 +25,19 @@ use wgpu::{Buffer, BufferUsages as Usage};
 /// Distance between the nodes of the finest level in edges, and how much larger
 /// it gets per level.
 const SPACING: f32 = 4.;
-const GROWTH: f32 = 4.;
+const GROWTH: f32 = 6.;
 /// Smoothing passes that turn the areas of the nodes into weights.
 const SMOOTHING: usize = 5;
 /// Most nodes of the coarsest level, which is solved in one workgroup.
-const ROOM: usize = 180;
+const ROOM: usize = 100;
 /// Steps on the coarsest level, a power of two, and the spread of eigenvalues that
 /// they cover.
-const STEPS: usize = 8;
-const SPREAD: f64 = 100.;
+const STEPS: usize = 4;
+const SPREAD: f64 = 30.;
 /// Steps on every other level. They are left the waves that the level above it
 /// cannot see.
-const EASES: usize = 3;
-const WAVES: f64 = 8.;
+const EASES: usize = 2;
+const WAVES: f64 = 16.;
 const NONE: u32 = u32::MAX;
 
 /// Smallest turn between two frames.
@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn steps_shrink_every_wave_within_their_reach() {
-        for (count, spread) in [(1, 4.), (3, 8.), (16, 100.)] {
+        for (count, spread) in [(1, 4.), (EASES, WAVES), (STEPS, SPREAD), (16, 100.)] {
             let steps = paces(3.3, spread, count);
             assert_eq!(steps.len(), count);
             for k in 0..=400 {

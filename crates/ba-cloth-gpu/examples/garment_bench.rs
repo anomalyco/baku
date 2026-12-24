@@ -2,6 +2,7 @@
 //! `garment_bench [hang|corners|sphere|twist|all] [frames] [thousand triangles ...]`.
 //! `GARMENT_DUMP=dir` writes the points of every frame, `GARMENT_SUBSTEPS=n` fixes the substeps,
 //! `GARMENT_TRACE=40` makes 40 frames of one, with one substep each,
+//! `GARMENT_SEED=n` varies the unevenness of the sheet: one run says little about its worst triangle,
 //! `BA_CLOTH_TIMINGS=1` splits the GPU time of the last frame by stage.
 use ba_cloth_gpu::garment::{Body, Config, Frame, Garment, Material, Simulation};
 use ba_cloth_gpu::{Face, Point};
@@ -48,6 +49,7 @@ fn twill() -> Material {
 fn sheet(width: f32, triangles: usize, upright: bool, material: Material) -> (Garment, usize) {
     let edge = (2. * width / triangles as f32).sqrt();
     let [nx, ny] = [width, 1.].map(|s| (s / edge).round() as usize);
+    let seed: usize = std::env::var("GARMENT_SEED").map_or(0, |s| s.parse().unwrap());
     let mut points = vec![];
     for j in 0..=ny {
         for i in 0..=nx {
@@ -55,7 +57,8 @@ fn sheet(width: f32, triangles: usize, upright: bool, material: Material) -> (Ga
                 (i as f32 / nx as f32 - 0.5) * width,
                 j as f32 / ny as f32 - 0.5,
             ];
-            let bump = 1e-4 * (((i * 7919 + j * 104729) % 101) as f32 / 101. - 0.5);
+            let bump =
+                1e-4 * (((i * 7919 + j * 104729 + seed * (i + 31 * j)) % 101) as f32 / 101. - 0.5);
             points.push(if upright { [x, bump, y] } else { [x, y, bump] });
         }
     }

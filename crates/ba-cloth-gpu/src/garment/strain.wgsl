@@ -40,7 +40,6 @@ fn strain(a: vec3f, b: vec3f, c: vec3f, g: vec4f) -> Strain {
 // Warp, weft and shear in a frame turned by `angle`. `half` is 0.5 for strain,
 // whose shear counts twice, and 1 for stress.
 fn turned(v: vec3f, angle: f32, half: f32) -> vec3f {
-    if angle == 0. { return v; }
     let s = sin(2. * angle);
     let c = cos(2. * angle);
     let mean = 0.5 * (v.y + v.x);
