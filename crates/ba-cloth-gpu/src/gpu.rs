@@ -447,8 +447,9 @@ impl Solver {
         self.capacity
     }
 
-    /// Start the next frame at the speed of the targets instead of the present
-    /// one, for a body that is already moving when a take begins.
+    /// Add the speed of the targets once, at the start of the next frame, for a
+    /// body that is already moving when a take begins. What still swings after
+    /// settling keeps its own motion.
     pub fn launch(&mut self) {
         self.launch = true;
     }
@@ -558,7 +559,13 @@ impl Solver {
                     band,
                     if s.relax_pins { 1. } else { 0. },
                 ],
-                follow: [s.follow, f32::from(u8::from(k == 0 && launch)), 0., 0.],
+                // The first targets may lie off the rest shape, which is no motion.
+                follow: [
+                    if self.first_frame { 0. } else { s.follow },
+                    f32::from(u8::from(k == 0 && launch)),
+                    0.,
+                    0.,
+                ],
                 counts: [count, bodies, self.buckets - 1, 0],
                 batch: [0, 0, embedded, 0],
             };

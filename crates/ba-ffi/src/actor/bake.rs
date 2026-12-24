@@ -770,8 +770,11 @@ fn simulate(
             for _ in 0..options.settle {
                 still = take.advance(&output, world)?;
             }
-            // A take may begin in the middle of a stride.
-            take.launch();
+            // A take may begin in the middle of a stride. Unsettled strands have
+            // yet to be raised to their rest, which would count as speed.
+            if options.settle > 0 {
+                take.launch();
+            }
             displacement = still;
             state.insert((take, Writer::new(&folder, layout)?))
         };

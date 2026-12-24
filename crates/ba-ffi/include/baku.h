@@ -1487,7 +1487,8 @@ BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_i
 typedef struct {
   uint32_t struct_size; /* sizeof(BaActorBake) */
   int32_t first, last;
-  uint32_t settle; /* frames simulated in the first pose before recording */
+  uint32_t settle; /* frames simulated in the first pose before recording; the
+                    * parts then start at the body's speed, with 0 from rest */
   uint32_t guides; /* strands simulated per set, the rest follow; 0 = what each set asks for, else 1024 */
   float wind[3];   /* m/s, world space */
 } BaActorBake;

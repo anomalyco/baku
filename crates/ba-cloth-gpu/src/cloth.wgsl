@@ -6,7 +6,7 @@ struct Step {
     air: vec4f, // drag, lift, friction, speed cap
     distances: vec4f, // outer, self, pin compliance, collider cell
     time: vec4f, // current and previous fraction, collider band, yielding fit
-    follow: vec4f, // share of the decay relative to the moving targets, 1 = take on their speed
+    follow: vec4f, // share of the decay relative to the moving targets, 1 = add their speed
     counts: vec4u, // cloth count, collider face count, hash mask, sweep
     batch: vec4u, // offset, length, embedded vertex count (zero for cloth)
 }
@@ -52,7 +52,7 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     // From the ends of the frame, so that a target at rest has no speed at all.
     let carried=(motion[i].b.xyz-motion[i].a.xyz)*((u.time.x-u.time.y)/dt);
     var vel=particles[i].vel.xyz;
-    if u.follow.y>0. {vel=mix(vel,carried,u.follow.y);}
+    if u.follow.y>0. {vel+=carried;}
     if u.time.w>0. {
         // Symmetric one-ring dashpots damp relative motion, leaving
         // translation unchanged. Frozen inverse masses, common pair
