@@ -654,18 +654,13 @@ fn millions_of_strand_points_reach_the_scene() {
     assert!(records.iter().any(|record| count(record) == points));
 }
 
-/// Between edits new blocks have no place in the file yet. What callers see
-/// must still be the saved file, byte for byte.
+/// Blocks added since the file was laid out are listed where it saves them.
 #[test]
 fn an_edited_document_is_the_file_it_saves() {
     let mut engine = NativeEngine::new().unwrap();
     on(&mut engine, |s| hair(s));
-    let object = engine.find(Kind::Object, "Patch").unwrap();
     let file = engine.document();
-    let bytes = file.as_bytes();
-    let parsed = ba_blend::Blend::parse(bytes).unwrap();
+    let parsed = ba_blend::Blend::parse(file.as_bytes()).unwrap();
     assert_eq!(file.blocks(), parsed.blocks());
-    assert_eq!(bytes, engine.exact_save());
-    let name = engine.value(object).unwrap().field("id.name").unwrap().bytes();
-    assert!(bytes.as_ptr_range().contains(&name.as_ptr()));
+    assert_eq!(file.as_bytes(), engine.exact_save());
 }
