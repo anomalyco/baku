@@ -13,6 +13,7 @@ mod bend;
 mod bvh;
 pub mod cache;
 mod fabrics;
+mod chamber;
 #[cfg(test)]
 mod geometry;
 mod gpu;
@@ -31,7 +32,10 @@ use sim::{Core, Stage};
 
 /// Stages that change velocities before the free flight.
 fn forces(core: &Core, config: &Config, cloth: &Assembly) -> Result<Vec<Box<dyn Stage>>> {
-    Ok(vec![Box::new(air::Air::new(core, config, cloth)?)])
+    Ok(vec![
+        Box::new(air::Air::new(core, config, cloth)?),
+        Box::new(chamber::Chambers::new(core, config, cloth)?),
+    ])
 }
 
 /// Stages that correct positions after it. The order is part of the method:
