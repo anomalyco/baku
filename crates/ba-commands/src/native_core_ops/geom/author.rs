@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(h.engine.exact_save(), before.as_slice());
         assert!(object_handle(&h.engine, "Broken").is_err());
 
-        let error = create_mesh_object(&mut h.engine, "", &cube(1.0), None).unwrap_err();
+        let error = create_mesh_object(&mut h.engine, "Bad\0Name", &cube(1.0), None).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
         let short = from_polygons(&[[0.0; 3], [1.0, 0.0, 0.0]], &[vec![0, 1]]);
         assert!(replace_mesh(&mut h.engine, "Cube", &short).is_err());

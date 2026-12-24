@@ -268,15 +268,15 @@ fn generated_color_grid(width: usize, height: usize) -> Vec<u8> {
             let by = y / block;
             let h = (((bx * 3 + by * 5) % 12) as f32) / 12.0;
             let [br, bg, bb] = hsv_to_rgb(h);
-            let checker = ((x / tile) + (y / tile)) % 2 == 0;
-            let sub = ((x / 8) + (y / 8)) % 2 == 0;
+            let checker = ((x / tile) + (y / tile)).is_multiple_of(2);
+            let sub = ((x / 8) + (y / 8)).is_multiple_of(2);
             let scale = match (checker, sub) {
                 (true, true) => 0.85_f32,
                 (true, false) => 0.72,
                 (false, true) => 0.55,
                 (false, false) => 0.42,
             };
-            let is_line = x % tile == 0 || y % tile == 0;
+            let is_line = x.is_multiple_of(tile) || y.is_multiple_of(tile);
             let rgb = if is_line {
                 [220, 220, 220]
             } else {

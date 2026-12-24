@@ -16,8 +16,9 @@ use std::rc::Rc;
 const ID_FLAG_FAKEUSER: i64 = 1 << 9;
 
 /// Kinds a save always writes: Blender never counts scenes, workspaces, screens and window
-/// managers as unused, and makes every text with a fake user.
-const ALWAYS_WRITTEN: [&[u8; 2]; 6] = [b"SC", b"WS", b"WM", b"SR", b"SN", b"TX"];
+/// managers as unused. Newly created texts carry ID_FLAG_FAKEUSER and stay alive via that flag
+/// until a caller explicitly clears use_fake_user.
+const ALWAYS_WRITTEN: [&[u8; 2]; 5] = [b"SC", b"WS", b"WM", b"SR", b"SN"];
 
 /// Where a struct holds a pointer, and whether it points at an array of pointers.
 struct Pointer {

@@ -201,10 +201,7 @@ fn f_b11_curve_mapping_extend_flag() {
 fn f_c02_constraint_creation_defaults() {
     let mut e = NativeEngine::new().unwrap();
     let ob = e.create_object("O", None).unwrap();
-    let check = |e: &mut NativeEngine, kind: &str| {
-        let h = e.create_constraint(ob, kind, kind).unwrap();
-        h
-    };
+    let check = |e: &mut NativeEngine, kind: &str| e.create_constraint(ob, kind, kind).unwrap();
     let tt = check(&mut e, "TRACK_TO");
     assert_eq!(e.value(tt).unwrap().follow("data").unwrap().int("reserved1"), 5);
     assert_eq!(e.value(tt).unwrap().follow("data").unwrap().int("reserved2"), 1);
@@ -585,4 +582,152 @@ fn f_a03_copy_id_preserves_raw_sdna0_data_matching_owned_address() {
         .foreach_get_ints(me2, "attributes", "addr_probe", 1)
         .unwrap();
     assert_eq!(got, vals);
+}
+#[test]
+fn f_b12_float_exr_hdr_image_colorspace_and_alpha() {
+    let mut e = NativeEngine::new().unwrap();
+    let exr = e.create_packed_image("t.exr", "t.exr", &[0x76, 0x2f, 0x31, 1, 0, 0, 0, 0]).unwrap();
+    assert_eq!(e.value(exr).unwrap().string("colorspace_settings.name"), "Linear Rec.709");
+    assert_eq!(e.value(exr).unwrap().int("alpha_mode"), 1);
+
+    let hdr = e.create_packed_image("t.hdr", "t.hdr", b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n").unwrap();
+    assert_eq!(e.value(hdr).unwrap().string("colorspace_settings.name"), "Linear Rec.709");
+    assert_eq!(e.value(hdr).unwrap().int("alpha_mode"), 1);
+
+    let gen_f = e.create(Kind::Image, "F32").unwrap();
+    e.set_image_generated_meta(gen_f, 4, 4, [0.0, 0.0, 0.0, 1.0], true, true).unwrap();
+    assert_eq!(e.value(gen_f).unwrap().string("colorspace_settings.name"), "Linear Rec.709");
+    assert_eq!(e.value(gen_f).unwrap().int("alpha_mode"), 0);
+
+    let ext = e.create(Kind::Image, "Ext").unwrap();
+    e.set_image_external_meta(ext, "//env.hdr", 16, 8).unwrap();
+    assert_eq!(e.value(ext).unwrap().string("colorspace_settings.name"), "Linear Rec.709");
+    assert_eq!(e.value(ext).unwrap().int("alpha_mode"), 1);
+}
+
+#[test]
+fn f_b15_principled_emission_color_default_is_white() {
+    let g = ba_scene_graph::shader::MaterialGraph::principled([0.8; 3]);
+    let node = g.nodes.get(&1).unwrap();
+    assert_eq!(
+        node.params.get("emission_color"),
+        Some(&ba_scene_graph::shader::Value::F3([1.0; 3]))
+    );
+    let ws = ba_blend::writer::Shader::default();
+    assert_eq!(ws.emission_color, [1.0; 3]);
+}
+
+#[test]
+fn f_b22_bmesh_merge_by_distance_and_bevel_defaults() {
+    let mut e = factory();
+    let cube = e.find(Kind::Object, "Cube").unwrap();
+    let me = e.ptr(cube, "data").unwrap().unwrap();
+    // Two triangles with two vertices 0.0005 apart (> 0.0001 Blender default, < 0.001 old default).
+    let geo = ba_core::dom::mesh::MeshGeometry {
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0005, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ],
+        edges: vec![],
+        face_offsets: vec![0, 3, 6],
+        corner_verts: vec![0, 1, 2, 3, 4, 5],
+        uvs: vec![],
+        material_indices: vec![],
+        sharp_face: vec![],
+        sharp_edge: vec![],
+    };
+    e.mesh_replace_dropping_attrs(me, &geo).unwrap();
+    let after = e.bmesh_apply(cube, &[json!({"op": "merge_by_distance"})]).unwrap();
+    // (0,1,0) duplicates weld (6 -> 5), while (0,0,0) and (0.0005,0,0) stay separate.
+    assert_eq!(after.positions.len(), 5);
+}
+
+#[test]
+fn f_c07_c21_keyframe_defaults_and_cont_accel_handles() {
+    let mut e = factory();
+    let cube = e.find(Kind::Object, "Cube").unwrap();
+    e.set_json(cube, "location", json!([2.0, 0.0, 0.0])).unwrap();
+    e.keyframe_insert(cube, "location", 0, Some(5.0)).unwrap();
+    {
+        let act = e.document().actions().next().unwrap();
+        let fc = act.all_fcurves().next().unwrap();
+        let k0 = &fc.keyframes[0];
+        assert_eq!(k0.handle_left, [4.0, 2.0]);
+        assert_eq!(k0.handle_right, [6.0, 2.0]);
+        assert!(approx(k0.back, 1.70158, 1e-4), "back={}", k0.back);
+        assert!(approx(k0.amplitude, 0.8, 1e-4), "amp={}", k0.amplitude);
+        assert!(approx(k0.period, 4.1, 1e-4), "period={}", k0.period);
+    }
+
+    // (0, 0), (10, 2), (20, 10) with AUTO_CLAMPED -> hl=[6.6667, 0.0], hr=[13.3333, 4.0]
+    let mut e2 = factory();
+    let c2 = e2.find(Kind::Object, "Cube").unwrap();
+    for (f, v) in [(0.0, 0.0), (10.0, 2.0), (20.0, 10.0)] {
+        e2.set_json(c2, "location", json!([v, 0.0, 0.0])).unwrap();
+        e2.keyframe_insert(c2, "location", 0, Some(f)).unwrap();
+    }
+    let act = e2.document().actions().next().unwrap();
+    let fc = act.all_fcurves().next().unwrap();
+    let k1 = &fc.keyframes[1];
+    assert!(approx(k1.handle_left[0], 20.0 / 3.0, 1e-4), "hl={:?}", k1.handle_left);
+    assert!(approx(k1.handle_left[1], 0.0, 1e-4), "hl={:?}", k1.handle_left);
+    assert!(approx(k1.handle_right[0], 40.0 / 3.0, 1e-4), "hr={:?}", k1.handle_right);
+    assert!(approx(k1.handle_right[1], 4.0, 1e-4), "hr={:?}", k1.handle_right);
+}
+
+#[test]
+fn f_c22_bind_action_updates_slot_name() {
+    let mut e = NativeEngine::new().unwrap();
+    let a = e.create_object("A", None).unwrap();
+    let b = e.create_object("B", None).unwrap();
+    e.keyframe_insert(a, "location", 0, Some(1.0)).unwrap();
+    e.keyframe_insert(b, "location", 0, Some(1.0)).unwrap();
+    let (act_a, slot_a) = e.bound_action(a).unwrap().unwrap();
+    e.bind_action(b, Some((act_a, slot_a))).unwrap();
+    let adt_b = e.value(b).unwrap().follow("adt").unwrap();
+    assert_eq!(adt_b.string("slot_name"), "OBA");
+}
+
+#[test]
+fn f_b01_new_camera_with_dof_enabled_evaluates_cleanly() {
+    let mut e = factory();
+    let sc = e.active_scene().unwrap();
+    let cam = e.create(Kind::Camera, "DofCam").unwrap();
+    e.set_json(cam, "dof.use_dof", json!(true)).unwrap();
+    let cam_ob = e.create_object("DofCamOb", Some(cam)).unwrap();
+    e.set_ptr(sc, "camera", Some(cam_ob)).unwrap();
+    // Snapshot evaluation must succeed without "invalid depth of field".
+    let _snap = e.snapshot();
+    if let Ok(out) = std::env::var("BAKU_STAGE2_DUMP_BLEND") {
+        let l = e.create(Kind::Light, "NewLight").unwrap();
+        let _ = e.create_object("NewLightOb", Some(l)).unwrap();
+        let m = e.create(Kind::Material, "NewMat").unwrap();
+        e.set_json(m, "use_fake_user", json!(true)).unwrap();
+        let tree = e.ensure_node_tree(m, "Shader Nodetree").unwrap();
+        let rc = e.create_node(tree, "ShaderNodeRGBCurve", "RC").unwrap();
+        e.init_curve_mapping(rc, 4, 0.0, 1.0).unwrap();
+        let w = e.create(Kind::World, "NewWorld").unwrap();
+        e.set_json(w, "use_fake_user", json!(true)).unwrap();
+        let col = e.create(Kind::Collection, "Props").unwrap();
+        e.set_json(col, "use_fake_user", json!(true)).unwrap();
+        let _sc2 = e.create(Kind::Scene, "NewScene").unwrap();
+        let arm = e.create(Kind::Armature, "NewArm").unwrap();
+        e.create_bone(arm, "B0", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None).unwrap();
+        let ao = e.create_object("NewArmOb", Some(arm)).unwrap();
+        e.ensure_object_pose(ao).unwrap();
+        let co = e.create_object("ConOb", None).unwrap();
+        let lim = e.create_constraint(co, "LIMIT_LOCATION", "MutedLim").unwrap();
+        e.set_json(lim, "mute", json!(true)).unwrap();
+        for ct in ["TRACK_TO", "FOLLOW_PATH", "LOCKED_TRACK", "STRETCH_TO", "FLOOR", "MAINTAIN_VOLUME", "SHRINKWRAP", "ACTION", "CHILD_OF"] {
+            e.create_constraint(co, ct, ct).unwrap();
+        }
+        let cube = e.find(Kind::Object, "Cube").unwrap();
+        e.shape_key_add(cube, "Key", false).unwrap();
+        e.shape_key_add(cube, "Key", false).unwrap();
+        e.save(out).unwrap();
+    }
 }

@@ -20,6 +20,8 @@ pub(super) fn handle_save(
     let path = str_param(params, "path").unwrap_or("");
     let copy = bool_param(params, "copy", false);
     let compress = bool_param(params, "compress", false);
+    let relative_remap = bool_param(params, "relative_remap", true);
+    let check_existing = bool_param(params, "check_existing", false);
     // Everything that can refuse the save comes before anything is written: where the file
     // goes, whether the session may write it, and the stream itself.
     let file = source::absolute(Path::new(path))?;
@@ -29,6 +31,12 @@ pub(super) fn handle_save(
         Some((_, dest)) => source::absolute(dest)?,
         None => file,
     };
+    if check_existing && dest.exists() {
+        return Err(CommandError::new(
+            ba_protocol::ErrorCode::InvalidState,
+            format!("file already exists: {}", dest.display()),
+        ));
+    }
     // Blender's pre-save hooks (wm_file_write): synthesize override diff operations
     // and autopack external files when D.use_autopack (G_FILE_AUTOPACK) is enabled.
     let _ = ctx.engine.synthesize_override_operations().map_err(shim)?;
@@ -49,10 +57,11 @@ pub(super) fn handle_save(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::PathBuf::from);
-    let needs_remap = match (&old_dir, &new_dir) {
-        (Some(from), Some(to)) => from != to,
-        _ => false,
-    };
+    let needs_remap = relative_remap
+        && match (&old_dir, &new_dir) {
+            (Some(from), Some(to)) => from != to,
+            _ => false,
+        };
 
     let bytes = if needs_remap && copy {
         let (from, to) = (old_dir.unwrap(), new_dir.unwrap());
@@ -133,6 +142,7 @@ fn write_file(dest: &Path, bytes: &[u8]) -> Result<u64, ShimError> {
         let mut pending = tempfile::NamedTempFile::new_in(folder)?;
         pending.write_all(bytes)?;
         pending.flush()?;
+        pending.as_file().sync_all()?;
         pending.persist(dest).map_err(|e| e.error)?;
         Ok(bytes.len() as u64)
     });

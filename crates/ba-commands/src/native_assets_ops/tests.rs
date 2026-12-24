@@ -346,17 +346,12 @@ fn stl_reads_binary_and_ascii_and_keeps_facet_normals() {
     let mesh = &read.meshes[0];
     assert_eq!(mesh.positions.len(), 4, "shared corners are welded");
     assert_eq!(mesh.triangle_count(), 2);
-    assert_eq!(mesh.normals.len(), mesh.corners.len());
-    for (face, corners) in mesh.faces().zip(mesh.normals.chunks(3)) {
-        let normal = mesh.face_normal(face);
-        for corner in corners {
-            assert!((glam::Vec3::from_array(*corner) - normal).length() < 1e-6);
-        }
-    }
-    let ascii = "solid one\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid one\n";
+    // Blender 5.3 wm.stl_import defaults to use_facet_normal = false.
+    assert!(mesh.normals.is_empty());
+    let ascii = "solid one\nfacet normal 1 0 0\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid one\n";
     let read = stl::read(ascii.as_bytes(), "x").unwrap();
     assert_eq!(read.meshes[0].name, "one");
-    assert_eq!(read.meshes[0].normals, [[0., 0., 1.]; 3]);
+    assert!(read.meshes[0].normals.is_empty());
     assert!(stl::read(b"solid empty\nendsolid\n", "x").is_err());
     assert!(stl::read(&bytes[..120], "x").is_err());
     // Keywords in capitals, a long normal, and an unnamed solid after a named one.
@@ -366,7 +361,7 @@ fn stl_reads_binary_and_ascii_and_keeps_facet_normals() {
         + "solid\nendsolid\n";
     let read = stl::read(shouted.as_bytes(), "file").unwrap();
     assert_eq!(read.meshes[0].name, "ONE");
-    assert_eq!(read.meshes[0].normals, [[0., 0., 1.]; 3]);
+    assert!(read.meshes[0].normals.is_empty());
 }
 
 #[test]
@@ -3346,4 +3341,55 @@ fn a_mode_without_alpha_writes_opaque_colour_over_black() {
         .map(|entry| u16::from_le_bytes([entry[0], entry[1]]))
         .collect();
     assert!(!tags.contains(&338) && tags.contains(&277), "{tags:?}");
+}
+
+#[test]
+fn f_c05_ply_srgb_linear_and_no_default_normals() {
+    let ascii = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 128 128 128 255\n1 0 0 128 128 128 255\n0 1 0 128 128 128 255\n3 0 1 2\n";
+    let mut model = super::ply::read(ascii, "Tri").unwrap();
+    let c0 = model.meshes[0].colors[0].1[0];
+    assert!((c0[0] - 0.215_860_56).abs() < 1e-4, "c0={c0:?}");
+    assert!((c0[3] - 1.0).abs() < 1e-6);
+
+    // Export linear 0.5 -> sRGB 187, no nx/ny/nz properties.
+    model.meshes[0].colors[0].1 = vec![[0.5, 0.5, 0.5, 1.0]; 3];
+    model.meshes[0].normals = vec![[0.0, 0.0, 1.0]; 3];
+    let out = String::from_utf8(super::ply::write(&model, true).unwrap()).unwrap();
+    assert!(!out.contains("property float nx"), "out={out}");
+    assert!(out.contains("187 187 187 255"), "out={out}");
+}
+
+#[test]
+fn f_c06_usd_defaults_y_up_and_centimeters() {
+    let usda = b"#usda 1.0\ndef Mesh \"Tri\" {\n  int[] faceVertexCounts = [3]\n  int[] faceVertexIndices = [0, 1, 2]\n  point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]\n}\n";
+    let mut model = super::usd::read(usda).unwrap();
+    model.meshes[0].bake();
+    let p = &model.meshes[0].positions;
+    assert!((p[1][0] - 1.0).abs() < 1e-4, "p={p:?}");
+    assert!(p[2][1].abs() < 1e-4 && (p[2][2] - 1.0).abs() < 1e-4, "p={p:?}");
+}
+
+#[test]
+fn f_c25_stl_ear_clips_concave_ngon() {
+    let mut mesh = super::model::Mesh::named("L");
+    mesh.positions = vec![
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [0.0, 2.0, 0.0],
+    ];
+    mesh.push_face(&[1, 2, 3, 4, 5, 0]);
+    let model = super::model::Model {
+        meshes: vec![mesh],
+        ..Default::default()
+    };
+    let bytes = stl::write(&model).unwrap();
+    assert_eq!(bytes.len(), 84 + 4 * 50);
+    for i in 0..4 {
+        let off = 84 + i * 50;
+        let nz = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+        assert!(nz > 0.99, "triangle {i} inverted: nz={nz}");
+    }
 }

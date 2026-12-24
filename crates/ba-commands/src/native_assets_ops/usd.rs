@@ -274,11 +274,35 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
         return Err("not a valid USDA file (missing '#usda' header)".into());
     }
 
-    let up_y = text.contains("upAxis = \"Y\"");
-    let mpu = extract_bracket_value(text, "metersPerUnit")
-        .and_then(|s| parse_floats(s).into_iter().next())
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .unwrap_or(1.0);
+    // OpenUSD and Blender 5.3 default missing upAxis to "Y" and metersPerUnit to 0.01 (cm).
+    let header_meta = {
+        let trimmed = text.trim_start();
+        let after_first = trimmed.split_once('\n').map_or("", |(_, rest)| rest.trim_start());
+        if let Some(inner) = after_first.strip_prefix('(') {
+            inner.split_once(')').map_or("", |(meta, _)| meta)
+        } else {
+            ""
+        }
+    };
+    let mut up_y = true;
+    let mut mpu = 0.01_f64;
+    for raw_line in header_meta.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "upAxis" {
+                let axis = val.trim_matches(|c| c == '"' || c == '\'');
+                up_y = !axis.eq_ignore_ascii_case("Z");
+            } else if key == "metersPerUnit"
+                && let Ok(parsed) = val.parse::<f64>()
+                && parsed.is_finite()
+                && parsed > 0.0
+            {
+                mpu = parsed;
+            }
+        }
+    }
     let unit_scale = Mat4::from_scale(glam::Vec3::splat(mpu as f32));
     let axis_mat = if up_y { y_up_to_z_up() } else { Mat4::IDENTITY };
     let world_fix = axis_mat * unit_scale;

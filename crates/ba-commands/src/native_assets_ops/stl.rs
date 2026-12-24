@@ -4,7 +4,95 @@ use super::model::{Mesh, Model};
 use glam::Vec3;
 use std::collections::HashMap;
 
-/// Binary STL of every mesh in world space. Polygons are fanned.
+/// Ear-clipping triangulation for a polygon ring in 3D (handles concave n-gons
+/// without producing inverted/overlapping fan triangles).
+fn triangulate_ring(ring: &[u32], positions: &[[f32; 3]]) -> Vec<[u32; 3]> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[ring[0], ring[1], ring[2]]];
+    }
+    // Newell normal for projection plane.
+    let mut normal = Vec3::ZERO;
+    for i in 0..n {
+        let a = Vec3::from_array(positions[ring[i] as usize]);
+        let b = Vec3::from_array(positions[ring[(i + 1) % n] as usize]);
+        normal.x += (a.y - b.y) * (a.z + b.z);
+        normal.y += (a.z - b.z) * (a.x + b.x);
+        normal.z += (a.x - b.x) * (a.y + b.y);
+    }
+    let abs = normal.abs();
+    let project = |p: [f32; 3]| -> (f64, f64) {
+        if abs.x >= abs.y && abs.x >= abs.z {
+            if normal.x >= 0.0 {
+                (f64::from(p[1]), f64::from(p[2]))
+            } else {
+                (f64::from(p[2]), f64::from(p[1]))
+            }
+        } else if abs.y >= abs.z {
+            if normal.y >= 0.0 {
+                (f64::from(p[2]), f64::from(p[0]))
+            } else {
+                (f64::from(p[0]), f64::from(p[2]))
+            }
+        } else if normal.z >= 0.0 {
+            (f64::from(p[0]), f64::from(p[1]))
+        } else {
+            (f64::from(p[1]), f64::from(p[0]))
+        }
+    };
+    let pts: Vec<(f64, f64)> = ring.iter().map(|&v| project(positions[v as usize])).collect();
+    let cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let in_tri = |p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        let c1 = cross(a, b, p);
+        let c2 = cross(b, c, p);
+        let c3 = cross(c, a, p);
+        c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+    };
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut out = Vec::with_capacity(n - 2);
+    let mut guard = 0usize;
+    while idx.len() > 3 && guard < idx.len() * idx.len() + 4 {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ia = idx[(i + m - 1) % m];
+            let ib = idx[i];
+            let ic = idx[(i + 1) % m];
+            if cross(pts[ia], pts[ib], pts[ic]) <= 1e-12 {
+                continue;
+            }
+            let any_inside = idx
+                .iter()
+                .copied()
+                .any(|k| k != ia && k != ib && k != ic && in_tri(pts[k], pts[ia], pts[ib], pts[ic]));
+            if !any_inside {
+                out.push([ring[ia], ring[ib], ring[ic]]);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate fallback: fan remaining vertices.
+            for i in 1..idx.len() - 1 {
+                out.push([ring[idx[0]], ring[idx[i]], ring[idx[i + 1]]]);
+            }
+            return out;
+        }
+    }
+    if idx.len() == 3 {
+        out.push([ring[idx[0]], ring[idx[1]], ring[idx[2]]]);
+    }
+    out
+}
+
+/// Binary STL of every mesh in world space. Polygons are triangulated.
 pub fn write(model: &Model) -> Result<Vec<u8>, String> {
     let count = u32::try_from(model.triangle_count())
         .map_err(|_| "an STL file holds at most 4294967295 triangles".to_string())?;
@@ -18,9 +106,8 @@ pub fn write(model: &Model) -> Result<Vec<u8>, String> {
         mesh.bake();
         for face in mesh.faces() {
             let ring = &mesh.corners[face];
-            for i in 1..ring.len().saturating_sub(1) {
-                let [a, b, c] = [ring[0], ring[i], ring[i + 1]]
-                    .map(|v| Vec3::from_array(mesh.positions[v as usize]));
+            for tri in triangulate_ring(ring, &mesh.positions) {
+                let [a, b, c] = tri.map(|v| Vec3::from_array(mesh.positions[v as usize]));
                 let normal = (b - a).cross(c - a).normalize_or_zero();
                 for v in [normal, a, b, c] {
                     for value in v.to_array() {
@@ -52,9 +139,8 @@ pub fn write_ascii(model: &Model, solid_name: &str) -> Result<Vec<u8>, String> {
         mesh.bake();
         for face in mesh.faces() {
             let ring = &mesh.corners[face];
-            for i in 1..ring.len().saturating_sub(1) {
-                let [a, b, c] = [ring[0], ring[i], ring[i + 1]]
-                    .map(|v| Vec3::from_array(mesh.positions[v as usize]));
+            for tri in triangulate_ring(ring, &mesh.positions) {
+                let [a, b, c] = tri.map(|v| Vec3::from_array(mesh.positions[v as usize]));
                 let n = (b - a).cross(c - a).normalize_or_zero();
                 let _ = writeln!(out, "  facet normal {:e} {:e} {:e}", n.x, n.y, n.z);
                 out.push_str("    outer loop\n");
@@ -82,7 +168,7 @@ impl Soup {
         }
     }
 
-    fn triangle(&mut self, normal: [f32; 3], corners: [[f32; 3]; 3]) {
+    fn triangle(&mut self, _normal: [f32; 3], corners: [[f32; 3]; 3]) {
         let ring = corners.map(|p| {
             let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
             let next = self.mesh.positions.len() as u32;
@@ -91,15 +177,9 @@ impl Soup {
                 next
             })
         });
-        let [a, b, c] = corners.map(Vec3::from_array);
-        // In doubles, so a long stored normal does not overflow its own length.
-        let stored = Vec3::from_array(normal).as_dvec3();
-        let normal = match stored.try_normalize() {
-            Some(unit) if stored.is_finite() && stored.length() > 1e-6 => unit.as_vec3(),
-            _ => (b - a).cross(c - a).normalize_or_zero(),
-        };
+        // Match Blender 5.3 wm.stl_import default (use_facet_normal = false):
+        // do not attach stored facet normals as custom split normals.
         self.mesh.push_face(&ring);
-        self.mesh.normals.extend([normal.to_array(); 3]);
     }
 }
 
