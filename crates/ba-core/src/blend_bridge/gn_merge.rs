@@ -53,6 +53,16 @@ fn mix_indices(data: &Data, indices: &[usize]) -> Data {
             }
             Data::Vector(vec![acc])
         }
+        Data::Color(v) => {
+            let w = 1.0 / indices.len() as f32;
+            let mut acc = [0.0f32; 4];
+            for &i in indices {
+                for k in 0..4 {
+                    acc[k] += v[i][k] * w;
+                }
+            }
+            Data::Color(vec![acc])
+        }
     }
 }
 
@@ -62,6 +72,7 @@ fn scalar_at(data: &Data, index: usize) -> Data {
         Data::Int(v) => Data::Int(vec![v[index]]),
         Data::Float(v) => Data::Float(vec![v[index]]),
         Data::Vector(v) => Data::Vector(vec![v[index]]),
+        Data::Color(v) => Data::Color(vec![v[index]]),
     }
 }
 
@@ -76,6 +87,7 @@ fn uniform_data(kind: Kind, value: &Data, n: usize) -> Data {
         (Data::Int(x), Kind::Int) => Data::Int(vec![x[0]; n]),
         (Data::Float(x), Kind::Float) => Data::Float(vec![x[0]; n]),
         (Data::Vector(x), Kind::Vector) => Data::Vector(vec![x[0]; n]),
+        (Data::Color(x), Kind::Color) => Data::Color(vec![x[0]; n]),
         _ => Data::zeros(kind, n),
     }
 }
@@ -112,6 +124,7 @@ fn mix_attr(
             (Data::Int(o), Data::Int(v)) => o[j] = v[0],
             (Data::Float(o), Data::Float(v)) => o[j] = v[0],
             (Data::Vector(o), Data::Vector(v)) => o[j] = v[0],
+            (Data::Color(o), Data::Color(v)) => o[j] = v[0],
             _ => unreachable!(),
         }
     }
@@ -354,7 +367,8 @@ pub(super) fn merge_by_distance_all(
         geo.instances.is_none() && !geo.cloud,
         "unsupported merge by distance geometry"
     );
-    ensure!(!geo.custom_normals, "unsupported custom normals");
+    // Custom split normals are carried in the `.ba_custom_normal` attribute and
+    // mixed/remapped alongside all other attributes, then re-normalized below.
     let nverts = geo.positions.len();
     ensure!(selection.len() == nverts, "merge selection size");
     let selected: Vec<usize> = selection
@@ -857,6 +871,7 @@ pub(super) fn merge_by_distance_all(
                 (Data::Int(o), Data::Int(v)) => o[dst_f] = v[0],
                 (Data::Float(o), Data::Float(v)) => o[dst_f] = v[0],
                 (Data::Vector(o), Data::Vector(v)) => o[dst_f] = v[0],
+                (Data::Color(o), Data::Color(v)) => o[dst_f] = v[0],
                 _ => unreachable!(),
             }
         }
@@ -947,10 +962,22 @@ pub(super) fn merge_by_distance_all(
         unmodeled: geo.unmodeled.clone(),
         active_uv: geo.active_uv.clone(),
         source: false,
-        custom_normals: false,
+        custom_normals: geo.custom_normals,
         cloud: false,
         instances: None,
+        ..Geo::default()
     };
+    let mut result = result;
+    if let Some(attr) = result
+        .attrs
+        .iter_mut()
+        .find(|a| a.name == super::gn_mesh_ops::CUSTOM_NORMAL_ATTR)
+        && let Data::Vector(ns) = &mut attr.data
+    {
+        for n in ns {
+            *n = super::mesh_nodes::normalize(*n);
+        }
+    }
     result.check()?;
     Ok(Some(result))
 }

@@ -35,8 +35,21 @@ pub(super) mod gn_distribute;
 pub(super) mod gn_drivers;
 #[path = "gn_instances.rs"]
 pub(super) mod gn_instances;
+#[path = "gn_curves.rs"]
+pub(super) mod gn_curves;
 #[path = "gn_merge.rs"]
 pub(super) mod gn_merge;
+#[path = "gn_mesh_ops.rs"]
+pub(super) mod gn_mesh_ops;
+#[path = "gn_textures.rs"]
+pub(super) mod gn_textures;
+#[path = "gn_volume.rs"]
+pub(super) mod gn_volume;
+#[path = "gn_zones.rs"]
+pub(super) mod gn_zones;
+#[cfg(test)]
+#[path = "gn_parity_tests.rs"]
+mod gn_parity_tests;
 #[path = "grid_bevel.rs"]
 mod grid_bevel;
 #[path = "lattice_geometry.rs"]
@@ -2078,6 +2091,7 @@ fn run_stack<'a>(
                     | "SUBSURF"
                     | "MULTIRES"
                     | "BOOLEAN"
+                    | "NODES"
             )
         {
             let unsupported_custom = current

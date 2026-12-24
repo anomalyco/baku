@@ -63,6 +63,26 @@ impl Mix for [f32; 3] {
     }
 }
 
+impl Mix for [f32; 4] {
+    fn half(a: Self, b: Self) -> Self {
+        std::array::from_fn(|k| 0.5 * a[k] + 0.5 * b[k])
+    }
+    fn four(w: [f32; 4], v: [Self; 4]) -> Self {
+        std::array::from_fn(|k| w[0] * v[0][k] + w[1] * v[1][k] + w[2] * v[2][k] + w[3] * v[3][k])
+    }
+    fn center(values: &[Self], weight: f32) -> Self {
+        let (mut sum, mut total) = ([0.0f32; 4], 0.0f32);
+        for &value in values {
+            for k in 0..4 {
+                sum[k] += value[k] * weight;
+            }
+            total += weight;
+        }
+        let inv = if total != 0.0 { 1.0 / total } else { 0.0 };
+        std::array::from_fn(|k| sum[k] * inv)
+    }
+}
+
 impl Mix for i32 {
     fn half(a: Self, b: Self) -> Self {
         (0.5 * a as f32 + 0.5 * b as f32).round() as i32
@@ -778,6 +798,7 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
                 Data::Int(v) => Data::Int(subdiv.mix(v)),
                 Data::Float(v) => Data::Float(subdiv.mix(v)),
                 Data::Vector(v) => Data::Vector(subdiv.mix(v)),
+                Data::Color(v) => Data::Color(subdiv.mix(v)),
             },
             Domain::Edge => {
                 let mut data = Data::zeros(attr.data.kind(), total_edges);
@@ -786,6 +807,7 @@ pub(super) fn subdivide(geo: &Geo, level: u32, budget: &mut usize) -> Result<Geo
             }
             Domain::Face => attr.data.gather(&face_origin),
             Domain::Corner => unreachable!("corner attributes are declined above"),
+            Domain::Curve | Domain::Instance => continue,
         };
         out.attrs.push(Attr {
             name: attr.name.clone(),

@@ -123,6 +123,7 @@ fn mix3_data(w: [f32; 3], v0: &Data, i0: usize, i1: usize, i2: usize) -> Data {
             Data::Int(v) => Data::Int(vec![v[idx]]),
             Data::Float(v) => Data::Float(vec![v[idx]]),
             Data::Vector(v) => Data::Vector(vec![v[idx]]),
+            Data::Color(v) => Data::Color(vec![v[idx]]),
         }
     };
     let a = g(v0, i0);
@@ -145,6 +146,9 @@ fn mix3_data(w: [f32; 3], v0: &Data, i0: usize, i1: usize, i2: usize) -> Data {
         (Data::Vector(a), Data::Vector(b), Data::Vector(c)) => {
             Data::Vector(vec![mix3_vec(w, a[0], b[0], c[0])])
         }
+        (Data::Color(a), Data::Color(b), Data::Color(c)) => Data::Color(vec![std::array::from_fn(
+            |k| w[0] * a[0][k] + w[1] * b[0][k] + w[2] * c[0][k],
+        )]),
         _ => unreachable!(),
     }
 }
@@ -408,6 +412,13 @@ pub(super) fn build_cloud(
                     };
                     n
                 ]),
+                Kind::Color => Data::Color(vec![
+                    match &attr.data {
+                        Data::Color(v) => v.first().copied().unwrap_or([0.0; 4]),
+                        _ => [0.0; 4],
+                    };
+                    n
+                ]),
             };
             attrs.push(Attr {
                 name: dst_name.to_owned(),
@@ -432,7 +443,7 @@ pub(super) fn build_cloud(
                     let f = tri_faces[sample.tri[i]];
                     (f, f, f)
                 }
-                Domain::Edge => bail!("edge attribute sampled"),
+                Domain::Edge | Domain::Curve | Domain::Instance => bail!("edge attribute sampled"),
             };
             out.push(mix3_data(sample.bary[i], &attr.data, i0, i1, i2));
         }
@@ -466,6 +477,14 @@ pub(super) fn build_cloud(
                     .map(|d| match d {
                         Data::Vector(v) => v[0],
                         _ => [0.0; 3],
+                    })
+                    .collect(),
+            ),
+            Kind::Color => Data::Color(
+                out.iter()
+                    .map(|d| match d {
+                        Data::Color(v) => v[0],
+                        _ => [0.0; 4],
                     })
                     .collect(),
             ),

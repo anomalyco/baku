@@ -12,12 +12,18 @@ use glam::Mat4;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::gn_curves::CurvesGeo;
+use super::gn_mesh_ops::CUSTOM_NORMAL_ATTR;
+use super::gn_volume::VolumeGeo;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum Domain {
     Point,
     Edge,
     Face,
     Corner,
+    Curve,
+    Instance,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -26,6 +32,7 @@ pub(super) enum Kind {
     Int,
     Float,
     Vector,
+    Color,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +41,7 @@ pub(super) enum Data {
     Int(Vec<i32>),
     Float(Vec<f32>),
     Vector(Vec<[f32; 3]>),
+    Color(Vec<[f32; 4]>),
 }
 
 macro_rules! map_data {
@@ -43,6 +51,7 @@ macro_rules! map_data {
             Data::Int($v) => Data::Int($body),
             Data::Float($v) => Data::Float($body),
             Data::Vector($v) => Data::Vector($body),
+            Data::Color($v) => Data::Color($body),
         }
     };
 }
@@ -61,6 +70,7 @@ impl Data {
             Data::Int(_) => Kind::Int,
             Data::Float(_) => Kind::Float,
             Data::Vector(_) => Kind::Vector,
+            Data::Color(_) => Kind::Color,
         }
     }
 
@@ -70,6 +80,7 @@ impl Data {
             Data::Int(v) => v.len(),
             Data::Float(v) => v.len(),
             Data::Vector(v) => v.len(),
+            Data::Color(v) => v.len(),
         }
     }
 
@@ -79,6 +90,7 @@ impl Data {
             Kind::Int => Data::Int(vec![0; len]),
             Kind::Float => Data::Float(vec![0.0; len]),
             Kind::Vector => Data::Vector(vec![[0.0; 3]; len]),
+            Kind::Color => Data::Color(vec![[0.0; 4]; len]),
         }
     }
 
@@ -94,6 +106,7 @@ impl Data {
             Data::Int(v) => same(v),
             Data::Float(v) => same(v),
             Data::Vector(v) => same(v),
+            Data::Color(v) => same(v),
         }
     }
 
@@ -115,6 +128,7 @@ impl Data {
             (Data::Int(d), Data::Int(s)) => fill(d, s, from),
             (Data::Float(d), Data::Float(s)) => fill(d, s, from),
             (Data::Vector(d), Data::Vector(s)) => fill(d, s, from),
+            (Data::Color(d), Data::Color(s)) => fill(d, s, from),
             _ => unreachable!("same attribute kind"),
         }
     }
@@ -155,7 +169,25 @@ impl Data {
                     })
                     .collect(),
             ),
+            Data::Color(v) => Data::Color(
+                (0..count)
+                    .map(|i| {
+                        let g = group(i);
+                        let w = weight(g);
+                        g.iter().fold([0.0f32; 4], |mut sum, &j| {
+                            for k in 0..4 {
+                                sum[k] += v[j][k] * w;
+                            }
+                            sum
+                        })
+                    })
+                    .collect(),
+            ),
         }
+    }
+
+    pub(super) fn extend_from(&mut self, other: &Data) {
+        self.append(other);
     }
 
     fn append(&mut self, other: &Data) {
@@ -164,6 +196,7 @@ impl Data {
             (Data::Int(a), Data::Int(b)) => a.extend_from_slice(b),
             (Data::Float(a), Data::Float(b)) => a.extend_from_slice(b),
             (Data::Vector(a), Data::Vector(b)) => a.extend_from_slice(b),
+            (Data::Color(a), Data::Color(b)) => a.extend_from_slice(b),
             _ => unreachable!("joined attribute kinds are unified first"),
         }
     }
@@ -171,6 +204,7 @@ impl Data {
     /// Blender's implicit conversions (`type_conversions.cc`).
     pub(super) fn convert(&self, kind: Kind) -> Self {
         let mean = |v: &[f32; 3]| (v[0] + v[1] + v[2]) / 3.0;
+        let luma = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         match (self, kind) {
             (Data::Bool(v), Kind::Int) => Data::Int(v.iter().map(|&b| i32::from(b)).collect()),
             (Data::Bool(v), Kind::Float) => {
@@ -179,17 +213,45 @@ impl Data {
             (Data::Bool(v), Kind::Vector) => {
                 Data::Vector(v.iter().map(|&b| [f32::from(u8::from(b)); 3]).collect())
             }
+            (Data::Bool(v), Kind::Color) => Data::Color(
+                v.iter()
+                    .map(|&b| {
+                        let f = f32::from(u8::from(b));
+                        [f, f, f, 1.0]
+                    })
+                    .collect(),
+            ),
             (Data::Int(v), Kind::Bool) => Data::Bool(v.iter().map(|&i| i > 0).collect()),
             (Data::Int(v), Kind::Float) => Data::Float(v.iter().map(|&i| i as f32).collect()),
             (Data::Int(v), Kind::Vector) => {
                 Data::Vector(v.iter().map(|&i| [i as f32; 3]).collect())
             }
+            (Data::Int(v), Kind::Color) => Data::Color(
+                v.iter()
+                    .map(|&i| {
+                        let f = i as f32;
+                        [f, f, f, 1.0]
+                    })
+                    .collect(),
+            ),
             (Data::Float(v), Kind::Bool) => Data::Bool(v.iter().map(|&f| f > 0.0).collect()),
             (Data::Float(v), Kind::Int) => Data::Int(v.iter().map(|&f| f as i32).collect()),
             (Data::Float(v), Kind::Vector) => Data::Vector(v.iter().map(|&f| [f; 3]).collect()),
+            (Data::Float(v), Kind::Color) => {
+                Data::Color(v.iter().map(|&f| [f, f, f, 1.0]).collect())
+            }
             (Data::Vector(v), Kind::Bool) => Data::Bool(v.iter().map(|v| *v != [0.0; 3]).collect()),
             (Data::Vector(v), Kind::Int) => Data::Int(v.iter().map(|v| mean(v) as i32).collect()),
             (Data::Vector(v), Kind::Float) => Data::Float(v.iter().map(mean).collect()),
+            (Data::Vector(v), Kind::Color) => {
+                Data::Color(v.iter().map(|v| [v[0], v[1], v[2], 1.0]).collect())
+            }
+            (Data::Color(v), Kind::Bool) => Data::Bool(v.iter().map(|c| luma(c) > 0.0).collect()),
+            (Data::Color(v), Kind::Int) => Data::Int(v.iter().map(|c| luma(c) as i32).collect()),
+            (Data::Color(v), Kind::Float) => Data::Float(v.iter().map(luma).collect()),
+            (Data::Color(v), Kind::Vector) => {
+                Data::Vector(v.iter().map(|c| [c[0], c[1], c[2]]).collect())
+            }
             _ => self.clone(),
         }
     }
@@ -219,6 +281,25 @@ impl Data {
                     .collect(),
             ),
             Data::Vector(v) => Data::Vector(mix_vectors(v, count, group)),
+            Data::Color(v) => Data::Color(
+                (0..count)
+                    .map(|i| {
+                        let (mut sum, mut weight) = ([0.0f32; 4], 0.0f32);
+                        for &j in group(i) {
+                            for k in 0..4 {
+                                sum[k] += v[j][k];
+                            }
+                            weight += 1.0;
+                        }
+                        if weight > 0.0 {
+                            let inv = 1.0 / weight;
+                            std::array::from_fn(|k| sum[k] * inv)
+                        } else {
+                            [0.0; 4]
+                        }
+                    })
+                    .collect(),
+            ),
             Data::Int(v) => Data::Int(
                 (0..count)
                     .map(|i| {
@@ -418,17 +499,21 @@ pub(super) struct Geo {
     /// input's own, in its order: only then do the `unmodeled` layers
     /// still belong to them.
     pub source: bool,
-    /// The input has a custom normal layer (of zeros), which makes the
-    /// Normal field follow corner fans; that is not modelled.
+    /// Whether the mesh carries a custom split normal layer (stored in
+    /// `CUSTOM_NORMAL_ATTR` when non-zero, or sharp-fan normals when all-zero).
     pub custom_normals: bool,
     /// A point cloud component: only the point domain exists.
     pub cloud: bool,
-    /// An instances component without mesh data.
+    /// An instances component.
     pub instances: Option<Instances>,
+    /// A native Curves / hair component.
+    pub curves: Option<CurvesGeo>,
+    /// A Volume component holding named scalar/SDF grids.
+    pub volume: Option<VolumeGeo>,
 }
 
 impl Geo {
-    /// The size the modifier stack charges for a mesh: its largest domain.
+    /// The size the modifier stack charges for a geometry: its largest domain.
     pub(super) fn size(&self) -> usize {
         self.positions
             .len()
@@ -439,6 +524,8 @@ impl Geo {
                     .as_ref()
                     .map_or(0, |instances| instances.handles.len()),
             )
+            .max(self.curves.as_ref().map_or(0, CurvesGeo::point_count))
+            .max(self.volume.as_ref().map_or(0, VolumeGeo::total_voxels))
     }
 
     pub(super) fn face_count(&self) -> usize {
@@ -451,10 +538,20 @@ impl Geo {
 
     pub(super) fn domain_size(&self, domain: Domain) -> usize {
         match domain {
-            Domain::Point => self.positions.len(),
+            Domain::Point => {
+                if self.positions.is_empty()
+                    && let Some(c) = &self.curves
+                {
+                    c.point_count()
+                } else {
+                    self.positions.len()
+                }
+            }
             Domain::Edge => self.edges.len(),
             Domain::Face => self.face_count(),
             Domain::Corner => self.corner_verts.len(),
+            Domain::Curve => self.curves.as_ref().map_or(0, CurvesGeo::curve_count),
+            Domain::Instance => self.instances.as_ref().map_or(0, |i| i.handles.len()),
         }
     }
 
@@ -531,14 +628,10 @@ impl Geo {
                 "point cloud with mesh topology"
             );
         }
+        if let Some(curves) = &self.curves {
+            curves.check()?;
+        }
         if let Some(instances) = &self.instances {
-            ensure!(
-                self.positions.is_empty()
-                    && self.edges.is_empty()
-                    && self.corner_verts.is_empty()
-                    && self.face_offsets.is_empty(),
-                "instances mixed with mesh data"
-            );
             ensure!(
                 instances.handles.len() == instances.transforms.len()
                     && instances
@@ -577,8 +670,9 @@ impl Geo {
             mesh.corner_verts.is_empty() || !mesh.edges.is_empty(),
             "geometry-nodes input without edges"
         );
-        // Custom normals are not carried. A layer of zeros shades like no
-        // layer, but still changes what the Normal field reads.
+        // Carry custom split normals as a resolved Vector attribute so all
+        // Geometry Nodes topology, merge, transform, and field ops preserve them.
+        let mut decoded_custom_normal: Option<(Domain, Vec<[f32; 3]>)> = None;
         let custom_normals = match &mesh.custom_normals {
             None => false,
             Some(ba_blend::mesh::CustomNormals::Encoded(_, v))
@@ -586,7 +680,38 @@ impl Geo {
             {
                 true
             }
-            Some(_) => bail!("unsupported custom-normal propagation"),
+            Some(ba_blend::mesh::CustomNormals::Float(dom, vals)) => {
+                let d = match dom {
+                    MeshDomain::Point => Some(Domain::Point),
+                    MeshDomain::Face => Some(Domain::Face),
+                    MeshDomain::Corner => Some(Domain::Corner),
+                    _ => None,
+                };
+                if let Some(d) = d {
+                    decoded_custom_normal = Some((d, vals.iter().map(|&n| normalize(n)).collect()));
+                }
+                true
+            }
+            Some(ba_blend::mesh::CustomNormals::Encoded(MeshDomain::Corner, pairs))
+                if pairs.len() == mesh.corner_verts.len() =>
+            {
+                let tmp_geo = Geo {
+                    positions: mesh.positions.clone(),
+                    corner_verts: mesh.corner_verts.clone(),
+                    face_offsets: if mesh.corner_verts.is_empty() {
+                        Vec::new()
+                    } else {
+                        mesh.face_offsets.clone()
+                    },
+                    ..Geo::default()
+                };
+                let fnrms = tmp_geo.face_normals();
+                if let Ok(cn) = super::super::geometry::fan_normals(mesh, &fnrms, Some(pairs)) {
+                    decoded_custom_normal = Some((Domain::Corner, cn));
+                }
+                true
+            }
+            Some(_) => true,
         };
         let mut geo = Geo {
             positions: mesh.positions.clone(),
@@ -893,6 +1018,16 @@ impl Geo {
                 storage: Storage::Array,
             });
         }
+        if let Some((dom, vals)) = decoded_custom_normal
+            && vals.len() == geo.domain_size(dom)
+        {
+            geo.attrs.push(Attr {
+                name: CUSTOM_NORMAL_ATTR.to_owned(),
+                domain: dom,
+                data: Data::Vector(vals),
+                storage: Storage::Array,
+            });
+        }
         geo.check()?;
         Ok(geo)
     }
@@ -902,6 +1037,12 @@ impl Geo {
     /// every material used by a face must be bound to one.
     pub(super) fn to_mesh(&self, materials: &[u64], slots: &[u64]) -> Result<BlendMesh> {
         ensure!(!self.cloud, "point cloud lowered to mesh");
+        if self.positions.is_empty()
+            && let Some(curves) = &self.curves
+            && !curves.is_empty()
+        {
+            return Ok(curves.to_render_proxy_mesh());
+        }
         ensure!(self.instances.is_none(), "instances lowered to mesh");
         self.check()?;
         let faces = self.face_count();
@@ -955,6 +1096,7 @@ impl Geo {
             Domain::Edge => MeshDomain::Edge,
             Domain::Face => MeshDomain::Face,
             Domain::Corner => MeshDomain::Corner,
+            Domain::Curve | Domain::Instance => MeshDomain::Other,
         };
         let mut uv_maps = Vec::new();
         let mut float2_attributes = Vec::new();
@@ -1010,7 +1152,7 @@ impl Geo {
         }
         for attr in &self.attrs {
             if attr.name.starts_with('.')
-                || attr.domain == Domain::Edge
+                || matches!(attr.domain, Domain::Edge | Domain::Curve | Domain::Instance)
                 || matches!(
                     attr.name.as_str(),
                     "position" | "material_index" | "sharp_face" | "sharp_edge"
@@ -1068,6 +1210,13 @@ impl Geo {
                             .collect(),
                     });
                 }
+                Data::Color(cols) if cols.len() == n => {
+                    colors.push(ba_blend::mesh::ColorAttribute {
+                        name: attr.name.clone(),
+                        domain: dom,
+                        values: cols.clone(),
+                    });
+                }
                 Data::Bool(bools) if bools.len() == n => {
                     colors.push(ba_blend::mesh::ColorAttribute {
                         name: format!(".ba_pb.{}", attr.name),
@@ -1117,6 +1266,22 @@ impl Geo {
             uv_maps,
             float2_attributes,
             colors,
+            custom_normals: if self.custom_normals {
+                self.attr(CUSTOM_NORMAL_ATTR).and_then(|a| match &a.data {
+                    Data::Vector(v)
+                        if matches!(a.domain, Domain::Point | Domain::Face | Domain::Corner)
+                            && v.len() == self.domain_size(a.domain) =>
+                    {
+                        Some(ba_blend::mesh::CustomNormals::Float(
+                            to_mesh_dom(a.domain),
+                            v.iter().map(|&n| normalize(n)).collect(),
+                        ))
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            },
             ..BlendMesh::default()
         })
     }
@@ -1186,12 +1351,187 @@ impl Geo {
             .collect()
     }
 
+    /// Resolve corner normals respecting custom split normals, `sharp_face`, and `sharp_edge`.
+    pub(super) fn corner_normals(&self) -> Vec<[f32; 3]> {
+        let nc = self.corner_verts.len();
+        if nc == 0 {
+            return Vec::new();
+        }
+        let fnrms = self.face_normals();
+        if self.custom_normals
+            && let Some(attr) = self.attr(CUSTOM_NORMAL_ATTR)
+            && let Data::Vector(vals) = &attr.data
+        {
+            match attr.domain {
+                Domain::Corner if vals.len() == nc => {
+                    let mut out = Vec::with_capacity(nc);
+                    for (f, &fnrm) in fnrms.iter().enumerate() {
+                        for c in self.face(f) {
+                            let n = normalize(vals[c]);
+                            out.push(if n == [0.0; 3] { fnrm } else { n });
+                        }
+                    }
+                    return out;
+                }
+                Domain::Face if vals.len() == self.face_count() => {
+                    let mut out = vec![[0.0; 3]; nc];
+                    for f in 0..self.face_count() {
+                        let n = normalize(vals[f]);
+                        let n = if n == [0.0; 3] { fnrms[f] } else { n };
+                        out[self.face(f)].fill(n);
+                    }
+                    return out;
+                }
+                Domain::Point if vals.len() == self.positions.len() => {
+                    let vn = self.vert_normals();
+                    return self
+                        .corner_verts
+                        .iter()
+                        .map(|&v| {
+                            let n = normalize(vals[v as usize]);
+                            if n == [0.0; 3] { vn[v as usize] } else { n }
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        let sharp_face = self.attr("sharp_face").and_then(|a| match &a.data {
+            Data::Bool(v) if a.domain == Domain::Face => Some(v.clone()),
+            _ => None,
+        });
+        let sharp_edge = self.attr("sharp_edge").and_then(|a| match &a.data {
+            Data::Bool(v) if a.domain == Domain::Edge => Some(v.clone()),
+            _ => None,
+        });
+        let any_sf = sharp_face.as_ref().is_some_and(|v| v.contains(&true));
+        let any_se = sharp_edge.as_ref().is_some_and(|v| v.contains(&true));
+        if any_sf || any_se {
+            let tmp = BlendMesh {
+                positions: self.positions.clone(),
+                edges: self.edges.clone(),
+                corner_verts: self.corner_verts.clone(),
+                corner_edges: self.corner_edges.clone(),
+                face_offsets: self.face_offsets.clone(),
+                sharp_face: sharp_face.unwrap_or_else(|| vec![false; self.face_count()]),
+                sharp_edge: sharp_edge.unwrap_or_else(|| vec![false; self.edges.len()]),
+                ..BlendMesh::default()
+            };
+            if let Ok(cn) = super::super::geometry::fan_normals(&tmp, &fnrms, None) {
+                return cn;
+            }
+        }
+        let vn = self.vert_normals();
+        self.corner_verts.iter().map(|&v| vn[v as usize]).collect()
+    }
+
+    /// Normals on any domain, respecting custom split normals and curve components.
+    pub(super) fn normals_on(&self, domain: Domain) -> Vec<[f32; 3]> {
+        if self.positions.is_empty()
+            && let Some(curves) = &self.curves
+        {
+            return match domain {
+                Domain::Point => curves.point_normals(),
+                Domain::Curve => {
+                    let pn = curves.point_normals();
+                    (0..curves.curve_count())
+                        .map(|c| {
+                            let r = curves.range(c);
+                            let mut s = [0.0f32; 3];
+                            for i in r {
+                                s = add(s, pn[i]);
+                            }
+                            normalize(s)
+                        })
+                        .collect()
+                }
+                _ => vec![[0.0, 0.0, 1.0]; self.domain_size(domain)],
+            };
+        }
+        match domain {
+            Domain::Corner => self.corner_normals(),
+            Domain::Face => {
+                if self.custom_normals
+                    && let Some(attr) = self.attr(CUSTOM_NORMAL_ATTR)
+                    && attr.domain == Domain::Face
+                    && let Data::Vector(vals) = &attr.data
+                    && vals.len() == self.face_count()
+                {
+                    let fnrms = self.face_normals();
+                    return vals
+                        .iter()
+                        .enumerate()
+                        .map(|(f, &v)| {
+                            let n = normalize(v);
+                            if n == [0.0; 3] { fnrms[f] } else { n }
+                        })
+                        .collect();
+                }
+                self.face_normals()
+            }
+            Domain::Point => {
+                if self.custom_normals {
+                    if let Some(attr) = self.attr(CUSTOM_NORMAL_ATTR)
+                        && attr.domain == Domain::Point
+                        && let Data::Vector(vals) = &attr.data
+                        && vals.len() == self.positions.len()
+                    {
+                        let vn = self.vert_normals();
+                        return vals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| {
+                                let n = normalize(v);
+                                if n == [0.0; 3] { vn[i] } else { n }
+                            })
+                            .collect();
+                    }
+                    // Mix corner fan normals per vertex (matching Blender `Mesh::vert_normals`).
+                    let cn = self.corner_normals();
+                    let mut acc = vec![[0.0f32; 3]; self.positions.len()];
+                    let mut hit = vec![false; self.positions.len()];
+                    for (c, &v) in self.corner_verts.iter().enumerate() {
+                        let vi = v as usize;
+                        acc[vi] = add(acc[vi], cn[c]);
+                        hit[vi] = true;
+                    }
+                    return (0..self.positions.len())
+                        .map(|i| {
+                            if hit[i] {
+                                normalize(acc[i])
+                            } else {
+                                normalize(self.positions[i])
+                            }
+                        })
+                        .collect();
+                }
+                self.vert_normals()
+            }
+            Domain::Edge => {
+                let vn = self.normals_on(Domain::Point);
+                self.edges
+                    .iter()
+                    .map(|&[a, b]| normalize(add(vn[a as usize], vn[b as usize])))
+                    .collect()
+            }
+            Domain::Curve | Domain::Instance => vec![[0.0, 0.0, 1.0]; self.domain_size(domain)],
+        }
+    }
+
     /// Positions on `to`, as `adapt` gives them, reading only the points
     /// the elements of `to` use.
     pub(super) fn positions_on(&self, to: Domain) -> Data {
         let point = |v: i32| self.positions[v as usize];
         Data::Vector(match to {
-            Domain::Point => self.positions.clone(),
+            Domain::Point => {
+                if self.positions.is_empty()
+                    && let Some(c) = &self.curves
+                {
+                    c.positions.clone()
+                } else {
+                    self.positions.clone()
+                }
+            }
             Domain::Corner => self.corner_verts.iter().map(|&v| point(v)).collect(),
             Domain::Face => {
                 let verts: Vec<usize> = self.corner_verts.iter().map(|&v| v as usize).collect();
@@ -1202,6 +1542,28 @@ impl Geo {
                 .iter()
                 .map(|e| add(scale(point(e[0]), 0.5), scale(point(e[1]), 0.5)))
                 .collect(),
+            Domain::Curve => self.curves.as_ref().map_or_else(Vec::new, |c| {
+                (0..c.curve_count())
+                    .map(|ci| {
+                        let r = c.range(ci);
+                        if r.is_empty() {
+                            return [0.0; 3];
+                        }
+                        let mut s = [0.0f32; 3];
+                        let n = r.len() as f32;
+                        for i in r {
+                            s = add(s, c.positions[i]);
+                        }
+                        scale(s, 1.0 / n)
+                    })
+                    .collect()
+            }),
+            Domain::Instance => self.instances.as_ref().map_or_else(Vec::new, |inst| {
+                inst.transforms
+                    .iter()
+                    .map(|m| m.w_axis.truncate().to_array())
+                    .collect()
+            }),
         })
     }
 
@@ -1326,6 +1688,14 @@ impl Geo {
                             })
                             .collect(),
                     ),
+                    Data::Color(v) => Data::Color(
+                        (0..count)
+                            .map(|e| {
+                                let (a, b) = pair(e);
+                                std::array::from_fn(|k| 0.5 * v[a][k] + 0.5 * v[b][k])
+                            })
+                            .collect(),
+                    ),
                 }
             }
             (Domain::Face, Domain::Corner) => {
@@ -1365,6 +1735,62 @@ impl Geo {
                         .flat_map(|(e, pair)| [(pair[0] as usize, e), (pair[1] as usize, e)]),
                 );
                 data.mix_groups(self.positions.len(), BoolRule::Any, |v| map.get(v))
+            }
+            (Domain::Edge, Domain::Face) => {
+                let edges: Vec<usize> = self.corner_edges.iter().map(|&e| e as usize).collect();
+                data.mix_groups(faces, BoolRule::All, |f| &edges[self.face(f)])
+            }
+            (Domain::Face, Domain::Edge) => {
+                let map = Groups::build(
+                    self.edges.len(),
+                    (0..faces).flat_map(|f| {
+                        self.face(f).map(move |c| (self.corner_edges[c] as usize, f))
+                    }),
+                );
+                data.mix_groups(self.edges.len(), BoolRule::Any, |e| map.get(e))
+            }
+            (Domain::Edge, Domain::Corner) => {
+                let mut pairs = vec![[0usize; 2]; self.corner_verts.len()];
+                for f in 0..faces {
+                    let r = self.face(f);
+                    let n = r.len();
+                    for i in 0..n {
+                        let c = r.start + i;
+                        let cp = r.start + (i + n - 1) % n;
+                        pairs[c] = [self.corner_edges[cp] as usize, self.corner_edges[c] as usize];
+                    }
+                }
+                data.mix_groups(self.corner_verts.len(), BoolRule::All, |c| &pairs[c])
+            }
+            (Domain::Corner, Domain::Edge) => {
+                let mut items = Vec::with_capacity(self.corner_verts.len() * 2);
+                for f in 0..faces {
+                    let r = self.face(f);
+                    let n = r.len();
+                    for i in 0..n {
+                        let c = r.start + i;
+                        let cn = r.start + (i + 1) % n;
+                        let e = self.corner_edges[c] as usize;
+                        items.push((e, c));
+                        items.push((e, cn));
+                    }
+                }
+                let map = Groups::build(self.edges.len(), items.into_iter());
+                data.mix_groups(self.edges.len(), BoolRule::Any, |e| map.get(e))
+            }
+            (Domain::Curve, Domain::Point) => {
+                let curves = self.curves.as_ref().context("missing curves component")?;
+                let map: Vec<usize> = curves
+                    .point_to_curve_map()
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect();
+                data.gather(&map)
+            }
+            (Domain::Point, Domain::Curve) => {
+                let curves = self.curves.as_ref().context("missing curves component")?;
+                let idxs: Vec<usize> = (0..curves.point_count()).collect();
+                data.mix_groups(curves.curve_count(), BoolRule::All, |c| &idxs[curves.range(c)])
             }
             _ => bail!("unsupported attribute domain interpolation"),
         })
@@ -1416,6 +1842,55 @@ impl Geo {
                         keep_edge[self.corner_edges[c] as usize] = true;
                     }
                 }
+            }
+            Domain::Curve => {
+                let Some(curves) = &self.curves else {
+                    return Ok(Kept::Nothing);
+                };
+                if selection.iter().all(|&s| s) {
+                    return Ok(Kept::Everything);
+                }
+                if !selection.iter().any(|&s| s) {
+                    return Ok(Kept::Nothing);
+                }
+                let mut out = self.clone();
+                out.curves = Some(curves.extract_curves(selection));
+                out.source = false;
+                return Ok(Kept::Part(Box::new(out)));
+            }
+            Domain::Instance => {
+                let Some(inst) = &self.instances else {
+                    return Ok(Kept::Nothing);
+                };
+                let keep: Vec<usize> = selection
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &s)| s.then_some(i))
+                    .collect();
+                if keep.is_empty() {
+                    return Ok(Kept::Nothing);
+                }
+                if keep.len() == inst.handles.len() {
+                    return Ok(Kept::Everything);
+                }
+                let mut out = self.clone();
+                out.instances = Some(Instances {
+                    references: inst.references.clone(),
+                    handles: keep.iter().map(|&i| inst.handles[i]).collect(),
+                    transforms: keep.iter().map(|&i| inst.transforms[i]).collect(),
+                    attrs: inst
+                        .attrs
+                        .iter()
+                        .map(|a| Attr {
+                            name: a.name.clone(),
+                            domain: a.domain,
+                            data: a.data.gather(&keep),
+                            storage: Storage::Array,
+                        })
+                        .collect(),
+                });
+                out.source = false;
+                return Ok(Kept::Part(Box::new(out)));
             }
             Domain::Corner => bail!("unsupported selection domain"),
         }
@@ -1492,6 +1967,7 @@ impl Geo {
                 Domain::Edge => &edges,
                 Domain::Face => &kept,
                 Domain::Corner => &corners,
+                Domain::Curve | Domain::Instance => continue,
             };
             // `gather_attributes` keeps a single value single.
             out.attrs.push(Attr {
@@ -1723,7 +2199,7 @@ impl Geo {
                     attr.data.append(&inner);
                     debug_assert_eq!(attr.data.len(), edge_total);
                 }
-                Domain::Corner => {}
+                Domain::Corner | Domain::Curve | Domain::Instance => {}
             }
             attr.storage = Storage::Unsure;
         }
@@ -1959,6 +2435,48 @@ impl Geo {
                 storage: Storage::Unsure,
             })
             .collect();
+        let curve_parts: Vec<&CurvesGeo> =
+            parts.iter().filter_map(|p| p.curves.as_ref()).collect();
+        if !curve_parts.is_empty() {
+            let joined = CurvesGeo::join(&curve_parts);
+            if !joined.is_empty() {
+                out.curves = Some(joined);
+            }
+        }
+        let vol_parts: Vec<&VolumeGeo> =
+            parts.iter().filter_map(|p| p.volume.as_ref()).collect();
+        if !vol_parts.is_empty() {
+            let joined = VolumeGeo::join(&vol_parts);
+            if !joined.grids.is_empty() {
+                out.volume = Some(joined);
+            }
+        }
+        let inst_parts: Vec<&Instances> =
+            parts.iter().filter_map(|p| p.instances.as_ref()).collect();
+        if !inst_parts.is_empty() {
+            let mut references = Vec::new();
+            let mut handles = Vec::new();
+            let mut transforms = Vec::new();
+            for ip in &inst_parts {
+                let base = references.len() as i32;
+                references.extend(ip.references.iter().cloned());
+                handles.extend(ip.handles.iter().map(|&h| h + base));
+                transforms.extend_from_slice(&ip.transforms);
+            }
+            out.instances = Some(Instances {
+                references,
+                handles,
+                transforms,
+                attrs: Vec::new(),
+            });
+        }
+        if !out.positions.is_empty()
+            && out.edges.is_empty()
+            && out.corner_verts.is_empty()
+            && parts.iter().filter(|p| !p.positions.is_empty()).all(|p| p.cloud)
+        {
+            out.cloud = true;
+        }
         out.check()?;
         Ok(out)
     }
@@ -2085,8 +2603,11 @@ impl SurfaceTree {
     pub(super) fn nearest(&self, p: [f32; 3]) -> Option<ClosestPoint> {
         let mut best: Option<ClosestPoint> = None;
         let mut best_sq = f32::INFINITY;
-        let mut stack = vec![0u32];
-        while let Some(ni) = stack.pop() {
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
             let node = &self.nodes[ni as usize];
             if box_distance_sq(node.min, node.max, p) > best_sq {
                 continue;
@@ -2121,16 +2642,236 @@ impl SurfaceTree {
                 let dl = box_distance_sq(l.min, l.max, p);
                 let dr = box_distance_sq(r.min, r.max, p);
                 if dl <= dr {
-                    stack.push(node.right);
-                    stack.push(node.left);
+                    if dr <= best_sq && sp < 63 {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
+                    if dl <= best_sq && sp < 64 {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
                 } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
+                    if dl <= best_sq && sp < 63 {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
+                    if dr <= best_sq && sp < 64 {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
                 }
             }
         }
         best
     }
+
+    /// Möller–Trumbore BVH raycast (zero heap allocation).
+    pub(super) fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+    ) -> Option<RayHit> {
+        let d = normalize(dir);
+        if d == [0.0; 3] || max_dist <= 0.0 || !max_dist.is_finite() {
+            return None;
+        }
+        let inv = [
+            if d[0].abs() > 1e-12 { 1.0 / d[0] } else { f32::INFINITY },
+            if d[1].abs() > 1e-12 { 1.0 / d[1] } else { f32::INFINITY },
+            if d[2].abs() > 1e-12 { 1.0 / d[2] } else { f32::INFINITY },
+        ];
+        let mut best_t = max_dist;
+        let mut best: Option<RayHit> = None;
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if ray_box(origin, inv, node.min, node.max, best_t).is_none() {
+                continue;
+            }
+            if node.left == u32::MAX {
+                for &ti in &self.order[node.start as usize..node.end as usize] {
+                    let tri = self.tris[ti as usize];
+                    let v0 = self.positions[tri[0] as usize];
+                    let v1 = self.positions[tri[1] as usize];
+                    let v2 = self.positions[tri[2] as usize];
+                    if let Some((t, u, v)) = ray_tri(origin, d, v0, v1, v2)
+                        && t >= 0.0
+                        && t < best_t
+                    {
+                        best_t = t;
+                        let n = normalize(cross(sub(v1, v0), sub(v2, v0)));
+                        best = Some(RayHit {
+                            position: add(origin, scale(d, t)),
+                            normal: n,
+                            distance: t,
+                            tri: ti as usize,
+                            bary: [1.0 - u - v, u, v],
+                        });
+                    }
+                }
+            } else {
+                let tl = ray_box(
+                    origin,
+                    inv,
+                    self.nodes[node.left as usize].min,
+                    self.nodes[node.left as usize].max,
+                    best_t,
+                );
+                let tr = ray_box(
+                    origin,
+                    inv,
+                    self.nodes[node.right as usize].min,
+                    self.nodes[node.right as usize].max,
+                    best_t,
+                );
+                match (tl, tr) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            if sp < 63 { stack[sp] = node.right; sp += 1; }
+                            if sp < 64 { stack[sp] = node.left; sp += 1; }
+                        } else {
+                            if sp < 63 { stack[sp] = node.left; sp += 1; }
+                            if sp < 64 { stack[sp] = node.right; sp += 1; }
+                        }
+                    }
+                    (Some(_), None) if sp < 64 => { stack[sp] = node.left; sp += 1; }
+                    (None, Some(_)) if sp < 64 => { stack[sp] = node.right; sp += 1; }
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
+    /// Count ray intersections along `dir` for inside/outside parity testing.
+    fn count_hits(&self, origin: [f32; 3], d: [f32; 3]) -> u32 {
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut hits = 0u32;
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if ray_box(origin, inv, node.min, node.max, f32::INFINITY).is_none() {
+                continue;
+            }
+            if node.left == u32::MAX {
+                for &ti in &self.order[node.start as usize..node.end as usize] {
+                    let tri = self.tris[ti as usize];
+                    let v0 = self.positions[tri[0] as usize];
+                    let v1 = self.positions[tri[1] as usize];
+                    let v2 = self.positions[tri[2] as usize];
+                    if let Some((t, _, _)) = ray_tri(origin, d, v0, v1, v2)
+                        && t > 0.0
+                    {
+                        hits += 1;
+                    }
+                }
+            } else {
+                if sp < 63 { stack[sp] = node.right; sp += 1; }
+                if sp < 64 { stack[sp] = node.left; sp += 1; }
+            }
+        }
+        hits
+    }
+
+    /// Robust 3-ray majority-vote inside test for closed meshes (used by SDF generation).
+    pub(super) fn is_inside(&self, p: [f32; 3]) -> bool {
+        let root = &self.nodes[0];
+        if p[0] < root.min[0]
+            || p[0] > root.max[0]
+            || p[1] < root.min[1]
+            || p[1] > root.max[1]
+            || p[2] < root.min[2]
+            || p[2] > root.max[2]
+        {
+            return false;
+        }
+        // Slightly irrational directions avoid axis-aligned edge/vertex grazing.
+        const DIRS: [[f32; 3]; 3] = [
+            [0.999_847_7, 0.012_345_6, 0.012_345_7],
+            [0.013_579_1, 0.999_801_2, -0.014_567_8],
+            [-0.011_223_3, 0.015_678_9, 0.999_814_1],
+        ];
+        let mut inside_votes = 0u32;
+        for d in DIRS {
+            if self.count_hits(p, d) & 1 == 1 {
+                inside_votes += 1;
+            }
+        }
+        inside_votes >= 2
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RayHit {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub distance: f32,
+    pub tri: usize,
+    pub bary: [f32; 3],
+}
+
+#[inline]
+fn ray_box(
+    origin: [f32; 3],
+    inv_dir: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+    max_t: f32,
+) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    for i in 0..3 {
+        if !inv_dir[i].is_finite() {
+            if origin[i] < min[i] || origin[i] > max[i] {
+                return None;
+            }
+            continue;
+        }
+        let t1 = (min[i] - origin[i]) * inv_dir[i];
+        let t2 = (max[i] - origin[i]) * inv_dir[i];
+        let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        tmin = tmin.max(lo);
+        tmax = tmax.min(hi);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    Some(tmin)
+}
+
+#[inline]
+fn ray_tri(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+) -> Option<(f32, f32, f32)> {
+    let e1 = sub(v1, v0);
+    let e2 = sub(v2, v0);
+    let h = cross(dir, e2);
+    let a = dot(e1, h);
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = sub(origin, v0);
+    let u = f * dot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let v = f * dot(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * dot(e2, q);
+    Some((t, u, v))
 }
 
 fn closest_on_tri(p: [f32; 3], v1: [f32; 3], v2: [f32; 3], v3: [f32; 3]) -> ([f32; 3], [f32; 3]) {

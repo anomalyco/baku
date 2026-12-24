@@ -4118,10 +4118,16 @@ mod cases {
                 assert_eq!(budget, work - 1, "seed {seed}");
                 let mut flagged = geo.clone();
                 flagged.custom_normals = true;
-                let declined =
-                    nodes_mesh::evaluate_field(&flagged, domain, &field, &mut { usize::MAX })
-                        .is_err();
-                assert_eq!(declined, matches!(*field, Field::Normal), "seed {seed}");
+                let evaluated =
+                    nodes_mesh::evaluate_field(&flagged, domain, &field, &mut { usize::MAX })?;
+                assert_eq!(evaluated.len(), flagged.domain_size(domain), "seed {seed}");
+                if matches!(*field, Field::Normal) {
+                    let mesh_nodes::Data::Vector(ns) = &*evaluated else {
+                        panic!("expected vector normal field for seed {seed}");
+                    };
+                    assert_eq!(*ns, flagged.normals_on(domain), "seed {seed}");
+                    assert!(ns.iter().flatten().all(|v| v.is_finite()), "seed {seed}");
+                }
             }
             Ok(())
         }
