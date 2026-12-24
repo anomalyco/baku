@@ -128,9 +128,8 @@ fn rejects_wrong_abi_version_explicitly() {
         r#"
 #include "ba_ext_v2.h"
 static const BaExtDescriptor BAD = {
-    99u, (uint32_t)sizeof(BaExtDescriptor),
-    "baku.bad", "1.0.0", "Bad", "", NULL, NULL,
-    NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0
+    .abi_version = 99u, .struct_size = (uint32_t)sizeof(BaExtDescriptor),
+    .ext_id = "baku.bad", .version = "1.0.0", .name = "Bad", .summary = ""
 };
 const BaExtDescriptor *ba_ext_init(const void *h) { (void)h; return &BAD; }
 "#,

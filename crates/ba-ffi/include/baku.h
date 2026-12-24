@@ -161,7 +161,8 @@ enum { BA_RAY_CAMERA=1, BA_RAY_DIFFUSE=2, BA_RAY_GLOSSY=4, BA_RAY_TRANSMISSION=8
        BA_RAY_VOLUME=16, BA_RAY_SHADOW=32, BA_RAY_ALL=63 };
 BaStatus ba_object_set_visibility(BaScene, uint32_t mesh, uint32_t rays, uint32_t holdout,
                                   uint32_t shadow_catcher);
-/* offsets[strands+1] starts at 0 and ends at count, at least two keys per strand. */
+/* Hair curves. offsets[strands+1] starts at 0 and ends at count, at least two keys
+ * per strand; radius tapers along the strand. */
 BaStatus ba_scene_curves(BaScene, const char *name, uint32_t mat, const float *xyz,
                           const float *radius, size_t count, const uint32_t *offsets,
                           size_t strands, uint32_t *mesh);
@@ -1330,6 +1331,79 @@ BaStatus ba_camera_frame_object(BaScene scene, uint32_t cam_id, uint32_t obj_id,
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
 
+/* Hair curves with an optional UV pair per strand, the point of the surface
+ * each strand grows from. offsets is as in ba_scene_curves, which is this call
+ * without UVs. In an engine-backed scene the object is a Curves data-block. */
+BaStatus ba_scene_curves_uv(BaScene scene, const char *name, uint32_t mat, const float *xyz,
+                            const float *radius, size_t count, const uint32_t *offsets,
+                            size_t strands, const float *surface_uv, uint32_t *id);
+/* Move the points of a curves object in place. radius may be NULL to keep it.
+ * The strand layout, attributes and resident renderer geometry are reused. */
+BaStatus ba_curves_update(BaScene scene, uint32_t id, const float *xyz, const float *radius,
+                          size_t count);
+enum { BA_CURVE_POINT_DOMAIN, BA_CURVE_STRAND_DOMAIN };
+/* components: 1 float, 2 vec2, 3 vector, 4 linear RGBA. Read it in a shader with
+ * an attribute node of the same name. */
+BaStatus ba_curves_set_attribute(BaScene scene, uint32_t id, const char *name, uint32_t domain,
+                                 uint32_t components, const float *data, size_t count);
+/* Every strand in the scene: 0 rounded ribbon (default), 1 round tube, 2 linear tube.
+ * subdivisions 0..24 refine ribbons (default 2). */
+BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisions);
+
+/* Extension actors. An actor is an object (created as an empty when missing)
+ * bound to an evaluator. Its meshes and curves become child objects named
+ * "<entity>.<part>", refreshed whenever the frame, state or a channel changes,
+ * in renders and inside an open shutter. Everything saves with the scene.
+ * These calls need an engine-backed scene (`ba run`, ba_scene_open_native).
+ * An empty state keeps the entity's slot or uses the extension's default. */
+BaStatus ba_actor_bind(BaScene scene, const char *entity, const char *eval_id,
+                       const uint8_t *state, size_t state_len, uint32_t *object);
+/* keep_parts leaves the current meshes and curves behind as plain objects. */
+BaStatus ba_actor_unbind(BaScene scene, const char *entity, uint32_t keep_parts);
+/* Evaluate now instead of at the next frame change or render. NULL: all actors. */
+BaStatus ba_actor_update(BaScene scene, const char *entity);
+BaStatus ba_actor_parts(BaScene scene, const char *entity, uint32_t *ids, size_t cap,
+                        size_t *out_len);
+BaStatus ba_actor_part(BaScene scene, const char *entity, const char *part, uint32_t *id);
+/* Complete BEV2 bytes at any time, without changing the scene. */
+BaStatus ba_actor_eval(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap,
+                       size_t *out_len);
+
+/* Channels are custom properties with ordinary F-curves on the entity.
+ * v always has four floats. Meaning per kind:
+ *   FLOAT v[0]; VEC3 v[0..2]; QUAT xyzw; INT uses id;
+ *   CLIP uses id with v = start offset s, speed, blend-in s, unused. */
+enum { BA_CHANNEL_KIND_FLOAT, BA_CHANNEL_KIND_VEC3, BA_CHANNEL_KIND_QUAT,
+       BA_CHANNEL_KIND_INT, BA_CHANNEL_KIND_CLIP };
+typedef struct {
+  uint64_t name_hash;
+  uint32_t kind, reserved;
+  float v[4];
+  uint32_t id, previous_id;
+} BaChannelValue;
+/* Hold a value and drop the channel's keys. */
+BaStatus ba_actor_channel_set(BaScene scene, const char *entity, const char *name, uint32_t kind,
+                              const float *v, uint32_t id);
+/* frames rise strictly; values has 4 floats per key; ids is NULL or one per key.
+ * interpolation: 0 linear, 1 bezier, 2 constant. INT and CLIP always step. */
+BaStatus ba_actor_channel_keys(BaScene scene, const char *entity, const char *name, uint32_t kind,
+                               const float *frames, const float *values, const uint32_t *ids,
+                               size_t count, uint32_t interpolation);
+/* The value the evaluator would receive at that frame. */
+BaStatus ba_actor_channel_get(BaScene scene, const char *entity, const char *name, float frame,
+                              BaChannelValue *out);
+BaStatus ba_actor_channel_clear(BaScene scene, const char *entity, const char *name);
+
+/* Absolute UTF-8 package root of a loaded extension. */
+BaStatus ba_ext_root(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
+/* Packed BLB1 listing of an extension's presets (see ba_ext_v2.h). */
+BaStatus ba_ext_library(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
+enum { BA_APPLY_KEY = 1 };
+/* Apply one preset. With BA_APPLY_KEY its channels are keyed at frame,
+ * otherwise they are held. */
+BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id,
+                        const char *item_id, float frame, uint32_t flags);
+
 typedef struct BaHostApi {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -1692,6 +1766,29 @@ typedef struct BaHostApi {
   BaStatus (*camera_set_dof)(BaScene scene, uint32_t id, float focus_m, float fstop);
   BaStatus (*camera_set_shift)(BaScene scene, uint32_t id, float shift_x, float shift_y);
   BaStatus (*camera_frame_object)(BaScene scene, uint32_t cam_id, uint32_t obj_id, float margin);
+  BaStatus (*scene_curves_uv)(BaScene scene, const char *name, uint32_t mat, const float *xyz, const float *radius,
+      size_t count, const uint32_t *offsets, size_t strands, const float *surface_uv, uint32_t *id);
+  BaStatus (*curves_update)(BaScene scene, uint32_t id, const float *xyz, const float *radius, size_t count);
+  BaStatus (*curves_set_attribute)(BaScene scene, uint32_t id, const char *name, uint32_t domain, uint32_t components,
+      const float *data, size_t count);
+  BaStatus (*scene_curves_shape)(BaScene scene, uint32_t shape, uint32_t subdivisions);
+  BaStatus (*ext_root)(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*ext_library)(const char *library_id, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*actor_bind)(BaScene scene, const char *entity, const char *eval_id, const uint8_t *state,
+      size_t state_len, uint32_t *object);
+  BaStatus (*actor_unbind)(BaScene scene, const char *entity, uint32_t keep_parts);
+  BaStatus (*actor_update)(BaScene scene, const char *entity);
+  BaStatus (*actor_parts)(BaScene scene, const char *entity, uint32_t *ids, size_t cap, size_t *out_len);
+  BaStatus (*actor_part)(BaScene scene, const char *entity, const char *part, uint32_t *id);
+  BaStatus (*actor_eval)(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap, size_t *out_len);
+  BaStatus (*actor_channel_set)(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *v,
+      uint32_t id);
+  BaStatus (*actor_channel_keys)(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *frames,
+      const float *values, const uint32_t *ids, size_t count, uint32_t interpolation);
+  BaStatus (*actor_channel_get)(BaScene scene, const char *entity, const char *name, float frame, BaChannelValue *out);
+  BaStatus (*actor_channel_clear)(BaScene scene, const char *entity, const char *name);
+  BaStatus (*actor_apply)(BaScene scene, const char *entity, const char *library_id, const char *item_id,
+      float frame, uint32_t flags);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

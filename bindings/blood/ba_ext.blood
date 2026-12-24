@@ -14,6 +14,19 @@ pub extern service BakuExt {
     fn eval(eval_id: std.ffi.CStr, slot: [u8], frame: f32, inputs: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_eval";
     fn panel(panel_id: std.ffi.CStr, slot: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_panel";
     fn overlay(overlay_id: std.ffi.CStr, slot: [u8], frame: f32, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_overlay";
+    fn root(ext_id: std.ffi.CStr, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_root";
+    fn library(library_id: std.ffi.CStr, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_library";
+    fn actor_bind(scene: u64, entity: std.ffi.CStr, eval_id: std.ffi.CStr, state: [u8], mut object: u32) -> i32 = "ba_actor_bind";
+    fn actor_unbind(scene: u64, entity: std.ffi.CStr, keep_parts: u32) -> i32 = "ba_actor_unbind";
+    fn actor_update(scene: u64, entity: std.ffi.CStr) -> i32 = "ba_actor_update";
+    fn actor_parts(scene: u64, entity: std.ffi.CStr, mut ids: [u32], mut out_len: u64) -> i32 = "ba_actor_parts";
+    fn actor_part(scene: u64, entity: std.ffi.CStr, part: std.ffi.CStr, mut id: u32) -> i32 = "ba_actor_part";
+    fn actor_eval(scene: u64, entity: std.ffi.CStr, frame: f32, mut out: [u8], mut out_len: u64) -> i32 = "ba_actor_eval";
+    fn channel_set(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr, kind: u32, @ptr v: [f32], id: u32) -> i32 = "ba_actor_channel_set";
+    fn channel_keys(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr, kind: u32, @ptr frames: [f32], @ptr values: [f32], @ptr ids: Option<[u32]>, count: std.ffi.CSize, interpolation: u32) -> i32 = "ba_actor_channel_keys";
+    fn channel_get(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr, frame: f32, @ptr mut out: [ChannelValue]) -> i32 = "ba_actor_channel_get";
+    fn channel_clear(scene: u64, entity: std.ffi.CStr, name: std.ffi.CStr) -> i32 = "ba_actor_channel_clear";
+    fn actor_apply(scene: u64, entity: std.ffi.CStr, library_id: std.ffi.CStr, item_id: std.ffi.CStr, frame: f32, flags: u32) -> i32 = "ba_actor_apply";
     fn armature_set_bone_pose(scene: u64, obj: u32, bone: std.ffi.CStr, frame: u32, @ptr quat: [f32], @ptr loc: Option<[f32]>) -> i32 = "ba_armature_set_bone_pose";
     fn anim_solve_fullbody_ik(scene: u64, obj: u32, frame: u32, end_bone: std.ffi.CStr, chain_len: u32, @ptr target: [f32], @ptr pole: Option<[f32]>, iters: u32) -> i32 = "ba_anim_solve_fullbody_ik";
 }

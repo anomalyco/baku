@@ -22,6 +22,7 @@ const HOTLOAD_BLOOD: &str = include_str!("../../../bindings/blood/hotload/hotloa
 const SDK_BLOOD_FILES: &[(&str, &str)] = &[
     ("baku.blood", include_str!("../../../bindings/blood/baku.blood")),
     ("ba_ext.blood", include_str!("../../../bindings/blood/ba_ext.blood")),
+    ("actor.blood", include_str!("../../../bindings/blood/actor.blood")),
     ("bmot.blood", include_str!("../../../bindings/blood/bmot.blood")),
     ("film.blood", include_str!("../../../bindings/blood/film.blood")),
     ("model.blood", include_str!("../../../bindings/blood/model.blood")),
@@ -44,7 +45,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
             \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n\
             \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
-            \"ba_ext_*\", \"ba_armature_set_bone_pose\",\n\
+            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_set_bone_pose\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
             \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\

@@ -628,7 +628,7 @@ impl<'a> StrandGeometry<'a> {
     }
 }
 
-fn check_strand_attribute(name: &str, components: usize, values: &[f32]) -> Result {
+pub(crate) fn check_strand_attribute(name: &str, components: usize, values: &[f32]) -> Result {
     if matches!(
         name,
         "" | "position" | "radius" | "curve_type" | "cyclic" | "resolution"
@@ -764,7 +764,8 @@ pub unsafe extern "C" fn ba_curves_update(
     radius: *const f32,
     count: usize,
 ) -> BaStatus {
-    let read = || -> Result<(&[[f32; 3]], Option<&[f32]>)> {
+    type Points<'a> = (&'a [[f32; 3]], Option<&'a [f32]>);
+    let read = || -> Result<Points<'_>> {
         let positions = unsafe { slice(xyz.cast::<[f32; 3]>(), count)? };
         let radii = if radius.is_null() {
             None

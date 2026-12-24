@@ -94,6 +94,9 @@ pub struct Task {
     /// The first frame and stride when the operation renders a regular range, so a stalled
     /// render can name the frame it stopped on.
     pub frames: Option<(i32, i32)>,
+    /// Extensions the author has loaded, for scenes whose actors they evaluate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<PathBuf>,
     /// Reactive macOS Metal Cycles tile-size cap applied only after an actual
     /// `ImpactingInteractivity` / `InnocentVictim` reset. `None` on normal renders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +305,7 @@ fn dispatch_timed(
             scratch: scratch.clone(),
             config: ctx.config.clone(),
             frames,
+            extensions: ba_ffi::loaded_extension_paths(),
             metal_tile_cap,
         };
         let next_retry_cap = |err: &CommandError, retry_index: usize| -> Option<i32> {

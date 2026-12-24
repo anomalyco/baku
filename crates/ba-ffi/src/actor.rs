@@ -1,0 +1,787 @@
+//! Extension actors: an object bound to an evaluator, a state slot and keyable
+//! channels, with the evaluator's output kept as real data-blocks.
+//!
+//! The binding is one byte property on the object, so it saves with the file and
+//! follows undo. `ba-core` calls [`ActorHost`] on every frame change and flush;
+//! nothing is evaluated while the fingerprint of frame, state and channels
+//! still matches what the document already holds.
+
+use crate::engine::{self, EngineCtx, shim_err};
+use crate::ext::native_ext_registry;
+use crate::*;
+use ba_core::dom::frame_data::{self, BINDING_KEY, DeformSample, FrameEvaluator};
+use ba_core::dom::{Handle, Kind, NativeEngine, ShimError};
+use ba_ext::eval_v3::{
+    ChannelKind, ChannelValue, EvalOutput, channel_hash, decode_eval, encode_inputs,
+};
+use ba_ext::native_v2::{NativeActorInfo, NativeExtError};
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_char;
+use std::sync::{Arc, Mutex, PoisonError};
+
+mod channels;
+mod library;
+mod parts;
+pub use channels::*;
+pub use library::*;
+
+type DomResult<T> = ba_core::dom::Result<T>;
+
+const BINDING_MAGIC: u32 = 0x5443_4142; // "BACT"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartKind {
+    Mesh,
+    Curves,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Part {
+    pub name: String,
+    pub object: String,
+    pub kind: PartKind,
+    pub points: u32,
+    pub topology: u64,
+    /// Digest of materials, attributes and settings, to skip equal writes.
+    pub extras: u64,
+}
+
+/// The document side of a bound actor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Binding {
+    /// Digest of everything the current parts were computed from; 0 is stale.
+    pub applied: u64,
+    pub eval_id: String,
+    pub slot_id: String,
+    /// Channels set or keyed on the object, in first-use order.
+    pub channels: Vec<(String, u32)>,
+    pub parts: Vec<Part>,
+}
+
+fn fail(message: impl Into<String>) -> ShimError {
+    ShimError::invalid(message.into())
+}
+
+fn failure((_, message): Failure) -> ShimError {
+    fail(message)
+}
+
+impl Binding {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let u32s = |out: &mut Vec<u8>, v: usize| out.extend((v as u32).to_le_bytes());
+        let text = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u32).to_le_bytes());
+            out.extend(s.as_bytes());
+        };
+        out.extend(BINDING_MAGIC.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(self.applied.to_le_bytes());
+        text(&mut out, &self.eval_id);
+        text(&mut out, &self.slot_id);
+        u32s(&mut out, self.channels.len());
+        for (name, kind) in &self.channels {
+            text(&mut out, name);
+            out.extend(kind.to_le_bytes());
+        }
+        u32s(&mut out, self.parts.len());
+        for p in &self.parts {
+            text(&mut out, &p.name);
+            text(&mut out, &p.object);
+            u32s(&mut out, usize::from(p.kind == PartKind::Curves));
+            out.extend(p.points.to_le_bytes());
+            out.extend(p.topology.to_le_bytes());
+            out.extend(p.extras.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> DomResult<Self> {
+        struct R<'a>(&'a [u8]);
+        impl<'a> R<'a> {
+            fn take(&mut self, n: usize) -> DomResult<&'a [u8]> {
+                let (head, tail) = self
+                    .0
+                    .split_at_checked(n)
+                    .ok_or_else(|| fail("truncated actor binding"))?;
+                self.0 = tail;
+                Ok(head)
+            }
+            fn u32(&mut self) -> DomResult<u32> {
+                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+            }
+            fn u64(&mut self) -> DomResult<u64> {
+                Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+            }
+            fn text(&mut self) -> DomResult<String> {
+                let n = self.u32()? as usize;
+                String::from_utf8(self.take(n)?.to_vec())
+                    .map_err(|_| fail("actor binding holds invalid UTF-8"))
+            }
+        }
+        let mut r = R(bytes);
+        let (magic, version) = (r.u32()?, r.u32()?);
+        if magic != BINDING_MAGIC || version != 1 {
+            return Err(fail(format!("unsupported actor binding version {version}")));
+        }
+        let mut out = Self {
+            applied: r.u64()?,
+            eval_id: r.text()?,
+            slot_id: r.text()?,
+            ..Self::default()
+        };
+        for _ in 0..r.u32()? {
+            out.channels.push((r.text()?, r.u32()?));
+        }
+        for _ in 0..r.u32()? {
+            out.parts.push(Part {
+                name: r.text()?,
+                object: r.text()?,
+                kind: if r.u32()? == 0 {
+                    PartKind::Mesh
+                } else {
+                    PartKind::Curves
+                },
+                points: r.u32()?,
+                topology: r.u64()?,
+                extras: r.u64()?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn digest(parts: &[&[u8]]) -> u64 {
+    let mut h = blake3::Hasher::new();
+    for part in parts {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
+}
+
+fn ext_error(error: NativeExtError) -> ShimError {
+    fail(error.to_string())
+}
+
+/// Find an evaluator's actor description, discovering installed extensions once
+/// if a saved scene names one this process has not loaded yet.
+fn describe(eval_id: &str) -> DomResult<NativeActorInfo> {
+    let registry = native_ext_registry();
+    if registry.slot_id_for_evaluator(eval_id).is_none() {
+        // SAFETY: the host API table is static.
+        let (_, errors) =
+            unsafe { registry.discover_and_load(&[], None, crate::ext::ext_host_api_ptr()) };
+        if registry.slot_id_for_evaluator(eval_id).is_none() {
+            let detail = errors
+                .first()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            return Err(fail(format!(
+                "evaluator '{eval_id}' is not loaded: install its extension or unbind the actor{detail}"
+            )));
+        }
+    }
+    Ok(registry.actor(eval_id).unwrap_or_else(|| NativeActorInfo {
+        eval_id: eval_id.to_owned(),
+        ..NativeActorInfo::default()
+    }))
+}
+
+/// Everything one evaluation reads, gathered from the document.
+struct Request {
+    state: Vec<u8>,
+    inputs: Vec<ChannelValue>,
+    frame: f32,
+    fps: f32,
+    key: u64,
+}
+
+fn scene_fps(blend: &ba_blend::Blend<'_>) -> f32 {
+    let scene = blend
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| blend.ids("SC").next());
+    let Some(scene) = scene else { return 24. };
+    let fps = scene.int("r.frs_sec") as f32 / scene.float("r.frs_sec_base").max(1e-6);
+    if fps.is_finite() && fps > 0. { fps } else { 24. }
+}
+
+fn id_bytes(object: ba_blend::Value<'_>, key: &str) -> Option<Vec<u8>> {
+    ["id.system_properties", "id.properties"]
+        .into_iter()
+        .filter_map(|field| object.follow(field))
+        .flat_map(|root| root.list("data.group"))
+        .find(|item| item.string("name") == key)
+        .and_then(|item| {
+            let len = usize::try_from(item.int("len")).ok()?;
+            if len == 0 {
+                return Some(Vec::new());
+            }
+            Some(item.data("data.pointer")?.get(..len)?.to_vec())
+        })
+}
+
+fn request(
+    blend: &ba_blend::Blend<'_>,
+    object: ba_blend::Value<'_>,
+    binding: &Binding,
+    actor: &NativeActorInfo,
+    frame: f32,
+) -> DomResult<Request> {
+    let registry = native_ext_registry();
+    let state = if binding.slot_id.is_empty() {
+        Vec::new()
+    } else {
+        match id_bytes(object, &host::ext_state_idprop_key(&binding.slot_id)) {
+            Some(bytes) => bytes,
+            None => registry.default_state(&binding.slot_id).map_err(ext_error)?,
+        }
+    };
+    let fps = scene_fps(blend);
+    let inputs = channels::sample(blend, object, binding, actor, frame, fps)?;
+    let named = encode_inputs(frame, fps, &inputs, &[]);
+    let version = registry
+        .list()
+        .into_iter()
+        .find(|ext| ext.evaluators.iter().any(|e| e.eval_id == binding.eval_id))
+        .map(|ext| format!("{}\0{}", ext.library_path, ext.version))
+        .unwrap_or_default();
+    let key = digest(&[
+        binding.eval_id.as_bytes(),
+        version.as_bytes(),
+        &state,
+        &named,
+    ])
+    .max(1);
+    Ok(Request {
+        state,
+        inputs,
+        frame,
+        fps,
+        key,
+    })
+}
+
+/// Outputs evaluated for the current and the previous scene time. A still with
+/// motion blur, a restore after rendering and a repeated frame all reuse them.
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    time: u32,
+    outputs: HashMap<(u64, u64), (u64, Arc<EvalOutput>)>,
+}
+
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+fn evaluate(eval_id: &str, request: &Request, resident: &[u64]) -> DomResult<Arc<EvalOutput>> {
+    let held: Vec<u8> = resident.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let key = (request.key, digest(&[&held]));
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = guard.get_or_insert_default();
+        let generation = cache.generation;
+        if let Some((used, output)) = cache.outputs.get_mut(&key) {
+            *used = generation;
+            return Ok(Arc::clone(output));
+        }
+    }
+    let inputs = encode_inputs(request.frame, request.fps, &request.inputs, resident);
+    let bytes = native_ext_registry()
+        .eval(eval_id, &request.state, request.frame, &inputs)
+        .map_err(ext_error)?;
+    let output = Arc::new(decode_eval(&bytes).map_err(ext_error)?);
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let cache = guard.get_or_insert_default();
+    let generation = cache.generation;
+    cache.outputs.insert(key, (generation, Arc::clone(&output)));
+    Ok(output)
+}
+
+fn advance_cache(time: f32) {
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let cache = guard.get_or_insert_default();
+    if cache.time != time.to_bits() {
+        cache.time = time.to_bits();
+        cache.generation += 1;
+        let oldest = cache.generation - 1;
+        cache.outputs.retain(|_, (used, _)| *used >= oldest);
+    }
+}
+
+fn resident(binding: &Binding, holds: impl Fn(&Part) -> bool) -> Vec<u64> {
+    binding
+        .parts
+        .iter()
+        .filter(|part| part.topology != 0 && holds(part))
+        .map(|part| part.topology)
+        .collect()
+}
+
+pub(crate) fn read_binding(engine: &NativeEngine, object: Handle) -> DomResult<Option<Binding>> {
+    frame_data::binding(engine.value(object)?)
+        .map(Binding::decode)
+        .transpose()
+}
+
+pub(crate) fn write_binding(
+    engine: &mut NativeEngine,
+    object: Handle,
+    binding: &Binding,
+) -> DomResult<()> {
+    engine.idprop_set_bytes(object, BINDING_KEY, &binding.encode())
+}
+
+fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
+    let Some(mut binding) = read_binding(engine, object)? else {
+        return Ok(());
+    };
+    let entity = engine.value(object)?.id_name().to_owned();
+    let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
+    let actor = describe(&binding.eval_id).map_err(named)?;
+    let time = engine.frame() as f32 + engine.subframe();
+    advance_cache(time);
+    let request = {
+        let blend = engine.document();
+        let value = engine.value(object)?;
+        request(blend, value, &binding, &actor, time).map_err(named)?
+    };
+    let intact = binding
+        .parts
+        .iter()
+        .all(|part| parts::find(engine, part).is_some());
+    if intact && binding.applied == request.key {
+        return Ok(());
+    }
+    let held = resident(&binding, |part| parts::find(engine, part).is_some());
+    let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+    parts::apply(engine, object, &entity, &mut binding, &output).map_err(named)?;
+    binding.applied = request.key;
+    write_binding(engine, object, &binding)
+}
+
+/// The process-wide evaluator installed into `ba-core`.
+pub struct ActorHost;
+
+impl FrameEvaluator for ActorHost {
+    fn apply(&self, engine: &mut NativeEngine) -> DomResult<()> {
+        // Refreshing one actor may add and remove part objects.
+        let bound: Vec<_> = engine
+            .items(Kind::Object)
+            .into_iter()
+            .filter(|&object| {
+                engine
+                    .value(object)
+                    .is_ok_and(|value| frame_data::binding(value).is_some())
+            })
+            .collect();
+        for object in bound {
+            refresh_object(engine, object)?;
+        }
+        Ok(())
+    }
+
+    fn sample(&self, blend: &ba_blend::Blend<'_>, frame: f32) -> DomResult<DeformSample> {
+        let mut out = DeformSample::new();
+        for object in blend.ids("OB") {
+            let Some(bytes) = frame_data::binding(object) else {
+                continue;
+            };
+            let entity = object.id_name();
+            let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
+            let binding = Binding::decode(bytes).map_err(named)?;
+            let actor = describe(&binding.eval_id).map_err(named)?;
+            let request = request(blend, object, &binding, &actor, frame).map_err(named)?;
+            let held = resident(&binding, |_| true);
+            let output = evaluate(&binding.eval_id, &request, &held).map_err(named)?;
+            for part in &binding.parts {
+                let points = match part.kind {
+                    PartKind::Mesh => output
+                        .meshes
+                        .iter()
+                        .find(|m| m.name == part.name)
+                        .map(|m| &m.positions),
+                    PartKind::Curves => output
+                        .curves
+                        .iter()
+                        .find(|c| c.name == part.name)
+                        .map(|c| &c.positions),
+                };
+                let Some(points) = points.filter(|p| p.len() == part.points as usize) else {
+                    continue;
+                };
+                if let Some(target) = blend.ids("OB").find(|o| o.id_name() == part.object) {
+                    out.insert(target.old(), Arc::new(points.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Install the actor evaluator. Every entry point that hosts extensions calls it.
+pub fn install_actors() {
+    frame_data::install(&ActorHost);
+}
+
+fn engine_only(scene: u64) -> Result {
+    if engine::is_engine_scene(scene) {
+        return Ok(());
+    }
+    Err(invalid(
+        "actors need an engine-backed scene: use `ba run` or ba_scene_open_native",
+    ))
+}
+
+fn bound(ctx: &EngineCtx<'_>, entity: &str) -> Result<(Handle, Binding)> {
+    let object = ctx.engine.find(Kind::Object, entity).map_err(shim_err)?;
+    let binding = read_binding(ctx.engine, object)
+        .map_err(shim_err)?
+        .ok_or_else(|| invalid(&format!("'{entity}' is not a bound actor")))?;
+    Ok((object, binding))
+}
+
+/// Mark an actor stale and rerun its setup when the extension asks for that
+/// after a state change. Does nothing for an entity that is not bound.
+pub(crate) fn state_changed(scene: u64, entity: &str, slot_id: &str, state: &[u8]) -> Result {
+    let eval_id = engine::with_engine(scene, |ctx| {
+        let Ok(object) = ctx.engine.find(Kind::Object, entity) else {
+            return Ok(None);
+        };
+        let binding = read_binding(ctx.engine, object).map_err(shim_err)?;
+        Ok(binding
+            .filter(|b| b.slot_id == slot_id)
+            .map(|b| b.eval_id))
+    })?;
+    let Some(eval_id) = eval_id else {
+        return Ok(());
+    };
+    let actor = describe(&eval_id).map_err(shim_err)?;
+    if actor.flags & ba_ext::native_v2::BA_EXT_ACTOR_SETUP_ON_STATE != 0 {
+        run_setup(&eval_id, scene, entity, state)?;
+    }
+    Ok(())
+}
+
+/// Report the host call that made a setup callback give up, not only its status.
+fn run_setup(eval_id: &str, scene: u64, entity: &str, state: &[u8]) -> Result {
+    clear_last_error();
+    native_ext_registry()
+        .actor_setup(eval_id, scene, entity, state)
+        .map(|_| ())
+        .map_err(|error| {
+            let cause = last_error_string();
+            if cause.is_empty() {
+                crate::engine(error)
+            } else {
+                crate::engine(format!("{error}: {cause}"))
+            }
+        })
+}
+
+/// Apply a state slot written outside the C ABI to a live engine.
+pub fn engine_state_changed(
+    engine: &mut NativeEngine,
+    entity: &str,
+    slot_id: &str,
+    state: &[u8],
+) -> std::result::Result<(), String> {
+    let (outcome, _) =
+        engine::with_engine_scene(engine, |scene| state_changed(scene, entity, slot_id, state));
+    outcome.map_err(|(_, message)| message)?;
+    engine.refresh_frame_data().map_err(|e| e.message)
+}
+
+/// # Safety
+/// Strings are NUL-terminated UTF-8. state has state_len bytes or is empty to keep
+/// the slot's current or default value. out_object is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_bind(
+    scene: u64,
+    entity: *const c_char,
+    eval_id: *const c_char,
+    state: *const u8,
+    state_len: usize,
+    out_object: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        install_actors();
+        let entity = unsafe { text(entity)? };
+        let eval_id = unsafe { text(eval_id)? };
+        let state = if state.is_null() || state_len == 0 {
+            None
+        } else {
+            Some(unsafe { slice(state, state_len)? })
+        };
+        if entity.is_empty() {
+            return Err(invalid("an actor needs an object name"));
+        }
+        describe(&eval_id).map_err(shim_err)?;
+        let registry = native_ext_registry();
+        let slot_id = registry.slot_id_for_evaluator(&eval_id).unwrap_or_default();
+        if let Some(state) = state {
+            if slot_id.is_empty() {
+                return Err(invalid("this evaluator has no state slot"));
+            }
+            registry.validate_state(&slot_id, state).map_err(crate::engine)?;
+        }
+        let (created, previous, state) = engine::with_engine(scene, |ctx| {
+            let (object, created) = match ctx.engine.find(Kind::Object, &entity) {
+                Ok(object) => (object, false),
+                Err(_) => (
+                    ctx.engine.create_object(&entity, None).map_err(shim_err)?,
+                    true,
+                ),
+            };
+            let previous = read_binding(ctx.engine, object).map_err(shim_err)?;
+            let mut binding = Binding {
+                eval_id: eval_id.clone(),
+                slot_id: slot_id.clone(),
+                ..previous.clone().unwrap_or_default()
+            };
+            binding.applied = 0;
+            let key = host::ext_state_idprop_key(&slot_id);
+            if let Some(state) = state {
+                ctx.engine
+                    .idprop_set_bytes(object, &key, state)
+                    .map_err(shim_err)?;
+            }
+            // Hold the setup call's state here: it runs without the engine borrow.
+            let state = if slot_id.is_empty() {
+                Vec::new()
+            } else {
+                match id_bytes(ctx.engine.value(object).map_err(shim_err)?, &key) {
+                    Some(bytes) => bytes,
+                    None => {
+                        let bytes = registry.default_state(&slot_id).map_err(crate::engine)?;
+                        ctx.engine
+                            .idprop_set_bytes(object, &key, &bytes)
+                            .map_err(shim_err)?;
+                        bytes
+                    }
+                }
+            };
+            write_binding(ctx.engine, object, &binding).map_err(shim_err)?;
+            ctx.mark_edited();
+            Ok((created, previous, state))
+        })?;
+        let outcome = run_setup(&eval_id, scene, &entity, &state)
+            .and_then(|()| {
+                engine::with_engine(scene, |ctx| {
+                    let object = ctx.engine.find(Kind::Object, &entity).map_err(shim_err)?;
+                    ctx.engine.refresh_frame_data().map_err(shim_err)?;
+                    ctx.mark_edited();
+                    Ok(ctx.intern_object(object))
+                })
+            });
+        match outcome {
+            Ok(id) => {
+                if !out_object.is_null() {
+                    unsafe { out_object.write(id) };
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // A failed bind must not leave an actor that fails every frame.
+                engine::with_engine(scene, |ctx| {
+                    let object = ctx.engine.find(Kind::Object, &entity).map_err(shim_err)?;
+                    if created {
+                        ctx.engine
+                            .remove_object_unlinking(object)
+                            .map(|_| ())
+                            .map_err(shim_err)
+                    } else if let Some(previous) = previous {
+                        write_binding(ctx.engine, object, &previous).map_err(shim_err)
+                    } else {
+                        ctx.engine
+                            .idprop_remove(object, BINDING_KEY)
+                            .map_err(shim_err)
+                    }
+                })
+                .map_err(|(status, cleanup)| {
+                    (status, format!("{}; rollback failed: {cleanup}", error.1))
+                })?;
+                Err(error)
+            }
+        }
+    })
+}
+
+/// # Safety
+/// entity is a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_unbind(
+    scene: u64,
+    entity: *const c_char,
+    keep_parts: u32,
+) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        let entity = unsafe { text(entity)? };
+        engine::with_engine(scene, |ctx| {
+            let (object, binding) = bound(ctx, &entity)?;
+            ctx.engine
+                .idprop_remove(object, BINDING_KEY)
+                .map_err(shim_err)?;
+            if keep_parts == 0 {
+                for part in &binding.parts {
+                    parts::remove(ctx.engine, part).map_err(shim_err)?;
+                }
+            }
+            ctx.mark_edited();
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// entity is null for every actor, or a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_update(scene: u64, entity: *const c_char) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        install_actors();
+        let entity = if entity.is_null() {
+            None
+        } else {
+            Some(unsafe { text(entity)? })
+        };
+        engine::with_engine(scene, |ctx| {
+            if let Some(entity) = &entity {
+                bound(ctx, entity)?;
+            }
+            ctx.engine.refresh_frame_data().map_err(shim_err)?;
+            ctx.mark_edited();
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// Length-query protocol: out may be null; out_len is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_parts(
+    scene: u64,
+    entity: *const c_char,
+    out: *mut u32,
+    cap: usize,
+    out_len: *mut usize,
+) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        let entity = unsafe { text(entity)? };
+        let ids = engine::with_engine(scene, |ctx| {
+            let (_, binding) = bound(ctx, &entity)?;
+            let mut ids = Vec::new();
+            for part in &binding.parts {
+                if let Some((object, _)) = parts::find(ctx.engine, part) {
+                    ids.push(ctx.intern_object(object));
+                }
+            }
+            Ok(ids)
+        })?;
+        unsafe { engine::write_u32_buf(&ids, out, cap, out_len) }
+    })
+}
+
+/// # Safety
+/// Strings are NUL-terminated UTF-8; out is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_part(
+    scene: u64,
+    entity: *const c_char,
+    part: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        let out = pointer(out)?;
+        let (entity, name) = unsafe { (text(entity)?, text(part)?) };
+        let id = engine::with_engine(scene, |ctx| {
+            let (_, binding) = bound(ctx, &entity)?;
+            let object = binding
+                .parts
+                .iter()
+                .find(|part| part.name == name)
+                .and_then(|part| parts::find(ctx.engine, part))
+                .map(|(object, _)| object)
+                .ok_or_else(|| invalid(&format!("actor '{entity}' has no part '{name}'")))?;
+            Ok(ctx.intern_object(object))
+        })?;
+        unsafe { out.write(id) };
+        Ok(())
+    })
+}
+
+/// Evaluate an actor at any time without touching the scene. Returns complete
+/// `BEV2` bytes: nothing is treated as resident.
+///
+/// # Safety
+/// Length-query protocol: out may be null; out_len is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_actor_eval(
+    scene: u64,
+    entity: *const c_char,
+    frame: f32,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> BaStatus {
+    boundary(|| {
+        engine_only(scene)?;
+        engine::check_finite(frame, "frame")?;
+        let entity = unsafe { text(entity)? };
+        let bytes = engine::with_engine(scene, |ctx| {
+            let (object, binding) = bound(ctx, &entity)?;
+            let actor = describe(&binding.eval_id).map_err(shim_err)?;
+            let value = ctx.engine.value(object).map_err(shim_err)?;
+            let request = request(ctx.engine.document(), value, &binding, &actor, frame)
+                .map_err(shim_err)?;
+            let inputs = encode_inputs(request.frame, request.fps, &request.inputs, &[]);
+            native_ext_registry()
+                .eval(&binding.eval_id, &request.state, frame, &inputs)
+                .map_err(crate::engine)
+        })?;
+        unsafe { engine::write_bytes_buf(&bytes, out, cap, out_len) }
+    })
+}
+
+/// Names of the objects an actor owns, for callers that must not edit them.
+pub fn actor_part_objects(engine: &NativeEngine) -> std::result::Result<HashSet<String>, String> {
+    let mut names = HashSet::new();
+    for object in engine.items(Kind::Object) {
+        if let Some(binding) = read_binding(engine, object).map_err(|e| e.message)? {
+            names.extend(binding.parts.into_iter().map(|part| part.object));
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_round_trips_and_rejects_truncation() {
+        let binding = Binding {
+            applied: 7,
+            eval_id: "a.eval".into(),
+            slot_id: "a.slot".into(),
+            channels: vec![("sway".into(), 0)],
+            parts: vec![Part {
+                name: "Body".into(),
+                object: "A.Body".into(),
+                kind: PartKind::Curves,
+                points: 9,
+                topology: 3,
+                extras: 4,
+            }],
+        };
+        let bytes = binding.encode();
+        assert_eq!(Binding::decode(&bytes).unwrap(), binding);
+        assert!(Binding::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+}

@@ -737,6 +737,7 @@ impl Replica {
         {
             crate::farm::install(&ba_protocol::platform::runtime_dir(), session);
         }
+        ba_ffi::load_extension_paths(&task.extensions).map_err(failure)?;
         self.state.scratch_dir = task.scratch;
         let dir = self.state.scratch_dir.clone();
         let (rev, changes) = match task.scene {
@@ -1366,6 +1367,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
                 ..Default::default()
             },
             frames: None,
+            extensions: Vec::new(),
             metal_tile_cap: None,
         });
         let mut wire = Vec::new();

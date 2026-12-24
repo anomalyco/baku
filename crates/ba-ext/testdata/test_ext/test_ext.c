@@ -247,19 +247,17 @@ static const BaExtOverlayDesc OVERLAYS[] = {
 };
 
 static const BaExtDescriptor DESC = {
-    BA_EXT_ABI_VERSION,
-    (uint32_t)sizeof(BaExtDescriptor),
-    "baku.test_ext",
-    "1.0.0",
-    "Generic Test Box Extension",
-    "Minimal 5-hook native extension proving zero domain hardcoding in Baku host.",
-    NULL,
-    NULL,
-    OPS, 1,
-    SLOTS, 1,
-    EVALS, 1,
-    PANELS, 1,
-    OVERLAYS, 1
+    .abi_version = BA_EXT_ABI_VERSION,
+    .struct_size = (uint32_t)sizeof(BaExtDescriptor),
+    .ext_id = "baku.test_ext",
+    .version = "1.0.0",
+    .name = "Generic Test Box Extension",
+    .summary = "Minimal 5-hook native extension proving zero domain hardcoding in Baku host.",
+    .ops = OPS, .op_count = 1,
+    .state_slots = SLOTS, .state_slot_count = 1,
+    .evaluators = EVALS, .evaluator_count = 1,
+    .panels = PANELS, .panel_count = 1,
+    .overlays = OVERLAYS, .overlay_count = 1,
 };
 
 const BaExtDescriptor *ba_ext_init(const void *host_api) {

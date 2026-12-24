@@ -18,7 +18,36 @@ static NATIVE_EXT_REGISTRY: OnceLock<NativeExtRegistry> = OnceLock::new();
 /// Process-wide generic `ba-ext` v2 registry shared by `libba_ffi`, `ba-daemon`,
 /// `ba run *.blood`, and Psychoscript `ba.ext.*`.
 pub fn native_ext_registry() -> &'static NativeExtRegistry {
-    NATIVE_EXT_REGISTRY.get_or_init(NativeExtRegistry::new)
+    NATIVE_EXT_REGISTRY.get_or_init(|| {
+        actor::install_actors();
+        NativeExtRegistry::new()
+    })
+}
+
+/// Paths that load this process's extensions again in another one, such as a
+/// render replica: the package directory, or a library loaded on its own.
+pub fn loaded_extension_paths() -> Vec<PathBuf> {
+    native_ext_registry()
+        .list()
+        .into_iter()
+        .map(|info| {
+            if info.root_dir.join("extension.toml").is_file() {
+                info.root_dir
+            } else {
+                PathBuf::from(info.library_path)
+            }
+        })
+        .collect()
+}
+
+/// Load extensions by path, keeping those already loaded.
+pub fn load_extension_paths(paths: &[PathBuf]) -> std::result::Result<(), String> {
+    for path in paths {
+        // SAFETY: the host API table is static.
+        unsafe { native_ext_registry().load_path(path, ext_host_api_ptr()) }
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn ext_host_api_ptr() -> *const c_void {
@@ -120,6 +149,26 @@ pub unsafe extern "C" fn ba_ext_load(
             copy_out_bytes(info.ext_id.as_bytes(), out_id_buf, out_id_cap, out_id_len)?;
         }
         Ok(())
+    })
+}
+
+/// Absolute package root of a loaded extension: the directory of its `extension.toml`.
+///
+/// # Safety
+/// `ext_id` is a readable UTF-8 C string; `out_len` is writable and `out_ptr` may be NULL to query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_ext_root(
+    ext_id: *const c_char,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> BaStatus {
+    boundary(|| {
+        let id = unsafe { text(ext_id) }?;
+        let info = native_ext_registry()
+            .get_extension(&id)
+            .ok_or_else(|| invalid(&format!("extension '{id}' is not loaded")))?;
+        copy_out_bytes(info.root_dir.to_string_lossy().as_bytes(), out_ptr, out_cap, out_len)
     })
 }
 
@@ -233,9 +282,10 @@ pub unsafe extern "C" fn ba_ext_state_set(
             Err(err) => return Err(engine(err)),
         }
         if engine::is_engine_scene(scene) {
-            return engine::with_engine(scene, |ctx| {
+            engine::with_engine(scene, |ctx| {
                 engine::spatial_render::ext_state_set(ctx, &entity, &slot, data)
-            });
+            })?;
+            return actor::state_changed(scene, &entity, &slot, data);
         }
         with(&SCENES, scene, |d| {
             d.ext_states.insert((entity, slot), data.to_vec());

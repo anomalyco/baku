@@ -268,6 +268,7 @@ pub(crate) fn is_engine_scene(scene: u64) -> bool {
 }
 
 pub(crate) fn open_native_engine(path: &str) -> Result<u64> {
+    crate::install_actors();
     let engine = NativeEngine::open(path).map_err(shim_err)?;
     insert(
         &OWNED_ENGINES,

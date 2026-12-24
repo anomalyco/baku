@@ -1398,6 +1398,7 @@ impl NativeEngine {
             Kind::Scene
                 | Kind::Object
                 | Kind::Mesh
+                | Kind::Curves
                 | Kind::Material
                 | Kind::ShaderNodeTree
                 | Kind::Camera

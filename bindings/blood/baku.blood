@@ -452,6 +452,10 @@ pub extern service Baku {
     fn key_shape(scene: u64, id: u32, key: u32, frame: u32, weight: f32) -> i32 = "ba_mesh_key_shape_key";
     fn visibility(scene: u64, id: u32, mask: u32, holdout: u32, catcher: u32) -> i32 = "ba_object_set_visibility";
     fn curves(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_curves";
+    fn curves_uv(scene: u64, name: std.ffi.CStr, mat: u32, @ptr xyz: [f32], radii: [f32], @ptr offsets: [u32], count: std.ffi.CSize, @ptr uv: [f32], mut id: u32) -> i32 = "ba_scene_curves_uv";
+    fn curves_update(scene: u64, id: u32, @ptr xyz: [f32], radii: [f32]) -> i32 = "ba_curves_update";
+    fn curves_attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, components: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_curves_set_attribute";
+    fn curves_shape(scene: u64, shape: u32, subdivisions: u32) -> i32 = "ba_scene_curves_shape";
     fn cloth(scene: u64, id: u32, @ptr cfg: [Cloth], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_cloth";
     fn soft_body(scene: u64, id: u32, @ptr cfg: [Cloth], @ptr solid: [SoftBody], pins: [f32], colliders: [u32]) -> i32 = "ba_scene_soft_body";
     fn hair(scene: u64, id: u32, @ptr cfg: [Hair], @ptr spheres: [f32], n: std.ffi.CSize) -> i32 = "ba_scene_hair";

@@ -99,6 +99,7 @@ return true;
                 document_path: None,
             },
             scratch: scratch.path().to_owned(),
+            extensions: Vec::new(),
             metal_tile_cap: None,
         }
     };

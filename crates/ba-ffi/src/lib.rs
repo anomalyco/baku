@@ -3,6 +3,7 @@
 //! before releasing the table lock, so concurrent free cannot invalidate them.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod actor;
 mod asset;
 mod dynamics;
 mod engine;
@@ -27,6 +28,7 @@ mod texture;
 mod vision;
 mod workbench;
 mod worker;
+pub use actor::*;
 pub use asset::*;
 pub use dynamics::*;
 pub use engine::*;

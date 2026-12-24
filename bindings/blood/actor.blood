@@ -1,0 +1,188 @@
+namespace baku
+
+// Extension actors: an object bound to an evaluator, with keyable channels.
+// Its meshes and curves are child objects the host refreshes with the frame.
+// Needs an engine-backed scene: `ba run`, or Scene.open_native.
+
+pub const CHANNEL_FLOAT: u32 = 0
+pub const CHANNEL_VEC3: u32 = 1
+pub const CHANNEL_QUAT: u32 = 2
+pub const CHANNEL_INT: u32 = 3
+pub const CHANNEL_CLIP: u32 = 4
+pub const KEY_LINEAR: u32 = 0
+pub const KEY_BEZIER: u32 = 1
+pub const KEY_CONSTANT: u32 = 2
+pub const NO_CLIP: u32 = 4294967295
+
+@derive(Copy) @repr(C) pub struct ChannelValue {
+    pub name_hash: u64 = 0
+    pub kind: u32 = 0
+    pub reserved: u32 = 0
+    pub v: [f32; 4] = [0.0,0.0,0.0,0.0]
+    pub id: u32 = 0
+    pub previous_id: u32 = 0
+}
+
+pub struct Actor { pub scene: Scene, pub entity: str, pub id: u32 }
+
+// An empty state keeps the object's slot, or starts from the extension default.
+pub fn Scene.actor(s: Scene, entity: str, eval_id: str, state: [u8]) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.actor_bind(s.handle,cstr(entity)?,cstr(eval_id)?,state,mut id))?
+    }
+    Actor { scene: s, entity: entity.clone(), id }
+}
+pub fn Actor.obj(a: Actor) -> Obj { Obj { scene: a.scene, id: a.id } }
+pub fn Actor.unbind(a: Actor, keep_parts: bool) needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.actor_unbind(a.scene.handle,cstr(a.entity)?,if keep_parts { 1 } else { 0 }))?
+    }
+}
+// Evaluate now instead of at the next frame change or render.
+pub fn Actor.update(a: Actor) needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(BakuExt.actor_update(a.scene.handle,cstr(a.entity)?))? }
+}
+pub fn Actor.part(a: Actor, name: str) -> Obj needs { Baku, BakuExt } fails { BaError } {
+    let id = 0u32
+    provide { std.mem.Arena } { expect_ok(BakuExt.actor_part(a.scene.handle,cstr(a.entity)?,cstr(name)?,mut id))? }
+    Obj { scene: a.scene, id }
+}
+pub fn Actor.parts(a: Actor) -> Vec<u32> needs { Baku, BakuExt } fails { BaError } {
+    let ids: Vec<u32> = Vec.filled(16u64, 0u32)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let entity = cstr(a.entity)?
+        let st = BakuExt.actor_parts(a.scene.handle,entity,mut std.Vec.view_of_mut(mut ids),mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            ids = Vec.filled(n, 0u32)
+            expect_ok(BakuExt.actor_parts(a.scene.handle,entity,mut std.Vec.view_of_mut(mut ids),mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    ids.truncate(n)
+    ids
+}
+// Complete BEV2 bytes at any time, without changing the scene.
+pub fn Actor.eval(a: Actor, frame: f32) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let entity = cstr(a.entity)?
+        let st = BakuExt.actor_eval(a.scene.handle,entity,frame,mut std.Vec.view_of_mut(mut buf),mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.actor_eval(a.scene.handle,entity,frame,mut std.Vec.view_of_mut(mut buf),mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+
+pub fn Actor.set(a: Actor, name: str, kind: u32, v: [f32; 4], id: u32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    let values: [f32] = v
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.channel_set(a.scene.handle,cstr(a.entity)?,cstr(name)?,kind,values,id))?
+    }
+    a.clone()
+}
+pub fn Actor.hold(a: Actor, name: str, v: f32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.set(name,CHANNEL_FLOAT,[v,0.0,0.0,0.0],0)?
+}
+pub fn Actor.hold_vec3(a: Actor, name: str, v: [f32; 3]) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.set(name,CHANNEL_VEC3,[v[0],v[1],v[2],0.0],0)?
+}
+pub fn Actor.hold_quat(a: Actor, name: str, xyzw: [f32; 4]) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.set(name,CHANNEL_QUAT,xyzw,0)?
+}
+pub fn Actor.hold_id(a: Actor, name: str, id: u32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.set(name,CHANNEL_INT,[0.0,0.0,0.0,0.0],id)?
+}
+// Many keys in one edit: rising frames, four floats per key, ids or none.
+pub fn Actor.keys(a: Actor, name: str, kind: u32, frames: [f32], values: [f32], ids: [u32], interpolation: u32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    if values.len != frames.len * 4 || (ids.len != 0 && ids.len != frames.len) { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let some: Option<[u32]> = if ids.len == 0 { .None } else { .Some { value: ids } }
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.channel_keys(a.scene.handle,cstr(a.entity)?,cstr(name)?,kind,frames,values,some,std.ffi.CSize.from_u64(frames.len),interpolation))?
+    }
+    a.clone()
+}
+pub fn Actor.key(a: Actor, name: str, frame: f32, v: f32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.keys(name,CHANNEL_FLOAT,[frame],[v,0.0,0.0,0.0],[],KEY_BEZIER)?
+}
+pub fn Actor.key_vec3(a: Actor, name: str, frame: f32, v: [f32; 3]) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.keys(name,CHANNEL_VEC3,[frame],[v[0],v[1],v[2],0.0],[],KEY_BEZIER)?
+}
+pub fn Actor.key_quat(a: Actor, name: str, frame: f32, xyzw: [f32; 4]) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.keys(name,CHANNEL_QUAT,[frame],[xyzw[0],xyzw[1],xyzw[2],xyzw[3]],[],KEY_LINEAR)?
+}
+// Start clip `id` at frame, `offset` seconds in, fading over `blend` seconds.
+pub fn Actor.key_clip(a: Actor, name: str, frame: f32, id: u32, offset: f32, speed: f32, blend: f32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    a.keys(name,CHANNEL_CLIP,[frame],[offset,speed,blend,0.0],[id],KEY_CONSTANT)?
+}
+// What the evaluator would receive at that frame.
+pub fn Actor.channel(a: Actor, name: str, frame: f32) -> ChannelValue needs { Baku, BakuExt } fails { BaError } {
+    let out: [ChannelValue; 1] = [ChannelValue {}]
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.channel_get(a.scene.handle,cstr(a.entity)?,cstr(name)?,frame,mut out))?
+    }
+    out[0]
+}
+pub fn Actor.clear(a: Actor, name: str) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } { expect_ok(BakuExt.channel_clear(a.scene.handle,cstr(a.entity)?,cstr(name)?))? }
+    a.clone()
+}
+// Apply a library preset: hold its channels, or key them at a frame.
+pub fn Actor.apply(a: Actor, library_id: str, item_id: str) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.actor_apply(a.scene.handle,cstr(a.entity)?,cstr(library_id)?,cstr(item_id)?,0.0,0))?
+    }
+    a.clone()
+}
+pub fn Actor.apply_key(a: Actor, library_id: str, item_id: str, frame: f32) -> Actor needs { Baku, BakuExt } fails { BaError } {
+    provide { std.mem.Arena } {
+        expect_ok(BakuExt.actor_apply(a.scene.handle,cstr(a.entity)?,cstr(library_id)?,cstr(item_id)?,frame,1))?
+    }
+    a.clone()
+}
+
+pub fn ext_library(library_id: str) -> Vec<u8> needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let id = cstr(library_id)?
+        let st = BakuExt.library(id,mut std.Vec.view_of_mut(mut buf),mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.library(id,mut std.Vec.view_of_mut(mut buf),mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    buf
+}
+// Absolute directory of the extension's extension.toml.
+pub fn ext_root(ext_id: str) -> str needs { Baku, BakuExt } fails { BaError } {
+    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n = 0u64
+    provide { std.mem.Arena } {
+        let id = cstr(ext_id)?
+        let st = BakuExt.root(id,mut std.Vec.view_of_mut(mut buf),mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            buf = Vec.filled(n, 0u8)
+            expect_ok(BakuExt.root(id,mut std.Vec.view_of_mut(mut buf),mut n))?
+        } else {
+            expect_ok(st)?
+        }
+    }
+    buf.truncate(n)
+    try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => fail BaError { status: BA_ENGINE }
+    }
+}

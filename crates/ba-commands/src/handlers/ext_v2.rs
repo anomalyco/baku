@@ -129,6 +129,10 @@ pub fn write_engine_state_slot(
     engine
         .idprop_set_bytes(target_h, &key, bytes)
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    if !entity.is_empty() {
+        ba_ffi::engine_state_changed(engine, entity, slot_id, bytes)
+            .map_err(|message| CommandError::new(ErrorCode::InvalidState, message))?;
+    }
     Ok(*blake3::hash(bytes).as_bytes())
 }
 
@@ -208,6 +212,7 @@ pub fn is_ext_v2_command(cmd: &str) -> bool {
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
+    ba_ffi::install_actors();
     reg.register("ext.v2.discover", |ctx, p| {
         let mut extra = Vec::new();
         if let Some(arr) = p.get("dirs").and_then(Value::as_array) {

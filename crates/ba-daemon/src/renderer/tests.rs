@@ -496,6 +496,7 @@ fn render(
             ..Default::default()
         },
         frames,
+        extensions: Vec::new(),
         metal_tile_cap: None,
     })
 }
@@ -779,6 +780,7 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                         ..Default::default()
                     },
                     frames: Some((1, 1)),
+                    extensions: Vec::new(),
                     metal_tile_cap: None,
                 })
             });

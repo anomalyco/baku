@@ -60,6 +60,37 @@ pub fn Scene.curves(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offse
     }
     Obj { scene: s, id }
 }
+// Hair curves with one UV pair per strand: the surface point it grows from.
+pub fn Scene.curves_uv(s: Scene, name: str, m: Mat, xyz: [f32], radii: [f32], offsets: [u32], uv: [f32]) -> Obj needs { Baku } fails { BaError } {
+    same(s,m.scene)?
+    if xyz.len != radii.len * 3 || offsets.len < 2 || uv.len != (offsets.len - 1) * 2 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.curves_uv(s.handle,cstr(name)?,m.id,xyz,radii,offsets,std.ffi.CSize.from_u64(offsets.len - 1),uv,mut id))?
+    }
+    Obj { scene: s, id }
+}
+// Move strands in place. The layout, attributes and renderer geometry stay.
+pub fn Obj.curves_update(o: Obj, xyz: [f32], radii: [f32]) -> Obj needs { Baku } fails { BaError } {
+    if xyz.len != radii.len * 3 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    expect_ok(Baku.curves_update(o.scene.handle,o.id,xyz,radii))?
+    o
+}
+@derive(Copy) pub enum CurveDomain { Point, Strand }
+// width: 1 float, 2 vec2, 3 vector, 4 linear RGBA.
+pub fn Obj.curves_attribute(o: Obj, name: str, domain: CurveDomain, width: u32, values: [f32]) -> Obj needs { Baku } fails { BaError } {
+    let d: u32 = match domain { .Point => 0, .Strand => 1 }
+    let w: u64 = if width == 1 { 1 } else if width == 2 { 2 } else if width == 3 { 3 } else if width == 4 { 4 } else { fail BaError { status: BA_INVALID_ARGUMENT } }
+    if values.len % w != 0 { fail BaError { status: BA_INVALID_ARGUMENT } }
+    provide { std.mem.Arena } {
+        expect_ok(Baku.curves_attribute(o.scene.handle,o.id,cstr(name)?,d,width,values,std.ffi.CSize.from_u64(values.len / w)))?
+    }
+    o
+}
+// Every strand in the scene: 0 rounded ribbon, 1 round tube, 2 linear tube.
+pub fn Scene.curves_shape(s: Scene, shape: u32, subdivisions: u32) needs { Baku } fails { BaError } {
+    expect_ok(Baku.curves_shape(s.handle,shape,subdivisions))?
+}
 
 @repr(C) pub struct Cloth {
     pub frames: u32
