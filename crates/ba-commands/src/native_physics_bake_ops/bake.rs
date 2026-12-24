@@ -6,7 +6,7 @@
 //! `bake.clear` frees point caches in the document: it clears the baked state, removes the
 //! cache's frame files and undoes what a native bake switched off.
 
-use super::{NativeContext, cloth, fluid, registry, rigid, scene, softbody};
+use super::{NativeContext, cloth, fluid, registry, rigid, scene, snow, softbody};
 use ba_blend::Value as Sdna;
 use ba_core::dom::{Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
@@ -152,6 +152,7 @@ fn canonical_bake_type(raw: &str) -> Option<&'static str> {
         "softbody" | "soft_body" => Some("softbody"),
         "rigidbody" | "rigid_body" | "rb" => Some("rigidbody"),
         "fluid" | "liquid" | "smoke" | "gas" => Some("fluid"),
+        "snow" => Some("snow"),
         "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => {
             Some("geometry_nodes")
         }
@@ -220,10 +221,15 @@ fn resolve_types(params: &Value) -> Result<Vec<&'static str>> {
             out.push(canonical);
         }
     }
-    if out.contains(&"fluid") && out.len() != 1 {
+    if (out.contains(&"fluid") || out.contains(&"snow")) && out.len() != 1 {
+        let name = if out.contains(&"fluid") {
+            "FLUID"
+        } else {
+            "SNOW"
+        };
         return Err(invalid(
-            "FLUID cannot be combined with other cache types",
-            "Request kind: \"FLUID\" separately.",
+            format!("{name} cannot be combined with other cache types"),
+            "Request kind: \"FLUID\" or \"SNOW\" separately.",
         ));
     }
     Ok(out)
@@ -812,6 +818,7 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
             "gpu_cloth",
             "gpu_softbody",
             "gpu_fluid",
+            "gpu_snow",
             "rigid_preset",
         ],
     )?;
@@ -844,6 +851,12 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
             "Request the GPU fluid bake separately.",
         ));
     }
+    if params.get("gpu_snow").is_some() && types != ["snow"] {
+        return Err(invalid(
+            "gpu_snow requires kind: \"SNOW\"",
+            "Request the GPU snow bake separately.",
+        ));
+    }
     if params.get("gpu_cloth").is_some() && !cloth_only {
         return Err(invalid(
             "gpu_cloth needs GPU cloth",
@@ -874,6 +887,9 @@ pub fn handle_physics(ctx: &mut NativeContext<'_>, params: &Value) -> Result<Val
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             fluid::bake(ctx, &request, &gpu_fluid)?
+        } else if types == ["snow"] {
+            let gpu_snow = params.get("gpu_snow").cloned().unwrap_or_else(|| json!({}));
+            snow::bake(ctx, &request, &gpu_snow)?
         } else if solver == "GPU" {
             return Err(invalid(
                 format!(

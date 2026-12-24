@@ -3,6 +3,7 @@
 use super::*;
 use ba_scene_graph::{H, Motion, Resources};
 use glam::{EulerRot, Quat, Vec3};
+use std::borrow::Cow;
 
 pub(super) fn interval(duration: f32, open: f32, close: f32) -> Result<[f32; 2]> {
     if ![duration, open, close].into_iter().all(f32::is_finite)
@@ -37,9 +38,15 @@ pub(super) fn interpolate(a: &Transform, b: &Transform, t: f32) -> Transform {
     }
 }
 
+struct Pose {
+    camera: Transform,
+    transforms: Vec<Transform>,
+    positions: Vec<Option<Vec<[f32; 3]>>>,
+}
+
 pub(super) struct Exposure {
     frames: [f32; 3],
-    poses: Vec<Scene>,
+    poses: Vec<Pose>,
 }
 impl Exposure {
     pub fn sample(
@@ -47,31 +54,96 @@ impl Exposure {
         base: &Scene,
         frame: u32,
         [open, close]: [f32; 2],
+        velocity: &HashMap<usize, (f32, Vec<[f32; 3]>)>,
     ) -> Result<Option<Self>> {
         if open == close {
             return Ok(None);
         }
         let frames = [open, open + (close - open) * 0.5, close];
-        let mut poses = Vec::new();
+        let mut poses = Vec::with_capacity(3);
         for dt in frames {
             let time = (frame as f64 + dt as f64).clamp(0., u32::MAX as f64);
-            let mut a = film.geometry(base, time.floor() as u32)?.into_owned();
+            let mut a = film.geometry(base, time.floor() as u32)?;
             let t = time.fract() as f32;
-            if t != 0. {
-                let b = film.geometry(base, time.ceil() as u32)?;
-                a.camera = interpolate(&a.camera, &b.camera, t);
-                for (a, b) in a.meshes.iter_mut().zip(&b.meshes) {
-                    a.transform = interpolate(&a.transform, &b.transform, t);
-                    for (p, q) in a.geometry.positions.iter_mut().zip(&b.geometry.positions) {
-                        *p = Vec3::from(*p).lerp((*q).into(), t).into();
+            let pose = if t == 0. {
+                let camera = a.camera.clone();
+                let transforms = a.meshes.iter().map(|m| m.transform.clone()).collect();
+                let mut positions = Vec::with_capacity(a.meshes.len());
+                match &mut a {
+                    Cow::Borrowed(_) => positions.resize_with(a.meshes.len(), || None),
+                    Cow::Owned(scene) => {
+                        for (index, mesh) in scene.meshes.iter_mut().enumerate() {
+                            if velocity.contains_key(&index) {
+                                positions.push(None);
+                            } else {
+                                positions.push(Some(std::mem::take(&mut mesh.geometry.positions)));
+                            }
+                        }
                     }
                 }
-            }
-            // Never interpolate through an editorial cut.
+                Pose {
+                    camera,
+                    transforms,
+                    positions,
+                }
+            } else {
+                let b = film.geometry(base, time.ceil() as u32)?;
+                let camera = interpolate(&a.camera, &b.camera, t);
+                let count = a.meshes.len().min(b.meshes.len());
+                let transforms = (0..count)
+                    .map(|i| interpolate(&a.meshes[i].transform, &b.meshes[i].transform, t))
+                    .collect();
+                let borrowed = matches!(a, Cow::Borrowed(_)) && matches!(b, Cow::Borrowed(_));
+                let mut positions = Vec::with_capacity(count);
+                for i in 0..count {
+                    if borrowed || velocity.contains_key(&i) {
+                        positions.push(None);
+                        continue;
+                    }
+                    let ap = &a.meshes[i].geometry.positions;
+                    let bp = &b.meshes[i].geometry.positions;
+                    if ap == bp {
+                        positions.push(Some(ap.clone()));
+                        continue;
+                    }
+                    let len = ap.len().min(bp.len());
+                    let mut points = ap.clone();
+                    if size_of_val(points.as_mut_slice()) >= scene::PARALLEL_BYTES {
+                        use rayon::prelude::*;
+                        let chunk = scene::par_chunk_size(len);
+                        points[..len]
+                            .par_chunks_mut(chunk)
+                            .enumerate()
+                            .for_each(|(ci, out)| {
+                                let base = ci * chunk;
+                                for (j, point) in out.iter_mut().enumerate() {
+                                    let p = ap[base + j];
+                                    let q = bp[base + j];
+                                    *point = Vec3::from(p).lerp(q.into(), t).to_array();
+                                }
+                            });
+                    } else {
+                        for index in 0..len {
+                            points[index] =
+                                Vec3::from(ap[index]).lerp(bp[index].into(), t).to_array();
+                        }
+                    }
+                    positions.push(Some(points));
+                }
+                Pose {
+                    camera,
+                    transforms,
+                    positions,
+                }
+            };
+            poses.push(pose);
+        }
+        // Never interpolate through an editorial cut.
+        for (pose, &dt) in poses.iter_mut().zip(&frames) {
+            let time = (frame as f64 + dt as f64).clamp(0., u32::MAX as f64);
             if let Some(c) = film.camera_at(frame, time) {
-                a.camera = c;
+                pose.camera = c;
             }
-            poses.push(a);
         }
         Ok(Some(Self { frames, poses }))
     }
@@ -122,10 +194,16 @@ impl Exposure {
             g.render.camera,
             std::array::from_fn(|k| &self.poses[k].camera),
         )?;
-        for (i, _) in self.poses[0].meshes.iter().enumerate() {
+        for (i, first) in self.poses[0].transforms.iter().enumerate() {
             transform(
                 scene::id(3, i),
-                std::array::from_fn(|k| &self.poses[k].meshes[i].transform),
+                std::array::from_fn(|k| {
+                    if k == 0 {
+                        first
+                    } else {
+                        &self.poses[k].transforms[i]
+                    }
+                }),
             )?;
         }
         for (i, object) in sample.scene.meshes.iter().enumerate() {
@@ -133,37 +211,54 @@ impl Exposure {
                 continue;
             };
             let stream = |r: &mut Resources, data: &[[f32; 3]]| {
-                r.raw(
-                    7,
-                    data.iter()
-                        .flatten()
-                        .copied()
-                        .flat_map(scene::color_bytes)
-                        .collect(),
-                )
+                let mut bytes = Vec::with_capacity(data.len() * 12);
+                scene::append_f32_array_bytes(&mut bytes, data);
+                r.raw(7, bytes)
             };
             let mut hashes: Vec<H> = vec![];
             if let Some((fps, velocity)) = sample.velocity.get(&i) {
+                let len = mesh.positions.len().min(velocity.len());
                 for dt in self.frames {
-                    let points: Vec<_> = mesh
-                        .positions
-                        .iter()
-                        .zip(velocity)
-                        .map(|(&p, &v)| (Vec3::from(p) + Vec3::from(v) * (dt / fps)).to_array())
-                        .collect();
+                    let factor = dt / fps;
+                    let mut points = vec![[0f32; 3]; len];
+                    if size_of_val(points.as_slice()) >= scene::PARALLEL_BYTES {
+                        use rayon::prelude::*;
+                        let chunk = scene::par_chunk_size(len);
+                        points
+                            .par_chunks_mut(chunk)
+                            .enumerate()
+                            .for_each(|(ci, out)| {
+                                let base = ci * chunk;
+                                for (j, point) in out.iter_mut().enumerate() {
+                                    let position = mesh.positions[base + j];
+                                    let delta = velocity[base + j];
+                                    let value = (Vec3::from(position) + Vec3::from(delta) * factor)
+                                        .to_array();
+                                    *point = value.map(scene::canonical_zero);
+                                }
+                            });
+                    } else {
+                        for (index, point) in points.iter_mut().enumerate() {
+                            let value = (Vec3::from(mesh.positions[index])
+                                + Vec3::from(velocity[index]) * factor)
+                                .to_array();
+                            *point = value.map(scene::canonical_zero);
+                        }
+                    }
                     hashes.push(stream(&mut g.resources, &points)?);
                 }
-            } else if i < self.poses[0].meshes.len()
-                && self
-                    .poses
-                    .iter()
-                    .any(|s| s.meshes[i].geometry.positions != object.geometry.positions)
+            } else if i < self.poses[0].positions.len()
+                && self.poses.iter().any(|pose| {
+                    pose.positions[i]
+                        .as_ref()
+                        .is_some_and(|positions| positions != &object.geometry.positions)
+                })
             {
                 for pose in &self.poses {
-                    hashes.push(stream(
-                        &mut g.resources,
-                        &pose.meshes[i].geometry.positions,
-                    )?);
+                    let positions = pose.positions[i]
+                        .as_deref()
+                        .unwrap_or(&object.geometry.positions);
+                    hashes.push(stream(&mut g.resources, positions)?);
                 }
             }
             if !hashes.is_empty() {

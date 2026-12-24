@@ -1326,6 +1326,79 @@ BaStatus ba_camera_get_lens(BaScene scene, uint32_t id, float *out_lens_mm);
 BaStatus ba_camera_set_dof(BaScene scene, uint32_t id, float focus_m, float fstop);
 BaStatus ba_camera_set_shift(BaScene scene, uint32_t id, float shift_x, float shift_y);
 BaStatus ba_camera_frame_object(BaScene scene, uint32_t cam_id, uint32_t obj_id, float margin);
+/* Snow is declared after the solids it collides with are keyed. Snow frame n
+ * matches film frame n; film frame 0 is the initial state. Covers sample world
+ * geometry at frame 0. cache_dir may be null; otherwise frames are cached under
+ * a directory named by the first 16 hex digits of the configuration's BLAKE3. */
+enum {
+  BA_SNOW_SOLID_MESH = 0, BA_SNOW_SOLID_PLANE = 1, BA_SNOW_SOLID_BOX = 2,
+  BA_SNOW_SOLID_SPHERE = 3, BA_SNOW_SOLID_CAPSULE = 4, BA_SNOW_SOLID_CYLINDER = 5
+};
+typedef struct {
+  float density, youngs, poisson, stiffening, crush, crush_hardening;
+  float tensile, cohesion, strength_hardening, friction_deg;
+  float crack_opening, crack_slip, healing, sinter_time, residual;
+  float displacement, damping, variation, wetness;
+} BaSnowMaterial;
+typedef struct {
+  float cell, fps, min[3], max[3], gravity[3];
+  uint32_t substeps;
+  float courant, rest_speed;
+  uint32_t rest_frames, measure_contact, last_frame;
+} BaSnowConfig;
+typedef struct {
+  uint32_t id, kind; /* kind 0 uses mesh id; plane p0 point, p1 normal */
+  float p0[3], p1[3], r, h;
+  float friction, adhesion, shell;
+} BaSnowSolid;
+typedef struct {
+  float depth_m, min[2], max[2], max_slope_deg, edge_rounding_m, overhang_m;
+  float undulation, undulation_scale_m, grain, clearance_m, sky_exposure;
+  float wind[2];
+  uint32_t material, seed, first_receiver, receiver_count;
+  const uint32_t *holds; /* receiver_count flags; null holds on all receivers */
+} BaSnowCover;
+typedef struct {
+  uint32_t kind, id; /* 0 box min/max, 1 ball center/radius, 2 mesh id */
+  float min[3], max[3], center[3], radius, velocity[3];
+  uint32_t material, at_rest;
+} BaSnowVolume;
+typedef struct {
+  float velocity[3], gust, turbulence, eddy, cell;
+  uint32_t seed;
+} BaSnowWind;
+typedef struct {
+  uint32_t flakes;
+  float size[2], mix[4], accumulation;
+  uint32_t material, seed;
+} BaSnowFall;
+typedef struct {
+  uint32_t capacity;
+  float threshold, rate, radius[2];
+  uint32_t seed;
+} BaSnowPowder;
+typedef struct {
+  uint32_t snow_material, flake_material, powder_material, show_powder_mesh;
+  float mist_density, mist_cell;
+} BaSnowLook;
+typedef struct {
+  uint32_t frame, substeps, sorts, particles, active, blocks;
+  uint32_t active_blocks, grid_blocks, escaped, limited;
+  float max_speed;
+} BaSnowStats;
+BaStatus ba_scene_snow(BaScene scene, const BaSnowConfig *cfg,
+                       const BaSnowMaterial *materials, size_t material_count,
+                       const BaSnowSolid *solids, size_t solid_count,
+                       const BaSnowCover *covers, size_t cover_count,
+                       const uint32_t *receivers, size_t receiver_count,
+                       const BaSnowVolume *volumes, size_t volume_count,
+                       const BaSnowWind *wind, const BaSnowFall *fall,
+                       const BaSnowPowder *powder, const BaSnowLook *look,
+                       const char *cache_dir, uint32_t *out);
+BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
+/* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
+BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
+BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
@@ -1692,6 +1765,18 @@ typedef struct BaHostApi {
   BaStatus (*camera_set_dof)(BaScene scene, uint32_t id, float focus_m, float fstop);
   BaStatus (*camera_set_shift)(BaScene scene, uint32_t id, float shift_x, float shift_y);
   BaStatus (*camera_frame_object)(BaScene scene, uint32_t cam_id, uint32_t obj_id, float margin);
+  BaStatus (*scene_snow)(BaScene scene, const BaSnowConfig *cfg,
+                         const BaSnowMaterial *materials, size_t material_count,
+                         const BaSnowSolid *solids, size_t solid_count,
+                         const BaSnowCover *covers, size_t cover_count,
+                         const uint32_t *receivers, size_t receiver_count,
+                         const BaSnowVolume *volumes, size_t volume_count,
+                         const BaSnowWind *wind, const BaSnowFall *fall,
+                         const BaSnowPowder *powder, const BaSnowLook *look,
+                         const char *cache_dir, uint32_t *out);
+  BaStatus (*scene_snow_stats)(BaScene scene, uint32_t index, BaSnowStats *stats);
+  BaStatus (*scene_snow_contact)(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
+  BaStatus (*snow_material)(const char *name, BaSnowMaterial *out);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

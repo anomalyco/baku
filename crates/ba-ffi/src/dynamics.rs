@@ -30,7 +30,7 @@ pub struct BaColliderConfig {
     pub thickness: f32,
 }
 
-fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
+pub(super) fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> {
     let (obj, mesh_h) = ctx.resolve_mesh_object(id)?;
     let has_modifiers = !ctx
         .engine
@@ -94,7 +94,7 @@ fn ensure_overlay_mesh(ctx: &mut engine::EngineCtx<'_>, id: u32) -> Result<u32> 
     Ok(mapped)
 }
 
-fn ensure_overlay_material(
+pub(super) fn ensure_overlay_material(
     ctx: &mut engine::EngineCtx<'_>,
     mat_id: u32,
 ) -> Result<u32> {

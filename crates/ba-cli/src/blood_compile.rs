@@ -31,6 +31,7 @@ const SDK_BLOOD_FILES: &[(&str, &str)] = &[
     ("texture.blood", include_str!("../../../bindings/blood/texture.blood")),
     ("vision.blood", include_str!("../../../bindings/blood/vision.blood")),
     ("objects.blood", include_str!("../../../bindings/blood/objects.blood")),
+    ("snow.blood", include_str!("../../../bindings/blood/snow.blood")),
 ];
 
 const WORKSPACE_MANIFEST: &str = "Workspace { members: [\"baku\", \"ba_script\"] }\n";
@@ -46,7 +47,7 @@ const BAKU_PACKAGE_MANIFEST: &str = "Package {\n\
             \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n\
             \"ba_ext_*\", \"ba_armature_set_bone_pose\",\n\
             \"ba_last_error\", \"ba_bytes_free\", \"ba_farm_*\",\n\
-            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\",\n\
+            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\",\n\
             \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n\
             \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n\
         ]\n\

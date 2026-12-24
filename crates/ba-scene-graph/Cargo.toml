@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 arc-swap = "1.9"
 blake3.workspace = true
+rayon = "1"
 im = "15.1"
 thiserror.workspace = true
 

@@ -6,6 +6,7 @@
 //! and refractive glass/blood lenses.
 
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StorageField};
+use ba_ffi::snow_recipe;
 use ba_fluid_gpu::{
     FoamConfig, GasPreset, LiquidPreset,
     materials::{
@@ -730,6 +731,15 @@ impl<'a> Builder<'a> {
         self.add_in_vec(n, "Vector", "Vector", [0.0; 3])?;
         for axis in ["X", "Y", "Z"] {
             self.add_out(n, "NodeSocketFloat", axis, axis)?;
+        }
+        Ok(n)
+    }
+
+    fn separate_color(&mut self, x: f32, y: f32) -> Result<Handle> {
+        let n = self.create("ShaderNodeSeparateColor", "Separate Color", x, y)?;
+        self.add_in_color(n, "Color", "Color", [0.0; 4])?;
+        for out in ["Red", "Green", "Blue"] {
+            self.add_out(n, "NodeSocketFloat", out, out)?;
         }
         Ok(n)
     }
@@ -1515,6 +1525,169 @@ fn droplet_material(
 /// Cycles Principled Volume optics for a gas, smoke or fire volume. Only the
 /// Volume input of the material output is linked: the VDB grids drive density
 /// and temperature, never a uniform surface or emission box.
+/// Managed Cycles snow shader: compaction from the `snow_state` colour drives base colour,
+/// roughness and the random-walk subsurface radius, over two scales of noise bump and
+/// per-cell ice facets.
+pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
+    use snow_recipe as r;
+    Builder::build_managed(engine, "BA Snow", |b| {
+        let attr = b.attribute("snow_state", -2200.0, 800.0)?;
+        let separate = b.separate_color(-1950.0, 800.0)?;
+        b.link_named(attr, "Color", separate, "Color")?;
+        let pos = b.geometry(-2200.0, 500.0)?;
+        let packed = b.map_range("LINEAR", true, r::PACKED_RANGE, -1700.0, 800.0)?;
+        b.link_named(separate, "Red", packed, "Value")?;
+
+        let stops = [
+            (r::TINT_POS[0], r::TINT_COLORS[0]),
+            (r::TINT_POS[1], r::TINT_COLORS[1]),
+            (r::TINT_POS[2], r::TINT_COLORS[2]),
+        ];
+        let tint = b.val_to_rgb("LINEAR", &stops, -1450.0, 800.0)?;
+        b.link_named(packed, "Result", tint, "Fac")?;
+        let patch = b.noise(r::PATCH_NOISE[0], r::PATCH_NOISE[1], -1450.0, 1120.0)?;
+        b.scalar(patch, "Roughness", r::PATCH_NOISE[2])?;
+        b.link_named(pos, "Position", patch, "Vector")?;
+        let mottled = b.map_range("LINEAR", true, r::MOTTLE_RANGE, -1180.0, 1120.0)?;
+        b.link_named(patch, "Fac", mottled, "Value")?;
+        let color = b.vector_math("SCALE", -920.0, 800.0)?;
+        b.link_named(tint, "Color", color, "Vector")?;
+        b.link_named(mottled, "Result", color, "Scale")?;
+
+        let clod = b.noise(r::CLOD_NOISE[0], r::CLOD_NOISE[1], -1700.0, 540.0)?;
+        b.scalar(clod, "Roughness", r::CLOD_NOISE[2])?;
+        b.link_named(pos, "Position", clod, "Vector")?;
+        let fine = b.noise(r::FINE_NOISE[0], r::FINE_NOISE[1], -1700.0, 340.0)?;
+        b.scalar(fine, "Roughness", r::FINE_NOISE[2])?;
+        b.link_named(pos, "Position", fine, "Vector")?;
+        let b1 = b.bump(-1050.0, 540.0)?;
+        let torn = b.map_range(
+            "LINEAR",
+            true,
+            [
+                r::BROKEN_RANGE[0],
+                r::BROKEN_RANGE[1],
+                r::CLOD_BUMP[0] * r::GRAIN,
+                r::CLOD_BUMP[1] * r::GRAIN,
+            ],
+            -1300.0,
+            660.0,
+        )?;
+        b.link_named(separate, "Green", torn, "Value")?;
+        b.link_named(torn, "Result", b1, "Strength")?;
+        b.scalar(b1, "Distance", r::CLOD_BUMP[2])?;
+        b.link_named(clod, "Fac", b1, "Height")?;
+        let b2 = b.bump(-800.0, 540.0)?;
+        let rasp = b.map_range(
+            "LINEAR",
+            true,
+            [
+                r::BROKEN_RANGE[0],
+                r::BROKEN_RANGE[1],
+                r::FINE_BUMP[0] * r::GRAIN,
+                r::FINE_BUMP[1] * r::GRAIN,
+            ],
+            -1300.0,
+            420.0,
+        )?;
+        b.link_named(separate, "Green", rasp, "Value")?;
+        b.link_named(rasp, "Result", b2, "Strength")?;
+        b.scalar(b2, "Distance", r::FINE_BUMP[2])?;
+        b.link_named(fine, "Fac", b2, "Height")?;
+        b.link_named(b1, "Normal", b2, "Normal")?;
+
+        let rough = b.map_range("LINEAR", true, r::ROUGH_RANGE, -720.0, 940.0)?;
+        b.link_named(packed, "Result", rough, "Value")?;
+        let depth = b.map_range("LINEAR", true, r::DEPTH_RANGE, -720.0, 820.0)?;
+        b.link_named(packed, "Result", depth, "Value")?;
+        let bsdf = b.principled_node("Principled BSDF", -250.0, 700.0)?;
+        b.scalar(bsdf, "Subsurface Weight", r::SUBSURFACE_WEIGHT)?;
+        b.vector(bsdf, "Subsurface Radius", r::SUBSURFACE_RADIUS)?;
+        b.scalar(bsdf, "Specular IOR Level", r::SPECULAR)?;
+        b.link_named(color, "Vector", bsdf, "Base Color")?;
+        b.link_named(rough, "Result", bsdf, "Roughness")?;
+        b.link_named(depth, "Result", bsdf, "Subsurface Scale")?;
+        b.link_named(b2, "Normal", bsdf, "Normal")?;
+
+        let cells = b.create("ShaderNodeTexVoronoi", "Voronoi Texture", -1700.0, -180.0)?;
+        b.add_in_vec(cells, "Vector", "Vector", [0.0; 3])?;
+        b.add_in_float(cells, "NodeSocketFloat", "W", "W", 0.0)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Scale", "Scale", r::VORONOI_SCALE)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Detail", "Detail", 0.0)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Roughness", "Roughness", 0.5)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Lacunarity", "Lacunarity", 2.0)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Smoothness", "Smoothness", 1.0)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Exponent", "Exponent", 0.5)?;
+        b.add_in_float(cells, "NodeSocketFloat", "Randomness", "Randomness", 1.0)?;
+        b.add_out(cells, "NodeSocketFloat", "Distance", "Distance")?;
+        b.add_out(cells, "NodeSocketColor", "Color", "Color")?;
+        b.add_out(cells, "NodeSocketVector", "Position", "Position")?;
+        b.add_out(cells, "NodeSocketFloat", "W", "W")?;
+        b.add_out(cells, "NodeSocketFloat", "Radius", "Radius")?;
+        if b.engine.document().dna().find("NodeTexVoronoi").is_some() {
+            b.engine
+                .create_node_storage(
+                    cells,
+                    "NodeTexVoronoi",
+                    &[
+                        StorageField::Int("dimensions", 3),
+                        StorageField::Int("feature", 0),
+                        StorageField::Int("distance", 0),
+                        StorageField::Int("normalize", 0),
+                    ],
+                )
+                .map_err(text)?;
+        }
+        b.link_named(pos, "Position", cells, "Vector")?;
+        let chance = b.separate_color(-1380.0, -180.0)?;
+        b.link_named(cells, "Color", chance, "Color")?;
+        let tilt = b.vector_math("SUBTRACT", -1140.0, -180.0)?;
+        b.link_named(cells, "Color", tilt, "Vector")?;
+        b.vector(tilt, "Vector_001", r::TILT_CENTER)?;
+        let wide = b.vector_math("SCALE", -900.0, -180.0)?;
+        b.link_named(tilt, "Vector", wide, "Vector")?;
+        b.scalar(wide, "Scale", r::FACET_SCALE)?;
+        let facing = b.vector_math("ADD", -660.0, -180.0)?;
+        b.link_named(wide, "Vector", facing, "Vector")?;
+        b.link_named(pos, "Normal", facing, "Vector_001")?;
+        let facet = b.vector_math("NORMALIZE", -420.0, -180.0)?;
+        b.link_named(facing, "Vector", facet, "Vector")?;
+        let lit_bounds = [
+            1.0 - r::SPARKLE,
+            1.0 - r::SPARKLE + r::SPARKLE_WIDTH,
+            r::SPARKLE_TO[0],
+            r::SPARKLE_TO[1],
+        ];
+        let lit = b.map_range("LINEAR", true, lit_bounds, -180.0, -180.0)?;
+        b.link_named(chance, "Blue", lit, "Value")?;
+
+        let mirror = b.create("ShaderNodeBsdfGlossy", "Glossy BSDF", 120.0, -180.0)?;
+        b.add_in_color(mirror, "Color", "Color", [0.8, 0.8, 0.8, 1.0])?;
+        b.add_in_float(
+            mirror,
+            "NodeSocketFloatFactor",
+            "Roughness",
+            "Roughness",
+            0.5,
+        )?;
+        b.add_in_float(mirror, "NodeSocketFloat", "Anisotropy", "Anisotropy", 0.0)?;
+        b.add_in_float(mirror, "NodeSocketFloatFactor", "Rotation", "Rotation", 0.0)?;
+        b.add_in_vec(mirror, "Normal", "Normal", [0.0; 3])?;
+        b.add_in_vec(mirror, "Tangent", "Tangent", [0.0; 3])?;
+        b.add_in_float(mirror, "NodeSocketFloat", "Weight", "Weight", 0.0)?;
+        b.add_out(mirror, "NodeSocketShader", "BSDF", "BSDF")?;
+        b.rgb(mirror, "Color", r::MIRROR_COLOR)?;
+        b.scalar(mirror, "Roughness", r::MIRROR_ROUGHNESS)?;
+        b.link_named(facet, "Vector", mirror, "Normal")?;
+
+        let mix = b.mix_shader(bsdf, mirror, 160.0, 700.0)?;
+        b.link_named(lit, "Result", mix, "Fac")?;
+        let out = b.output_material(420.0, 700.0)?;
+        b.link(mix, 0, out, "Surface")?;
+        Ok(())
+    })
+}
+
 fn gas_material(engine: &mut NativeEngine, look: &VolumeFireShader) -> Result<String> {
     let name = format!("baku_fluid_gas_{}", look.name);
     Builder::build_managed(engine, &name, |b| {
@@ -2648,5 +2821,51 @@ mod tests {
                 "{name} missing BSG1 surface nodes"
             );
         }
+    }
+
+    #[test]
+    fn snow_material_graph_matches_recipe_and_lowers() {
+        let mut engine = testing::factory();
+        let name = snow(&mut engine).unwrap();
+        assert!(has_attr_node(&engine, &name, "snow_state"));
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexNoise"), 3);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeBump"), 2);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeMapRange"), 7);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeValToRGB"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeTexVoronoi"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfGlossy"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeMixShader"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeBsdfPrincipled"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeNewGeometry"), 1);
+        assert_eq!(count_idname(&engine, &name, "ShaderNodeVectorMath"), 5);
+
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        let mat = engine.find(Kind::Material, &name).unwrap();
+        if engine.material_slots(cube).unwrap().is_empty() {
+            engine.append_material(cube, mat).unwrap();
+        } else {
+            engine.set_material_slot(cube, 0, Some(mat)).unwrap();
+        }
+        let id = engine
+            .material_frame_id(mat)
+            .unwrap()
+            .expect("snow BSG1 material");
+        let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+        let surface = &eval.materials[&id];
+        for ty in [
+            "principled_bsdf",
+            "glossy_bsdf",
+            "voronoi_texture",
+            "mix_closure",
+            "bump",
+            "rgb_ramp",
+        ] {
+            assert!(
+                surface.nodes.values().any(|n| n.ty == ty),
+                "snow graph missing {ty}"
+            );
+        }
+        assert!(!surface.links.is_empty());
+        assert!(surface.encode().is_ok());
     }
 }

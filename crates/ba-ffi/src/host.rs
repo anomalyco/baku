@@ -723,6 +723,29 @@ pub struct BaHostApi {
     pub camera_set_dof: extern "C" fn(u64, u32, f32, f32) -> BaStatus,
     pub camera_set_shift: extern "C" fn(u64, u32, f32, f32) -> BaStatus,
     pub camera_frame_object: extern "C" fn(u64, u32, u32, f32) -> BaStatus,
+    pub scene_snow: unsafe extern "C" fn(
+        u64,
+        *const BaSnowConfig,
+        *const BaSnowMaterial,
+        usize,
+        *const BaSnowSolid,
+        usize,
+        *const BaSnowCover,
+        usize,
+        *const u32,
+        usize,
+        *const BaSnowVolume,
+        usize,
+        *const BaSnowWind,
+        *const BaSnowFall,
+        *const BaSnowPowder,
+        *const BaSnowLook,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub scene_snow_stats: unsafe extern "C" fn(u64, u32, *mut BaSnowStats) -> BaStatus,
+    pub scene_snow_contact: unsafe extern "C" fn(u64, u32, u32, *mut f32) -> BaStatus,
+    pub snow_material: unsafe extern "C" fn(*const c_char, *mut BaSnowMaterial) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -974,6 +997,10 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     camera_set_dof: ba_camera_set_dof,
     camera_set_shift: ba_camera_set_shift,
     camera_frame_object: ba_camera_frame_object,
+    scene_snow: ba_scene_snow,
+    scene_snow_stats: ba_scene_snow_stats,
+    scene_snow_contact: ba_scene_snow_contact,
+    snow_material: ba_snow_material,
 };
 
 #[unsafe(no_mangle)]
@@ -1752,6 +1779,7 @@ impl LiveScene {
                 "lights": doc.film.lights.len(),
                 "shots": doc.film.shots.len(),
                 "fluid_sources": doc.film.liquids.len(),
+                "snow_sources": doc.film.snow.len(),
                 "smoke_sources": doc.film.smoke.len(),
                 "assets": doc.film.assets.len(),
                 "bounds": bounds,
@@ -2011,10 +2039,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 246 function pointers.
+        // 8-byte header (abi_version + struct_size) + 250 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 246 * size_of::<usize>(),
+            8 + 250 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

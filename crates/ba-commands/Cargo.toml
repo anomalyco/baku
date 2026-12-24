@@ -27,6 +27,7 @@ png = "0.18"
 memmap2 = "0.9"
 ba-frames = { path = "../ba-frames" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-eval-gpu = { path = "../ba-eval-gpu" }
 rayon = "1.12"

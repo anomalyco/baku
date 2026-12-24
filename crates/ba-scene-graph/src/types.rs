@@ -93,7 +93,7 @@ impl AssetIndex {
         let count = i32::try_from(len).map_err(|_| Error::Size)? as u64;
         let mut hasher = crate::wire::slab_hasher(13, 1, 1, count, count);
         for part in &parts {
-            hasher.update(part);
+            crate::wire::update_bytes(&mut hasher, part);
         }
         let hash: H = hasher.finalize().into();
         let id = hash[..16].try_into().unwrap();

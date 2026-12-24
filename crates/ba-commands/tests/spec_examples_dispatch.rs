@@ -24,6 +24,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.load",
     "bake.physics",
     "rigid.solve",
+    "snow.solve",
     "bake.maps",
     "mesh.remesh",
     "mesh.boolean",

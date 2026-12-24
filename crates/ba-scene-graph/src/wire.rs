@@ -125,11 +125,20 @@ impl Entry {
     }
 }
 
+const RAYON_HASH_BYTES: usize = 1 << 16;
+
+pub(crate) fn update_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    if bytes.len() >= RAYON_HASH_BYTES {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
+    }
+}
+
 pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: &[u8]) -> H {
-    slab_hasher(kind, format, stride, count, bytes.len() as u64)
-        .update(bytes)
-        .finalize()
-        .into()
+    let mut hasher = slab_hasher(kind, format, stride, count, bytes.len() as u64);
+    update_bytes(&mut hasher, bytes);
+    hasher.finalize().into()
 }
 
 pub fn slab_hasher(
@@ -224,4 +233,20 @@ pub fn parse(bytes: &[u8]) -> Result<(u64, H, Vec<Entry>), Error> {
         entries.push(e);
     }
     Ok((rev, root, entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_slab_hash_matches_scalar_digest() {
+        let bytes: Vec<u8> = (0..300_000usize).map(|i| (i * 131 + 7) as u8).collect();
+        let parallel = slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
+        let scalar: H = slab_hasher(13, 1, 1, bytes.len() as u64, bytes.len() as u64)
+            .update(&bytes)
+            .finalize()
+            .into();
+        assert_eq!(parallel, scalar);
+    }
 }

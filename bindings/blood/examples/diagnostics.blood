@@ -6,6 +6,8 @@ priv fn verify_sdk_subsystems() needs { baku.Baku } fails { baku.BaError } {
     let s = baku.Scene.new()?
     defer s.close()?
     let m = s.material("DiagSteel", baku.pbr(0.7, 0.72, 0.76, 0.9, 0.25))?
+    let _ = s.snow_material("DiagSnowLook", 1.0, 1.0)?
+    let _ = s.flake_material("DiagFlakeLook")?
     let tri = s.mesh("Dyn", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0u32, 1u32, 2u32])?.mat(m)?
     let _ = tri.update_mesh([0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 2.0, 1.0], [], [])?
     tri.hide()?

@@ -18,7 +18,7 @@
 //! announced to it before it is replaced. A playback mesh carries the surface's positions and
 //! smooth triangles; spray is a mesh of loose vertices.
 
-mod material;
+pub(crate) mod material;
 mod playback;
 /// Synthetic sequences for tests and the property suite.
 #[cfg(any(test, feature = "test-hooks"))]

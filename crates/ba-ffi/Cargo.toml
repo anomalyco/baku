@@ -30,12 +30,15 @@ ba-blend = { path = "../ba-blend" }
 ba-ext = { path = "../ba-ext" }
 ba-farm = { path = "../ba-farm" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+ba-snow-gpu = { path = "../ba-snow-gpu" }
 ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
 ba-protocol = { path = "../ba-protocol", features = ["farm"] }
 ba-scene-graph = { path = "../ba-scene-graph" }
 ba-ui-rpc = { path = "../ba-ui-rpc" }
 anyhow.workspace = true
 blake3.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
 glam = "0.30"
 ba-shape = { path = "../ba-shape" }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }

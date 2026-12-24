@@ -1,0 +1,48 @@
+/// A stone ball rolls through fresh snow while more keeps falling.
+/// Snow is declared last: it samples the keyed solids when it is created.
+use baku
+namespace baku.first_snow
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.30, 0.38, 0.52)?
+    s.light(baku.sun(3.5, 0.02).at(2.4, 2.0, 1.3).look_at(0.0, 0.0, 0.0).temperature(4300.0))?
+
+    let soil = s.material("Soil", baku.Pbr { base_color: [0.05, 0.045, 0.04], roughness: 0.9 })?
+    let stone = s.material("Stone", baku.Pbr { base_color: [0.16, 0.15, 0.14], roughness: 0.7 }.noise(40.0, 0.004))?
+    let ground = s.box("Ground", 6.0, 6.0, 0.4)?.at(0.0, 0.0, -0.2)?.mat(soil)?
+    let post = s.rounded_box("Post", 0.18, 0.18, 0.5, 0.01, 3)?.at(0.35, 0.42, 0.25)?.mat(stone)?
+
+    let ball = s.sphere("Ball", 0.16, 64)?.mat(stone)?
+    let frame = 0u32
+    while frame <= 48u32 {
+        let t = frame.to_f32() / 48.0
+        let _ = ball.key_loc(frame, -1.1 + 2.2 * t, 0.0, 0.18)?.key_rot(frame, 0.0, 13.75 * t, 0.0)?
+        frame = frame + 1u32
+    }
+
+    let _ = s.snow(baku.Snow {
+        materials: [baku.snow_packed()],
+        cell: 0.014,
+        min: [-0.9, -0.6, -0.05],
+        max: [0.9, 0.7, 1.1],
+        last_frame: 48u32,
+        solids: [
+            baku.SnowSolid.plane_z(0.0).with_grip(0.6, 300.0),
+            baku.SnowSolid.mesh(post).with_grip(0.6, 200.0),
+            baku.SnowSolid.mesh(ball).with_grip(0.3, 0.0),
+        ],
+        covers: [baku.SnowCover.on([ground, post], 0.09).within([-0.85, -0.55], [0.85, 0.65])],
+        wind: .Some { value: baku.SnowWind { velocity: [0.8, 0.2, 0.0] } },
+        fall: .Some { value: baku.SnowFall { flakes: 6000u32, accumulation: 1.0 } },
+        powder: .Some { value: baku.SnowPowder {} },
+    })?
+
+    s.shot(baku.Shot {
+        frame: 1,
+        name: "Roll",
+        camera: baku.camera(40.0).at(-0.9, -1.6, 0.75).look_at(0.05, 0.0, 0.08).dof(1.8, 5.6).exposure(0.5),
+    })?
+    s.beat(baku.Beat { frame: 8, name: "Enter" })?
+    s.beat(baku.Beat { frame: 26, name: "Roll" })?
+    s.beat(baku.Beat { frame: 48, name: "Leave" })?
+}
