@@ -1322,8 +1322,14 @@ fn sample_object_transform(file: &Blend<'_>, object: &mut Object, frame: f32) {
         return;
     }
     let actions: Vec<_> = file.actions().collect();
-    let Ok(values) =
-        ba_anim::action::evaluate(&data, &actions, frame, &ba_anim::action::Values::new())
+    let stacks = ba_anim::fmodifier::stacks(file, &actions);
+    let Ok(values) = ba_anim::action::evaluate_with(
+        &data,
+        &actions,
+        frame,
+        &ba_anim::action::Values::new(),
+        &stacks,
+    )
     else {
         return;
     };

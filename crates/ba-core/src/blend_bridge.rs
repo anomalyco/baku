@@ -2328,7 +2328,12 @@ fn lower_impl(
                 .iter()
                 .any(|(_, _, owner, _, _)| !owner.is_some_and(|o| skins.contains_key(&o.old)))
         {
-            match shapes::positions(blend, &mesh, frame) {
+            let locked_owner = pending
+                .iter()
+                .filter_map(|(_, _, owner, _, _)| *owner)
+                .find(|o| blend.get(o.old).is_some_and(|v| v.int("shapeflag") & 1 != 0))
+                .map_or(0, |o| o.old);
+            match shapes::positions_for_object(blend, locked_owner, &mesh, frame) {
                 Ok(positions) => {
                     mesh.positions = positions;
                     mesh.normals.clear();
@@ -3586,7 +3591,7 @@ pub fn evaluate_polygon_mesh(
     let skin = skins.get(&owner.old).cloned();
     if skin.is_none()
         && blend.get(mesh.old).is_some_and(|v| v.ptr("key") != 0)
-        && let Ok(positions) = shapes::positions(blend, &mesh, frame)
+        && let Ok(positions) = shapes::positions_for_object(blend, owner.old, &mesh, frame)
     {
         mesh.positions = positions;
         mesh.normals.clear();

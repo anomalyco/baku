@@ -36,8 +36,8 @@ impl KeyData {
         Self {
             frame,
             value,
-            handle_left: [frame - 1.0 / 3.0, value],
-            handle_right: [frame + 1.0 / 3.0, value],
+            handle_left: [frame - 1.0, value],
+            handle_right: [frame + 1.0, value],
             interpolation: 2,
             handle_left_type: 4,
             handle_right_type: 4,
@@ -45,9 +45,9 @@ impl KeyData {
             f2: 1,
             f3: 1,
             easing: 0,
-            back: 0.0,
-            amplitude: 0.0,
-            period: 0.0,
+            back: 1.70158,
+            amplitude: 0.8,
+            period: 4.1,
         }
     }
 
@@ -397,6 +397,51 @@ fn is_auto_handle(ty: u8) -> bool {
     matches!(ty, 1 | 4)
 }
 
+/// Solve Blender 5.3's `CONT_ACCEL` tridiagonal system for continuous second
+/// derivatives across interior auto-handle keyframes (with flat auto endpoints).
+fn cont_accel_slope(keys: &[KeyData], index: usize) -> Option<f32> {
+    let n = keys.len();
+    if n < 3 || index == 0 || index + 1 >= n {
+        return None;
+    }
+    let m = n - 2;
+    let mut a = vec![0.0_f64; m];
+    let mut b = vec![0.0_f64; m];
+    let mut c = vec![0.0_f64; m];
+    let mut d = vec![0.0_f64; m];
+    for r in 0..m {
+        let i = r + 1;
+        let h0 = f64::from(keys[i].frame - keys[i - 1].frame);
+        let h1 = f64::from(keys[i + 1].frame - keys[i].frame);
+        if h0 <= 0.0 || h1 <= 0.0 {
+            return None;
+        }
+        let s0 = f64::from(keys[i].value - keys[i - 1].value) / h0;
+        let s1 = f64::from(keys[i + 1].value - keys[i].value) / h1;
+        if r > 0 {
+            a[r] = h1;
+        }
+        b[r] = 2.0 * (h0 + h1);
+        if r + 1 < m {
+            c[r] = h0;
+        }
+        d[r] = 3.0 * (h1 * s0 + h0 * s1);
+    }
+    // Thomas algorithm.
+    for r in 1..m {
+        let w = a[r] / b[r - 1];
+        b[r] -= w * c[r - 1];
+        d[r] -= w * d[r - 1];
+    }
+    let mut x = vec![0.0_f64; m];
+    x[m - 1] = d[m - 1] / b[m - 1];
+    for r in (0..m - 1).rev() {
+        x[r] = (d[r] - c[r] * x[r + 1]) / b[r];
+    }
+    let val = x[index - 1] as f32;
+    val.is_finite().then_some(val)
+}
+
 fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32; 2])> {
     let key = &keys[index];
     let current = [key.frame, key.value];
@@ -430,19 +475,15 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
         dvec_b[1] / len_b + dvec_a[1] / len_a,
     ];
     if is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type) {
-        let factor_left = len_a / 6.0;
-        let factor_right = len_b / 6.0;
+        // Solve Blender's CONT_ACCEL (C2 cubic spline) slopes across auto-handle runs.
+        let slope = cont_accel_slope(keys, index).unwrap_or(tvec[1] * 0.5);
+        let hx_left = len_a / 3.0;
+        let hx_right = len_b / 3.0;
         if is_auto_handle(key.handle_left_type) {
-            left = [
-                current[0] - factor_left * tvec[0],
-                current[1] - factor_left * tvec[1],
-            ];
+            left = [current[0] - hx_left, current[1] - slope * hx_left];
         }
         if is_auto_handle(key.handle_right_type) {
-            right = [
-                current[0] + factor_right * tvec[0],
-                current[1] + factor_right * tvec[1],
-            ];
+            right = [current[0] + hx_right, current[1] + slope * hx_right];
         }
         if let (Some(prev), Some(next)) = (prev, next) {
             let ydiff1 = prev.value - current[1];
@@ -492,11 +533,13 @@ fn compute_key_handles(keys: &[KeyData], index: usize) -> Result<([f32; 2], [f32
     if key.handle_right_type == 2 {
         right = [current[0] + dvec_b[0] / 3.0, current[1] + dvec_b[1] / 3.0];
     }
-    if (is_auto_handle(key.handle_left_type) || is_auto_handle(key.handle_right_type))
-        && (prev.is_none() || next.is_none())
-    {
-        left[1] = current[1];
-        right[1] = current[1];
+    if prev.is_none() || next.is_none() {
+        if is_auto_handle(key.handle_left_type) {
+            left[1] = current[1];
+        }
+        if is_auto_handle(key.handle_right_type) {
+            right[1] = current[1];
+        }
     }
     Ok((left, right))
 }
@@ -2475,7 +2518,17 @@ fn attach_adt(
         e.floats(adt_key, "act_influence", &[1.0])?;
     }
     if has_field(e.file, "AnimData", "slot_name") {
-        let slot_name = format!("{}{}", owner.code, owner.owner_name);
+        let slot_name = e
+            .file
+            .get(action_old)
+            .and_then(|act| {
+                act.pointers("slot_array")
+                    .filter_map(|p| e.file.get(p))
+                    .find(|s| s.int("handle") == i64::from(slot_handle))
+                    .map(|s| s.string("name").to_owned())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}{}", owner.code, owner.owner_name));
         let _ = write_text_field(
             e,
             owner.namespace_owner,

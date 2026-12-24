@@ -165,22 +165,24 @@ fn equalf(a: f32, b: f32) -> bool {
     (a - b).abs() < f32::EPSILON
 }
 
-fn evaluatable(curve: &FCurve) -> bool {
-    !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && !curve.keyframes.is_empty()
+fn evaluatable(curve: &FCurve, stacks: &Stacks) -> bool {
+    !curve.rna_path.is_empty()
+        && !has_flag(curve.flag, FCURVE_MUTED)
+        && (!curve.keyframes.is_empty() || stacks.contains_key(&curve.old))
 }
 
 fn curve_value(curve: &FCurve, frame: f32, stacks: &Stacks) -> Result<f32> {
-    fcurve::evaluate_with(
-        curve,
-        frame,
-        stacks.get(&curve.old).map_or(&[], Vec::as_slice),
-    )
+    if let Some(stack) = stacks.get(&curve.old) {
+        stack.evaluate(curve, frame)
+    } else {
+        fcurve::evaluate(curve, frame)
+    }
 }
 
 fn evaluate_fcurves(curves: &[FCurve], frame: f32, stacks: &Stacks) -> Result<Values> {
     let mut values = Values::new();
     for curve in curves {
-        if !evaluatable(curve) {
+        if !evaluatable(curve, stacks) {
             continue;
         }
         let value = curve_value(curve, frame, stacks)?;
@@ -364,7 +366,7 @@ fn evaluate_nla(
         let action = find_action(actions, strip.action)?;
         let mut upper = Values::new();
         for curve in nla_slot_fcurves(action, strip.slot_handle) {
-            if !evaluatable(curve) {
+            if !evaluatable(curve, stacks) {
                 continue;
             }
             let value = curve_value(curve, strip.strip_time, stacks)?;
@@ -402,10 +404,9 @@ fn evaluate_nla(
             .unwrap_or_else(|| base_default(base, &key));
         values.insert(key, value);
     }
-    ensure!(
-        values.values().all(|x| x.is_finite()),
-        "nonfinite animation result"
-    );
+    // Drop only non-finite channels (e.g. NLA COMBINE on negative scale with
+    // fractional influence) so sibling channels on the same ID still evaluate.
+    values.retain(|_, x| x.is_finite());
     Ok(values)
 }
 
@@ -499,7 +500,7 @@ fn collect_domain(data: &AnimData, actions: &[Action], domain: &mut BTreeSet<Key
 
 fn add_action_domain(action: &Action, slot: i32, domain: &mut BTreeSet<Key>) {
     for curve in nla_slot_fcurves(action, slot) {
-        if evaluatable(curve) {
+        if !curve.rna_path.is_empty() && !has_flag(curve.flag, FCURVE_MUTED) && !curve.keyframes.is_empty() {
             domain.insert((curve.rna_path.clone(), curve.array_index));
         }
     }
@@ -657,7 +658,7 @@ enum MixMode {
 fn property_mix_mode(path: &str) -> MixMode {
     let last = path.rsplit('.').next().unwrap_or(path);
     match last {
-        "scale" | "delta_scale" | "custom_shape_scale_xyz" | "custom_shape_translation" => {
+        "scale" | "delta_scale" | "custom_shape_scale_xyz" | "bbone_scalein" | "bbone_scaleout" => {
             MixMode::Multiply
         }
         "rotation_quaternion" | "delta_rotation_quaternion" => MixMode::Quaternion,
@@ -671,7 +672,20 @@ fn base_default(base: &Values, key: &Key) -> f32 {
     let fallback = match mode {
         MixMode::Multiply => 1.0,
         MixMode::Quaternion if key.1 == 0 => 1.0,
-        _ => 0.0,
+        _ => match key.0.as_str() {
+            "lens" => 50.0,
+            "sensor_width" => 36.0,
+            "sensor_height" => 24.0,
+            "clip_start" => 0.1,
+            "clip_end" => 1000.0,
+            "ortho_scale" => 6.0,
+            "energy" => 10.0,
+            "spot_size" => std::f32::consts::FRAC_PI_4,
+            "spot_blend" => 0.15,
+            "temperature" => 6500.0,
+            _ if key.0.ends_with(".influence") => 1.0,
+            _ => 0.0,
+        },
     };
     let mut value = base.get(key).copied().unwrap_or(fallback);
     if matches!(mode, MixMode::Multiply) && equalf(value, 0.0) {

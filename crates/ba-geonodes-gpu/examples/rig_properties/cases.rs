@@ -976,6 +976,7 @@ pub fn malformed(seed: u64) {
     let armature = ba_blend::rig::Armature {
         old: 0,
         name: String::new(),
+        flag: 0,
         bones: Vec::new(),
         roots: Vec::new(),
     };

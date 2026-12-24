@@ -5980,6 +5980,7 @@ mod cases {
                 let armature = Skeleton {
                     old: 0,
                     name: "rig".into(),
+                    flag: 0,
                     roots: (0..count).filter(|&b| parents[b].is_none()).collect(),
                     bones,
                 };

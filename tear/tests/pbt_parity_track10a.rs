@@ -468,6 +468,7 @@ mod cases {
                 let skeleton = Skeleton {
                     old: 0,
                     name: String::new(),
+                    flag: 0,
                     bones: vec![bone(None), bone(Some(0))],
                     roots: vec![0],
                 };
@@ -4717,11 +4718,17 @@ mod cases {
                 };
                 let key = ("location".to_owned(), 0);
                 let none = action::Values::new();
-                let stacks = fmodifier::Stacks::from([(curve.old, stack.clone())]);
+                let stacks = fmodifier::Stacks::from([(
+                    curve.old,
+                    fmodifier::ModifierStack::from_noise(stack.clone()),
+                )]);
                 let actions = [animated];
                 let with = action::evaluate_with(&data, &actions, time, &none, &stacks)?;
                 assert_eq!(with[&key], native);
-                let other = fmodifier::Stacks::from([(curve.old + 1, stack)]);
+                let other = fmodifier::Stacks::from([(
+                    curve.old + 1,
+                    fmodifier::ModifierStack::from_noise(stack),
+                )]);
                 let without = action::evaluate_with(&data, &actions, time, &none, &other)?;
                 assert_eq!(without[&key], base);
                 assert_eq!(action::evaluate(&data, &actions, time, &none)?[&key], base);
@@ -4913,8 +4920,8 @@ mod cases {
                     layers: Vec::new(),
                 };
                 let found = fmodifier::stacks(&file, [&action]);
-                assert_eq!(found.len(), usize::from(wanted.is_some()), "seed {seed}");
-                assert_eq!(found.get(&curve.old).map(read), wanted, "seed {seed}");
+                let found_noise = found.get(&curve.old).and_then(|s| s.as_noise());
+                assert_eq!(found_noise.as_ref().map(read), wanted, "seed {seed}");
                 let Some(stack) = decoded else {
                     refused += 1;
                     continue;
@@ -5827,6 +5834,7 @@ mod cases {
                 let armature = Armature {
                     old: 0,
                     name: "rig".into(),
+                    flag: 0,
                     roots: (0..count).filter(|&bone| parents[bone].is_none()).collect(),
                     bones,
                 };

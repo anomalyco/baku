@@ -56,18 +56,30 @@ fn local_matrix(
         }
     }
     let [w, x, y, z] = raw.floats("dquat");
-    let delta = Transform {
+    let mut delta = Transform {
+        location: raw.floats::<3>("dloc").into(),
         rotation_mode: t.rotation_mode,
         rotation_euler: raw.floats::<3>("drot").into(),
         rotation_quaternion: Quat::from_xyzw(x, y, z, w),
         axis: raw.floats::<3>("drotAxis").into(),
         angle: raw.float("drotAngle"),
-        ..Transform::default()
+        scale: if raw.field("dscale").is_some() {
+            raw.floats::<3>("dscale").into()
+        } else {
+            Vec3::ONE
+        },
     };
-    t.location += Vec3::from(raw.floats::<3>("dloc"));
-    if raw.field("dscale").is_some() {
-        t.scale *= Vec3::from(raw.floats::<3>("dscale"));
+    if let Some(values) = values {
+        for ((name, index), &v) in values {
+            if let Some(rest) = name.strip_prefix("delta_") {
+                changed |= binding::apply_transform(&mut delta, rest, *index, v).ok()?;
+            }
+        }
     }
+    t.location += delta.location;
+    t.scale *= delta.scale;
+    delta.location = Vec3::ZERO;
+    delta.scale = Vec3::ONE;
     let m = t.matrix().ok()?;
     let local = Mat4 {
         w_axis: m.w_axis,

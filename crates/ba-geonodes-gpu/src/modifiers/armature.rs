@@ -301,7 +301,11 @@ impl Armature {
                 lbs_n += normal_apply(&normal_mats[bi], nrm) * weight;
 
                 if self.dual_quaternion {
-                    let (qq, dd) = dual_quats[bi];
+                    let (qq, _) = dual_quats[bi];
+                    // Fold bone scale/shear into the dual translation at this vertex,
+                    // matching DeformProgram and Blender's preserve-volume skinning.
+                    let t = transformed.truncate() - qrot(qq, p);
+                    let dd = qmul((0.5 * t).extend(0.0), qq);
                     if !has_reference {
                         q_reference = qq;
                         has_reference = true;

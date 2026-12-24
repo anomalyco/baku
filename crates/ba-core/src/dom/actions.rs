@@ -37,19 +37,37 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::missing("the ID has no animation data"))?;
         let field = slot_field(adt);
         let key = Key::data(owner.key.owner, adt.old());
-        let (address, slot) = match action {
+        let has_slot_name = adt.field("slot_name").is_some();
+        let (address, slot, slot_ident) = match action {
             Some((action, slot)) => {
-                if self.value(action)?.ty() != "bAction" {
+                let act_val = self.value(action)?;
+                if act_val.ty() != "bAction" {
                     return Err(ShimError::invalid("expected an action"));
                 }
-                (action.old(), slot)
+                let ident = if slot != 0 {
+                    act_val
+                        .pointers("slot_array")
+                        .filter_map(|p| self.document().get(p))
+                        .find(|s| s.int("handle") == i64::from(slot))
+                        .map(|s| s.string("name").to_owned())
+                } else {
+                    None
+                };
+                (action.old(), slot, ident)
             }
-            None => (0, 0),
+            None => (0, 0, None),
         };
         self.writable(owner)?;
         self.edit(move |e| {
             e.ptr(key, "action", address)?;
-            e.int(key, field, i64::from(slot))
+            e.int(key, field, i64::from(slot))?;
+            if has_slot_name
+                && let Some(ident) = slot_ident
+                && !ident.is_empty()
+            {
+                e.string(key, "slot_name", &ident)?;
+            }
+            Ok(())
         })
     }
 }
