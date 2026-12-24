@@ -287,14 +287,18 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing,
   return mesh;
 }
 
-void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
+void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h,
+                float pixel_aspect_x, float pixel_aspect_y, bool is_pano, uint8_t pano_type,
+                float fisheye_fov, float fisheye_lens)
 {
   auto *cam = scene.camera;
   cam->set_full_width(w);
   cam->set_full_height(h);
-  const bool horizontal = c.fit == 0 ? w > h : c.fit == 1;
+  const float aw = float(w) * pixel_aspect_x;
+  const float ah = float(h) * pixel_aspect_y;
+  const bool horizontal = c.fit == 0 ? aw > ah : c.fit == 1;
   const float sensor = c.fit == 2 ? c.sensor_y : c.sensor_x;
-  float ratio = horizontal ? float(w) / h : float(h) / w;
+  float ratio = horizontal ? aw / ah : ah / aw;
   float2 extent = horizontal ? make_float2(ratio, 1) : make_float2(1, ratio);
   cam->set_camera_type(CAMERA_PERSPECTIVE);
   const bool ortho = c.projection == 2;
@@ -302,6 +306,13 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
     extent *= c.ortho / (ratio * 2);
     ratio = c.ortho / 2;
     cam->set_camera_type(CAMERA_ORTHOGRAPHIC);
+  } else if (is_pano) {
+    cam->set_camera_type(CAMERA_PANORAMA);
+    cam->set_panorama_type(PanoramaType(pano_type));
+    cam->set_fisheye_fov(fisheye_fov);
+    cam->set_fisheye_lens(fisheye_lens);
+    cam->set_sensorwidth(c.sensor_x);
+    cam->set_sensorheight(c.sensor_y);
   }
   const auto offset = 2 * ratio * make_float2(c.shift_x, c.shift_y);
   cam->set_viewplane_left(offset.x - extent.x);
@@ -377,7 +388,8 @@ Object *add_light(Scene &scene, const Light &l, const Instance &i, Shader *&shad
   return instance(scene, light, i);
 }
 
-Object *add_world(Scene &scene, Shader *sh, uint32_t visibility, bool mis, int resolution)
+Object *add_world(Scene &scene, Shader *sh, uint32_t visibility, bool mis, int resolution,
+                  bool cast_shadow, int max_bounces, bool use_caustics)
 {
   if (sh)
     sh->tag_used(&scene);
@@ -390,6 +402,9 @@ Object *add_world(Scene &scene, Shader *sh, uint32_t visibility, bool mis, int r
   light->set_map_resolution(resolution);
   light_shader(scene, light, sh);
   light->set_use_mis(mis);
+  light->set_cast_shadow(cast_shadow);
+  light->set_max_bounces(max_bounces);
+  light->set_use_caustics(use_caustics);
   auto *object = instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, visibility});
   object->set_is_shadow_catcher(true);
   return object;

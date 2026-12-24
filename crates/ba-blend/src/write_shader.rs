@@ -37,7 +37,7 @@ impl Default for Shader {
             base_color: [0.8, 0.8, 0.8, 1.0],
             roughness: 0.5,
             metallic: 0.0,
-            emission_color: [0.; 3],
+            emission_color: [1.; 3],
             emission_strength: 0.,
             transmission: 0.,
             bump_strength: 1.0,

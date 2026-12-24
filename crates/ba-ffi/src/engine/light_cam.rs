@@ -183,6 +183,9 @@ fn apply_light(ctx: &mut EngineCtx<'_>, obj: Handle, data: Handle, spec: &BaLigh
             ctx.engine
                 .set_f64(data, "size", f64::from(spec.size))
                 .map_err(shim_err)?;
+            ctx.engine
+                .set_f64(data, "size_y", f64::from(spec.size))
+                .map_err(shim_err)?;
         }
         _ => {
             ctx.engine
@@ -190,9 +193,11 @@ fn apply_light(ctx: &mut EngineCtx<'_>, obj: Handle, data: Handle, spec: &BaLigh
                 .map_err(shim_err)?;
         }
     }
-    ctx.engine
-        .set_f64(data, "temperature", f64::from(spec.kelvin))
-        .map_err(shim_err)?;
+    if spec.kelvin > 0.0 {
+        ctx.engine
+            .set_f64(data, "temperature", f64::from(spec.kelvin))
+            .map_err(shim_err)?;
+    }
     ctx.engine
         .set_bool(data, "use_temperature", spec.kelvin > 0.0)
         .map_err(shim_err)?;

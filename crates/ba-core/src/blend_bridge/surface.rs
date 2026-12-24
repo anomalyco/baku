@@ -160,7 +160,7 @@ impl Definition {
             "noise_texture" => {
                 BTreeMap::from([("detail", Value::F32(2.)), ("scale", Value::F32(5.))])
             }
-            "bump" => BTreeMap::from([("height", Value::F32(0.)), ("strength", Value::F32(1.))]),
+            "bump" => BTreeMap::from([("height", Value::F32(1.)), ("strength", Value::F32(1.))]),
             "rgb_ramp" => BTreeMap::from([("fac", Value::F32(0.5))]),
             "clamp" => BTreeMap::from([
                 ("value", Value::F32(1.)),
@@ -376,7 +376,18 @@ fn describe_with_sources(
             Some(texture_definition(
                 n.idname == "ShaderNodeTexEnvironment",
                 hash,
-                image.map_or("", |v| v.string("colorspace_settings.name")),
+                image.map_or("", |v| {
+                    let cs = v.string("colorspace_settings.name");
+                    if !cs.is_empty() {
+                        cs
+                    } else {
+                        let fp = v.string("filepath");
+                        let is_float = (v.int("gen_flag") & 1 != 0)
+                            || fp.to_ascii_lowercase().ends_with(".exr")
+                            || fp.to_ascii_lowercase().ends_with(".hdr");
+                        if is_float { "Linear Rec.709" } else { "" }
+                    }
+                }),
                 image.and_then(|v| v.field("alpha_mode")).map(|v| v.int("")),
                 storage.map(|v| TextureSettings {
                     interpolation: v.int("interpolation"),

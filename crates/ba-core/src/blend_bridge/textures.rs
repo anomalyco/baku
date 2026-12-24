@@ -206,6 +206,40 @@ pub(super) fn describe(file: &Blend<'_>, n: &Node) -> Option<Definition> {
                     .out("Factor", "fac"),
             )
         }
+        "ShaderNodeTexGabor" => {
+            let storage = file.get(n.old).and_then(|value| value.follow("storage"));
+            let gabor_type = match integer(storage, "type", 0) {
+                0 => "2D",
+                1 => "3D",
+                _ => return None,
+            };
+            Some(
+                Definition::new("gabor_texture")
+                    .input("Vector", "vector")
+                    .input("Scale", "scale")
+                    .input("Frequency", "frequency")
+                    .input("Anisotropy", "anisotropy")
+                    .input("Orientation 2D", "orientation_2d")
+                    .input("Orientation 3D", "orientation_3d")
+                    .param("type", Value::Enum(gabor_type.to_owned()))
+                    .out("Value", "value")
+                    .out("Phase", "phase")
+                    .out("Intensity", "intensity"),
+            )
+        }
+        "ShaderNodeTexMagic" => {
+            let storage = file.get(n.old).and_then(|value| value.follow("storage"));
+            let depth = integer(storage, "depth", 2).clamp(0, 10) as i32;
+            Some(
+                Definition::new("magic_texture")
+                    .input("Vector", "vector")
+                    .input("Scale", "scale")
+                    .input("Distortion", "distortion")
+                    .param("depth", Value::I32(depth))
+                    .out("Color", "color")
+                    .out("Factor", "fac"),
+            )
+        }
         "ShaderNodeTexWhiteNoise" => {
             let dimensions = match i32::from(n.custom1) {
                 1 => "1D",

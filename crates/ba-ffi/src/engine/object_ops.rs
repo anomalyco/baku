@@ -297,14 +297,6 @@ pub(crate) fn duplicate(
         if !linked_data && let Some(data) = source_data {
             let created = ctx.engine.copy_id(data).map_err(shim_err)?;
             data_copy = Some(created);
-            // Deep copies get independent mesh data. copy_id cannot clone the
-            // separate Key data-block, so detach any shared shape-key pointer
-            // instead of aliasing the source object's shape keys.
-            if ctx.engine.kind(created).map_err(shim_err)? == Kind::Mesh {
-                ctx.engine
-                    .mesh_detach_shape_keys(created)
-                    .map_err(shim_err)?;
-            }
             ctx.engine
                 .set_ptr(copy, "data", Some(created))
                 .map_err(shim_err)?;
@@ -320,7 +312,34 @@ pub(crate) fn duplicate(
             .ptr(scene, "master_collection")
             .map_err(shim_err)?
             .ok_or_else(|| invalid("active scene has no master collection"))?;
-        ctx.engine.link_object(master, copy).map_err(shim_err)?;
+        let src_old = source.old();
+        let mut linked_any = false;
+        let in_master = ctx
+            .engine
+            .value(master)
+            .map_err(shim_err)?
+            .list("gobject")
+            .any(|g| g.ptr("object") == src_old);
+        if in_master {
+            ctx.engine.link_object(master, copy).map_err(shim_err)?;
+            linked_any = true;
+        }
+        let col_names: Vec<String> = ctx
+            .engine
+            .document()
+            .ids("GR")
+            .filter(|c| c.list("gobject").any(|g| g.ptr("object") == src_old))
+            .map(|c| c.id_name().to_owned())
+            .collect();
+        for col_name in col_names {
+            if let Ok(col) = ctx.engine.find(Kind::Collection, &col_name) {
+                ctx.engine.link_object(col, copy).map_err(shim_err)?;
+                linked_any = true;
+            }
+        }
+        if !linked_any {
+            ctx.engine.link_object(master, copy).map_err(shim_err)?;
+        }
         Ok(())
     })();
     if let Err(error) = outcome {

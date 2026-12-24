@@ -54,10 +54,78 @@ fn principled_hair(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> {
 }
 
 pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> {
+    let any_linked = |names: &[&str]| {
+        names
+            .iter()
+            .any(|name| n.input(name).is_some_and(|s| s.linked))
+    };
     let (kind, scalar) = match n.idname.as_str() {
         "ShaderNodeVolumeAbsorption" => (1u32, "Density"),
-        "ShaderNodeVolumeScatter" if (0..=4).contains(&n.custom1) => (2, "Density"),
-        "ShaderNodeVolumePrincipled" => (3, "Density"),
+        "ShaderNodeVolumeScatter" if (0..=4).contains(&n.custom1) => {
+            if any_linked(&["Anisotropy", "IOR", "Backscatter", "Alpha", "Diameter"]) {
+                let phase = match n.custom1 {
+                    0 => "Henyey-Greenstein",
+                    1 => "Fournier-Forand",
+                    2 => "Draine",
+                    3 => "Rayleigh",
+                    _ => "Mie",
+                };
+                return Some(
+                    Definition::new("scatter_volume")
+                        .input("Color", "color")
+                        .input("Density", "density")
+                        .input("Anisotropy", "anisotropy")
+                        .input("IOR", "IOR")
+                        .input("Backscatter", "backscatter")
+                        .input("Alpha", "alpha")
+                        .input("Diameter", "diameter")
+                        .param("phase", Value::Enum(phase.to_owned()))
+                        .output_at(0, "volume"),
+                );
+            }
+            (2, "Density")
+        }
+        "ShaderNodeVolumePrincipled" => {
+            if any_linked(&[
+                "Anisotropy",
+                "Absorption Color",
+                "Emission Strength",
+                "Emission Color",
+                "Blackbody Intensity",
+                "Blackbody Tint",
+                "Temperature",
+            ]) {
+                let attr = |key, fallback: &str| {
+                    n.input(key)
+                        .and_then(|s| s.default.as_str())
+                        .unwrap_or(fallback)
+                        .to_owned()
+                };
+                return Some(
+                    Definition::new("principled_volume")
+                        .input("Color", "color")
+                        .input("Density", "density")
+                        .input("Anisotropy", "anisotropy")
+                        .input("Absorption Color", "absorption_color")
+                        .input("Emission Strength", "emission_strength")
+                        .input("Emission Color", "emission_color")
+                        .input("Blackbody Intensity", "blackbody_intensity")
+                        .input("Blackbody Tint", "blackbody_tint")
+                        .input("Temperature", "temperature")
+                        .param("color_attribute", Value::Str(attr("Color Attribute", "")))
+                        .param(
+                            "density_attribute",
+                            Value::Str(attr("Density Attribute", "density")),
+                        )
+                        .param(
+                            "temperature_attribute",
+                            Value::Str(attr("Temperature Attribute", "temperature")),
+                        )
+                        .output_at(0, "volume"),
+                );
+            }
+            (3, "Density")
+        }
         "ShaderNodeBsdfHairPrincipled" => return principled_hair(file, n),
         "ShaderNodeBsdfHair" => (6, "RoughnessU"),
         _ => return None,
@@ -129,7 +197,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> 
         }
         6 => {
             push(number("Offset", 0.))?;
-            push(number("RoughnessV", 0.2))?;
+            push(number("RoughnessV", 1.0))?;
             bytes.extend(u32::from(n.custom1 == 1).to_le_bytes());
         }
         5 => bytes
@@ -141,7 +209,7 @@ pub(super) fn describe(file: &Blend<'_>, n: &BlenderNode) -> Option<Definition> 
         .input(scalar, "strength")
         .param(
             "strength",
-            Value::F32(if kind == 6 { 0.2 } else { 1. }),
+            Value::F32(if kind == 6 { 0.1 } else { 1. }),
         )
         .output_at(0, "emission");
     def.closure = Some(bytes);

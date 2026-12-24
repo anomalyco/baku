@@ -423,8 +423,54 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         .map(|f| f.float(""))
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(1.0);
+    let pixel_aspect_x = source
+        .field("r.xasp")
+        .map(|f| f.float(""))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let pixel_aspect_y = source
+        .field("r.yasp")
+        .map(|f| f.float(""))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let world_use_shadows = property(world_cycles, "use_shadows").is_none_or(|v| v != 0.0);
+    let world_use_caustics = property(world_cycles, "is_caustics_light").is_some_and(|v| v != 0.0);
+    let world_max_bounces = property(world_cycles, "max_bounces")
+        .filter(|v| v.is_finite() && *v >= 0.0 && (*v as f64) < i32::MAX as f64)
+        .map_or(1024u32, |v| v as u32);
+    let cam_data = source
+        .follow("camera")
+        .and_then(|ob| ob.follow("data"))
+        .filter(|d| d.ty() == "Camera");
+    let cam_is_pano = cam_data.is_some_and(|c| c.int("type") == 2);
+    let pano_type = if cam_is_pano {
+        cam_data
+            .and_then(|c| c.field("panorama_type"))
+            .map(|f| f.int(""))
+            .filter(|v| (0..=6).contains(v))
+            .unwrap_or(2) as u8
+    } else {
+        0u8
+    };
+    let fisheye_fov = cam_data
+        .and_then(|c| c.field("fisheye_fov"))
+        .map(|f| f.float(""))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(std::f32::consts::PI);
+    let fisheye_lens = cam_data
+        .and_then(|c| c.field("fisheye_lens"))
+        .map(|f| f.float(""))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(10.5);
+    let need_v2 = canon(pixel_aspect_x) != 1.0
+        || canon(pixel_aspect_y) != 1.0
+        || !world_use_shadows
+        || world_use_caustics
+        || world_max_bounces != 1024
+        || cam_is_pano;
     let display_device = if display == "sRGB" { "" } else { display };
-    let defaults = flags == 0
+    let defaults = !need_v2
+        && flags == 0
         && canon(adaptive_threshold) == 0.01
         && adaptive_min_samples == 0
         && min_bounce == 0
@@ -441,7 +487,7 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         && display_device.is_empty();
     if !defaults {
         let mut data = b"BACYC001".to_vec();
-        data.extend(1u32.to_le_bytes());
+        data.extend((if need_v2 { 2u32 } else { 1u32 }).to_le_bytes());
         data.extend(flags.to_le_bytes());
         data.extend(canon(adaptive_threshold).to_le_bytes());
         data.extend(adaptive_min_samples.to_le_bytes());
@@ -458,6 +504,17 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) -> Res
         data.extend(canon(dither_intensity).to_le_bytes());
         data.extend((display_device.len() as u32).to_le_bytes());
         data.extend(display_device.as_bytes());
+        if need_v2 {
+            data.extend(canon(pixel_aspect_x).to_le_bytes());
+            data.extend(canon(pixel_aspect_y).to_le_bytes());
+            let world_flags = u8::from(world_use_shadows) | (u8::from(world_use_caustics) << 1);
+            data.push(world_flags);
+            data.extend(world_max_bounces.to_le_bytes());
+            data.push(u8::from(cam_is_pano));
+            data.push(pano_type);
+            data.extend(canon(fisheye_fov).to_le_bytes());
+            data.extend(canon(fisheye_lens).to_le_bytes());
+        }
         let hash = wire::slab_hash(13, 1, 1, data.len() as u64, &data);
         scene.assets.0.insert(hash[..16].try_into().unwrap(), data);
     }

@@ -1422,7 +1422,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       pose.motion == Hash{} && !motions.match(pose))
     pose.transform = evaluated;
   if (sync.camera != cameras.at(active_cam_id) || sync.matrix != pose.transform ||
-      sync.width != settings.width || sync.height != settings.height) {
+      sync.width != settings.width || sync.height != settings.height ||
+      sync.profile.pixel_aspect_x != profile.pixel_aspect_x ||
+      sync.profile.pixel_aspect_y != profile.pixel_aspect_y ||
+      sync.profile.cam_is_pano != profile.cam_is_pano ||
+      sync.profile.pano_type != profile.pano_type ||
+      sync.profile.fisheye_fov != profile.fisheye_fov ||
+      sync.profile.fisheye_lens != profile.fisheye_lens) {
     sync.camera = cameras.at(active_cam_id);
     sync.matrix = pose.transform;
     sync.width = settings.width;
@@ -1439,7 +1445,9 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
           camera_matrix[j] *= inv;
       }
     }
-    add_camera(scene, c, camera_matrix, sync.width, sync.height);
+    add_camera(scene, c, camera_matrix, sync.width, sync.height, profile.pixel_aspect_x,
+               profile.pixel_aspect_y, profile.cam_is_pano, profile.pano_type,
+               profile.fisheye_fov, profile.fisheye_lens);
     ++changes.camera;
   }
 
@@ -1515,7 +1523,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   require(world_graph != Hash{} || visibility == 63, "unsupported visibility on empty world");
   bool replace = world_graph != sync.world.hash || visibility != sync.visibility ||
                  profile.world_mis != sync.profile.world_mis ||
-                 profile.map_resolution != sync.profile.map_resolution;
+                 profile.map_resolution != sync.profile.map_resolution ||
+                 profile.world_use_shadows != sync.profile.world_use_shadows ||
+                 profile.world_max_bounces != sync.profile.world_max_bounces ||
+                 profile.world_use_caustics != sync.profile.world_use_caustics;
   if (sync.profile != profile) {
     changes.structural = true;
     sync.profile = profile;
@@ -1527,7 +1538,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     if (sync.background)
       remove_light(scene, sync.background);
     sync.background = add_world(scene, background, visibility, profile.world_mis,
-                                profile.map_resolution);
+                                profile.map_resolution, profile.world_use_shadows,
+                                profile.world_max_bounces, profile.world_use_caustics);
     sync.visibility = visibility;
     sync.world.hash = world_graph;
     changes.structural = true;
