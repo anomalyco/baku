@@ -75,6 +75,7 @@ impl SpecRegistry {
                 | "spatial.lasso"
                 | "scene.lint"
                 | "rigid.solve"
+                | "snow.solve"
                 | "rigid.presets"
                 | "mocap.import_bvh"
                 | "mocap.import_smpl"

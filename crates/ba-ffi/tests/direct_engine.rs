@@ -2785,7 +2785,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 266 * std::mem::size_of::<usize>()
+        8 + 270 * std::mem::size_of::<usize>()
     );
 }
 
@@ -3275,4 +3275,309 @@ fn direct_engine_material_edits_cow_rollback_roundtrip_and_linear_scaling() {
     // 5. Rolling all the way back to the initial checkpoint is also SHA-256 identical.
     engine.restore(&base_cp).unwrap();
     assert_eq!(Sha256::digest(engine.exact_save()), base_sha);
+}
+
+fn snow_test_config(last_frame: u32) -> BaSnowConfig {
+    BaSnowConfig {
+        cell: 0.04,
+        fps: 24.0,
+        min: [-0.5, -0.5, -0.1],
+        max: [0.5, 0.5, 0.6],
+        gravity: [0.0, 0.0, -9.81],
+        substeps: 2,
+        courant: 0.45,
+        rest_speed: 0.03,
+        rest_frames: 5,
+        measure_contact: 1,
+        last_frame,
+    }
+}
+
+fn register_test_snow(s: u64, ball: u32, ground: u32) {
+    let cfg = snow_test_config(6);
+    let mut packed = BaSnowMaterial::default();
+    ok(
+        unsafe { ba_snow_material(c"packed".as_ptr(), &mut packed) },
+        "snow material packed",
+    );
+    let mat = [packed];
+    let solids = [
+        BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p0: [0.0, 0.0, 0.0],
+            p1: [0.0, 0.0, 1.0],
+            friction: 0.6,
+            adhesion: 300.0,
+            ..Default::default()
+        },
+        BaSnowSolid {
+            id: ball,
+            kind: BA_SNOW_SOLID_MESH,
+            friction: 0.3,
+            adhesion: 0.0,
+            ..Default::default()
+        },
+    ];
+    let cover = BaSnowCover {
+        depth_m: 0.08,
+        min: [-0.4, -0.4],
+        max: [0.4, 0.4],
+        first_receiver: 0,
+        receiver_count: 1,
+        ..Default::default()
+    };
+    let receivers = [ground];
+    let look = BaSnowLook::default();
+    let mut out = 0u32;
+    ok(
+        unsafe {
+            ba_scene_snow(
+                s,
+                &cfg,
+                mat.as_ptr(),
+                1,
+                solids.as_ptr(),
+                solids.len(),
+                &cover,
+                1,
+                receivers.as_ptr(),
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &look,
+                std::ptr::null(),
+                &mut out,
+            )
+        },
+        "scene_snow",
+    );
+    assert_eq!(out, 0);
+}
+
+fn snow_test_engine() -> (NativeEngine, EngineOverlay) {
+    let mut engine = NativeEngine::new().unwrap();
+    create_mesh_object(&mut engine, "Ground", &plane_geometry());
+    let ball = create_mesh_object(&mut engine, "Ball", &cube_geometry());
+    engine.set_vec(ball, "scale", &[0.08, 0.08, 0.08]).unwrap();
+    let light_data = engine.create(Kind::Light, "SnowLight").unwrap();
+    let light_object = engine.create_object("SnowLight", Some(light_data)).unwrap();
+    engine
+        .set_vec(light_object, "location", &[2.0, -2.0, 4.0])
+        .unwrap();
+    engine
+        .set_json(light_data, "energy", serde_json::json!(800.0))
+        .unwrap();
+    let camera_data = engine.create(Kind::Camera, "SnowCamera").unwrap();
+    let camera_object = engine.create_object("SnowCamera", Some(camera_data)).unwrap();
+    engine
+        .set_vec(camera_object, "location", &[0.0, -2.0, 1.2])
+        .unwrap();
+    let scene = engine.active_scene().unwrap();
+    engine.set_ptr(scene, "camera", Some(camera_object)).unwrap();
+    engine.flush_deferred().unwrap();
+    (engine, EngineOverlay::default())
+}
+
+fn key_test_ball(s: u64, ball: u32) {
+    for frame in 0..=6u32 {
+        let z = 0.5 - 0.4 * (frame as f32 / 6.0);
+        ok(
+            ba_scene_pose(s, ball, 3, frame, 0.0, 0.0, z),
+            "key ball location",
+        );
+    }
+}
+
+fn decode_exported_snapshot(descriptor: &[u8], arena: &[u8]) -> ba_scene_graph::Snapshot {
+    assert!(descriptor.len() >= 128 && &descriptor[..4] == b"BSG1");
+    let count = u32::from_le_bytes(descriptor[24..28].try_into().unwrap()) as usize;
+    assert_eq!(descriptor.len(), 128 + count * 64);
+    let mut offset = 0usize;
+    let mut payloads = Vec::new();
+    for index in 0..count {
+        let row = &descriptor[128 + index * 64..128 + (index + 1) * 64];
+        let length = u64::from_le_bytes(row[48..56].try_into().unwrap()) as usize;
+        payloads.extend_from_slice(&arena[offset..offset + length]);
+        let padding = if length == 0 {
+            64
+        } else {
+            (64 - length % 64) % 64
+        };
+        offset += length + padding;
+    }
+    assert_eq!(offset, arena.len());
+    ba_scene_graph::Snapshot::read_payloads(
+        descriptor,
+        std::io::Cursor::new(&payloads),
+        payloads.len() as u64,
+    )
+    .unwrap()
+}
+
+fn export_scene_snapshot(
+    engine: &mut NativeEngine,
+    overlay: &mut EngineOverlay,
+    frame: u32,
+) -> ba_scene_graph::Snapshot {
+    let temp = tempfile::tempdir().unwrap();
+    let descriptor_path = temp.path().join("scene.bsg1");
+    let arena_path = temp.path().join("scene.arena");
+    let descriptor_c = CString::new(descriptor_path.to_str().unwrap()).unwrap();
+    let arena_c = CString::new(arena_path.to_str().unwrap()).unwrap();
+    let ((), _) = with_engine_scene_overlay(engine, overlay, |scene| {
+        ok(ba_scene_frame(scene, frame), "scene frame");
+        ok(
+            unsafe {
+                ba_scene_export_bsg1(scene, descriptor_c.as_ptr(), arena_c.as_ptr(), 64, 40, 1)
+            },
+            "scene_export_bsg1",
+        );
+    });
+    let descriptor = std::fs::read(descriptor_path).unwrap();
+    let arena = std::fs::read(arena_path).unwrap();
+    decode_exported_snapshot(&descriptor, &arena)
+}
+
+fn snapshot_string(snapshot: &ba_scene_graph::Snapshot, hash: ba_scene_graph::H) -> Option<String> {
+    let bytes = snapshot.bytes(hash)?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    std::str::from_utf8(bytes.get(8..8 + len)?).ok().map(str::to_owned)
+}
+
+fn snapshot_entity_named(
+    snapshot: &ba_scene_graph::Snapshot,
+    name: &str,
+) -> Option<ba_scene_graph::Entity> {
+    ba_core::scene::entities(snapshot)
+        .find(|entity| snapshot_string(snapshot, entity.name).as_deref() == Some(name))
+}
+
+fn snow_center_top(
+    snapshot: &ba_scene_graph::Snapshot,
+    entity: &ba_scene_graph::Entity,
+    radius: f32,
+) -> f32 {
+    let mesh = snapshot.mesh_view(entity.geometry).unwrap();
+    let mut top = f32::NEG_INFINITY;
+    for index in 0..mesh.positions.len() {
+        let p = mesh.position(index).unwrap();
+        if p[0].abs() <= radius && p[1].abs() <= radius {
+            top = top.max(p[2]);
+        }
+    }
+    assert!(top.is_finite(), "no snow surface near the ball path");
+    top
+}
+
+#[test]
+fn direct_engine_snow_snapshot_shows_keyed_print_and_motion() {
+    let (mut engine, mut overlay) = snow_test_engine();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                ok(ba_camera_set_shutter(scene, 0.5), "camera shutter");
+                key_test_ball(scene, find_id(scene, "Ball"));
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["snow_sources"], 1);
+
+    let frame0 = export_scene_snapshot(&mut engine, &mut overlay, 0);
+    let frame6 = export_scene_snapshot(&mut engine, &mut overlay, 6);
+    let entity = snapshot_entity_named(&frame6, "Snow.0.Surface")
+        .expect("snow surface missing from frame 6 snapshot");
+    let view = frame6.mesh_view(entity.geometry).unwrap();
+    assert!(!view.positions.is_empty());
+    assert!(view.normals.is_some(), "snow surface must carry normals");
+    assert_eq!(view.tri_material.len(), view.indices.len());
+    assert_ne!(view.record.deform, ba_scene_graph::NULL, "snow must carry velocity motion");
+    assert!(frame6.material(view.slots[0]).is_some(), "snow material missing");
+    assert!(
+        frame6.slabs().any(|slab| {
+            let bytes = slab.bytes();
+            bytes.starts_with(b"BAATTR02")
+                && bytes
+                    .windows(b".cycles.attr.snow_state".len())
+                    .any(|window| window == b".cycles.attr.snow_state")
+        }),
+        "snow_state attribute asset missing"
+    );
+    let surface0 = snapshot_entity_named(&frame0, "Snow.0.Surface").unwrap();
+    let top0 = snow_center_top(&frame0, &surface0, 0.06);
+    let top6 = snow_center_top(&frame6, &entity, 0.06);
+    assert!(
+        (top6 - top0).abs() > 0.01,
+        "keyed solid must leave a print in the snow surface: frame 0 top {top0}, frame 6 top {top6}"
+    );
+    let mut contact = [0.0f32; 6];
+    let ((), _) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| {
+        ok(
+            unsafe { ba_scene_snow_contact(scene, 0, 1, contact.as_mut_ptr()) },
+            "snow contact",
+        );
+    });
+    assert!(
+        contact.iter().any(|value| value.abs() > 1e-6),
+        "keyed solid must load the snow: {contact:?}"
+    );
+
+    let steps = overlay.total_snow_sim_steps();
+    assert!(steps > 0);
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    assert_eq!(overlay.total_snow_sim_steps(), steps, "warm rerun reuses source");
+    let mut stats = BaSnowStats::default();
+    let ((), _) = with_engine_scene_overlay(&mut engine, &mut overlay, |scene| {
+        ok(unsafe { ba_scene_snow_stats(scene, 0, &mut stats) }, "snow stats");
+    });
+    assert_eq!(stats.frame, 6);
+    let _ = export_scene_snapshot(&mut engine, &mut overlay, 2);
+}
+
+#[test]
+fn direct_engine_snow_checkpoint_restore_removes_sources() {
+    let (mut engine, mut overlay) = snow_test_engine();
+    let before = engine.exact_save().to_vec();
+    let engine_checkpoint = engine.checkpoint();
+    let overlay_checkpoint = overlay.checkpoint();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                key_test_ball(scene, find_id(scene, "Ball"));
+                register_test_snow(scene, find_id(scene, "Ball"), find_id(scene, "Ground"));
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    assert_eq!(overlay.snow_source_count(), 1);
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 2);
+    assert!(snapshot_entity_named(&snapshot, "Snow.0.Surface").is_some());
+
+    overlay.restore(&overlay_checkpoint);
+    engine.restore(&engine_checkpoint).unwrap();
+    assert_eq!(overlay.snow_source_count(), 0);
+    assert_eq!(engine.exact_save(), before.as_slice());
+    let qa = engine_qa_summary_with_overlay(&engine, Some(&overlay));
+    assert_eq!(qa["snow_sources"], 0);
+    let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 0);
+    assert!(snapshot_entity_named(&snapshot, "Snow.0.Surface").is_none());
 }

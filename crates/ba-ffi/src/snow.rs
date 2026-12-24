@@ -1,0 +1,2982 @@
+//! Native GPU snow sources. Frames are cached as `.bsnow` files keyed by the
+//! full configuration so a shot simulates once and renders many times.
+use super::*;
+use ba_fluid_gpu::{
+    collider::{ColliderKeyframe, ColliderShape, TriangleMeshData},
+    gas_solver::{GasBrickData, GasVolumeFrame},
+    vdb_writer,
+};
+use ba_scene_graph::MaterialGraph;
+use ba_snow_gpu::{
+    AirKind, AirborneSnow, Cover, PowderConfig, SnowCollider, SnowConfig, SnowFrame, SnowMaterial,
+    SnowSceneConfig, SnowSession, SnowStats as CoreStats, SnowfallConfig, Surface, Volume,
+    VolumeShape, WindConfig, cache,
+    cover::CoverConfig,
+    crystal::{self, Mist},
+};
+use glam::{Mat4, Quat, Vec3};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+pub mod snow_recipe {
+    pub const SNOW_MATERIAL: &str = "Snow.Look";
+    pub const FLAKE_MATERIAL: &str = "Snow.Flake";
+    pub const GRAIN: f32 = 1.0;
+    /// Share of ice facets that can flash.
+    pub const SPARKLE: f32 = 0.018;
+    pub const PACKED_RANGE: [f32; 4] = [0.04, 0.5, 0.0, 1.0];
+    pub const TINT_POS: [f32; 3] = [0.0, 0.45, 1.0];
+    pub const TINT_COLORS: [[f32; 4]; 3] = [
+        [0.93, 0.95, 0.975, 1.0],
+        [0.86, 0.90, 0.95, 1.0],
+        [0.70, 0.79, 0.89, 1.0],
+    ];
+    pub const PATCH_NOISE: [f32; 3] = [3.0, 4.0, 0.55];
+    pub const MOTTLE_RANGE: [f32; 4] = [0.3, 0.7, 0.95, 1.0];
+    pub const CLOD_NOISE: [f32; 3] = [55.0, 3.0, 0.5];
+    pub const FINE_NOISE: [f32; 3] = [420.0, 5.0, 0.7];
+    /// Relief of whole and of broken snow, then its height in metres.
+    pub const CLOD_BUMP: [f32; 3] = [0.35, 1.15, 0.006];
+    pub const FINE_BUMP: [f32; 3] = [0.5, 0.95, 0.0016];
+    pub const BROKEN_RANGE: [f32; 2] = [0.15, 0.85];
+    pub const ROUGH_RANGE: [f32; 4] = [0.0, 1.0, 0.82, 0.42];
+    pub const DEPTH_RANGE: [f32; 4] = [0.0, 1.0, 0.016, 0.0015];
+    pub const SUBSURFACE_WEIGHT: f32 = 1.0;
+    pub const SUBSURFACE_RADIUS: [f32; 3] = [0.55, 0.76, 1.0];
+    pub const SPECULAR: f32 = 0.32;
+    pub const VORONOI_SCALE: f32 = 1250.0;
+    pub const TILT_CENTER: [f32; 3] = [0.5, 0.5, 0.5];
+    pub const FACET_SCALE: f32 = 1.5;
+    pub const SPARKLE_WIDTH: f32 = 0.004;
+    pub const SPARKLE_TO: [f32; 2] = [0.0, 0.6];
+    pub const MIRROR_COLOR: [f32; 3] = [0.95, 0.97, 1.0];
+    pub const MIRROR_ROUGHNESS: f32 = 0.13;
+    pub const FLAKE_COLOR: [f32; 3] = [0.93, 0.955, 0.99];
+    pub const FLAKE_ROUGHNESS: f32 = 0.28;
+    pub const FLAKE_TRANSMISSION: f32 = 0.35;
+    pub const FLAKE_IOR: f32 = 1.31;
+    pub const FLAKE_SPECULAR: f32 = 0.6;
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowMaterial {
+    pub density: f32,
+    pub youngs: f32,
+    pub poisson: f32,
+    pub stiffening: f32,
+    pub crush: f32,
+    pub crush_hardening: f32,
+    pub tensile: f32,
+    pub cohesion: f32,
+    pub strength_hardening: f32,
+    pub friction_deg: f32,
+    pub crack_opening: f32,
+    pub crack_slip: f32,
+    pub healing: f32,
+    pub sinter_time: f32,
+    pub residual: f32,
+    pub displacement: f32,
+    pub damping: f32,
+    pub variation: f32,
+    pub wetness: f32,
+}
+
+impl Default for BaSnowMaterial {
+    fn default() -> Self {
+        Self::from(SnowMaterial::powder())
+    }
+}
+
+impl From<SnowMaterial> for BaSnowMaterial {
+    fn from(m: SnowMaterial) -> Self {
+        Self {
+            density: m.density,
+            youngs: m.youngs,
+            poisson: m.poisson,
+            stiffening: m.stiffening,
+            crush: m.crush,
+            crush_hardening: m.crush_hardening,
+            tensile: m.tensile,
+            cohesion: m.cohesion,
+            strength_hardening: m.strength_hardening,
+            friction_deg: m.friction_deg,
+            crack_opening: m.crack_opening,
+            crack_slip: m.crack_slip,
+            healing: m.healing,
+            sinter_time: m.sinter_time,
+            residual: m.residual,
+            displacement: m.displacement,
+            damping: m.damping,
+            variation: m.variation,
+            wetness: m.wetness,
+        }
+    }
+}
+
+impl From<BaSnowMaterial> for SnowMaterial {
+    fn from(m: BaSnowMaterial) -> Self {
+        Self {
+            density: m.density,
+            youngs: m.youngs,
+            poisson: m.poisson,
+            stiffening: m.stiffening,
+            crush: m.crush,
+            crush_hardening: m.crush_hardening,
+            tensile: m.tensile,
+            cohesion: m.cohesion,
+            strength_hardening: m.strength_hardening,
+            friction_deg: m.friction_deg,
+            crack_opening: m.crack_opening,
+            crack_slip: m.crack_slip,
+            healing: m.healing,
+            sinter_time: m.sinter_time,
+            residual: m.residual,
+            displacement: m.displacement,
+            damping: m.damping,
+            variation: m.variation,
+            wetness: m.wetness,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowConfig {
+    pub cell: f32,
+    pub fps: f32,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub gravity: [f32; 3],
+    pub substeps: u32,
+    pub courant: f32,
+    pub rest_speed: f32,
+    pub rest_frames: u32,
+    pub measure_contact: u32,
+    pub last_frame: u32,
+}
+
+impl Default for BaSnowConfig {
+    fn default() -> Self {
+        let c = SnowConfig::default();
+        Self {
+            cell: c.cell,
+            fps: c.fps,
+            min: c.min,
+            max: c.max,
+            gravity: c.gravity,
+            substeps: c.substeps,
+            courant: c.courant,
+            rest_speed: c.rest_speed,
+            rest_frames: c.rest_frames,
+            measure_contact: 0,
+            last_frame: 24,
+        }
+    }
+}
+
+pub const BA_SNOW_SOLID_MESH: u32 = 0;
+pub const BA_SNOW_SOLID_PLANE: u32 = 1;
+pub const BA_SNOW_SOLID_BOX: u32 = 2;
+pub const BA_SNOW_SOLID_SPHERE: u32 = 3;
+pub const BA_SNOW_SOLID_CAPSULE: u32 = 4;
+pub const BA_SNOW_SOLID_CYLINDER: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowSolid {
+    pub id: u32,
+    pub kind: u32,
+    pub p0: [f32; 3],
+    pub p1: [f32; 3],
+    pub r: f32,
+    pub h: f32,
+    pub friction: f32,
+    pub adhesion: f32,
+    pub shell: f32,
+}
+
+impl Default for BaSnowSolid {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: BA_SNOW_SOLID_MESH,
+            p0: [0.0; 3],
+            p1: [0.0; 3],
+            r: 0.0,
+            h: 0.0,
+            friction: 0.35,
+            adhesion: 60.0,
+            shell: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowCover {
+    pub depth_m: f32,
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub max_slope_deg: f32,
+    pub edge_rounding_m: f32,
+    pub overhang_m: f32,
+    pub undulation: f32,
+    pub undulation_scale_m: f32,
+    pub grain: f32,
+    pub clearance_m: f32,
+    pub sky_exposure: f32,
+    pub wind: [f32; 2],
+    pub material: u32,
+    pub seed: u32,
+    pub first_receiver: u32,
+    pub receiver_count: u32,
+    /// `receiver_count` flags; null lets every receiver hold snow.
+    pub holds: *const u32,
+}
+
+impl Default for BaSnowCover {
+    fn default() -> Self {
+        let c = CoverConfig::default();
+        Self {
+            depth_m: c.depth_m,
+            min: c.min,
+            max: c.max,
+            max_slope_deg: c.max_slope_deg,
+            edge_rounding_m: c.edge_rounding_m,
+            overhang_m: c.overhang_m,
+            undulation: c.undulation,
+            undulation_scale_m: c.undulation_scale_m,
+            grain: c.grain,
+            clearance_m: c.clearance_m,
+            sky_exposure: c.sky_exposure,
+            wind: c.wind,
+            material: c.material,
+            seed: c.seed,
+            first_receiver: 0,
+            receiver_count: 0,
+            holds: std::ptr::null(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaSnowVolumeKind {
+    Box = 0,
+    Ball = 1,
+    Mesh = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaSnowVolume {
+    pub kind: u32,
+    pub id: u32,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub velocity: [f32; 3],
+    pub material: u32,
+    pub at_rest: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowWind {
+    pub velocity: [f32; 3],
+    pub gust: f32,
+    pub turbulence: f32,
+    pub eddy: f32,
+    pub cell: f32,
+    pub seed: u32,
+}
+
+impl Default for BaSnowWind {
+    fn default() -> Self {
+        let w = WindConfig::default();
+        Self {
+            velocity: w.velocity,
+            gust: w.gust,
+            turbulence: w.turbulence,
+            eddy: w.eddy,
+            cell: w.cell,
+            seed: w.seed,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowFall {
+    pub flakes: u32,
+    pub size: [f32; 2],
+    pub mix: [f32; 4],
+    pub accumulation: f32,
+    pub material: u32,
+    pub seed: u32,
+}
+
+impl Default for BaSnowFall {
+    fn default() -> Self {
+        let f = SnowfallConfig::default();
+        Self {
+            flakes: f.flakes,
+            size: f.size,
+            mix: f.mix,
+            accumulation: f.accumulation,
+            material: f.material,
+            seed: f.seed,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowPowder {
+    pub capacity: u32,
+    pub threshold: f32,
+    pub rate: f32,
+    pub radius: [f32; 2],
+    pub seed: u32,
+}
+
+impl Default for BaSnowPowder {
+    fn default() -> Self {
+        let p = PowderConfig::default();
+        Self {
+            capacity: p.capacity,
+            threshold: p.threshold,
+            rate: p.rate,
+            radius: p.radius,
+            seed: p.seed,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BaSnowLook {
+    pub snow_material: u32,
+    pub flake_material: u32,
+    pub powder_material: u32,
+    pub show_powder_mesh: u32,
+    pub mist_density: f32,
+    pub mist_cell: f32,
+}
+
+impl Default for BaSnowLook {
+    fn default() -> Self {
+        Self {
+            snow_material: u32::MAX,
+            flake_material: u32::MAX,
+            powder_material: u32::MAX,
+            show_powder_mesh: 1,
+            mist_density: 0.0,
+            mist_cell: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaSnowStats {
+    pub frame: u32,
+    pub substeps: u32,
+    pub sorts: u32,
+    pub particles: u32,
+    pub active: u32,
+    pub blocks: u32,
+    pub active_blocks: u32,
+    pub grid_blocks: u32,
+    pub escaped: u32,
+    pub limited: u32,
+    pub max_speed: f32,
+}
+
+impl From<&CoreStats> for BaSnowStats {
+    fn from(s: &CoreStats) -> Self {
+        Self {
+            frame: s.frame,
+            substeps: s.substeps,
+            sorts: s.sorts,
+            particles: s.particles,
+            active: s.active,
+            blocks: s.blocks,
+            active_blocks: s.active_blocks,
+            grid_blocks: s.grid_blocks,
+            escaped: s.escaped,
+            limited: s.limited,
+            max_speed: s.max_speed,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<BaSnowMaterial>() == 76);
+    assert!(size_of::<BaSnowConfig>() == 68);
+    assert!(size_of::<BaSnowSolid>() == 52);
+    assert!(size_of::<BaSnowCover>() == 88);
+    assert!(size_of::<BaSnowVolume>() == 68);
+    assert!(size_of::<BaSnowWind>() == 32);
+    assert!(size_of::<BaSnowFall>() == 40);
+    assert!(size_of::<BaSnowPowder>() == 24);
+    assert!(size_of::<BaSnowLook>() == 24);
+    assert!(size_of::<BaSnowStats>() == 44);
+};
+
+fn mist_frame(mist: &Mist) -> GasVolumeFrame {
+    let [nx, ny, nz] = mist.dims;
+    let mut active_bricks = Vec::new();
+    if mist.cell > 0.0 && nx > 0 && ny > 0 && nz > 0 {
+        let brick = ba_fluid_gpu::config::BRICK_DIM;
+        let bx = nx.div_ceil(brick);
+        let by = ny.div_ceil(brick);
+        let bz = nz.div_ceil(brick);
+        for z in 0..bz {
+            for y in 0..by {
+                for x in 0..bx {
+                    let mut data = GasBrickData::new([x, y, z], 0.0);
+                    let mut any = false;
+                    for lz in 0..brick {
+                        for ly in 0..brick {
+                            for lx in 0..brick {
+                                let (gx, gy, gz) = (x * brick + lx, y * brick + ly, z * brick + lz);
+                                if gx < nx && gy < ny && gz < nz {
+                                    let idx = ((gz * ny + gy) * nx + gx) as usize;
+                                    let value = mist.density.get(idx).copied().unwrap_or(0.0);
+                                    if value != 0.0 {
+                                        any = true;
+                                    }
+                                    data.density[GasBrickData::voxel_index(lx, ly, lz)] = value;
+                                }
+                            }
+                        }
+                    }
+                    if any {
+                        active_bricks.push(data);
+                    }
+                }
+            }
+        }
+    }
+    GasVolumeFrame {
+        frame: 0,
+        resolution: mist.dims,
+        domain_min: mist.origin,
+        voxel_size: mist.cell,
+        active_bricks,
+        total_density: 0.0,
+        max_temp_k: 0.0,
+        step_ms: 0.0,
+    }
+}
+
+struct ConfigHasher(blake3::Hasher);
+
+impl ConfigHasher {
+    fn new() -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"ba_scene_snow_v1");
+        Self(h)
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.update(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.update(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.update(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.update(&v.to_bits().to_le_bytes());
+    }
+    fn bool(&mut self, v: bool) {
+        self.0.update(&[u8::from(v)]);
+    }
+    fn len(&mut self, n: usize) -> anyhow::Result<()> {
+        self.u64(u64::try_from(n).map_err(|_| anyhow::anyhow!("snow input length overflow"))?);
+        Ok(())
+    }
+    fn vec2(&mut self, v: [f32; 2]) {
+        for x in v {
+            self.f32(x);
+        }
+    }
+    fn vec3(&mut self, v: [f32; 3]) {
+        for x in v {
+            self.f32(x);
+        }
+    }
+    fn vec4(&mut self, v: [f32; 4]) {
+        for x in v {
+            self.f32(x);
+        }
+    }
+    fn opt_f32(&mut self, v: Option<f32>) {
+        self.bool(v.is_some());
+        if let Some(x) = v {
+            self.f32(x);
+        }
+    }
+    fn opt_vec3(&mut self, v: Option<[f32; 3]>) {
+        self.bool(v.is_some());
+        if let Some(x) = v {
+            self.vec3(x);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.u64(s.len() as u64);
+        self.0.update(s.as_bytes());
+    }
+    fn finish(self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+}
+
+fn hash_surface(h: &mut ConfigHasher, s: &Surface) -> anyhow::Result<()> {
+    h.bool(s.holds_snow);
+    h.len(s.vertices.len())?;
+    for v in &s.vertices {
+        h.vec3(*v);
+    }
+    h.len(s.triangles.len())?;
+    for t in &s.triangles {
+        for i in *t {
+            h.u32(i);
+        }
+    }
+    Ok(())
+}
+
+fn hash_scene_config(config: &SnowSceneConfig) -> anyhow::Result<ConfigHasher> {
+    let mut h = ConfigHasher::new();
+    h.0.update(&ba_snow_gpu::revision());
+    let c = &config.solver;
+    h.f32(c.cell);
+    h.f32(c.fps);
+    h.vec3(c.min);
+    h.vec3(c.max);
+    h.vec3(c.gravity);
+    h.u32(c.substeps);
+    h.f32(c.courant);
+    h.f32(c.rest_speed);
+    h.u32(c.rest_frames);
+    h.bool(c.measure_contact);
+    h.u32(c.materials.len() as u32);
+    for m in &c.materials {
+        for v in [
+            m.density,
+            m.youngs,
+            m.poisson,
+            m.stiffening,
+            m.crush,
+            m.crush_hardening,
+            m.tensile,
+            m.cohesion,
+            m.strength_hardening,
+            m.friction_deg,
+            m.crack_opening,
+            m.crack_slip,
+            m.healing,
+            m.sinter_time,
+            m.residual,
+            m.displacement,
+            m.damping,
+            m.variation,
+            m.wetness,
+        ] {
+            h.f32(v);
+        }
+    }
+    h.u32(c.colliders.len() as u32);
+    for col in &c.colliders {
+        let s = &col.solid;
+        h.str(&s.id);
+        h.vec3(s.linear_velocity);
+        h.vec3(s.angular_velocity);
+        h.bool(s.sticky);
+        h.opt_f32(s.friction_override);
+        h.opt_f32(s.adhesion_override);
+        h.bool(s.enabled);
+        h.opt_vec3(s.pivot);
+        h.u32(s.keyframes.len() as u32);
+        for k in &s.keyframes {
+            h.i32(k.frame);
+            h.vec3(k.translation);
+            h.vec4(k.rotation);
+        }
+        match &s.shape {
+            ColliderShape::Plane { normal, offset } => {
+                h.u32(0);
+                h.vec3(*normal);
+                h.f32(*offset);
+            }
+            ColliderShape::Box {
+                center,
+                half_extents,
+            } => {
+                h.u32(1);
+                h.vec3(*center);
+                h.vec3(*half_extents);
+            }
+            ColliderShape::Sphere { center, radius } => {
+                h.u32(2);
+                h.vec3(*center);
+                h.f32(*radius);
+            }
+            ColliderShape::Capsule { a, b, radius } => {
+                h.u32(3);
+                h.vec3(*a);
+                h.vec3(*b);
+                h.f32(*radius);
+            }
+            ColliderShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => {
+                h.u32(4);
+                h.vec3(*center);
+                h.f32(*radius);
+                h.f32(*half_height);
+            }
+            ColliderShape::TriangleMesh(mesh) => {
+                h.u32(5);
+                h.u32(mesh.vertices.len() as u32);
+                for v in &mesh.vertices {
+                    h.vec3(*v);
+                }
+                h.u32(mesh.triangles.len() as u32);
+                for t in &mesh.triangles {
+                    for i in *t {
+                        h.u32(i);
+                    }
+                }
+            }
+        }
+        h.f32(col.friction);
+        h.f32(col.adhesion);
+        h.f32(col.shell);
+    }
+    h.u32(config.covers.len() as u32);
+    for cover in &config.covers {
+        let cc = &cover.config;
+        h.f32(cc.depth_m);
+        h.vec2(cc.min);
+        h.vec2(cc.max);
+        h.f32(cc.max_slope_deg);
+        h.f32(cc.edge_rounding_m);
+        h.f32(cc.overhang_m);
+        h.f32(cc.undulation);
+        h.f32(cc.undulation_scale_m);
+        h.f32(cc.grain);
+        h.f32(cc.clearance_m);
+        h.f32(cc.sky_exposure);
+        h.vec2(cc.wind);
+        h.u32(cc.material);
+        h.u32(cc.seed);
+        h.u32(cover.surfaces.len() as u32);
+        for s in &cover.surfaces {
+            hash_surface(&mut h, s)?;
+        }
+    }
+    h.u32(config.volumes.len() as u32);
+    for v in &config.volumes {
+        match &v.shape {
+            VolumeShape::Box { min, max } => {
+                h.u32(0);
+                h.vec3(*min);
+                h.vec3(*max);
+            }
+            VolumeShape::Ball { center, radius } => {
+                h.u32(1);
+                h.vec3(*center);
+                h.f32(*radius);
+            }
+            VolumeShape::Mesh(s) => {
+                h.u32(2);
+                hash_surface(&mut h, s)?;
+            }
+        }
+        h.vec3(v.velocity);
+        h.u32(v.material);
+        h.bool(v.at_rest);
+    }
+    match &config.wind {
+        Some(w) => {
+            h.bool(true);
+            h.vec3(w.velocity);
+            h.f32(w.gust);
+            h.f32(w.turbulence);
+            h.f32(w.eddy);
+            h.f32(w.cell);
+            h.u32(w.seed);
+        }
+        None => h.bool(false),
+    }
+    match &config.fall {
+        Some(f) => {
+            h.bool(true);
+            h.u32(f.flakes);
+            h.vec2(f.size);
+            h.vec4(f.mix);
+            h.f32(f.accumulation);
+            h.u32(f.material);
+            h.u32(f.seed);
+        }
+        None => h.bool(false),
+    }
+    match &config.powder {
+        Some(p) => {
+            h.bool(true);
+            h.u32(p.capacity);
+            h.f32(p.threshold);
+            h.f32(p.rate);
+            h.vec2(p.radius);
+            h.u32(p.seed);
+        }
+        None => h.bool(false),
+    }
+    Ok(h)
+}
+
+type MeshData = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+fn world_mesh(scene: &Scene, id: u32) -> Result<MeshData> {
+    let (tri, _) = model::world_in(scene, id)?;
+    Ok((tri.positions, tri.indices))
+}
+
+fn validate_solid(solid: &BaSnowSolid) -> Result<()> {
+    if ![
+        solid.r,
+        solid.h,
+        solid.friction,
+        solid.adhesion,
+        solid.shell,
+        solid.p0[0],
+        solid.p0[1],
+        solid.p0[2],
+        solid.p1[0],
+        solid.p1[1],
+        solid.p1[2],
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return Err(invalid("non-finite snow solid"));
+    }
+    Ok(())
+}
+
+fn primitive_shape(solid: BaSnowSolid) -> Result<ColliderShape> {
+    Ok(match solid.kind {
+        BA_SNOW_SOLID_PLANE => {
+            let normal = Vec3::from(solid.p1);
+            if normal.length_squared() <= 1e-12 || !normal.is_finite() {
+                return Err(invalid("snow plane normal"));
+            }
+            let n = normal.normalize();
+            ColliderShape::Plane {
+                normal: n.to_array(),
+                offset: n.dot(Vec3::from(solid.p0)),
+            }
+        }
+        BA_SNOW_SOLID_BOX => ColliderShape::Box {
+            center: solid.p0,
+            half_extents: solid.p1,
+        },
+        BA_SNOW_SOLID_SPHERE => ColliderShape::Sphere {
+            center: solid.p0,
+            radius: solid.r,
+        },
+        BA_SNOW_SOLID_CAPSULE => ColliderShape::Capsule {
+            a: solid.p0,
+            b: solid.p1,
+            radius: solid.r,
+        },
+        BA_SNOW_SOLID_CYLINDER => ColliderShape::Cylinder {
+            center: solid.p0,
+            radius: solid.r,
+            half_height: solid.h,
+        },
+        _ => return Err(invalid("unknown snow solid kind")),
+    })
+}
+
+fn finish_collider(
+    solid: &BaSnowSolid,
+    index: usize,
+    shape: ColliderShape,
+    keys: Vec<ColliderKeyframe>,
+    moving_pivot: bool,
+) -> SnowCollider {
+    let mut collider = SnowCollider::new(format!("SnowSolid.{index}"), shape);
+    collider.friction = solid.friction;
+    collider.adhesion = solid.adhesion;
+    collider.shell = solid.shell;
+    if !keys.is_empty() {
+        collider.solid.keyframes = keys;
+    }
+    if moving_pivot {
+        collider.solid.pivot = Some([0.0; 3]);
+    }
+    collider
+}
+
+fn mesh_collider(
+    solid: &BaSnowSolid,
+    index: usize,
+    local: ba_shape::Geometry,
+    base: &Transform,
+    poses: &[Transform],
+) -> Result<SnowCollider> {
+    let base_matrix = scene::mat4_from_transform(base).map_err(engine)?;
+    let changed = poses.iter().any(|t| {
+        t.location != base.location || t.rotation != base.rotation || t.scale != base.scale
+    });
+    if !changed {
+        let mut triangles = local.indices;
+        if base_matrix.determinant() < 0.0 {
+            for triangle in &mut triangles {
+                triangle.swap(0, 1);
+            }
+        }
+        let vertices = local
+            .positions
+            .iter()
+            .map(|&p| base_matrix.transform_point3(Vec3::from(p)).to_array())
+            .collect();
+        return Ok(finish_collider(
+            solid,
+            index,
+            ColliderShape::TriangleMesh(TriangleMeshData {
+                vertices,
+                triangles,
+            }),
+            Vec::new(),
+            false,
+        ));
+    }
+    let mut decomposed = Vec::with_capacity(poses.len());
+    for transform in poses {
+        let matrix = scene::mat4_from_transform(transform).map_err(engine)?;
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        decomposed.push((translation, rotation, scale));
+    }
+    let scale = decomposed[0].2;
+    if decomposed
+        .iter()
+        .any(|(_, _, s)| !s.abs_diff_eq(scale, 1e-4 * scale.abs().max_element()))
+    {
+        return Err(invalid(
+            "a snow solid changes scale over time; key its location and rotation only",
+        ));
+    }
+    let vertices = local
+        .positions
+        .iter()
+        .map(|p| (Vec3::from(*p) * scale).to_array())
+        .collect();
+    let mut keys = Vec::with_capacity(decomposed.len());
+    if decomposed.len() - 1 > i32::MAX as usize {
+        return Err(invalid("snow last_frame exceeds keyframe range"));
+    }
+    let mut prev: Option<Quat> = None;
+    for (frame, (translation, rotation, _)) in decomposed.iter().enumerate() {
+        let mut q = rotation.normalize();
+        if let Some(p) = prev
+            && p.dot(q) < 0.0
+        {
+            q = -q;
+        }
+        prev = Some(q);
+        keys.push(ColliderKeyframe {
+            frame: i32::try_from(frame).map_err(|_| invalid("snow keyframe overflow"))?,
+            translation: translation.to_array(),
+            rotation: q.to_array(),
+        });
+    }
+    Ok(finish_collider(
+        solid,
+        index,
+        ColliderShape::TriangleMesh(TriangleMeshData {
+            vertices,
+            triangles: local.indices,
+        }),
+        keys,
+        true,
+    ))
+}
+
+fn solid_from_c(
+    d: &mut Document,
+    solid: BaSnowSolid,
+    index: usize,
+    last_frame: u32,
+) -> Result<SnowCollider> {
+    validate_solid(&solid)?;
+    if solid.kind != BA_SNOW_SOLID_MESH {
+        return Ok(finish_collider(
+            &solid,
+            index,
+            primitive_shape(solid)?,
+            Vec::new(),
+            false,
+        ));
+    }
+    if d.scene.meshes.get(solid.id as usize).is_none() {
+        return Err(invalid("snow solid mesh index"));
+    }
+    let s0 = d.film.geometry(&d.scene, 0)?;
+    let obj = s0
+        .meshes
+        .get(solid.id as usize)
+        .ok_or_else(|| invalid("snow solid mesh index"))?;
+    let local = model::unpack(&obj.geometry);
+    let base = obj.transform.clone();
+    let mut poses = Vec::with_capacity(last_frame as usize + 1);
+    for frame in 0..=last_frame {
+        let s = if frame == 0 {
+            std::borrow::Cow::Borrowed(&*s0)
+        } else {
+            d.film.geometry(&d.scene, frame)?
+        };
+        let o = s
+            .meshes
+            .get(solid.id as usize)
+            .ok_or_else(|| invalid("snow solid mesh index"))?;
+        poses.push(o.transform.clone());
+    }
+    mesh_collider(&solid, index, local, &base, &poses)
+}
+
+fn solid_from_engine(
+    d: &mut Document,
+    solid: BaSnowSolid,
+    index: usize,
+    poses: &[Transform],
+) -> Result<SnowCollider> {
+    validate_solid(&solid)?;
+    if solid.kind != BA_SNOW_SOLID_MESH {
+        return Ok(finish_collider(
+            &solid,
+            index,
+            primitive_shape(solid)?,
+            Vec::new(),
+            false,
+        ));
+    }
+    let obj = d
+        .scene
+        .meshes
+        .get(solid.id as usize)
+        .ok_or_else(|| invalid("snow solid mesh index"))?;
+    if poses.is_empty() {
+        return Err(invalid("snow solid has no sampled pose"));
+    }
+    let local = model::unpack(&obj.geometry);
+    let base = obj.transform.clone();
+    mesh_collider(&solid, index, local, &base, poses)
+}
+
+fn cover_config(c: &BaSnowCover) -> CoverConfig {
+    CoverConfig {
+        depth_m: c.depth_m,
+        min: c.min,
+        max: c.max,
+        max_slope_deg: c.max_slope_deg,
+        edge_rounding_m: c.edge_rounding_m,
+        overhang_m: c.overhang_m,
+        undulation: c.undulation,
+        undulation_scale_m: c.undulation_scale_m,
+        grain: c.grain,
+        clearance_m: c.clearance_m,
+        sky_exposure: c.sky_exposure,
+        wind: c.wind,
+        material: c.material,
+        seed: c.seed,
+    }
+}
+
+fn volume_from_c(scene: &Scene, v: BaSnowVolume, index: usize) -> Result<Volume> {
+    if ![
+        v.min[0],
+        v.min[1],
+        v.min[2],
+        v.max[0],
+        v.max[1],
+        v.max[2],
+        v.center[0],
+        v.center[1],
+        v.center[2],
+        v.radius,
+        v.velocity[0],
+        v.velocity[1],
+        v.velocity[2],
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return Err(invalid("non-finite snow volume"));
+    }
+    let shape = match v.kind {
+        0 => VolumeShape::Box {
+            min: v.min,
+            max: v.max,
+        },
+        1 => VolumeShape::Ball {
+            center: v.center,
+            radius: v.radius,
+        },
+        2 => {
+            let (positions, triangles) =
+                world_mesh(scene, v.id).map_err(|_| invalid("snow volume mesh index"))?;
+            VolumeShape::Mesh(Surface {
+                vertices: positions,
+                triangles,
+                holds_snow: true,
+            })
+        }
+        _ => return Err(invalid(&format!("snow volume {index} has unknown kind"))),
+    };
+    Ok(Volume {
+        shape,
+        velocity: v.velocity,
+        material: v.material,
+        at_rest: v.at_rest != 0,
+    })
+}
+
+fn install_material(
+    d: &mut Document,
+    name: &str,
+    build: impl FnOnce(&mut Document) -> Result<MaterialGraph>,
+) -> Result<u32> {
+    if let Some(index) = d.scene.materials.iter().position(|m| m.name == name) {
+        if !d.textures.graphs.contains_key(&index) {
+            let graph = build(d)?;
+            d.textures.graphs.insert(index, graph);
+        }
+        return u32::try_from(index).map_err(|_| invalid("material count"));
+    }
+    let graph = build(d)?;
+    let index = d.scene.materials.len();
+    let id = u32::try_from(index).map_err(|_| invalid("material count"))?;
+    d.scene.materials.push(ba_blend::writer::Shader {
+        name: name.to_owned(),
+        ..Default::default()
+    });
+    d.textures.graphs.insert(index, graph);
+    Ok(id)
+}
+
+fn built_snow_graph(d: &mut Document, grain: f32, sparkle: f32) -> Result<MaterialGraph> {
+    use ba_scene_graph::MaterialGraph;
+    use ba_scene_graph::shader::Value::*;
+    use snow_recipe as r;
+    if !grain.is_finite() || !sparkle.is_finite() {
+        return Err(invalid("non-finite snow look parameters"));
+    }
+    let mut g = MaterialGraph::principled([0.8; 3]);
+    let state = shader::add(&mut g, "attribute")?;
+    shader::set(&mut g, state, "attribute", Str("snow_state".into()))?;
+    let rgb = shader::add(&mut g, "separate_color")?;
+    shader::link(&mut g, state, "color", rgb, "color")?;
+    let pos = shader::add(&mut g, "geometry")?;
+    let map_range = |g: &mut MaterialGraph, range: [f32; 4]| -> Result<u32> {
+        let id = shader::add(g, "map_range")?;
+        shader::set(g, id, "from_min", F32(range[0]))?;
+        shader::set(g, id, "from_max", F32(range[1]))?;
+        shader::set(g, id, "to_min", F32(range[2]))?;
+        shader::set(g, id, "to_max", F32(range[3]))?;
+        shader::set(g, id, "clamp", Bool(true))?;
+        Ok(id)
+    };
+    let packed = map_range(&mut g, r::PACKED_RANGE)?;
+    shader::link(&mut g, rgb, "r", packed, "value")?;
+
+    let tint = shader::add(&mut g, "color_ramp")?;
+    let data = shader::ramp(&r::TINT_POS, &r::TINT_COLORS)?;
+    let hash = ba_scene_graph::wire::slab_hash(13, 8, 16, 257, &data);
+    shader::set(&mut g, tint, "color_ramp", Array(hash))?;
+    d.textures.arrays.insert(hash, data);
+    shader::link(&mut g, packed, "result", tint, "fac")?;
+
+    let noise = |g: &mut MaterialGraph, params: [f32; 3]| -> Result<u32> {
+        let id = shader::add(g, "noise_texture")?;
+        shader::set(g, id, "scale", F32(params[0]))?;
+        shader::set(g, id, "detail", F32(params[1]))?;
+        shader::set(g, id, "roughness", F32(params[2]))?;
+        shader::link(g, pos, "position", id, "vector")?;
+        Ok(id)
+    };
+    let patch = noise(&mut g, r::PATCH_NOISE)?;
+    let mottled = map_range(&mut g, r::MOTTLE_RANGE)?;
+    shader::link(&mut g, patch, "fac", mottled, "value")?;
+    let color = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, color, "math_type", Enum("scale".into()))?;
+    shader::link(&mut g, tint, "color", color, "vector1")?;
+    shader::link(&mut g, mottled, "result", color, "scale")?;
+
+    let clod = noise(&mut g, r::CLOD_NOISE)?;
+    let fine = noise(&mut g, r::FINE_NOISE)?;
+    let b1 = shader::add(&mut g, "bump")?;
+    let torn = map_range(
+        &mut g,
+        [
+            r::BROKEN_RANGE[0],
+            r::BROKEN_RANGE[1],
+            r::CLOD_BUMP[0] * grain,
+            r::CLOD_BUMP[1] * grain,
+        ],
+    )?;
+    shader::link(&mut g, rgb, "g", torn, "value")?;
+    shader::link(&mut g, torn, "result", b1, "strength")?;
+    shader::set(&mut g, b1, "distance", F32(r::CLOD_BUMP[2]))?;
+    shader::link(&mut g, clod, "fac", b1, "height")?;
+    let b2 = shader::add(&mut g, "bump")?;
+    let rasp = map_range(
+        &mut g,
+        [
+            r::BROKEN_RANGE[0],
+            r::BROKEN_RANGE[1],
+            r::FINE_BUMP[0] * grain,
+            r::FINE_BUMP[1] * grain,
+        ],
+    )?;
+    shader::link(&mut g, rgb, "g", rasp, "value")?;
+    shader::link(&mut g, rasp, "result", b2, "strength")?;
+    shader::set(&mut g, b2, "distance", F32(r::FINE_BUMP[2]))?;
+    shader::link(&mut g, fine, "fac", b2, "height")?;
+    shader::link(&mut g, b1, "normal", b2, "normal")?;
+
+    let rough = map_range(&mut g, r::ROUGH_RANGE)?;
+    shader::link(&mut g, packed, "result", rough, "value")?;
+    let depth = map_range(&mut g, r::DEPTH_RANGE)?;
+    shader::link(&mut g, packed, "result", depth, "value")?;
+    shader::set(&mut g, 1, "subsurface_weight", F32(r::SUBSURFACE_WEIGHT))?;
+    shader::set(&mut g, 1, "subsurface_radius", F3(r::SUBSURFACE_RADIUS))?;
+    shader::set(&mut g, 1, "specular_ior_level", F32(r::SPECULAR))?;
+    shader::link(&mut g, color, "vector", 1, "base_color")?;
+    shader::link(&mut g, rough, "result", 1, "roughness")?;
+    shader::link(&mut g, depth, "result", 1, "subsurface_scale")?;
+    shader::link(&mut g, b2, "normal", 1, "normal")?;
+
+    let cells = shader::add(&mut g, "voronoi_texture")?;
+    shader::set(&mut g, cells, "scale", F32(r::VORONOI_SCALE))?;
+    shader::set(&mut g, cells, "feature", Enum("f1".into()))?;
+    shader::link(&mut g, pos, "position", cells, "vector")?;
+    let chance = shader::add(&mut g, "separate_color")?;
+    shader::link(&mut g, cells, "color", chance, "color")?;
+    let tilt = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, tilt, "math_type", Enum("subtract".into()))?;
+    shader::link(&mut g, cells, "color", tilt, "vector1")?;
+    shader::set(&mut g, tilt, "vector2", F3(r::TILT_CENTER))?;
+    let wide = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, wide, "math_type", Enum("scale".into()))?;
+    shader::link(&mut g, tilt, "vector", wide, "vector1")?;
+    shader::set(&mut g, wide, "scale", F32(r::FACET_SCALE))?;
+    let facing = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, facing, "math_type", Enum("add".into()))?;
+    shader::link(&mut g, wide, "vector", facing, "vector1")?;
+    shader::link(&mut g, pos, "normal", facing, "vector2")?;
+    let facet = shader::add(&mut g, "vector_math")?;
+    shader::set(&mut g, facet, "math_type", Enum("normalize".into()))?;
+    shader::link(&mut g, facing, "vector", facet, "vector1")?;
+    let lit = map_range(
+        &mut g,
+        [
+            1.0 - sparkle,
+            1.0 - sparkle + r::SPARKLE_WIDTH,
+            r::SPARKLE_TO[0],
+            r::SPARKLE_TO[1],
+        ],
+    )?;
+    shader::link(&mut g, chance, "b", lit, "value")?;
+    let mirror = shader::add(&mut g, "glossy_bsdf")?;
+    shader::set(&mut g, mirror, "color", F3(r::MIRROR_COLOR))?;
+    shader::set(&mut g, mirror, "roughness", F32(r::MIRROR_ROUGHNESS))?;
+    shader::link(&mut g, facet, "vector", mirror, "normal")?;
+    let mix = shader::add(&mut g, "mix_shader")?;
+    shader::link(&mut g, lit, "result", mix, "fac")?;
+    shader::link(&mut g, 1, "BSDF", mix, "closure1")?;
+    shader::link(&mut g, mirror, "BSDF", mix, "closure2")?;
+    shader::link(&mut g, mix, "closure", 0, "surface")?;
+    Ok(g)
+}
+
+fn built_flake_graph() -> Result<MaterialGraph> {
+    use ba_scene_graph::MaterialGraph;
+    use ba_scene_graph::shader::Value::*;
+    use snow_recipe as r;
+    let mut g = MaterialGraph::principled(r::FLAKE_COLOR);
+    shader::set(&mut g, 1, "roughness", F32(r::FLAKE_ROUGHNESS))?;
+    shader::set(&mut g, 1, "transmission", F32(r::FLAKE_TRANSMISSION))?;
+    shader::set(&mut g, 1, "ior", F32(r::FLAKE_IOR))?;
+    shader::set(&mut g, 1, "specular_ior_level", F32(r::FLAKE_SPECULAR))?;
+    Ok(g)
+}
+
+fn builtin_snow_material(d: &mut Document) -> Result<u32> {
+    install_material(d, snow_recipe::SNOW_MATERIAL, |d| {
+        built_snow_graph(d, snow_recipe::GRAIN, snow_recipe::SPARKLE)
+    })
+}
+
+fn builtin_flake_material(d: &mut Document) -> Result<u32> {
+    install_material(d, snow_recipe::FLAKE_MATERIAL, |_| built_flake_graph())
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedLook {
+    snow_material: u32,
+    flake_material: u32,
+    powder_material: u32,
+    show_powder_mesh: bool,
+    mist_density: f32,
+    mist_cell: f32,
+}
+
+impl ResolvedLook {
+    fn new(d: &mut Document, look: BaSnowLook) -> Result<Self> {
+        if !look.mist_density.is_finite()
+            || look.mist_density < 0.0
+            || !look.mist_cell.is_finite()
+            || look.mist_cell < 0.0
+        {
+            return Err(invalid("invalid snow mist parameters"));
+        }
+        let resolve = |d: &Document, m: u32, what: &str| -> Result<u32> {
+            d.scene
+                .materials
+                .get(m as usize)
+                .ok_or_else(|| invalid(&format!("snow {what} material index")))?;
+            Ok(m)
+        };
+        let snow_material = if look.snow_material == u32::MAX {
+            builtin_snow_material(d)?
+        } else {
+            resolve(d, look.snow_material, "surface")?
+        };
+        let flake_material = if look.flake_material == u32::MAX {
+            builtin_flake_material(d)?
+        } else {
+            resolve(d, look.flake_material, "flake")?
+        };
+        let powder_material = if look.powder_material == u32::MAX {
+            builtin_flake_material(d)?
+        } else {
+            resolve(d, look.powder_material, "powder")?
+        };
+        Ok(Self {
+            snow_material,
+            flake_material,
+            powder_material,
+            show_powder_mesh: look.show_powder_mesh != 0,
+            mist_density: look.mist_density,
+            mist_cell: look.mist_cell,
+        })
+    }
+}
+
+pub(super) struct MistVolume {
+    pub index: usize,
+    pub bytes: Vec<u8>,
+    pub density: f32,
+}
+
+pub(super) fn emit_mist(
+    graph: &mut ba_scene_graph::Scene,
+    ordinal: usize,
+    mist: &MistVolume,
+) -> anyhow::Result<()> {
+    ba_core::blend_bridge::add_smoke_ex(
+        graph,
+        scene::id(7, ordinal),
+        &format!("Snow.{}.Mist", mist.index),
+        mist.bytes.clone(),
+        [0.88, 0.92, 0.96],
+        mist.density,
+        0.4,
+        0.0,
+        [1.0; 3],
+        0.0,
+        [1.0; 3],
+        1000.0,
+    )
+}
+
+pub(super) struct Source {
+    scene_config: SnowSceneConfig,
+    config_hash: [u8; 32],
+    cache_dir: Option<PathBuf>,
+    look: ResolvedLook,
+    fps: f32,
+    last_frame: u32,
+    solid_count: usize,
+    session: Option<SnowSession>,
+    /// Stores solved frames while the next one is being solved.
+    writer: Option<cache::Writer>,
+    stats: BaSnowStats,
+    sim_steps: u64,
+}
+
+impl Source {
+    fn new(
+        scene_config: SnowSceneConfig,
+        config_hash: [u8; 32],
+        cache_dir: Option<PathBuf>,
+        look: ResolvedLook,
+        last_frame: u32,
+        solid_count: usize,
+    ) -> Self {
+        let fps = scene_config.solver.fps;
+        Self {
+            scene_config,
+            config_hash,
+            cache_dir,
+            look,
+            fps,
+            last_frame,
+            solid_count,
+            session: None,
+            writer: None,
+            stats: BaSnowStats::default(),
+            sim_steps: 0,
+        }
+    }
+
+    pub(crate) fn sim_steps(&self) -> u64 {
+        self.sim_steps
+    }
+
+    fn cache_key_dir(&self) -> Option<PathBuf> {
+        let dir = self.cache_dir.as_ref()?;
+        let hex = hex::encode(&self.config_hash[..8]);
+        Some(dir.join(hex))
+    }
+
+    fn read_cached(&self, frame: u32) -> anyhow::Result<Option<SnowFrame>> {
+        let Some(dir) = self.cache_key_dir() else {
+            return Ok(None);
+        };
+        match cache::read_frame(&dir, frame) {
+            Ok(cached) => {
+                if cached.frame != frame {
+                    return Err(anyhow::anyhow!(
+                        "cached snow frame has index {} instead of {frame}",
+                        cached.frame
+                    ));
+                }
+                Ok(Some(cached))
+            }
+            Err(ba_snow_gpu::SnowError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(anyhow::anyhow!(e)),
+        }
+    }
+
+    fn store(&mut self, frame: SnowFrame) -> anyhow::Result<()> {
+        let Some(dir) = self.cache_key_dir() else {
+            return Ok(());
+        };
+        self.writer
+            .get_or_insert_with(|| cache::Writer::new(dir))
+            .submit(frame)
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    fn restart(&mut self) -> anyhow::Result<()> {
+        self.session =
+            Some(SnowSession::new(self.scene_config.clone()).map_err(|e| anyhow::anyhow!(e))?);
+        Ok(())
+    }
+
+    fn solve(&mut self, target: u32) -> anyhow::Result<SnowFrame> {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.current_frame() > target)
+        {
+            self.restart()?;
+        }
+        let cached = self.cache_dir.is_some();
+        let mut first = true;
+        loop {
+            let session = self
+                .session
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("snow session is missing"))?;
+            let fresh = first && session.current_frame() == 0;
+            first = false;
+            if !fresh && session.current_frame() < target {
+                session.step().map_err(|e| anyhow::anyhow!(e))?;
+                self.sim_steps += 1;
+            }
+            let current = session.current_frame();
+            // Without a cache nobody ever sees the frames on the way.
+            if current < target && !cached {
+                continue;
+            }
+            let frame = session.frame().map_err(|e| anyhow::anyhow!(e))?;
+            self.stats = BaSnowStats::from(session.solver().stats());
+            anyhow::ensure!(frame.frame == current, "snow session frame mismatch");
+            if current == target {
+                if cached {
+                    self.store(frame.clone())?;
+                }
+                return Ok(frame);
+            }
+            self.store(frame)?;
+        }
+    }
+
+    fn frame(&mut self, target: u32) -> anyhow::Result<SnowFrame> {
+        if let Some(frame) = self.read_cached(target)? {
+            return Ok(frame);
+        }
+        // The wanted frame may still be on its way to disk.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.current_frame() >= target)
+            && let Some(writer) = self.writer.take()
+        {
+            writer.finish().map_err(|e| anyhow::anyhow!(e))?;
+            if let Some(frame) = self.read_cached(target)? {
+                return Ok(frame);
+            }
+        }
+        self.solve(target)
+    }
+
+    pub fn append(
+        &mut self,
+        frame: u32,
+        index: usize,
+        sample: &mut film::Sample<'_>,
+    ) -> anyhow::Result<()> {
+        if frame > self.last_frame {
+            return Err(anyhow::anyhow!(
+                "snow frame {frame} exceeds last_frame {}",
+                self.last_frame
+            ));
+        }
+        let SnowFrame { mesh, air, .. } = self.frame(frame)?;
+        let look = self.look;
+        let fps = self.fps;
+        let eye = sample.scene.camera.location;
+        let pixel_angle = 36.0 / (sample.scene.lens.max(1.0) * 1280.0);
+        type Attribute = (&'static str, Vec<[f32; 4]>);
+        type AddMesh<'a> = dyn FnMut(
+                &str,
+                Vec<[f32; 3]>,
+                Vec<[f32; 3]>,
+                Vec<u32>,
+                Vec<[f32; 3]>,
+                u32,
+                Option<Attribute>,
+            ) -> anyhow::Result<()>
+            + 'a;
+        let mut add_mesh = |label: &str,
+                            positions: Vec<[f32; 3]>,
+                            normals: Vec<[f32; 3]>,
+                            indices: Vec<u32>,
+                            velocities: Vec<[f32; 3]>,
+                            material: u32,
+                            attribute: Option<Attribute>|
+         -> anyhow::Result<()> {
+            if indices.is_empty() {
+                return Ok(());
+            }
+            let scene = sample.scene.to_mut();
+            let name = format!("Snow.{index}.{label}");
+            anyhow::ensure!(
+                !scene.meshes.iter().any(|m| m.name == name),
+                "duplicate mesh {name}"
+            );
+            let mut geometry =
+                film::triangles(positions, indices).map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+            geometry.material_indices = vec![material as i32; geometry.face_offsets.len() - 1];
+            let mesh_index = scene.meshes.len();
+            if let Some((attr, values)) = attribute {
+                anyhow::ensure!(
+                    values.len() == geometry.positions.len(),
+                    "snow attribute length mismatch"
+                );
+                sample.rain.push((mesh_index, attr, values));
+            }
+            if velocities.len() == geometry.positions.len() && !velocities.is_empty() {
+                sample.velocity.insert(mesh_index, (fps, velocities));
+            }
+            if normals.len() == geometry.positions.len() {
+                sample.normals.push((mesh_index, normals));
+            }
+            scene.meshes.push(MeshObject {
+                name,
+                geometry,
+                ..Default::default()
+            });
+            Ok(())
+        };
+
+        add_mesh(
+            "Surface",
+            mesh.positions,
+            mesh.normals,
+            mesh.indices,
+            mesh.velocities,
+            look.snow_material,
+            Some((".cycles.attr.snow_state", mesh.surface)),
+        )?;
+
+        let (powder, flakes): (Vec<AirborneSnow>, Vec<AirborneSnow>) =
+            air.iter().partition(|a| a.kind == AirKind::Powder as u32);
+        let emit_air = |label: &str,
+                        air: &[AirborneSnow],
+                        material: u32,
+                        add_mesh: &mut AddMesh<'_>|
+         -> anyhow::Result<()> {
+            if air.is_empty() {
+                return Ok(());
+            }
+            let mesh = crystal::mesh(air, Some(eye), pixel_angle)?;
+            if mesh.indices.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                mesh.positions.len() == mesh.shade.len(),
+                "flake shade length mismatch"
+            );
+            add_mesh(
+                label,
+                mesh.positions,
+                mesh.normals,
+                mesh.indices,
+                mesh.velocities,
+                material,
+                Some((".cycles.attr.flake_shade", mesh.shade)),
+            )
+        };
+        emit_air("Flakes", &flakes, look.flake_material, &mut add_mesh)?;
+        if look.show_powder_mesh {
+            emit_air("Powder", &powder, look.powder_material, &mut add_mesh)?;
+        }
+
+        if look.mist_density > 0.0
+            && let Some(grid) = crystal::density_grid(&air, look.mist_cell)?
+        {
+            {
+                let frame = mist_frame(&grid);
+                if !frame.is_empty() {
+                    let bytes = vdb_writer::write_vdb_bytes(&frame, false)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    sample.snow_mist.push(MistVolume {
+                        index,
+                        bytes,
+                        density: look.mist_density,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct OverlaySnowSample {
+    pub scene: Scene,
+    pub normals: Vec<(usize, Vec<[f32; 3]>)>,
+    pub rain: Vec<(usize, &'static str, Vec<[f32; 4]>)>,
+    pub velocity: HashMap<usize, (f32, Vec<[f32; 3]>)>,
+    pub snow_mist: Vec<MistVolume>,
+}
+
+pub(super) fn sample_overlay_snow(
+    sources: &[Arc<Mutex<Source>>],
+    frame: u32,
+    camera_location: [f32; 3],
+    lens: f32,
+) -> anyhow::Result<OverlaySnowSample> {
+    let mut base = Scene::default();
+    base.camera.location = camera_location;
+    base.lens = lens;
+    let mut sample = film::Sample {
+        scene: std::borrow::Cow::Owned(base),
+        normals: Vec::new(),
+        rain: Vec::new(),
+        velocity: HashMap::new(),
+        snow_mist: Vec::new(),
+    };
+    for (index, source) in sources.iter().enumerate() {
+        let mut guard = source
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snow source poisoned"))?;
+        guard.append(frame, index, &mut sample)?;
+    }
+    let film::Sample {
+        scene,
+        normals,
+        rain,
+        velocity,
+        snow_mist,
+    } = sample;
+    Ok(OverlaySnowSample {
+        scene: scene.into_owned(),
+        normals,
+        rain,
+        velocity,
+        snow_mist,
+    })
+}
+
+pub(super) fn apply_overlay_motion(
+    graph: &mut ba_scene_graph::Scene,
+    entries: &[(ba_scene_graph::Id, f32, Vec<[f32; 3]>)],
+) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let [open, close] = graph.render.shutter;
+    if open == close {
+        return Ok(());
+    }
+    if !(open.is_finite() && close.is_finite()) || !(open <= 0.0 && close >= 0.0) {
+        return Err(anyhow::anyhow!(
+            "invalid scene shutter interval for snow motion blur"
+        ));
+    }
+    let frames = [open, open + (close - open) * 0.5, close];
+    let [fps_num, fps_den] = graph.fps;
+    if fps_num == 0 || fps_den == 0 {
+        return Err(anyhow::anyhow!(
+            "invalid scene frame rate for snow motion blur"
+        ));
+    }
+    let seconds = frames.map(|t| t * fps_den as f32 / fps_num as f32);
+    let mut time_bytes = Vec::with_capacity(12);
+    for value in seconds {
+        time_bytes.extend_from_slice(&scene::color_bytes(value));
+    }
+    let times = graph.resources.raw(5, time_bytes)?;
+    for (mesh_id, fps, velocity) in entries {
+        if !fps.is_finite() || *fps <= 0.0 {
+            return Err(anyhow::anyhow!("invalid snow frame rate"));
+        }
+        let positions = match graph.meshes.get(mesh_id) {
+            Some(mesh) => mesh.positions.clone(),
+            None => return Err(anyhow::anyhow!("missing snow mesh for motion blur")),
+        };
+        if velocity.len() != positions.len() {
+            return Err(anyhow::anyhow!("snow velocity length mismatch"));
+        }
+        if velocity.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(anyhow::anyhow!("non-finite snow velocity"));
+        }
+        let mut hashes = Vec::with_capacity(frames.len());
+        for dt in frames {
+            let factor = dt / *fps;
+            let mut points = vec![[0.0f32; 3]; positions.len()];
+            if size_of_val(points.as_slice()) >= scene::PARALLEL_BYTES {
+                use rayon::prelude::*;
+                let chunk = scene::par_chunk_size(points.len());
+                points
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(ci, out)| {
+                        let base = ci * chunk;
+                        for (j, point) in out.iter_mut().enumerate() {
+                            let value = (Vec3::from(positions[base + j])
+                                + Vec3::from(velocity[base + j]) * factor)
+                                .to_array();
+                            *point = value.map(scene::canonical_zero);
+                        }
+                    });
+            } else {
+                for (index, point) in points.iter_mut().enumerate() {
+                    let value = (Vec3::from(positions[index])
+                        + Vec3::from(velocity[index]) * factor)
+                        .to_array();
+                    *point = value.map(scene::canonical_zero);
+                }
+            }
+            let mut bytes = Vec::with_capacity(points.len() * 12);
+            scene::append_f32_array_bytes(&mut bytes, &points);
+            hashes.push(graph.resources.raw(7, bytes)?);
+        }
+        let values = graph.resources.raw(1, hashes.into_flattened())?;
+        let motion = graph.resources.motion(&ba_scene_graph::Motion {
+            mode: 2,
+            n: 3,
+            open: seconds[0],
+            close: seconds[2],
+            times,
+            values,
+        })?;
+        if let Some(mesh) = graph.meshes.get_mut(mesh_id) {
+            mesh.deform = motion;
+        }
+    }
+    Ok(())
+}
+
+struct SnowArgs {
+    c: BaSnowConfig,
+    mats: Vec<SnowMaterial>,
+    solids: Vec<BaSnowSolid>,
+    covers: Vec<BaSnowCover>,
+    receivers: Vec<u32>,
+    volumes: Vec<BaSnowVolume>,
+    wind: Option<WindConfig>,
+    fall: Option<SnowfallConfig>,
+    powder: Option<PowderConfig>,
+    look: BaSnowLook,
+    cache: Option<PathBuf>,
+}
+
+fn build_covers_and_volumes(
+    d: &mut Document,
+    covers: &[BaSnowCover],
+    receivers: &[u32],
+    volumes: &[BaSnowVolume],
+) -> Result<(Vec<Cover>, Vec<Volume>)> {
+    let s0 = d.film.geometry(&d.scene, 0)?;
+    let mut snow_covers = Vec::with_capacity(covers.len());
+    for (ci, cover) in covers.iter().enumerate() {
+        let start = cover.first_receiver as usize;
+        let count = cover.receiver_count as usize;
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| invalid("snow cover receiver range overflow"))?;
+        if end > receivers.len() {
+            return Err(invalid("snow cover receiver range"));
+        }
+        let holds = if cover.holds.is_null() || count == 0 {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(cover.holds, count) })
+        };
+        let mut surfaces = Vec::with_capacity(count);
+        for (offset, &id) in receivers[start..end].iter().enumerate() {
+            let (vertices, triangles) = world_mesh(&s0, id)
+                .map_err(|_| invalid(&format!("snow cover {ci} receiver mesh {id}")))?;
+            surfaces.push(Surface {
+                vertices,
+                triangles,
+                holds_snow: holds.is_none_or(|h| h[offset] != 0),
+            });
+        }
+        snow_covers.push(Cover {
+            surfaces,
+            config: cover_config(cover),
+        });
+    }
+    let mut snow_volumes = Vec::with_capacity(volumes.len());
+    for (i, v) in volumes.iter().enumerate() {
+        snow_volumes.push(volume_from_c(&s0, *v, i)?);
+    }
+    Ok((snow_covers, snow_volumes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_snow_source(
+    d: &mut Document,
+    c: BaSnowConfig,
+    mats: Vec<SnowMaterial>,
+    colliders: Vec<SnowCollider>,
+    covers: Vec<Cover>,
+    volumes: Vec<Volume>,
+    wind: Option<WindConfig>,
+    fall: Option<SnowfallConfig>,
+    powder: Option<PowderConfig>,
+    look: BaSnowLook,
+    cache: Option<PathBuf>,
+    prev_snow: &[Arc<Mutex<Source>>],
+) -> Result<u32> {
+    let resolved_look = ResolvedLook::new(d, look)?;
+    let scene_config = SnowSceneConfig {
+        solver: SnowConfig {
+            cell: c.cell,
+            fps: c.fps,
+            min: c.min,
+            max: c.max,
+            gravity: c.gravity,
+            materials: mats,
+            colliders,
+            substeps: c.substeps,
+            courant: c.courant,
+            rest_speed: c.rest_speed,
+            rest_frames: c.rest_frames,
+            measure_contact: c.measure_contact != 0,
+        },
+        covers,
+        volumes,
+        wind,
+        fall,
+        powder,
+    };
+    scene_config
+        .solver
+        .validate()
+        .map_err(|e| invalid(&e.to_string()))?;
+    let hash = hash_scene_config(&scene_config).map_err(engine)?;
+    let config_hash = hash.finish();
+    for source in prev_snow {
+        let mut guard = source
+            .lock()
+            .map_err(|_| engine("snow source poisoned"))?;
+        if guard.config_hash == config_hash
+            && guard.last_frame == c.last_frame
+            && guard.cache_dir == cache
+        {
+            guard.look = resolved_look;
+            let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
+            d.film.snow.push(Arc::clone(source));
+            return Ok(index);
+        }
+    }
+    let index = u32::try_from(d.film.snow.len()).map_err(|_| invalid("snow count"))?;
+    let solid_count = scene_config.solver.colliders.len();
+    d.film.snow.push(Arc::new(Mutex::new(Source::new(
+        scene_config,
+        config_hash,
+        cache,
+        resolved_look,
+        c.last_frame,
+        solid_count,
+    ))));
+    Ok(index)
+}
+
+fn sample_engine_matrices(
+    ctx: &mut crate::engine::EngineCtx<'_>,
+    handles: &[(u32, ba_core::dom::Handle)],
+    solid_ids: &HashSet<u32>,
+    last_frame: u32,
+) -> Result<HashMap<u32, Vec<Transform>>> {
+    let mut sampled = HashMap::with_capacity(handles.len());
+    for (id, _) in handles {
+        let capacity = if solid_ids.contains(id) {
+            last_frame as usize + 1
+        } else {
+            1
+        };
+        sampled.insert(*id, Vec::with_capacity(capacity));
+    }
+    if handles.is_empty() {
+        return Ok(sampled);
+    }
+    let names: Vec<(u32, String)> = handles
+        .iter()
+        .map(|(id, handle)| (*id, ctx.object_name_str(*handle)))
+        .collect();
+    let checkpoint = ctx.engine.checkpoint();
+    let outcome = (|| -> Result<()> {
+        let last = if solid_ids.is_empty() { 0 } else { last_frame };
+        for frame in 0..=last {
+            let frame_i = i32::try_from(frame)
+                .map_err(|_| invalid("snow last_frame exceeds scene frame range"))?;
+            ctx.engine.frame_set(frame_i).map_err(engine::shim_err)?;
+            ctx.engine
+                .flush_deferred_eval()
+                .map_err(engine::shim_err)?;
+            let snapshot = ctx.engine.snapshot();
+            for (id, name) in &names {
+                if frame > 0 && !solid_ids.contains(id) {
+                    continue;
+                }
+                let entity_id = ctx.engine.object_entity_id(name).ok_or_else(|| {
+                    invalid(&format!("snow object '{name}' is missing from the evaluated frame"))
+                })?;
+                let entity = snapshot.entity(entity_id).ok_or_else(|| {
+                    invalid(&format!("snow object '{name}' has no evaluated transform"))
+                })?;
+                let a = entity.transform;
+                let matrix = Mat4::from_cols_array(&[
+                    a[0], a[4], a[8], 0.0, a[1], a[5], a[9], 0.0, a[2], a[6], a[10], 0.0, a[3],
+                    a[7], a[11], 1.0,
+                ]);
+                let transform = scene::transform_from_mat4(matrix).map_err(engine)?;
+                sampled
+                    .get_mut(id)
+                    .ok_or_else(|| invalid("missing sampled snow object"))?
+                    .push(transform);
+            }
+        }
+        Ok(())
+    })();
+    let restored = ctx.engine.restore(&checkpoint).map_err(engine::shim_err);
+    match outcome {
+        Ok(()) => restored?,
+        Err(error) => return Err(error),
+    }
+    for (id, poses) in &sampled {
+        if !solid_ids.contains(id) && poses.len() != 1 {
+            return Err(invalid("snow receiver pose sample count mismatch"));
+        }
+    }
+    Ok(sampled)
+}
+
+/// # Safety
+/// cfg, materials, solids, covers, receivers, volumes, look and out follow baku.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow(
+    scene: u64,
+    cfg: *const BaSnowConfig,
+    materials: *const BaSnowMaterial,
+    material_count: usize,
+    solids: *const BaSnowSolid,
+    solid_count: usize,
+    covers: *const BaSnowCover,
+    cover_count: usize,
+    receivers: *const u32,
+    receiver_count: usize,
+    volumes: *const BaSnowVolume,
+    volume_count: usize,
+    wind: *const BaSnowWind,
+    fall: *const BaSnowFall,
+    powder: *const BaSnowPowder,
+    look: *const BaSnowLook,
+    cache_dir: *const c_char,
+    out: *mut u32,
+) -> BaStatus {
+    boundary(|| {
+        let c = unsafe { pointer(cfg.cast_mut())?.read() };
+        let look_raw = unsafe { pointer(look.cast_mut())?.read() };
+        let out = pointer(out)?;
+        let materials = unsafe { slice(materials, material_count)? };
+        let solids = unsafe { slice(solids, solid_count)? };
+        let covers = unsafe { slice(covers, cover_count)? };
+        let receivers = unsafe { slice(receivers, receiver_count)? };
+        let volumes = unsafe { slice(volumes, volume_count)? };
+        if !c
+            .gravity
+            .into_iter()
+            .chain(c.min)
+            .chain(c.max)
+            .chain([c.cell, c.fps, c.courant, c.rest_speed])
+            .all(f32::is_finite)
+        {
+            return Err(invalid("non-finite snow config"));
+        }
+        let mats: Vec<SnowMaterial> = if materials.is_empty() {
+            vec![SnowMaterial::packed()]
+        } else {
+            materials.iter().map(|m| SnowMaterial::from(*m)).collect()
+        };
+        for m in &mats {
+            m.validate().map_err(|e| invalid(&e.to_string()))?;
+        }
+        let wind_cfg = if wind.is_null() {
+            None
+        } else {
+            let w = unsafe { pointer(wind.cast_mut())?.read() };
+            if !w
+                .velocity
+                .into_iter()
+                .chain([w.gust, w.turbulence, w.eddy, w.cell])
+                .all(f32::is_finite)
+            {
+                return Err(invalid("non-finite snow wind"));
+            }
+            Some(WindConfig {
+                velocity: w.velocity,
+                gust: w.gust,
+                turbulence: w.turbulence,
+                eddy: w.eddy,
+                cell: w.cell,
+                seed: w.seed,
+            })
+        };
+        let fall_cfg = if fall.is_null() {
+            None
+        } else {
+            let f = unsafe { pointer(fall.cast_mut())?.read() };
+            if !f
+                .size
+                .into_iter()
+                .chain(f.mix)
+                .chain([f.accumulation])
+                .all(f32::is_finite)
+            {
+                return Err(invalid("non-finite snow fall"));
+            }
+            Some(SnowfallConfig {
+                flakes: f.flakes,
+                size: f.size,
+                mix: f.mix,
+                accumulation: f.accumulation,
+                material: f.material,
+                seed: f.seed,
+            })
+        };
+        let powder_cfg = if powder.is_null() {
+            None
+        } else {
+            let p = unsafe { pointer(powder.cast_mut())?.read() };
+            if ![p.threshold, p.rate, p.radius[0], p.radius[1]]
+                .into_iter()
+                .all(f32::is_finite)
+            {
+                return Err(invalid("non-finite snow powder"));
+            }
+            Some(PowderConfig {
+                capacity: p.capacity,
+                threshold: p.threshold,
+                rate: p.rate,
+                radius: p.radius,
+                seed: p.seed,
+            })
+        };
+        let cache = if cache_dir.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(unsafe { path_text(cache_dir)? }))
+        };
+        let args = SnowArgs {
+            c,
+            mats,
+            solids: solids.to_vec(),
+            covers: covers.to_vec(),
+            receivers: receivers.to_vec(),
+            volumes: volumes.to_vec(),
+            wind: wind_cfg,
+            fall: fall_cfg,
+            powder: powder_cfg,
+            look: look_raw,
+            cache,
+        };
+        if engine::is_engine_scene(scene) {
+            let index = engine::with_engine(scene, |ctx| {
+                let prepared_now = !ctx.overlay.snow_turn_prepared;
+                if prepared_now {
+                    ctx.overlay.prepare_snow_turn();
+                }
+                let saved_snow = if prepared_now {
+                    ctx.overlay.prev_snow.clone()
+                } else {
+                    ctx.overlay
+                        .doc
+                        .as_ref()
+                        .map(|doc| doc.film.snow.clone())
+                        .unwrap_or_default()
+                };
+                let prev_snow = ctx.overlay.prev_snow.clone();
+                let outcome = (|| -> Result<u32> {
+                    let mut local_look = args.look;
+                    if local_look.snow_material != u32::MAX {
+                        local_look.snow_material =
+                            dynamics::ensure_overlay_material(ctx, local_look.snow_material)?;
+                    }
+                    if local_look.flake_material != u32::MAX {
+                        local_look.flake_material =
+                            dynamics::ensure_overlay_material(ctx, local_look.flake_material)?;
+                    }
+                    if local_look.powder_material != u32::MAX {
+                        local_look.powder_material =
+                            dynamics::ensure_overlay_material(ctx, local_look.powder_material)?;
+                    }
+                    let mut refs: Vec<u32> = Vec::new();
+                    let mut seen = HashSet::new();
+                    for solid in &args.solids {
+                        if solid.kind == BA_SNOW_SOLID_MESH && seen.insert(solid.id) {
+                            refs.push(solid.id);
+                        }
+                    }
+                    for &id in &args.receivers {
+                        if seen.insert(id) {
+                            refs.push(id);
+                        }
+                    }
+                    for volume in &args.volumes {
+                        if volume.kind == 2 && seen.insert(volume.id) {
+                            refs.push(volume.id);
+                        }
+                    }
+                    let mut handles = Vec::with_capacity(refs.len());
+                    for &id in &refs {
+                        let (object, _) = ctx.resolve_mesh_object(id)?;
+                        handles.push((id, object));
+                    }
+                    let solid_ids: HashSet<u32> = args
+                        .solids
+                        .iter()
+                        .filter(|solid| solid.kind == BA_SNOW_SOLID_MESH)
+                        .map(|solid| solid.id)
+                        .collect();
+                    let sampled =
+                        sample_engine_matrices(ctx, &handles, &solid_ids, args.c.last_frame)?;
+                    let mut local_map = HashMap::with_capacity(refs.len());
+                    for &id in &refs {
+                        let local = dynamics::ensure_overlay_mesh(ctx, id)?;
+                        local_map.insert(id, local);
+                    }
+                    {
+                        let doc = ctx.overlay.ensure_doc();
+                        for &id in &refs {
+                            let local = *local_map
+                                .get(&id)
+                                .ok_or_else(|| invalid("snow overlay mesh mapping is stale"))?;
+                            let pose = sampled
+                                .get(&id)
+                                .and_then(|poses| poses.first())
+                                .ok_or_else(|| invalid("missing snow mesh frame 0 pose"))?;
+                            let mesh = doc
+                                .scene
+                                .meshes
+                                .get_mut(local as usize)
+                                .ok_or_else(|| invalid("snow overlay mesh mapping is stale"))?;
+                            mesh.transform = pose.clone();
+                            doc.edited = true;
+                        }
+                    }
+                    let mut mapped_solids = Vec::with_capacity(args.solids.len());
+                    for solid in &args.solids {
+                        let mut mapped = *solid;
+                        if mapped.kind == BA_SNOW_SOLID_MESH {
+                            mapped.id = *local_map
+                                .get(&solid.id)
+                                .ok_or_else(|| invalid("unknown snow solid object"))?;
+                        }
+                        mapped_solids.push(mapped);
+                    }
+                    let mapped_receivers = args
+                        .receivers
+                        .iter()
+                        .map(|id| {
+                            local_map
+                                .get(id)
+                                .copied()
+                                .ok_or_else(|| invalid("unknown snow receiver object"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut mapped_volumes = Vec::with_capacity(args.volumes.len());
+                    for volume in &args.volumes {
+                        let mut mapped = *volume;
+                        if mapped.kind == 2 {
+                            mapped.id = *local_map
+                                .get(&volume.id)
+                                .ok_or_else(|| invalid("unknown snow volume object"))?;
+                        }
+                        mapped_volumes.push(mapped);
+                    }
+                    let doc = ctx.overlay.ensure_doc();
+                    let mut colliders = Vec::with_capacity(mapped_solids.len());
+                    for (i, solid) in mapped_solids.iter().enumerate() {
+                        if solid.kind == BA_SNOW_SOLID_MESH {
+                            let engine_id = args.solids[i].id;
+                            let poses = sampled
+                                .get(&engine_id)
+                                .ok_or_else(|| invalid("missing snow solid poses"))?;
+                            colliders.push(solid_from_engine(doc, *solid, i, poses)?);
+                        } else {
+                            colliders.push(solid_from_engine(doc, *solid, i, &[])?);
+                        }
+                    }
+                    let (snow_covers, snow_volumes) = build_covers_and_volumes(
+                        doc,
+                        &args.covers,
+                        &mapped_receivers,
+                        &mapped_volumes,
+                    )?;
+                    finish_snow_source(
+                        doc,
+                        args.c,
+                        args.mats,
+                        colliders,
+                        snow_covers,
+                        snow_volumes,
+                        args.wind,
+                        args.fall,
+                        args.powder,
+                        local_look,
+                        args.cache,
+                        &prev_snow,
+                    )
+                })();
+                match outcome {
+                    Ok(index) => {
+                        let doc = ctx.overlay.ensure_doc();
+                        doc.edited = true;
+                        ctx.overlay.snow_sources_gen =
+                            ctx.overlay.snow_sources_gen.wrapping_add(1);
+                        ctx.mark_edited();
+                        Ok(index)
+                    }
+                    Err(error) => {
+                        let doc = ctx.overlay.ensure_doc();
+                        doc.film.snow = saved_snow;
+                        if prepared_now {
+                            ctx.overlay.snow_turn_prepared = false;
+                            ctx.overlay.prev_snow.clear();
+                        }
+                        Err(error)
+                    }
+                }
+            })?;
+            unsafe { out.write(index) };
+            return Ok(());
+        }
+        with(&SCENES, scene, |d| {
+            let mut colliders = Vec::with_capacity(args.solids.len());
+            for (i, solid) in args.solids.iter().enumerate() {
+                colliders.push(solid_from_c(d, *solid, i, args.c.last_frame)?);
+            }
+            let (snow_covers, snow_volumes) =
+                build_covers_and_volumes(d, &args.covers, &args.receivers, &args.volumes)?;
+            let index = finish_snow_source(
+                d,
+                args.c,
+                args.mats,
+                colliders,
+                snow_covers,
+                snow_volumes,
+                args.wind,
+                args.fall,
+                args.powder,
+                args.look,
+                args.cache,
+                &[],
+            )?;
+            unsafe { out.write(index) };
+            d.edited = true;
+            Ok(())
+        })
+    })
+}
+
+fn with_snow_source_ref<T>(
+    scene: u64,
+    index: u32,
+    f: impl FnOnce(&Source) -> Result<T>,
+) -> Result<T> {
+    if engine::is_engine_scene(scene) {
+        engine::with_engine(scene, |ctx| {
+            let doc = ctx
+                .overlay
+                .doc
+                .as_ref()
+                .ok_or_else(|| invalid("snow index"))?;
+            let source = doc
+                .film
+                .snow
+                .get(index as usize)
+                .ok_or_else(|| invalid("snow index"))?;
+            let guard = source.lock().map_err(|_| engine("snow source poisoned"))?;
+            f(&guard)
+        })
+    } else {
+        with(&SCENES, scene, |d| {
+            let source = d
+                .film
+                .snow
+                .get(index as usize)
+                .ok_or_else(|| invalid("snow index"))?;
+            let guard = source.lock().map_err(|_| engine("snow source poisoned"))?;
+            f(&guard)
+        })
+    }
+}
+
+/// # Safety
+/// out points to one writable BaSnowStats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow_stats(
+    scene: u64,
+    index: u32,
+    out: *mut BaSnowStats,
+) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        with_snow_source_ref(scene, index, |source| {
+            unsafe { out.write(source.stats) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// out points to six writable floats: linear then angular impulse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_snow_contact(
+    scene: u64,
+    index: u32,
+    solid: u32,
+    out: *mut f32,
+) -> BaStatus {
+    boundary(|| {
+        let out = pointer(out)?;
+        with_snow_source_ref(scene, index, |source| {
+            if solid as usize >= source.solid_count {
+                return Err(invalid("snow solid index"));
+            }
+            let load = source
+                .session
+                .as_ref()
+                .filter(|s| s.solver().config().measure_contact)
+                .and_then(|s| s.solver().contact().get(solid as usize).copied())
+                .ok_or_else(|| {
+                    invalid("no contact load: set measure_contact and solve this frame uncached")
+                })?;
+            let values = [
+                load.impulse[0],
+                load.impulse[1],
+                load.impulse[2],
+                load.angular_impulse[0],
+                load.angular_impulse[1],
+                load.angular_impulse[2],
+            ];
+            unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out.as_ptr(), values.len()) };
+            Ok(())
+        })
+    })
+}
+
+/// # Safety
+/// name is a NUL-terminated UTF-8 preset; out receives the material.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_snow_material(
+    name: *const c_char,
+    out: *mut BaSnowMaterial,
+) -> BaStatus {
+    boundary(|| {
+        let name = unsafe { text(name)? };
+        let out = pointer(out)?;
+        let material = SnowMaterial::named(&name).map_err(|e| invalid(&e.to_string()))?;
+        unsafe { out.write(BaSnowMaterial::from(material)) };
+        Ok(())
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu() -> bool {
+        let ok = ba_fluid_gpu::gpu_context::gpu_available();
+        if !ok {
+            eprintln!("no GPU adapter; skipped");
+        }
+        ok
+    }
+
+    fn scene() -> u64 {
+        let mut s = 0u64;
+        assert_eq!(unsafe { ba_scene_new(&mut s) }, BaStatus::Ok);
+        s
+    }
+
+    fn base_config(last_frame: u32) -> BaSnowConfig {
+        BaSnowConfig {
+            cell: 0.04,
+            fps: 24.0,
+            min: [-0.5, -0.5, -0.1],
+            max: [0.5, 0.5, 1.0],
+            gravity: [0.0, 0.0, -9.81],
+            substeps: 2,
+            courant: 0.45,
+            rest_speed: 0.03,
+            rest_frames: 5,
+            measure_contact: 0,
+            last_frame,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snow_args(
+        _s: u64,
+        scene_id: u64,
+        cfg: &BaSnowConfig,
+        materials: &[BaSnowMaterial],
+        solids: &[BaSnowSolid],
+        covers: &[BaSnowCover],
+        receivers: &[u32],
+        volumes: &[BaSnowVolume],
+        look: &BaSnowLook,
+        cache: Option<&std::ffi::CStr>,
+    ) -> BaStatus {
+        let mut out = 0u32;
+        unsafe {
+            ba_scene_snow(
+                scene_id,
+                cfg,
+                materials.as_ptr(),
+                materials.len(),
+                solids.as_ptr(),
+                solids.len(),
+                covers.as_ptr(),
+                covers.len(),
+                receivers.as_ptr(),
+                receivers.len(),
+                volumes.as_ptr(),
+                volumes.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                look,
+                cache.map_or(std::ptr::null(), |c| c.as_ptr()),
+                &mut out,
+            )
+        }
+    }
+
+    #[test]
+    fn snow_material_and_null_or_bad_arguments() {
+        let mut material = BaSnowMaterial {
+            density: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { ba_snow_material(c"powder".as_ptr(), &mut material) },
+            BaStatus::Ok
+        );
+        assert_eq!(material.density, 130.0);
+        assert_eq!(
+            unsafe { ba_snow_material(c"crunchy".as_ptr(), &mut material) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { ba_snow_material(std::ptr::null(), &mut material) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { ba_snow_material(c"packed".as_ptr(), std::ptr::null_mut()) },
+            BaStatus::InvalidArgument
+        );
+        let s = scene();
+        let cfg = base_config(0);
+        let mat = [BaSnowMaterial::default()];
+        let look = BaSnowLook::default();
+        let mut out = 99u32;
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    s,
+                    std::ptr::null(),
+                    mat.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    s,
+                    &cfg,
+                    std::ptr::null(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    s,
+                    &cfg,
+                    mat.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe {
+                ba_scene_snow(
+                    s,
+                    &cfg,
+                    mat.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &look,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            BaStatus::InvalidArgument
+        );
+        let bad_solid = BaSnowSolid {
+            kind: BA_SNOW_SOLID_MESH,
+            id: 99,
+            ..Default::default()
+        };
+        assert_eq!(
+            snow_args(s, s, &cfg, &mat, &[bad_solid], &[], &[], &[], &look, None),
+            BaStatus::InvalidArgument
+        );
+        let cover = BaSnowCover {
+            first_receiver: 0,
+            receiver_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            snow_args(s, s, &cfg, &mat, &[], &[cover], &[99], &[], &look, None),
+            BaStatus::InvalidArgument
+        );
+        let bad_volume = BaSnowVolume {
+            kind: 2,
+            id: 99,
+            ..Default::default()
+        };
+        assert_eq!(
+            snow_args(s, s, &cfg, &mat, &[], &[], &[], &[bad_volume], &look, None),
+            BaStatus::InvalidArgument
+        );
+        let bad_look = BaSnowLook {
+            snow_material: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            snow_args(s, s, &cfg, &mat, &[], &[], &[], &[], &bad_look, None),
+            BaStatus::InvalidArgument
+        );
+        let solid = BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p1: [0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        snow_args(s, s, &cfg, &mat, &[solid], &[], &[], &[], &look, None);
+        let mut stats = BaSnowStats::default();
+        assert_eq!(
+            unsafe { ba_scene_snow_stats(s, 0, &mut stats) },
+            BaStatus::Ok
+        );
+        assert_eq!(stats.particles, 0);
+        assert_eq!(
+            unsafe { ba_scene_snow_stats(s, 0, std::ptr::null_mut()) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { ba_scene_snow_stats(s, 5, &mut stats) },
+            BaStatus::InvalidArgument
+        );
+        let mut contact = [0.0f32; 6];
+        assert_eq!(
+            unsafe { ba_scene_snow_contact(s, 0, 0, contact.as_mut_ptr()) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { ba_scene_snow_contact(s, 0, 1, contact.as_mut_ptr()) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { ba_scene_snow_contact(s, 0, 0, std::ptr::null_mut()) },
+            BaStatus::InvalidArgument
+        );
+        assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::Ok);
+    }
+
+    type SurfaceFrame = (Vec<[f32; 3]>, Vec<u32>, Vec<[f32; 4]>, u64, u32);
+
+    fn surface_frame(s: u64, frame: u32) -> SurfaceFrame {
+        with(&SCENES, s, |d| {
+            let sample = d.film.sample(&d.scene, frame)?;
+            let (idx, mesh) = sample
+                .scene
+                .meshes
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.name == "Snow.0.Surface")
+                .ok_or_else(|| invalid("missing Snow.0.Surface"))?;
+            assert!(!mesh.geometry.positions.is_empty());
+            assert!(!mesh.geometry.face_offsets.is_empty());
+            let attr = sample
+                .rain
+                .iter()
+                .find(|(i, label, _)| *i == idx && *label == ".cycles.attr.snow_state")
+                .ok_or_else(|| invalid("missing snow_state attribute"))?;
+            assert_eq!(attr.2.len(), mesh.geometry.positions.len());
+            assert!(sample.normals.iter().any(|(i, _)| *i == idx));
+            let a = mesh.geometry.positions.clone();
+            let b = mesh
+                .geometry
+                .corner_verts
+                .iter()
+                .map(|&v| v as u32)
+                .collect();
+            let attr_values = attr.2.clone();
+            let guard = d.film.snow[0].lock().map_err(|_| engine("snow poisoned"))?;
+            let steps = guard.sim_steps();
+            let current = guard
+                .session
+                .as_ref()
+                .map_or(u32::MAX, |s| s.current_frame());
+            Ok((a, b, attr_values, steps, current))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn snow_look_graphs_contain_recipe_and_validate() {
+        let mut d = Document::default();
+        let graph = built_snow_graph(&mut d, snow_recipe::GRAIN, snow_recipe::SPARKLE).unwrap();
+        for ty in [
+            "attribute",
+            "separate_color",
+            "geometry",
+            "map_range",
+            "rgb_ramp",
+            "noise_texture",
+            "vector_math",
+            "bump",
+            "principled_bsdf",
+            "voronoi_texture",
+            "glossy_bsdf",
+            "mix_closure",
+        ] {
+            assert!(
+                graph.nodes.values().any(|n| n.ty == ty),
+                "snow graph missing {ty}"
+            );
+        }
+        assert_eq!(
+            graph
+                .nodes
+                .values()
+                .filter(|n| n.ty == "noise_texture")
+                .count(),
+            3
+        );
+        assert_eq!(
+            graph.nodes.values().filter(|n| n.ty == "map_range").count(),
+            7
+        );
+        assert_eq!(graph.nodes.values().filter(|n| n.ty == "bump").count(), 2);
+        assert!(graph.nodes.values().any(|n| {
+            n.ty == "attribute"
+                && n.params.get("attribute")
+                    == Some(&ba_scene_graph::shader::Value::Str("snow_state".to_owned()))
+        }));
+        assert!(graph.nodes.values().any(|n| {
+            n.ty == "glossy_bsdf"
+                && n.params.get("roughness")
+                    == Some(&ba_scene_graph::shader::Value::F32(
+                        snow_recipe::MIRROR_ROUGHNESS,
+                    ))
+        }));
+        assert!(graph.links.iter().any(|l| l.dst == 0
+            && l.inlet == "surface"
+            && graph.nodes[&l.src].ty == "mix_closure"));
+        assert_eq!(d.textures.arrays.len(), 1);
+        let (bytes, strings) = graph.encode().unwrap();
+        ba_scene_graph::shader::validate(&bytes, &strings).unwrap();
+
+        let flake = built_flake_graph().unwrap();
+        let params = &flake.nodes[&1].params;
+        assert_eq!(
+            params.get("ior"),
+            Some(&ba_scene_graph::shader::Value::F32(snow_recipe::FLAKE_IOR))
+        );
+        assert_eq!(
+            params.get("transmission"),
+            Some(&ba_scene_graph::shader::Value::F32(
+                snow_recipe::FLAKE_TRANSMISSION
+            ))
+        );
+        let (bytes, strings) = flake.encode().unwrap();
+        ba_scene_graph::shader::validate(&bytes, &strings).unwrap();
+    }
+
+    #[test]
+    fn default_look_creates_shared_snow_and_flake_materials_once() {
+        let mut d = Document::default();
+        let first = ResolvedLook::new(&mut d, BaSnowLook::default()).unwrap();
+        assert_eq!(d.scene.materials.len(), 2);
+        assert_eq!(d.textures.graphs.len(), 2);
+        assert_eq!(
+            d.scene.materials[first.snow_material as usize].name,
+            snow_recipe::SNOW_MATERIAL
+        );
+        assert_eq!(
+            d.scene.materials[first.flake_material as usize].name,
+            snow_recipe::FLAKE_MATERIAL
+        );
+        assert_ne!(first.snow_material, first.flake_material);
+        assert_eq!(first.powder_material, first.flake_material);
+
+        let second = ResolvedLook::new(&mut d, BaSnowLook::default()).unwrap();
+        assert_eq!(second.snow_material, first.snow_material);
+        assert_eq!(second.flake_material, first.flake_material);
+        assert_eq!(second.powder_material, first.powder_material);
+        assert_eq!(d.scene.materials.len(), 2);
+
+        let custom = ResolvedLook::new(
+            &mut d,
+            BaSnowLook {
+                snow_material: first.flake_material,
+                flake_material: first.snow_material,
+                powder_material: first.snow_material,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(custom.snow_material, first.flake_material);
+        assert_eq!(custom.flake_material, first.snow_material);
+        assert_eq!(custom.powder_material, first.snow_material);
+        assert_eq!(d.scene.materials.len(), 2);
+    }
+
+    #[test]
+    fn default_look_tiny_export_binds_snow_surface_material() {
+        use ba_snow_gpu::SnowMesh;
+        let dir = tempfile::tempdir().unwrap();
+        let hash = [9u8; 32];
+        let frame = SnowFrame {
+            frame: 0,
+            mesh: SnowMesh {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                indices: vec![0, 1, 2],
+                surface: vec![[0.2, 0.1, 0.0, 1.0]; 3],
+                velocities: vec![[0.0; 3]; 3],
+            },
+            air: Vec::new(),
+        };
+        cache::write_frame(&dir.path().join(hex::encode(&hash[..8])), &frame).unwrap();
+        let mut d = Document::default();
+        let look = ResolvedLook::new(&mut d, BaSnowLook::default()).unwrap();
+        let mut source = Source::new(
+            SnowSceneConfig::default(),
+            hash,
+            Some(dir.path().to_path_buf()),
+            look,
+            0,
+            0,
+        );
+        let mut sample = film::Sample {
+            scene: std::borrow::Cow::Borrowed(&d.scene),
+            normals: Vec::new(),
+            rain: Vec::new(),
+            velocity: HashMap::new(),
+            snow_mist: Vec::new(),
+        };
+        source.append(0, 0, &mut sample).unwrap();
+        let mesh = sample
+            .scene
+            .meshes
+            .iter()
+            .find(|m| m.name == "Snow.0.Surface")
+            .unwrap();
+        assert!(!mesh.geometry.material_indices.is_empty());
+        assert!(
+            mesh.geometry
+                .material_indices
+                .iter()
+                .all(|&m| m == look.snow_material as i32)
+        );
+        assert!(
+            d.textures
+                .graphs
+                .contains_key(&(look.snow_material as usize))
+        );
+        d.scene = sample.scene.into_owned();
+        let (descriptor, arena) = d.export(0, 8, 8, 1).unwrap();
+        assert!(!descriptor.is_empty() && !arena.is_empty());
+    }
+
+    #[test]
+    fn snow_box_on_plane_bakes_exports_and_caches() {
+        if !gpu() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let cfg = base_config(3);
+        let mat = [BaSnowMaterial::from(SnowMaterial::packed())];
+        let solid = BaSnowSolid {
+            kind: BA_SNOW_SOLID_PLANE,
+            p1: [0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        let volume = BaSnowVolume {
+            kind: 0,
+            min: [-0.12, -0.12, 0.12],
+            max: [0.12, 0.12, 0.28],
+            velocity: [0.0; 3],
+            material: 0,
+            at_rest: 0,
+            ..Default::default()
+        };
+        let look = BaSnowLook::default();
+        let s = scene();
+        assert_eq!(
+            snow_args(
+                s,
+                s,
+                &cfg,
+                &mat,
+                &[solid],
+                &[],
+                &[],
+                &[volume],
+                &look,
+                Some(&cache),
+            ),
+            BaStatus::Ok
+        );
+        with(&SCENES, s, |d| {
+            let sample = d.film.sample(&d.scene, 0)?;
+            let (_, mesh) = sample
+                .scene
+                .meshes
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.name == "Snow.0.Surface")
+                .ok_or_else(|| invalid("missing Snow.0.Surface"))?;
+            let snow = d
+                .scene
+                .materials
+                .iter()
+                .position(|m| m.name == snow_recipe::SNOW_MATERIAL)
+                .ok_or_else(|| invalid("missing default snow material"))?
+                as i32;
+            assert!(!mesh.geometry.material_indices.is_empty());
+            assert!(
+                mesh.geometry
+                    .material_indices
+                    .iter()
+                    .all(|&material| material == snow)
+            );
+            assert!(d.textures.graphs.contains_key(&(snow as usize)));
+            Ok(())
+        })
+        .unwrap();
+        let (pos2, idx2, attr2, steps2, cur2) = surface_frame(s, 2);
+        assert_eq!(steps2, 2);
+        assert_eq!(cur2, 2);
+        assert_eq!(attr2.len(), pos2.len());
+        assert!(pos2.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        let mut stats = BaSnowStats::default();
+        assert_eq!(
+            unsafe { ba_scene_snow_stats(s, 0, &mut stats) },
+            BaStatus::Ok
+        );
+        assert_eq!(stats.frame, 2);
+        assert!(stats.particles > 0);
+        with(&SCENES, s, |d| {
+            let (descriptor, arena) = d.export(2, 64, 64, 1)?;
+            assert!(!descriptor.is_empty() && !arena.is_empty());
+            Ok(())
+        })
+        .unwrap();
+
+        let (pos0, _, _, steps0, _) = surface_frame(s, 0);
+        assert_eq!(steps0, 2, "cached frame 0 must not rebuild the session");
+        assert!(!pos0.is_empty());
+        assert_ne!(pos0, pos2);
+
+        let s2 = scene();
+        assert_eq!(
+            snow_args(
+                s2,
+                s2,
+                &cfg,
+                &mat,
+                &[solid],
+                &[],
+                &[],
+                &[volume],
+                &look,
+                Some(&cache),
+            ),
+            BaStatus::Ok
+        );
+        let (warm2, warm_idx2, _, warm_steps2, _) = surface_frame(s2, 2);
+        assert_eq!(warm_steps2, 0, "cache hit must execute zero steps");
+        let cached2 = with(&SCENES, s, |d| {
+            let guard = d.film.snow[0].lock().map_err(|_| engine("snow poisoned"))?;
+            let dir = guard
+                .cache_key_dir()
+                .ok_or_else(|| invalid("missing cache dir"))?;
+            let frame = cache::read_frame(&dir, 2).map_err(engine)?;
+            Ok(frame.mesh.positions)
+        })
+        .unwrap();
+        assert_eq!(warm2, cached2);
+        assert_eq!(warm_idx2, idx2);
+        let s3 = scene();
+        assert_eq!(
+            snow_args(
+                s3,
+                s3,
+                &cfg,
+                &mat,
+                &[solid],
+                &[],
+                &[],
+                &[volume],
+                &look,
+                None
+            ),
+            BaStatus::Ok
+        );
+        let (_, _, _, steps_forward, cur_forward) = surface_frame(s3, 2);
+        assert_eq!(steps_forward, 2);
+        assert_eq!(cur_forward, 2);
+        let (back0, _, _, steps_back, cur_back) = surface_frame(s3, 0);
+        assert!(!back0.is_empty());
+        assert_ne!(back0, pos2);
+        assert_eq!(steps_back, steps_forward);
+        assert_eq!(cur_back, 0, "backward seek without cache rebuilds session");
+
+        assert_eq!(unsafe { ba_scene_free(s3) }, BaStatus::Ok);
+        assert_eq!(unsafe { ba_scene_free(s2) }, BaStatus::Ok);
+        assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::Ok);
+    }
+}

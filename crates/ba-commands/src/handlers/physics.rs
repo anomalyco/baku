@@ -121,6 +121,7 @@ const COMMANDS: &[(&str, HandlerFn)] = &[
     command!("bake.physics"),
     command!("rigid.presets"),
     command!("rigid.solve"),
+    command!("snow.solve"),
 ];
 
 /// The entries a program calls as functions: `ba.cloth.solve(...)`, `ba.fluid.solve(...)`.

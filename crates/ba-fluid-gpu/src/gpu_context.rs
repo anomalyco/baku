@@ -27,7 +27,7 @@
 //! [`std::sync::Arc`] is dropped.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use bytemuck::Pod;
@@ -111,8 +111,8 @@ pub fn gpu_available() -> bool {
         PROBE_AVAILABLE => true,
         PROBE_UNAVAILABLE => false,
         _ => {
-            let instance = create_instance(false);
-            let available = pollster::block_on(request_adapter(&instance)).is_ok();
+            let _turn = driver_turn();
+            let available = pollster::block_on(request_adapter(shared_instance())).is_ok();
             GPU_PROBE.store(
                 if available {
                     PROBE_AVAILABLE
@@ -153,6 +153,12 @@ fn create_instance(legacy_intel: bool) -> wgpu::Instance {
     let backends = wgpu::Backends::from_env().unwrap_or(default_backends);
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    if !cfg!(debug_assertions) && backends == wgpu::Backends::VULKAN {
+        // Every indirect count is written by our own kernels. Validating it
+        // would add a dispatch and two barriers to each of hundreds per frame.
+        desc.flags
+            .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
     if legacy_intel {
         // wgpu 30 maps DEBUG to D3DCOMPILE_SKIP_OPTIMIZATION for FXC.
         // This is separate from the DX12 validation layer.
@@ -163,6 +169,20 @@ fn create_instance(legacy_intel: bool) -> wgpu::Instance {
         desc.backend_options.dx12.shader_compiler = compiler;
     }
     wgpu::Instance::new(desc)
+}
+
+/// Held while looking for an adapter or opening a device. NVIDIA's Vulkan
+/// driver sets itself up on the first query and crashes when threads race there.
+fn driver_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The one instance of this process. The Vulkan loader walks its list of open
+/// instances on many calls and crashes if another thread closes one meanwhile.
+fn shared_instance() -> &'static wgpu::Instance {
+    static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+    INSTANCE.get_or_init(|| create_instance(false))
 }
 
 /// Stable, serialisable description of the GPU that backs a [`GpuContext`].
@@ -242,8 +262,8 @@ impl GpuContext {
 
     /// Creates a fresh device, bypassing the shared cache.
     fn create(_interop: bool) -> FluidResult<Self> {
-        let instance = create_instance(false);
-        let adapter = pollster::block_on(request_adapter(&instance))?;
+        let _turn = driver_turn();
+        let adapter = pollster::block_on(request_adapter(shared_instance()))?;
         // Intel UHD loses the drift dispatch with optimized FXC bytecode
         // (even a collider-free jet reads back zero spray). Use the same
         // compiler settings as debug builds on this legacy path only.

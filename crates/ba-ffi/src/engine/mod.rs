@@ -923,7 +923,7 @@ impl EngineCtx<'_> {
                     .then(|| self.overlay.save_materialized_state())
             })
             .flatten();
-        let result = (|| -> Result<Arc<ba_scene_graph::Snapshot>> {
+        let result = (|| -> Result<(Arc<ba_scene_graph::Snapshot>, HashMap<String, ba_scene_graph::Id>)> {
             if let Some(target) = target.filter(|_| need_switch) {
                 self.engine.frame_set(target).map_err(shim_err)?;
             }
@@ -932,7 +932,16 @@ impl EngineCtx<'_> {
             }
             self.engine.flush_deferred_eval().map_err(shim_err)?;
             self.engine.flush_deferred().map_err(shim_err)?;
-            Ok(self.engine.snapshot())
+            let mut materials = HashMap::new();
+            if self.overlay.has_snow() {
+                for handle in self.engine.items(Kind::Material) {
+                    let name = read_id_name(self.engine, handle);
+                    if let Some(id) = self.engine.material_frame_id(handle).map_err(shim_err)? {
+                        materials.insert(name, id);
+                    }
+                }
+            }
+            Ok((self.engine.snapshot(), materials))
         })();
         if let Some(checkpoint) = checkpoint {
             let restored = self.engine.restore(&checkpoint).map_err(shim_err);
@@ -941,8 +950,8 @@ impl EngineCtx<'_> {
             }
             restored?;
         }
-        let snapshot = result?;
-        overlay::merge_overlay_snapshot(self.overlay, snapshot, render_frame)
+        let (snapshot, engine_materials) = result?;
+        overlay::merge_overlay_snapshot(self.overlay, snapshot, render_frame, &engine_materials)
     }
 }
 

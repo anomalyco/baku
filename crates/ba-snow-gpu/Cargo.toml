@@ -1,0 +1,20 @@
+[package]
+name = "ba-snow-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Sparse GPU material-point snow: cover, prints, shovelling, shake-off, flakes and powder for Baku"
+publish = false
+
+[dependencies]
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+bytemuck = { version = "1", features = ["derive"] }
+blake3.workspace = true
+rayon = "1"
+glam = "0.30"
+thiserror.workspace = true
+wgpu = "30"
+
+[dev-dependencies]
+tempfile.workspace = true

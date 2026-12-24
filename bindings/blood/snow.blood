@@ -1,0 +1,457 @@
+namespace baku
+
+pub const BA_SNOW_SOLID_MESH: u32 = 0u32
+pub const BA_SNOW_SOLID_PLANE: u32 = 1u32
+pub const BA_SNOW_SOLID_BOX: u32 = 2u32
+pub const BA_SNOW_SOLID_SPHERE: u32 = 3u32
+pub const BA_SNOW_SOLID_CAPSULE: u32 = 4u32
+pub const BA_SNOW_SOLID_CYLINDER: u32 = 5u32
+
+/// Mechanical state of one kind of snow. Mirrors `BaSnowMaterial` in baku.h.
+@repr(C)
+pub struct SnowMaterial {
+    pub density: f32 = 130.0
+    pub youngs: f32 = 24000.0
+    pub poisson: f32 = 0.2
+    pub stiffening: f32 = 2.6
+    pub crush: f32 = 700.0
+    pub crush_hardening: f32 = 3.4
+    pub tensile: f32 = 180.0
+    pub cohesion: f32 = 260.0
+    pub strength_hardening: f32 = 3.0
+    pub friction_deg: f32 = 24.0
+    pub crack_opening: f32 = 0.0012
+    pub crack_slip: f32 = 0.006
+    pub healing: f32 = 4.0
+    pub sinter_time: f32 = 1.0e30
+    pub residual: f32 = 0.08
+    pub displacement: f32 = 0.15
+    pub damping: f32 = 1.0
+    pub variation: f32 = 0.45
+    pub wetness: f32 = 0.0
+}
+pub fn snow_powder() -> SnowMaterial { SnowMaterial {} }
+pub fn snow_packed() -> SnowMaterial {
+    SnowMaterial {
+        density: 260.0, youngs: 100000.0, poisson: 0.22, stiffening: 3.0,
+        crush: 2600.0, crush_hardening: 3.0, tensile: 1300.0, cohesion: 1900.0,
+        strength_hardening: 3.0, friction_deg: 29.0, crack_opening: 0.0016,
+        crack_slip: 0.006, healing: 3.0, sinter_time: 40.0, residual: 0.14,
+        displacement: 0.45, damping: 1.0, variation: 0.4, wetness: 0.05,
+    }
+}
+pub fn snow_slush() -> SnowMaterial {
+    SnowMaterial {
+        density: 480.0, youngs: 60000.0, poisson: 0.3, stiffening: 2.0,
+        crush: 1800.0, crush_hardening: 5.0, tensile: 1600.0, cohesion: 1100.0,
+        strength_hardening: 1.5, friction_deg: 17.0, crack_opening: 0.012,
+        crack_slip: 0.05, healing: 10.0, sinter_time: 0.6, residual: 0.55,
+        displacement: 0.7, damping: 4.0, variation: 0.2, wetness: 0.85,
+    }
+}
+pub fn snow_crust() -> SnowMaterial {
+    SnowMaterial {
+        density: 380.0, youngs: 220000.0, poisson: 0.22, stiffening: 1.6,
+        crush: 16000.0, crush_hardening: 4.0, tensile: 6000.0, cohesion: 9000.0,
+        strength_hardening: 2.0, friction_deg: 31.0, crack_opening: 0.0006,
+        crack_slip: 0.002, healing: 0.5, sinter_time: 1.0e30, residual: 0.04,
+        displacement: 0.4, damping: 1.0, variation: 0.5, wetness: 0.15,
+    }
+}
+
+/// Mirrors `BaSnowConfig` in baku.h.
+@repr(C)
+pub struct SnowConfig {
+    pub cell: f32 = 0.02
+    pub fps: f32 = 24.0
+    pub min: [f32; 3] = [-1.0, -1.0, -0.2]
+    pub max: [f32; 3] = [1.0, 1.0, 1.5]
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub substeps: u32 = 0u32
+    pub courant: f32 = 0.5
+    pub rest_speed: f32 = 0.03
+    pub rest_frames: u32 = 5u32
+    pub measure_contact: u32 = 0u32
+    pub last_frame: u32 = 24u32
+}
+
+/// Mirrors `BaSnowSolid` in baku.h. Kind 0 is a mesh object by `id`;
+/// kind 1 plane uses `p0` as point and `p1` as normal.
+@derive(Copy) @repr(C)
+pub struct SnowSolid {
+    pub id: u32 = 0u32
+    pub kind: u32 = 0u32
+    pub p0: [f32; 3] = [0.0, 0.0, 0.0]
+    pub p1: [f32; 3] = [0.0, 0.0, 0.0]
+    pub r: f32 = 0.0
+    pub h: f32 = 0.0
+    pub friction: f32 = 0.35
+    pub adhesion: f32 = 60.0
+    pub shell: f32 = 0.0
+}
+pub fn SnowSolid.mesh(o: Obj) -> SnowSolid {
+    SnowSolid { id: o.id, kind: BA_SNOW_SOLID_MESH }
+}
+pub fn SnowSolid.plane_z(z: f32) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_PLANE, p0: [0.0, 0.0, z], p1: [0.0, 0.0, 1.0] }
+}
+pub fn SnowSolid.plane(point: [f32; 3], normal: [f32; 3]) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_PLANE, p0: point, p1: normal }
+}
+pub fn SnowSolid.box(center: [f32; 3], half_extents: [f32; 3]) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_BOX, p0: center, p1: half_extents }
+}
+pub fn SnowSolid.sphere(center: [f32; 3], radius: f32) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_SPHERE, p0: center, r: radius }
+}
+pub fn SnowSolid.capsule(a: [f32; 3], b: [f32; 3], radius: f32) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_CAPSULE, p0: a, p1: b, r: radius }
+}
+pub fn SnowSolid.cylinder(center: [f32; 3], radius: f32, half_height: f32) -> SnowSolid {
+    SnowSolid { kind: BA_SNOW_SOLID_CYLINDER, p0: center, r: radius, h: half_height }
+}
+pub fn SnowSolid.with_grip(s: SnowSolid, friction: f32, adhesion: f32) -> SnowSolid {
+    SnowSolid { friction, adhesion, ..s }
+}
+pub fn SnowSolid.with_shell(s: SnowSolid, shell: f32) -> SnowSolid {
+    SnowSolid { shell, ..s }
+}
+
+/// Mirrors `BaSnowCover` in baku.h.
+@repr(C)
+pub struct SnowCover {
+    pub depth_m: f32 = 0.05
+    pub min: [f32; 2] = [0.0, 0.0]
+    pub max: [f32; 2] = [0.0, 0.0]
+    pub max_slope_deg: f32 = 58.0
+    pub edge_rounding_m: f32 = 0.03
+    pub overhang_m: f32 = 0.0125
+    pub undulation: f32 = 0.12
+    pub undulation_scale_m: f32 = 0.6
+    pub grain: f32 = 0.6
+    pub clearance_m: f32 = 0.001
+    pub sky_exposure: f32 = 1.0
+    pub wind: [f32; 2] = [0.0, 0.0]
+    pub material: u32 = 0u32
+    pub seed: u32 = 0u32
+    pub first_receiver: u32 = 0u32
+    pub receiver_count: u32 = 0u32
+    pub holds: u64 = 0u64
+}
+pub struct SnowCoverSpec {
+    pub cover: SnowCover = SnowCover {}
+    pub objs: Vec<Obj> = []
+}
+pub fn SnowCover.on(objs: [Obj], depth: f32) -> SnowCoverSpec {
+    let list: Vec<Obj> = []
+    for o in objs { list.push(o) }
+    SnowCoverSpec { cover: SnowCover { depth_m: depth }, objs: list }
+}
+/// Limits the cover to a rectangle in x and y, metres.
+pub fn SnowCoverSpec.within(c: SnowCoverSpec, min: [f32; 2], max: [f32; 2]) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { min, max, ..c.cover.clone() }, ..c.clone() }
+}
+/// Wind while the cover settled, m/s: thinner on the windward side, deeper in the lee.
+pub fn SnowCoverSpec.drifted(c: SnowCoverSpec, wind: [f32; 2]) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { wind, ..c.cover.clone() }, ..c.clone() }
+}
+pub fn SnowCoverSpec.material(c: SnowCoverSpec, material: u32) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { material, ..c.cover.clone() }, ..c.clone() }
+}
+pub fn SnowCoverSpec.seed(c: SnowCoverSpec, seed: u32) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { seed, ..c.cover.clone() }, ..c.clone() }
+}
+pub fn SnowCoverSpec.grain(c: SnowCoverSpec, grain: f32) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { grain, ..c.cover.clone() }, ..c.clone() }
+}
+pub fn SnowCoverSpec.slope(c: SnowCoverSpec, max_slope_deg: f32) -> SnowCoverSpec {
+    SnowCoverSpec { cover: SnowCover { max_slope_deg, ..c.cover.clone() }, ..c.clone() }
+}
+
+/// Mirrors `BaSnowVolume` in baku.h.
+@repr(C)
+pub struct SnowVolume {
+    pub kind: u32 = 0u32
+    pub id: u32 = 0u32
+    pub min: [f32; 3] = [0.0, 0.0, 0.0]
+    pub max: [f32; 3] = [0.0, 0.0, 0.0]
+    pub center: [f32; 3] = [0.0, 0.0, 0.0]
+    pub radius: f32 = 0.0
+    pub velocity: [f32; 3] = [0.0, 0.0, 0.0]
+    pub material: u32 = 0u32
+    pub at_rest: u32 = 1u32
+}
+pub fn SnowVolume.box(min: [f32; 3], max: [f32; 3]) -> SnowVolume {
+    SnowVolume { kind: 0u32, min, max }
+}
+pub fn SnowVolume.ball(center: [f32; 3], radius: f32) -> SnowVolume {
+    SnowVolume { kind: 1u32, center, radius }
+}
+pub fn SnowVolume.mesh(o: Obj) -> SnowVolume {
+    SnowVolume { kind: 2u32, id: o.id }
+}
+pub fn SnowVolume.velocity(v: SnowVolume, velocity: [f32; 3]) -> SnowVolume {
+    SnowVolume { velocity, ..v.clone() }
+}
+pub fn SnowVolume.material(v: SnowVolume, material: u32) -> SnowVolume {
+    SnowVolume { material, ..v.clone() }
+}
+pub fn SnowVolume.rest(v: SnowVolume, at_rest: bool) -> SnowVolume {
+    SnowVolume { at_rest: if at_rest { 1u32 } else { 0u32 }, ..v.clone() }
+}
+
+/// Mirrors `BaSnowWind` in baku.h.
+@derive(Copy) @repr(C)
+pub struct SnowWind {
+    pub velocity: [f32; 3] = [0.0, 0.0, 0.0]
+    pub gust: f32 = 0.25
+    pub turbulence: f32 = 0.35
+    pub eddy: f32 = 0.8
+    pub cell: f32 = 0.0
+    pub seed: u32 = 1u32
+}
+
+/// Mirrors `BaSnowFall` in baku.h.
+@derive(Copy) @repr(C)
+pub struct SnowFall {
+    pub flakes: u32 = 20000u32
+    pub size: [f32; 2] = [0.002, 0.007]
+    pub mix: [f32; 4] = [0.35, 0.1, 0.1, 0.45]
+    pub accumulation: f32 = 0.0
+    pub material: u32 = 0u32
+    pub seed: u32 = 1u32
+}
+
+/// Mirrors `BaSnowPowder` in baku.h.
+@derive(Copy) @repr(C)
+pub struct SnowPowder {
+    pub capacity: u32 = 400000u32
+    pub threshold: f32 = 0.6
+    pub rate: f32 = 90.0
+    pub radius: [f32; 2] = [0.00015, 0.0015]
+    pub seed: u32 = 1u32
+}
+
+/// Mirrors `BaSnowLook` in baku.h. UINT32_MAX picks the default material.
+@derive(Copy) @repr(C)
+pub struct SnowLook {
+    pub snow_material: u32 = 4294967295u32
+    pub flake_material: u32 = 4294967295u32
+    pub powder_material: u32 = 4294967295u32
+    pub show_powder_mesh: u32 = 1u32
+    pub mist_density: f32 = 0.0
+    pub mist_cell: f32 = 0.0
+}
+
+/// Mirrors `BaSnowStats` in baku.h.
+@derive(Copy) @repr(C)
+pub struct SnowStats {
+    pub frame: u32 = 0u32
+    pub substeps: u32 = 0u32
+    pub sorts: u32 = 0u32
+    pub particles: u32 = 0u32
+    pub active: u32 = 0u32
+    pub blocks: u32 = 0u32
+    pub active_blocks: u32 = 0u32
+    pub grid_blocks: u32 = 0u32
+    pub escaped: u32 = 0u32
+    pub limited: u32 = 0u32
+    pub max_speed: f32 = 0.0
+}
+
+/// Snow is declared after the solids it collides with are keyed. Snow frame n
+/// matches film frame n (0 is the initial state); covers sample frame 0.
+pub struct Snow {
+    pub materials: Vec<SnowMaterial> = []
+    pub cell: f32 = 0.02
+    pub fps: f32 = 24.0
+    pub min: [f32; 3] = [-1.0, -1.0, -0.2]
+    pub max: [f32; 3] = [1.0, 1.0, 1.5]
+    pub gravity: [f32; 3] = [0.0, 0.0, -9.81]
+    pub substeps: u32 = 0u32
+    pub courant: f32 = 0.5
+    pub rest_speed: f32 = 0.03
+    pub rest_frames: u32 = 5u32
+    pub measure_contact: bool = false
+    pub last_frame: u32 = 24u32
+    pub solids: Vec<SnowSolid> = []
+    pub covers: Vec<SnowCoverSpec> = []
+    pub volumes: Vec<SnowVolume> = []
+    pub wind: Option<SnowWind> = .None
+    pub fall: Option<SnowFall> = .None
+    pub powder: Option<SnowPowder> = .None
+    pub look: SnowLook = SnowLook {}
+    pub cache: str = ""
+}
+
+pub fn Scene.snow(s: Scene, cfg: Snow) -> u32 needs { Baku } fails { BaError } {
+    let materials: Vec<SnowMaterial> = []
+    if cfg.materials.is_empty() {
+        materials.push(snow_packed())
+    } else {
+        for m in cfg.materials { materials.push(m.clone()) }
+    }
+    let config: [SnowConfig; 1] = [SnowConfig {
+        cell: cfg.cell, fps: cfg.fps, min: cfg.min, max: cfg.max,
+        gravity: cfg.gravity, substeps: cfg.substeps, courant: cfg.courant,
+        rest_speed: cfg.rest_speed, rest_frames: cfg.rest_frames,
+        measure_contact: if cfg.measure_contact { 1u32 } else { 0u32 },
+        last_frame: cfg.last_frame,
+    }]
+    let receivers: Vec<u32> = []
+    let covers: Vec<SnowCover> = []
+    for spec in cfg.covers {
+        let first = receivers.len().to_u32()
+        for o in spec.objs {
+            same(s, o.scene)?
+            receivers.push(o.id)
+        }
+        let count = receivers.len().to_u32() - first
+        covers.push(SnowCover {
+            first_receiver: first, receiver_count: count, ..spec.cover.clone()
+        })
+    }
+    let solids: Vec<SnowSolid> = []
+    for sld in cfg.solids { solids.push(sld) }
+    let volumes: Vec<SnowVolume> = []
+    for v in cfg.volumes { volumes.push(v.clone()) }
+    let wind_val = cfg.wind ?? SnowWind {}
+    let wind_arr: [SnowWind; 1] = [wind_val]
+    let wind_ptr: Option<[SnowWind]> = if cfg.wind.is_some() { .Some { value: wind_arr } } else { .None }
+    let fall_val = cfg.fall ?? SnowFall {}
+    let fall_arr: [SnowFall; 1] = [fall_val]
+    let fall_ptr: Option<[SnowFall]> = if cfg.fall.is_some() { .Some { value: fall_arr } } else { .None }
+    let powder_val = cfg.powder ?? SnowPowder {}
+    let powder_arr: [SnowPowder; 1] = [powder_val]
+    let powder_ptr: Option<[SnowPowder]> = if cfg.powder.is_some() { .Some { value: powder_arr } } else { .None }
+    let look: [SnowLook; 1] = [cfg.look]
+    let id = 0u32
+    provide { std.mem.Arena } {
+        expect_ok(Baku.snow(s.handle, config, materials, solids, covers, receivers,
+            volumes, wind_ptr, fall_ptr, powder_ptr, look, opt_cstr(cfg.cache)?, mut id))?
+    }
+    id
+}
+
+pub fn Scene.snow_stats(s: Scene, index: u32) -> SnowStats needs { Baku } fails { BaError } {
+    let stats: [SnowStats; 1] = [SnowStats {}]
+    expect_ok(Baku.snow_stats(s.handle, index, mut stats))?
+    stats[0]
+}
+
+pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { Baku } fails { BaError } {
+    let out: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    expect_ok(Baku.snow_contact(s.handle, index, solid, mut out))?
+    out
+}
+
+/// Snow: near-white multiple scattering that turns blue in depth, soft grain
+/// relief, compacted snow darker, tighter and glossier, and ice facets that
+/// flash one by one.
+priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
+    let g = s.graph(name)?
+    let state = g.attribute("snow_state")?
+    let rgb = g.node("separate_color")?.input("color", state, "color")?
+    let pos = g.geometry()?
+    let packed = g.map_range(0.04, 0.5, 0.0, 1.0, true)?.input("value", rgb, "r")?
+
+    let tint = g.color_ramp([
+        RampStop { pos: 0.0, color: [0.93, 0.95, 0.975, 1.0] },
+        RampStop { pos: 0.45, color: [0.86, 0.90, 0.95, 1.0] },
+        RampStop { pos: 1.0, color: [0.70, 0.79, 0.89, 1.0] },
+    ])?.input("fac", packed, "result")?
+    let patch = g.noise(3.0, 4.0, 0.55)?.input("vector", pos, "position")?
+    let mottled = g.map_range(0.3, 0.7, 0.95, 1.0, true)?.input("value", patch, "fac")?
+    let color = g.vector_math("scale")?.input("vector1", tint, "color")?.input("scale", mottled, "result")?
+
+    // Clods, grain, crystals.
+    let clod = g.noise(55.0, 3.0, 0.5)?.input("vector", pos, "position")?
+    let fine = g.noise(420.0, 5.0, 0.7)?.input("vector", pos, "position")?
+    let torn = g.map_range(0.15, 0.85, 0.35 * grain, 1.15 * grain, true)?.input("value", rgb, "g")?
+    let rasp = g.map_range(0.15, 0.85, 0.5 * grain, 0.95 * grain, true)?.input("value", rgb, "g")?
+    let b1 = g.bump(1.0, 0.006)?.input("strength", torn, "result")?.input("height", clod, "fac")?
+    let b2 = g.bump(1.0, 0.0016)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
+
+    let rough = g.map_range(0.0, 1.0, 0.82, 0.42, true)?.input("value", packed, "result")?
+    let depth = g.map_range(0.0, 1.0, 0.016, 0.0015, true)?.input("value", packed, "result")?
+    let body = g.bsdf()
+        .input("base_color", color, "vector")?
+        .input("roughness", rough, "result")?
+        .float("subsurface_weight", 1.0)?
+        .vec("subsurface_radius", [0.55, 0.76, 1.0])?
+        .input("subsurface_scale", depth, "result")?
+        .float("specular_ior_level", 0.32)?
+        .input("normal", b2, "normal")?
+
+    // Facets: every cell is one crystal with its own mirror direction.
+    let cells = g.voronoi(1250.0, "f1")?.input("vector", pos, "position")?
+    let chance = g.node("separate_color")?.input("color", cells, "color")?
+    let tilt = g.vector_math("subtract")?.input("vector1", cells, "color")?.vec("vector2", [0.5, 0.5, 0.5])?
+    let wide = g.vector_math("scale")?.input("vector1", tilt, "vector")?.float("scale", 1.5)?
+    let facing = g.vector_math("add")?.input("vector1", wide, "vector")?.input("vector2", pos, "normal")?
+    let facet = g.vector_math("normalize")?.input("vector1", facing, "vector")?
+    let lit = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", chance, "b")?
+    let mirror = g.node("glossy_bsdf")?.vec("color", [0.95, 0.97, 1.0])?.float("roughness", 0.13)?.input("normal", facet, "vector")?
+    let mix = g.mix_shader(0.0)?
+        .input("fac", lit, "result")?
+        .input("closure1", body, "BSDF")?
+        .input("closure2", mirror, "BSDF")?
+    g.surface(mix, "closure")?.mat
+}
+
+priv fn flake_look(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
+    let g = s.graph(name)?
+    g.bsdf()
+        .vec("base_color", [0.93, 0.955, 0.99])?
+        .float("roughness", 0.28)?
+        .float("transmission", 0.35)?
+        .float("ior", 1.31)?
+        .float("specular_ior_level", 0.6)?
+    g.mat
+}
+
+/// Built-in snow surface graph; start from it and edit the returned material.
+pub fn Scene.snow_material(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
+    snow_look(s, name, grain, sparkle)?
+}
+/// Built-in airborne flake and powder graph.
+pub fn Scene.flake_material(s: Scene, name: str) -> Mat needs { Baku } fails { BaError } {
+    flake_look(s, name)?
+}
+
+test "snow ABI layouts match baku.h" {
+    assert std.mem.size_of<SnowMaterial>() == 76u64
+    assert std.mem.size_of<SnowConfig>() == 68u64
+    assert std.mem.size_of<SnowSolid>() == 52u64
+    assert std.mem.size_of<SnowCover>() == 88u64
+    assert std.mem.size_of<SnowVolume>() == 68u64
+    assert std.mem.size_of<SnowWind>() == 32u64
+    assert std.mem.size_of<SnowFall>() == 40u64
+    assert std.mem.size_of<SnowPowder>() == 24u64
+    assert std.mem.size_of<SnowLook>() == 24u64
+    assert std.mem.size_of<SnowStats>() == 44u64
+}
+
+test "snow defaults match baku.h" {
+    let m = SnowMaterial {}
+    assert m.density == 130.0 && m.friction_deg == 24.0
+    let z = SnowSolid { kind: BA_SNOW_SOLID_PLANE, p0: [0.0, 0.0, 0.25], p1: [0.0, 0.0, 1.0] }
+    assert z.kind == BA_SNOW_SOLID_PLANE && z.p0[2] == 0.25 && z.p1[2] == 1.0
+    let v = SnowVolume {}
+    assert v.at_rest == 1u32 && v.kind == 0u32
+    let look = SnowLook {}
+    assert look.snow_material == 4294967295u32 && look.show_powder_mesh == 1u32
+}
+
+test "snow and flake material graphs build through MatGraph" {
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let snow = s.snow_material("SnowLook", 1.0, 1.0)?
+        let flake = s.flake_material("FlakeLook")?
+        assert snow.id != flake.id
+        s.plane("Ground", 2.0, 2.0)?.mat(snow)?
+        s.lint()?
+    }
+}
+

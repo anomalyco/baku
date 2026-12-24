@@ -1,0 +1,71 @@
+use bytemuck::{Pod, Zeroable};
+
+/// One material point as authored by the host. Positions are world metres.
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct SnowParticle {
+    pub position: [f32; 3],
+    /// Share of a full particle volume (`spacing^3`) this point carries, in `(0, 1]`.
+    pub fill: f32,
+    pub velocity: [f32; 3],
+    /// Index into the session's material table.
+    pub material: u32,
+    /// Plastic volumetric log strain: positive compacted, negative loosened.
+    pub compaction: f32,
+    /// Broken bond share: 0 intact, 1 cohesionless.
+    pub damage: f32,
+    /// Snow resting above this point, metres. Seeds the resting stress.
+    pub overburden: f32,
+    pub reserved: u32,
+}
+
+/// Extracted snow surface for one frame, world metres.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnowMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    /// Per vertex: compaction 0..1, broken bonds 0..1, wetness 0..1, exposure 0..1.
+    pub surface: Vec<[f32; 4]>,
+    /// Metres per second.
+    pub velocities: Vec<[f32; 3]>,
+}
+
+/// Airborne crystal, aggregate or powder grain.
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct AirborneSnow {
+    pub position: [f32; 3],
+    /// Half of the maximum dimension, metres.
+    pub radius: f32,
+    pub velocity: [f32; 3],
+    /// See [`AirKind`].
+    pub kind: u32,
+    /// Unit quaternion, xyzw.
+    pub rotation: [f32; 4],
+    /// Snow mass this element stands for, kilograms.
+    pub mass: f32,
+    /// Seconds since birth.
+    pub age: f32,
+    /// Stable for the lifetime of the element.
+    pub id: u32,
+    pub seed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AirKind {
+    Dendrite = 0,
+    Plate = 1,
+    Graupel = 2,
+    Aggregate = 3,
+    Powder = 4,
+}
+
+/// Everything one frame hands to a renderer.
+#[derive(Debug, Clone, Default)]
+pub struct SnowFrame {
+    pub frame: u32,
+    pub mesh: SnowMesh,
+    pub air: Vec<AirborneSnow>,
+}

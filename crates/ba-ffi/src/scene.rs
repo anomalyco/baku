@@ -287,10 +287,11 @@ pub fn import_with_textures(
     }
 
     for (index, mesh) in scene.meshes.iter().enumerate() {
-        validate_geometry(
+        let _ = validate_geometry(
             &mesh.geometry,
             scene.materials.len(),
             &format!("mesh '{}'", mesh.name),
+            false,
         )
         .with_context(|| format!("mesh {index}"))?;
     }
@@ -595,52 +596,128 @@ fn stage_uv_attributes(
     }
 }
 
+pub(super) const PARALLEL_BYTES: usize = 1 << 16;
+
+pub(super) fn par_chunk_size(len: usize) -> usize {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    len.div_ceil(workers.saturating_mul(4).max(1)).max(1)
+}
+
+pub(super) fn all_parallel<T: Sync>(items: &[T], f: impl Fn(&T) -> bool + Sync + Send) -> bool {
+    if size_of_val(items) >= PARALLEL_BYTES {
+        use rayon::prelude::*;
+        let chunk = par_chunk_size(items.len());
+        items.par_chunks(chunk).all(|part| part.iter().all(&f))
+    } else {
+        items.iter().all(f)
+    }
+}
+
+fn has_negative_zero(values: &[f32]) -> bool {
+    if size_of_val(values) >= PARALLEL_BYTES {
+        use rayon::prelude::*;
+        let chunk = par_chunk_size(values.len());
+        values
+            .par_chunks(chunk)
+            .any(|part| part.iter().any(|v| v.to_bits() == 0x8000_0000))
+    } else {
+        values.iter().any(|v| v.to_bits() == 0x8000_0000)
+    }
+}
+
+pub(super) fn append_f32_bytes(out: &mut Vec<u8>, values: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        if !has_negative_zero(values) {
+            out.extend_from_slice(bytemuck::cast_slice::<f32, u8>(values));
+            return;
+        }
+    }
+    out.reserve(values.len() * 4);
+    for &value in values {
+        out.extend_from_slice(&color_bytes(value));
+    }
+}
+
+pub(super) fn append_f32_array_bytes<const N: usize>(out: &mut Vec<u8>, values: &[[f32; N]]) {
+    let flat: &[f32] = bytemuck::cast_slice(values);
+    append_f32_bytes(out, flat);
+}
+
+fn positions_hash(positions: &[[f32; 3]]) -> [u8; 32] {
+    #[cfg(target_endian = "little")]
+    {
+        if !has_negative_zero(bytemuck::cast_slice::<[f32; 3], f32>(positions)) {
+            return ba_scene_graph::wire::slab_hash(
+                13,
+                7,
+                12,
+                positions.len() as u64,
+                bytemuck::cast_slice::<[f32; 3], u8>(positions),
+            );
+        }
+    }
+    let mut bytes = Vec::with_capacity(positions.len() * 12);
+    append_f32_array_bytes(&mut bytes, positions);
+    ba_scene_graph::wire::slab_hash(13, 7, 12, positions.len() as u64, &bytes)
+}
+
+pub(super) type MeshHashes = BTreeMap<ba_scene_graph::Id, ([u8; 32], [u8; 32])>;
+
 /// Bind a stored attribute to the current evaluated positions and entity ID.
-pub(super) fn mesh_attribute(
+pub(super) fn mesh_attribute_hashed(
     assets: &mut ba_scene_graph::AssetIndex,
     mesh: &Mesh,
     index: usize,
-    payload: &[u8],
+    hashes: Option<&([u8; 32], [u8; 32])>,
+    extra: usize,
+    write: impl FnOnce(&mut Vec<u8>),
 ) -> Result<()> {
-    let mut data = b"BAATTR02".to_vec();
-    mesh_hashes(&mut data, mesh);
+    let mut data = Vec::with_capacity(8 + 64 + 16 + extra);
+    data.extend_from_slice(b"BAATTR02");
+    let (positions, indices) = hashes.copied().unwrap_or_else(|| compute_mesh_hashes(mesh));
+    data.extend(positions);
+    data.extend(indices);
     data.extend(id(3, index));
-    data.extend(payload);
+    write(&mut data);
     assets.intern_encoded(vec![data.into()])?;
     Ok(())
 }
 
-pub(super) fn mesh_hashes(data: &mut Vec<u8>, mesh: &Mesh) {
-    let mut positions = Vec::with_capacity(mesh.positions.len() * 12);
-    for p in &mesh.positions {
-        for &v in p {
-            positions.extend_from_slice(&color_bytes(v));
-        }
-    }
-    data.extend_from_slice(&ba_scene_graph::wire::slab_hash(
-        13,
-        7,
-        12,
-        mesh.positions.len() as u64,
-        &positions,
-    ));
-    drop(positions);
-    let mut triangles = Vec::with_capacity(mesh.indices.len() * 12);
-    for tri in &mesh.indices {
-        for &idx in tri {
-            triangles.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
-    data.extend_from_slice(&ba_scene_graph::wire::slab_hash(
+pub(super) fn compute_mesh_hashes(mesh: &Mesh) -> ([u8; 32], [u8; 32]) {
+    let positions = positions_hash(&mesh.positions);
+    #[cfg(target_endian = "little")]
+    let indices = ba_scene_graph::wire::slab_hash(
         13,
         9,
         12,
         mesh.indices.len() as u64,
-        &triangles,
-    ));
+        bytemuck::cast_slice::<[u32; 3], u8>(&mesh.indices),
+    );
+    #[cfg(not(target_endian = "little"))]
+    let indices = {
+        let mut bytes = Vec::with_capacity(mesh.indices.len() * 12);
+        for triangle in &mesh.indices {
+            for &value in triangle {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        ba_scene_graph::wire::slab_hash(13, 9, 12, mesh.indices.len() as u64, &bytes)
+    };
+    (positions, indices)
+}
+
+pub(super) fn mesh_hashes(data: &mut Vec<u8>, mesh: &Mesh) {
+    let (positions, indices) = compute_mesh_hashes(mesh);
+    data.extend(positions);
+    data.extend(indices);
 }
 pub(super) fn color_bytes(value: f32) -> [u8; 4] {
     (if value == 0. { 0. } else { value }).to_le_bytes()
+}
+
+pub(super) fn canonical_zero(value: f32) -> f32 {
+    if value == 0. { 0. } else { value }
 }
 
 fn shader_from_material(
@@ -1024,7 +1101,38 @@ pub(crate) fn transform_from_mat4(matrix: Mat4) -> Result<Transform> {
     Ok(transform)
 }
 
-fn validate_geometry(geometry: &Geometry, material_count: usize, what: &str) -> Result<()> {
+fn validate_positions(positions: &[[f32; 3]], bounds: bool) -> (bool, bool) {
+    let check = |part: &[[f32; 3]]| -> (bool, bool) {
+        let mut nonfinite = false;
+        let mut outside = false;
+        for position in part {
+            for &value in position {
+                nonfinite |= !value.is_finite();
+                if bounds {
+                    outside |= value.abs() > 1e10;
+                }
+            }
+        }
+        (nonfinite, outside)
+    };
+    if size_of_val(positions) >= PARALLEL_BYTES {
+        use rayon::prelude::*;
+        let chunk = par_chunk_size(positions.len());
+        let results: Vec<(bool, bool)> = positions.par_chunks(chunk).map(check).collect();
+        results
+            .into_iter()
+            .fold((false, false), |(nf, out), (b, o)| (nf | b, out | o))
+    } else {
+        check(positions)
+    }
+}
+
+fn validate_geometry(
+    geometry: &Geometry,
+    material_count: usize,
+    what: &str,
+    bounds: bool,
+) -> Result<bool> {
     let vertex_count = geometry.positions.len();
     ensure!(
         vertex_count <= i32::MAX as usize,
@@ -1038,14 +1146,11 @@ fn validate_geometry(geometry: &Geometry, material_count: usize, what: &str) -> 
         geometry.edges.len() <= i32::MAX as usize,
         "{what}: too many edges"
     );
-    ensure!(
-        geometry
-            .positions
-            .iter()
-            .all(|position| position.iter().all(|value| value.is_finite())),
-        "{what}: non-finite vertex position"
-    );
+    let (nonfinite, outside) = validate_positions(&geometry.positions, bounds);
+    ensure!(!nonfinite, "{what}: non-finite vertex position");
+    ensure!(!outside, "{what}: coordinate exceeds worker bounds");
     let corner_count = geometry.corner_verts.len();
+    let mut triangles = false;
     let face_count = if geometry.face_offsets.is_empty() {
         ensure!(
             corner_count == 0,
@@ -1054,38 +1159,124 @@ fn validate_geometry(geometry: &Geometry, material_count: usize, what: &str) -> 
         0
     } else {
         ensure!(
-            geometry.face_offsets.iter().all(|&offset| offset >= 0),
+            all_parallel(&geometry.face_offsets, |&offset| offset >= 0),
             "{what}: negative face offset"
         );
-        let last = geometry.face_offsets.len() - 1;
+        let offsets = &geometry.face_offsets;
+        let last = offsets.len() - 1;
         ensure!(
-            geometry.face_offsets[0] == 0 && geometry.face_offsets[last] as usize == corner_count,
+            offsets[0] == 0 && offsets[last] as usize == corner_count,
             "{what}: invalid face offsets"
         );
-        for pair in geometry.face_offsets.windows(2) {
-            ensure!(
-                pair[1] >= pair[0] && pair[1] - pair[0] >= 3,
-                "{what}: face has fewer than three corners"
-            );
+        let mut invalid = false;
+        let mut all_triangles = true;
+        let chunk = par_chunk_size(last);
+        let check = |start: usize, highs: &[i32]| -> (Option<usize>, bool) {
+            let mut bad = None;
+            let mut all_tri = true;
+            for (j, &hi) in highs.iter().enumerate() {
+                let face = start + j;
+                let lo = offsets[face];
+                if hi < lo || hi - lo < 3 {
+                    bad = Some(face);
+                    break;
+                }
+                if hi - lo != 3 {
+                    all_tri = false;
+                }
+            }
+            (bad, all_tri)
+        };
+        if size_of_val(offsets) >= PARALLEL_BYTES && last > 1 {
+            use rayon::prelude::*;
+            let results: Vec<(Option<usize>, bool)> = offsets[1..]
+                .par_chunks(chunk)
+                .enumerate()
+                .map(|(index, highs)| check(index * chunk, highs))
+                .collect();
+            for (bad, all_tri) in results {
+                if bad.is_some() {
+                    invalid = true;
+                    break;
+                }
+                all_triangles &= all_tri;
+            }
+        } else if last > 0 {
+            let (bad, all_tri) = check(0, &offsets[1..]);
+            invalid = bad.is_some();
+            all_triangles = all_tri;
         }
+        ensure!(!invalid, "{what}: face has fewer than three corners");
+        triangles = last > 0 && all_triangles;
         last
     };
     ensure!(face_count <= i32::MAX as usize, "{what}: too many faces");
-    for &vertex in &geometry.corner_verts {
+    if triangles {
+        let corners = &geometry.corner_verts;
+        let chunk_faces = par_chunk_size(face_count);
+        let check = |(ci, block): (usize, &[i32])| -> (bool, Option<(usize, i32)>) {
+            let mut out = false;
+            let mut repeated = None;
+            for (j, c) in block.as_chunks::<3>().0.iter().enumerate() {
+                if c[0] < 0
+                    || c[1] < 0
+                    || c[2] < 0
+                    || c[0] as usize >= vertex_count
+                    || c[1] as usize >= vertex_count
+                    || c[2] as usize >= vertex_count
+                {
+                    out = true;
+                    break;
+                }
+                if repeated.is_none() && (c[0] == c[1] || c[0] == c[2] || c[1] == c[2]) {
+                    repeated = Some((ci * chunk_faces + j, c[0]));
+                }
+            }
+            (out, repeated)
+        };
+        let results: Vec<(bool, Option<(usize, i32)>)> = if size_of_val(corners) >= PARALLEL_BYTES {
+            use rayon::prelude::*;
+            corners
+                .par_chunks(chunk_faces * 3)
+                .enumerate()
+                .map(check)
+                .collect()
+        } else {
+            corners
+                .chunks(chunk_faces * 3)
+                .enumerate()
+                .map(check)
+                .collect()
+        };
+        let mut out = false;
+        let mut repeated = None;
+        for (range_out, repeat) in results {
+            out |= range_out;
+            if repeated.is_none() {
+                repeated = repeat;
+            }
+        }
+        ensure!(!out, "{what}: corner vertex index out of range");
+        if let Some((face, vertex)) = repeated {
+            bail!("{what}: face {face} repeats vertex {vertex}");
+        }
+    } else {
         ensure!(
-            vertex >= 0 && (vertex as usize) < vertex_count,
+            all_parallel(&geometry.corner_verts, |&vertex| {
+                vertex >= 0 && (vertex as usize) < vertex_count
+            }),
             "{what}: corner vertex index out of range"
         );
-    }
-    for face in 0..face_count {
-        let start = geometry.face_offsets[face] as usize;
-        let end = geometry.face_offsets[face + 1] as usize;
-        let mut seen = HashSet::with_capacity(end - start);
-        for &vertex in &geometry.corner_verts[start..end] {
-            ensure!(
-                seen.insert(vertex),
-                "{what}: face {face} repeats vertex {vertex}"
-            );
+        for face in 0..face_count {
+            let start = geometry.face_offsets[face] as usize;
+            let end = geometry.face_offsets[face + 1] as usize;
+            let mut seen = HashSet::with_capacity(end - start);
+            for &vertex in &geometry.corner_verts[start..end] {
+                ensure!(
+                    seen.insert(vertex),
+                    "{what}: face {face} repeats vertex {vertex}"
+                );
+            }
         }
     }
     let mut seen_edges = HashSet::new();
@@ -1104,10 +1295,9 @@ fn validate_geometry(geometry: &Geometry, material_count: usize, what: &str) -> 
             "{what}: UV count does not match corner count"
         );
         ensure!(
-            geometry
-                .uvs
-                .iter()
-                .all(|uv| uv.iter().all(|value| value.is_finite())),
+            all_parallel(&geometry.uvs, |uv| {
+                uv.iter().all(|value| value.is_finite())
+            }),
             "{what}: non-finite UV coordinate"
         );
     }
@@ -1116,60 +1306,104 @@ fn validate_geometry(geometry: &Geometry, material_count: usize, what: &str) -> 
             geometry.material_indices.len() == face_count,
             "{what}: material index count does not match faces"
         );
-        for &index in &geometry.material_indices {
-            ensure!(
-                index >= 0 && (index as usize) < material_count,
-                "{what}: material slot index out of range"
-            );
-        }
+        ensure!(
+            all_parallel(&geometry.material_indices, |&index| {
+                index >= 0 && (index as usize) < material_count
+            }),
+            "{what}: material slot index out of range"
+        );
     }
-    Ok(())
+    Ok(triangles)
 }
 
-fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -> Result<Mesh> {
-    validate_geometry(geometry, material_ids.len(), what)?;
+pub(super) fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -> Result<Mesh> {
+    let triangles = validate_geometry(geometry, material_ids.len(), what, true)?;
     let has_uvs = !geometry.uvs.is_empty();
     let face_count = geometry.face_offsets.len().saturating_sub(1);
     ensure!(
         face_count > 0 && !geometry.positions.is_empty(),
         "{what}: worker requires triangle geometry"
     );
-    ensure!(
-        geometry
-            .positions
-            .iter()
-            .flatten()
-            .chain(geometry.uvs.iter().flatten())
-            .all(|v| v.abs() <= 1e10),
-        "{what}: coordinate exceeds worker bounds"
-    );
-    let mut indices = Vec::with_capacity(geometry.corner_verts.len());
+    if has_uvs {
+        ensure!(
+            all_parallel(&geometry.uvs, |uv| uv.iter().all(|v| v.abs() <= 1e10)),
+            "{what}: coordinate exceeds worker bounds"
+        );
+    }
+    let mut indices = Vec::with_capacity(geometry.corner_verts.len() / 3);
     let mut uvs = if has_uvs {
         Vec::with_capacity(geometry.corner_verts.len())
     } else {
         Vec::new()
     };
-    let mut tri_material = Vec::with_capacity(geometry.corner_verts.len());
-    for face in 0..face_count {
-        let start = geometry.face_offsets[face] as usize;
-        let end = geometry.face_offsets[face + 1] as usize;
-        let corners = &geometry.corner_verts[start..end];
-        let material = if geometry.material_indices.is_empty() {
-            0
+    let mut tri_material = Vec::with_capacity(geometry.corner_verts.len() / 3);
+    if triangles && !has_uvs {
+        indices.resize(face_count, [0u32; 3]);
+        let chunk = par_chunk_size(face_count);
+        if size_of_val(&geometry.corner_verts) >= PARALLEL_BYTES {
+            use rayon::prelude::*;
+            indices
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, out)| {
+                    let first = ci * chunk;
+                    for (j, item) in out.iter_mut().enumerate() {
+                        let c = &geometry.corner_verts[(first + j) * 3..][..3];
+                        *item = [c[0] as u32, c[1] as u32, c[2] as u32];
+                    }
+                });
         } else {
-            u32::try_from(geometry.material_indices[face])
-                .context("negative material slot index")?
+            for (c, out) in geometry
+                .corner_verts
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(indices.iter_mut())
+            {
+                *out = [c[0] as u32, c[1] as u32, c[2] as u32];
+            }
+        }
+        tri_material = if geometry.material_indices.is_empty() {
+            vec![0; face_count]
+        } else if size_of_val(&geometry.material_indices) >= PARALLEL_BYTES {
+            use rayon::prelude::*;
+            geometry
+                .material_indices
+                .par_chunks(chunk)
+                .map(|part| part.iter().map(|&slot| slot as u32).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            geometry
+                .material_indices
+                .iter()
+                .map(|&slot| slot as u32)
+                .collect()
         };
-        let first = u32::try_from(corners[0]).context("negative vertex index")?;
-        for offset in 1..corners.len() - 1 {
-            let second = u32::try_from(corners[offset]).context("negative vertex index")?;
-            let third = u32::try_from(corners[offset + 1]).context("negative vertex index")?;
-            indices.push([first, second, third]);
-            tri_material.push(material);
-            if has_uvs {
-                uvs.push(geometry.uvs[start]);
-                uvs.push(geometry.uvs[start + offset]);
-                uvs.push(geometry.uvs[start + offset + 1]);
+    } else {
+        for face in 0..face_count {
+            let start = geometry.face_offsets[face] as usize;
+            let end = geometry.face_offsets[face + 1] as usize;
+            let corners = &geometry.corner_verts[start..end];
+            let material = if geometry.material_indices.is_empty() {
+                0
+            } else {
+                u32::try_from(geometry.material_indices[face])
+                    .context("negative material slot index")?
+            };
+            let first = u32::try_from(corners[0]).context("negative vertex index")?;
+            for offset in 1..corners.len() - 1 {
+                let second = u32::try_from(corners[offset]).context("negative vertex index")?;
+                let third = u32::try_from(corners[offset + 1]).context("negative vertex index")?;
+                indices.push([first, second, third]);
+                tri_material.push(material);
+                if has_uvs {
+                    uvs.push(geometry.uvs[start]);
+                    uvs.push(geometry.uvs[start + offset]);
+                    uvs.push(geometry.uvs[start + offset + 1]);
+                }
             }
         }
     }
@@ -1178,7 +1412,7 @@ fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -
         "{what}: triangle count exceeds BSG1 limit"
     );
     let tri_flags = vec![0u8; indices.len()];
-    Ok(Mesh {
+    let mesh = Mesh {
         positions: geometry.positions.clone(),
         indices,
         normals: Vec::new(),
@@ -1190,7 +1424,8 @@ fn export_geometry(geometry: &Geometry, material_ids: &[[u8; 16]], what: &str) -
         slots: material_ids.to_vec(),
         author_topology: NULL,
         deform: NULL,
-    })
+    };
+    Ok(mesh)
 }
 
 pub(super) fn material_graph(shader: &Shader) -> Result<MaterialGraph> {
@@ -1362,6 +1597,7 @@ pub(crate) fn export_frame(
     encode_snapshot(&snapshot)
 }
 
+#[cfg(test)]
 pub(crate) fn export_snapshot(
     scene: &Scene,
     textures: &Textures,
@@ -1370,7 +1606,25 @@ pub(crate) fn export_snapshot(
     samples: u32,
     configure: impl FnOnce(&mut ba_scene_graph::Scene) -> Result<()>,
 ) -> Result<Snapshot> {
+    export_snapshot_prepared(scene, textures, width, height, samples, |graph, _| {
+        configure(graph)
+    })
+}
+
+pub(crate) fn export_snapshot_prepared(
+    scene: &Scene,
+    textures: &Textures,
+    width: u32,
+    height: u32,
+    samples: u32,
+    configure: impl FnOnce(&mut ba_scene_graph::Scene, &MeshHashes) -> Result<()>,
+) -> Result<Snapshot> {
     let mut graph = build_graph(scene, width, height, samples)?;
+    let mesh_hashes: MeshHashes = graph
+        .meshes
+        .iter()
+        .map(|(&mesh_id, mesh)| (mesh_id, compute_mesh_hashes(mesh)))
+        .collect();
     graph.assets.clone_from(&textures.assets);
     for bytes in textures.arrays.values() {
         graph.resources.raw(8, bytes.clone())?;
@@ -1382,12 +1636,20 @@ pub(crate) fn export_snapshot(
         );
     }
     for (&index, attrs) in &textures.attributes {
-        let mesh = &graph.meshes[&id(4, index)];
+        let mesh_id = id(4, index);
+        let mesh = &graph.meshes[&mesh_id];
         for attribute in attrs {
-            mesh_attribute(&mut graph.assets, mesh, index, attribute)?;
+            mesh_attribute_hashed(
+                &mut graph.assets,
+                mesh,
+                index,
+                mesh_hashes.get(&mesh_id),
+                attribute.len(),
+                |data| data.extend_from_slice(attribute),
+            )?;
         }
     }
-    configure(&mut graph)?;
+    configure(&mut graph, &mesh_hashes)?;
     for mesh in graph.meshes.values_mut() {
         for (uvs, &slot) in mesh
             .uv
@@ -1517,7 +1779,9 @@ pub(crate) fn export_snapshot(
             inlet: link.inlet,
         });
     }
-    graph.build().context("invalid BSG1 scene")
+    graph
+        .build_with_mesh_hashes(&mesh_hashes)
+        .context("invalid BSG1 scene")
 }
 
 fn build_graph(
@@ -1686,38 +1950,65 @@ fn build_graph(
 
 pub(crate) fn encode_snapshot(snapshot: &Snapshot) -> Result<(Vec<u8>, Vec<u8>)> {
     let descriptor = snapshot.descriptor();
-    let align = ALIGNMENT as u64;
-    let mut total = 0u64;
-    for slab in snapshot.slabs() {
-        let len = u64::try_from(slab.bytes().len()).context("BSG1 slab size overflow")?;
-        let rounded = if len == 0 {
-            align
-        } else {
-            len.checked_add(align - 1)
-                .map(|v| v / align * align)
-                .context("BSG1 arena size overflow")?
-        };
-        total = total
-            .checked_add(rounded)
-            .filter(|&v| v <= ba_scene_graph::wire::MAX_BYTES)
-            .context("arena exceeds BSG1 worker limit")?;
+    struct Part<'a> {
+        bytes: &'a [u8],
+        start: usize,
+        padding: usize,
     }
-    let total_usize = usize::try_from(total).context("BSG1 arena exceeds platform address space")?;
-    let mut arena = Vec::new();
-    arena
-        .try_reserve_exact(total_usize)
-        .context("allocating BSG1 arena")?;
-    let zeros = [0u8; ALIGNMENT];
+    let mut parts = Vec::new();
+    let mut total = 0usize;
     for slab in snapshot.slabs() {
         let bytes = slab.bytes();
-        arena.extend_from_slice(bytes);
+        ensure!(
+            total + bytes.len() <= 1 << 30,
+            "arena exceeds standalone worker limit"
+        );
         let padding = if bytes.is_empty() {
             ALIGNMENT
         } else {
             (ALIGNMENT - bytes.len() % ALIGNMENT) % ALIGNMENT
         };
-        if padding > 0 {
-            arena.extend_from_slice(&zeros[..padding]);
+        let start = total;
+        total = total
+            .checked_add(bytes.len())
+            .and_then(|value| value.checked_add(padding))
+            .context("BSG1 arena size overflow")?;
+        parts.push(Part {
+            bytes,
+            start,
+            padding,
+        });
+    }
+    ensure!(total <= 1 << 30, "arena exceeds standalone worker limit");
+    let mut arena = Vec::new();
+    arena
+        .try_reserve_exact(total)
+        .context("allocating BSG1 arena")?;
+    if total >= 1 << 16 {
+        let base = arena.as_mut_ptr() as usize;
+        use rayon::prelude::*;
+        let chunk = par_chunk_size(parts.len());
+        parts.par_chunks(chunk).for_each(|group| {
+            for part in group {
+                let len = part.bytes.len();
+                // SAFETY: parts are disjoint, cover exactly `total` bytes, and
+                // every byte is written before `set_len` below.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base + part.start) as *mut u8,
+                        len + part.padding,
+                    )
+                };
+                dst[..len].copy_from_slice(part.bytes);
+                dst[len..].fill(0);
+            }
+        });
+        // SAFETY: all bytes of the allocation have been initialized above.
+        unsafe { arena.set_len(total) };
+    } else {
+        for part in parts {
+            arena.extend_from_slice(part.bytes);
+            arena.resize(arena.len() + part.padding, 0);
         }
     }
     let payloads = arena_payloads(&descriptor, &arena)?;
@@ -2786,5 +3077,136 @@ mod tests {
         };
         data[offset..offset + 2].copy_from_slice(&bytes_value);
         assert!(import(blend.as_bytes()).is_err());
+    }
+    #[test]
+    fn parallel_export_matches_scalar_references_and_snapshot_bytes() -> Result<()> {
+        let side = 80u32;
+        let width = side + 1;
+        let mut positions = Vec::new();
+        for y in 0..width {
+            for x in 0..width {
+                let px = if x == 0 { -0.0 } else { x as f32 * 0.01 };
+                positions.push([px, y as f32 * 0.01, 0.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * width + x;
+                indices.extend([i, i + 1, i + width, i + width, i + 1, i + width + 1]);
+            }
+        }
+        let original_positions = positions.clone();
+        let original_indices = indices.clone();
+        let geometry = crate::film::triangles(positions, indices)
+            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        let expected_corners: Vec<i32> = original_indices.iter().map(|&v| v as i32).collect();
+        let expected_offsets: Vec<i32> = (0..=original_indices.len() as i32).step_by(3).collect();
+        assert_eq!(geometry.corner_verts, expected_corners);
+        assert_eq!(geometry.face_offsets, expected_offsets);
+        assert_eq!(geometry.positions, original_positions);
+
+        let mut geometry = geometry;
+        geometry.material_indices = vec![0; geometry.face_offsets.len() - 1];
+        let material_ids = [[7u8; 16]];
+        let mesh = export_geometry(&geometry, &material_ids, "parallel")?;
+        let expected_indices: Vec<[u32; 3]> = original_indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        assert_eq!(mesh.positions, original_positions);
+        assert_eq!(mesh.indices, expected_indices);
+        assert_eq!(mesh.tri_material, vec![0; expected_indices.len()]);
+        assert_eq!(mesh.tri_flags, vec![0; expected_indices.len()]);
+        assert_eq!(mesh.slots, material_ids.to_vec());
+
+        let mut position_bytes = Vec::new();
+        for position in &mesh.positions {
+            for &value in position {
+                position_bytes.extend_from_slice(&color_bytes(value));
+            }
+        }
+        let mut index_bytes = Vec::new();
+        for triangle in &mesh.indices {
+            for &value in triangle {
+                index_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let scalar_positions: [u8; 32] = ba_scene_graph::wire::slab_hasher(
+            13,
+            7,
+            12,
+            mesh.positions.len() as u64,
+            position_bytes.len() as u64,
+        )
+        .update(&position_bytes)
+        .finalize()
+        .into();
+        let scalar_indices: [u8; 32] = ba_scene_graph::wire::slab_hasher(
+            13,
+            9,
+            12,
+            mesh.indices.len() as u64,
+            index_bytes.len() as u64,
+        )
+        .update(&index_bytes)
+        .finalize()
+        .into();
+        let hashes = compute_mesh_hashes(&mesh);
+        assert_eq!(hashes, (scalar_positions, scalar_indices));
+
+        let mut graph = ba_scene_graph::Scene::default();
+        let mesh_id = id(4, 0);
+        let entity_id = id(3, 0);
+        let mut entity = Entity::new(entity_id);
+        entity.geometry = mesh_id;
+        graph.entities.insert(entity_id, entity);
+        graph.meshes.insert(mesh_id, mesh.clone());
+        graph.materials.insert(
+            material_ids[0],
+            ba_scene_graph::MaterialGraph::principled([0.5, 0.5, 0.5]),
+        );
+        let values: Vec<[f32; 4]> = mesh
+            .positions
+            .iter()
+            .map(|p| [p[0], p[1], if p[2] == 0.0 { -0.0 } else { p[2] }, 1.0])
+            .collect();
+        let mut hash_map = MeshHashes::new();
+        hash_map.insert(mesh_id, hashes);
+        crate::liquid::rain_attribute(
+            &mut graph,
+            0,
+            ".cycles.attr.snow_state",
+            values.clone(),
+            &hash_map,
+        )?;
+        let asset = graph
+            .assets
+            .0
+            .values()
+            .next()
+            .context("rain attribute asset")?;
+        let mut expected = b"BAATTR02".to_vec();
+        expected.extend(scalar_positions);
+        expected.extend(scalar_indices);
+        expected.extend(id(3, 0));
+        let label = ".cycles.attr.snow_state";
+        expected.extend((label.len() as u32).to_le_bytes());
+        expected.extend(label.as_bytes());
+        expected.push(0);
+        for value in &values {
+            for &channel in value {
+                expected.extend_from_slice(&color_bytes(channel));
+            }
+        }
+        assert_eq!(asset.as_slice(), expected.as_slice());
+
+        let with_cached_hashes =
+            encode_snapshot(&graph.clone().build_with_mesh_hashes(&hash_map)?)?;
+        let scalar_build = encode_snapshot(&graph.build()?)?;
+        assert_eq!(with_cached_hashes, scalar_build);
+        Ok(())
     }
 }

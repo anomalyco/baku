@@ -16,6 +16,8 @@ const BAKE_KINDS: &[&str] = &[
     "CLOTH",
     "SOFT_BODY",
     "FLUID",
+    "SNOW",
+    "snow",
     "PARTICLE",
     "GEONODES",
 ];
@@ -32,7 +34,7 @@ fn kind_schema() -> Value {
         "type": "string",
         "enum": BAKE_KINDS,
         "default": "AUTO",
-        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world (RIGID_BODY is accepted as an alias). CLOTH, SOFT_BODY, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
+        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world (RIGID_BODY is accepted as an alias). CLOTH, SOFT_BODY, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. SNOW (or snow): GPU material-point snow cover and loose snow; supply gpu_snow. GEONODES: geometry-nodes simulation zones."
     })
 }
 
@@ -90,6 +92,7 @@ pub(crate) fn result_schema() -> Value {
             "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
             "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
+            "gpu_snow": {"type": "object", "description": "GPU snow solve options; see snow.solve."},
             "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
             "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
             "keyed": {
@@ -170,6 +173,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "gpu_cloth": cloth_options(),
                     "gpu_softbody": softbody_options(),
                     "rigid_preset": rigid_preset_schema(),
+                    "gpu_snow": {
+                        "type": "object",
+                        "description": "GPU snow: receivers, solids, volumes (scene object names), material, material_overrides, cell, bounds, depth_m, cover, wind, fall, powder and output_dir. The request supplies the frame range, overwrite and object filter (used as receivers when gpu_snow.receivers is omitted)."
+                    },
                     "gpu_fluid": {
                         "type": "object",
                         "description": "GPU: scenario, mode, preset, resolution:[x,y,z], domain_min/max, fps, gravity, max_particles, emitters, gas_emitters, colliders. Mark wettable colliders sticky:true; receivers:\"auto\" (default) covers every face. thin_film and shallow_water accept true, false or a partial grid config (e.g. {resolution:[128,128]}). sequence_dir writes sequence.json + every enabled layer. Optional layers:[\"liquid\",\"thin_film\"] selects a subset. liquid = .bfluid (custom_normal, velocity), spray = point-only .bfluid (radius, velocity, kind, slot, lifetime, age), wetting = receiver-local .ba_mseq, thin_film = closed rivulets (thickness in m, wet_mask), shallow_water = displaced waves (height in m, foam crest mask); both 2D tracks are lossless .ba_mseq grids. format:obj|ply adds mesh sidecars. vdb = gas/fire .vdb with include_velocity (default true); vdb_dir and bfluid_dir still work. preroll: warm-up steps; stride: sample every N, hold between samples. playback:keyed (default for multi-frame layered, animated or sequence_dir) creates a self-contained collection output_object (default FluidGPU) with <name>.<layer>.<frame:04> meshes, visibility keys and optional materials:{liquid:'Water',shallow_water:'Foam'} by existing material name. playback:last uploads the last nonempty mesh per layer; none writes only the cache. Use ba fluid solve --scene lake_splash --frames 24 --out-dir lake or bindings/blood/fluid.blood via program.run; render.sequence can render the range directly."
@@ -278,6 +285,7 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene,
         },
         maps_spec(),
+        snow_spec(),
     ]
 }
 
@@ -422,6 +430,319 @@ fn maps_spec() -> CommandSpec {
         ],
         mutating: true,
         scene_write: crate::schema::SceneWrite::When("pack".into()),
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+pub(crate) fn snow_spec() -> CommandSpec {
+    let vec3 = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let mut overrides = serde_json::Map::new();
+    for key in [
+        "density",
+        "youngs",
+        "poisson",
+        "stiffening",
+        "crush",
+        "crush_hardening",
+        "tensile",
+        "cohesion",
+        "strength_hardening",
+        "friction_deg",
+        "crack_opening",
+        "crack_slip",
+        "healing",
+        "sinter_time",
+        "residual",
+        "displacement",
+        "damping",
+        "variation",
+        "wetness",
+    ] {
+        let ty = if key == "sinter_time" {
+            json!(["number", "null"])
+        } else {
+            json!("number")
+        };
+        overrides.insert(key.into(), json!({"type": ty}));
+    }
+    let solved = json!({
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "minimum": 0},
+            "baked": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "object": {"type": "string"},
+                    "objects": {"type": "array", "items": {"type": "string"}},
+                    "kind": {"type": "string", "enum": ["SNOW"]},
+                    "frame_start": {"type": "integer"},
+                    "frame_end": {"type": "integer"},
+                    "frame_count": {"type": "integer", "minimum": 0},
+                    "elapsed_ms": {"type": "number", "minimum": 0}
+                },
+                "required": ["object", "objects", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
+                "additionalProperties": false
+            }},
+            "skipped": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "object": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["SNOW"]},
+                    "reason": {"type": "string", "enum": ["already_baked"]}
+                },
+                "required": ["object", "kind", "reason"],
+                "additionalProperties": false
+            }},
+            "errors": {"type": "array", "items": {"type": "string"}},
+            "frame_start": {"type": "integer"},
+            "frame_end": {"type": "integer"},
+            "frame_step": {"type": "integer", "minimum": 1},
+            "total_frames": {"type": "integer", "minimum": 0},
+            "types": {"type": "array", "items": {"type": "string"}},
+            "requested_objects": {"type": "array", "items": {"type": "string"}},
+            "solver": {"type": "string", "enum": ["GPU"]},
+            "output_dir": {"type": "string"},
+            "particles": {"type": "integer", "minimum": 0},
+            "active": {"type": "integer", "minimum": 0},
+            "ms_per_frame": {"type": "number", "minimum": 0},
+            "gpu_snow": {
+                "type": "object",
+                "properties": {
+                    "output_dir": {"type": "string"},
+                    "frame_count": {"type": "integer", "minimum": 0},
+                    "particles": {"type": "integer", "minimum": 0},
+                    "active": {"type": "integer", "minimum": 0},
+                    "ms_per_frame": {"type": "number", "minimum": 0},
+                    "max_substeps": {"type": "integer", "minimum": 0},
+                    "escaped": {"type": "integer", "minimum": 0},
+                    "max_speed": {"type": "number", "minimum": 0}
+                },
+                "required": ["output_dir", "frame_count", "particles", "active", "ms_per_frame", "max_substeps", "escaped", "max_speed"],
+                "additionalProperties": false
+            },
+            "elapsed_ms": {"type": "number", "minimum": 0}
+        },
+        "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "types", "requested_objects", "solver", "output_dir", "particles", "active", "ms_per_frame", "gpu_snow", "elapsed_ms"],
+        "additionalProperties": false
+    });
+    let loaded = json!({
+        "type": "object",
+        "properties": {
+            "object": {"type": "string"},
+            "frame": {"type": "integer", "minimum": 0},
+            "vertices": {"type": "integer", "minimum": 0},
+            "triangles": {"type": "integer", "minimum": 0},
+            "attributes": {"type": "array", "items": {"type": "string"}},
+            "bounds": {"type": ["array", "null"]},
+            "material": {"type": "string"},
+            "uploads": {"type": "integer", "minimum": 0},
+            "decode_ms": {"type": "number", "minimum": 0},
+            "upload_ms": {"type": "number", "minimum": 0},
+            "elapsed_ms": {"type": "number", "minimum": 0}
+        },
+        "required": ["object", "frame", "vertices", "triangles", "attributes", "bounds", "material", "uploads", "decode_ms", "upload_ms", "elapsed_ms"],
+        "additionalProperties": false
+    });
+    let imported = json!({
+        "type": "object",
+        "properties": {
+            "collection": {"type": "string"},
+            "uploads": {"type": "integer", "minimum": 0},
+            "frame_start": {"type": "integer", "minimum": 0},
+            "frame_end": {"type": "integer", "minimum": 0},
+            "frames": {"type": "integer", "minimum": 0},
+            "objects": {"type": "array", "items": {"type": "string"}},
+            "material": {"type": "string"},
+            "elapsed_ms": {"type": "number", "minimum": 0}
+        },
+        "required": ["collection", "uploads", "frame_start", "frame_end", "frames", "objects", "material", "elapsed_ms"],
+        "additionalProperties": false
+    });
+    CommandSpec {
+        name: "snow.solve".into(),
+        category: "snow".into(),
+        summary: "Solves GPU material-point snow cover and loose snow to .bsnow frames, and imports or loads those frames as snow meshes with a managed Cycles snow material.".into(),
+        description: "receivers receive resting cover (depth_m plus cover options); solids are rigid keyed scene meshes; volumes are loose-snow scene meshes. material chooses powder, packed, slush or crust with optional material_overrides. cell and bounds default from the sampled objects. wind, fall and powder configure the air field. Frames are written as snow_<frame:06>.bsnow through ba_snow_gpu::cache::Writer and the result reports particles, active and ms_per_frame. action=import_sequence publishes base.<frame:04> meshes in collection base with visibility keys; action=load_sequence_frame puts one cached frame into object. Both carry the snow_state colour attribute (compaction, damage, wetness, exposure) and a managed random-walk subsurface snow material driven by its red channel.".into(),
+        side_effects: "Writes .bsnow frames under output_dir, or creates/replaces snow mesh objects and their managed material in the scene.".into(),
+        cost_hint: "GPU work grows with frame count, cell resolution, receiver area, cover depth and volume size.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["solve", "import_sequence", "load_sequence_frame"],
+                    "default": "solve",
+                    "description": "solve bakes frames; import_sequence creates keyed frame objects; load_sequence_frame fills one object."
+                },
+                "output_dir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Directory holding the .bsnow frames. Required for every action."
+                },
+                "output_object": {
+                    "type": "string",
+                    "minLength": 1,
+                    "default": "SnowGPU",
+                    "description": "Action import_sequence: collection and object-name prefix."
+                },
+                "frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Action load_sequence_frame: cached frame number to load."
+                },
+                "object": {
+                    "type": "string",
+                    "minLength": 1,
+                    "default": "SnowGPU",
+                    "description": "Action load_sequence_frame: target mesh object name."
+                },
+                "receivers": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "default": [],
+                    "description": "Scene mesh objects receiving resting snow cover."
+                },
+                "solids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "default": [],
+                    "description": "Rigid keyed scene mesh objects the snow collides with."
+                },
+                "volumes": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "default": [],
+                    "description": "Scene mesh objects seeded as loose snow volumes."
+                },
+                "material": {
+                    "type": "string",
+                    "enum": ["powder", "packed", "slush", "crust"],
+                    "default": "packed",
+                    "description": "Snow material preset."
+                },
+                "material_overrides": {
+                    "type": "object",
+                    "properties": overrides,
+                    "additionalProperties": false,
+                    "description": "Partial SnowMaterial overrides applied after the preset; sinter_time null means never sinter."
+                },
+                "cell": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 0.02,
+                    "description": "Grid cell size in metres; particles sit at half this pitch."
+                },
+                "bounds": {
+                    "type": "object",
+                    "properties": {
+                        "min": vec3,
+                        "max": vec3
+                    },
+                    "required": ["min", "max"],
+                    "additionalProperties": false,
+                    "description": "World-space solver bounds; derived from the sampled objects when omitted."
+                },
+                "depth_m": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 0.05,
+                    "description": "Resting cover depth in metres."
+                },
+                "cover": {
+                    "type": "object",
+                    "properties": {
+                        "max_slope_deg": {"type": "number"},
+                        "edge_rounding_m": {"type": "number"},
+                        "overhang_m": {"type": "number"},
+                        "undulation": {"type": "number"},
+                        "undulation_scale_m": {"type": "number"},
+                        "grain": {"type": "number"},
+                        "clearance_m": {"type": "number"},
+                        "sky_exposure": {"type": "number"},
+                        "wind": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295u64}
+                    },
+                    "additionalProperties": false,
+                    "description": "Cover sampler options; depth_m comes from the top-level parameter."
+                },
+                "wind": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "velocity": vec3,
+                        "gust": {"type": "number"},
+                        "turbulence": {"type": "number"},
+                        "eddy": {"type": "number"},
+                        "cell": {"type": "number"},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295u64}
+                    },
+                    "additionalProperties": false,
+                    "description": "Wind config; null or omitted disables it."
+                },
+                "fall": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "flakes": {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                        "size": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                        "mix": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                        "accumulation": {"type": "number", "minimum": 0},
+                        "material": {"type": "integer", "minimum": 0, "maximum": 255},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295u64}
+                    },
+                    "additionalProperties": false,
+                    "description": "Snowfall config; null or omitted disables it."
+                },
+                "powder": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "capacity": {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                        "threshold": {"type": "number", "minimum": 0},
+                        "rate": {"type": "number", "minimum": 0},
+                        "radius": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295u64}
+                    },
+                    "additionalProperties": false,
+                    "description": "Airborne powder config; null or omitted disables it."
+                },
+                "frame_start": {"type": "integer", "minimum": 0, "description": "First baked frame; defaults to scene.frame_start."},
+                "frame_end": {"type": "integer", "minimum": 0, "description": "Last baked frame, inclusive; defaults to scene.frame_end."},
+                "frames": {"type": "integer", "minimum": 1, "description": "Number of frames from frame_start; used when frame_end is absent."},
+                "overwrite": {"type": "boolean", "default": true, "description": "Replace existing .bsnow frames; false skips a complete cache or refuses a partial one."}
+            },
+            "required": ["output_dir"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "oneOf": [solved, loaded, imported]
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({
+                    "action": "solve",
+                    "receivers": ["Cube"],
+                    "solids": [],
+                    "volumes": [],
+                    "material": "packed",
+                    "cell": 0.02,
+                    "depth_m": 0.05,
+                    "frame_start": 1,
+                    "frame_end": 24,
+                    "output_dir": "snow_frames"
+                }),
+                note: "Cover a Cube with packed snow and write .bsnow frames".into()
+            },
+            CommandExample {
+                params: json!({"action": "import_sequence", "output_dir": "snow_frames", "output_object": "SnowGPU"}),
+                note: "Import cached frames as keyed snow meshes".into()
+            },
+            CommandExample {
+                params: json!({"action": "load_sequence_frame", "output_dir": "snow_frames", "frame": 1, "object": "SnowGPU"}),
+                note: "Load one cached frame into a mesh object".into()
+            }
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
         returns_image: false,
         plane: CommandPlane::Scene,
     }

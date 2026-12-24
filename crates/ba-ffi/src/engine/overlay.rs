@@ -33,6 +33,9 @@ pub struct EngineOverlay {
     pub(crate) liquid_sources_gen: u64,
     pub(crate) liquid_turn_prepared: bool,
     pub(crate) prev_liquids: Vec<Arc<Mutex<crate::liquid::Source>>>,
+    pub(crate) snow_sources_gen: u64,
+    pub(crate) snow_turn_prepared: bool,
+    pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
     pub(crate) materialized_key: Option<(u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
@@ -49,6 +52,9 @@ pub struct EngineOverlayCheckpoint {
     pub(crate) liquid_sources_gen: u64,
     pub(crate) liquid_turn_prepared: bool,
     pub(crate) prev_liquids: Vec<Arc<Mutex<crate::liquid::Source>>>,
+    pub(crate) snow_sources_gen: u64,
+    pub(crate) snow_turn_prepared: bool,
+    pub(crate) prev_snow: Vec<Arc<Mutex<crate::snow::Source>>>,
     pub(crate) materialized_key: Option<(u64, u32)>,
     pub(crate) materialized_objects: Vec<String>,
     pub(crate) materialized_materials: HashMap<(u64, u32), String>,
@@ -70,6 +76,12 @@ impl EngineOverlay {
             .is_some_and(|doc| !doc.film.liquids.is_empty())
     }
 
+    pub fn has_snow(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.film.snow.is_empty())
+    }
+
     pub fn has_materialized_objects(&self) -> bool {
         !self.materialized_objects.is_empty()
     }
@@ -78,6 +90,10 @@ impl EngineOverlay {
         self.doc
             .as_ref()
             .map_or(0, |doc| doc.film.liquids.len())
+    }
+
+    pub fn snow_source_count(&self) -> usize {
+        self.doc.as_ref().map_or(0, |doc| doc.film.snow.len())
     }
 
     pub fn smoke_source_count(&self) -> usize {
@@ -90,6 +106,22 @@ impl EngineOverlay {
         };
         doc.film
             .liquids
+            .iter()
+            .map(|source| {
+                source
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .sim_steps()
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub fn total_snow_sim_steps(&self) -> u64 {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
+        doc.film
+            .snow
             .iter()
             .map(|source| {
                 source
@@ -127,6 +159,9 @@ impl EngineOverlay {
             liquid_sources_gen: self.liquid_sources_gen,
             liquid_turn_prepared: self.liquid_turn_prepared,
             prev_liquids: self.prev_liquids.clone(),
+            snow_sources_gen: self.snow_sources_gen,
+            snow_turn_prepared: self.snow_turn_prepared,
+            prev_snow: self.prev_snow.clone(),
             materialized_key: self.materialized_key,
             materialized_objects: self.materialized_objects.clone(),
             materialized_materials: self.materialized_materials.clone(),
@@ -144,6 +179,9 @@ impl EngineOverlay {
         self.liquid_sources_gen = checkpoint.liquid_sources_gen;
         self.liquid_turn_prepared = checkpoint.liquid_turn_prepared;
         self.prev_liquids = checkpoint.prev_liquids.clone();
+        self.snow_sources_gen = checkpoint.snow_sources_gen;
+        self.snow_turn_prepared = checkpoint.snow_turn_prepared;
+        self.prev_snow = checkpoint.prev_snow.clone();
         self.materialized_key = checkpoint.materialized_key;
         self.materialized_objects = checkpoint.materialized_objects.clone();
         self.materialized_materials = checkpoint.materialized_materials.clone();
@@ -158,11 +196,15 @@ impl EngineOverlay {
     pub(crate) fn begin_turn(&mut self) {
         self.liquid_turn_prepared = false;
         self.prev_liquids.clear();
+        self.snow_turn_prepared = false;
+        self.prev_snow.clear();
     }
 
     pub(crate) fn end_turn(&mut self) {
         self.liquid_turn_prepared = false;
         self.prev_liquids.clear();
+        self.snow_turn_prepared = false;
+        self.prev_snow.clear();
     }
 
     pub(crate) fn prepare_liquid_turn(&mut self) {
@@ -176,6 +218,19 @@ impl EngineOverlay {
             .unwrap_or_default();
         self.prev_liquids = previous;
         self.liquid_turn_prepared = true;
+    }
+
+    pub(crate) fn prepare_snow_turn(&mut self) {
+        if self.snow_turn_prepared {
+            return;
+        }
+        let previous = self
+            .doc
+            .as_mut()
+            .map(|doc| std::mem::take(&mut doc.film.snow))
+            .unwrap_or_default();
+        self.prev_snow = previous;
+        self.snow_turn_prepared = true;
     }
 }
 
@@ -218,7 +273,7 @@ fn writer_mesh_geometry(
 type SampledLiquids = (
     ba_blend::writer::Scene,
     Vec<(usize, Vec<[f32; 3]>)>,
-    Vec<(usize, &'static str, Vec<f32>)>,
+    Vec<(usize, &'static str, Vec<[f32; 4]>)>,
 );
 
 /// Sample the overlay's liquid sources at `frame` without touching engine state.
@@ -271,6 +326,7 @@ fn sample_overlay_liquids(
         normals: Vec::new(),
         rain: Vec::new(),
         velocity: HashMap::new(),
+        snow_mist: Vec::new(),
     };
     for (index, source) in liquids.iter().enumerate() {
         let mut guard = source
@@ -516,7 +572,7 @@ pub(crate) fn materialize_overlay_to_engine(
                     continue;
                 }
                 if weights.len() != geometry.positions.len()
-                    || weights.iter().any(|value| !value.is_finite())
+                    || weights.iter().flatten().any(|value| !value.is_finite())
                 {
                     return Err(ShimError::invalid(format!(
                         "fluid mesh '{name}' has invalid precipitation weights"
@@ -528,12 +584,13 @@ pub(crate) fn materialize_overlay_to_engine(
                         "fluid mesh '{name}' has an empty attribute label"
                     )));
                 }
+                let weights: Vec<f32> = weights.iter().map(|w| w[0]).collect();
                 eng.mesh_attribute_set(
                     mesh_h,
                     attribute,
                     MeshAttributeDomain::Point,
                     MeshAttributeType::Float,
-                    MeshAttributeValues::Floats(weights),
+                    MeshAttributeValues::Floats(&weights),
                 )?;
                 shadow_disabled = true;
             }
@@ -592,12 +649,286 @@ fn decode_string_slab(bytes: &[u8]) -> Result<String> {
         .map_err(|error| (BaStatus::Engine, format!("invalid string slab: {error}")))
 }
 
+fn snow_id(domain: &[u8], name: &str, ordinal: usize, salt: u32) -> ba_scene_graph::Id {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"ba_overlay_snow_v1");
+    hash.update(domain);
+    hash.update(&(ordinal as u64).to_le_bytes());
+    hash.update(&salt.to_le_bytes());
+    hash.update(name.as_bytes());
+    hash.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+fn append_overlay_snow(
+    scene: &mut ba_scene_graph::Scene,
+    doc: &Document,
+    overlay_to_engine_mat: &HashMap<u32, String>,
+    engine_materials: &HashMap<String, ba_scene_graph::Id>,
+    frame: u32,
+) -> Result<bool> {
+    if doc.film.snow.is_empty() {
+        return Ok(false);
+    }
+    let camera_id = scene.render.camera;
+    let camera = scene
+        .entities
+        .get(&camera_id)
+        .map(|entity| {
+            let t = entity.transform;
+            [t[3], t[7], t[11]]
+        })
+        .unwrap_or([0.0; 3]);
+    let lens = scene
+        .cameras
+        .get(&camera_id)
+        .map(|camera| camera.lens_mm)
+        .unwrap_or(50.0);
+    let sources = doc.film.snow.clone();
+    let sample = crate::snow::sample_overlay_snow(&sources, frame, camera, lens)
+        .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    let crate::snow::OverlaySnowSample {
+        scene: snow_scene,
+        normals,
+        rain,
+        velocity,
+        snow_mist,
+    } = sample;
+    for (id, bytes) in &doc.textures.assets.0 {
+        scene
+            .assets
+            .0
+            .entry(*id)
+            .or_insert_with(|| bytes.clone());
+    }
+    for bytes in doc.textures.arrays.values() {
+        scene
+            .resources
+            .raw(8, bytes.clone())
+            .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+    }
+    let mut material_ids: HashMap<usize, ba_scene_graph::Id> = HashMap::new();
+    for object in &snow_scene.meshes {
+        let face_count = object.geometry.face_offsets.len().saturating_sub(1);
+        if object.geometry.material_indices.len() != face_count && face_count > 0 {
+            return Err((
+                BaStatus::Engine,
+                format!(
+                    "snow mesh '{}' material index count does not match face count",
+                    object.name
+                ),
+            ));
+        }
+        for &raw in &object.geometry.material_indices {
+            if raw < 0 {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' has a negative material index", object.name),
+                ));
+            }
+            let index = raw as usize;
+            if material_ids.contains_key(&index) {
+                continue;
+            }
+            let id = if let Some(name) = overlay_to_engine_mat.get(&(index as u32)) {
+                *engine_materials.get(name).ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        format!("snow material '{name}' is missing from the engine snapshot"),
+                    )
+                })?
+            } else {
+                let graph = doc.textures.graphs.get(&index).ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        format!("missing snow material graph {index}"),
+                    )
+                })?;
+                let published =
+                    crate::shader::publish(graph, index, &doc.textures, &mut scene.assets)
+                        .map_err(|error| {
+                            (
+                                BaStatus::Engine,
+                                format!("publishing snow material {index}: {error:#}"),
+                            )
+                        })?;
+                let name = doc
+                    .scene
+                    .materials
+                    .get(index)
+                    .map(|material| material.name.as_str())
+                    .unwrap_or("");
+                let mut salt = 0u32;
+                loop {
+                    let id = snow_id(b"snow-material", name, index, salt);
+                    if let Some(existing) = scene.materials.get(&id) {
+                        if existing == &published {
+                            break id;
+                        }
+                        salt = salt.checked_add(1).ok_or_else(|| {
+                            (
+                                BaStatus::Engine,
+                                "snow material id collision overflow".to_owned(),
+                            )
+                        })?;
+                        continue;
+                    }
+                    scene.materials.insert(id, published);
+                    break id;
+                }
+            };
+            material_ids.insert(index, id);
+        }
+    }
+    let mut counter = 0usize;
+    let mut added = false;
+    let mut motion_entries = Vec::new();
+    for (index, object) in snow_scene.meshes.iter().enumerate() {
+        let slot_index = loop {
+            let slot = counter;
+            counter = counter.checked_add(1).ok_or_else(|| {
+                (
+                    BaStatus::Engine,
+                    "snow mesh id counter overflow".to_owned(),
+                )
+            })?;
+            if !scene.entities.contains_key(&crate::scene::id(3, slot))
+                && !scene.meshes.contains_key(&crate::scene::id(4, slot))
+            {
+                break slot;
+            }
+        };
+        let entity_id = crate::scene::id(3, slot_index);
+        let mesh_id = crate::scene::id(4, slot_index);
+        let face_count = object.geometry.face_offsets.len().saturating_sub(1);
+        let mut unique: Vec<usize> = Vec::new();
+        let mut slot_of: HashMap<usize, usize> = HashMap::new();
+        let mut remapped = Vec::with_capacity(face_count);
+        for &raw in object.geometry.material_indices.iter().take(face_count) {
+            if raw < 0 {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' has a negative material index", object.name),
+                ));
+            }
+            let doc_index = raw as usize;
+            let slot = if let Some(&slot) = slot_of.get(&doc_index) {
+                slot
+            } else {
+                let slot = unique.len();
+                slot_of.insert(doc_index, slot);
+                unique.push(doc_index);
+                slot
+            };
+            remapped.push(i32::try_from(slot).map_err(|_| {
+                (
+                    BaStatus::Engine,
+                    format!("too many snow material slots on '{}'", object.name),
+                )
+            })?);
+        }
+        let slots = unique
+            .iter()
+            .map(|index| {
+                material_ids.get(index).copied().ok_or_else(|| {
+                    (
+                        BaStatus::Engine,
+                        format!("snow mesh '{}' references an unknown material", object.name),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut geometry = object.geometry.clone();
+        geometry.material_indices = remapped;
+        let what = format!("mesh '{}'", object.name);
+        let mut mesh = crate::scene::export_geometry(&geometry, &slots, &what)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+        if let Some((_, values)) = normals.iter().find(|(i, _)| *i == index) {
+            if values.len() != mesh.positions.len() {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' normal count mismatch", object.name),
+                ));
+            }
+            if values.iter().flatten().any(|value| !value.is_finite()) {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' has non-finite normals", object.name),
+                ));
+            }
+            mesh.normals = values.clone();
+            mesh.tri_flags.fill(1);
+        }
+        let hashes = crate::scene::compute_mesh_hashes(&mesh);
+        let mut has_attribute = false;
+        for (attr_index, label, values) in &rain {
+            if *attr_index != index {
+                continue;
+            }
+            if values.len() != mesh.positions.len() {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' attribute length mismatch", object.name),
+                ));
+            }
+            if values.iter().flatten().any(|value| !value.is_finite()) {
+                return Err((
+                    BaStatus::Engine,
+                    format!("snow mesh '{}' has a non-finite attribute", object.name),
+                ));
+            }
+            crate::scene::mesh_attribute_hashed(
+                &mut scene.assets,
+                &mesh,
+                slot_index,
+                Some(&hashes),
+                4 + label.len() + 1 + values.len() * 16,
+                |data| {
+                    data.extend((label.len() as u32).to_le_bytes());
+                    data.extend(label.as_bytes());
+                    data.push(0);
+                    crate::scene::append_f32_array_bytes(data, values);
+                },
+            )
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+            has_attribute = true;
+        }
+        let name = scene
+            .resources
+            .string(&object.name)
+            .map_err(|error| (BaStatus::Engine, error.to_string()))?;
+        scene.meshes.insert(mesh_id, mesh);
+        let mut entity = ba_scene_graph::Entity::new(entity_id);
+        entity.geometry = mesh_id;
+        entity.name = name;
+        if has_attribute {
+            entity.visibility &= !32;
+        }
+        scene.entities.insert(entity_id, entity);
+        if let Some((fps, velocity)) = velocity.get(&index) {
+            motion_entries.push((mesh_id, *fps, velocity.clone()));
+        }
+        added = true;
+    }
+    crate::snow::apply_overlay_motion(scene, &motion_entries)
+        .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    let mist_base = doc.film.smoke.len();
+    for mist in &snow_mist {
+        crate::snow::emit_mist(scene, mist_base + mist.index, mist)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+        added = true;
+    }
+    Ok(added)
+}
+
 pub(crate) fn merge_overlay_snapshot(
     overlay: &mut EngineOverlay,
     snapshot: Arc<Snapshot>,
     frame: u32,
+    engine_materials: &HashMap<String, ba_scene_graph::Id>,
 ) -> Result<Arc<Snapshot>> {
     let has_liquids = overlay.has_liquids();
+    let has_snow = overlay.has_snow();
+    let overlay_to_engine_mat = overlay.overlay_to_engine_mat.clone();
     let materialized_objects = overlay.materialized_objects.clone();
     let materialized_materials = overlay.materialized_mesh_materials.clone();
     let materialized_mat_indices = overlay.materialized_mat_indices.clone();
@@ -606,6 +937,7 @@ pub(crate) fn merge_overlay_snapshot(
             || doc.film.color_config.is_some()
             || !doc.film.smoke.is_empty()
             || (has_liquids && !materialized_objects.is_empty())
+            || has_snow
     });
     if !has_effects {
         return Ok(snapshot);
@@ -644,6 +976,17 @@ pub(crate) fn merge_overlay_snapshot(
         guard
             .append(&mut scene, index, frame)
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+        changed = true;
+    }
+    if has_snow
+        && append_overlay_snow(
+            &mut scene,
+            doc,
+            &overlay_to_engine_mat,
+            engine_materials,
+            frame,
+        )?
+    {
         changed = true;
     }
     if has_liquids && !materialized_objects.is_empty() {
@@ -771,6 +1114,7 @@ pub fn engine_qa_summary_with_overlay(
         .and_then(|scene| engine.collection_items(scene, "timeline_markers").ok())
         .map_or(0u64, |markers| markers.len() as u64);
     let fluid_sources = overlay.map_or(0, |overlay| overlay.fluid_source_count() as u64);
+    let snow_sources = overlay.map_or(0, |overlay| overlay.snow_source_count() as u64);
     let smoke_sources = overlay.map_or(0, |overlay| overlay.smoke_source_count() as u64);
     let assets = overlay
         .and_then(|overlay| overlay.doc.as_ref())
@@ -788,6 +1132,7 @@ pub fn engine_qa_summary_with_overlay(
         "collections": blend.ids("GR").count(),
         "shots": shots,
         "fluid_sources": fluid_sources,
+        "snow_sources": snow_sources,
         "smoke_sources": smoke_sources,
         "assets": assets,
         "bounds": serde_json::Value::Null,

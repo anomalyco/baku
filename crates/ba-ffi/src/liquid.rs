@@ -210,21 +210,26 @@ pub(super) fn rain_attribute(
     graph: &mut ba_scene_graph::Scene,
     i: usize,
     label: &str,
-    weights: Vec<f32>,
+    values: Vec<[f32; 4]>,
+    hashes: &scene::MeshHashes,
 ) -> anyhow::Result<()> {
-    let mesh = &graph.meshes[&scene::id(4, i)];
-    anyhow::ensure!(
-        weights.len() == mesh.positions.len(),
-        "invalid rain weights"
-    );
+    let mesh_id = scene::id(4, i);
+    let mesh = &graph.meshes[&mesh_id];
+    anyhow::ensure!(values.len() == mesh.positions.len(), "invalid rain weights");
     graph.entities.get_mut(&scene::id(3, i)).unwrap().visibility &= !32;
-    let mut data = (label.len() as u32).to_le_bytes().to_vec();
-    data.extend(label.as_bytes());
-    data.push(0);
-    for w in weights {
-        data.extend([w, w, w, 1.].into_iter().flat_map(scene::color_bytes));
-    }
-    scene::mesh_attribute(&mut graph.assets, mesh, i, &data)
+    scene::mesh_attribute_hashed(
+        &mut graph.assets,
+        mesh,
+        i,
+        hashes.get(&mesh_id),
+        4 + label.len() + 1 + values.len() * 16,
+        |data| {
+            data.extend((label.len() as u32).to_le_bytes());
+            data.extend(label.as_bytes());
+            data.push(0);
+            scene::append_f32_array_bytes(data, &values);
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -670,7 +675,8 @@ impl Source {
                 } else {
                     ".cycles.attr.wet_mask"
                 };
-                sample.rain.push((scene.meshes.len(), label, w));
+                let values = w.into_iter().map(|w| [w, w, w, 1.0]).collect();
+                sample.rain.push((scene.meshes.len(), label, values));
             }
             if !mesh.velocities.is_empty() && mesh.velocities.len() == geometry.positions.len() {
                 sample
@@ -1939,8 +1945,8 @@ mod tests {
                     .expect("expected wet_mask attribute on wetting mesh");
                 assert_eq!(*attr_label, ".cycles.attr.wet_mask");
                 assert_eq!(weights.len(), wet_mesh.geometry.positions.len());
-                let wet_verts = weights.iter().filter(|&&w| w > 0.05).count();
-                let max_wet = weights.iter().copied().fold(0.0_f32, f32::max);
+                let wet_verts = weights.iter().filter(|w| w[0] > 0.05).count();
+                let max_wet = weights.iter().map(|w| w[0]).fold(0.0_f32, f32::max);
                 Ok((wet_mesh.geometry.positions.len(), wet_verts, max_wet))
             })
             .unwrap()

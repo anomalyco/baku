@@ -139,10 +139,24 @@ impl<'a> Walk<'_, 'a> {
                     13 if matches!(e.format, 5..=8 | 10) => {
                         // Entry::check guarantees a multiple of four bytes.
                         // A reduction (rather than a branch per word) vectorizes.
-                        let invalid = b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
-                            let bits = u32::from_le_bytes(word);
-                            bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
-                        });
+                        let invalid = if b.len() >= crate::PARALLEL_BYTES {
+                            use rayon::prelude::*;
+                            let workers =
+                                std::thread::available_parallelism().map_or(1, usize::from);
+                            let words = b.len() / 4;
+                            let chunk = words.div_ceil(workers.saturating_mul(4).max(1)).max(1);
+                            b.as_chunks::<4>().0.par_chunks(chunk).any(|part| {
+                                part.iter().fold(false, |bad, &word| {
+                                    let bits = u32::from_le_bytes(word);
+                                    bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                                })
+                            })
+                        } else {
+                            b.as_chunks::<4>().0.iter().fold(false, |bad, &word| {
+                                let bits = u32::from_le_bytes(word);
+                                bad | !f32::from_bits(bits).is_finite() | (bits == 0x8000_0000)
+                            })
+                        };
                         require(!invalid, "noncanonical float")?;
                     }
                     14 => shader::validate_strings(b)?,
