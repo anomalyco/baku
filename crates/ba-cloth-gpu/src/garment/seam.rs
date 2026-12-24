@@ -7,28 +7,98 @@ use super::sim::{Core, Stage, Tick, V};
 use super::{Config, Frame};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
 
 /// Strain that the thread may put into the edges while the seam is closing.
 const PULL: f32 = 0.005;
+/// Width of cloth that goes along with a closing edge, m. The edge alone has no
+/// weight to speak of: moved by itself it would tear away from its panel.
+const HEM: f32 = 0.1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Pair {
     ids: [u32; 2],
+    /// 1 / mass that moves with each, 0 where held.
+    ease: [f32; 2],
     start: f32,
     frames: f32,
     /// Largest pull, N.
     force: f32,
 }
 
+/// A vertex that takes a share of the motion of the closest seam vertex.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Follower {
+    id: u32,
+    edge: u32,
+    share: f32,
+}
+
 pub(crate) struct Seams {
-    pipeline: wgpu::ComputePipeline,
+    close: wgpu::ComputePipeline,
+    carry: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
     now: Buffer,
     fps: f32,
     /// Pairs that share vertices are solved in one row, one after the other.
     rows: usize,
+    followers: usize,
+}
+
+/// Every free vertex within `HEM` of an open seam, along the cloth.
+fn hems(cloth: &Assembly) -> Vec<Follower> {
+    let n = cloth.positions.len();
+    let mut edges: Vec<(u32, u32, f32)> = vec![];
+    for (face, flat) in cloth.triangles.iter().zip(&cloth.corners) {
+        for k in 0..3 {
+            let m = (k + 1) % 3;
+            let length = flat[k].distance(flat[m]);
+            edges.extend([(face[k], face[m], length), (face[m], face[k], length)]);
+        }
+    }
+    edges.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+    let mut start = vec![0; n + 1];
+    for e in &edges {
+        start[e.0 as usize + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut closest = vec![(f32::INFINITY, u32::MAX); n];
+    let mut heap = BinaryHeap::new();
+    for i in cloth.seams.iter().flat_map(|s| s.ids) {
+        closest[i as usize] = (0., i);
+        heap.push(Reverse((0u32, i, i)));
+    }
+    while let Some(Reverse((bits, edge, i))) = heap.pop() {
+        let d = f32::from_bits(bits);
+        if closest[i as usize] != (d, edge) {
+            continue;
+        }
+        for &(_, j, length) in &edges[start[i as usize]..start[i as usize + 1]] {
+            let through = d + length;
+            if through < HEM && through < closest[j as usize].0 {
+                closest[j as usize] = (through, edge);
+                heap.push(Reverse((through.to_bits(), edge, j)));
+            }
+        }
+    }
+    (0..)
+        .zip(closest)
+        .filter(|&(i, (_, edge))| edge != u32::MAX && cloth.pins[i as usize] < 1.)
+        .map(|(id, (d, edge))| {
+            let t = 1. - d / HEM;
+            Follower {
+                id,
+                edge,
+                share: t * t * (3. - 2. * t),
+            }
+        })
+        .collect()
 }
 
 /// Frames a seam takes; one that is sewn later in the film needs at least one.
@@ -63,7 +133,13 @@ impl Seams {
         let layout = gpu::layout(
             ctx,
             "cloth seams",
-            &[Access::Uniform, Access::Read, Access::Read],
+            &[
+                Access::Uniform,
+                Access::Read,
+                Access::Read,
+                Access::Read,
+                Access::Write,
+            ],
             false,
         );
         let mut fabric = vec![0; cloth.positions.len()];
@@ -92,10 +168,20 @@ impl Seams {
             }
             rows.last_mut().unwrap()[1] += 1;
         }
+        let followers = hems(cloth);
+        let mut carried = vec![0f32; cloth.positions.len()];
+        for f in &followers {
+            carried[f.edge as usize] += f.share / cloth.inverse_mass[f.id as usize];
+        }
+        let ease = |i: u32| match cloth.pins[i as usize] == 1. {
+            true => 0.,
+            false => 1. / carried[i as usize],
+        };
         let pairs: Vec<Pair> = order
             .iter()
             .map(|s| Pair {
                 ids: s.ids,
+                ease: s.ids.map(ease),
                 start: s.start_frame as f32,
                 frames: frames(s) as f32,
                 force: force(s.ids[0]).min(force(s.ids[1])),
@@ -111,14 +197,18 @@ impl Seams {
             &now,
             &gpu::upload(ctx, "cloth seam rows", &rows)?,
             &gpu::upload(ctx, "cloth seam pairs", &pairs)?,
+            &gpu::upload(ctx, "cloth hems", &followers)?,
+            &gpu::storage::<V>(ctx, "cloth seam moves", core.vertices, Usage::empty())?,
         ];
         let module = gpu::shader(ctx, "cloth seams", include_str!("seam.wgsl"));
         Ok(Self {
-            pipeline: gpu::kernel(ctx, &module, "close", &core.layout, Some(&layout)),
+            close: gpu::kernel(ctx, &module, "close", &core.layout, Some(&layout)),
+            carry: gpu::kernel(ctx, &module, "carry", &core.layout, Some(&layout)),
             bind: gpu::bind(ctx, &layout, &buffers),
             now,
             fps: config.fps,
             rows: rows.len(),
+            followers: followers.len(),
         })
     }
 }
@@ -134,9 +224,11 @@ impl Stage for Seams {
 
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, _: Tick) {
         if self.rows > 0 {
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(1, &self.bind, &[]);
+            pass.set_pipeline(&self.close);
             core.dispatch(pass, self.rows, 64);
+            pass.set_pipeline(&self.carry);
+            core.dispatch(pass, self.followers, 64);
         }
     }
 }
