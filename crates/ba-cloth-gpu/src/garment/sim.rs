@@ -245,7 +245,7 @@ impl Simulation {
             shared: core.share(&uniform),
             uniform,
             stride,
-            forces: super::forces(&core, &config, assembly)?,
+            forces: super::forces(&core, &config, assembly, bodies)?,
             stages: super::stages(&core, &config, assembly, bodies)?,
             garments: garments.to_vec(),
             bodies: bodies.to_vec(),

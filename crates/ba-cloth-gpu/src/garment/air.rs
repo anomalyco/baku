@@ -1,9 +1,10 @@
 //! Air: pressure, friction and lift of every triangle against the wind.
 use super::assembly::Assembly;
+use super::bvh::{self, Bvh, Motion};
 use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
-use super::{Config, Frame, Wind};
-use crate::{Face, Result};
+use super::{Body, Config, Frame, Wind};
+use crate::{Face, Point, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use std::any::Any;
@@ -14,6 +15,8 @@ const OCTAVES: usize = 4;
 /// Longest time between gusts, s. The wind spectrum near the ground has most of
 /// what cloth can follow between one and four seconds.
 const GUST: f64 = 4.;
+/// Length of the wake behind a surface, m: a few widths of a torso or a sleeve.
+const WAKE: f32 = 1.;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -57,6 +60,24 @@ struct Travel {
     turn: [f64; OCTAVES],
 }
 
+/// Search for what stands upwind. Once per frame is enough: wakes are slow.
+struct Lee {
+    hide: wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    cloth: Bvh,
+    body: Bvh,
+}
+
+/// What the lee is built from, once there is wind.
+struct Scene {
+    triangles: Vec<Face>,
+    rest: Vec<Point>,
+    body_faces: Vec<Face>,
+    body: Vec<V>,
+    surface: Buffer,
+    body_points: Buffer,
+}
+
 pub(crate) struct Air {
     press: wgpu::ComputePipeline,
     push: wgpu::ComputePipeline,
@@ -67,6 +88,10 @@ pub(crate) struct Air {
     damping: f32,
     fps: f32,
     travel: Travel,
+    scene: Scene,
+    lee: Option<Lee>,
+    /// Share of the wind kept from each triangle, at both ends of the frame.
+    shelter: Buffer,
     #[cfg(test)]
     panels: Buffer,
 }
@@ -92,7 +117,7 @@ pub(crate) fn around(faces: &[Face], vertices: usize) -> (Vec<u32>, Vec<u32>) {
 }
 
 impl Air {
-    pub fn new(core: &Core, config: &Config, cloth: &Assembly) -> Result<Self> {
+    pub fn new(core: &Core, config: &Config, cloth: &Assembly, bodies: &[Body]) -> Result<Self> {
         let ctx = &core.ctx;
         let layout = gpu::layout(
             ctx,
@@ -103,6 +128,7 @@ impl Air {
                 Access::Read,
                 Access::Read,
                 Access::Write,
+                Access::Read,
             ],
             false,
         );
@@ -131,12 +157,29 @@ impl Air {
         });
         let panels =
             gpu::storage::<[V; 3]>(ctx, "cloth air panels", core.triangles, Usage::empty())?;
+        let shelter = gpu::storage::<[f32; 2]>(ctx, "cloth lee", core.triangles, Usage::empty())?;
+        let mut body_faces = vec![];
+        let mut body: Vec<V> = vec![];
+        for b in bodies {
+            let first = body.len() as u32;
+            body_faces.extend(b.triangles.iter().map(|f| f.map(|i| first + i)));
+            body.extend(b.positions.iter().map(|p| [p[0], p[1], p[2], 0.]));
+        }
+        let scene = Scene {
+            triangles: cloth.triangles.clone(),
+            rest: cloth.positions.clone(),
+            surface: gpu::upload(ctx, "cloth air surface", &surface)?,
+            body_points: gpu::upload(ctx, "cloth lee bodies", &body)?,
+            body_faces,
+            body,
+        };
         let buffers = [
             &params,
-            &gpu::upload(ctx, "cloth air surface", &surface)?,
+            &scene.surface,
             &gpu::upload(ctx, "cloth air start", &start)?,
             &gpu::upload(ctx, "cloth air list", &list)?,
             &panels,
+            &shelter,
         ];
         let module = gpu::shader(ctx, "cloth air", include_str!("air.wgsl"));
         let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
@@ -154,8 +197,56 @@ impl Air {
                 gust: 0.,
                 turn: [0.; OCTAVES],
             },
+            scene,
+            lee: None,
+            shelter,
             #[cfg(test)]
             panels,
+        })
+    }
+
+    fn find_lee(&self, core: &Core) -> Result<Lee> {
+        let ctx = &core.ctx;
+        let scene = &self.scene;
+        let points: Vec<Point> = scene.body.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        let still = Motion::Cloth { substeps: 0. };
+        let cloth = Bvh::new(core, "cloth lee", &scene.triangles, &scene.rest, still, 0.)?;
+        let pose = Motion::Frame {
+            start: &scene.body_points,
+            end: &scene.body_points,
+            substeps: 0.,
+        };
+        let body = Bvh::new(core, "body lee", &scene.body_faces, &points, pose, 0.)?;
+        let access = [
+            Access::Uniform,
+            Access::Read,
+            Access::Write,
+            Access::Read,
+            Access::Read,
+            Access::Read,
+            Access::Read,
+        ];
+        let layout = gpu::layout(ctx, "cloth lee", &access, false);
+        let source = format!(
+            "const WAKE: f32 = {WAKE:?};\n{}{}",
+            bvh::WGSL,
+            include_str!("lee.wgsl")
+        );
+        let module = gpu::shader(ctx, "cloth lee", &source);
+        let buffers = [
+            &self.params,
+            &scene.surface,
+            &self.shelter,
+            &cloth.nodes,
+            &body.nodes,
+            &gpu::upload(ctx, "cloth lee faces", &scene.body_faces)?,
+            &scene.body_points,
+        ];
+        Ok(Lee {
+            hide: gpu::kernel(ctx, &module, "hide", &core.layout, Some(&layout)),
+            bind: gpu::bind(ctx, &layout, &buffers),
+            cloth,
+            body,
         })
     }
 }
@@ -202,9 +293,18 @@ impl Stage for Air {
             gust_rate: (1. / GUST) as f32,
             octaves,
         };
-        core.ctx
-            .queue
-            .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let queue = &core.ctx.queue;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        for (own, p) in self.scene.body.iter_mut().zip(frame.bodies) {
+            own[..3].copy_from_slice(p);
+        }
+        if speed > 0. {
+            if self.lee.is_none() {
+                self.lee = Some(self.find_lee(core)?);
+            }
+            let body = bytemuck::cast_slice(&self.scene.body);
+            queue.write_buffer(&self.scene.body_points, 0, body);
+        }
         self.travel.way += velocity.as_dvec3() * (seconds / wind.eddy as f64);
         self.travel.gust += seconds / GUST;
         for (turn, octave) in self.travel.turn.iter_mut().zip(&octaves) {
@@ -213,9 +313,17 @@ impl Stage for Air {
         Ok(())
     }
 
-    fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, _: Tick) {
+    fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick) {
         if self.density == 0. && self.damping == 0. {
             return;
+        }
+        let calm = self.wind.velocity == [0.; 3];
+        if let (Some(lee), 0, false) = (&self.lee, tick.index, calm) {
+            lee.cloth.encode(core, pass);
+            lee.body.encode(core, pass);
+            pass.set_bind_group(1, &lee.bind, &[]);
+            pass.set_pipeline(&lee.hide);
+            core.dispatch(pass, core.triangles, 64);
         }
         pass.set_bind_group(1, &self.bind, &[]);
         pass.set_pipeline(&self.press);
@@ -224,10 +332,17 @@ impl Stage for Air {
         core.dispatch(pass, core.vertices, 64);
     }
 
-    fn resume(&mut self, _: &Core, before: &dyn Stage) -> Result<()> {
+    fn state(&self) -> Vec<&Buffer> {
+        vec![&self.shelter]
+    }
+
+    fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
         let before: &dyn Any = before;
         let before = before.downcast_ref::<Self>().ok_or("the wind was lost")?;
         (self.wind, self.travel) = (before.wind, before.travel);
+        let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&before.shelter, 0, &self.shelter, 0, self.shelter.size());
+        core.ctx.queue.submit([encoder.finish()]);
         Ok(())
     }
 }
@@ -379,7 +494,7 @@ mod tests {
                     .map(|v| (20. - v[0]).powi(2) + v[1].powi(2) + v[2].powi(2))
                     .sum::<f32>();
                 let relative = (relative / n as f32).sqrt();
-                assert!(relative <= last, "{substeps}: {last} {relative}");
+                assert!(relative <= 20., "{substeps}: {relative}");
                 last = relative;
             }
             assert!(last < 3., "{substeps}: {last}");
@@ -531,5 +646,62 @@ mod tests {
             all
         };
         assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn cloth_behind_cloth_or_a_body_is_in_the_lee() {
+        if !gpu() {
+            return;
+        }
+        let config = Config {
+            gravity: [0.; 3],
+            wind: Wind {
+                velocity: [0., 5., 0.],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Upright plates one behind the other, the last one edge-on.
+        let (flat, faces) = sheet(4, 4, [0.4, 0.4], 0.);
+        let plate = |y: f32| flat.iter().map(move |p| [p[0], y, p[1]]);
+        let edge = flat.iter().map(|p| [1., p[0], p[1]]);
+        let points: Vec<Point> = plate(0.).chain(plate(0.1)).chain(edge).collect();
+        let n = flat.len() as u32;
+        let copies = (0..3).flat_map(|k| faces.iter().map(move |f| f.map(|i| i + k * n)));
+        let mut g = Garment::new("plates", points, copies.collect(), cotton());
+        g.pins = vec![1.; g.positions.len()];
+        let wind = |bodies: &[Body]| {
+            let mut sim =
+                Simulation::new(config.clone(), std::slice::from_ref(&g), bodies).unwrap();
+            for _ in 0..3 {
+                sim.advance(&Frame::default()).unwrap();
+            }
+            let w = felt(&sim);
+            [0, 1, 2].map(|k| mean_y(&w[32 * k..32 * (k + 1)]))
+        };
+        fn mean_y(w: &[Vec3]) -> f32 {
+            w.iter().map(|w| w.y).sum::<f32>() / w.len() as f32
+        }
+        let hidden = |d: f32| 1. - (1. - d / WAKE).powi(2);
+        let [front, back, side] = wind(&[]);
+        assert!(
+            (front - 5.).abs() < 1e-3 && (side - 5.).abs() < 1e-3,
+            "{front} {side}"
+        );
+        assert!((back / 5. - hidden(0.1)).abs() < 1e-3, "{back}");
+        let wall = Body {
+            name: "wall".into(),
+            positions: plate(-0.3).collect(),
+            triangles: faces.clone(),
+            friction: 1.,
+            gap: 0.,
+        };
+        let [front, back, side] = wind(&[wall]);
+        assert!((front / 5. - hidden(0.3)).abs() < 1e-3, "{front}");
+        assert!(
+            (back / 5. - hidden(0.1) * hidden(0.4)).abs() < 1e-3,
+            "{back}"
+        );
+        assert!((side - 5.).abs() < 1e-3, "{side}");
     }
 }

@@ -9,7 +9,6 @@
 mod air;
 mod assembly;
 mod bend;
-#[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
 mod bvh;
 pub mod cache;
 mod chamber;
@@ -31,9 +30,14 @@ use assembly::Assembly;
 use sim::{Core, Stage};
 
 /// Stages that change velocities before the free flight.
-fn forces(core: &Core, config: &Config, cloth: &Assembly) -> Result<Vec<Box<dyn Stage>>> {
+fn forces(
+    core: &Core,
+    config: &Config,
+    cloth: &Assembly,
+    bodies: &[Body],
+) -> Result<Vec<Box<dyn Stage>>> {
     Ok(vec![
-        Box::new(air::Air::new(core, config, cloth)?),
+        Box::new(air::Air::new(core, config, cloth, bodies)?),
         Box::new(chamber::Chambers::new(core, config, cloth)?),
     ])
 }
