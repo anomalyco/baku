@@ -14,11 +14,92 @@ struct StrandKeys {
   Bytes keys;
 };
 
+// Named values for one Curves geometry, addressed by its geometry ID so a
+// static table keeps its bytes while the strands deform.
+struct StrandAttributes {
+  Hash hash{};
+  uint32_t keys = 0, strands = 0;
+  Bytes body;
+};
+
+inline StrandAttributes read_strand_attributes(Hash hash, Reader r)
+{
+  StrandAttributes result;
+  result.hash = hash;
+  result.keys = r.u32();
+  result.strands = r.u32();
+  result.body = r.bytes;
+  require(result.strands && result.keys >= result.strands, "invalid strand attribute counts");
+  return result;
+}
+
+// Shader graphs name attributes in the "ba:" namespace. A mesh sharing the
+// material may have moved the request to a ".cycles." alias, so offer both.
+inline void sync_strand_attributes(ccl::Scene &scene, ccl::Hair *hair, const StrandAttributes &table)
+{
+  using namespace ccl;
+  require(table.keys == hair->num_keys() && table.strands == hair->num_curves(),
+          "strand attribute counts do not match the geometry");
+  Reader r{table.body};
+  const auto count = r.u32();
+  for (uint32_t a = 0; a < count; ++a) {
+    const auto name = r.text();
+    const auto domain = r.u8(), width = r.u8(), active_uv = r.u8();
+    r.u8();
+    require(!name.empty() && domain <= 1 && width >= 1 && width <= 4 && active_uv <= 1,
+            "invalid strand attribute");
+    const size_t n = domain ? hair->num_curves() : hair->num_keys();
+    require(n <= r.bytes.size() / (size_t(width) * 4), "truncated strand attribute");
+    const Bytes data = r.take(n * width * 4);
+    const auto element = domain ? ATTR_ELEMENT_CURVE : ATTR_ELEMENT_CURVE_KEY;
+    const auto fill = [&](Attribute *attr) {
+      Reader values{data};
+      if (width == 1) {
+        auto *out = attr->data_for_write<float>();
+        for (size_t i = 0; i < n; ++i)
+          out[i] = values.f32();
+      } else if (width == 2) {
+        auto *out = attr->data_for_write<float2>();
+        for (size_t i = 0; i < n; ++i) {
+          const float x = values.f32(), y = values.f32();
+          out[i] = make_float2(x, y);
+        }
+      } else if (width == 3) {
+        auto *out = attr->data_for_write<packed_float3>();
+        for (size_t i = 0; i < n; ++i) {
+          const float x = values.f32(), y = values.f32(), z = values.f32();
+          out[i] = make_float3(x, y, z);
+        }
+      } else {
+        auto *out = attr->data_for_write<float4>();
+        for (size_t i = 0; i < n; ++i) {
+          const float x = values.f32(), y = values.f32(), z = values.f32(), w = values.f32();
+          out[i] = make_float4(x, y, z, w);
+        }
+      }
+    };
+    const TypeDesc type = width == 1 ? TypeFloat : width == 2 ? TypeFloat2 :
+                          width == 3 ? TypeVector : TypeRGBA;
+    for (const char *prefix : {"ba:", "ba:.cycles.attr.", "ba:.cycles.uv."}) {
+      const ustring label((prefix + name).c_str());
+      if (hair->need_attribute(&scene, label) && !hair->attributes.find(label))
+        fill(hair->attributes.add(label, type, element));
+    }
+    if (active_uv) {
+      require(domain == 1 && width == 2, "strand UVs need one pair per strand");
+      if (hair->need_attribute(&scene, ATTR_STD_UV))
+        fill(hair->attributes.add(ATTR_STD_UV, ustring(name.c_str())));
+    }
+  }
+  r.end();
+}
+
 // A saved Curves data-block supplies the original control points. Retain
 // the triangle proxy for authoring, but use Cycles curve intersections.
 inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
                                    ccl::Geometry *existing, ccl::Shader *shader, bool changed,
-                                   ccl::CurveShapeType shape, bool poly)
+                                   ccl::CurveShapeType shape, bool poly,
+                                   const StrandAttributes *table, bool refit)
 {
   using namespace ccl;
   const auto keys = r.u32(), count = r.u32();
@@ -28,6 +109,34 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
   if (!changed)
     return existing;
   auto *hair = existing ? static_cast<Hair *>(existing) : scene.create_node<Hair>();
+  // A pose edit keeps the strand layout, its attributes and the resident BVH.
+  refit = refit && existing && hair->num_keys() == keys && hair->num_curves() == count &&
+          hair->curve_shape == shape && !hair->get_use_motion_blur() &&
+          !hair->attributes.find(ATTR_STD_VERTEX_NORMAL);
+  if (refit) {
+    Reader offsets{r.bytes.subspan(size_t(keys) * 16)};
+    for (uint32_t i = 0; i < count && refit; ++i)
+      refit = offsets.u32() == uint32_t(hair->get_curve_first_key()[i]);
+  }
+  if (refit) {
+    auto *p = hair->get_position_for_write();
+    auto *radius = hair->get_radius_for_write();
+    for (uint32_t i = 0; i < keys; ++i) {
+      const float x = r.f32(), y = r.f32(), z = r.f32();
+      p[i] = make_float3(x, y, z);
+    }
+    for (uint32_t i = 0; i < keys; ++i) {
+      radius[i] = r.f32();
+      require(radius[i] >= 0, "invalid strand radius");
+    }
+    hair->tag_position_modified();
+    hair->tag_radius_modified();
+    sync_hair_info(hair);
+    hair->attributes.find(ATTR_STD_CURVE_INTERCEPT)->modified = true;
+    hair->attributes.find(ATTR_STD_CURVE_LENGTH)->modified = true;
+    hair->tag_update(&scene, false);
+    return hair;
+  }
   if (existing)
     hair->clear(true);
   hair->curve_shape = shape;
@@ -60,6 +169,8 @@ inline ccl::Geometry *sync_strands(ccl::Scene &scene, Reader r,
   shaders.push_back_slow(shader);
   hair->set_used_shaders(shaders);
   sync_hair_info(hair);
+  if (table)
+    sync_strand_attributes(scene, hair, *table);
   if (hair->need_attribute(&scene, ATTR_STD_VERTEX_NORMAL)) {
     // Huang's elliptical cross-section needs the transported curve frame.
     std::vector<std::array<float, 3>> positions(keys);

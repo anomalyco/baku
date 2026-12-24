@@ -476,6 +476,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
                      Sync::Changes &changes, const ExtraAttributes &attributes,
                      const ExtraAttributesById &attributes_by_id,
                      const std::map<Id, Instance> &instances, const StrandKeys *keys,
+                     const StrandAttributes *strand_attributes, bool retime,
                      const MotionAssetRecord *sample, Hash motion_hash,
                      const ImportedBindings &imported, const Directory &graphs)
 {
@@ -630,7 +631,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
   require(!t || (!m.material.empty() && !m.flags.empty()), "missing triangle material or flags");
-  if (deform != Hash{} || keys)
+  if (deform != Hash{})
     sample = nullptr;
   // Rehydrate the original center and normals when a source sample
   // becomes stale, is removed, or is superseded by explicit BSG1 motion.
@@ -685,14 +686,29 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
     }
   }
   if (keys) {
-    require(m.shaders.size() == 1 && deform == Hash{}, "unsupported strand proxy binding");
+    require(m.shaders.size() == 1, "unsupported strand proxy binding");
     const bool poly = imported.poly.contains(instances.begin()->second.name);
     const auto shape = poly ?
                            ccl::CURVE_THICK_LINEAR : ccl::CurveShapeType(imported.shape);
-    const bool changed = changes.shaders || !slot.node || slot.hash != hash || slot.layout != keys->hash ||
+    const Hash table = strand_attributes ? strand_attributes->hash : Hash{};
+    const Hash moving = sample ? motion_hash : Hash{};
+    const bool same_layout = slot.node && !changes.shaders && slot.uv_hash == table &&
+                             slot.slots_hash == slots_hash && slot.bindings == bindings;
+    const bool changed = !same_layout || slot.hash != hash || slot.layout != keys->hash ||
+                         slot.imported_motion != moving ||
                          static_cast<ccl::Hair *>(slot.node)->curve_shape != shape;
-    slot.node = sync_strands(scene, {keys->keys}, slot.node, m.shaders[0], changed,
-                             shape, poly);
+    slot.node = sync_strands(scene, {keys->keys}, slot.node, m.shaders[0], changed, shape, poly,
+                             strand_attributes,
+                             same_layout && moving == Hash{} && deform == Hash{} && !retime);
+    if (changed) {
+      if (deform != Hash{})
+        sync_strand_deform(scene, static_cast<ccl::Hair *>(slot.node), store, deform, v, shutter);
+      else if (sample)
+        MotionBinding::apply_deform(scene, slot.node, sample, shutter);
+    }
+    slot.uv_hash = table;
+    slot.slots_hash = slots_hash;
+    slot.imported_motion = moving;
     scene.params.hair_shape = ccl::CurveShapeType(imported.shape);
     scene.params.hair_subdivisions = imported.subdivisions;
     slot.use_face_normals = use_face_normals;
@@ -857,6 +873,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   Matrix authored{}, evaluated{};
   std::map<Hash, Bytes> grids;
   std::map<std::pair<Hash,Hash>,StrandKeys> strands;
+  std::map<Id, StrandAttributes> strand_tables;
   std::map<Id, ParticleHairAsset> particle_hair_assets;
   std::map<Id, uint32_t> actor_order;
   for (auto &[id, h] : images) {
@@ -876,6 +893,13 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       const auto p = keys.hash(), t = keys.hash();
       require(strands.emplace(std::pair{p,t}, StrandKeys{h, keys.bytes}).second,
               "ambiguous curve proxy");
+      continue;
+    }
+    if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BAHAIR03")) {
+      Reader table{data.subspan(8)};
+      const auto owner = table.id();
+      require(strand_tables.emplace(owner, read_strand_attributes(h, table)).second,
+              "duplicate strand attributes");
       continue;
     }
     if (data.size() >= 8 && std::equal(data.begin(), data.begin() + 8, "BALINK01")) {
@@ -1093,6 +1117,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     require(subtype >= 1 && subtype <= 3, "unknown geometry subtype");
     auto *previous = shape.node;
     const StrandKeys *keys = nullptr;
+    const StrandAttributes *table = nullptr;
     if (subtype == 1 && !strands.empty()) {
       auto peek = r;
       peek.take(12);
@@ -1100,11 +1125,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       if (auto it = strands.find({p,t}); it != strands.end()) {
         peek.take(32 * 5);
         const auto slots = peek.hash();
-        if (store.entries.at(slots).payload.size() == 16 &&
-            peek.hash() == Hash{} && peek.hash() == Hash{})
+        if (store.entries.at(slots).payload.size() == 16 && peek.hash() == Hash{})
           keys = &it->second;
       }
     }
+    if (auto it = strand_tables.find(id); keys && it != strand_tables.end())
+      table = &it->second;
     const auto resident_type = keys ? 4u : subtype;
     if (previous && resident_type != shape.subtype) {
       if (shape.volume_shader)
@@ -1135,7 +1161,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         shape.layout = {};
       }
       geometry(scene, store, h, r, shutter, materials, shape, changes, attributes,
-               attributes_by_id, objects.meshes.at(id), keys,
+               attributes_by_id, objects.meshes.at(id), keys, table, retime,
                motions.deformation(objects.meshes.at(id)), motion_hash, imported, graphs);
     } else {
       const bool changed = shape.hash != h;

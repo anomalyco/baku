@@ -1,6 +1,7 @@
 #include "motion.h"
 
 #include "scene/camera.h"
+#include "scene/hair.h"
 #include "scene/integrator.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
@@ -230,6 +231,39 @@ void sync_deform(Scene &scene, ccl::Mesh *mesh, Store &store, Hash h, uint32_t v
   mesh->tag_update(&scene, true);
 }
 
+void sync_strand_deform(Scene &scene, Hair *hair, Store &store, Hash h, uint32_t vertices, Shutter s)
+{
+  const size_t keys = hair->num_keys();
+  require(size_t(vertices) == keys * 2, "strand motion does not match its proxy");
+  Motion motion(store, h, s, 2);
+  std::vector<Bytes> streams;
+  while (!motion.values.bytes.empty())
+    streams.push_back(store.stream(motion.values.hash(), 7, vertices).bytes);
+  auto *position = hair->attributes.find(ATTR_STD_POSITION);
+  position->remove_motion();
+  const auto n = uint32_t(motion.steps.size());
+  hair->set_use_motion_blur(n > 1);
+  hair->set_motion_steps(std::max(n, 1u));
+  if (n) {
+    position->add_motion(hair);
+    for (uint32_t i = 0; i < n; ++i) {
+      auto [a, b, w] = motion.steps[i];
+      auto *dst = position->data_for_write<packed_float3>(position->time_step_to_attr_step(i, n));
+      Reader left{streams[a]}, right{streams[b]};
+      const auto point = [](Reader &r) {
+        const float x0 = r.f32(), y0 = r.f32(), z0 = r.f32();
+        const float x1 = r.f32(), y1 = r.f32(), z1 = r.f32();
+        return make_float3((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f);
+      };
+      for (size_t j = 0; j < keys; ++j) {
+        const float3 p = point(left), q = point(right);
+        dst[j] = p + (q - p) * w;
+      }
+    }
+  }
+  hair->tag_update(&scene, true);
+}
+
 void sync_asset_motion(Scene &scene, Object *obj, const std::vector<float> &times,
                        const std::vector<Matrix> &samples, Shutter s)
 {
@@ -246,7 +280,7 @@ void sync_asset_camera_motion(Scene &scene, const std::vector<float> &times,
   }
 }
 
-void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &times,
+void sync_asset_deform(Scene &scene, ccl::Geometry *mesh, const std::vector<float> &times,
                        const std::vector<float> &positions, const std::vector<float> &normals,
                        uint32_t vertices, uint32_t corners, Shutter s)
 {
@@ -270,7 +304,8 @@ void sync_asset_deform(Scene &scene, ccl::Mesh *mesh, const std::vector<float> &
       attr->remove_motion();
   auto *normal = mesh->attributes.find(corners ? ATTR_STD_CORNER_NORMAL : ATTR_STD_VERTEX_NORMAL);
   const uint32_t shaded = corners ? corners : vertices;
-  if (corners && (!normal || size_t(corners) != mesh->num_triangles() * 3))
+  if (corners && (!normal || !mesh->is_mesh() ||
+                  size_t(corners) != static_cast<ccl::Mesh *>(mesh)->num_triangles() * 3))
     normal = nullptr;
   if (n) {
     position->add_motion(mesh);
