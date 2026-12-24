@@ -801,6 +801,12 @@ impl Simulation {
         &self.forces
     }
 
+    pub(crate) fn stage<T: Stage>(&self) -> &T {
+        let stages = self.forces.iter().chain(&self.stages);
+        let mut found = stages.filter_map(|s| (&**s as &dyn Any).downcast_ref());
+        found.next().expect("no such stage")
+    }
+
     pub(crate) fn core(&self) -> &Core {
         &self.core
     }

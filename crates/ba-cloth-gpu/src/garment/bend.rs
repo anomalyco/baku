@@ -1,30 +1,40 @@
 //! Bending: folds return to their rest angle, creases stay.
 //!
 //! Over one substep the cloth relaxes along the gradient of its bending energy.
-//! That conserves linear and angular momentum, because every fold moves its four
-//! vertices with one common torque. Threads bend far too stiffly for a single
-//! explicit or damped step: at 3 mm edges a damped step leaves leather a hundred
-//! times too soft. A few passes of a stabilized Runge–Kutta–Chebyshev scheme
-//! reach s² times as far as one and keep the stiffness of every smooth bend exact.
+//! Threads bend far too stiffly for a single explicit or damped step: at 3 mm
+//! edges a damped step leaves leather a hundred times too soft. A few passes of a
+//! stabilized Runge–Kutta–Chebyshev scheme reach s² times as far as one and keep
+//! the stiffness of every smooth bend exact.
+//!
+//! Moments are gathered around each vertex. Every fold then has one torque and moves
+//! its four corners with it, so linear and angular momentum stay.
 use super::Frame;
-use super::assembly::{Assembly, Hinge};
+use super::assembly::Assembly;
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::sim::{Core, Stage, Tick, V};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 use std::any::Any;
 use std::collections::HashMap;
 use wgpu::{Buffer, BufferUsages as Usage};
 
-/// What a pass may leave of the shortest folds. Below 1/3, where they would
-/// start to swing from substep to substep.
-const REMAINDER: f64 = 0.25;
-/// Room for triangles that get squeezed and for folds that harden.
-const ROOM: f64 = 1.3;
+/// What the passes may leave of the shortest folds. Never less than nothing: a fold
+/// that comes back mirrored feeds the stages after this one, until cloth under
+/// compression shakes itself apart.
+const REMAINDER: f64 = 0.3;
+/// Room for folds that harden. Where it does not do, `gather` lets the fold be softer.
+const ROOM: f64 = 1.05;
 /// Share of the cloth whose folds may be too fast for the passes. Such folds,
 /// between slivers, stay stable but bend softer.
 const FAST: f64 = 0.001;
+/// Status word with the substeps per second that sharp folds ask for.
+const URGE: usize = 60;
+/// Stiffness of a fold over the inertia of a substep, for a turn of one radian from
+/// edge to edge, up to which the stages after this one can hold it. Beyond, every
+/// substep opens it and the threads throw it back.
+const CALM: f64 = 25.;
 /// Length of cloth over which `Material::crease_angle` is measured, m.
 const CREASE_SPAN: f32 = 0.01;
 
@@ -32,26 +42,65 @@ const CREASE_SPAN: f32 = 0.01;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Fold {
     ids: [u32; 4],
-    /// Torque per radian, N·m, that alone would move as fast as the fastest
-    /// motion this fold takes part in.
-    bound: f32,
-    rigidity: f32,
-    /// Growth of the torque with the squared angle.
-    hardening: f32,
-    /// Damping time, s.
-    damping: f32,
-    /// Angle past which the fold starts to stay, and how fast, 1/s.
-    crease: f32,
-    rate: f32,
-    /// Range of `Link` with the folds that act on this one, itself included.
-    links: [u32; 2],
+    /// Squared heights of its triangles over the edge, at rest.
+    heights: [f32; 2],
+    pad: [u32; 2],
 }
 
+/// How a fold turns into a crease.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Link {
+struct Slip {
+    /// Torque that starts it, N·m, and radians per torque beyond.
+    most: f32,
+    give: f32,
+    /// 1/s. 0 where nothing ever stays.
+    rate: f32,
+}
+
+/// Cloth around a vertex that bends as one.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Node {
+    /// Range of `Net::spokes`, without its end.
+    spokes: [u32; 2],
+    vertex: u32,
+    /// Growth of the moment with its square, and damping time, s.
+    hardening: f32,
+    damping: f32,
+    /// Bound of the fastest motion it takes part in, 1/s².
+    fastest: f32,
+    pad: [u32; 2],
+}
+
+/// Moment of the node at one end of a fold per radian.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct End {
+    moment: [f32; 3],
+    node: u32,
+}
+
+/// The same fold as seen from the node.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Spoke {
+    moment: [f32; 3],
     fold: u32,
-    torque: f32,
+    /// Other end of the edge, and the corners left and right of the way there.
+    along: u32,
+    left: u32,
+    right: u32,
+    pad: u32,
+}
+
+/// Triangle at a vertex: its next two corners, and the folds over the edges to
+/// them and over the edge between them, with `NEGATIVE` where they turn back.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Share {
+    ids: [u32; 2],
+    folds: [u32; 3],
 }
 
 #[repr(C)]
@@ -60,21 +109,29 @@ struct Pass {
     /// How far the last pass is continued, and the new step, s².
     carry: f32,
     step: f32,
-    /// Largest stable product of torque and mobility, 1/s².
+    /// Largest stable rate, 1/s².
     room: f32,
-    /// Bit 0: which of the two moves is the last one. Bit 1: first pass. Bit 2: last.
+    /// Bit 0: first pass. Bit 1: last. Bit 2: second.
     flags: u32,
+    /// Share of the whole way that counts in the end.
+    part: f32,
+    /// Fastest rate that is no sliver's, 1/s² over `CALM`.
+    usual: f32,
+    pad: [u32; 2],
 }
 
-/// Passes over one substep, for a decay rate up to `reach` / substep².
-fn chebyshev(count: usize) -> (Vec<[f64; 2]>, f64) {
-    let edge = ((1. / REMAINDER).acosh() / count as f64).cosh();
+/// Passes over one substep, for a decay rate up to `reach` / substep², and the share
+/// of their way that counts. Chebyshev polynomials swing around zero. Leaving out a
+/// part of the way lifts them, so that what is left lies between 0 and `REMAINDER`.
+fn chebyshev(count: usize) -> (Vec<[f64; 2]>, f64, f64) {
+    let part = 1. - 0.5 * REMAINDER;
+    let edge = ((part / (1. - part)).acosh() / count as f64).cosh();
     let (mut t, mut slope) = (vec![1., edge], vec![0., 1.]);
     for k in 2..=count {
         slope.push(2. * t[k - 1] + 2. * edge * slope[k - 1] - slope[k - 2]);
         t.push(2. * edge * t[k - 1] - t[k - 2]);
     }
-    let scale = t[count] / slope[count];
+    let scale = t[count] / slope[count] / part;
     let passes = (1..=count).map(|k| {
         if k == 1 {
             [0., scale / edge]
@@ -82,18 +139,18 @@ fn chebyshev(count: usize) -> (Vec<[f64; 2]>, f64) {
             [t[k - 2] / t[k], 2. * scale * t[k - 1] / t[k]]
         }
     });
-    (passes.collect(), (edge + 1.) / scale)
+    (passes.collect(), (edge + 1.) / scale, part)
 }
 
-/// Fastest decay of each fold: 1/s² elastic, 1/s from damping, and its area.
+/// Fastest decay around a node: 1/s² elastic, 1/s from damping, and its area.
 struct Speed {
     elastic: f64,
     damped: f64,
     area: f64,
 }
 
-fn passes(speeds: &[Speed], dt: f64) -> usize {
-    let rate = |s: &Speed| ROOM * dt * (dt * s.elastic + s.damped);
+/// Largest rate, when the slivers are left out.
+fn largest(speeds: &[Speed], rate: impl Fn(&Speed) -> f64) -> f64 {
     let total: f64 = speeds.iter().map(|s| s.area).sum();
     let mut order: Vec<(f64, f64)> = speeds.iter().map(|s| (rate(s), s.area)).collect();
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -102,7 +159,11 @@ fn passes(speeds: &[Speed], dt: f64) -> usize {
         left -= area;
         left < 0.
     });
-    let need = need.map_or(0., |n| n.0);
+    need.map_or(0., |n| n.0)
+}
+
+fn passes(speeds: &[Speed], dt: f64) -> usize {
+    let need = largest(speeds, |s| ROOM * dt * (dt * s.elastic + s.damped));
     // The reach grows with the square of the count.
     let mut count = 1;
     while chebyshev(count).1 < need {
@@ -111,202 +172,327 @@ fn passes(speeds: &[Speed], dt: f64) -> usize {
     count
 }
 
+/// The cloth as the kernels read it.
+struct Net {
+    folds: Vec<Fold>,
+    slips: Vec<Slip>,
+    ends: Vec<[End; 2]>,
+    nodes: Vec<Node>,
+    spokes: Vec<Spoke>,
+    /// Change of a node's moment by the height of each corner around it, flat.
+    weights: Vec<(u32, Vec3)>,
+    /// First of them per node, and the end.
+    first_weight: Vec<usize>,
+    /// First share of every vertex, and the end.
+    starts: Vec<u32>,
+    shares: Vec<Share>,
+    speeds: Vec<Speed>,
+}
+
+/// Edge of a triangle that does not fold.
+const BORDER: u32 = u32::MAX;
+const NEGATIVE: u32 = 1 << 31;
+
+impl Net {
+    fn new(cloth: &Assembly) -> Self {
+        let n = cloth.positions.len();
+        // Fold over the edge from each corner of a triangle to the next.
+        let mut edges = vec![BORDER; 3 * cloth.triangles.len()];
+        let mut folds = Vec::with_capacity(cloth.hinges.len());
+        let mut slips = Vec::with_capacity(cloth.hinges.len());
+        // Turn of a fold by the height of each of its corners, and its area.
+        let mut slopes = Vec::with_capacity(cloth.hinges.len());
+        let mut areas = Vec::with_capacity(cloth.hinges.len());
+        for (h, id) in cloth.hinges.iter().zip(0u32..) {
+            let sides = [0, 1].map(|side| {
+                let t = h.triangles[side] as usize;
+                let face = cloth.triangles[t];
+                let forward = |k: &usize| [face[*k], face[(k + 1) % 3]] == h.ids[..2];
+                let backward = |k: &usize| [face[(k + 1) % 3], face[*k]] == h.ids[..2];
+                let ahead = (0..3).find(forward);
+                let k = ahead.or_else(|| (0..3).find(backward));
+                let k = k.expect("a hinge joins its triangles");
+                // Folds are measured with the first triangle on the left.
+                let sign = if ahead.is_some() == (side == 0) {
+                    0
+                } else {
+                    NEGATIVE
+                };
+                edges[3 * t + k] = id | sign;
+                let at = |j: usize| cloth.corners[t][(k + j) % 3];
+                let e = at(1) - at(0);
+                let c = at(2) - at(0);
+                let foot = e.dot(c) / e.length_squared();
+                let foot = if ahead.is_some() { foot } else { 1. - foot };
+                (e.perp_dot(c).abs() / e.length(), foot, e.length())
+            });
+            let [(p, f, long), (q, g, _)] = sides;
+            slopes.push([(1. - f) / p + (1. - g) / q, f / p + g / q, -1. / p, -1. / q]);
+            areas.push(long * (p + q) / 6.);
+            let heights = [p * p, q * q];
+            folds.push(Fold {
+                ids: h.ids,
+                heights,
+                pad: [0; 2],
+            });
+            let fabric = |pick: &dyn Fn(&super::Material) -> f32| {
+                let kind = |t: u32| cloth.triangle_material[t as usize] as usize;
+                let of = |t: u32| pick(&cloth.materials[kind(t)]);
+                0.5 * (of(h.triangles[0]) + of(h.triangles[1]))
+            };
+            let limit = fabric(&|m| m.crease_angle) * h.width / CREASE_SPAN;
+            let slips_at_all = !h.pressed && h.rigidity > 0. && limit < f32::INFINITY;
+            slips.push(if slips_at_all {
+                Slip {
+                    most: limit * h.rigidity,
+                    give: 1. / h.rigidity,
+                    rate: fabric(&|m| m.crease_rate),
+                }
+            } else {
+                Slip::zeroed()
+            });
+        }
+
+        // The triangles at every vertex, as triangle × 3 + corner.
+        let mut starts = vec![0u32; n + 1];
+        for &i in cloth.triangles.iter().flatten() {
+            starts[i as usize + 1] += 1;
+        }
+        for i in 0..n {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts.clone();
+        let mut around = vec![0u32; edges.len()];
+        for (&i, id) in cloth.triangles.iter().flatten().zip(0u32..) {
+            around[next[i as usize] as usize] = id;
+            next[i as usize] += 1;
+        }
+        let shares = around.iter().map(|&side| {
+            let (t, k) = (side as usize / 3, side as usize % 3);
+            Share {
+                ids: [1, 2].map(|j| cloth.triangles[t][(k + j) % 3]),
+                folds: [0, 2, 1].map(|j| edges[3 * t + (k + j) % 3]),
+            }
+        });
+        let shares = shares.collect();
+
+        let mut net = Self {
+            folds,
+            slips,
+            ends: vec![<[End; 2]>::zeroed(); cloth.hinges.len()],
+            nodes: Vec::with_capacity(n),
+            spokes: Vec::with_capacity(cloth.spokes.len()),
+            weights: Vec::with_capacity(8 * n),
+            first_weight: Vec::with_capacity(n + 1),
+            starts,
+            shares,
+            speeds: vec![],
+        };
+        let mut rest = &cloth.nodes[..];
+        for v in 0..n {
+            let own = rest.partition_point(|k| k.vertex as usize == v);
+            let (own, others) = rest.split_at(own);
+            rest = others;
+            for node in own {
+                let id = net.nodes.len() as u32;
+                let first = net.spokes.len() as u32;
+                let start = net.weights.len();
+                net.first_weight.push(start);
+                net.weights.push((v as u32, Vec3::ZERO));
+                let mut area = 0.;
+                for s in &cloth.spokes[node.spokes.clone()] {
+                    let fold = s.hinge as usize;
+                    let ids = cloth.hinges[fold].ids;
+                    let end = usize::from(ids[0] as usize != v);
+                    let moment = s.moment.to_array();
+                    net.ends[fold][end] = End { moment, node: id };
+                    // Seen from its other end, left and right of a fold change places.
+                    let [left, right] = [ids[2 + end], ids[3 - end]];
+                    net.spokes.push(Spoke {
+                        moment,
+                        fold: s.hinge,
+                        along: ids[1 - end],
+                        left,
+                        right,
+                        pad: 0,
+                    });
+                    for (i, slope) in ids.into_iter().zip(slopes[fold]) {
+                        let weight = s.moment * slope;
+                        match net.weights[start..].iter_mut().find(|w| w.0 == i) {
+                            Some(w) => w.1 += weight,
+                            None => net.weights.push((i, weight)),
+                        }
+                    }
+                    area += areas[fold];
+                }
+                net.nodes.push(Node {
+                    spokes: [first, net.spokes.len() as u32],
+                    vertex: v as u32,
+                    hardening: node.hardening,
+                    damping: node.damping,
+                    fastest: 0.,
+                    pad: [0; 2],
+                });
+                net.speeds.push(Speed {
+                    elastic: 0.,
+                    damped: 0.,
+                    area: f64::from(area),
+                });
+            }
+            if own.is_empty() {
+                // Nothing bends here, but the passes read the place of every vertex.
+                net.first_weight.push(net.weights.len());
+                net.nodes.push(Node {
+                    vertex: v as u32,
+                    ..Node::zeroed()
+                });
+                net.speeds.push(Speed {
+                    elastic: 0.,
+                    damped: 0.,
+                    area: 0.,
+                });
+            }
+        }
+        net.first_weight.push(net.weights.len());
+        net.pace(cloth);
+        net
+    }
+
+    /// Bounds the fastest motions by the row sums of stiffness / mass, flat.
+    fn pace(&mut self, cloth: &Assembly) {
+        let n = cloth.positions.len();
+        let mut starts = vec![0usize; n + 1];
+        for (i, _) in &self.weights {
+            starts[*i as usize + 1] += 1;
+        }
+        for i in 0..n {
+            starts[i + 1] += starts[i];
+        }
+        // Nodes that each vertex moves, and by how much.
+        let mut next = starts.clone();
+        let mut moved = vec![(0u32, Vec3::ZERO); self.weights.len()];
+        for node in 0..self.nodes.len() {
+            for &(i, weight) in &self.weights[self.first_weight[node]..self.first_weight[node + 1]]
+            {
+                moved[next[i as usize]] = (node as u32, weight);
+                next[i as usize] += 1;
+            }
+        }
+        let mut slot = vec![u32::MAX; n];
+        let mut row: Vec<(u32, f32)> = vec![];
+        let mut rates = vec![0f32; n];
+        for i in (0..n).filter(|&i| cloth.pins[i] < 1.) {
+            row.clear();
+            for &(node, mine) in &moved[starts[i]..starts[i + 1]] {
+                let node = node as usize;
+                for &(k, weight) in
+                    &self.weights[self.first_weight[node]..self.first_weight[node + 1]]
+                {
+                    let s = &mut slot[k as usize];
+                    if *s == u32::MAX {
+                        *s = row.len() as u32;
+                        row.push((k, 0.));
+                    }
+                    row[*s as usize].1 += mine.dot(weight);
+                }
+            }
+            for (k, _) in &row {
+                slot[*k as usize] = u32::MAX;
+            }
+            rates[i] = row.iter().map(|r| r.1.abs()).sum::<f32>() * cloth.inverse_mass[i];
+        }
+        for (id, (node, speed)) in self.nodes.iter_mut().zip(&mut self.speeds).enumerate() {
+            let own = self.weights[self.first_weight[id]..self.first_weight[id + 1]].iter();
+            node.fastest = own.fold(0f32, |r, w| r.max(rates[w.0 as usize]));
+            speed.elastic = node.fastest.into();
+            speed.damped = f64::from(node.fastest * node.damping);
+        }
+    }
+}
+/// Last angle of a fold that has not been measured yet.
+const UNKNOWN: f32 = 1e9;
+
 pub(crate) struct Bending {
-    turn: wgpu::ComputePipeline,
-    bend: wgpu::ComputePipeline,
+    measure: wgpu::ComputePipeline,
+    gather: wgpu::ComputePipeline,
+    follow: wgpu::ComputePipeline,
+    push: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    /// Bindings from 1 on.
+    /// Bindings from 1 on, without the moves at the end.
     buffers: Vec<Buffer>,
+    /// Ways of the vertices after this pass and the one before, in turns.
+    moves: [Buffer; 2],
     /// Rest angle and last angle per fold.
     states: Buffer,
     /// The two triangles of every fold.
     triangles: Vec<[u32; 2]>,
     speeds: Vec<Speed>,
+    /// Fastest elastic rate that is no sliver's, 1/s².
+    usual: f64,
+    /// Substeps per second that the folds of the last frame asked for.
+    urge: f32,
     dt: f32,
     count: usize,
     stride: usize,
-    bind: Option<wgpu::BindGroup>,
+    /// For even and odd passes.
+    binds: Option<[wgpu::BindGroup; 2]>,
     folds: usize,
-}
-
-/// Derivative of the angle by the height of each vertex, flat, and the area
-/// that belongs to the fold.
-fn slopes(cloth: &Assembly, h: &Hinge) -> ([f64; 4], f64) {
-    let side = |i: usize| {
-        let t = h.triangles[i] as usize;
-        let at = |id: u32| {
-            let k = cloth.triangles[t].iter().position(|&v| v == id);
-            cloth.corners[t][k.expect("a hinge joins its triangles")].as_dvec2()
-        };
-        let [a, b, c] = [at(h.ids[0]), at(h.ids[1]), at(h.ids[2 + i])];
-        let e = b - a;
-        let height = e.perp_dot(c - a).abs() / e.length();
-        let foot = e.dot(c - a) / e.length_squared();
-        (1. / height, foot, 0.5 * height * e.length())
-    };
-    let [(p, s, one), (q, r, two)] = [side(0), side(1)];
-    let ends = [(s - 1.) * p + (r - 1.) * q, -s * p - r * q];
-    ([ends[0], ends[1], p, q], (one + two) / 3.)
-}
-
-/// Bound of the fastest elastic motion that each vertex takes part in, 1/s²:
-/// the sum over its row of the matrix stiffness / mass of the flat cloth.
-fn rates(
-    cloth: &Assembly,
-    slopes: &[[f64; 4]],
-    rows: &[[u32; 2]],
-    roles: &[u32],
-    starts: &[u32],
-) -> Vec<f64> {
-    let n = cloth.positions.len();
-    let mut slot = vec![u32::MAX; n];
-    let mut near: Vec<(u32, f64)> = vec![];
-    let row = |i: usize| {
-        near.clear();
-        for role in &roles[starts[i] as usize..starts[i + 1] as usize] {
-            let (fold, role) = (*role as usize >> 2, *role as usize & 3);
-            let [first, count] = rows[fold].map(|k| k as usize);
-            for c in &cloth.couplings[first..first + count] {
-                let other = c.hinges[1] as usize;
-                let torque = slopes[fold][role] * f64::from(c.torque);
-                for (&k, slope) in cloth.hinges[other].ids.iter().zip(&slopes[other]) {
-                    let s = &mut slot[k as usize];
-                    if *s == u32::MAX {
-                        *s = near.len() as u32;
-                        near.push((k, 0.));
-                    }
-                    near[*s as usize].1 += torque * slope;
-                }
-            }
-        }
-        for (k, _) in &near {
-            slot[*k as usize] = u32::MAX;
-        }
-        let sum: f64 = near.iter().map(|(_, k)| k.abs()).sum();
-        if cloth.pins[i] == 1. {
-            0.
-        } else {
-            sum * f64::from(cloth.inverse_mass[i])
-        }
-    };
-    (0..n).map(row).collect()
+    nodes: usize,
 }
 
 impl Bending {
     pub fn new(core: &Core, cloth: &Assembly) -> Result<Self> {
         let ctx = &core.ctx;
-        let count = cloth.hinges.len();
-        let links: Vec<Link> = cloth
-            .couplings
-            .iter()
-            .map(|c| Link {
-                fold: c.hinges[1],
-                torque: c.torque,
-            })
-            .collect();
-        let mut rows = vec![[0u32; 2]; count];
-        for c in &cloth.couplings {
-            rows[c.hinges[0] as usize][1] += 1;
-        }
-        let mut first = 0;
-        for row in &mut rows {
-            row[0] = first;
-            first += row[1];
-        }
-        let mut starts = vec![0u32; core.vertices + 1];
-        for &i in cloth.hinges.iter().flat_map(|h| &h.ids) {
-            starts[i as usize + 1] += 1;
-        }
-        for i in 0..core.vertices {
-            starts[i + 1] += starts[i];
-        }
-        let mut next = starts.clone();
-        let mut roles = vec![0u32; 4 * count];
-        for (h, id) in cloth.hinges.iter().zip(0u32..) {
-            for (&i, role) in h.ids.iter().zip(0..) {
-                roles[next[i as usize] as usize] = id << 2 | role;
-                next[i as usize] += 1;
-            }
-        }
-        let (slopes, areas): (Vec<_>, Vec<_>) =
-            cloth.hinges.iter().map(|h| slopes(cloth, h)).unzip();
-        let rates = rates(cloth, &slopes, &rows, &roles, &starts);
-
-        let mut folds: Vec<Fold> = Vec::with_capacity(count);
-        let mut speeds = Vec::with_capacity(count);
-        for (id, h) in cloth.hinges.iter().enumerate() {
-            let fabric = |pick: &dyn Fn(&super::Material) -> f32| {
-                let of =
-                    |t: u32| pick(&cloth.materials[cloth.triangle_material[t as usize] as usize]);
-                0.5 * (of(h.triangles[0]) + of(h.triangles[1]))
-            };
-            let limit = fabric(&|m| m.crease_angle) * h.width / CREASE_SPAN;
-            let elastic = h.ids.iter().fold(0f64, |r, &i| r.max(rates[i as usize]));
-            let mobility: f64 = h
-                .ids
-                .iter()
-                .zip(&slopes[id])
-                .filter(|(i, _)| cloth.pins[**i as usize] < 1.)
-                .map(|(&i, g)| f64::from(cloth.inverse_mass[i as usize]) * g * g)
-                .sum();
-            let damping = fabric(&|m| m.damping[1]);
-            folds.push(Fold {
-                ids: h.ids,
-                bound: if mobility > 0. {
-                    (elastic / mobility) as f32
-                } else {
-                    0.
-                },
-                rigidity: h.rigidity,
-                hardening: fabric(&|m| m.bend_hardening) / (h.width * h.width),
-                damping,
-                crease: if h.pressed {
-                    f32::MAX
-                } else {
-                    limit.min(f32::MAX)
-                },
-                rate: fabric(&|m| m.crease_rate),
-                links: rows[id],
-            });
-            speeds.push(Speed {
-                elastic,
-                damped: elastic * f64::from(damping),
-                area: areas[id],
-            });
-        }
-        let stiff = speeds.iter().any(|s| s.elastic > 0.);
-        let states: Vec<V> = cloth.hinges.iter().map(|h| [h.angle, 0., 0., 0.]).collect();
-        let mut access = vec![Access::Read; 8];
+        let net = Net::new(cloth);
+        let stiff = net.speeds.iter().any(|s| s.elastic > 0.);
+        let states: Vec<[f32; 2]> = cloth.hinges.iter().map(|h| [h.angle, UNKNOWN]).collect();
+        let mut access = vec![Access::Read; 16];
         access[0] = Access::Uniform;
-        for writes in [1, 2, 3] {
-            access[writes] = Access::Write;
-        }
+        access[1..=6].fill(Access::Write);
+        access[15] = Access::Write;
         let layout = gpu::layout(ctx, "cloth bending", &access, true);
         let module = gpu::shader(ctx, "cloth bending", include_str!("bend.wgsl"));
         let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
         let states = gpu::upload(ctx, "cloth fold angles", &states)?;
+        let (folds, nodes) = (net.folds.len(), net.nodes.len());
+        let blank = |label, len| gpu::storage::<V>(ctx, label, len, Usage::empty());
         Ok(Self {
-            turn: kernel("turn"),
-            bend: kernel("bend"),
+            measure: kernel("measure"),
+            gather: kernel("gather"),
+            follow: kernel("follow"),
+            push: kernel("push"),
             buffers: vec![
                 states.clone(),
-                gpu::storage::<[V; 2]>(ctx, "cloth bending moves", core.vertices, Usage::empty())?,
-                gpu::storage::<[V; 4]>(ctx, "cloth fold turns", count, Usage::empty())?,
-                gpu::upload(ctx, "cloth folds", &folds)?,
-                gpu::upload(ctx, "cloth fold links", &links)?,
-                gpu::upload(ctx, "cloth folds of a vertex", &roles)?,
-                gpu::upload(ctx, "cloth first folds", &starts)?,
+                blank("cloth bending stress", nodes)?,
+                blank("cloth fold turns", folds)?,
+                blank("cloth first moments", nodes)?,
+                blank("cloth moments", nodes)?,
+                blank("cloth free flight", core.vertices)?,
+                gpu::upload(ctx, "cloth folds", &net.folds)?,
+                gpu::upload(ctx, "cloth creases", &net.slips)?,
+                gpu::upload(ctx, "cloth ends of folds", &net.ends)?,
+                gpu::upload(ctx, "cloth nodes", &net.nodes)?,
+                gpu::upload(ctx, "cloth spokes", &net.spokes)?,
+                gpu::upload(ctx, "cloth first shares", &net.starts)?,
+                gpu::upload(ctx, "cloth shares", &net.shares)?,
+            ],
+            moves: [
+                blank("cloth bending moves", core.vertices)?,
+                blank("cloth bending moves", core.vertices)?,
             ],
             layout,
             states,
             triangles: cloth.hinges.iter().map(|h| h.triangles).collect(),
-            speeds,
+            usual: largest(&net.speeds, |s| s.elastic),
+            urge: 0.,
+            speeds: net.speeds,
             dt: 0.,
             count: 0,
             stride: size_of::<Pass>()
                 .next_multiple_of(ctx.device.limits().min_uniform_buffer_offset_alignment as usize),
-            bind: None,
-            folds: if stiff { count } else { 0 },
+            binds: None,
+            folds: if stiff { folds } else { 0 },
+            nodes,
         })
     }
 
@@ -314,17 +500,21 @@ impl Bending {
         let ctx = &core.ctx;
         let step = f64::from(dt);
         self.count = passes(&self.speeds, step);
-        let (passes, reach) = chebyshev(self.count);
+        let (passes, reach, part) = chebyshev(self.count);
         let mut bytes = vec![0u8; self.stride * self.count];
         for (k, (slot, [carry, scale])) in
             bytes.chunks_exact_mut(self.stride).zip(passes).enumerate()
         {
-            let last = k + 1 == self.count;
             let pass = Pass {
                 carry: carry as f32,
                 step: (scale * step * step) as f32,
                 room: (reach / (step * step)) as f32,
-                flags: (k % 2) as u32 | u32::from(k == 0) << 1 | u32::from(last) << 2,
+                flags: u32::from(k == 0)
+                    | u32::from(k + 1 == self.count) << 1
+                    | u32::from(k == 1) << 2,
+                part: part as f32,
+                usual: (self.usual / CALM) as f32,
+                pad: [0; 2],
             };
             slot[..size_of::<Pass>()].copy_from_slice(bytemuck::bytes_of(&pass));
         }
@@ -335,26 +525,26 @@ impl Bending {
             mapped_at_creation: false,
         });
         ctx.queue.write_buffer(&uniform, 0, &bytes);
-        let mut entries = vec![wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &uniform,
-                offset: 0,
-                size: wgpu::BufferSize::new(size_of::<Pass>() as u64),
-            }),
-        }];
-        entries.extend(
-            (1..)
-                .zip(&self.buffers)
-                .map(|(binding, b)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: b.as_entire_binding(),
+        let [one, two] = &self.moves;
+        self.binds = Some([[one, two], [two, one]].map(|moves| {
+            let mut entries = vec![wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<Pass>() as u64),
                 }),
-        );
-        self.bind = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloth bending"),
-            layout: &self.layout,
-            entries: &entries,
+            }];
+            let buffers = self.buffers.iter().chain(moves);
+            entries.extend((1..).zip(buffers).map(|(binding, b)| wgpu::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }));
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloth bending"),
+                layout: &self.layout,
+                entries: &entries,
+            })
         }));
         self.dt = dt;
     }
@@ -369,21 +559,37 @@ impl Stage for Bending {
     }
 
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, _: Tick) {
-        let Some(bind) = &self.bind else { return };
+        let Some(binds) = &self.binds else { return };
         for k in 0..self.count {
-            pass.set_bind_group(1, bind, &[(k * self.stride) as u32]);
-            pass.set_pipeline(&self.turn);
-            core.dispatch(pass, self.folds, 64);
-            pass.set_pipeline(&self.bend);
+            // The first pass writes into the second buffer.
+            pass.set_bind_group(1, &binds[k % 2], &[(k * self.stride) as u32]);
+            if k == 0 {
+                pass.set_pipeline(&self.measure);
+                core.dispatch(pass, self.folds, 64);
+                pass.set_pipeline(&self.gather);
+            } else {
+                pass.set_pipeline(&self.follow);
+            }
+            core.dispatch(pass, self.nodes, 64);
+            pass.set_pipeline(&self.push);
             core.dispatch(pass, core.vertices, 64);
         }
     }
 
+    fn done(&mut self, status: &[u32]) {
+        self.urge = status[URGE] as f32;
+    }
+
+    fn substeps(&self, seconds: f32) -> u32 {
+        (self.urge * seconds).ceil() as u32
+    }
+
     fn state(&self) -> Vec<&Buffer> {
-        vec![&self.states]
+        vec![&self.states, &self.buffers[1]]
     }
 
     /// Folds are known by their two triangles. Those across the new seams start at rest.
+    /// Creases wait one substep for the moments of the new nodes.
     fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
         let before: &dyn Any = before;
         let before = before.downcast_ref::<Self>().ok_or("the folds were lost")?;
@@ -391,6 +597,7 @@ impl Stage for Bending {
             .zip(&before.triangles)
             .map(|(i, &pair)| (pair, i))
             .collect();
+        self.urge = before.urge;
         let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
         let from: Vec<Option<usize>> = self
             .triangles
@@ -400,7 +607,7 @@ impl Stage for Bending {
         let mut to = 0;
         for run in from.chunk_by(|a, b| a.map(|a| a + 1) == *b) {
             if let Some(first) = run[0] {
-                let bytes = |folds: usize| (folds * size_of::<V>()) as u64;
+                let bytes = |folds: usize| (folds * size_of::<[f32; 2]>()) as u64;
                 let (first, len) = (bytes(first), bytes(run.len()));
                 encoder.copy_buffer_to_buffer(&before.states, first, &self.states, bytes(to), len);
             }
@@ -474,7 +681,8 @@ mod tests {
 
     /// Torque per radian of a fold that has no neighbours.
     fn alone(cloth: &Assembly, k: usize) -> f64 {
-        f64::from(cloth.couplings[k].torque)
+        let own = cloth.spokes.iter().filter(|s| s.hinge as usize == k);
+        own.map(|s| f64::from(s.moment.length_squared())).sum()
     }
 
     const PATTERN: [[f32; 2]; 4] = [[0., 0.], [0.005, 0.], [0.001, 0.004], [0.004, -0.006]];
@@ -549,7 +757,13 @@ mod tests {
         fabric.bend = [1e-7; 3];
         let g = pairs(&poses, PATTERN, fabric);
         let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
-        let mut sim = bending_only(floating(4000., 1), &g);
+        // Whole cloth, as triangles that stretch turn motion into folding work.
+        let config = Config {
+            self_collision: false,
+            air_density: 0.,
+            ..floating(4000., 1)
+        };
+        let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
         // Swing the second triangle through the first.
         let mut v = vec![[0f32; 4]; 8];
         for (k, pose) in poses.iter().enumerate() {
@@ -597,7 +811,8 @@ mod tests {
         if !gpu() {
             return;
         }
-        let poses: Vec<_> = [0., 1e-9, 1e-7, 1e-6, 1e-5, 1e-4]
+        // The last pair is whole.
+        let poses: Vec<_> = [0., 1e-9, 1e-7, 1e-6, 1e-5, 1e-4, 4e-3]
             .iter()
             .flat_map(|height| {
                 let mut one = folded(2.);
@@ -614,10 +829,13 @@ mod tests {
         let g = pairs(&poses, PATTERN, fabric);
         let mut sim = bending_only(floating(1000., 1), &g);
         let points = sim.advance(&Frame::default()).unwrap();
-        for (i, (p, q)) in points.iter().zip(&g.positions).enumerate() {
-            let moved = Vec3::from(*p).distance(Vec3::from(*q));
-            assert!(moved < 0.007, "{i}: {moved}");
-        }
+        let each = points.iter().zip(&g.positions);
+        let moved: Vec<f32> = each
+            .map(|(p, q)| Vec3::from(*p).distance(Vec3::from(*q)))
+            .collect();
+        let most = |of: &[f32]| of.iter().copied().fold(0., f32::max);
+        let (flat, whole) = moved.split_at(moved.len() - 8);
+        assert!(most(flat) < 1.5 * most(whole), "{moved:?}");
     }
 
     /// Flat pattern in a crumpled start.
@@ -644,6 +862,7 @@ mod tests {
         let g = crumpled(16, 0.2, 0.004);
         let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
         let mut sim = bending_only(floating(24., 40), &g);
+        let (mut most, mut whirl) = (0f64, 0f64);
         for _ in 0..6 {
             let points = sim.advance(&Frame::default()).unwrap();
             let v = sim.velocity().unwrap();
@@ -657,8 +876,12 @@ mod tests {
                 all += push.length();
                 spin += p.length() * push.length();
             }
-            assert!(linear.length() < 1e-3 * all, "{linear} of {all}");
-            assert!(angular.length() < 1e-3 * spin, "{angular} of {spin}");
+            // Against the largest push so far: the cloth calms, rounding does not.
+            most = most.max(all);
+            whirl = whirl.max(spin);
+            println!("{} {}", linear.length() / most, angular.length() / whirl);
+            assert!(linear.length() < 1e-3 * most, "{linear} of {most}");
+            assert!(angular.length() < 1e-3 * whirl, "{angular} of {whirl}");
         }
     }
 
@@ -684,91 +907,244 @@ mod tests {
     }
     #[test]
     fn passes_follow_every_decay_rate_within_reach() {
-        for count in [2, 4, 8, 20] {
-            let (passes, reach) = chebyshev(count);
+        for count in [1, 2, 3, 4, 8, 20] {
+            let (passes, reach, part) = chebyshev(count);
             let decay = |z: f64| {
                 let (mut last, mut now) = (1., 1.);
                 for [carry, step] in &passes {
                     let next = now + carry * (now - last) - step * z * now;
                     (last, now) = (now, next);
                 }
-                now
+                1. - part * (1. - now)
             };
             assert!((decay(1e-6) - (1. - 1e-6)).abs() < 1e-10);
-            assert!(reach > 0.9 * (count * count) as f64, "{count}: {reach}");
+            assert!(reach > 0.68 * (count * count) as f64, "{count}: {reach}");
             for k in 0..=1000 {
                 let z = reach * f64::from(k) / 1000.;
-                assert!(
-                    (-0.2501..=1.).contains(&decay(z)),
-                    "{count} {z}: {}",
-                    decay(z)
-                );
+                let left = decay(z);
+                assert!((-1e-9..=1.).contains(&left), "{count} {z}: {left}");
+                assert!(left < 0.301 || z < 0.75 * reach, "{count} {z}: {left}");
             }
         }
     }
 
     #[test]
     fn the_bound_on_the_fastest_fold_is_safe_and_close() {
-        if !gpu() {
-            return;
-        }
-        for amount in [0., 0.004] {
+        for (uneven, crushed) in [(0., 0.), (0.004, 0.), (0.004, 0.01), (0., 0.1)] {
             let mut g = crumpled(12, 0.12, 0.);
             let mut seed = 5;
             for v in g.positions.iter_mut().flat_map(|p| &mut p[..2]) {
-                *v += amount * random(&mut seed);
+                *v += uneven * random(&mut seed);
             }
             g.rest = Rest::Shape {
                 positions: g.positions.clone(),
                 warp: [0., 1., 0.],
             };
             let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
-            let sim = bending_only(floating(24., 40), &g);
-            let speeds = Bending::new(sim.core(), &cloth).unwrap().speeds;
-            let bound = speeds.iter().map(|s| s.elastic).fold(0., f64::max);
-            let slopes: Vec<[f64; 4]> = cloth
-                .hinges
+            let net = Net::new(&cloth);
+            let bound = net.nodes.iter().map(|n| n.fastest).fold(0., f32::max);
+            // Any pose: the triangles may face anywhere.
+            let shape: Vec<Vec3> = cloth
+                .positions
                 .iter()
-                .map(|h| {
-                    let p = h
-                        .ids
-                        .map(|i| Vec3::from(g.positions[i as usize]).as_dvec3());
-                    [0, 1, 2, 3].map(|i| {
-                        let mut q = p;
-                        q[i].z += 1e-7;
-                        angle(q) / 1e-7
-                    })
+                .map(|p| {
+                    let away = [0; 3].map(|_| crushed * random(&mut seed));
+                    Vec3::from(*p) + Vec3::from(away)
                 })
                 .collect();
-            // Power iteration on torque times mobility.
-            let mut turns: Vec<f64> = slopes.iter().map(|_| random(&mut seed).into()).collect();
+            let mut ways: Vec<Vec3> = shape
+                .iter()
+                .map(|_| Vec3::from([0; 3].map(|_| random(&mut seed))))
+                .collect();
             let mut fastest = 0.;
             for _ in 0..500 {
-                let mut torques = vec![0f64; turns.len()];
-                for c in &cloth.couplings {
-                    torques[c.hinges[0] as usize] +=
-                        f64::from(c.torque) * turns[c.hinges[1] as usize];
-                }
-                let mut z = vec![0f64; g.positions.len()];
-                for ((h, slope), torque) in cloth.hinges.iter().zip(&slopes).zip(&torques) {
-                    for (&i, s) in h.ids.iter().zip(slope) {
-                        z[i as usize] += s * torque * f64::from(cloth.inverse_mass[i as usize]);
+                let mut forces = vec![Vec3::ZERO; ways.len()];
+                for node in 0..net.nodes.len() {
+                    let v = net.nodes[node].vertex as usize;
+                    let [first, end] = net.nodes[node].spokes.map(|k| k as usize);
+                    // Weights of the whole triangles, turned any way.
+                    let own: Vec<_> = net.spokes[first..end]
+                        .iter()
+                        .flat_map(|s| {
+                            let at = |i: u32| shape[i as usize] - shape[v];
+                            let [e, p, q] = [at(s.along), at(s.left), at(s.right)];
+                            let [l, r] = [e.cross(p), q.cross(e)].map(|n| n.normalize());
+                            let h = &cloth.hinges[s.fold as usize];
+                            let swap = h.ids[0] as usize != v;
+                            let sides = [0, 1].map(|side| {
+                                let t = h.triangles[side ^ usize::from(swap)] as usize;
+                                let rest = |id: u32| {
+                                    let k = cloth.triangles[t].iter().position(|&i| i == id);
+                                    cloth.corners[t][k.unwrap()]
+                                };
+                                let a = rest(v as u32);
+                                let e = rest(s.along) - a;
+                                let c = rest([s.left, s.right][side]) - a;
+                                (
+                                    e.length() / e.perp_dot(c).abs(),
+                                    e.dot(c) / e.length_squared(),
+                                )
+                            });
+                            let m = Vec3::from(s.moment);
+                            let [(a, f), (b, g)] = sides;
+                            [
+                                (v, m, l * a * (1. - f) + r * b * (1. - g)),
+                                (s.along as usize, m, l * a * f + r * b * g),
+                                (s.left as usize, m, -l * a),
+                                (s.right as usize, m, -r * b),
+                            ]
+                        })
+                        .collect();
+                    let moment = own
+                        .iter()
+                        .fold(Vec3::ZERO, |sum, (i, m, g)| sum + *m * g.dot(ways[*i]));
+                    for (i, m, g) in own {
+                        forces[i] += g * m.dot(moment);
                     }
                 }
-                let each = cloth.hinges.iter().zip(&slopes);
-                turns = each
-                    .map(|(h, slope)| {
-                        h.ids
-                            .iter()
-                            .zip(slope)
-                            .map(|(&i, s)| s * z[i as usize])
-                            .sum()
-                    })
-                    .collect();
-                fastest = turns.iter().map(|t| t * t).sum::<f64>().sqrt();
-                turns.iter_mut().for_each(|t| *t /= fastest);
+                let size = ways.iter().map(|w| w.length_squared()).sum::<f32>().sqrt();
+                for ((way, force), w) in ways.iter_mut().zip(&forces).zip(&cloth.inverse_mass) {
+                    *way = *force * *w;
+                }
+                fastest = ways.iter().map(|w| w.length_squared()).sum::<f32>().sqrt() / size;
+                ways.iter_mut().for_each(|w| *w /= fastest * size);
             }
-            assert!(bound > fastest && bound < 2. * fastest, "{bound} {fastest}");
+            println!("{uneven} {crushed}: bound {bound} fastest {fastest}");
+            assert!(bound > fastest, "{bound} {fastest}");
+            assert!(bound < 2. * fastest || crushed > 0., "{bound} {fastest}");
         }
+    }
+
+    #[test]
+    fn a_sharp_fold_in_stiff_cloth_opens_with_no_more_than_its_energy() {
+        if !gpu() {
+            return;
+        }
+        let (columns, rows, edge) = (6, 17, 0.0025);
+        let (flat, faces) = sheet(columns, rows, [6. * edge, 17. * edge], 0.);
+        let fold = flat[8 * (columns + 1)][1];
+        for substeps in [40, 80] {
+            let fabric = super::super::Material::linen();
+            let mut g = Garment::new("strip", flat.clone(), faces.clone(), fabric);
+            g.rest = Rest::Shape {
+                positions: flat.clone(),
+                warp: [0., 1., 0.],
+            };
+            g.folds = RestFold::Flat;
+            // One row up and the others back over the lower half.
+            for p in g.positions.iter_mut().filter(|p| p[1] > fold + 1e-6) {
+                *p = [p[0], fold + edge - (p[1] - fold), edge];
+            }
+            let config = Config {
+                air_density: 0.,
+                self_collision: false,
+                ..floating(24., substeps)
+            };
+            let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+            let stored: f64 = cloth
+                .nodes
+                .iter()
+                .map(|node| {
+                    let spokes = cloth.spokes[node.spokes.clone()].iter();
+                    let moment = spokes.fold(Vec3::ZERO, |m, s| {
+                        let p = cloth.hinges[s.hinge as usize].ids;
+                        let p = p.map(|i| Vec3::from(g.positions[i as usize]).as_dvec3());
+                        m + s.moment * angle(p) as f32
+                    });
+                    let square = f64::from(moment.length_squared());
+                    0.5 * square * (1. + 0.5 * f64::from(node.hardening) * square)
+                })
+                .sum();
+            let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
+            let mut most = 0f64;
+            for _ in 0..12 {
+                sim.advance(&Frame::default()).unwrap();
+                let v = sim.velocity().unwrap();
+                let each = v.iter().zip(&cloth.inverse_mass);
+                let kinetic = each.map(|(v, w)| {
+                    0.5 * f64::from(Vec3::new(v[0], v[1], v[2]).length_squared() / w)
+                });
+                most = most.max(kinetic.sum());
+            }
+            assert!(most < stored, "{substeps}: {most} of {stored}");
+        }
+    }
+
+    /// Angle a strip opens to after its middle centimetre lay folded for a second
+    /// and a half, 180° when it forgets the fold. Weightless it returns to its rest
+    /// shape, so the angles that its threads kept tell without letting it go.
+    fn recovery(fabric: super::super::Material) -> f64 {
+        let (columns, clamp, loose, edge) = (6, 3, 4, 0.0025f32);
+        let rows = 2 * clamp + loose;
+        let size = [columns as f32 * edge, rows as f32 * edge];
+        let (mut flat, faces) = sheet(columns, rows, size, 0.);
+        // The loose part starts at 0.
+        flat.iter_mut()
+            .for_each(|p| p[1] += 0.5 * size[1] - clamp as f32 * edge);
+        let length = loose as f32 * edge;
+        let gap = 2.2 * fabric.thickness;
+        let mut g = Garment::new("strip", flat.clone(), faces, fabric);
+        g.rest = Rest::Shape {
+            positions: flat.clone(),
+            warp: [0., 1., 0.],
+        };
+        g.folds = RestFold::Flat;
+        let held = |p: &[f32; 3]| p[1] < 1e-6 || p[1] > length - 1e-6;
+        g.pins = flat.iter().map(|p| f32::from(held(p))).collect();
+        let config = Config {
+            self_collision: false,
+            air_density: 0.,
+            gravity: [0.; 3],
+            ..Default::default()
+        };
+        let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
+        for frame in 1..=84 {
+            // Around in a circle, then together.
+            let a = std::f32::consts::PI * (frame as f32 / 24.).min(1.);
+            let shut = ((frame as f32 - 24.) / 24.).clamp(0., 1.);
+            let (s, c) = a.sin_cos();
+            let round = length / a;
+            let high = (1. - shut) * round * (1. - c) + shut * gap;
+            let mut targets = flat.clone();
+            for p in targets.iter_mut().filter(|p| p[1] > length - 1e-6) {
+                let along = p[1] - length;
+                *p = [p[0], round * s + along * c, high + along * s];
+            }
+            let frame = Frame {
+                targets: &targets,
+                ..Default::default()
+            };
+            sim.advance(&frame).unwrap();
+        }
+        let states = &sim.stage::<Bending>().states;
+        let count = Assembly::new(&[g.clone()]).unwrap().hinges.len();
+        let states: Vec<[f32; 2]> = sim.core().ctx.read_buffer_typed(states, count).unwrap();
+        // Along the middle column every fold turns by its share across the strip.
+        let cloth = Assembly::new(&[g]).unwrap();
+        let mut kept = 0.;
+        for (h, state) in cloth.hinges.iter().zip(&states) {
+            let [a, b] = [0, 1].map(|k| flat[h.ids[k] as usize]);
+            kept += f64::from(state[0] * (b[0] - a[0]).abs() / size[0]);
+        }
+        180. - kept.abs().to_degrees()
+    }
+
+    #[test]
+    fn linen_keeps_a_fold_that_wool_forgets() {
+        if !gpu() {
+            return;
+        }
+        let of = |name: &str| recovery(super::super::Material::named(name).unwrap());
+        let found = super::super::Material::NAMES.map(|name| {
+            let angle = of(name);
+            println!("{name:16} {angle:4.0}°");
+            (name, angle)
+        });
+        let of = |name: &str| found.iter().find(|f| f.0 == name).unwrap().1;
+        // Published angles of finished cloth.
+        assert!((60. ..100.).contains(&of("linen")));
+        assert!((80. ..120.).contains(&of("cotton_poplin")));
+        assert!((125. ..160.).contains(&of("wool_suiting")));
+        assert!(of("linen") + 10. < of("cotton_poplin"));
     }
 }

@@ -229,7 +229,7 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     }
     if i >= u.counts.x { return; }
     var p = x[i].xyz;
-    if lifted[i].w > 0. {
+    if lifted[i].w > 0. && moved[i].w > 0. {
         let way = way_of(i, grid());
         p = origin[i].xyz + way;
         x[i] = vec4f(p, moved[i].w);
