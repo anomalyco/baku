@@ -5,6 +5,8 @@
 //! frame is many short substeps. Each one runs `forces`, a free flight, then
 //! `stages` in order, and takes the new velocity from the distance covered.
 mod assembly;
+#[cfg(test)]
+mod geometry;
 mod gpu;
 pub mod measure;
 mod sim;
