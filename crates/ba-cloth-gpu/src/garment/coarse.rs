@@ -781,30 +781,17 @@ impl Tension {
         let mut above: Option<Buffer> = None;
         for (k, level) in levels.iter().enumerate().rev() {
             let n = level.seats.len();
-            // The block of the node itself, then the others in fours, filled up with
-            // empty ones.
-            let mut starts = vec![0u32];
-            let mut blocks = vec![];
-            for i in 0..n {
-                let block = |m: Mat3, node: u32| Block {
+            let blocks: Vec<Block> = level
+                .response
+                .entries
+                .iter()
+                .map(|(node, m)| Block {
                     columns: m.to_cols_array_2d(),
-                    node,
-                };
-                let (own, others): (Vec<_>, Vec<_>) = level
-                    .response
-                    .row(i)
-                    .iter()
-                    .partition(|r| r.0 as usize == i);
-                if let [(node, m)] = own[..] {
-                    let first = blocks.len();
-                    blocks.push(block(m, node));
-                    blocks.extend(others.iter().map(|r| block(r.1, r.0)));
-                    let fours = (blocks.len() - first - 1).next_multiple_of(4);
-                    blocks.resize(first + 1 + fours, block(Mat3::ZERO, node));
-                }
-                starts.push(blocks.len() as u32);
-            }
+                    node: *node,
+                })
+                .collect();
             // Storage comes in steps of four words. What is left over reads as empty rows.
+            let mut starts = level.response.starts.clone();
             let end = starts[starts.len() - 1];
             starts.resize(starts.len().next_multiple_of(4), end);
             let starts = gpu::upload(ctx, "cloth response rows", &starts)?;
