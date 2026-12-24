@@ -70,7 +70,7 @@ fn stages(
         true => Some(cloth_contact::ClothContact::new(core, cloth)?),
         false => None,
     };
-    if !bodies.is_empty() {
+    if bodies.iter().any(|b| !b.triangles.is_empty()) {
         let mut bodies = body::Bodies::new(core, config, cloth, bodies)?;
         if let Some(contact) = &mut contact {
             contact.keep_out(bodies.fence(core, contact.way()));

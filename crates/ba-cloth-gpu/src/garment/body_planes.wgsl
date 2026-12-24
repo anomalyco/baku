@@ -2,8 +2,8 @@
 fn worst_plane(p: vec3f, first: u32, head: u32) -> vec4f {
     var worst = vec4f(0.);
     var least = 0.;
-    for (var k = first; k != NONE; k = nexts[k]) {
-        let c = planes[k / 3u];
+    for (var k = first; k != NONE; k = touches[k / 3u].next[k % 3u]) {
+        let c = touches[k / 3u].plane;
         let d = dot(p, c.xyz) - c.w;
         if d < least || (d == least && d < 0. && before(c, worst)) { least = d; worst = c; }
     }
@@ -26,9 +26,9 @@ fn within_reach(i: u32, still: vec3f, p: vec3f) -> f32 {
     let w = watch[i];
     let a = still - w.at - w.drift * f32(u.counts.z + 1u - w.since);
     let b = p - still;
-    if distance(a, -b) <= w.reach { return 1.; }
-    let ab = dot(a, b);
     let bb = dot(b, b);
+    if bb == 0. || distance(a, -b) <= w.reach { return 1.; }
+    let ab = dot(a, b);
     let root = sqrt(max(ab * ab + bb * (w.reach * w.reach - dot(a, a)), 0.));
     return clamp((root - ab) / bb, 0., 1.);
 }
