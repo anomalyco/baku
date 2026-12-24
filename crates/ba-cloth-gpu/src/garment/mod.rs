@@ -9,7 +9,7 @@
 mod air;
 mod assembly;
 mod bend;
-#[cfg_attr(not(test), allow(dead_code))] // Until the body stage searches it.
+mod body;
 mod bvh;
 pub mod cache;
 mod chamber;
@@ -55,7 +55,7 @@ fn stages(
     core: &Core,
     config: &Config,
     cloth: &Assembly,
-    _bodies: &[Body],
+    bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
     let tension = coarse::Tension::new(core, cloth)?;
     let membrane = membrane::Membrane::new(core, cloth, &tension)?;
@@ -66,8 +66,19 @@ fn stages(
         Box::new(membrane),
         Box::new(seams),
     ];
-    if config.self_collision {
-        stages.push(Box::new(cloth_contact::ClothContact::new(core, cloth)?));
+    let mut contact = match config.self_collision {
+        true => Some(cloth_contact::ClothContact::new(core, cloth)?),
+        false => None,
+    };
+    if !bodies.is_empty() {
+        let mut bodies = body::Bodies::new(core, config, cloth, bodies)?;
+        if let Some(contact) = &mut contact {
+            contact.keep_out(bodies.fence(core, contact.way()));
+        }
+        stages.push(Box::new(bodies));
+    }
+    if let Some(contact) = contact {
+        stages.push(Box::new(contact));
     }
     Ok(stages)
 }

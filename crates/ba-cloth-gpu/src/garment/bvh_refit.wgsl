@@ -17,6 +17,7 @@ fn nothing() -> Extent { return Extent(vec3f(3e38), vec3f(-3e38)); }
 fn join(a: Extent, b: Extent) -> Extent { return Extent(min(a.lo, b.lo), max(a.hi, b.hi)); }
 
 fn leaf(p: vec4u) -> Extent {
+    if !kept(p.w) { return nothing(); }
     var b = nothing();
     for (var k = 0u; k < 3u; k++) {
         let from_ = at(p[k], 0.);

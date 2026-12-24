@@ -6,6 +6,7 @@
 //! makes sure that nothing has passed through anything.
 use super::Frame;
 use super::assembly::{Assembly, join};
+use super::body::Fence;
 use super::bvh::{self, Bvh, Motion};
 use super::gpu::{self, Access};
 use super::guard::Guard;
@@ -14,6 +15,7 @@ use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::collections::HashMap;
+use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePass, ComputePipeline};
 
 /// Solver steps per substep. They start from the pushes of the last substep.
@@ -108,6 +110,7 @@ pub(crate) struct ClothContact {
     tree: Bvh,
     kernels: Kernels,
     guard: Guard,
+    fence: Option<Arc<Fence>>,
     /// With `kept` in the same order.
     binds: [wgpu::BindGroup; 2],
     plan: wgpu::BindGroup,
@@ -282,9 +285,20 @@ impl ClothContact {
             tree,
             kernels,
             guard,
+            fence: None,
             binds,
             plan,
         })
+    }
+
+    /// Way of every vertex in this substep, as speed and as repair.
+    pub fn way(&self) -> [Buffer; 2] {
+        [self.fixed[5].clone(), self.fixed[6].clone()]
+    }
+
+    /// Bodies that the cloth may not be pushed into.
+    pub fn keep_out(&mut self, fence: Arc<Fence>) {
+        self.fence = Some(fence);
     }
 
     fn tune(&self, core: &Core) {
@@ -384,7 +398,17 @@ impl Stage for ClothContact {
             sized(pass, &k.solve, size::CONTACTS);
             all(pass, &k.apply);
         }
-        self.guard.encode(core, pass, &self.sizes, bind, &self.plan);
+        if let Some(fence) = &self.fence {
+            fence.set(pass);
+            core.dispatch(pass, core.vertices, 64);
+            pass.set_bind_group(1, bind, &[]);
+        }
+        let fence = self.fence.as_deref();
+        self.guard
+            .encode(core, pass, &self.sizes, bind, &self.plan, fence);
+        if let Some(fence) = fence {
+            fence.release(core, pass);
+        }
     }
 
     fn done(&mut self, status: &[u32]) {

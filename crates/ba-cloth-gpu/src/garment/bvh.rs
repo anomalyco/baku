@@ -60,7 +60,8 @@ const FRAME_PATH: &str = "
 @group(1) @binding(3) var<storage, read> start: array<vec4f>;
 @group(1) @binding(4) var<storage, read> end: array<vec4f>;
 fn at(i: u32, n: f32) -> vec3f {
-    return mix(start[i].xyz, end[i].xyz, u.time.x + (u.time.y - u.time.x) * n);
+    let t = u.time.x + (u.time.y - u.time.x) * n;
+    return start[i].xyz + (end[i].xyz - start[i].xyz) * t;
 }";
 
 /// Every vertex with its own path and margin: `own[i][0]` is the start and, in
@@ -107,6 +108,16 @@ struct Level {
     pad: [u32; 3],
 }
 
+/// WGSL with a function `kept(primitive: u32) -> bool` for the index in the
+/// caller's list. Primitives that are not kept have an empty box until the next
+/// refit. The source may call `at(vertex, substeps)` and binds its buffers, for
+/// reading, in group 1 after those of the motion: from 5 on for `Motion::Frame`,
+/// from 3 on for `Motion::Cloth`.
+pub(crate) struct Keep<'a> {
+    pub source: &'a str,
+    pub buffers: &'a [&'a Buffer],
+}
+
 pub(crate) struct Bvh {
     pub nodes: Buffer,
     refit: wgpu::ComputePipeline,
@@ -122,6 +133,23 @@ impl Bvh {
         rest: &[Point],
         motion: Motion<'_>,
         margin: f32,
+    ) -> Result<Self> {
+        let all = Keep {
+            source: "fn kept(primitive: u32) -> bool { return true; }",
+            buffers: &[],
+        };
+        Self::filtered(core, label, primitives, rest, motion, margin, all)
+    }
+
+    /// A tree over a changing part of the primitives.
+    pub fn filtered(
+        core: &Core,
+        label: &str,
+        primitives: &[Face],
+        rest: &[Point],
+        motion: Motion<'_>,
+        margin: f32,
+        keep: Keep<'_>,
     ) -> Result<Self> {
         let ctx = &core.ctx;
         let count = primitives.len();
@@ -145,7 +173,7 @@ impl Bvh {
         let nodes = vec![empty; first + count.max(1)];
         let nodes = gpu::upload(ctx, label, &nodes)?;
         let order = gpu::upload(ctx, label, &order)?;
-        let (path, given, substeps) = match motion {
+        let (path, mut given, substeps) = match motion {
             Motion::Own(paths) => ([OWN_PATH, ""], vec![paths], 1.),
             Motion::Cloth { substeps } => ([CLOTH_PATH, NO_ROOM], vec![], substeps),
             Motion::Frame {
@@ -155,9 +183,11 @@ impl Bvh {
             } => ([FRAME_PATH, NO_ROOM], vec![start, end], substeps),
         };
         let mut access = vec![Access::Uniform, Access::Read, Access::Write];
+        given.extend(keep.buffers);
         access.extend(given.iter().map(|_| Access::Read));
         let layout = gpu::layout(ctx, label, &access, false);
-        let source = [WGSL, include_str!("bvh_refit.wgsl"), path[0], path[1]].concat();
+        let refit = include_str!("bvh_refit.wgsl");
+        let source = [WGSL, refit, path[0], path[1], keep.source].concat();
         let module = gpu::shader(ctx, label, &source);
         let mut levels = vec![];
         let mut level = Level {

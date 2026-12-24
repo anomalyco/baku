@@ -236,7 +236,9 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
         repair[i] = vec4f(way - moved[i].xyz, 0.);
     }
     let astray = distance(p, expected(i, 1u));
-    if astray > searched[i][0].w && atomicLoad(&status[CROSSING]) == 0u {
+    // Lists of contacts with bodies that were too short lost some at random.
+    let whole = atomicLoad(&status[4]) == 0u && atomicLoad(&status[5]) == 0u;
+    if whole && astray > searched[i][0].w && atomicLoad(&status[CROSSING]) == 0u {
         // Pairs may have been missed. The next run looks further from here.
         slack[i] = 1.5 * astray;
         atomicStore(&status[STRAY], 1u);

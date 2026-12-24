@@ -5,6 +5,7 @@
 //! way. Pairs without such a plane are cut back across the plane that is
 //! nearest to being one, with equal and opposite momentum. Where cuts keep
 //! undoing each other, the features and all that is tied to them move as one.
+use super::body::Fence;
 use super::cloth_contact::size;
 use super::gpu;
 use super::sim::Core;
@@ -13,6 +14,8 @@ use wgpu::{BindGroup, Buffer, ComputePass, ComputePipeline};
 
 /// Rounds of cuts before zones.
 const CUTS: usize = 2;
+/// Rounds of zones after which bodies may push back.
+const FENCED: usize = 2;
 /// Steps by which zones find together in one round. Each doubles the reach.
 const TIES: usize = 4;
 
@@ -83,6 +86,7 @@ impl Guard {
         sizes: &Buffer,
         bind: &BindGroup,
         plan: &BindGroup,
+        fence: Option<&Fence>,
     ) {
         let sized = |pass: &mut ComputePass<'_>, kernel, at| {
             pass.set_pipeline(kernel);
@@ -94,6 +98,13 @@ impl Guard {
             pass.dispatch_workgroups(1, 1, 1);
             pass.set_bind_group(1, bind, &[]);
         };
+        let fenced = |pass: &mut ComputePass<'_>| {
+            if let Some(fence) = fence {
+                fence.set(pass);
+                pass.dispatch_workgroups_indirect(sizes, size::MOVED);
+                pass.set_bind_group(1, bind, &[]);
+            }
+        };
         for round in 0..CUTS + self.zones {
             let pairs = if round == 0 { size::PAIRS } else { size::AGAIN };
             sized(pass, &self.check, pairs);
@@ -101,6 +112,7 @@ impl Guard {
                 planned(pass, &self.plan_cut);
                 sized(pass, &self.cut, size::CUTS);
                 sized(pass, &self.yield_way, size::MOVED);
+                fenced(pass);
                 continue;
             }
             planned(pass, &self.plan_zones);
@@ -112,6 +124,11 @@ impl Guard {
             sized(pass, &self.clear_totals, size::MOVED);
             sized(pass, &self.gather, size::MOVED);
             sized(pass, &self.carry, size::MOVED);
+            // Zones have the last word. A body that kept moving parts of them away
+            // would never let them settle.
+            if round < CUTS + FENCED {
+                fenced(pass);
+            }
         }
         sized(pass, &self.check, size::AGAIN);
         pass.set_pipeline(&self.finish);

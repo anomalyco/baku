@@ -1,0 +1,1365 @@
+//! Cloth against moving bodies.
+//!
+//! Body vertices move in a straight line from the last frame to this one and are
+//! taken at the time of each substep. A search every few substeps finds the
+//! surfaces a vertex could meet before the next one; if anything moves further
+//! than it allowed for, the search runs again at once. See `body.wgsl`.
+use super::assembly::Assembly;
+use super::bvh::{self, Bvh, Keep, Motion};
+use super::gpu::{self, Access};
+use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
+use super::{Body, Config, Frame};
+use crate::{Face, Point, Result};
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, Vec3};
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
+
+const NONE: u32 = u32::MAX;
+/// Substeps between two searches.
+const WINDOW: u32 = 8;
+/// Time in which cloth put on inside a body comes out, s.
+const RECOVERY: f32 = 0.08;
+/// Status words with the room that links and touches would have needed.
+const LINKS: usize = 4;
+const TOUCHES: usize = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Setup {
+    shells: u32,
+    window: u32,
+    links: u32,
+    touches: u32,
+    gap: f32,
+    travel: f32,
+    recovery: f32,
+    layers: u32,
+    longest: f32,
+    reach: f32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Watch {
+    at: Point,
+    reach: f32,
+    drift: Point,
+    since: u32,
+    head: u32,
+    clear: f32,
+    far: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Link {
+    w: Point,
+    triangle: u32,
+    moved: Point,
+    entry: u32,
+    depth: f32,
+    side: f32,
+    next: u32,
+    pad: u32,
+    plane: V,
+}
+
+/// A connected part of a body.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Shell {
+    lo: Point,
+    gap: f32,
+    hi: Point,
+    friction: f32,
+    solid: u32,
+    first: u32,
+    pad: [u32; 2],
+}
+
+/// A body edge, or a corner with `b` = `NONE` and its edges in `left`, `right`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Ridge {
+    a: u32,
+    b: u32,
+    left: u32,
+    right: u32,
+    shell: u32,
+    blunt: f32,
+}
+
+/// All bodies as one mesh. Vertices at the same place of a body are one in its
+/// topology, so a surface cut open for its texture still has an inside.
+#[derive(Default)]
+struct Surface {
+    points: Vec<Point>,
+    border: Vec<bool>,
+    triangles: Vec<[u32; 4]>,
+    across: Vec<[u32; 4]>,
+    fans: Vec<u32>,
+    shells: Vec<Shell>,
+    ridges: Vec<Ridge>,
+    /// Edges around each corner.
+    spokes: Vec<u32>,
+}
+
+/// One triangle at an edge: edge number and whether it runs from low to high id.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Side {
+    edge: [u32; 2],
+    triangle: usize,
+    k: usize,
+    forward: bool,
+}
+
+fn sides(faces: &[Face], id: impl Fn(u32) -> u32) -> Vec<Side> {
+    let mut all: Vec<Side> = (0..)
+        .zip(faces)
+        .flat_map(|(triangle, f)| (0..3).map(move |k| (triangle, k, f[k], f[(k + 1) % 3])))
+        .map(|(triangle, k, a, b)| {
+            let (a, b) = (id(a), id(b));
+            Side {
+                edge: [a.min(b), a.max(b)],
+                triangle,
+                k,
+                forward: a < b,
+            }
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+impl Surface {
+    /// `reach` is the longest cloth edge, `half` the thinnest half thickness.
+    fn new(bodies: &[Body], reach: f32, half: f32) -> Self {
+        let mut out = Self::default();
+        let mut corner_of = vec![];
+        for body in bodies {
+            out.add(body, reach, half, &mut corner_of);
+        }
+        let n = out.points.len();
+        let around = |lists: Vec<Vec<u32>>, base: usize| {
+            let mut flat = vec![0; lists.len() + 1];
+            let mut all = vec![];
+            for (v, list) in lists.iter().enumerate() {
+                flat[v] = (base + all.len()) as u32;
+                all.extend(list);
+            }
+            flat[lists.len()] = (base + all.len()) as u32;
+            (flat, all)
+        };
+        // Every vertex of a joined corner sees all triangles around it.
+        let mut fans = vec![vec![]; n];
+        for (t, f) in (0..).zip(&out.triangles) {
+            for &v in &f[..3] {
+                fans[corner_of[v as usize] as usize].push(t);
+            }
+        }
+        for v in 0..n {
+            let c = corner_of[v] as usize;
+            if c != v {
+                fans[v] = fans[c].clone();
+                out.border[v] = out.border[c];
+            }
+        }
+        let (first, all) = around(fans, n + 1);
+        out.fans = [first, all].concat();
+        let mut spokes = vec![vec![]; n];
+        for (e, r) in (0..).zip(&out.ridges) {
+            for v in [r.a, r.b] {
+                spokes[corner_of[v as usize] as usize].push(e);
+            }
+        }
+        for (v, list) in spokes.iter().enumerate() {
+            if !list.is_empty() {
+                out.ridges.push(Ridge {
+                    a: v as u32,
+                    b: NONE,
+                    left: out.spokes.len() as u32,
+                    right: list.len() as u32,
+                    shell: out.ridges[list[0] as usize].shell,
+                    blunt: 0.,
+                });
+                out.spokes.extend(list);
+            }
+        }
+        out
+    }
+
+    fn add(&mut self, body: &Body, reach: f32, half: f32, corner_of: &mut Vec<u32>) {
+        let base = self.points.len() as u32;
+        let first = self.triangles.len();
+        let mut places = HashMap::new();
+        for (i, p) in (base..).zip(&body.positions) {
+            let key = p.map(|v| (v + 0.).to_bits());
+            corner_of.push(*places.entry(key).or_insert(i));
+        }
+        self.points.extend(&body.positions);
+        self.border.resize(self.points.len(), false);
+        let faces: Vec<Face> = body.triangles.iter().map(|f| f.map(|v| base + v)).collect();
+        let at = |v: u32| Vec3::from(body.positions[(v - base) as usize]);
+        let sides = sides(&faces, |v| corner_of[v as usize]);
+
+        // Two triangles meet across an edge. More than two, or two that cannot
+        // face the same way, leave each other's surface at a border there.
+        let mut across = vec![[NONE; 3]; faces.len()];
+        let mut turned = vec![[false; 3]; faces.len()];
+        for pair in sides.chunk_by(|a, b| a.edge == b.edge) {
+            if let [a, b] = pair
+                && a.triangle != b.triangle
+            {
+                across[a.triangle][a.k] = b.triangle as u32;
+                across[b.triangle][b.k] = a.triangle as u32;
+                turned[a.triangle][a.k] = a.forward == b.forward;
+                turned[b.triangle][b.k] = a.forward == b.forward;
+            }
+        }
+        let mut shell_of = vec![NONE; faces.len()];
+        let mut flip = vec![false; faces.len()];
+        let mut shells = vec![];
+        for start in 0..faces.len() {
+            if shell_of[start] != NONE {
+                continue;
+            }
+            let id = shells.len() as u32;
+            shell_of[start] = id;
+            let mut members = vec![start];
+            let mut next = 0;
+            let mut closed = true;
+            while next < members.len() {
+                let t = members[next];
+                next += 1;
+                for k in 0..3 {
+                    if across[t][k] == NONE {
+                        closed = false;
+                        continue;
+                    }
+                    let other = across[t][k] as usize;
+                    let same = flip[t] ^ turned[t][k];
+                    if shell_of[other] == NONE {
+                        shell_of[other] = id;
+                        flip[other] = same;
+                        members.push(other);
+                    } else if flip[other] != same {
+                        closed = false;
+                        across[t][k] = NONE;
+                        for back in &mut across[other] {
+                            if *back == t as u32 {
+                                *back = NONE;
+                            }
+                        }
+                    }
+                }
+            }
+            let origin = at(faces[start][0]).as_dvec3();
+            let volume: f64 = members
+                .iter()
+                .map(|&t| {
+                    let [a, b, c] = faces[t].map(|v| at(v).as_dvec3() - origin);
+                    a.dot(DVec3::cross(b, c))
+                })
+                .sum();
+            // A closed shell that faces inwards may be a room around the cloth, and
+            // one wound at random says nothing: there the cloth stays on its side.
+            let sound = closed && members.iter().all(|&t| !flip[t]);
+            shells.push(Shell {
+                lo: [0.; 3],
+                gap: body.gap,
+                hi: [0.; 3],
+                friction: body.friction,
+                solid: (sound && volume > 0.) as u32,
+                first: (first + start) as u32,
+                pad: [0; 2],
+            });
+        }
+        let base_shell = self.shells.len() as u32;
+        let opposite = |t: usize, k: usize| faces[t][(k + 2) % 3];
+        for pair in sides.chunk_by(|a, b| a.edge == b.edge) {
+            for (i, s) in pair.iter().enumerate() {
+                let (t, k) = (s.triangle, s.k);
+                let other = across[t][k];
+                if other != NONE && i > 0 {
+                    continue;
+                }
+                let (mut a, mut b) = (faces[t][k], faces[t][(k + 1) % 3]);
+                if flip[t] {
+                    (a, b) = (b, a);
+                }
+                let left = opposite(t, k);
+                let right = if other == NONE {
+                    for v in [a, b] {
+                        self.border[corner_of[v as usize] as usize] = true;
+                    }
+                    NONE
+                } else {
+                    opposite(pair[1].triangle, pair[1].k)
+                };
+                let along = (at(b) - at(a)).normalize_or_zero();
+                let height = |v: u32| (at(v) - at(a)).cross(along).length();
+                let width = if right == NONE {
+                    height(left)
+                } else {
+                    height(left).min(height(right))
+                };
+                // Over an edge that turns by less, a cloth edge whose ends keep
+                // their distance sags through half of it at most.
+                let turn = 2. * (body.gap + half) / reach * (2. * width / reach).min(1.);
+                self.ridges.push(Ridge {
+                    a,
+                    b,
+                    left,
+                    right,
+                    shell: base_shell + shell_of[t],
+                    blunt: if shells[shell_of[t] as usize].solid == 1 {
+                        turn
+                    } else {
+                        -turn
+                    },
+                });
+            }
+        }
+        for (t, f) in faces.iter().enumerate() {
+            let ([a, b, c], [ab, bc, ca]) = (*f, across[t]);
+            let link = |t: u32| if t == NONE { NONE } else { first as u32 + t };
+            let [ab, bc, ca] = [ab, bc, ca].map(link);
+            let shell = base_shell + shell_of[t];
+            if flip[t] {
+                self.triangles.push([a, c, b, shell]);
+                self.across.push([ca, bc, ab, NONE]);
+            } else {
+                self.triangles.push([a, b, c, shell]);
+                self.across.push([ab, bc, ca, NONE]);
+            }
+        }
+        self.shells.extend(shells);
+    }
+}
+
+struct Kernels {
+    check: wgpu::ComputePipeline,
+    renew: wgpu::ComputePipeline,
+    plan: wgpu::ComputePipeline,
+    seek: wgpu::ComputePipeline,
+    adopt: wgpu::ComputePipeline,
+    brink: wgpu::ComputePipeline,
+    press: wgpu::ComputePipeline,
+    brace: wgpu::ComputePipeline,
+    stop: wgpu::ComputePipeline,
+    settle: wgpu::ComputePipeline,
+}
+
+/// Keeps the contacts between cloth from pushing it into a body. Runs between
+/// their rounds, on the way that they keep for every vertex, and after them.
+/// Until then vertices pressed against a body count as almost held, so that other
+/// cloth gives way and not the body.
+pub(crate) struct Fence {
+    fence: wgpu::ComputePipeline,
+    release: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    way: [Buffer; 2],
+    /// Made anew when the lists of the body stage grow.
+    own: Mutex<wgpu::BindGroup>,
+}
+
+impl Fence {
+    /// Sets the kernel, for groups of 64 vertices. Replaces bind group 1.
+    pub fn set(&self, pass: &mut ComputePass<'_>) {
+        pass.set_pipeline(&self.fence);
+        pass.set_bind_group(1, &*self.own.lock().unwrap(), &[]);
+    }
+
+    pub fn release(&self, core: &Core, pass: &mut ComputePass<'_>) {
+        pass.set_pipeline(&self.release);
+        pass.set_bind_group(1, &*self.own.lock().unwrap(), &[]);
+        core.dispatch(pass, core.vertices, 64);
+    }
+}
+
+/// Lists that grow with the number of contacts.
+struct Lists {
+    links: Buffer,
+    /// Links at the start of the frame.
+    kept: Buffer,
+    planes: Buffer,
+    nexts: Buffer,
+    own: wgpu::BindGroup,
+    room: [usize; 2],
+}
+
+pub(crate) struct Bodies {
+    fps: f32,
+    surface: Surface,
+    cloth: Vec<Face>,
+    setup: Setup,
+    uniform: Buffer,
+    start: Buffer,
+    end: Buffer,
+    shells: Buffer,
+    cover: Buffer,
+    carry: Buffer,
+    heads: Buffer,
+    fence: Option<Arc<Fence>>,
+    watch: Buffer,
+    groups: Buffer,
+    /// Tables of the main bind group in order, without the lists.
+    tables: Vec<Buffer>,
+    boxes: Bvh,
+    ridge_boxes: Bvh,
+    kernels: Kernels,
+    layout: wgpu::BindGroupLayout,
+    planner: wgpu::BindGroup,
+    lists: Lists,
+}
+
+fn homogeneous(points: &[Point], border: &[bool]) -> Vec<V> {
+    let at = points.iter().zip(border);
+    at.map(|(p, &b)| [p[0], p[1], p[2], b as u32 as f32])
+        .collect()
+}
+
+impl Bodies {
+    pub fn new(core: &Core, config: &Config, cloth: &Assembly, bodies: &[Body]) -> Result<Self> {
+        let ctx = &core.ctx;
+        let n = core.vertices;
+        let mut cover = vec![[0f32; 4]; n];
+        let mut reach = 0f32;
+        for (t, face) in cloth.triangles.iter().enumerate() {
+            let m = &cloth.materials[cloth.triangle_material[t] as usize];
+            let corners = cloth.corners[t];
+            for (k, &i) in face.iter().enumerate() {
+                reach = reach.max(corners[k].distance(corners[(k + 1) % 3]));
+                let c = &mut cover[i as usize];
+                c[0] = c[0].max(0.5 * m.thickness);
+                c[1] += m.body_friction[0];
+                c[2] += m.body_friction[1];
+                c[3] += 1.;
+            }
+        }
+        for (i, c) in cover.iter_mut().enumerate() {
+            let held = cloth.pins[i] == 1.;
+            let weight = if held { 0. } else { cloth.inverse_mass[i] };
+            *c = [c[0], c[1] / c[3], c[2] / c[3], weight];
+        }
+        let cover_half = cover.iter().fold(0f32, |m, c| m.max(c[0]));
+        let half = cover.iter().fold(f32::INFINITY, |m, c| m.min(c[0]));
+        let cover = gpu::upload(ctx, "cloth cover", &cover)?;
+        let mut answers = vec![0; cloth.triangles.len()];
+        for pair in sides(&cloth.triangles, |v| v).chunk_by(|a, b| a.edge == b.edge) {
+            answers[pair[0].triangle] |= 1u32 << pair[0].k;
+        }
+        let corners: Vec<[u32; 4]> = cloth
+            .triangles
+            .iter()
+            .zip(&answers)
+            .map(|(&[a, b, c], &edges)| [a, b, c, edges])
+            .collect();
+
+        let surface = Surface::new(bodies, reach, half);
+        let still = homogeneous(&surface.points, &surface.border);
+        let start = gpu::upload(ctx, "body start", &still)?;
+        let end = gpu::upload(ctx, "body end", &still)?;
+        let ridges = gpu::upload(ctx, "body ridges", &surface.ridges)?;
+        let spokes = gpu::upload(ctx, "body spokes", &surface.spokes)?;
+        let shells = gpu::upload(ctx, "body shells", &surface.shells)?;
+        let watch = vec![
+            Watch {
+                head: NONE,
+                ..Watch::zeroed()
+            };
+            n
+        ];
+        let watch = gpu::upload(ctx, "body watch", &watch)?;
+        let used = gpu::storage::<u32>(ctx, "body counts", 2, Usage::empty())?;
+        let groups = gpu::storage::<u32>(ctx, "body groups", 12, Usage::INDIRECT)?;
+        ctx.queue
+            .write_buffer(&groups, 0, bytemuck::cast_slice(&[[0u32, 1, 1]; 4]));
+
+        let motion = Motion::Frame {
+            start: &start,
+            end: &end,
+            substeps: WINDOW as f32,
+        };
+        let rounding = 1e-5;
+        let faces: Vec<Face> = surface
+            .triangles
+            .iter()
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let boxes = Bvh::new(
+            core,
+            "body boxes",
+            &faces,
+            &surface.points,
+            motion,
+            rounding,
+        )?;
+        let lines: Vec<Face> = surface
+            .ridges
+            .iter()
+            .map(|r| {
+                let b = if r.b == NONE { r.a } else { r.b };
+                [r.a, b, b]
+            })
+            .collect();
+        let data = include_str!("body_data.wgsl");
+        let keep = Keep {
+            source: &[data, include_str!("body_sharp.wgsl")].concat(),
+            buffers: &[&ridges, &spokes],
+        };
+        let points = &surface.points;
+        let ridge_boxes =
+            Bvh::filtered(core, "body ridges", &lines, points, motion, rounding, keep)?;
+
+        let setup = Setup {
+            shells: surface.shells.len() as u32,
+            window: WINDOW,
+            links: 0,
+            touches: 0,
+            gap: bodies.iter().fold(0., |g, b| b.gap.max(g)),
+            travel: 0.,
+            recovery: 0.,
+            layers: config.self_collision as u32,
+            longest: reach,
+            reach: cover_half,
+            pad: [0; 2],
+        };
+        let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("body setup"),
+            size: size_of::<Setup>() as u64,
+            usage: Usage::UNIFORM | Usage::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let heads = gpu::upload(ctx, "body planes of vertices", &vec![NONE; n])?;
+        let carry = gpu::storage::<V>(ctx, "body carry", n, Usage::empty())?;
+        let sums = gpu::storage::<[u32; 24]>(ctx, "body pushes", n, Usage::empty())?;
+        let tables = vec![
+            gpu::upload(ctx, "body triangles", &surface.triangles)?,
+            gpu::upload(ctx, "body neighbours", &surface.across)?,
+            gpu::upload(ctx, "body fans", &surface.fans)?,
+            shells.clone(),
+            ridges,
+            boxes.nodes.clone(),
+            ridge_boxes.nodes.clone(),
+            cover.clone(),
+            gpu::upload(ctx, "cloth corners", &corners)?,
+            watch.clone(),
+            used.clone(),
+            sums,
+            carry.clone(),
+            heads.clone(),
+        ];
+        let access = [
+            &[Access::Uniform][..],
+            &[Access::Read; 11],
+            &[Access::Write; 10],
+        ]
+        .concat();
+        let layout = gpu::layout(ctx, "cloth on bodies", &access, false);
+        let status = format!("const BODY_LINKS = {LINKS}u; const BODY_TOUCHES = {TOUCHES}u;\n");
+        let source = [
+            bvh::WGSL,
+            include_str!("geometry.wgsl"),
+            data,
+            include_str!("body_planes.wgsl"),
+            &status,
+            include_str!("body.wgsl"),
+        ]
+        .concat();
+        let module = gpu::shader(ctx, "cloth on bodies", &source);
+        let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
+        let access = [Access::Uniform, Access::Read, Access::Write, Access::Write];
+        let plan_layout = gpu::layout(ctx, "body plan", &access, false);
+        let source = [data, include_str!("body_plan.wgsl")].concat();
+        let module = gpu::shader(ctx, "body plan", &source);
+        let planned = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&plan_layout));
+        let kernels = Kernels {
+            check: planned("check"),
+            plan: planned("plan"),
+            renew: kernel("renew"),
+            seek: kernel("seek"),
+            adopt: kernel("adopt"),
+            brink: kernel("brink"),
+            press: kernel("press"),
+            brace: kernel("brace"),
+            stop: kernel("stop"),
+            settle: kernel("settle"),
+        };
+        let planner = gpu::bind(ctx, &plan_layout, &[&uniform, &watch, &used, &groups]);
+        let room = [2 * n, cloth.triangles.len()].map(|n| n.max(1024));
+        let lists = Lists::new(core, &layout, &uniform, [&start, &end], &tables, room)?;
+        Ok(Self {
+            fps: config.fps,
+            cloth: cloth.triangles.clone(),
+            surface,
+            setup,
+            uniform,
+            start,
+            end,
+            shells,
+            cover,
+            carry,
+            heads,
+            fence: None,
+            watch,
+            groups,
+            tables,
+            boxes,
+            ridge_boxes,
+            kernels,
+            layout,
+            planner,
+            lists,
+        })
+    }
+
+    /// `way` holds the way of every vertex since the start of the substep, as speed
+    /// and as repair.
+    pub fn fence(&mut self, core: &Core, way: [Buffer; 2]) -> Arc<Fence> {
+        let ctx = &core.ctx;
+        let access = [
+            &[Access::Read; 2][..],
+            &[Access::Write],
+            &[Access::Read; 2],
+            &[Access::Write; 2],
+            &[Access::Read; 2],
+        ]
+        .concat();
+        let layout = gpu::layout(ctx, "body fence", &access, false);
+        let source = [
+            include_str!("body_data.wgsl"),
+            include_str!("body_planes.wgsl"),
+            include_str!("body_fence.wgsl"),
+        ]
+        .concat();
+        let module = gpu::shader(ctx, "body fence", &source);
+        let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
+        let fence = Arc::new(Fence {
+            fence: kernel("fence"),
+            release: kernel("release"),
+            own: Mutex::new(self.fence_group(core, &layout, &way)),
+            layout,
+            way,
+        });
+        self.fence = Some(fence.clone());
+        fence
+    }
+
+    fn fence_group(
+        &self,
+        core: &Core,
+        layout: &wgpu::BindGroupLayout,
+        way: &[Buffer; 2],
+    ) -> wgpu::BindGroup {
+        let lists = &self.lists;
+        let buffers = [
+            &self.watch,
+            &lists.links,
+            &self.heads,
+            &lists.planes,
+            &lists.nexts,
+            &way[0],
+            &way[1],
+            &self.cover,
+            &self.carry,
+        ];
+        gpu::bind(&core.ctx, layout, &buffers)
+    }
+
+    fn write_setup(&mut self, core: &Core) {
+        let [links, touches] = self.lists.room.map(|n| n as u32);
+        self.setup.links = links;
+        self.setup.touches = touches;
+        core.ctx
+            .queue
+            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.setup));
+    }
+}
+
+impl Lists {
+    fn new(
+        core: &Core,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &Buffer,
+        path: [&Buffer; 2],
+        tables: &[Buffer],
+        room: [usize; 2],
+    ) -> Result<Self> {
+        let ctx = &core.ctx;
+        let list = |label| gpu::storage::<Link>(ctx, label, room[0], Usage::empty());
+        let links = list("body links")?;
+        let fresh = list("body links found")?;
+        let touches = gpu::storage::<[u32; 2]>(ctx, "body touches", room[1], Usage::empty())?;
+        let mut buffers = vec![uniform, path[0], path[1]];
+        buffers.extend(&tables[..10]);
+        buffers.extend([&links, &fresh, &touches]);
+        buffers.extend(&tables[10..]);
+        let planes = gpu::storage::<V>(ctx, "body planes", room[1], Usage::empty())?;
+        let nexts = gpu::storage::<[u32; 3]>(ctx, "body plane lists", room[1], Usage::empty())?;
+        buffers.extend([&planes, &nexts]);
+        Ok(Self {
+            own: gpu::bind(ctx, layout, &buffers),
+            kept: list("body links kept")?,
+            links,
+            planes,
+            nexts,
+            room,
+        })
+    }
+}
+
+impl Stage for Bodies {
+    fn begin_frame(&mut self, core: &Core, frame: &Frame, dt: f32, _: f32) -> Result<()> {
+        let ctx = &core.ctx;
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.end, 0, &self.start, 0, self.end.size());
+        let links = &self.lists.links;
+        encoder.copy_buffer_to_buffer(links, 0, &self.lists.kept, 0, links.size());
+        ctx.queue.submit([encoder.finish()]);
+        for s in &mut self.surface.shells {
+            (s.lo, s.hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        }
+        for t in &self.surface.triangles {
+            let s = &mut self.surface.shells[t[3] as usize];
+            for &v in &t[..3] {
+                let p = Vec3::from(self.surface.points[v as usize]);
+                s.lo = p.min(s.lo.into()).into();
+                s.hi = p.max(s.hi.into()).into();
+            }
+        }
+        ctx.queue
+            .write_buffer(&self.shells, 0, bytemuck::cast_slice(&self.surface.shells));
+        let substeps = (1. / (self.fps * dt)).round();
+        self.setup.travel = 0.;
+        self.setup.recovery = 1. - (-dt / RECOVERY).exp();
+        if !frame.bodies.is_empty() {
+            let far = self.surface.points.iter().zip(frame.bodies);
+            let far = far.map(|(&a, &b)| Vec3::from(a).distance_squared(b.into()));
+            self.setup.travel = far.fold(0., f32::max).sqrt() / substeps;
+            self.surface.points.copy_from_slice(frame.bodies);
+            let end = homogeneous(frame.bodies, &self.surface.border);
+            ctx.queue
+                .write_buffer(&self.end, 0, bytemuck::cast_slice(&end));
+        }
+        self.write_setup(core);
+        Ok(())
+    }
+
+    fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick) {
+        let k = &self.kernels;
+        let (vertices, triangles) = (core.vertices, core.triangles);
+        let searching = tick.index.is_multiple_of(WINDOW);
+        if searching {
+            self.boxes.encode(core, pass);
+            self.ridge_boxes.encode(core, pass);
+        }
+        if !searching {
+            pass.set_bind_group(1, &self.planner, &[]);
+            pass.set_pipeline(&k.check);
+            core.dispatch(pass, vertices, 256);
+        }
+        pass.set_bind_group(1, &self.lists.own, &[]);
+        for (kernel, items, group, offset) in [
+            (&k.renew, 1, 1, 0),
+            (&k.seek, vertices, 64, 12),
+            (&k.adopt, vertices, 64, 12),
+            (&k.brink, triangles, 64, 24),
+        ] {
+            pass.set_pipeline(kernel);
+            if searching {
+                core.dispatch(pass, items, group);
+            } else {
+                pass.dispatch_workgroups_indirect(&self.groups, offset);
+            }
+        }
+        pass.set_bind_group(1, &self.planner, &[]);
+        pass.set_pipeline(&k.plan);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(1, &self.lists.own, &[]);
+        pass.set_pipeline(&k.press);
+        pass.dispatch_workgroups_indirect(&self.groups, 36);
+        pass.set_pipeline(&k.settle);
+        core.dispatch(pass, vertices, 64);
+        pass.set_pipeline(&k.brace);
+        pass.dispatch_workgroups_indirect(&self.groups, 36);
+        pass.set_pipeline(&k.stop);
+        core.dispatch(pass, vertices, 64);
+    }
+
+    fn state(&self) -> Vec<&Buffer> {
+        vec![&self.watch]
+    }
+
+    /// Sewn vertices take the links of all vertices they were made of.
+    fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
+        let before: &dyn Any = before;
+        let before = before
+            .downcast_ref::<Self>()
+            .filter(|b| b.cloth.len() == self.cloth.len())
+            .ok_or("the body stage lost its state where a seam closed")?;
+        let read = |e: ba_fluid_gpu::error::FluidError| e.to_string();
+        let ctx = &core.ctx;
+        let old_n = before.watch.size() as usize / size_of::<Watch>();
+        let old: Vec<Watch> = ctx.read_buffer_typed(&before.watch, old_n).map_err(read)?;
+        let links: Vec<Link> = ctx
+            .read_buffer_typed(&before.lists.links, before.lists.room[0])
+            .map_err(read)?;
+        let mut watch = vec![
+            Watch {
+                head: NONE,
+                ..Watch::zeroed()
+            };
+            core.vertices
+        ];
+        let mut moved = vec![];
+        let mut done = vec![false; old_n];
+        let corners = before
+            .cloth
+            .iter()
+            .flatten()
+            .zip(self.cloth.iter().flatten());
+        for (&from, &to) in corners {
+            if std::mem::replace(&mut done[from as usize], true) {
+                continue;
+            }
+            let mut l = old[from as usize].head;
+            while l != NONE {
+                let mut link = links[l as usize];
+                l = std::mem::replace(&mut link.next, watch[to as usize].head);
+                watch[to as usize].head = moved.len() as u32;
+                moved.push(link);
+            }
+        }
+        if moved.len() > self.lists.room[0] {
+            let room = [moved.len(), self.lists.room[1]];
+            self.set_room(core, room)?;
+        }
+        ctx.queue
+            .write_buffer(&self.watch, 0, bytemuck::cast_slice(&watch));
+        ctx.queue
+            .write_buffer(&self.lists.links, 0, bytemuck::cast_slice(&moved));
+        Ok(())
+    }
+
+    fn grow(&mut self, core: &Core, status: &[u32]) -> Result<bool> {
+        let needed = [LINKS, TOUCHES].map(|k| status[k] as usize);
+        let room = [0, 1].map(|k| {
+            let now = self.lists.room[k];
+            if needed[k] > now {
+                needed[k] + needed[k] / 2
+            } else {
+                now
+            }
+        });
+        let grew = room != self.lists.room;
+        let kept = self.lists.kept.clone();
+        if grew {
+            self.set_room(core, room)?;
+        }
+        // The frame runs again whichever stage had to grow.
+        let ctx = &core.ctx;
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        for to in [&self.lists.links, &self.lists.kept] {
+            if *to != kept {
+                encoder.copy_buffer_to_buffer(&kept, 0, to, 0, kept.size());
+            }
+        }
+        ctx.queue.submit([encoder.finish()]);
+        self.write_setup(core);
+        Ok(grew)
+    }
+}
+
+impl Bodies {
+    fn set_room(&mut self, core: &Core, room: [usize; 2]) -> Result<()> {
+        let path = [&self.start, &self.end];
+        self.lists = Lists::new(core, &self.layout, &self.uniform, path, &self.tables, room)?;
+        if let Some(fence) = &self.fence {
+            *fence.own.lock().unwrap() = self.fence_group(core, &fence.layout, &fence.way);
+        }
+        Ok(())
+    }
+}
+
+const _: () = assert!(LINKS < STATUS_WORDS && TOUCHES < STATUS_WORDS);
+
+#[cfg(test)]
+mod tests {
+    use super::super::measure::{crossings, penetration};
+    use super::super::testing::{cotton, sheet};
+    use super::super::{Garment, Simulation};
+    use super::*;
+    use glam::Quat;
+    use std::f32::consts::{PI, TAU};
+    use std::slice::from_ref;
+
+    type Mesh = (Vec<Point>, Vec<Face>);
+
+    fn gpu() -> bool {
+        ba_fluid_gpu::gpu_context::gpu_available()
+    }
+
+    fn body(mesh: Mesh, gap: f32) -> Body {
+        Body {
+            name: "body".into(),
+            positions: mesh.0,
+            triangles: mesh.1,
+            friction: 1.,
+            gap,
+        }
+    }
+
+    /// Closed tube along Z with `profile` rings of radius and height from one tip
+    /// to the other.
+    fn lathe(profile: &[[f32; 2]], around: usize) -> Mesh {
+        let last = profile.len() - 1;
+        let mut points = vec![[0., 0., profile[0][1]]];
+        for &[r, z] in &profile[1..last] {
+            for k in 0..around {
+                let a = TAU * k as f32 / around as f32;
+                points.push([r * a.cos(), r * a.sin(), z]);
+            }
+        }
+        points.push([0., 0., profile[last][1]]);
+        let ring = |j: usize, k: usize| (1 + j * around + k % around) as u32;
+        let top = points.len() as u32 - 1;
+        let mut faces = vec![];
+        for k in 0..around {
+            faces.push([0, ring(0, k + 1), ring(0, k)]);
+            for j in 0..last - 2 {
+                let [a, b] = [ring(j, k), ring(j, k + 1)];
+                let [c, d] = [ring(j + 1, k + 1), ring(j + 1, k)];
+                faces.extend([[a, b, c], [a, c, d]]);
+            }
+            faces.push([ring(last - 2, k), ring(last - 2, k + 1), top]);
+        }
+        (points, faces)
+    }
+
+    fn ball(r: f32, rings: usize) -> Mesh {
+        let profile: Vec<_> = (0..=rings)
+            .map(|j| {
+                let a = PI * j as f32 / rings as f32;
+                [r * a.sin(), -r * a.cos()]
+            })
+            .collect();
+        lathe(&profile, 2 * rings)
+    }
+
+    fn capsule(r: f32, length: f32, rings: usize) -> Mesh {
+        let half = rings / 2;
+        let arc = |j: usize, z: f32| {
+            let a = PI * j as f32 / (2 * half) as f32;
+            [r * a.sin(), z - r * a.cos()]
+        };
+        let steps = (length / (PI * r / rings as f32)).ceil() as usize;
+        let mut profile: Vec<_> = (0..=half).map(|j| arc(j, -0.5 * length)).collect();
+        profile.extend((1..steps).map(|k| [r, (k as f32 / steps as f32 - 0.5) * length]));
+        profile.extend((half..=2 * half).map(|j| arc(j, 0.5 * length)));
+        lathe(&profile, 2 * rings)
+    }
+
+    fn block(size: Point) -> Mesh {
+        let at = |i: usize| [i & 1, i >> 1 & 1, i >> 2 & 1];
+        let points = (0..8)
+            .map(|i| std::array::from_fn(|k| (at(i)[k] as f32 - 0.5) * size[k]))
+            .collect();
+        let quads = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let faces = quads
+            .iter()
+            .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        (points, faces)
+    }
+
+    fn place(mesh: &mut Mesh, f: impl Fn(Vec3) -> Vec3) {
+        for p in &mut mesh.0 {
+            *p = f((*p).into()).into();
+        }
+    }
+
+    /// One run with the exact check after every frame.
+    struct Shot {
+        sim: Simulation,
+        garment: Garment,
+        body: Body,
+        points: Vec<Point>,
+        speed: f32,
+    }
+
+    impl Shot {
+        fn new(garment: Garment, body: Body) -> Self {
+            Self::with(Config::default(), garment, body)
+        }
+
+        fn with(config: Config, garment: Garment, body: Body) -> Self {
+            Self {
+                sim: Simulation::new(config, from_ref(&garment), from_ref(&body)).unwrap(),
+                points: garment.positions.clone(),
+                garment,
+                body,
+                speed: 0.,
+            }
+        }
+
+        fn step(&mut self, body: Option<Vec<Point>>) {
+            if let Some(points) = body {
+                self.body.positions = points;
+            }
+            let frame = Frame {
+                bodies: &self.body.positions,
+                ..Frame::default()
+            };
+            let next = self.sim.advance(&frame).unwrap();
+            let way = next.iter().zip(&self.points);
+            let way = way.map(|(&a, &b)| Vec3::from(a).distance_squared(b.into()));
+            self.speed = (way.sum::<f32>() / next.len() as f32).sqrt() * 24.;
+            self.points = next;
+        }
+
+        /// Vertices inside, edges through, triangles crossing the body.
+        fn through(&self) -> [usize; 3] {
+            let (faces, body) = (&self.garment.triangles, &self.body);
+            let p = penetration(&self.points, faces, &body.positions, &body.triangles).unwrap();
+            [p.vertices.len(), p.edges.len(), p.triangles.len()]
+        }
+
+        fn clear(&self, when: usize) {
+            assert_eq!(self.through(), [0; 3], "frame {when}");
+        }
+    }
+
+    fn cloth(nx: usize, ny: usize, size: [f32; 2], z: f32) -> Garment {
+        let (points, faces) = sheet(nx, ny, size, z);
+        Garment::new("sheet", points, faces, cotton())
+    }
+
+    #[test]
+    fn friction_holds_below_its_angle_and_slides_right_above_it() {
+        if !gpu() {
+            return;
+        }
+        // Static 0.4 holds up to 21.8 degrees, kinetic 0.3 slows a slide. The plate
+        // itself moves at a steady speed, which must not matter.
+        for (degrees, speed) in [(15f32, 0.), (21., 1.), (23., 0.), (35., 1.)] {
+            let a = degrees.to_radians();
+            let config = Config {
+                gravity: [9.81 * a.sin(), 0., -9.81 * a.cos()],
+                air_density: 0.,
+                ..Config::default()
+            };
+            let mut plate = block([20., 4., 0.1]);
+            place(&mut plate, |p| p - Vec3::Z * 0.05);
+            let still = plate.0.clone();
+            let gap = 0.001;
+            let garment = cloth(12, 12, [0.3, 0.3], gap + 0.0002);
+            let mut shot = Shot::with(config, garment, body(plate, gap));
+            let start = shot.points.clone();
+            shot.sim
+                .set_velocity(&vec![[0., speed, 0., 0.]; start.len()]);
+            for f in 1..=24 {
+                let way = Vec3::Y * speed * f as f32 / 24.;
+                let at = still.iter().map(|&p| (Vec3::from(p) + way).into());
+                shot.step(Some(at.collect()));
+            }
+            let way = Vec3::Y * speed;
+            let went: Vec<Vec3> = (shot.points.iter().zip(&start))
+                .map(|(&a, &b)| Vec3::from(a) - Vec3::from(b) - way)
+                .collect();
+            let mean = went.iter().map(|w| w.x).sum::<f32>() / start.len() as f32;
+            let most = went.iter().map(|w| w.length()).fold(0., f32::max);
+            println!("{degrees} degrees: {:.4} mm in 1 s", mean * 1e3);
+            if degrees > 21.8 {
+                let expected = 0.5 * 9.81 * (a.sin() - 0.3 * a.cos()) * (1. + 1. / 960.);
+                assert!((mean / expected - 1.).abs() < 0.01, "{mean} {expected}");
+            } else {
+                assert!(most < 2e-5, "{most}");
+            }
+            shot.clear(24);
+        }
+    }
+
+    #[test]
+    fn a_sheet_drapes_over_a_ball_an_edge_and_a_spike() {
+        if !gpu() {
+            return;
+        }
+        let mut table = block([0.4, 1., 0.3]);
+        place(&mut table, |p| p + Vec3::new(-0.05, 0., -0.15));
+        let mut spike = lathe(&[[0., -0.4], [0.12, -0.4], [0.06, -0.2], [0., 0.]], 24);
+        place(&mut spike, |p| p + Vec3::new(0.011, 0.007, 0.));
+        let bodies = [("ball", ball(0.15, 24)), ("table", table), ("spike", spike)];
+        for (name, mesh) in bodies {
+            let top = mesh.0.iter().fold(f32::MIN, |m, p| m.max(p[2]));
+            let garment = cloth(40, 40, [0.6, 0.6], top + 0.05);
+            let mut shot = Shot::new(garment, body(mesh, 0.001));
+            for f in 0..96 {
+                shot.step(None);
+                shot.clear(f);
+            }
+            println!("{name}: {:.2} mm/s", shot.speed * 1e3);
+            assert!(shot.speed < 0.03, "{name} {}", shot.speed);
+        }
+    }
+
+    /// A sheet hanging from its top edge in the XZ plane.
+    fn curtain(n: usize, size: f32) -> Garment {
+        let (mut points, faces) = sheet(n, n, [size, size], 0.);
+        for p in &mut points {
+            *p = [p[0], 0., p[1]];
+        }
+        let mut garment = Garment::new("curtain", points, faces, cotton());
+        garment.pins = vec![0.; garment.positions.len()];
+        garment.pins[n * (n + 1)..].fill(1.);
+        garment
+    }
+
+    #[test]
+    fn a_limb_at_twelve_metres_per_second_takes_the_sheet_along() {
+        if !gpu() {
+            return;
+        }
+        let limb = capsule(0.04, 0.5, 12);
+        let at = |t: f32| {
+            // Swings around a shoulder above the sheet, 12 m/s at the hand.
+            let angle = (12. / 0.6 * t - 1.4).min(1.4);
+            let turn = Quat::from_rotation_x(angle);
+            let place = |p: &Point| turn * (Vec3::from(*p) - Vec3::Z * 0.35) + Vec3::Z * 0.35;
+            let points = limb.0.iter().map(|p| place(p).into());
+            points.collect::<Vec<Point>>()
+        };
+        let mut shot = Shot::new(curtain(40, 0.8), body((at(0.), limb.1.clone()), 0.001));
+        for f in 1..=72 {
+            shot.step(Some(at(f as f32 / 24.)));
+            shot.clear(f);
+        }
+        println!("limb: {:.2} mm/s", shot.speed * 1e3);
+    }
+
+    #[test]
+    fn a_blade_never_gets_through_a_sheet() {
+        if !gpu() {
+            return;
+        }
+        // 1 mm thin and 15 m/s fast: 16 times its thickness in a substep.
+        for kind in ["closed", "inside out", "open"] {
+            let mut blade = block([0.5, 0.2, 0.001]);
+            match kind {
+                "closed" => blade.1.iter_mut().for_each(|f| f.swap(1, 2)),
+                "open" => blade.1.truncate(2),
+                _ => {}
+            }
+            // Trading two axes turns the faces round.
+            place(&mut blade, |p| Vec3::new(p.x, p.z - 0.3, p.y - 0.05));
+            let at = |t: f32| {
+                let way = Vec3::Y * (15. * t).min(0.55);
+                let points = blade.0.iter().map(|&p| (Vec3::from(p) + way).into());
+                points.collect::<Vec<Point>>()
+            };
+            let mut shot = Shot::new(curtain(30, 0.8), body(blade.clone(), 0.001));
+            for f in 1..=24 {
+                shot.step(Some(at(f as f32 / 24.)));
+                // An open plate has no inside, so count any triangles that meet.
+                let mut all = shot.points.clone();
+                all.extend(&shot.body.positions);
+                let mut faces = shot.garment.triangles.clone();
+                let (cloth, n) = (faces.len() as u32, shot.points.len() as u32);
+                faces.extend(shot.body.triangles.iter().map(|f| f.map(|v| v + n)));
+                let mut meet = crossings(&all, &faces, &[]);
+                meet.retain(|p| p[0] < cloth && p[1] >= cloth);
+                assert!(meet.is_empty(), "{kind} frame {f}: {meet:?}");
+            }
+            let pushed = shot.points.iter().filter(|p| p[1] > 0.2).count();
+            assert!(pushed > 100, "{pushed}");
+        }
+    }
+
+    #[test]
+    fn cloth_between_closing_limbs_stays_calm_and_comes_out_clean() {
+        if !gpu() {
+            return;
+        }
+        let limb = capsule(0.04, 0.5, 16);
+        let count = limb.0.len() as u32;
+        let mut faces = limb.1.clone();
+        faces.extend(limb.1.iter().map(|f| f.map(|v| v + count)));
+        // Free space between the limbs: open, then 8 mm into each other as in many
+        // animated armpits, then open again.
+        let space = |f: usize| match f {
+            0..12 => 0.06 - 0.068 * f as f32 / 12.,
+            12..48 => -0.008,
+            48..60 => -0.008 + 0.068 * (f - 48) as f32 / 12.,
+            _ => 0.06,
+        };
+        let at = |f: usize| {
+            let side = |y: f32| {
+                limb.0.iter().map(move |&p| {
+                    (Quat::from_rotation_y(1.2) * Vec3::from(p) + Vec3::Y * y).into()
+                })
+            };
+            let y = 0.04 + 0.5 * space(f);
+            side(-y).chain(side(y)).collect::<Vec<Point>>()
+        };
+        let mut shot = Shot::new(curtain(60, 0.8), body((at(0), faces), 0.001));
+        let axis = Quat::from_rotation_y(1.2) * Vec3::Z;
+        let (mut fastest, mut held) = (0f32, 0);
+        for f in 1..=84 {
+            let before = shot.points.clone();
+            shot.step(Some(at(f)));
+            if space(f) > 0.004 {
+                shot.clear(f);
+            }
+            if !(24..=48).contains(&f) {
+                continue;
+            }
+            for (&a, &b) in shot.points.iter().zip(&before) {
+                let a = Vec3::from(a);
+                let to = |y: f32| (a - axis * a.dot(axis) - Vec3::Y * y).length();
+                let y = 0.04 + 0.5 * space(f);
+                if to(y).max(to(-y)) < 0.0411 && a.dot(axis).abs() < 0.25 {
+                    held += 1;
+                    let v = a.distance(b.into()) * 24.;
+                    fastest = fastest.max(v);
+                }
+            }
+        }
+        println!("pinched {}: at most {:.2} mm/s", held / 25, fastest * 1e3);
+        assert!(held > 500);
+        assert!(fastest < 0.002, "{fastest}");
+    }
+
+    #[test]
+    fn cloth_that_starts_partly_inside_comes_out_without_a_jump() {
+        if !gpu() {
+            return;
+        }
+        let config = Config {
+            gravity: [0.; 3],
+            ..Config::default()
+        };
+        // The sheet cuts off a cap of the ball, 4 cm deep in the middle.
+        let garment = cloth(40, 40, [0.5, 0.5], 0.11);
+        let mut shot = Shot::with(config, garment, body(ball(0.15, 24), 0.001));
+        assert!(shot.through()[0] > 50);
+        for f in 1..=48 {
+            let before = shot.points.clone();
+            shot.step(None);
+            let way = shot.points.iter().zip(&before);
+            let way = way.map(|(&a, &b)| Vec3::from(a).distance(b.into()) * 24.);
+            let fastest = way.fold(0., f32::max);
+            assert!(fastest < 1., "frame {f} {fastest}");
+            if f > 6 {
+                shot.clear(f);
+            }
+        }
+        println!("freed: {:.2} mm/s", shot.speed * 1e3);
+    }
+
+    /// A torso with a waist, in frame `f` of a dance.
+    fn torso(rings: usize, around: usize, f: f32) -> Mesh {
+        let profile: Vec<[f32; 2]> = (0..=rings)
+            .map(|j| {
+                let s = j as f32 / rings as f32;
+                let waist = 0.13 - 0.03 * (-((s - 0.5) / 0.15).powi(2)).exp();
+                [waist * (1. - (2. * s - 1.).powi(8)).max(0.).sqrt(), s * 0.6]
+            })
+            .collect();
+        let mut mesh = lathe(&profile, around);
+        let t = f / 24.;
+        let swing = (t * 3.).min(1.);
+        let bend = 1.1 * swing * (t * 4.).sin();
+        let twist = 0.6 * swing * (t * 2.6).sin();
+        place(&mut mesh, |p| {
+            // Turns by equal steps over 20 cm around the waist.
+            let s = ((p.z - 0.2) / 0.2).clamp(0., 1.);
+            let mut spine = Vec3::Z * p.z.min(0.2);
+            let steps = 16;
+            let up = |a: f32| Vec3::new(0., -(bend * a).sin(), (bend * a).cos());
+            for k in 0..steps {
+                let a = s * (k as f32 + 0.5) / steps as f32;
+                spine += up(a) * (s * 0.2 / steps as f32);
+            }
+            spine += up(s) * (p.z - 0.4).max(0.);
+            let turn = Quat::from_rotation_x(bend * s) * Quat::from_rotation_z(twist * s);
+            spine + turn * Vec3::new(1.3 * p.x, 0.9 * p.y, 0.)
+        });
+        mesh
+    }
+
+    fn sleeve(n: u32, rows: u32) -> Garment {
+        let mut points = vec![];
+        for j in 0..=rows {
+            for k in 0..n {
+                let a = TAU * k as f32 / n as f32;
+                let z = 0.14 + 0.34 * j as f32 / rows as f32;
+                points.push([0.19 * a.cos(), 0.135 * a.sin(), z]);
+            }
+        }
+        let mut faces = vec![];
+        for j in 0..rows {
+            for k in 0..n {
+                let id = |j: u32, k: u32| j * n + k % n;
+                let [a, b, c, d] = [id(j, k), id(j, k + 1), id(j + 1, k + 1), id(j + 1, k)];
+                faces.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        Garment::new("sleeve", points, faces, cotton())
+    }
+
+    #[test]
+    fn a_sleeve_stays_outside_a_bending_and_twisting_torso() {
+        if !gpu() {
+            return;
+        }
+        let run = || {
+            let mut shot = Shot::new(sleeve(72, 34), body(torso(48, 48, 0.), 0.002));
+            for f in 1..=96 {
+                shot.step(Some(torso(48, 48, f as f32).0));
+                shot.clear(f);
+            }
+            shot.points
+        };
+        assert!(run() == run(), "two runs differ");
+    }
+
+    /// Prints the cost of a large moving body in a large garment. Needs
+    /// `BA_CLOTH_TIMINGS`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_a_large_body() {
+        for (rings, around, n, rows) in [(224, 224, 364, 137), (100, 100, 364, 137)] {
+            let mut shot = Shot::new(sleeve(n, rows), body(torso(rings, around, 0.), 0.002));
+            let sizes = [shot.garment.triangles.len(), shot.body.triangles.len()];
+            println!("{sizes:?} triangles on {}", shot.sim.adapter());
+            for f in 1..=48 {
+                let start = std::time::Instant::now();
+                shot.step(Some(torso(rings, around, f as f32).0));
+                let total = start.elapsed().as_secs_f32() * 1e3;
+                if f % 8 == 0 {
+                    let parts = shot.sim.timings().unwrap();
+                    let part = |name: &str| parts.iter().find(|p| p.0 == name).map_or(0., |p| p.1);
+                    let all: f32 = parts.iter().map(|p| p.1).sum();
+                    println!(
+                        "frame {f}: bodies {:.2} ms, release {:.2} ms, all stages {all:.1} ms, whole {total:.1} ms",
+                        part("Bodies"),
+                        part("Release")
+                    );
+                }
+            }
+            shot.clear(48);
+        }
+    }
+}
