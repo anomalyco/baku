@@ -32,6 +32,13 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
     // Threads around the vertex, in its frame: where they would run if it were flat.
     var weft = vec3f(0.);
     var warp = vec3f(0.);
+    // Pull by a unit of warp, weft and shear stress in the frame of the vertex, one
+    // coordinate each, and what flat cloth would have of it along weft and warp.
+    var pull_x = vec3f(0.);
+    var pull_y = vec3f(0.);
+    var pull_z = vec3f(0.);
+    var by_weft = vec3f(0.);
+    var by_warp = vec3f(0.);
     for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
         let corner = fans[k] & 3u;
         let t = flats[fans[k] >> 2u];
@@ -46,8 +53,17 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
         ) * (u.keep.x * u.time.z * u.time.z / t.area);
         let give = vec3f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y, t.give.w * push.z);
         strains += t.area / 3. * turned(s.value + give, turn, 0.5);
-        weft += t.area * (cos(turn) * s.weft - sin(turn) * s.warp);
-        warp += t.area * (sin(turn) * s.weft + cos(turn) * s.warp);
+        let c = cos(turn);
+        let n = sin(turn);
+        weft += t.area * (c * s.weft - n * s.warp);
+        warp += t.area * (n * s.weft + c * s.warp);
+        let g = slopes(t.gradients, corner);
+        let own = transpose(mat3x3f(g.y * s.warp, g.x * s.weft, g.x * s.by_weft + g.y * s.by_warp));
+        pull_x += t.area * turned(own[0], turn, 0.5);
+        pull_y += t.area * turned(own[1], turn, 0.5);
+        pull_z += t.area * turned(own[2], turn, 0.5);
+        by_weft += t.area * turned(vec3f(-g.y * n, g.x * c, g.y * c - g.x * n), turn, 0.5);
+        by_warp += t.area * turned(vec3f(g.y * c, g.x * n, g.x * c + g.y * n), turn, 0.5);
     }
     let even = weft + warp;
     let odd = weft - warp;
@@ -55,23 +71,11 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
     let q = odd / max(length(odd), 1e-30);
     let flat_weft = 0.70710678 * (p + q);
     let flat_warp = 0.70710678 * (p - q);
-    // Pull by a unit of warp, weft and shear stress in the frame of the vertex.
-    var pull = mat3x3f();
-    for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
-        let corner = fans[k] & 3u;
-        let t = flats[fans[k] >> 2u];
-        let turn = t.turns[corner];
-        let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
-        let own_weft = cos(turn) * flat_weft + sin(turn) * flat_warp;
-        let own_warp = cos(turn) * flat_warp - sin(turn) * flat_weft;
-        let g = slopes(t.gradients, corner);
-        let own = transpose(mat3x3f(
-            g.y * (s.warp - own_warp),
-            g.x * (s.weft - own_weft),
-            g.x * (s.by_weft - own_warp) + g.y * (s.by_warp - own_weft),
-        ));
-        pull += t.area * transpose(mat3x3f(turned(own[0], turn, 0.5), turned(own[1], turn, 0.5), turned(own[2], turn, 0.5)));
-    }
+    let pull = transpose(mat3x3f(
+        pull_x - flat_weft.x * by_weft - flat_warp.x * by_warp,
+        pull_y - flat_weft.y * by_weft - flat_warp.y * by_warp,
+        pull_z - flat_weft.z * by_weft - flat_warp.z * by_warp,
+    ));
     let w = x[id.x].w;
     bends_out[id.x] = Sum(
         strains,
