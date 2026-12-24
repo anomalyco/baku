@@ -18,7 +18,7 @@ use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat2, Mat3, Vec2, Vec3};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::f32::consts::PI;
 use wgpu::{Buffer, BufferUsages as Usage};
 
@@ -571,7 +571,18 @@ impl Level {
     fn top(&self) -> f64 {
         let own = |c: usize| {
             let own = self.response.row(c).iter().find(|r| r.0 as usize == c);
-            own.map_or(Mat3::ZERO, |r| r.1.inverse())
+            own.map_or(Mat3::ZERO, |r| {
+                let scale = r.1.x_axis.x.max(r.1.y_axis.y).max(r.1.z_axis.z);
+                if !(scale > f32::MIN_POSITIVE) {
+                    return Mat3::ZERO;
+                }
+                let unit = r.1 / scale;
+                if unit.determinant().abs() > 1e-12 {
+                    unit.inverse() / scale
+                } else {
+                    Mat3::ZERO
+                }
+            })
         };
         let own: Vec<Mat3> = (0..self.seats.len()).map(own).collect();
         let size = |x: &[Vec3]| x.iter().map(|v| v.length_squared()).sum::<f32>().sqrt();
@@ -594,8 +605,8 @@ impl Level {
             let scale = 1. / size(&y).max(f32::MIN_POSITIVE);
             x = y.into_iter().map(|v| v * scale).collect();
         }
-        // The search comes near from below.
-        1.1 * f64::from(top)
+        // The search comes near from below; a level with all nodes pinned has top 0.
+        1.1 * f64::from(top).max(1.)
     }
 }
 
@@ -649,6 +660,26 @@ pub(crate) struct Flat {
     give: V,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EaseParams {
+    count: u32,
+    pace: f32,
+    pad: [u32; 2],
+}
+
+fn uniform<T: Pod>(ctx: &ba_fluid_gpu::gpu_context::GpuContext, label: &str, value: &T) -> Buffer {
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size_of::<T>().next_multiple_of(16) as u64,
+        usage: Usage::UNIFORM | Usage::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue
+        .write_buffer(&buffer, 0, bytemuck::bytes_of(value));
+    buffer
+}
+
 struct Step {
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
@@ -680,7 +711,7 @@ impl Tension {
         let surface = Surface::new(cloth);
         let levels = levels(&surface, cloth);
         let source = [
-            &format!("const ROOM = {}u;const STEPS = {STEPS}u;\n", ROOM + 4),
+            &format!("const ROOM = {ROOM}u;const STEPS = {STEPS}u;\n"),
             include_str!("strain.wgsl"),
             include_str!("coarse.wgsl"),
         ]
@@ -688,13 +719,32 @@ impl Tension {
         let module = gpu::shader(ctx, "cloth tension", &source);
         let vectors = |label, n: usize| gpu::storage::<V>(ctx, label, n, Usage::empty());
         let (read, write) = (Access::Read, Access::Write);
+        let mut kernels: HashMap<&'static str, (wgpu::BindGroupLayout, wgpu::ComputePipeline)> =
+            HashMap::new();
         let mut steps = vec![];
-        let mut step = |entry: &str, reads: &[&Buffer], writes: &[&Buffer], groups: usize| {
-            let access = [vec![read; reads.len()], vec![write; writes.len()]].concat();
-            let layout = gpu::layout(ctx, entry, &access, false);
+        let mut step = |entry: &'static str,
+                        reads: &[&Buffer],
+                        writes: &[&Buffer],
+                        params: Option<&Buffer>,
+                        groups: usize| {
+            let (layout, pipeline) = kernels.entry(entry).or_insert_with(|| {
+                let mut access = vec![read; reads.len()];
+                access.extend(std::iter::repeat_n(write, writes.len()));
+                if params.is_some() {
+                    access.push(Access::Uniform);
+                }
+                let layout = gpu::layout(ctx, entry, &access, false);
+                let pipeline = gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
+                (layout, pipeline)
+            });
+            let mut buffers =
+                Vec::with_capacity(reads.len() + writes.len() + usize::from(params.is_some()));
+            buffers.extend_from_slice(reads);
+            buffers.extend_from_slice(writes);
+            buffers.extend(params);
             steps.push(Step {
-                pipeline: gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout)),
-                bind: gpu::bind(ctx, &layout, &[reads, writes].concat()),
+                pipeline: pipeline.clone(),
+                bind: gpu::bind(ctx, layout, &buffers),
                 groups: groups as u32,
             });
         };
@@ -745,6 +795,7 @@ impl Tension {
             "measure",
             &[&fan_starts, &fans, &flats, &pulls, &core.pulled],
             &[&bends],
+            None,
             core.vertices.div_ceil(64),
         );
         // Strain, then what bent threads add to the response.
@@ -773,6 +824,7 @@ impl Tension {
                     if k == 0 { &bends } else { &sums[k - 1] },
                 ],
                 &[&sums[k]],
+                None,
                 level.seats.len(),
             );
         }
@@ -790,17 +842,14 @@ impl Tension {
                     node: *node,
                 })
                 .collect();
-            // Storage comes in steps of four words. What is left over reads as empty rows.
-            let mut starts = level.response.starts.clone();
-            let end = starts[starts.len() - 1];
-            starts.resize(starts.len().next_multiple_of(4), end);
-            let starts = gpu::upload(ctx, "cloth response rows", &starts)?;
+            let starts = gpu::upload(ctx, "cloth response rows", &level.response.starts)?;
             let blocks = gpu::upload(ctx, "cloth responses", &blocks)?;
             let give: Vec<Six> = level.give.iter().map(|m| six(*m)).collect();
             let give = gpu::upload(ctx, "cloth node give", &give)?;
             let mut stress = vectors("cloth node stress", n)?;
-            match &above {
-                None => {
+            let ease_paces = match &above {
+                None if n <= ROOM => {
+                    let params = uniform(ctx, "cloth solve params", &[n as u32, 0, 0, 0]);
                     step(
                         "solve_all",
                         &[
@@ -811,44 +860,59 @@ impl Tension {
                             &gpu::upload(ctx, "cloth paces", &paces(level.top(), SPREAD, STEPS))?,
                         ],
                         &[&stress],
-                        1,
+                        Some(&params),
+                        usize::from(n > 0),
                     );
+                    vec![]
+                }
+                None => {
+                    // More disconnected pieces than fit in `solve_all`'s workgroup
+                    // memory: iterate `ease` starting from the zeroed `stress` buffer.
+                    paces(level.top(), SPREAD, STEPS)
                 }
                 Some(coarser) => {
                     let (rows, entries) = follow(ctx, &levels[k + 1].shares)?;
+                    let params = uniform(ctx, "cloth follow params", &[n as u32, 0, 0, 0]);
                     step(
                         "follow",
                         &[&rows, &entries, coarser],
                         &[&stress],
+                        Some(&params),
                         n.div_ceil(64),
                     );
-                    for pace in paces(level.top(), WAVES, EASES) {
-                        let next = vectors("cloth node stress", n)?;
-                        step(
-                            "ease",
-                            &[
-                                &starts,
-                                &blocks,
-                                &give,
-                                &sums[k],
-                                &stress,
-                                &gpu::upload(ctx, "cloth pace", &[pace])?,
-                            ],
-                            &[&next],
-                            n.div_ceil(64),
-                        );
-                        stress = next;
-                    }
+                    paces(level.top(), WAVES, EASES)
                 }
+            };
+            for pace in ease_paces {
+                let next = vectors("cloth node stress", n)?;
+                let params = uniform(
+                    ctx,
+                    "cloth ease params",
+                    &EaseParams {
+                        count: n as u32,
+                        pace,
+                        pad: [0; 2],
+                    },
+                );
+                step(
+                    "ease",
+                    &[&starts, &blocks, &give, &sums[k], &stress],
+                    &[&next],
+                    Some(&params),
+                    n.div_ceil(64),
+                );
+                stress = next;
             }
             above = Some(stress);
         }
         if let Some(stress) = &above {
             let (rows, entries) = follow(ctx, &levels[0].shares)?;
+            let params = uniform(ctx, "cloth follow params", &[core.vertices as u32, 0, 0, 0]);
             step(
                 "follow",
                 &[&rows, &entries, stress],
                 &[&loads],
+                Some(&params),
                 core.vertices.div_ceil(64),
             );
         }
@@ -856,6 +920,7 @@ impl Tension {
             "pull",
             &[&fan_starts, &fans, &flats, &loads, &core.pulled],
             &[],
+            None,
             core.vertices.div_ceil(64),
         );
         Ok(Self {
@@ -957,6 +1022,64 @@ mod tests {
                 }
                 assert!(size(&x) < start, "{} {start}", size(&x));
             }
+        }
+    }
+
+    #[test]
+    fn more_than_room_disconnected_pieces_fall_back_cleanly() {
+        let pieces = ROOM + 20;
+        let mut points = Vec::with_capacity(pieces * 4);
+        let mut faces = Vec::with_capacity(pieces * 2);
+        let mut pins = Vec::with_capacity(pieces * 4);
+        for p in 0..pieces {
+            let base = points.len() as u32;
+            let ox = (p % 12) as f32 * 0.2;
+            let oy = (p / 12) as f32 * 0.2;
+            // Upright 5 cm quad, top edge pinned on every even piece.
+            points.extend([
+                [ox, oy, 0.],
+                [ox + 0.05, oy, 0.],
+                [ox + 0.05, oy, 0.05],
+                [ox, oy, 0.05],
+            ]);
+            faces.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            let hold = if p % 2 == 0 { 1. } else { 0. };
+            pins.extend([0., 0., hold, hold]);
+        }
+        let mut g = Garment::new("confetti", points.clone(), faces, cotton());
+        g.pins = pins;
+        let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+        let built = levels(&Surface::new(&cloth), &cloth);
+        assert!(
+            built.last().unwrap().seats.len() > ROOM,
+            "expected coarsest level > {ROOM}, got {}",
+            built.last().unwrap().seats.len()
+        );
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let config = super::super::Config {
+            self_collision: false,
+            substeps: Some(8),
+            ..Default::default()
+        };
+        let mut sim = super::super::Simulation::new(config, &[g], &[]).unwrap();
+        let mut out = vec![];
+        for _ in 0..6 {
+            out = sim.advance(&Frame::default()).unwrap();
+        }
+        assert_eq!(out.len(), points.len());
+        for (i, p) in out.iter().enumerate() {
+            assert!(
+                p.iter().all(|c| c.is_finite()),
+                "vertex {i} not finite: {p:?}"
+            );
+        }
+        // Free pieces must have dropped under gravity without exploding.
+        for p in (1..pieces).step_by(2) {
+            let z0 = points[p * 4][2];
+            let z1 = out[p * 4][2];
+            assert!(z1 < z0 - 0.01 && z1 > z0 - 1., "piece {p}: {z0} -> {z1}");
         }
     }
 }

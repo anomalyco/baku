@@ -47,11 +47,8 @@ fn around(k: u32, last: u32) -> Around {
     let turn = t.turns[corner];
     let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
     // Strain that the pull kept from the last substep does not explain.
-    let push = vec3f(
-        dot(p.warp, s.warp),
-        dot(p.weft, s.weft),
-        (dot(p.warp, s.by_warp) + dot(p.weft, s.by_weft)) / (dot(s.by_warp, s.by_warp) + dot(s.by_weft, s.by_weft)),
-    ) * (u.keep.x * u.time.z * u.time.z / t.area);
+    let inv_area = select(0., u.keep.x * u.time.z * u.time.z / max(t.area, 1e-30), t.area > 1e-30);
+    let push = push_of(p, s) * inv_area;
     let give = vec3f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y, t.give.w * push.z);
     let c = cos(turn);
     let n = sin(turn);
@@ -156,9 +153,10 @@ fn gather(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) 
 @group(1) @binding(1) var<storage, read> blocks: array<Block>;
 @group(1) @binding(2) var<storage, read> gives: array<array<f32, 6>>;
 @group(1) @binding(3) var<storage, read> sums: array<Sum>;
+struct EaseParams { count: u32, pace: f32, pad0: u32, pad1: u32 }
 @group(1) @binding(4) var<storage, read> stress_in: array<vec4f>;
-@group(1) @binding(5) var<storage, read> pace: array<f32>;
-@group(1) @binding(6) var<storage, read_write> stress_out: array<vec4f>;
+@group(1) @binding(5) var<storage, read_write> stress_out: array<vec4f>;
+@group(1) @binding(6) var<uniform> ease_params: EaseParams;
 
 fn block(b: Block) -> mat3x3f {
     return mat3x3f(b.m[0], b.m[1], b.m[2], b.m[3], b.m[4], b.m[5], b.m[6], b.m[7], b.m[8]);
@@ -174,8 +172,11 @@ fn own_response(i: u32) -> mat3x3f {
 @compute @workgroup_size(64)
 fn ease(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if i >= arrayLength(&sums) || i + 1u >= arrayLength(&starts) { return; }
-    if starts[i] == starts[i + 1u] { return; }
+    if i >= ease_params.count { return; }
+    if starts[i] == starts[i + 1u] {
+        stress_out[i] = vec4f(0.);
+        return;
+    }
     var own = own_response(i);
     let stress = stress_in[i].xyz;
     var left = -sums[i].strain - own * stress;
@@ -185,11 +186,12 @@ fn ease(@builtin(global_invocation_id) id: vec3u) {
         left -= m * stress_in[b.node].xyz;
         if b.node == i { own += m; }
     }
-    stress_out[i] = vec4f(stress + pace[0] * solve3(own, left), 0.);
+    stress_out[i] = vec4f(stress + ease_params.pace * solve3(own, left), 0.);
 }
 
 @group(1) @binding(4) var<storage, read> paces: array<f32>;
 @group(1) @binding(5) var<storage, read_write> stress_all: array<vec4f>;
+@group(1) @binding(6) var<uniform> solve_params: vec4u;
 struct Node { stress: vec3f, first: u32, strain: vec3f, last: u32, line: vec3f, mixed: vec3f }
 var<workgroup> node: array<Node, ROOM>;
 var<workgroup> next: array<vec3f, ROOM>;
@@ -198,9 +200,7 @@ var<workgroup> next: array<vec3f, ROOM>;
 // at once.
 @compute @workgroup_size(256)
 fn solve_all(@builtin(local_invocation_index) lane: u32) {
-    // Lists of single numbers are padded at the end. Counted by them, zeros would
-    // be written behind `stress_all`, into whatever buffer lies there.
-    let count = arrayLength(&stress_all);
+    let count = solve_params.x;
     for (var i = lane; i < count; i += 256u) {
         let g = gives[i];
         let rate = u.time.z * u.time.z;
@@ -234,10 +234,11 @@ fn solve_all(@builtin(local_invocation_index) lane: u32) {
 
 @group(1) @binding(2) var<storage, read> stress_above: array<vec4f>;
 @group(1) @binding(3) var<storage, read_write> stress_here: array<vec4f>;
+@group(1) @binding(4) var<uniform> follow_params: vec4u;
 
 @compute @workgroup_size(64)
 fn follow(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&stress_here) || id.x + 1u >= arrayLength(&starts) { return; }
+    if id.x >= follow_params.x { return; }
     var sum = vec3f(0.);
     for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
         let e = entries[k];

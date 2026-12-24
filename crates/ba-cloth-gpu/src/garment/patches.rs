@@ -414,6 +414,42 @@ impl<'a> Mesh<'a> {
         self.pack(parts)
     }
 
+    /// Triangles touching a vertex shared by two or more patches of `layout`,
+    /// grouped into non-overlapping color ranges that share no vertex.
+    pub fn border_rounds(&self, layout: &Patches) -> (Vec<u32>, Vec<Range<u32>>) {
+        let mut copies = vec![0u32; self.fans.len()];
+        for &i in &layout.vertices {
+            copies[i as usize] += 1;
+        }
+        let mut items = Vec::new();
+        let mut faces = Vec::new();
+        for (t, face) in (0u32..).zip(self.faces) {
+            if face.iter().any(|&i| copies[i as usize] > 1) {
+                items.push(t);
+                faces.push(*face);
+            }
+        }
+        if items.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let (color_of, count) = rounds(&faces, self.fans.len());
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); count as usize];
+        for (&t, &c) in items.iter().zip(&color_of) {
+            buckets[c as usize].push(t);
+        }
+        let mut out = Vec::with_capacity(items.len());
+        let mut ranges = Vec::with_capacity(count as usize);
+        for bucket in buckets {
+            if bucket.is_empty() {
+                continue;
+            }
+            let start = out.len() as u32;
+            out.extend(bucket);
+            ranges.push(start..out.len() as u32);
+        }
+        (out, ranges)
+    }
+
     fn pack(&self, parts: Vec<(Vec<u32>, Vec<u32>)>) -> Patches {
         let mut slot = vec![u32::MAX; self.fans.len()];
         let mut out = Patches::default();
@@ -617,5 +653,44 @@ mod tests {
             faces.push([i, i + 1, i + 2]);
         }
         check("panels, tube and bits", &points, &faces);
+    }
+
+    #[test]
+    fn border_rounds_cover_shared_vertices_without_overlap() {
+        let room = super::super::membrane::ROOM;
+        for (nx, ny) in [(1, 1), (12, 12), (50, 60), (7, 120)] {
+            let (points, faces) = sheet(nx, ny, [nx as f32, ny as f32], 0.);
+            let mesh = Mesh::new(&points, &faces);
+            let first = mesh.patches(room);
+            let second = mesh.between(&first, room);
+            for layout in [&first, &second] {
+                for patch in &layout.patches {
+                    assert!(patch.vertices.len() <= room.vertices);
+                    assert!(patch.triangles.len() <= room.triangles);
+                }
+                let mut copies = vec![0u32; points.len()];
+                for &i in &layout.vertices {
+                    copies[i as usize] += 1;
+                }
+                let (tris, ranges) = mesh.border_rounds(layout);
+                let mut seen_tri = vec![false; faces.len()];
+                for range in &ranges {
+                    let mut busy = vec![false; points.len()];
+                    for &t in &tris[range.start as usize..range.end as usize] {
+                        assert!(!std::mem::replace(&mut seen_tri[t as usize], true));
+                        for i in faces[t as usize] {
+                            assert!(
+                                !std::mem::replace(&mut busy[i as usize], true),
+                                "sheet {nx}x{ny}: vertex {i} shared within one border color"
+                            );
+                        }
+                    }
+                }
+                for (t, face) in faces.iter().enumerate() {
+                    let is_border = face.iter().any(|&i| copies[i as usize] > 1);
+                    assert_eq!(seen_tri[t], is_border, "sheet {nx}x{ny}: tri {t}");
+                }
+            }
+        }
     }
 }
