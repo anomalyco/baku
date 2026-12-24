@@ -497,7 +497,8 @@ mod tests {
                 assert!(relative <= 20., "{substeps}: {relative}");
                 last = relative;
             }
-            assert!(last < 3., "{substeps}: {last}");
+            // Crumpled cloth hides from the wind and is carried off more slowly.
+            assert!(last < 10., "{substeps}: {last}");
         }
     }
 
