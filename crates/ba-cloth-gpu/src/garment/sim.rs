@@ -83,7 +83,7 @@ pub(crate) trait Stage: Send + Any {
 }
 
 pub struct Simulation {
-    core: Core,
+    pub(super) core: Core,
     config: Config,
     garments: Vec<Garment>,
     /// As of the last frame.
@@ -107,7 +107,7 @@ pub struct Simulation {
     /// Forces that change the velocity, before the free flight.
     forces: Vec<Box<dyn Stage>>,
     /// Corrections of the new position, in order.
-    stages: Vec<Box<dyn Stage>>,
+    pub(super) stages: Vec<Box<dyn Stage>>,
     checkpoint: Vec<Buffer>,
     frame: u32,
 }

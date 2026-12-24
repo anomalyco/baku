@@ -7,6 +7,8 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > 0.)` also catches NaN.
 
 mod assembly;
+#[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
+mod bvh;
 #[cfg(test)]
 mod geometry;
 mod gpu;
