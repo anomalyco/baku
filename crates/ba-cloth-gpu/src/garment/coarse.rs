@@ -8,12 +8,12 @@
 //! `Membrane`. So however rough the guess, it is a pull along threads: it keeps
 //! linear and angular momentum and does no work on cloth that folds without
 //! strain. (Moving vertices with the nodes instead feeds waves and folds.)
-use super::Frame;
 use super::assembly::Assembly;
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::membrane::Fabric;
 use super::sim::{Core, Stage, Tick, V};
+use super::Frame;
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat2, Mat3, Vec2, Vec3};
@@ -24,7 +24,7 @@ use wgpu::{Buffer, BufferUsages as Usage};
 
 /// Distance between the nodes of the finest level in edges, and how much larger
 /// it gets per level.
-const SPACING: f32 = 4.;
+const SPACING: f32 = 5.;
 const GROWTH: f32 = 6.;
 /// Smoothing passes that turn the areas of the nodes into weights.
 const SMOOTHING: usize = 5;
@@ -37,7 +37,7 @@ const SPREAD: f64 = 30.;
 /// Steps on every other level. They are left the waves that the level above it
 /// cannot see.
 const EASES: usize = 2;
-const WAVES: f64 = 16.;
+const WAVES: f64 = 6.;
 const NONE: u32 = u32::MAX;
 
 /// Smallest turn between two frames.
@@ -182,7 +182,11 @@ impl Surface {
         let along = |&([a, _], t, k): &([u32; 2], u32, usize)| {
             let (c, f) = (&flat[t as usize], &cloth.triangles[t as usize]);
             let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-            if f[i] == a { c[j] - c[i] } else { c[i] - c[j] }
+            if f[i] == a {
+                c[j] - c[i]
+            } else {
+                c[i] - c[j]
+            }
         };
         let mut across = vec![[(NONE, 0.); 3]; flat.len()];
         let mut scale = vec![(0f32, 0f32); n];
@@ -655,7 +659,7 @@ pub(crate) struct Flat {
     pub gradients: V,
     /// Turns from the frame of the triangle to those of its three vertices.
     turns: [f32; 3],
-    pad: f32,
+    material: u32,
     /// Inverse stiffness: warp, weft, coupling, shear, m/N.
     give: V,
 }
@@ -767,7 +771,7 @@ impl Tension {
                 area: 0.5 * (b - a).perp_dot(c - a),
                 gradients: gradients(&surface.flat[t]),
                 turns: turns[t],
-                pad: 0.,
+                material: cloth.triangle_material[t],
                 give: Fabric::from(&cloth.materials[cloth.triangle_material[t] as usize])
                     .compliance,
             }
@@ -789,11 +793,13 @@ impl Tension {
         let pulls =
             gpu::storage::<[V; 2]>(ctx, "cloth thread pulls", core.triangles, Usage::empty())?;
 
+        let limits: Vec<[f32; 2]> = cloth.materials.iter().map(|m| m.max_stretch).collect();
+        let limits = gpu::upload(ctx, "cloth stretch limits", &limits)?;
         // Up: strain at the vertices, then at the nodes of each level.
         let bends = gpu::storage::<[V; 3]>(ctx, "cloth bends", core.vertices, Usage::empty())?;
         step(
             "measure",
-            &[&fan_starts, &fans, &flats, &pulls, &core.pulled],
+            &[&fan_starts, &fans, &flats, &pulls, &core.pulled, &limits],
             &[&bends],
             None,
             core.vertices.div_ceil(64),
@@ -833,7 +839,7 @@ impl Tension {
         let mut above: Option<Buffer> = None;
         for (k, level) in levels.iter().enumerate().rev() {
             let n = level.seats.len();
-            let blocks: Vec<Block> = level
+            let mut blocks: Vec<Block> = level
                 .response
                 .entries
                 .iter()
@@ -842,6 +848,15 @@ impl Tension {
                     node: *node,
                 })
                 .collect();
+            // Place each row's diagonal block first so `ease` and `solve_all`
+            // can read it without scanning or sharing it across cooperating lanes.
+            for i in 0..n {
+                let start = level.response.starts[i] as usize;
+                let end = level.response.starts[i + 1] as usize;
+                if let Some(pos) = blocks[start..end].iter().position(|b| b.node == i as u32) {
+                    blocks.swap(start, start + pos);
+                }
+            }
             let starts = gpu::upload(ctx, "cloth response rows", &level.response.starts)?;
             let blocks = gpu::upload(ctx, "cloth responses", &blocks)?;
             let give: Vec<Six> = level.give.iter().map(|m| six(*m)).collect();
@@ -899,7 +914,7 @@ impl Tension {
                     &[&starts, &blocks, &give, &sums[k], &stress],
                     &[&next],
                     Some(&params),
-                    n.div_ceil(64),
+                    n.div_ceil(8),
                 );
                 stress = next;
             }
@@ -969,8 +984,8 @@ impl Stage for Tension {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Garment;
     use super::super::testing::{cotton, sheet};
+    use super::super::Garment;
     use super::*;
 
     #[test]

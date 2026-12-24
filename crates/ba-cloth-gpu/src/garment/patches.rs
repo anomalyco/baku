@@ -88,11 +88,24 @@ struct Reach {
 }
 
 /// Rounds of triangles that share no vertex, by triangle, and how many.
+/// Uses deterministic DSATUR (highest saturation, then highest vertex-degree
+/// sum, then lowest index) to keep the round count near the maximum fan size.
 fn rounds(corners: &[Face], vertices: usize) -> (Vec<u32>, u32) {
+    let n = corners.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut deg = vec![0u32; vertices];
+    for face in corners {
+        for &i in face {
+            deg[i as usize] += 1;
+        }
+    }
     // One bit per round. Only a fan of very many triangles needs a second word.
     let mut used: Vec<Vec<u64>> = vec![vec![0; vertices]];
-    let mut count = 0;
-    let of = corners.iter().map(|face| {
+    let mut of = vec![u32::MAX; n];
+    let mut count = 0u32;
+    let assign = |face: &Face, used: &mut Vec<Vec<u64>>, count: &mut u32| -> u32 {
         let mut block = 0;
         loop {
             if block == used.len() {
@@ -108,13 +121,47 @@ fn rounds(corners: &[Face], vertices: usize) -> (Vec<u32>, u32) {
                     words[i as usize] |= 1 << bit;
                 }
                 let round = 64 * block as u32 + bit;
-                count = count.max(round + 1);
+                *count = (*count).max(round + 1);
                 return round;
             }
             block += 1;
         }
-    });
-    let of = of.collect();
+    };
+    if n <= 1024 {
+        let weight: Vec<u32> = corners
+            .iter()
+            .map(|f| f.iter().map(|&i| deg[i as usize]).sum())
+            .collect();
+        let mut done = vec![false; n];
+        for _ in 0..n {
+            let mut best = usize::MAX;
+            let mut best_key = (0u32, 0u32);
+            for t in 0..n {
+                if done[t] {
+                    continue;
+                }
+                let f = corners[t];
+                let mut sat = 0u32;
+                for words in &used {
+                    let mask = words[f[0] as usize] | words[f[1] as usize] | words[f[2] as usize];
+                    sat += mask.count_ones();
+                }
+                let key = (sat, weight[t]);
+                if best == usize::MAX || key > best_key {
+                    best = t;
+                    best_key = key;
+                }
+            }
+            done[best] = true;
+            of[best] = assign(&corners[best], &mut used, &mut count);
+        }
+    } else {
+        // Natural-order greedy stays O(n) and preserves mesh-order locality
+        // (fewer colors than degree-sorted greedy on regular border strips).
+        for (t, face) in corners.iter().enumerate() {
+            of[t] = assign(face, &mut used, &mut count);
+        }
+    }
     (of, count)
 }
 

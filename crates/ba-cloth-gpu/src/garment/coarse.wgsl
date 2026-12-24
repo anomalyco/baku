@@ -9,11 +9,12 @@ struct Block { m: array<f32, 9>, node: u32 }
 @group(1) @binding(2) var<storage, read> flats: array<Flat>;
 
 @group(1) @binding(3) var<storage, read> kept: array<Pull>; // before `u.keep`
-@group(1) @binding(5) var<storage, read_write> bends_out: array<Sum>;
 // Movement by the pull of all threads at the end of the last substep, along the
 // threads as they lay then. A steady load is thus found once and not in every
 // substep anew. It joins the cloth only after bending, which would fight it.
 @group(1) @binding(4) var<storage, read> pulled: array<vec4f>;
+@group(1) @binding(5) var<storage, read> limits: array<vec2f>;
+@group(1) @binding(6) var<storage, read_write> bends_out: array<Sum>;
 
 fn pulled_on(i: u32) -> vec3f { return x[i].xyz + u.keep.x * pulled[i].xyz; }
 
@@ -21,87 +22,90 @@ fn slopes(g: vec4f, corner: u32) -> vec2f {
     return select(select(g.zw, g.xy, corner == 1u), vec2f(-g.x - g.z, -g.y - g.w), corner == 0u);
 }
 
-// What a triangle adds to its vertex.
-struct Around {
-    strains: vec3f,
-    // Threads in the frame of the vertex: where they would run if it were flat.
-    weft: vec3f,
-    warp: vec3f,
-    // Pull by a unit of warp, weft and shear stress in the frame of the vertex, one
-    // coordinate each, and what flat cloth would have of it along weft and warp.
-    pull_x: vec3f,
-    pull_y: vec3f,
-    pull_z: vec3f,
-    by_weft: vec3f,
-    by_warp: vec3f,
-}
-
-// Nothing past the last one. Three of them are asked for at a time, so that their
-// reads do not wait for each other.
-fn around(k: u32, last: u32) -> Around {
-    let fan = fans[min(k, last)];
-    let corner = fan & 3u;
-    let t = flats[fan >> 2u];
-    let p = kept[fan >> 2u];
-    let area = select(0., t.area, k <= last);
-    let turn = t.turns[corner];
-    let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
-    // Strain that the pull kept from the last substep does not explain.
-    let inv_area = select(0., u.keep.x * u.time.z * u.time.z / max(t.area, 1e-30), t.area > 1e-30);
-    let push = push_of(p, s) * inv_area;
-    let give = vec3f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y, t.give.w * push.z);
-    let c = cos(turn);
-    let n = sin(turn);
-    let g = slopes(t.gradients, corner);
-    let own = transpose(mat3x3f(g.y * s.warp, g.x * s.weft, g.x * s.by_weft + g.y * s.by_warp));
-    return Around(
-        area / 3. * turned(s.value + give, turn, 0.5),
-        area * (c * s.weft - n * s.warp),
-        area * (n * s.weft + c * s.warp),
-        area * turned(own[0], turn, 0.5),
-        area * turned(own[1], turn, 0.5),
-        area * turned(own[2], turn, 0.5),
-        area * turned(vec3f(-g.y * n, g.x * c, g.y * c - g.x * n), turn, 0.5),
-        area * turned(vec3f(g.y * c, g.x * n, g.x * c + g.y * n), turn, 0.5),
-    );
-}
-
 @compute @workgroup_size(64)
 fn measure(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.counts.x { return; }
+    let first = starts[id.x];
     let end = starts[id.x + 1u];
-    if starts[id.x] == end {
+    if first == end {
         bends_out[id.x] = Sum(vec3f(0.), vec3f(0.), vec3f(0.));
         return;
     }
-    var sum: Around;
-    for (var k = starts[id.x]; k < end; k += 3u) {
-        let a = around(k, end - 1u);
-        let b = around(k + 1u, end - 1u);
-        let c = around(k + 2u, end - 1u);
-        sum.strains += a.strains + b.strains + c.strains;
-        sum.weft += a.weft + b.weft + c.weft;
-        sum.warp += a.warp + b.warp + c.warp;
-        sum.pull_x += a.pull_x + b.pull_x + c.pull_x;
-        sum.pull_y += a.pull_y + b.pull_y + c.pull_y;
-        sum.pull_z += a.pull_z + b.pull_z + c.pull_z;
-        sum.by_weft += a.by_weft + b.by_weft + c.by_weft;
-        sum.by_warp += a.by_warp + b.by_warp + c.by_warp;
+    var strains = vec3f(0.);
+    var weft = vec3f(0.);
+    var warp = vec3f(0.);
+    var pull_x = vec3f(0.);
+    var pull_y = vec3f(0.);
+    var pull_z = vec3f(0.);
+    var by_weft = vec3f(0.);
+    var by_warp = vec3f(0.);
+    let keep_rate = u.keep.x * u.time.z * u.time.z;
+    for (var k = first; k < end; k++) {
+        let fan = fans[k];
+        let corner = fan & 3u;
+        let ti = fan >> 2u;
+        let t = flats[ti];
+        let p = kept[ti];
+        let area = t.area;
+        let s = strain(pulled_on(t.ids[0]), pulled_on(t.ids[1]), pulled_on(t.ids[2]), t.gradients);
+        // Strain that the elastic part of the kept pull does not explain.
+        // Force past the hard stretch limit carries zero compliance, so clamp
+        // the explained warp/weft strain to the fabric's limit.
+        let inv_area = select(0., keep_rate / max(area, 1e-30), area > 1e-30);
+        let push = push_of(p, s) * inv_area;
+        let lim = limits[t.material];
+        let give_xy = clamp(
+            vec2f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y),
+            -lim,
+            lim,
+        );
+        let resid = s.value + vec3f(give_xy, t.give.w * push.z);
+        let g = slopes(t.gradients, corner);
+        let c0 = g.y * s.warp;
+        let c1 = g.x * s.weft;
+        let c2 = g.x * s.by_weft + g.y * s.by_warp;
+        let ox = vec3f(c0.x, c1.x, c2.x);
+        let oy = vec3f(c0.y, c1.y, c2.y);
+        let oz = vec3f(c0.z, c1.z, c2.z);
+        let turn = t.turns[corner];
+        if turn == 0. {
+            strains += (area * (1. / 3.)) * resid;
+            weft += area * s.weft;
+            warp += area * s.warp;
+            pull_x += area * ox;
+            pull_y += area * oy;
+            pull_z += area * oz;
+            by_weft += area * vec3f(0., g.x, g.y);
+            by_warp += area * vec3f(g.y, 0., g.x);
+        } else {
+            let c = cos(turn);
+            let n = sin(turn);
+            let s2 = 2. * n * c;
+            let c2 = c * c - n * n;
+            strains += (area * (1. / 3.)) * turned_sc(resid, s2, c2, 0.5, 2.);
+            weft += area * (c * s.weft - n * s.warp);
+            warp += area * (n * s.weft + c * s.warp);
+            pull_x += area * turned_sc(ox, s2, c2, 0.5, 2.);
+            pull_y += area * turned_sc(oy, s2, c2, 0.5, 2.);
+            pull_z += area * turned_sc(oz, s2, c2, 0.5, 2.);
+            by_weft += area * turned_sc(vec3f(-g.y * n, g.x * c, g.y * c - g.x * n), s2, c2, 0.5, 2.);
+            by_warp += area * turned_sc(vec3f(g.y * c, g.x * n, g.x * c + g.y * n), s2, c2, 0.5, 2.);
+        }
     }
-    let even = sum.weft + sum.warp;
-    let odd = sum.weft - sum.warp;
-    let p = even / max(length(even), 1e-30);
-    let q = odd / max(length(odd), 1e-30);
+    let even = weft + warp;
+    let odd = weft - warp;
+    let p = even * inverseSqrt(max(dot(even, even), 1e-30));
+    let q = odd * inverseSqrt(max(dot(odd, odd), 1e-30));
     let flat_weft = 0.70710678 * (p + q);
     let flat_warp = 0.70710678 * (p - q);
     let pull = transpose(mat3x3f(
-        sum.pull_x - flat_weft.x * sum.by_weft - flat_warp.x * sum.by_warp,
-        sum.pull_y - flat_weft.y * sum.by_weft - flat_warp.y * sum.by_warp,
-        sum.pull_z - flat_weft.z * sum.by_weft - flat_warp.z * sum.by_warp,
+        pull_x - flat_weft.x * by_weft - flat_warp.x * by_warp,
+        pull_y - flat_weft.y * by_weft - flat_warp.y * by_warp,
+        pull_z - flat_weft.z * by_weft - flat_warp.z * by_warp,
     ));
     let w = x[id.x].w;
     bends_out[id.x] = Sum(
-        sum.strains,
+        strains,
         w * vec3f(dot(pull[0], pull[0]), dot(pull[1], pull[1]), dot(pull[2], pull[2])),
         w * vec3f(dot(pull[0], pull[1]), dot(pull[0], pull[2]), dot(pull[1], pull[2])),
     );
@@ -115,31 +119,46 @@ fn full(line: vec3f, mixed: vec3f) -> mat3x3f {
     return mat3x3f(line.x, mixed.x, mixed.y, mixed.x, line.y, mixed.z, mixed.y, mixed.z, line.z);
 }
 
-var<workgroup> parts: array<Sum, 64>;
+var<workgroup> parts: array<Sum, 32>;
 
-// One workgroup per node: a node has some eighty entries, too many to add up one
-// after the other.
-@compute @workgroup_size(64)
+// One warp per node: a node has some eighty entries, reduced in a fixed tree
+// order so the same strains always give the same bits.
+@compute @workgroup_size(32)
 fn gather(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let i = group.x;
     var sum: Sum;
-    for (var k = starts[i] + lane; k < starts[i + 1u]; k += 64u) {
+    let end = starts[i + 1u];
+    for (var k = starts[i] + lane; k < end; k += 32u) {
         let e = entries[k];
         let own = sums_in[e.id];
-        sum.strain += e.weight * turned(own.strain, e.turn, 0.5);
-        var m = full(own.line, own.mixed);
-        if e.turn != 0. {
-            m = transpose(mat3x3f(turned(m[0], e.turn, 0.5), turned(m[1], e.turn, 0.5), turned(m[2], e.turn, 0.5)));
-            m = mat3x3f(turned(m[0], e.turn, 0.5), turned(m[1], e.turn, 0.5), turned(m[2], e.turn, 0.5));
+        if e.turn == 0. {
+            sum.strain += e.weight * own.strain;
+            sum.line += e.weight * own.line;
+            sum.mixed += e.weight * own.mixed;
+        } else {
+            let s2 = sin(2. * e.turn);
+            let c2 = cos(2. * e.turn);
+            sum.strain += e.weight * turned_sc(own.strain, s2, c2, 0.5, 2.);
+            var m = full(own.line, own.mixed);
+            m = transpose(mat3x3f(
+                turned_sc(m[0], s2, c2, 0.5, 2.),
+                turned_sc(m[1], s2, c2, 0.5, 2.),
+                turned_sc(m[2], s2, c2, 0.5, 2.),
+            ));
+            m = mat3x3f(
+                turned_sc(m[0], s2, c2, 0.5, 2.),
+                turned_sc(m[1], s2, c2, 0.5, 2.),
+                turned_sc(m[2], s2, c2, 0.5, 2.),
+            );
+            sum.line += e.weight * vec3f(m[0][0], m[1][1], m[2][2]);
+            sum.mixed += e.weight * vec3f(m[0][1], m[0][2], m[1][2]);
         }
-        sum.line += e.weight * vec3f(m[0][0], m[1][1], m[2][2]);
-        sum.mixed += e.weight * vec3f(m[0][1], m[0][2], m[1][2]);
     }
     parts[lane] = sum;
     // Always in the same order, so that the same strains give the same bits.
-    for (var stride = 1u; stride < 64u; stride *= 2u) {
+    for (var stride = 16u; stride > 0u; stride >>= 1u) {
         workgroupBarrier();
-        if lane % (2u * stride) == 0u {
+        if lane < stride {
             let other = parts[lane + stride];
             sum.strain += other.strain;
             sum.line += other.line;
@@ -169,60 +188,124 @@ fn own_response(i: u32) -> mat3x3f {
     return full(s.line + rate * vec3f(g[0], g[1], g[2]), s.mixed + rate * vec3f(g[3], g[4], g[5]));
 }
 
+var<workgroup> ease_acc: array<vec3f, 64>;
+
+// Eight lanes cooperate per node (8 nodes per workgroup) so rows of ~18 blocks
+// spread across the GPU and read neighboring blocks together. Each row places
+// its diagonal block first when present.
 @compute @workgroup_size(64)
-fn ease(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
-    if i >= ease_params.count { return; }
-    if starts[i] == starts[i + 1u] {
-        stress_out[i] = vec4f(0.);
-        return;
+fn ease(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let slot = lane >> 3u;
+    let sub = lane & 7u;
+    let i = group.x * 8u + slot;
+    var acc = vec3f(0.);
+    var first = 0u;
+    var last = 0u;
+    if i < ease_params.count {
+        first = starts[i];
+        last = starts[i + 1u];
+        for (var k = first + sub; k < last; k += 8u) {
+            let b = blocks[k];
+            acc += block(b) * stress_in[b.node].xyz;
+        }
     }
-    var own = own_response(i);
-    let stress = stress_in[i].xyz;
-    var left = -sums[i].strain - own * stress;
-    for (var k = starts[i]; k < starts[i + 1u]; k++) {
-        let b = blocks[k];
-        let m = block(b);
-        left -= m * stress_in[b.node].xyz;
-        if b.node == i { own += m; }
+    ease_acc[lane] = acc;
+    workgroupBarrier();
+    if sub == 0u && i < ease_params.count {
+        if first == last {
+            stress_out[i] = vec4f(0.);
+            return;
+        }
+        let base = slot << 3u;
+        let row_sum = ((ease_acc[base] + ease_acc[base + 1u]) + (ease_acc[base + 2u] + ease_acc[base + 3u]))
+            + ((ease_acc[base + 4u] + ease_acc[base + 5u]) + (ease_acc[base + 6u] + ease_acc[base + 7u]));
+        var own = own_response(i);
+        let stress = stress_in[i].xyz;
+        let left = -sums[i].strain - own * stress - row_sum;
+        let b0 = blocks[first];
+        if b0.node == i { own += block(b0); }
+        stress_out[i] = vec4f(stress + ease_params.pace * solve3(own, left), 0.);
     }
-    stress_out[i] = vec4f(stress + ease_params.pace * solve3(own, left), 0.);
 }
 
 @group(1) @binding(4) var<storage, read> paces: array<f32>;
 @group(1) @binding(5) var<storage, read_write> stress_all: array<vec4f>;
 @group(1) @binding(6) var<uniform> solve_params: vec4u;
-struct Node { stress: vec3f, first: u32, strain: vec3f, last: u32, line: vec3f, mixed: vec3f }
+struct Node {
+    stress: vec3f, first: u32,
+    strain: vec3f, last: u32,
+    line: vec3f, mixed: vec3f,
+    inv_line: vec3f, inv_mixed: vec3f,
+}
 var<workgroup> node: array<Node, ROOM>;
 var<workgroup> next: array<vec3f, ROOM>;
+var<workgroup> sa_acc: array<vec3f, 256>;
 
-// The coarsest level, all of it in one workgroup: many cheap steps of all nodes
-// at once.
+// The coarsest level, all of it in one workgroup: diagonal inverses are built
+// once, step 0 skips the zero-stress matrix product, and two lanes share each row.
 @compute @workgroup_size(256)
 fn solve_all(@builtin(local_invocation_index) lane: u32) {
     let count = solve_params.x;
+    let rate = u.time.z * u.time.z;
+    let pace0 = select(0., paces[0], STEPS > 0u);
     for (var i = lane; i < count; i += 256u) {
         let g = gives[i];
-        let rate = u.time.z * u.time.z;
         let s = sums[i];
-        var line = s.line + rate * vec3f(g[0], g[1], g[2]);
-        var mixed = s.mixed + rate * vec3f(g[3], g[4], g[5]);
-        node[i] = Node(vec3f(0.), starts[i], s.strain, starts[i + 1u], line, mixed);
-    }
-    for (var step = 0u; step < STEPS; step++) {
-        workgroupBarrier();
-        for (var i = lane; i < count; i += 256u) {
-            let n = node[i];
-            if n.first == n.last { continue; }
-            var own = full(n.line, n.mixed);
-            var left = -n.strain - own * n.stress;
-            for (var k = n.first; k < n.last; k++) {
-                let b = blocks[k];
-                let m = block(b);
-                left -= m * node[b.node].stress;
-                if b.node == i { own += m; }
+        let first = starts[i];
+        let last = starts[i + 1u];
+        let line = s.line + rate * vec3f(g[0], g[1], g[2]);
+        let mixed = s.mixed + rate * vec3f(g[3], g[4], g[5]);
+        var inv_l = vec3f(0.);
+        var inv_m = vec3f(0.);
+        var st = vec3f(0.);
+        if first != last {
+            var own = full(line, mixed);
+            let b0 = blocks[first];
+            if b0.node == i { own += block(b0); }
+            let inv = inv3_sym(own);
+            inv_l = inv[0];
+            inv_m = inv[1];
+            if STEPS > 0u {
+                st = pace0 * (full(inv_l, inv_m) * (-s.strain));
             }
-            next[i] = n.stress + paces[step] * solve3(own, left);
+        }
+        node[i] = Node(st, first, s.strain, last, line, mixed, inv_l, inv_m);
+    }
+    // Pick the widest lane-per-node fanout that fits all nodes in one 256-thread
+    // pass (4 for <= 64, 3 for <= 85, 2 otherwise).
+    let width = select(select(2u, 3u, count <= 85u), 4u, count <= 64u);
+    let per_pass = 256u / width;
+    let grp = lane / width;
+    let sub = lane - grp * width;
+    for (var step = 1u; step < STEPS; step++) {
+        workgroupBarrier();
+        let pace = paces[step];
+        for (var base = 0u; base < count; base += per_pass) {
+            let i = base + grp;
+            var acc = vec3f(0.);
+            if grp < per_pass && i < count {
+                let first = node[i].first;
+                let last = node[i].last;
+                for (var k = first + sub; k < last; k += width) {
+                    let b = blocks[k];
+                    acc += block(b) * node[b.node].stress;
+                }
+            }
+            sa_acc[lane] = acc;
+            workgroupBarrier();
+            if sub == 0u && grp < per_pass && i < count {
+                let n = node[i];
+                if n.first != n.last {
+                    var row_sum = sa_acc[lane] + sa_acc[lane + 1u];
+                    if width >= 3u { row_sum += sa_acc[lane + 2u]; }
+                    if width >= 4u { row_sum += sa_acc[lane + 3u]; }
+                    let left = -n.strain - full(n.line, n.mixed) * n.stress - row_sum;
+                    next[i] = n.stress + pace * (full(n.inv_line, n.inv_mixed) * left);
+                }
+            }
+            if base + per_pass < count {
+                workgroupBarrier();
+            }
         }
         workgroupBarrier();
         for (var i = lane; i < count; i += 256u) {
@@ -240,7 +323,8 @@ fn solve_all(@builtin(local_invocation_index) lane: u32) {
 fn follow(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= follow_params.x { return; }
     var sum = vec3f(0.);
-    for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
+    let end = starts[id.x + 1u];
+    for (var k = starts[id.x]; k < end; k++) {
         let e = entries[k];
         sum += e.weight * turned(stress_above[e.id].xyz, e.turn, 1.);
     }
@@ -249,31 +333,28 @@ fn follow(@builtin(global_invocation_id) id: vec3u) {
 
 @group(1) @binding(3) var<storage, read> loads: array<vec4f>;
 
-fn pull_at(k: u32, last: u32) -> vec3f {
-    let fan = fans[min(k, last)];
-    let t = flats[fan >> 2u];
-    let a = origin[t.ids[0]].xyz;
-    let b = origin[t.ids[1]].xyz;
-    let c = origin[t.ids[2]].xyz;
-    let load = (turned(loads[t.ids[0]].xyz, -t.turns.x, 1.)
-        + turned(loads[t.ids[1]].xyz, -t.turns.y, 1.)
-        + turned(loads[t.ids[2]].xyz, -t.turns.z, 1.)) / 3.;
-    let p = pull_of(select(0., t.area, k <= last) * load, strain(a, b, c, t.gradients));
-    let g = slopes(t.gradients, fan & 3u);
-    return g.x * p.weft + g.y * p.warp;
-}
-
 // Moves the vertices by the stress. The shape is that of the start of the
 // substep, which keeps the energy of waves in taut cloth.
 @compute @workgroup_size(64)
 fn pull(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.counts.x { return; }
     let p = x[id.x];
+    let first = starts[id.x];
     let end = starts[id.x + 1u];
-    if p.w == 0. || starts[id.x] == end { return; }
+    if p.w == 0. || first == end { return; }
     var move_by = vec3f(0.);
-    for (var k = starts[id.x]; k < end; k += 3u) {
-        move_by += pull_at(k, end - 1u) + pull_at(k + 1u, end - 1u) + pull_at(k + 2u, end - 1u);
+    for (var k = first; k < end; k++) {
+        let fan = fans[k];
+        let t = flats[fan >> 2u];
+        let a = origin[t.ids[0]].xyz;
+        let b = origin[t.ids[1]].xyz;
+        let c = origin[t.ids[2]].xyz;
+        let load = (turned(loads[t.ids[0]].xyz, -t.turns.x, 1.)
+            + turned(loads[t.ids[1]].xyz, -t.turns.y, 1.)
+            + turned(loads[t.ids[2]].xyz, -t.turns.z, 1.)) * (t.area * (1. / 3.));
+        let pl = pull_of(load, strain(a, b, c, t.gradients));
+        let g = slopes(t.gradients, fan & 3u);
+        move_by += g.x * pl.weft + g.y * pl.warp;
     }
     shift(id.x, p, p.w * move_by + u.keep.x * pulled[id.x].xyz);
 }

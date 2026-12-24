@@ -1,6 +1,6 @@
 //! In-plane tension, compression and shear: the threads of the cloth.
 use super::assembly::Assembly;
-use super::coarse::{Flat, Tension, corners, gradients};
+use super::coarse::{corners, gradients, Flat, Tension};
 use super::gpu::ComputePass;
 use super::gpu::{self, Access};
 use super::patches::{Mesh, Room};
@@ -12,14 +12,18 @@ use std::mem::offset_of;
 use wgpu::{Buffer, BufferUsages as Usage};
 
 pub(crate) const ROOM: Room = Room {
-    triangles: 96,
-    vertices: 64,
+    triangles: 160,
+    vertices: 112,
 };
-/// Threads of a workgroup, and sweeps over a patch each time it is loaded.
+/// Threads of a workgroup, and base sweeps over a patch each time it is loaded.
 const WIDTH: usize = 32;
-const SWEEPS: usize = 4;
+const SWEEPS: usize = 2;
+/// Extra sweeps allowed for a patch whose triangles still exceed
+/// `HOT_FACTOR * max_stretch`, keeping calm patches cheap and stressed corners tight.
+const MAX_SWEEPS: usize = 16;
+const HOT_FACTOR: f32 = 1.5;
 /// Solves per substep, taking turns between two layouts of patches.
-const PASSES: usize = 4;
+const PASSES: usize = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -72,12 +76,16 @@ impl From<&Material> for Fabric {
     }
 }
 
-/// A vertex of a patch, and the part of its mass that the patch gets.
+/// A vertex of a patch, the part of its mass that the patch gets, and up to
+/// two direct indices into the other layout's copy array (`u32::MAX` = unused /
+/// fall back to `copy_starts` when 3+ copies exist).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Copied {
     id: u32,
     share: f32,
+    prev_a: u32,
+    prev_b: u32,
 }
 
 /// One layout of patches on the GPU.
@@ -91,6 +99,7 @@ struct Layout {
     copy_starts: Buffer,
     copies: Buffer,
     ways: Buffer,
+    settle_sums: Buffer,
     /// Triangles touching a shared vertex, grouped into vertex-disjoint colors.
     border_items: Buffer,
     border_ranges: Vec<std::ops::Range<u32>>,
@@ -104,8 +113,11 @@ struct Pass {
 /// All passes of a substep, and how to end after them.
 struct Order {
     passes: Vec<Pass>,
+    /// Last pass variant with `stage.y = 1` (emits per-copy settle sums).
+    last_direct: Pass,
     merge: wgpu::BindGroup,
     border: Vec<Pass>,
+    settle_direct: wgpu::BindGroup,
 }
 
 pub(crate) struct Membrane {
@@ -114,6 +126,7 @@ pub(crate) struct Membrane {
     border: wgpu::ComputePipeline,
     orders: Vec<Order>,
     settle: wgpu::ComputePipeline,
+    settle_direct: wgpu::ComputePipeline,
     settle_bind: wgpu::BindGroup,
     vertices: usize,
     pub slopes: Vec<Slopes>,
@@ -147,7 +160,9 @@ impl Membrane {
                 "const ROOM = {}u;const ROOM_VERTICES = {}u;",
                 ROOM.triangles, ROOM.vertices
             ),
-            &format!("const WIDTH = {WIDTH}u;const SWEEPS = {SWEEPS}u;\n"),
+            &format!(
+                "const WIDTH = {WIDTH}u;const SWEEPS = {SWEEPS}u;const MAX_SWEEPS = {MAX_SWEEPS}u;const HOT_FACTOR: f32 = {HOT_FACTOR:.4};\n"
+            ),
             include_str!("strain.wgsl"),
             include_str!("membrane.wgsl"),
         ]
@@ -159,7 +174,7 @@ impl Membrane {
             &[
                 &[Access::Uniform][..],
                 &[Access::Read; 9],
-                &[Access::Write; 3],
+                &[Access::Write; 5],
             ]
             .concat(),
             false,
@@ -171,8 +186,10 @@ impl Membrane {
         let fabrics: Vec<Fabric> = cloth.materials.iter().map(Fabric::from).collect();
         let fabrics = gpu::upload(ctx, "cloth fabrics", &fabrics)?;
         let totals = &tension.pulls;
-        let cached =
-            gpu::storage::<[V; 3]>(ctx, "cloth origin strains", core.triangles, Usage::empty())?;
+        let cached_val =
+            gpu::storage::<V>(ctx, "cloth origin strains", core.triangles, Usage::empty())?;
+        let cached_frame =
+            gpu::storage::<[V; 2]>(ctx, "cloth origin frames", core.triangles, Usage::empty())?;
         let merged_ways =
             gpu::storage::<V>(ctx, "cloth merged ways", core.vertices, Usage::empty())?;
         let mut layouts = vec![];
@@ -183,7 +200,25 @@ impl Membrane {
                 .map(|t| place(size_of::<Flat>(), offset_of!(Flat, gradients), t))
                 .collect(),
         }];
-        for mesh in [&first, &second] {
+        let build_copies = |mesh: &super::patches::Patches| {
+            let mut starts = vec![0u32; core.vertices + 1];
+            for &i in &mesh.vertices {
+                starts[i as usize + 1] += 1;
+            }
+            let counts = starts[1..].to_vec();
+            for i in 0..core.vertices {
+                starts[i + 1] += starts[i];
+            }
+            let mut copies = vec![0u32; mesh.vertices.len()];
+            let mut next = starts.clone();
+            for (k, &i) in (0..).zip(&mesh.vertices) {
+                copies[next[i as usize] as usize] = k;
+                next[i as usize] += 1;
+            }
+            (starts, copies, counts)
+        };
+        let copy_maps = [build_copies(&first), build_copies(&second)];
+        for (li, mesh) in [&first, &second].into_iter().enumerate() {
             let patches: Vec<Patch> = mesh
                 .patches
                 .iter()
@@ -199,37 +234,40 @@ impl Membrane {
                 .triangles
                 .iter()
                 .zip(&mesh.corners)
-                .map(|(&t, [i, j, k])| Triangle {
-                    corners: i | j << 8 | k << 16,
-                    material: cloth.triangle_material[t as usize],
-                    id: t,
-                    pad: 0,
-                    gradients: gradients(&flat[t as usize]),
-                    turns: tension.turns[t as usize],
-                    pad_turns: 0.,
+                .map(|(&t, [i, j, k])| {
+                    let mat = cloth.triangle_material[t as usize];
+                    Triangle {
+                        corners: i | j << 8 | k << 16 | mat.min(255) << 24,
+                        material: mat,
+                        id: t,
+                        pad: 0,
+                        gradients: gradients(&flat[t as usize]),
+                        turns: tension.turns[t as usize],
+                        pad_turns: 0.,
+                    }
                 })
                 .collect();
-            let mut copy_starts = vec![0u32; core.vertices + 1];
-            for &i in &mesh.vertices {
-                copy_starts[i as usize + 1] += 1;
-            }
+            let (copy_starts, copies, counts) = &copy_maps[li];
+            let (other_starts, other_copies, _) = &copy_maps[1 - li];
             let ids: Vec<Copied> = mesh
                 .vertices
                 .iter()
-                .map(|&id| Copied {
-                    id,
-                    share: 1. / copy_starts[id as usize + 1] as f32,
+                .map(|&id| {
+                    let s = other_starts[id as usize] as usize;
+                    let e = other_starts[id as usize + 1] as usize;
+                    let (prev_a, prev_b) = match e - s {
+                        1 => (other_copies[s], u32::MAX),
+                        2 => (other_copies[s], other_copies[s + 1]),
+                        _ => (u32::MAX, u32::MAX),
+                    };
+                    Copied {
+                        id,
+                        share: 1. / counts[id as usize] as f32,
+                        prev_a,
+                        prev_b,
+                    }
                 })
                 .collect();
-            for i in 0..core.vertices {
-                copy_starts[i + 1] += copy_starts[i];
-            }
-            let mut copies = vec![0u32; ids.len()];
-            let mut next = copy_starts.clone();
-            for (k, &i) in (0..).zip(&mesh.vertices) {
-                copies[next[i as usize] as usize] = k;
-                next[i as usize] += 1;
-            }
             let mut at = vec![0; core.triangles];
             for (k, t) in triangles.iter().enumerate() {
                 at[t.id as usize] =
@@ -251,9 +289,15 @@ impl Membrane {
                 ids: gpu::upload(ctx, "cloth patch vertices", &ids)?,
                 rounds: gpu::upload(ctx, "cloth patch rounds", &mesh.rounds)?,
                 triangles,
-                copy_starts: gpu::upload(ctx, "cloth copy rows", &copy_starts)?,
-                copies: gpu::upload(ctx, "cloth copies", &copies)?,
+                copy_starts: gpu::upload(ctx, "cloth copy rows", copy_starts)?,
+                copies: gpu::upload(ctx, "cloth copies", copies)?,
                 ways: gpu::storage::<V>(ctx, "cloth ways", ids.len(), Usage::empty())?,
+                settle_sums: gpu::storage::<[V; 2]>(
+                    ctx,
+                    "cloth settle sums",
+                    ids.len(),
+                    Usage::empty(),
+                )?,
                 border_items: gpu::upload(ctx, "cloth border triangles", &border_items)?,
                 border_ranges,
             });
@@ -278,12 +322,26 @@ impl Membrane {
         let settle_layout = gpu::layout(
             ctx,
             "cloth settle",
-            &[&[Access::Read; 6][..], &[Access::Write]].concat(),
+            &[&[Access::Read; 6][..], &[Access::Write], &[Access::Read]].concat(),
+            false,
+        );
+        let settle_direct_layout = gpu::layout(
+            ctx,
+            "cloth settle direct",
+            &[
+                Access::Read,
+                Access::Read,
+                Access::Read,
+                Access::Read,
+                Access::Write,
+            ],
             false,
         );
         let [starts, fans, flats] = &tension.fans;
         let stage_first = uniform_u4(ctx, "cloth membrane pass 0", [0, 0, 0, 0]);
         let stage_again = uniform_u4(ctx, "cloth membrane pass n", [1, 0, 0, 0]);
+        let stage_first_last = uniform_u4(ctx, "cloth membrane pass 0 last", [0, 1, 0, 0]);
+        let stage_again_last = uniform_u4(ctx, "cloth membrane pass n last", [1, 1, 0, 0]);
         // Which layout runs last takes turns, so that no edge is always on the
         // final border.
         let mut orders = vec![];
@@ -305,14 +363,49 @@ impl Membrane {
                     &before.ways,
                     &own.ways,
                     totals,
-                    &cached,
+                    &cached_val,
+                    &cached_frame,
+                    &own.settle_sums,
                 ];
                 passes.push(Pass {
                     groups: own.count,
                     bind: gpu::bind(ctx, &layout, &buffers),
                 });
             }
-            let last = &layouts[(PASSES + first + 1) % 2];
+            let last_k = PASSES - 1;
+            let (last, prev_last) = (
+                &layouts[(last_k + first) % 2],
+                &layouts[(last_k + first + 1) % 2],
+            );
+            let last_stage = if last_k == 0 {
+                &stage_first_last
+            } else {
+                &stage_again_last
+            };
+            let last_direct = Pass {
+                groups: last.count,
+                bind: gpu::bind(
+                    ctx,
+                    &layout,
+                    &[
+                        last_stage,
+                        &last.patches,
+                        &last.ids,
+                        &last.rounds,
+                        &last.triangles,
+                        &fabrics,
+                        &tension.loads,
+                        &prev_last.copy_starts,
+                        &prev_last.copies,
+                        &prev_last.ways,
+                        &last.ways,
+                        totals,
+                        &cached_val,
+                        &cached_frame,
+                        &last.settle_sums,
+                    ],
+                ),
+            };
             let merge = gpu::bind(
                 ctx,
                 &merge_layout,
@@ -334,7 +427,7 @@ impl Membrane {
                                 &last.border_items,
                                 flats,
                                 &fabrics,
-                                &cached,
+                                &cached_val,
                                 &merged_ways,
                                 totals,
                             ],
@@ -342,10 +435,23 @@ impl Membrane {
                     }
                 })
                 .collect();
+            let settle_direct = gpu::bind(
+                ctx,
+                &settle_direct_layout,
+                &[
+                    &last.copy_starts,
+                    &last.copies,
+                    &last.ways,
+                    &last.settle_sums,
+                    &core.pulled,
+                ],
+            );
             orders.push(Order {
                 passes,
+                last_direct,
                 merge,
                 border,
+                settle_direct,
             });
         }
         let settle_bind = gpu::bind(
@@ -356,9 +462,10 @@ impl Membrane {
                 fans,
                 flats,
                 totals,
-                &cached,
-                &merged_ways,
+                &cached_val,
+                &cached_frame,
                 &core.pulled,
+                &merged_ways,
             ],
         );
         Ok(Self {
@@ -367,6 +474,13 @@ impl Membrane {
             border: gpu::kernel(ctx, &module, "border", &core.layout, Some(&border_layout)),
             orders,
             settle: gpu::kernel(ctx, &module, "settle", &core.layout, Some(&settle_layout)),
+            settle_direct: gpu::kernel(
+                ctx,
+                &module,
+                "settle_direct",
+                &core.layout,
+                Some(&settle_direct_layout),
+            ),
             settle_bind,
             vertices: core.vertices,
             slopes,
@@ -380,25 +494,39 @@ impl Stage for Membrane {
     }
 
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick) {
-        pass.set_pipeline(&self.solve);
         let order = &self.orders[tick.index as usize % 2];
-        for step in &order.passes {
+        // Relax shared-vertex border triangles with full mass on the final
+        // substep so no border is left averaged; earlier substeps alternate
+        // layouts and use the fused merge+settle path.
+        let run_border = !order.border.is_empty() && tick.index + 1 == tick.count;
+        pass.set_pipeline(&self.solve);
+        let n = order.passes.len();
+        for (k, step) in order.passes.iter().enumerate() {
+            let step = if !run_border && k + 1 == n {
+                &order.last_direct
+            } else {
+                step
+            };
             pass.set_bind_group(1, &step.bind, &[]);
             pass.dispatch_workgroups(step.groups, 1, 1);
         }
-        pass.set_pipeline(&self.merge);
-        pass.set_bind_group(1, &order.merge, &[]);
-        core.dispatch(pass, self.vertices, 64);
-        if !order.border.is_empty() {
+        if run_border {
+            pass.set_pipeline(&self.merge);
+            pass.set_bind_group(1, &order.merge, &[]);
+            core.dispatch(pass, self.vertices, 64);
             pass.set_pipeline(&self.border);
             for color in &order.border {
                 pass.set_bind_group(1, &color.bind, &[]);
                 pass.dispatch_workgroups(color.groups, 1, 1);
             }
+            pass.set_pipeline(&self.settle);
+            pass.set_bind_group(1, &self.settle_bind, &[]);
+            core.dispatch(pass, self.vertices, 64);
+        } else {
+            pass.set_pipeline(&self.settle_direct);
+            pass.set_bind_group(1, &order.settle_direct, &[]);
+            core.dispatch(pass, self.vertices, 64);
         }
-        pass.set_pipeline(&self.settle);
-        pass.set_bind_group(1, &self.settle_bind, &[]);
-        core.dispatch(pass, self.vertices, 64);
     }
 }
 
