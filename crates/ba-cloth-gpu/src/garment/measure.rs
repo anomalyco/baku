@@ -119,7 +119,9 @@ pub struct Quality {
 
 impl Cloth {
     pub fn new(garments: &[Garment]) -> Result<Self> {
-        let a = Assembly::new(garments)?;
+        // Vertices as given, whether or not their seams have closed.
+        let apart = vec![false; garments.iter().map(|g| g.seams.len()).sum()];
+        let a = Assembly::sewn(garments, &apart)?;
         Ok(Self {
             masses: a.inverse_mass.iter().map(|w| 1. / w).collect(),
             seams: a.seams.iter().map(|s| s.ids).collect(),
