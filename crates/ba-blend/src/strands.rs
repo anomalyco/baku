@@ -793,6 +793,7 @@ fn check_curves_limit(
     res_attr: Option<&NamedAttr<'_>>,
     endian: Endian,
     max_work: usize,
+    proxy: bool,
 ) -> Option<()> {
     if read_i32(offset_bytes, 0, endian)? != 0
         || usize::try_from(read_i32(offset_bytes, curves * 4, endian)?).ok()? != points
@@ -817,7 +818,7 @@ fn check_curves_limit(
             };
             let is_cyclic =
                 cyc_attr.is_some_and(|a| a.bytes[if a.single { 0 } else { curve }] != 0);
-            let steps = if ty == 0 {
+            let steps = if ty == 0 && !proxy {
                 let raw_res = res_attr.map_or(Some(12), |a| {
                     let idx = if a.single { 0 } else { curve };
                     read_i32(a.bytes, idx * 4, endian)
@@ -828,10 +829,12 @@ fn check_curves_limit(
             };
             let segments = n - usize::from(!is_cyclic);
             let eval_spans = segments.checked_mul(steps)?;
-            let corners = eval_spans.checked_mul(2 * TUBE_SIDES)?.checked_mul(3)?;
+            // A ribbon has two triangles per span, a tube two per side.
+            let sides = if proxy { 1 } else { TUBE_SIDES };
+            let corners = eval_spans.checked_mul(2 * sides)?.checked_mul(3)?;
             let verts = eval_spans
                 .checked_add(usize::from(!is_cyclic))?
-                .checked_mul(TUBE_SIDES)?;
+                .checked_mul(if proxy { 2 } else { TUBE_SIDES })?;
             i32::try_from(total_corners.checked_add(corners)?).ok()?;
             i32::try_from(total_verts.checked_add(verts)?).ok()?;
             if curve_has_radius(rad_attr, prev, next, ty == 0, endian)? {
@@ -915,6 +918,7 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
         res_attr,
         endian,
         max_work,
+        proxy,
     )?;
 
     let mut offsets = Vec::with_capacity(curves + 1);
@@ -1282,6 +1286,32 @@ pub fn render_proxy(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Me
         "Curves" => read_curves(id, usize::MAX, true),
         _ => None,
     }
+}
+
+/// Most control points and strands [`render_proxy`] can hold: its triangle
+/// corners use Blender's signed 32-bit mesh indices.
+#[must_use]
+pub fn proxy_fits(points: usize, strands: usize) -> bool {
+    points.saturating_sub(strands) <= i32::MAX as usize / 6
+}
+
+/// Whether a Curves ID has something to draw, so that a missing proxy means
+/// its data could not be used.
+#[must_use]
+pub fn has_strands(file: &crate::Blend<'_>, old: u64) -> bool {
+    let Some(id) = file.get(old).filter(|id| id.ty() == "Curves") else {
+        return false;
+    };
+    let count = |names| int_field(&id, names).unwrap_or(0);
+    let points = count(&["geometry.point_num", "geometry.point_size"]);
+    let strands = count(&["geometry.curve_num", "geometry.curve_size"]);
+    let visible = || {
+        let storage = id.field("geometry.attribute_storage")?;
+        let attrs = read_storage_attrs(file, storage)?;
+        let radius = find_attr(&attrs, "radius", DOMAIN_POINT)?;
+        Some(radius.bytes.iter().any(|&b| b != 0))
+    };
+    points > strands && strands > 0 && visible().unwrap_or(true)
 }
 
 /// One named attribute of a Curves ID, widened to floats.

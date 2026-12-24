@@ -1979,6 +1979,14 @@ fn lower_impl(
         cache_warnings,
     } = rigs::evaluate(blend, dir, &objects, frame);
     warnings.extend(cache_warnings);
+    for o in &objects {
+        if !linked.contains_key(&o.data) && ba_blend::strands::has_strands(blend, o.data) {
+            warnings.push(format!(
+                "Curves '{}' were left out: their data is damaged or too large",
+                o.name
+            ));
+        }
+    }
     // Resolve instance bindings first. Decode one source mesh at a time,
     // sharing its polygon buffers across all object material overrides.
     let mut bindings = HashMap::<u64, BTreeMap<Id, Vec<Id>>>::new();

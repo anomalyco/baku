@@ -623,3 +623,32 @@ fn baked_motion_plays_in_any_order_and_saves() {
     on(&mut engine, |s| ok(unsafe { ba_actor_bake_clear(s, c"Swinger".as_ptr()) }));
     assert_eq!(bake_info(&mut engine).baked, 0);
 }
+
+/// A ribbon over this many points was refused by the round tube's size limit.
+#[test]
+fn millions_of_strand_points_reach_the_scene() {
+    let (points, keys) = (6_720_000usize, 14usize);
+    let positions: Vec<f32> = (0..points)
+        .flat_map(|i| [(i / keys) as f32 * 1e-5, 0., (i % keys) as f32 * 0.01])
+        .collect();
+    let radii = vec![0.001f32; points];
+    let offsets: Vec<u32> = (0..=points / keys).map(|i| (i * keys) as u32).collect();
+    let mut engine = NativeEngine::new().unwrap();
+    on(&mut engine, |s| unsafe {
+        let mut id = 0;
+        ok(ba_scene_curves(
+            s,
+            c"Many".as_ptr(),
+            hair(s).0,
+            positions.as_ptr(),
+            radii.as_ptr(),
+            points,
+            offsets.as_ptr(),
+            points / keys,
+            &mut id,
+        ));
+    });
+    engine.flush_deferred().unwrap();
+    let most = engine.snapshot().meshes.values().map(|m| m.positions.len()).max();
+    assert_eq!(most, Some(2 * points));
+}

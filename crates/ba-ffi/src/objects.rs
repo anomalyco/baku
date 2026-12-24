@@ -609,6 +609,11 @@ impl<'a> StrandGeometry<'a> {
         {
             return Err(invalid("strand counts or offsets"));
         }
+        if !ba_blend::strands::proxy_fits(points, strands) {
+            return Err(invalid(&format!(
+                "{points} strand points are more than one object can index: split the strands"
+            )));
+        }
         if !positions.iter().flatten().all(|v| v.is_finite())
             || !radii.iter().all(|v| v.is_finite() && *v >= 0.)
         {
