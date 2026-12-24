@@ -77,6 +77,8 @@ pub(crate) trait Stage: Send + Any {
         core.ctx.queue.submit([encoder.finish()]);
         Ok(())
     }
+    /// Called with the status words of every frame that went well.
+    fn done(&mut self, _status: &[u32]) {}
     /// Called with the status words after `FAIL_CAPACITY`. True when something grew.
     fn grow(&mut self, _core: &Core, _status: &[u32]) -> Result<bool> {
         Ok(false)
@@ -111,6 +113,8 @@ pub struct Simulation {
     pub(super) stages: Vec<Box<dyn Stage>>,
     checkpoint: Vec<Buffer>,
     frame: u32,
+    #[cfg(test)]
+    pub(crate) runs: u32,
 }
 
 impl Core {
@@ -251,6 +255,8 @@ impl Simulation {
             bodies: bodies.to_vec(),
             checkpoint: vec![],
             frame: 0,
+            #[cfg(test)]
+            runs: 0,
             core,
             config,
         };
@@ -395,10 +401,17 @@ impl Simulation {
                     return Err("cloth ran out of GPU memory for its contacts".into());
                 }
                 self.run(count, true);
+                #[cfg(test)]
+                {
+                    self.runs += 1;
+                }
                 continue;
             }
             if status[0] & FAIL_STATE != 0 {
                 return Err(format!("cloth became unstable in frame {}", self.frame + 1));
+            }
+            for stage in self.forces.iter_mut().chain(&mut self.stages) {
+                stage.done(&status);
             }
             let mut points: Vec<V> = ctx
                 .read_buffer_typed(&self.core.position, self.core.vertices)

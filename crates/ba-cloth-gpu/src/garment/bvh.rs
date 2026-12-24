@@ -63,9 +63,20 @@ fn at(i: u32, n: f32) -> vec3f {
     return mix(start[i].xyz, end[i].xyz, u.time.x + (u.time.y - u.time.x) * n);
 }";
 
+/// Every vertex with its own path and margin: `own[i][0]` is the start and, in
+/// w, room on every side. `own[i][1]` is the way per substep and the number of
+/// substeps.
+const OWN_PATH: &str = "
+@group(1) @binding(3) var<storage, read> own: array<array<vec4f, 2>>;
+fn at(i: u32, n: f32) -> vec3f { return own[i][0].xyz + n * own[i][1].w * own[i][1].xyz; }
+fn room(i: u32) -> f32 { return own[i][0].w; }";
+const NO_ROOM: &str = "
+fn room(i: u32) -> f32 { return 0.; }";
+
 /// Where the vertices are, and how many substeps ahead the boxes reach.
 #[derive(Clone, Copy)]
 pub(crate) enum Motion<'a> {
+    Own(&'a Buffer),
     Cloth {
         substeps: f32,
     },
@@ -135,17 +146,18 @@ impl Bvh {
         let nodes = gpu::upload(ctx, label, &nodes)?;
         let order = gpu::upload(ctx, label, &order)?;
         let (path, given, substeps) = match motion {
-            Motion::Cloth { substeps } => (CLOTH_PATH, vec![], substeps),
+            Motion::Own(paths) => ([OWN_PATH, ""], vec![paths], 1.),
+            Motion::Cloth { substeps } => ([CLOTH_PATH, NO_ROOM], vec![], substeps),
             Motion::Frame {
                 start,
                 end,
                 substeps,
-            } => (FRAME_PATH, vec![start, end], substeps),
+            } => ([FRAME_PATH, NO_ROOM], vec![start, end], substeps),
         };
         let mut access = vec![Access::Uniform, Access::Read, Access::Write];
         access.extend(given.iter().map(|_| Access::Read));
         let layout = gpu::layout(ctx, label, &access, false);
-        let source = [WGSL, include_str!("bvh_refit.wgsl"), path].concat();
+        let source = [WGSL, include_str!("bvh_refit.wgsl"), path[0], path[1]].concat();
         let module = gpu::shader(ctx, label, &source);
         let mut levels = vec![];
         let mut level = Level {

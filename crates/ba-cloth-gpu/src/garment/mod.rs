@@ -9,13 +9,18 @@
 mod air;
 mod assembly;
 mod bend;
+#[cfg_attr(not(test), allow(dead_code))] // Until the body stage searches it.
 mod bvh;
 pub mod cache;
 mod chamber;
+mod cloth_contact;
+#[cfg(test)]
+mod cloth_contact_test;
 mod fabrics;
 #[cfg(test)]
 mod geometry;
 mod gpu;
+mod guard;
 pub mod measure;
 mod membrane;
 mod seam;
@@ -50,11 +55,15 @@ fn stages(
     cloth: &Assembly,
     _bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
-    Ok(vec![
+    let mut stages: Vec<Box<dyn Stage>> = vec![
         Box::new(bend::Bending::new(core, cloth)?),
         Box::new(membrane::Membrane::new(core, cloth)?),
         Box::new(seam::Seams::new(core, config, cloth)?),
-    ])
+    ];
+    if config.self_collision {
+        stages.push(Box::new(cloth_contact::ClothContact::new(core, cloth)?));
+    }
+    Ok(stages)
 }
 
 #[cfg(test)]
@@ -121,7 +130,12 @@ pub(crate) mod testing {
         g.pins = vec![0.; points.len()];
         g.pins[0] = 1.;
         let free = Garment::new("free", points.clone(), g.triangles.clone(), cotton());
-        let mut sim = Simulation::new(Config::default(), &[g, free], &[]).unwrap();
+        // The two start in the same place.
+        let config = Config {
+            self_collision: false,
+            ..Default::default()
+        };
+        let mut sim = Simulation::new(config, &[g, free], &[]).unwrap();
         let mut targets = [points.clone(), points.clone()].concat();
         targets[0] = [0., 0., 1.1];
         let frame = Frame {

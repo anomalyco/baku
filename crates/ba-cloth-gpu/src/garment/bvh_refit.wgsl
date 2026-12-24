@@ -21,7 +21,7 @@ fn leaf(p: vec4u) -> Extent {
     for (var k = 0u; k < 3u; k++) {
         let from_ = at(p[k], 0.);
         let to_ = at(p[k], level.substeps);
-        b = join(b, Extent(min(from_, to_), max(from_, to_)));
+        b = join(b, Extent(min(from_, to_) - room(p[k]), max(from_, to_) + room(p[k])));
     }
     return Extent(b.lo - level.margin, b.hi + level.margin);
 }
