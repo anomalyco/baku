@@ -46,7 +46,9 @@ mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
-pub use liquid_solver::measure_mgpcg_wave_residual;
+pub use liquid_solver::{
+    DynamicSolidBuffers, LiquidCouplingView, measure_mgpcg_wave_residual,
+};
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;

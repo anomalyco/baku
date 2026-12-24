@@ -1600,12 +1600,49 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.link_named(packed, "Result", rough, "Value")?;
         let depth = b.map_range("LINEAR", true, r::DEPTH_RANGE, -720.0, 820.0)?;
         b.link_named(packed, "Result", depth, "Value")?;
+        let stain = b.attribute("snow_stain", -2200.0, 1180.0)?;
+        // Fail-safe guard: missing attribute returns Color=(0,0,0), Alpha=1.0 in Blender;
+        // gating Alpha by length(Color) > 0 guarantees ordinary static meshes stay white snow!
+        let stain_len = b.vector_math("LENGTH", -2020.0, 1340.0)?;
+        b.link_named(stain, "Color", stain_len, "Vector")?;
+        let color_present = b.map_range("LINEAR", true, [0.005, 0.03, 0.0, 1.0], -1850.0, 1340.0)?;
+        b.link_named(stain_len, "Value", color_present, "Value")?;
+        let stain_safe = b.math("MULTIPLY", -1680.0, 1340.0)?;
+        b.link_named(stain, "Alpha", stain_safe, "Value")?;
+        b.link_named(color_present, "Result", stain_safe, "Value_001")?;
+
+        let deep_stain = b.vector_math("SCALE", -1900.0, 1220.0)?;
+        b.link_named(stain, "Color", deep_stain, "Vector")?;
+        b.scalar(deep_stain, "Scale", 0.20)?;
+        let sat_fac = b.map_range("LINEAR", true, [0.28, 0.80, 0.0, 1.0], -1500.0, 1140.0)?;
+        b.link_named(stain_safe, "Value", sat_fac, "Value")?;
+        let stain_albedo = b.mix_rgb("MIX", -1300.0, 1220.0)?;
+        b.link_named(sat_fac, "Result", stain_albedo, "Fac")?;
+        b.link_named(stain, "Color", stain_albedo, "Color1")?;
+        b.link_named(deep_stain, "Vector", stain_albedo, "Color2")?;
+        let albedo_fac = b.map_range("LINEAR", true, [0.04, 0.48, 0.0, 0.98], -1300.0, 1060.0)?;
+        b.link_named(stain_safe, "Value", albedo_fac, "Value")?;
+        let final_color = b.mix_rgb("MIX", -650.0, 1100.0)?;
+        b.link_named(albedo_fac, "Result", final_color, "Fac")?;
+        b.link_named(color, "Vector", final_color, "Color1")?;
+        b.link_named(stain_albedo, "Color", final_color, "Color2")?;
+
+        let rough_scale = b.map_range("LINEAR", true, [0.08, 0.70, 1.0, 0.48], -720.0, 1060.0)?;
+        b.link_named(stain_safe, "Value", rough_scale, "Value")?;
+        let final_rough = b.math("MULTIPLY", -480.0, 960.0)?;
+        b.link_named(rough, "Result", final_rough, "Value")?;
+        b.link_named(rough_scale, "Result", final_rough, "Value_001")?;
+        let wet_coat = b.map_range("LINEAR", true, [0.22, 0.80, 0.0, 0.28], -480.0, 1080.0)?;
+        b.link_named(stain_safe, "Value", wet_coat, "Value")?;
+
         let bsdf = b.principled_node("Principled BSDF", -250.0, 700.0)?;
         b.scalar(bsdf, "Subsurface Weight", r::SUBSURFACE_WEIGHT)?;
         b.vector(bsdf, "Subsurface Radius", r::SUBSURFACE_RADIUS)?;
         b.scalar(bsdf, "Specular IOR Level", r::SPECULAR)?;
-        b.link_named(color, "Vector", bsdf, "Base Color")?;
-        b.link_named(rough, "Result", bsdf, "Roughness")?;
+        b.scalar(bsdf, "Coat Roughness", 0.18)?;
+        b.link_named(final_color, "Color", bsdf, "Base Color")?;
+        b.link_named(final_rough, "Value", bsdf, "Roughness")?;
+        b.link_named(wet_coat, "Result", bsdf, "Coat Weight")?;
         b.link_named(depth, "Result", bsdf, "Subsurface Scale")?;
         b.link_named(b2, "Normal", bsdf, "Normal")?;
 
@@ -1680,8 +1717,13 @@ pub(crate) fn snow(engine: &mut NativeEngine) -> Result<String> {
         b.scalar(mirror, "Roughness", r::MIRROR_ROUGHNESS)?;
         b.link_named(facet, "Vector", mirror, "Normal")?;
 
+        let dry_sparkle = b.map_range("LINEAR", true, [0.0, 0.35, 1.0, 0.0], -180.0, -320.0)?;
+        b.link_named(stain_safe, "Value", dry_sparkle, "Value")?;
+        let final_lit = b.math("MULTIPLY", 10.0, -180.0)?;
+        b.link_named(lit, "Result", final_lit, "Value")?;
+        b.link_named(dry_sparkle, "Result", final_lit, "Value_001")?;
         let mix = b.mix_shader(bsdf, mirror, 160.0, 700.0)?;
-        b.link_named(lit, "Result", mix, "Fac")?;
+        b.link_named(final_lit, "Value", mix, "Fac")?;
         let out = b.output_material(420.0, 700.0)?;
         b.link(mix, 0, out, "Surface")?;
         Ok(())

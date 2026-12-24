@@ -2785,7 +2785,7 @@ fn host_api_v3_layout_and_size() {
     assert_eq!(api.struct_size as usize, std::mem::size_of::<BaHostApi>());
     assert_eq!(
         std::mem::size_of::<BaHostApi>(),
-        8 + 271 * std::mem::size_of::<usize>()
+        8 + 272 * std::mem::size_of::<usize>()
     );
 }
 
@@ -3580,4 +3580,249 @@ fn direct_engine_snow_checkpoint_restore_removes_sources() {
     assert_eq!(qa["snow_sources"], 0);
     let snapshot = export_scene_snapshot(&mut engine, &mut overlay, 0);
     assert!(snapshot_entity_named(&snapshot, "Snow.0.Surface").is_none());
+}
+
+#[test]
+fn direct_engine_snow_liquid_auto_coupling_and_opt_out() {
+    let mut engine = NativeEngine::new().unwrap();
+    let mut overlay = EngineOverlay::default();
+
+    // Register a resting snowpad and an overlapping arterial blood jet aimed down at it.
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let mut ground_id = 0u32;
+                ok(
+                    unsafe {
+                        ba_scene_primitive(
+                            scene,
+                            c"Ground".as_ptr(),
+                            0, // box
+                            2.0,
+                            2.0,
+                            0.05,
+                            0,
+                            &mut ground_id,
+                        )
+                    },
+                    "ground plane",
+                );
+
+                // Snowpad at z = 0.0..0.16
+                let snow_cfg = BaSnowConfig {
+                    cell: 0.03,
+                    fps: 24.0,
+                    min: [-0.45, -0.45, -0.05],
+                    max: [0.45, 0.45, 0.65],
+                    gravity: [0.0, 0.0, -9.81],
+                    substeps: 0,
+                    courant: 0.5,
+                    rest_speed: 0.03,
+                    rest_frames: 5,
+                    measure_contact: 0,
+                    last_frame: 12,
+                };
+                let mat = BaSnowMaterial::from(ba_snow_gpu::SnowMaterial::packed());
+                let floor = BaSnowSolid {
+                    id: 0,
+                    kind: BA_SNOW_SOLID_PLANE,
+                    p0: [0.0, 0.0, 0.0],
+                    p1: [0.0, 0.0, 1.0],
+                    r: 0.0,
+                    h: 0.0,
+                    friction: 0.5,
+                    adhesion: 40.0,
+                    shell: 0.0,
+                };
+                let vol = BaSnowVolume {
+                    kind: 0,
+                    id: 0,
+                    min: [-0.30, -0.30, 0.0],
+                    max: [0.30, 0.30, 0.16],
+                    center: [0.0; 3],
+                    radius: 0.0,
+                    velocity: [0.0; 3],
+                    material: 0,
+                    at_rest: 1,
+                };
+                let look = BaSnowLook::default();
+                let mut snow_idx = 0u32;
+                ok(
+                    unsafe {
+                        ba_scene_snow(
+                            scene,
+                            &snow_cfg,
+                            &mat,
+                            1,
+                            &floor,
+                            1,
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                            &vol,
+                            1,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            &look,
+                            std::ptr::null(),
+                            &mut snow_idx,
+                        )
+                    },
+                    "register snow",
+                );
+
+                // Overlapping ArterialBlood jet aimed down onto the snowpad.
+                let domain = BaLiquidDomain {
+                    min: [-0.4, -0.4, 0.0],
+                    max: [0.4, 0.4, 0.6],
+                    grid: [36, 36, 28],
+                    fps: 24.0,
+                    particles_per_cell: 8,
+                    jitter: 0.5,
+                    ..BaLiquidDomain::default()
+                };
+                let emitter = BaEmitter {
+                    scene: 0,
+                    kind: BA_EMITTER_JET,
+                    id: 0,
+                    continuous: 1,
+                    start_frame: 0,
+                    end_frame: 8,
+                    particles_per_cell: 8,
+                    p0: [0.0, 0.0, 0.35],
+                    p1: [0.0, 0.0, -1.0],
+                    velocity: [0.0, 0.0, -5.5],
+                    r0: 0.05,
+                    r1: 0.0,
+                    spread: 0.05,
+                    turbulence: 0.05,
+                    jitter: 0.5,
+                };
+                let liq_look = BaLiquidLook::default();
+                ok(
+                    unsafe {
+                        ba_scene_liquid(
+                            scene,
+                            c"blood".as_ptr(),
+                            u32::MAX,
+                            &domain,
+                            &liq_look,
+                            &emitter,
+                            1,
+                            std::ptr::null(),
+                            0,
+                        )
+                    },
+                    "register blood liquid",
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+
+    // Smart default: auto-coupled without any explicit coupling call!
+    let snap6 = export_scene_snapshot(&mut engine, &mut overlay, 6);
+    assert!(
+        snapshot_entity_named(&snap6, "Snow.0.Surface").is_some(),
+        "coupled snow surface missing"
+    );
+    assert!(
+        snapshot_entity_named(&snap6, "Fluid.0.Liquid").is_some(),
+        "coupled liquid mesh missing"
+    );
+    let has_stain_attr = snap6.slabs().any(|slab| {
+        let bytes = slab.bytes();
+        bytes.starts_with(b"BAATTR02")
+            && bytes
+                .windows(b".cycles.attr.snow_stain".len())
+                .any(|w| w == b".cycles.attr.snow_stain")
+    });
+    assert!(
+        has_stain_attr,
+        "auto-coupled snow surface must emit .cycles.attr.snow_stain into BSG1 snapshot"
+    );
+    // Decode and inspect actual snow_stain RGBA values from BAATTR02 slab!
+    let stain_slab = snap6.slabs().find(|slab| {
+        let b = slab.bytes();
+        b.starts_with(b"BAATTR02")
+            && b.windows(b".cycles.attr.snow_stain".len())
+                .any(|w| w == b".cycles.attr.snow_stain")
+    }).expect("stain slab");
+    let sb = stain_slab.bytes();
+    let label_len = u32::from_le_bytes(sb[88..92].try_into().unwrap()) as usize;
+    let payload = &sb[92 + label_len + 1..];
+    let n_verts = payload.len() / 16;
+    let mut max_a = 0.0f32;
+    let mut max_r = 0.0f32;
+    let mut nonzero = 0usize;
+    for chunk in payload.as_chunks::<16>().0 {
+        let r = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let a = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+        max_r = max_r.max(r);
+        max_a = max_a.max(a);
+        if a > 0.2 { nonzero += 1; }
+    }
+    println!("BSG1 snow_stain proof: verts={n_verts} nonzero(>0.2)={nonzero} max_r={max_r:.3} max_a={max_a:.3}");
+    assert!(nonzero > 20 && max_a > 0.3 && max_r > 0.25, "BSG1 snow_stain must carry non-zero crimson stain values!");
+
+    // Backward seek hits cache cleanly (zero extra sim steps).
+    let steps_before = overlay.total_snow_sim_steps();
+    let snap2 = export_scene_snapshot(&mut engine, &mut overlay, 2);
+    assert!(snapshot_entity_named(&snap2, "Snow.0.Surface").is_some());
+    assert_eq!(
+        overlay.total_snow_sim_steps(),
+        steps_before,
+        "backward seek must hit coupled frame cache"
+    );
+
+    // Explicit opt-out disables coupling cleanly (zero snow_stain attribute) and rolls back cleanly!
+    let cp_eng = engine.checkpoint();
+    let cp_ov = overlay.checkpoint();
+    engine
+        .defer_edit_no_flush(|eng| {
+            let ((), _) = with_engine_scene_overlay(eng, &mut overlay, |scene| {
+                let disabled = BaSnowLiquidCoupling {
+                    enabled: 0,
+                    ..BaSnowLiquidCoupling::default()
+                };
+                ok(
+                    unsafe { ba_scene_couple_snow_liquid(scene, &disabled) },
+                    "disable coupling",
+                );
+            });
+            Ok(())
+        })
+        .unwrap();
+    engine.flush_deferred().unwrap();
+    let snap_off = export_scene_snapshot(&mut engine, &mut overlay, 2);
+    let has_stain_off = snap_off.slabs().any(|slab| {
+        let bytes = slab.bytes();
+        bytes.starts_with(b"BAATTR02")
+            && bytes
+                .windows(b".cycles.attr.snow_stain".len())
+                .any(|w| w == b".cycles.attr.snow_stain")
+    });
+    assert!(
+        !has_stain_off,
+        "disabled coupling must emit zero snow_stain attribute"
+    );
+
+    // Rollback restores auto-coupled state.
+    overlay.restore(&cp_ov);
+    engine.restore(&cp_eng).unwrap();
+    let snap_restored = export_scene_snapshot(&mut engine, &mut overlay, 2);
+    let has_stain_restored = snap_restored.slabs().any(|slab| {
+        let bytes = slab.bytes();
+        bytes.starts_with(b"BAATTR02")
+            && bytes
+                .windows(b".cycles.attr.snow_stain".len())
+                .any(|w| w == b".cycles.attr.snow_stain")
+    });
+    assert!(
+        has_stain_restored,
+        "checkpoint rollback must restore coupled snow state"
+    );
 }

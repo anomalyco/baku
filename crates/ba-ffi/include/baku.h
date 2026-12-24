@@ -1404,6 +1404,15 @@ BaStatus ba_scene_snow_stats(BaScene scene, uint32_t index, BaSnowStats *stats);
 /* Impulse and angular impulse on a solid over the last solved frame. Needs measure_contact. */
 BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t solid, float out[6]);
 BaStatus ba_snow_material(const char *name, BaSnowMaterial *out);
+/* Two-way GPU snow <-> liquid coupling. Auto-enabled when overlapping snow and liquid coexist;
+ * pass null to restore smart defaults or set enabled = 0 to disable with zero overhead. */
+typedef struct {
+  uint32_t enabled;
+  float momentum_transfer, wet_rate, melt_rate, porosity_drag;
+  float stain_absorption, stain_wicking, stain_color[3], solid_threshold;
+  float liquid_temp_c, snow_temp_c, thermal_conductance;
+} BaSnowLiquidCoupling;
+BaStatus ba_scene_couple_snow_liquid(BaScene scene, const BaSnowLiquidCoupling *cfg);
 
 /* In-process warm-session host vtable for hot-loaded Blood scripts (ba run *.blood). */
 #define BA_HOST_ABI_VERSION 3u
@@ -1914,6 +1923,7 @@ typedef struct BaHostApi {
   BaStatus (*scene_render_ex)(BaScene scene, const BaFilm *film, const char *device,
                               const uint32_t *frames, size_t count, uint32_t denoise,
                               const char *png);
+  BaStatus (*scene_couple_snow_liquid)(BaScene scene, const BaSnowLiquidCoupling *cfg);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

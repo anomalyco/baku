@@ -348,6 +348,13 @@ pub(crate) fn materialize_overlay_to_engine(
     overlay: &mut EngineOverlay,
     frame: u32,
 ) -> Result<bool> {
+    if let Some(doc) = overlay.doc.as_ref()
+        && !doc.film.liquids.is_empty()
+        && !doc.film.snow.is_empty()
+    {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    }
     if !overlay.has_liquids() {
         if !overlay.materialized_objects.is_empty() {
             let stale = std::mem::take(&mut overlay.materialized_objects);
@@ -668,6 +675,10 @@ fn append_overlay_snow(
 ) -> Result<bool> {
     if doc.film.snow.is_empty() {
         return Ok(false);
+    }
+    if !doc.film.liquids.is_empty() {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
     }
     let camera_id = scene.render.camera;
     let camera = scene

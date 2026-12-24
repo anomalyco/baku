@@ -501,6 +501,14 @@ fn mesh_volume_boxes(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> Result<Vec<([f32;
     }
 }
 
+pub(crate) struct LiquidCouplingInfo {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub config_hash: [u8; 32],
+    pub auto_stain_color: [f32; 3],
+    pub auto_temp_c: f32,
+}
+
 pub(super) struct Source {
     layers: Layers,
     input: Input,
@@ -585,6 +593,10 @@ enum Input {
     Jet {
         sim: Box<FluidSession>,
         sim_config_hash: [u8; 32],
+        auto_stain_color: [f32; 3],
+        auto_temp_c: f32,
+        coupled_hash: Option<[u8; 32]>,
+        active_coupled_hash: Option<[u8; 32]>,
         has_prefill: bool,
         ballistic_only: bool,
         sim_steps: u64,
@@ -620,6 +632,165 @@ impl Source {
 
     pub(crate) fn layers(&self) -> Layers {
         self.layers
+    }
+
+    pub(crate) fn coupling_info(&self) -> Option<LiquidCouplingInfo> {
+        match &self.input {
+            Input::Jet {
+                sim,
+                sim_config_hash,
+                auto_stain_color,
+                auto_temp_c,
+                ..
+            } => {
+                let d = sim.domain()?;
+                Some(LiquidCouplingInfo {
+                    min: d.domain_min,
+                    max: d.domain_max,
+                    config_hash: *sim_config_hash,
+                    auto_stain_color: *auto_stain_color,
+                    auto_temp_c: *auto_temp_c,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_coupled_hash(&mut self, hash: [u8; 32]) {
+        if let Input::Jet {
+            coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+            && *coupled_hash != Some(hash)
+        {
+            *coupled_hash = Some(hash);
+            local_cache.clear();
+        }
+    }
+
+    pub(crate) fn clear_coupled_hash(&mut self) {
+        if let Input::Jet {
+            sim,
+            coupled_hash,
+            active_coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+            && (coupled_hash.take().is_some() || active_coupled_hash.take().is_some())
+        {
+            local_cache.clear();
+            if let Some(ls) = sim.liquid_solver_mut() {
+                ls.disable_dynamic_solid();
+            }
+            let _ = sim.reset();
+        }
+    }
+
+    pub(crate) fn active_coupled_hash(&self) -> Option<[u8; 32]> {
+        match &self.input {
+            Input::Jet {
+                active_coupled_hash,
+                ..
+            } => *active_coupled_hash,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn live_frame(&self) -> Option<u32> {
+        match &self.input {
+            Input::Jet {
+                sim, has_prefill, ..
+            } => {
+                let cur = sim.current_frame();
+                if *has_prefill {
+                    cur.checked_sub(1)
+                } else {
+                    Some(cur)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_cached_frame(&mut self, hash: [u8; 32], frame: u32) -> bool {
+        let Input::Jet {
+            coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return false;
+        };
+        if *coupled_hash == Some(hash) && local_cache.contains_key(&frame) {
+            return true;
+        }
+        if let Some(hit) = shared_liquid_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash, frame)
+        {
+            *coupled_hash = Some(hash);
+            local_cache.insert(frame, hit);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn reset_for_coupling(&mut self, hash: [u8; 32]) -> anyhow::Result<()> {
+        let Input::Jet {
+            sim,
+            coupled_hash,
+            active_coupled_hash,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return Err(anyhow::anyhow!("not a live GPU liquid source"));
+        };
+        sim.reset()?;
+        *coupled_hash = Some(hash);
+        *active_coupled_hash = Some(hash);
+        local_cache.clear();
+        Ok(())
+    }
+
+    pub(crate) fn coupled_sim_mut(&mut self) -> anyhow::Result<(&mut FluidSession, bool)> {
+        match &mut self.input {
+            Input::Jet {
+                sim, has_prefill, ..
+            } => Ok((sim.as_mut(), *has_prefill)),
+            _ => Err(anyhow::anyhow!("not a live GPU liquid source")),
+        }
+    }
+
+    pub(crate) fn record_coupled_step(&mut self) {
+        if let Input::Jet { sim_steps, .. } = &mut self.input {
+            *sim_steps += 1;
+        }
+    }
+
+    pub(crate) fn capture_and_cache_frame(
+        &mut self,
+        hash: [u8; 32],
+        frame: u32,
+    ) -> anyhow::Result<()> {
+        let Input::Jet {
+            sim,
+            ballistic_only,
+            local_cache,
+            ..
+        } = &mut self.input
+        else {
+            return Err(anyhow::anyhow!("not a live GPU liquid source"));
+        };
+        let built = extract_jet_surface(sim, *ballistic_only)?;
+        shared_liquid_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash, frame, Arc::clone(&built));
+        local_cache.insert(frame, built);
+        Ok(())
     }
 
     pub fn append(
@@ -697,17 +868,20 @@ impl Source {
             Input::Jet {
                 sim,
                 sim_config_hash,
+                coupled_hash,
                 has_prefill,
                 ballistic_only,
                 sim_steps,
                 local_cache,
+                ..
             } => {
+                let cache_hash = coupled_hash.unwrap_or(*sim_config_hash);
                 let surface = if let Some(hit) = local_cache.get(&frame).cloned() {
                     hit
                 } else if let Some(hit) = shared_liquid_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(*sim_config_hash, frame)
+                    .get(cache_hash, frame)
                 {
                     local_cache.insert(frame, Arc::clone(&hit));
                     hit
@@ -727,7 +901,7 @@ impl Source {
                         shared_liquid_cache()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(*sim_config_hash, 0, Arc::clone(&built));
+                            .insert(cache_hash, 0, Arc::clone(&built));
                         local_cache.insert(0, Arc::clone(&built));
                         built
                     } else {
@@ -742,7 +916,7 @@ impl Source {
                             shared_liquid_cache()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .insert(*sim_config_hash, 0, Arc::clone(&built));
+                                .insert(cache_hash, 0, Arc::clone(&built));
                             local_cache.insert(0, built);
                         }
                         while sim.current_frame() < target {
@@ -756,7 +930,7 @@ impl Source {
                                 let shared_hit = shared_liquid_cache()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .get(*sim_config_hash, solved_frame);
+                                    .get(cache_hash, solved_frame);
                                 let entry = if let Some(hit) = shared_hit {
                                     // Keep host-side mesh-skin wetting film advancing frame-by-frame
                                     // even when reusing a previously cached frame mesh.
@@ -767,7 +941,7 @@ impl Source {
                                     shared_liquid_cache()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .insert(*sim_config_hash, solved_frame, Arc::clone(&built));
+                                        .insert(cache_hash, solved_frame, Arc::clone(&built));
                                     built
                                 };
                                 slot.insert(entry);
@@ -1001,7 +1175,13 @@ pub unsafe extern "C" fn ba_scene_liquid(
         let cfg = unsafe { pointer(domain_cfg.cast_mut())?.read() };
         let preset = LiquidPreset::parse(&unsafe { text(preset)? })
             .ok_or_else(|| invalid("liquid preset"))?;
-        let look = unsafe { pointer(look.cast_mut())?.read() }.resolve(preset)?;
+        let look_raw = unsafe { pointer(look.cast_mut())?.read() };
+        let look = look_raw.resolve(preset)?;
+        let auto_stain_color = ba_snow_gpu::derive_stain_color(
+            preset,
+            if look_raw.custom != 0 { Some(&look) } else { None },
+        );
+        let auto_temp_c = ba_snow_gpu::derive_liquid_temp_c(preset);
         if emitter_count == 0 || emitter_count > isize::MAX as usize / size_of::<BaEmitter>() {
             return Err(invalid("fluid requires at least one emitter"));
         }
@@ -1364,6 +1544,10 @@ pub unsafe extern "C" fn ba_scene_liquid(
             Input::Jet {
                 sim: Box::new(sim),
                 sim_config_hash,
+                auto_stain_color,
+                auto_temp_c,
+                coupled_hash: None,
+                active_coupled_hash: None,
                 has_prefill,
                 ballistic_only,
                 sim_steps: 0,

@@ -190,6 +190,8 @@ pub struct Fluid {
     pub max_whitewater: u32 = 0
     pub viscosity: f32 = -1.0
     pub surface_tension: f32 = -1.0
+    pub couple_snow: bool = true
+    pub snow_coupling: Option<SnowLiquidCoupling> = .None
 }
 @repr(C) pub struct BaJet {
     pub min: [f32; 3], pub max: [f32; 3], pub grid: [u32; 3], pub fps: f32
@@ -272,6 +274,11 @@ pub fn Scene.liquid(s: Scene, j: Fluid) needs { Baku } fails { BaError } {
     provide { std.mem.Arena } {
         expect_ok(Baku.liquid(s.handle,cstr(j.look.preset)?,material_id(s,j.material)?,domain,look,
             all_emitters,j.colliders))?
+    }
+    if !j.couple_snow {
+        s.couple_snow_liquid(false)?
+    } else if j.snow_coupling.is_some() {
+        s.snow_liquid_coupling(j.snow_coupling ?? SnowLiquidCoupling {})?
     }
 }
 pub fn Scene.jet(s: Scene, j: Fluid) needs { Baku } fails { BaError } {

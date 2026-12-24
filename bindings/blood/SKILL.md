@@ -19,7 +19,7 @@ Write `use baku` once; the same `bindings/blood` API powers both workflows:
 1. **Agents (`ba run *.blood`)** — compile `.blood` scripts with `blood 0.0.20` into BLAKE3-cached shared libraries (`<runtime>/blood-cache/<blake3>.so` / `.dylib`) and `dlopen` them directly inside a warm `ba-daemon` session against the live in-memory `NativeEngine`:
    - Zero boilerplate — no `main`, no CLI flag parsing, no `Scene.new()` / `close()`.
    - Direct in-place `.blend` editing — zero scene conversion, zero full-scene reload, resident GPU fluids/cloth/hair stay solved, and persistent warm `ba-cycles-worker --serve` stays hot across calls.
-   - Transactional and atomic — `checkpoint()` captures engine state before mutating anything, edits stage via `defer_edit_no_flush` and commit via one incremental `flush_deferred()` (preserving `EvalCache` + `delta_arena`), and `BaHostApi` ABI v3 exposes 271 slots. Any compile or runtime error restores the checkpoint bit-for-bit (`details.rolled_back == true`).
+   - Transactional and atomic — `checkpoint()` captures engine state before mutating anything, edits stage via `defer_edit_no_flush` and commit via one incremental `flush_deferred()` (preserving `EvalCache` + `delta_arena`), and `BaHostApi` ABI v3 exposes 272 slots. Any compile or runtime error restores the checkpoint bit-for-bit (`details.rolled_back == true`).
 2. **External Blood programs & Blood Motion (`bindings/blood` `baku` library)** — link the `baku` package (`bindings/blood/package.blood` + `libba_ffi`) directly from your own Blood application using `Scene.new()`, `Scene.open_blend(path)`, or `Scene.open_native(path)` to open huge production `.blend` files directly in the native engine without import or reconstruction.
 
 ## Ergonomic Script Entrypoint (`ba run *.blood`)
@@ -190,6 +190,7 @@ Available both in `ba run *.blood` (via `BaHostApi` ABI v3) and in external Bloo
 - **Materials:** `snow_powder()`, `snow_packed()`, `snow_slush()`, `snow_crust()`. Raise `displacement` for higher rims, `cohesion` and `tensile` for blocks that hold together.
 - `fall` adds flakes and, with `accumulation` (mm/s), grows the cover. `powder` sheds grains from fast, broken snow. `wind` flows around the solids.
 - Set `cache` to a folder to solve once and render many times. Leave `look` alone for the built-in snow shader, or edit `s.snow_material("Snow", 1.0, 0.03)`.
+- **Two-way GPU snow-liquid coupling:** When a scene has both `s.snow(...)` and `s.liquid(...)` (or `s.blood_jet(...)`) with overlapping world bounds, two-way GPU coupling is enabled automatically with zero CPU round-trips: snow acts as a live deforming solid/porous barrier that splashes and pools liquid, while liquid jets wake sleeping snow, carve craters, soften snow into wet slush, and stain the snow mesh (`snow_stain`, auto-derived crimson for blood or custom RGB via `SnowLiquidCoupling`). Disable with `s.couple_snow_liquid(false)?` (or `couple_liquid: false` / `couple_snow: false`) for zero overhead, or fine-tune with `s.snow_liquid_coupling(baku.SnowLiquidCoupling { ... })?`.
 - Imported GLB parts keep their Y-up mesh: when you key their rotation, turn them upright in the same pose.
 ## Full Baku Subsystem APIs (Zero Workarounds)
 ## Direct Scene, Object, Material, Light, Camera & Subsystem Quick Card (`baku.*`)

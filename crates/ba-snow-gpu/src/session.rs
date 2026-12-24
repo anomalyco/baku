@@ -173,8 +173,25 @@ impl SnowSession {
         &self.solver
     }
 
+    pub fn solver_mut(&mut self) -> &mut SnowSolver {
+        &mut self.solver
+    }
+
     pub fn step(&mut self) -> SnowResult<SnowStats> {
         let stats = self.solver.step_frame()?;
+        if let Some(air) = &mut self.air {
+            air.step(&mut self.solver)?;
+        }
+        Ok(stats)
+    }
+
+    /// Advances snow by one frame coupled with a live GPU liquid velocity/mass view.
+    pub fn step_coupled(
+        &mut self,
+        liq: &ba_fluid_gpu::LiquidCouplingView<'_>,
+        cfg: &crate::SnowLiquidCoupling,
+    ) -> SnowResult<SnowStats> {
+        let stats = self.solver.step_frame_coupled(liq, cfg)?;
         if let Some(air) = &mut self.air {
             air.step(&mut self.solver)?;
         }

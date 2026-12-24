@@ -886,6 +886,8 @@ pub struct BaHostApi {
         u32,
         *const c_char,
     ) -> BaStatus,
+    pub scene_couple_snow_liquid:
+        unsafe extern "C" fn(u64, *const BaSnowLiquidCoupling) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1162,6 +1164,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     actor_bake_clear: ba_actor_bake_clear,
     actor_bake_info: ba_actor_bake_info,
     scene_render_ex: ba_scene_render_ex,
+    scene_couple_snow_liquid: ba_scene_couple_snow_liquid,
 };
 
 #[unsafe(no_mangle)]
@@ -2200,10 +2203,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 271 function pointers.
+        // 8-byte header (abi_version + struct_size) + 272 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 271 * size_of::<usize>(),
+            8 + 272 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -29,6 +29,9 @@ pub struct SnowMesh {
     pub surface: Vec<[f32; 4]>,
     /// Metres per second.
     pub velocities: Vec<[f32; 3]>,
+    /// Optional per-vertex liquid pigment stain: `[r, g, b, stain_amount]` in `0..1`.
+    /// Empty when snow-liquid coupling is not active (zero overhead).
+    pub stain: Vec<[f32; 4]>,
 }
 
 /// Airborne crystal, aggregate or powder grain.

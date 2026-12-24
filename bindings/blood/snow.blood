@@ -259,6 +259,26 @@ pub struct SnowStats {
     pub max_speed: f32 = 0.0
 }
 
+/// Mirrors `BaSnowLiquidCoupling` in baku.h.
+/// Auto-enabled when overlapping `Scene.snow` and `Scene.liquid` coexist;
+/// set `enabled: 0u32` (or call `s.couple_snow_liquid(false)`) to disable with zero overhead.
+/// Set `stain_color[0] < 0.0` (default) to auto-derive stain RGB from the liquid's preset/optics.
+@derive(Copy) @repr(C)
+pub struct SnowLiquidCoupling {
+    pub enabled: u32 = 1u32
+    pub momentum_transfer: f32 = 1.0
+    pub wet_rate: f32 = 3.5
+    pub melt_rate: f32 = 1.0
+    pub porosity_drag: f32 = 12.0
+    pub stain_absorption: f32 = 9.0
+    pub stain_wicking: f32 = 0.18
+    pub stain_color: [f32; 3] = [-1.0, 0.0, 0.0]
+    pub solid_threshold: f32 = 0.48
+    pub liquid_temp_c: f32 = -1000.0
+    pub snow_temp_c: f32 = -4.0
+    pub thermal_conductance: f32 = 1.0
+}
+
 /// Snow is declared after the solids it collides with are keyed. Snow frame n
 /// matches film frame n (0 is the initial state); covers sample frame 0.
 pub struct Snow {
@@ -282,6 +302,8 @@ pub struct Snow {
     pub powder: Option<SnowPowder> = .None
     pub look: SnowLook = SnowLook {}
     pub cache: str = ""
+    pub couple_liquid: bool = true
+    pub liquid_coupling: Option<SnowLiquidCoupling> = .None
 }
 
 pub fn Scene.snow(s: Scene, cfg: Snow) -> u32 needs { Baku } fails { BaError } {
@@ -330,7 +352,28 @@ pub fn Scene.snow(s: Scene, cfg: Snow) -> u32 needs { Baku } fails { BaError } {
         expect_ok(Baku.snow(s.handle, config, materials, solids, covers, receivers,
             volumes, wind_ptr, fall_ptr, powder_ptr, look, opt_cstr(cfg.cache)?, mut id))?
     }
+    if !cfg.couple_liquid {
+        s.couple_snow_liquid(false)?
+    } else if cfg.liquid_coupling.is_some() {
+        s.snow_liquid_coupling(cfg.liquid_coupling ?? SnowLiquidCoupling {})?
+    }
     id
+}
+
+/// Enable or disable automatic two-way GPU snow-liquid coupling for this scene.
+pub fn Scene.couple_snow_liquid(s: Scene, enabled: bool) needs { Baku } fails { BaError } {
+    if enabled {
+        expect_ok(Baku.couple_snow_liquid(s.handle, .None))?
+    } else {
+        let cfg: [SnowLiquidCoupling; 1] = [SnowLiquidCoupling { enabled: 0u32 }]
+        expect_ok(Baku.couple_snow_liquid(s.handle, .Some { value: cfg }))?
+    }
+}
+
+/// Configure fine-grained two-way GPU snow-liquid coupling physics and staining.
+pub fn Scene.snow_liquid_coupling(s: Scene, cfg: SnowLiquidCoupling) needs { Baku } fails { BaError } {
+    let arr: [SnowLiquidCoupling; 1] = [cfg]
+    expect_ok(Baku.couple_snow_liquid(s.handle, .Some { value: arr }))?
 }
 
 pub fn Scene.snow_stats(s: Scene, index: u32) -> SnowStats needs { Baku } fails { BaError } {
@@ -350,15 +393,15 @@ pub fn Scene.snow_contact(s: Scene, index: u32, solid: u32) -> [f32; 6] needs { 
 /// flash one by one.
 priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { Baku } fails { BaError } {
     let g = s.graph(name)?
-    let state = g.attribute("snow_state")?
+    let state = g.attribute(".cycles.attr.snow_state")?
     let rgb = g.node("separate_color")?.input("color", state, "color")?
     let pos = g.geometry()?
     let packed = g.map_range(0.04, 0.5, 0.0, 1.0, true)?.input("value", rgb, "r")?
 
     let tint = g.color_ramp([
-        RampStop { pos: 0.0, color: [0.93, 0.95, 0.975, 1.0] },
-        RampStop { pos: 0.45, color: [0.86, 0.90, 0.95, 1.0] },
-        RampStop { pos: 1.0, color: [0.70, 0.79, 0.89, 1.0] },
+        RampStop { pos: 0.0, color: [0.96, 0.98, 1.0, 1.0] },
+        RampStop { pos: 0.45, color: [0.88, 0.93, 0.98, 1.0] },
+        RampStop { pos: 1.0, color: [0.72, 0.81, 0.92, 1.0] },
     ])?.input("fac", packed, "result")?
     let patch = g.noise(3.0, 4.0, 0.55)?.input("vector", pos, "position")?
     let mottled = g.map_range(0.3, 0.7, 0.95, 1.0, true)?.input("value", patch, "fac")?
@@ -367,21 +410,53 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     // Clods, grain, crystals.
     let clod = g.noise(55.0, 3.0, 0.5)?.input("vector", pos, "position")?
     let fine = g.noise(420.0, 5.0, 0.7)?.input("vector", pos, "position")?
-    let torn = g.map_range(0.15, 0.85, 0.35 * grain, 1.15 * grain, true)?.input("value", rgb, "g")?
-    let rasp = g.map_range(0.15, 0.85, 0.5 * grain, 0.95 * grain, true)?.input("value", rgb, "g")?
-    let b1 = g.bump(1.0, 0.006)?.input("strength", torn, "result")?.input("height", clod, "fac")?
-    let b2 = g.bump(1.0, 0.0016)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
+    let torn = g.map_range(0.15, 0.85, 0.55 * grain, 1.35 * grain, true)?.input("value", rgb, "g")?
+    let rasp = g.map_range(0.15, 0.85, 0.75 * grain, 1.15 * grain, true)?.input("value", rgb, "g")?
+    let b1 = g.bump(1.0, 0.0075)?.input("strength", torn, "result")?.input("height", clod, "fac")?
+    let b2 = g.bump(1.0, 0.0024)?.input("strength", rasp, "result")?.input("height", fine, "fac")?.input("normal", b1, "normal")?
 
     let rough = g.map_range(0.0, 1.0, 0.82, 0.42, true)?.input("value", packed, "result")?
     let depth = g.map_range(0.0, 1.0, 0.016, 0.0015, true)?.input("value", packed, "result")?
+    // Explicitly set missing_alpha=0 AND gate on length(stain.color)>0 so ordinary
+    // static meshes without snow_stain ALWAYS render as bright dry white snow (never black chrome!).
+    let stain = g.attribute(".cycles.attr.snow_stain")?.vec("missing", [0.0, 0.0, 0.0])?.float("missing_alpha", 0.0)?
+    let stain_len = g.vector_math("length")?.input("vector1", stain, "color")?
+    let color_present = g.map_range(0.005, 0.03, 0.0, 1.0, true)?.input("value", stain_len, "value")?
+    let stain_safe = g.math("multiply")?.input("value1", stain, "alpha")?.input("value2", color_present, "result")?
+
+    let slush_noise = g.noise(115.0, 6.0, 0.72)?.input("vector", pos, "position")?
+    let slush_jitter = g.map_range(0.25, 0.75, -0.09, 0.09, true)?.input("value", slush_noise, "fac")?
+    let stain_raw = g.math("add")?.input("value1", stain_safe, "value")?.input("value2", slush_jitter, "result")?
+    let stain_gate = g.map_range(0.02, 0.08, 0.0, 1.0, true)?.input("value", stain_safe, "value")?
+    let stain_eff = g.math("multiply")?.input("value1", stain_raw, "value")?.input("value2", stain_gate, "result")?
+
+    let slush_bump_str = g.map_range(0.05, 0.65, 0.0, 1.25, true)?.input("value", stain_eff, "value")?
+    let b3 = g.bump(1.0, 0.0085)?.input("strength", slush_bump_str, "result")?.input("height", slush_noise, "fac")?.input("normal", b2, "normal")?
+
+    let deep_stain = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 0.20)?
+    let sat_fac = g.map_range(0.28, 0.80, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let stain_albedo = g.mix_color("mix", 0.0)?.input("fac", sat_fac, "result")?.input("a", stain, "color")?.input("b", deep_stain, "vector")?
+    let albedo_fac = g.map_range(0.04, 0.48, 0.0, 0.98, true)?.input("value", stain_eff, "value")?
+    let final_color = g.mix_color("mix", 0.0)?.input("fac", albedo_fac, "result")?.input("a", color, "vector")?.input("b", stain_albedo, "result")?
+    let rough_scale = g.map_range(0.08, 0.70, 1.0, 0.48, true)?.input("value", stain_eff, "value")?
+    let final_rough = g.math("multiply")?.input("value1", rough, "result")?.input("value2", rough_scale, "result")?
+    let wet_coat = g.map_range(0.22, 0.80, 0.0, 0.28, true)?.input("value", stain_eff, "value")?
+    let stain_sss_scaled = g.vector_math("scale")?.input("vector1", stain, "color")?.float("scale", 2.0)?
+    let stain_sss = g.vector_math("add")?.input("vector1", stain_sss_scaled, "vector")?.vec("vector2", [0.12, 0.03, 0.03])?
+    let sss_fac = g.map_range(0.06, 0.55, 0.0, 1.0, true)?.input("value", stain_eff, "value")?
+    let final_sss = g.mix_color("mix", 0.0)?.input("fac", sss_fac, "result")?.vec("a", [0.55, 0.76, 1.0])?.input("b", stain_sss, "vector")?
+    let depth_scale = g.map_range(0.06, 0.55, 1.0, 0.14, true)?.input("value", stain_eff, "value")?
+    let final_depth = g.math("multiply")?.input("value1", depth, "result")?.input("value2", depth_scale, "result")?
     let body = g.bsdf()
-        .input("base_color", color, "vector")?
-        .input("roughness", rough, "result")?
+        .input("base_color", final_color, "result")?
+        .input("roughness", final_rough, "value")?
+        .input("coat", wet_coat, "result")?
+        .float("coat_roughness", 0.18)?
         .float("subsurface_weight", 1.0)?
-        .vec("subsurface_radius", [0.55, 0.76, 1.0])?
-        .input("subsurface_scale", depth, "result")?
+        .input("subsurface_radius", final_sss, "result")?
+        .input("subsurface_scale", final_depth, "value")?
         .float("specular_ior_level", 0.32)?
-        .input("normal", b2, "normal")?
+        .input("normal", b3, "normal")?
 
     // Facets: every cell is one crystal with its own mirror direction.
     let cells = g.voronoi(1250.0, "f1")?.input("vector", pos, "position")?
@@ -392,8 +467,10 @@ priv fn snow_look(s: Scene, name: str, grain: f32, sparkle: f32) -> Mat needs { 
     let facet = g.vector_math("normalize")?.input("vector1", facing, "vector")?
     let lit = g.map_range(1.0 - sparkle, 1.0 - sparkle + 0.004, 0.0, 0.6, true)?.input("value", chance, "b")?
     let mirror = g.node("glossy_bsdf")?.vec("color", [0.95, 0.97, 1.0])?.float("roughness", 0.13)?.input("normal", facet, "vector")?
+    let dry_sparkle = g.map_range(0.0, 0.35, 1.0, 0.0, true)?.input("value", stain_safe, "value")?
+    let final_lit = g.math("multiply")?.input("value1", lit, "result")?.input("value2", dry_sparkle, "result")?
     let mix = g.mix_shader(0.0)?
-        .input("fac", lit, "result")?
+        .input("fac", final_lit, "value")?
         .input("closure1", body, "BSDF")?
         .input("closure2", mirror, "BSDF")?
     g.surface(mix, "closure")?.mat
@@ -430,6 +507,7 @@ test "snow ABI layouts match baku.h" {
     assert std.mem.size_of<SnowPowder>() == 24u64
     assert std.mem.size_of<SnowLook>() == 24u64
     assert std.mem.size_of<SnowStats>() == 44u64
+    assert std.mem.size_of<SnowLiquidCoupling>() == 56u64
 }
 
 test "snow defaults match baku.h" {
@@ -447,11 +525,22 @@ test "snow and flake material graphs build through MatGraph" {
     provide { Baku } {
         let s = Scene.new()?
         defer s.close()?
-        let snow = s.snow_material("SnowLook", 1.0, 1.0)?
+        let snow = s.snow_material("SnowLook", 1.0, 0.02)?
         let flake = s.flake_material("FlakeLook")?
         assert snow.id != flake.id
-        s.plane("Ground", 2.0, 2.0)?.mat(snow)?
+        s.sky(0.65, 0.72, 0.85)?
+        s.light(sun(4.0, 0.03).at(2.0, -2.0, 3.0).look_at(0.0, 0.0, 0.0))?
+        s.shot(Shot { frame: 0, name: "StaticSnow", camera: camera(45.0).at(0.0, -2.2, 0.6).look_at(0.0, 0.0, 0.0) })?
+        let _ = s.sphere("BranchSnowCap", 0.55, 16)?.mat(snow)?
+        s.couple_snow_liquid(false)?
+        s.couple_snow_liquid(true)?
+        s.snow_liquid_coupling(SnowLiquidCoupling { momentum_transfer: 1.2, stain_wicking: 0.2, liquid_temp_c: 37.0 })?
         s.lint()?
+        // Render static mesh (zero snow_stain/snow_state attrs) and prove it is bright white snow, NEVER black chrome!
+        let out = "/tmp/opencode/snow_static_mesh_check.png"
+        s.render(Film { width: 96, height: 72, samples: 8, device: "CPU" }, out, 0)?
+        let st = image_stats(out)?
+        assert st.mean_luma > 0.45
     }
 }
 

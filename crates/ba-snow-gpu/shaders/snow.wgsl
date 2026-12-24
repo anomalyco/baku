@@ -44,13 +44,19 @@ struct Flow {
   damage: f32,
 };
 
-fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32) -> Flow {
+fn snow_flow_wet(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32, extra_wet: f32, melt: f32) -> Flow {
   var a = compaction;
   var broken = damage;
   let dense = clamp(a, -0.7, m.elastic.w);
   let stiff = exp(m.elastic.z * min(dense, m.limits.x));
-  let bulk = m.elastic.x * stiff;
-  let shear2 = m.elastic.y * stiff;
+  let melt_keep = (1.0 - melt) * (1.0 - 0.75 * melt);
+  let wet_soft = mix(1.0, 0.18, extra_wet) * melt_keep;
+  let fric_scale = mix(1.0, 0.48, max(extra_wet, melt));
+  let crush_scale = mix(1.0, 0.55, max(extra_wet, melt));
+  let swell_scale = (1.0 - max(extra_wet, melt));
+  let stiff_soft = mix(1.0, 0.35, melt);
+  let bulk = m.elastic.x * stiff * stiff_soft;
+  let shear2 = m.elastic.y * stiff * stiff_soft;
   let strength = (1.0 + m.extra.z * (2.0 * spread - 1.0)) * exp(m.bond.x * dense);
   var volume = strain.d.x + strain.d.y + strain.d.z;
   var dev = strain.d - volume / 3.0;
@@ -60,10 +66,10 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
   // grains carry no pressure until they have closed up again.
   let closed = clamp(1.0 + a * 12.0, 0.0, 1.0);
   let pores = 1.0 + 0.5 * m.extra.z * (2.0 * spread - 1.0);
-  let friction = m.flow.x;
+  let friction = m.flow.x * fric_scale;
   let bond = 1.0 - broken * (1.0 - m.extra.w);
-  let tensile = m.strength.z * strength * bond;
-  let glue = m.strength.w * strength * bond;
+  let tensile = m.strength.z * strength * bond * wet_soft;
+  let glue = m.strength.w * strength * bond * wet_soft;
   var p = -bulk * volume;
   let size = sqrt(dot(dev, dev) + 2.0 * dot(off, off));
   var q = shear2 * size;
@@ -73,7 +79,7 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
   for (var i = 0; i < 4; i++) {
     let now = clamp(a, -0.7, m.elastic.w);
     let open = 1.0 - exp(now - m.elastic.w);
-    let half_crush = 0.5 * max(m.strength.x * pores * exp(m.strength.y * now) * closed / max(open, 0.02), 1.0);
+    let half_crush = 0.5 * max(m.strength.x * crush_scale * pores * exp(m.strength.y * now) * closed / max(open, 0.02), 1.0);
     // Growth of the cap with log compaction, including the closing pores.
     let growth = m.strength.y + select(0.0, 12.0 / max(closed, 0.05), closed > 0.0 && closed < 1.0)
       + select(0.0, (1.0 - open) / max(open, 0.02), open > 0.02);
@@ -112,7 +118,7 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
     if (p > 0.0) {
       // Grains climb over each other as loaded snow shears: it swells and
       // lifts the rim of a print.
-      let swell = min(m.limits.z * slip, max(a + 0.35, 0.0));
+      let swell = min(m.limits.z * swell_scale * slip, max(a + 0.35, 0.0));
       a -= swell;
       volume -= swell;
       p = -bulk * volume;
@@ -128,4 +134,8 @@ fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32
   f.compaction = a;
   f.damage = broken;
   return f;
+}
+
+fn snow_flow(m: Material, spread: f32, strain: Sym, compaction: f32, damage: f32) -> Flow {
+  return snow_flow_wet(m, spread, strain, compaction, damage, 0.0, 0.0);
 }

@@ -597,6 +597,24 @@ impl FluidSession {
         self.ctx.as_ref().map(|c| c.summary.clone())
     }
 
+    /// Initializes the GPU liquid solver and uploads colliders without stepping.
+    /// Used by two-way GPU coupling (e.g. `ba-snow-gpu`) to bind GPU buffers
+    /// directly before the first coupled frame.
+    pub fn prepare_liquid_solver(&mut self) -> FluidResult<()> {
+        self.ensure_solvers()?;
+        self.sync_colliders_if_needed()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn liquid_solver(&self) -> Option<&GpuLiquidSolver> {
+        self.liquid.as_ref()
+    }
+
+    pub fn liquid_solver_mut(&mut self) -> Option<&mut GpuLiquidSolver> {
+        self.liquid.as_mut()
+    }
+
     fn require_domain(&self) -> FluidResult<&DomainConfig> {
         self.domain
             .as_ref()

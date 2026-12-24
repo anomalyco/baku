@@ -122,6 +122,7 @@ pub(super) struct Timeline {
     pub assets: Vec<asset::Asset>,
     pub liquids: Vec<Arc<Mutex<liquid::Source>>>,
     pub snow: Vec<Arc<Mutex<snow::Source>>>,
+    pub snow_liquid_coupling: Option<ba_snow_gpu::SnowLiquidCoupling>,
 }
 
 pub(super) struct Sample<'a> {
@@ -531,6 +532,14 @@ impl Timeline {
             velocity: HashMap::new(),
             snow_mist: vec![],
         };
+        if !self.liquids.is_empty() && !self.snow.is_empty() {
+            // Run lockstep two-way GPU coupling when overlapping snow & liquid coexist.
+            let tmp = Document {
+                film: self.clone(),
+                ..Default::default()
+            };
+            coupling::prepare_coupled_frame(&tmp, frame).map_err(engine)?;
+        }
         for (i, source) in self.liquids.iter().enumerate() {
             let mut guard = source.lock().map_err(|_| engine("fluid source poisoned"))?;
             guard.append(frame, i, &mut sample).map_err(engine)?;

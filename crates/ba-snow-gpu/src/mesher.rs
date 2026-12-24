@@ -47,7 +47,7 @@ pub(crate) fn half(bits: u16) -> f32 {
 }
 
 /// One pass over the packed vertices, split over the machine's cores.
-fn unpack(packed: &[PackedVertex], indices: &[u8]) -> SnowMesh {
+fn unpack(packed: &[PackedVertex], indices: &[u8], with_stain: bool) -> SnowMesh {
     let n = packed.len();
     let mut mesh = SnowMesh {
         positions: vec![[0.0; 3]; n],
@@ -55,6 +55,11 @@ fn unpack(packed: &[PackedVertex], indices: &[u8]) -> SnowMesh {
         surface: vec![[0.0; 4]; n],
         velocities: vec![[0.0; 3]; n],
         indices: vec![0; indices.len() / 4],
+        stain: if with_stain {
+            vec![[0.0; 4]; n]
+        } else {
+            Vec::new()
+        },
     };
     let workers = std::thread::available_parallelism()
         .map_or(4, usize::from)
@@ -66,28 +71,54 @@ fn unpack(packed: &[PackedVertex], indices: &[u8]) -> SnowMesh {
         surface,
         velocities,
         indices: out,
+        stain,
     } = &mut mesh;
     std::thread::scope(|scope| {
         scope.spawn(|| bytemuck::cast_slice_mut::<u32, u8>(out).copy_from_slice(indices));
-        let parts = packed
-            .chunks(chunk)
-            .zip(positions.chunks_mut(chunk))
-            .zip(normals.chunks_mut(chunk))
-            .zip(surface.chunks_mut(chunk))
-            .zip(velocities.chunks_mut(chunk));
-        for ((((v, p), n), s), u) in parts {
-            scope.spawn(move || {
-                for (i, v) in v.iter().enumerate() {
-                    p[i] = v.position;
-                    n[i] = octahedral(v.normal);
-                    s[i] = v.surface.to_le_bytes().map(|b| f32::from(b) / 255.0);
-                    u[i] = [
-                        half(v.velocity[0] as u16),
-                        half((v.velocity[0] >> 16) as u16),
-                        half(v.velocity[1] as u16),
-                    ];
-                }
-            });
+        if with_stain {
+            let parts = packed
+                .chunks(chunk)
+                .zip(positions.chunks_mut(chunk))
+                .zip(normals.chunks_mut(chunk))
+                .zip(surface.chunks_mut(chunk))
+                .zip(velocities.chunks_mut(chunk))
+                .zip(stain.chunks_mut(chunk));
+            for (((((v, p), n), s), u), st) in parts {
+                scope.spawn(move || {
+                    for (i, v) in v.iter().enumerate() {
+                        p[i] = v.position;
+                        n[i] = octahedral(v.normal);
+                        s[i] = v.surface.to_le_bytes().map(|b| f32::from(b) / 255.0);
+                        u[i] = [
+                            half(v.velocity[0] as u16),
+                            half((v.velocity[0] >> 16) as u16),
+                            half(v.velocity[1] as u16),
+                        ];
+                        st[i] = v.spare.to_le_bytes().map(|b| f32::from(b) / 255.0);
+                    }
+                });
+            }
+        } else {
+            let parts = packed
+                .chunks(chunk)
+                .zip(positions.chunks_mut(chunk))
+                .zip(normals.chunks_mut(chunk))
+                .zip(surface.chunks_mut(chunk))
+                .zip(velocities.chunks_mut(chunk));
+            for ((((v, p), n), s), u) in parts {
+                scope.spawn(move || {
+                    for (i, v) in v.iter().enumerate() {
+                        p[i] = v.position;
+                        n[i] = octahedral(v.normal);
+                        s[i] = v.surface.to_le_bytes().map(|b| f32::from(b) / 255.0);
+                        u[i] = [
+                            half(v.velocity[0] as u16),
+                            half((v.velocity[0] >> 16) as u16),
+                            half(v.velocity[1] as u16),
+                        ];
+                    }
+                });
+            }
         }
     });
     mesh
@@ -183,19 +214,40 @@ impl SnowSolver {
                 &[("mesh.splat", Mesh(0)), ("mesh.relax", Mesh(0))],
                 0,
             );
-            self.record(
-                &mut encoder,
-                "surface",
-                &[
-                    ("mesh.classify", Mesh(0)),
-                    ("mesh.scan_chunk", Mesh(2)),
-                    ("mesh.scan_top", Once),
-                    ("mesh.scan_finish", Mesh(1)),
-                    ("mesh.emit_vertices", Mesh(0)),
-                    ("mesh.emit_triangles", Mesh(0)),
-                ],
-                0,
-            );
+            if self.coupling.is_some() {
+                self.record(
+                    &mut encoder,
+                    "surface",
+                    &[
+                        ("mesh.classify", Mesh(0)),
+                        ("mesh.scan_chunk", Mesh(2)),
+                        ("mesh.scan_top", Once),
+                        ("mesh.scan_finish", Mesh(1)),
+                    ],
+                    0,
+                );
+                self.encode_emit_vertices_coupled(&mut encoder);
+                self.record(
+                    &mut encoder,
+                    "surface",
+                    &[("mesh.emit_triangles", Mesh(0))],
+                    0,
+                );
+            } else {
+                self.record(
+                    &mut encoder,
+                    "surface",
+                    &[
+                        ("mesh.classify", Mesh(0)),
+                        ("mesh.scan_chunk", Mesh(2)),
+                        ("mesh.scan_top", Once),
+                        ("mesh.scan_finish", Mesh(1)),
+                        ("mesh.emit_vertices", Mesh(0)),
+                        ("mesh.emit_triangles", Mesh(0)),
+                    ],
+                    0,
+                );
+            }
             if let Some(clock) = &self.clock {
                 clock.resolve(&mut encoder);
             }
@@ -222,9 +274,10 @@ impl SnowSolver {
                 (&self.buffers[&Slot::Vertices], v),
                 (&self.buffers[&Slot::Triangles], i),
             ];
+            let with_stain = self.coupling.is_some();
             return self.staging.read(&self.ctx, &sources, |bytes| {
                 let (vertices, indices) = bytes.split_at(v as usize);
-                unpack(bytemuck::cast_slice(vertices), indices)
+                unpack(bytemuck::cast_slice(vertices), indices, with_stain)
             });
         }
     }

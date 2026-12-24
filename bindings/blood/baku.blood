@@ -579,6 +579,7 @@ pub extern service Baku {
     fn snow_stats(scene: u64, index: u32, @ptr mut stats: [SnowStats]) -> i32 = "ba_scene_snow_stats";
     fn snow_contact(scene: u64, index: u32, solid: u32, @ptr mut out: [f32]) -> i32 = "ba_scene_snow_contact";
     fn snow_material(name: std.ffi.CStr, @ptr mut out: [SnowMaterial]) -> i32 = "ba_snow_material";
+    fn couple_snow_liquid(scene: u64, @ptr cfg: Option<[SnowLiquidCoupling]>) -> i32 = "ba_scene_couple_snow_liquid";
     fn ba_last_error() -> std.ffi.CStr = "ba_last_error";
     fn ba_scene_new(mut out: u64) -> i32 = "ba_scene_new";
     fn ba_scene_open_blend(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_blend";

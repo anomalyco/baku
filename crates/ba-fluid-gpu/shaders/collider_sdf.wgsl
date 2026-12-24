@@ -545,7 +545,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32
       }
     }
   }
-  if (params.flags.x == 1u && (params.flags.w & 65535u) != 0u) {
+  if ((params.flags.x & 1u) != 0u && (params.flags.w & 65535u) != 0u) {
     let band = radius + select(0.42 * dx, 0.04 * dx, secondary);
     if (grid_obs_sdf[cell_of(p)].w <= band + dx) { deposit_mesh(p, band, secondary, params.flags.w >> 16u, arrayLength(&charts)); }
   }

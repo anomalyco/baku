@@ -985,3 +985,6 @@ BA_HIDDEN BaStatus ba_scene_render_ex(BaScene scene, const BaFilm *film, const c
                                       const char *png) {
   BA_REQ_API(); return BA_TLS_HOST->scene_render_ex(scene, film, device, frames, count, denoise, png);
 }
+BA_HIDDEN BaStatus ba_scene_couple_snow_liquid(BaScene scene, const BaSnowLiquidCoupling *cfg) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_couple_snow_liquid(scene, cfg);
+}
