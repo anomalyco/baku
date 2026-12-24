@@ -4404,6 +4404,14 @@ fn populate_default_node_sockets(
                 None,
             )?;
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
+            if engine
+                .document()
+                .dna()
+                .find("NodeShaderHairPrincipled")
+                .is_some()
+            {
+                engine.create_node_storage(node, "NodeShaderHairPrincipled", &[])?;
+            }
         }
         "ShaderNodeBsdfRayPortal" => {
             input_color(engine, node, "Color", [1.0, 1.0, 1.0, 1.0])?;

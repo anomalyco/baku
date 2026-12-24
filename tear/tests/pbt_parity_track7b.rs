@@ -395,12 +395,30 @@ mod cases {
             input(&mut n, "Melanin", SocketValue::Float(melanin));
             input(&mut n, "Melanin Redness", SocketValue::Float(red));
             input(&mut n, "Radial Roughness", SocketValue::Float(rough));
-            let bytes = shader_closure::describe(&f, &n).unwrap().closure.unwrap();
-            assert_eq!(float(&bytes, 24), melanin);
-            assert_eq!(float(&bytes, 28), red);
-            assert_eq!(float(&bytes, 40), rough);
-            assert_eq!(read(&bytes, 96), (i % 2) as u32);
-            assert_eq!(read(&bytes, 100), (i % 3) as u32);
+            let hair = shader_closure::describe(&f, &n).unwrap();
+            for (key, value) in [
+                ("melanin", melanin),
+                ("melanin_redness", red),
+                ("radial_roughness", rough),
+            ] {
+                let (port, _) = hair.inputs.iter().find(|(_, k)| *k == key).unwrap();
+                assert_eq!(port.resolve(&n.inputs).unwrap().float(), value);
+            }
+            assert_eq!(
+                hair.node.params["model"],
+                Value::Enum(["Chiang", "Huang"][i % 2].into())
+            );
+            assert_eq!(
+                hair.node.params["parametrization"],
+                Value::Enum(
+                    [
+                        "Direct coloring",
+                        "Melanin concentration",
+                        "Absorption coefficient",
+                    ][i % 3]
+                        .into()
+                )
+            );
         }
         Ok(())
     }

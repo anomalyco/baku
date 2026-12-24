@@ -175,12 +175,18 @@ mod cases {
             let mut hair = volume.clone();
             hair.idname = "ShaderNodeBsdfHairPrincipled".into();
             hair.custom1 = (i % 3) as i16;
-            let marker = shader_closure::describe(&file, &hair)
-                .unwrap()
-                .closure
-                .unwrap();
-            assert_eq!(marker[8], 4);
-            assert_eq!(marker[marker.len() - 4], (i % 3) as u8);
+            let described = shader_closure::describe(&file, &hair).unwrap();
+            assert!(described.closure.is_none());
+            assert_eq!(described.node.ty, "principled_hair_bsdf");
+            let modes = [
+                "Direct coloring",
+                "Melanin concentration",
+                "Absorption coefficient",
+            ];
+            assert_eq!(
+                described.node.params["parametrization"],
+                Value::Enum(modes[i % 3].into())
+            );
             let y = 0.1 + 0.8 * rng.unit();
             let curve = world_view::bake(
                 &[(Vec2::ZERO, 2), (Vec2::new(0.5, y), 2), (Vec2::ONE, 2)],

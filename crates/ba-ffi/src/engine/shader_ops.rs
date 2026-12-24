@@ -838,113 +838,39 @@ fn create_node_template(
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
         }
         "ShaderNodeBsdfHairPrincipled" => {
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Melanin",
-                "Melanin",
-                Def::F(0.8),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Melanin Redness",
-                "Melanin Redness",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketVector",
-                "Absorption Coefficient",
-                "Absorption Coefficient",
-                Def::V([0.245531, 0.52, 1.365]),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Roughness",
-                "Roughness",
-                Def::F(0.3),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Radial Roughness",
-                "Radial Roughness",
-                Def::F(0.3),
-            )?;
-            add_input(engine, node, "NodeSocketFloat", "Coat", "Coat", Def::F(0.0))?;
-            add_input(engine, node, "NodeSocketFloat", "IOR", "IOR", Def::F(1.55))?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Offset",
-                "Offset",
-                Def::F(2.0_f32.to_radians()),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Random Roughness",
-                "Random Roughness",
-                Def::F(0.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Random Color",
-                "Random Color",
-                Def::F(0.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "R lobe",
-                "R lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "TT lobe",
-                "TT lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "TRT lobe",
-                "TRT lobe",
-                Def::F(1.0),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketFloat",
-                "Aspect Ratio",
-                "Aspect Ratio",
-                Def::F(0.85),
-            )?;
-            add_input(
-                engine,
-                node,
-                "NodeSocketColor",
-                "Tint",
-                "Tint",
-                Def::C([1.0; 4]),
-            )?;
+            // Identifiers, labels and order of Blender's node.
+            for (identifier, label, default) in [
+                ("Color", "Color", Def::C([0.017513, 0.005763, 0.002059, 1.0])),
+                ("Melanin", "Melanin", Def::F(0.8)),
+                ("Melanin Redness", "Melanin Redness", Def::F(1.0)),
+                ("Tint", "Tint", Def::C([1.0; 4])),
+                (
+                    "Absorption Coefficient",
+                    "Absorption Coefficient",
+                    Def::V([0.245531, 0.52, 1.365]),
+                ),
+                ("Aspect Ratio", "Aspect Ratio", Def::F(0.85)),
+                ("Roughness", "Roughness", Def::F(0.3)),
+                ("Radial Roughness", "Radial Roughness", Def::F(0.3)),
+                ("Coat", "Coat", Def::F(0.0)),
+                ("IOR", "IOR", Def::F(1.55)),
+                ("Offset", "Offset", Def::F(2.0_f32.to_radians())),
+                ("Random Color", "Random Color", Def::F(0.0)),
+                ("Random Roughness", "Random Roughness", Def::F(0.0)),
+                ("Random", "Random", Def::F(0.0)),
+                ("R lobe", "Reflection", Def::F(1.0)),
+                ("TT lobe", "Transmission", Def::F(1.0)),
+                ("TRT lobe", "Secondary Reflection", Def::F(1.0)),
+            ] {
+                let idname = match default {
+                    Def::C(_) => "NodeSocketColor",
+                    Def::V(_) => "NodeSocketVector",
+                    _ => "NodeSocketFloat",
+                };
+                add_input(engine, node, idname, identifier, label, default)?;
+            }
             add_output(engine, node, "NodeSocketShader", "BSDF", "BSDF", Def::None)?;
+            add_storage(engine, node, "NodeShaderHairPrincipled", &[])?;
         }
         "ShaderNodeBsdfMetallic" => {
             add_input(
@@ -3823,7 +3749,6 @@ fn alias_candidates(idname: &str, key_norm: &str, input: bool) -> Vec<&'static s
             "r" => out.push("R lobe"),
             "tt" => out.push("TT lobe"),
             "trt" => out.push("TRT lobe"),
-            "color" => out.push("Tint"),
             _ => {}
         },
         "ShaderNodeTexWave" => {
@@ -4757,6 +4682,14 @@ fn normalize_property_text(idname: &str, path: &str, value: &str) -> Result<Stri
                 .collect::<String>()
                 .to_ascii_uppercase()),
         },
+        // Blender's names, or the Cycles ones a document scene takes.
+        "parametrization" => match lower.replace(['_', '-'], " ").as_str() {
+            "color" | "direct coloring" => Ok("COLOR"),
+            "melanin" | "melanin concentration" => Ok("MELANIN"),
+            "absorption" | "absorption coefficient" => Ok("ABSORPTION"),
+            _ => Err(invalid(&format!("invalid hair parametrization {value:?}"))),
+        }
+        .map(str::to_owned),
         "component" if idname == "ShaderNodeBsdfHair" => match lower.as_str() {
             "reflection" => Ok("Reflection"),
             "transmission" => Ok("Transmission"),
