@@ -1836,6 +1836,35 @@ mod tests {
     }
 
     #[test]
+    fn a_solve_that_fails_can_be_declared_again() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let s = scene();
+        let ids = curtain(s);
+        let mut open = call(ids);
+        // Air cannot stay in a flat curtain.
+        open.chambers.push(BaGarmentChamber {
+            pressure: 50.,
+            sealed: 1,
+            ..Default::default()
+        });
+        assert_eq!(open.run(s), BaStatus::Ok);
+        let export = |frame| with(&SCENES, s, |d| Ok(d.export(frame, 16, 16, 1).map(|_| ())));
+        let (status, said) = export(2).unwrap().unwrap_err();
+        assert_eq!(status, BaStatus::Engine, "{said}");
+        assert!(export(2).unwrap().is_err(), "the second try has to fail alike");
+        with(&SCENES, s, |d| {
+            d.film.garments.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(call(ids).run(s), BaStatus::Ok);
+        assert!(export(2).unwrap().is_ok());
+        assert_eq!(unsafe { ba_scene_free(s) }, BaStatus::Ok);
+    }
+
+    #[test]
     fn a_writer_scene_dresses_every_frame_before_its_modifiers() {
         if !ba_fluid_gpu::gpu_context::gpu_available() {
             return;

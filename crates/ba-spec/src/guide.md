@@ -293,6 +293,7 @@ farm
 
 physics
   Garments, capes, mesh necklaces and curtains: ba bake.physics --kind CLOTH automatically uses GPU keys when supported; ba.cloth.solve({objects,frames,preset}) forces GPU.
+  Layered woven garments: ba.cloth.solve({objects:['Shirt','Coat'],method:'GARMENT',preset:'wool_suiting'}), inner first, bakes a point cache; Blood scripts use s.wardrobe(...) (`bindings/blood/cloth.blood`).
   Soft bodies: ba bake.physics --kind SOFT_BODY uses AUTO (GPU when supported, otherwise BLENDER), GPU or BLENDER; ba.softbody.solve({objects,frames,preset}) or ba softbody presets lists flesh|muscle|cushion_foam|silicone_rubber|jelly|firm_rubber.
   Start with ba fluid presets instead of a custom harness.
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +

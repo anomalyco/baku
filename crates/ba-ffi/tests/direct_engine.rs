@@ -4816,6 +4816,15 @@ fn direct_engine_garment_follows_its_rig_and_leaves_the_document_alone() {
     engine.frame_set(0).unwrap();
     assert_eq!(engine.exact_save(), before, "rendering changed the document");
 
+    // A frame that cannot be solved is an error and leaves nothing behind either.
+    on_scene(&mut engine, &mut overlay, |scene| {
+        ok(ba_scene_frame(scene, 12), "scene frame");
+        assert_eq!(ba_scene_lint(scene), BaStatus::Engine);
+        assert!(ba_ffi::last_error_string().contains("last_frame"));
+        ok(ba_scene_frame(scene, 0), "scene frame");
+    });
+    assert_eq!(engine.exact_save(), before, "a failed frame changed the document");
+
     // The same script again on the warm session continues the same solve.
     on_scene(&mut engine, &mut overlay, |scene| {
         assert_eq!(TestWardrobe::cape(scene, 10).declare(scene), (BaStatus::Ok, 0));
