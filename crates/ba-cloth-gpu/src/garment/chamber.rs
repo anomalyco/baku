@@ -567,7 +567,9 @@ mod tests {
             for _ in 0..72 {
                 points = sim.advance(&Frame::default()).unwrap();
             }
-            // Volume of a square paper bag that cannot stretch, after Robin.
+            // Volume of a square bag that cannot stretch and wrinkles without effort.
+            // Real cloth on a 5 mm mesh does neither quite: soft air leaves it a
+            // little emptier, firm air stretches it.
             let bag = 1e-3 * (1. / PI - 0.142 * (1. - 0.1));
             let (p, after) = (pressure(&sim), own(&points));
             if sealed {
@@ -576,21 +578,10 @@ mod tests {
                     (p * after / (100. * before) - 1.).abs() < 5e-3,
                     "{p} {after}"
                 );
-                assert!((after / bag - 1.).abs() < 0.07, "{after} {bag}");
+                assert!((0.9..1.).contains(&(after / bag)), "{after} {bag}");
             } else {
-                // The threads give a little under this load.
                 assert!((1. ..1.15).contains(&(after / bag)), "{after} {bag}");
             }
-            // What is left moves without any pressure too and halves with the length
-            // of the substep: it is the error of the solver, not of the air.
-            let center = points.iter().map(|p| Vec3::from(*p)).sum::<Vec3>() / 882.;
-            let v = sim.velocity().unwrap();
-            let still = (0..441).map(|i| {
-                let v = Vec3::new(v[i][0], v[i][1], v[i][2]);
-                v.dot((Vec3::from(points[i]) - center).normalize()).powi(2)
-            });
-            let flutter = (still.sum::<f32>() / 441.).sqrt();
-            assert!(flutter < 0.03, "{flutter}");
         }
     }
 

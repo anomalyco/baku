@@ -544,4 +544,74 @@ mod tests {
         assert!((below / whole - 1.).abs() < 0.015, "{below} {whole}");
         assert!(out < 0.97 * radius, "{out}");
     }
+
+    #[test]
+    fn a_tight_waistband_holds_a_skirt_up_by_friction_alone() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let (n, m, radius) = (72, 30, 0.13);
+        let mut g = banded(n, m, radius, 4, 0.75);
+        let mut band = cotton();
+        band.stretch = [600., 120.];
+        band.max_stretch = [0.1, 1.];
+        band.body_friction = [0.6, 0.5];
+        g.materials.push(band);
+        g.triangle_material = (0..g.triangles.len())
+            .map(|t| u32::from(t / (2 * n) >= m - 4))
+            .collect();
+        // A post a little narrower than the skirt, so that the band is stretched
+        // by a quarter and everything below hangs free.
+        let (wall, faces) = sheet(48, 24, [1., 0.9], 0.);
+        let mut post: Vec<Point> = wall
+            .iter()
+            .map(|p| {
+                let a = (p[0] + 0.5) * std::f32::consts::TAU;
+                [0.125 * a.cos(), 0.125 * a.sin(), p[1]]
+            })
+            .collect();
+        let row = 49;
+        let ring = |j: u32, i: u32| j * row + i % 48;
+        let mut shell: Vec<[u32; 3]> = faces
+            .iter()
+            .map(|f| f.map(|i| ring(i / row, i % row)))
+            .collect();
+        let end = post.len() as u32;
+        post.extend([[0., 0., -0.45], [0., 0., 0.45]]);
+        for i in 0..48 {
+            shell.push([end, ring(0, i + 1), ring(0, i)]);
+            shell.push([end + 1, ring(24, i), ring(24, i + 1)]);
+        }
+        let waist = |points: &[Point]| {
+            let top = &points[m * (n + 1)..(m + 1) * (n + 1)];
+            top.iter().map(|p| p[2]).sum::<f32>() / (n + 1) as f32
+        };
+        let start = waist(&g.positions);
+        let worn = |friction: f32| {
+            let body = super::super::Body {
+                name: "post".into(),
+                positions: post.clone(),
+                triangles: shell.clone(),
+                friction,
+                gap: 0.001,
+            };
+            let mut sim =
+                Simulation::new(Config::default(), std::slice::from_ref(&g), &[body]).unwrap();
+            let mut heights = vec![];
+            for _ in 0..36 {
+                heights.push(start - waist(&sim.advance(&Frame::default()).unwrap()));
+            }
+            heights
+        };
+        let (held, slick) = (worn(1.), worn(0.));
+        // It settles into its grip and then stays, while a slick one is gone.
+        assert!(held[35] < 0.02, "{}", held[35]);
+        assert!(
+            (held[35] - held[17]).abs() < 1e-3,
+            "{} {}",
+            held[17],
+            held[35]
+        );
+        assert!(slick[35] > 0.2, "{}", slick[35]);
+    }
 }
