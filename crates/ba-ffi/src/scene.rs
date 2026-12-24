@@ -2619,6 +2619,100 @@ mod tests {
     }
 
     #[test]
+    fn export_holds_only_what_the_worker_draws() -> Result<()> {
+        use std::ffi::CString;
+        let ok = |status: crate::BaStatus, what: &str| {
+            let error = unsafe { std::ffi::CStr::from_ptr(crate::ba_last_error()) };
+            assert_eq!(status, crate::BaStatus::Ok, "{what}: {error:?}");
+        };
+        let dir = tempfile::tempdir()?;
+        let paths = ["scene.bsg", "scene.bin"].map(|name| dir.path().join(name));
+        let [bsg, bin] = paths
+            .each_ref()
+            .map(|path| CString::new(path.to_str().unwrap()).unwrap());
+
+        let mut engine = ba_core::dom::NativeEngine::new()?;
+        engine.create_object("Root", None)?;
+        engine.create_object("Unused", None)?;
+        let ((), _) = crate::with_engine_scene(&mut engine, |scene| unsafe {
+            let xyz = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+            let (mut child, mut root) = (0u32, 0u32);
+            ok(
+                crate::ba_scene_add_mesh(
+                    scene,
+                    c"Child".as_ptr(),
+                    xyz.as_ptr(),
+                    3,
+                    [0u32, 1, 2].as_ptr(),
+                    1,
+                    &mut child,
+                ),
+                "mesh",
+            );
+            ok(crate::ba_scene_find_object(scene, c"Root".as_ptr(), &mut root), "root");
+            ok(crate::ba_scene_parent(scene, child, root), "parent");
+            let view = crate::BaCamera {
+                eye: [0.0, -0.1, 3.0],
+                target: [0.0; 3],
+                lens_mm: 50.0,
+                focus_m: 0.0,
+                fstop: 0.0,
+                shutter: 0.0,
+                shutter_open: 0.0,
+                shutter_close: 0.0,
+                continuous: 0,
+            };
+            let mut camera = 0u32;
+            ok(crate::ba_camera_add(scene, c"View".as_ptr(), &view, &mut camera), "camera");
+            ok(crate::ba_camera_set_active(scene, camera), "active camera");
+            ok(
+                crate::ba_scene_export_bsg1(scene, bsg.as_ptr(), bin.as_ptr(), 32, 32, 1),
+                "export",
+            );
+        });
+
+        let (descriptor, arena) = (std::fs::read(&paths[0])?, std::fs::read(&paths[1])?);
+        let view = parse_published(&descriptor, &arena);
+        let root = view.root_record();
+        let ids = |directory| {
+            let rows = view.bytes(directory).unwrap_or(&[]).as_chunks::<48>().0;
+            rows.iter().map(|row| <[u8; 16]>::try_from(&row[..16]).unwrap())
+        };
+        let pages = view.bytes(root.pages).unwrap().as_chunks::<32>().0;
+        let entities: Vec<_> = pages
+            .iter()
+            .filter(|page| **page != [0; 32])
+            .flat_map(|page| ids(*page))
+            .map(|id| view.entity(id).unwrap())
+            .collect();
+        assert_eq!(entities.iter().filter(|e| e.geometry != [0; 16]).count(), 1);
+        for entity in &entities {
+            assert_eq!(entity.parent, [0; 16], "the worker takes world transforms");
+            let bound = entity.geometry != [0; 16]
+                || ids(root.cameras)
+                    .any(|id| view.camera(id).unwrap().entity == entity.id)
+                || ids(root.lights)
+                    .any(|id| view.light(id).unwrap().entity == entity.id);
+            assert!(bound, "the worker rejects an entity with nothing to draw");
+        }
+
+        if let Some(worker) = std::env::var_os("BA_CYCLES_WORKER") {
+            let run = std::process::Command::new(worker)
+                .arg("--scene")
+                .arg(&paths[0])
+                .arg("--arena")
+                .arg(&paths[1])
+                .args(["--device", "CPU", "--validate"])
+                .output()?;
+            ensure!(
+                run.status.success(),
+                "worker: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        Ok(())
+    }
+    #[test]
     fn imports_and_exports_secondary_uv_map_attribute() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let blend = uv_map_blend(dir.path(), "Secondary", false, true)?;
