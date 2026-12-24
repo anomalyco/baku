@@ -835,6 +835,15 @@ fn set_defaults(e: &mut Edit<'_>, kind: Kind, key: Key, name: &str) -> Result<()
         }
         Kind::CacheFile => {
             floats_if(e, key, "CacheFile", "scale", &[1.0])?;
+            int_if(e, key, "CacheFile", "velocity_unit", 1)?;
+            if e.file
+                .dna()
+                .find("CacheFile")
+                .and_then(|s| e.file.dna().field(s, "velocity_name"))
+                .is_some()
+            {
+                e.string(key, "velocity_name", ".velocities")?;
+            }
         }
         Kind::Library => {
             e.string(key, "name", name)?;

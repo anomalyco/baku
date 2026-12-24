@@ -859,6 +859,10 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("CacheFile", "frame") => Number("frame", -MAX, MAX),
         ("CacheFile", "frame_offset") => Number("frame_offset", -MAX, MAX),
         ("CacheFile", "scale") => Number("scale", 0.0, MAX),
+        ("CacheFile", "velocity_name") => Text("velocity_name"),
+        ("CacheFile", "velocity_unit") => {
+            Enum("velocity_unit", &[("FRAME", 0), ("SECOND", 1)])
+        }
         ("DisplaceModifierData", "strength") => Number("strength", -MAX, MAX),
         ("DisplaceModifierData", "mid_level") => Number("midlevel", -MAX, MAX),
         ("DisplaceModifierData", "direction") => Enum(

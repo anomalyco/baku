@@ -1,28 +1,230 @@
-//! Saved-frame simulation and mesh cache application to authored positions.
+//! Saved-frame simulation and mesh cache application to authored geometry.
 //!
-//! Only fixed-topology baked positions are supported. A missing sample
-//! causes the complete stack to fall back to its authored cage.
+//! Supports fixed-topology point/mesh caches (`.bphys`, MDD, PC2) as well as
+//! fixed- and varying-topology `MESH_SEQUENCE_CACHE` archives in Alembic Ogawa
+//! (`.abc`) and OpenUSD (`.usd`, `.usda`, `.usdc`). Archive handles are
+//! memory-mapped and cached across frame evaluations, invalidated automatically
+//! when a file's metadata changes.
 
 use ba_blend::{
     Blend, Value,
     mesh::{
         GenericAttribute, Mesh,
-        cache::{self, MeshCacheFormat, PointCacheKind},
-        usd,
+        cache::{
+            self, AlembicArchive, MeshCacheFormat, MeshSeqReadOptions, PointCacheKind,
+        },
+        usd::{self, UsdStage},
     },
     scene::Object,
 };
+use memmap2::Mmap;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 const PTCACHE_EXTERNAL: i64 = 1 << 9;
 
-/// Full per-frame evaluated mesh from a topology-changing cache (e.g. USD
-/// `MESH_SEQUENCE_CACHE`), together with any non-color generic primvars.
+// Blender `MeshSeqCacheModifierData.read_flag` bits (DNA_modifier_types.h).
+const MOD_MESHSEQ_READ_VERT: i64 = 1 << 0;
+const MOD_MESHSEQ_READ_POLY: i64 = 1 << 1;
+const MOD_MESHSEQ_READ_UV: i64 = 1 << 2;
+const MOD_MESHSEQ_READ_COLOR: i64 = 1 << 3;
+const MOD_MESHSEQ_INTERPOLATE_VERTICES: i64 = 1 << 4;
+const MOD_MESHSEQ_READ_ATTRIBUTES: i64 = 1 << 5;
+
+// Blender `CacheFile.velocity_unit` enum values (DNA_cachefile_types.h).
+const CACHEFILE_VELOCITY_UNIT_FRAME: i64 = 0;
+
+/// Number of recently used archive handles kept open in the process-wide LRU
+/// pool (bounds open mappings during long `is_sequence` scrubs without ever
+/// rejecting a file of any size).
+const ARCHIVE_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
+enum MappedBytes {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl MappedBytes {
+    fn open(path: &Path, len: u64) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::Owned(Vec::new()));
+        }
+        if let Ok(file) = File::open(path) {
+            // SAFETY: Read-only mapping of a regular cache file; callers treat
+            // the bytes as immutable and validate every offset/span.
+            if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                return Some(Self::Mmap(mmap));
+            }
+        }
+        cache::read_file_bounded(path).map(Self::Owned)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CachedArchive {
+    Alembic {
+        bytes: Arc<MappedBytes>,
+        index: Arc<AlembicArchive>,
+    },
+    Usd {
+        stage: Arc<UsdStage>,
+    },
+}
+
+struct ArchiveEntry {
+    stamp: FileStamp,
+    last_used: u64,
+    archive: CachedArchive,
+}
+
+#[derive(Default)]
+struct ArchivePool {
+    tick: u64,
+    entries: HashMap<PathBuf, ArchiveEntry>,
+}
+
+impl ArchivePool {
+    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<CachedArchive> {
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            self.entries.remove(path);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(entry.archive.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, archive: CachedArchive) {
+        if self.entries.len() >= ARCHIVE_CACHE_SLOTS
+            && !self.entries.contains_key(&path)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            path,
+            ArchiveEntry {
+                stamp,
+                last_used: self.tick,
+                archive,
+            },
+        );
+    }
+}
+
+fn archive_pool() -> &'static Mutex<ArchivePool> {
+    static POOL: OnceLock<Mutex<ArchivePool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(ArchivePool::default()))
+}
+
+fn open_alembic_cached(
+    path: &Path,
+) -> std::result::Result<(Arc<MappedBytes>, Arc<AlembicArchive>), String> {
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| "could not stat cache file".to_owned())?;
+    let stamp = FileStamp::from_meta(&meta);
+    if let Ok(mut pool) = archive_pool().lock()
+        && let Some(CachedArchive::Alembic { bytes, index }) = pool.get(path, stamp)
+    {
+        return Ok((bytes, index));
+    }
+    let bytes = Arc::new(
+        MappedBytes::open(path, meta.len())
+            .ok_or_else(|| "could not read cache file".to_owned())?,
+    );
+    let index = Arc::new(AlembicArchive::parse(bytes.as_slice())?);
+    if let Ok(mut pool) = archive_pool().lock() {
+        pool.insert(
+            path.to_path_buf(),
+            stamp,
+            CachedArchive::Alembic {
+                bytes: Arc::clone(&bytes),
+                index: Arc::clone(&index),
+            },
+        );
+    }
+    Ok((bytes, index))
+}
+
+fn open_usd_cached(path: &Path) -> std::result::Result<Arc<UsdStage>, String> {
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| "could not stat cache file".to_owned())?;
+    let stamp = FileStamp::from_meta(&meta);
+    if let Ok(mut pool) = archive_pool().lock()
+        && let Some(CachedArchive::Usd { stage }) = pool.get(path, stamp)
+    {
+        return Ok(stage);
+    }
+    let bytes = MappedBytes::open(path, meta.len())
+        .ok_or_else(|| "could not read cache file".to_owned())?;
+    let stage = Arc::new(usd::parse_usd_stage(bytes.as_slice())?);
+    if let Ok(mut pool) = archive_pool().lock() {
+        pool.insert(
+            path.to_path_buf(),
+            stamp,
+            CachedArchive::Usd {
+                stage: Arc::clone(&stage),
+            },
+        );
+    }
+    Ok(stage)
+}
+
+/// Full per-frame evaluated mesh from a `MESH_SEQUENCE_CACHE` modifier
+/// (Alembic Ogawa or USD), together with generic attributes and optional
+/// per-vertex velocities in Z-up object-local units/second.
 #[derive(Clone, Debug)]
 pub(in crate::blend_bridge) struct StagedCache {
     pub mesh: Mesh,
     pub generic_attributes: Vec<GenericAttribute>,
+    pub velocities: Option<Vec<[f32; 3]>>,
+    pub topology_varying: bool,
 }
 
 pub(super) fn is_cache_modifier(kind: &str) -> bool {
@@ -579,7 +781,7 @@ fn mesh_cache_positions(
     Some(positions)
 }
 
-enum SeqCacheOutcome {
+pub(in crate::blend_bridge) enum SeqCacheOutcome {
     FullMesh(Box<StagedCache>),
     Positions(Vec<[f32; 3]>),
     Warn(String),
@@ -596,6 +798,36 @@ fn is_usd_extension(path: &Path) -> bool {
         })
 }
 
+fn base_mesh_counts(file: &Blend<'_>, data_old: u64) -> Option<(usize, usize, usize)> {
+    let raw = file.get(data_old).filter(|x| x.ty() == "Mesh")?;
+    let verts = usize::try_from(raw.int("verts_num").max(raw.int("totvert"))).ok()?;
+    let faces = usize::try_from(raw.int("faces_num").max(raw.int("totpoly"))).ok()?;
+    let corners = usize::try_from(raw.int("corners_num").max(raw.int("totloop"))).ok()?;
+    Some((verts, faces, corners))
+}
+
+/// Evaluate a single object's leading `MESH_SEQUENCE_CACHE` modifier at `frame`
+/// (used by `motion_samples` for shutter sampling and velocity motion blur).
+pub(in crate::blend_bridge) fn stage_sequence_cache_for_object(
+    file: &Blend<'_>,
+    dir: &Path,
+    object: &Object,
+    frame: f64,
+) -> Option<SeqCacheOutcome> {
+    let m = object
+        .modifiers
+        .iter()
+        .find(|m| m.show_render && !super::skip_in_stack(&m.kind))?;
+    if m.kind != "MESH_SEQUENCE_CACHE" {
+        return None;
+    }
+    let value = file.get(m.old)?;
+    let fps = saved_fps(file);
+    Some(stage_sequence_cache(
+        object, &m.name, value, file, dir, frame, fps,
+    ))
+}
+
 fn stage_sequence_cache(
     object: &Object,
     mod_name: &str,
@@ -609,11 +841,16 @@ fn stage_sequence_cache(
         return SeqCacheOutcome::Disabled;
     }
     let read_flag = value.int("read_flag");
-    // read_flag bit 0 (MOD_MESHSEQ_READ_VERT) = 1. When read_flag == 0, default to reading verts
-    // only if explicitly set; Blender initializes read_flag with VERT|POLY|UV|COLOR.
-    if read_flag & 1 == 0 {
+    let read_vert = read_flag & MOD_MESHSEQ_READ_VERT != 0;
+    if !read_vert {
         return SeqCacheOutcome::Disabled;
     }
+    let read_poly = read_flag & MOD_MESHSEQ_READ_POLY != 0;
+    let read_uv = read_flag & MOD_MESHSEQ_READ_UV != 0;
+    let read_color = read_flag & MOD_MESHSEQ_READ_COLOR != 0;
+    let interpolate = read_flag & MOD_MESHSEQ_INTERPOLATE_VERTICES != 0;
+    let read_attributes = read_flag & MOD_MESHSEQ_READ_ATTRIBUTES != 0;
+
     let Some(cache_file) = value.follow("cache_file") else {
         return SeqCacheOutcome::Warn(format!(
             "Object '{}': MESH_SEQUENCE_CACHE '{}' has no CacheFile assigned — geometry will hold authored mesh",
@@ -649,23 +886,73 @@ fn stage_sequence_cache(
 
     let cf_type = cache_file.int("type");
     let object_path = c_string(value, "object_path");
-    let interpolate = read_flag & (1 << 4) != 0;
+    let velocity_name = c_string(cache_file, "velocity_name");
+    let velocity_unit = if cache_file.field("velocity_unit").is_some() {
+        cache_file.int("velocity_unit")
+    } else {
+        1 // SECOND
+    };
+    let velocity_scale = if value.field("velocity_scale").is_some() {
+        value.float("velocity_scale")
+    } else {
+        1.0
+    };
+    let velocity_factor = if velocity_scale.is_finite() {
+        if velocity_unit == CACHEFILE_VELOCITY_UNIT_FRAME {
+            velocity_scale * fps as f32
+        } else {
+            velocity_scale
+        }
+    } else {
+        0.0
+    };
+    let material_names: Vec<String> = object
+        .material_slots
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+
+    // Blender 5.3 applies `CacheFile.scale` to object transforms at import /
+    // TransformCache time, never to `MESH_SEQUENCE_CACHE` local vertex coordinates.
+    let opts = MeshSeqReadOptions {
+        read_vert,
+        read_poly,
+        read_uv,
+        read_color,
+        read_attributes,
+        interpolate,
+        scale: 1.0,
+        velocity_name: &velocity_name,
+        velocity_factor,
+        material_names: &material_names,
+    };
 
     // USD cache (CACHEFILE_TYPE_USD == 2, or inferred from .usd/.usda/.usdc extension).
     if cf_type == 2 || (cf_type == 0 && is_usd_extension(&path)) {
-        let Some(data) = cache::read_file_bounded(&path) else {
-            return SeqCacheOutcome::Warn(format!(
-                "Object '{}': MESH_SEQUENCE_CACHE '{}' could not read USD cache '{}' — geometry will hold authored mesh",
-                object.name,
-                mod_name,
-                path.display()
-            ));
+        let stage = match open_usd_cached(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                return SeqCacheOutcome::Warn(format!(
+                    "Object '{}': MESH_SEQUENCE_CACHE '{}' could not read USD cache '{}': {err} — geometry will hold authored mesh",
+                    object.name,
+                    mod_name,
+                    path.display()
+                ));
+            }
         };
-        let scale = cache_file.float("scale");
-        return match usd::read_usd_mesh(&data, &object_path, cache_frame, interpolate, scale) {
+        if !read_poly
+            && let Some((base_verts, _, _)) = base_mesh_counts(file, object.data)
+            && let Some(pts) = stage.positions_at(&object_path, cache_frame, interpolate, 1.0)
+            && pts.len() == base_verts
+        {
+            return SeqCacheOutcome::Positions(pts);
+        }
+        return match stage.read_mesh(&object_path, cache_frame, &opts) {
             Ok(usd_frame) => SeqCacheOutcome::FullMesh(Box::new(StagedCache {
                 mesh: usd_frame.mesh,
                 generic_attributes: usd_frame.generic_attributes,
+                velocities: usd_frame.velocities,
+                topology_varying: usd_frame.topology_varying,
             })),
             Err(err) => SeqCacheOutcome::Warn(format!(
                 "Object '{}': MESH_SEQUENCE_CACHE '{}' failed to evaluate USD '{}': {err} — geometry will hold authored mesh",
@@ -701,26 +988,56 @@ fn stage_sequence_cache(
                 object.name, mod_name
             ));
         };
-        let Ok(mesh) = file.mesh(object.data) else {
-            return SeqCacheOutcome::Warn(format!(
-                "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') cannot evaluate without a base mesh",
+        let (bytes, index) = match open_alembic_cached(&path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return SeqCacheOutcome::Warn(format!(
+                    "Object '{}': MESH_SEQUENCE_CACHE '{}' could not read Alembic '{}': {err} — geometry will hold authored mesh",
+                    object.name,
+                    mod_name,
+                    path.display()
+                ));
+            }
+        };
+        let data = bytes.as_slice();
+
+        // Fixed-topology fast path: skip rebuilding edges, faces, and attributes
+        // when only vertex positions are requested, or when the archive has
+        // constant topology matching the authored mesh and no extra/varying layers.
+        if let Some((base_verts, base_faces, base_corners)) = base_mesh_counts(file, object.data) {
+            let can_fast_path = if !read_poly {
+                true
+            } else if let Some(info) = index.fixed_topology_info(data, &object_path) {
+                !info.has_varying_extra_layers
+                    && !info.has_velocities
+                    && !info.has_extra_layers
+                    && info.face_count == base_faces
+                    && info.corner_count == base_corners
+            } else {
+                false
+            };
+            if can_fast_path
+                && let Some(positions) = index.positions_at(data, &object_path, time, interpolate)
+                && positions.len() == base_verts
+            {
+                return SeqCacheOutcome::Positions(positions);
+            }
+        }
+
+        return match index.read_mesh(data, &object_path, time, &opts) {
+            Ok(abc_frame) => SeqCacheOutcome::FullMesh(Box::new(StagedCache {
+                mesh: abc_frame.mesh,
+                generic_attributes: abc_frame.generic_attributes,
+                velocities: abc_frame.velocities,
+                topology_varying: abc_frame.topology_varying,
+            })),
+            Err(err) => SeqCacheOutcome::Warn(format!(
+                "Object '{}': MESH_SEQUENCE_CACHE '{}' failed to evaluate Alembic '{}': {err} — geometry will hold authored mesh",
                 object.name,
                 mod_name,
                 path.display()
-            ));
+            )),
         };
-        if let Some(data) = cache::read_file_bounded(&path)
-            && let Some(positions) = cache::alembic_positions(&data, &object_path, time, interpolate)
-            && positions.len() == mesh.positions.len()
-        {
-            return SeqCacheOutcome::Positions(positions);
-        }
-        return SeqCacheOutcome::Warn(format!(
-            "Object '{}': MESH_SEQUENCE_CACHE '{}' (Alembic '{}') is unsupported or topology-changing (only fixed-topology Alembic Ogawa and native USD .usd/.usda/.usdc caches are supported) — geometry will hold authored mesh",
-            object.name,
-            mod_name,
-            path.display()
-        ));
     }
 
     SeqCacheOutcome::Warn(format!(

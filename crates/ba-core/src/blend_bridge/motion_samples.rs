@@ -209,7 +209,17 @@ pub(in crate::blend_bridge) fn normals(
     center: usize,
     limit: usize,
 ) -> Option<(u32, Vec<f32>)> {
-    let mut mesh = file.mesh(object.data).ok()?;
+    let mesh = file.mesh(object.data).ok()?;
+    normals_for_mesh(mesh, positions, center, limit, false)
+}
+
+fn normals_for_mesh(
+    mut mesh: Mesh,
+    positions: &[&Vec<[f32; 3]>],
+    center: usize,
+    limit: usize,
+    preserve_custom: bool,
+) -> Option<(u32, Vec<f32>)> {
     if mesh.positions.len() != positions.first()?.len()
         || mesh
             .positions
@@ -219,6 +229,32 @@ pub(in crate::blend_bridge) fn normals(
             > limit
     {
         return None;
+    }
+    if preserve_custom && mesh.custom_normals.is_some() {
+        let reference = crate::blend_bridge::geometry::lower(&mesh, vec![GEOMETRY]).ok()?;
+        let expected = if reference.corner_normals {
+            reference.indices.len().checked_mul(3)?
+        } else {
+            positions[center].len()
+        };
+        if reference.normals.len() != expected
+            || expected.checked_mul(positions.len())?.checked_mul(12)? > limit
+        {
+            return None;
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(expected.checked_mul(positions.len())?.checked_mul(3)?)
+            .ok()?;
+        for _ in 0..positions.len() {
+            values.extend(reference.normals.iter().flatten().copied());
+        }
+        let corners = if reference.corner_normals {
+            u32::try_from(expected).ok()?
+        } else {
+            0
+        };
+        return Some((corners, values));
     }
     mesh.normals.clear();
     mesh.custom_normals = None;
@@ -322,13 +358,214 @@ pub(in crate::blend_bridge) fn normals(
     };
     Some((corners, values))
 }
+fn is_solo_seq_cache(object: &Object) -> bool {
+    if object.ty != ObjectType::Mesh {
+        return false;
+    }
+    let mut active = object
+        .modifiers
+        .iter()
+        .filter(|m| m.show_render && !crate::blend_bridge::eval::skip_in_stack(&m.kind));
+    active
+        .next()
+        .is_some_and(|m| m.kind == "MESH_SEQUENCE_CACHE")
+        && active.next().is_none()
+}
+
+fn integrate_velocity_steps(
+    center: &[[f32; 3]],
+    velocities: &[[f32; 3]],
+    step_times_sec: &[f32],
+) -> Option<Vec<Vec<[f32; 3]>>> {
+    if center.is_empty() || velocities.len() != center.len() {
+        return None;
+    }
+    if !velocities
+        .iter()
+        .flatten()
+        .any(|&v| v.is_finite() && v != 0.0)
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(step_times_sec.len());
+    for &dt in step_times_sec {
+        if dt == 0.0 {
+            out.push(center.to_vec());
+            continue;
+        }
+        let mut pts = Vec::new();
+        pts.try_reserve_exact(center.len()).ok()?;
+        for (p, v) in center.iter().zip(velocities) {
+            let q = [p[0] + v[0] * dt, p[1] + v[1] * dt, p[2] + v[2] * dt];
+            if !q.iter().all(|&c| finite(c)) {
+                return None;
+            }
+            pts.push(q);
+        }
+        out.push(pts);
+    }
+    Some(out)
+}
+
+struct PackedDeform {
+    vertices: u32,
+    positions: Vec<f32>,
+    corners: u32,
+    normals: Vec<f32>,
+}
+
+fn seq_cache_deform(
+    file: &Blend<'_>,
+    dir: &Path,
+    object: &Object,
+    base_frame: f32,
+    step_rel_frames: &[f32],
+    step_times_sec: &[f32],
+    center_idx: usize,
+) -> Result<Option<PackedDeform>> {
+    use crate::blend_bridge::eval::cache_geometry::{SeqCacheOutcome, stage_sequence_cache_for_object};
+    let Some(center_out) =
+        stage_sequence_cache_for_object(file, dir, object, f64::from(base_frame))
+    else {
+        return Ok(None);
+    };
+    let pack = |steps: &[Vec<[f32; 3]>], corners: u32, shading: Vec<f32>| -> Result<PackedDeform> {
+        let vertices = steps[0].len();
+        let mut flat = Vec::new();
+        flat.try_reserve_exact(
+            steps
+                .len()
+                .checked_mul(vertices)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| anyhow::anyhow!("motion vertex count overflow"))?,
+        )?;
+        for pts in steps {
+            for p in pts {
+                flat.extend_from_slice(p);
+            }
+        }
+        Ok(PackedDeform {
+            vertices: u32::try_from(vertices)?,
+            positions: flat,
+            corners,
+            normals: shading,
+        })
+    };
+
+    match center_out {
+        SeqCacheOutcome::FullMesh(staged) => {
+            if staged.mesh.positions.is_empty() {
+                return Ok(None);
+            }
+            let mut sampled: Option<Vec<Vec<[f32; 3]>>> = None;
+            let mut used_velocity = false;
+            if !staged.topology_varying {
+                let mut steps = Vec::with_capacity(step_rel_frames.len());
+                let mut all_same_topo = true;
+                let mut differs = false;
+                for (i, &rel) in step_rel_frames.iter().enumerate() {
+                    if i == center_idx {
+                        steps.push(staged.mesh.positions.clone());
+                        continue;
+                    }
+                    match stage_sequence_cache_for_object(
+                        file,
+                        dir,
+                        object,
+                        f64::from(base_frame + rel),
+                    ) {
+                        Some(SeqCacheOutcome::FullMesh(other))
+                            if other.mesh.positions.len() == staged.mesh.positions.len()
+                                && other.mesh.face_offsets == staged.mesh.face_offsets
+                                && other.mesh.corner_verts == staged.mesh.corner_verts
+                                && other.mesh.positions.iter().flatten().all(|&c| finite(c)) =>
+                        {
+                            differs |= other.mesh.positions != staged.mesh.positions;
+                            steps.push(other.mesh.positions);
+                        }
+                        _ => {
+                            all_same_topo = false;
+                            break;
+                        }
+                    }
+                }
+                if all_same_topo && differs {
+                    sampled = Some(steps);
+                }
+            }
+            if sampled.is_none()
+                && let Some(vels) = staged.velocities.as_deref()
+                && let Some(steps) =
+                    integrate_velocity_steps(&staged.mesh.positions, vels, step_times_sec)
+            {
+                sampled = Some(steps);
+                used_velocity = true;
+            }
+            let Some(steps) = sampled else {
+                return Ok(None);
+            };
+            let refs: Vec<&Vec<[f32; 3]>> = steps.iter().collect();
+            let (corners, shading) = normals_for_mesh(
+                staged.mesh,
+                &refs,
+                center_idx,
+                usize::MAX,
+                used_velocity,
+            )
+            .unwrap_or_default();
+            Ok(Some(pack(&steps, corners, shading)?))
+        }
+        SeqCacheOutcome::Positions(center_pts) => {
+            if center_pts.is_empty() {
+                return Ok(None);
+            }
+            let mut steps = Vec::with_capacity(step_rel_frames.len());
+            let mut differs = false;
+            for (i, &rel) in step_rel_frames.iter().enumerate() {
+                if i == center_idx {
+                    steps.push(center_pts.clone());
+                    continue;
+                }
+                match stage_sequence_cache_for_object(
+                    file,
+                    dir,
+                    object,
+                    f64::from(base_frame + rel),
+                ) {
+                    Some(SeqCacheOutcome::Positions(pts))
+                        if pts.len() == center_pts.len()
+                            && pts.iter().flatten().all(|&c| finite(c)) =>
+                    {
+                        differs |= pts != center_pts;
+                        steps.push(pts);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            if !differs {
+                return Ok(None);
+            }
+            let refs: Vec<&Vec<[f32; 3]>> = steps.iter().collect();
+            let (corners, shading) =
+                normals(file, object, &refs, center_idx, usize::MAX).unwrap_or_default();
+            Ok(Some(pack(&steps, corners, shading)?))
+        }
+        SeqCacheOutcome::Warn(_) | SeqCacheOutcome::Disabled => Ok(None),
+    }
+}
+
 pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<()> {
     let [open, close] = scene.render.shutter;
     if !(open.is_finite() && close.is_finite())
         || open == close
         || !(open <= 0. && close >= 0.)
         || scene.assets.0.values().any(|data| data.starts_with(MAGIC))
-        || (file.actions().next().is_none() && !frame_data::has_bindings(file))
+    {
+        return Ok(());
+    }
+    if file.actions().next().is_none()
+        && !frame_data::has_bindings(file)
+        && !file.objects().any(|o| is_solo_seq_cache(&o))
     {
         return Ok(());
     }
@@ -502,6 +739,22 @@ pub(super) fn import(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Result<
                     }
                 }
                 deform = Some((u32::try_from(vertices)?, flat));
+            }
+        } else if deform_enabled && is_solo_seq_cache(object) {
+            let step_rel: Vec<f32> = relative.iter().copied().step_by(stride).collect();
+            let step_times: Vec<f32> = times.iter().copied().step_by(stride).collect();
+            if let Some(packed) = seq_cache_deform(
+                file,
+                dir,
+                object,
+                base_frame,
+                &step_rel,
+                &step_times,
+                zero / stride,
+            )? {
+                deform = Some((packed.vertices, packed.positions));
+                corners = packed.corners;
+                shading = packed.normals;
             }
         }
         if transform.is_none() && deform.is_none() {

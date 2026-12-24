@@ -1325,6 +1325,15 @@ fn lower_in_with_cage_impl(
         let mut working = cached_mesh.clone();
         working.old = mesh.old;
         working.name = mesh.name.clone();
+        // Preserve a secondary UV map selected by `shader_attributes.rs`.
+        if mesh.uvs.len() == working.corner_verts.len()
+            && working
+                .uv_maps
+                .iter()
+                .any(|u| std::sync::Arc::ptr_eq(&u.values, &mesh.uvs))
+        {
+            working.uvs = std::sync::Arc::clone(&mesh.uvs);
+        }
         // Preserve any staged custom attributes that `shader_attributes.rs`
         // attached to `mesh.colors` (prefix `.ba_stage.`).
         for staged_attr in &mesh.colors {
