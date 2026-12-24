@@ -11,12 +11,14 @@ mod assembly;
 mod bvh;
 #[cfg(test)]
 mod geometry;
+pub mod cache;
 mod gpu;
 pub mod measure;
 mod membrane;
 mod seam;
 mod sim;
 mod types;
+pub use assembly::fold_angle;
 pub use sim::Simulation;
 pub use types::*;
 

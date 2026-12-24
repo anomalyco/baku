@@ -10,7 +10,11 @@ publish = false
 [dependencies]
 ba-eval-gpu = { path = "../ba-eval-gpu" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+blake3.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 serde.workspace = true
 wgpu = "30"
+
+[build-dependencies]
+blake3.workspace = true

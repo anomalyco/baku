@@ -65,7 +65,7 @@ pub(crate) struct Assembly {
 }
 
 /// Signed dihedral angle over the edge `a`–`b`; 0 is flat.
-pub(crate) fn fold_angle(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f32 {
+pub fn fold_angle(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f32 {
     let e = b - a;
     let l = e.cross(c - a);
     let r = (d - a).cross(e);
