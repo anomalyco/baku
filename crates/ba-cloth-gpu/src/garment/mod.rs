@@ -12,8 +12,8 @@ mod bend;
 #[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
 mod bvh;
 pub mod cache;
-mod fabrics;
 mod chamber;
+mod fabrics;
 #[cfg(test)]
 mod geometry;
 mod gpu;
