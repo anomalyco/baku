@@ -1,0 +1,981 @@
+namespace baku_client
+
+// Packed little-endian binary codecs for generic ba-ext v2 wire formats:
+//   BLV2 (0x32564C42) — extension v2 catalog listing
+//   BPN2 (0x324E5042) — baku.panel/2 declarative binary panel
+//   BOV1 (0x31564F42) — baku.overlay/1 declarative 3D overlay primitives
+//   BEV2 (0x32564542) — in-process/remote evaluator mesh + bone output
+//   BVE1 (0x31455642) — viewport overlay pointer event
+// Zero JSON. Zero domain-specific hardcoding.
+
+pub const BLV2_MAGIC: u32 = 0x32564C42
+pub const BPN2_MAGIC: u32 = 0x324E5042
+pub const BOV1_MAGIC: u32 = 0x31564F42
+pub const BEV2_MAGIC: u32 = 0x32564542
+pub const BVE1_MAGIC: u32 = 0x31455642
+
+pub const BLV2_VERSION: u16 = 2
+pub const BPN2_VERSION: u16 = 2
+pub const BOV1_VERSION: u16 = 1
+pub const BEV2_VERSION: u16 = 2
+
+pub const CTRL_SLIDER_F32: u8 = 0
+pub const CTRL_SLIDER_I32: u8 = 1
+pub const CTRL_DROPDOWN: u8 = 2
+pub const CTRL_TOGGLE: u8 = 3
+pub const CTRL_BITMASK: u8 = 4
+pub const CTRL_BLEND_PAD_2D: u8 = 5
+pub const CTRL_BLEND_TRIANGLE_3: u8 = 6
+pub const CTRL_ACTION_BUTTON: u8 = 7
+pub const CTRL_GROUP: u8 = 8
+pub const CTRL_READOUT: u8 = 9
+
+pub const BIND_SLOT_OFFSET: u8 = 0
+pub const BIND_PARAM_ID: u8 = 1
+pub const BIND_OP_CALL: u8 = 2
+
+pub const PRIM_POINT: u8 = 0
+pub const PRIM_SEGMENT: u8 = 1
+pub const PRIM_RING: u8 = 2
+pub const PRIM_SPLINE: u8 = 3
+pub const PRIM_HANDLE: u8 = 4
+
+pub const BVE1_PHASE_START: u8 = 0
+pub const BVE1_PHASE_MOVE: u8 = 1
+pub const BVE1_PHASE_END: u8 = 2
+pub const BVE1_PHASE_CANCEL: u8 = 3
+
+pub const BVE1_BYTE_LEN: u64 = 40
+
+// ---- Low-level bounded little-endian binary reader/writer helpers ----
+
+@derive(Copy)
+struct BinReader {
+    data: [u8]
+    at: u64 = 0
+}
+
+@inline
+fn BinReader.take(mut r: BinReader, n: u64) -> u64 fails { WireError } {
+    if r.at > r.data.len || n > r.data.len - r.at { fail WireError.Invalid }
+    let start = r.at
+    r.at += n
+    start
+}
+
+@inline
+fn BinReader.u8(mut r: BinReader) -> u8 fails { WireError } {
+    let at = r.take(1)?
+    r.data[at]
+}
+
+@inline
+fn BinReader.u16(mut r: BinReader) -> u16 fails { WireError } {
+    let at = r.take(2)?
+    std.bytes.load_u16_le(r.data, at)
+}
+
+@inline
+fn BinReader.u32(mut r: BinReader) -> u32 fails { WireError } {
+    let at = r.take(4)?
+    std.bytes.load_u32_le(r.data, at)
+}
+
+@inline
+fn BinReader.i32(mut r: BinReader) -> i32 fails { WireError } {
+    let raw = r.u32()?.to_i64()
+    if raw >= 2147483648i64 { (raw - 4294967296i64).to_i32() } else { raw.to_i32() }
+}
+
+@inline
+fn BinReader.u64(mut r: BinReader) -> u64 fails { WireError } {
+    let at = r.take(8)?
+    std.bytes.load_u64_le(r.data, at)
+}
+
+@inline
+fn BinReader.f32(mut r: BinReader) -> f32 fails { WireError } {
+    let at = r.take(4)?
+    let v = read_float(r.data, at)
+    if !std.f32.is_finite(v) { fail WireError.Invalid }
+    v
+}
+
+fn BinReader.string(mut r: BinReader) -> str fails { WireError } {
+    let n = r.u32()?.to_u64()
+    if n > HEADER_LIMIT { fail WireError.Invalid }
+    let at = r.take(n)?
+    std.text.from_utf8_slice(r.data[at .. at + n]) ?? fail WireError.Invalid
+}
+
+fn BinReader.blob(mut r: BinReader, n: u64) -> Vec<u8> fails { WireError } {
+    if n > SNAPSHOT_LIMIT { fail WireError.Invalid }
+    let at = r.take(n)?
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(r.data[at .. at + n])
+    out
+}
+
+fn bin_push_i32(mut b: std.bytes.Bytes, v: i32) {
+    let u: u32 = if v < 0 { (4294967296i64 + v.to_i64()).to_u32() } else { v.to_u32() }
+    b.push_u32_le(u)
+}
+
+fn bin_push_f32(mut b: std.bytes.Bytes, v: f32) fails { WireError } {
+    if !std.f32.is_finite(v) { fail WireError.Invalid }
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+fn bin_push_str(mut b: std.bytes.Bytes, s: str) fails { WireError } {
+    if s.len > HEADER_LIMIT { fail WireError.Invalid }
+    b.push_u32_le(s.len.to_u32())
+    b.push_str(s)
+}
+
+fn bin_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(b.len())
+    out.push_bytes(b.view_of())
+    out
+}
+
+// ---- 1. BLV2 (Extension v2 catalog) ----
+
+pub struct ExtV2OpDesc {
+    pub name: str = ""
+    pub doc: str = ""
+    pub req_tag: u32 = 0
+    pub resp_tag: u32 = 0
+    pub flags: u32 = 0
+}
+
+pub struct ExtV2SlotDesc {
+    pub slot_id: str = ""
+    pub magic: u32 = 0
+    pub version: u32 = 0
+    pub byte_size: u32 = 0
+    pub blendable: u8 = 0
+}
+
+pub struct ExtV2EvalDesc {
+    pub eval_id: str = ""
+    pub slot_id: str = ""
+    pub flags: u32 = 0
+}
+
+pub struct ExtV2PanelDesc {
+    pub panel_id: str = ""
+    pub title: str = ""
+    pub slot_id: str = ""
+    pub flags: u32 = 0
+}
+
+pub struct ExtV2OverlayDesc {
+    pub overlay_id: str = ""
+    pub slot_id: str = ""
+    pub flags: u32 = 0
+}
+
+pub struct ExtV2Meta {
+    pub ext_id: str = ""
+    pub version: str = ""
+    pub name: str = ""
+    pub summary: str = ""
+    pub library_path: str = ""
+    pub ops: Vec<ExtV2OpDesc> = []
+    pub slots: Vec<ExtV2SlotDesc> = []
+    pub evaluators: Vec<ExtV2EvalDesc> = []
+    pub panels: Vec<ExtV2PanelDesc> = []
+    pub overlays: Vec<ExtV2OverlayDesc> = []
+}
+
+pub fn decode_blv2(bytes: [u8]) -> Option<Vec<ExtV2Meta>> {
+    let r = BinReader { data: bytes }
+    let .Ok(magic) = try r.u32() else { return .None }
+    let .Ok(ver) = try r.u16() else { return .None }
+    let .Ok(count) = try r.u16() else { return .None }
+    if magic != BLV2_MAGIC || ver != BLV2_VERSION { return .None }
+    let exts = Vec.with_capacity<ExtV2Meta>(count.to_u64())
+    for _i in 0..count.to_u64() {
+        let .Ok(ext_id) = try r.string() else { return .None }
+        let .Ok(version) = try r.string() else { return .None }
+        let .Ok(name) = try r.string() else { return .None }
+        let .Ok(summary) = try r.string() else { return .None }
+        let .Ok(library_path) = try r.string() else { return .None }
+
+        let .Ok(op_count) = try r.u16() else { return .None }
+        let ops = Vec.with_capacity<ExtV2OpDesc>(op_count.to_u64())
+        for _j in 0..op_count.to_u64() {
+            let .Ok(oname) = try r.string() else { return .None }
+            let .Ok(odoc) = try r.string() else { return .None }
+            let .Ok(req_tag) = try r.u32() else { return .None }
+            let .Ok(resp_tag) = try r.u32() else { return .None }
+            let .Ok(flags) = try r.u32() else { return .None }
+            ops.push(ExtV2OpDesc { name: oname, doc: odoc, req_tag, resp_tag, flags })
+        }
+
+        let .Ok(slot_count) = try r.u16() else { return .None }
+        let slots = Vec.with_capacity<ExtV2SlotDesc>(slot_count.to_u64())
+        for _j in 0..slot_count.to_u64() {
+            let .Ok(slot_id) = try r.string() else { return .None }
+            let .Ok(smagic) = try r.u32() else { return .None }
+            let .Ok(sversion) = try r.u32() else { return .None }
+            let .Ok(byte_size) = try r.u32() else { return .None }
+            let .Ok(blendable) = try r.u8() else { return .None }
+            slots.push(ExtV2SlotDesc { slot_id, magic: smagic, version: sversion, byte_size, blendable })
+        }
+
+        let .Ok(eval_count) = try r.u16() else { return .None }
+        let evaluators = Vec.with_capacity<ExtV2EvalDesc>(eval_count.to_u64())
+        for _j in 0..eval_count.to_u64() {
+            let .Ok(eval_id) = try r.string() else { return .None }
+            let .Ok(slot_id) = try r.string() else { return .None }
+            let .Ok(flags) = try r.u32() else { return .None }
+            evaluators.push(ExtV2EvalDesc { eval_id, slot_id, flags })
+        }
+
+        let .Ok(panel_count) = try r.u16() else { return .None }
+        let panels = Vec.with_capacity<ExtV2PanelDesc>(panel_count.to_u64())
+        for _j in 0..panel_count.to_u64() {
+            let .Ok(panel_id) = try r.string() else { return .None }
+            let .Ok(title) = try r.string() else { return .None }
+            let .Ok(slot_id) = try r.string() else { return .None }
+            let .Ok(flags) = try r.u32() else { return .None }
+            panels.push(ExtV2PanelDesc { panel_id, title, slot_id, flags })
+        }
+
+        let .Ok(ov_count) = try r.u16() else { return .None }
+        let overlays = Vec.with_capacity<ExtV2OverlayDesc>(ov_count.to_u64())
+        for _j in 0..ov_count.to_u64() {
+            let .Ok(overlay_id) = try r.string() else { return .None }
+            let .Ok(slot_id) = try r.string() else { return .None }
+            let .Ok(flags) = try r.u32() else { return .None }
+            overlays.push(ExtV2OverlayDesc { overlay_id, slot_id, flags })
+        }
+
+        exts.push(ExtV2Meta { ext_id, version, name, summary, library_path, ops, slots, evaluators, panels, overlays })
+    }
+    if r.at != bytes.len { return .None }
+    .Some(move exts)
+}
+
+pub fn encode_blv2(exts: Vec<ExtV2Meta>) -> Option<Vec<u8>> {
+    if exts.len() > 65535 { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(BLV2_MAGIC)
+    b.push_u16_le(BLV2_VERSION)
+    b.push_u16_le(exts.len().to_u16())
+    for e in exts {
+        if (try bin_push_str(mut b, e.ext_id)).is_err() ||
+           (try bin_push_str(mut b, e.version)).is_err() ||
+           (try bin_push_str(mut b, e.name)).is_err() ||
+           (try bin_push_str(mut b, e.summary)).is_err() ||
+           (try bin_push_str(mut b, e.library_path)).is_err() { return .None }
+        if e.ops.len() > 65535 || e.slots.len() > 65535 || e.evaluators.len() > 65535 ||
+           e.panels.len() > 65535 || e.overlays.len() > 65535 { return .None }
+
+        b.push_u16_le(e.ops.len().to_u16())
+        for op in e.ops {
+            if (try bin_push_str(mut b, op.name)).is_err() || (try bin_push_str(mut b, op.doc)).is_err() { return .None }
+            b.push_u32_le(op.req_tag)
+            b.push_u32_le(op.resp_tag)
+            b.push_u32_le(op.flags)
+        }
+        b.push_u16_le(e.slots.len().to_u16())
+        for sl in e.slots {
+            if (try bin_push_str(mut b, sl.slot_id)).is_err() { return .None }
+            b.push_u32_le(sl.magic)
+            b.push_u32_le(sl.version)
+            b.push_u32_le(sl.byte_size)
+            b.push_byte(sl.blendable)
+        }
+        b.push_u16_le(e.evaluators.len().to_u16())
+        for ev in e.evaluators {
+            if (try bin_push_str(mut b, ev.eval_id)).is_err() || (try bin_push_str(mut b, ev.slot_id)).is_err() { return .None }
+            b.push_u32_le(ev.flags)
+        }
+        b.push_u16_le(e.panels.len().to_u16())
+        for pn in e.panels {
+            if (try bin_push_str(mut b, pn.panel_id)).is_err() ||
+               (try bin_push_str(mut b, pn.title)).is_err() ||
+               (try bin_push_str(mut b, pn.slot_id)).is_err() { return .None }
+            b.push_u32_le(pn.flags)
+        }
+        b.push_u16_le(e.overlays.len().to_u16())
+        for ov in e.overlays {
+            if (try bin_push_str(mut b, ov.overlay_id)).is_err() || (try bin_push_str(mut b, ov.slot_id)).is_err() { return .None }
+            b.push_u32_le(ov.flags)
+        }
+    }
+    .Some(bin_to_vec(b))
+}
+
+// ---- 2. BPN2 (baku.panel/2) ----
+
+pub struct PanelV2Option {
+    pub val: u32 = 0
+    pub id: str = ""
+    pub label: str = ""
+}
+
+pub struct PanelV2Bit {
+    pub bit: u8 = 0
+    pub id: str = ""
+    pub label: str = ""
+}
+
+pub struct PanelV2Control {
+    pub kind: u8 = 0
+    pub id: str = ""
+    pub label: str = ""
+    pub bind_kind: u8 = 0
+    pub byte_offset: u32 = 0
+    pub param_id: u32 = 0
+    pub op_name: str = ""
+    // SliderF32 (0)
+    pub f32_min: f32 = 0.0
+    pub f32_max: f32 = 1.0
+    pub f32_step: f32 = 0.01
+    pub f32_default: f32 = 0.0
+    pub f32_value: f32 = 0.0
+    // SliderI32 (1)
+    pub i32_min: i32 = 0
+    pub i32_max: i32 = 100
+    pub i32_step: i32 = 1
+    pub i32_default: i32 = 0
+    pub i32_value: i32 = 0
+    // Shared unit for sliders (0, 1)
+    pub unit: str = ""
+    // Dropdown (2) & Bitmask (4)
+    pub u32_value: u32 = 0
+    pub u32_default: u32 = 0
+    pub options: Vec<PanelV2Option> = []
+    pub bits: Vec<PanelV2Bit> = []
+    // Toggle (3)
+    pub toggle_value: u8 = 0
+    pub toggle_default: u8 = 0
+    pub bit_mask: u32 = 0
+    // BlendPad2D (5)
+    pub pad_x: f32 = 0.0
+    pub pad_y: f32 = 0.0
+    pub pad_min_x: f32 = -1.0
+    pub pad_max_x: f32 = 1.0
+    pub pad_min_y: f32 = -1.0
+    pub pad_max_y: f32 = 1.0
+    // BlendTriangle3 (6)
+    pub tri_w0: f32 = 0.333333
+    pub tri_w1: f32 = 0.333333
+    pub tri_w2: f32 = 0.333334
+    pub tri_c0: str = ""
+    pub tri_c1: str = ""
+    pub tri_c2: str = ""
+    pub tri_region_idx: u8 = 0
+    pub tri_regions: Vec<str> = []
+    // ActionButton (7)
+    pub payload: Vec<u8> = []
+    // Group (8)
+    pub collapsed: u8 = 0
+    // Readout (9)
+    pub text: str = ""
+}
+
+pub struct PanelV2Section {
+    pub id: str = ""
+    pub title: str = ""
+    pub collapsible: u8 = 0
+    pub tab_index: u8 = 0
+    pub controls: Vec<PanelV2Control> = []
+}
+
+pub struct PanelV2 {
+    pub flags: u16 = 0
+    pub panel_id: str = ""
+    pub title: str = ""
+    pub slot_id: str = ""
+    pub tabs: Vec<str> = []
+    pub sections: Vec<PanelV2Section> = []
+}
+
+pub fn decode_bpn2(bytes: [u8]) -> Option<PanelV2> {
+    let r = BinReader { data: bytes }
+    let .Ok(magic) = try r.u32() else { return .None }
+    let .Ok(ver) = try r.u16() else { return .None }
+    let .Ok(flags) = try r.u16() else { return .None }
+    if magic != BPN2_MAGIC || ver != BPN2_VERSION { return .None }
+    let .Ok(panel_id) = try r.string() else { return .None }
+    let .Ok(title) = try r.string() else { return .None }
+    let .Ok(slot_id) = try r.string() else { return .None }
+    let .Ok(tab_count) = try r.u16() else { return .None }
+    let tabs = Vec.with_capacity<str>(tab_count.to_u64())
+    for _t in 0..tab_count.to_u64() {
+        let .Ok(tname) = try r.string() else { return .None }
+        tabs.push(tname)
+    }
+    let .Ok(section_count) = try r.u16() else { return .None }
+    let sections = Vec.with_capacity<PanelV2Section>(section_count.to_u64())
+    for _si in 0..section_count.to_u64() {
+        let .Ok(sid) = try r.string() else { return .None }
+        let .Ok(stitle) = try r.string() else { return .None }
+        let .Ok(collapsible) = try r.u8() else { return .None }
+        let .Ok(tab_index) = try r.u8() else { return .None }
+        let .Ok(ctrl_count) = try r.u16() else { return .None }
+        let controls = Vec.with_capacity<PanelV2Control>(ctrl_count.to_u64())
+        for _ci in 0..ctrl_count.to_u64() {
+            let .Ok(kind) = try r.u8() else { return .None }
+            let .Ok(cid) = try r.string() else { return .None }
+            let .Ok(clabel) = try r.string() else { return .None }
+            let .Ok(bind_kind) = try r.u8() else { return .None }
+            let .Ok(byte_offset) = try r.u32() else { return .None }
+            let .Ok(param_id) = try r.u32() else { return .None }
+            let .Ok(op_name) = try r.string() else { return .None }
+            let ctrl = PanelV2Control { kind, id: cid, label: clabel, bind_kind, byte_offset, param_id, op_name }
+            match kind {
+                CTRL_SLIDER_F32 => {
+                    let .Ok(fmin) = try r.f32() else { return .None }
+                    let .Ok(fmax) = try r.f32() else { return .None }
+                    let .Ok(fstep) = try r.f32() else { return .None }
+                    let .Ok(fdef) = try r.f32() else { return .None }
+                    let .Ok(fval) = try r.f32() else { return .None }
+                    let .Ok(unit) = try r.string() else { return .None }
+                    ctrl.f32_min = fmin; ctrl.f32_max = fmax; ctrl.f32_step = fstep
+                    ctrl.f32_default = fdef; ctrl.f32_value = fval; ctrl.unit = unit
+                }
+                CTRL_SLIDER_I32 => {
+                    let .Ok(imin) = try r.i32() else { return .None }
+                    let .Ok(imax) = try r.i32() else { return .None }
+                    let .Ok(istep) = try r.i32() else { return .None }
+                    let .Ok(idef) = try r.i32() else { return .None }
+                    let .Ok(ival) = try r.i32() else { return .None }
+                    let .Ok(unit) = try r.string() else { return .None }
+                    ctrl.i32_min = imin; ctrl.i32_max = imax; ctrl.i32_step = istep
+                    ctrl.i32_default = idef; ctrl.i32_value = ival; ctrl.unit = unit
+                }
+                CTRL_DROPDOWN => {
+                    let .Ok(val) = try r.u32() else { return .None }
+                    let .Ok(def) = try r.u32() else { return .None }
+                    let .Ok(opt_count) = try r.u16() else { return .None }
+                    let opts = Vec.with_capacity<PanelV2Option>(opt_count.to_u64())
+                    for _oi in 0..opt_count.to_u64() {
+                        let .Ok(ov) = try r.u32() else { return .None }
+                        let .Ok(oid) = try r.string() else { return .None }
+                        let .Ok(olbl) = try r.string() else { return .None }
+                        opts.push(PanelV2Option { val: ov, id: oid, label: olbl })
+                    }
+                    ctrl.u32_value = val; ctrl.u32_default = def; ctrl.options = move opts
+                }
+                CTRL_TOGGLE => {
+                    let .Ok(tv) = try r.u8() else { return .None }
+                    let .Ok(td) = try r.u8() else { return .None }
+                    let .Ok(bm) = try r.u32() else { return .None }
+                    ctrl.toggle_value = tv; ctrl.toggle_default = td; ctrl.bit_mask = bm
+                }
+                CTRL_BITMASK => {
+                    let .Ok(val) = try r.u32() else { return .None }
+                    let .Ok(def) = try r.u32() else { return .None }
+                    let .Ok(bit_count) = try r.u16() else { return .None }
+                    let bits = Vec.with_capacity<PanelV2Bit>(bit_count.to_u64())
+                    for _bi in 0..bit_count.to_u64() {
+                        let .Ok(bit) = try r.u8() else { return .None }
+                        let .Ok(bid) = try r.string() else { return .None }
+                        let .Ok(blbl) = try r.string() else { return .None }
+                        bits.push(PanelV2Bit { bit, id: bid, label: blbl })
+                    }
+                    ctrl.u32_value = val; ctrl.u32_default = def; ctrl.bits = move bits
+                }
+                CTRL_BLEND_PAD_2D => {
+                    let .Ok(x) = try r.f32() else { return .None }
+                    let .Ok(y) = try r.f32() else { return .None }
+                    let .Ok(min_x) = try r.f32() else { return .None }
+                    let .Ok(max_x) = try r.f32() else { return .None }
+                    let .Ok(min_y) = try r.f32() else { return .None }
+                    let .Ok(max_y) = try r.f32() else { return .None }
+                    ctrl.pad_x = x; ctrl.pad_y = y
+                    ctrl.pad_min_x = min_x; ctrl.pad_max_x = max_x
+                    ctrl.pad_min_y = min_y; ctrl.pad_max_y = max_y
+                }
+                CTRL_BLEND_TRIANGLE_3 => {
+                    let .Ok(w0) = try r.f32() else { return .None }
+                    let .Ok(w1) = try r.f32() else { return .None }
+                    let .Ok(w2) = try r.f32() else { return .None }
+                    let .Ok(c0) = try r.string() else { return .None }
+                    let .Ok(c1) = try r.string() else { return .None }
+                    let .Ok(c2) = try r.string() else { return .None }
+                    let .Ok(region_idx) = try r.u8() else { return .None }
+                    let .Ok(reg_count) = try r.u8() else { return .None }
+                    let regs = Vec.with_capacity<str>(reg_count.to_u64())
+                    for _ri in 0..reg_count.to_u64() {
+                        let .Ok(rn) = try r.string() else { return .None }
+                        regs.push(rn)
+                    }
+                    ctrl.tri_w0 = w0; ctrl.tri_w1 = w1; ctrl.tri_w2 = w2
+                    ctrl.tri_c0 = c0; ctrl.tri_c1 = c1; ctrl.tri_c2 = c2
+                    ctrl.tri_region_idx = region_idx; ctrl.tri_regions = move regs
+                }
+                CTRL_ACTION_BUTTON => {
+                    let .Ok(plen) = try r.u32() else { return .None }
+                    let .Ok(payload) = try r.blob(plen.to_u64()) else { return .None }
+                    ctrl.payload = move payload
+                }
+                CTRL_GROUP => {
+                    let .Ok(collapsed) = try r.u8() else { return .None }
+                    ctrl.collapsed = collapsed
+                }
+                CTRL_READOUT => {
+                    let .Ok(text) = try r.string() else { return .None }
+                    ctrl.text = text
+                }
+                _ => return .None
+            }
+            controls.push(move ctrl)
+        }
+        sections.push(PanelV2Section { id: sid, title: stitle, collapsible, tab_index, controls })
+    }
+    if r.at != bytes.len { return .None }
+    .Some(PanelV2 { flags, panel_id, title, slot_id, tabs, sections })
+}
+
+pub fn encode_bpn2(p: PanelV2) -> Option<Vec<u8>> {
+    if p.tabs.len() > 65535 || p.sections.len() > 65535 { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(BPN2_MAGIC)
+    b.push_u16_le(BPN2_VERSION)
+    b.push_u16_le(p.flags)
+    if (try bin_push_str(mut b, p.panel_id)).is_err() ||
+       (try bin_push_str(mut b, p.title)).is_err() ||
+       (try bin_push_str(mut b, p.slot_id)).is_err() { return .None }
+    b.push_u16_le(p.tabs.len().to_u16())
+    for t in p.tabs {
+        if (try bin_push_str(mut b, t)).is_err() { return .None }
+    }
+    b.push_u16_le(p.sections.len().to_u16())
+    for sec in p.sections {
+        if sec.controls.len() > 65535 { return .None }
+        if (try bin_push_str(mut b, sec.id)).is_err() || (try bin_push_str(mut b, sec.title)).is_err() { return .None }
+        b.push_byte(sec.collapsible)
+        b.push_byte(sec.tab_index)
+        b.push_u16_le(sec.controls.len().to_u16())
+        for c in sec.controls {
+            b.push_byte(c.kind)
+            if (try bin_push_str(mut b, c.id)).is_err() || (try bin_push_str(mut b, c.label)).is_err() { return .None }
+            b.push_byte(c.bind_kind)
+            b.push_u32_le(c.byte_offset)
+            b.push_u32_le(c.param_id)
+            if (try bin_push_str(mut b, c.op_name)).is_err() { return .None }
+            match c.kind {
+                CTRL_SLIDER_F32 => {
+                    if (try bin_push_f32(mut b, c.f32_min)).is_err() ||
+                       (try bin_push_f32(mut b, c.f32_max)).is_err() ||
+                       (try bin_push_f32(mut b, c.f32_step)).is_err() ||
+                       (try bin_push_f32(mut b, c.f32_default)).is_err() ||
+                       (try bin_push_f32(mut b, c.f32_value)).is_err() ||
+                       (try bin_push_str(mut b, c.unit)).is_err() { return .None }
+                }
+                CTRL_SLIDER_I32 => {
+                    bin_push_i32(mut b, c.i32_min)
+                    bin_push_i32(mut b, c.i32_max)
+                    bin_push_i32(mut b, c.i32_step)
+                    bin_push_i32(mut b, c.i32_default)
+                    bin_push_i32(mut b, c.i32_value)
+                    if (try bin_push_str(mut b, c.unit)).is_err() { return .None }
+                }
+                CTRL_DROPDOWN => {
+                    if c.options.len() > 65535 { return .None }
+                    b.push_u32_le(c.u32_value)
+                    b.push_u32_le(c.u32_default)
+                    b.push_u16_le(c.options.len().to_u16())
+                    for opt in c.options {
+                        b.push_u32_le(opt.val)
+                        if (try bin_push_str(mut b, opt.id)).is_err() || (try bin_push_str(mut b, opt.label)).is_err() { return .None }
+                    }
+                }
+                CTRL_TOGGLE => {
+                    b.push_byte(c.toggle_value)
+                    b.push_byte(c.toggle_default)
+                    b.push_u32_le(c.bit_mask)
+                }
+                CTRL_BITMASK => {
+                    if c.bits.len() > 65535 { return .None }
+                    b.push_u32_le(c.u32_value)
+                    b.push_u32_le(c.u32_default)
+                    b.push_u16_le(c.bits.len().to_u16())
+                    for bt in c.bits {
+                        b.push_byte(bt.bit)
+                        if (try bin_push_str(mut b, bt.id)).is_err() || (try bin_push_str(mut b, bt.label)).is_err() { return .None }
+                    }
+                }
+                CTRL_BLEND_PAD_2D => {
+                    if (try bin_push_f32(mut b, c.pad_x)).is_err() ||
+                       (try bin_push_f32(mut b, c.pad_y)).is_err() ||
+                       (try bin_push_f32(mut b, c.pad_min_x)).is_err() ||
+                       (try bin_push_f32(mut b, c.pad_max_x)).is_err() ||
+                       (try bin_push_f32(mut b, c.pad_min_y)).is_err() ||
+                       (try bin_push_f32(mut b, c.pad_max_y)).is_err() { return .None }
+                }
+                CTRL_BLEND_TRIANGLE_3 => {
+                    if c.tri_regions.len() > 255 { return .None }
+                    if (try bin_push_f32(mut b, c.tri_w0)).is_err() ||
+                       (try bin_push_f32(mut b, c.tri_w1)).is_err() ||
+                       (try bin_push_f32(mut b, c.tri_w2)).is_err() ||
+                       (try bin_push_str(mut b, c.tri_c0)).is_err() ||
+                       (try bin_push_str(mut b, c.tri_c1)).is_err() ||
+                       (try bin_push_str(mut b, c.tri_c2)).is_err() { return .None }
+                    b.push_byte(c.tri_region_idx)
+                    b.push_byte(c.tri_regions.len().to_u8())
+                    for reg in c.tri_regions {
+                        if (try bin_push_str(mut b, reg)).is_err() { return .None }
+                    }
+                }
+                CTRL_ACTION_BUTTON => {
+                    b.push_u32_le(c.payload.len().to_u32())
+                    b.push_bytes(c.payload.view_of())
+                }
+                CTRL_GROUP => { b.push_byte(c.collapsed) }
+                CTRL_READOUT => {
+                    if (try bin_push_str(mut b, c.text)).is_err() { return .None }
+                }
+                _ => return .None
+            }
+        }
+    }
+    .Some(bin_to_vec(b))
+}
+
+fn write_u32_le_vec(mut dst: Vec<u8>, off: u64, v: u32) -> bool {
+    if off + 4 > dst.len() { return false }
+    dst[off + 0] = (v & 255u32).to_u8()
+    dst[off + 1] = ((v >> 8) & 255u32).to_u8()
+    dst[off + 2] = ((v >> 16) & 255u32).to_u8()
+    dst[off + 3] = ((v >> 24) & 255u32).to_u8()
+    true
+}
+
+fn read_u32_le_vec(src: Vec<u8>, off: u64) -> u32 {
+    if off + 4 > src.len() { return 0 }
+    std.bytes.load_u32_le(src.view_of(), off)
+}
+
+// Directly patch a binary state slot buffer using a BPN2 control's byte_offset binding.
+pub fn apply_panel_v2_edit_to_state(c: PanelV2Control, mut state: Vec<u8>) -> bool {
+    if c.bind_kind != BIND_SLOT_OFFSET { return false }
+    let off = c.byte_offset.to_u64()
+    match c.kind {
+        CTRL_SLIDER_F32 => write_u32_le_vec(mut state, off, std.f32.to_bits(c.f32_value))
+        CTRL_SLIDER_I32 => {
+            let u: u32 = if c.i32_value < 0 { (4294967296i64 + c.i32_value.to_i64()).to_u32() } else { c.i32_value.to_u32() }
+            write_u32_le_vec(mut state, off, u)
+        }
+        CTRL_DROPDOWN | CTRL_BITMASK => write_u32_le_vec(mut state, off, c.u32_value)
+        CTRL_TOGGLE => {
+            if c.bit_mask != 0 {
+                if off + 4 > state.len() { return false }
+                let cur = read_u32_le_vec(state, off)
+                let next = if c.toggle_value != 0 { cur | c.bit_mask } else { cur & (4294967295u32 ^ c.bit_mask) }
+                write_u32_le_vec(mut state, off, next)
+            } else {
+                if off >= state.len() { return false }
+                state[off] = if c.toggle_value != 0 { 1u8 } else { 0u8 }
+                true
+            }
+        }
+        CTRL_BLEND_PAD_2D => {
+            write_u32_le_vec(mut state, off, std.f32.to_bits(c.pad_x)) &&
+            write_u32_le_vec(mut state, off + 4, std.f32.to_bits(c.pad_y))
+        }
+        CTRL_BLEND_TRIANGLE_3 => {
+            write_u32_le_vec(mut state, off, std.f32.to_bits(c.tri_w0)) &&
+            write_u32_le_vec(mut state, off + 4, std.f32.to_bits(c.tri_w1)) &&
+            write_u32_le_vec(mut state, off + 8, std.f32.to_bits(c.tri_w2))
+        }
+        _ => false
+    }
+}
+
+// ---- 3. BOV1 (baku.overlay/1) ----
+
+pub struct OverlayV1Prim {
+    pub kind: u8 = PRIM_POINT
+    pub hit_id: u32 = 0
+    pub color_rgba: u32 = 0xe5484dff
+    pub size: f32 = 6.0
+    pub label: str = ""
+    pub points: Vec<f32> = [] // flat [x0, y0, z0, x1, y1, z1, ...]
+}
+
+pub struct OverlayV1 {
+    pub flags: u16 = 0
+    pub overlay_id: str = ""
+    pub prims: Vec<OverlayV1Prim> = []
+}
+
+pub fn decode_bov1(bytes: [u8]) -> Option<OverlayV1> {
+    let r = BinReader { data: bytes }
+    let .Ok(magic) = try r.u32() else { return .None }
+    let .Ok(ver) = try r.u16() else { return .None }
+    let .Ok(flags) = try r.u16() else { return .None }
+    if magic != BOV1_MAGIC || ver != BOV1_VERSION { return .None }
+    let .Ok(overlay_id) = try r.string() else { return .None }
+    let .Ok(prim_count) = try r.u32() else { return .None }
+    if prim_count > 65536 { return .None }
+    let prims = Vec.with_capacity<OverlayV1Prim>(prim_count.to_u64())
+    for _i in 0..prim_count.to_u64() {
+        let .Ok(kind) = try r.u8() else { return .None }
+        if kind > PRIM_HANDLE { return .None }
+        let .Ok(hit_id) = try r.u32() else { return .None }
+        let .Ok(color_rgba) = try r.u32() else { return .None }
+        let .Ok(size) = try r.f32() else { return .None }
+        let .Ok(label) = try r.string() else { return .None }
+        let .Ok(pt_count) = try r.u32() else { return .None }
+        if pt_count > 65536 { return .None }
+        let n_floats = pt_count.to_u64() * 3
+        let points = Vec.with_capacity<f32>(n_floats)
+        for _k in 0..n_floats {
+            let .Ok(v) = try r.f32() else { return .None }
+            points.push(v)
+        }
+        prims.push(OverlayV1Prim { kind, hit_id, color_rgba, size, label, points })
+    }
+    if r.at != bytes.len { return .None }
+    .Some(OverlayV1 { flags, overlay_id, prims })
+}
+
+pub fn encode_bov1(ov: OverlayV1) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(BOV1_MAGIC)
+    b.push_u16_le(BOV1_VERSION)
+    b.push_u16_le(ov.flags)
+    if (try bin_push_str(mut b, ov.overlay_id)).is_err() { return .None }
+    b.push_u32_le(ov.prims.len().to_u32())
+    for p in ov.prims {
+        if p.points.len() % 3 != 0 { return .None }
+        b.push_byte(p.kind)
+        b.push_u32_le(p.hit_id)
+        b.push_u32_le(p.color_rgba)
+        if (try bin_push_f32(mut b, p.size)).is_err() { return .None }
+        if (try bin_push_str(mut b, p.label)).is_err() { return .None }
+        b.push_u32_le((p.points.len() / 3).to_u32())
+        for v in p.points {
+            if (try bin_push_f32(mut b, v)).is_err() { return .None }
+        }
+    }
+    .Some(bin_to_vec(b))
+}
+
+// ---- 4. BEV2 (Evaluator output) ----
+
+pub struct EvalMeshV2 {
+    pub name: str = ""
+    pub vc: u32 = 0
+    pub tc: u32 = 0
+    pub has_normals: bool = false
+    pub has_uvs: bool = false
+    pub has_tri_mask: bool = false
+    pub color_rgba: [u8; 4] = [200u8, 200u8, 200u8, 255u8]
+    pub roughness: f32 = 0.5
+    pub metallic: f32 = 0.0
+    pub positions: Vec<f32> = []
+    pub normals: Vec<f32> = []
+    pub uvs: Vec<f32> = []
+    pub tris: Vec<u32> = []
+    pub tri_mask_bits: Vec<u8> = []
+}
+
+pub struct EvalBoneV2 {
+    pub name: str = ""
+    pub parent_idx: i32 = -1
+    pub head: [f32; 3] = [0.0f32; 3]
+    pub tail: [f32; 3] = [0.0f32; 3]
+    pub world_mat3x4: [f32; 12] = [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]
+}
+
+pub struct EvalOutputV2 {
+    pub flags: u16 = 0
+    pub eval_ns: u64 = 0
+    pub meshes: Vec<EvalMeshV2> = []
+    pub bones: Vec<EvalBoneV2> = []
+    pub export_blob: Vec<u8> = []
+    pub metrics_blob: Vec<u8> = []
+}
+
+pub fn decode_bev2(bytes: [u8]) -> Option<EvalOutputV2> {
+    let r = BinReader { data: bytes }
+    let .Ok(magic) = try r.u32() else { return .None }
+    let .Ok(ver) = try r.u16() else { return .None }
+    let .Ok(flags) = try r.u16() else { return .None }
+    if magic != BEV2_MAGIC || ver != BEV2_VERSION { return .None }
+    let .Ok(eval_ns) = try r.u64() else { return .None }
+    let .Ok(mesh_count) = try r.u16() else { return .None }
+    let .Ok(bone_count) = try r.u16() else { return .None }
+    let .Ok(export_blob_len) = try r.u32() else { return .None }
+    let .Ok(metrics_blob_len) = try r.u32() else { return .None }
+
+    let meshes = Vec.with_capacity<EvalMeshV2>(mesh_count.to_u64())
+    for _mi in 0..mesh_count.to_u64() {
+        let .Ok(name) = try r.string() else { return .None }
+        let .Ok(vc) = try r.u32() else { return .None }
+        let .Ok(tc) = try r.u32() else { return .None }
+        let .Ok(hn) = try r.u8() else { return .None }
+        let .Ok(hu) = try r.u8() else { return .None }
+        let .Ok(hm) = try r.u8() else { return .None }
+        if hn > 1 || hu > 1 || hm > 1 { return .None }
+        let .Ok(c0) = try r.u8() else { return .None }
+        let .Ok(c1) = try r.u8() else { return .None }
+        let .Ok(c2) = try r.u8() else { return .None }
+        let .Ok(c3) = try r.u8() else { return .None }
+        let .Ok(roughness) = try r.f32() else { return .None }
+        let .Ok(metallic) = try r.f32() else { return .None }
+
+        let vcu = vc.to_u64()
+        let tcu = tc.to_u64()
+        if vcu > 4194304 || tcu > 8388608 { return .None }
+
+        let positions = Vec.with_capacity<f32>(vcu * 3)
+        for _k in 0..(vcu * 3) {
+            let .Ok(v) = try r.f32() else { return .None }
+            positions.push(v)
+        }
+        let normals: Vec<f32> = []
+        if hn != 0 {
+            normals = Vec.with_capacity<f32>(vcu * 3)
+            for _k in 0..(vcu * 3) {
+                let .Ok(v) = try r.f32() else { return .None }
+                normals.push(v)
+            }
+        }
+        let uvs: Vec<f32> = []
+        if hu != 0 {
+            uvs = Vec.with_capacity<f32>(vcu * 2)
+            for _k in 0..(vcu * 2) {
+                let .Ok(v) = try r.f32() else { return .None }
+                uvs.push(v)
+            }
+        }
+        let tris = Vec.with_capacity<u32>(tcu * 3)
+        for _k in 0..(tcu * 3) {
+            let .Ok(idx) = try r.u32() else { return .None }
+            if idx >= vc { return .None }
+            tris.push(idx)
+        }
+        let tri_mask_bits: Vec<u8> = []
+        if hm != 0 {
+            let mbytes = (tcu + 7) / 8
+            let .Ok(mb) = try r.blob(mbytes) else { return .None }
+            tri_mask_bits = move mb
+        }
+        meshes.push(EvalMeshV2 {
+            name, vc, tc,
+            has_normals: hn != 0, has_uvs: hu != 0, has_tri_mask: hm != 0,
+            color_rgba: [c0, c1, c2, c3], roughness, metallic,
+            positions, normals, uvs, tris, tri_mask_bits,
+        })
+    }
+
+    let bones = Vec.with_capacity<EvalBoneV2>(bone_count.to_u64())
+    for _bi in 0..bone_count.to_u64() {
+        let .Ok(name) = try r.string() else { return .None }
+        let .Ok(parent_idx) = try r.i32() else { return .None }
+        let head = [0.0f32; 3]
+        for k in 0..3u64 { let .Ok(v) = try r.f32() else { return .None }; head[k] = v }
+        let tail = [0.0f32; 3]
+        for k in 0..3u64 { let .Ok(v) = try r.f32() else { return .None }; tail[k] = v }
+        let mat = [0.0f32; 12]
+        for k in 0..12u64 { let .Ok(v) = try r.f32() else { return .None }; mat[k] = v }
+        bones.push(EvalBoneV2 { name, parent_idx, head, tail, world_mat3x4: mat })
+    }
+
+    let .Ok(export_blob) = try r.blob(export_blob_len.to_u64()) else { return .None }
+    let .Ok(metrics_blob) = try r.blob(metrics_blob_len.to_u64()) else { return .None }
+    if r.at != bytes.len { return .None }
+    .Some(EvalOutputV2 { flags, eval_ns, meshes, bones, export_blob, metrics_blob })
+}
+
+pub fn encode_bev2(ev: EvalOutputV2) -> Option<Vec<u8>> {
+    if ev.meshes.len() > 65535 || ev.bones.len() > 65535 { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(BEV2_MAGIC)
+    b.push_u16_le(BEV2_VERSION)
+    b.push_u16_le(ev.flags)
+    b.push_u64_le(ev.eval_ns)
+    b.push_u16_le(ev.meshes.len().to_u16())
+    b.push_u16_le(ev.bones.len().to_u16())
+    b.push_u32_le(ev.export_blob.len().to_u32())
+    b.push_u32_le(ev.metrics_blob.len().to_u32())
+
+    for m in ev.meshes {
+        let vcu = m.vc.to_u64()
+        let tcu = m.tc.to_u64()
+        if m.positions.len() != vcu * 3 || m.tris.len() != tcu * 3 { return .None }
+        if m.has_normals && m.normals.len() != vcu * 3 { return .None }
+        if m.has_uvs && m.uvs.len() != vcu * 2 { return .None }
+        if m.has_tri_mask && m.tri_mask_bits.len() != (tcu + 7) / 8 { return .None }
+        if (try bin_push_str(mut b, m.name)).is_err() { return .None }
+        b.push_u32_le(m.vc)
+        b.push_u32_le(m.tc)
+        b.push_byte(if m.has_normals { 1u8 } else { 0u8 })
+        b.push_byte(if m.has_uvs { 1u8 } else { 0u8 })
+        b.push_byte(if m.has_tri_mask { 1u8 } else { 0u8 })
+        b.push_bytes(m.color_rgba)
+        if (try bin_push_f32(mut b, m.roughness)).is_err() || (try bin_push_f32(mut b, m.metallic)).is_err() { return .None }
+        for v in m.positions { if (try bin_push_f32(mut b, v)).is_err() { return .None } }
+        if m.has_normals {
+            for v in m.normals { if (try bin_push_f32(mut b, v)).is_err() { return .None } }
+        }
+        if m.has_uvs {
+            for v in m.uvs { if (try bin_push_f32(mut b, v)).is_err() { return .None } }
+        }
+        for idx in m.tris { b.push_u32_le(idx) }
+        if m.has_tri_mask { b.push_bytes(m.tri_mask_bits.view_of()) }
+    }
+
+    for bn in ev.bones {
+        if (try bin_push_str(mut b, bn.name)).is_err() { return .None }
+        bin_push_i32(mut b, bn.parent_idx)
+        for k in 0..3u64 { if (try bin_push_f32(mut b, bn.head[k])).is_err() { return .None } }
+        for k in 0..3u64 { if (try bin_push_f32(mut b, bn.tail[k])).is_err() { return .None } }
+        for k in 0..12u64 { if (try bin_push_f32(mut b, bn.world_mat3x4[k])).is_err() { return .None } }
+    }
+
+    b.push_bytes(ev.export_blob.view_of())
+    b.push_bytes(ev.metrics_blob.view_of())
+    .Some(bin_to_vec(b))
+}
+
+// ---- 5. BVE1 (Viewport overlay event) ----
+
+@derive(Copy, std.Eq)
+pub struct Bve1Event {
+    pub phase: u8 = BVE1_PHASE_MOVE
+    pub flags: u8 = 0
+    pub hit_id: u32 = 0
+    pub pos: [f32; 3] = [0.0f32; 3]
+    pub delta: [f32; 3] = [0.0f32; 3]
+    pub frame: f32 = 1.0
+}
+
+pub fn encode_bve1(e: Bve1Event) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.with_capacity(BVE1_BYTE_LEN)
+    b.push_u32_le(BVE1_MAGIC)
+    b.push_byte(e.phase)
+    b.push_byte(e.flags)
+    b.push_u16_le(0)
+    b.push_u32_le(e.hit_id)
+    for k in 0..3u64 { if (try bin_push_f32(mut b, e.pos[k])).is_err() { return .None } }
+    for k in 0..3u64 { if (try bin_push_f32(mut b, e.delta[k])).is_err() { return .None } }
+    if (try bin_push_f32(mut b, e.frame)).is_err() { return .None }
+    .Some(bin_to_vec(b))
+}
+
+pub fn decode_bve1(bytes: [u8]) -> Option<Bve1Event> {
+    if bytes.len != BVE1_BYTE_LEN { return .None }
+    let r = BinReader { data: bytes }
+    let .Ok(magic) = try r.u32() else { return .None }
+    if magic != BVE1_MAGIC { return .None }
+    let .Ok(phase) = try r.u8() else { return .None }
+    let .Ok(flags) = try r.u8() else { return .None }
+    let .Ok(_reserved) = try r.u16() else { return .None }
+    let .Ok(hit_id) = try r.u32() else { return .None }
+    let pos = [0.0f32; 3]
+    for k in 0..3u64 { let .Ok(v) = try r.f32() else { return .None }; pos[k] = v }
+    let delta = [0.0f32; 3]
+    for k in 0..3u64 { let .Ok(v) = try r.f32() else { return .None }; delta[k] = v }
+    let .Ok(frame) = try r.f32() else { return .None }
+    .Some(Bve1Event { phase, flags, hit_id, pos, delta, frame })
+}

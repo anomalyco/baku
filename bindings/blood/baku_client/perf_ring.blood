@@ -1,0 +1,381 @@
+namespace baku_client
+
+// 64-byte BPRF v1 Batch Header + 64-byte PerfSpan binary flight recorder.
+// Pre-allocated 65,536-entry (4 MiB) ring buffer, zero JSON anywhere.
+pub const PERF_VERSION: u32 = 1
+pub const PERF_ROLE_UI: u8 = 1
+pub const PERF_HEADER_BYTES: u64 = 64
+pub const PERF_SPAN_BYTES: u64 = 64
+pub const PERF_RING_CAP: u64 = 65536
+pub const PERF_RING_BYTES: u64 = 4194304
+pub const PERF_ANOMALY_WINDOW_NS: u64 = 5000000000
+
+// Batch trigger values
+pub const PERF_TRIG_SHUTDOWN: u8 = 0
+pub const PERF_TRIG_EXPLICIT: u8 = 1
+pub const PERF_TRIG_ANOMALY_FRAME_33MS: u8 = 2
+pub const PERF_TRIG_ANOMALY_INPUT_50MS: u8 = 3
+pub const PERF_TRIG_ANOMALY_ACTION_100MS: u8 = 4
+
+// Span flag bits
+pub const PERF_FLAG_ANOMALY: u8 = 0x01
+pub const PERF_FLAG_CACHE_HIT: u8 = 0x02
+pub const PERF_FLAG_ERROR: u8 = 0x04
+pub const PERF_FLAG_COALESCED: u8 = 0x08
+pub const PERF_FLAG_REGION_FD: u8 = 0x10
+pub const PERF_FLAG_POOL_SLOT: u8 = 0x20
+
+// Exact UI/client span kinds
+pub const PERF_UI_FRAME: u16 = 0x0101
+pub const PERF_UI_MODE_SWITCH: u16 = 0x0102
+pub const PERF_UI_CLIP_SELECT: u16 = 0x0103
+pub const PERF_UI_PLAYBACK_FRAME: u16 = 0x0104
+pub const PERF_UI_DRAG_HANDLE: u16 = 0x0105
+pub const PERF_UI_BKU2_RX: u16 = 0x0106
+pub const PERF_UI_BKU2_TX: u16 = 0x0107
+pub const PERF_UI_GPU_UPLOAD: u16 = 0x0108
+pub const PERF_UI_BMOT_DECODE: u16 = 0x0109
+
+@derive(Copy, std.Eq)
+pub struct PerfSpan {
+    pub trace_id: u64 = 0
+    pub req_id: u64 = 0
+    pub start_mono_ns: u64 = 0
+    pub dur_us: u32 = 0
+    pub bytes: u32 = 0
+    pub kind: u16 = 0
+    pub role: u8 = PERF_ROLE_UI
+    pub flags: u8 = 0
+    pub arg0: u32 = 0
+    pub arg1: u32 = 0
+    pub aux: [u8; 20] = [0u8; 20]
+}
+
+pub struct PerfBatchHeader {
+    pub version: u32 = PERF_VERSION
+    pub role: u8 = PERF_ROLE_UI
+    pub trigger: u8 = PERF_TRIG_SHUTDOWN
+    pub pid: u32 = 0
+    pub wall_epoch_ns: u64 = 0
+    pub mono_base_ns: u64 = 0
+    pub span_count: u64 = 0
+    pub dropped_spans: u64 = 0
+    pub session_tag: [u8; 16] = [0u8; 16]
+}
+
+pub struct PerfBatch {
+    pub header: PerfBatchHeader
+    pub spans: Vec<PerfSpan> = []
+}
+
+pub struct PerfRing {
+    pub ring: Vec<u8> = []
+    pub write_seq: u64 = 0
+    pub flushed_seq: u64 = 0
+    pub dropped_spans: u64 = 0
+    pub batches_written: u64 = 0
+    pub anomaly_dumps: u64 = 0
+    pub last_anomaly_ns: u64 = 0
+    pub anomaly_cooldown_ns: u64 = 1000000000
+    pub mono_base_ns: u64 = 0
+    pub wall_base_ns: u64 = 0
+    pub pid: u32 = 0
+    pub runtime: str = ""
+    pub session: str = ""
+    pub disk_enabled: bool = false
+    next_trace: u64 = 1
+}
+
+pub fn perf_aux(label: str) -> [u8; 20] {
+    let out = [0u8; 20]
+    let n = std.num.min(label.len, 20u64)
+    for i in 0..n { out[i] = label.byte(i) }
+    out
+}
+
+pub fn perf_aux_str(aux: [u8; 20]) -> str {
+    let len = 0u64
+    while len < 20 && aux[len] != 0 { len += 1 }
+    std.text.from_utf8_slice(aux[0..len]) ?? ""
+}
+
+pub fn perf_session_tag(session: str) -> [u8; 16] {
+    let out = [0u8; 16]
+    let clean = session_of(session)
+    let n = std.num.min(clean.len, 16u64)
+    for i in 0..n { out[i] = clean.byte(i) }
+    out
+}
+
+fn sanitize_perf_session(session: str) -> str {
+    let raw = session_of(session)
+    if raw == "" { return "default" }
+    let out = ""
+    for i in 0..std.num.min(raw.len, 48u64) {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if ok { out.push_char(std.text.Char(b.to_u32())) } else { out.push("_") }
+    }
+    if out == "" { "default" } else { out }
+}
+
+pub fn PerfRing.file_path(p: PerfRing) -> str {
+    let tag = sanitize_perf_session(p.session)
+    "${p.runtime}/logs/perf-ui-$tag-${p.pid}.bperf"
+}
+
+pub fn PerfRing.init(mut p: PerfRing, runtime: str, session: str, pid: u32, mono_base_ns: u64, disk_enabled: bool) {
+    if p.ring.len() != PERF_RING_BYTES {
+        p.ring = Vec.filled(PERF_RING_BYTES, 0u8)
+    }
+    p.runtime = runtime.clone()
+    p.session = session.clone()
+    p.pid = pid
+    p.mono_base_ns = mono_base_ns
+    p.wall_base_ns = 0
+    p.disk_enabled = disk_enabled
+    p.write_seq = 0
+    p.flushed_seq = 0
+    p.dropped_spans = 0
+    p.batches_written = 0
+    p.anomaly_dumps = 0
+    p.last_anomaly_ns = 0
+    p.next_trace = (pid.to_u64() << 32) | 1u64
+}
+
+pub fn PerfRing.next_trace_id(mut p: PerfRing) -> u64 {
+    let id = p.next_trace
+    p.next_trace += 1
+    if p.next_trace == 0 { p.next_trace = 1 }
+    id
+}
+
+pub fn ns_to_us_u32(dur_ns: u64) -> u32 {
+    let us = (dur_ns + 500) / 1000
+    if us > 4294967295u64 { 4294967295u32 } else { us.to_u32() }
+}
+
+fn put_u16_at(mut buf: Vec<u8>, at: u64, v: u16) {
+    buf[at] = (v & 255u16).to_u8()
+    buf[at + 1] = ((v >> 8) & 255u16).to_u8()
+}
+
+fn put_u32_at(mut buf: Vec<u8>, at: u64, v: u32) {
+    for k in 0..4u64 { buf[at + k] = ((v >> (k * 8).to_u32()) & 255u32).to_u8() }
+}
+
+fn put_u64_at(mut buf: Vec<u8>, at: u64, v: u64) {
+    for k in 0..8u64 { buf[at + k] = ((v >> (k * 8)) & 255u64).to_u8() }
+}
+
+pub fn encode_perf_span_into(mut buf: Vec<u8>, base: u64, s: PerfSpan) {
+    put_u64_at(mut buf, base + 0, s.trace_id)
+    put_u64_at(mut buf, base + 8, s.req_id)
+    put_u64_at(mut buf, base + 16, s.start_mono_ns)
+    put_u32_at(mut buf, base + 24, s.dur_us)
+    put_u32_at(mut buf, base + 28, s.bytes)
+    put_u16_at(mut buf, base + 32, s.kind)
+    buf[base + 34] = s.role
+    buf[base + 35] = s.flags
+    put_u32_at(mut buf, base + 36, s.arg0)
+    put_u32_at(mut buf, base + 40, s.arg1)
+    for k in 0..20u64 { buf[base + 44 + k] = s.aux[k] }
+}
+
+pub fn decode_perf_span(b: [u8], base: u64) -> Option<PerfSpan> {
+    if base + PERF_SPAN_BYTES > b.len { return .None }
+    let aux = [0u8; 20]
+    for k in 0..20u64 { aux[k] = b[base + 44 + k] }
+    .Some(PerfSpan {
+        trace_id: std.bytes.load_u64_le(b, base + 0),
+        req_id: std.bytes.load_u64_le(b, base + 8),
+        start_mono_ns: std.bytes.load_u64_le(b, base + 16),
+        dur_us: std.bytes.load_u32_le(b, base + 24),
+        bytes: std.bytes.load_u32_le(b, base + 28),
+        kind: std.bytes.load_u16_le(b, base + 32),
+        role: b[base + 34],
+        flags: b[base + 35],
+        arg0: std.bytes.load_u32_le(b, base + 36),
+        arg1: std.bytes.load_u32_le(b, base + 40),
+        aux,
+    })
+}
+
+pub fn encode_perf_header(h: PerfBatchHeader, mut out: std.bytes.Bytes) {
+    out.push_str("BPRF")
+    out.push_u32_le(h.version)
+    out.push_byte(h.role)
+    out.push_byte(h.trigger)
+    out.push_u16_le(0)
+    out.push_u32_le(h.pid)
+    out.push_u64_le(h.wall_epoch_ns)
+    out.push_u64_le(h.mono_base_ns)
+    out.push_u64_le(h.span_count)
+    out.push_u64_le(h.dropped_spans)
+    out.push_bytes(h.session_tag)
+}
+
+pub fn decode_bperf_batches(b: [u8]) -> Option<Vec<PerfBatch>> {
+    let batches: Vec<PerfBatch> = []
+    let at = 0u64
+    while at < b.len {
+        if at + PERF_HEADER_BYTES > b.len { return .None }
+        if b[at] != 66 || b[at + 1] != 80 || b[at + 2] != 82 || b[at + 3] != 70 { return .None }
+        let version = std.bytes.load_u32_le(b, at + 4)
+        if version != PERF_VERSION { return .None }
+        let role = b[at + 8]
+        let trigger = b[at + 9]
+        if std.bytes.load_u16_le(b, at + 10) != 0 { return .None }
+        let pid = std.bytes.load_u32_le(b, at + 12)
+        let wall_epoch_ns = std.bytes.load_u64_le(b, at + 16)
+        let mono_base_ns = std.bytes.load_u64_le(b, at + 24)
+        let span_count = std.bytes.load_u64_le(b, at + 32)
+        let dropped_spans = std.bytes.load_u64_le(b, at + 40)
+        let session_tag = [0u8; 16]
+        for k in 0..16u64 { session_tag[k] = b[at + 48 + k] }
+        at += PERF_HEADER_BYTES
+        if span_count > (b.len - at) / PERF_SPAN_BYTES { return .None }
+        let spans = Vec.with_capacity<PerfSpan>(span_count)
+        for i in 0..span_count {
+            let .Some(sp) = decode_perf_span(b, at + i * PERF_SPAN_BYTES) else { return .None }
+            spans.push(sp)
+        }
+        at += span_count * PERF_SPAN_BYTES
+        batches.push(PerfBatch {
+            header: PerfBatchHeader { version, role, trigger, pid, wall_epoch_ns, mono_base_ns, span_count, dropped_spans, session_tag },
+            spans,
+        })
+    }
+    .Some(batches)
+}
+
+fn PerfRing.write_batch_range(p: PerfRing, first_seq: u64, end_seq: u64, min_start_ns: u64, trigger: u8, wall_epoch_ns: u64) -> std.bytes.Bytes {
+    let raw = p.ring.view_of()
+    let selected: Vec<u64> = []
+    for seq in first_seq..end_seq {
+        let slot_off = (seq % PERF_RING_CAP) * PERF_SPAN_BYTES
+        let start_ns = std.bytes.load_u64_le(raw, slot_off + 16)
+        if start_ns >= min_start_ns { selected.push(slot_off) }
+    }
+    let out = std.bytes.Bytes.with_capacity(PERF_HEADER_BYTES + selected.len() * PERF_SPAN_BYTES)
+    let header = PerfBatchHeader {
+        version: PERF_VERSION,
+        role: PERF_ROLE_UI,
+        trigger,
+        pid: p.pid,
+        wall_epoch_ns: if p.wall_base_ns > 0 { p.wall_base_ns } else { wall_epoch_ns },
+        mono_base_ns: p.mono_base_ns,
+        span_count: selected.len(),
+        dropped_spans: p.dropped_spans,
+        session_tag: perf_session_tag(p.session),
+    }
+    encode_perf_header(header, mut out)
+    for off in selected {
+        out.push_bytes(raw[off .. off + PERF_SPAN_BYTES])
+    }
+    out
+}
+
+fn append_bperf_file(runtime: str, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if runtime == "" || path == "" || bytes.len == 0 { return false }
+    if (try std.sys.Fs.make_dir_all("$runtime/logs")).is_err() { return false }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Append) else { return false }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    wrote.is_ok() && closed.is_ok()
+}
+
+pub fn PerfRing.flush(mut p: PerfRing, trigger: u8, wall_epoch_ns: u64, now_mono_ns: u64) -> bool needs { std.sys.Fs } {
+    if !p.disk_enabled || p.runtime == "" || p.ring.len() != PERF_RING_BYTES { return false }
+    if trigger == PERF_TRIG_ANOMALY_FRAME_33MS || trigger == PERF_TRIG_ANOMALY_INPUT_50MS || trigger == PERF_TRIG_ANOMALY_ACTION_100MS {
+        if p.last_anomaly_ns != 0 && now_mono_ns < p.last_anomaly_ns + p.anomaly_cooldown_ns {
+            return false
+        }
+        let earliest = if p.write_seq > PERF_RING_CAP { p.write_seq - PERF_RING_CAP } else { 0u64 }
+        let min_ns = if now_mono_ns > PERF_ANOMALY_WINDOW_NS { now_mono_ns - PERF_ANOMALY_WINDOW_NS } else { 0u64 }
+        let batch = p.write_batch_range(earliest, p.write_seq, min_ns, trigger, wall_epoch_ns)
+        if append_bperf_file(p.runtime, p.file_path(), batch.view_of()) {
+            p.last_anomaly_ns = now_mono_ns
+            p.anomaly_dumps += 1
+            p.batches_written += 1
+            return true
+        }
+        return false
+    }
+    if trigger == PERF_TRIG_SHUTDOWN && p.write_seq == p.flushed_seq && p.batches_written > 0 {
+        return true
+    }
+    let earliest = if p.write_seq > PERF_RING_CAP { p.write_seq - PERF_RING_CAP } else { 0u64 }
+    let start_seq = std.num.max(p.flushed_seq, earliest)
+    let batch = p.write_batch_range(start_seq, p.write_seq, 0, trigger, wall_epoch_ns)
+    if append_bperf_file(p.runtime, p.file_path(), batch.view_of()) {
+        p.flushed_seq = p.write_seq
+        p.batches_written += 1
+        return true
+    }
+    false
+}
+
+pub fn PerfRing.push_span(mut p: PerfRing, raw_span: PerfSpan, wall_epoch_ns: u64, now_mono_ns: u64) needs { std.sys.Fs } {
+    let s = raw_span
+    if p.ring.len() != PERF_RING_BYTES {
+        p.ring = Vec.filled(PERF_RING_BYTES, 0u8)
+    }
+    s.role = PERF_ROLE_UI
+    let anomaly_trig: u8 = if s.kind == PERF_UI_FRAME && s.dur_us > 33000 {
+        s.flags = s.flags | PERF_FLAG_ANOMALY
+        PERF_TRIG_ANOMALY_FRAME_33MS
+    } else if s.kind == PERF_UI_DRAG_HANDLE && s.dur_us > 50000 {
+        s.flags = s.flags | PERF_FLAG_ANOMALY
+        PERF_TRIG_ANOMALY_INPUT_50MS
+    } else {
+        0u8
+    }
+    let slot_off = (p.write_seq % PERF_RING_CAP) * PERF_SPAN_BYTES
+    encode_perf_span_into(mut p.ring, slot_off, s)
+    if p.write_seq - p.flushed_seq >= PERF_RING_CAP {
+        p.dropped_spans += 1
+        p.flushed_seq = p.write_seq + 1 - PERF_RING_CAP
+    }
+    p.write_seq += 1
+    if anomaly_trig != 0 && p.disk_enabled {
+        let _ = p.flush(anomaly_trig, wall_epoch_ns, now_mono_ns)
+    }
+}
+
+pub fn PerfRing.record(mut p: PerfRing, kind: u16, trace_id: u64, req_id: u64, start_mono_ns: u64, end_mono_ns: u64,
+    bytes: u32, flags: u8, arg0: u32, arg1: u32, aux_label: str) needs { std.sys.Fs, std.sys.Clock } {
+    let dur_ns = if end_mono_ns >= start_mono_ns { end_mono_ns - start_mono_ns } else { 0u64 }
+    let dur_us = ns_to_us_u32(dur_ns)
+    let is_anom = (kind == PERF_UI_FRAME && dur_us > 33000) || (kind == PERF_UI_DRAG_HANDLE && dur_us > 50000)
+    let wall_ns = if p.wall_base_ns > 0 { p.wall_base_ns }
+        else if is_anom && std.sys.Clock.wall().ns > 0 {
+            let wn = std.sys.Clock.wall().ns.to_u64()
+            if end_mono_ns >= p.mono_base_ns && wn > end_mono_ns - p.mono_base_ns { wn - (end_mono_ns - p.mono_base_ns) } else { wn }
+        } else { 0u64 }
+    p.push_span(PerfSpan {
+        trace_id,
+        req_id,
+        start_mono_ns,
+        dur_us: ns_to_us_u32(dur_ns),
+        bytes,
+        kind,
+        role: PERF_ROLE_UI,
+        flags,
+        arg0,
+        arg1,
+        aux: perf_aux(aux_label),
+    }, wall_ns, end_mono_ns)
+}
+
+pub fn PerfRing.count_kind(p: PerfRing, kind: u16) -> u64 {
+    if p.ring.len() != PERF_RING_BYTES { return 0 }
+    let earliest = if p.write_seq > PERF_RING_CAP { p.write_seq - PERF_RING_CAP } else { 0u64 }
+    let raw = p.ring.view_of()
+    let count = 0u64
+    for seq in earliest..p.write_seq {
+        let off = (seq % PERF_RING_CAP) * PERF_SPAN_BYTES
+        if std.bytes.load_u16_le(raw, off + 32) == kind { count += 1 }
+    }
+    count
+}

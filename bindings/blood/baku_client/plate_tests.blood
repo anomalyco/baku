@@ -1,0 +1,542 @@
+namespace baku_client
+
+fn pt_recv_all_available(fd: i32) -> Vec<u8> needs { SceneSocket } {
+    let out: Vec<u8> = []
+    let scratch = Vec.filled(4096, 0u8)
+    let fd_batch = [0i32; 16]
+    let fd_count = 0i32
+    loop {
+        fd_count = 0
+        let n = SceneSocket.recv_scm(fd, mut scratch, mut fd_batch, mut fd_count)
+        if fd_count > 0 {
+            for k in 0..fd_count.to_u64() {
+                if fd_batch[k] >= 0 { let _ = SceneSocket.close_fd(fd_batch[k]) }
+            }
+        }
+        if n <= 0 { break }
+        for i in 0..n.to_u64() { out.push(scratch[i]) }
+    }
+    out
+}
+
+fn pt_raw_envelope(op: u8, flags: u8, reserved: u16, id: u32, len: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(op)
+    b.push_byte(flags)
+    b.push_u16_le(reserved)
+    b.push_u32_le(id)
+    b.push_u32_le(len)
+    b
+}
+
+test "BKU1 SessionInfo (0x0f/0x8f) binary codec matches exact packed LE layout and rejects corrupt frames" {
+    // Request with token (flag 1), want_digest=true, camera=Some("Cam_A")
+    let route = Bku1Route { id: 7, token: .Some("tok"), peer: .None }
+    let req = SessionInfoReq { session: "shotA", want_digest: true, camera: .Some("Cam_A") }
+    let .Ok(wire) = try encode_session_info_req(req, route) else { assert false; return }
+    let v = wire.view_of()
+    // Magic "BKU1"
+    assert v[0] == 0x42 && v[1] == 0x4b && v[2] == 0x55 && v[3] == 0x31
+    // Envelope: op=0x0f, flags=1, reserved=0, id=7, body_bytes=len-16
+    assert v[4] == 0x0f && v[5] == 1 && v[6] == 0 && v[7] == 0
+    assert std.bytes.load_u32_le(v, 8) == 7
+    let expected_body = (4 + 3) + (4 + 5) + 1 + (1 + 4 + 5)
+    assert std.bytes.load_u32_le(v, 12).to_u64() == expected_body
+    assert v.len == 16 + expected_body
+
+    let .Ok((got_route, got_req)) = try decode_session_info_req(v) else { assert false; return }
+    assert got_route == route
+    assert got_req == req
+
+    // Request with peer (flag 2), want_digest=false, camera=None
+    let peer_route = Bku1Route { id: 42, token: .None, peer: .Some("render-node-1") }
+    let req_min = SessionInfoReq { session: "shotB", want_digest: false, camera: .None }
+    let .Ok(pw) = try encode_session_info_req(req_min, peer_route) else { assert false; return }
+    assert pw.view_of()[5] == BKU1_FLAG_PEER
+    let .Ok((pr, pq)) = try decode_session_info_req(pw.view_of()) else { assert false; return }
+    assert pr == peer_route && pq == req_min
+
+    // Request with neither token nor peer (flag 0)
+    let bare_route = Bku1Route { id: 1, token: .None, peer: .None }
+    let .Ok(bw) = try encode_session_info_req(req_min, bare_route) else { assert false; return }
+    assert bw.view_of()[5] == BKU1_FLAG_NONE
+
+    // Reject both token and peer, empty session, NUL, empty Some(camera)
+    assert (try encode_session_info_req(req_min, Bku1Route { id: 1, token: .Some("t"), peer: .Some("p") })).is_err()
+    assert (try encode_session_info_req(SessionInfoReq { session: "" }, bare_route)).is_err()
+    assert (try encode_session_info_req(SessionInfoReq { session: "a\0b" }, bare_route)).is_err()
+    assert (try encode_session_info_req(SessionInfoReq { session: "s", camera: .Some("") }, bare_route)).is_err()
+
+    // Reply 0x8f with and without sequence_digest
+    let info_full = SessionInfo {
+        session_id: "shotA",
+        pid: 4242,
+        producer_generation: 0x0102030405060708u64,
+        scene: "MainScene",
+        filepath: "/shots/shotA.blend",
+        dirty: true,
+        sequence_digest: .Some("0123456789abcdef"),
+    }
+    let .Ok(rw) = try encode_session_info_reply(7, info_full) else { assert false; return }
+    let rv = rw.view_of()
+    let .Ok(env) = try decode_bku1_envelope(rv[0 .. 12], HEADER_LIMIT) else { assert false; return }
+    assert env.op == 0x8f && env.flags == 0 && env.id == 7 && env.len.to_u64() == rv.len - 12
+    let .Ok(got_info) = try decode_session_info_body(rv[12 .. rv.len]) else { assert false; return }
+    assert got_info == info_full
+
+    let info_nodig = SessionInfo {
+        session_id: "shotA",
+        pid: 4242,
+        producer_generation: 0,
+        scene: "",
+        filepath: "",
+        dirty: false,
+        sequence_digest: .None,
+    }
+    let .Ok(rw2) = try encode_session_info_reply(8, info_nodig) else { assert false; return }
+    let rv2 = rw2.view_of()
+    let .Ok(got_info2) = try decode_session_info_body(rv2[12 .. rv2.len]) else { assert false; return }
+    assert got_info2 == info_nodig
+
+    // Corrupt reply bodies: trailing byte, truncated, invalid bool (2), invalid UTF-8
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(rv2[12 .. rv2.len])
+    trailing.push_byte(0)
+    assert (try decode_session_info_body(trailing.view_of())).is_err()
+    assert (try decode_session_info_body(rv2[12 .. rv2.len - 1])).is_err()
+
+    let bad_bool = Vec.with_capacity<u8>(rv2.len - 12)
+    for i in 12..rv2.len { bad_bool.push(rv2[i]) }
+    // Last byte of info_nodig is sequence_digest tag (0); set to 2.
+    bad_bool[bad_bool.len() - 1] = 2u8
+    assert (try decode_session_info_body(bad_bool.view_of())).is_err()
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    assert (try decode_session_info_body(bad_utf8.view_of())).is_err()
+
+    // Corrupt request: bad magic, bad flags (3)
+    let bad_req = Vec.with_capacity<u8>(v.len)
+    for i in 0..v.len { bad_req.push(v[i]) }
+    bad_req[0] = 0x58
+    assert (try decode_session_info_req(bad_req.view_of())).is_err()
+    bad_req[0] = 0x42
+    bad_req[5] = 3
+    assert (try decode_session_info_req(bad_req.view_of())).is_err()
+}
+
+test "BKU1 RenderFrame (0x10/0x90) and RenderSequence (0x11/0x91) codecs, enum tags, and receipt validation" {
+    // Exact enum wire tags
+    assert RenderEngine.Cycles.to_tag() == 0 && RenderEngine.Eevee.to_tag() == 1
+    assert RenderEngine.from_tag(0) == .Some(.Cycles) && RenderEngine.from_tag(1) == .Some(.Eevee)
+    assert RenderEngine.from_tag(2) == .None
+
+    assert RenderDevice.Auto.to_tag() == 0 && RenderDevice.Cpu.to_tag() == 1
+    assert RenderDevice.Gpu.to_tag() == 2 && RenderDevice.Optix.to_tag() == 3 && RenderDevice.Metal.to_tag() == 4
+    assert RenderDevice.from_tag(4) == .Some(.Metal) && RenderDevice.from_tag(5) == .None
+
+    assert PlateFormat.Png.to_tag() == 0 && PlateFormat.OpenExr.to_tag() == 1 && PlateFormat.OpenExrMultilayer.to_tag() == 2
+    assert PlateFormat.from_tag(2) == .Some(.OpenExrMultilayer) && PlateFormat.from_tag(3) == .None
+    assert PlateFormat.Png.extension() == "png" && PlateFormat.OpenExr.extension() == "exr" && PlateFormat.OpenExrMultilayer.extension() == "exr"
+
+    // RenderFrame 0x10 with negative frame, OPEN_EXR_MULTILAYER, passes, camera, scene, path
+    let f_req = RenderFrameReq.exr_multilayer(-42, ["beauty", "depth", "normal", "cryptomatte"])
+    f_req.session = "shotA"
+    f_req.width = 1920
+    f_req.height = 1080
+    f_req.percentage = 100
+    f_req.samples = 64
+    f_req.engine = .Cycles
+    f_req.device = .Optix
+    f_req.film_transparent = true
+    f_req.camera = .Some("HeroCam")
+    f_req.scene = .Some("Scene")
+    f_req.path = .Some("/tmp/plates/frame_-0042.exr")
+    f_req.use_cache = true
+
+    let route = Bku1Route { id: 11, token: .Some("secret"), peer: .None }
+    let .Ok(fw) = try encode_render_frame_req(f_req, route) else { assert false; return }
+    assert fw.view_of()[4] == 0x10
+    let .Ok((fr, fq)) = try decode_render_frame_req(fw.view_of()) else { assert false; return }
+    assert fr == route && fq == f_req
+
+    // Also verify PNG + EEVEE + OPEN_EXR builders
+    let p_req = RenderFrameReq.png(1)
+    p_req.session = "shotA"
+    p_req.engine = .Eevee
+    p_req.device = .Gpu
+    let .Ok(pw) = try encode_render_frame_req(p_req, Bku1Route {}) else { assert false; return }
+    let .Ok((_, pq)) = try decode_render_frame_req(pw.view_of()) else { assert false; return }
+    assert pq == p_req
+
+    // RenderFrame reply 0x90 + validation
+    let f_rec = RenderFrameReceipt {
+        path: "/tmp/plates/frame_-0042.exr",
+        frame: -42,
+        width: 1920,
+        height: 1080,
+        file_format: .OpenExrMultilayer,
+        bytes: 12345678,
+        producer_generation: 99,
+        cached: false,
+    }
+    let .Ok(frw) = try encode_render_frame_reply(11, f_rec) else { assert false; return }
+    let frv = frw.view_of()
+    assert frv[0] == 0x90
+    let .Ok(got_frec) = try decode_render_frame_body(frv[12 .. frv.len]) else { assert false; return }
+    assert got_frec == f_rec
+    assert (try got_frec.validate_for(f_req)).is_ok()
+
+    // Invalid file_format tag (9) rejected by decoder
+    let bad_fmt = Vec.with_capacity<u8>(frv.len - 12)
+    for i in 12..frv.len { bad_fmt.push(frv[i]) }
+    let fmt_off = 4 + f_rec.path.len + 4 + 4 + 4
+    bad_fmt[fmt_off] = 9u8
+    assert (try decode_render_frame_body(bad_fmt.view_of())).is_err()
+
+    // Receipt validation rejections
+    let bad_empty = f_rec.clone(); bad_empty.path = ""
+    assert (try bad_empty.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    let bad_dim = f_rec.clone(); bad_dim.width = 0
+    assert (try bad_dim.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    let bad_bytes = f_rec.clone(); bad_bytes.bytes = 0
+    assert (try bad_bytes.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    let bad_frame = f_rec.clone(); bad_frame.frame = -41
+    assert (try bad_frame.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+    let bad_kind = f_rec.clone(); bad_kind.file_format = .OpenExr
+    assert (try bad_kind.validate_for(f_req)) is .Err(.InvalidReceipt { .. })
+
+    // RenderSequence 0x11: contiguous range and sparse frames
+    let s_range = RenderSequenceReq.range(-5, 12, 2)
+    s_range.session = "shotA"
+    s_range.width = 1280
+    s_range.height = 720
+    s_range.percentage = 50
+    s_range.samples = 16
+    s_range.device = .Metal
+    s_range.camera = .Some("Cam_B")
+    s_range.scene = .Some("Main")
+    s_range.output_dir = .Some("/tmp/seq")
+    let .Ok(srw) = try encode_render_sequence_req(s_range, route) else { assert false; return }
+    assert srw.view_of()[4] == 0x11
+    let .Ok((srr, srq)) = try decode_render_sequence_req(srw.view_of()) else { assert false; return }
+    assert srr == route && srq == s_range
+
+    let s_sparse = RenderSequenceReq.sparse([-3, 0, 1, 7, 24])
+    s_sparse.session = "shotA"
+    s_sparse.file_format = .OpenExrMultilayer
+    s_sparse.passes = ["beauty", "depth"]
+    s_sparse.film_transparent = true
+    s_sparse.use_cache = false
+    let .Ok(ssw) = try encode_render_sequence_req(s_sparse, Bku1Route { id: 12 }) else { assert false; return }
+    let .Ok((_, ssq)) = try decode_render_sequence_req(ssw.view_of()) else { assert false; return }
+    assert ssq == s_sparse
+
+    // Reject invalid range/step
+    let bad_step = RenderSequenceReq.range(1, 10, 0); bad_step.session = "shotA"
+    assert (try encode_render_sequence_req(bad_step, Bku1Route {})).is_err()
+    let bad_range = RenderSequenceReq.range(10, 5, 1); bad_range.session = "shotA"
+    assert (try encode_render_sequence_req(bad_range, Bku1Route {})).is_err()
+
+    // Broker 4096-byte limit applies only to peer-routed requests, not direct local ones
+    let many_frames = Vec.with_capacity<i32>(1200)
+    for i in 0..1200u64 { many_frames.push(i.to_i32()) }
+    let big_req = RenderSequenceReq.sparse(many_frames)
+    big_req.session = "shotA"
+    assert (try encode_render_sequence_req(big_req, Bku1Route { id: 1, peer: .Some("home") })).is_err()
+    assert (try encode_render_sequence_req(big_req, Bku1Route { id: 1 })).is_ok()
+
+    // RenderSequence reply 0x91 + validation
+    let s_rec = RenderSequenceReceipt {
+        sequence_digest: "cafebabe00112233",
+        producer_generation: 100,
+        cached_count: 2,
+        rendered_count: 1,
+        frames: [
+            SequenceFrame { frame: -3, path: "/store/f_-0003.exr", cached: true },
+            SequenceFrame { frame: 0, path: "/store/f_0000.exr", cached: false },
+            SequenceFrame { frame: 7, path: "/store/f_0007.exr", cached: true },
+        ],
+    }
+    let .Ok(srep) = try encode_render_sequence_reply(12, s_rec) else { assert false; return }
+    let srep_v = srep.view_of()
+    assert srep_v[0] == 0x91
+    let .Ok(got_srec) = try decode_render_sequence_body(srep_v[12 .. srep_v.len]) else { assert false; return }
+    assert got_srec == s_rec && got_srec.total_count() == 3
+    assert (try got_srec.validate()).is_ok()
+
+    let bad_counts = s_rec.clone(); bad_counts.cached_count = 1
+    assert (try bad_counts.validate()) is .Err(.InvalidReceipt { .. })
+    let bad_spath = s_rec.clone(); bad_spath.frames[1].path = ""
+    assert (try bad_spath.validate()) is .Err(.InvalidReceipt { .. })
+}
+
+test "PlateClient pure-binary AF_UNIX socketpair round-trip, heartbeats, ErrorCode mapping, corrupt frames, and timeout" {
+    provide { SceneSocket, std.sys.Host } {
+        let client = PlateClient.for_socket("shotA", "/unused.sock", "tok-99")
+        client.timeout_ms = 500
+
+        // 1. session_info_on_fd with two 0x81 heartbeats before 0x8f reply
+        let p1 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut p1) == 1
+        let want_info = SessionInfo {
+            session_id: "shotA",
+            pid: 777,
+            producer_generation: 12,
+            scene: "Scene",
+            filepath: "/work/shotA.blend",
+            dirty: false,
+            sequence_digest: .Some("abc123"),
+        }
+        let hb = encode_bku1_heartbeat_reply(1)
+        let .Ok(rep1) = try encode_session_info_reply(1, want_info) else { assert false; return }
+        assert (try bku1_send_all(p1[1], hb.view_of(), 200)).is_ok()
+        assert (try bku1_send_all(p1[1], hb.view_of(), 200)).is_ok()
+        assert (try bku1_send_all(p1[1], rep1.view_of(), 200)).is_ok()
+
+        let .Ok(got_info) = try client.session_info_on_fd(p1[0], true, .Some("Cam_A")) else { assert false; return }
+        assert got_info == want_info
+        let sent1 = pt_recv_all_available(p1[1])
+        let .Ok((r1, q1)) = try decode_session_info_req(sent1.view_of()) else { assert false; return }
+        assert r1.id == 1 && r1.token == .Some("tok-99") && r1.peer == .None
+        assert q1.session == "shotA" && q1.want_digest && q1.camera == .Some("Cam_A")
+        let _ = SceneSocket.close_fd(p1[0]); let _ = SceneSocket.close_fd(p1[1])
+
+        // 2. render_frame_on_fd (id=2) fills session from client and validates receipt
+        let p2 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut p2) == 1
+        let want_frame = RenderFrameReceipt {
+            path: "/store/frame_0024.exr",
+            frame: 24,
+            width: 3840,
+            height: 2160,
+            file_format: .OpenExr,
+            bytes: 4096000,
+            producer_generation: 12,
+            cached: true,
+        }
+        let .Ok(rep2) = try encode_render_frame_reply(2, want_frame) else { assert false; return }
+        assert (try bku1_send_all(p2[1], rep2.view_of(), 200)).is_ok()
+        let freq = RenderFrameReq.exr(24)
+        freq.camera = .Some("Cam_A")
+        let .Ok(got_frame) = try client.render_frame_on_fd(p2[0], freq) else { assert false; return }
+        assert got_frame == want_frame
+        let sent2 = pt_recv_all_available(p2[1])
+        let .Ok((r2, q2)) = try decode_render_frame_req(sent2.view_of()) else { assert false; return }
+        assert r2.id == 2 && q2.session == "shotA" && q2.frame == 24 && q2.file_format == .OpenExr
+        let _ = SceneSocket.close_fd(p2[0]); let _ = SceneSocket.close_fd(p2[1])
+
+        // 3. render_sequence_on_fd (id=3)
+        let p3 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut p3) == 1
+        let want_seq = RenderSequenceReceipt {
+            sequence_digest: "deadbeef",
+            producer_generation: 12,
+            cached_count: 1,
+            rendered_count: 1,
+            frames: [
+                SequenceFrame { frame: 1, path: "/store/frame_0001.exr", cached: true },
+                SequenceFrame { frame: 5, path: "/store/frame_0005.exr", cached: false },
+            ],
+        }
+        let .Ok(rep3) = try encode_render_sequence_reply(3, want_seq) else { assert false; return }
+        assert (try bku1_send_all(p3[1], rep3.view_of(), 200)).is_ok()
+        let .Ok(got_seq) = try client.render_sequence_on_fd(p3[0], RenderSequenceReq.sparse([1, 5])) else { assert false; return }
+        assert got_seq == want_seq
+        let _ = SceneSocket.close_fd(p3[0]); let _ = SceneSocket.close_fd(p3[1])
+
+        // 4. 0x80 ErrorCode reply mapping (id=4) + all 14 ba-protocol codes
+        let p4 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut p4) == 1
+        let .Ok(err_wire) = try encode_bku1_error_reply(4, "AUTH_ERROR", "bad token", "check BAKU_TOKEN") else { assert false; return }
+        assert (try bku1_send_all(p4[1], err_wire.view_of(), 200)).is_ok()
+        let res4 = try client.session_info_on_fd(p4[0], false, .None)
+        if res4 is .Err(.Remote { code, raw_code, message, fix_hint }) {
+            assert code == .AuthError && raw_code == "AUTH_ERROR"
+            assert message == "bad token" && fix_hint == "check BAKU_TOKEN"
+            assert !code.is_retryable()
+        } else {
+            assert false
+        }
+        let _ = SceneSocket.close_fd(p4[0]); let _ = SceneSocket.close_fd(p4[1])
+
+        let all_codes: Vec<(str, ErrorCode, bool)> = [
+            ("AUTH_ERROR", .AuthError, false),
+            ("PARSE_ERROR", .ParseError, false),
+            ("UNKNOWN_COMMAND", .UnknownCommand, false),
+            ("VALIDATION_ERROR", .ValidationError, false),
+            ("NOT_FOUND", .NotFound, false),
+            ("INVALID_STATE", .InvalidState, false),
+            ("DRIVER_UNSAFE", .DriverUnsafe, false),
+            ("BLENDER_ERROR", .BlenderError, true),
+            ("JOB_CANCELLED", .JobCancelled, false),
+            ("SESSION_STOPPING", .SessionStopping, true),
+            ("SESSION_CAPACITY", .SessionCapacity, true),
+            ("TIMEOUT", .Timeout, true),
+            ("SCRIPT_ERROR", .ScriptError, false),
+            ("INTERNAL_ERROR", .InternalError, true),
+            ("PERMISSION_DENIED", .PermissionDenied, false),
+            ("FUTURE_CODE", .Other, false),
+        ]
+        for (wire_name, expected_code, retryable) in all_codes {
+            let parsed = ErrorCode.from_wire(wire_name)
+            assert parsed == expected_code
+            assert parsed.is_retryable() == retryable
+            if expected_code != .Other { assert parsed.as_str() == wire_name }
+        }
+
+        // 5. Oversized, bad flags, bad reserved, wrong id, wrong op, non-empty heartbeat
+        let bad_envs = [
+            pt_raw_envelope(OP_SESSION_INFO_REPLY, 0, 0, 1, (HEADER_LIMIT + 1).to_u32()),
+            pt_raw_envelope(OP_SESSION_INFO_REPLY, 1, 0, 1, 0),
+            pt_raw_envelope(OP_SESSION_INFO_REPLY, 0, 1, 1, 0),
+            pt_raw_envelope(OP_SESSION_INFO_REPLY, 0, 0, 99, 0),
+            pt_raw_envelope(OP_RENDER_FRAME_REPLY, 0, 0, 1, 0),
+            pt_raw_envelope(OP_IDLE, 0, 0, 1, 4),
+        ]
+        for env_b in bad_envs {
+            let pb = [-1i32, -1]
+            assert SceneSocket.socketpair_unix(mut pb) == 1
+            assert (try bku1_send_all(pb[1], env_b.view_of(), 200)).is_ok()
+            let r = try bku1_read_reply(pb[0], 1, OP_SESSION_INFO_REPLY, 200)
+            assert r is .Err(.Protocol { .. })
+            let _ = SceneSocket.close_fd(pb[0]); let _ = SceneSocket.close_fd(pb[1])
+        }
+
+        // 6. Clean EOF -> Closed; truncated payload -> Protocol
+        let pe = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pe) == 1
+        let _ = SceneSocket.close_fd(pe[1])
+        assert (try bku1_read_reply(pe[0], 1, OP_SESSION_INFO_REPLY, 200)) is .Err(.Closed)
+        let _ = SceneSocket.close_fd(pe[0])
+
+        let pt = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pt) == 1
+        let trunc_hdr = pt_raw_envelope(OP_SESSION_INFO_REPLY, 0, 0, 1, 64)
+        assert (try bku1_send_all(pt[1], trunc_hdr.view_of(), 200)).is_ok()
+        assert (try bku1_send_all(pt[1], [1u8, 2, 3], 200)).is_ok()
+        let _ = SceneSocket.close_fd(pt[1])
+        assert (try bku1_read_reply(pt[0], 1, OP_SESSION_INFO_REPLY, 200)) is .Err(.Protocol { .. })
+        let _ = SceneSocket.close_fd(pt[0])
+
+        // 7. poll() timeout on silent peer
+        let pto = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pto) == 1
+        let t_res = try bku1_read_reply(pto[0], 1, OP_SESSION_INFO_REPLY, 20)
+        assert t_res is .Err(.Timeout { timeout_ms: 20 })
+        let _ = SceneSocket.close_fd(pto[0]); let _ = SceneSocket.close_fd(pto[1])
+
+        // 8. Remote peer route via PlateClient.discover (zero filesystem read needed)
+        let .Ok(remote) = try PlateClient.discover("/tmp/baku-rt", "home:shotZ") else { assert false; return }
+        assert remote.peer == "home" && remote.session == "shotZ"
+        assert (try PlateClient.discover("/tmp/baku-rt", "../bad")) is .Err(.InvalidRequest { .. })
+    }
+}
+
+test "PlateTracker two-tier fence + sequence_digest undo hit + BKU2 watch push invalidation" {
+    let t = PlateTracker {}
+    assert !t.can_skip_poll()
+    assert t.check_fence(100, 1) == .NeedDigest
+
+    // Cold start without digest asks for digest; with unseen digest is Stale (not yet cached)
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 1 }) == .NeedDigest
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 1, sequence_digest: .Some("d1") }) == .Stale
+    assert !t.has_cached_digest("d1")
+    assert !t.can_skip_poll()
+
+    // Materialize d1
+    t.record(100, 1, "d1")
+    assert t.has_cached_digest("d1")
+    assert t.can_skip_poll()
+
+    // Concurrent reads keep (pid, producer_generation) unchanged -> Fresh
+    assert t.check_fence(100, 1) == .Fresh
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 1 }) == .Fresh
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 1, sequence_digest: .Some("d1") }) == .Fresh
+
+    // Mutation bumps producer_generation -> NeedDigest, then Stale on d2
+    assert t.check_fence(100, 2) == .NeedDigest
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 2 }) == .NeedDigest
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 2, sequence_digest: .Some("d2") }) == .Stale
+    t.mark_cached("d2")
+    assert t.check_fence(100, 2) == .Fresh
+    assert t.active_digest == "d2"
+
+    // Undo bumps producer_generation to 3 with identical digest d1 -> DigestHit!
+    assert t.check_fence(100, 3) == .NeedDigest
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 3, sequence_digest: .Some("d1") }) == .DigestHit
+    assert t.active_digest == "d1" && t.fence == PlateFence { pid: 100, producer_generation: 3 }
+    assert t.can_skip_poll()
+
+    // Edit to d3 (never rendered) then undo back to d1 -> d3 stays uncached, d1 hits
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 4, sequence_digest: .Some("d3") }) == .Stale
+    assert !t.has_cached_digest("d3")
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 5, sequence_digest: .Some("d1") }) == .DigestHit
+    assert t.observe(SessionInfo { pid: 100, producer_generation: 6, sequence_digest: .Some("d3") }) == .Stale
+
+    // Daemon restart (new pid, gen 0) with identical saved digest d1 -> DigestHit
+    assert t.check_fence(200, 0) == .NeedDigest
+    assert t.observe(SessionInfo { pid: 200, producer_generation: 0, sequence_digest: .Some("d1") }) == .DigestHit
+    assert t.can_skip_poll()
+
+    // BKU2 watch push: non-mutating events keep zero-poll scrubbing; SceneUpdated marks dirty
+    assert !t.on_bku2_event(.Welcomed)
+    assert !t.on_bku2_event(.BlobsIngested)
+    assert t.can_skip_poll()
+    assert t.on_bku2_event(.SceneUpdated)
+    assert !t.can_skip_poll()
+    // Cheap fence check confirms generation did not bump -> clears watch_dirty
+    assert t.observe(SessionInfo { pid: 200, producer_generation: 0 }) == .Fresh
+    assert t.can_skip_poll()
+
+    // Explicit disconnect invalidation + forget_digest + clear
+    t.invalidate_watch()
+    assert !t.can_skip_poll()
+    t.forget_digest("d1")
+    assert !t.has_cached_digest("d1") && t.active_digest == ""
+    t.clear()
+    assert !t.has_fence && t.cached_digests.len() == 0 && !t.watch_dirty
+}
+
+test "coalesce_runs handles empty, sparse, unsorted, duplicate, negative, boundary, and strided frames" {
+    assert coalesce_runs([]).len() == 0
+
+    let single = coalesce_runs([42])
+    assert single == [FrameRun { start: 42, end: 42, step: 1, count: 1 }]
+
+    let mixed = coalesce_runs([10, -2, 3, -1, 0, 3, 1, 10, 11, 12, 20, -5])
+    assert mixed == [
+        FrameRun { start: -5, end: -5, step: 1, count: 1 },
+        FrameRun { start: -2, end: 1, step: 1, count: 4 },
+        FrameRun { start: 3, end: 3, step: 1, count: 1 },
+        FrameRun { start: 10, end: 12, step: 1, count: 3 },
+        FrameRun { start: 20, end: 20, step: 1, count: 1 },
+    ]
+
+    // i32::MIN and i32::MAX must not overflow
+    let bounds = coalesce_runs([2147483647i32, -2147483648i32, 2147483646i32, -2147483647i32])
+    assert bounds == [
+        FrameRun { start: -2147483648i32, end: -2147483647i32, step: 1, count: 2 },
+        FrameRun { start: 2147483646i32, end: 2147483647i32, step: 1, count: 2 },
+    ]
+
+    // Strided and chunk-limited runs (mirrors ba_frames::runs)
+    let strided = coalesce_runs_step([0, 2, 4, 6, 10, 12], 2, 2)
+    assert strided == [
+        FrameRun { start: 0, end: 2, step: 2, count: 2 },
+        FrameRun { start: 4, end: 6, step: 2, count: 2 },
+        FrameRun { start: 10, end: 12, step: 2, count: 2 },
+    ]
+
+    // FrameRun.to_sequence_req preserves base overrides and clears sparse list
+    let base = RenderSequenceReq.sparse([0, 2, 4])
+    base.session = "shotA"
+    base.camera = .Some("Cam_A")
+    base.file_format = .OpenExrMultilayer
+    base.passes = ["beauty", "depth"]
+    let batch = strided[0].to_sequence_req(base)
+    assert batch.start == .Some(0) && batch.end == .Some(2) && batch.step == .Some(2)
+    assert batch.frames.len() == 0 && batch.camera == .Some("Cam_A") && batch.passes == ["beauty", "depth"]
+}

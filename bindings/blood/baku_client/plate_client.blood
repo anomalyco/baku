@@ -1,0 +1,1515 @@
+namespace baku_client
+
+// Pure-binary baku.bin-rpc/1 (BKU1) typed session, render, and EXR plate client
+// for Bloodshot and other standalone Blood consumers.
+//
+// Zero JSON encoding or decoding, zero UI dependencies. All integers are
+// packed little-endian with no implicit padding, matching
+// crates/ba-ui-rpc/src/binary.rs.
+
+pub const POLLOUT: i16 = 4
+
+// baku.bin-rpc/1 (BKU1) framing constants.
+pub const BKU1_MAGIC_LEN: u64 = 4
+pub const BKU1_HEADER_LEN: u64 = 16 // "BKU1" (4) + ENVELOPE (12)
+pub const BKU1_FLAG_NONE: u8 = 0
+pub const BKU1_FLAG_TOKEN: u8 = 1
+pub const BKU1_FLAG_PEER: u8 = 2
+pub const BKU1_MAX_COUNT: u64 = 65536
+pub const BKU1_MAX_ITEMS: u64 = 262144
+pub const BKU1_BROKER_LIMIT: u64 = 4096
+pub const BKU1_BROKER_CAP_LEN: u64 = 32
+
+// Default per-frame silence timeout (30 s, matching ba-protocol SILENCE_LIMIT).
+pub const DEFAULT_PLATE_TIMEOUT_MS: i32 = 30000
+
+// Plate RPC opcodes (baku.bin-rpc/1).
+pub const OP_SESSION_INFO: u8 = 0x0f
+pub const OP_SESSION_INFO_REPLY: u8 = 0x8f
+pub const OP_RENDER_FRAME: u8 = 0x10
+pub const OP_RENDER_FRAME_REPLY: u8 = 0x90
+pub const OP_RENDER_SEQUENCE: u8 = 0x11
+pub const OP_RENDER_SEQUENCE_REPLY: u8 = 0x91
+
+// ---------------------------------------------------------------------------
+// Typed enums
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub enum RenderEngine {
+    Cycles // 0
+    Eevee  // 1
+}
+
+pub fn RenderEngine.to_tag(e: RenderEngine) -> u8 {
+    match e {
+        .Cycles => 0
+        .Eevee => 1
+    }
+}
+
+pub fn RenderEngine.from_tag(tag: u8) -> Option<RenderEngine> {
+    match tag {
+        0 => .Some(.Cycles)
+        1 => .Some(.Eevee)
+        _ => .None
+    }
+}
+
+pub fn RenderEngine.as_str(e: RenderEngine) -> str {
+    match e {
+        .Cycles => "CYCLES"
+        .Eevee => "BLENDER_EEVEE"
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum RenderDevice {
+    Auto  // 0
+    Cpu   // 1
+    Gpu   // 2
+    Optix // 3
+    Metal // 4
+}
+
+pub fn RenderDevice.to_tag(d: RenderDevice) -> u8 {
+    match d {
+        .Auto => 0
+        .Cpu => 1
+        .Gpu => 2
+        .Optix => 3
+        .Metal => 4
+    }
+}
+
+pub fn RenderDevice.from_tag(tag: u8) -> Option<RenderDevice> {
+    match tag {
+        0 => .Some(.Auto)
+        1 => .Some(.Cpu)
+        2 => .Some(.Gpu)
+        3 => .Some(.Optix)
+        4 => .Some(.Metal)
+        _ => .None
+    }
+}
+
+pub fn RenderDevice.as_str(d: RenderDevice) -> str {
+    match d {
+        .Auto => "AUTO"
+        .Cpu => "CPU"
+        .Gpu => "GPU"
+        .Optix => "OPTIX"
+        .Metal => "METAL"
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum PlateFormat {
+    Png               // 0
+    OpenExr           // 1
+    OpenExrMultilayer // 2
+}
+
+pub fn PlateFormat.to_tag(f: PlateFormat) -> u8 {
+    match f {
+        .Png => 0
+        .OpenExr => 1
+        .OpenExrMultilayer => 2
+    }
+}
+
+pub fn PlateFormat.from_tag(tag: u8) -> Option<PlateFormat> {
+    match tag {
+        0 => .Some(.Png)
+        1 => .Some(.OpenExr)
+        2 => .Some(.OpenExrMultilayer)
+        _ => .None
+    }
+}
+
+pub fn PlateFormat.as_str(f: PlateFormat) -> str {
+    match f {
+        .Png => "PNG"
+        .OpenExr => "OPEN_EXR"
+        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER"
+    }
+}
+
+pub fn PlateFormat.extension(f: PlateFormat) -> str {
+    match f {
+        .Png => "png"
+        .OpenExr | .OpenExrMultilayer => "exr"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error codes and client errors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub enum ErrorCode {
+    AuthError
+    ParseError
+    UnknownCommand
+    ValidationError
+    NotFound
+    InvalidState
+    DriverUnsafe
+    BlenderError
+    JobCancelled
+    SessionStopping
+    SessionCapacity
+    Timeout
+    ScriptError
+    InternalError
+    PermissionDenied
+    Other
+}
+
+pub fn ErrorCode.from_wire(code: str) -> ErrorCode {
+    match code {
+        "AUTH_ERROR" => .AuthError
+        "PARSE_ERROR" => .ParseError
+        "UNKNOWN_COMMAND" => .UnknownCommand
+        "VALIDATION_ERROR" => .ValidationError
+        "NOT_FOUND" => .NotFound
+        "INVALID_STATE" => .InvalidState
+        "DRIVER_UNSAFE" => .DriverUnsafe
+        "BLENDER_ERROR" => .BlenderError
+        "JOB_CANCELLED" => .JobCancelled
+        "SESSION_STOPPING" => .SessionStopping
+        "SESSION_CAPACITY" => .SessionCapacity
+        "TIMEOUT" => .Timeout
+        "SCRIPT_ERROR" => .ScriptError
+        "INTERNAL_ERROR" => .InternalError
+        "PERMISSION_DENIED" => .PermissionDenied
+        _ => .Other
+    }
+}
+
+pub fn ErrorCode.as_str(code: ErrorCode) -> str {
+    match code {
+        .AuthError => "AUTH_ERROR"
+        .ParseError => "PARSE_ERROR"
+        .UnknownCommand => "UNKNOWN_COMMAND"
+        .ValidationError => "VALIDATION_ERROR"
+        .NotFound => "NOT_FOUND"
+        .InvalidState => "INVALID_STATE"
+        .DriverUnsafe => "DRIVER_UNSAFE"
+        .BlenderError => "BLENDER_ERROR"
+        .JobCancelled => "JOB_CANCELLED"
+        .SessionStopping => "SESSION_STOPPING"
+        .SessionCapacity => "SESSION_CAPACITY"
+        .Timeout => "TIMEOUT"
+        .ScriptError => "SCRIPT_ERROR"
+        .InternalError => "INTERNAL_ERROR"
+        .PermissionDenied => "PERMISSION_DENIED"
+        .Other => "OTHER"
+    }
+}
+
+pub fn ErrorCode.is_retryable(code: ErrorCode) -> bool {
+    match code {
+        .Timeout | .InternalError | .BlenderError | .SessionStopping | .SessionCapacity => true
+        _ => false
+    }
+}
+
+@derive(std.Eq)
+pub enum PlateError {
+    NotConfigured { message: str }
+    ConnectFailed { path: str }
+    Io { message: str }
+    Closed
+    Timeout { timeout_ms: i32 }
+    Protocol { message: str }
+    InvalidRequest { message: str }
+    InvalidReceipt { message: str }
+    Remote { code: ErrorCode, raw_code: str, message: str, fix_hint: str }
+}
+
+pub fn PlateError.is_retryable(err: PlateError) -> bool {
+    match err {
+        .Timeout { .. } | .Closed | .ConnectFailed { .. } => true
+        .Remote { code, .. } => code.is_retryable()
+        _ => false
+    }
+}
+
+pub fn PlateError.describe(err: PlateError) -> str {
+    match err {
+        .NotConfigured { message } => "not configured: $message"
+        .ConnectFailed { path } => "connect failed: $path"
+        .Io { message } => "io error: $message"
+        .Closed => "peer closed connection before replying"
+        .Timeout { timeout_ms } => "timed out after ${timeout_ms} ms"
+        .Protocol { message } => "protocol error: $message"
+        .InvalidRequest { message } => "invalid request: $message"
+        .InvalidReceipt { message } => "invalid receipt: $message"
+        .Remote { raw_code, message, .. } => "[$raw_code] $message"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed request and reply records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub struct Bku1Envelope {
+    pub op: u8 = 0
+    pub flags: u8 = 0
+    pub id: u32 = 0
+    pub len: u32 = 0
+}
+
+@derive(std.Eq)
+pub struct Bku1Route {
+    pub id: u32 = WIRE_ID
+    pub token: Option<str> = .None
+    pub peer: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct SessionInfoReq {
+    pub session: str = ""
+    pub want_digest: bool = false
+    pub camera: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct SessionInfo {
+    pub session_id: str = ""
+    pub pid: u32 = 0
+    pub producer_generation: u64 = 0
+    pub scene: str = ""
+    pub filepath: str = ""
+    pub dirty: bool = false
+    pub sequence_digest: Option<str> = .None
+}
+
+pub fn SessionInfo.fence(info: SessionInfo) -> PlateFence {
+    PlateFence { pid: info.pid, producer_generation: info.producer_generation }
+}
+
+@derive(std.Eq)
+pub struct RenderFrameReq {
+    pub session: str = ""
+    pub frame: i32 = 1
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub percentage: u32 = 100
+    pub samples: u32 = 0
+    pub engine: RenderEngine = .Cycles
+    pub device: RenderDevice = .Auto
+    pub file_format: PlateFormat = .OpenExr
+    pub film_transparent: bool = false
+    pub camera: Option<str> = .None
+    pub scene: Option<str> = .None
+    pub passes: Vec<str> = []
+    pub path: Option<str> = .None
+    pub use_cache: bool = true
+}
+
+pub fn RenderFrameReq.exr(frame: i32) -> RenderFrameReq {
+    RenderFrameReq { frame, file_format: .OpenExr }
+}
+
+pub fn RenderFrameReq.exr_multilayer(frame: i32, passes: Vec<str>) -> RenderFrameReq {
+    RenderFrameReq { frame, file_format: .OpenExrMultilayer, passes: passes.clone() }
+}
+
+pub fn RenderFrameReq.png(frame: i32) -> RenderFrameReq {
+    RenderFrameReq { frame, file_format: .Png }
+}
+
+@derive(std.Eq)
+pub struct RenderFrameReceipt {
+    pub path: str = ""
+    pub frame: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub file_format: PlateFormat = .Png
+    pub bytes: u64 = 0
+    pub producer_generation: u64 = 0
+    pub cached: bool = false
+}
+
+pub fn RenderFrameReceipt.validate(r: RenderFrameReceipt) fails { PlateError } {
+    if r.path == "" {
+        fail PlateError.InvalidReceipt { message: "render.frame receipt has empty path" }
+    }
+    if r.width == 0 || r.height == 0 {
+        fail PlateError.InvalidReceipt { message: "render.frame receipt has zero dimensions" }
+    }
+    if r.bytes == 0 {
+        fail PlateError.InvalidReceipt { message: "render.frame receipt has zero bytes" }
+    }
+}
+
+pub fn RenderFrameReceipt.validate_for(r: RenderFrameReceipt, req: RenderFrameReq) fails { PlateError } {
+    r.validate()?
+    if r.frame != req.frame {
+        fail PlateError.InvalidReceipt {
+            message: "render.frame receipt frame ${r.frame} does not match requested ${req.frame}",
+        }
+    }
+    if r.file_format != req.file_format {
+        fail PlateError.InvalidReceipt {
+            message: "render.frame receipt format ${r.file_format.as_str()} does not match requested ${req.file_format.as_str()}",
+        }
+    }
+}
+
+@derive(std.Eq)
+pub struct RenderSequenceReq {
+    pub session: str = ""
+    pub start: Option<i32> = .None
+    pub end: Option<i32> = .None
+    pub step: Option<i32> = .None
+    pub frames: Vec<i32> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub percentage: u32 = 100
+    pub samples: u32 = 0
+    pub engine: RenderEngine = .Cycles
+    pub device: RenderDevice = .Auto
+    pub file_format: PlateFormat = .OpenExr
+    pub film_transparent: bool = false
+    pub camera: Option<str> = .None
+    pub scene: Option<str> = .None
+    pub passes: Vec<str> = []
+    pub output_dir: Option<str> = .None
+    pub use_cache: bool = true
+}
+
+pub fn RenderSequenceReq.range(start: i32, end: i32, step: i32) -> RenderSequenceReq {
+    RenderSequenceReq {
+        start: .Some(start),
+        end: .Some(end),
+        step: .Some(step),
+        file_format: .OpenExr,
+    }
+}
+
+pub fn RenderSequenceReq.sparse(frames: Vec<i32>) -> RenderSequenceReq {
+    RenderSequenceReq {
+        frames: frames.clone(),
+        file_format: .OpenExr,
+    }
+}
+
+@derive(std.Eq)
+pub struct SequenceFrame {
+    pub frame: i32 = 0
+    pub path: str = ""
+    pub cached: bool = false
+}
+
+@derive(std.Eq)
+pub struct RenderSequenceReceipt {
+    pub sequence_digest: str = ""
+    pub producer_generation: u64 = 0
+    pub cached_count: u32 = 0
+    pub rendered_count: u32 = 0
+    pub frames: Vec<SequenceFrame> = []
+}
+
+pub fn RenderSequenceReceipt.total_count(r: RenderSequenceReceipt) -> u64 {
+    r.cached_count.to_u64() + r.rendered_count.to_u64()
+}
+
+pub fn RenderSequenceReceipt.validate(r: RenderSequenceReceipt) fails { PlateError } {
+    let seen_cached = 0u64
+    let seen_rendered = 0u64
+    for entry in r.frames {
+        if entry.path == "" {
+            fail PlateError.InvalidReceipt {
+                message: "render.sequence receipt frame ${entry.frame} has empty path",
+            }
+        }
+        if entry.cached { seen_cached += 1 } else { seen_rendered += 1 }
+    }
+    if r.frames.len() > 0 &&
+        (seen_cached != r.cached_count.to_u64() || seen_rendered != r.rendered_count.to_u64()) {
+        fail PlateError.InvalidReceipt {
+            message: "render.sequence receipt counts (cached=${r.cached_count}, rendered=${r.rendered_count}) mismatch frame entries (cached=${seen_cached}, rendered=${seen_rendered})",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive packed little-endian helpers (baku.bin-rpc/1)
+// ---------------------------------------------------------------------------
+
+fn bku1_put_bool(mut b: std.bytes.Bytes, v: bool) fails { WireError } {
+    if b.len() + 1 > HEADER_LIMIT + BKU1_HEADER_LEN { fail WireError.Invalid }
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+fn bku1_put_u8(mut b: std.bytes.Bytes, v: u8) fails { WireError } {
+    if b.len() + 1 > HEADER_LIMIT + BKU1_HEADER_LEN { fail WireError.Invalid }
+    b.push_byte(v)
+}
+
+fn bku1_put_u32(mut b: std.bytes.Bytes, v: u32) fails { WireError } {
+    if b.len() + 4 > HEADER_LIMIT + BKU1_HEADER_LEN { fail WireError.Invalid }
+    b.push_u32_le(v)
+}
+
+fn bku1_put_u64(mut b: std.bytes.Bytes, v: u64) fails { WireError } {
+    if b.len() + 8 > HEADER_LIMIT + BKU1_HEADER_LEN { fail WireError.Invalid }
+    b.push_u64_le(v)
+}
+
+fn bku1_put_i32(mut b: std.bytes.Bytes, v: i32) fails { WireError } {
+    let x = v.to_i64()
+    let bits = if x < 0 { (4294967296i64 + x).to_u32() } else { x.to_u32() }
+    bku1_put_u32(mut b, bits)?
+}
+
+fn bku1_put_opt_str(mut b: std.bytes.Bytes, v: Option<str>) fails { WireError } {
+    match v {
+        .None => bku1_put_bool(mut b, false)?
+        .Some(s) => {
+            bku1_put_bool(mut b, true)?
+            wire_string(mut b, s)?
+        }
+    }
+}
+
+fn bku1_put_opt_i32(mut b: std.bytes.Bytes, v: Option<i32>) fails { WireError } {
+    match v {
+        .None => bku1_put_bool(mut b, false)?
+        .Some(n) => {
+            bku1_put_bool(mut b, true)?
+            bku1_put_i32(mut b, n)?
+        }
+    }
+}
+
+fn bku1_put_str_list(mut b: std.bytes.Bytes, items: [str], mut left: u64) fails { WireError } {
+    wire_count(mut b, items.len, mut left)?
+    for s in items { wire_string(mut b, s)? }
+}
+
+fn bku1_put_i32_list(mut b: std.bytes.Bytes, items: [i32], mut left: u64) fails { WireError } {
+    wire_count(mut b, items.len, mut left)?
+    for n in items { bku1_put_i32(mut b, n)? }
+}
+
+fn bku1_get_i32(mut r: WireReader) -> i32 fails { WireError } {
+    r.signed()?.to_i32()
+}
+
+fn bku1_get_opt_str(mut r: WireReader) -> Option<str> fails { WireError } {
+    if r.flag()? { .Some(r.string()?) } else { .None }
+}
+
+fn bku1_get_opt_i32(mut r: WireReader) -> Option<i32> fails { WireError } {
+    if r.flag()? { .Some(bku1_get_i32(mut r)?) } else { .None }
+}
+
+fn bku1_get_i32_list(mut r: WireReader) -> Vec<i32> fails { WireError } {
+    let n = r.count()?
+    if n > (r.data.len - r.at) / 4 { fail WireError.Invalid }
+    let out = Vec.with_capacity<i32>(n)
+    for _i in 0..n { out.push(bku1_get_i32(mut r)?) }
+    out
+}
+
+fn bku1_valid_session(session: str) -> bool {
+    session != "" && !session.contains("\0")
+}
+
+fn bku1_valid_opt_nonempty(v: Option<str>) -> bool {
+    match v {
+        .None => true
+        .Some(s) => s != "" && !s.contains("\0")
+    }
+}
+
+fn bku1_begin_request(mut b: std.bytes.Bytes, op: u8, route: Bku1Route) -> u64 fails { WireError } {
+    let has_token = route.token is .Some(_)
+    let has_peer = route.peer is .Some(_)
+    if has_token && has_peer { fail WireError.Invalid }
+    let flags = if has_token { BKU1_FLAG_TOKEN } else if has_peer { BKU1_FLAG_PEER } else { BKU1_FLAG_NONE }
+    let start = b.len()
+    b.push_str("BKU1")
+    b.push_byte(op)
+    b.push_byte(flags)
+    b.push_u16_le(0)
+    b.push_u32_le(route.id)
+    b.push_u32_le(0)
+    if route.token is .Some(tok) { wire_string(mut b, tok)? }
+    if route.peer is .Some(peer) {
+        if peer == "" { fail WireError.Invalid }
+        wire_string(mut b, peer)?
+    }
+    start
+}
+
+fn bku1_finish_request(mut b: std.bytes.Bytes, start: u64, is_broker: bool) fails { WireError } {
+    let total = b.len() - start
+    if total < BKU1_HEADER_LEN { fail WireError.Invalid }
+    let body_len = total - BKU1_HEADER_LEN
+    if body_len > HEADER_LIMIT { fail WireError.Invalid }
+    if is_broker && total > BKU1_BROKER_LIMIT { fail WireError.Invalid }
+    b.put_u32_le(start + 12, body_len.to_u32())
+}
+
+fn bku1_begin_reply(mut b: std.bytes.Bytes, op: u8, id: u32) -> u64 {
+    let start = b.len()
+    b.push_byte(op)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u32_le(id)
+    b.push_u32_le(0)
+    start
+}
+
+fn bku1_finish_reply(mut b: std.bytes.Bytes, start: u64) fails { WireError } {
+    let total = b.len() - start
+    if total < ENVELOPE { fail WireError.Invalid }
+    let body_len = total - ENVELOPE
+    if body_len > HEADER_LIMIT { fail WireError.Invalid }
+    b.put_u32_le(start + 8, body_len.to_u32())
+}
+
+pub fn decode_bku1_envelope(bytes: [u8], max_body: u64) -> Bku1Envelope fails { WireError } {
+    if bytes.len < ENVELOPE { fail WireError.Invalid }
+    if bytes[2] != 0 || bytes[3] != 0 { fail WireError.Invalid }
+    let len = std.bytes.load_u32_le(bytes, 8)
+    let cap = if max_body < HEADER_LIMIT { max_body } else { HEADER_LIMIT }
+    if len.to_u64() > cap { fail WireError.Invalid }
+    Bku1Envelope {
+        op: bytes[0],
+        flags: bytes[1],
+        id: std.bytes.load_u32_le(bytes, 4),
+        len,
+    }
+}
+
+fn bku1_open_request(bytes: [u8], expected_op: u8) -> (Bku1Route, WireReader) fails { WireError } {
+    if bytes.len < BKU1_HEADER_LEN { fail WireError.Invalid }
+    if bytes[0] != 0x42 || bytes[1] != 0x4b || bytes[2] != 0x55 || bytes[3] != 0x31 {
+        fail WireError.Invalid
+    }
+    let env = decode_bku1_envelope(bytes[4 .. 16], HEADER_LIMIT)?
+    if env.op != expected_op || env.flags > BKU1_FLAG_PEER { fail WireError.Invalid }
+    if bytes.len != BKU1_HEADER_LEN + env.len.to_u64() { fail WireError.Invalid }
+    let r = WireReader { data: bytes[BKU1_HEADER_LEN .. bytes.len] }
+    let token: Option<str> = if env.flags == BKU1_FLAG_TOKEN { .Some(r.string()?) } else { .None }
+    let peer: Option<str> = if env.flags == BKU1_FLAG_PEER { .Some(r.string()?) } else { .None }
+    (Bku1Route { id: env.id, token, peer }, r)
+}
+
+// ---------------------------------------------------------------------------
+// 0x80 Error and 0x81 Heartbeat reply codecs
+// ---------------------------------------------------------------------------
+
+pub fn encode_bku1_error_reply(id: u32, code: str, message: str, fix_hint: str) -> std.bytes.Bytes fails { WireError } {
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_reply(mut b, OP_ERROR, id)
+    wire_string(mut b, code)?
+    wire_string(mut b, message)?
+    wire_string(mut b, fix_hint)?
+    bku1_finish_reply(mut b, start)?
+    b
+}
+
+pub fn decode_bku1_error_body(body: [u8]) -> PlateError fails { WireError } {
+    let r = WireReader { data: body }
+    let raw_code = r.string()?
+    let message = r.string()?
+    let fix_hint = r.string()?
+    if r.at != body.len { fail WireError.Invalid }
+    PlateError.Remote {
+        code: ErrorCode.from_wire(raw_code),
+        raw_code,
+        message,
+        fix_hint,
+    }
+}
+
+pub fn encode_bku1_heartbeat_reply(id: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let _ = bku1_begin_reply(mut b, OP_IDLE, id)
+    b
+}
+
+// ---------------------------------------------------------------------------
+// 0x0f / 0x8f SessionInfo codecs
+// ---------------------------------------------------------------------------
+
+pub fn encode_session_info_req(req: SessionInfoReq, route: Bku1Route) -> std.bytes.Bytes fails { WireError } {
+    if !bku1_valid_session(req.session) || !bku1_valid_opt_nonempty(req.camera) {
+        fail WireError.Invalid
+    }
+    let is_broker = route.peer is .Some(_)
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_request(mut b, OP_SESSION_INFO, route)?
+    wire_string(mut b, req.session)?
+    bku1_put_bool(mut b, req.want_digest)?
+    bku1_put_opt_str(mut b, req.camera)?
+    bku1_finish_request(mut b, start, is_broker)?
+    b
+}
+
+pub fn decode_session_info_req(bytes: [u8]) -> (Bku1Route, SessionInfoReq) fails { WireError } {
+    let (route, r) = bku1_open_request(bytes, OP_SESSION_INFO)?
+    let session = r.string()?
+    let want_digest = r.flag()?
+    let camera = bku1_get_opt_str(mut r)?
+    if r.at != r.data.len || !bku1_valid_session(session) || !bku1_valid_opt_nonempty(camera) {
+        fail WireError.Invalid
+    }
+    (route, SessionInfoReq { session, want_digest, camera })
+}
+
+pub fn encode_session_info_reply(id: u32, info: SessionInfo) -> std.bytes.Bytes fails { WireError } {
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_reply(mut b, OP_SESSION_INFO_REPLY, id)
+    wire_string(mut b, info.session_id)?
+    bku1_put_u32(mut b, info.pid)?
+    bku1_put_u64(mut b, info.producer_generation)?
+    wire_string(mut b, info.scene)?
+    wire_string(mut b, info.filepath)?
+    bku1_put_bool(mut b, info.dirty)?
+    bku1_put_opt_str(mut b, info.sequence_digest)?
+    bku1_finish_reply(mut b, start)?
+    b
+}
+
+pub fn decode_session_info_body(body: [u8]) -> SessionInfo fails { WireError } {
+    let r = WireReader { data: body }
+    let session_id = r.string()?
+    let pid = r.word()?.to_u32()
+    let producer_generation = r.wide()?
+    let scene = r.string()?
+    let filepath = r.string()?
+    let dirty = r.flag()?
+    let sequence_digest = bku1_get_opt_str(mut r)?
+    if r.at != body.len { fail WireError.Invalid }
+    SessionInfo {
+        session_id,
+        pid,
+        producer_generation,
+        scene,
+        filepath,
+        dirty,
+        sequence_digest,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x10 / 0x90 RenderFrame codecs
+// ---------------------------------------------------------------------------
+
+pub fn encode_render_frame_req(req: RenderFrameReq, route: Bku1Route) -> std.bytes.Bytes fails { WireError } {
+    if !bku1_valid_session(req.session) ||
+        !bku1_valid_opt_nonempty(req.camera) ||
+        !bku1_valid_opt_nonempty(req.scene) ||
+        !bku1_valid_opt_nonempty(req.path) {
+        fail WireError.Invalid
+    }
+    for p in req.passes {
+        if p == "" || p.contains("\0") { fail WireError.Invalid }
+    }
+    let is_broker = route.peer is .Some(_)
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_request(mut b, OP_RENDER_FRAME, route)?
+    let left = BKU1_MAX_ITEMS
+    wire_string(mut b, req.session)?
+    bku1_put_i32(mut b, req.frame)?
+    bku1_put_u32(mut b, req.width)?
+    bku1_put_u32(mut b, req.height)?
+    bku1_put_u32(mut b, req.percentage)?
+    bku1_put_u32(mut b, req.samples)?
+    bku1_put_u8(mut b, req.engine.to_tag())?
+    bku1_put_u8(mut b, req.device.to_tag())?
+    bku1_put_u8(mut b, req.file_format.to_tag())?
+    bku1_put_bool(mut b, req.film_transparent)?
+    bku1_put_opt_str(mut b, req.camera)?
+    bku1_put_opt_str(mut b, req.scene)?
+    bku1_put_str_list(mut b, req.passes.view_of(), mut left)?
+    bku1_put_opt_str(mut b, req.path)?
+    bku1_put_bool(mut b, req.use_cache)?
+    bku1_finish_request(mut b, start, is_broker)?
+    b
+}
+
+pub fn decode_render_frame_req(bytes: [u8]) -> (Bku1Route, RenderFrameReq) fails { WireError } {
+    let (route, r) = bku1_open_request(bytes, OP_RENDER_FRAME)?
+    let session = r.string()?
+    let frame = bku1_get_i32(mut r)?
+    let width = r.word()?.to_u32()
+    let height = r.word()?.to_u32()
+    let percentage = r.word()?.to_u32()
+    let samples = r.word()?.to_u32()
+    let engine = RenderEngine.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let device = RenderDevice.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let file_format = PlateFormat.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let film_transparent = r.flag()?
+    let camera = bku1_get_opt_str(mut r)?
+    let scene = bku1_get_opt_str(mut r)?
+    let passes = r.strings()?
+    let path = bku1_get_opt_str(mut r)?
+    let use_cache = r.flag()?
+    if r.at != r.data.len || !bku1_valid_session(session) { fail WireError.Invalid }
+    (route, RenderFrameReq {
+        session,
+        frame,
+        width,
+        height,
+        percentage,
+        samples,
+        engine,
+        device,
+        file_format,
+        film_transparent,
+        camera,
+        scene,
+        passes,
+        path,
+        use_cache,
+    })
+}
+
+pub fn encode_render_frame_reply(id: u32, receipt: RenderFrameReceipt) -> std.bytes.Bytes fails { WireError } {
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_reply(mut b, OP_RENDER_FRAME_REPLY, id)
+    wire_string(mut b, receipt.path)?
+    bku1_put_i32(mut b, receipt.frame)?
+    bku1_put_u32(mut b, receipt.width)?
+    bku1_put_u32(mut b, receipt.height)?
+    bku1_put_u8(mut b, receipt.file_format.to_tag())?
+    bku1_put_u64(mut b, receipt.bytes)?
+    bku1_put_u64(mut b, receipt.producer_generation)?
+    bku1_put_bool(mut b, receipt.cached)?
+    bku1_finish_reply(mut b, start)?
+    b
+}
+
+pub fn decode_render_frame_body(body: [u8]) -> RenderFrameReceipt fails { WireError } {
+    let r = WireReader { data: body }
+    let path = r.string()?
+    let frame = bku1_get_i32(mut r)?
+    let width = r.word()?.to_u32()
+    let height = r.word()?.to_u32()
+    let file_format = PlateFormat.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let bytes = r.wide()?
+    let producer_generation = r.wide()?
+    let cached = r.flag()?
+    if r.at != body.len { fail WireError.Invalid }
+    RenderFrameReceipt {
+        path,
+        frame,
+        width,
+        height,
+        file_format,
+        bytes,
+        producer_generation,
+        cached,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x11 / 0x91 RenderSequence codecs
+// ---------------------------------------------------------------------------
+
+pub fn encode_render_sequence_req(req: RenderSequenceReq, route: Bku1Route) -> std.bytes.Bytes fails { WireError } {
+    if !bku1_valid_session(req.session) ||
+        !bku1_valid_opt_nonempty(req.camera) ||
+        !bku1_valid_opt_nonempty(req.scene) ||
+        !bku1_valid_opt_nonempty(req.output_dir) {
+        fail WireError.Invalid
+    }
+    if req.step is .Some(st) && st <= 0 { fail WireError.Invalid }
+    if req.start is .Some(s) && req.end is .Some(e) && e < s { fail WireError.Invalid }
+    for p in req.passes {
+        if p == "" || p.contains("\0") { fail WireError.Invalid }
+    }
+    let is_broker = route.peer is .Some(_)
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_request(mut b, OP_RENDER_SEQUENCE, route)?
+    let left = BKU1_MAX_ITEMS
+    wire_string(mut b, req.session)?
+    bku1_put_opt_i32(mut b, req.start)?
+    bku1_put_opt_i32(mut b, req.end)?
+    bku1_put_opt_i32(mut b, req.step)?
+    bku1_put_i32_list(mut b, req.frames.view_of(), mut left)?
+    bku1_put_u32(mut b, req.width)?
+    bku1_put_u32(mut b, req.height)?
+    bku1_put_u32(mut b, req.percentage)?
+    bku1_put_u32(mut b, req.samples)?
+    bku1_put_u8(mut b, req.engine.to_tag())?
+    bku1_put_u8(mut b, req.device.to_tag())?
+    bku1_put_u8(mut b, req.file_format.to_tag())?
+    bku1_put_bool(mut b, req.film_transparent)?
+    bku1_put_opt_str(mut b, req.camera)?
+    bku1_put_opt_str(mut b, req.scene)?
+    bku1_put_str_list(mut b, req.passes.view_of(), mut left)?
+    bku1_put_opt_str(mut b, req.output_dir)?
+    bku1_put_bool(mut b, req.use_cache)?
+    bku1_finish_request(mut b, start, is_broker)?
+    b
+}
+
+pub fn decode_render_sequence_req(bytes: [u8]) -> (Bku1Route, RenderSequenceReq) fails { WireError } {
+    let (route, r) = bku1_open_request(bytes, OP_RENDER_SEQUENCE)?
+    let session = r.string()?
+    let start = bku1_get_opt_i32(mut r)?
+    let end = bku1_get_opt_i32(mut r)?
+    let step = bku1_get_opt_i32(mut r)?
+    let frames = bku1_get_i32_list(mut r)?
+    let width = r.word()?.to_u32()
+    let height = r.word()?.to_u32()
+    let percentage = r.word()?.to_u32()
+    let samples = r.word()?.to_u32()
+    let engine = RenderEngine.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let device = RenderDevice.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let file_format = PlateFormat.from_tag(r.byte()?) ?? fail WireError.Invalid
+    let film_transparent = r.flag()?
+    let camera = bku1_get_opt_str(mut r)?
+    let scene = bku1_get_opt_str(mut r)?
+    let passes = r.strings()?
+    let output_dir = bku1_get_opt_str(mut r)?
+    let use_cache = r.flag()?
+    if r.at != r.data.len || !bku1_valid_session(session) { fail WireError.Invalid }
+    (route, RenderSequenceReq {
+        session,
+        start,
+        end,
+        step,
+        frames,
+        width,
+        height,
+        percentage,
+        samples,
+        engine,
+        device,
+        file_format,
+        film_transparent,
+        camera,
+        scene,
+        passes,
+        output_dir,
+        use_cache,
+    })
+}
+
+pub fn encode_render_sequence_reply(id: u32, receipt: RenderSequenceReceipt) -> std.bytes.Bytes fails { WireError } {
+    let b = std.bytes.Bytes.new()
+    let start = bku1_begin_reply(mut b, OP_RENDER_SEQUENCE_REPLY, id)
+    let left = BKU1_MAX_ITEMS
+    wire_string(mut b, receipt.sequence_digest)?
+    bku1_put_u64(mut b, receipt.producer_generation)?
+    bku1_put_u32(mut b, receipt.cached_count)?
+    bku1_put_u32(mut b, receipt.rendered_count)?
+    wire_count(mut b, receipt.frames.len(), mut left)?
+    for entry in receipt.frames {
+        bku1_put_i32(mut b, entry.frame)?
+        wire_string(mut b, entry.path)?
+        bku1_put_bool(mut b, entry.cached)?
+    }
+    bku1_finish_reply(mut b, start)?
+    b
+}
+
+pub fn decode_render_sequence_body(body: [u8]) -> RenderSequenceReceipt fails { WireError } {
+    let r = WireReader { data: body }
+    let sequence_digest = r.string()?
+    let producer_generation = r.wide()?
+    let cached_count = r.word()?.to_u32()
+    let rendered_count = r.word()?.to_u32()
+    let count = r.count()?
+    // Each entry is at least frame(4) + path_len(4) + cached(1) = 9 bytes.
+    if count > (r.data.len - r.at) / 9 { fail WireError.Invalid }
+    let frames = Vec.with_capacity<SequenceFrame>(count)
+    for _i in 0..count {
+        let frame = bku1_get_i32(mut r)?
+        let path = r.string()?
+        let cached = r.flag()?
+        frames.push(SequenceFrame { frame, path, cached })
+    }
+    if r.at != body.len { fail WireError.Invalid }
+    RenderSequenceReceipt {
+        sequence_digest,
+        producer_generation,
+        cached_count,
+        rendered_count,
+        frames,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking AF_UNIX poll() transport helpers (via SceneSocket / bku2_scm.c)
+// ---------------------------------------------------------------------------
+
+fn remaining_timeout_ms(deadline_ns: u64, timeout_ms: i32) -> i32 needs { std.sys.Clock } {
+    if timeout_ms < 0 { return -1 }
+    if timeout_ms == 0 { return 0 }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return 0 }
+    let rem_ns = deadline_ns - now
+    let rem_ms = (rem_ns + 999999u64) / 1000000u64
+    if rem_ms > 2147483647u64 { 2147483647i32 } else { rem_ms.to_i32() }
+}
+
+fn make_deadline_ns(timeout_ms: i32) -> u64 needs { std.sys.Clock } {
+    if timeout_ms <= 0 { return 0 }
+    std.sys.Clock.now() + timeout_ms.to_u64() * 1000000u64
+}
+
+fn wait_fd(fd: i32, events: i16, deadline_ns: u64, timeout_ms: i32)
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    let wait_ms = remaining_timeout_ms(deadline_ns, timeout_ms)
+    if timeout_ms > 0 && wait_ms == 0 {
+        fail PlateError.Timeout { timeout_ms }
+    }
+    let fds = [PollFd { fd, events, revents: 0 }]
+    let rc = SceneSocket.poll_fds(mut fds, 1, wait_ms)
+    if rc < 0 {
+        fail PlateError.Io { message: "poll() failed on socket" }
+    }
+    if rc == 0 {
+        if timeout_ms >= 0 && (timeout_ms == 0 || std.sys.Clock.now() >= deadline_ns) {
+            fail PlateError.Timeout { timeout_ms }
+        }
+    }
+}
+
+pub fn bku1_send_all(fd: i32, bytes: [u8], timeout_ms: i32)
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    if fd < 0 { fail PlateError.NotConfigured { message: "invalid socket fd" } }
+    let deadline = make_deadline_ns(timeout_ms)
+    let off = 0u64
+    while off < bytes.len {
+        let sent = SceneSocket.send_scm(fd, bytes[off .. bytes.len], -1)
+        if sent > 0 {
+            off += sent.to_u64()
+            continue
+        }
+        if sent == -2 {
+            wait_fd(fd, POLLOUT, deadline, timeout_ms)?
+            continue
+        }
+        fail PlateError.Io { message: "socket send failed" }
+    }
+}
+
+fn bku1_recv_exact(fd: i32, need: u64, deadline_ns: u64, timeout_ms: i32, allow_clean_eof: bool) -> Vec<u8>
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    let out = Vec.with_capacity<u8>(need)
+    if need == 0 { return out }
+    let chunk_cap = if need < 65536u64 { need } else { 65536u64 }
+    let scratch = Vec.filled(chunk_cap, 0u8)
+    let fd_batch = [0i32; 16]
+    let fd_count = 0i32
+    while out.len() < need {
+        let rem = need - out.len()
+        let take = if rem < chunk_cap { rem } else { chunk_cap }
+        fd_count = 0
+        let n = SceneSocket.recv_scm(fd, mut scratch[0 .. take], mut fd_batch, mut fd_count)
+        if fd_count > 0 {
+            for k in 0..fd_count.to_u64() {
+                if fd_batch[k] >= 0 { let _ = SceneSocket.close_fd(fd_batch[k]) }
+            }
+        }
+        if n > 0 {
+            let got = n.to_u64()
+            for i in 0..got { out.push(scratch[i]) }
+            continue
+        }
+        if n == 0 {
+            if allow_clean_eof && out.len() == 0 { fail PlateError.Closed }
+            fail PlateError.Protocol { message: "truncated BKU1 frame (got ${out.len()} of $need bytes)" }
+        }
+        if n == -2 {
+            wait_fd(fd, POLLIN, deadline_ns, timeout_ms)?
+            continue
+        }
+        fail PlateError.Io { message: "socket recv failed" }
+    }
+    out
+}
+
+/// Read one BKU1 reply matching `expected_id` and `expected_op`, skipping `0x81`
+/// empty heartbeats (each heartbeat resets the silence deadline) and mapping
+/// `0x80` error replies into `PlateError.Remote`.
+pub fn bku1_read_reply(fd: i32, expected_id: u32, expected_op: u8, timeout_ms: i32) -> Vec<u8>
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    if fd < 0 { fail PlateError.NotConfigured { message: "invalid socket fd" } }
+    loop {
+        let deadline = make_deadline_ns(timeout_ms)
+        let hdr = bku1_recv_exact(fd, ENVELOPE, deadline, timeout_ms, true)?
+        if hdr[2] != 0 || hdr[3] != 0 {
+            fail PlateError.Protocol { message: "non-zero reserved bytes in BKU1 reply envelope" }
+        }
+        if hdr[1] != 0 {
+            fail PlateError.Protocol { message: "non-zero flags ${hdr[1]} in BKU1 reply envelope" }
+        }
+        let op = hdr[0]
+        let id = std.bytes.load_u32_le(hdr.view_of(), 4)
+        let body_len = std.bytes.load_u32_le(hdr.view_of(), 8).to_u64()
+        if id != expected_id {
+            fail PlateError.Protocol { message: "BKU1 reply id $id does not match request id $expected_id" }
+        }
+        if body_len > HEADER_LIMIT {
+            fail PlateError.Protocol { message: "BKU1 reply body $body_len exceeds $HEADER_LIMIT byte limit" }
+        }
+        if op == OP_IDLE {
+            if body_len != 0 {
+                fail PlateError.Protocol { message: "BKU1 heartbeat frame must be empty" }
+            }
+            continue
+        }
+        if op != expected_op && op != OP_ERROR {
+            fail PlateError.Protocol { message: "unexpected BKU1 reply opcode $op (expected $expected_op)" }
+        }
+        let body = bku1_recv_exact(fd, body_len, deadline, timeout_ms, false)?
+        if op == OP_ERROR {
+            let err = decode_bku1_error_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed BKU1 error reply body" }
+            fail err
+        }
+        return body
+    }
+}
+
+/// Execute a single BKU1 request/reply exchange on an already-connected fd
+/// (e.g. an AF_UNIX socketpair or freshly dialed daemon/broker stream).
+pub fn bku1_call_fd(fd: i32, wire: [u8], expected_id: u32, expected_op: u8, timeout_ms: i32) -> Vec<u8>
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    bku1_send_all(fd, wire, timeout_ms)?
+    bku1_read_reply(fd, expected_id, expected_op, timeout_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// PlateClient: typed BKU1 client for local AF_UNIX and remote farm peers
+// ---------------------------------------------------------------------------
+
+/// Typed pure-binary `baku.bin-rpc/1` client for session freshness queries and
+/// EXR/PNG plate rendering.
+///
+/// Per `baku.bin-rpc/1`, each request runs on its own `AF_UNIX` stream (either
+/// directly to `<session>.sock` with flag `1` + `token`, or through the local
+/// farm broker `watch.sock` / `control.sock` with its 32-byte `.cap` prefix
+/// and flag `2` + `peer`).
+pub struct PlateClient {
+    pub runtime_root: str = ""
+    pub target: str = ""
+    pub session: str = ""
+    pub peer: str = "local"
+    pub socket_path: str = ""
+    pub token: str = ""
+    pub use_control_broker: bool = false
+    pub timeout_ms: i32 = DEFAULT_PLATE_TIMEOUT_MS
+    pub next_id: u32 = WIRE_ID
+}
+
+pub fn PlateClient.for_registration(reg: Registration) -> PlateClient {
+    PlateClient {
+        target: reg.name.clone(),
+        session: reg.name.clone(),
+        peer: "local",
+        socket_path: reg.socket.clone(),
+        token: reg.token.clone(),
+    }
+}
+
+pub fn PlateClient.for_socket(session: str, socket_path: str, token: str) -> PlateClient {
+    PlateClient {
+        target: session.clone(),
+        session: session.clone(),
+        peer: "local",
+        socket_path: socket_path.clone(),
+        token: token.clone(),
+    }
+}
+
+pub fn PlateClient.for_peer(runtime_root: str, peer: str, session: str) -> PlateClient {
+    PlateClient {
+        runtime_root: runtime_root.clone(),
+        target: "$peer:$session",
+        session: session.clone(),
+        peer: peer.clone(),
+        socket_path: broker_socket(runtime_root, false),
+    }
+}
+
+/// Discover a local session (or configure a remote `peer:session` broker route)
+/// from `runtime_root`.
+pub fn PlateClient.discover(runtime_root: str, target: str) -> PlateClient
+    needs { std.sys.Fs } fails { PlateError } {
+    let peer = machine_of(target)
+    let session = session_of(target)
+    if !bku1_valid_session(session) || session.contains("/") || session.contains("\\") ||
+        session == "." || session == ".." {
+        fail PlateError.InvalidRequest { message: "invalid session target: $target" }
+    }
+    if peer != "local" {
+        if peer == "" { fail PlateError.InvalidRequest { message: "empty peer in target: $target" } }
+        return PlateClient.for_peer(runtime_root, peer, session)
+    }
+    let .Some(reg) = discover_session(runtime_root, session) else {
+        fail PlateError.NotConfigured { message: "session not found: $session" }
+    }
+    let cl = PlateClient.for_registration(reg)
+    cl.runtime_root = runtime_root.clone()
+    cl
+}
+
+/// Re-read the local session registration (e.g. after a daemon restart changed
+/// its socket path or token).
+pub fn PlateClient.refresh(mut cl: PlateClient) -> bool needs { std.sys.Fs } {
+    if cl.peer != "local" || cl.runtime_root == "" || cl.session == "" { return false }
+    let .Some(reg) = discover_session(cl.runtime_root, cl.session) else { return false }
+    cl.socket_path = reg.socket
+    cl.token = reg.token
+    true
+}
+
+fn PlateClient.alloc_route(mut cl: PlateClient) -> Bku1Route {
+    let id = if cl.next_id == 0 { WIRE_ID } else { cl.next_id }
+    cl.next_id = if id >= 4294967295u32 { 1u32 } else { id + 1u32 }
+    if cl.peer != "local" {
+        Bku1Route { id, token: .None, peer: .Some(cl.peer.clone()) }
+    } else if cl.token != "" {
+        Bku1Route { id, token: .Some(cl.token.clone()), peer: .None }
+    } else {
+        Bku1Route { id, token: .None, peer: .None }
+    }
+}
+
+fn PlateClient.dial_stream(cl: PlateClient) -> (i32, Vec<u8>)
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs } fails { PlateError } {
+    let is_broker = cl.peer != "local"
+    let path = if is_broker && cl.runtime_root != "" {
+        broker_socket(cl.runtime_root, cl.use_control_broker)
+    } else {
+        cl.socket_path.clone()
+    }
+    if path == "" {
+        fail PlateError.NotConfigured { message: "missing socket path" }
+    }
+    let .Some(address) = UnixAddress.new(path) else {
+        fail PlateError.InvalidRequest { message: "invalid AF_UNIX socket path: $path" }
+    }
+    let cap: Vec<u8> = []
+    if is_broker {
+        let raw_cap = std.sys.Fs.read("$path.cap") ?? fail PlateError.ConnectFailed { path: "$path.cap" }
+        if raw_cap.len() != BKU1_BROKER_CAP_LEN {
+            fail PlateError.Protocol { message: "broker capability file must be 32 bytes" }
+        }
+        cap = raw_cap
+    }
+    let raw = std.os.Libc.socket(1, 1, 0) ?? fail PlateError.ConnectFailed { path }
+    let fd = std.os.from_raw(raw)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() ||
+        SceneSocket.dial(raw, address, (path.len + 3).to_u32()) != 0 {
+        std.sys.Net.close(move fd) ?? ()
+        fail PlateError.ConnectFailed { path }
+    }
+    (std.os.into_raw(move fd), cap)
+}
+
+fn PlateClient.open_stream(mut cl: PlateClient) -> i32
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { PlateError } {
+    let first = try cl.dial_stream()
+    let (raw, cap) = match first {
+        .Ok(pair) => pair
+        .Err(err) => {
+            if cl.refresh() { cl.dial_stream()? } else { fail err }
+        }
+    }
+    if cap.len() > 0 {
+        let sent = try bku1_send_all(raw, cap.view_of(), cl.timeout_ms)
+        if sent is .Err(err) {
+            let _ = SceneSocket.close_fd(raw)
+            fail err
+        }
+    }
+    raw
+}
+
+pub fn PlateClient.session_info_on_fd(mut cl: PlateClient, fd: i32, want_digest: bool, camera: Option<str>) -> SessionInfo
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    let route = cl.alloc_route()
+    let id = route.id
+    let req = SessionInfoReq { session: cl.session.clone(), want_digest, camera: camera.clone() }
+    let wire = encode_session_info_req(req, route) ?? fail PlateError.InvalidRequest { message: "could not encode SessionInfo (0x0f)" }
+    let body = bku1_call_fd(fd, wire.view_of(), id, OP_SESSION_INFO_REPLY, cl.timeout_ms)?
+    decode_session_info_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed SessionInfo (0x8f) reply" }
+}
+
+pub fn PlateClient.session_info(mut cl: PlateClient, want_digest: bool, camera: Option<str>) -> SessionInfo
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { PlateError } {
+    if !bku1_valid_session(cl.session) || !bku1_valid_opt_nonempty(camera) {
+        fail PlateError.InvalidRequest { message: "invalid SessionInfo (0x0f) parameters" }
+    }
+    let raw = cl.open_stream()?
+    defer { let _ = SceneSocket.close_fd(raw) }
+    cl.session_info_on_fd(raw, want_digest, camera)?
+}
+
+pub fn PlateClient.render_frame_on_fd(mut cl: PlateClient, fd: i32, req: RenderFrameReq) -> RenderFrameReceipt
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    let route = cl.alloc_route()
+    let id = route.id
+    let send_req = req.clone()
+    if send_req.session == "" { send_req.session = cl.session.clone() }
+    let wire = encode_render_frame_req(send_req, route) ?? fail PlateError.InvalidRequest { message: "could not encode RenderFrame (0x10)" }
+    let body = bku1_call_fd(fd, wire.view_of(), id, OP_RENDER_FRAME_REPLY, cl.timeout_ms)?
+    let receipt = decode_render_frame_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed RenderFrame (0x90) reply" }
+    receipt.validate_for(send_req)?
+    receipt
+}
+
+pub fn PlateClient.render_frame(mut cl: PlateClient, req: RenderFrameReq) -> RenderFrameReceipt
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { PlateError } {
+    let check_req = req.clone()
+    if check_req.session == "" { check_req.session = cl.session.clone() }
+    let _ = encode_render_frame_req(check_req, Bku1Route {}) ?? fail PlateError.InvalidRequest { message: "could not encode RenderFrame (0x10)" }
+    let raw = cl.open_stream()?
+    defer { let _ = SceneSocket.close_fd(raw) }
+    cl.render_frame_on_fd(raw, check_req)?
+}
+
+pub fn PlateClient.render_sequence_on_fd(mut cl: PlateClient, fd: i32, req: RenderSequenceReq) -> RenderSequenceReceipt
+    needs { SceneSocket, std.sys.Clock } fails { PlateError } {
+    let route = cl.alloc_route()
+    let id = route.id
+    let send_req = req.clone()
+    if send_req.session == "" { send_req.session = cl.session.clone() }
+    let wire = encode_render_sequence_req(send_req, route) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x11)" }
+    let body = bku1_call_fd(fd, wire.view_of(), id, OP_RENDER_SEQUENCE_REPLY, cl.timeout_ms)?
+    let receipt = decode_render_sequence_body(body.view_of()) ?? fail PlateError.Protocol { message: "malformed RenderSequence (0x91) reply" }
+    receipt.validate()?
+    receipt
+}
+
+pub fn PlateClient.render_sequence(mut cl: PlateClient, req: RenderSequenceReq) -> RenderSequenceReceipt
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { PlateError } {
+    let check_req = req.clone()
+    if check_req.session == "" { check_req.session = cl.session.clone() }
+    let _ = encode_render_sequence_req(check_req, Bku1Route {}) ?? fail PlateError.InvalidRequest { message: "could not encode RenderSequence (0x11)" }
+    let raw = cl.open_stream()?
+    defer { let _ = SceneSocket.close_fd(raw) }
+    cl.render_sequence_on_fd(raw, check_req)?
+}
+
+// ---------------------------------------------------------------------------
+// Two-tier plate freshness tracker + optional BKU2 watch push invalidation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub struct PlateFence {
+    pub pid: u32 = 0
+    pub producer_generation: u64 = 0
+}
+
+@derive(Copy, std.Eq)
+pub enum PlateFreshness {
+    /// Fast O(1) `(pid, producer_generation)` fence matched; no save or hash needed.
+    Fresh
+    /// Fence changed (or cold start / watch invalidation) and no `sequence_digest`
+    /// was supplied; caller should query `session_info(true, camera)`.
+    NeedDigest
+    /// Fence changed (e.g. undo, daemon restart, or sibling-camera edit), but the
+    /// content-addressed `sequence_digest` matches an already-cached digest.
+    DigestHit
+    /// `sequence_digest` is new or uncached; caller should render missing frames.
+    Stale
+}
+
+/// Two-tier freshness tracker for a single `(session, camera, settings)` plate
+/// stream:
+///   1. Fast O(1) fence: `(pid, producer_generation)` — reads never bump it.
+///   2. Content-addressed `sequence_digest` — undo and restarts hit the cache.
+///   3. Optional `BKU2` watch push invalidation via `on_bku2_event` for
+///      zero-poll interactive scrubbing.
+pub struct PlateTracker {
+    pub has_fence: bool = false
+    pub fence: PlateFence = PlateFence {}
+    pub active_digest: str = ""
+    pub cached_digests: Vec<str> = []
+    pub watch_dirty: bool = false
+}
+
+pub fn PlateTracker.has_cached_digest(t: PlateTracker, digest: str) -> bool {
+    if digest == "" { return false }
+    for d in t.cached_digests {
+        if d == digest { return true }
+    }
+    false
+}
+
+fn PlateTracker.remember_digest(mut t: PlateTracker, digest: str) {
+    if digest == "" { return }
+    for d in t.cached_digests {
+        if d == digest { return }
+    }
+    t.cached_digests.push(digest.clone())
+}
+
+/// Record a materialized/verified `(pid, producer_generation, sequence_digest)`.
+pub fn PlateTracker.record(mut t: PlateTracker, pid: u32, producer_generation: u64, sequence_digest: str) {
+    t.has_fence = true
+    t.fence = PlateFence { pid, producer_generation }
+    t.watch_dirty = false
+    if sequence_digest != "" {
+        t.active_digest = sequence_digest.clone()
+        t.remember_digest(sequence_digest)
+    }
+}
+
+/// True when a caller with an active `BKU2` watch subscription can scrub
+/// without issuing a `session_info` round-trip.
+pub fn PlateTracker.can_skip_poll(t: PlateTracker) -> bool {
+    t.has_fence && !t.watch_dirty && t.has_cached_digest(t.active_digest)
+}
+
+/// Mark the tracker dirty from an external watch notification or disconnect.
+pub fn PlateTracker.invalidate_watch(mut t: PlateTracker) {
+    t.watch_dirty = true
+}
+
+/// Apply a `BKU2` watch event. Returns `true` if the event may reflect a scene
+/// mutation and therefore sets `watch_dirty`.
+pub fn PlateTracker.on_bku2_event(mut t: PlateTracker, ev: Bku2Event) -> bool {
+    let mutates = match ev {
+        .SceneUpdated | .Timeline { .. } | .InvokeCompleted { .. } |
+        .ExtStateSet { .. } | .ExtStateSync { .. } => true
+        _ => false
+    }
+    if mutates { t.watch_dirty = true }
+    mutates
+}
+
+/// Pure fast-tier check against a `(pid, producer_generation)` pair without
+/// mutating tracker state.
+pub fn PlateTracker.check_fence(t: PlateTracker, pid: u32, producer_generation: u64) -> PlateFreshness {
+    let next = PlateFence { pid, producer_generation }
+    if t.has_fence && t.fence == next && t.has_cached_digest(t.active_digest) {
+        .Fresh
+    } else {
+        .NeedDigest
+    }
+}
+
+/// Observe a `SessionInfo` reply and advance the tracker:
+/// - Unchanged `(pid, producer_generation)` with an active digest clears
+///   `watch_dirty` and returns `.Fresh` (concurrent reads never invalidate).
+/// - Changed fence without a `sequence_digest` returns `.NeedDigest`.
+/// - Changed fence with a `sequence_digest` already in `cached_digests` updates
+///   the fence + `active_digest` and returns `.DigestHit` (e.g. after undo).
+/// - Changed fence with an unseen `sequence_digest` updates the fence +
+///   `active_digest` (without marking it cached until `mark_cached` / `record`)
+///   and returns `.Stale`.
+pub fn PlateTracker.observe(mut t: PlateTracker, info: SessionInfo) -> PlateFreshness {
+    let next = info.fence()
+    if t.has_fence && t.fence == next && t.has_cached_digest(t.active_digest) {
+        t.watch_dirty = false
+        if info.sequence_digest is .Some(d) && d != "" && d != t.active_digest {
+            let hit = t.has_cached_digest(d)
+            t.active_digest = d.clone()
+            return if hit { .DigestHit } else { .Stale }
+        }
+        return .Fresh
+    }
+    let .Some(digest) = info.sequence_digest else {
+        return .NeedDigest
+    }
+    if digest == "" { return .NeedDigest }
+    let hit = t.has_cached_digest(digest)
+    t.has_fence = true
+    t.fence = next
+    t.watch_dirty = false
+    t.active_digest = digest.clone()
+    if hit { .DigestHit } else { .Stale }
+}
+
+/// Mark a `sequence_digest` as present in the persistent plate store (call
+/// after `render_sequence` / `render_frame` finishes materializing it).
+pub fn PlateTracker.mark_cached(mut t: PlateTracker, digest: str) {
+    t.remember_digest(digest)
+}
+
+/// Remove a pruned `sequence_digest` from the known-cached set.
+pub fn PlateTracker.forget_digest(mut t: PlateTracker, digest: str) {
+    let kept: Vec<str> = []
+    for d in t.cached_digests {
+        if d != digest { kept.push(d.clone()) }
+    }
+    t.cached_digests = kept
+    if t.active_digest == digest { t.active_digest = "" }
+}
+
+pub fn PlateTracker.clear(mut t: PlateTracker) {
+    t.has_fence = false
+    t.fence = PlateFence {}
+    t.active_digest = ""
+    t.cached_digests.clear()
+    t.watch_dirty = false
+}
+
+// ---------------------------------------------------------------------------
+// Sparse frame-run coalescer (mirrors ba_frames::runs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub struct FrameRun {
+    pub start: i32 = 0
+    pub end: i32 = 0
+    pub step: i32 = 1
+    pub count: u64 = 0
+}
+
+pub fn FrameRun.to_sequence_req(run: FrameRun, base: RenderSequenceReq) -> RenderSequenceReq {
+    let req = base.clone()
+    req.start = .Some(run.start)
+    req.end = .Some(run.end)
+    req.step = .Some(run.step)
+    req.frames = []
+    req
+}
+
+/// Sort, deduplicate, and coalesce sparse frame numbers into contiguous runs
+/// of stride `step` (clamped to `>= 1`), splitting runs at `max_run` frames
+/// when `max_run > 0` (`0` means unbounded). Mirrors `ba_frames::runs()`.
+pub fn coalesce_runs_step(frames: [i32], step: i32, max_run: u64) -> Vec<FrameRun> {
+    let out: Vec<FrameRun> = []
+    if frames.len == 0 { return out }
+    let sorted = Vec.with_capacity<i32>(frames.len)
+    for f in frames { sorted.push(f) }
+    std.slice.sort_i32(mut sorted)
+    let stride = if step > 0 { step } else { 1i32 }
+    let stride64 = stride.to_i64()
+
+    let run_start = sorted[0]
+    let run_end = sorted[0]
+    let run_count = 1u64
+    for i in 1..sorted.len() {
+        let cur = sorted[i]
+        if cur == run_end { continue } // deduplicate
+        let contiguous = run_end.to_i64() + stride64 == cur.to_i64()
+        let under_limit = max_run == 0 || run_count < max_run
+        if contiguous && under_limit {
+            run_end = cur
+            run_count += 1
+        } else {
+            out.push(FrameRun { start: run_start, end: run_end, step: stride, count: run_count })
+            run_start = cur
+            run_end = cur
+            run_count = 1
+        }
+    }
+    out.push(FrameRun { start: run_start, end: run_end, step: stride, count: run_count })
+    out
+}
+
+/// Sort, deduplicate, and coalesce sparse frame numbers into contiguous
+/// step-1 `FrameRun`s with no run-length cap.
+pub fn coalesce_runs(frames: [i32]) -> Vec<FrameRun> {
+    coalesce_runs_step(frames, 1, 0)
+}

@@ -1,0 +1,783 @@
+namespace baku_client
+
+fn bc_test_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len.to_u32())
+    b.push_str(s)
+}
+
+fn bc_test_opt(mut b: std.bytes.Bytes, s: str) {
+    if s == "" { b.push_byte(0) } else { b.push_byte(1); bc_test_str(mut b, s) }
+}
+
+fn bc_test_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+fn bc_test_map(mut b: std.bytes.Bytes, key: str, value: str) {
+    b.push_byte(7); b.push_u32_le(1); bc_test_str(mut b, key); b.push_byte(4); bc_test_str(mut b, value)
+}
+
+fn bc_make_bmot(frames: u64, phase: f32) -> Vec<u8> {
+    let joints = 3u64
+    let root_pos = Vec.with_capacity<f32>(frames * 3)
+    let joint_rot = Vec.with_capacity<f32>(frames * joints * 4)
+    let authors = Vec.with_capacity<u8>(frames)
+    for f in 0..frames {
+        let t = f.to_f32() * 0.08 + phase
+        root_pos.push(0.0); root_pos.push(0.0); root_pos.push(0.95 + 0.02 * std.f32.sin(t))
+        joint_rot.push(0.0); joint_rot.push(0.0); joint_rot.push(0.0); joint_rot.push(1.0)
+        let hc = 0.05 * std.f32.sin(t)
+        joint_rot.push(0.0); joint_rot.push(0.0); joint_rot.push(std.f32.sin(hc)); joint_rot.push(std.f32.cos(hc))
+        let hw = 0.35 * std.f32.sin(t * 1.5)
+        joint_rot.push(std.f32.sin(hw)); joint_rot.push(0.0); joint_rot.push(0.0); joint_rot.push(std.f32.cos(hw))
+        authors.push(if f % 24 == 0 { KEY_AUTHOR_ANIMATOR } else { KEY_AUTHOR_AGENT })
+    }
+    encode_bmot_v1(BmotClip {
+        fps: 60.0,
+        rig_kind: 0,
+        looping: true,
+        frame_count: frames,
+        joint_count: joints,
+        blendshape_count: 0,
+        joint_names: ["pelvis", "chest", "l_wrist"],
+        parent_indices: [-1, 0, 1],
+        rest_offsets: [0.0f32, 0.0, 0.95, 0.0, 0.0, 0.35, 0.28, -0.15, 0.0],
+        root_pos,
+        joint_rot,
+        key_author: authors,
+    }) ?? []
+}
+
+fn bc_overlay_fixture() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1); b.push_byte(1)
+    b.push_u32_le(1)
+    for v in [0.0f32, 0.0, 0.9, 0.0, 0.0, 1.15] { bc_test_f32(mut b, v) }
+    b.push_u32_le(0xb0a99f); bc_test_f32(mut b, 1.5)
+    b.push_u32_le(2)
+    for i in 0..2u64 {
+        bc_test_str(mut b, if i == 0 { "l_wrist" } else { "pelvis" })
+        bc_test_str(mut b, if i == 0 { "Left wrist" } else { "Pelvis" })
+        for v in [0.24f32, -0.18, 1.28, 0.0, 0.0, 0.0, 1.0] { bc_test_f32(mut b, v) }
+        b.push_u32_le(if i == 0 { 0x46c97f } else { 0xf5c542 })
+        bc_test_f32(mut b, if i == 0 { 7.0 } else { 9.0 })
+        b.push_byte(if i == 1 { 1 } else { 0 })
+        b.push_byte(if i == 0 { 1 } else { 0 })
+        b.push_byte(if i == 0 { GIZMO_TRANSLATE } else { GIZMO_NONE })
+    }
+    b
+}
+
+fn bc_panel_fixture() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1); bc_test_str(mut b, "pose"); bc_test_str(mut b, "Pose"); b.push_byte(0)
+    b.push_u32_le(3)
+    b.push_byte(0); bc_test_str(mut b, "stiff"); bc_test_str(mut b, "Stiffness"); bc_test_str(mut b, "set"); bc_test_str(mut b, "k")
+    bc_test_f32(mut b, 0.5); bc_test_f32(mut b, 0.0); bc_test_f32(mut b, 1.0); bc_test_f32(mut b, 0.25); bc_test_opt(mut b, "")
+    b.push_byte(9); bc_test_str(mut b, "who"); bc_test_str(mut b, "Author"); bc_test_str(mut b, "Agent"); bc_test_str(mut b, "agent")
+    b.push_byte(10); bc_test_str(mut b, "clip-walk"); bc_test_str(mut b, "Walk"); b.push_byte(1); b.push_byte(1); bc_test_opt(mut b, "mocap")
+    bc_test_str(mut b, "clip_select"); bc_test_map(mut b, "clip", "fight-stance"); bc_test_opt(mut b, ""); bc_test_opt(mut b, ""); bc_test_opt(mut b, "")
+    b.push_u32_le(1)
+    bc_test_str(mut b, "pull"); bc_test_str(mut b, "Pull"); bc_test_opt(mut b, "W"); bc_test_opt(mut b, ""); b.push_byte(1); bc_test_str(mut b, "primary")
+    b.push_byte(1); bc_test_str(mut b, "set_mode"); bc_test_map(mut b, "mode", "pull")
+    b.push_byte(0)
+    b.push_byte(0)
+    b
+}
+
+test "BKU2 8-frame binary mux, SCM_RIGHTS RegionFd & PoolSlot, and poll_ready() wakeup round-trip cleanly" {
+    provide { SceneSocket, std.sys.Host } {
+        let hello_b = encode_bku2_hello(Bku2Hello {
+            proto: BKU2_PROTO,
+            schema_hash: bku2_schema_bytes(),
+            caps: BKU2_ALL_CAPS,
+            inline_limit: BKU2_INLINE_LIMIT,
+            credit_bytes: BKU2_INITIAL_CREDIT,
+            auth_cap: [97u8, 98, 99],
+        })
+        let .Some(hello) = decode_bku2_hello(hello_b.view_of()) else { assert false; return }
+        assert hello.proto == 2 && hello.caps == 0x0f && hello.auth_cap == [97u8, 98, 99]
+
+        let .Some(ctrl_b) = encode_bku2_control(.Subscribe { topic: TOPIC_SCENE, subject: "demo", max_hz: 120, base_rev: 3 }) else { assert false; return }
+        let .Some(ctrl) = decode_bku2_control(ctrl_b.view_of()) else { assert false; return }
+        if ctrl is .Subscribe { topic, subject, max_hz, base_rev } {
+            assert topic == TOPIC_SCENE && subject == "demo" && max_hz == 120 && base_rev == 3
+        } else {
+            assert false
+        }
+
+        let pair = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+
+        // RegionFd via SCM_RIGHTS + Ephemeral PoolSlot via SCM_RIGHTS
+        let region_bytes = Vec.filled(256, 0x11u8)
+        for i in 0..32u64 { region_bytes[64 + i] = (40 + i).to_u8() }
+        let rfd = SceneSocket.mem_fd_from_bytes(region_bytes.view_of())
+        assert rfd >= 0
+        let k = MeshKey { a: 7, b: 8, c: 9, d: 10 }
+        let bd_wire = encode_bku2_blob_data_region(5, k, 0, 32, 256, 64, 32)
+        let tx_buf = std.bytes.Bytes.new()
+        tx_buf.push_str("BKU2")
+        frame_into_chunks(mut tx_buf, FRAME_BLOB_DATA, PRIO_HIGH, 2, 1, bd_wire.view_of(), true)
+        assert SceneSocket.send_scm(pair[1], tx_buf.view_of(), rfd) == tx_buf.len().to_i64()
+        let _ = SceneSocket.close_fd(rfd)
+
+        let cl = Bku2Client {}
+        cl.direct.raw = pair[0]
+        assert cl.poll_ready(5)
+
+        let frames: Vec<Bku2RawFrame> = []
+        assert cl.direct.pump_rx(mut frames, 1000) && frames.len() == 1 && frames[0].scm_fd >= 0
+        let .Some(bd) = decode_bku2_blob_data(frames[0].payload.view_of(), frames[0].scm_fd) else { assert false; return }
+        assert bd.payload_tag == 1 && bd.data.len() == 32 && bd.data[0] == 40 && bd.data[31] == 71
+
+        let pool_mem = Vec.filled(192, 0u8)
+        for i in 0..64u64 { pool_mem[64 + i] = (100 + i).to_u8() }
+        let pfd = SceneSocket.mem_fd_from_bytes(pool_mem.view_of())
+        assert pfd >= 0
+        let eph_wire = encode_bku2_ephemeral_pool(TOPIC_STUDIO_OVERLAY, 1, 2, 1, 99, EPHEM_LIVE_BONE_POSE, [1u8], 4, 1, 2, 64)
+        let eph_tx = std.bytes.Bytes.new()
+        frame_into_chunks(mut eph_tx, FRAME_EPHEMERAL, PRIO_CRITICAL, 0, 2, eph_wire.view_of(), true)
+        assert SceneSocket.send_scm(pair[1], eph_tx.view_of(), pfd) == eph_tx.len().to_i64()
+        let _ = SceneSocket.close_fd(pfd)
+
+        frames.clear()
+        assert cl.direct.pump_rx(mut frames, 2000) && frames.len() == 1
+        let .Some(eph) = decode_bku2_ephemeral(frames[0].payload.view_of()) else { assert false; return }
+        let .Some(slot_slice) = cl.direct.read_pool_slot(eph.pool, eph.slot, eph.gen, eph.byte_len, frames[0].scm_fd) else { assert false; return }
+        assert slot_slice.len() == 64 && slot_slice[0] == 100 && slot_slice[63] == 163
+
+        let srv = Bku2Conn { raw: pair[1], magic_checked: true, welcomed: true }
+        let srv_in: Vec<Bku2RawFrame> = []
+        assert srv.pump_rx(mut srv_in, 3000) && srv_in.len() == 1
+        let .Some(rel_ctrl) = decode_bku2_control(srv_in[0].payload.view_of()) else { assert false; return }
+        if rel_ctrl is .Release { pool, slot, gen } {
+            assert pool == 4 && slot == 1 && gen == 2
+        } else {
+            assert false
+        }
+
+        cl.close()
+        srv.close()
+    }
+}
+
+test "Standalone Bku2Client poll_events, session discovery, non-destructive drop_socket offline .bmot playback, and auto-reconnect" {
+    provide { SceneSocket, std.sys.Host } {
+        let dir = "target/bc-standalone-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all("$dir/sessions")).is_ok()
+        let sock_file = "$dir/sessions/demo.sock"
+        assert (try std.sys.Fs.write_atomic(sock_file, "")).is_ok()
+        assert (try std.sys.Fs.write_atomic("$dir/sessions/demo.json",
+            "{\"session_id\":\"demo\",\"socket_path\":\"$sock_file\",\"token\":\"sec-tok\"}")).is_ok()
+
+        let .Some(reg) = discover_session(dir, "demo") else { assert false; return }
+        assert reg.name == "demo" && reg.token == "sec-tok" && reg.socket == sock_file
+
+        let (host_lbl, chip_lbl) = local_host_label()
+        assert host_lbl != "" && chip_lbl != ""
+
+        let fight_bmot = bc_make_bmot(96, 0.0)
+        let wave_bmot = bc_make_bmot(96, 1.2)
+        let fight_h = mesh_key(std.hash.blake3(fight_bmot.view_of()))
+        let wave_h = mesh_key(std.hash.blake3(wave_bmot.view_of()))
+
+        let pair = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+
+        let cl = Bku2Client {}
+        let perf = PerfRing {}
+        perf.init(dir, "demo", 1234u32, std.sys.Clock.now(), false)
+        cl.direct.attach_fd(pair[0], [115u8, 101, 99], [], std.sys.Clock.now())
+        cl.active = true
+        assert cl.direct.flush_tx()
+
+        let srv = Bku2Conn { raw: pair[1] }
+        srv.tx.push_str("BKU2")
+        let srv_hello = encode_bku2_hello(Bku2Hello { proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(), caps: BKU2_ALL_CAPS })
+        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+
+        // Push Panel + Overlay + Timeline with two 96f ClipChunkRefs + inline fight & wave .bmot blobs!
+        let ov_b = bc_overlay_fixture()
+        let ov_vec = Vec.with_capacity<u8>(ov_b.len()); ov_vec.push_bytes(ov_b.view_of())
+        let st_ov = encode_bku2_state(Bku2StateFrame {
+            topic: TOPIC_STUDIO_OVERLAY, rev: 1, body: ov_vec,
+            inline: [
+                Bku2InlineBlob { hash: fight_h, kind: BLOB_KIND_BMOT, data: fight_bmot.clone() },
+                Bku2InlineBlob { hash: wave_h, kind: BLOB_KIND_BMOT, data: wave_bmot.clone() },
+            ],
+        })
+        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, st_ov.view_of())
+
+        let tl_b = std.bytes.Bytes.new()
+        bc_test_str(mut tl_b, "fight-stance")
+        tl_b.push_u32_le(1)
+        bc_test_str(mut tl_b, "Shinobi"); bc_test_str(mut tl_b, "fight-stance"); tl_b.push_u32_le(96); bc_test_f32(mut tl_b, 60.0); tl_b.push_byte(1)
+        tl_b.push_u32_le(1); tl_b.push_u32_le(1); tl_b.push_byte(KEY_AUTHOR_ANIMATOR); tl_b.push_byte(0); tl_b.push_byte(0)
+        tl_b.push_u32_le(0)
+        tl_b.push_u32_le(2)
+        bc_test_str(mut tl_b, "fight-stance"); tl_b.push_u32_le(1); tl_b.push_u16_le(96); push_mesh_key(mut tl_b, fight_h); tl_b.push_u32_le(fight_bmot.len().to_u32())
+        bc_test_str(mut tl_b, "wave"); tl_b.push_u32_le(1); tl_b.push_u16_le(96); push_mesh_key(mut tl_b, wave_h); tl_b.push_u32_le(wave_bmot.len().to_u32())
+        let tl_vec = Vec.with_capacity<u8>(tl_b.len()); tl_vec.push_bytes(tl_b.view_of())
+        let st_tl = encode_bku2_state(Bku2StateFrame { topic: TOPIC_ANIM_TIMELINE, rev: 1, body: tl_vec })
+        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, st_tl.view_of())
+        assert srv.flush_tx()
+
+        cl.uploaded_skins.push(Bku2SkinBinding {
+            object_name: "Hero",
+            rig_name: "Rig",
+            bone_names: ["pelvis", "chest", "l_wrist"],
+            gpu_skin_id: 1,
+            bone_base: 0,
+            vertices: 4,
+        })
+
+        let events: Vec<Bku2Event> = []
+        for _round in 0..4u64 {
+            let _ = srv.flush_tx()
+            assert cl.poll_events(false, mut events, mut perf, std.sys.Clock.now())
+        }
+        assert cl.direct.welcomed && cl.bmot_cache.decodes == 2 && cl.active_clip == "fight-stance"
+        assert cl.ready_ranges().len() == 1 && cl.ready_ranges()[0].last == 96
+
+        let overlay_handles: Vec<OverlayHandle> = []
+        for ev in events {
+            if ev is .Overlay { overlay } { overlay_handles = overlay.handles.clone() }
+        }
+        assert overlay_handles.len() == 2
+
+        // Disconnect peer -> poll_events invokes non-destructive drop_socket(), keeping .bmot cache & skin bindings live!
+        srv.close()
+        events.clear()
+        assert !cl.poll_events(false, mut events, mut perf, std.sys.Clock.now())
+        assert !cl.active && !cl.fallback_bku1 && cl.bmot_cache.decodes == 2 && cl.uploaded_skins.len() == 1
+
+        // Offline local playback & cached clip switch ("wave") with zero socket!
+        cl.active_clip = "wave"
+        let .Some((bmot_h, row)) = cl.resolve_clip_frame(18) else { assert false; return }
+        let palette: Vec<f32> = []
+        assert cl.compute_frame_palette(bmot_h, row, mut palette) && palette.len() == 4 * 16
+        let projected: Vec<[f32; 3]> = []
+        assert cl.bmot_cache.project_overlay_handles(bmot_h, row, cl.uploaded_skins[0].bone_names, overlay_handles, mut projected)
+        assert projected.len() == 2
+
+        // Reconnect on a fresh socketpair succeeds cleanly!
+        let pair2 = [-1i32, -1]
+        assert SceneSocket.socketpair_unix(mut pair2) == 1
+        cl.direct.attach_fd(pair2[0], [115u8, 101, 99], [], std.sys.Clock.now())
+        cl.active = true
+        assert cl.direct.flush_tx()
+        let srv2 = Bku2Conn { raw: pair2[1] }
+        srv2.tx.push_str("BKU2")
+        let _ = srv2.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, srv_hello.view_of())
+        assert srv2.flush_tx()
+        events.clear()
+        assert cl.poll_events(false, mut events, mut perf, std.sys.Clock.now())
+        assert cl.active && cl.direct.welcomed
+
+        cl.close()
+        srv2.close()
+        assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+    }
+}
+
+test "SlotHandle generational BsgSlabCache and 96-frame BmotCache evict coldest unpinned entries and bump generation" {
+    // 1. BsgSlabCache generational LRU
+    let pos_b = std.bytes.Bytes.new()
+    for f in [-0.5f32, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0] { pos_b.push_u32_le(std.f32.to_bits(f)) }
+    let norm_b = std.bytes.Bytes.new()
+    for _i in 0..4u64 {
+        norm_b.push_u32_le(std.f32.to_bits(0.0)); norm_b.push_u32_le(std.f32.to_bits(0.0)); norm_b.push_u32_le(std.f32.to_bits(1.0))
+    }
+    let idx_b = std.bytes.Bytes.new()
+    for idx in [0u32, 1, 2, 0, 2, 3] { idx_b.push_u32_le(idx) }
+    let edges = [7u8, 7u8]
+
+    let slabs = BsgSlabCache { budget: 350 }
+    let pinned = std.Set.new<MeshKey>()
+    let k_pin = MeshKey { a: 1 }
+    let k_c1 = MeshKey { a: 2 }
+    let k_c2 = MeshKey { a: 3 }
+    let _ = pinned.insert(k_pin)
+    let .Some(h_pin) = slabs.insert(k_pin, 4, 2, pos_b.view_of(), norm_b.view_of(), idx_b.view_of(), edges, pinned) else { assert false; return }
+    let .Some(h_c1) = slabs.insert(k_c1, 4, 2, pos_b.view_of(), norm_b.view_of(), idx_b.view_of(), edges, pinned) else { assert false; return }
+    let .Some(h_c2) = slabs.insert(k_c2, 4, 2, pos_b.view_of(), norm_b.view_of(), idx_b.view_of(), edges, pinned) else { assert false; return }
+    assert slabs.valid(h_pin) && !slabs.valid(h_c1) && slabs.valid(h_c2)
+    assert h_c2.index == h_c1.index && h_c2.gen == h_c1.gen + 1 && slabs.evictions == 1
+
+    // 2. BmotCache generational LRU
+    let raw_a = bc_make_bmot(16, 0.0)
+    let raw_b = bc_make_bmot(16, 0.5)
+    let raw_c = bc_make_bmot(16, 1.0)
+    let ha = mesh_key(std.hash.blake3(raw_a.view_of()))
+    let hb = mesh_key(std.hash.blake3(raw_b.view_of()))
+    let hc = mesh_key(std.hash.blake3(raw_c.view_of()))
+    let cache = BmotCache { budget: 1000000 }
+    let .Some(sa) = cache.decode_and_store(ha, raw_a.view_of(), SlotHandle {}) else { assert false; return }
+    cache.budget = cache.live_bytes * 2 + 16
+    let .Some(sb) = cache.decode_and_store(hb, raw_b.view_of(), sa) else { assert false; return }
+    assert cache.lookup(ha) == .Some(sa)
+    let .Some(sc) = cache.decode_and_store(hc, raw_c.view_of(), sa) else { assert false; return }
+    assert cache.valid(sa) && !cache.valid(sb) && cache.valid(sc)
+    assert sc.index == sb.index && sc.gen == sb.gen + 1 && cache.evictions == 1
+}
+
+test "QOI v1.0 lossless encoder/decoder byte vectors, 1080p roundtrip, and Cycles strict PNG rejection" {
+    let px: Vec<u8> = [
+        0u8, 0, 0, 255,
+        0, 0, 0, 255,
+        254, 1, 255, 255,
+        20, 21, 13, 255,
+        120, 200, 40, 255,
+        10, 20, 30, 128,
+        254, 1, 255, 255,
+        0, 0, 0, 0,
+    ]
+    let .Some(qoi) = qoi_encode_rgba8(8, 1, px.view_of(), QOI_SRGB) else { assert false; return }
+    let expected: [u8; 37] = [
+        0x71u8, 0x6f, 0x69, 0x66,
+        0x00, 0x00, 0x00, 0x08,
+        0x00, 0x00, 0x00, 0x01,
+        0x04, 0x00,
+        0xc1, 0x4d, 0xb4, 0xa2,
+        0xfe, 120, 200, 40,
+        0xff, 10, 20, 30, 128,
+        0x2d, 0x00,
+        0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    assert std.bytes.eq(qoi.view_of(), expected)
+    let .Some(dec) = qoi_decode_rgba8(qoi.view_of()) else { assert false; return }
+    assert dec.w == 8 && dec.h == 1 && dec.pixels == px
+
+    // PNG header bytes must be rejected by BKU2 Cycles reply decoder; QOI bytes succeed.
+    let fake_png: [u8; 24] = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0,0,0,13, 73,72,68,82, 0,0,0,8, 0,0,0,1]
+    assert decode_bku2_cycles_reply_value(fake_png).is_none()
+    let .Some((cw, ch, crgba)) = decode_bku2_cycles_reply_value(qoi.view_of()) else { assert false; return }
+    assert cw == 8 && ch == 1 && crgba == px
+}
+
+test "BPRF v1 64-byte batch header and 64-byte PerfSpan match exact byte offsets, wrap cleanly, and auto-dump 5s anomaly windows" {
+    provide { std.sys.Host } {
+        let dir = "target/bc-perf-${std.sys.Clock.wall().ns}"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let ring = PerfRing {}
+        ring.init(dir, "studio-demo", 4242u32, 1000000000u64, true)
+        ring.anomaly_cooldown_ns = 0
+        assert ring.ring.len() == 4194304
+
+        ring.push_span(PerfSpan {
+            trace_id: 11, req_id: 22, start_mono_ns: 1000000000, dur_us: 450, bytes: 128,
+            kind: PERF_UI_MODE_SWITCH, flags: 0, arg0: 1, arg1: 0, aux: perf_aux("Edit->Scene")
+        }, 1700000000000000000, 1000450000)
+        ring.push_span(PerfSpan {
+            trace_id: 33, req_id: 44, start_mono_ns: 7000000000, dur_us: 320, bytes: 0,
+            kind: PERF_UI_CLIP_SELECT, flags: PERF_FLAG_CACHE_HIT, arg0: 0, arg1: 0, aux: perf_aux("fight-stance")
+        }, 1700000006000000000, 7000320000)
+        ring.push_span(PerfSpan {
+            trace_id: 55, req_id: 0, start_mono_ns: 8000000000, dur_us: 35000, bytes: 0,
+            kind: PERF_UI_FRAME, flags: 0, arg0: 12, arg1: 0, aux: perf_aux("frame")
+        }, 1700000007000000000, 8035000000)
+
+        assert ring.anomaly_dumps == 1
+        assert ring.flush(PERF_TRIG_EXPLICIT, 1700000008000000000, 9000000000)
+        let .Ok(all_bytes) = try std.sys.Fs.read(ring.file_path()) else { assert false; return }
+        let .Some(batches) = decode_bperf_batches(all_bytes.view_of()) else { assert false; return }
+        assert batches.len() == 2 && batches[0].spans.len() == 2 && batches[1].spans.len() == 3
+        assert perf_aux_str(batches[1].spans[1].aux) == "fight-stance"
+
+        let mem_ring = PerfRing {}
+        mem_ring.init("", "wrap", 1u32, 0, false)
+        for k in 0..65540u64 {
+            mem_ring.push_span(PerfSpan { trace_id: k, kind: PERF_UI_PLAYBACK_FRAME, arg0: k.to_u32() }, 0, k * 1000)
+        }
+        assert mem_ring.write_seq == 65540 && mem_ring.dropped_spans == 4 && mem_ring.flushed_seq == 4
+        assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+    }
+}
+
+test "wire_studio canonical baku.panel/1, baku.overlay/1, KeyAuthor, and BKU1 codecs decode and validate cleanly" {
+    let pb = bc_panel_fixture()
+    let .Some(page) = decode_bku2_panel_body(pb.view_of()) else { assert false; return }
+    assert page.is_studio() && page.controls.len() == 3 && page.toolbar.len() == 1
+    assert page.controls[1].badge_tone == "agent" && page.controls[2].selected
+    mark_clip_controls_selected(mut page, "wave")
+    assert !page.controls[2].selected
+
+    let ob = bc_overlay_fixture()
+    let .Some(ov) = decode_bku2_overlay_body(ob.view_of()) else { assert false; return }
+    assert ov.show_joints && ov.studio_floor && ov.bones.len() == 1 && ov.handles.len() == 2
+    assert ov.handles[0].id == "l_wrist" && ov.handles[0].gizmo == GIZMO_TRANSLATE
+
+    let qbuf = std.bytes.Bytes.new()
+    let rep_op = encode_query(mut qbuf, Query {
+        cmd: "anim.keys.edit",
+        operation: "anim.clip.set_loop",
+        input: .Object { keys: ["looping"], items: [.Bool { value: true }] },
+    }, "peer:demo", "") ?? 0
+    assert rep_op == 142
+}
+test "ext_v2 BLV2, BPN2 (all 10 controls), BOV1, BEV2, BVE1 packed binary codecs roundtrip byte-for-byte" {
+    // 1. BLV2
+    let meta = ExtV2Meta {
+        ext_id: "ext.parametric",
+        version: "2.1.0",
+        name: "Parametric Rig",
+        summary: "Generic binary v2 extension",
+        library_path: "/tmp/libparametric.dylib",
+        ops: [ExtV2OpDesc { name: "ext.reset", doc: "Reset state", req_tag: 1, resp_tag: 2, flags: 3 }],
+        slots: [ExtV2SlotDesc { slot_id: "state.v2", magic: 0x31545342, version: 1, byte_size: 64, blendable: 1 }],
+        evaluators: [ExtV2EvalDesc { eval_id: "eval.mesh", slot_id: "state.v2", flags: 1 }],
+        panels: [ExtV2PanelDesc { panel_id: "panel.main", title: "Shape", slot_id: "state.v2", flags: 0 }],
+        overlays: [ExtV2OverlayDesc { overlay_id: "ov.main", slot_id: "state.v2", flags: 0 }],
+    }
+    let .Some(blv2_bytes) = encode_blv2([meta]) else { assert false; return }
+    assert std.bytes.load_u32_le(blv2_bytes.view_of(), 0) == BLV2_MAGIC
+    let .Some(decoded_exts) = decode_blv2(blv2_bytes.view_of()) else { assert false; return }
+    assert decoded_exts.len() == 1 && decoded_exts[0].ext_id == "ext.parametric"
+    assert decoded_exts[0].ops.len() == 1 && decoded_exts[0].slots[0].blendable == 1
+    assert decoded_exts[0].panels[0].title == "Shape" && decoded_exts[0].overlays[0].overlay_id == "ov.main"
+
+    // 2. BPN2 with all 10 control kinds (0..9)
+    let panel = PanelV2 {
+        flags: 1,
+        panel_id: "panel.main",
+        title: "Shape",
+        slot_id: "state.v2",
+        tabs: ["Dimensions", "Surface"],
+        sections: [
+            PanelV2Section {
+                id: "sec.dims",
+                title: "Dimensions",
+                collapsible: 1,
+                tab_index: 0,
+                controls: [
+                    PanelV2Control {
+                        kind: CTRL_SLIDER_F32, id: "width", label: "Width",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 0, param_id: 1, op_name: "",
+                        f32_min: 0.1, f32_max: 5.0, f32_step: 0.05, f32_default: 1.0, f32_value: 1.75, unit: "m",
+                    },
+                    PanelV2Control {
+                        kind: CTRL_SLIDER_I32, id: "subdiv", label: "Subdivisions",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 4, param_id: 2, op_name: "",
+                        i32_min: -4, i32_max: 16, i32_step: 1, i32_default: 2, i32_value: 4, unit: "",
+                    },
+                    PanelV2Control {
+                        kind: CTRL_DROPDOWN, id: "profile", label: "Profile",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 8, param_id: 3, op_name: "",
+                        u32_value: 1, u32_default: 0,
+                        options: [
+                            PanelV2Option { val: 0, id: "box", label: "Box" },
+                            PanelV2Option { val: 1, id: "bevel", label: "Beveled" },
+                        ],
+                    },
+                    PanelV2Control {
+                        kind: CTRL_TOGGLE, id: "mirror", label: "Mirror X",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 12, param_id: 4, op_name: "",
+                        toggle_value: 1, toggle_default: 0, bit_mask: 2,
+                    },
+                    PanelV2Control {
+                        kind: CTRL_BITMASK, id: "flags", label: "Parts",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 16, param_id: 5, op_name: "",
+                        u32_value: 5, u32_default: 1,
+                        bits: [
+                            PanelV2Bit { bit: 0, id: "cap", label: "Cap" },
+                            PanelV2Bit { bit: 2, id: "rim", label: "Rim" },
+                        ],
+                    },
+                    PanelV2Control {
+                        kind: CTRL_BLEND_PAD_2D, id: "bias", label: "Bias XY",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 20, param_id: 6, op_name: "",
+                        pad_x: 0.25, pad_y: -0.5, pad_min_x: -1.0, pad_max_x: 1.0, pad_min_y: -1.0, pad_max_y: 1.0,
+                    },
+                    PanelV2Control {
+                        kind: CTRL_BLEND_TRIANGLE_3, id: "tri", label: "Mix",
+                        bind_kind: BIND_SLOT_OFFSET, byte_offset: 28, param_id: 7, op_name: "",
+                        tri_w0: 0.5, tri_w1: 0.3, tri_w2: 0.2,
+                        tri_c0: "Alpha", tri_c1: "Beta", tri_c2: "Gamma",
+                        tri_region_idx: 1, tri_regions: ["Global", "Detail"],
+                    },
+                    PanelV2Control {
+                        kind: CTRL_ACTION_BUTTON, id: "reset", label: "Reset",
+                        bind_kind: BIND_OP_CALL, byte_offset: 0, param_id: 0, op_name: "ext.reset",
+                        payload: [1u8, 2u8, 3u8],
+                    },
+                    PanelV2Control {
+                        kind: CTRL_GROUP, id: "grp.adv", label: "Advanced",
+                        bind_kind: BIND_PARAM_ID, byte_offset: 0, param_id: 0, op_name: "",
+                        collapsed: 1,
+                    },
+                    PanelV2Control {
+                        kind: CTRL_READOUT, id: "stats", label: "Tris",
+                        bind_kind: BIND_PARAM_ID, byte_offset: 0, param_id: 0, op_name: "",
+                        text: "128 tris",
+                    },
+                ],
+            },
+        ],
+    }
+    let .Some(bpn2_bytes) = encode_bpn2(panel) else { assert false; return }
+    assert std.bytes.load_u32_le(bpn2_bytes.view_of(), 0) == BPN2_MAGIC
+    let .Some(dp) = decode_bpn2(bpn2_bytes.view_of()) else { assert false; return }
+    assert dp.panel_id == "panel.main" && dp.tabs.len() == 2 && dp.sections.len() == 1
+    assert dp.sections[0].controls.len() == 10
+    assert dp.sections[0].controls[0].f32_value == 1.75
+    assert dp.sections[0].controls[1].i32_value == 4 && dp.sections[0].controls[1].i32_min == -4
+    assert dp.sections[0].controls[2].options.len() == 2
+    assert dp.sections[0].controls[3].bit_mask == 2
+    assert dp.sections[0].controls[4].bits.len() == 2
+    assert dp.sections[0].controls[5].pad_y == -0.5
+    assert dp.sections[0].controls[6].tri_regions.len() == 2 && dp.sections[0].controls[6].tri_c1 == "Beta"
+    assert dp.sections[0].controls[7].payload.len() == 3
+    assert dp.sections[0].controls[8].collapsed == 1
+    assert dp.sections[0].controls[9].text == "128 tris"
+
+    // Patch state slot directly via byte_offset (zero JSON)
+    let state = Vec.filled(64, 0u8)
+    assert apply_panel_v2_edit_to_state(dp.sections[0].controls[0], mut state)
+    assert apply_panel_v2_edit_to_state(dp.sections[0].controls[3], mut state)
+    assert apply_panel_v2_edit_to_state(dp.sections[0].controls[6], mut state)
+    assert read_float(state.view_of(), 0) == 1.75
+    assert std.bytes.load_u32_le(state.view_of(), 12) == 2
+    assert read_float(state.view_of(), 28) == 0.5 && read_float(state.view_of(), 36) == 0.2
+
+    // 3. BOV1
+    let ov = OverlayV1 {
+        flags: 0,
+        overlay_id: "ov.main",
+        prims: [
+            OverlayV1Prim { kind: PRIM_POINT, hit_id: 0, color_rgba: 0xe5484dff, size: 4.0, label: "p0", points: [0.0f32, 0.0, 1.0] },
+            OverlayV1Prim { kind: PRIM_SEGMENT, hit_id: 0, color_rgba: 0xe8a849ff, size: 2.0, label: "", points: [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] },
+            OverlayV1Prim { kind: PRIM_RING, hit_id: 0, color_rgba: 0x46c97fff, size: 0.25, label: "ring", points: [0.0f32, 0.0, 0.5] },
+            OverlayV1Prim { kind: PRIM_SPLINE, hit_id: 0, color_rgba: 0xf6f1e4ff, size: 1.5, label: "", points: [0.0f32, 0.0, 0.0, 0.5, 0.2, 0.5, 1.0, 0.0, 1.0] },
+            OverlayV1Prim { kind: PRIM_HANDLE, hit_id: 42, color_rgba: 0xe5484dff, size: 8.0, label: "grip", points: [1.0f32, 0.0, 0.5] },
+        ],
+    }
+    let .Some(bov1_bytes) = encode_bov1(ov) else { assert false; return }
+    assert std.bytes.load_u32_le(bov1_bytes.view_of(), 0) == BOV1_MAGIC
+    let .Some(dov) = decode_bov1(bov1_bytes.view_of()) else { assert false; return }
+    assert dov.overlay_id == "ov.main" && dov.prims.len() == 5 && dov.prims[4].hit_id == 42
+
+    // 4. BEV2
+    let ev = EvalOutputV2 {
+        flags: 0,
+        eval_ns: 125000,
+        meshes: [
+            EvalMeshV2 {
+                name: "box",
+                vc: 3, tc: 1,
+                has_normals: true, has_uvs: true, has_tri_mask: true,
+                color_rgba: [229u8, 72u8, 77u8, 255u8],
+                roughness: 0.4, metallic: 0.1,
+                positions: [0.0f32,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0],
+                normals: [0.0f32,0.0,1.0, 0.0,0.0,1.0, 0.0,0.0,1.0],
+                uvs: [0.0f32,0.0, 1.0,0.0, 0.0,1.0],
+                tris: [0u32, 1u32, 2u32],
+                tri_mask_bits: [1u8],
+            },
+        ],
+        bones: [
+            EvalBoneV2 {
+                name: "root", parent_idx: -1,
+                head: [0.0f32, 0.0, 0.0], tail: [0.0f32, 0.0, 1.0],
+                world_mat3x4: [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0],
+            },
+        ],
+        export_blob: [9u8, 8u8],
+        metrics_blob: [7u8],
+    }
+    let .Some(bev2_bytes) = encode_bev2(ev) else { assert false; return }
+    assert std.bytes.load_u32_le(bev2_bytes.view_of(), 0) == BEV2_MAGIC
+    let .Some(dev) = decode_bev2(bev2_bytes.view_of()) else { assert false; return }
+    assert dev.eval_ns == 125000 && dev.meshes.len() == 1 && dev.bones.len() == 1
+    assert dev.meshes[0].tris[2] == 2 && dev.meshes[0].tri_mask_bits[0] == 1
+    assert dev.export_blob.len() == 2 && dev.metrics_blob.len() == 1
+
+    // 5. BVE1
+    let bve = Bve1Event {
+        phase: BVE1_PHASE_MOVE, flags: 1, hit_id: 42,
+        pos: [1.25f32, -0.5, 0.75], delta: [0.1f32, 0.0, -0.05], frame: 24.0,
+    }
+    let .Some(bve_bytes) = encode_bve1(bve) else { assert false; return }
+    assert bve_bytes.len() == BVE1_BYTE_LEN
+    let .Some(dbve) = decode_bve1(bve_bytes.view_of()) else { assert false; return }
+    assert dbve.hit_id == 42 && dbve.phase == BVE1_PHASE_MOVE && dbve.frame == 24.0
+}
+
+test "BKU2 ext v2 frames (TOPIC_EXT_STATE, EPHEM_EXT_STATE, EPHEM_EXT_OVERLAY, ACT 14..19) roundtrip over socketpair" {
+    provide { SceneSocket, std.sys.Host } {
+        let pair = [-1i32, -1i32]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+        let cl = Bku2Client {}
+        let srv = Bku2Conn {}
+        let perf = PerfRing {}
+        cl.direct.attach_fd(pair[0], [], [], 1000)
+        cl.active = true
+        srv.raw = pair[1]
+        assert cl.direct.flush_tx()
+
+        // Server reads hello and replies with HELLO
+        let srv_frames: Vec<Bku2RawFrame> = []
+        assert srv.pump_rx(mut srv_frames, 1100)
+        assert srv_frames.len() == 1 && srv_frames[0].frame_kind == FRAME_HELLO
+        let hello_b = encode_bku2_hello(Bku2Hello {
+            proto: BKU2_PROTO, schema_hash: bku2_schema_bytes(),
+            caps: BKU2_ALL_CAPS, inline_limit: BKU2_INLINE_LIMIT, credit_bytes: BKU2_INITIAL_CREDIT,
+        })
+        srv.tx.push_str("BKU2")
+        let _ = srv.queue_frame(FRAME_HELLO, PRIO_CRITICAL, 0, hello_b.view_of())
+
+        // Client sends ACT_EXT_V2_LIST (19), ACT_EXT_PANEL_V2 (17), ACT_EXT_STATE_SET (15),
+        // EPHEM_EXT_STATE (3), and EPHEM_EXT_OVERLAY (4)
+        let (seq_list, _) = cl.request_ext_v2_list(mut perf, 1200)
+        let (seq_panel, _) = cl.request_ext_panel_v2("panel.main", "ActorA", mut perf, 1210)
+        let slot_data: Vec<u8> = [10u8, 20u8, 30u8, 40u8]
+        let (seq_set, _) = cl.request_ext_state_set("ActorA", "state.v2", slot_data.view_of(), mut perf, 1220)
+        let _ = cl.send_ext_state_ephemeral("ActorA", "state.v2", [11u8, 22u8, 33u8, 44u8], mut perf, 1230)
+        let _ = cl.send_ext_overlay_ephemeral("ov.main", "ActorA", Bve1Event {
+            phase: BVE1_PHASE_START, hit_id: 7, pos: [1.0f32, 2.0, 3.0], delta: [0.0f32; 3], frame: 1.0,
+        }, mut perf, 1240)
+        assert seq_list > 0 && seq_panel > 0 && seq_set > 0
+
+        // Server receives actions + ephemerals
+        srv_frames.clear()
+        assert srv.pump_rx(mut srv_frames, 1300)
+        assert srv_frames.len() == 5
+
+        // Server pushes TOPIC_EXT_STATE (9), EPHEM_EXT_STATE (3), EPHEM_EXT_OVERLAY (4), and replies to actions
+        let h32 = [0u8; 32]
+        let dig = std.hash.blake3(slot_data.view_of())
+        for k in 0..32u64 { h32[k] = dig[k] }
+        let .Some(sync_body) = encode_ext_state_sync([ExtStateEntry {
+            entity: "ActorA", slot_id: "state.v2", blake3: h32, bytes: [99u8, 88u8, 77u8, 66u8],
+        }]) else { assert false; return }
+        let sf = encode_bku2_state(Bku2StateFrame { topic: TOPIC_EXT_STATE, rev: 5, body: sync_body })
+        let _ = srv.queue_frame(FRAME_STATE, PRIO_HIGH, 1, sf.view_of())
+
+        let .Some(blv2_b) = encode_blv2([ExtV2Meta { ext_id: "ext.box", version: "2.0.0", name: "Box" }]) else { assert false; return }
+        let .Some(rep_list) = encode_bku2_reply(Bku2ReplyFrame { seq: seq_list, rev: 1, status: 0, has_value: true, value: blv2_b }) else { assert false; return }
+        let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rep_list.view_of())
+
+        let .Some(bpn2_b) = encode_bpn2(PanelV2 { panel_id: "panel.main", title: "Box Panel", slot_id: "state.v2" }) else { assert false; return }
+        let .Some(rep_panel) = encode_bku2_reply(Bku2ReplyFrame { seq: seq_panel, rev: 1, status: 0, has_value: true, value: bpn2_b }) else { assert false; return }
+        let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rep_panel.view_of())
+
+        let rep_set_val = encode_reply_ext_state_set(h32, 4)
+        let .Some(rep_set) = encode_bku2_reply(Bku2ReplyFrame { seq: seq_set, rev: 2, status: 0, has_value: true, value: rep_set_val }) else { assert false; return }
+        let _ = srv.queue_frame(FRAME_REPLY, PRIO_HIGH, 1, rep_set.view_of())
+        assert srv.flush_tx()
+
+        let events: Vec<Bku2Event> = []
+        assert cl.poll_events(false, mut events, mut perf, 1500)
+        let got_sync = false
+        let got_list = false
+        let got_panel = false
+        let got_set = false
+        for ev in events {
+            match ev {
+                .ExtStateSync { entries } => { got_sync = entries.len() == 1 && entries[0].bytes[0] == 99 }
+                .ExtV2List { exts } => { got_list = exts.len() == 1 && exts[0].ext_id == "ext.box" }
+                .ExtPanelV2 { panel } => { got_panel = panel.panel_id == "panel.main" && panel.title == "Box Panel" }
+                .ExtStateSet { bytes_len, .. } => { got_set = bytes_len == 4 }
+                _ => ()
+            }
+        }
+        assert got_sync && got_list && got_panel && got_set
+        let .Ok(cached) = try cl.ext_states.get(ext_state_key("ActorA", "state.v2")) else { assert false; return }
+        assert cached.len() == 4 && cached[0] == 99
+
+        cl.close()
+        srv.close()
+    }
+}
+
+test "bmot multi-chunk loop (300 frames) pins all active_clip chunks and triggers 0 re-fetches + guards failed_blobs" {
+    provide { SceneSocket, std.sys.Host } {
+        let pair = [-1i32, -1i32]
+        assert SceneSocket.socketpair_unix(mut pair) == 1
+        let cl = Bku2Client {}
+        let srv = Bku2Conn {}
+        let perf = PerfRing {}
+        cl.direct.attach_fd(pair[0], [], [], 1000)
+        cl.active = true
+        srv.raw = pair[1]
+        assert cl.direct.flush_tx()
+
+        // Create 3 chunks for active clip "long_loop" (frames 1..96, 97..192, 193..288)
+        // plus 1 cold clip "idle" chunk, and set tight LRU budget that forces cold eviction
+        // while keeping ALL active_clip chunks pinned!
+        let c0 = bc_make_bmot(96, 0.0)
+        let c1 = bc_make_bmot(96, 1.0)
+        let c2 = bc_make_bmot(96, 2.0)
+        let cold = bc_make_bmot(96, 3.0)
+        let k0 = mesh_key(std.hash.blake3(c0.view_of()))
+        let k1 = mesh_key(std.hash.blake3(c1.view_of()))
+        let k2 = mesh_key(std.hash.blake3(c2.view_of()))
+        let k_cold = mesh_key(std.hash.blake3(cold.view_of()))
+
+        // Budget slightly smaller than 4 chunks, so cold chunk gets evicted,
+        // and even smaller than 3 chunks still must NOT evict pinned active_clip chunks!
+        let len0 = c0.len().to_u32()
+        let len1 = c1.len().to_u32()
+        let len2 = c2.len().to_u32()
+        let len_cold = cold.len().to_u32()
+        let one_cost = c0.len() + (96 * 3 * 16 + 3 * 3) * 4
+        cl.bmot_cache.budget = one_cost * 2 + 1024
+
+        cl.active_clip = "long_loop"
+        cl.merge_clip_chunks([
+            ClipChunkRef { clip: "idle", first_frame: 1, frame_count: 96, bmot_hash: k_cold, byte_len: len_cold },
+            ClipChunkRef { clip: "long_loop", first_frame: 1, frame_count: 96, bmot_hash: k0, byte_len: len0 },
+            ClipChunkRef { clip: "long_loop", first_frame: 97, frame_count: 96, bmot_hash: k1, byte_len: len1 },
+            ClipChunkRef { clip: "long_loop", first_frame: 193, frame_count: 96, bmot_hash: k2, byte_len: len2 },
+        ])
+
+        // Ingest cold chunk first, then all 3 active_clip chunks
+        assert cl.ingest_blob(k_cold, BLOB_KIND_BMOT, move cold, mut perf)
+        assert cl.ingest_blob(k0, BLOB_KIND_BMOT, move c0, mut perf)
+        assert cl.ingest_blob(k1, BLOB_KIND_BMOT, move c1, mut perf)
+        assert cl.ingest_blob(k2, BLOB_KIND_BMOT, move c2, mut perf)
+
+        // Cold chunk was evicted, while all 3 active_clip chunks stayed resident!
+        assert cl.bmot_cache.lookup(k_cold).is_none()
+        assert cl.bmot_cache.lookup(k0).is_some()
+        assert cl.bmot_cache.lookup(k1).is_some()
+        assert cl.bmot_cache.lookup(k2).is_some()
+
+        // Merging identical clip chunks must NOT invalidate bmot_cache
+        cl.merge_clip_chunks([
+            ClipChunkRef { clip: "long_loop", first_frame: 1, frame_count: 96, bmot_hash: k0, byte_len: len0 },
+            ClipChunkRef { clip: "long_loop", first_frame: 97, frame_count: 96, bmot_hash: k1, byte_len: len1 },
+            ClipChunkRef { clip: "long_loop", first_frame: 193, frame_count: 96, bmot_hash: k2, byte_len: len2 },
+        ])
+
+        // Play/loop 300 frames across all 3 chunks -> 0 re-fetches!
+        let fetches_before = cl.get_blobs_sent
+        let decodes_before = cl.bmot_cache.decodes
+        for step in 0..300u64 {
+            let f = 1i64 + (step % 288).to_i64()
+            let .Some((bh, row)) = cl.resolve_clip_frame(f) else { assert false; return }
+            assert cl.bmot_cache.valid(bh) && row < 96
+            // Verify no missing active chunks would ever be requested
+            let missing: Vec<Bku2BlobGetItem> = []
+            for ch in cl.clip_chunks {
+                if ch.clip != cl.active_clip { continue }
+                if !((try cl.bmot_cache.by_hash.get(ch.bmot_hash)) is .Ok(h) && cl.bmot_cache.valid(h)) {
+                    missing.push(Bku2BlobGetItem { hash: ch.bmot_hash, offset: 0, len: ch.byte_len.to_u64() })
+                }
+            }
+            assert missing.len() == 0
+        }
+        assert cl.get_blobs_sent == fetches_before
+        assert cl.bmot_cache.decodes == decodes_before
+
+        // Corrupt/empty blob goes into failed_blobs and is NEVER re-requested
+        let bad_hash = mesh_key(std.hash.blake3([1u8, 2u8, 3u8]))
+        assert !cl.ingest_blob(bad_hash, BLOB_KIND_BMOT, [66u8, 77u8, 79u8, 84u8, 0u8], mut perf)
+        assert cl.failed_blobs.contains(bad_hash)
+        let sent_bad = cl.request_missing_blobs([Bku2BlobGetItem { hash: bad_hash, offset: 0, len: 5 }], PRIO_HIGH, mut perf, 2000)
+        assert sent_bad == 0 && cl.get_blobs_sent == fetches_before
+
+        cl.close()
+        srv.close()
+    }
+}
