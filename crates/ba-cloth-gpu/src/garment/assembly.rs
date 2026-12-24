@@ -9,6 +9,7 @@ use std::ops::Range;
 /// Two triangles sharing the edge `ids[0]`–`ids[1]`, with opposite corners
 /// `ids[2]` in the first and `ids[3]` in the second.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Until every stage has landed.
 pub(crate) struct Hinge {
     pub ids: [u32; 4],
     pub triangles: [u32; 2],
@@ -19,6 +20,7 @@ pub(crate) struct Hinge {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // Until every stage has landed.
 pub(crate) struct SeamPair {
     pub ids: [u32; 2],
     pub start_frame: u32,

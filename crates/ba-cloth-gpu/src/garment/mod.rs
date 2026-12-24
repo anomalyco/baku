@@ -4,11 +4,14 @@
 //! All garments of a scene are solved together, so layers push both ways. A
 //! frame is many short substeps. Each one runs `forces`, a free flight, then
 //! `stages` in order, and takes the new velocity from the distance covered.
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > 0.)` also catches NaN.
+
 mod assembly;
 #[cfg(test)]
 mod geometry;
 mod gpu;
 pub mod measure;
+mod membrane;
 mod sim;
 mod types;
 pub use sim::Simulation;
@@ -26,12 +29,12 @@ fn forces(_core: &Core, _config: &Config, _cloth: &Assembly) -> Result<Vec<Box<d
 /// Stages that correct positions after it. The order is part of the method:
 /// bending, tension, seams, contact.
 fn stages(
-    _core: &Core,
+    core: &Core,
     _config: &Config,
-    _cloth: &Assembly,
+    cloth: &Assembly,
     _bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
-    Ok(vec![])
+    Ok(vec![Box::new(membrane::Membrane::new(core, cloth)?)])
 }
 
 #[cfg(test)]
@@ -97,9 +100,10 @@ pub(crate) mod testing {
         let mut g = Garment::new("sheet", points.clone(), faces, cotton());
         g.pins = vec![0.; points.len()];
         g.pins[0] = 1.;
-        let mut sim = Simulation::new(Config::default(), &[g], &[]).unwrap();
-        let mut targets = points.clone();
-        targets[0] = [3., 2., 1.];
+        let free = Garment::new("free", points.clone(), g.triangles.clone(), cotton());
+        let mut sim = Simulation::new(Config::default(), &[g, free], &[]).unwrap();
+        let mut targets = [points.clone(), points.clone()].concat();
+        targets[0] = [0., 0., 1.1];
         let frame = Frame {
             targets: &targets,
             bodies: &[],
@@ -109,7 +113,7 @@ pub(crate) mod testing {
         assert_eq!(out[0], targets[0]);
         let t = 1. / 24.;
         let fall = 0.5 * 9.81 * t * t * (1. + 1. / 40.);
-        let last = out[points.len() - 1][2];
+        let last = out[2 * points.len() - 1][2];
         assert!((last - (1. - fall)).abs() < 2e-4, "{last}");
     }
 }

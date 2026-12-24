@@ -39,6 +39,7 @@ pub(crate) struct Core {
 
 /// One substep as seen by a stage that is encoding its dispatches.
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // Until every stage has landed.
 pub(crate) struct Tick {
     pub index: u32,
     pub count: u32,
@@ -350,5 +351,20 @@ impl Simulation {
             self.frame += 1;
             return Ok(points.iter().map(|p| [p[0], p[1], p[2]]).collect());
         }
+    }
+}
+
+#[cfg(test)]
+impl Simulation {
+    pub(crate) fn set_velocity(&self, velocity: &[V]) {
+        let queue = &self.core.ctx.queue;
+        queue.write_buffer(&self.core.velocity, 0, bytemuck::cast_slice(velocity));
+    }
+
+    pub(crate) fn velocity(&self) -> Result<Vec<V>> {
+        self.core
+            .ctx
+            .read_buffer_typed(&self.core.velocity, self.core.vertices)
+            .map_err(|e| e.to_string())
     }
 }
