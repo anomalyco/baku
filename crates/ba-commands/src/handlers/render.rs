@@ -7339,13 +7339,53 @@ fn dispatch_render(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
+            let overlay_active = ctx.state.blood_scene.as_ref().is_some_and(|bs| {
+                bs.overlay.has_liquids() || bs.overlay.has_materialized_objects()
+            });
             if matches!(op, Operation::Frame)
                 && (p["reference"].is_string()
                     || p["path"].as_str().is_some_and(|s| s.contains('#')))
             {
                 frame_files(ctx, p, preview)?;
             }
-            return render_executor::dispatch(ctx, op, p);
+            if overlay_active && matches!(op, Operation::Frame) {
+                let target_f = p
+                    .get("frame")
+                    .and_then(Value::as_i64)
+                    .map(|f| f as i32)
+                    .unwrap_or_else(|| ctx.engine.frame())
+                    .max(0) as u32;
+                let cp = ctx.engine.checkpoint();
+                let prev_state = ctx
+                    .state
+                    .blood_scene
+                    .as_ref()
+                    .map(|bs| bs.overlay.save_materialized_state());
+                let res = (|| {
+                    if let Some(bs) = ctx.state.blood_scene.as_mut() {
+                        let changed = ba_ffi::engine_materialize_overlay(
+                            ctx.engine,
+                            &mut bs.overlay,
+                            target_f,
+                        )
+                        .map_err(|m| CommandError::new(ErrorCode::BlenderError, m))?;
+                        if changed {
+                            ctx.engine.flush_deferred().map_err(render_err)?;
+                        }
+                    }
+                    render_executor::dispatch(ctx, op, p)
+                })();
+                let _ = ctx.engine.restore(&cp);
+                if let Some(state) = prev_state
+                    && let Some(bs) = ctx.state.blood_scene.as_mut()
+                {
+                    bs.overlay.restore_materialized_state(state);
+                }
+                return res;
+            }
+            if !overlay_active {
+                return render_executor::dispatch(ctx, op, p);
+            }
         }
     }
     preserve_subframe(ctx.engine, |eng| {
