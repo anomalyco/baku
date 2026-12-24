@@ -54,6 +54,7 @@ pub fn glyph(ch: char) -> Option<[u8; 7]> {
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
         '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
         'a' => [0, 0, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
         'b' => [0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b11110],
         'c' => [0, 0, 0b01110, 0b10000, 0b10000, 0b10001, 0b01110],
@@ -203,5 +204,30 @@ mod tests {
         assert!(glyph('×').is_some() && glyph('°').is_some());
         assert!(glyph('\u{2603}').is_none());
         assert_eq!(normalize("\u{2603}"), "\u{2603}");
+    }
+
+    #[test]
+    fn contact_sheet_label_glyphs_including_at_sign_render_cleanly() {
+        let required: Vec<char> = ('0'..='9')
+            .chain('A'..='Z')
+            .chain('a'..='z')
+            .chain("@:.-/_%()[]+,!?".chars())
+            .collect();
+        for ch in required {
+            let rows = glyph(ch).unwrap_or_else(|| panic!("missing bitmap glyph for {ch:?}"));
+            assert!(
+                rows.iter().any(|&r| r != 0),
+                "bitmap glyph for {ch:?} must have at least one lit pixel"
+            );
+            assert!(
+                rows.iter().all(|&r| r < 32),
+                "bitmap glyph for {ch:?} overflows 5 columns"
+            );
+        }
+        let at = glyph('@').unwrap();
+        assert_ne!(at, glyph('?').unwrap());
+        assert_ne!(at, glyph('0').unwrap());
+        assert_ne!(at, glyph('O').unwrap());
+        assert_eq!(normalize("shot@f12"), "shot@f12");
     }
 }

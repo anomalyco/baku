@@ -217,6 +217,12 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
         Ok(c) => c,
         Err(err) => {
+            if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
+                return Err(
+                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
+                        .with_hint(te.fix_hint.clone()),
+                );
+            }
             if let Some(ce) = err.downcast_ref::<blood_compile::BloodCompileError>() {
                 return Err(CliError::new("BLOOD_COMPILE_ERROR", ce.diagnostics.clone()));
             }
@@ -533,7 +539,10 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let compiled = match blood_compile::compile_or_cached(&runtime_root, &source, &display_name) {
             Ok(c) => c,
             Err(err) => {
-                let ce = if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
+                let ce = if let Some(te) = err.downcast_ref::<blood_compile::BloodToolchainError>() {
+                    CliError::new("BLOOD_COMPILE_ERROR", te.message.clone())
+                        .with_hint(te.fix_hint.clone())
+                } else if let Some(b) = err.downcast_ref::<blood_compile::BloodCompileError>() {
                     CliError::new("BLOOD_COMPILE_ERROR", b.diagnostics.clone())
                 } else {
                     CliError::new("BLOOD_COMPILE_ERROR", format!("{err:#}"))

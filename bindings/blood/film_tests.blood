@@ -465,3 +465,31 @@ test "Blood 0.0.20 buffer helpers decode UTF-8 and NUL-separated lists" {
     let bad_split = try { split_nul_strings(too_short, 2u64)?; false } catch { BaError { .. } => true }
     assert bad_split
 }
+
+test "ray-visibility constants, light camera helpers, and Film.denoise" {
+    assert RAY_CAMERA == 1u32
+    assert RAY_DIFFUSE == 2u32
+    assert RAY_GLOSSY == 4u32
+    assert RAY_TRANSMISSION == 8u32
+    assert RAY_VOLUME == 16u32
+    assert RAY_SHADOW == 32u32
+    assert RAY_ALL == 63u32
+    assert RAY_CAMERA + RAY_DIFFUSE + RAY_GLOSSY + RAY_TRANSMISSION + RAY_VOLUME + RAY_SHADOW == RAY_ALL
+
+    let default_film = Film {}
+    assert !default_film.denoise
+    let denoised_film = Film { width: 64, height: 64, samples: 4, denoise: true }
+    assert denoised_film.denoise
+
+    provide { Baku } {
+        let s = Scene.new()?
+        defer s.close()?
+        let _ = s.box("Subject", 1.0, 1.0, 1.0)?
+        s.shot(Shot { frame: 0, name: "Hero", camera: camera(50.0).at(0.0, -3.0, 1.0).look_at(0.0, 0.0, 0.0) })?
+        let key = s.light(area(120.0, 1.2).at(1.0, -2.0, 2.0).look_at(0.0, 0.0, 0.0))?
+            .hide_from_camera()?
+            .show_in_camera()?
+        let _ = key.ray_visibility(RAY_ALL - RAY_CAMERA)?
+        s.lint()?
+    }
+}

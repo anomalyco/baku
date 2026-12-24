@@ -1,6 +1,5 @@
 /// A stone ball rolls through fresh snow while more keeps falling.
 /// Snow is declared last: it samples the keyed solids when it is created.
-use baku
 namespace baku.first_snow
 
 pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {

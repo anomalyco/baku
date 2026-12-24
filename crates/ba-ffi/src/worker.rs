@@ -601,12 +601,13 @@ pub(super) fn render_snapshot_full(
     )
 }
 
-pub(super) fn render_snapshot(
+pub(super) fn render_snapshot_opts(
     snapshot: ba_scene_graph::Snapshot,
     width: u32,
     height: u32,
     samples: u32,
     device: &str,
+    denoise: bool,
 ) -> Result<image::RgbaImage> {
     let device = normalize_device(device)?;
     if let Some((erased, call)) = LIVE_FULL_HOOK.with(|slot| slot.get()) {
@@ -619,12 +620,25 @@ pub(super) fn render_snapshot(
                 height,
                 samples,
                 &device,
-                false,
+                denoise,
             )
         }
         .map_err(crate::engine)?;
         return image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
             .ok_or_else(|| crate::engine("malformed RGBA8 framebuffer from live Cycles worker"));
+    }
+    if denoise {
+        let mut warm = WarmCycles::new();
+        let frame = warm.render(
+            std::sync::Arc::new(snapshot),
+            width,
+            height,
+            samples,
+            &device,
+            true,
+        )?;
+        return image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8)
+            .ok_or_else(|| crate::engine("malformed RGBA8 framebuffer from warm Cycles worker"));
     }
     if let Some((erased, call)) = LIVE_HOOK.with(|slot| slot.get()) {
         // SAFETY: `erased` and `call` were installed together on this thread by `with_live_render`.
@@ -636,6 +650,16 @@ pub(super) fn render_snapshot(
     let path = dir.path().join("preview.png");
     png(dir.path(), job, &device, &path)?;
     Ok(image::open(path).map_err(crate::engine)?.into_rgba8())
+}
+
+pub(super) fn render_snapshot(
+    snapshot: ba_scene_graph::Snapshot,
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: &str,
+) -> Result<image::RgbaImage> {
+    render_snapshot_opts(snapshot, width, height, samples, device, false)
 }
 
 #[cfg(test)]

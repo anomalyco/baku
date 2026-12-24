@@ -1951,7 +1951,26 @@ pub unsafe extern "C" fn ba_scene_render(
     count: usize,
     png: *const c_char,
 ) -> BaStatus {
+    unsafe { ba_scene_render_ex(scene, film, device, frames, count, 0, png) }
+}
+
+/// # Safety
+/// See baku.h. frames borrows count consecutive u32 values. `denoise` must be 0 or 1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ba_scene_render_ex(
+    scene: u64,
+    film: *const BaFilm,
+    device: *const c_char,
+    frames: *const u32,
+    count: usize,
+    denoise: u32,
+    png: *const c_char,
+) -> BaStatus {
     boundary(|| {
+        if denoise > 1 {
+            return Err(invalid("expected denoise 0 or 1"));
+        }
+        let denoise = denoise != 0;
         let cfg = unsafe { pointer(film.cast_mut())?.read() };
         let (raw_device, path) = unsafe { (text(device)?, path_text(png)?) };
         let device = worker::normalize_device(&raw_device)?;
@@ -1967,7 +1986,7 @@ pub unsafe extern "C" fn ba_scene_render(
             let (snapshots, glare_cfg) = engine::with_engine(scene, |ctx| {
                 engine::spatial_render::prepare_render_frames(ctx, frames)
             })?;
-            return engine::spatial_render::render_frames_to_png(
+            return engine::spatial_render::render_frames_to_png_ex(
                 snapshots,
                 glare_cfg,
                 cfg.width,
@@ -1975,6 +1994,7 @@ pub unsafe extern "C" fn ba_scene_render(
                 cfg.samples,
                 cfg.columns,
                 &device,
+                denoise,
                 &path,
             );
         }
@@ -2006,8 +2026,14 @@ pub unsafe extern "C" fn ba_scene_render(
             Ok(())
         })?;
         for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-            let mut img =
-                worker::render_snapshot(snapshot, cfg.width, cfg.height, cfg.samples, &device)?;
+            let mut img = worker::render_snapshot_opts(
+                snapshot,
+                cfg.width,
+                cfg.height,
+                cfg.samples,
+                &device,
+                denoise,
+            )?;
             if let Some(gc) = glare_cfg {
                 passes::apply_glare_rgba8(&mut img, gc);
             }

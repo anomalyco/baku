@@ -9,8 +9,8 @@
 #                            (or Metal kernel sources on macOS) and colour management
 #   lib/edit/                private FFmpeg 8 runtime (libba_media) loaded by ba edit
 #   lib/license/             third-party attribution, including the vendored ufbx license
-#   skills/baku/             the agent skill (.opencode/skills/baku), which the README's setup
-#                            has agents copy
+#   skills/baku/             the Blood SDK agent skill (bindings/blood/SKILL.md + references/)
+#   bindings/blood/          the bundled Blood 0.0.20 SDK (*.blood, references/, examples/)
 #
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for
@@ -522,12 +522,18 @@ ufbx_license="$root/crates/ufbx-write/vendor/LICENSE"
 [ -f "$ufbx_license" ] || die "vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE"
 mkdir -p "$pkg/lib/license"
 cp "$ufbx_license" "$pkg/lib/license/ufbx-write-LICENSE.txt"
-# The agent skill the README's setup points at (~/.local/share/baku/skills/baku).
-mkdir -p "$pkg/skills"
-cp -R .opencode/skills/baku "$pkg/skills/baku"
+# The Blood SDK agent skill (~/.local/share/baku/skills/baku) and bundled Blood SDK files.
+mkdir -p "$pkg/skills/baku" "$pkg/bindings/blood"
+cp "$root/bindings/blood/SKILL.md" "$pkg/skills/baku/SKILL.md"
+cp -R "$root/bindings/blood/references" "$pkg/skills/baku/references"
+cp "$root"/bindings/blood/*.blood "$pkg/bindings/blood/"
+cp "$root/bindings/blood/SKILL.md" "$pkg/bindings/blood/SKILL.md"
+cp -R "$root/bindings/blood/references" "$pkg/bindings/blood/references"
+cp -R "$root/bindings/blood/examples" "$pkg/bindings/blood/examples"
 
 # ---- Portability gates ------------------------------------------------------------------------
 [ -s "$pkg/skills/baku/SKILL.md" ] || add_bad "no skills/baku/SKILL.md"
+[ -s "$pkg/bindings/blood/film.blood" ] || add_bad "no bindings/blood/film.blood"
 # Links stay inside the package (a repeated local install can leave absolute self-links).
 while IFS= read -r link; do
   case "$(readlink "$link")" in /* | *..*) add_bad "${link#"$pkg/"} links to $(readlink "$link")" ;; esac

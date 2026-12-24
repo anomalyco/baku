@@ -1,15 +1,102 @@
 //! Tiered, self-contained CLI documentation for the unified native `ba.shape` API.
 //! Kept out of the MCP tool catalog so tools/list pays zero extra bytes.
 
-const MANIFEST: &str = r##"Baku `ba.shape` guide topics (run: ba guide <topic>)
-  shape      Core geometry, anchors, placement & quick start (~4.6 KB)
-  materials  36 sRGB PBR presets, modifiers, decals, studio & framing (~2.8 KB)
-  shaders    Declarative Cycles shader graph builder `mat.graph(n => ...)` & `world.graph(...)`
-  rig        Declarative skeletal rigging `rig()`, `.skin()`, `.ik()`, `.constrain()`, `.pose()`
-  scene      Groups, pivots, instancing, keyframes, turntable, physics & doc edits (~1.9 KB)
-  qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes (~1.3 KB)
-  run        Single-command `ba run` workflow flags & examples (~1.0 KB)
-  all        Concatenation of all `ba.shape` topics
+const MANIFEST: &str = r##"Baku guide topics (run: ba guide <topic>)
+  blood      Blood 0.0.20 SDK (ba run *.blood, program.run, Scene, Obj, ShaderGraph, Fluid, Snow, Film)
+  run        Single-command `ba run` workflow flags & examples
+  shaders    Cycles shader node graphs & wiring
+  materials  PBR presets, decals, studio & framing
+  rig        Skeletal rigging, skinning, IK & pose
+  scene      Groups, pivots, instancing, keyframes, physics & doc edits
+  qa         Inline spatial QA, clearance, contact sheets & BA1xx-BA5xx error codes
+  shape      Legacy geometry & placement reference
+  all        Concatenation of all topics
+"##;
+
+const BLOOD: &str = r##"blood — Baku Blood 0.0.20 direct-engine SDK (`ba run *.blood` & `ba program.run`)
+
+WORKFLOW (BLAKE3-cached cdylib hot-load into NativeEngine; atomic rollback on error):
+  ba run scene.blood --render hero.png --spp 32 --device GPU
+  ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
+  ba run relight.blood --session s01 --render after.png --spp 64 --device GPU
+  ba program.run --path scene.blood --render hero.png --device GPU
+  (Override compiler path via BLOOD=... or BA_BLOOD_BIN=...; expects blood 0.0.20.)
+
+ENTRYPOINT & RETURN-TYPE RULE:
+  use baku;
+
+  pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+      // Builders (s.box, o.at, m.set_roughness, l.energy) return their handle for chaining.
+      // Bind unused handles with `let _ = ...` or end `run` with `s.lint()? ` (returns ()).
+      s.sky(0.08, 0.11, 0.16)?
+      let steel = s.material("Steel", baku.pbr(0.76, 0.79, 0.84, 0.94, 0.22))?
+      let _ = s.rounded_box("Pedestal", 0.7, 0.7, 0.55, 0.04, 4)?.at(0.0, 0.0, 0.275)?.mat(steel)?
+      let _ = s.light(baku.area(140.0, 1.4).at(-1.6, -1.5, 2.4).look_at(0.0, 0.0, 0.45))?.hide_from_camera()?
+      s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(1.35, -2.65, 1.35).look_at(0.0, 0.0, 0.42) })?
+      s.lint()?
+  }
+
+SCENE (`baku.Scene` — Z-up, metres, XYZ Euler radians, scene-linear RGB; `baku.srgb(r,g,b)` converts swatches):
+  World/Color: s.sky(r,g,b), s.atmosphere(elev,rot,aerosol,strength), s.hdri(path,strength,rot),
+               s.world_fog(...), s.world_sky(...), s.color_config(baku.ColorConfig { view_transform: "AgX", ... })
+  Inventory:   s.scene_info(), s.object(name), s.objects(pattern), s.find_material(name),
+               s.find_light(name), s.camera(name), s.active_camera(), s.materials(), s.lights(), s.cameras()
+  Timeline:    s.frame(f), s.current_frame(), s.frame_range(start, end), s.fps(24)
+  Cameras:     s.shot(baku.Shot { frame, name, camera }), s.add_camera(name, cam), s.camera_ex(...)
+  Lights:      s.light(baku.area(watts, size).at(x,y,z).look_at(tx,ty,tz).color(r,g,b).temperature(k))
+               s.light(baku.point(w, r)) | baku.sun(irrad, angle) | baku.spot(w, angle, blend)
+               LightHandle: .at/.look_at/.energy/.color/.temperature/.spread/.shadow/.key_energy/.key_color
+               Ray visibility: RAY_CAMERA(1), RAY_DIFFUSE(2), RAY_GLOSSY(4), RAY_TRANSMISSION(8),
+               RAY_VOLUME(16), RAY_SHADOW(32), RAY_ALL(63); .hide_from_camera() / .show_in_camera() / .ray_visibility(mask)
+  Persistence: s.save_blend_current("shot.blend"), s.save_blend("frame.blend", frame), s.open_native("scene.blend")
+  QA:          s.lint(), s.clearance(a, b), baku.clearance_exact(a, b), s.overlaps([a, b])
+
+OBJ (`baku.Obj`):
+  Primitives:  s.box(name,x,y,z), s.rounded_box(name,x,y,z,r,segs), s.plane(name,x,y), s.sphere(name,r,u,v),
+               s.cylinder(name,r,h,segs), s.cone(name,r0,r1,h,segs), s.torus(name,R,r,u,v), s.capsule(name,r,h,segs)
+  Transform:   o.at(x,y,z), o.rot(rx,ry,rz), o.scale(sx,sy,sz), o.move_by(dx,dy,dz), o.rotate_by(rx,ry,rz),
+               o.on(target), o.place_on(target, gap), o.align_to(target, axis_mask, mode)
+  Look & ops:  o.mat(m), o.visibility(baku.Visibility { rays: baku.RAY_ALL, holdout: false, shadow_catcher: false }),
+               o.hide(), o.show(), o.parent(p), o.unparent(), o.duplicate(name), o.instance(name), o.delete(),
+               o.bevel_ex(...), o.subdivide(...), o.solidify(...), o.boolean_op(...), o.remesh(...), o.decimate(...)
+
+SHADER GRAPH (`baku.MatGraph` & `baku.ShaderNode` — 134 Cycles nodes):
+  let g = s.graph("WornMetal")?          // or existing_mat.graph()
+  let noise = g.node("noise_texture")?.float("scale", 12.0)?.float("detail", 6.0)?
+  let ramp = g.node("color_ramp")?.ramp([0.0, 1.0], [0.1,0.1,0.1,1.0, 0.8,0.8,0.8,1.0])?.input("fac", noise, "fac")?
+  let _ = g.bsdf().input("roughness", ramp, "color")?
+  // Outputs: g.output("surface", node, "BSDF") / "volume" / "displacement"
+  // In-place Principled tweaks: m.set_base_color(r,g,b,a), m.set_metallic(v), m.set_roughness(v), m.set_emission(...)
+
+FLUID (`baku.Fluid` — native GPU APIC/FLIP + Beer-Lambert optics):
+  Leave `material: .None` for automatic multi-node Beer-Lambert blood/water shading.
+  let burst = baku.Fluid {
+      min: [-1.0, -1.0, 0.0], max: [1.5, 1.0, 1.8], grid: [160, 144, 128],
+      velocity: [0.85, 0.0, 4.2], radius: 0.055, first: 0, last: 6,
+  }
+  s.blood_jet(burst.at(0.0, 0.0, 0.62).air_shear(140.0, 1.5, 0.30))?
+  // Also: s.liquid(fluid), s.jet(preset, fluid), s.blood_rain(rain), s.vdb_smoke(smoke), s.smoke_ex(smoke_ex)
+
+SNOW (`baku.Snow` — native GPU MPM snow):
+  Build and key all solid meshes first, then call `s.snow(baku.Snow { ... })?` last.
+  Presets: baku.snow_powder(), baku.snow_packed(), baku.snow_slush(), baku.snow_crust().
+  Solids:  baku.SnowSolid.mesh(obj).with_grip(0.35, 60.0) | .plane_z(0.0) | .box(...) | .sphere(...) | .capsule(...)
+  Stats:   s.snow_stats(idx), s.snow_contact(idx, solid_idx), s.snow_material("Snow", 1.0, 0.03)
+
+FILM, BEATS, SEQUENCE & RENDER_VIDEO (`baku.Film`):
+  let film = baku.Film { width: 960, height: 540, samples: 32, device: "GPU", shutter: 0.0, denoise: true }
+  s.render(film, "hero.png", 0)?
+  s.contact_sheet(film, "sheet.png", baku.ContactSheet { frames: [0, 6, 12], columns: 3 })?
+  s.views("four_angles", film, "scale.png", baku.Views { rulers: true, targets: [pedestal] })?
+  s.beats(film, "out_beats/", [baku.BeatMark { label: "impact", frame: 6 }], baku.BeatsOptions { layout: baku.BA_SHEET_HERO_TOP, denoise: true })?
+  s.render_sequence(film, "frames/", baku.SequenceOptions { start_frame: 1, end_frame: 48, denoise: true })?
+  s.render_video(film, "out.mp4", baku.RenderVideoOptions { start_frame: 1, end_frame: 48, preset: baku.BA_VIDEO_PREVIEW, denoise: true })?
+
+BUNDLED BLOOD SDK FILES (inspect exact signatures, structs and defaults):
+  Installed release: ~/.local/share/baku/current/skills/baku/SKILL.md
+                     ~/.local/share/baku/current/bindings/blood/{film,objects,shader,fluid,snow,model,assets,texture,vision,baku}.blood
+  Source checkout:   bindings/blood/SKILL.md and bindings/blood/*.blood
+  CLI help:          ba guide run | ba describe program.run --full
 "##;
 
 const CORE: &str = r##"shape — Baku unified native modeling & scene API (Z-up, meters, degrees, sRGB colors)
@@ -206,30 +293,35 @@ ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-past
   BA5xx  QA Warnings            (BA501 floating, BA502 intersecting, BA504 open/non-watertight mesh, BA505 scale, BA506 zero lights)
 "##;
 
-const CLI: &str = r##"ba run — single-command native workflow
-Usage: ba run <script.js | -> [options]
-  Runs script in native ba-core (no daemon), appends inline QA, and optionally renders/exports.
+const CLI: &str = r##"ba run — single-command Blood 0.0.20 direct-engine workflow
+Usage: ba run <program.blood | -> [options]
+  Compiles Blood 0.0.20 source into a BLAKE3-cached cdylib, executes `pub fn run(s: baku.Scene)`
+  atomically in-place on NativeEngine (with rollback on error), appends inline QA, and optionally
+  renders/exports. Pass `--session NAME` to reuse a warm `ba-daemon` + warm Cycles worker.
   Flags:
-    --session NAME           Use a persistent session (default: ephemeral temp dir for this run)
-    --root DIR               Directory confining decal/image paths (default: script parent dir or .)
-    --set key=value          Inject params[key] (JSON-parsed or string); repeatable
+    --session NAME           Use a persistent warm session (default: ephemeral in-process run)
+    --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)
+    --root DIR               Working directory for relative asset/output paths (default: .)
     --preview                Fast 400x400 @ 8 spp render (requires --render)
     --render FILE.png        Render still (or contact sheet when combined with --views)
-    --views PRESET           four_angles | orbit | ortho3 (renders and tiles into --render)
+    --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable
+    --rulers                 Overlay orthographic meter rulers on --views contact sheets
+    --at / --frame N         Target frame integer (e.g. 6 or f6) for --render / --views
+    --target NAME            Restrict --views framing to named object (repeatable)
     --size WxH               Render resolution (default 960x960)
     --spp N                  Samples per pixel (default 32)
     --device GPU|CPU         Cycles device (default CPU; pass GPU for OptiX/Metal)
-    --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for `ba run`)
+    --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)
     --out FILE.glb           Export binary glTF
     --save FILE.blend        Save .blend snapshot
-    --frames N --out-dir DIR Render frames 1..N sequence into DIR (optional: --frame-size WxH --frame-spp N)
+    --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)
     --no-qa                  Omit inline QA from JSON output
 
 Examples:
-  ba run lamp.js --preview --render check.png --device GPU
-  ba run lamp.js --views four_angles --render sheet.png --spp 16 --device GPU
-  ba run lamp.js --render final.png --spp 32 --size 960x960 --out lamp.glb --device GPU
-  ba run --session desk edit.js --render edited.png --frames 4 --out-dir frames --frame-size 512x512 --frame-spp 16 --device GPU
+  ba run scene.blood --preview --render check.png --device GPU
+  ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU
+  ba run scene.blood --render final.png --spp 32 --size 960x960 --out model.glb --device GPU
+  ba run --session desk relight.blood --render edited.png --frames 4 --out-dir frames --device GPU
 "##;
 
 pub fn manifest() -> &'static str {
@@ -238,6 +330,7 @@ pub fn manifest() -> &'static str {
 
 pub fn lookup(name: &str) -> Option<String> {
     match name.to_ascii_lowercase().as_str() {
+        "blood" | "baku" | "sdk" | "program" => Some(BLOOD.to_owned()),
         "shape" => Some(CORE.to_owned()),
         "materials" | "mat" | "lookdev" | "studio" => Some(MATERIALS.to_owned()),
         "shaders" | "shader" | "graph" | "nodes" => Some(SHADERS.to_owned()),
@@ -245,7 +338,9 @@ pub fn lookup(name: &str) -> Option<String> {
         "scene" | "anim" | "doc" | "groups" => Some(SCENE.to_owned()),
         "qa" | "errors" | "diagnostics" => Some(QA.to_owned()),
         "run" => Some(CLI.to_owned()),
-        "all" => Some(format!("{CORE}\n{MATERIALS}\n{SHADERS}\n{RIG}\n{SCENE}\n{QA}\n{CLI}")),
+        "all" => Some(format!(
+            "{BLOOD}\n{CLI}\n{CORE}\n{MATERIALS}\n{SHADERS}\n{RIG}\n{SCENE}\n{QA}"
+        )),
         _ => None,
     }
 }
@@ -303,5 +398,49 @@ EXAMPLE:
   key(r, 1, { arm_L: { rot: [0, 0, 0] } });
   key(r, 4, { arm_L: { rot: [35, 0, -25] }, fore_L: { rot: [45, 0, 0] } });
   // NOTE: A static IK target overrides FK key(r, f, ...) on that chain; animate the target EMPTY `key("Hero_IK_fore_L", f, { at })` or omit IK on FK-keyed bones.
-  // Render with: ba run scene.js --frames 4 --out-dir frames --render final.png --device GPU
+  // Render with: ba run scene.blood --frames 4 --out-dir frames --render final.png --device GPU
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_leads_with_blood_and_blood_guide_covers_sdk() {
+        let list = manifest();
+        let first_topic = list
+            .lines()
+            .skip(1)
+            .find(|l| !l.trim().is_empty())
+            .expect("manifest must have topics");
+        assert!(
+            first_topic.trim_start().starts_with("blood "),
+            "blood must be listed first in ba guide --list: {list}"
+        );
+
+        let blood = lookup("blood").expect("ba guide blood must exist");
+        for needle in [
+            "ba run",
+            "program.run",
+            "use baku;",
+            "baku.Scene",
+            "baku.Obj",
+            "baku.MatGraph",
+            "baku.Fluid",
+            "baku.Snow",
+            "baku.Film",
+            "denoise",
+            "beats",
+            "render_video",
+            "hide_from_camera",
+            "bindings/blood",
+            "SKILL.md",
+        ] {
+            assert!(blood.contains(needle), "ba guide blood missing {needle:?}");
+        }
+
+        let run_doc = lookup("run").expect("ba guide run must exist");
+        assert!(run_doc.contains("scene.blood"));
+        assert!(!run_doc.contains("scene.js"));
+    }
+}

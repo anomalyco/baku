@@ -4004,14 +4004,103 @@ fn resolve_io_socket(
     Ok(None)
 }
 
+fn list_socket_names(engine: &NativeEngine, node: Handle, input: bool) -> Vec<String> {
+    let sockets = if input {
+        engine.inputs(node)
+    } else {
+        engine.outputs(node)
+    };
+    let Ok(sockets) = sockets else {
+        return Vec::new();
+    };
+    let mut names = Vec::with_capacity(sockets.len());
+    for socket in sockets {
+        let Ok(value) = engine.value(socket) else {
+            continue;
+        };
+        let name = value.string("name").trim().to_owned();
+        let ident = value.string("identifier").trim().to_owned();
+        let label = if name.is_empty() {
+            ident
+        } else if ident.is_empty() || ident == name {
+            name
+        } else {
+            format!("{name} ({ident})")
+        };
+        if !label.is_empty() && !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    names
+}
+
+fn format_node_label(engine: &NativeEngine, node: Handle, node_id: Option<u32>) -> String {
+    let idname = node_idname(engine, node).unwrap_or_else(|_| "unknown".to_owned());
+    let name = engine
+        .value(node)
+        .ok()
+        .map(|v| v.string("name").trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (name, node_id) {
+        (Some(name), Some(id)) => format!("node {name:?} (id {id}, type {idname})"),
+        (Some(name), None) => format!("node {name:?} (type {idname})"),
+        (None, Some(id)) => format!("node {id} (type {idname})"),
+        (None, None) => format!("node (type {idname})"),
+    }
+}
+
+fn format_missing_socket(
+    engine: &NativeEngine,
+    node: Handle,
+    node_id: Option<u32>,
+    key: &str,
+    input: bool,
+) -> String {
+    let label = format_node_label(engine, node, node_id);
+    let kind = if input { "input" } else { "output" };
+    let valid = list_socket_names(engine, node, input).join(", ");
+    format!("{label} has no {kind} {key:?}; valid {kind}s: [{valid}]")
+}
+
+fn format_missing_input_or_prop(
+    engine: &NativeEngine,
+    node: Handle,
+    node_id: Option<u32>,
+    key: &str,
+) -> String {
+    let label = format_node_label(engine, node, node_id);
+    let valid = list_socket_names(engine, node, true).join(", ");
+    format!("{label} has no input or property {key:?}; valid inputs: [{valid}]")
+}
+
 fn required_input(engine: &NativeEngine, node: Handle, key: &str) -> Result<Handle> {
     resolve_io_socket(engine, node, key, true)?
-        .ok_or_else(|| invalid(&format!("node has no input {key:?}")))
+        .ok_or_else(|| invalid(&format_missing_socket(engine, node, None, key, true)))
 }
 
 fn required_output(engine: &NativeEngine, node: Handle, key: &str) -> Result<Handle> {
     resolve_io_socket(engine, node, key, false)?
-        .ok_or_else(|| invalid(&format!("node has no output {key:?}")))
+        .ok_or_else(|| invalid(&format_missing_socket(engine, node, None, key, false)))
+}
+
+fn required_input_for(
+    engine: &NativeEngine,
+    node: Handle,
+    node_id: u32,
+    key: &str,
+) -> Result<Handle> {
+    resolve_io_socket(engine, node, key, true)?
+        .ok_or_else(|| invalid(&format_missing_socket(engine, node, Some(node_id), key, true)))
+}
+
+fn required_output_for(
+    engine: &NativeEngine,
+    node: Handle,
+    node_id: u32,
+    key: &str,
+) -> Result<Handle> {
+    resolve_io_socket(engine, node, key, false)?
+        .ok_or_else(|| invalid(&format_missing_socket(engine, node, Some(node_id), key, false)))
 }
 
 fn socket_float_value(engine: &NativeEngine, socket: Handle) -> Result<f32> {
@@ -5245,9 +5334,7 @@ fn set_graph_node_param(
         };
     }
     let Some(path) = property_path(idname, key) else {
-        return Err(invalid(&format!(
-            "{idname} has no input or property {key:?}"
-        )));
+        return Err(invalid(&format_missing_input_or_prop(engine, node, None, key)));
     };
     match value {
         GraphValue::Bool(flag) => set_node_property(engine, node, path, json!(flag)),
@@ -5922,8 +6009,11 @@ pub(crate) fn shader_set_float(
     } else if let Some(path) = property_path(&idname, key) {
         set_node_property(ctx.engine, node, path, json!(value))?;
     } else {
-        return Err(invalid(&format!(
-            "{idname} has no input or property {key:?}"
+        return Err(invalid(&format_missing_input_or_prop(
+            ctx.engine,
+            node,
+            Some(node_id),
+            key,
         )));
     }
     ctx.mark_edited();
@@ -5955,8 +6045,11 @@ pub(crate) fn shader_set_int(
     } else if let Some(path) = property_path(&idname, key) {
         set_node_property(ctx.engine, node, path, json!(value))?;
     } else {
-        return Err(invalid(&format!(
-            "{idname} has no input or property {key:?}"
+        return Err(invalid(&format_missing_input_or_prop(
+            ctx.engine,
+            node,
+            Some(node_id),
+            key,
         )));
     }
     ctx.mark_edited();
@@ -6031,8 +6124,11 @@ pub(crate) fn shader_set_bool<B: BoolArg>(
     } else if let Some(path) = property_path(&idname, key) {
         set_node_property(ctx.engine, node, path, json!(value))?;
     } else {
-        return Err(invalid(&format!(
-            "{idname} has no input or property {key:?}"
+        return Err(invalid(&format_missing_input_or_prop(
+            ctx.engine,
+            node,
+            Some(node_id),
+            key,
         )));
     }
     ctx.mark_edited();
@@ -6072,8 +6168,11 @@ pub(crate) fn shader_set_vec(
             json!([value[0], value[1], value[2]]),
         )?;
     } else {
-        return Err(invalid(&format!(
-            "{idname} has no input or property {key:?}"
+        return Err(invalid(&format_missing_input_or_prop(
+            ctx.engine,
+            node,
+            Some(node_id),
+            key,
         )));
     }
     ctx.mark_edited();
@@ -6174,8 +6273,11 @@ pub(crate) fn shader_set_str(
         ctx.mark_edited();
         return Ok(());
     }
-    Err(invalid(&format!(
-        "{idname} has no input or property {key:?}"
+    Err(invalid(&format_missing_input_or_prop(
+        ctx.engine,
+        node,
+        Some(node_id),
+        key,
     )))
 }
 
@@ -6379,8 +6481,8 @@ pub(crate) fn shader_link(
         .ok_or_else(|| invalid("material has no shader node tree"))?;
     let src_node = resolve_shader_node(ctx, mat_id, tree, src_id)?;
     let dst_node = resolve_shader_node(ctx, mat_id, tree, dst_id)?;
-    let from = required_output(ctx.engine, src_node, out_name)?;
-    let to = required_input(ctx.engine, dst_node, in_name)?;
+    let from = required_output_for(ctx.engine, src_node, src_id, out_name)?;
+    let to = required_input_for(ctx.engine, dst_node, dst_id, in_name)?;
     let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
     let to_type = ctx.engine.value(to).map_err(shim_err)?.int("type");
     if (from_type == 3) != (to_type == 3) {
@@ -6411,7 +6513,7 @@ pub(crate) fn shader_output(
         _ => return Err(invalid("invalid shader output slot or type")),
     };
     let src_node = resolve_shader_node(ctx, mat_id, tree, src_id)?;
-    let from = required_output(ctx.engine, src_node, out_name)?;
+    let from = required_output_for(ctx.engine, src_node, src_id, out_name)?;
     let to = required_input(ctx.engine, output, input_name)?;
     let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
     if matches!(slot_norm.as_str(), "surface" | "volume") && from_type != 3 {

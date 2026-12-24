@@ -877,6 +877,15 @@ pub struct BaHostApi {
     pub actor_bake_clear: unsafe extern "C" fn(u64, *const c_char) -> BaStatus,
     pub actor_bake_info:
         unsafe extern "C" fn(u64, *const c_char, *mut crate::BaActorBakeInfo) -> BaStatus,
+    pub scene_render_ex: unsafe extern "C" fn(
+        u64,
+        *const BaFilm,
+        *const c_char,
+        *const u32,
+        usize,
+        u32,
+        *const c_char,
+    ) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1152,6 +1161,7 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     actor_bake: ba_actor_bake,
     actor_bake_clear: ba_actor_bake_clear,
     actor_bake_info: ba_actor_bake_info,
+    scene_render_ex: ba_scene_render_ex,
 };
 
 #[unsafe(no_mangle)]
@@ -2190,10 +2200,10 @@ mod tests {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 270 function pointers.
+        // 8-byte header (abi_version + struct_size) + 271 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 270 * size_of::<usize>(),
+            8 + 271 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 
@@ -2402,5 +2412,111 @@ mod tests {
                     < 1e-4
             );
         }
+    }
+
+    #[test]
+    fn engine_shader_socket_errors_name_node_type_id_and_valid_sockets() {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = crate::engine::overlay::EngineOverlay::default();
+        let (out_err, in_err) = crate::with_engine_scene_overlay(&mut eng, &mut overlay, |s| unsafe {
+            let mut mat = 0u32;
+            let pbr = BaPbr {
+                base_color: [0.8, 0.8, 0.8],
+                roughness: 0.5,
+                ior: 1.5,
+                specular: 0.5,
+                ..Default::default()
+            };
+            assert_eq!(ba_scene_pbr(s, c"DiagMat".as_ptr(), &pbr, &mut mat), BaStatus::Ok);
+            let mut noise = 0u32;
+            assert_eq!(
+                ba_shader_node_add(s, mat, c"noise_texture".as_ptr(), &mut noise),
+                BaStatus::Ok
+            );
+            let st_out = ba_shader_link(
+                s,
+                mat,
+                noise,
+                c"value".as_ptr(),
+                1,
+                c"roughness".as_ptr(),
+            );
+            assert_eq!(st_out, BaStatus::InvalidArgument);
+            let out_err = last_error_string();
+
+            let st_in = ba_shader_link(
+                s,
+                mat,
+                noise,
+                c"fac".as_ptr(),
+                1,
+                c"glossiness".as_ptr(),
+            );
+            assert_eq!(st_in, BaStatus::InvalidArgument);
+            let in_err = last_error_string();
+            (out_err, in_err)
+        })
+        .0;
+        assert!(out_err.contains("ShaderNodeTexNoise"), "{out_err}");
+        assert!(out_err.contains("valid outputs:"), "{out_err}");
+        assert!(out_err.contains("Fac"), "{out_err}");
+        assert!(out_err.contains("Color"), "{out_err}");
+        assert!(in_err.contains("ShaderNodeBsdfPrincipled"), "{in_err}");
+        assert!(in_err.contains("valid inputs:"), "{in_err}");
+        assert!(in_err.contains("Roughness"), "{in_err}");
+        assert!(in_err.contains("Base Color"), "{in_err}");
+    }
+
+    #[test]
+    fn scene_render_ex_forwards_denoise_flag_and_rejects_invalid() {
+        let mut eng = NativeEngine::new().unwrap();
+        let mut overlay = crate::engine::overlay::EngineOverlay::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let out_raw = CString::new(tmp.path().join("raw.png").to_str().unwrap()).unwrap();
+        let out_dn = CString::new(tmp.path().join("dn.png").to_str().unwrap()).unwrap();
+        let mut seen_denoise: Vec<bool> = Vec::new();
+        let mut hook = |_snap: std::sync::Arc<ba_scene_graph::Snapshot>,
+                        w: u32,
+                        h: u32,
+                        _spp: u32,
+                        _dev: &str,
+                        denoise: bool|
+         -> anyhow::Result<crate::RenderedFrame> {
+            seen_denoise.push(denoise);
+            Ok(crate::RenderedFrame {
+                width: w,
+                height: h,
+                rgba8: vec![255u8; (w * h * 4) as usize],
+                linear: vec![[1.0; 4]; (w * h) as usize],
+                elapsed_ms: 1.5,
+            })
+        };
+        crate::with_host_context_full(Some(tmp.path().to_path_buf()), Some(&mut hook), || {
+            let _ = crate::with_engine_scene_overlay(&mut eng, &mut overlay, |s| unsafe {
+                let film = BaFilm {
+                    width: 8,
+                    height: 8,
+                    samples: 1,
+                    columns: 0,
+                    shutter: 0.0,
+                };
+                let frame = 0u32;
+                assert_eq!(
+                    ba_scene_render_ex(s, &film, c"CPU".as_ptr(), &frame, 1, 2, out_raw.as_ptr()),
+                    BaStatus::InvalidArgument
+                );
+                assert_eq!(
+                    ba_scene_render_ex(s, &film, c"CPU".as_ptr(), &frame, 1, 0, out_raw.as_ptr()),
+                    BaStatus::Ok
+                );
+                assert_eq!(
+                    ba_scene_render_ex(s, &film, c"CPU".as_ptr(), &frame, 1, 1, out_dn.as_ptr()),
+                    BaStatus::Ok
+                );
+            });
+        });
+        assert_eq!(seen_denoise, vec![false, true]);
+        assert!(tmp.path().join("raw.png").is_file());
+        assert!(tmp.path().join("dn.png").is_file());
     }
 }

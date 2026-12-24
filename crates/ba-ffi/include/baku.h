@@ -346,6 +346,10 @@ typedef struct {
  * Device and worker discovery as for ba_render_bsg1 with NULL worker. */
 BaStatus ba_scene_render(BaScene scene, const BaFilm *film, const char *device,
                          const uint32_t *frames, size_t count, const char *png);
+/* Same as ba_scene_render, with optional OpenImageDenoise (denoise: 0 or 1). */
+BaStatus ba_scene_render_ex(BaScene scene, const BaFilm *film, const char *device,
+                            const uint32_t *frames, size_t count, uint32_t denoise,
+                            const char *png);
 
 /* Single frame, columns=0. Bake ignores shutter. filter is optional CSV of
  * DIRECT,INDIRECT,COLOR. Output .png or .exr. Named AOV CSV needs EXR;
@@ -1907,6 +1911,9 @@ typedef struct BaHostApi {
   BaStatus (*actor_bake)(BaScene scene, const char *entity, const BaActorBake *options, const char *path_opt);
   BaStatus (*actor_bake_clear)(BaScene scene, const char *entity);
   BaStatus (*actor_bake_info)(BaScene scene, const char *entity, BaActorBakeInfo *out);
+  BaStatus (*scene_render_ex)(BaScene scene, const BaFilm *film, const char *device,
+                              const uint32_t *frames, size_t count, uint32_t denoise,
+                              const char *png);
 } BaHostApi;
 
 /* Generic Native Extension API (ba-ext v2) & Armature Pose / Full-Body IK */

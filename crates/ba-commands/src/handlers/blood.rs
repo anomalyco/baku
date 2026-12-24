@@ -584,6 +584,8 @@ pub fn handle_with_runtime(
         details
     };
 
+    let mut in_script_worker_render_ms = 0.0f64;
+    let mut in_script_render_wall_ms = 0.0f64;
     let t_exec = Instant::now();
     let deferred = catch_unwind(AssertUnwindSafe(|| {
         let engine = &mut *ctx.engine;
@@ -601,7 +603,10 @@ pub fn handle_with_runtime(
                         dev: &str,
                         frame_denoise: bool|
          -> anyhow::Result<ba_ffi::RenderedFrame> {
+            let t_hook = Instant::now();
             let frame = renderer.render_live_frame(snap, w, h, spp, dev, frame_denoise)?;
+            in_script_worker_render_ms += frame.elapsed_ms;
+            in_script_render_wall_ms += t_hook.elapsed().as_secs_f64() * 1000.0;
             Ok(ba_ffi::RenderedFrame {
                 width: frame.width,
                 height: frame.height,
@@ -679,7 +684,8 @@ pub fn handle_with_runtime(
             .with_details(rollback_details(restore_err)));
         }
     };
-    let dlopen_exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+    let dlopen_exec_ms =
+        (t_exec.elapsed().as_secs_f64() * 1000.0 - in_script_render_wall_ms).max(0.0);
 
     let outcome = match attempt {
         Ok(o) => o,
@@ -773,9 +779,10 @@ pub fn handle_with_runtime(
 
     // Optional post-render steps (`--views`, `--render`, `--frames`) on the warm LiveRenderer!
     let mut artifacts = Map::new();
-    let mut worker_render_ms = 0.0f64;
-    let t_render = Instant::now();
+    let mut worker_render_ms = in_script_worker_render_ms;
+    let mut post_render_ms = 0.0f64;
     if let Some(post) = params.get("post_render").and_then(Value::as_object) {
+        let t_render = Instant::now();
         let req_device = post
             .get("device")
             .and_then(Value::as_str)
@@ -985,9 +992,10 @@ pub fn handle_with_runtime(
                 Ok(())
             },
         )?;
-        worker_render_ms = worker_ms_acc;
+        worker_render_ms += worker_ms_acc;
+        post_render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
     }
-    let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+    let render_ms = in_script_render_wall_ms + post_render_ms;
     let qa = if include_qa {
         ba_ffi::engine_qa_summary_with_overlay(
             ctx.engine,

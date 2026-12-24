@@ -6,46 +6,46 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-const STUDIO: &str = r#"Quick start: ba-core studio (default; nothing else to install)
-ba run scene.blood
-ba.session.reset();
-ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
-ba.mesh.cube({name:"Box", size:2, material:"Clay", location:[0,0,1]});
-ba.camera.add({location:[0,-8,3], rotation:[1.3,0,0], lens:45});
-ba.light.add({type:"SUN", energy:3, rotation:[0.5,0.3,0]});
-JS
-ba lint
-ba render.frame --width 512 --height 512 --samples 8 --path studio.png
-ba export.glb --path studio.glb
-ba status
+const STUDIO: &str = r#"Quick start: Blood 0.0.20 direct-engine scripting (`ba run scene.blood`)
+cat <<'EOF' > scene.blood
+use baku;
 
-Studio script API: ba.session.reset() takes no options. Set dimensions and samples
-on render.frame. Mesh primitives: cube/plane({size}), uv_sphere({radius}),
-cylinder({radius,depth}), torus({major_radius,minor_radius}). All accept name,
-location, scale, rotation (XYZ radians) and material (name). Material options:
-name, base_color (linear RGBA), metallic, roughness, noise_scale, bump_strength,
-emission_color (linear RGB), emission_strength, transmission (0..1).
-One camera (location, rotation, lens), one light (POINT|AREA|SUN, location,
-rotation, energy, color, size). Use plain lint and export.glb --path FILE.
-Other APIs, including ba.scene, additional lights and bpy operators, may
-move the session to ba-daemon. Render and bake require ba-cycles-worker.
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.08, 0.11, 0.16)?
+    let clay = s.material("Clay", baku.pbr(0.6, 0.25, 0.1, 0.0, 0.5))?
+    let _ = s.box("Box", 2.0, 2.0, 2.0)?.at(0.0, 0.0, 1.0)?.mat(clay)?
+    let _ = s.light(baku.area(180.0, 1.6).at(-2.0, -3.0, 3.0).look_at(0.0, 0.0, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot { frame: 0, name: "Hero", camera: baku.camera(45.0).at(0.0, -6.0, 2.2).look_at(0.0, 0.0, 1.0) })?
+    s.lint()?
+}
+EOF
+ba run scene.blood --render studio.png --spp 16 --device GPU
+ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --device GPU
+ba program.run --path scene.blood --render studio.png --device GPU
+
+Run `ba guide blood` for the Blood SDK quick reference (Scene, Obj, MatGraph, Fluid, Snow,
+Film, beats, render_video, ray visibility, and bundled SDK file locations), or `ba guide --list`
+for all topics. Native rendering and baking require ba-cycles-worker.
 
 "#;
 
-pub fn help() -> i32 {
+pub(crate) fn help_text() -> String {
     let mut text = format!(
         r#"Baku CLI (ba {}) - native, agent-first 3D, texture, simulation, rendering
-and media engine. Use native CLI/GPU tools or a bpy-style JavaScript API.
-Compatible with .blend files. Use --native-strict to keep a session in process.
+and media engine. Author scenes in Blood 0.0.20 (`ba run *.blood`) or drive
+native CLI/GPU tools directly. Compatible with .blend files (--native-strict
+keeps a session in process).
 
-Quick start: native `ba.shape` studio (nothing else to install)
-  ba run scene.js --render hero.png --spp 32 --out model.glb --device GPU
-  ba guide shape        # unified modeling, anchor & placement reference
-  ba guide --list       # list all tiered shape topics (materials, scene, qa, run)
+Quick start: Blood 0.0.20 direct-engine scripting
+  ba run scene.blood --render hero.png --spp 32 --out model.glb --device GPU
+  ba program.run --path scene.blood --render hero.png --device GPU
+  ba guide blood        # Blood SDK (Scene, Obj, MatGraph, Fluid, Snow, Film)
+  ba guide --list       # list all guide topics (blood, run, shaders, ...)
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
-  Scene       ba run | ba program.run | ba session.open | ba scene.inspect | ba session.save
+  Blood       ba run | ba program.run | ba guide blood
+  Scene       ba session.open | ba scene.inspect | ba session.save
   Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
   Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
   Texture     ba texture extract | ba texture delight | ba texture project
@@ -68,7 +68,7 @@ Capabilities
   Updates     ba update | ba changelog
 
 Discovery
-  ba guide [TOPIC]             Full reference or one section
+  ba guide [TOPIC]             Full reference or one section (try: ba guide blood)
   ba help [TOPIC|CMD]          Same as ba guide; both accept commands
   ba describe <CMD> [--full]   Signature and example or full specification
   ba search <WORDS>            Find matching commands
@@ -76,8 +76,8 @@ Discovery
   ba schema.describe <RNA>     Inspect live properties and sockets
 
 Usage
+  ba [GLOBAL FLAGS] run <FILE.blood | -> [--render FILE.png] [--views PRESET]
   ba [GLOBAL FLAGS] <command> [--param value ...] [--json OBJ]
-  ba [GLOBAL FLAGS] script <FILE | -> [--root DIR] [--params OBJ]
   Typed flags override JSON keys. Use --json - for stdin or --json @file.
   Run ba <command> --help for command usage.
 
@@ -98,6 +98,7 @@ Global flags (anywhere before --)
   -V, --version            Print the version
 
 Environment
+  BLOOD / BA_BLOOD_BIN     Override the Blood 0.0.20 compiler binary
   BAKU_GPU=auto|1|0        Select daemon GPU support
   BAKU_DAEMON_BIN          Override the daemon executable
   BAKU_CONFIG              Override the config file path
@@ -105,7 +106,11 @@ Environment
   BA_DAEMON=1              Same as --daemon; conflicts with native flags
 "#,
     );
-    output::print_text(&text);
+    text
+}
+
+pub fn help() -> i32 {
+    output::print_text(&help_text());
     0
 }
 
@@ -742,5 +747,23 @@ mod tests {
         assert!(cli.starts_with("CLI\n") && guide.ends_with(&cli));
         assert!(cli.contains("Config keys:") && !cli.contains("{config_keys}"));
         assert!(topic("MCP primer").is_err());
+    }
+
+    #[test]
+    fn help_leads_with_blood_and_drops_dead_js_references() {
+        let text = help_text();
+        assert!(text.lines().count() <= 75, "help too long: {} lines", text.lines().count());
+        assert!(text.contains("ba run scene.blood"), "{text}");
+        assert!(text.contains("ba program.run"), "{text}");
+        assert!(text.contains("ba guide blood"), "{text}");
+        for forbidden in ["ba script", "scene.js", "ba.shape", "ba macro", "script <FILE"] {
+            assert!(
+                !text.contains(forbidden),
+                "ba --help must not contain dead reference {forbidden:?}"
+            );
+        }
+        assert!(STUDIO.contains("scene.blood"));
+        assert!(STUDIO.contains("use baku;"));
+        assert!(!STUDIO.contains("ba.session.reset()"));
     }
 }

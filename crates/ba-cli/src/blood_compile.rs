@@ -5,7 +5,7 @@
 //! `ba_blood_entry(const BaHostApi *api, BaScene scene)`. Unchanged scripts hit the
 //! BLAKE3 cache in < 0.2 ms with zero subprocess spawns.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     fs::{self, File},
     io::Write,
@@ -67,6 +67,8 @@ const SCRIPT_PACKAGE_MANIFEST: &str = "Package {\n\
     } }\n\
 }\n";
 
+pub const EXPECTED_BLOOD_VERSION: &str = "0.0.20";
+
 #[derive(Debug)]
 pub struct BloodCompileError {
     pub diagnostics: String,
@@ -79,6 +81,20 @@ impl std::fmt::Display for BloodCompileError {
 }
 
 impl std::error::Error for BloodCompileError {}
+
+#[derive(Debug)]
+pub struct BloodToolchainError {
+    pub message: String,
+    pub fix_hint: String,
+}
+
+impl std::fmt::Display for BloodToolchainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BloodToolchainError {}
 
 pub struct CompiledBlood {
     pub plugin_path: PathBuf,
@@ -128,12 +144,43 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+fn blood_version_fix_hint() -> String {
+    let exe = format!("blood{}", std::env::consts::EXE_SUFFIX);
+    let default_dir = format!("~/.local/share/blood-{EXPECTED_BLOOD_VERSION}");
+    if let Some(home) = std::env::home_dir() {
+        let local_dir = home.join(format!(".local/share/blood-{EXPECTED_BLOOD_VERSION}"));
+        let local_bin = local_dir.join(&exe);
+        if is_executable(&local_bin) {
+            return format!(
+                "Expected blood {EXPECTED_BLOOD_VERSION}. Found a matching binary at '{}': set BLOOD='{}' (or BA_BLOOD_BIN='{}'), or prepend '{}' to PATH.",
+                local_bin.display(),
+                local_bin.display(),
+                local_bin.display(),
+                local_dir.display()
+            );
+        }
+    }
+    format!(
+        "Expected blood {EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/blood (or BA_BLOOD_BIN=/path/to/blood), or prepend {default_dir} to PATH."
+    )
+}
+
 pub fn discover_blood() -> Result<PathBuf> {
     let exe = format!("blood{}", std::env::consts::EXE_SUFFIX);
-    if let Some(explicit) = std::env::var_os("BLOOD").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        if is_executable(&p) {
-            return Ok(fs::canonicalize(&p).unwrap_or(p));
+    for env_key in ["BLOOD", "BA_BLOOD_BIN"] {
+        if let Some(explicit) = std::env::var_os(env_key).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(explicit);
+            if is_executable(&p) {
+                return Ok(fs::canonicalize(&p).unwrap_or(p));
+            }
+            return Err(BloodToolchainError {
+                message: format!(
+                    "{env_key} points to '{}', which is not an executable Blood {EXPECTED_BLOOD_VERSION} binary",
+                    p.display()
+                ),
+                fix_hint: blood_version_fix_hint(),
+            }
+            .into());
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -150,9 +197,13 @@ pub fn discover_blood() -> Result<PathBuf> {
             return Ok(fs::canonicalize(&cand).unwrap_or(cand));
         }
     }
-    anyhow::bail!(
-        "Blood 0.0.20 compiler not found (searched $BLOOD, $PATH, and ~/.local/bin/blood)"
-    )
+    Err(BloodToolchainError {
+        message: format!(
+            "Blood {EXPECTED_BLOOD_VERSION} compiler not found (searched $BLOOD, $BA_BLOOD_BIN, $PATH, and ~/.local/bin/blood)"
+        ),
+        fix_hint: blood_version_fix_hint(),
+    }
+    .into())
 }
 
 fn binary_stamp(path: &Path) -> (u64, u128) {
@@ -168,23 +219,42 @@ fn binary_stamp(path: &Path) -> (u64, u128) {
 }
 
 fn verify_blood_version(blood_bin: &Path) -> Result<()> {
-    let out = Command::new(blood_bin)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("failed to execute '{}'", blood_bin.display()))?;
-    ensure!(
-        out.status.success(),
-        "'{} --version' exited with {}",
-        blood_bin.display(),
-        out.status
-    );
+    let out = Command::new(blood_bin).arg("--version").output().map_err(|e| {
+        BloodToolchainError {
+            message: format!("failed to execute '{} --version': {e}", blood_bin.display()),
+            fix_hint: blood_version_fix_hint(),
+        }
+    })?;
+    if !out.status.success() {
+        return Err(BloodToolchainError {
+            message: format!(
+                "'{} --version' exited with {}",
+                blood_bin.display(),
+                out.status
+            ),
+            fix_hint: blood_version_fix_hint(),
+        }
+        .into());
+    }
     let ver = String::from_utf8_lossy(&out.stdout);
-    ensure!(
-        ver.trim_start().starts_with("blood 0.0.20"),
-        "scripts need Blood 0.0.20, but '{}' is '{}'; set BLOOD to the path of a Blood 0.0.20 compiler",
-        blood_bin.display(),
-        ver.trim()
-    );
+    let expected_prefix = format!("blood {EXPECTED_BLOOD_VERSION}");
+    if !ver.trim_start().starts_with(&expected_prefix) {
+        let got = ver.trim();
+        let got_display = if got.is_empty() {
+            String::from_utf8_lossy(&out.stderr).trim().to_owned()
+        } else {
+            got.to_owned()
+        };
+        return Err(BloodToolchainError {
+            message: format!(
+                "incompatible Blood compiler at '{}': expected blood {EXPECTED_BLOOD_VERSION}, got '{}'",
+                blood_bin.display(),
+                got_display
+            ),
+            fix_hint: blood_version_fix_hint(),
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -419,9 +489,40 @@ pub fn compile_or_cached(
     source: &str,
     display_name: &str,
 ) -> Result<CompiledBlood> {
-    let t0 = Instant::now();
     let blood_bin = discover_blood()?;
-    let (bin_size, bin_mtime) = binary_stamp(&blood_bin);
+    compile_or_cached_with_bin(runtime_root, &blood_bin, source, display_name)
+}
+
+fn compile_or_cached_with_bin(
+    runtime_root: &Path,
+    blood_bin: &Path,
+    source: &str,
+    display_name: &str,
+) -> Result<CompiledBlood> {
+    let t0 = Instant::now();
+    let (bin_size, bin_mtime) = binary_stamp(blood_bin);
+
+    let cache_dir = runtime_root.join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&cache_dir)?;
+
+    // Fail fast on a mismatched Blood binary before hashing SDK/extensions or staging workspace.
+    // Cache the verified (path, size, mtime, version) stamp so warm cache hits still pay zero spawns.
+    let ver_stamp_path = cache_dir.join(".verified-blood");
+    let expected_stamp = format!(
+        "{}|{bin_size}|{bin_mtime}|{EXPECTED_BLOOD_VERSION}",
+        blood_bin.display()
+    );
+    if fs::read_to_string(&ver_stamp_path).ok().as_deref() != Some(expected_stamp.as_str()) {
+        verify_blood_version(blood_bin)?;
+        let _ = fs::write(&ver_stamp_path, &expected_stamp);
+    }
+
     let base_sdk_hex = sdk_hash_hex();
     let ext_pkgs = discover_blood_ext_packages();
     let ext_pkg_names: Vec<String> = ext_pkgs.iter().map(|p| p.package_name.clone()).collect();
@@ -448,15 +549,6 @@ pub fn compile_or_cached(
     hasher.update(entry_source.as_bytes());
     let artifact_hash = hasher.finalize().to_hex().to_string();
 
-    let cache_dir = runtime_root.join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR);
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(&cache_dir)?;
-
     let ext = std::env::consts::DLL_EXTENSION;
     let artifact_path = cache_dir.join(format!("{artifact_hash}.{ext}"));
     if artifact_path.is_file() {
@@ -468,8 +560,6 @@ pub fn compile_or_cached(
             cache_hit: true,
         });
     }
-
-    verify_blood_version(&blood_bin)?;
 
     let lock_file = File::options()
         .read(true)
@@ -502,7 +592,7 @@ pub fn compile_or_cached(
     let tmp_so = tmp_build_dir.path().join(format!("plugin.{ext}"));
     let tmp_hdr = tmp_build_dir.path().join("plugin.h");
 
-    let output = Command::new(&blood_bin)
+    let output = Command::new(blood_bin)
         .current_dir(&ws_dir)
         .args(["--no-color", "build", "ba_script", "--dev", "--emit", "cdylib"])
         .arg("--emit-header")
@@ -603,6 +693,50 @@ mod tests {
         let (ns3, out3) = prepare_user_source(s3);
         assert_eq!(ns3, "custom_shot");
         assert_eq!(out3.lines().count(), s3.lines().count());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_mismatch_fails_fast_with_actionable_fix_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake_blood = dir.path().join("blood");
+        fs::write(&fake_blood, "#!/bin/sh\necho 'blood 0.0.21 (mock)'\n").unwrap();
+        fs::set_permissions(&fake_blood, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = tempfile::tempdir().expect("temp runtime");
+        let t0 = Instant::now();
+        let err = compile_or_cached_with_bin(
+            runtime.path(),
+            &fake_blood,
+            "use baku\npub fn run(s: baku.Scene) { let _ = s }\n",
+            "scene.blood",
+        )
+        .err()
+        .expect("mismatched blood version must fail");
+        assert!(t0.elapsed().as_secs() < 5, "version check should fail fast");
+        let te = err
+            .downcast_ref::<BloodToolchainError>()
+            .expect("should return structured BloodToolchainError");
+        assert!(te.message.contains("0.0.20"), "{}", te.message);
+        assert!(te.message.contains("blood 0.0.21"), "{}", te.message);
+        assert!(te.fix_hint.contains("BLOOD"), "{}", te.fix_hint);
+        assert!(te.fix_hint.contains("BA_BLOOD_BIN"), "{}", te.fix_hint);
+        assert!(te.fix_hint.contains("PATH"), "{}", te.fix_hint);
+        assert!(
+            te.fix_hint.contains("blood-0.0.20"),
+            "{}",
+            te.fix_hint
+        );
+        // Workspace must never be staged when version check fails.
+        assert!(
+            !runtime
+                .path()
+                .join(ba_commands::handlers::blood::BLOOD_CACHE_SUBDIR)
+                .join("workspace")
+                .exists(),
+            "workspace should not be staged on version mismatch"
+        );
     }
 
     #[test]

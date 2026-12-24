@@ -488,6 +488,7 @@ ba --session s1 run scene.blood --render /path/to/r1.png
 ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
   `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.20 in-place on the warm session; out.previews holds rendered previews.
+  Run `ba guide blood` for the Blood SDK reference (`use baku;`, `Scene`, `Obj`, `MatGraph`, `Fluid`, `Snow`, `Film`, `beats`, `render_video`, and bundled `~/.local/share/baku/current/bindings/blood/*.blood` files).
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
   Task coordination (config tasks, on by default); every

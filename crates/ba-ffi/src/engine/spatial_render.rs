@@ -671,6 +671,23 @@ pub(crate) fn render_frames_to_png(
     device: &str,
     out_png: &str,
 ) -> Result {
+    render_frames_to_png_ex(
+        snapshots, glare, width, height, samples, columns, device, false, out_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frames_to_png_ex(
+    snapshots: Vec<(Arc<Snapshot>, String)>,
+    glare: Option<BaGlareConfig>,
+    width: u32,
+    height: u32,
+    samples: u32,
+    columns: u32,
+    device: &str,
+    denoise: bool,
+    out_png: &str,
+) -> Result {
     if snapshots.is_empty() || (columns == 0 && snapshots.len() != 1) {
         return Err(invalid("invalid device or frame list"));
     }
@@ -686,12 +703,13 @@ pub(crate) fn render_frames_to_png(
     };
     let mut tiles = Vec::new();
     for (i, (snapshot, label)) in snapshots.into_iter().enumerate() {
-        let mut img = crate::worker::render_snapshot(
+        let mut img = crate::worker::render_snapshot_opts(
             snapshot.as_ref().clone(),
             width,
             height,
             samples,
             &device,
+            denoise,
         )?;
         if let Some(cfg) = glare {
             apply_glare_rgba8(&mut img, cfg);

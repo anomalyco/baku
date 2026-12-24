@@ -11,8 +11,8 @@ relocatable prefix:
                                   and colour management
   lib/edit/ba_media.dll           private FFmpeg 8 export-forwarder DLL loaded by ba edit
   lib/license/                    third-party attribution, including the vendored ufbx license
-  skills/baku/                    the agent skill (.opencode/skills/baku), which the README's
-                                  setup has agents copy
+  skills/baku/                    the Blood SDK agent skill (bindings/blood/SKILL.md + references/)
+  bindings/blood/                 the bundled Blood 0.0.20 SDK (*.blood, references/, examples/)
 
 into <out>/baku-<version>-windows-x64.zip.
 
@@ -305,7 +305,8 @@ function Test-Package([string] $Package, [string] $Version) {
     Test-EditCodecs $Package
 
     foreach ($relative in @('LICENSE', 'bin/ba.exe', 'bin/ba-daemon.exe',
-            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt', 'skills/baku/SKILL.md')) {
+            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt', 'skills/baku/SKILL.md',
+            'bindings/blood/film.blood')) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($Package, $relative)) -PathType Leaf)) {
             $bad.Add("no $relative")
         }
@@ -667,9 +668,12 @@ try {
             }
         }
 
-        $skill = [IO.Path]::Combine($root, '.opencode', 'skills', 'baku')
-        if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($skill, 'SKILL.md')) -PathType Leaf)) {
-            Stop-Build "no .opencode/skills/baku/SKILL.md in $root"
+        $bloodSdk = [IO.Path]::Combine($root, 'bindings', 'blood')
+        if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($bloodSdk, 'SKILL.md')) -PathType Leaf)) {
+            Stop-Build "no bindings/blood/SKILL.md in $root"
+        }
+        if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($bloodSdk, 'film.blood')) -PathType Leaf)) {
+            Stop-Build "no bindings/blood/film.blood in $root"
         }
         # Vendored third-party attribution ships with every archive.
         $ufbxLicense = [IO.Path]::Combine($root, 'crates', 'ufbx-write', 'vendor', 'LICENSE')
@@ -736,7 +740,18 @@ try {
         # Build or refresh lib\edit\ba_media.dll against the staged FFmpeg DLLs in bin\.
         New-EditCodecs $package
         Copy-Item -LiteralPath ([IO.Path]::Combine($root, 'LICENSE')) -Destination $package -Force
-        Copy-Item -LiteralPath $skill -Destination ([IO.Path]::Combine($package, 'skills')) -Recurse -Force
+        $skillDst = [IO.Path]::Combine($package, 'skills', 'baku')
+        New-Item -ItemType Directory -Force -Path $skillDst | Out-Null
+        Copy-Item -LiteralPath ([IO.Path]::Combine($bloodSdk, 'SKILL.md')) -Destination $skillDst -Force
+        Copy-Item -LiteralPath ([IO.Path]::Combine($bloodSdk, 'references')) -Destination $skillDst -Recurse -Force
+        $bloodDst = [IO.Path]::Combine($package, 'bindings', 'blood')
+        New-Item -ItemType Directory -Force -Path $bloodDst | Out-Null
+        Get-ChildItem -LiteralPath $bloodSdk -File -Filter '*.blood' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $bloodDst -Force
+        }
+        Copy-Item -LiteralPath ([IO.Path]::Combine($bloodSdk, 'SKILL.md')) -Destination $bloodDst -Force
+        Copy-Item -LiteralPath ([IO.Path]::Combine($bloodSdk, 'references')) -Destination $bloodDst -Recurse -Force
+        Copy-Item -LiteralPath ([IO.Path]::Combine($bloodSdk, 'examples')) -Destination $bloodDst -Recurse -Force
         # Vendored third-party attribution.
         $licenseDir = [IO.Path]::Combine($package, 'lib', 'license')
         New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null

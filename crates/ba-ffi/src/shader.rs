@@ -210,9 +210,13 @@ fn node(g: &MaterialGraph, id: u32) -> Result<&Node> {
 
 pub(super) fn set(g: &mut MaterialGraph, id: u32, name: &str, v: Value) -> Result {
     let n = node(g, id)?;
-    let (key, value) = n
-        .constant(name, v)
-        .ok_or_else(|| invalid(&format!("invalid {}.{name} parameter or value", n.ty)))?;
+    let (key, value) = n.constant(name, v).ok_or_else(|| {
+        let valid = n.input_names().join(", ");
+        invalid(&format!(
+            "node {id} ({}) has no input/parameter {name:?} or invalid value; valid inputs: [{valid}]",
+            n.ty
+        ))
+    })?;
     g.links.retain(|l| l.dst != id || l.inlet != key);
     g.nodes.get_mut(&id).unwrap().params.insert(key, value);
     Ok(())
@@ -220,22 +224,35 @@ pub(super) fn set(g: &mut MaterialGraph, id: u32, name: &str, v: Value) -> Resul
 
 pub(super) fn link(g: &mut MaterialGraph, src: u32, output: &str, dst: u32, input: &str) -> Result {
     let a = node(g, src)?;
-    let out = a
-        .output_name(output)
-        .ok_or_else(|| invalid(&format!("unknown {}.{output} output", a.ty)))?;
+    let out = a.output_name(output).ok_or_else(|| {
+        let valid = a.output_names().join(", ");
+        invalid(&format!(
+            "node {src} ({}) has no output {output:?}; valid outputs: [{valid}]",
+            a.ty
+        ))
+    })?;
     let closure = a.output_kind(out) == Some(LinkKind::Closure);
     let inlet = if dst == 0 {
         match (input, closure) {
             ("surface", true) => "surface",
             ("volume", true) => "volume",
             ("displacement", false) => "displacement",
-            _ => return Err(invalid("invalid shader output slot or type")),
+            _ => {
+                return Err(invalid(&format!(
+                    "material output has no compatible slot {input:?} for {} output {out:?}; valid slots: [surface (closure), volume (closure), displacement (data)]",
+                    a.ty
+                )));
+            }
         }
     } else {
         let b = node(g, dst)?;
-        let kind = b
-            .input_kind(input)
-            .ok_or_else(|| invalid(&format!("invalid {}.{input} inlet", b.ty)))?;
+        let kind = b.input_kind(input).ok_or_else(|| {
+            let valid = b.linkable_input_names().join(", ");
+            invalid(&format!(
+                "node {dst} ({}) has no input {input:?}; valid inputs: [{valid}]",
+                b.ty
+            ))
+        })?;
         if closure != (kind == LinkKind::Closure) {
             return Err(invalid("incompatible shader sockets"));
         }
@@ -662,5 +679,22 @@ mod tests {
         assert!(set(&mut g, hair, "component", Value::Str("invalid".into())).is_err());
         assert!(link(&mut g, hair, "BSDF", volume, "density").is_err());
         assert_eq!(out, reachable(&g));
+    }
+
+    #[test]
+    fn socket_errors_name_node_type_id_and_valid_sockets() {
+        let mut g = MaterialGraph::principled([0.8; 3]);
+        let noise = add(&mut g, "noise").unwrap();
+        let (_, out_err) = link(&mut g, noise, "value", 1, "roughness").unwrap_err();
+        assert!(out_err.contains("noise_texture"), "{out_err}");
+        assert!(out_err.contains(&format!("node {noise}")), "{out_err}");
+        assert!(out_err.contains("fac"), "{out_err}");
+        assert!(out_err.contains("color"), "{out_err}");
+
+        let (_, in_err) = link(&mut g, noise, "fac", 1, "glossiness").unwrap_err();
+        assert!(in_err.contains("principled_bsdf"), "{in_err}");
+        assert!(in_err.contains("node 1"), "{in_err}");
+        assert!(in_err.contains("roughness"), "{in_err}");
+        assert!(in_err.contains("base_color"), "{in_err}");
     }
 }

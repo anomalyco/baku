@@ -312,6 +312,30 @@ impl Node {
     pub fn output_kind(&self, name: &str) -> Option<LinkKind> {
         explicit_spec(self.ty)?.output(name)?.ty.link_kind()
     }
+
+    pub fn input_names(&self) -> Vec<&'static str> {
+        explicit_spec(self.ty)
+            .map(|spec| spec.inputs.iter().map(|s| s.name).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn linkable_input_names(&self) -> Vec<&'static str> {
+        explicit_spec(self.ty)
+            .map(|spec| {
+                spec.inputs
+                    .iter()
+                    .filter(|s| s.linkable)
+                    .map(|s| s.name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn output_names(&self) -> Vec<&'static str> {
+        explicit_spec(self.ty)
+            .map(|spec| spec.outputs.iter().map(|s| s.name).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

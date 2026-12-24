@@ -980,3 +980,8 @@ BA_HIDDEN BaStatus ba_actor_bake_clear(BaScene scene, const char *entity) {
 BA_HIDDEN BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out) {
   BA_REQ_API(); return BA_TLS_HOST->actor_bake_info(scene, entity, out);
 }
+BA_HIDDEN BaStatus ba_scene_render_ex(BaScene scene, const BaFilm *film, const char *device,
+                                      const uint32_t *frames, size_t count, uint32_t denoise,
+                                      const char *png) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_render_ex(scene, film, device, frames, count, denoise, png);
+}
