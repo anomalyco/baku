@@ -39,6 +39,8 @@ pub(crate) struct Core {
     pub origin: Buffer,
     pub velocity: Buffer,
     pub repair: Buffer,
+    /// Movement of each vertex by contacts between cloth in the last substep.
+    pub pushed: Buffer,
     pub status: Buffer,
     /// Movement of each vertex by the pull of its threads in the last substep.
     pub pulled: Buffer,
@@ -288,6 +290,7 @@ impl Simulation {
             origin: gpu::upload(&ctx, "cloth origin", &positions)?,
             velocity: gpu::storage::<V>(&ctx, "cloth velocity", n, Usage::empty())?,
             repair: gpu::storage::<V>(&ctx, "cloth repair", n, Usage::empty())?,
+            pushed: gpu::storage::<V>(&ctx, "cloth pushed", n, Usage::empty())?,
             status: gpu::storage::<u32>(&ctx, "cloth status", STATUS_WORDS, Usage::empty())?,
             pulled: gpu::storage::<V>(&ctx, "cloth pulled", n, Usage::empty())?,
             ctx: ctx.clone(),
@@ -299,7 +302,7 @@ impl Simulation {
             .map(|(p, pin)| [[p[0], p[1], p[2], *pin], [p[0], p[1], p[2], 0.]])
             .collect();
         let goal = gpu::upload(&ctx, "cloth goals", &goals)?;
-        let layout = gpu::layout(&ctx, "cloth step", &[Access::Read], false);
+        let layout = gpu::layout(&ctx, "cloth step", &[Access::Read; 2], false);
         let module = gpu::shader(&ctx, "cloth step", include_str!("step.wgsl"));
         let kernel = |entry| gpu::kernel(&ctx, &module, entry, &core.layout, Some(&layout));
         let stride = size_of::<Substep>()
@@ -317,7 +320,7 @@ impl Simulation {
             masses: assembly.inverse_mass.iter().map(|w| 1. / w).collect(),
             closed,
             seams: assembly.seams.clone(),
-            own: gpu::bind(&ctx, &layout, &[&goal]),
+            own: gpu::bind(&ctx, &layout, &[&goal, &core.pushed]),
             goal,
             goals,
             result: gpu::storage::<V>(&ctx, "cloth result", STATUS_WORDS / 4 + n, Usage::empty())?,
@@ -360,8 +363,9 @@ impl Simulation {
 
     fn live(&self) -> Vec<&Buffer> {
         let stages = self.forces.iter().chain(&self.stages);
-        [&self.core.position, &self.core.velocity, &self.core.pulled]
-            .into_iter()
+        let own = [&self.core.position, &self.core.velocity];
+        own.into_iter()
+            .chain([&self.core.pulled, &self.core.pushed])
             .chain(stages.flat_map(|s| s.state()))
             .collect()
     }
@@ -420,7 +424,11 @@ impl Simulation {
                     k as u32,
                     count,
                 ],
-                keep: [if k == 0 { KEEP * change } else { KEEP }, 0., 0., 0.],
+                keep: if k == 0 {
+                    [KEEP * change, change, 0., 0.]
+                } else {
+                    [KEEP, 1., 0., 0.]
+                },
             };
             slot[..size_of::<Substep>()].copy_from_slice(bytemuck::bytes_of(&step));
         }

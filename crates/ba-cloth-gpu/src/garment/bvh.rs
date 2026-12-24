@@ -124,6 +124,7 @@ pub(crate) struct Bvh {
     refit: wgpu::ComputePipeline,
     /// Bind group and number of nodes of every dispatch, from the leaves up.
     levels: Vec<(wgpu::BindGroup, usize)>,
+    leaves: u32,
 }
 
 impl Bvh {
@@ -223,7 +224,13 @@ impl Bvh {
             nodes,
             refit: gpu::kernel(ctx, &module, "refit", &core.layout, Some(&layout)),
             levels,
+            leaves: first as u32,
         })
+    }
+
+    /// Node of the first leaf. The others follow, four to a parent.
+    pub fn leaves(&self) -> u32 {
+        self.leaves
     }
 
     pub fn encode(&self, core: &Core, pass: &mut ComputePass<'_>) {

@@ -5,13 +5,13 @@
 //! way. Pairs without such a plane are cut back across the plane that is
 //! nearest to being one, with equal and opposite momentum. Where cuts keep
 //! undoing each other, the features and all that is tied to them move as one.
+//!
+//! Cuts and zones are rare. They are only recorded for frames that need them.
 use super::body::Fence;
-use super::cloth_contact::size;
+use super::cloth_contact::{PATIENCE, Record, size};
 use super::gpu;
-use super::gpu::ComputePass;
 use super::sim::Core;
-use crate::Result;
-use wgpu::{BindGroup, Buffer, ComputePipeline};
+use wgpu::ComputePipeline;
 
 /// Rounds of cuts before zones.
 const CUTS: usize = 2;
@@ -21,8 +21,8 @@ const FENCED: usize = 2;
 const TIES: usize = 4;
 
 pub(crate) struct Guard {
+    watch: ComputePipeline,
     check: ComputePipeline,
-    plan_cut: ComputePipeline,
     cut: ComputePipeline,
     yield_way: ComputePipeline,
     plan_zones: ComputePipeline,
@@ -33,8 +33,10 @@ pub(crate) struct Guard {
     gather: ComputePipeline,
     carry: ComputePipeline,
     finish: ComputePipeline,
-    /// Rounds of zones. None are needed most of the time.
-    zones: usize,
+    /// Rounds of cuts and of zones that are recorded.
+    rounds: [usize; 2],
+    /// Frames since each was last needed.
+    unused: [u32; 2],
 }
 
 impl Guard {
@@ -48,8 +50,8 @@ impl Guard {
         let module = gpu::shader(&core.ctx, "cloth guard", &source);
         let kernel = |entry| gpu::kernel(&core.ctx, &module, entry, &core.layout, Some(layout));
         Self {
+            watch: kernel("watch"),
             check: kernel("check"),
-            plan_cut: planner("plan_cut"),
             cut: kernel("cut"),
             yield_way: kernel("yield_way"),
             plan_zones: planner("plan_zones"),
@@ -60,79 +62,71 @@ impl Guard {
             gather: kernel("gather"),
             carry: kernel("carry"),
             finish: kernel("finish"),
-            zones: 0,
+            rounds: [0; 2],
+            unused: [0; 2],
         }
     }
 
-    /// After a frame in which zones took this many rounds.
-    pub fn settle(&mut self, used: usize) {
-        self.zones = if used == 0 { self.zones / 2 } else { used + 1 };
-    }
-
-    /// More rounds, after `left` pairs still crossed at the end of the last run.
-    pub fn insist(&mut self, left: u32) -> Result<bool> {
-        self.zones = (2 * self.zones).max(1);
-        if self.zones > 512 {
-            return Err(format!(
-                "{left} pairs of cloth features cannot be kept apart"
-            ));
+    /// After a frame that needed cuts, and this many rounds of zones.
+    pub fn settle(&mut self, cut: bool, zones: usize) {
+        for (k, used) in [cut, zones > 0].into_iter().enumerate() {
+            self.unused[k] = if used { 0 } else { self.unused[k] + 1 };
+            if self.unused[k] >= PATIENCE {
+                self.rounds[k] = 0;
+            }
         }
-        Ok(true)
+        if zones > 0 {
+            // One in reserve.
+            self.rounds[1] = self.rounds[1].min(zones + 1);
+        }
     }
 
-    pub fn encode(
-        &self,
-        core: &Core,
-        pass: &mut ComputePass<'_>,
-        sizes: &Buffer,
-        bind: &BindGroup,
-        plan: &BindGroup,
-        fence: Option<&Fence>,
-    ) {
-        let sized = |pass: &mut ComputePass<'_>, kernel, at| {
-            pass.set_pipeline(kernel);
-            pass.dispatch_workgroups_indirect(sizes, at);
-        };
-        let planned = |pass: &mut ComputePass<'_>, kernel| {
-            pass.set_bind_group(1, plan, &[]);
-            pass.set_pipeline(kernel);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_bind_group(1, bind, &[]);
-        };
-        let fenced = |pass: &mut ComputePass<'_>| {
-            if let Some(fence) = fence {
-                fence.set(pass);
-                pass.dispatch_workgroups_indirect(sizes, size::MOVED);
-                pass.set_bind_group(1, bind, &[]);
+    /// More rounds after pairs still crossed at the end of the last run. False
+    /// when that did not help before.
+    pub fn insist(&mut self) -> bool {
+        self.unused = [0; 2];
+        match self.rounds {
+            [0, _] => self.rounds[0] = CUTS,
+            [_, 0] => self.rounds[1] = 2,
+            [_, zones] if zones < 32 => self.rounds[1] = 4 * zones,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Ends a substep in which nothing was near.
+    pub fn watch(&self, to: &mut Record) {
+        to.vertices(&self.watch);
+    }
+
+    pub fn encode(&self, to: &mut Record, plan: &ComputePipeline, fence: Option<&Fence>) {
+        to.sized(&self.check, size::NEAR);
+        for _ in 0..self.rounds[0] {
+            to.plan(plan);
+            to.sized(&self.cut, size::CUTS);
+            to.sized(&self.yield_way, size::MOVED);
+            to.fence(fence, Some(size::MOVED));
+            to.sized(&self.check, size::AGAIN);
+        }
+        for round in 0..self.rounds[1] {
+            to.plan(&self.plan_zones);
+            if round == 0 {
+                to.sized(&self.untie, size::FIRST);
             }
-        };
-        for round in 0..CUTS + self.zones {
-            let pairs = if round == 0 { size::PAIRS } else { size::AGAIN };
-            sized(pass, &self.check, pairs);
-            if round < CUTS {
-                planned(pass, &self.plan_cut);
-                sized(pass, &self.cut, size::CUTS);
-                sized(pass, &self.yield_way, size::MOVED);
-                fenced(pass);
-                continue;
-            }
-            planned(pass, &self.plan_zones);
-            sized(pass, &self.untie, size::FIRST);
             for _ in 0..TIES {
-                sized(pass, &self.tie, size::CUTS);
-                sized(pass, &self.shorten, size::MOVED);
+                to.sized(&self.tie, size::CUTS);
+                to.sized(&self.shorten, size::MOVED);
             }
-            sized(pass, &self.clear_totals, size::MOVED);
-            sized(pass, &self.gather, size::MOVED);
-            sized(pass, &self.carry, size::MOVED);
+            to.sized(&self.clear_totals, size::MOVED);
+            to.sized(&self.gather, size::MOVED);
+            to.sized(&self.carry, size::MOVED);
             // Zones have the last word. A body that kept moving parts of them away
             // would never let them settle.
-            if round < CUTS + FENCED {
-                fenced(pass);
+            if round < FENCED {
+                to.fence(fence, Some(size::MOVED));
             }
+            to.sized(&self.check, size::AGAIN);
         }
-        sized(pass, &self.check, size::AGAIN);
-        pass.set_pipeline(&self.finish);
-        core.dispatch(pass, core.vertices, 256);
+        to.vertices(&self.finish);
     }
 }

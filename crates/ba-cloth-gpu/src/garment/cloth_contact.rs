@@ -4,6 +4,10 @@
 //! before the next one. Every substep turns the pairs that touch into contacts
 //! and solves them together, normal push and friction at once. Then `guard.rs`
 //! makes sure that nothing has passed through anything.
+//!
+//! A dispatch costs its barrier even when it has nothing to do. So a frame only
+//! records what the last ones needed, and runs again with more when that was
+//! not enough.
 use super::Frame;
 use super::assembly::{Assembly, join};
 use super::body::Fence;
@@ -14,7 +18,7 @@ use super::guard::Guard;
 use super::sim::{Core, STATUS_WORDS, Stage, Tick, V};
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline};
@@ -25,25 +29,37 @@ const STEPS: usize = 4;
 /// that shear alone brings none of them into contact.
 const NEAR: f32 = 0.75;
 const TOP: u32 = 1 << 31;
+/// Frames that have to go well with less before less is recorded.
+pub(crate) const PATIENCE: u32 = 12;
+/// Status words from here on, as named in `pairs.wgsl`.
+const STATUS: usize = 40;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Tune {
     slack: f32,
-    path: f32,
+    every: u32,
     recovery: f32,
     first: u32,
-    triangles: u32,
+    /// 1 while cloth starts inside cloth, 2 when it may also get there.
+    tangled: u32,
     edges: u32,
     reach: f32,
     heaviest: f32,
+    mean: [f32; 3],
+    grid: f32,
+    mode: u32,
+    leaves: u32,
+    most: f32,
+    shorter: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Sides {
     ids: Face,
-    pad: u32,
+    /// Bits of the vertices that no triangle before lists.
+    corners: u32,
     /// Edge ids, `TOP` set where another triangle lists the edge.
     edges: Face,
     pad2: u32,
@@ -59,45 +75,108 @@ struct Kept {
 struct Lists {
     pairs: Buffer,
     pushes: Buffer,
+    near: Buffer,
     contacts: Buffer,
     cuts: Buffer,
     room: Buffer,
-    /// Pairs, contacts, cuts, places.
+    /// Pairs, contacts, cuts, pairs of faces.
     sizes: [u32; 4],
 }
 
 struct Kernels {
-    begin: ComputePipeline,
     aim: ComputePipeline,
-    forget: ComputePipeline,
     keep: ComputePipeline,
-    find_faces: ComputePipeline,
-    find_edges: ComputePipeline,
+    find: ComputePipeline,
+    compare: ComputePipeline,
     touch: ComputePipeline,
     settle: ComputePipeline,
     solve: ComputePipeline,
     apply: ComputePipeline,
-    plan_search: ComputePipeline,
-    plan_touch: ComputePipeline,
-    plan_solve: ComputePipeline,
+    apply_last: ComputePipeline,
+    plan: ComputePipeline,
+    tangle: [ComputePipeline; 5],
 }
 
 /// Places in the buffer of dispatch sizes, as numbered in `cloth_contact_plan.wgsl`.
 pub(crate) mod size {
-    pub const VERTICES: u64 = 0;
-    pub const EDGES: u64 = 16;
-    pub const PLACES: u64 = 32;
-    pub const LAST: u64 = 48;
-    pub const PAIRS: u64 = 64;
-    pub const CONTACTS: u64 = 80;
-    pub const CUTS: u64 = 96;
-    pub const MOVED: u64 = 112;
-    pub const AGAIN: u64 = 128;
-    pub const FIRST: u64 = 144;
+    pub const PAIRS: u64 = 0;
+    pub const CONTACTS: u64 = 16;
+    pub const CUTS: u64 = 32;
+    pub const MOVED: u64 = 48;
+    pub const AGAIN: u64 = 64;
+    pub const FIRST: u64 = 80;
+    pub const NEAR: u64 = 96;
+    pub const MEETS: u64 = 112;
+}
+
+/// Records dispatches of kernels that share the bindings of a frame.
+pub(crate) struct Record<'a, 'p> {
+    pub pass: &'a mut ComputePass<'p>,
+    pub vertices: usize,
+    pub sizes: &'a Buffer,
+    pub bind: &'a wgpu::BindGroup,
+    pub plan: &'a wgpu::BindGroup,
+}
+
+impl Record<'_, '_> {
+    /// As many as an earlier plan has counted.
+    pub fn sized(&mut self, kernel: &ComputePipeline, at: u64) {
+        self.pass.set_pipeline(kernel);
+        self.pass.dispatch_workgroups_indirect(self.sizes, at);
+    }
+
+    pub fn vertices(&mut self, kernel: &ComputePipeline) {
+        self.pass.set_pipeline(kernel);
+        let groups = self.vertices.div_ceil(256) as u32;
+        self.pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// For kernels that number their items with `item`.
+    pub fn items(&mut self, kernel: &ComputePipeline, count: usize) {
+        self.pass.set_pipeline(kernel);
+        let groups = count.div_ceil(64) as u32;
+        let rows = groups.div_ceil(65535).max(1);
+        self.pass.dispatch_workgroups(groups.min(65535), rows, 1);
+    }
+
+    /// Keeps the cloth out of bodies, everywhere or where a plan says so.
+    pub fn fence(&mut self, fence: Option<&Fence>, at: Option<u64>) {
+        let Some(fence) = fence else { return };
+        fence.set(self.pass);
+        match at {
+            None => {
+                let groups = self.vertices.div_ceil(64) as u32;
+                self.pass.dispatch_workgroups(groups, 1, 1);
+            }
+            Some(at) => self.pass.dispatch_workgroups_indirect(self.sizes, at),
+        }
+        self.pass.set_bind_group(1, self.bind, &[]);
+    }
+
+    pub fn plan(&mut self, kernel: &ComputePipeline) {
+        self.pass.set_bind_group(1, self.plan, &[]);
+        self.pass.set_pipeline(kernel);
+        self.pass.dispatch_workgroups(1, 1, 1);
+        self.pass.set_bind_group(1, self.bind, &[]);
+    }
 }
 
 pub(crate) struct ClothContact {
     tune: Tune,
+    /// Way of cloth against itself that a search should cover, m.
+    path: f32,
+    /// Mean velocity in the last two frames, and mean speed against it, m/s.
+    drift: [Vec3; 2],
+    spread: f32,
+    dt: f32,
+    /// Most substeps between searches, and frames since many vertices strayed.
+    patience: u32,
+    steady: u32,
+    vertices: usize,
+    /// Frames without pairs and without contacts.
+    alone: [u32; 2],
+    /// Look for crossings at the start of the frame.
+    look: bool,
     uniform: Buffer,
     layout: wgpu::BindGroupLayout,
     plan_layout: wgpu::BindGroupLayout,
@@ -118,13 +197,12 @@ pub(crate) struct ClothContact {
 }
 
 impl Lists {
-    fn new(core: &Core, [pairs, contacts, cuts, _]: [u32; 4]) -> Result<Self> {
+    fn new(core: &Core, sizes: [u32; 4]) -> Result<Self> {
         let ctx = &core.ctx;
         let make = |label, count: u32, words: usize| {
             gpu::storage::<u32>(ctx, label, count as usize * words, Usage::empty())
         };
-        let places = Kept::places(contacts);
-        let sizes = [pairs, contacts, cuts, places];
+        let [pairs, contacts, cuts, meets] = sizes;
         let room = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cloth contact room"),
             size: 16,
@@ -136,6 +214,7 @@ impl Lists {
         Ok(Self {
             pairs: make("cloth pairs", pairs, 8)?,
             pushes: make("cloth pushes", pairs, 4)?,
+            near: make("cloth near pairs", pairs.max(2 * meets), 1)?,
             contacts: make("cloth contacts", contacts, 16)?,
             cuts: make("cloth cuts", cuts, 8)?,
             room,
@@ -182,19 +261,19 @@ impl ClothContact {
             gpu::upload(ctx, "cloth features", &features(cloth, &faces, &edges))?,
             gpu::upload(ctx, "cloth traits", &traits)?,
             gpu::upload(ctx, "cloth neighbours", &near)?,
-            state("cloth slack", 1)?,
+            state("cloth slack", 2)?,
             state("cloth moved", 4)?,
             state("cloth lifted", 4)?,
             state("cloth searched", 8)?,
             state("cloth sums", 8)?,
-            state("cloth zones", 51)?,
+            state("cloth zones", 52)?,
         ];
         let layout = {
             use Access::{Read, Uniform, Write};
             let mut access = vec![Uniform];
             access.extend([Read; 4]);
             access.extend([Write; 10]);
-            access.extend([Read, Write, Write, Write]);
+            access.extend([Read, Write, Write, Write, Write, Write]);
             gpu::layout(ctx, "cloth contact", &access, false)
         };
         let plan_layout = gpu::layout(
@@ -221,27 +300,34 @@ impl ClothContact {
         let kernel = |entry| gpu::kernel(ctx, &module, entry, &core.layout, Some(&layout));
         let planner =
             |entry: &str| gpu::kernel(ctx, &plan, entry, &core.layout, Some(&plan_layout));
+        let source = [&shared, include_str!("tangle.wgsl")].concat();
+        let tangle = gpu::shader(ctx, "cloth tangle", &source);
+        let untangle = |entry| gpu::kernel(ctx, &tangle, entry, &core.layout, Some(&layout));
         let kernels = Kernels {
-            begin: kernel("begin"),
             aim: kernel("aim"),
-            forget: kernel("forget"),
             keep: kernel("keep"),
-            find_faces: kernel("find_faces"),
-            find_edges: kernel("find_edges"),
+            find: kernel("find"),
+            compare: kernel("compare"),
             touch: kernel("touch"),
             settle: kernel("settle"),
             solve: kernel("solve"),
             apply: kernel("apply"),
-            plan_search: planner("plan_search"),
-            plan_touch: planner("plan_touch"),
-            plan_solve: planner("plan_solve"),
+            apply_last: kernel("apply_last"),
+            plan: planner("plan"),
+            tangle: [
+                untangle("release"),
+                untangle("cross_faces"),
+                planner("plan_pull"),
+                untangle("pull"),
+                untangle("come_out"),
+            ],
         };
         let guard = Guard::new(core, &shared, &layout, planner);
         let rest = &cloth.positions;
         let motion = Motion::Own(&fixed[7]);
         let tree = Bvh::new(core, "cloth boxes", &cloth.triangles, rest, motion, 0.)?;
         let count = cloth.triangles.len() as u32;
-        let lists = Lists::new(core, [4 * count, count, 1024, 0])?;
+        let lists = Lists::new(core, [4 * count, count, 1024, 8 * count])?;
         let kept = [Kept::new(core, count)?, Kept::new(core, count)?];
         let uniform = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cloth contact settings"),
@@ -261,12 +347,12 @@ impl ClothContact {
         let plan = gpu::bind(ctx, &plan_layout, &plan);
         Ok(Self {
             tune: Tune {
-                slack: 0.1 * length,
-                path: length,
+                slack: reach,
+                every: 8,
                 // A thickness of the thickest cloth in 4 ms.
                 recovery: 2. * reach / 0.004,
                 first: 1,
-                triangles: count,
+                tangled: 0,
                 edges: edges.len() as u32,
                 reach,
                 heaviest: *cloth
@@ -274,7 +360,28 @@ impl ClothContact {
                     .iter()
                     .min_by(|a, b| a.total_cmp(b))
                     .unwrap(),
+                mean: [0.; 3],
+                grid: spacing(
+                    cloth
+                        .positions
+                        .iter()
+                        .flatten()
+                        .fold(0., |m, p| p.abs().max(m)),
+                ),
+                mode: 2,
+                leaves: tree.leaves(),
+                most: 0.5 * length,
+                shorter: 0,
             },
+            path: length,
+            drift: [Vec3::ZERO; 2],
+            spread: 0.,
+            dt: 0.,
+            patience: 8,
+            steady: PATIENCE,
+            vertices: n,
+            alone: [0; 2],
+            look: true,
             uniform,
             layout,
             plan_layout,
@@ -300,6 +407,28 @@ impl ClothContact {
     /// Bodies that the cloth may not be pushed into.
     pub fn keep_out(&mut self, fence: Arc<Fence>) {
         self.fence = Some(fence);
+    }
+
+    fn record<'a, 'p>(
+        &'a self,
+        core: &Core,
+        pass: &'a mut ComputePass<'p>,
+        kept: usize,
+    ) -> Record<'a, 'p> {
+        let bind = &self.binds[kept];
+        pass.set_bind_group(1, bind, &[]);
+        Record {
+            pass,
+            vertices: core.vertices,
+            sizes: &self.sizes,
+            bind,
+            plan: &self.plan,
+        }
+    }
+
+    /// Substeps in which cloth moves no further against itself than `path`.
+    fn covered(&self) -> u32 {
+        ((self.path / (self.spread * self.dt).max(1e-9)) as u32).max(1)
     }
 
     fn tune(&self, core: &Core) {
@@ -350,12 +479,38 @@ fn bind(
         &kept.places,
     ]);
     buffers.extend(zones);
+    buffers.push(&lists.near);
+    buffers.push(&core.pushed);
     gpu::bind(&core.ctx, layout, &buffers)
 }
 
+/// Distance of the numbers just below the next power of two, for coordinates
+/// that may still grow by a metre.
+fn spacing(widest: f32) -> f32 {
+    (((widest + 1.).log2().floor() as i32 + 1 - 24) as f32).exp2()
+}
+
+/// Mean velocity at the start of the frame and mean speed against it, m/s.
+fn speeds(status: &[u32]) -> [f32; 4] {
+    [13, 14, 15, 16].map(|at| status[STATUS + at] as i32 as f32 * (-22f32).exp2())
+}
+
 impl Stage for ClothContact {
-    fn begin_frame(&mut self, core: &Core, _: &Frame, _: f32, _: f32) -> Result<()> {
+    fn begin_frame(&mut self, core: &Core, _: &Frame, dt: f32, _: f32) -> Result<()> {
         self.tune.first = 1;
+        self.tune.shorter = 0;
+        let [now, before] = self.drift;
+        self.tune.mean = ((2. * now - before) * dt).to_array();
+        self.dt = dt;
+        self.tune.every = self.covered().min(self.patience);
+        if self.tune.tangled != 0 {
+            self.tune.every = 1;
+        }
+        self.tune.mode = match self.alone {
+            [pairs, _] if pairs >= PATIENCE => 0,
+            [_, contacts] if contacts >= PATIENCE => 1,
+            _ => 2,
+        };
         self.tune(core);
         if self.kept[0].places.size() < self.kept[1].places.size() {
             self.kept[0] = Kept::new(core, self.lists.sizes[1])?;
@@ -366,66 +521,104 @@ impl Stage for ClothContact {
 
     fn encode(&self, core: &Core, pass: &mut ComputePass<'_>, tick: Tick) {
         let k = &self.kernels;
-        let bind = &self.binds[usize::from(tick.index > 0)];
-        let plan = |pass: &mut ComputePass<'_>, kernel| {
-            pass.set_bind_group(1, &self.plan, &[]);
-            pass.set_pipeline(kernel);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_bind_group(1, bind, &[]);
-        };
-        let sized = |pass: &mut ComputePass<'_>, kernel, at| {
-            pass.set_pipeline(kernel);
-            pass.dispatch_workgroups_indirect(&self.sizes, at);
-        };
-        let all = |pass: &mut ComputePass<'_>, kernel| {
-            pass.set_pipeline(kernel);
-            core.dispatch(pass, core.vertices, 256);
-        };
-        pass.set_bind_group(1, bind, &[]);
-        all(pass, &k.begin);
-        plan(pass, &k.plan_search);
-        sized(pass, &k.aim, size::VERTICES);
-        sized(pass, &k.forget, size::PLACES);
-        sized(pass, &k.keep, size::LAST);
-        self.tree.encode(core, pass);
-        pass.set_bind_group(1, bind, &[]);
-        sized(pass, &k.find_faces, size::VERTICES);
-        sized(pass, &k.find_edges, size::EDGES);
-        plan(pass, &k.plan_touch);
-        sized(pass, &k.touch, size::PAIRS);
-        plan(pass, &k.plan_solve);
-        all(pass, &k.settle);
-        for _ in 0..STEPS {
-            sized(pass, &k.solve, size::CONTACTS);
-            all(pass, &k.apply);
+        let start = usize::from(tick.index > 0);
+        let search = tick.index.is_multiple_of(self.tune.every);
+        let vertices = core.vertices;
+        let edges = self.tune.edges as usize;
+        if search {
+            // The boxes take the paths that `aim` writes.
+            let places = self.kept[start].places.size() as usize / 4;
+            let mut to = self.record(core, pass, start);
+            to.items(&k.aim, vertices.max(places));
+            self.tree.encode(core, pass);
         }
-        if let Some(fence) = &self.fence {
-            fence.set(pass);
-            core.dispatch(pass, core.vertices, 64);
-            pass.set_bind_group(1, bind, &[]);
+        let mut to = self.record(core, pass, start);
+        if search {
+            // `CONTACTS` still holds the size of the last list.
+            if tick.index > 0 || self.tune.first == 1 {
+                to.sized(&k.keep, size::CONTACTS);
+            }
+            if self.tune.tangled != 0 || self.look && tick.index == 0 {
+                let [release, cross, count, pull, come_out] = &k.tangle;
+                to.items(release, vertices);
+                to.items(cross, edges);
+                to.plan(count);
+                if self.tune.tangled != 0 {
+                    to.sized(pull, size::CUTS);
+                    to.items(come_out, vertices);
+                }
+            }
+            to.items(&k.find, core.triangles.div_ceil(4));
+            to.plan(&k.plan);
+            to.sized(&k.compare, size::MEETS);
+            if self.tune.mode > 0 {
+                to.plan(&k.plan);
+            }
+        }
+        if self.tune.mode > 0 {
+            to.sized(&k.touch, size::PAIRS);
+        }
+        if self.tune.mode < 2 {
+            self.guard.watch(&mut to);
+            if let Some(fence) = &self.fence {
+                fence.release(core, pass);
+            }
+            return;
+        }
+        to.plan(&k.plan);
+        to.vertices(&k.settle);
+        for step in 1..=STEPS {
+            to.sized(&k.solve, size::CONTACTS);
+            to.vertices(if step < STEPS {
+                &k.apply
+            } else {
+                &k.apply_last
+            });
         }
         let fence = self.fence.as_deref();
-        self.guard
-            .encode(core, pass, &self.sizes, bind, &self.plan, fence);
+        to.fence(fence, None);
+        self.guard.encode(&mut to, &k.plan, fence);
         if let Some(fence) = fence {
             fence.release(core, pass);
         }
     }
 
     fn done(&mut self, status: &[u32]) {
-        self.guard.settle(status[48] as usize);
+        let word = |at: usize| status[STATUS + at];
+        self.guard.settle(word(6) > 0, word(8) as usize);
+        let used = [word(0), word(1)];
+        for (alone, used) in self.alone.iter_mut().zip(used) {
+            *alone = if used == 0 { *alone + 1 } else { 0 };
+        }
+        let [x, y, z, spread] = speeds(status);
+        self.drift = [Vec3::new(x, y, z), self.drift[0]];
+        self.spread = spread;
+        self.tune.grid = spacing(word(17) as f32);
+        self.steady += 1;
+        if self.steady >= PATIENCE && (word(20) as usize) * 256 < self.vertices {
+            self.patience += self.patience / 4 + 1;
+        }
+        // If the last substep began without crossings, the guard was in force.
+        self.tune.tangled = u32::from(self.tune.tangled == 2 || word(11) > 0);
+        // Bodies have the last word and may push cloth through cloth.
+        self.look = self.fence.is_some();
     }
 
     fn grow(&mut self, core: &Core, status: &[u32]) -> Result<bool> {
         debug_assert_eq!(status.len(), STATUS_WORDS);
+        let word = |at: usize| status[STATUS + at];
         self.tune.first = 0;
+        // The cloth may start this frame faster than the last one did.
+        self.spread = self.spread.max(speeds(status)[3]);
+        self.tune.every = self.tune.every.min(self.covered());
         let mut next = self.lists.sizes;
-        for (size, &need) in next.iter_mut().zip(&status[40..43]) {
+        for (size, need) in next.iter_mut().zip([0, 1, 2, 21].map(word)) {
             if need > *size {
                 *size = need + need / 2;
             }
         }
-        let mut grew = next != self.lists.sizes;
+        let whole = next == self.lists.sizes;
+        let mut grew = !whole;
         if grew {
             if next[1] != self.lists.sizes[1] {
                 self.kept[1] = Kept::new(core, next[1])?;
@@ -433,11 +626,39 @@ impl Stage for ClothContact {
             self.lists = Lists::new(core, next)?;
             self.rebind(core);
         }
-        // Vertices that left the space searched have widened it.
-        grew |= status[43] != 0;
-        // A run that missed pairs says nothing about crossings.
-        if !grew && status[44] != 0 {
-            grew = self.guard.insist(status[44])?;
+        if word(3) > 0 {
+            self.steady = 0;
+            // The vertices that strayed have more room now. If they are many, the
+            // cloth moves too wildly for searches this far apart.
+            let many = |count: u32| count as usize * 64 > core.vertices;
+            self.tune.shorter = u32::from(many(word(22)));
+            if many(word(3)) || many(word(22)) {
+                self.tune.every = (self.tune.every / 2).max(1);
+                self.patience = self.tune.every;
+            }
+            grew = true;
+        }
+        // Vertices pushed too far have their neighbours looked at now.
+        grew |= word(18) > 0;
+        if word(5) > 0 {
+            self.tune.mode = 2;
+            self.alone = [0; 2];
+            grew = true;
+        }
+        if self.tune.tangled == 0 && word(11) > 0 {
+            self.tune.tangled = 1;
+            self.tune.every = 1;
+            grew = true;
+        }
+        // A run that lost pairs says nothing about crossings.
+        if word(4) > 0 && whole {
+            // Held cloth can leave no room at all for what is between. That then
+            // passes through, and comes out again as soon as it can.
+            if !self.guard.insist() {
+                self.tune.tangled = 2;
+                self.tune.every = 1;
+            }
+            grew = true;
         }
         self.tune(core);
         Ok(grew)
@@ -447,6 +668,7 @@ impl Stage for ClothContact {
 /// Every triangle with its edges, and every edge once.
 fn sides(triangles: &[Face]) -> (Vec<Sides>, Vec<[u32; 2]>) {
     let mut edges = vec![];
+    let mut listed = std::collections::HashSet::with_capacity(triangles.len());
     let mut known: HashMap<[u32; 2], u32> = HashMap::with_capacity(2 * triangles.len());
     let faces = triangles.iter().map(|&ids| {
         let own = [0, 1, 2].map(|k| {
@@ -464,7 +686,7 @@ fn sides(triangles: &[Face]) -> (Vec<Sides>, Vec<[u32; 2]>) {
         });
         Sides {
             ids,
-            pad: 0,
+            corners: (0..3).map(|k| u32::from(listed.insert(ids[k])) << k).sum(),
             edges: own,
             pad2: 0,
         }
@@ -502,28 +724,27 @@ fn traits(cloth: &Assembly) -> Vec<V> {
     out
 }
 
-/// Vertices, then edges: ends, a triangle there, and the place of the garment in
-/// the order of wear.
+/// Vertices: id, layer, a triangle there, place of the garment in the order of
+/// wear. Then edges: ends and triangles.
 fn features(cloth: &Assembly, faces: &[Sides], edges: &[[u32; 2]]) -> Vec<[u32; 4]> {
     let n = cloth.positions.len();
     let mut worn: Vec<usize> = (0..cloth.ranges.len()).collect();
     worn.sort_by_key(|&g| cloth.layers[cloth.ranges[g].start]);
     let ends = (0..n as u32).map(|i| [i, i]).chain(edges.iter().copied());
-    let mut out: Vec<[u32; 4]> = ends.map(|[a, b]| [a, b, 0, 0]).collect();
+    let mut out: Vec<[u32; 4]> = ends.map(|[a, b]| [a, b, u32::MAX, u32::MAX]).collect();
     for (place, &g) in (0..).zip(&worn) {
         for i in cloth.ranges[g].clone() {
+            out[i][1] = cloth.layers[i];
             out[i][3] = place;
         }
-    }
-    for (e, [a, _]) in edges.iter().enumerate() {
-        out[n + e][3] = out[*a as usize][3];
     }
     for (t, face) in (0..).zip(faces) {
         for i in face.ids {
             out[i as usize][2] = t;
         }
         for e in face.edges {
-            out[n + (e & !TOP) as usize][2] = t;
+            let edge = &mut out[n + (e & !TOP) as usize];
+            edge[if edge[2] == u32::MAX { 2 } else { 3 }] = t;
         }
     }
     out

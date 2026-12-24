@@ -1,21 +1,26 @@
 // The last word of a substep: no vertex passes through a triangle and no edge
-// through an edge on the straight way from `start` to the end of the substep.
+// through an edge on the straight way from `origin` to the end of the substep.
 
 @compute @workgroup_size(64)
 fn check(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
-    let i = item(group, groups, local);
-    if i >= atomicLoad(&counts[PAIRS]) { return; }
+    let place = item(group, groups, local);
+    if place >= atomicLoad(&counts[NEAR]) { return; }
+    let i = near[place];
     let pair = pairs[i];
     let edge = (pair.ids.x & EDGES) != 0u;
     let ids = vec4u(pair.ids.x & ~EDGES, pair.ids.yzw);
+    // Where no contact changed the way, it was found clear before.
+    if lifted[ids.x].w + lifted[ids.y].w + lifted[ids.z].w + lifted[ids.w].w == 0. { return; }
+    if caught(ids) { return; }
+    // Nothing can part what is held on both sides.
+    if moved[ids.x].w + moved[ids.y].w + moved[ids.z].w + moved[ids.w].w == 0. { return; }
     let o = origin[ids.x].xyz;
     let p = mat4x3f(vec3f(0.), origin[ids.y].xyz - o, origin[ids.z].xyz - o, origin[ids.w].xyz - o);
-    let step = grid();
-    let d = way_of(ids.x, step);
-    let ways = mat4x3f(vec3f(0.), way_of(ids.y, step) - d, way_of(ids.z, step) - d, way_of(ids.w, step) - d);
+    let d = way_of(ids.x);
+    let ways = mat4x3f(vec3f(0.), way_of(ids.y) - d, way_of(ids.z) - d, way_of(ids.w) - d);
     if all(ways[1] == vec3f(0.)) && all(ways[2] == vec3f(0.)) && all(ways[3] == vec3f(0.)) { return; }
     let q = p + ways;
-    let least = 4. * step;
+    let least = 4. * tune.grid;
     if slab(pair.axis, p, edge) > LITTLE * least && slab(pair.axis, q, edge) > least { return; }
     let first = p * closest(p, edge);
     let last = q * closest(q, edge);
@@ -206,7 +211,7 @@ fn carry(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     var turn = vec3f(dot(spin, bc), dot(a, cross(spin, c)), dot(a, cross(b, spin))) / dot(a, bc);
     if atomicLoad(&zones[at + STIFF]) != 0 { turn = vec3f(0.); }
     let r = FINE * (origin[i].xyz - origin[zone].xyz) - center;
-    let step = grid();
+    let step = tune.grid;
     let whole_way = round((way + cross(turn, r)) / FINE / step) * step;
     moved[i] = vec4f(whole_way - lifted[i].xyz, moved[i].w);
     lifted[i].w = max(lifted[i].w, SHARE);
@@ -219,29 +224,89 @@ fn clear_totals(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) gr
     for (var k = 0u; k < 48u; k++) { atomicStore(&zones[OF_ZONE * i + k], 0); }
 }
 
+/// Nothing may be learned from a run that has gone wrong already.
+fn given_up() -> bool {
+    return atomicLoad(&counts[GIVEN_UP]) > 0u
+        // Lists of contacts with bodies that were too short lost some at random.
+        || atomicLoad(&status[4]) > 0u || atomicLoad(&status[5]) > 0u;
+}
+
+/// Whether the search still covered this vertex.
+fn watch_path(i: u32, p: vec3f) {
+    if given_up() { return; }
+    let away = astray(i, p);
+    let room = searched[i][0].w;
+    // More room before it is needed, so that few frames have to run again.
+    if away > 0.7 * room {
+        atomicAdd(&status[CLOSE], 1u);
+        let known = abs(slack[i].x);
+        let want = max(known + 0.5 * tune.slack, 2. * away - tune.slack);
+        slack[i].x = want;
+        if want > tune.most && known <= tune.most && tune.every > 1u && away > room {
+            atomicAdd(&status[WILD], 1u);
+            slack[i].x = -want;
+        }
+    }
+    if away > room {
+        atomicAdd(&status[STRAY], 1u);
+        fail(FAIL_CAPACITY);
+    }
+}
+
+/// Ends a substep in which nothing was near.
+@compute @workgroup_size(256)
+fn watch(@builtin(global_invocation_id) id: vec3u) {
+    if id.x == 0u {
+        if atomicLoad(&counts[PAIRS]) > 0u && tune.mode == 0u {
+            atomicStore(&status[MORE], 1u);
+            fail(FAIL_CAPACITY);
+        }
+        atomicStore(&counts[LAST], 0u);
+    }
+    if id.x < u.counts.x { watch_path(id.x, x[id.x].xyz); }
+}
+
 /// Ends the substep. The lift moves the cloth but not its speed.
 @compute @workgroup_size(256)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if i == 0u && atomicLoad(&counts[CUTS]) > atomicLoad(&counts[TIED]) {
-        atomicMax(&status[CROSSING], atomicLoad(&counts[CUTS]) - atomicLoad(&counts[TIED]));
-        fail(FAIL_CAPACITY);
+    if i == 0u {
+        let left = atomicLoad(&counts[CUTS]) - atomicLoad(&counts[TIED]);
+        // While there are crossings, one more is found and undone like the others.
+        if left > 0u && atomicLoad(&status[TANGLES]) == 0u {
+            if tune.tangled == 2u {
+                atomicAdd(&status[LET_THROUGH], left);
+            } else {
+                atomicMax(&status[CROSSING], left);
+                fail(FAIL_CAPACITY);
+            }
+        }
+        atomicStore(&counts[LAST], atomicLoad(&counts[CONTACTS]));
+        atomicStore(&counts[CONTACTS], 0u);
+        atomicStore(&counts[NEAR], 0u);
+        atomicStore(&counts[CUTS], 0u);
+        atomicStore(&counts[TIED], 0u);
+        atomicStore(&counts[ROUND], 0u);
     }
     if i >= u.counts.x { return; }
     var p = x[i].xyz;
     if lifted[i].w > 0. && moved[i].w > 0. {
-        let way = way_of(i, grid());
+        let way = way_of(i);
+        // What a body or the guard took back must not add up from substep to
+        // substep: there is no way for it to go.
+        if abs(dot(moved[i].xyz, SKEW) - pushed[i].w) > 0.1 * length(pushed[i].xyz) { pushed[i] *= 0.7; }
+        let shove = distance(origin[i].xyz + way, p);
+        // Pairs further apart than this were not looked at.
+        let foreseen = tune.reach + slack[i].y;
+        if shove > 0.7 * foreseen && !given_up() { slack[i].y = 2. * shove; }
+        if shove > foreseen && !given_up() {
+            atomicAdd(&status[PUSHED], 1u);
+            fail(FAIL_CAPACITY);
+        }
         p = origin[i].xyz + way;
         x[i] = vec4f(p, moved[i].w);
         repair[i] = vec4f(way - moved[i].xyz, 0.);
     }
-    let astray = distance(p, expected(i, 1u));
-    // Lists of contacts with bodies that were too short lost some at random.
-    let whole = atomicLoad(&status[4]) == 0u && atomicLoad(&status[5]) == 0u;
-    if whole && astray > searched[i][0].w && atomicLoad(&status[CROSSING]) == 0u {
-        // Pairs may have been missed. The next run looks further from here.
-        slack[i] = 1.5 * astray;
-        atomicStore(&status[STRAY], 1u);
-        fail(FAIL_CAPACITY);
-    }
+    atomicStore(&sums[8u * i + 7u], 0);
+    watch_path(i, p);
 }

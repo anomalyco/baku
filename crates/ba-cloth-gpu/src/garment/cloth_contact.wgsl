@@ -2,60 +2,70 @@
 
 // Search ---------------------------------------------------------------------
 
-/// Before the solve: how the cloth moved so far and whether the last search still
-/// covers it.
-@compute @workgroup_size(256)
-fn begin(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
-    if i >= u.counts.x { return; }
-    if u.counts.z == 0u {
-        // A run that was given up may have left some.
-        for (var k = 0u; k < 8u; k++) { atomicStore(&sums[8u * i + k], 0); }
-        if tune.first == 1u { slack[i] *= 0.5; }
-    }
-    let p = x[i];
-    let lift = repair[i].xyz;
-    moved[i] = vec4f(p.xyz - origin[i].xyz - lift, p.w);
-    lifted[i] = vec4f(lift, 0.);
-    // The other half is left for the contacts to use.
-    if u.counts.z > 0u && !(distance(p.xyz, expected(i, 2u)) <= 0.5 * searched[i][0].w) {
-        atomicAdd(&counts[SEARCH], 1u);
-        slack[i] = -slack[i] - tune.slack;
-    }
+var<workgroup> group_mean: array<atomic<i32>, 4>;
+var<workgroup> group_widest: atomic<u32>;
+
+fn in_mean(x: f32) -> i32 {
+    return i32(round(clamp(x / f32(u.counts.x), -1., 1.) / COARSE));
 }
 
-/// Straight path that the search covers. Cloth that flies together needs no
-/// search; the speed against the mean decides how long the next one lasts.
+/// Straight path that the search covers, one per vertex, seen from the usual
+/// motion of all cloth. Also empties the hash table for the contacts to keep.
 @compute @workgroup_size(64)
 fn aim(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    for (var k = 0u; k < 4u; k++) { if local == k { atomicStore(&group_mean[k], 0); } }
+    if local == 0u { atomicStore(&group_widest, 0u); }
+    workgroupBarrier();
     let i = item(group, groups, local);
-    if i >= u.counts.x { return; }
-    if slack[i] < 0. {
-        // Where only a few left their path, more room for them saves the others
-        // the next search.
-        slack[i] = -slack[i];
-        if atomicLoad(&counts[STRAYED]) * 64u >= u.counts.x { slack[i] -= tune.slack; }
+    let start = u.counts.z == 0u;
+    // A frame that runs again starts from the contacts its first run has kept.
+    if i < arrayLength(&places) && !(start && tune.first == 0u) { atomicStore(&places[i], 0u); }
+    if i == 0u {
+        atomicStore(&counts[PAIRS], 0u);
+        atomicStore(&counts[KEPT], 0u);
+        atomicStore(&counts[MEETS], 0u);
+        if start { atomicStore(&counts[GIVEN_UP], 0u); }
+        atomicAdd(&status[SEARCHES], 1u);
     }
-    let from_ = abs(x[i].xyz);
-    atomicMax(&counts[WIDEST], u32(clamp(max(from_.x, max(from_.y, from_.z)), 0., 1e6)) + 1u);
-    let way = moved[i].xyz + lifted[i].xyz;
-    let mean = vec3f(vec3i(
-        bitcast<i32>(atomicLoad(&counts[MEAN + 3u])),
-        bitcast<i32>(atomicLoad(&counts[MEAN + 4u])),
-        bitcast<i32>(atomicLoad(&counts[MEAN + 5u])),
-    )) * COARSE;
-    // An impact can take away all speed against the rest at once.
-    let room = tune.slack + slack[i] + 0.5 * distance(way, mean);
-    searched[i] = array(vec4f(origin[i].xyz, room), vec4f(way, f32(atomicLoad(&counts[HORIZON]))));
-    let q = vec3i(round(clamp(way / f32(u.counts.x), vec3f(-1.), vec3f(1.)) / COARSE));
-    for (var k = 0u; k < 3u; k++) { atomicAdd(&counts[MEAN + k], bitcast<u32>(q[k])); }
-    atomicAdd(&counts[SPREAD], u32(round(min(distance(way, mean) / f32(u.counts.x), 1.) / COARSE)));
-}
-
-@compute @workgroup_size(64)
-fn forget(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
-    let i = item(group, groups, local);
-    if i < arrayLength(&places) { atomicStore(&places[i], 0u); }
+    if i < u.counts.x {
+        if start {
+            // A run that was given up may have left some.
+            for (var k = 0u; k < 8u; k++) { atomicStore(&sums[8u * i + k], 0); }
+            // Never within a frame, or a run could want again what the last one got.
+            if tune.first == 1u { slack[i] *= 0.8; }
+            if slack[i].x < 0. {
+                // It strayed far. Few such vertices look far around, many search more often.
+                slack[i].x = select(-slack[i].x, tune.most, tune.shorter == 1u);
+            }
+        }
+        // The speed that the last substep ended with. This one has met nothing yet.
+        var way = v[i].xyz * u.gravity.w;
+        if x[i].w == 0. { way = x[i].xyz - origin[i].xyz; }
+        var against = way - tune.mean;
+        // An impact can take away all speed against the rest at once.
+        let room = tune.slack + abs(slack[i].x) + 0.5 * length(against);
+        let speed_against = length(against) * u.time.z;
+        // A vertex that shook on the spot since the last search will go on so.
+        let old = searched[i];
+        let gone = origin[i].xyz - old[0].xyz - old[1].w * tune.mean;
+        if length(gone) < length(gone - old[1].w * old[1].xyz) { against = vec3f(0.); }
+        let steps = min(tune.every, u.counts.w - u.counts.z);
+        searched[i] = array(vec4f(origin[i].xyz, room), vec4f(against, f32(steps)));
+        if start {
+            let speed = way * u.time.z;
+            for (var k = 0u; k < 3u; k++) { atomicAdd(&group_mean[k], in_mean(speed[k])); }
+            atomicAdd(&group_mean[3], in_mean(speed_against));
+            let p = abs(x[i].xyz);
+            atomicMax(&group_widest, u32(min(max(p.x, max(p.y, p.z)), 1e6)) + 1u);
+        }
+    }
+    workgroupBarrier();
+    if local == 0u && start {
+        for (var k = 0u; k < 4u; k++) {
+            atomicAdd(&status[MEAN + k], bitcast<u32>(atomicLoad(&group_mean[k])));
+        }
+        atomicMax(&status[WIDEST], atomicLoad(&group_widest));
+    }
 }
 
 fn place(ids: vec4u) -> u32 {
@@ -71,7 +81,7 @@ fn place(ids: vec4u) -> u32 {
 @compute @workgroup_size(64)
 fn keep(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
-    if i >= atomicLoad(&counts[CONTACTS]) { return; }
+    if i >= atomicLoad(&counts[LAST]) { return; }
     let c = contacts[i].pair;
     let push = pushes[c];
     if all(push.xyz == vec3f(0.)) { return; }
@@ -108,60 +118,138 @@ fn limit(query: u32, other: u32) -> f32 {
     return 1e30;
 }
 
-fn note(ids: vec4u, edge: bool, query: u32, other: u32) {
-    let a = searched[ids.x];
-    let b = searched[ids.y];
-    let c = searched[ids.z];
-    let d = searched[ids.w];
-    let p = mat4x3f(vec3f(0.), b[0].xyz - a[0].xyz, c[0].xyz - a[0].xyz, d[0].xyz - a[0].xyz);
-    let e = p * closest(p, edge);
-    let far = length(e);
-    // Nearest they can come: closest points move with weighted means of the corners.
-    let v = mat4x3f(vec3f(0.), b[1].xyz - a[1].xyz, c[1].xyz - a[1].xyz, d[1].xyz - a[1].xyz);
-    var speed = max(length(v[2]), length(v[3]));
+fn note(ids: vec4u, edge: bool, query: u32, other: u32, p: mat4x3f, way: mat4x3f, band: f32, thick: f32) {
+    // Most are apart along an axis of the world.
+    let q = p + way;
+    var lo = min(p[0], q[0]);
+    var hi = max(p[0], q[0]);
+    var from_ = min(min(p[2], q[2]), min(p[3], q[3]));
+    var to_ = max(max(p[2], q[2]), max(p[3], q[3]));
+    let lo1 = min(p[1], q[1]);
+    let hi1 = max(p[1], q[1]);
     if edge {
-        speed = max(speed, max(length(v[2] - v[1]), length(v[3] - v[1])));
+        lo = min(lo, lo1);
+        hi = max(hi, hi1);
     } else {
-        speed = max(speed, length(v[1]));
+        from_ = min(from_, lo1);
+        to_ = max(to_, hi1);
     }
-    let half = vec4f(traits[ids.x].x, traits[ids.y].x, traits[ids.z].x, traits[ids.w].x);
-    let astray = vec4f(a[0].w, b[0].w, c[0].w, d[0].w);
+    if any(lo - to_ > vec3f(band)) || any(from_ - hi > vec3f(band)) { return; }
     let nearest = limit(query, other);
-    if far - speed * a[1].w > notice(largest(half, edge), nearest) + largest(astray, edge) { return; }
+    let least = band - (1. + AHEAD) * thick + notice(thick, nearest);
+    if any(parted(p, q, edge, least) != vec3f(0.)) { return; }
     let k = atomicAdd(&counts[PAIRS], 1u);
     if k >= arrayLength(&pairs) { return; }
-    var pair = Pair(ids, e / max(far, 1e-30), nearest);
+    var pair = Pair(ids, unit(p * closest(p, edge)), pack2x16float(1e3 * vec2f(min(nearest, 60.), notice(thick, nearest))));
     if edge { pair.ids.x |= EDGES; }
     pushes[k] = kept_push(pair.ids);
     pairs[k] = pair;
 }
 
-fn kin(i: u32) -> u32 { return bitcast<u32>(traits[i].w); }
+fn lowest(v: vec3f) -> f32 { return min(v.x, min(v.y, v.z)); }
+fn highest(v: vec3f) -> f32 { return max(v.x, max(v.y, v.z)); }
 
-/// Room around a feature with this half thickness that others may enter, beside
-/// the slack of both.
-fn margin(half: f32) -> f32 { return (1. + AHEAD) * (half + tune.reach); }
+/// All pairs between two faces. Every vertex and every edge is listed by one
+/// face, so each pair comes up once.
+fn meet(f: u32, g: u32) {
+    let one = faces[f];
+    let two = faces[g];
+    let ids = array(one.ids.x, one.ids.y, one.ids.z, two.ids.x, two.ids.y, two.ids.z);
+    var at: array<vec3f, 6>;
+    var way: array<vec3f, 6>;
+    var room: array<f32, 6>;
+    var half: array<f32, 6>;
+    var own: array<u32, 6>;
+    let o = searched[ids[0]][0].xyz;
+    for (var k = 0u; k < 6u; k++) {
+        let path = searched[ids[k]];
+        let trait_ = traits[ids[k]];
+        at[k] = path[0].xyz - o;
+        way[k] = path[1].xyz * path[1].w;
+        room[k] = path[0].w;
+        half[k] = trait_.x;
+        own[k] = bitcast<u32>(trait_.w);
+    }
+    // Layers that lie on each other are apart across one of the two faces.
+    let widest = max(half[0], max(half[1], half[2])) + max(half[3], max(half[4], half[5]));
+    let band = (1. + AHEAD) * widest + max(room[0], max(room[1], room[2])) + max(room[3], max(room[4], room[5]));
+    let one_p = mat3x3f(at[0], at[1], at[2]);
+    let two_p = mat3x3f(at[3], at[4], at[5]);
+    let one_way = mat3x3f(way[0], way[1], way[2]);
+    let two_way = mat3x3f(way[3], way[4], way[5]);
+    for (var side = 0u; side < 2u; side++) {
+        let k = 3u * side;
+        let n = unit(cross(at[k + 1u] - at[k], at[k + 2u] - at[k]));
+        let a = n * one_p;
+        let b = n * two_p;
+        let a_end = a + n * one_way;
+        let b_end = b + n * two_way;
+        let up = min(lowest(a) - highest(b), lowest(a_end) - highest(b_end));
+        let down = min(lowest(b) - highest(a), lowest(b_end) - highest(a_end));
+        if max(up, down) > band { return; }
+    }
+    for (var side = 0u; side < 2u; side++) {
+        let a = 3u * side;
+        let b = 3u - a;
+        let corners = select(two.corners, one.corners, side == 0u);
+        let thin = max(half[b], max(half[b + 1u], half[b + 2u]));
+        let slack_b = max(room[b], max(room[b + 1u], room[b + 2u]));
+        for (var k = 0u; k < 3u; k++) {
+            let i = a + k;
+            if (corners >> k & 1u) == 0u || own[i] == own[b] || own[i] == own[b + 1u] || own[i] == own[b + 2u] { continue; }
+            let thick = half[i] + thin;
+            note(vec4u(ids[i], ids[b], ids[b + 1u], ids[b + 2u]), false, ids[i], select(f, g, side == 0u),
+                mat4x3f(at[i], at[b], at[b + 1u], at[b + 2u]), mat4x3f(way[i], way[b], way[b + 1u], way[b + 2u]),
+                (1. + AHEAD) * thick + room[i] + slack_b, thick);
+        }
+    }
+    for (var k = 0u; k < 3u; k++) {
+        if (one.sides[k] & EDGES) != 0u { continue; }
+        let a = k;
+        let b = (k + 1u) % 3u;
+        for (var l = 0u; l < 3u; l++) {
+            if (two.sides[l] & EDGES) != 0u { continue; }
+            let c = 3u + l;
+            let d = 3u + (l + 1u) % 3u;
+            if own[a] == own[c] || own[a] == own[d] || own[b] == own[c] || own[b] == own[d] { continue; }
+            let thick = max(half[a], half[b]) + max(half[c], half[d]);
+            note(vec4u(ids[a], ids[b], ids[c], ids[d]), true, u.counts.x + one.sides[k], two.sides[l],
+                mat4x3f(at[a], at[b], at[c], at[d]), mat4x3f(way[a], way[b], way[c], way[d]),
+                (1. + AHEAD) * thick + max(room[a], room[b]) + max(room[c], room[d]), thick);
+        }
+    }
+}
 
+/// One walk through the boxes for four faces that lie together. What it finds is
+/// looked at in a second pass, or the longest walk would hold up all others.
 @compute @workgroup_size(64)
-fn find_faces(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
-    let i = item(group, groups, local);
-    if i >= u.counts.x { return; }
-    let a = searched[i];
-    let from_ = a[0].xyz;
-    let to_ = from_ + a[1].w * a[1].xyz;
-    let room = margin(traits[i].x) + a[0].w;
-    let lo = min(from_, to_) - room;
-    let hi = max(from_, to_) + room;
-    let own = kin(i);
+fn find(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+    let first = tune.leaves + 4u * item(group, groups, local);
+    let end = tune.leaves + arrayLength(&faces);
+    if first >= end { return; }
+    // The boxes hold the paths and the slack of their faces.
+    let reach = 2. * (1. + AHEAD) * tune.reach;
+    var lo = vec3f(3e38);
+    var hi = vec3f(-3e38);
+    for (var m = first; m < min(first + 4u, end); m++) {
+        lo = min(lo, nodes[m].lo - reach);
+        hi = max(hi, nodes[m].hi + reach);
+    }
     var n = 0u;
     loop {
         let node = nodes[n];
         let hit = bvh_overlaps(node, lo, hi);
         let inner = node.primitive == BVH_INNER;
         if hit && !inner {
-            let f = faces[node.primitive].ids;
-            if kin(f.x) != own && kin(f.y) != own && kin(f.z) != own {
-                note(vec4u(i, f), false, i, node.primitive);
+            for (var m = first; m < min(first + 4u, n); m++) {
+                let own = nodes[m];
+                if bvh_overlaps(node, own.lo - reach, own.hi + reach) {
+                    let k = 2u * atomicAdd(&counts[MEETS], 1u);
+                    if k + 1u < arrayLength(&near) {
+                        near[k] = own.primitive;
+                        near[k + 1u] = node.primitive;
+                    }
+                }
             }
         }
         n = bvh_next(n, hit && inner);
@@ -170,36 +258,9 @@ fn find_faces(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) grou
 }
 
 @compute @workgroup_size(64)
-fn find_edges(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
+fn compare(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {
     let i = item(group, groups, local);
-    if i >= tune.edges { return; }
-    let e = features[u.counts.x + i].xy;
-    let a = searched[e.x];
-    let b = searched[e.y];
-    let far = a[1].w;
-    let room = margin(max(traits[e.x].x, traits[e.y].x)) + max(a[0].w, b[0].w);
-    let lo = min(min(a[0].xyz, a[0].xyz + far * a[1].xyz), min(b[0].xyz, b[0].xyz + far * b[1].xyz)) - room;
-    let hi = max(max(a[0].xyz, a[0].xyz + far * a[1].xyz), max(b[0].xyz, b[0].xyz + far * b[1].xyz)) + room;
-    let own = vec2u(kin(e.x), kin(e.y));
-    var n = 0u;
-    loop {
-        let node = nodes[n];
-        let hit = bvh_overlaps(node, lo, hi);
-        let inner = node.primitive == BVH_INNER;
-        if hit && !inner {
-            let sides = faces[node.primitive].sides;
-            for (var k = 0u; k < 3u; k++) {
-                // Every edge is listed by one face, and each pair by its lower edge.
-                let j = sides[k];
-                if (j & EDGES) != 0u || j <= i { continue; }
-                let f = features[u.counts.x + j].xy;
-                if any(own == vec2u(kin(f.x))) || any(own == vec2u(kin(f.y))) { continue; }
-                note(vec4u(e, f), true, u.counts.x + i, j);
-            }
-        }
-        n = bvh_next(n, hit && inner);
-        if n == 0u { break; }
-    }
+    if i < atomicLoad(&counts[MEETS]) { meet(near[2u * i], near[2u * i + 1u]); }
 }
 
 // Contacts -------------------------------------------------------------------
@@ -220,40 +281,60 @@ fn touch(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     let pair = pairs[i];
     let edge = (pair.ids.x & EDGES) != 0u;
     let ids = vec4u(pair.ids.x & ~EDGES, pair.ids.yzw);
+    if caught(ids) {
+        pushes[i] = vec4f(0.);
+        return;
+    }
     let o = origin[ids.x].xyz;
     let p = mat4x3f(vec3f(0.), origin[ids.y].xyz - o, origin[ids.z].xyz - o, origin[ids.w].xyz - o);
-    let m0 = moved[ids.x];
-    let m1 = moved[ids.y];
-    let m2 = moved[ids.z];
-    let m3 = moved[ids.w];
-    let q = p + mat4x3f(vec3f(0.), m1.xyz - m0.xyz, m2.xyz - m0.xyz, m3.xyz - m0.xyz);
+    let x0 = x[ids.x];
+    let x1 = x[ids.y];
+    let x2 = x[ids.z];
+    let x3 = x[ids.w];
+    let q = mat4x3f(vec3f(0.), x1.xyz - x0.xyz, x2.xyz - x0.xyz, x3.xyz - x0.xyz);
+    let reach = 1e-3 * unpack2x16float(pair.reach);
+    // Most pairs are still apart in the direction in which they last were.
+    let apart = min(slab(pair.axis, p, edge), slab(pair.axis, q, edge));
+    let shift = largest(vec4f(slack[ids.x].y, slack[ids.y].y, slack[ids.z].y, slack[ids.w].y), edge);
+    if apart < reach.y + 2. * tune.reach + shift && tune.mode == 2u { near[atomicAdd(&counts[NEAR], 1u)] = i; }
+    if apart >= reach.y {
+        pushes[i] = vec4f(0.);
+        return;
+    }
     let t0 = traits[ids.x];
     let t1 = traits[ids.y];
     let t2 = traits[ids.z];
     let t3 = traits[ids.w];
     let half = vec4f(t0.x, t1.x, t2.x, t3.x);
-    let most = notice(largest(half, edge), pair.limit);
-    // Most pairs are still apart in the direction in which they last were.
-    if slab(pair.axis, p, edge) >= most && slab(pair.axis, q, edge) >= most {
-        pushes[i] = vec4f(0.);
-        return;
-    }
-    let least = 4. * grid();
-    let first = p * closest(p, edge);
+    let least = 4. * tune.grid;
+    let start = closest(p, edge);
+    let first = p * start;
     var w = closest(q, edge);
     let last = q * w;
     let far = length(last);
     let plane = part(p, q, edge, first, last, LITTLE * least);
     var n = last / max(far, 1e-30);
     let clear = far > 0. && (plane.after > least || turns(p, q, edge, unit(first), n, least));
-    var distance = min(pair.limit, dot(abs(w), half));
+    var distance = min(reach.x, dot(abs(w), half));
     if clear {
         // Keep the direction with the most room at both ends.
         let ahead = min(slab(n, p, edge), slab(n, q, edge));
         pairs[i].axis = select(plane.n, n, ahead > min(plane.before, plane.after));
-        if far >= notice(dot(abs(w), half), pair.limit) {
-            pushes[i] = vec4f(0.);
-            return;
+        if far >= notice(dot(abs(w), half), reach.x) {
+            if length(first) >= notice(dot(abs(start), half), reach.x) {
+                pushes[i] = vec4f(0.);
+                return;
+            }
+            // On their way apart, but others may push them back together.
+            w = start;
+            n = unit(first);
+            distance = min(reach.x, dot(abs(w), half));
+            // Unless they slide past each other: then this direction is no longer the
+            // one that keeps them apart.
+            if dot(n, q * w) < distance {
+                pushes[i] = vec4f(0.);
+                return;
+            }
         }
     } else if plane.after < -1e29 {
         // They touch, as cloth laid flat on cloth may at the start.
@@ -265,8 +346,13 @@ fn touch(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
         n = plane.n;
         let when = clamp(plane.before / max(plane.before - plane.after, 1e-30), 0., 1.);
         w = closest(p + (q - p) * when, edge);
-        distance = min(pair.limit, dot(abs(w), half));
+        distance = min(reach.x, dot(abs(w), half));
         pairs[i].axis = n;
+    }
+    if tune.mode < 2u {
+        atomicStore(&status[MORE], 1u);
+        fail(FAIL_CAPACITY);
+        return;
     }
     let k = atomicAdd(&counts[CONTACTS], 1u);
     if k >= arrayLength(&contacts) { return; }
@@ -274,9 +360,9 @@ fn touch(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     contacts[k] = Contact(ids, w, n, dot(n, p * w), distance, friction.x, friction.y, i);
     // Start from the push of the last substep, so that cloth at rest needs no
     // time to find it again.
-    let push = in_cone(pushes[i].xyz, n, friction.x, friction.y);
+    let push = in_cone(u.keep.y * pushes[i].xyz, n, friction.x, friction.y);
     pushes[i] = vec4f(push, 0.);
-    let mass = vec4f(m0.w, m1.w, m2.w, m3.w);
+    let mass = vec4f(x0.w, x1.w, x2.w, x3.w);
     for (var c = 0u; c < 4u; c++) {
         atomicAdd(&sums[8u * ids[c] + 3u], i32(ceil(abs(w[c]) / SHARE)));
         add_motion(ids[c], mass[c] * w[c] * push);
@@ -333,21 +419,31 @@ fn solve(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: v
     if i < atomicLoad(&counts[CONTACTS]) { relax(i); }
 }
 
-/// Vertices take the pushes kept from the last substep and their contact weights.
+/// How each vertex moved so far, and its contact weights. The free flight began
+/// with the pushes of the last substep; what is left of them takes their place.
 @compute @workgroup_size(256)
 fn settle(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if i >= u.counts.x { return; }
-    let load = atomicExchange(&sums[8u * i + 3u], 0);
-    if load == 0 { return; }
-    lifted[i].w = SHARE * f32(load);
-    moved[i] += vec4f(take(i), 0.);
+    let p = x[i];
+    let lift = repair[i].xyz;
+    var load = atomicExchange(&sums[8u * i + 3u], 0);
+    var way = p.xyz - origin[i].xyz - lift;
+    if any(pushed[i].xyz != vec3f(0.)) && p.w > 0. {
+        way -= u.keep.y * pushed[i].xyz;
+        load = max(load, 1);
+    }
+    if load != 0 { way += take(i); }
+    moved[i] = vec4f(way, p.w);
+    lifted[i] = vec4f(lift, SHARE * f32(load));
 }
 
 @compute @workgroup_size(256)
 fn apply(@builtin(global_invocation_id) id: vec3u) {
-    let i = id.x;
-    if i >= u.counts.x || lifted[i].w == 0. { return; }
+    if id.x < u.counts.x && lifted[id.x].w > 0. { take_all(id.x); }
+}
+
+fn take_all(i: u32) {
     moved[i] += vec4f(take(i), 0.);
     let at = 8u * i + 4u;
     lifted[i] += vec4f(UNIT * vec3f(vec3i(
@@ -355,4 +451,18 @@ fn apply(@builtin(global_invocation_id) id: vec3u) {
         atomicExchange(&sums[at + 1u], 0),
         atomicExchange(&sums[at + 2u], 0),
     )), 0.);
+}
+
+/// The last of the steps leaves the pushes for the next substep.
+@compute @workgroup_size(256)
+fn apply_last(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if i >= u.counts.x { return; }
+    if lifted[i].w == 0. {
+        pushed[i] = vec4f(0.);
+        return;
+    }
+    take_all(i);
+    let free = x[i].xyz - origin[i].xyz - repair[i].xyz - u.keep.y * pushed[i].xyz;
+    if moved[i].w > 0. { pushed[i] = vec4f(moved[i].xyz - free, dot(moved[i].xyz, SKEW)); }
 }
