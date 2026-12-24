@@ -2,12 +2,16 @@
 //!
 //! 100% domain-agnostic host loader, TOML manifest discovery, packed little-endian
 //! binary codecs (`BPN2`, `BOV1`, `BVE1`, `BEV2`, `BLV2`), and `dlopen` C ABI bridge.
+//! Version 3 evaluator output, actor inputs and libraries live in [`crate::eval_v3`].
 //! Zero JSON on hot paths, wire frames, manifests, state slots, panels, overlays, or evals.
 
+use crate::eval_v3::{
+    ApplyResult, ChannelKind, LibraryItem, decode_apply, decode_library,
+};
 use libloading::Library;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -40,6 +44,9 @@ pub const BA_EXT_OP_UNDOABLE: u32 = 1 << 2;
 pub const BA_EXT_EVAL_OUTPUTS_MESH: u32 = 1 << 0;
 pub const BA_EXT_EVAL_OUTPUTS_BONES: u32 = 1 << 1;
 pub const BA_EXT_EVAL_OUTPUTS_EXPORT: u32 = 1 << 2;
+
+/// Run an actor's setup callback again whenever its state changes.
+pub const BA_EXT_ACTOR_SETUP_ON_STATE: u32 = 1 << 0;
 
 pub const ENV_BA_EXTENSIONS_DIR: &str = "BA_EXTENSIONS_DIR";
 
@@ -574,8 +581,89 @@ pub struct BaExtDescriptor {
 
     pub overlays: *const BaExtOverlayDesc,
     pub overlay_count: usize,
+
+    pub actors: *const BaExtActorDesc,
+    pub actor_count: usize,
+
+    pub libraries: *const BaExtLibraryDesc,
+    pub library_count: usize,
 }
 
+/// Bytes of the first published descriptor, before `actors`.
+const DESCRIPTOR_MIN_BYTES: usize = std::mem::offset_of!(BaExtDescriptor, actors);
+
+#[repr(C)]
+pub struct BaExtChannelDesc {
+    pub name: *const c_char,
+    pub kind: u32,
+    pub flags: u32,
+    pub value: [f32; 4],
+    pub min: f32,
+    pub max: f32,
+}
+
+type ActorSetupFn =
+    unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const u8, usize) -> i32;
+type LibraryListFn = unsafe extern "C" fn(*mut c_void, *mut BaExtBuffer) -> i32;
+type LibraryApplyFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const u8,
+    usize,
+    *mut BaExtBuffer,
+) -> i32;
+
+#[repr(C)]
+pub struct BaExtActorDesc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub eval_id: *const c_char,
+    pub channels: *const BaExtChannelDesc,
+    pub channel_count: usize,
+    pub setup: Option<ActorSetupFn>,
+}
+
+#[repr(C)]
+pub struct BaExtLibraryDesc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub library_id: *const c_char,
+    pub title: *const c_char,
+    pub slot_id: *const c_char,
+    pub list: Option<LibraryListFn>,
+    pub apply: Option<LibraryApplyFn>,
+}
+
+/// Copy the elements of a self-sized array: the first `struct_size` is the stride.
+unsafe fn sized_elements<T>(
+    base: *const T,
+    count: usize,
+    ext_id: &str,
+    what: &str,
+) -> NativeExtResult<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let invalid = |detail: String| NativeExtError::InvalidDescriptor {
+        ext_id: ext_id.to_owned(),
+        detail,
+    };
+    if base.is_null() {
+        return Err(invalid(format!("{what} count > 0 but the pointer is NULL")));
+    }
+    let stride = unsafe { base.cast::<u32>().read() } as usize;
+    if stride < size_of::<T>() || !stride.is_multiple_of(align_of::<T>()) {
+        return Err(invalid(format!(
+            "{what} struct_size {stride} is smaller than {} or misaligned",
+            size_of::<T>()
+        )));
+    }
+    Ok((0..count)
+        .map(|i| unsafe { base.byte_add(i * stride).read() })
+        .collect())
+}
+
+type BaExtSetRootFn = unsafe extern "C" fn(*const c_char);
 type BaExtInitFn = unsafe extern "C" fn(*const c_void) -> *const BaExtDescriptor;
 type BloodThreadEnterFn = unsafe extern "C" fn() -> i32;
 type BloodThreadLeaveFn = unsafe extern "C" fn();
@@ -1473,6 +1561,30 @@ pub struct NativeOverlayInfo {
     pub flags: u32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeChannelInfo {
+    pub name: String,
+    pub kind: ChannelKind,
+    pub flags: u32,
+    pub value: [f32; 4],
+    pub range: [f32; 2],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeActorInfo {
+    pub eval_id: String,
+    pub flags: u32,
+    pub channels: Vec<NativeChannelInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeLibraryInfo {
+    pub library_id: String,
+    pub title: String,
+    pub slot_id: String,
+    pub flags: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeExtInfo {
     pub ext_id: String,
@@ -1485,8 +1597,14 @@ pub struct NativeExtInfo {
     pub evaluators: Vec<NativeEvaluatorInfo>,
     pub panels: Vec<NativePanelInfo>,
     pub overlays: Vec<NativeOverlayInfo>,
+    /// Directory holding `extension.toml`, or the library's own directory.
+    pub root_dir: PathBuf,
+    pub actors: Vec<NativeActorInfo>,
+    pub libraries: Vec<NativeLibraryInfo>,
 }
 
+/// Loaded extensions as `BLV2`. The package root and the actor and library
+/// tables are host-side only: this wire format is fixed at version 2.
 pub fn encode_ext_list_v2(list: &[NativeExtInfo]) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.u32(MAGIC_EXT_LIST_V2);
@@ -1616,6 +1734,9 @@ pub fn decode_ext_list_v2(bytes: &[u8]) -> NativeExtResult<Vec<NativeExtInfo>> {
             evaluators,
             panels,
             overlays,
+            root_dir: PathBuf::new(),
+            actors: Vec::new(),
+            libraries: Vec::new(),
         });
     }
     r.finish()?;
@@ -1711,7 +1832,10 @@ impl BloodHooks {
 
 pub struct LoadedNativeExt {
     _lib: Library,
-    desc: *const BaExtDescriptor,
+    /// Host copy, zero past the fields the extension was compiled with.
+    desc: Box<BaExtDescriptor>,
+    setups: Vec<Option<ActorSetupFn>>,
+    library_calls: Vec<(Option<LibraryListFn>, Option<LibraryApplyFn>)>,
     hooks: BloodHooks,
     pub info: NativeExtInfo,
     pub blood_package: Option<BloodPackageSpec>,
@@ -1724,14 +1848,12 @@ unsafe impl Sync for LoadedNativeExt {}
 
 impl Drop for LoadedNativeExt {
     fn drop(&mut self) {
-        if !self.desc.is_null() {
-            let d = unsafe { &*self.desc };
-            if let Some(shutdown) = d.shutdown {
-                let _ = self.hooks.invoke(&format!("{}.shutdown", self.info.ext_id), || {
-                    unsafe { shutdown(d.ext_ctx) };
-                    BA_EXT_OK
-                });
-            }
+        let d = &self.desc;
+        if let Some(shutdown) = d.shutdown {
+            let _ = self.hooks.invoke(&format!("{}.shutdown", self.info.ext_id), || {
+                unsafe { shutdown(d.ext_ctx) };
+                BA_EXT_OK
+            });
         }
     }
 }
@@ -1746,8 +1868,13 @@ impl LoadedNativeExt {
         lib_path: &Path,
         host_api: *const c_void,
         blood_package: Option<BloodPackageSpec>,
+        package_root: Option<&Path>,
     ) -> NativeExtResult<Self> {
         let canonical = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+        let root = package_root
+            .or_else(|| canonical.parent())
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
         let lib = unsafe { Library::new(&canonical) }.map_err(|e| NativeExtError::LoadLibrary {
             path: canonical.clone(),
             message: e.to_string(),
@@ -1769,6 +1896,21 @@ impl LoadedNativeExt {
             trap_msg: unsafe { lib.get::<BloodTrapMsgFn>(b"blood_last_trap_msg\0").ok().map(|s| *s) },
         };
 
+        if let Ok(set_root) = unsafe { lib.get::<BaExtSetRootFn>(b"ba_ext_set_root\0") } {
+            let set_root = *set_root;
+            let text = root
+                .to_str()
+                .and_then(|text| CString::new(text).ok())
+                .ok_or_else(|| NativeExtError::LoadLibrary {
+                    path: canonical.clone(),
+                    message: "the package path is not valid UTF-8".to_owned(),
+                })?;
+            hooks.invoke("ba_ext_set_root", || {
+                unsafe { set_root(text.as_ptr()) };
+                BA_EXT_OK
+            })?;
+        }
+
         let mut raw_desc: *const BaExtDescriptor = ptr::null();
         hooks.invoke("ba_ext_init", || {
             raw_desc = unsafe { init_fn(host_api) };
@@ -1781,22 +1923,33 @@ impl LoadedNativeExt {
                 detail: "ba_ext_init returned NULL".to_owned(),
             });
         }
-        let d = unsafe { &*raw_desc };
-        if d.abi_version != BA_EXT_ABI_VERSION {
+        let [abi_version, struct_size] = unsafe { raw_desc.cast::<[u32; 2]>().read() };
+        if abi_version != BA_EXT_ABI_VERSION {
             return Err(NativeExtError::AbiMismatch {
                 path: canonical,
                 expected: BA_EXT_ABI_VERSION,
-                actual: d.abi_version,
+                actual: abi_version,
             });
         }
-        let min_size = std::mem::size_of::<BaExtDescriptor>();
-        if (d.struct_size as usize) < min_size {
+        if (struct_size as usize) < DESCRIPTOR_MIN_BYTES {
             return Err(NativeExtError::StructSizeTooSmall {
                 path: canonical,
-                min: min_size,
-                actual: d.struct_size,
+                min: DESCRIPTOR_MIN_BYTES,
+                actual: struct_size,
             });
         }
+        // SAFETY: every field is an integer or a nullable pointer, so zero is
+        // valid, and struct_size bytes of the extension's descriptor exist.
+        let desc = unsafe {
+            let mut desc = Box::new(std::mem::zeroed::<BaExtDescriptor>());
+            ptr::copy_nonoverlapping(
+                raw_desc.cast::<u8>(),
+                ptr::from_mut(desc.as_mut()).cast::<u8>(),
+                size_of::<BaExtDescriptor>().min(struct_size as usize),
+            );
+            desc
+        };
+        let d = desc.as_ref();
 
         let ext_id = unsafe { cstr_req(d.ext_id, "<unknown>", "ext_id") }?;
         let version = unsafe { cstr_req(d.version, &ext_id, "version") }?;
@@ -1898,6 +2051,63 @@ impl LoadedNativeExt {
             }
         }
 
+        let mut actors = Vec::new();
+        let mut setups = Vec::new();
+        for item in unsafe { sized_elements(d.actors, d.actor_count, &ext_id, "actor") }? {
+            let eval_id = unsafe { cstr_req(item.eval_id, &ext_id, "actor.eval_id") }?;
+            if !evaluators.iter().any(|e: &NativeEvaluatorInfo| e.eval_id == eval_id) {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: format!("actor names unknown evaluator '{eval_id}'"),
+                });
+            }
+            if item.channel_count > 0 && item.channels.is_null() {
+                return Err(NativeExtError::InvalidDescriptor {
+                    ext_id,
+                    detail: format!("actor '{eval_id}' has channels but a NULL pointer"),
+                });
+            }
+            let mut channels: Vec<NativeChannelInfo> = Vec::new();
+            for index in 0..item.channel_count {
+                let c = unsafe { &*item.channels.add(index) };
+                let name = unsafe { cstr_req(c.name, &ext_id, "channel.name") }?;
+                let kind = ChannelKind::from_code(c.kind)
+                    .filter(|_| {
+                        !name.is_empty()
+                            && c.value.iter().chain([&c.min, &c.max]).all(|v| v.is_finite())
+                            && channels.iter().all(|other| other.name != name)
+                    })
+                    .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                        ext_id: ext_id.clone(),
+                        detail: format!("actor '{eval_id}' has an invalid channel '{name}'"),
+                    })?;
+                channels.push(NativeChannelInfo {
+                    name,
+                    kind,
+                    flags: c.flags,
+                    value: c.value,
+                    range: [c.min, c.max],
+                });
+            }
+            setups.push(item.setup);
+            actors.push(NativeActorInfo {
+                eval_id,
+                flags: item.flags,
+                channels,
+            });
+        }
+        let mut libraries = Vec::new();
+        let mut library_calls = Vec::new();
+        for item in unsafe { sized_elements(d.libraries, d.library_count, &ext_id, "library") }? {
+            libraries.push(NativeLibraryInfo {
+                library_id: unsafe { cstr_req(item.library_id, &ext_id, "library.library_id") }?,
+                title: unsafe { cstr_opt(item.title, &ext_id, "library.title") }?,
+                slot_id: unsafe { cstr_opt(item.slot_id, &ext_id, "library.slot_id") }?,
+                flags: item.flags,
+            });
+            library_calls.push((item.list, item.apply));
+        }
+
         let info = NativeExtInfo {
             ext_id,
             version,
@@ -1909,11 +2119,16 @@ impl LoadedNativeExt {
             evaluators,
             panels,
             overlays,
+            root_dir: root,
+            actors,
+            libraries,
         };
 
         Ok(Self {
             _lib: lib,
-            desc: raw_desc,
+            desc,
+            setups,
+            library_calls,
             hooks,
             info,
             blood_package,
@@ -1921,7 +2136,81 @@ impl LoadedNativeExt {
     }
 
     fn desc(&self) -> &BaExtDescriptor {
-        unsafe { &*self.desc }
+        &self.desc
+    }
+
+    fn check(target: &str, status: i32, what: &str) -> NativeExtResult<()> {
+        if status == BA_EXT_OK {
+            return Ok(());
+        }
+        Err(NativeExtError::CallFailed {
+            target: target.to_owned(),
+            status,
+            detail: format!("{what} returned non-zero status"),
+        })
+    }
+
+    fn actor_setup(
+        &self,
+        idx: usize,
+        scene_handle: u64,
+        entity: &str,
+        state: &[u8],
+    ) -> NativeExtResult<bool> {
+        let Some(setup) = self.setups[idx] else {
+            return Ok(false);
+        };
+        let target = format!("{}.setup", self.info.actors[idx].eval_id);
+        let entity = CString::new(entity).map_err(|_| NativeExtError::CallFailed {
+            target: target.clone(),
+            status: BA_EXT_ERR_INVALID_ARG,
+            detail: "entity name contains NUL".to_owned(),
+        })?;
+        let ctx = self.desc.ext_ctx;
+        let status = self.hooks.invoke(&target, || unsafe {
+            setup(ctx, scene_handle, entity.as_ptr(), state.as_ptr(), state.len())
+        })?;
+        Self::check(&target, status, "actor setup")?;
+        Ok(true)
+    }
+
+    fn library_list(&self, idx: usize) -> NativeExtResult<Vec<u8>> {
+        let target = format!("{}.list", self.info.libraries[idx].library_id);
+        let list = self.library_calls[idx]
+            .0
+            .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                ext_id: self.info.ext_id.clone(),
+                detail: format!("'{target}' is NULL"),
+            })?;
+        let ctx = self.desc.ext_ctx;
+        let mut out = HostOutBuf::new();
+        let status = self
+            .hooks
+            .invoke(&target, || unsafe { list(ctx, out.as_mut_ptr()) })?;
+        Self::check(&target, status, "library listing")?;
+        out.into_vec()
+    }
+
+    fn library_apply(&self, idx: usize, item: &str, state: &[u8]) -> NativeExtResult<ApplyResult> {
+        let target = format!("{}.apply", self.info.libraries[idx].library_id);
+        let apply = self.library_calls[idx]
+            .1
+            .ok_or_else(|| NativeExtError::InvalidDescriptor {
+                ext_id: self.info.ext_id.clone(),
+                detail: format!("'{target}' is NULL"),
+            })?;
+        let item = CString::new(item).map_err(|_| NativeExtError::CallFailed {
+            target: target.clone(),
+            status: BA_EXT_ERR_INVALID_ARG,
+            detail: "item id contains NUL".to_owned(),
+        })?;
+        let ctx = self.desc.ext_ctx;
+        let mut out = HostOutBuf::new();
+        let status = self.hooks.invoke(&target, || unsafe {
+            apply(ctx, item.as_ptr(), state.as_ptr(), state.len(), out.as_mut_ptr())
+        })?;
+        Self::check(&target, status, "library apply")?;
+        decode_apply(&out.into_vec()?)
     }
 
     pub fn call_op(
@@ -2216,6 +2505,8 @@ struct RegistryInner {
     evaluators: BTreeMap<String, (String, usize)>,
     panels: BTreeMap<String, (String, usize)>,
     overlays: BTreeMap<String, (String, usize)>,
+    actors: BTreeMap<String, (String, usize)>,
+    libraries: BTreeMap<String, (String, usize)>,
 }
 
 /// Thread-safe generic host registry of loaded `ba-ext` v2 native extensions.
@@ -2239,13 +2530,13 @@ impl NativeExtRegistry {
         path: &Path,
         host_api: *const c_void,
     ) -> NativeExtResult<NativeExtInfo> {
-        let (lib_path, blood_pkg) = if path.is_dir() {
+        let (lib_path, blood_pkg, root) = if path.is_dir() {
             let m = parse_manifest_toml(&path.join("extension.toml"))?;
             let lib = m.library_path.ok_or_else(|| NativeExtError::LoadLibrary {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package)
+            (lib, m.blood_package, Some(m.root_dir))
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2256,12 +2547,13 @@ impl NativeExtRegistry {
                 path: path.to_path_buf(),
                 message: format!("compiled library '{}' not found under extension root", m.library_name),
             })?;
-            (lib, m.blood_package)
+            (lib, m.blood_package, Some(m.root_dir))
         } else {
-            (path.to_path_buf(), None)
+            (path.to_path_buf(), None, None)
         };
 
-        let loaded = Arc::new(unsafe { LoadedNativeExt::load(&lib_path, host_api, blood_pkg) }?);
+        let loaded = Arc::new(unsafe { LoadedNativeExt::load(&lib_path, host_api, blood_pkg, root.as_deref())
+        }?);
         let info = loaded.info.clone();
         let ext_id = info.ext_id.clone();
 
@@ -2317,6 +2609,29 @@ impl NativeExtRegistry {
             }
         }
 
+        for a in &info.actors {
+            if g.actors.contains_key(&a.eval_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "actor",
+                    name: a.eval_id.clone(),
+                });
+            }
+        }
+        for l in &info.libraries {
+            if g.libraries.contains_key(&l.library_id) {
+                return Err(NativeExtError::Duplicate {
+                    kind: "library",
+                    name: l.library_id.clone(),
+                });
+            }
+        }
+
+        for (i, a) in info.actors.iter().enumerate() {
+            g.actors.insert(a.eval_id.clone(), (ext_id.clone(), i));
+        }
+        for (i, l) in info.libraries.iter().enumerate() {
+            g.libraries.insert(l.library_id.clone(), (ext_id.clone(), i));
+        }
         for (i, op) in info.ops.iter().enumerate() {
             g.ops.insert(op.name.clone(), (ext_id.clone(), i));
         }
@@ -2454,6 +2769,73 @@ impl NativeExtRegistry {
             (Arc::clone(&g.exts[ext_id]), *idx)
         };
         ext.eval(idx, slot_bytes, frame, inputs)
+    }
+
+    /// The state slot an evaluator reads, or `None` when it is not loaded.
+    pub fn slot_id_for_evaluator(&self, eval_id: &str) -> Option<String> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, idx) = g.evaluators.get(eval_id)?;
+        Some(g.exts[ext_id].info.evaluators[*idx].slot_id.clone())
+    }
+
+    /// The actor descriptor published for an evaluator, if any.
+    pub fn actor(&self, eval_id: &str) -> Option<NativeActorInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, idx) = g.actors.get(eval_id)?;
+        Some(g.exts[ext_id].info.actors[*idx].clone())
+    }
+
+    /// Run an actor's setup callback. False when it has none.
+    pub fn actor_setup(
+        &self,
+        eval_id: &str,
+        scene_handle: u64,
+        entity: &str,
+        state: &[u8],
+    ) -> NativeExtResult<bool> {
+        let (ext, idx) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let Some((ext_id, idx)) = g.actors.get(eval_id) else {
+                return Ok(false);
+            };
+            (Arc::clone(&g.exts[ext_id]), *idx)
+        };
+        ext.actor_setup(idx, scene_handle, entity, state)
+    }
+
+    fn library(&self, library_id: &str) -> NativeExtResult<(Arc<LoadedNativeExt>, usize)> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (ext_id, idx) =
+            g.libraries
+                .get(library_id)
+                .ok_or_else(|| NativeExtError::NotFound {
+                    kind: "library",
+                    name: library_id.to_owned(),
+                })?;
+        Ok((Arc::clone(&g.exts[ext_id]), *idx))
+    }
+
+    pub fn library_info(&self, library_id: &str) -> NativeExtResult<NativeLibraryInfo> {
+        let (ext, idx) = self.library(library_id)?;
+        Ok(ext.info.libraries[idx].clone())
+    }
+
+    /// The packed `BLB1` listing, checked before it is returned.
+    pub fn library_listing(&self, library_id: &str) -> NativeExtResult<(Vec<u8>, Vec<LibraryItem>)> {
+        let (ext, idx) = self.library(library_id)?;
+        let bytes = ext.library_list(idx)?;
+        let items = decode_library(&bytes)?;
+        Ok((bytes, items))
+    }
+
+    pub fn library_apply(
+        &self,
+        library_id: &str,
+        item_id: &str,
+        state: &[u8],
+    ) -> NativeExtResult<ApplyResult> {
+        let (ext, idx) = self.library(library_id)?;
+        ext.library_apply(idx, item_id, state)
     }
 
     pub fn build_panel(&self, panel_id: &str, slot_bytes: &[u8]) -> NativeExtResult<Vec<u8>> {

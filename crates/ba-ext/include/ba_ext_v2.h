@@ -30,6 +30,9 @@ extern "C" {
 #define BA_EXT_MAGIC_OVERLAY_V1     0x31564F42u /* "BOV1" — baku.overlay/1 */
 #define BA_EXT_MAGIC_EVAL_V2        0x32564542u /* "BEV2" — realtime evaluator output */
 #define BA_EXT_MAGIC_OVERLAY_EVT_V1 0x31455642u /* "BVE1" — overlay interaction event */
+#define BA_EXT_MAGIC_INPUTS_V1      0x31494342u /* "BCI1" — evaluator inputs from the host */
+#define BA_EXT_MAGIC_LIBRARY_V1     0x31424C42u /* "BLB1" — library listing */
+#define BA_EXT_MAGIC_APPLY_V1       0x31414C42u /* "BLA1" — library apply result */
 
 /* Status Codes (aligned with BaStatus in baku.h) */
 #define BA_EXT_OK                   0
@@ -51,6 +54,137 @@ extern "C" {
 #define BA_EXT_EVAL_OUTPUTS_MESH    (1u << 0)
 #define BA_EXT_EVAL_OUTPUTS_BONES   (1u << 1)
 #define BA_EXT_EVAL_OUTPUTS_EXPORT  (1u << 2)
+
+/* ---------------------------------------------------------------------------
+ * BEV2 version 3: evaluator output.
+ *
+ * Version 2 output still decodes. Everything is little-endian and every record,
+ * string and array starts on a 4-byte boundary relative to the payload start.
+ *   str    = u32 byte length, UTF-8 bytes, zero padding to 4 bytes
+ *   record = u32 record_bytes (this field included), then the listed fields
+ * A reader skips what it does not know up to record_bytes, so records can grow.
+ *
+ *   header  u32 magic "BEV2"; u16 version = 3; u16 flags; u64 eval_ns;
+ *           u32 mesh_count, curves_count, bone_count, metric_count;
+ *           u32 export_bytes; u32 reserved = 0;
+ *           then the records in that order, then export_bytes of blob.
+ *
+ *   mesh    u32 record_bytes; u32 flags (BA_EVAL_MESH_*); u64 topology_hash;
+ *           u32 vertex_count, face_count, corner_count;
+ *           u32 uv_count, attribute_count, slot_count;
+ *           u32 subdiv_viewport, subdiv_render;
+ *           u8 color_rgba[4]; f32 roughness, metallic;
+ *           str name; str material[slot_count];
+ *           f32 position[3 * vertex_count];
+ *           f32 normal[3 * vertex_count]    when POINT_NORMALS, or
+ *           f32 normal[3 * corner_count]    when CORNER_NORMALS;
+ *           when TOPOLOGY:
+ *             u32 index[3 * face_count], or index[4 * face_count] when QUADS
+ *               (a fourth index of 0xFFFFFFFF makes the face a triangle);
+ *             u32 face_slot[face_count]     when slot_count > 1;
+ *             u8  face_mask[(face_count + 7) / 8], padded to 4, when FACE_MASK
+ *               (a set bit drops the face: use it for covered skin);
+ *             uv_count * { str name; f32 uv[2 * corner_count]; }
+ *           attribute_count * attribute;
+ *           extras up to record_bytes.
+ *     Corners are listed face by face in index order: three for a triangle, four
+ *     for a quad. An empty or absent material uses color, roughness and metallic.
+ *
+ *   curves  u32 record_bytes; u32 flags (BA_EVAL_CURVES_*); u64 topology_hash;
+ *           u32 point_count, strand_count, attribute_count;
+ *           u8 color_rgba[4]; f32 roughness;
+ *           str name; str material;
+ *           f32 position[3 * point_count];
+ *           f32 radius[point_count]         when TOPOLOGY or RADIUS;
+ *           when TOPOLOGY: u32 offset[strand_count + 1], first 0, last
+ *             point_count, two or more points per strand;
+ *             f32 surface_uv[2 * strand_count] when SURFACE_UV;
+ *           attribute_count * attribute; extras up to record_bytes.
+ *
+ *   attribute  str name; u8 domain (BA_EVAL_DOMAIN_*); u8 components 1..4;
+ *              u16 flags = 0; f32 value[components * elements]
+ *              (1 float, 2 vec2, 3 vector, 4 linear RGBA)
+ *   bone    u32 record_bytes; str name; i32 parent (-1 for a root);
+ *           f32 head[3], tail[3]; f32 world[12] (row-major 3x4)
+ *   metric  u32 record_bytes; str name; f32 value
+ *   extra   u32 tag; u32 payload_bytes; payload, padded to 4
+ *
+ * topology_hash names everything that is not a per-frame value: faces, slots,
+ * masks, UVs, strand offsets and the attributes sent with them. When the inputs
+ * list a hash as resident the evaluator may clear TOPOLOGY and send positions
+ * plus only the attributes and radii that changed. Zero means unnamed: the
+ * record is complete and is rebuilt every time.
+ * ------------------------------------------------------------------------- */
+#define BA_EVAL_VERSION             3u
+
+#define BA_EVAL_MESH_TOPOLOGY       (1u << 0)
+#define BA_EVAL_MESH_QUADS          (1u << 1)
+#define BA_EVAL_MESH_POINT_NORMALS  (1u << 2)
+#define BA_EVAL_MESH_CORNER_NORMALS (1u << 3)
+#define BA_EVAL_MESH_FACE_MASK      (1u << 4)
+#define BA_EVAL_MESH_FLAT           (1u << 5) /* flat shading; default is smooth */
+#define BA_EVAL_MESH_HIDDEN         (1u << 6) /* not rendered, still a collider */
+#define BA_EVAL_MESH_COLLIDER       (1u << 7) /* simulated parts collide with it */
+
+#define BA_EVAL_CURVES_TOPOLOGY     (1u << 0)
+#define BA_EVAL_CURVES_RADIUS       (1u << 1)
+#define BA_EVAL_CURVES_SURFACE_UV   (1u << 2)
+#define BA_EVAL_CURVES_HIDDEN       (1u << 3)
+
+#define BA_EVAL_DOMAIN_POINT        0u /* vertex or curve control point */
+#define BA_EVAL_DOMAIN_CORNER       1u /* meshes */
+#define BA_EVAL_DOMAIN_FACE         2u /* meshes */
+#define BA_EVAL_DOMAIN_STRAND       3u /* curves */
+
+/* Extra "SIM1": secondary motion baked by the host (ba_actor_bake).
+ *   u32 kind (BA_EVAL_SIM_*); u32 flags; u32 substeps (0 = default);
+ *   f32 stiffness 0..1, damping 0..1, gravity (1 = scene), thickness metres,
+ *   friction, mass (kg/m2 for cloth, kg/m3 for strands);
+ *   str pins: a POINT attribute, 1 follows the evaluator and 0 is free.
+ *   Empty pins hold strand roots, and nothing of a cloth. */
+#define BA_EVAL_EXTRA_SIM           0x314D4953u
+#define BA_EVAL_SIM_CLOTH           1u
+#define BA_EVAL_SIM_STRANDS         2u
+#define BA_EVAL_SIM_SELF_COLLIDE    (1u << 0)
+
+/* ---------------------------------------------------------------------------
+ * BCI1: what the host passes as evaluator inputs for a bound actor.
+ *   u32 magic; u16 version = 1; u16 flags = 0;
+ *   f32 frame (with fraction), fps;
+ *   u32 channel_count, resident_count;
+ *   channel_count  * BaExtChannelValue (40 bytes);
+ *   resident_count * u64 topology_hash already held by the host.
+ * Channels declared by the actor descriptor come first, in declaration order.
+ * Every declared channel is always present; an unkeyed one has its default.
+ * ------------------------------------------------------------------------- */
+#define BA_CHANNEL_FLOAT            0u /* v[0] */
+#define BA_CHANNEL_VEC3             1u /* v[0..2] */
+#define BA_CHANNEL_QUAT             2u /* v = xyzw, unit length */
+#define BA_CHANNEL_INT              3u /* id; steps between keys */
+#define BA_CHANNEL_CLIP             4u /* id at time v[0] s, blended from previous_id
+                                          at time v[1] s by weight v[2] 0..1; v[3] speed */
+
+typedef struct BaExtChannelValue {
+    uint64_t name_hash; /* FNV-1a 64 of the UTF-8 name */
+    uint32_t kind;
+    uint32_t reserved;
+    float v[4];
+    uint32_t id;
+    uint32_t previous_id; /* 0xFFFFFFFF when there is nothing to blend from */
+} BaExtChannelValue;
+
+/* ---------------------------------------------------------------------------
+ * BLB1: library listing.
+ *   u32 magic; u16 version = 1; u16 reserved; u32 item_count;
+ *   item  u32 record_bytes; str id, label, category; u32 tag_count; str tag[];
+ *         u32 thumb_format (0 none, 1 PNG, 2 RGBA8), thumb_width, thumb_height,
+ *         thumb_bytes; bytes, padded to 4
+ * BLA1: what applying one item changes.
+ *   u32 magic; u16 version = 1; u16 flags (1 = state follows);
+ *   u32 state_bytes, channel_count; state, padded to 4;
+ *   channel  u32 record_bytes; str name; u32 kind; f32 v[4]; u32 id
+ *            (CLIP: v = start offset s, speed, blend-in s, 0)
+ * ------------------------------------------------------------------------- */
 
 /* baku.panel/2 Control Kinds */
 #define BA_PANEL_CTRL_SLIDER_F32    0u
@@ -185,10 +319,60 @@ typedef struct BaExtOverlayDesc {
     );
 } BaExtOverlayDesc;
 
+/* 6. Actors (`actors[]`): how a bound evaluator is set up and driven.
+ * The first member lets both sides grow the element; it is also the stride. */
+typedef struct BaExtChannelDesc {
+    const char *name;
+    uint32_t kind;     /* BA_CHANNEL_* */
+    uint32_t flags;
+    float value[4];    /* default */
+    float min, max;    /* UI range for FLOAT; equal means unbounded */
+} BaExtChannelDesc;
+
+#define BA_EXT_ACTOR_SETUP_ON_STATE (1u << 0) /* run setup again after a state change */
+
+typedef struct BaExtActorDesc {
+    uint32_t struct_size; /* sizeof(BaExtActorDesc) */
+    uint32_t flags;
+    const char *eval_id;
+    const BaExtChannelDesc *channels;
+    size_t channel_count;
+    /* Optional. Runs once per bind, before the first evaluation, with a live
+     * scene: build materials through the host API here and name them in the
+     * evaluator output. `entity` is the bound object's name. */
+    int32_t (*setup)(
+        void *ext_ctx,
+        uint64_t scene_handle,
+        const char *entity,
+        const uint8_t *slot_ptr,
+        size_t slot_len
+    );
+} BaExtActorDesc;
+
+/* 7. Libraries (`libraries[]`): browsable presets. */
+typedef struct BaExtLibraryDesc {
+    uint32_t struct_size; /* sizeof(BaExtLibraryDesc) */
+    uint32_t flags;
+    const char *library_id;
+    const char *title;
+    const char *slot_id; /* state the items change; nullable */
+    int32_t (*list)(void *ext_ctx, BaExtBuffer *out_listing); /* BLB1 */
+    int32_t (*apply)(
+        void *ext_ctx,
+        const char *item_id,
+        const uint8_t *slot_ptr,
+        size_t slot_len,
+        BaExtBuffer *out_result /* BLA1 */
+    );
+} BaExtLibraryDesc;
+
+/* Smallest descriptor the host accepts: everything before `actors`. */
+#define BA_EXT_DESCRIPTOR_V2_BYTES offsetof(BaExtDescriptor, actors)
+
 /* Root Extension Descriptor returned by `ba_ext_init(const void *host_api)` */
 typedef struct BaExtDescriptor {
     uint32_t abi_version;   /* MUST == BA_EXT_ABI_VERSION (2) */
-    uint32_t struct_size;   /* MUST >= sizeof(BaExtDescriptor) */
+    uint32_t struct_size;   /* sizeof(BaExtDescriptor) the extension was built with */
     const char *ext_id;
     const char *version;
     const char *name;
@@ -210,12 +394,24 @@ typedef struct BaExtDescriptor {
 
     const BaExtOverlayDesc *overlays;
     size_t overlay_count;
+
+    /* Read only when struct_size covers them. */
+    const BaExtActorDesc *actors;
+    size_t actor_count;
+
+    const BaExtLibraryDesc *libraries;
+    size_t library_count;
 } BaExtDescriptor;
 
 /* Single C ABI entrypoint exported by every compiled native extension cdylib.
  * `host_api` points to `const BaHostApi` (from `baku.h`) or NULL when loaded standalone
  * purely for offline evaluation / panel inspection (e.g., inside `baku-ui`). */
 typedef const BaExtDescriptor *(*BaExtInitFn)(const void *host_api);
+
+/* Optional export `ba_ext_set_root`, called once before `ba_ext_init` with the
+ * absolute UTF-8 path of the package: the directory holding extension.toml, or
+ * the library's own directory when it is loaded without a manifest. Copy it. */
+typedef void (*BaExtSetRootFn)(const char *package_root);
 
 #ifdef __cplusplus
 }
