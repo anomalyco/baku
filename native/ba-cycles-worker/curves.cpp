@@ -11,8 +11,12 @@ using namespace ccl;
 void sync_hair_info(Hair *hair)
 {
   const auto *keys = hair->get_position();
-  auto *intercept = hair->attributes.add(ATTR_STD_CURVE_INTERCEPT)->data_for_write<float>();
-  auto *length = hair->attributes.add(ATTR_STD_CURVE_LENGTH)->data_for_write<float>();
+  const auto channel = [&](AttributeStandard std) {
+    auto *attr = hair->attributes.find(std);
+    return (attr ? attr : hair->attributes.add(std))->data_for_write<float>();
+  };
+  auto *intercept = channel(ATTR_STD_CURVE_INTERCEPT);
+  auto *length = channel(ATTR_STD_CURVE_LENGTH);
   for (size_t i = 0; i < hair->num_curves(); ++i) {
     const auto curve = hair->get_curve(i);
     const int start = curve.first_key, end = start + curve.num_keys;
