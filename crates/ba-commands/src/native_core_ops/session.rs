@@ -6,7 +6,6 @@ mod save;
 mod source;
 mod unused;
 
-pub use open::{TextScriptRunner, open_request, set_text_script_runner};
 
 use super::support::{bool_param, i64_param, invalid_state, round, shim, validation};
 use super::{NativeCommandContext, NativeRegistry};
@@ -37,32 +36,6 @@ fn gpu_state(engine: &NativeEngine, config: &BaConfig) -> Value {
         .and_then(|info| info["device"].as_str().map(str::to_string));
     state["cycles_device"] = json!(resolved.unwrap_or_else(|| config.cycles_device.clone()));
     state
-}
-
-/// A save of a published copy of the scene that the session reserved at the path the copy is
-/// published at ([`reserve_published`]), for [`record_published`] once the file is there.
-pub(crate) struct PublishedSave(Option<(ba_edit::lineage::Save, PathBuf)>);
-
-/// Before a copy of the scene is published at `path`: whether the session may write there,
-/// and for a shot of an edit project the save it reserves, as `session.save` to that path
-/// does.
-pub(crate) fn reserve_published(
-    ctx: &NativeCommandContext<'_>,
-    path: &std::path::Path,
-) -> Result<PublishedSave, CommandError> {
-    source::before_save(ctx, path).map(PublishedSave)
-}
-
-/// The copy is at the path [`reserve_published`] reserved: the shot's lineage is recorded and
-/// the session follows it, as after a `session.save` there. `result` is the save's result.
-pub(crate) fn record_published(
-    ctx: &mut NativeCommandContext<'_>,
-    save: PublishedSave,
-    result: &mut Value,
-) {
-    if save.0.is_some() {
-        source::saved(ctx, save.0, false, result);
-    }
 }
 
 fn uptime_s(ctx: &NativeCommandContext<'_>) -> f64 {

@@ -174,7 +174,10 @@ pub fn invert_m3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
     let c01 = m[0][2] * m[2][1] - m[0][1] * m[2][2];
     let c02 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    let det = m[0][0] * c00 + m[1][0] * c02 - m[2][0] * c01;
+    let det = m[0][0] * c00 + m[1][0] * c01 + m[2][0] * c02;
+    if det == 0. || !det.is_finite() {
+        return [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    }
     let inv = 1. / det;
     [
         [c00 * inv, c01 * inv, c02 * inv],
@@ -189,6 +192,35 @@ pub fn invert_m3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
             (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv,
         ],
     ]
+}
+
+pub fn interp_qt(a: Q4, b: Q4, t: f32) -> Q4 {
+    let mut cosom = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let a = if cosom < 0. {
+        cosom = -cosom;
+        [-a[0], -a[1], -a[2], -a[3]]
+    } else {
+        a
+    };
+    let (w0, w1) = if (1. - cosom) > 1e-4 {
+        let omega = safe_acos(cosom);
+        let sinom = omega.sin();
+        (((1. - t) * omega).sin() / sinom, (t * omega).sin() / sinom)
+    } else {
+        (1. - t, t)
+    };
+    let q = [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2],
+        w0 * a[3] + w1 * b[3],
+    ];
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l > 0. {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        unit_qt()
+    }
 }
 
 /// Blender KEY_CARDINAL / KEY_BSPLINE position weights.
@@ -220,11 +252,13 @@ pub fn interpolate_particle(keys: &[V3; 4], t: f32, bspline: bool) -> V3 {
     interp4(keys[0], keys[1], keys[2], keys[3], w)
 }
 
-/// Mean value weights of a convex polygon in the XY plane (interp_weights_poly_v3
-/// with z = 0). Used by psys_uv_to_w with unit square vertices.
-pub fn poly_weights(v: &[[f32; 2]], p: [f32; 2]) -> Vec<f32> {
+/// Zero-allocation mean value weights of a triangle or quad in the XY plane
+/// (matching Blender's `interp_weights_poly_v3` with z = 0).
+#[inline]
+pub fn poly_weights_4(v: &[[f32; 2]], p: [f32; 2]) -> [f32; 4] {
     let n = v.len();
-    let mut w = vec![0.0f32; n];
+    debug_assert!(matches!(n, 3 | 4));
+    let mut w = [0.0f32; 4];
     let dir = |vp: [f32; 2]| -> ([f32; 2], f32) {
         let d = [vp[0] - p[0], vp[1] - p[1]];
         let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -251,19 +285,21 @@ pub fn poly_weights(v: &[[f32; 2]], p: [f32; 2]) -> Vec<f32> {
         d_curr = d_next;
         d_next = dir(v[i_next]);
         let ht = half_tan(d_curr, d_next);
-        w[i_curr] = if d_curr.1 == 0. {
-            0.
-        } else {
-            (ht_prev + ht) / d_curr.1
-        };
+        if d_curr.1 == 0. {
+            w = [0.0; 4];
+            w[i_curr] = 1.0;
+            return w;
+        }
+        w[i_curr] = (ht_prev + ht) / d_curr.1;
         i_curr = i_next;
         i_next += 1;
         ht_prev = ht;
     }
-    let tot: f32 = w.iter().sum();
+    let tot = w[0] + w[1] + w[2] + w[3];
     if tot != 0. {
-        for x in &mut w {
-            *x /= tot;
+        let inv = 1.0 / tot;
+        for x in &mut w[..n] {
+            *x *= inv;
         }
     }
     w

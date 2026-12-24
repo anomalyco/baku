@@ -202,7 +202,7 @@ impl Actor {
         }
     }
 
-    /// Idle: no request in flight on any connection (a `script.run` counts from its arrival to
+    /// Idle: no request in flight on any connection (a `program.run` counts from its arrival to
     /// its reply, every render and wait inside it included), no job queued or running, and no
     /// thread at work.
     fn is_idle(&self, shared: &Shared) -> bool {
@@ -967,12 +967,9 @@ fn only_an_unpinned_top_level_sequence_accepts_a_cloud_id() {
     let mut pinned = req.clone();
     pinned.params["worker"] = json!("home");
     assert!(CloudPermit::for_request(&pinned, &Work::Command(admit(&pinned))).is_none());
-    let script = Request::new(
-        "script.run",
-        json!({"code":"await ba.render.sequence({out_dir:'frames'})"}),
-    )
-    .with_id(format!("cloud:{id}"));
-    assert!(CloudPermit::for_request(&script, &Work::Command(admit(&script))).is_none());
+    let still = Request::new("render.frame", json!({"path": "out.png"}))
+        .with_id(format!("cloud:{id}"));
+    assert!(CloudPermit::for_request(&still, &Work::Command(admit(&still))).is_none());
     for invalid in [
         "mcp-1".into(),
         format!("cloud:{id}0"),

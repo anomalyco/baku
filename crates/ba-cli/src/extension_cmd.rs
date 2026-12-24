@@ -359,7 +359,7 @@ fn run_native_v2_rpc(
     cmd: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, CliError> {
-    crate::run_cmd::daemon_exchange(globals, cmd, params)
+    crate::client::daemon_exchange(globals, cmd, params)
 }
 
 fn read_binary_flag(args: &[String]) -> Result<serde_json::Value, CliError> {

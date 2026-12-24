@@ -2,7 +2,7 @@
 //! receives bytes by ordinal. Neither endpoint accepts user output paths.
 use crate::actor::CloudPermit;
 use anyhow::{Context, Result, bail, ensure};
-use ba_commands::handlers::{jobs, script};
+use ba_commands::handlers::jobs;
 use ba_farm::{
     Hash, Id, Unit,
     broker::{Event, Home, RunHandle},
@@ -61,9 +61,7 @@ impl CloudPermit {
     }
 
     pub(crate) fn current() -> Option<Self> {
-        CLOUD
-            .with_borrow(Clone::clone)
-            .filter(|_| !script::in_script())
+        CLOUD.with_borrow(Clone::clone)
     }
 }
 
@@ -532,7 +530,7 @@ impl Client {
         let generation = names.lookup(&self.session)?;
         // Take once here; the broker independently consumes the operation
         // atomically at run start and checks the document and selected peers.
-        let permit = if cloud_sequence(spec) && !script::in_script() {
+        let permit = if cloud_sequence(spec) {
             CLOUD.take().map(|operation| ScopedPermit {
                 scope: names.scope(),
                 operation,

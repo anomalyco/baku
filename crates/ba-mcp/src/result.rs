@@ -194,7 +194,7 @@ pub fn oversized_reply(frame: &Value, bytes: usize) -> Option<Value> {
             ),
         )
         .with_hint(
-            "Return less per call: write large data to a file (script_run: fs.write) and return \
+            "Return less per call: write large data to a file and return \
              its path, or narrow the request (limit, name_prefix, detail). Check the scene \
              before repeating a change.",
         );

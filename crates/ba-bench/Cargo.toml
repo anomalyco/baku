@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ba-commands = { path = "../ba-commands", features = ["script"] }
+ba-commands = { path = "../ba-commands" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-imaging = { path = "../ba-imaging" }
 ba-protocol = { path = "../ba-protocol" }

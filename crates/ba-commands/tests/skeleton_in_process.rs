@@ -48,7 +48,7 @@ fn in_process_skeleton_smoke_gpu_free() {
         .unwrap();
     assert_eq!(
         info["registered_commands"].as_u64().unwrap() as usize,
-        specs.all().len()
+        handlers.names().len()
     );
 
     handlers
@@ -64,21 +64,6 @@ fn in_process_skeleton_smoke_gpu_free() {
     let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     eng.mesh_upload("Tri", &verts, &[0, 1, 2], &[3], true)
         .unwrap();
-    #[cfg(feature = "script")]
-    {
-        let r = handlers
-            .dispatch(
-                "script.run",
-                &json!({"code": "const o = D.objects.get('Tri'); o['jaw_open'] = 0.75; return o['jaw_open'];"}),
-                &mut eng,
-                &mut state,
-                &mut cfg,
-                &specs,
-            )
-            .unwrap();
-        assert!((r["result"].as_f64().unwrap() - 0.75).abs() < 1e-6);
-    }
-
     let tmp = std::env::temp_dir().join("ba_rs_skeleton_test.blend");
     let saved = handlers
         .dispatch(

@@ -125,7 +125,7 @@ fn is_hidden(ctx: &EngineCtx<'_>, obj: Handle) -> Result<bool> {
     json_bool(&viewport, "hide_viewport")
 }
 
-fn light_data_and_object(ctx: &mut EngineCtx<'_>, id: u32) -> Result<(Handle, Handle)> {
+pub(crate) fn light_data_and_object(ctx: &mut EngineCtx<'_>, id: u32) -> Result<(Handle, Handle)> {
     ctx.resolve_light(id)
 }
 
@@ -488,7 +488,7 @@ pub(crate) fn light_key_temperature(
     Ok(())
 }
 
-fn camera_view(ctx: &mut EngineCtx<'_>) -> Result<(Handle, Handle)> {
+pub(crate) fn camera_view(ctx: &mut EngineCtx<'_>) -> Result<(Handle, Handle)> {
     let scene = ctx.engine.active_scene().map_err(shim_err)?;
     if let Some(obj) = ctx.engine.ptr(scene, "camera").map_err(shim_err)? {
         let data = ctx

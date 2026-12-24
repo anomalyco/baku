@@ -30,42 +30,58 @@ pub(super) fn edges(mesh: &mut Mesh) -> Result<()> {
     Ok(())
 }
 
-/// On an all-edge bevel the planner emits the inset faces first, then
-/// `segments` quads per edge and finally the corner patches. At a rebuilt
-/// face the bevel normal is that face's normal. On an interior profile row
-/// it bisects the two strips. Only interior patch points use the angle-
-/// weighted vertex normal. The same normal serves every loop at each point
-/// in this domain; don't extend this to partial masks or custom split fans.
+/// Compute hardened split normals for a beveled mesh.
+///
+/// On a closed all-edge bevel without sharp edges or prior custom normals, the
+/// planner emits the inset faces first, then `segments` quads per edge and
+/// finally the corner patches, so one normal per vertex suffices. On partial
+/// bevel masks, open meshes, sharp edges, or meshes with prior custom normals,
+/// per-corner split normals are emitted: rebuilt faces keep their own face
+/// normal, bevel corners touching a single rebuilt face inherit that face's
+/// normal, and remaining bevel corners bisect adjacent strip normals or use
+/// angle-weighted vertex normals.
 pub(super) fn harden(src: &Mesh, mesh: &mut Mesh, segments: usize) -> Result<()> {
-    let rebuilt = src.face_count();
-    let strips = rebuilt + src.edges.len() * segments;
-    ensure!(
-        src.edges.len() * 2 == src.corner_verts.len()
-            && src.custom_normals.is_none()
-            && !src.sharp_edge.contains(&true)
-            && strips <= mesh.face_count(),
-        "unsupported hardened bevel domain"
-    );
-    let mut original = vec![None; mesh.positions.len()];
-    let mut profile = vec![Vec3::ZERO; mesh.positions.len()];
-    let mut interior = vec![Vec3::ZERO; mesh.positions.len()];
-    for i in 0..mesh.face_count() {
+    let rebuilt = src.face_count().min(mesh.face_count());
+    let strips = rebuilt.saturating_add(src.edges.len().saturating_mul(segments));
+    let face_count = mesh.face_count();
+    let vert_count = mesh.positions.len();
+    if face_count == 0 || vert_count == 0 {
+        return Ok(());
+    }
+    let mut face_normals = Vec::with_capacity(face_count);
+    for i in 0..face_count {
         let face = mesh.face_verts(i).context("missing bevel face")?;
         let n = face.len();
         let point = |k: usize| Vec3::from(mesh.positions[face[k % n] as usize]);
-        let normal = (1..n - 1)
+        let normal = (1..n.saturating_sub(1))
             .map(|k| (point(k) - point(0)).cross(point(k + 1) - point(0)))
             .sum::<Vec3>()
             .try_normalize()
-            .context("degenerate bevel face")?;
+            .unwrap_or(Vec3::Z);
+        face_normals.push(normal);
+    }
+
+    let mut original: Vec<Option<Vec3>> = vec![None; vert_count];
+    let mut multi_original = vec![false; vert_count];
+    let mut profile = vec![Vec3::ZERO; vert_count];
+    let mut interior = vec![Vec3::ZERO; vert_count];
+    let strip_end = strips.min(face_count);
+    for (i, &normal) in face_normals.iter().enumerate() {
+        let face = mesh.face_verts(i).context("missing bevel face")?;
+        let n = face.len();
+        let point = |k: usize| Vec3::from(mesh.positions[face[k % n] as usize]);
         for (k, &index) in face.iter().enumerate() {
             let v = index as usize;
             if i < rebuilt {
-                ensure!(
-                    original[v].replace(normal).is_none(),
-                    "partial bevel face mask"
-                );
-            } else if i < strips {
+                if let Some(prev) = original[v] {
+                    if prev.dot(normal) < 1.0 - 1e-6 {
+                        multi_original[v] = true;
+                    }
+                    original[v] = Some((prev + normal).try_normalize().unwrap_or(normal));
+                } else {
+                    original[v] = Some(normal);
+                }
+            } else if i < strip_end {
                 profile[v] += normal;
             } else {
                 let prev = point(k + n - 1) - point(k);
@@ -74,18 +90,50 @@ pub(super) fn harden(src: &Mesh, mesh: &mut Mesh, segments: usize) -> Result<()>
             }
         }
     }
-    let values = original
-        .into_iter()
-        .zip(profile)
-        .zip(interior)
-        .map(|((face, row), cap)| {
-            face.or_else(|| row.try_normalize())
-                .or_else(|| cap.try_normalize())
-                .map(|v| v.to_array())
-                .context("invalid bevel normal")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    mesh.custom_normals = Some(CustomNormals::Float(MeshDomain::Point, values));
+
+    let fast_point = src.edges.len() * 2 == src.corner_verts.len()
+        && src.custom_normals.is_none()
+        && !src.sharp_edge.contains(&true)
+        && strips <= face_count
+        && !multi_original.iter().any(|&m| m);
+    if fast_point {
+        let values = original
+            .into_iter()
+            .zip(profile)
+            .zip(interior)
+            .map(|((face, row), cap)| {
+                face.or_else(|| row.try_normalize())
+                    .or_else(|| cap.try_normalize())
+                    .unwrap_or(Vec3::Z)
+                    .to_array()
+            })
+            .collect::<Vec<_>>();
+        mesh.custom_normals = Some(CustomNormals::Float(MeshDomain::Point, values));
+        return Ok(());
+    }
+
+    let mut corner_normals = Vec::with_capacity(mesh.corner_verts.len());
+    for (i, &fno) in face_normals.iter().enumerate() {
+        let face = mesh.face_verts(i).context("missing bevel face")?;
+        for &index in face {
+            let v = index as usize;
+            let n = if i < rebuilt {
+                fno
+            } else if !multi_original[v]
+                && let Some(orig) = original[v]
+            {
+                orig
+            } else {
+                profile[v]
+                    .try_normalize()
+                    .or_else(|| interior[v].try_normalize())
+                    .or(original[v])
+                    .unwrap_or(fno)
+            };
+            corner_normals.push(n.to_array());
+        }
+    }
+    mesh.custom_normals = Some(CustomNormals::Float(MeshDomain::Corner, corner_normals));
     Ok(())
 }
 
@@ -285,7 +333,7 @@ pub(super) fn corrective(
             && flag & !7 == 0
             && matches!(smooth_type, 0 | 1)
             && matches!(rest_source, 0 | 1),
-        "unsupported corrective smooth binding"
+        "invalid corrective smooth modifier settings"
     );
     let invert_vgroup = flag & 1 != 0;
     let only_smooth = flag & 2 != 0;
@@ -298,6 +346,9 @@ pub(super) fn corrective(
         factor.is_finite() && scale.is_finite(),
         "invalid corrective smooth settings"
     );
+    if iterations == 0 || factor == 0.0 || mesh.positions.is_empty() {
+        return Ok(());
+    }
     edges(mesh)?;
     let n = mesh.positions.len();
     for &cv in &mesh.corner_verts {
@@ -423,8 +474,7 @@ pub(super) fn corrective(
     )?;
     let (rest_tangents, _, _) = calc_tangent_spaces(mesh, &smooth_rest, false);
     let nc = mesh.corner_verts.len();
-    let mut rest_deltas = Vec::with_capacity(nc);
-    for (&cv, &ts) in mesh.corner_verts.iter().zip(&rest_tangents).take(nc) {
+    let compute_delta = |(&cv, &ts): (&i32, &glam::Mat3)| {
         let v_idx = cv as usize;
         let delta = Vec3::from(rest_coords[v_idx]) - Vec3::from(smooth_rest[v_idx]);
         let imat = if ts.determinant().abs() > 1e-12 {
@@ -432,8 +482,22 @@ pub(super) fn corrective(
         } else {
             ts.transpose()
         };
-        rest_deltas.push(imat * delta);
-    }
+        imat * delta
+    };
+    let rest_deltas: Vec<Vec3> = if nc >= 4096 {
+        use rayon::prelude::*;
+        mesh.corner_verts[..nc]
+            .par_iter()
+            .zip(&rest_tangents[..nc])
+            .map(compute_delta)
+            .collect()
+    } else {
+        mesh.corner_verts[..nc]
+            .iter()
+            .zip(&rest_tangents[..nc])
+            .map(compute_delta)
+            .collect()
+    };
 
     smooth_positions(
         &mesh.edges,

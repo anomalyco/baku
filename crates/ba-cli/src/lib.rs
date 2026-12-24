@@ -9,7 +9,13 @@ pub mod params;
 #[cfg(feature = "test-hooks")]
 pub mod changelog;
 #[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+mod client;
+#[cfg(feature = "test-hooks")]
 pub mod extension_cmd;
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+mod session;
 #[cfg(feature = "test-hooks")]
 pub mod output;
 #[cfg(feature = "test-hooks")]

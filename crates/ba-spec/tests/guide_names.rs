@@ -19,7 +19,7 @@ fn every_command_the_guide_names_exists() {
     // File extensions that share a stem with a command group (e.g. `scene.blend`)
     // and JS-only helpers on `ba.*` that are not CLI/RPC commands.
     const FILE_EXTS: &[&str] = &[
-        "blend", "glb", "gltf", "png", "exr", "mp4", "wav", "js", "json", "jsonl",
+        "blend", "blood", "glb", "gltf", "png", "exr", "mp4", "wav", "js", "json", "jsonl",
     ];
     const JS_HELPERS: &[&str] = &["ba.camera.frame"];
     for word in words {

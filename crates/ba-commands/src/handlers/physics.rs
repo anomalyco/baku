@@ -3,7 +3,7 @@
 //! and the resident GPU stacks. The module's other entries (`cloth.solve`, `fluid.solve`, ...)
 //! are functions of a program and reach it through [`run`] from `script.run`.
 
-use super::{assets, gpu, jobs};
+use super::{gpu, jobs};
 use crate::native_physics_bake_ops::{self as native, DirectHost, Host, NativeContext};
 use crate::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, GpuMode};
@@ -24,15 +24,7 @@ struct SessionHost<'a> {
 
 impl Host for SessionHost<'_> {
     fn resolve(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
-        let confined = if write {
-            assets::program_roots().map(|jail| assets::output_in(&jail, path))
-        } else {
-            assets::confined_source(path)
-        };
-        match confined {
-            Some(confined) => confined,
-            None => DirectHost::default().resolve(path, write),
-        }
+        DirectHost::default().resolve(path, write)
     }
 
     fn before_write(&mut self, path: &Path) -> Result<(), CommandError> {
@@ -134,6 +126,7 @@ const COMMANDS: &[(&str, HandlerFn)] = &[
 /// The entries a program calls as functions: `ba.cloth.solve(...)`, `ba.fluid.solve(...)`.
 /// `bake` is not one: it is the body of an operator, and as `ba.bake` it would stand where
 /// the `ba.bake.*` commands are.
+#[cfg(test)]
 pub(crate) fn script_functions() -> impl Iterator<Item = &'static str> {
     native::COMMANDS
         .iter()

@@ -1,5 +1,5 @@
 //! Native containment and pixel parity through the installed renderer.
-#![cfg(all(feature = "farm", feature = "script"))]
+#![cfg(feature = "farm")]
 
 use ba_commands::{
     HandlerRegistry, NativeEngine, SessionState, handlers::render::render_farm_unit, render_export,

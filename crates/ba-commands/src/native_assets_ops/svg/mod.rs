@@ -11,21 +11,11 @@ mod geometry;
 mod parser;
 mod util;
 
-#[cfg(feature = "script")]
-use crate::handlers::assets::{Journal, SessionFiles};
-#[cfg(feature = "script")]
-use crate::native_assets_ops::files::FileHost;
-#[cfg(feature = "script")]
-use crate::native_script_ops::HostIoCall;
 use ba_core::dom::{Handle, Kind, NativeEngine};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{DMat3, DVec2};
-#[cfg(feature = "script")]
-use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
-#[cfg(feature = "script")]
-use std::path::Path;
 
 /// Scale factor Blender uses for SVG px -> metres (90 DPI / 1000 mm -> 1/90 in = 0.000282222... m;
 /// stock `io_curve_svg` maps 1 SVG user unit (px at 90 DPI) to `1/90 * 0.0254` metres, then flips Y).
@@ -506,38 +496,3 @@ pub fn import_svg_str(
         .map_err(|e| e.command_error())
 }
 
-/// Host I/O binding for `bpy.ops.import_curve.svg`.
-#[cfg(feature = "script")]
-pub fn import(call: &mut HostIoCall<'_>) -> Result<Value, CommandError> {
-    let raw = call
-        .kwargs
-        .get("filepath")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::ValidationError,
-                "Operator 'import_curve.svg' requires 'filepath'",
-            )
-        })?;
-    let expanded = crate::expand_path(raw, &call.engine.file_path())?;
-    let files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
-    let source = files.source(Path::new(&expanded))?;
-    let bytes = files.read(&source)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Operator 'import_curve.svg': invalid UTF-8: {e}"),
-        )
-    })?;
-    let col_name = source
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "SVG".into());
-    let objects = import_svg_str(call.engine, text, &col_name)?;
-    Ok(json!({
-        "status": "FINISHED",
-        "path": source.to_string_lossy(),
-        "objects": objects,
-    }))
-}

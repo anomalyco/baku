@@ -721,14 +721,7 @@ impl McpServer {
             let arguments = args.cloned().unwrap_or_else(|| json!({}));
             return Ok(crate::edit::call(project, &arguments));
         }
-        // Compatibility spellings for Code Mode clients. The advertised
-        // script_run stays unchanged. ba_exec only accepts the unlisted
-        // commands; it cannot bypass another tool's routing policy.
-        let name = if name == "ba_script" {
-            "script_run"
-        } else {
-            name
-        };
+        // ba_exec only accepts the unlisted commands; it cannot bypass another tool's routing policy.
         let (spec, mut arguments) = if name == "ba_exec" {
             let envelope = args
                 .and_then(Value::as_object)
@@ -789,15 +782,15 @@ impl McpServer {
         {
             arguments["path"] = json!(root.join(id));
         }
-        let blood_cli = command == "script.run_blood"
+        let blood_cli = command == "program.run"
             && !(arguments.get("plugin").is_some()
                 && arguments.get("code").is_none()
                 && arguments.get("path").is_none());
         if blood_cli {
-            return Ok(self.call_script_run_blood_via_cli(&spec, &arguments));
+            return Ok(self.call_program_run_via_cli(&spec, &arguments));
         }
         let blood_base =
-            (command == "script.run_blood").then(|| blood_preview_base(&arguments));
+            (command == "program.run").then(|| blood_preview_base(&arguments));
         if self.stateless() {
             let original = &spec;
             let options = self.routing.as_ref().expect("modern router");
@@ -822,7 +815,7 @@ impl McpServer {
                             (ms * 1000.0 + self.queue_wait.as_secs_f64() * 1e6).round() / 1000.0
                         );
                     }
-                    if command == "script.run_blood" {
+                    if command == "program.run" {
                         populate_blood_previews(
                             &mut reply.value,
                             blood_base.as_deref().unwrap_or_else(|| Path::new(".")),
@@ -861,7 +854,7 @@ impl McpServer {
             Ok(mut result) => {
                 let build = client.daemon_build();
                 let session = self.current_session();
-                if command == "script.run_blood" {
+                if command == "program.run" {
                     populate_blood_previews(
                         &mut result,
                         blood_base.as_deref().unwrap_or_else(|| Path::new(".")),
@@ -883,7 +876,7 @@ impl McpServer {
         }
     }
 
-    fn call_script_run_blood_via_cli(&self, spec: &CommandSpec, arguments: &Value) -> Value {
+    fn call_program_run_via_cli(&self, spec: &CommandSpec, arguments: &Value) -> Value {
         let stateless = self.stateless();
         let session_arg = arguments.get("session").and_then(Value::as_str);
         let error_response = |error: ClientError| -> Value {
@@ -897,7 +890,7 @@ impl McpServer {
             let Some(session) = session_arg.filter(|s| !s.is_empty()) else {
                 let error = ClientError::new(
                     "VALIDATION_ERROR",
-                    "script_run_blood needs session. Pass the id from session_open/session_reset or call session_list.",
+                    "program_run needs session. Pass the id from session_open/session_reset or call session_list.",
                 )
                 .with_hint(
                     "Call session_list to reconnect. Use session_open or session_reset only to start over.",
@@ -926,7 +919,7 @@ impl McpServer {
             return error_response(
                 ClientError::new(
                     "VALIDATION_ERROR",
-                    "script.run_blood accepts either code or path, not both.",
+                    "program.run accepts either code or path, not both.",
                 )
                 .with_hint("Pass code (source) or path (a .blood file), not both."),
             );
@@ -935,7 +928,7 @@ impl McpServer {
             return error_response(
                 ClientError::new(
                     "VALIDATION_ERROR",
-                    "script.run_blood accepts plugin or code/path, not both.",
+                    "program.run accepts plugin or code/path, not both.",
                 )
                 .with_hint(
                     "Supply either plugin (pre-compiled cache path) or code/path (compiled by MCP).",
@@ -946,7 +939,7 @@ impl McpServer {
             return error_response(
                 ClientError::new(
                     "VALIDATION_ERROR",
-                    "script.run_blood requires one of code, path or plugin.",
+                    "program.run requires one of code, path or plugin.",
                 )
                 .with_hint(
                     "Pass Blood source in code, a .blood file in path, or a pre-compiled cache path in plugin.",
@@ -1443,14 +1436,9 @@ impl McpServer {
         let more = |name: &str| {
             format!("More: {DESCRIBE_TOOL} {{\"command\": \"{name}\", \"full\": true}}")
         };
-        // Command (x.y) or tool (x_y) names, the server's own tools, script.run's functions
+        // Command (x.y) or tool (x_y) names, the server's own tools, helper functions
         // (bulk.*), and names with a client's "ba_" server prefix (ba_scene_inspect).
         let lookup = |name: &str| {
-            let name = if name == "ba_script" {
-                "script_run"
-            } else {
-                name
-            };
             if let Some(mut spec) = unlisted_spec(name) {
                 // Describe what tools/call actually accepts, not an unlisted
                 // dedicated tool. Address the envelope, never its inner params.

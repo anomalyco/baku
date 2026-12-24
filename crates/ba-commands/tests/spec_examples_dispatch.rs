@@ -38,7 +38,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "render.contact_sheet",
     "render.frame",
     "render.sequence",
-    "script.run_blood",
+    "program.run",
     "session.open",
     "session.save",
     "session.shutdown",
@@ -157,7 +157,7 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 continue;
             }
             let mut params = example.params.clone();
-            if spec.name == "script.run" && params["post"]["preview"]["reference"] == "//target.png"
+            if spec.name == "program.run" && params["post"]["preview"]["reference"] == "//target.png"
             {
                 params["root"] = json!(dir);
                 params["post"]["preview"]["reference"] = json!(photo);

@@ -245,7 +245,8 @@ endif()
 
 add_custom_target(stage-runtime ALL
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${BLENDER_DIR}" "-DDEPS=${deps}"
-          "-DKERNEL_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/lib" "-DDEST=${pkg}"
+          "-DKERNEL_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/lib"
+          "-DSHADER_DIR=${PORTABLE_BLENDER_DIR}/5.3/scripts/addons_core/cycles/shader" "-DDEST=${pkg}"
           "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" "-DSLIM=${BA_CYCLES_SLIM}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
   DEPENDS ba-cycles-worker VERBATIM)

@@ -18,7 +18,7 @@ use ba_geonodes_gpu::{
     Array as GnArray, Engine as GnEngine, Mesh as GnMesh, Mirror as GnMirror,
     Solidify as GnSolidify, Topology as GnTopology,
 };
-use ba_native_script::model;
+use ba_shape::model;
 use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;
@@ -82,7 +82,7 @@ fn writer_triangles(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Result<Write
     })
 }
 
-fn geometry_from_triangles(triangles: ba_native_script::Geometry) -> Result<MeshGeometry> {
+fn geometry_from_triangles(triangles: ba_shape::Geometry) -> Result<MeshGeometry> {
     if triangles.positions.is_empty()
         || triangles.indices.is_empty()
         || !finite_positions(&triangles.positions)
@@ -119,7 +119,7 @@ fn geometry_from_triangles(triangles: ba_native_script::Geometry) -> Result<Mesh
     })
 }
 
-fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_native_script::Geometry> {
+fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_shape::Geometry> {
     let mut indices = Vec::new();
     for window in geometry.face_offsets.windows(2) {
         let start = window[0] as usize;
@@ -141,7 +141,7 @@ fn dom_to_triangles(geometry: &MeshGeometry) -> Result<ba_native_script::Geometr
             ]);
         }
     }
-    Ok(ba_native_script::Geometry {
+    Ok(ba_shape::Geometry {
         positions: geometry.positions.clone(),
         indices,
     })
@@ -874,7 +874,7 @@ pub(crate) fn remesh(ctx: &mut EngineCtx<'_>, id: u32, voxel_size: f32) -> Resul
             ..Default::default()
         },
     ))?;
-    let out = ba_native_script::Geometry {
+    let out = ba_shape::Geometry {
         positions: remeshed.positions,
         indices: remeshed.triangles,
     };
@@ -906,7 +906,7 @@ pub(crate) fn decimate(ctx: &mut EngineCtx<'_>, id: u32, ratio: f32) -> Result {
             preserve_sharp: true,
         },
     ))?;
-    let out = ba_native_script::Geometry {
+    let out = ba_shape::Geometry {
         positions: decimated.positions,
         indices: decimated.triangles,
     };
@@ -960,7 +960,7 @@ fn closest_point_on_triangle(point: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 fn apply_shrinkwrap(
     geometry: &mut MeshGeometry,
     source_matrix: Mat4,
-    target: &ba_native_script::Geometry,
+    target: &ba_shape::Geometry,
     offset: f32,
 ) -> Result<()> {
     if target.indices.is_empty() {
@@ -1016,7 +1016,7 @@ fn apply_shrinkwrap(
 fn world_triangles(
     ctx: &mut EngineCtx<'_>,
     obj_h: Handle,
-) -> Result<(ba_native_script::Geometry, Mat4)> {
+) -> Result<(ba_shape::Geometry, Mat4)> {
     let matrix = ctx.world_matrix(obj_h);
     let name = ctx.object_name_str(obj_h);
     let snapshot = ctx.snapshot_for_render(None)?;
@@ -1036,7 +1036,7 @@ fn world_triangles(
             triangle.swap(0, 1);
         }
     }
-    Ok((ba_native_script::Geometry { positions, indices }, matrix))
+    Ok((ba_shape::Geometry { positions, indices }, matrix))
 }
 
 pub(crate) fn shrinkwrap(ctx: &mut EngineCtx<'_>, id: u32, target_id: u32, offset: f32) -> Result {
@@ -1116,7 +1116,7 @@ fn replace_with_triangles(
     ctx: &mut EngineCtx<'_>,
     mesh_h: Handle,
     old: &MeshGeometry,
-    triangles: ba_native_script::Geometry,
+    triangles: ba_shape::Geometry,
 ) -> Result<()> {
     let mut new = geometry_from_triangles(triangles)?;
     let faces = new.face_offsets.len().saturating_sub(1);

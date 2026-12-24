@@ -1,7 +1,7 @@
 /// Run from the checkout root so the gauge path resolves.
 namespace baku.shader_decal
 
-priv fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.sky(0.32,0.38,0.48)?
     let g = s.graph("Weathered steel")?
     let grain = g.node("noise_texture")?.float("scale",5.8)?.float("detail",7.0)?.float("roughness",0.67)?.flag("use_normalize",true)?
@@ -39,8 +39,3 @@ priv fn build(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     })?
 }
 
-pub fn main() -> u8 {
-    provide { baku.Baku, std.sys.Host } {
-        baku.run_cli(baku.Film { device: "OPTIX", width: 1280, height: 800, samples: 96 }) { s => try build(s) }
-    }
-}

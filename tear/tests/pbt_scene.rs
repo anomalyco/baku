@@ -2,35 +2,11 @@
 //! reset session on the shared engine thread, with a private filesystem.
 #[path = "support/scene.rs"]
 mod scene;
-use ba_commands::native_script_ops as script;
 use ba_protocol::{BaConfig, CommandError};
 use scene::{Scene, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
 use tear_pbt::prelude::*;
-
-#[tear_pbt::test(profile = "pr")]
-fn limits() {
-    property(r#gen::u64_range(0..=u32::MAX as u64 + 1), |_, n| {
-        let empty = json!({});
-        prop_assert_eq!(script::max_heap_mb(&empty), 4096);
-        prop_assert_eq!(script::max_objects(&empty), 20_000_000);
-        prop_assert_eq!(script::max_array_length(&empty), 67_108_864);
-        let custom = json!({"max_heap_mb":n,"max_objects":n,"max_array_length":n});
-        prop_assert_eq!(script::max_heap_mb(&custom), n.max(1));
-        for cap in [
-            script::max_objects(&custom),
-            script::max_array_length(&custom),
-        ] {
-            prop_assert_eq!(cap, n.clamp(1, u32::MAX as u64));
-        }
-    })
-    .example(0)
-    .example(u32::MAX as u64 + 1)
-    .property_id("P-SCR-5")
-    .seed(0x0510_0235)
-    .check();
-}
 
 #[tear_pbt::test(profile = "pr")]
 fn binary_rollback() {
@@ -380,8 +356,14 @@ impl ba_commands::render_executor::RenderExecutor for InputLane {
         task: ba_commands::render_executor::Task,
     ) -> Result<ba_commands::render_executor::Outcome, CommandError> {
         use ba_commands::render_executor::{Outcome, Scene};
-        let Scene::Exact { revision, digest, .. } = task.scene;
-        Ok(Outcome::Rendered(json!({"sync":"exact","revision":revision,"digest":digest})))
+        match task.scene {
+            Scene::Exact { revision, digest, .. } => {
+                Ok(Outcome::Rendered(json!({"sync":"exact","revision":revision,"digest":digest})))
+            }
+            Scene::Patch(delta) => Ok(Outcome::Rendered(
+                json!({"sync":"patch","revision":delta.revision,"base_revision":delta.base_revision}),
+            )),
+        }
     }
     fn tick(&mut self) {}
     fn identity(&self) -> Option<Value> {

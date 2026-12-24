@@ -107,7 +107,7 @@ debugging APIs are outside this film interface.
 
 See [the film SDK](../../bindings/blood/SKILL.md) for scene authoring and Cycles stills and sheets.
 
-Copy `bindings/blood/{assets,baku,cli,film,fluid,model,objects,shader}.blood` into your host and include the C symbols
+Copy `bindings/blood/{assets,baku,film,fluid,model,objects,shader}.blood` into your host and include the C symbols
 from the example manifest in its FFI policy. The checked wrappers use `Baku`
 as an explicit service. The manifest's `Link` blocks use `libs: ["ba_ffi"]`
 and `ld_flags` with relative rpaths: `@executable_path/../lib` and

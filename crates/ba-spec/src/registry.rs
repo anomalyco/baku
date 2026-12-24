@@ -76,12 +76,6 @@ impl SpecRegistry {
                 | "scene.lint"
                 | "rigid.solve"
                 | "rigid.presets"
-                | "macro.save"
-                | "macro.record"
-                | "macro.list"
-                | "macro.show"
-                | "macro.rm"
-                | "macro.run"
                 | "mocap.import_bvh"
                 | "mocap.import_smpl"
                 | "mocap.apply_bmot"
@@ -90,7 +84,7 @@ impl SpecRegistry {
         )
     }
 
-    /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
+    /// CLI/daemon diagnostics need no dedicated tool: agents can call them via CLI or ba_exec.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()

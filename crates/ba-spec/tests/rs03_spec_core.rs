@@ -379,12 +379,12 @@ fn core_command_parameter_contracts() {
     );
     assert_err("session.open", json!({"path": ""}), "minLength 1");
     assert_ok("session.open", json!({"path": "/data/scene.blend"}));
-    assert_ok(
+    // allow_scripts and run_scripts are gone: opening never executes embedded scripts.
+    assert_err(
         "session.open",
         json!({"path": "/data/scene.blend", "run_scripts": true}),
+        "unexpected parameter",
     );
-    // allow_scripts is gone: opening never runs Blender's own scripts, and run_scripts is the
-    // only opt-in (Psychoscript, in the confined VM).
     assert_err(
         "session.open",
         json!({"path": "/data/scene.blend", "allow_scripts": true}),
@@ -675,7 +675,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("texture.delight", false, false),
         ("schema.search", false, false),
         ("schema.describe", false, false),
-        ("script.run", true, true),
+        ("program.run", true, true),
     ];
     assert_eq!(expectations.len(), 52);
     for (name, mutating, returns_image) in expectations {

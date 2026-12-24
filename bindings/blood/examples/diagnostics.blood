@@ -63,7 +63,7 @@ priv fn verify_sdk_subsystems() needs { baku.Baku } fails { baku.BaError } {
     s.lint()?
 }
 
-priv fn sample(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     let f = baku.Film { width: 192, height: 192, device: "OPTIX", samples: 8 }
     s.light(baku.area(48.0,1.0).at(-1.0,-1.5,1.8).look_at(0.0,0.0,0.5))?
     let g = s.graph("Signal")?
@@ -96,8 +96,3 @@ priv fn sample(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.render_aovs(f,7,"clay","clay.png")?
 }
 
-pub fn main() -> u8 {
-    provide { baku.Baku, std.sys.Host } {
-        baku.run_cli(baku.Film { width: 384, height: 384, device: "OPTIX" }) { s => try sample(s) }
-    }
-}

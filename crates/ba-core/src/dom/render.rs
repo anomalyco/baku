@@ -314,6 +314,29 @@ impl NativeEngine {
         preview_mesh_inner(&snapshot, Some(&sidecar))
     }
 
+    /// Fast zero-allocation check for whether the active scene has an enabled
+    /// compositor node tree (`compositor_effects`, `compositing_node_group`,
+    /// or legacy `nodetree` with `use_nodes`).
+    pub fn has_active_compositor(&self) -> bool {
+        let Ok(scene) = self.active_scene() else {
+            return false;
+        };
+        let Ok(val) = self.value(scene) else {
+            return false;
+        };
+        crate::compositor::scene_has_active_compositor(val)
+    }
+
+    /// Extract the active scene's compositor node graph, or `None` when
+    /// compositing is disabled or no compositor tree is bound.
+    pub fn scene_compositor(&self) -> Option<crate::compositor::CompositorGraph> {
+        let scene = self.active_scene().ok()?;
+        let val = self.value(scene).ok()?;
+        let fp = self.file_path();
+        let path = (!fp.is_empty()).then(|| std::path::Path::new(fp.as_str()));
+        crate::compositor::extract_scene_compositor(self.document(), val, path)
+    }
+
     pub fn render_preview(
         &self,
         settings: preview_raster::Settings,

@@ -2,6 +2,7 @@
 #include "registry.h"
 #include "sky.h"
 #include "shader_closure.h"
+#include "shader_osl.h"
 
 #include "scene/scene.h"
 #include "scene/image.h"
@@ -358,7 +359,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         image->handle = scene.image_manager->add_image(asset->path, image->image_params(),
                                                        image->get_tiles());
       }
-      if (!asset->closure.empty() || !asset->curve.empty()) {
+      if (!asset->closure.empty() || !asset->curve.empty() || !asset->osl.empty()) {
         require(name == "environment_texture" && store.extended_registry, "invalid closure marker");
         closures.emplace_back(v.node, asset);
       }
@@ -443,7 +444,9 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
   }
   Hash volume_marker{};
   for (auto [marker, asset] : closures) {
-    if (!asset->curve.empty()) {
+    if (!asset->osl.empty()) {
+      restore_osl(scene, *g, marker, asset->osl);
+    } else if (!asset->curve.empty()) {
       restore_curve(*g, marker, asset->curve);
     } else if (restore_closure(*g, marker, asset->closure)) {
       volume_marker = asset->volume_binding == Hash{} ? graph : asset->volume_binding;

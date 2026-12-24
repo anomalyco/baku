@@ -101,7 +101,22 @@ const COMMANDS: &[(&str, Requirement)] = &[
     ("texture.extract", FilePixels),
     ("texture.delight", FilePixels),
     ("texture.project", FilePixels),
-    ("script.run", PureScript),
+    ("anim.clip.set_length", BlenderEdit),
+    ("anim.clip.set_loop", BlenderEdit),
+    ("anim.fullbody_ik", BlenderEdit),
+    ("anim.keys.delete", BlenderEdit),
+    ("anim.keys.list", BlenderEdit),
+    ("anim.keys.set", BlenderEdit),
+    ("anim.track.add", BlenderEdit),
+    ("mocap.apply_bmot", BlenderEdit),
+    ("mocap.export_bmot", AssetWriter),
+    ("mocap.import_bvh", AssetReader),
+    ("mocap.import_smpl", AssetReader),
+    ("mocap.info", EvaluatedScene),
+    ("rig.check_poke_through", EvaluatedScene),
+    ("rig.reduce_game_rig", BlenderEdit),
+    ("rig.transfer_weights", BlenderEdit),
+    ("program.run", PureScript),
 ];
 
 const HELPERS: &[(&str, Requirement)] = &[
@@ -143,10 +158,9 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         BlenderEdit => true,
         Lifecycle => p["digest"] == true || p["producer"] == true,
         NativeDocument => {
-            p["run_scripts"] == true
-                || !p["path"].as_str().is_some_and(|s| {
-                    s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
-                })
+            !p["path"].as_str().is_some_and(|s| {
+                s.ends_with(".bsg1") || s.to_ascii_lowercase().ends_with(".blend")
+            })
         }
         EvaluatedScene => p["rig"] == true,
         CyclesJob => {
@@ -157,7 +171,7 @@ pub fn classify(request: &Request, caps: &Capabilities) -> Result<Route, Unknown
         AssetReader => p["path"]
             .as_str()
             .is_some_and(|s| s.to_ascii_lowercase().ends_with(".blend")),
-        PureScript => request.extensions.is_some() || !p["text"].is_null(),
+        PureScript => true,
         _ => false,
     };
     Ok(
@@ -182,7 +196,7 @@ mod tests {
     #[test]
     fn exact_registry() {
         for (rows, specs, count) in [
-            (COMMANDS, specs::all_specs(), 57),
+            (COMMANDS, specs::all_specs(), 72),
             (HELPERS, specs::script_functions(), 9),
         ] {
             let mut registered: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -208,7 +222,7 @@ mod tests {
         for (name, params, reason) in [
             (
                 "session.open",
-                json!({"path":"a.blend","run_scripts":true}),
+                json!({"path":"a.fbx"}),
                 NativeDocument,
             ),
             ("session.info", json!({"digest":true}), Lifecycle),

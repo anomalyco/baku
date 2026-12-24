@@ -398,6 +398,26 @@ impl Drop for CaptureLock {
 
 static CYCLES_DENOISER_CHANGES: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static COMPOSITOR_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record non-fatal compositor warnings so `run_with_chunks` attaches them to
+/// the render response's `warnings` array.
+pub(super) fn note_compositor_warnings(warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    COMPOSITOR_WARNINGS.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        for w in warnings {
+            if !buf.contains(w) {
+                buf.push(w.clone());
+            }
+        }
+    });
+}
+
 /// Record that Cycles fell back from OPTIX denoising to OPENIMAGEDENOISE on a
 /// non-OPTIX backend so `run_with_chunks` attaches Blender's standard warning.
 pub(super) fn note_cycles_denoiser_fallback() {
@@ -417,7 +437,22 @@ pub(super) fn run_with_chunks(
         chunks: Vec::new(),
     };
     let denoiser_changes = cycles_denoiser_changes();
+    COMPOSITOR_WARNINGS.with(|slot| slot.borrow_mut().clear());
     let mut result = f(&mut console);
+    let comp_warnings = COMPOSITOR_WARNINGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    if !comp_warnings.is_empty()
+        && let Ok(out) = &mut result
+    {
+        if let Some(Value::Array(existing)) = out.get_mut("warnings") {
+            for w in &comp_warnings {
+                if !existing.iter().any(|v| v.as_str() == Some(w.as_str())) {
+                    existing.push(json!(w));
+                }
+            }
+        } else if let Some(obj) = out.as_object_mut() {
+            obj.insert("warnings".into(), json!(comp_warnings));
+        }
+    }
     if cycles_denoiser_changes() != denoiser_changes
         && let Ok(out) = &mut result
     {

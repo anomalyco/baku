@@ -1,4 +1,4 @@
-//! Verified runtime pin resolver for Psychoscript ESM (`ext:<32hex>` and `ext-file:<32hex>/<rel>`).
+//! Verified runtime pin resolver (`ext:<32hex>` and `ext-file:<32hex>/<rel>`).
 //!
 //! Enforces fail-closed guarantees on EVERY load and invocation:
 //! - Selector must belong to the current lock generation (stale -> `INDEX_CHANGED`)
@@ -89,7 +89,7 @@ impl ResolvedOperation {
     /// Both `const {submit} = await import(params.module); return await submit(params.input)`
     /// and `return await ba.extensions.use(params)` execute through this exact facade.
     ///
-    /// Trust model (explicit opt-in): extensions run inside `script.run`'s normal Psychoscript
+    /// Trust model (explicit opt-in): extensions declare effects/grants metadata verified before
     /// sandbox (no network, no processes, no native code, full `#182` atomic rollback) with the
     /// calling program's powers. `effects` and `grants` are declared metadata and pre-invocation
     /// opt-in gates checked before loading and on `plan`, not an in-realm JS sandbox.

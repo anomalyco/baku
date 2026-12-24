@@ -872,7 +872,6 @@ pub fn scenario_presets_json() -> serde_json::Value {
                 "scenario": s.name(),
                 "solver_stack": s.solver_stack(),
                 "description": s.description(),
-                "example_psychoscript": format!("ba.fluid.solve({{ scenario: \"{}\", frames: 48 }})", s.name()),
                 "example_cli": format!("ba fluid solve --scene {} --frames 48", s.name()),
             })
         })

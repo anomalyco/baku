@@ -383,7 +383,6 @@ fn p_ext_4_mcp_zero_token_byte_identity() {
 #[tear_pbt::test]
 fn p_ext_5_pax_esm_scan_and_nfkc_fuzz_never_panic() {
     use ba_ext::archive::read_archive_bytes;
-    use ba_ext::esm_scan::scan_imports;
     use ba_ext::validate_query;
 
     // 1. Arbitrary PAX payloads must never panic (only Ok or Err).
@@ -422,20 +421,7 @@ fn p_ext_5_pax_esm_scan_and_nfkc_fuzz_never_panic() {
     })
     .check();
 
-    // 2. Crafted template/regex snippets never panic and regex-hidden dynamic import is always refused.
-    let js_bad = r#gen::constant_from(vec![
-        "`${'\\",
-        "`${'unclosed",
-        "const a = /unterminated",
-        "const _a = /'/; await import(x); const _b = /'/;",
-        "const _a = /\"/; await import(y); const _b = /\"/;",
-    ]);
-    property(js_bad, |_cx, code| {
-        prop_assert!(scan_imports(code, "esm/fuzz.js").is_err());
-    })
-    .check();
-
-    // 3. Fullwidth Unicode metacharacters always fail with QUERY_REQUIRED.
+    // 2. Fullwidth Unicode metacharacters always fail with QUERY_REQUIRED.
     let fw_bad = r#gen::constant_from(vec![
         "walk ＊", "tag:＊", "cap:？", "a＋b", "［x］", "a｜b", "＾x", "x＄",
     ]);
@@ -480,7 +466,21 @@ fn p_ext_6_concurrent_lockfile_updates_never_lose_data_or_corrupt_index() {
 
 #[tear_pbt::test(profile = "pr")]
 fn p_ext_7_default_exclusions_match_on_named_pinned_and_search_paths() {
-    let id = "baku.blood-motion";
+    let defaults = ba_ext::Registry::default().list().unwrap();
+    let Some(id) = defaults["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item["id"].as_str())
+        .map(str::to_owned)
+    else {
+        // PR #522 removed the last embedded JS default extension (baku.blood-motion);
+        // verify the empty default catalog fails closed on lookup and search.
+        let host = ba_ext::Registry::default();
+        assert!(host.selector("baku.blood-motion", None).is_err());
+        assert!(host.search("id:baku.blood-motion", 1).unwrap().items.is_empty());
+        return;
+    };
+    let id = id.as_str();
     let selector = ba_ext::Registry::default().selector(id, None).unwrap();
     property(r#gen::u8_range(0..=7), |_, mask| {
         let mut host = ba_ext::Registry::default();
@@ -495,7 +495,7 @@ fn p_ext_7_default_exclusions_match_on_named_pinned_and_search_paths() {
         prop_assert_eq!(host.selector(id, None).is_ok(), enabled);
         prop_assert_eq!(host.resolve(&selector).is_ok(), enabled);
         prop_assert_eq!(
-            host.search("id:baku.blood-motion", 1).unwrap().items.len(),
+            host.search(&format!("id:{id}"), 1).unwrap().items.len(),
             usize::from(enabled)
         );
         prop_assert_eq!(

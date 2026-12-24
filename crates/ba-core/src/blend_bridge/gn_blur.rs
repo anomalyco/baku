@@ -136,6 +136,7 @@ pub(super) fn blur(
         Domain::Edge => edge_neighbors(geo),
         Domain::Face => face_neighbors(geo),
         Domain::Corner => corner_neighbors(geo),
+        Domain::Curve | Domain::Instance => bail!("unsupported blur domain"),
     };
     if weights.len() != count {
         bail!("blur weight count mismatch");
@@ -207,6 +208,28 @@ pub(super) fn blur(
                     } else {
                         0
                     };
+                }
+            }
+            super::mesh_nodes::Kind::Color => {
+                let (s, d) = match (&src, &mut dst) {
+                    (Data::Color(s), Data::Color(d)) => (s, d),
+                    _ => unreachable!(),
+                };
+                for i in 0..count {
+                    let nb = &neighbors[i];
+                    if nb.is_empty() {
+                        d[i] = s[i];
+                        continue;
+                    }
+                    let mut sum = [0.0f32; 4];
+                    for &j in nb {
+                        for k in 0..4 {
+                            sum[k] += s[j][k];
+                        }
+                    }
+                    let inv = 1.0 / nb.len() as f32;
+                    let w = weights[i].clamp(0.0, 1.0);
+                    d[i] = std::array::from_fn(|k| s[i][k] + (sum[k] * inv - s[i][k]) * w);
                 }
             }
             super::mesh_nodes::Kind::Bool => bail!("unsupported blur bool"),

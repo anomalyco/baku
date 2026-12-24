@@ -1,4 +1,3 @@
-#![cfg(feature = "script")]
 mod common;
 
 use ba_ext::native_v2::{
@@ -140,7 +139,7 @@ fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
 }
 
 #[test]
-fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
+fn daemon_bku2_ext_v2_and_rpc_coediting() {
     let root = common::root("native-ext-v2");
     let ext_dir = compile_ext(&root, "test_ext", "baku_test_ext");
     let sock = root.join("daemon.sock");
@@ -272,31 +271,43 @@ fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
     let new_w = f32::from_le_bytes(updated[4..8].try_into().unwrap());
     assert!((new_w - 3.0).abs() < 1e-5);
 
-    // 6. Verify Psychoscript (`ba script`) reads & writes the exact same binary state slot via Uint8Array!
-    let script_resp = call_cmd(
+    // 6. Verify ext.v2.* JSON RPC reads & writes the exact same binary state slot!
+    use base64::Engine as _;
+    let list_resp = call_cmd(&sock, "ext.v2.list", json!({}));
+    assert!(list_resp.ok, "ext.v2.list failed: {:?}", list_resp.error);
+    let get_resp = call_cmd(
         &sock,
-        "script.run",
-        json!({
-            "code": r#"
-                const list = ba.ext.list();
-                const got = ba.ext.getState("", "baku.test_ext.box.v1");
-                if (!(got instanceof Uint8Array) || got.length !== 20) throw new Error("bad state len");
-                const dv = new DataView(got.buffer, got.byteOffset, got.byteLength);
-                const beforeW = dv.getFloat32(4, true);
-                dv.setFloat32(4, 4.25, true);
-                ba.ext.setState("", "baku.test_ext.box.v1", got);
-                const resp = ba.ext.call("baku.test_ext.spawn", got);
-                const rdv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
-                return { exts: list.map(e => e.id), beforeW, afterW: rdv.getFloat32(4, true), respLen: resp.length };
-            "#
-        }),
+        "ext.v2.state_get",
+        json!({ "entity": "", "slot_id": "baku.test_ext.box.v1" }),
     );
-    assert!(script_resp.ok, "script.run failed: {:?}", script_resp.error);
-    let res = script_resp.result.unwrap();
-    let out = if !res["result"].is_null() { &res["result"] } else { &res["value"] };
-    assert!((out["beforeW"].as_f64().unwrap() - 3.0).abs() < 1e-4);
-    assert!((out["afterW"].as_f64().unwrap() - 4.25).abs() < 1e-4);
-    assert_eq!(out["respLen"].as_u64().unwrap(), 20);
+    assert!(get_resp.ok, "ext.v2.state_get failed: {:?}", get_resp.error);
+    let get_res = get_resp.result.unwrap();
+    let mut got = base64::engine::general_purpose::STANDARD
+        .decode(get_res["bytes_b64"].as_str().expect("bytes_b64"))
+        .unwrap();
+    assert_eq!(got.len(), 20);
+    let before_w = f32::from_le_bytes(got[4..8].try_into().unwrap());
+    assert!((before_w - 3.0).abs() < 1e-4, "before_w={before_w}");
+    got[4..8].copy_from_slice(&4.25f32.to_le_bytes());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&got);
+    let set_resp = call_cmd(
+        &sock,
+        "ext.v2.state_set",
+        json!({ "entity": "", "slot_id": "baku.test_ext.box.v1", "bytes": b64 }),
+    );
+    assert!(set_resp.ok, "ext.v2.state_set failed: {:?}", set_resp.error);
+    let call_resp = call_cmd(
+        &sock,
+        "ext.v2.call",
+        json!({ "op": "baku.test_ext.spawn", "bytes": b64 }),
+    );
+    assert!(call_resp.ok, "ext.v2.call failed: {:?}", call_resp.error);
+    let resp_bytes = base64::engine::general_purpose::STANDARD
+        .decode(call_resp.result.unwrap()["bytes_b64"].as_str().expect("bytes_b64"))
+        .unwrap();
+    assert_eq!(resp_bytes.len(), 20);
+    let after_w = f32::from_le_bytes(resp_bytes[4..8].try_into().unwrap());
+    assert!((after_w - 4.25).abs() < 1e-4, "after_w={after_w}");
 
     // 7. Save .blend and reopen -> verify binary state_slot persisted losslessly!
     let save_resp = call_cmd(&sock, "session.save", json!({ "path": blend_path }));
@@ -322,40 +333,28 @@ fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
     assert!((f32::from_le_bytes(bytes[4..8].try_into().unwrap()) - 4.25).abs() < 1e-5);
 }
 
-/// A saved actor opens in a daemon that hosts its extension: it follows the
-/// frame, and a state write over RPC reaches its parts before the reply.
+/// A saved actor opens in a daemon that hosts its extension, and a state write
+/// over RPC reaches its parts before the reply.
 #[test]
-fn a_bound_actor_follows_frames_and_state_writes_in_a_session() {
-    use ba_ffi::{BaStatus, ba_actor_bind, ba_actor_channel_keys, last_error_string};
+fn a_state_write_reaches_a_bound_actor_in_a_session() {
+    use ba_core::dom::{Kind, NativeEngine};
+    use ba_ffi::{BaStatus, ba_actor_bind, last_error_string};
     let root = common::root("native-ext-actor");
     let ext_dir = compile_ext(&root, "actor_ext", "baku_test_actor");
     let blend_path = root.join("actor.blend");
     ba_ffi::load_extension_paths(std::slice::from_ref(&ext_dir)).unwrap();
-    let mut engine = ba_core::dom::NativeEngine::new().unwrap();
-    let (statuses, _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
-        let bound = ba_actor_bind(
+    let mut engine = NativeEngine::new().unwrap();
+    let (status, _) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        ba_actor_bind(
             scene,
             c"Leaner".as_ptr(),
             c"baku.test_actor.eval".as_ptr(),
             std::ptr::null(),
             0,
             std::ptr::null_mut(),
-        );
-        let (frames, values) = ([1f32, 11.], [0f32, 0., 0., 0., 1., 0., 0., 0.]);
-        let keyed = ba_actor_channel_keys(
-            scene,
-            c"Leaner".as_ptr(),
-            c"sway".as_ptr(),
-            0,
-            frames.as_ptr(),
-            values.as_ptr(),
-            std::ptr::null(),
-            frames.len(),
-            0,
-        );
-        [bound, keyed]
+        )
     });
-    assert_eq!(statuses, [BaStatus::Ok; 2], "{}", last_error_string());
+    assert_eq!(status, BaStatus::Ok, "{}", last_error_string());
     engine.save(&blend_path).unwrap();
 
     let sock = root.join("daemon.sock");
@@ -373,41 +372,31 @@ fn a_bound_actor_follows_frames_and_state_writes_in_a_session() {
     let opened = call_cmd(&sock, "session.open", json!({ "path": blend_path }));
     assert!(opened.ok, "session.open failed: {:?}", opened.error);
 
-    let run = call_cmd(
-        &sock,
-        "script.run",
-        json!({
-            "code": r#"
-                const widest = () => {
-                    const vertices = D.objects.get("Leaner.Body").data.vertices;
-                    const co = new Float32Array(vertices.length * 3);
-                    vertices.foreach_get("co", co);
-                    return co.reduce((most, v, i) => i % 3 ? most : Math.max(most, v), -Infinity);
-                };
-                C.scene.frame_set(1);
-                const rest = widest();
-                C.scene.frame_set(11);
-                const leaning = widest();
-                const slot = "baku.test_actor.v1";
-                const state = ba.ext.getState("Leaner", slot);
-                new DataView(state.buffer, state.byteOffset, state.byteLength).setUint32(4, 12, true);
-                ba.ext.setState("Leaner", slot, state);
-                return { rest, leaning };
-            "#
-        }),
-    );
-    assert!(run.ok, "script.run failed: {:?}", run.error);
-    let result = run.result.unwrap();
-    let out = if result["result"].is_null() { &result["value"] } else { &result["result"] };
-    let number = |key: &str| out[key].as_f64().unwrap_or_else(|| panic!("{key} in {out}"));
-    assert!((number("rest") - 1.).abs() < 1e-3, "{out}");
-    assert!(number("leaning") > number("rest") + 0.2, "{out}");
+    // Magic, 12 strands, 6 keys, length.
+    let state: Vec<u8> = [0x314C_4146u32, 12, 6, 0.35f32.to_bits()]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut client = Bku2Client::connect(&sock);
+    client.send(&Frame::Action(Action {
+        seq: 1,
+        trace_id: 1,
+        topic: Topic::ExtState,
+        coalesce_key: 0,
+        idempotency_key: None,
+        op: ActionOp::ExtStateSet.as_u16(),
+        args: bku2::encode_ext_state_set_args("Leaner", "baku.test_actor.v1", &state),
+    }));
+    let Frame::Reply(reply) = client.recv() else {
+        panic!("expected Reply for ExtStateSet");
+    };
+    assert_eq!(reply.status, ReplyStatus::Ok);
 
     let saved = call_cmd(&sock, "session.save", json!({ "path": blend_path }));
     assert!(saved.ok, "session.save failed: {:?}", saved.error);
-    let engine = ba_core::dom::NativeEngine::open(&blend_path).unwrap();
+    let engine = NativeEngine::open(&blend_path).unwrap();
     let strands = engine
-        .find(ba_core::dom::Kind::Object, "Leaner.Strands")
+        .find(Kind::Object, "Leaner.Strands")
         .and_then(|object| engine.ptr(object, "data"))
         .unwrap()
         .unwrap();

@@ -208,7 +208,7 @@ fn weighted_uv(weights: (f64, f64, f64), uvs: [[f32; 2]; 3]) -> [f32; 2] {
     [x, y]
 }
 
-fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot]) -> Vec<u32> {
+fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot], same_file: bool) -> Vec<u32> {
     if source.is_empty() {
         return vec![0];
     }
@@ -216,103 +216,27 @@ fn material_remap(target: &[MaterialSlot], source: &[MaterialSlot]) -> Vec<u32> 
     for i in 0..source.len() {
         remap.push(if i < target.len() { i as u32 } else { 0 });
     }
-    let mut by_material = std::collections::HashMap::new();
+    let mut by_material = HashMap::new();
     for (i, slot) in target.iter().enumerate() {
-        by_material.entry(slot.material).or_insert(i as u32);
+        if same_file && slot.material != 0 {
+            by_material.entry(slot.material).or_insert(i as u32);
+        }
     }
     for (i, slot) in source.iter().enumerate() {
-        if i < target.len() && target[i].material == slot.material {
+        if same_file && i < target.len() && target[i].material == slot.material {
             continue;
         }
-        if let Some(&mapped) = by_material.get(&slot.material) {
+        if same_file
+            && slot.material != 0
+            && let Some(&mapped) = by_material.get(&slot.material)
+        {
             remap[i] = mapped;
         }
     }
     remap
 }
 
-fn find_object(file: &Blend<'_>, old: u64) -> Result<Object> {
-    file.object(old).context("missing boolean operand object")
-}
-
-fn decode_operand(
-    file: &Blend<'_>,
-    target: &Object,
-    operand: &Object,
-    remaining: &mut usize,
-) -> Result<OperandMesh> {
-    ensure!(
-        operand.ty == ObjectType::Mesh,
-        "boolean operand '{}' is not a mesh",
-        operand.name
-    );
-    let raw = file
-        .get(operand.old)
-        .context("missing boolean operand object")?;
-    ensure!(
-        raw.ptr("constraints.first") == 0,
-        "boolean operand '{}' has constraints",
-        operand.name
-    );
-    ensure!(
-        raw.ptr("adt") == 0,
-        "boolean operand '{}' is animated",
-        operand.name
-    );
-    let mut parent = raw.ptr("parent");
-    let mut seen = HashSet::new();
-    while parent != 0 {
-        ensure!(seen.insert(parent), "invalid boolean operand parent chain");
-        let value = file.get(parent).context("missing boolean operand parent")?;
-        ensure!(
-            value.ty() == "Object",
-            "boolean operand '{}' has a non-object parent",
-            operand.name
-        );
-        ensure!(
-            value.ptr("id.lib") == 0,
-            "boolean operand '{}' has a linked parent",
-            operand.name
-        );
-        ensure!(
-            value.ptr("adt") == 0 && value.ptr("constraints.first") == 0,
-            "boolean operand '{}' has an animated or constrained parent",
-            operand.name
-        );
-        ensure!(
-            value.int("partype") & 15 == 0,
-            "boolean operand '{}' has an unsupported parent space",
-            operand.name
-        );
-        parent = value.ptr("parent");
-    }
-    ensure!(
-        raw.int("partype") & 15 == 0,
-        "boolean operand '{}' has an unsupported parent space",
-        operand.name
-    );
-    ensure!(
-        !operand.modifiers.iter().any(|m| m.show_render),
-        "boolean operand '{}' has modifiers",
-        operand.name
-    );
-    let data = file
-        .get(operand.data)
-        .filter(|value| value.ty() == "Mesh")
-        .context("missing boolean operand mesh")?;
-    ensure!(
-        data.ptr("key") == 0,
-        "boolean operand '{}' has shape keys",
-        operand.name
-    );
-    // Account for shared cutters at every use, before decoding any
-    // variable-size mesh streams into the stack.
-    let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
-    let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
-    super::charge(remaining, points.saturating_add(corners))?;
-    let mesh = file
-        .mesh(operand.data)
-        .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
+fn validate_operand_mesh(mesh: &BlendMesh) -> Result<()> {
     ensure!(
         mesh.positions.len() <= u32::MAX as usize && mesh.corner_verts.len() <= u32::MAX as usize,
         "boolean operand too large"
@@ -331,13 +255,231 @@ fn decode_operand(
         mesh.uvs.iter().flatten().all(|value| value.is_finite()),
         "non-finite boolean operand UV"
     );
+    Ok(())
+}
 
-    let target_world = file
-        .object_world(target.old)
-        .context("unsupported Boolean target transform")?;
-    let (matrix, reflected) = relative_transform(&target_world, &operand.matrix_world)?;
+fn linked_base_dir(
+    root_dir: &std::path::Path,
+    linked: &ba_blend::scene::LinkedFiles<'_>,
+    file_idx: usize,
+) -> std::path::PathBuf {
+    if file_idx == 0 {
+        return root_dir.to_path_buf();
+    }
+    let Some(path) = linked.path(file_idx) else {
+        return root_dir.to_path_buf();
+    };
+    root_dir
+        .join(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| root_dir.to_path_buf(), std::path::Path::to_path_buf)
+}
 
-    let material_remap = material_remap(&target.material_slots, &operand.material_slots);
+fn decode_operand_resolved(
+    file: &Blend<'_>,
+    linked: Option<&ba_blend::scene::LinkedFiles<'_>>,
+    target: &Object,
+    cutter: &cutters::ResolvedCutter,
+    remaining: &mut usize,
+    nodes: Option<&super::nodes_mesh::NodesContext<'_>>,
+) -> Result<OperandMesh> {
+    let operand = &cutter.object;
+    ensure!(
+        operand.ty == ObjectType::Mesh,
+        "boolean operand '{}' is not a mesh",
+        operand.name
+    );
+    let same_file = cutter.file_idx == 0;
+    let doc = if same_file {
+        file
+    } else {
+        linked
+            .and_then(|l| l.blend(cutter.file_idx))
+            .with_context(|| format!("missing linked library for cutter '{}'", operand.name))?
+    };
+
+    let (mesh_doc, mesh_old) = if let Some(linked) = linked
+        && doc
+            .get(operand.data)
+            .is_some_and(|v| v.ptr("id.lib") != 0 || v.ty() == "ID")
+    {
+        let (mf, mo) = linked
+            .resolve(cutter.file_idx, operand.data)
+            .with_context(|| format!("unresolved linked mesh for cutter '{}'", operand.name))?;
+        let md = if mf == 0 {
+            file
+        } else {
+            linked
+                .blend(mf)
+                .with_context(|| format!("missing linked mesh file for '{}'", operand.name))?
+        };
+        (md, mo)
+    } else {
+        (doc, operand.data)
+    };
+
+    let data = mesh_doc
+        .get(mesh_old)
+        .filter(|value| value.ty() == "Mesh")
+        .context("missing boolean operand mesh")?;
+    let has_mods = operand
+        .modifiers
+        .iter()
+        .any(|m| m.show_render && !super::skip_in_stack(&m.kind));
+    let has_keys = data.ptr("key") != 0;
+
+    let mesh = if same_file
+        && (has_mods || has_keys)
+        && let Some(nodes) = nodes
+    {
+        let evaluated = super::target_mesh(file, operand.old, remaining, nodes)
+            .with_context(|| format!("boolean operand '{}' modifier stack", operand.name))?;
+        super::charge(
+            remaining,
+            evaluated
+                .positions
+                .len()
+                .saturating_add(evaluated.corner_verts.len()),
+        )?;
+        evaluated
+    } else if !same_file && (has_mods || has_keys) {
+        let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
+        let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
+        super::charge(remaining, points.saturating_add(corners))?;
+        let mut base = mesh_doc
+            .mesh(mesh_old)
+            .with_context(|| format!("boolean operand mesh '{}'", operand.name))?;
+        if has_keys {
+            let frame = super::nodes_mesh::saved_frame(doc).unwrap_or(1.0);
+            base.positions = super::super::shapes::positions(mesh_doc, &base, frame)?;
+            base.normals.clear();
+            base.custom_normals = None;
+        }
+        if has_mods {
+            let lib_objects: Vec<Object> = doc.objects().collect();
+            let skins = HashMap::new();
+            let poses = HashMap::new();
+            let mut worlds = HashMap::with_capacity(lib_objects.len());
+            for o in &lib_objects {
+                if let Some(w) = doc.object_world(o.old) {
+                    worlds.insert(o.old, Mat4::from_cols_array_2d(&w));
+                } else {
+                    worlds.insert(o.old, Mat4::from_cols_array_2d(&o.matrix_world));
+                }
+            }
+            let lib_dir = nodes
+                .and_then(|n| n.base_dir)
+                .zip(linked)
+                .map(|(dir, l)| linked_base_dir(dir, l, cutter.file_idx));
+            let mut lib_nodes = super::NodesContext::new(&lib_objects, &skins, &worlds, &poses);
+            if let Some(ref d) = lib_dir {
+                lib_nodes = lib_nodes.with_base_dir(d);
+            }
+            lib_nodes.active.borrow_mut().push(operand.old);
+            let slots: Vec<super::Id> = vec![[0u8; 16]; operand.material_slots.len().max(1)];
+            let mut eval_cage = None;
+            super::lower_in_with_cage(
+                doc,
+                &mut base,
+                operand,
+                &slots,
+                None,
+                remaining,
+                &lib_nodes,
+                Some(&mut eval_cage),
+            )
+            .with_context(|| format!("linked boolean operand '{}' modifier stack", operand.name))?;
+            eval_cage.context("linked boolean operand did not produce a polygon mesh")?
+        } else {
+            base
+        }
+    } else {
+        if nodes.is_none() {
+            let raw = doc
+                .get(operand.old)
+                .context("missing boolean operand object")?;
+            ensure!(
+                raw.ptr("constraints.first") == 0,
+                "boolean operand '{}' has constraints",
+                operand.name
+            );
+            ensure!(
+                raw.ptr("adt") == 0,
+                "boolean operand '{}' is animated",
+                operand.name
+            );
+            let mut parent = raw.ptr("parent");
+            let mut seen = HashSet::new();
+            while parent != 0 {
+                ensure!(seen.insert(parent), "invalid boolean operand parent chain");
+                let value = doc.get(parent).context("missing boolean operand parent")?;
+                ensure!(
+                    value.ty() == "Object",
+                    "boolean operand '{}' has a non-object parent",
+                    operand.name
+                );
+                ensure!(
+                    value.ptr("id.lib") == 0,
+                    "boolean operand '{}' has a linked parent",
+                    operand.name
+                );
+                ensure!(
+                    value.ptr("adt") == 0 && value.ptr("constraints.first") == 0,
+                    "boolean operand '{}' has an animated or constrained parent",
+                    operand.name
+                );
+                ensure!(
+                    value.int("partype") & 15 == 0,
+                    "boolean operand '{}' has an invalid parent space",
+                    operand.name
+                );
+                parent = value.ptr("parent");
+            }
+            ensure!(
+                raw.int("partype") & 15 == 0,
+                "boolean operand '{}' has an invalid parent space",
+                operand.name
+            );
+            ensure!(!has_mods, "boolean operand '{}' has modifiers", operand.name);
+            ensure!(
+                !has_keys,
+                "boolean operand '{}' has shape keys",
+                operand.name
+            );
+        }
+        // Account for shared cutters at every use, before decoding any
+        // variable-size mesh streams into the stack.
+        let points = usize::try_from(data.int("verts_num").max(data.int("totvert")))?;
+        let corners = usize::try_from(data.int("corners_num").max(data.int("totloop")))?;
+        super::charge(remaining, points.saturating_add(corners))?;
+        mesh_doc
+            .mesh(mesh_old)
+            .with_context(|| format!("boolean operand mesh '{}'", operand.name))?
+    };
+    validate_operand_mesh(&mesh)?;
+
+    let target_world = nodes
+        .and_then(|n| n.worlds.get(&target.old).copied())
+        .map(|m| m.to_cols_array_2d())
+        .or_else(|| file.object_world(target.old))
+        .unwrap_or(target.matrix_world);
+    let mut operand_world = if same_file {
+        nodes
+            .and_then(|n| n.worlds.get(&operand.old).copied())
+            .unwrap_or_else(|| Mat4::from_cols_array_2d(&operand.matrix_world))
+    } else {
+        doc.object_world(operand.old)
+            .map(|m| Mat4::from_cols_array_2d(&m))
+            .unwrap_or_else(|| Mat4::from_cols_array_2d(&operand.matrix_world))
+    };
+    if let Some(prefix) = cutter.instance_xform {
+        operand_world = prefix * operand_world;
+    }
+    let (matrix, reflected) = relative_transform(&target_world, &operand_world.to_cols_array_2d())?;
+
+    let material_remap =
+        material_remap(&target.material_slots, &operand.material_slots, same_file);
     Ok(OperandMesh {
         mesh,
         matrix,
@@ -379,14 +521,25 @@ fn relative_transform(target: &[[f32; 4]; 4], operand: &[[f32; 4]; 4]) -> Result
     Ok((matrix, relative_det < 0.0))
 }
 
+#[allow(dead_code)]
 pub(super) fn decode(
     file: &Blend<'_>,
     object: &Object,
     m: &ModifierSummary,
     remaining: &mut usize,
 ) -> Result<Operand> {
+    decode_with_nodes(file, object, m, remaining, None)
+}
+
+pub(super) fn decode_with_nodes(
+    file: &Blend<'_>,
+    object: &Object,
+    m: &ModifierSummary,
+    remaining: &mut usize,
+    nodes: Option<&super::nodes_mesh::NodesContext<'_>>,
+) -> Result<Operand> {
     let value = file.get(m.old).context("missing boolean modifier")?;
-    ensure!(value.ty() == "BooleanModifierData", "unsupported modifier");
+    ensure!(value.ty() == "BooleanModifierData", "invalid boolean modifier");
     let operation = match if value.field("operation").is_some() {
         value.int("operation")
     } else {
@@ -395,30 +548,39 @@ pub(super) fn decode(
         0 => Operation::Intersect,
         1 => Operation::Union,
         2 => Operation::Difference,
-        _ => bail!("unsupported boolean operation"),
+        _ => bail!("invalid boolean operation"),
     };
     let solver = if value.field("solver").is_some() {
         value.int("solver")
     } else {
         1
     };
-    ensure!(matches!(solver, 1 | 2), "unsupported boolean solver");
+    // FLOAT (0), EXACT (1), and MANIFOLD (2) all evaluate cleanly on closed
+    // manifold solids through manifold-rust.
+    ensure!(matches!(solver, 0..=2), "invalid boolean solver");
     let material_mode = if value.field("material_mode").is_some() {
         value.int("material_mode")
     } else {
         0
     };
-    ensure!(material_mode == 0, "unsupported boolean material mode");
+    ensure!(matches!(material_mode, 0 | 1), "invalid boolean material mode");
     let flag = if value.field("flag").is_some() {
         value.int("flag")
     } else {
         2
     };
-    ensure!(
-        flag & (1 | 8) == 0,
-        "unsupported boolean self-intersection or hole-tolerant option"
-    );
-    ensure!(flag & !(1 | 2 | 4 | 8) == 0, "unsupported boolean flag");
+    // Bits: 1 = use_self, 2 = OBJECT, 4 = COLLECTION, 8 = use_hole_tolerant.
+    ensure!(flag & !(1 | 2 | 4 | 8) == 0, "invalid boolean flag");
+
+    let has_libraries = file.libraries().next().is_some();
+    let linked_files = if has_libraries {
+        nodes
+            .and_then(|n| n.base_dir)
+            .map(|dir| file.open_linked_files(dir))
+    } else {
+        None
+    };
+    let linked = linked_files.as_ref();
 
     let mut operands = Vec::new();
     if flag & 2 != 0 {
@@ -428,16 +590,59 @@ pub(super) fn decode(
             ptr != object.old,
             "boolean operand references target object"
         );
-        operands.push(find_object(file, ptr)?);
+        let raw = file.get(ptr).context("missing boolean operand object")?;
+        if raw.ptr("id.lib") != 0 || raw.ty() == "ID" {
+            let l = linked.context("linked boolean operand requires a library base directory")?;
+            let (def_file, def_old) = l
+                .resolve(0, ptr)
+                .context("unresolved linked boolean operand object")?;
+            let def_doc = if def_file == 0 {
+                file
+            } else {
+                l.blend(def_file)
+                    .context("missing linked boolean operand library")?
+            };
+            let obj = def_doc
+                .object(def_old)
+                .context("missing linked boolean operand object")?;
+            operands.push(cutters::ResolvedCutter {
+                file_idx: def_file,
+                object: obj,
+                instance_xform: None,
+            });
+        } else {
+            let obj = file.object(ptr).context("missing boolean operand object")?;
+            operands.push(cutters::ResolvedCutter {
+                file_idx: 0,
+                object: obj,
+                instance_xform: None,
+            });
+        }
     } else if flag & 4 != 0 {
         let ptr = value.ptr("collection");
-        operands = cutters::collection(file, ptr, object.old)?;
+        let world_of = |file_idx: usize, obj: &Object| -> Mat4 {
+            if file_idx == 0
+                && let Some(w) = nodes.and_then(|n| n.worlds.get(&obj.old).copied())
+            {
+                return w;
+            }
+            if file_idx > 0
+                && let Some(doc) = linked.and_then(|l| l.blend(file_idx))
+                && let Some(w) = doc.object_world(obj.old)
+            {
+                return Mat4::from_cols_array_2d(&w);
+            }
+            Mat4::from_cols_array_2d(&obj.matrix_world)
+        };
+        operands = cutters::collection_resolved(file, linked, ptr, object.old, &world_of)?;
     } else {
-        bail!("unsupported boolean operand type");
+        bail!("invalid boolean operand type");
     }
     let mut meshes = Vec::with_capacity(operands.len());
     for operand in &operands {
-        meshes.push(decode_operand(file, object, operand, remaining)?);
+        meshes.push(decode_operand_resolved(
+            file, linked, object, operand, remaining, nodes,
+        )?);
     }
     Ok(Operand { operation, meshes })
 }
@@ -1640,13 +1845,13 @@ mod tests {
             linked_to_object: false,
         };
         let target = vec![slot(10), slot(20)];
-        assert_eq!(material_remap(&target, &[slot(20)]), vec![1]);
-        assert_eq!(material_remap(&target, &[slot(30)]), vec![0]);
+        assert_eq!(material_remap(&target, &[slot(20)], true), vec![1]);
+        assert_eq!(material_remap(&target, &[slot(30)], true), vec![0]);
         assert_eq!(
-            material_remap(&target, &[slot(20), slot(10), slot(30)]),
+            material_remap(&target, &[slot(20), slot(10), slot(30)], true),
             vec![1, 0, 0]
         );
-        assert_eq!(material_remap(&[], &[slot(10)]), vec![0]);
+        assert_eq!(material_remap(&[], &[slot(10)], true), vec![0]);
     }
 
     fn row_translation(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {

@@ -1,9 +1,9 @@
 //! A short-lived owner for the worker's stdin. Session routing serializes
 //! clients, so the renderer can consume exactly one immutable pin at a time.
 //! The endpoint is in a private temporary directory, not a public listener.
-use super::{fallback, frame, write_atomic};
+#![allow(dead_code)]
+use super::{FallbackRequired, fallback, frame, write_atomic};
 use anyhow::{Context, Result};
-use ba_native_script::FallbackRequired;
 use ba_protocol::{read_frame, transport, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

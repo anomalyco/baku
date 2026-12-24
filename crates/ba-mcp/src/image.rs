@@ -2,7 +2,7 @@
 //!
 //! A command's pictures travel as ImageContent blocks, never as base64 in the text: the file at
 //! the result's `preview.path` (render.frame, render.contact_sheet) and each file in its
-//! `previews` (script.run: every image its calls rendered), in that order, each once. The daemon
+//! `previews` (program.run: every image rendered), in that order, each once. The daemon
 //! already sized and encoded them for a model (ba_imaging::model_image); they are base64-encoded
 //! as-is with no image decode here. A preview that cannot be attached (the file is gone,
 //! unreadable or not an image) is reported as a warning in the result.

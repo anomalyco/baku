@@ -231,6 +231,78 @@ fn decode_corner_normal(
     std::array::from_fn(|k| ca * n[k] + sa * (cb * x[k] + sb * y[k]))
 }
 
+/// Encode a unit custom normal into Blender's `INT16_2D` corner-normal-space
+/// representation (`BKE_lnor_space_custom_normal_to_data`), the exact inverse
+/// of `decode_corner_normal`.
+fn encode_corner_normal(
+    n: [f32; 3],
+    first: [f32; 3],
+    last: [f32; 3],
+    ref_alpha: f32,
+    custom: [f32; 3],
+) -> [i16; 2] {
+    use std::f32::consts::TAU;
+    const LIMIT: f32 = 1. - 1e-4;
+    let a = dot(n, first);
+    let b = dot(n, last);
+    if a.abs() >= LIMIT || b.abs() >= LIMIT || ref_alpha == 0. {
+        return [0, 0];
+    }
+    let cos_a = dot(n, custom);
+    if cos_a >= 1. - 1e-6 {
+        return [0, 0];
+    }
+    let x = normalize(sub(first, n.map(|v| v * a)));
+    let y = normalize([
+        n[1] * x[2] - n[2] * x[1],
+        n[2] * x[0] - n[0] * x[2],
+        n[0] * x[1] - n[1] * x[0],
+    ]);
+    let end = normalize(sub(last, n.map(|v| v * b)));
+    let cos_end = dot(x, end);
+    let ref_beta = if cos_end >= LIMIT {
+        TAU
+    } else if dot(y, end) < 0. {
+        TAU - corner_angle(cos_end)
+    } else {
+        corner_angle(cos_end)
+    };
+    let alpha = corner_angle(cos_a);
+    let proj = normalize(sub(custom, n.map(|v| v * cos_a)));
+    let beta = if dot(proj, proj) == 0. {
+        0.
+    } else {
+        let cos_b = dot(x, proj);
+        if dot(y, proj) < 0. {
+            TAU - corner_angle(cos_b)
+        } else {
+            corner_angle(cos_b)
+        }
+    };
+    let quant = |ang: f32, limit: f32| -> i16 {
+        let f = if ang <= limit {
+            if limit > 0. { ang / limit } else { 0. }
+        } else {
+            let rem = TAU - limit;
+            if rem > 0. { (ang - TAU) / rem } else { 0. }
+        };
+        (f * 32767.).round().clamp(-32767., 32767.) as i16
+    };
+    [quant(alpha, ref_alpha), quant(beta, ref_beta)]
+}
+
+/// Encode optional per-corner custom normals into Blender's smooth-fan
+/// `INT16_2D` representation, average per smooth fan, and decode back to
+/// unit corner normals (matching `BKE_lnor_space_custom_normal_to_data` +
+/// `Mesh::corner_normals`, as used by `bevel_harden_normals`).
+pub(super) fn roundtrip_fan_normals(
+    m: &BlendMesh,
+    custom: &[Option<[f32; 3]>],
+) -> Result<Vec<[f32; 3]>> {
+    let fno = face_normals(m, 1);
+    fan_normals_inner(m, &fno, None, Some(custom))
+}
+
 /// Walk sharp-edge fans in Blender order, optionally decoding custom normals. Each signed short pair stores
 /// angles relative to the ordered smooth fan at the corner, not an octahedral
 /// direction; zero pairs are no-ops left to the normal shading path.
@@ -238,6 +310,15 @@ pub(super) fn fan_normals(
     m: &BlendMesh,
     face_normals: &[[f32; 3]],
     pairs: Option<&[[i16; 2]]>,
+) -> Result<Vec<[f32; 3]>> {
+    fan_normals_inner(m, face_normals, pairs, None)
+}
+
+fn fan_normals_inner(
+    m: &BlendMesh,
+    face_normals: &[[f32; 3]],
+    pairs: Option<&[[i16; 2]]>,
+    custom_in: Option<&[Option<[f32; 3]>]>,
 ) -> Result<Vec<[f32; 3]>> {
     let count = m.corner_verts.len();
     // An evaluated cage may carry no edge domain. Plain fans only need to
@@ -371,7 +452,8 @@ pub(super) fn fan_normals(
             } else {
                 normalize(n)
             };
-            if sum == [0, 0] {
+            let has_custom_in = custom_in.is_some_and(|ci| fan.iter().any(|&i| ci[i].is_some()));
+            if sum == [0, 0] && !has_custom_in {
                 for &i in &fan {
                     result[i] = n;
                 }
@@ -387,6 +469,21 @@ pub(super) fn fan_normals(
                 alpha += corner_angle(dot(n, last));
             }
             alpha /= (fan.len() + usize::from(open)) as f32;
+            if let Some(ci) = custom_in {
+                for &i in &fan {
+                    if let Some(cn) = ci[i] {
+                        let q = encode_corner_normal(n, first, last, alpha, cn);
+                        sum[0] += i64::from(q[0]);
+                        sum[1] += i64::from(q[1]);
+                    }
+                }
+                if sum == [0, 0] {
+                    for &i in &fan {
+                        result[i] = n;
+                    }
+                    continue;
+                }
+            }
             let value = decode_corner_normal(
                 n,
                 first,

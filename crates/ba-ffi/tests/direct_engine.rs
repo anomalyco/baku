@@ -2544,6 +2544,239 @@ fn direct_engine_fluid_lifecycle_materializes_persists_caches_and_rolls_back() {
     assert_eq!(overlay.total_liquid_sim_steps(), steps_after_10);
 }
 
+fn collect_owner_curve_ipos(engine: &NativeEngine, owner: Handle) -> Vec<(String, Vec<u8>)> {
+    let Some((action, slot)) = engine.bound_action(owner).expect("bound_action") else {
+        return Vec::new();
+    };
+    let action_value = engine.value(action).expect("action value");
+    let parsed = ba_blend::rig::action(action_value).expect("parse action");
+    let mut curves: Vec<_> = parsed.slot_fcurves(slot).collect();
+    if curves.is_empty() {
+        curves = parsed.all_fcurves().collect();
+    }
+    curves
+        .into_iter()
+        .map(|curve| {
+            let ipos = curve.keyframes.iter().map(|kf| kf.interpolation).collect();
+            (curve.rna_path.clone(), ipos)
+        })
+        .collect()
+}
+
+fn assert_paths_have_ipo(
+    engine: &NativeEngine,
+    owner: Handle,
+    expected_paths: &[&str],
+    expected_ipo: u8,
+) {
+    let curves = collect_owner_curve_ipos(engine, owner);
+    for &expected_path in expected_paths {
+        let matching: Vec<_> = curves
+            .iter()
+            .filter(|(path, _)| path == expected_path)
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "expected F-curve for path {expected_path:?}, found: {curves:?}"
+        );
+        for (_, ipos) in matching {
+            assert!(
+                !ipos.is_empty(),
+                "expected non-empty keyframes for path {expected_path:?}"
+            );
+            for &ipo in ipos {
+                assert_eq!(
+                    ipo, expected_ipo,
+                    "path {expected_path:?}: expected ipo {expected_ipo}, got {ipos:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_engine_anim_interpolation_light_and_camera_tracks() {
+    let mut engine = NativeEngine::new().expect("new native engine");
+
+    let cam_data = engine.create(Kind::Camera, "InterpCam").expect("cam data");
+    let cam_obj = engine
+        .create_object("InterpCam", Some(cam_data))
+        .expect("cam obj");
+    let scene_h = engine.active_scene().expect("active scene");
+    engine
+        .set_ptr(scene_h, "camera", Some(cam_obj))
+        .expect("set active camera");
+
+    let light_data = engine.create(Kind::Light, "InterpLight").expect("light data");
+    let light_obj = engine
+        .create_object("InterpLight", Some(light_data))
+        .expect("light obj");
+
+    let light_id = {
+        let mut found = None;
+        let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |s| {
+            // Keyframe camera object (location + rotation_euler via target) and camera data (lens + dof).
+            ok(ba_camera_key_loc(s, 0, 0.0, -5.0, 2.0), "camera_key_loc f0");
+            ok(
+                ba_camera_key_loc(s, 10, 2.0, -4.0, 3.0),
+                "camera_key_loc f10",
+            );
+            ok(
+                ba_camera_key_target(s, 0, 0.0, 0.0, 0.5),
+                "camera_key_target f0",
+            );
+            ok(
+                ba_camera_key_target(s, 10, 0.5, 0.0, 1.0),
+                "camera_key_target f10",
+            );
+            ok(ba_camera_key_lens(s, 0, 35.0), "camera_key_lens f0");
+            ok(ba_camera_key_lens(s, 10, 85.0), "camera_key_lens f10");
+            ok(ba_camera_key_dof(s, 0, 3.0, 2.8), "camera_key_dof f0");
+            ok(ba_camera_key_dof(s, 10, 6.0, 5.6), "camera_key_dof f10");
+
+            // Keyframe light data (energy, color, temperature) and light object location.
+            let mut lid = BA_INVALID_ID;
+            ok(
+                unsafe { ba_light_find(s, c"InterpLight".as_ptr(), &mut lid) },
+                "light_find InterpLight",
+            );
+            found = Some(lid);
+            ok(ba_light_key_energy(s, lid, 0, 100.0), "light_key_energy f0");
+            ok(
+                ba_light_key_energy(s, lid, 10, 500.0),
+                "light_key_energy f10",
+            );
+            ok(
+                ba_light_key_color(s, lid, 0, 1.0, 0.9, 0.8),
+                "light_key_color f0",
+            );
+            ok(
+                ba_light_key_color(s, lid, 10, 0.6, 0.8, 1.0),
+                "light_key_color f10",
+            );
+            ok(
+                ba_light_key_temperature(s, lid, 0, 3200.0),
+                "light_key_temperature f0",
+            );
+            ok(
+                ba_light_key_temperature(s, lid, 10, 6500.0),
+                "light_key_temperature f10",
+            );
+            let mut light_obj_id = BA_INVALID_ID;
+            ok(
+                unsafe { ba_light_as_object(s, lid, &mut light_obj_id) },
+                "light_as_object",
+            );
+            ok(
+                ba_scene_pose(s, light_obj_id, 3, 0, 1.0, -2.0, 4.0),
+                "light obj key loc f0",
+            );
+            ok(
+                ba_scene_pose(s, light_obj_id, 3, 10, 2.0, -1.0, 5.0),
+                "light obj key loc f10",
+            );
+
+            // Switch camera tracks (channel 6) to Step (ipo == 0) and light tracks (channel 5) to Step (ipo == 0).
+            ok(
+                ba_anim_set_interpolation(s, 0, 6, BA_INTERP_STEP),
+                "camera interp step",
+            );
+            ok(
+                ba_anim_set_interpolation(s, lid, 5, BA_INTERP_STEP),
+                "light interp step",
+            );
+
+            // Invalid channel 7 must still fail with BA_INVALID_ARGUMENT.
+            let bad = ba_anim_set_interpolation(s, 0, 7, BA_INTERP_BEZIER);
+            assert_eq!(bad, BaStatus::InvalidArgument);
+            assert!(
+                last_error_string().contains("0..=6"),
+                "unexpected error for channel 7: {}",
+                last_error_string()
+            );
+
+            // Invalid light id for channel 5 must fail with BA_INVALID_ARGUMENT.
+            assert_eq!(
+                ba_anim_set_interpolation(s, 9999, 5, BA_INTERP_STEP),
+                BaStatus::InvalidArgument
+            );
+        });
+        assert!(edited);
+        found.unwrap()
+    };
+
+    assert_paths_have_ipo(&engine, cam_obj, &["location", "rotation_euler"], 0);
+    assert_paths_have_ipo(
+        &engine,
+        cam_data,
+        &["lens", "dof.focus_distance", "dof.aperture_fstop"],
+        0,
+    );
+    assert_paths_have_ipo(
+        &engine,
+        light_data,
+        &["energy", "color", "temperature"],
+        0,
+    );
+    assert_paths_have_ipo(&engine, light_obj, &["location"], 0);
+
+    // Switch both to Bezier (ipo == 2) and verify.
+    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |s| {
+        ok(
+            ba_anim_set_interpolation(s, 0, 6, BA_INTERP_BEZIER),
+            "camera interp bezier",
+        );
+        ok(
+            ba_anim_set_interpolation(s, light_id, 5, BA_INTERP_BEZIER),
+            "light interp bezier",
+        );
+    });
+    assert!(edited);
+
+    assert_paths_have_ipo(&engine, cam_obj, &["location", "rotation_euler"], 2);
+    assert_paths_have_ipo(
+        &engine,
+        cam_data,
+        &["lens", "dof.focus_distance", "dof.aperture_fstop"],
+        2,
+    );
+    assert_paths_have_ipo(
+        &engine,
+        light_data,
+        &["energy", "color", "temperature"],
+        2,
+    );
+    assert_paths_have_ipo(&engine, light_obj, &["location"], 2);
+
+    // Switch both to Linear (ipo == 1) and verify.
+    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |s| {
+        ok(
+            ba_anim_set_interpolation(s, 0, 6, BA_INTERP_LINEAR),
+            "camera interp linear",
+        );
+        ok(
+            ba_anim_set_interpolation(s, light_id, 5, BA_INTERP_LINEAR),
+            "light interp linear",
+        );
+    });
+    assert!(edited);
+
+    assert_paths_have_ipo(&engine, cam_obj, &["location", "rotation_euler"], 1);
+    assert_paths_have_ipo(
+        &engine,
+        cam_data,
+        &["lens", "dof.focus_distance", "dof.aperture_fstop"],
+        1,
+    );
+    assert_paths_have_ipo(
+        &engine,
+        light_data,
+        &["energy", "color", "temperature"],
+        1,
+    );
+    assert_paths_have_ipo(&engine, light_obj, &["location"], 1);
+}
+
 #[test]
 fn host_api_v3_layout_and_size() {
     let api = unsafe { &*ba_ffi::ba_host_api() };

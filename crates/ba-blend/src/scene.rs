@@ -517,7 +517,17 @@ impl MaterialSlot {
 
 fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
     let data_value = v.follow("data");
-    let data_totcol = data_value.map_or(0, |d| d.int("totcol"));
+    let data_totcol = data_value.map_or(0, |d| {
+        if d.ty() == "GreasePencil" {
+            if d.field("material_array_num").is_some() {
+                d.int("material_array_num")
+            } else {
+                d.int("material_array_size")
+            }
+        } else {
+            d.int("totcol")
+        }
+    });
     let totcol = v.int("totcol").max(data_totcol);
     if totcol <= 0 {
         return Vec::new();
@@ -525,7 +535,14 @@ fn read_material_slots(blend: &Blend<'_>, v: Value<'_>) -> Vec<MaterialSlot> {
     let obj_ptrs: Vec<u64> = v.pointers("mat").collect();
     let matbits = v.data("matbits").unwrap_or_default();
     let data_ptrs: Vec<u64> = data_value
-        .map(|d| d.pointers("mat").collect())
+        .map(|d| {
+            let field = if d.ty() == "GreasePencil" {
+                "material_array"
+            } else {
+                "mat"
+            };
+            d.pointers(field).collect()
+        })
         .unwrap_or_default();
     let available = obj_ptrs.len().max(data_ptrs.len()).max(matbits.len());
     let count = usize::try_from(totcol).unwrap_or(available).min(available);

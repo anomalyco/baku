@@ -103,7 +103,7 @@ pub fn evaluate_value(stack: &[Noise], mut cvalue: f32, evaltime: f32) -> f32 {
 }
 
 impl Noise {
-    fn value(&self, cvalue: f32, evaltime: f32) -> f32 {
+    pub(crate) fn value(&self, cvalue: f32, evaltime: f32) -> f32 {
         let scale = if self.size == 0.0 {
             0.0
         } else {

@@ -1183,21 +1183,17 @@ mod tests {
 
     #[test]
     fn a_hyphenated_flag_names_its_snake_case_parameter() {
-        let spec = ba_spec::SpecRegistry::find_command("script.run").unwrap();
-        let err = coerce_params(&spec, &tokens(&["--max-heap-mb", "64"])).unwrap_err();
+        let spec = ba_spec::SpecRegistry::find_command("program.run").unwrap();
+        let err = coerce_params(&spec, &tokens(&["--include-qa", "false"])).unwrap_err();
         assert_eq!(
             err.message,
-            "params.max-heap-mb: unknown parameter (command flags use snake_case: did you mean max_heap_mb?)"
+            "params.include-qa: unknown parameter (command flags use snake_case: did you mean include_qa?)"
         );
         let hint = err.fix_hint.clone().unwrap_or_default();
         assert!(
-            hint.contains("command flags use snake_case: did you mean --max_heap_mb?"),
+            hint.contains("command flags use snake_case: did you mean --include_qa?"),
             "{err:?}"
         );
-        // --module-paths is the same typo: --module_paths is the one spelling.
-        let err = coerce_params(&spec, &tokens(&["--module-paths", "kit"])).unwrap_err();
-        let hint = err.fix_hint.clone().unwrap_or_default();
-        assert!(hint.contains("did you mean --module_paths?"), "{err:?}");
     }
 
     #[test]

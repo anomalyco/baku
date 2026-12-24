@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "asset".into(),
             summary: "Imports a glTF 2.0 scene (.glb or .gltf) into the current scene. → asset.library: what a .blend holds.".into(),
             description: "Creates editable objects with their meshes, materials, textures, cameras, lights and animation, and selects the objects it created. Non-fatal problems (a node the reader cannot build, a texture it must decode) come back in warnings; they do not fail the import.
-For .blend libraries use asset.load with datablocks; for the stock operator's full option set (export_scene.gltf, import_scene.gltf in script.run) see schema.describe.
+For .blend libraries use asset.load with datablocks; for operator metadata see schema.describe.
 Like asset.export this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Reads the asset and its local resources (buffers, images) and adds data-blocks; marks the scene dirty and selects the imported objects.".into(),
             cost_hint: "Grows with geometry, textures, image decoding and keyframes.".into(),
@@ -460,7 +460,7 @@ pub fn glb() -> CommandSpec {
         name: "export.glb".into(),
         category: "export".into(),
         summary: "Atomically export a native GLB and measure its triangle meshes.".into(),
-        description: "Current frame, Y-up. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact deformed position per node). Bounds use world transforms in the exported scene. In script.run set root; MCP: ba_exec with command and params.".into(),
+        description: "Current frame, Y-up. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact deformed position per node). Bounds use world transforms in the exported scene. MCP: ba_exec with command and params.".into(),
         side_effects: "Publishes one .glb after successful QA. Participates in script rollback and snapshot restore.".into(),
         cost_hint: "Linear in exported geometry and embedded assets.".into(),
         params_schema: json!({"type":"object","properties":{

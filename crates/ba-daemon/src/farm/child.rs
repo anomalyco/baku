@@ -898,68 +898,6 @@ fn verify_reload(engine: &NativeEngine, objects: i32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "script"))]
-#[test]
-fn exact_ik_rig_reload_preserves_authored_pose() {
-    let mut engine = NativeEngine::new().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pose.blend");
-    let mut state = ba_commands::SessionState::new("farm-ik");
-    engine.file_reset(64, 64, 1, 24).unwrap();
-    let run = |engine: &mut NativeEngine, state: &mut ba_commands::SessionState, code: &str| {
-        ba_commands::HandlerRegistry::new()
-            .dispatch(
-                "script.run",
-                &serde_json::json!({"code":code}),
-                engine,
-                state,
-                &mut ba_protocol::BaConfig::default(),
-                &ba_spec::SpecRegistry::load_all(),
-            )
-            .unwrap()["result"]
-            .clone()
-    };
-    run(
-        &mut engine,
-        &mut state,
-        r#"
-        const arm=D.armatures.new("Skeleton"), rig=D.objects.new("Rig",arm);
-        const goal=D.objects.new("Goal",null);
-        C.scene.collection.objects.link(rig); C.scene.collection.objects.link(goal);
-        const cam=D.objects.new("Camera",D.cameras.new("Camera"));
-        C.scene.collection.objects.link(cam); C.scene.camera=cam;
-        goal.location=[0.4,0.7,0.2];
-        C.view_layer.objects.active=rig; rig.select_set(true);
-        await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
-        const bone=arm.edit_bones.new("Joint"); bone.tail=[0,0,1];
-        await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
-        const joint=rig.pose.bones.get("Joint");
-        joint.location=[0.25,0,0];
-        const ik=joint.constraints.new("IK"); ik.target=goal; ik.chain_count=1;
-        C.view_layer.update();
-    "#,
-    );
-    let pose = r#"
-        const joint=D.objects.get("Rig").pose.bones.get("Joint");
-        const ik=joint.constraints[0];
-        return [joint.location[0],ik.type,ik.target.name,ik.chain_count];
-    "#;
-    let authored = run(&mut engine, &mut state, pose);
-    assert_eq!(authored, serde_json::json!([0.25, "IK", "Goal", 1]));
-    engine.file_save_exact(&path).unwrap();
-    let count = engine.file_open_copy(&path).unwrap();
-    verify_reload(&engine, count).unwrap();
-    assert_eq!(run(&mut engine, &mut state, pose), authored);
-    run(
-        &mut engine,
-        &mut state,
-        r#"D.objects.get("Rig").pose.bones.get("Joint").location=[0.125,0,0];"#,
-    );
-    assert_ne!(run(&mut engine, &mut state, pose), authored);
-    run(&mut engine, &mut state, "C.scene.camera=null;");
-    assert!(verify_reload(&engine, count).is_err());
-    engine.file_reset(64, 64, 1, 24).unwrap();
-}
 
 /// Make the requested compute backend exact. A CPU recipe runs in a GPU-free
 /// process; a GPU recipe must have brought the backend up and switched on at

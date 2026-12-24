@@ -5,14 +5,13 @@ pub mod bulk;
 pub mod config;
 pub mod image;
 pub mod jobs;
-pub mod macros;
 pub mod mesh;
 pub mod mocap;
+pub mod program;
 pub mod render;
 pub mod rigid;
 pub mod scene;
 pub mod schema;
-pub mod script;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
@@ -45,7 +44,6 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "camera" => spatial::specs(),
         "config" => config::specs(),
         "job" => jobs::specs(),
-        "macro" => macros::specs(),
         "mesh" => mesh::specs(),
         "mocap" => mocap::specs(),
         "render" => render::specs(),
@@ -55,8 +53,8 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "export" => vec![asset::glb()],
         "image" => image::specs(),
         "texture" => texture::specs(),
+        "program" => program::specs(),
         "schema" => schema::specs(),
-        "script" => script::specs(),
         _ => return None,
     };
     candidates
@@ -66,7 +64,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         .map(job_options::merge_into)
 }
 
-/// script.run's functions with an argument schema (bulk.*): described like commands, never
+/// Helper functions with an argument schema (bulk.*, cloth.*, softbody.*): described like commands, never
 /// dispatched as one.
 pub fn script_functions() -> Vec<CommandSpec> {
     let mut functions = bulk::specs();
@@ -83,7 +81,6 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(scene::specs());
     out.extend(config::specs());
     out.extend(jobs::specs());
-    out.extend(macros::specs());
     out.extend(mesh::specs());
     out.extend(mocap::specs());
     out.extend(render::specs());
@@ -92,8 +89,8 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(asset::specs());
     out.push(asset::glb());
     out.extend(image::specs());
+    out.extend(program::specs());
     out.extend(schema::specs());
-    out.extend(script::specs());
     out.extend(spatial::specs());
     out.extend(texture::specs());
     out.into_iter()
@@ -110,8 +107,7 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "render.sequence",
     "bake.physics",
     "rigid.solve",
-    "script.run",
-    "script.run_blood",
+    "program.run",
 ];
 
 /// Commands whose result says where its time went (`ba_commands::phases`).
@@ -242,7 +238,7 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         }
         props.insert(
             "kernel_compile_ms".into(),
-            serde_json::json!({"type":"number", "description":"Wait for initial Cycles GPU kernel compilation, only when nonzero. Excluded from script.run timeout_ms."}),
+            serde_json::json!({"type":"number", "description":"Wait for initial Cycles GPU kernel compilation, only when nonzero."}),
         );
         props.insert(
             "gpu_wait_ms".into(),

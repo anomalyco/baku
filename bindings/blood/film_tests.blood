@@ -17,15 +17,6 @@ test "a scene owns its materials and cannot be parented cyclically" {
     }
 }
 
-test "frame lists preserve order including backward seeks" {
-    let r = parse(Film {}, ["--sheet","test.png","--frames","f10,0,6","--size","640x360"])?
-    assert r.frames.len() == 3
-    assert r.frames[0] == 10 && r.frames[1] == 0 && r.frames[2] == 6
-    assert r.film.width == 640 && r.film.height == 360
-    let bad = try { parse(Film {}, ["--still","x","--at","f4294967296"])?; false } catch { Usage {} => true }
-    assert bad
-}
-
 test "transfer curve and linear exposure are distinct" {
     let middle = srgb(0.5,0.0,1.0)
     assert middle[0] > 0.214 && middle[0] < 0.215
@@ -164,8 +155,6 @@ test "signed BVH distance, overlap enumeration, plane cuts and projection round 
 
 test "rulers and visual diff measure the edit without changing the hero camera" {
     provide { Baku } {
-        let r = parse(Film {},["--views","four_angles","--rulers","--target","Box"])?
-        assert r.rulers && r.sheet == "views.png"
         let s = Scene.new()?
         defer s.close()?
         let f = Film { width: 96, height: 80, samples: 2 }
@@ -219,31 +208,7 @@ test "known RGB deltas retain precision and inclusive bounds" {
     }
 }
 
-test "workbench parses Blood-Motion flags, timecodes, frame ranges and presets" {
-    let base = Workbench { fps: 24, start_frame: 1, end_frame: 48 }
-    assert parse_at_frame("48", 24)? == 48
-    assert parse_at_frame("f12", 24)? == 12
-    assert parse_at_frame("2.5s", 24)? == 60
-    assert parse_at_frame("500ms", 24)? == 12
-
-    let v = parse_workbench(base, ["--verify"])?
-    assert v.verify
-
-    let st = parse_workbench(base, ["--still", "hero.png", "--at", "0.5s"])?
-    assert st.still == "hero.png" && parse_at_frame(st.at_raw, st.fps)? == 12
-
-    let bt = parse_workbench(base, ["--beats", "out_beats", "--layout", "hero_top", "--columns", "2"])?
-    assert bt.beats_dir == "out_beats" && bt.beat_layout == BA_SHEET_HERO_TOP && bt.beat_columns == 2
-
-    let rv = parse_workbench(base, ["--render", "cut.mp4", "--preset", "master", "--frames", "1..12", "--fps", "30", "--samples", "64", "--audio", "mix.wav@0.5s", "--keep-frames", "frames"])?
-    assert rv.render_out == "cut.mp4" && rv.preset_raw == "master"
-    assert rv.start_frame == 1 && rv.end_frame == 12 && rv.fps == 30 && rv.film.samples == 64
-    assert rv.keep_frames == "frames" && rv.audio.len() == 1 && rv.audio[0].path == "mix.wav"
-    assert rv.audio[0].start_seconds > 0.49 && rv.audio[0].start_seconds < 0.51
-
-    let bl = parse_workbench(base, ["--blend", "scene.blend", "--at", "1.0s"])?
-    assert bl.blend_out == "scene.blend" && parse_at_frame(bl.at_raw, bl.fps)? == 24
-
+test "beat helpers and video/layout preset lookups resolve cleanly" {
     let marks = auto_beats(1, 25, 5)?
     assert marks.len() == 5 && marks[0].frame == 1 && marks[2].frame == 13 && marks[4].frame == 25
     assert preset_from_name("preview")? == BA_VIDEO_PREVIEW

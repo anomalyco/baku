@@ -13,6 +13,7 @@ use ba_blend::{
 use glam::{Mat4, Vec3};
 
 const NEAREST_SURFACE: i64 = 0;
+const NEAREST_VERTEX: i64 = 2;
 const TARGET_PROJECT: i64 = 3;
 const ABOVE_SURFACE: i64 = 4;
 const INVERT_VGROUP: i64 = 1 << 6;
@@ -30,7 +31,9 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
         return None;
     }
     let shrink_type = v.int("shrinkType");
-    if !matches!(shrink_type, NEAREST_SURFACE | TARGET_PROJECT) || v.ptr("auxTarget") != 0 {
+    if !matches!(shrink_type, NEAREST_SURFACE | NEAREST_VERTEX | TARGET_PROJECT)
+        || v.ptr("auxTarget") != 0
+    {
         return None;
     }
     let mode = v.int("shrinkMode");
@@ -38,11 +41,12 @@ fn decode(v: Value<'_>, source: &Mesh) -> Option<(u64, Settings)> {
     if !(0..=ABOVE_SURFACE).contains(&mode) || !keep_dist.is_finite() {
         return None;
     }
+    // MOD_get_vgroup: missing vertex group name or absent dvert disables masking.
     let name = v.string("vgroup_name");
-    let group = if name.is_empty() {
+    let group = if name.is_empty() || source.weights.len() != source.positions.len() {
         None
     } else {
-        Some(source.vertex_groups.iter().position(|g| g == name)?)
+        source.vertex_groups.iter().position(|g| g == name)
     };
     Some((
         v.ptr("target"),
@@ -133,8 +137,13 @@ pub(super) fn apply(
     {
         return None;
     }
-    if target_mesh.positions.is_empty() || target_mesh.corner_verts.is_empty() {
+    if target_mesh.positions.is_empty()
+        || (settings.shrink_type != NEAREST_VERTEX && target_mesh.corner_verts.is_empty())
+    {
         return Some(mesh.clone());
+    }
+    if settings.shrink_type == NEAREST_VERTEX {
+        return deform_nearest_vertex(mesh, &target_mesh, &settings, to_target, from_target);
     }
     let need_vert_normals = settings.shrink_type == TARGET_PROJECT
         || (settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0);
@@ -687,6 +696,70 @@ fn target_snap(
         hit_no,
         smooth,
     ))
+}
+
+/// Blender `shrinkwrap_calc_nearest_vertex`: move each vertex toward the
+/// closest target vertex, keeping `keep_dist` along the vector from the
+/// nearest vertex to the query point.
+fn deform_nearest_vertex(
+    source: &Mesh,
+    target: &Mesh,
+    settings: &Settings,
+    to_target: Mat4,
+    from_target: Mat4,
+) -> Option<Mesh> {
+    let eval_one = |i: usize, orig: [f32; 3]| -> [f32; 3] {
+        let w = weight(source, settings, i);
+        if w == 0.0 {
+            return orig;
+        }
+        let original = Vec3::from(orig);
+        let query = to_target.transform_point3(original);
+        let mut best_d2 = f32::MAX;
+        let mut best_p = query;
+        for &tp in &target.positions {
+            let tv = Vec3::from(tp);
+            let d2 = query.distance_squared(tv);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_p = tv;
+            }
+        }
+        if best_d2 == f32::MAX {
+            return orig;
+        }
+        let mut snapped = best_p;
+        if settings.keep_dist != 0.0 {
+            let dir = (query - best_p).normalize_or_zero();
+            snapped = best_p + dir * settings.keep_dist;
+        }
+        let local = from_target.transform_point3(snapped);
+        original.lerp(local, w).to_array()
+    };
+    let positions: Vec<[f32; 3]> = if source.positions.len() >= 1024 {
+        use rayon::prelude::*;
+        source
+            .positions
+            .par_iter()
+            .enumerate()
+            .map(|(i, &p)| eval_one(i, p))
+            .collect()
+    } else {
+        source
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| eval_one(i, p))
+            .collect()
+    };
+    if !positions.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut output = source.clone();
+    output.positions = positions;
+    output.custom_normals = None;
+    output.normals.clear();
+    Some(output)
 }
 
 fn deform(

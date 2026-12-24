@@ -6,7 +6,12 @@
 //! `primvars:*` attributes (`Cd`, `displayColor`, scalars, vectors, colors).
 
 use super::{
-    AttributeValues, ColorAttribute, Float2Attribute, GenericAttribute, Mesh, MeshDomain,
+    AttributeValues, ColorAttribute, CustomNormals, Float2Attribute, GenericAttribute, Mesh,
+    MeshDomain,
+    cache::{
+        MeshSeqReadOptions, append_crease_attributes, build_edges_from_faces,
+        resolve_material_slot, reverse_per_face,
+    },
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -258,24 +263,119 @@ impl UsdAttr {
 }
 
 #[derive(Clone, Debug, Default)]
-struct UsdMeshPrim {
-    path: String,
-    attrs: HashMap<String, UsdAttr>,
+struct UsdGeomSubset {
+    name: String,
+    element_type: Option<String>,
+    family_name: Option<String>,
+    material_name: Option<String>,
+    indices: UsdAttr,
 }
 
 #[derive(Clone, Debug, Default)]
-struct UsdStage {
+struct UsdMeshPrim {
+    path: String,
+    orientation: Option<String>,
+    attrs: HashMap<String, UsdAttr>,
+    subsets: Vec<UsdGeomSubset>,
+}
+
+/// Parsed, reusable OpenUSD (`.usda` or `.usdc`) stage containing `UsdGeomMesh`
+/// primitives and their time-sampled attributes and `GeomSubset`s.
+#[derive(Clone, Debug, Default)]
+pub struct UsdStage {
     up_axis: Option<String>,
     meshes: Vec<UsdMeshPrim>,
 }
 
 /// One evaluated frame of a USD `UsdGeomMesh` primitive: the Blender-compatible
-/// polygon [`Mesh`] (including UVs and color primvars) plus any non-color
-/// generic primvars (`float`, `int`, `bool`, `float3`).
+/// polygon [`Mesh`] (including UVs and color primvars), non-color generic
+/// primvars (`float`, `int`, `bool`, `float3`, `crease_edge`, `velocity`), and
+/// optional per-vertex velocities in Z-up units/second.
 #[derive(Clone, Debug)]
 pub struct UsdMeshFrame {
     pub mesh: Mesh,
     pub generic_attributes: Vec<GenericAttribute>,
+    pub velocities: Option<Vec<[f32; 3]>>,
+    pub topology_varying: bool,
+}
+
+/// Parse a USD (`.usd`, `.usda`, or `.usdc`) archive once for repeated
+/// frame-by-frame evaluation via [`UsdStage::read_mesh`].
+pub fn parse_usd_stage(data: &[u8]) -> std::result::Result<UsdStage, String> {
+    if data.starts_with(b"PXR-USDC") {
+        usdc::parse_usdc(data)
+    } else if data.starts_with(b"#usda")
+        || data
+            .iter()
+            .take(64)
+            .position(|&b| !b.is_ascii_whitespace())
+            .is_some_and(|i| data[i..].starts_with(b"#usda"))
+    {
+        let text = std::str::from_utf8(data).map_err(|_| "USD ASCII file is not valid UTF-8")?;
+        usda::parse_usda(text)
+    } else {
+        Err("unrecognized USD file header (expected #usda or PXR-USDC)".to_owned())
+    }
+}
+
+impl UsdStage {
+    /// Evaluate a `UsdGeomMesh` primitive at `time` (in USD time codes / frames)
+    /// using the supplied [`MeshSeqReadOptions`].
+    pub fn read_mesh(
+        &self,
+        object_path: &str,
+        time: f64,
+        opts: &MeshSeqReadOptions<'_>,
+    ) -> std::result::Result<UsdMeshFrame, String> {
+        if self.meshes.is_empty() {
+            return Err("USD archive contains no Mesh primitives".to_owned());
+        }
+        let prim = select_prim(&self.meshes, object_path).ok_or_else(|| {
+            let available: Vec<&str> = self.meshes.iter().map(|m| m.path.as_str()).collect();
+            format!(
+                "object_path '{object_path}' not found in USD archive (available meshes: {})",
+                available.join(", ")
+            )
+        })?;
+        build_mesh(prim, self.up_axis.as_deref(), time, opts)
+    }
+
+    /// Fast path: read only `points` (converted to Z-up if `upAxis == "Y"`).
+    pub fn positions_at(
+        &self,
+        object_path: &str,
+        time: f64,
+        interpolate: bool,
+        scale: f32,
+    ) -> Option<Vec<[f32; 3]>> {
+        let prim = select_prim(&self.meshes, object_path)?;
+        let allow_interp = interpolate && topology_static_at(prim, time);
+        let Some(UsdValue::Vec3(mut positions)) =
+            prim.attrs.get("points")?.sample(time, allow_interp)
+        else {
+            return None;
+        };
+        let y_up = self
+            .up_axis
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("Y"));
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        for p in &mut positions {
+            if !p.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            if y_up {
+                *p = [p[0] * s, -p[2] * s, p[1] * s];
+            } else if (s - 1.0).abs() > 1e-7 {
+                *p = [p[0] * s, p[1] * s, p[2] * s];
+            }
+        }
+        Some(positions)
+    }
 }
 
 /// Read a USD (`.usd`, `.usda`, or `.usdc`) mesh primitive at `time` into a
@@ -288,34 +388,29 @@ pub fn read_usd_mesh(
     interpolate: bool,
     scale: f32,
 ) -> std::result::Result<UsdMeshFrame, String> {
-    let stage = if data.starts_with(b"PXR-USDC") {
-        usdc::parse_usdc(data)?
-    } else if data.starts_with(b"#usda")
-        || data
-            .iter()
-            .take(64)
-            .position(|&b| !b.is_ascii_whitespace())
-            .is_some_and(|i| data[i..].starts_with(b"#usda"))
-    {
-        let text = std::str::from_utf8(data).map_err(|_| "USD ASCII file is not valid UTF-8")?;
-        usda::parse_usda(text)?
-    } else {
-        return Err("unrecognized USD file header (expected #usda or PXR-USDC)".to_owned());
+    let stage = parse_usd_stage(data)?;
+    let opts = MeshSeqReadOptions {
+        interpolate,
+        scale,
+        ..MeshSeqReadOptions::default()
     };
+    stage.read_mesh(object_path, time, &opts)
+}
 
-    if stage.meshes.is_empty() {
-        return Err("USD archive contains no Mesh primitives".to_owned());
-    }
-
-    let prim = select_prim(&stage.meshes, object_path).ok_or_else(|| {
-        let available: Vec<&str> = stage.meshes.iter().map(|m| m.path.as_str()).collect();
-        format!(
-            "object_path '{object_path}' not found in USD archive (available meshes: {})",
-            available.join(", ")
-        )
-    })?;
-
-    build_mesh(prim, stage.up_axis.as_deref(), time, interpolate, scale)
+fn is_relevant_mesh_attr(attr_name: &str) -> bool {
+    matches!(
+        attr_name,
+        "points"
+            | "faceVertexCounts"
+            | "faceVertexIndices"
+            | "normals"
+            | "velocities"
+            | "creaseIndices"
+            | "creaseLengths"
+            | "creaseSharpnesses"
+            | "cornerIndices"
+            | "cornerSharpnesses"
+    ) || attr_name.starts_with("primvars:")
 }
 
 fn normalize_path(path: &str) -> String {
@@ -366,12 +461,31 @@ fn select_prim<'a>(meshes: &'a [UsdMeshPrim], object_path: &str) -> Option<&'a U
     None
 }
 
+fn prim_topology_varying(prim: &UsdMeshPrim) -> bool {
+    for key in ["faceVertexCounts", "faceVertexIndices"] {
+        let Some(attr) = prim.attrs.get(key) else {
+            continue;
+        };
+        if attr.time_samples.len() <= 1 {
+            continue;
+        }
+        let first = &attr.time_samples[0].1;
+        for (_, other) in &attr.time_samples[1..] {
+            if let (UsdValue::Int(a), UsdValue::Int(b)) = (first, other)
+                && a != b
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_mesh(
     prim: &UsdMeshPrim,
     up_axis: Option<&str>,
     time: f64,
-    interpolate: bool,
-    scale: f32,
+    opts: &MeshSeqReadOptions<'_>,
 ) -> std::result::Result<UsdMeshFrame, String> {
     // Topology is never interpolated between frames (step/hold at floor sample).
     let counts = match prim
@@ -382,7 +496,7 @@ fn build_mesh(
         Some(UsdValue::Int(v)) => v,
         _ => return Err(format!("USD Mesh '{}' missing faceVertexCounts", prim.path)),
     };
-    let indices = match prim
+    let mut indices = match prim
         .attrs
         .get("faceVertexIndices")
         .and_then(|a| a.sample(time, false))
@@ -393,7 +507,7 @@ fn build_mesh(
 
     // Only interpolate positions/attributes if topology did not change across the
     // surrounding time samples.
-    let allow_interp = interpolate && topology_static_at(prim, time);
+    let allow_interp = opts.interpolate && topology_static_at(prim, time);
     let mut positions = match prim
         .attrs
         .get("points")
@@ -403,13 +517,17 @@ fn build_mesh(
         _ => return Err(format!("USD Mesh '{}' missing points", prim.path)),
     };
 
-    if positions.is_empty() {
+    if positions.is_empty() && (!counts.is_empty() || !indices.is_empty()) {
         return Err(format!("USD Mesh '{}' has empty points", prim.path));
     }
 
     let y_up = up_axis.is_some_and(|a| a.eq_ignore_ascii_case("Y"));
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
+    let left_handed = prim
+        .orientation
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("leftHanded"));
+    let s = if opts.scale.is_finite() && opts.scale > 0.0 {
+        opts.scale
     } else {
         1.0
     };
@@ -457,38 +575,114 @@ fn build_mesh(
         }
     }
 
-    // Build explicit undirected edges and corner_edges from polygons.
-    let mut edge_map: HashMap<(i32, i32), i32> = HashMap::new();
-    let mut edges: Vec<[i32; 2]> = Vec::new();
-    let mut corner_edges: Vec<i32> = Vec::with_capacity(indices.len());
-    for pair in face_offsets.windows(2) {
-        let start = pair[0] as usize;
-        let end = pair[1] as usize;
-        let face = &indices[start..end];
-        let flen = face.len();
-        for k in 0..flen {
-            let a = face[k];
-            let b = face[(k + 1) % flen];
-            let key = if a < b { (a, b) } else { (b, a) };
-            let edge_idx = *edge_map.entry(key).or_insert_with(|| {
-                let idx = edges.len() as i32;
-                edges.push([a, b]);
-                idx
-            });
-            corner_edges.push(edge_idx);
-        }
+    if left_handed {
+        reverse_per_face(&mut indices, &face_offsets);
     }
+
+    let (edges, corner_edges, edge_map) = build_edges_from_faces(&face_offsets, &indices);
 
     let face_count = counts.len();
     let corner_count = indices.len();
-    let material_indices = vec![0i32; face_count];
 
-    // Normals: detect smooth vs flat shading from uniform normals or presence of smooth normals.
+    // GeomSubsets -> material_indices.
+    let mut material_indices = vec![0i32; face_count];
+    let mut subset_slot_order = 0usize;
+    for subset in &prim.subsets {
+        if subset
+            .element_type
+            .as_deref()
+            .is_some_and(|t| t != "face")
+        {
+            continue;
+        }
+        if subset
+            .family_name
+            .as_deref()
+            .is_some_and(|f| !f.is_empty() && f != "materialBind")
+        {
+            continue;
+        }
+        let fallback = subset_slot_order;
+        subset_slot_order += 1;
+        let Some(slot) = resolve_material_slot(
+            &subset.name,
+            subset.material_name.as_deref(),
+            fallback,
+            opts.material_names,
+        ) else {
+            continue;
+        };
+        if let Some(UsdValue::Int(faces)) = subset.indices.sample(time, false) {
+            for fi in faces {
+                if let Ok(u) = usize::try_from(fi)
+                    && u < face_count
+                {
+                    material_indices[u] = slot;
+                }
+            }
+        }
+    }
+
+    // Normals: prefer `primvars:normals` over `normals` per the OpenUSD spec.
     let mut sharp_face = Vec::new();
-    if let Some(norm_attr) = prim.attrs.get("normals")
-        && norm_attr.interpolation == Some(UsdInterpolation::Uniform)
+    let mut custom_normals = None;
+    let norm_src = prim
+        .attrs
+        .get("primvars:normals")
+        .map(|a| (a, Some("primvars:normals:indices")))
+        .or_else(|| prim.attrs.get("normals").map(|a| (a, None)));
+    if let Some((norm_attr, idx_key)) = norm_src
+        && let Some(mut val) = norm_attr.sample(time, allow_interp)
     {
-        sharp_face = vec![true; face_count];
+        if let Some(ik) = idx_key
+            && let Some(UsdValue::Int(ni)) =
+                prim.attrs.get(ik).and_then(|a| a.sample(time, false))
+            && let Some(exp) = val.index_expand(&ni)
+        {
+            val = exp;
+        }
+        if let UsdValue::Vec3(mut vals) = val
+            && !vals.is_empty()
+            && vals.iter().flatten().all(|c| c.is_finite())
+        {
+            let interp = norm_attr.interpolation.unwrap_or(UsdInterpolation::Vertex);
+            let domain = match interp {
+                UsdInterpolation::FaceVarying if vals.len() == corner_count => {
+                    Some(MeshDomain::Corner)
+                }
+                UsdInterpolation::Vertex | UsdInterpolation::Varying if vals.len() == nverts => {
+                    Some(MeshDomain::Point)
+                }
+                UsdInterpolation::Uniform if vals.len() == face_count => Some(MeshDomain::Face),
+                _ => {
+                    // Blender's USD exporter can keep frame-1 interpolation metadata
+                    // (e.g. "uniform") when a later frame switches to smooth vertex normals.
+                    if vals.len() == corner_count {
+                        Some(MeshDomain::Corner)
+                    } else if vals.len() == nverts {
+                        Some(MeshDomain::Point)
+                    } else if vals.len() == face_count {
+                        Some(MeshDomain::Face)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(domain) = domain {
+                if y_up {
+                    for n in &mut vals {
+                        *n = [n[0], -n[2], n[1]];
+                    }
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut vals, &face_offsets);
+                }
+                if domain == MeshDomain::Face {
+                    sharp_face = vec![true; face_count];
+                }
+                custom_normals = Some(CustomNormals::Float(domain, vals));
+            }
+        }
     }
 
     // Process custom primvars:* attributes.
@@ -497,12 +691,12 @@ fn build_mesh(
     let mut colors: Vec<ColorAttribute> = Vec::new();
     let mut generic_attributes: Vec<GenericAttribute> = Vec::new();
 
-    // Collect primvar names in deterministic order (skipping :indices companions).
+    // Collect primvar names in deterministic order (skipping :indices companions and normals).
     let mut primvar_names: Vec<&str> = prim
         .attrs
         .keys()
         .filter_map(|k| k.strip_prefix("primvars:"))
-        .filter(|name| !name.ends_with(":indices") && !name.is_empty())
+        .filter(|name| !name.ends_with(":indices") && !name.is_empty() && *name != "normals")
         .collect();
     primvar_names.sort_unstable();
 
@@ -558,32 +752,89 @@ fn build_mesh(
         }
 
         match val {
-            UsdValue::TexCoord2(v) | UsdValue::Vec2(v) => {
+            UsdValue::TexCoord2(mut v) => {
+                if !opts.read_uv && !opts.read_attributes {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
+                if opts.read_uv {
+                    if domain == MeshDomain::Corner {
+                        let layer = Float2Attribute {
+                            name: raw_name.to_owned(),
+                            domain,
+                            values: Arc::from(v),
+                        };
+                        uv_maps.push(layer.clone());
+                        float2_attributes.push(layer);
+                        continue;
+                    } else if domain == MeshDomain::Point {
+                        let expanded: Vec<[f32; 2]> =
+                            indices.iter().map(|&vi| v[vi as usize]).collect();
+                        uv_maps.push(Float2Attribute {
+                            name: raw_name.to_owned(),
+                            domain: MeshDomain::Corner,
+                            values: Arc::from(expanded),
+                        });
+                    }
+                }
+                float2_attributes.push(Float2Attribute {
+                    name: raw_name.to_owned(),
+                    domain,
+                    values: Arc::from(v),
+                });
+            }
+            UsdValue::Vec2(mut v) => {
+                if !opts.read_uv && !opts.read_attributes {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 let layer = Float2Attribute {
                     name: raw_name.to_owned(),
                     domain,
                     values: Arc::from(v),
                 };
-                if domain == MeshDomain::Corner {
+                if domain == MeshDomain::Corner && opts.read_uv {
                     uv_maps.push(layer.clone());
                 }
                 float2_attributes.push(layer);
             }
-            UsdValue::Color3(v) => {
+            UsdValue::Color3(mut v) => {
+                if !opts.read_color {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 colors.push(ColorAttribute {
                     name: raw_name.to_owned(),
                     domain,
                     values: v.into_iter().map(|[r, g, b]| [r, g, b, 1.0]).collect(),
                 });
             }
-            UsdValue::Color4(v) | UsdValue::Vec4(v) => {
+            UsdValue::Color4(mut v) | UsdValue::Vec4(mut v) => {
+                if !opts.read_color {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 colors.push(ColorAttribute {
                     name: raw_name.to_owned(),
                     domain,
                     values: v,
                 });
             }
-            UsdValue::Float(v) => {
+            UsdValue::Float(mut v) => {
+                if !opts.read_attributes {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 generic_attributes.push(GenericAttribute {
                     name: raw_name.to_owned(),
                     domain,
@@ -591,7 +842,13 @@ fn build_mesh(
                     single: false,
                 });
             }
-            UsdValue::Int(v) => {
+            UsdValue::Int(mut v) => {
+                if !opts.read_attributes {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 generic_attributes.push(GenericAttribute {
                     name: raw_name.to_owned(),
                     domain,
@@ -599,7 +856,13 @@ fn build_mesh(
                     single: false,
                 });
             }
-            UsdValue::Bool(v) => {
+            UsdValue::Bool(mut v) => {
+                if !opts.read_attributes {
+                    continue;
+                }
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 generic_attributes.push(GenericAttribute {
                     name: raw_name.to_owned(),
                     domain,
@@ -607,28 +870,98 @@ fn build_mesh(
                     single: false,
                 });
             }
-            UsdValue::Vec3(v) => {
+            UsdValue::Vec3(mut v) => {
+                if left_handed && domain == MeshDomain::Corner {
+                    reverse_per_face(&mut v, &face_offsets);
+                }
                 // Expose `Cd` / `displayColor` Vec3 as ColorAttribute as well as generic vector.
-                if raw_name == "Cd" || raw_name == "displayColor" {
+                if opts.read_color && (raw_name == "Cd" || raw_name == "displayColor") {
                     colors.push(ColorAttribute {
                         name: raw_name.to_owned(),
                         domain,
                         values: v.iter().map(|&[r, g, b]| [r, g, b, 1.0]).collect(),
                     });
                 }
-                generic_attributes.push(GenericAttribute {
-                    name: raw_name.to_owned(),
-                    domain,
-                    values: AttributeValues::Vector(v),
-                    single: false,
-                });
+                if opts.read_attributes {
+                    generic_attributes.push(GenericAttribute {
+                        name: raw_name.to_owned(),
+                        domain,
+                        values: AttributeValues::Vector(v),
+                        single: false,
+                    });
+                }
             }
+        }
+    }
+
+    // Edge and corner creases.
+    let sample_ints = |key: &str| match prim.attrs.get(key)?.sample(time, false)? {
+        UsdValue::Int(v) => Some(v),
+        _ => None,
+    };
+    let sample_floats = |key: &str| match prim.attrs.get(key)?.sample(time, false)? {
+        UsdValue::Float(v) => Some(v),
+        _ => None,
+    };
+    let ci = sample_ints("creaseIndices");
+    let cl = sample_ints("creaseLengths");
+    let cs = sample_floats("creaseSharpnesses");
+    let cni = sample_ints("cornerIndices");
+    let cns = sample_floats("cornerSharpnesses");
+    append_crease_attributes(
+        edges.len(),
+        nverts,
+        &edge_map,
+        ci.as_deref(),
+        cl.as_deref(),
+        cs.as_deref(),
+        cni.as_deref(),
+        cns.as_deref(),
+        &mut generic_attributes,
+    );
+
+    // Velocities (`velocities`, or custom `velocity_name`, or `primvars:v` / `primvars:velocity`).
+    let vel_attr = match opts.velocity_name {
+        "" | ".velocities" | "velocities" => prim
+            .attrs
+            .get("velocities")
+            .or_else(|| prim.attrs.get("primvars:v"))
+            .or_else(|| prim.attrs.get("primvars:velocity")),
+        name => prim
+            .attrs
+            .get(name)
+            .or_else(|| prim.attrs.get(&format!("primvars:{name}"))),
+    };
+    let mut velocities = None;
+    if let Some(va) = vel_attr
+        && opts.velocity_factor.is_finite()
+        && let Some(UsdValue::Vec3(mut vels)) = va.sample(time, allow_interp)
+        && vels.len() == nverts
+        && vels.iter().flatten().all(|c| c.is_finite())
+    {
+        let vf = opts.velocity_factor * s;
+        for v in &mut vels {
+            if y_up {
+                *v = [v[0] * vf, -v[2] * vf, v[1] * vf];
+            } else {
+                *v = [v[0] * vf, v[1] * vf, v[2] * vf];
+            }
+        }
+        if vels.iter().flatten().all(|c| c.is_finite()) {
+            generic_attributes.retain(|a| a.name != "velocity");
+            generic_attributes.push(GenericAttribute {
+                name: "velocity".to_owned(),
+                domain: MeshDomain::Point,
+                values: AttributeValues::Vector(vels.clone()),
+                single: false,
+            });
+            velocities = Some(vels);
         }
     }
 
     let uvs = uv_maps
         .iter()
-        .find(|m| m.name == "st" || m.name == "UVMap")
+        .find(|m| m.name == "st" || m.name == "UVMap" || m.name == "uv")
         .or_else(|| uv_maps.first())
         .map(|m| Arc::clone(&m.values))
         .unwrap_or_else(|| Arc::from([]));
@@ -655,7 +988,7 @@ fn build_mesh(
         sharp_face,
         sharp_edge: Vec::new(),
         normals: Vec::new(),
-        custom_normals: None,
+        custom_normals,
         colors,
         vertex_groups: Vec::new(),
         weights: Vec::new(),
@@ -663,6 +996,8 @@ fn build_mesh(
     Ok(UsdMeshFrame {
         mesh,
         generic_attributes,
+        velocities,
+        topology_varying: prim_topology_varying(prim),
     })
 }
 
@@ -1210,7 +1545,7 @@ mod usda {
                     if prim_type == "Mesh" {
                         let mut mesh = UsdMeshPrim {
                             path: path.clone(),
-                            attrs: HashMap::new(),
+                            ..UsdMeshPrim::default()
                         };
                         parse_mesh_body(cur, &path, &mut mesh, stage);
                         stage.meshes.push(mesh);
@@ -1296,10 +1631,17 @@ mod usda {
                     if prim_type == "Mesh" {
                         let mut child = UsdMeshPrim {
                             path: child_path.clone(),
-                            attrs: HashMap::new(),
+                            ..UsdMeshPrim::default()
                         };
                         parse_mesh_body(cur, &child_path, &mut child, stage);
                         stage.meshes.push(child);
+                    } else if prim_type == "GeomSubset" {
+                        let mut subset = UsdGeomSubset {
+                            name: prim_name,
+                            ..UsdGeomSubset::default()
+                        };
+                        parse_geom_subset_body(cur, &mut subset);
+                        mesh.subsets.push(subset);
                     } else {
                         parse_prim_list(cur, &child_path, stage);
                     }
@@ -1340,10 +1682,19 @@ mod usda {
                     (raw_name, false)
                 };
 
-            let relevant = matches!(
-                attr_name.as_str(),
-                "points" | "faceVertexCounts" | "faceVertexIndices" | "normals"
-            ) || attr_name.starts_with("primvars:");
+            if attr_name == "orientation" && !is_time_samples {
+                if cur.consume(b'=') {
+                    mesh.orientation = cur.read_string();
+                }
+                cur.skip_ws();
+                if cur.peek() == Some(b'(') {
+                    cur.skip_balanced(b'(', b')');
+                }
+                cur.consume(b';');
+                continue;
+            }
+
+            let relevant = is_relevant_mesh_attr(&attr_name);
 
             let mut interp = None;
             if cur.consume(b'=') {
@@ -1355,8 +1706,6 @@ mod usda {
                     } else if let Some(val) = cur.read_typed_value(&ty) {
                         let entry = mesh.attrs.entry(attr_name.clone()).or_default();
                         entry.default = Some(val);
-                    } else {
-                        cur.skip_value();
                     }
                 } else {
                     cur.skip_value();
@@ -1374,6 +1723,108 @@ mod usda {
             }
             if let Some(i) = interp {
                 mesh.attrs.entry(attr_name).or_default().interpolation = Some(i);
+            }
+            cur.consume(b';');
+        }
+    }
+
+    fn read_sdf_path_leaf(cur: &mut Cursor<'_>) -> Option<String> {
+        cur.skip_ws();
+        let in_list = cur.consume(b'[');
+        cur.skip_ws();
+        let mut leaf = None;
+        if cur.consume(b'<') {
+            let start = cur.pos;
+            while let Some(b) = cur.peek() {
+                if b == b'>' {
+                    break;
+                }
+                cur.pos += 1;
+            }
+            let raw = std::str::from_utf8(&cur.src[start..cur.pos]).ok()?;
+            cur.consume(b'>');
+            let trimmed = raw.trim().trim_end_matches('/');
+            if let Some(last) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+                leaf = Some(last.to_owned());
+            }
+        } else {
+            cur.skip_value();
+        }
+        if in_list {
+            while let Some(b) = cur.peek() {
+                cur.pos += 1;
+                if b == b']' {
+                    break;
+                }
+            }
+        }
+        leaf
+    }
+
+    fn parse_geom_subset_body(cur: &mut Cursor<'_>, subset: &mut UsdGeomSubset) {
+        while !cur.eof() {
+            cur.skip_ws();
+            if cur.peek() == Some(b'}') {
+                return;
+            }
+            let Some(mut first) = cur.read_ident() else {
+                cur.pos += 1;
+                continue;
+            };
+            while matches!(
+                first.as_str(),
+                "custom" | "uniform" | "varying" | "prepend" | "append" | "delete" | "add"
+            ) {
+                if let Some(next) = cur.read_ident() {
+                    first = next;
+                } else {
+                    break;
+                }
+            }
+            if first == "rel" {
+                let rel_name = cur.read_ident().unwrap_or_default();
+                if cur.consume(b'=') {
+                    if rel_name == "material:binding" {
+                        subset.material_name = read_sdf_path_leaf(cur);
+                    } else {
+                        cur.skip_value();
+                    }
+                }
+                cur.skip_ws();
+                if cur.peek() == Some(b'(') {
+                    cur.skip_balanced(b'(', b')');
+                }
+                cur.consume(b';');
+                continue;
+            }
+            let mut ty = first;
+            cur.skip_ws();
+            if cur.src.get(cur.pos..cur.pos + 2) == Some(b"[]") {
+                ty.push_str("[]");
+                cur.pos += 2;
+            }
+            let Some(raw_name) = cur.read_ident() else {
+                skip_statement(cur);
+                continue;
+            };
+            if cur.consume(b'=') {
+                match raw_name.as_str() {
+                    "elementType" => subset.element_type = cur.read_string(),
+                    "familyName" => subset.family_name = cur.read_string(),
+                    "indices" => {
+                        if let Some(val) = cur.read_typed_value(&ty) {
+                            subset.indices.default = Some(val);
+                        }
+                    }
+                    "indices.timeSamples" => {
+                        subset.indices.time_samples = cur.read_time_samples(&ty);
+                    }
+                    _ => cur.skip_value(),
+                }
+            }
+            cur.skip_ws();
+            if cur.peek() == Some(b'(') {
+                cur.skip_balanced(b'(', b')');
             }
             cur.consume(b';');
         }
@@ -1409,12 +1860,16 @@ mod usdc {
     const TY_VEC4D: u8 = 27;
     const TY_VEC4F: u8 = 28;
     const TY_VEC4H: u8 = 29;
+    const TY_PATH_LIST_OP: u8 = 34;
+    const TY_PATH_VECTOR: u8 = 40;
+    const TY_TOKEN_VECTOR: u8 = 41;
     const TY_TIME_SAMPLES: u8 = 46;
     const TY_DOUBLE_VECTOR: u8 = 48;
 
     const SPEC_TYPE_ATTRIBUTE: u32 = 1;
     const SPEC_TYPE_PRIM: u32 = 6;
     const SPEC_TYPE_PSEUDO_ROOT: u32 = 7;
+    const SPEC_TYPE_RELATIONSHIP: u32 = 8;
 
     fn read_u16(b: &[u8], o: usize) -> Option<u16> {
         Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
@@ -1756,6 +2211,82 @@ mod usdc {
             }
         }
 
+        fn read_token_vector(&self, rep: u64) -> Vec<String> {
+            let ty = ((rep >> 48) & 0xff) as u8;
+            if ty != TY_TOKEN_VECTOR || (rep & IS_INLINED_BIT) != 0 {
+                return Vec::new();
+            }
+            let pos = (rep & PAYLOAD_MASK) as usize;
+            let Some(count) = read_u64(self.data, pos).and_then(|n| usize::try_from(n).ok()) else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(count.min(4096));
+            for i in 0..count {
+                let Some(idx) = pos.checked_add(8 + i * 4).and_then(|o| read_u32(self.data, o))
+                else {
+                    break;
+                };
+                if let Some(t) = self.token(idx) {
+                    out.push(t.to_owned());
+                }
+            }
+            out
+        }
+
+        fn read_first_target_path(&self, rep: u64, paths: &[String]) -> Option<String> {
+            let ty = ((rep >> 48) & 0xff) as u8;
+            if (rep & IS_INLINED_BIT) != 0 {
+                return None;
+            }
+            let mut pos = (rep & PAYLOAD_MASK) as usize;
+            let read_list = |pos: &mut usize| -> Option<Option<u32>> {
+                let count = usize::try_from(read_u64(self.data, *pos)?).ok()?;
+                *pos = pos.checked_add(8)?;
+                let first = if count > 0 {
+                    Some(read_u32(self.data, *pos)?)
+                } else {
+                    None
+                };
+                *pos = pos.checked_add(count.checked_mul(4)?)?;
+                Some(first)
+            };
+            let path_idx = match ty {
+                TY_PATH_VECTOR => read_list(&mut pos)?,
+                TY_PATH_LIST_OP => {
+                    let header = *self.data.get(pos)?;
+                    pos += 1;
+                    // OpenUSD ListOpHeader bits: 0x01 explicit, 0x02 explicitItems,
+                    // 0x04 added, 0x08 deleted, 0x10 ordered, 0x20 prepended, 0x40 appended.
+                    if header & 0x01 != 0 {
+                        if header & 0x02 != 0 {
+                            read_list(&mut pos)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        let mut found = None;
+                        for bit in [0x04u8, 0x20, 0x40, 0x08, 0x10] {
+                            if header & bit != 0 {
+                                let item = read_list(&mut pos)?;
+                                if found.is_none() && bit != 0x08 {
+                                    found = item;
+                                }
+                            }
+                        }
+                        found
+                    }
+                }
+                _ => None,
+            }?;
+            let full = paths.get(path_idx as usize)?;
+            let trimmed = full.trim_end_matches('/');
+            trimmed
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        }
+
         fn read_value(&self, rep: u64, type_hint: Option<&str>) -> std::result::Result<Option<UsdValue>, String> {
             let is_array = (rep & IS_ARRAY_BIT) != 0;
             let is_inlined = (rep & IS_INLINED_BIT) != 0;
@@ -1849,8 +2380,11 @@ mod usdc {
                 });
             }
 
-            // Array payload: length prefix (u64 for Crate >= 0.7, u32 for < 0.7).
-            let count = if self.minor_version >= 7 {
+            // OpenUSD Crate encodes empty arrays with `payload == 0` (offset 0 is
+            // the file magic, never a valid array payload).
+            let count = if payload == 0 {
+                0
+            } else if self.minor_version >= 7 {
                 let n = read_u64(self.data, pos).ok_or("truncated array count")? as usize;
                 pos += 8;
                 n
@@ -1859,6 +2393,58 @@ mod usdc {
                 pos += 4;
                 n
             };
+            if count == 0 {
+                return Ok(match ty {
+                    TY_BOOL => Some(UsdValue::Bool(Vec::new())),
+                    TY_INT => Some(UsdValue::Int(Vec::new())),
+                    TY_HALF | TY_FLOAT | TY_DOUBLE => Some(UsdValue::Float(Vec::new())),
+                    TY_VEC2D | TY_VEC2F | TY_VEC2H => {
+                        Some(if type_hint.is_some_and(|h| h.starts_with("texCoord")) {
+                            UsdValue::TexCoord2(Vec::new())
+                        } else {
+                            UsdValue::Vec2(Vec::new())
+                        })
+                    }
+                    TY_VEC3D | TY_VEC3F | TY_VEC3H => {
+                        Some(if type_hint.is_some_and(|h| h.starts_with("color3")) {
+                            UsdValue::Color3(Vec::new())
+                        } else {
+                            UsdValue::Vec3(Vec::new())
+                        })
+                    }
+                    TY_VEC4D | TY_VEC4F | TY_VEC4H => {
+                        Some(if type_hint.is_some_and(|h| h.starts_with("color4")) {
+                            UsdValue::Color4(Vec::new())
+                        } else {
+                            UsdValue::Vec4(Vec::new())
+                        })
+                    }
+                    _ => None,
+                });
+            }
+            if !is_compressed {
+                let min_elem = match ty {
+                    TY_BOOL => 1usize,
+                    TY_HALF => 2,
+                    TY_INT | TY_FLOAT | TY_VEC2H => 4,
+                    TY_VEC3H => 6,
+                    TY_DOUBLE | TY_VEC2F | TY_VEC4H => 8,
+                    TY_VEC3F => 12,
+                    TY_VEC2D | TY_VEC4F => 16,
+                    TY_VEC3D => 24,
+                    TY_VEC4D => 32,
+                    _ => 0,
+                };
+                if min_elem > 0 {
+                    let needed = count
+                        .checked_mul(min_elem)
+                        .and_then(|b| pos.checked_add(b))
+                        .ok_or("USDC array size overflow")?;
+                    if needed > self.data.len() {
+                        return Err("truncated USDC array payload".to_owned());
+                    }
+                }
+            }
 
             match ty {
                 TY_BOOL => {
@@ -2220,8 +2806,10 @@ mod usdc {
 
         let mut stage = UsdStage::default();
         let mut mesh_map: BTreeMap<String, UsdMeshPrim> = BTreeMap::new();
+        let mut mesh_children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut subset_map: BTreeMap<String, UsdGeomSubset> = BTreeMap::new();
 
-        // First pass: find PseudoRoot metadata (upAxis) and Mesh prim paths.
+        // First pass: find PseudoRoot metadata (upAxis), Mesh prims, and GeomSubsets.
         for i in 0..num_specs {
             let p_idx = spec_paths[i] as usize;
             let Some(path) = paths.get(p_idx) else {
@@ -2236,30 +2824,47 @@ mod usdc {
                     }
                 }
             } else if s_ty == SPEC_TYPE_PRIM {
-                let mut is_mesh = false;
+                let mut prim_type = None;
+                let mut children_rep = None;
                 for (fname, rep) in crate_file.read_fieldset(fs_idx) {
-                    if fname == "typeName"
-                        && crate_file.read_token_or_string(rep).as_deref() == Some("Mesh")
-                    {
-                        is_mesh = true;
-                        break;
+                    if fname == "typeName" {
+                        prim_type = crate_file.read_token_or_string(rep);
+                    } else if fname == "primChildren" {
+                        children_rep = Some(rep);
                     }
                 }
-                if is_mesh {
-                    mesh_map.insert(
-                        path.clone(),
-                        UsdMeshPrim {
-                            path: path.clone(),
-                            attrs: HashMap::new(),
-                        },
-                    );
+                match prim_type.as_deref() {
+                    Some("Mesh") => {
+                        mesh_map.insert(
+                            path.clone(),
+                            UsdMeshPrim {
+                                path: path.clone(),
+                                ..UsdMeshPrim::default()
+                            },
+                        );
+                        if let Some(rep) = children_rep {
+                            mesh_children.insert(path.clone(), crate_file.read_token_vector(rep));
+                        }
+                    }
+                    Some("GeomSubset") => {
+                        let name = path.rsplit('/').next().unwrap_or("").to_owned();
+                        subset_map.insert(
+                            path.clone(),
+                            UsdGeomSubset {
+                                name,
+                                ..UsdGeomSubset::default()
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
 
-        // Second pass: populate attributes belonging to each Mesh prim.
+        // Second pass: populate attributes/relationships belonging to Mesh and GeomSubset prims.
         for i in 0..num_specs {
-            if spec_types[i] != SPEC_TYPE_ATTRIBUTE {
+            let s_ty = spec_types[i];
+            if s_ty != SPEC_TYPE_ATTRIBUTE && s_ty != SPEC_TYPE_RELATIONSHIP {
                 continue;
             }
             let p_idx = spec_paths[i] as usize;
@@ -2269,14 +2874,75 @@ mod usdc {
             let Some((prim_path, attr_name)) = full_path.rsplit_once('.') else {
                 continue;
             };
+            if let Some(subset) = subset_map.get_mut(prim_path) {
+                let entries = crate_file.read_fieldset(spec_fieldsets[i] as usize);
+                if s_ty == SPEC_TYPE_RELATIONSHIP && attr_name == "material:binding" {
+                    for (fname, rep) in entries {
+                        if fname == "targetPaths" {
+                            subset.material_name = crate_file.read_first_target_path(rep, &paths);
+                        }
+                    }
+                } else if s_ty == SPEC_TYPE_ATTRIBUTE {
+                    match attr_name {
+                        "elementType" => {
+                            for (fname, rep) in entries {
+                                if fname == "default" {
+                                    subset.element_type = crate_file.read_token_or_string(rep);
+                                }
+                            }
+                        }
+                        "familyName" => {
+                            for (fname, rep) in entries {
+                                if fname == "default" {
+                                    subset.family_name = crate_file.read_token_or_string(rep);
+                                }
+                            }
+                        }
+                        "indices" => {
+                            let mut type_name = None;
+                            let mut default_rep = None;
+                            let mut ts_rep = None;
+                            for (fname, rep) in entries {
+                                match fname {
+                                    "typeName" => type_name = crate_file.read_token_or_string(rep),
+                                    "default" => default_rep = Some(rep),
+                                    "timeSamples" => ts_rep = Some(rep),
+                                    _ => {}
+                                }
+                            }
+                            let hint = type_name.as_deref();
+                            if let Some(rep) = default_rep
+                                && let Some(val) = crate_file.read_value(rep, hint)?
+                            {
+                                subset.indices.default = Some(val);
+                            }
+                            if let Some(rep) = ts_rep {
+                                let samples = crate_file.read_time_samples(rep, hint)?;
+                                if !samples.is_empty() {
+                                    subset.indices.time_samples = samples;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if s_ty != SPEC_TYPE_ATTRIBUTE {
+                continue;
+            }
             let Some(mesh) = mesh_map.get_mut(prim_path) else {
                 continue;
             };
-            let relevant = matches!(
-                attr_name,
-                "points" | "faceVertexCounts" | "faceVertexIndices" | "normals"
-            ) || attr_name.starts_with("primvars:");
-            if !relevant {
+            if attr_name == "orientation" {
+                for (fname, rep) in crate_file.read_fieldset(spec_fieldsets[i] as usize) {
+                    if fname == "default" {
+                        mesh.orientation = crate_file.read_token_or_string(rep);
+                    }
+                }
+                continue;
+            }
+            if !is_relevant_mesh_attr(attr_name) {
                 continue;
             }
             let entries = crate_file.read_fieldset(spec_fieldsets[i] as usize);
@@ -2312,6 +2978,25 @@ mod usdc {
                 if !samples.is_empty() {
                     entry.time_samples = samples;
                 }
+            }
+        }
+
+        // Attach GeomSubsets to their owning Mesh prims, preserving `primChildren` order.
+        for (mesh_path, mesh) in &mut mesh_map {
+            if let Some(children) = mesh_children.get(mesh_path) {
+                for child in children {
+                    let full = format!("{mesh_path}/{child}");
+                    if let Some(subset) = subset_map.remove(&full) {
+                        mesh.subsets.push(subset);
+                    }
+                }
+            }
+        }
+        for (sub_path, subset) in subset_map {
+            if let Some((parent, _)) = sub_path.rsplit_once('/')
+                && let Some(mesh) = mesh_map.get_mut(parent)
+            {
+                mesh.subsets.push(subset);
             }
         }
 

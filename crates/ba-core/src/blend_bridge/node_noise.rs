@@ -40,7 +40,7 @@ fn final_parts(a: &mut u32, b: &mut u32, c: &mut u32) {
     *c = c.wrapping_sub((*b).rotate_left(24));
 }
 
-fn hash1(kx: u32) -> u32 {
+pub(super) fn hash1(kx: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add((1 << 2) + 13);
     let mut b = a;
     let mut c = a;
@@ -59,7 +59,7 @@ pub(super) fn hash2(kx: u32, ky: u32) -> u32 {
     c
 }
 
-fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
+pub(super) fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add((3 << 2) + 13);
     let mut b = a;
     let mut c = a;
@@ -70,7 +70,7 @@ fn hash3(kx: u32, ky: u32, kz: u32) -> u32 {
     c
 }
 
-fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
+pub(super) fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add((4 << 2) + 13);
     let mut b = a;
     let mut c = a;
@@ -83,7 +83,7 @@ fn hash4(kx: u32, ky: u32, kz: u32, kw: u32) -> u32 {
     c
 }
 
-fn uint_to_float_01(k: u32) -> f32 {
+pub(super) fn uint_to_float_01(k: u32) -> f32 {
     k as f32 / 0xFFFF_FFFFu32 as f32
 }
 
@@ -465,4 +465,37 @@ pub(super) fn fractal_distorted(
     perlin_select(
         dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize,
     )
+}
+
+/// Evaluate Blender's 3-channel fractal noise (for `ShaderNodeTexNoise` Color output).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fractal_distorted_color(
+    dim: usize,
+    position: [f32; 4],
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32,
+    offset: f32,
+    gain: f32,
+    distortion: f32,
+    ty: i32,
+    normalize: bool,
+) -> [f32; 4] {
+    let d = perlin_distortion(dim, position, distortion);
+    let mut p = position;
+    for i in 0..dim {
+        p[i] = position[i] + d[i];
+    }
+    let r = perlin_select(dim, p, detail, roughness, lacunarity, offset, gain, ty, normalize);
+    let off_g = random_offset(1.0, 0, dim);
+    let off_b = random_offset(2.0, 0, dim);
+    let mut pg = p;
+    let mut pb = p;
+    for i in 0..dim {
+        pg[i] += off_g[i];
+        pb[i] += off_b[i];
+    }
+    let g = perlin_select(dim, pg, detail, roughness, lacunarity, offset, gain, ty, normalize);
+    let b = perlin_select(dim, pb, detail, roughness, lacunarity, offset, gain, ty, normalize);
+    [r, g, b, 1.0]
 }

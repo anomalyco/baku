@@ -12,6 +12,7 @@ pub mod curves;
 pub mod dna;
 pub mod font;
 pub mod glb;
+pub mod grease_pencil;
 pub mod hair;
 pub mod header;
 pub mod library;

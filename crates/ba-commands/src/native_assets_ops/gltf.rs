@@ -1306,10 +1306,6 @@ fn decode(
         }
     }
     for animation in document.animations() {
-        #[cfg(feature = "script")]
-        if crate::native_script_ops::budget_expired() {
-            return Err("import timed out (timeout_ms budget exceeded)".into());
-        }
         if !(fps.is_finite() && fps > 0.) {
             return Err("the frame rate to bake the animation at is not positive".into());
         }
@@ -2035,10 +2031,6 @@ fn bake(
             .collect();
         let mut world = vec![Mat4::IDENTITY; nodes.len()];
         for frame in first..=last {
-            #[cfg(feature = "script")]
-            if (frame - first) % 16 == 0 && crate::native_script_ops::budget_expired() {
-                return Err("import timed out (timeout_ms budget exceeded)".into());
-            }
             let time = (frame as f64 / f64::from(fps)) as f32;
             let mut local = rest.clone();
             for curve in &curves {

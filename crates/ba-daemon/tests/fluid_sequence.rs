@@ -1,7 +1,6 @@
 //! One live daemon: GPU fluid -> native seek -> keyed scene -> saved Blender
 //! sequence. Only the solver needs a GPU; Cycles renders on CPU for exact comparison.
 //! cargo test --release -p ba-daemon --test fluid_sequence -- --ignored --nocapture
-#![cfg(feature = "script")]
 
 use ba_supervisor::{DaemonLauncher, SessionClient, SessionManager};
 use serde_json::{Value, json};

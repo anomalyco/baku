@@ -417,6 +417,7 @@ impl DependencyPlan {
                     | ObjectType::Curves
                     | ObjectType::PointCloud
                     | ObjectType::Metaball
+                    | ObjectType::GreasePencil
             )
         });
 

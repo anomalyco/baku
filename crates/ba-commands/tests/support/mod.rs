@@ -1,7 +1,5 @@
 //! Shared helpers for the ba-commands integration tests.
 //!
-//! Keys are written through the bpy binding inside `script.run`, the way `ba guide`'s bulk
-//! path does it, so the tests that need animation build it the way an agent would.
 
 // Each test crate compiles this module and uses part of it.
 #![allow(dead_code)]

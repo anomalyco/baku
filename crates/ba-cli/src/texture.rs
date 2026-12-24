@@ -23,9 +23,8 @@ Writes albedo.png (sRGB; project alpha = bake footprint, RGB extends into gutter
 Delight JSON reports source_size and exif_orientation.
 Extract JSON reports source_size, exif_orientation, mean_srgb (0..1), source_px_per_texel, optional seam_mae (0..1 sRGB; --tileable) and tile_size_m.
 Project JSON reports observed fraction of selected texels, split UV edge MAE (0..255 sRGB; null without pairs), and ms.
-Code Mode (script.run with root): await ba.texture.delight({image:"photo.png",out:"mat",pbr:true});
 See ba describe texture.project, texture.delight or texture.extract for dotted command parameters.
-MCP: script_run (alias ba_script), or ba_exec {command:"texture.delight",params:{image:"/src/in.png",out:"/dst"}}.
+MCP: ba_exec {command:"texture.delight",params:{image:"/src/in.png",out:"/dst"}}.
 "#;
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {

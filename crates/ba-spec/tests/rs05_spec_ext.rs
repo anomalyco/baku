@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// (command, category, mutating, returns_image) for every RS-05 command still kept: the
 /// render, bake, asset and schema families. rig.*, render.configure, compositor.*,
-/// python.run_file, addon.* and the rna/ops escape hatches were deleted; script.run and
+/// python.run_file, addon.* and the rna/ops escape hatches were deleted; program.run and
 /// the bpy binding replace them.
 const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("render.frame", "render", false, true),

@@ -5,18 +5,8 @@ mod fmt;
 mod png;
 mod svg;
 
-#[cfg(feature = "script")]
-use crate::handlers::assets::{Journal, SessionFiles};
-#[cfg(feature = "script")]
-use crate::native_assets_ops::files::{FileHost, Output};
-#[cfg(feature = "script")]
-use crate::native_script_ops::HostIoCall;
 use ba_core::dom::{Kind, NativeEngine};
-#[cfg(feature = "script")]
-use ba_protocol::{CommandError, ErrorCode};
 use serde_json::Value;
-#[cfg(feature = "script")]
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -353,40 +343,3 @@ pub fn export_direct(engine: &NativeEngine, params: &Params) -> Result<Vec<PathB
     Ok(written)
 }
 
-/// Host I/O binding for `bpy.ops.uv.export_layout`.
-#[cfg(feature = "script")]
-pub fn export(call: &mut HostIoCall<'_>) -> std::result::Result<Value, CommandError> {
-    let mut params = Params::parse(call.kwargs).map_err(|msg| {
-        CommandError::new(ErrorCode::ValidationError, format!("Operator 'uv.export_layout': {msg}"))
-    })?;
-    let expanded = crate::expand_path(&params.filepath, &call.engine.file_path())?;
-    let mut files = SessionFiles::new(Journal::Run(&mut *call.files), Some(call.jail));
-    let dest = files.destination(Path::new(&expanded))?;
-    // Stage into a temp dir and publish through SessionFiles so jail & file journal stay authoritative.
-    let stage_dir = tempfile::tempdir()
-        .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("uv.export_layout: {e}")))?;
-    let stage_base = stage_dir.path().join(
-        dest.file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("uv.png")),
-    );
-    params.filepath = stage_base.to_string_lossy().into_owned();
-    let staged_files = export_direct(call.engine, &params)
-        .map_err(|e| CommandError::new(ErrorCode::BlenderError, format!("Operator 'uv.export_layout': {e}")))?;
-    let dest_dir = dest.parent().unwrap_or(Path::new("."));
-    let mut outputs = Vec::with_capacity(staged_files.len());
-    let mut final_paths = Vec::with_capacity(staged_files.len());
-    for sf in staged_files {
-        let fname = sf.file_name().unwrap_or_else(|| std::ffi::OsStr::new("uv.png"));
-        let target = files.destination(&dest_dir.join(fname))?;
-        let bytes = std::fs::read(&sf)
-            .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("uv.export_layout: {e}")))?;
-        final_paths.push(target.to_string_lossy().into_owned());
-        outputs.push(Output::bytes(target, bytes));
-    }
-    files.publish(outputs)?;
-    Ok(json!({
-        "status": "FINISHED",
-        "files": final_paths,
-        "path": final_paths.first().cloned().unwrap_or_default(),
-    }))
-}

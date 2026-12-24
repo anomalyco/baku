@@ -918,7 +918,7 @@ pub struct RenderVideoOptions {
     pub log_progress: bool = true
 }
 
-/// Named beat timestamp for `Scene.beats` and `baku.workbench`.
+/// Named beat timestamp for `Scene.beats`.
 pub struct BeatMark {
     pub label: str
     pub frame: u32

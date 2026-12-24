@@ -313,24 +313,10 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
 }
 
 fn resolve_source_path(raw: &str) -> Result<PathBuf, CommandError> {
-    #[cfg(feature = "script")]
-    if let Some(jail) = crate::native_script_ops::active_jail()
-        .filter(|j| j.root.is_some() || !j.modules.is_empty())
-    {
-        return jail
-            .resolve("spatial.visual_diff", raw, false)
-            .map_err(|e| validation(e.to_string()));
-    }
     Ok(PathBuf::from(raw))
 }
 
 fn resolve_output_path(raw: &str) -> Result<PathBuf, CommandError> {
-    #[cfg(feature = "script")]
-    if let Some(jail) = crate::native_script_ops::active_jail()
-        .filter(|j| j.root.is_some() || !j.modules.is_empty())
-    {
-        return jail.output("spatial.visual_diff", raw);
-    }
     Ok(PathBuf::from(raw))
 }
 

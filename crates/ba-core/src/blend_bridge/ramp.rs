@@ -20,7 +20,7 @@ const HUE_FAR: u8 = 1;
 const HUE_CW: u8 = 2;
 const HUE_CCW: u8 = 3;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Stop {
     pos: f32,
     color: [f32; 4],
@@ -237,6 +237,54 @@ fn eval(stops: &[Stop], interpolation: u8, ipotype_hue: u8, color_mode: u8, x: f
 /// filtering even if BKE uses linear interpolation to bake HSV/HSL stops.
 pub(super) fn interpolate(band: &ColorRamp) -> bool {
     band.interpolation != INTERP_CONSTANT
+}
+
+/// Evaluate a Blender `ColorRamp` at `t` in `[0, 1]`.
+pub(super) fn evaluate(band: &ColorRamp, t: f32) -> [f32; 4] {
+    if band.stops.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let stops = sorted_stops(band);
+    eval(
+        &stops,
+        band.interpolation,
+        band.hue_interpolation,
+        band.color_mode,
+        t.clamp(0.0, 1.0),
+    )
+}
+
+/// Pre-sorted ColorRamp evaluator for vectorized field evaluation (zero per-element allocation).
+#[derive(Clone, Debug)]
+pub(in crate::blend_bridge) struct PreparedRamp {
+    stops: Vec<Stop>,
+    interpolation: u8,
+    hue_interpolation: u8,
+    color_mode: u8,
+}
+
+impl PreparedRamp {
+    pub(in crate::blend_bridge) fn new(band: &ColorRamp) -> Self {
+        Self {
+            stops: sorted_stops(band),
+            interpolation: band.interpolation,
+            hue_interpolation: band.hue_interpolation,
+            color_mode: band.color_mode,
+        }
+    }
+
+    pub(in crate::blend_bridge) fn eval(&self, x: f32) -> [f32; 4] {
+        if self.stops.is_empty() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        eval(
+            &self.stops,
+            self.interpolation,
+            self.hue_interpolation,
+            self.color_mode,
+            x,
+        )
+    }
 }
 
 pub(super) fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {

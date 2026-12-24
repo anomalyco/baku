@@ -67,10 +67,7 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
                 geo.instances.is_none() && !geo.cloud,
                 "unsupported instance reference geometry"
             );
-            ensure!(
-                geo.unmodeled.is_empty(),
-                "unsupported instance reference layers"
-            );
+            // UV/color layers are carried as `.ba_uv.*` / `.ba_col_*` attributes.
             true
         }
         None => false,
@@ -145,6 +142,13 @@ pub(super) fn instance_on_points(points: &Geo, input: InstanceInput<'_>) -> Resu
                     };
                     count
                 ]),
+                Kind::Color => Data::Color(vec![
+                    match &data {
+                        Data::Color(v) => v.first().copied().unwrap_or([0.0; 4]),
+                        _ => [0.0; 4],
+                    };
+                    count
+                ]),
             };
             (v, Storage::Single)
         } else {
@@ -175,6 +179,7 @@ fn domain_priority(domain: Domain) -> u8 {
         Domain::Edge => 3,
         Domain::Corner => 2,
         Domain::Face => 1,
+        Domain::Curve | Domain::Instance => 0,
     }
 }
 
@@ -184,6 +189,7 @@ fn kind_complexity(kind: Kind) -> u8 {
         Kind::Int => 1,
         Kind::Float => 2,
         Kind::Vector => 3,
+        Kind::Color => 4,
     }
 }
 
@@ -197,6 +203,7 @@ fn scalar_of(data: &Data, idx: usize) -> Data {
         Data::Int(v) => Data::Int(vec![v[idx]]),
         Data::Float(v) => Data::Float(vec![v[idx]]),
         Data::Vector(v) => Data::Vector(vec![v[idx]]),
+        Data::Color(v) => Data::Color(vec![v[idx]]),
     }
 }
 
@@ -234,6 +241,13 @@ fn fill_data(kind: Kind, value: &Data, n: usize) -> Data {
             };
             Data::Vector(vec![v; n])
         }
+        Kind::Color => {
+            let v = match value {
+                Data::Color(v) => v.first().copied().unwrap_or([0.0; 4]),
+                _ => [0.0; 4],
+            };
+            Data::Color(vec![v; n])
+        }
     }
 }
 
@@ -249,6 +263,7 @@ fn copy_slice(dst: &mut Data, at: usize, src: &Data) {
         (Data::Int(d), Data::Int(s)) => d[at..at + s.len()].copy_from_slice(s),
         (Data::Float(d), Data::Float(s)) => d[at..at + s.len()].copy_from_slice(s),
         (Data::Vector(d), Data::Vector(s)) => d[at..at + s.len()].copy_from_slice(s),
+        (Data::Color(d), Data::Color(s)) => d[at..at + s.len()].copy_from_slice(s),
         _ => unreachable!(),
     }
 }
@@ -280,6 +295,13 @@ fn fill_slice(dst: &mut Data, at: usize, value: &Data) {
             let v = match value {
                 Data::Vector(v) => v.first().copied().unwrap_or([0.0; 3]),
                 _ => [0.0; 3],
+            };
+            d[at..].fill(v);
+        }
+        Data::Color(d) => {
+            let v = match value {
+                Data::Color(v) => v.first().copied().unwrap_or([0.0; 4]),
+                _ => [0.0; 4],
             };
             d[at..].fill(v);
         }
@@ -451,6 +473,7 @@ pub(super) fn realize_instances(instances: &Instances) -> Result<Geo> {
         Domain::Edge => 1,
         Domain::Face => 2,
         Domain::Corner => 3,
+        Domain::Curve | Domain::Instance => 0,
     };
     for task in &tasks {
         let mesh = &unique[task.mesh];

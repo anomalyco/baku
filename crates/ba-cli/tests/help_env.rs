@@ -28,7 +28,7 @@ fn timeout_variables(text: &str) -> Vec<String> {
 fn help_names_no_timeout_variable_but_the_script_budget() {
     let mut pages = vec![
         ("ba --help".to_string(), ba(&["--help"])),
-        ("ba script --help".to_string(), ba(&["script", "--help"])),
+        ("ba program.run --help".to_string(), ba(&["program.run", "--help"])),
     ];
     let commands: Vec<String> = ba(&["commands"])
         .split_whitespace()
@@ -41,7 +41,7 @@ fn help_names_no_timeout_variable_but_the_script_budget() {
         .map(str::to_string)
         .collect();
     assert!(
-        commands.iter().any(|command| command == "script.run"),
+        commands.iter().any(|command| command == "program.run"),
         "{commands:?}"
     );
     for command in &commands {

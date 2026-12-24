@@ -8,6 +8,8 @@ pub mod bmot;
 pub mod constraints;
 mod dense;
 pub mod driver;
+mod driver_noise;
+pub mod driver_vm;
 pub mod fcurve;
 pub mod fmodifier;
 pub mod fullbody_ik;

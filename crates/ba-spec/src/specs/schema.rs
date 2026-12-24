@@ -120,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "schema.search".into(),
             category: "schema".into(),
             summary: "Searches the live Blender API (structs, operators, nodes, modifiers, constraints) by keyword. → schema.describe: expand a result.".into(),
-            description: "Index covers every bpy.types RNA struct, every bpy.ops operator, every instantiable Shader/Geometry/Compositor/Function node type with live socket names, all modifiers and constraints.\nBuilt lazily on first call, then cached per session.\nRanking: exact id > id prefix > name prefix > substring > description.\nUse script.run with D and C for direct property access on a known path.".into(),
+            description: "Index covers every bpy.types RNA struct, every bpy.ops operator, every instantiable Shader/Geometry/Compositor/Function node type with live socket names, all modifiers and constraints.\nBuilt lazily on first call, then cached per session.\nRanking: exact id > id prefix > name prefix > substring > description.\nUse program.run for typed Blood scene authoring.".into(),
             side_effects: "".into(),
             cost_hint: "First call builds the index; later calls are cheap.".into(),
             params_schema: json!({
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "schema.describe".into(),
             category: "schema".into(),
             summary: "Describes one RNA struct, operator, node, modifier or constraint: its properties or sockets with types, enums and ranges. → schema.search: find it.".into(),
-            description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nA native operator also reports dispatch, requires_file_io and the context_requirement its poll needs; poll_error names what this session lacks for it right now.\nRead before writing a property from script.run.".into(),
+            description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nA native operator also reports dispatch, requires_file_io and the context_requirement its poll needs; poll_error names what this session lacks for it right now.\nRead to inspect supported RNA properties and operator metadata.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap once the oracle index is built.".into(),
             params_schema: json!({

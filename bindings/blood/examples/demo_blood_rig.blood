@@ -1,7 +1,7 @@
 /// Pressure test. Hold the wide through launch, cut to the breaking crest.
 namespace baku.demo_blood_rig
 
-priv fn rig(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.sky(0.13, 0.17, 0.24)?
     let steel = s.material("Turned steel", baku.Pbr { base_color: baku.srgb(0.77,0.8,0.84), metallic: 0.94, roughness: 0.23 }.noise(170.0, 0.045))?
     let rubber = s.material("Graphite", baku.Pbr { base_color: baku.linear(0.023,0.032,0.047), metallic: 0.38, roughness: 0.34 })?
@@ -38,8 +38,3 @@ priv fn rig(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
     s.blood_jet(burst.at(0.0, 0.0, 0.245).air_shear(150.0, 1.5, 0.32))?
 }
 
-pub fn main() -> u8 {
-    provide { baku.Baku, std.sys.Host } {
-        baku.run_cli(baku.Film { device: "OPTIX", samples: 128 }) { s => try rig(s) }
-    }
-}

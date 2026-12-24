@@ -33,7 +33,7 @@ impl<'a> Value<'a> {
             pointer: false,
         })
     }
-    pub(crate) fn block_start(self) -> usize {
+    pub fn block_start(self) -> usize {
         self.start
     }
     /// Owning stream. Serialized addresses are meaningful only in this file.

@@ -236,13 +236,28 @@ fn run_inner(
                     session,
                     "task.assemble: requires ba-daemon",
                 )?;
-                return crate::session::call_logical(
-                    globals,
-                    session,
-                    "script.run",
-                    &json!({"code":ASSEMBLE,"atomic":true,"params":{"assets":assets,"link":link}}),
-                    None,
-                );
+                for asset in &assets {
+                    let path = asset["submission"]["path"].as_str().unwrap_or_default();
+                    let name = asset["name"].as_str().unwrap_or_default();
+                    if asset["glb"] == true {
+                        crate::session::call_logical(
+                            globals,
+                            session,
+                            "asset.import",
+                            &json!({"path": path}),
+                            None,
+                        )?;
+                    } else {
+                        crate::session::call_logical(
+                            globals,
+                            session,
+                            "asset.load",
+                            &json!({"path": path, "datablocks": {"collections": [name]}, "link": link}),
+                            None,
+                        )?;
+                    }
+                }
+                return Ok(json!({"result": assets}));
             }
             let (positionals, mut params) = match op.as_str() {
                 "claim" => split(rest, &["as", "seconds"])?,
@@ -429,28 +444,4 @@ pub fn run(globals: &Globals, word: &str, tokens: &[String], config: &BaConfig) 
 }
 
 // One atomic scene edit. No agent-provided strings are interpolated into code.
-const ASSEMBLE: &str = r#"
-for (const a of params.assets) {
-    const path = a.submission.path;
-    if (D.collections.get(a.name)) throw Error("collection already present: " + a.name);
-    if (a.glb) {
-        const before = new Set(Array.from(C.scene.objects, o => o.name));
-        const root = D.collections.new(a.name);
-        C.scene.collection.children.link(root);
-        await ba.asset.import({path});
-        for (const o of Array.from(C.scene.objects)) {
-            if (before.has(o.name)) continue;
-            for (const old of Array.from(o.users_collection)) old.objects.unlink(o);
-            root.objects.link(o);
-        }
-        if (!root.objects.length) throw Error("empty model: " + a.name);
-    } else {
-        const got = D.libraries.load(path, {collections:[a.name], link:params.link});
-        const root = got.collections[0];
-        if (!root) throw Error("missing collection: " + a.name);
-        C.scene.collection.children.link(root);
-    }
-}
-C.view_layer.update();
-return params.assets;
-"#;
+

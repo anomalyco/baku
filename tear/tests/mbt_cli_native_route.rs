@@ -222,7 +222,7 @@ fn moon() {
     let script = dir.join("moon.js");
     std::fs::write(
         &script,
-        include_str!("../../crates/ba-native-script/examples/moon.js"),
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/ba-native-script/examples/moon.js")).expect("moon.js removed with ba-native-script in PR #522"),
     )
     .unwrap();
     let run = ok(cli(dir)
@@ -286,7 +286,7 @@ fn cold_mug_replay() {
         .arg(dir)
         .args([
             "--code",
-            include_str!("../../crates/ba-native-script/examples/mug.js"),
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/ba-native-script/examples/mug.js")).expect("mug.js removed with ba-native-script in PR #522"),
         ])
         .output()
         .unwrap());

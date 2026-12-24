@@ -513,7 +513,11 @@ impl Bevel {
     /// adj_vmesh: the vertex mesh bounded by the profiles around bv.
     pub(super) fn adj_vmesh(&mut self, bv: usize) -> VMesh {
         let n_bndv = self.bvs[bv].vmesh.count;
-        if n_bndv == 3 && self.tri_corner_test(bv) != -1 && self.pro_super_r != PRO_SQUARE_IN_R {
+        if n_bndv == 3
+            && !self.extra.affect_vertices
+            && self.tri_corner_test(bv) != -1
+            && self.pro_super_r != PRO_SQUARE_IN_R
+        {
             return self.tri_corner_adj_vmesh(bv);
         }
         let nseg = self.bvs[bv].vmesh.seg;

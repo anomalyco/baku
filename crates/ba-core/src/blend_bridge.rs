@@ -10,6 +10,8 @@ mod eval;
 mod eval_plan;
 mod generated;
 mod geometry;
+mod grease_pencil;
+pub use grease_pencil::{GpCacheStats, cache_stats as gp_cache_stats};
 mod groups;
 mod image;
 pub use image::texture;
@@ -17,6 +19,7 @@ pub use geometry::smooth_by_angle;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
+pub mod osl;
 mod ramp;
 mod rigs;
 mod shapes;
@@ -808,6 +811,7 @@ fn is_material_asset(data: &[u8]) -> bool {
         b"BACL0001",
         b"BACL0002",
         b"BACRV001",
+        b"BAOSL001",
     ]
     .into_iter()
     .any(|magic| data.starts_with(magic))
@@ -817,6 +821,7 @@ fn is_rebuilt_asset(data: &[u8]) -> bool {
     is_settings_asset(data)
         || is_material_asset(data)
         || data.starts_with(b"BAPHAR01")
+        || data.starts_with(b"BAPCLD01")
         || data.starts_with(b"BAORD001")
 }
 
@@ -933,6 +938,8 @@ fn time_modifier(kind: &str) -> bool {
             | "WAVE"
             | "BUILD"
             | "EXPLODE"
+            | "GP_TIME"
+            | "GP_NOISE"
     )
 }
 
@@ -961,6 +968,9 @@ fn scene_has_time_mods(
         return true;
     }
     if blend.ids("VO").any(|vol| vol.int("is_sequence") != 0) {
+        return true;
+    }
+    if blend.ids("GP").next().is_some() {
         return true;
     }
     blend.ids("ME").any(|mesh| {
@@ -2110,8 +2120,9 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context =
-        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
+    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
+        .with_cache_meshes(&cache_meshes)
+        .with_base_dir(dir);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
@@ -2499,10 +2510,13 @@ fn lower_impl(
     let mut dupli_order: HashMap<u64, Vec<Id>> = HashMap::new();
     eval::particle_instances(
         blend,
+        dir,
         &mut scene,
         &key,
         &objects,
+        frame,
         &mut remaining,
+        &nodes_context,
         &mut dupli_order,
     )?;
     eval::nonmesh::render_instances_ordered(
@@ -2515,12 +2529,27 @@ fn lower_impl(
     )?;
     eval::particle_hair::stage(
         blend,
+        dir,
         &mut scene,
         &objects,
         namespace,
         frame,
         &mut remaining,
         &nodes_context,
+    )?;
+    grease_pencil::stage(
+        blend,
+        dir,
+        &mut scene,
+        &objects,
+        membership.as_ref(),
+        &worlds,
+        &poses,
+        document_id,
+        namespace,
+        frame,
+        &mut used_meshes,
+        &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     surface::shader_hair::stage_attributes(blend, &mut scene, &objects, &|old| key(b"OB", old));
@@ -3550,7 +3579,7 @@ pub fn evaluate_polygon_mesh(
         return Some(mesh);
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
-    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_base_dir(dir);
     let mut remaining = 64_000_000usize;
     let mut eval_cage = None;
     let mut warnings = Vec::new();

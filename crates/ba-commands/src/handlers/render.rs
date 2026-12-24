@@ -14,7 +14,9 @@
 //!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
+mod compositor_io;
 mod denoise;
+use compositor_io::CpuCompositor;
 mod isolate;
 pub mod metal_watchdog;
 mod pipeline;
@@ -1134,12 +1136,7 @@ impl Drop for CameraOverride {
     }
 }
 
-struct CpuCompositor;
-impl CpuCompositor {
-    fn apply(_eng: &NativeEngine, _engine: Option<&str>) -> Result<Option<Self>, CommandError> {
-        Ok(None)
-    }
-}
+
 
 struct DeviceOverride {
     previous: Option<String>,
@@ -1559,6 +1556,13 @@ fn native_render_one_with(
         return Err(err);
     }
     let (display_view, wb_active) = scene_display_view(eng);
+    let comp_graph = if compositor_io::is_active() {
+        eng.scene_compositor()
+    } else {
+        None
+    };
+    let mut comp_passes = ba_core::compositor::RenderPasses::default();
+    let mut comp_denoised = false;
     let outcome = if effective == "BLENDER_WORKBENCH" {
         let preset = if WIREFRAME_MODE.get() {
             preview_raster::Preset::Wireframe
@@ -1599,11 +1603,14 @@ fn native_render_one_with(
         if denoise && backend != "OPTIX" && scene_requests_optix_denoiser(eng) {
             render_console::note_cycles_denoiser_fallback();
         }
+        comp_denoised = denoise;
         let need_linear = bloom::is_active()
+            || comp_graph.is_some()
             || wb_active
             || rna_str(eng, "scene.render.image_settings.file_format")
                 .is_some_and(|f| f == "OPEN_EXR" || f == "OPEN_EXR_MULTILAYER")
             || rna_str(eng, "scene.render.image_settings.color_depth").as_deref() == Some("16");
+        let worker_for_aovs = comp_graph.as_ref().map(|_| worker.clone());
         let config = LiveConfig::new(worker, w, h, vec![spp])
             .with_device(backend.clone())
             .with_denoise(denoise)
@@ -1617,6 +1624,32 @@ fn native_render_one_with(
         if res.is_ok() && backend != "CPU" {
             KERNELS_READY.store(true, Ordering::Release);
         }
+        if res.is_ok()
+            && let Some(ref graph) = comp_graph
+            && let Some(ref aov_worker) = worker_for_aovs
+        {
+            let aovs = graph.required_passes().cycles_aov_names();
+            if !aovs.is_empty() {
+                match eng.render_cycles_aov_exr(aov_worker, w, h, spp, &backend, denoise, &aovs) {
+                    Ok(bytes) => {
+                        if let Err(err) = compositor_io::decode_aov_exr_into_passes(
+                            &bytes,
+                            w as usize,
+                            h as usize,
+                            crop_rect,
+                            &mut comp_passes,
+                        ) {
+                            render_console::note_compositor_warnings(&[err]);
+                        }
+                    }
+                    Err(err) => {
+                        render_console::note_compositor_warnings(&[format!(
+                            "Compositor AOV pass render failed: {err}"
+                        )]);
+                    }
+                }
+            }
+        }
         res
     };
     if let Some(cp) = frame_cp {
@@ -1627,9 +1660,25 @@ fn native_render_one_with(
         (other, _) => other,
     };
     if let Ok(out) = &mut outcome {
+        let mut comp_tonemapped = false;
+        if let Some(ref graph) = comp_graph {
+            let (replaced, warnings) = compositor_io::apply_to_output(
+                graph,
+                out,
+                comp_passes,
+                comp_denoised,
+                &display_view,
+                bloom::is_active(),
+            );
+            render_console::note_compositor_warnings(&warnings);
+            comp_tonemapped = replaced && !bloom::is_active();
+        }
         if bloom::is_active() {
             bloom::process(out, &display_view);
-        } else if wb_active && out.linear.len() == (out.width as usize) * (out.height as usize) {
+        } else if !comp_tonemapped
+            && wb_active
+            && out.linear.len() == (out.width as usize) * (out.height as usize)
+        {
             let mut flat: Vec<f32> = Vec::with_capacity(out.linear.len() * 4);
             for px in &out.linear {
                 flat.extend_from_slice(px);
@@ -2252,6 +2301,7 @@ fn render_sequence_run_with(
         && effective_engine == "CYCLES"
         && !use_crop
         && !bloom::is_active()
+        && !(compositor_io::is_active() && eng.has_active_compositor())
         && !wb_active;
     let seq_checkpoint = (!restore_frame).then(|| eng.checkpoint());
     let render_loop = |eng: &mut NativeEngine,
@@ -3432,32 +3482,6 @@ pub fn check_still_path(out: &Path, format: &str) -> Result<(), CommandError> {
         ));
     }
     Ok(())
-}
-
-/// Every file `render.frame` can write for these parameters: what its `path` names at the
-/// call's frame, in the format the call names or, while that is the scene's to say, in each
-/// format. Empty without a `path`: the render is then named in the session's scratch
-/// directory.
-#[cfg(feature = "script")]
-pub(crate) fn frame_outputs(
-    engine: &NativeEngine,
-    params: &Value,
-    default_dir: &Path,
-) -> Result<Vec<PathBuf>, CommandError> {
-    let Some(path) = get_out_param(params)?.filter(|path| !path.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(engine));
-    let formats = match get_str(params, "file_format")? {
-        Some(format) => vec![format],
-        None => ALLOWED_FORMATS.to_vec(),
-    };
-    let mut outputs: Vec<PathBuf> = formats
-        .into_iter()
-        .map(|format| resolve_output(Some(path), "frame", frame, format, default_dir))
-        .collect();
-    outputs.dedup();
-    Ok(outputs)
 }
 
 /// Resolve the actual name, including directory and extension defaults.
@@ -7495,7 +7519,9 @@ pub fn watch_preview_rgba8(
             .ok()
             .and_then(|h| eng.value(h).ok())
             .is_some_and(|scene| {
-                if scene.ptr("compositing_node_group") != 0 {
+                if scene.ptr("compositing_node_group") != 0
+                    || ba_core::compositor::scene_has_active_compositor(scene)
+                {
                     return false;
                 }
                 if scene.int("r.scemode") & 1 != 0

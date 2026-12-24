@@ -18,8 +18,7 @@ const COMMANDS: &[&str] = &[
     "session.info",
     "session.ping",
     "session.shutdown",
-    "script.run",
-    "script.run_blood",
+    "program.run",
     "render.frame",
     "render.contact_sheet",
     "render.sequence",
@@ -80,12 +79,6 @@ const COMMANDS: &[&str] = &[
     "rig.transfer_weights",
     "rig.reduce_game_rig",
     "rig.check_poke_through",
-    "macro.save",
-    "macro.record",
-    "macro.list",
-    "macro.show",
-    "macro.rm",
-    "macro.run",
     "mocap.info",
     "mocap.import_bvh",
     "mocap.import_smpl",
@@ -110,6 +103,7 @@ fn all_specs_match_handlers_and_dispatch_gpu_free() {
     let handler_names: BTreeSet<String> = handlers
         .names()
         .into_iter()
+        .filter(|s| !s.starts_with("ext.v2."))
         .map(|s| s.to_string())
         .collect();
 
@@ -198,53 +192,6 @@ fn all_specs_match_handlers_and_dispatch_gpu_free() {
         ("snapshot.diff", json!({"name": "s1"})),
         ("snapshot.restore", json!({"name": "s1"})),
     ];
-    // A build without the "script" feature has no VM; script.run and the bpy-built fixtures
-    // say so instead, so they are skipped there.
-    #[cfg(feature = "script")]
-    {
-        calls.push((
-            "script.run",
-            json!({"code": r#"
-const cube = D.objects.new("ContractCube", D.meshes.new("ContractCubeMe"));
-cube.data.from_pydata(
-  [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
-  [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]);
-C.scene.collection.objects.link(cube);
-const tri = D.objects.new("ContractTri", D.meshes.new("ContractTriMe"));
-tri.data.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
-C.scene.collection.objects.link(tri);
-const cam = D.cameras.new("ContractCam");
-const camOb = D.objects.new("ContractCam", cam);
-camOb.location = [0, -5, 2];
-C.scene.collection.objects.link(camOb);
-C.scene.camera = camOb;
-const light = D.lights.new("ContractKey", "AREA");
-light.energy = 250;
-C.scene.collection.objects.link(D.objects.new("ContractKey", light));
-return 40 + 2;
-"#}),
-        ));
-        calls.push((
-            "mesh.bmesh_ops",
-            json!({"object": "ContractTri", "ops": [{"op": "subdivide", "cuts": 1}]}),
-        ));
-        calls.push((
-            "camera.project",
-            json!({"objects": ["ContractCube", "ContractTri"]}),
-        ));
-        calls.push((
-            "camera.fit",
-            json!({"objects": ["ContractCube"], "fill": 0.5}),
-        ));
-        calls.push((
-            "scene.overlaps",
-            json!({"objects": ["ContractCube", "ContractTri"]}),
-        ));
-        calls.push((
-            "scene.object_inspect",
-            json!({"frames": [5], "objects": ["ContractCube"]}),
-        ));
-    }
 
     let mut failures = Vec::new();
     for (cmd, params) in calls {

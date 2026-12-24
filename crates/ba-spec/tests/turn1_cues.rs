@@ -1,8 +1,5 @@
-//! The turn-1 cues agents relied on stay in what MCP sends before the first call: the primer
-//! (the server's instructions) and script.run's summary. Each was dropped once, and the
-//! benchmark showed the cost: Node-style fs calls, `new Matrix`, `Array.from(im.pixels)`, raw
-//! `Image.save()`, no reused helper modules, a separate render_frame per round and no
-//! image-based camera refinement.
+//! The turn-1 cues agents rely on stay in what MCP sends before the first call: the primer
+//! (the server's instructions) and key command schemas.
 
 use ba_spec::SpecRegistry;
 use ba_spec::guide::mcp_primer;
@@ -20,44 +17,31 @@ fn primer() -> String {
 fn the_primer_keeps_every_turn_one_cue() {
     let text = primer();
     for cue in [
-        // fs methods, and the append recipe instead of Node's appendFile.
-        "fs.read, fs.write, fs.list,\nfs.exists, fs.stat",
-        "No writeFile or appendFile",
-        "fs.write(p,(fs.exists(p)?fs.read(p):'')+text)",
-        // One round is one script_run that saves and renders.
-        "One round = one script_run: edit, await ba.session.save, await ba.render.frame;",
-        "no separate render_frame",
-        // Helper modules reused through root and module_paths.
-        "root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'",
-        // mathutils call form.
-        "Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i)",
-        // Typed pixels and the image.save command.
-        "const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px)",
-        "await ba.image.save({image:im.name,path}), not im.save()",
-        // Image-based camera refinement.
-        "await ba.camera.fit({reference:target, render:lastPng, apply:true})",
+        "program_run: Blood 0.0.20",
+        "One round = one program_run against the warm session's NativeEngine",
+        "camera_fit {reference:target, render:lastPng, apply:true}",
         "rms_px",
-        // Domain-agnostic Turn-1 extension discovery cue.
-        r#"Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
+        "Native v2 extensions: ba ext native-list / ext.v2.call.",
     ] {
         assert!(text.contains(cue), "the MCP primer lost {cue:?}:\n{text}");
     }
+    assert!(!text.contains("script_run"), "primer must not mention script_run:\n{text}");
+    assert!(!text.contains("script.run"), "primer must not mention script.run:\n{text}");
 }
 
 #[test]
-fn script_run_names_its_fs_methods_and_its_module_paths() {
+fn program_run_describes_code_path_and_plugin() {
     let registry = SpecRegistry::load_all();
-    let spec = registry.get("script.run").expect("script.run");
-    assert!(
-        spec.summary
-            .contains("fs.read, fs.write, fs.list, fs.exists and fs.stat"),
-        "{}",
-        spec.summary
-    );
-    let title = spec.params_schema["properties"]["module_paths"]["title"]
-        .as_str()
-        .expect("module_paths has a title");
-    assert!(title.contains("[root]"), "{title}");
+    assert!(registry.get("script.run").is_none());
+    assert!(registry.get("script.run_blood").is_none());
+    let spec = registry.get("program.run").expect("program.run");
+    assert!(spec.summary.contains("Blood 0.0.20"), "{}", spec.summary);
+    for key in ["code", "path", "plugin", "render", "views"] {
+        assert!(
+            spec.params_schema["properties"].get(key).is_some(),
+            "program.run missing {key}"
+        );
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! `script.run_blood`: warm-session in-process `dlopen` executor for hot-loaded Blood scripts.
+//! `program.run`: warm-session in-process `dlopen` executor for hot-loaded Blood scripts.
 //!
 //! Security & transactional invariants:
 //! 1. Only shared libraries inside the canonical `<runtime>/blood-cache/<64-hex>.<dll>` directory
@@ -176,7 +176,7 @@ fn verify_trusted_plugin(
         CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "script.run_blood: trusted cache directory '{}' does not exist: {e}",
+                "program.run: trusted cache directory '{}' does not exist: {e}",
                 cache_dir.display()
             ),
         )
@@ -184,7 +184,7 @@ fn verify_trusted_plugin(
     let canonical_plugin = fs::canonicalize(plugin_raw).map_err(|e| {
         CommandError::new(
             ErrorCode::NotFound,
-            format!("script.run_blood: compiled plugin '{plugin_raw}' not found: {e}"),
+            format!("program.run: compiled plugin '{plugin_raw}' not found: {e}"),
         )
     })?;
     let name = canonical_plugin
@@ -198,7 +198,7 @@ fn verify_trusted_plugin(
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "PERMISSION_DENIED: script.run_blood refuses plugin '{}' outside trusted '{}'",
+                "PERMISSION_DENIED: program.run refuses plugin '{}' outside trusted '{}'",
                 canonical_plugin.display(),
                 canonical_cache.display()
             ),
@@ -211,7 +211,7 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
     let obj = params.as_object().ok_or_else(|| {
         CommandError::new(
             ErrorCode::ValidationError,
-            "script.run_blood parameters must be a JSON object",
+            "program.run parameters must be a JSON object",
         )
     })?;
     let plugin = obj
@@ -230,21 +230,21 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
         if has_code || has_path {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                "script.run_blood does not compile Blood source on the daemon: CLI/MCP compiles 'code' or 'path' into a trusted <runtime>/blood-cache/<blake3>.<dll> plugin and passes 'plugin'.",
+                "program.run does not compile Blood source on the daemon: CLI/MCP compiles 'code' or 'path' into a trusted <runtime>/blood-cache/<blake3>.<dll> plugin and passes 'plugin'.",
             )
             .with_hint(
-                "Run `ba run --blood` or call the MCP script.run_blood tool with code/path; raw daemon RPC must pass a pre-compiled plugin inside blood-cache.",
+                "Run `ba run --blood` or call the MCP program.run tool with code/path; raw daemon RPC must pass a pre-compiled plugin inside blood-cache.",
             ));
         }
         return Err(CommandError::new(
             ErrorCode::ValidationError,
-            "script.run_blood requires non-empty string 'plugin'",
+            "program.run requires non-empty string 'plugin'",
         ));
     }
     if has_code || has_path {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
-            "script.run_blood accepts either 'plugin' or 'code'/'path', not both",
+            "program.run accepts either 'plugin' or 'code'/'path', not both",
         ));
     }
     for key in obj.keys() {
@@ -261,7 +261,7 @@ pub fn validate(params: &Value) -> Result<Value, CommandError> {
         ) {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                format!("Unknown parameter '{key}' for script.run_blood"),
+                format!("Unknown parameter '{key}' for program.run"),
             ));
         }
     }
@@ -435,7 +435,7 @@ fn dlopen_and_invoke(plugin: &Path, scene_handle: u64) -> Result<InvokeOutcome, 
 fn dlopen_and_invoke(_plugin: &Path, _scene_handle: u64) -> Result<InvokeOutcome, CommandError> {
     Err(CommandError::new(
         ErrorCode::InvalidState,
-        "script.run_blood hot-loading is currently supported on Unix (Linux and macOS)",
+        "program.run hot-loading is currently supported on Unix (Linux and macOS)",
     ))
 }
 
@@ -501,7 +501,7 @@ pub fn handle_with_runtime(
     params: &Value,
     explicit_runtime: Option<&Path>,
 ) -> Result<Value, CommandError> {
-    // Reset ba-daemon's idle shutdown clock on every script.run_blood turn.
+    // Reset ba-daemon's idle shutdown clock on every program.run turn.
     struct WorkClockGuard;
     impl Drop for WorkClockGuard {
         fn drop(&mut self) {

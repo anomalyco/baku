@@ -1,6 +1,6 @@
 //! Anim Studio animation authoring and timeline provenance commands.
 //!
-//! All commands are routed through `ba_exec` / `script.run` and never become
+//! All commands are routed through `ba_exec` / CLI and never become
 //! dedicated MCP tools (`SpecRegistry::via_exec` keeps `tools/list` unchanged).
 
 use crate::schema::{CommandExample, CommandPlane, CommandSpec, SceneWrite};

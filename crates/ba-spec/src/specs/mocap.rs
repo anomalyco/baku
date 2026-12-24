@@ -2,7 +2,7 @@
 //! `mocap.import_bvh`, `mocap.import_smpl`, `mocap.apply_bmot`, `mocap.export_bmot`, `mocap.info`.
 //!
 //! All `mocap.*` commands route via `SpecRegistry::via_exec`, adding +0 bytes to `ba-mcp`
-//! `tools/list` while providing full schema validation, `ba describe`, RPC, and Psychoscript
+//! `tools/list` while providing full schema validation, `ba describe`, and RPC
 //! (`ba.mocap.*`) support.
 
 use crate::schema::{CommandExample, CommandPlane, CommandSpec, SceneWrite};

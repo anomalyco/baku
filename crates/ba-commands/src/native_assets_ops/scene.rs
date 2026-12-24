@@ -1134,10 +1134,6 @@ fn bind_skin(
             .ok_or_else(|| ShimError::value("a vertex names a joint its skin has not got"))?;
         batch.push((bone.clone(), indices, values));
     }
-    #[cfg(feature = "script")]
-    if crate::native_script_ops::budget_expired() {
-        return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
-    }
     engine.vertex_groups_assign_batch(object, &batch)?;
     let modifier = engine.create_modifier(object, "ARMATURE", "Armature")?;
     engine.set_ptr(modifier, "object", Some(armature))
@@ -2156,10 +2152,6 @@ pub fn build(
             if bound.is_some() {
                 engine.bind_action(object, None)?;
             }
-            #[cfg(feature = "script")]
-            if crate::native_script_ops::budget_expired() {
-                return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
-            }
             engine.keyframes_insert_batch(
                 object,
                 &[
@@ -2229,10 +2221,6 @@ pub fn build(
                 for bm in &motions {
                     let mats: Vec<Mat4> = bm.transforms.iter().map(matrix).collect();
                     anim_world.insert(bm.joint, (*bm, mats));
-                }
-                #[cfg(feature = "script")]
-                if crate::native_script_ops::budget_expired() {
-                    return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
                 }
                 let bound = engine.bound_action(*arm_obj)?;
                 playing.entry(*arm_obj).or_insert(bound);
@@ -2336,10 +2324,6 @@ pub fn build(
                 if bound.is_some() {
                     engine.bind_action(key_handle, None)?;
                 }
-                #[cfg(feature = "script")]
-                if crate::native_script_ops::budget_expired() {
-                    return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
-                }
                 let mut morph_channels = Vec::with_capacity(motions.len());
                 for mm in &motions {
                     let Some(target) = model
@@ -2386,10 +2370,6 @@ pub fn build(
         // Pack texture bytes at the very end so earlier armature/mesh/weight/animation
         // edits never copy/re-serialize megabytes of image payloads.
         for (handle, tex_idx) in pending_image_bytes {
-            #[cfg(feature = "script")]
-            if crate::native_script_ops::budget_expired() {
-                return Err(ShimError::invalid("import timed out (timeout_ms budget exceeded)"));
-            }
             if let Some(tex) = model.textures.get(tex_idx) {
                 engine.set_image_packed_bytes(handle, &tex.bytes)?;
             }

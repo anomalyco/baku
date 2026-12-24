@@ -8,14 +8,13 @@
 
 use super::jobs;
 use crate::native_core_ops::scene::lint as spatial;
-use crate::native_script_ops as script;
 use ba_core::schema_oracle as schema;
 use ba_protocol::BaConfig;
 use ba_spec::specs::all_specs;
 use serde_json::{Value, json};
 
 /// The value \`command\` applies for \`param\` when it is omitted, under \`config\`.
-fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Value> {
+fn effective_default(command: &str, param: &str, _config: &BaConfig) -> Option<Value> {
     let none = json!({});
     Some(match (command, param) {
         // Compare the shortest round-trippable decimal, not a widened f32.
@@ -28,13 +27,6 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         ("scene.lint", "rig_max_influences") => json!(spatial::MAX_INFLUENCES),
         ("scene.lint", "rig_max_area_ratio") => json!(spatial::MAX_AREA_RATIO),
         ("scene.lint", "rig_max_edge_strain") => json!(spatial::MAX_EDGE_STRAIN),
-        ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
-        ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),
-        ("script.run", "max_result_mb") => json!(script::max_result_mb(&none)),
-        ("script.run", "max_objects") => json!(script::max_objects(&none)),
-        ("script.run", "max_strings") => json!(script::max_strings(&none)),
-        ("script.run", "max_array_length") => json!(script::max_array_length(&none)),
-        ("script.run", "max_output_bytes") => json!(script::max_output_bytes(&none)),
         _ => return None,
     })
 }

@@ -71,15 +71,19 @@ impl FieldEdits {
         }
         // DATA addresses can repeat under different IDs. Resolve by block position, then
         // retain the owner-scoped key and the offset (including any array element index).
-        let start = (field.bytes().as_ptr() as usize)
-            .checked_sub(file.as_bytes().as_ptr() as usize)
-            .and_then(|at| at.checked_sub(field.offset()))
-            .ok_or_else(invalid)?;
+        let start = field.block_start();
         let blocks = file.blocks();
         let index = blocks
             .binary_search_by_key(&start, |block| block.start)
             .map_err(|_| invalid())?;
         let block = blocks[index];
+        let payload = file.payload(&block);
+        let expected_slice = payload
+            .get(field.offset()..field.offset().saturating_add(bytes.len()))
+            .ok_or_else(invalid)?;
+        if !std::ptr::eq(expected_slice.as_ptr(), field.bytes().as_ptr()) {
+            return Err(invalid());
+        }
         let key = if block.code == *b"DATA" {
             let owner = blocks[..index]
                 .iter()

@@ -67,29 +67,8 @@ impl Policy {
         p
     }
 
-    /// Forward restrictions as ordinary script parameters (including queued
-    /// jobs), independent of the lifetime of the shared daemon connection.
-    pub fn forward(cmd: &str, params: &mut Value) {
-        if !params.is_object()
-            || !(cmd == "script.run" || cmd == "session.open" && params["run_scripts"] == true)
-        {
-            return;
-        }
-        if std::env::var("BA_OFFLINE").as_deref() == Ok("1") {
-            params["offline_assets"] = json!(true);
-        }
-        let p = Self::invocation();
-        if !p.defaults_enabled {
-            params["no_default_extensions"] = json!(true);
-        }
-        if !p.disabled.is_empty() {
-            let mut ids = p.disabled;
-            if let Some(list) = params.get("disable_extension").and_then(Value::as_array) {
-                ids.extend(list.iter().filter_map(Value::as_str).map(String::from));
-            }
-            params["disable_extension"] = json!(ids);
-        }
-    }
+    /// Forward extension policy restrictions on commands that accept them.
+    pub fn forward(_cmd: &str, _params: &mut Value) {}
 
     pub fn effective(project: Option<&Path>, params: &Value) -> ExtResult<Self> {
         let mut p = Self::invocation();

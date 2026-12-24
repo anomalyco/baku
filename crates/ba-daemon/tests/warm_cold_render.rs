@@ -178,7 +178,6 @@ fn a_warm_render_equals_a_cold_render_after_the_object_set_changed() {
     );
 }
 
-#[cfg(feature = "script")]
 #[test]
 fn tracked_render_with_large_inline_collider() {
     use std::{fs, io::Write};

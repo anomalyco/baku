@@ -26,8 +26,7 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "asset.import",
     "session.open",
     "session.save",
-    "script.run",
-    "script.run_blood",
+    "program.run",
 ];
 
 /// Whether `cmd` can be submitted as a background job.

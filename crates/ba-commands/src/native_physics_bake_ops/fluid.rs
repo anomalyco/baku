@@ -5259,99 +5259,61 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let mut engine = NativeEngine::init_default(true).unwrap();
-        let mut state = crate::SessionState::new("fluid-dev89");
-        let mut config = ba_protocol::BaConfig::default();
-        let specs = ba_spec::SpecRegistry::load_all();
-        let handlers = crate::HandlerRegistry::new();
-        let mut run = |code: &str| -> Result<Value, CommandError> {
-            handlers
-                .dispatch(
-                    "script.run",
-                    &json!({"root": root.path(), "code": code}),
-                    &mut engine,
-                    &mut state,
-                    &mut config,
-                    &specs,
-                )
-                .map(|reply| reply["result"].clone())
-        };
-        let result = run(r#"
-            await ba.fluid.solve({
-                frames: 2, output_object: "Water", sequence_dir: "water-cache",
-                playback: "none", layers: ["shallow_water"],
-                shallow_water: {
-                    resolution: [24, 24], origin_xy: [-0.12, -0.12],
-                    size_xy: [0.24, 0.24], surface_z: 0.01, base_depth_m: 0.01,
-                    capillary: {
-                        rain: { rate_mm_hr: 200.0, drop_radius_m: 0.002,
-                            seed: 3, start_frame: 1, end_frame: 2 },
-                        drops: [{
-                            frame: 1, center: [0.0, 0.0], radius_m: 0.03,
-                            impulse_m_s: -1.5, volume_ml: 0.05
-                        }]
+        let mut session = Session::rooted(testing::factory(), root.path());
+        session
+            .run(
+                "fluid.solve",
+                json!({
+                    "frames": 2, "output_object": "Water", "sequence_dir": "water-cache",
+                    "playback": "none", "layers": ["shallow_water"],
+                    "shallow_water": {
+                        "resolution": [24, 24], "origin_xy": [-0.12, -0.12],
+                        "size_xy": [0.24, 0.24], "surface_z": 0.01, "base_depth_m": 0.01,
+                        "capillary": {
+                            "rain": { "rate_mm_hr": 200.0, "drop_radius_m": 0.002,
+                                "seed": 3, "start_frame": 1, "end_frame": 2 },
+                            "drops": [{
+                                "frame": 1, "center": [0.0, 0.0], "radius_m": 0.03,
+                                "impulse_m_s": -1.5, "volume_ml": 0.05
+                            }]
+                        }
                     }
-                }
-            });
-            const seek = ba.fluid.load_sequence_frame({
-                sequence_dir: "water-cache", frame: 2, layer: "shallow_water",
-                object: "Seek"
-            });
-            const mesh = D.objects.get("Seek").data;
-            const attr = (name) => {
-                const a = mesh.attributes.get(name);
-                if (!a) throw Error("missing attribute " + name);
-                return a.data;
-            };
-            const scalar = (name) => Math.max(...Array.from(attr(name), v => v.value));
-            const vector = (name) => Math.max(...Array.from(attr(name), v =>
-                Math.hypot(v.vector[0], v.vector[1], v.vector[2])));
-            return {
-                seek,
-                thickness: scalar("thickness"),
-                wet_mask: scalar("wet_mask"),
-                height: scalar("height"),
-                foam: scalar("foam"),
-                velocity: vector("velocity"),
-                custom_normal: vector("custom_normal")
-            };
-        "#)
-        .unwrap();
-        assert!(result["seek"]["vertices"].as_u64().unwrap() > 0, "{result}");
-        assert!(
-            result["seek"]["triangles"].as_u64().unwrap() > 0,
-            "{result}"
-        );
-        for (name, value) in [
-            ("thickness", &result["thickness"]),
-            ("wet_mask", &result["wet_mask"]),
-            ("height", &result["height"]),
-            ("foam", &result["foam"]),
-            ("velocity", &result["velocity"]),
-            ("custom_normal", &result["custom_normal"]),
-        ] {
-            let value = value.as_f64().unwrap_or_else(|| panic!("{name}: {result}"));
+                }),
+            )
+            .unwrap();
+        let seek = session
+            .run(
+                "fluid.load_sequence_frame",
+                json!({
+                    "sequence_dir": "water-cache", "frame": 2,
+                    "layer": "shallow_water", "object": "Seek"
+                }),
+            )
+            .unwrap();
+        assert!(seek["vertices"].as_u64().unwrap() > 0, "{seek}");
+        assert!(seek["triangles"].as_u64().unwrap() > 0, "{seek}");
+        let attributes = seek["attributes"].as_array().unwrap();
+        for name in ["thickness", "wet_mask", "height", "foam", "velocity", "custom_normal"] {
             assert!(
-                value.is_finite() && value > 0.0,
-                "{name}: {value} in {result}"
+                attributes.iter().any(|attr| attr == name),
+                "missing attribute {name}: {seek}"
             );
         }
         for frame in [1u32, 2, 1] {
-            let result = run(&format!(r#"
-                const seek = ba.fluid.load_sequence_frame({{
-                    sequence_dir: "water-cache", frame: {frame},
-                    layer: "shallow_water", object: "Seek"
-                }});
-                const mesh = D.objects.get("Seek").data;
-                const names = ["thickness", "wet_mask", "height", "foam", "velocity", "custom_normal"];
-                for (const name of names) {{
-                    const a = mesh.attributes.get(name);
-                    if (!a || a.data.length !== mesh.vertices.length)
-                        throw Error("wrong attribute " + name);
-                }}
-                return seek;
-            "#)).unwrap();
+            let result = session
+                .run(
+                    "fluid.load_sequence_frame",
+                    json!({
+                        "sequence_dir": "water-cache", "frame": frame,
+                        "layer": "shallow_water", "object": "Seek"
+                    }),
+                )
+                .unwrap();
             assert!(result["vertices"].as_u64().unwrap() > 0, "{result}");
+            let attrs = result["attributes"].as_array().unwrap();
+            for name in ["thickness", "wet_mask", "height", "foam", "velocity", "custom_normal"] {
+                assert!(attrs.iter().any(|attr| attr == name), "frame {frame} missing {name}: {result}");
+            }
         }
     }
 

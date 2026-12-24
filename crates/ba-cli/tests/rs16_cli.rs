@@ -1996,7 +1996,7 @@ fn help_summary_and_guide_aliases() {
     assert!(summary.lines().count() <= 75);
     for cue in [
         "--native-strict",
-        "ba script",
+        "ba run",
         "ba guide",
         "ba help",
         "ba describe",
@@ -2015,7 +2015,7 @@ fn help_summary_and_guide_aliases() {
             "render.sequence",
             "texture.extract",
             "mesh.boolean",
-            "script",
+            "program.run",
         ] {
             assert_eq!(run(&[alias, command]), run(&["describe", command]));
         }

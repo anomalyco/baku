@@ -7,8 +7,6 @@ pub mod archive;
 pub mod assets;
 #[path = "src/error.rs"]
 pub mod error;
-#[path = "src/esm_scan.rs"]
-pub mod esm_scan;
 #[path = "src/index.rs"]
 pub mod index;
 #[path = "src/jcs.rs"]
@@ -84,15 +82,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         blobs.extend(package.integrity.into_values().map(|entry| entry.blake3));
     }
     let mut code = format!(
-        "const IDS:&[&str]=&{:?};\nconst LOCK:&str={:?};\nfn blob(hash:&str)->Option<&'static [u8]>{{match hash {{\n",
+        "const IDS:&[&str]=&{:?};\nconst LOCK:&str={:?};\n",
         ids.into_iter().collect::<Vec<_>>(),
         serde_json::to_string(&lock)?
     );
-    for hash in blobs {
-        fs::copy(lock::blob_path(project, &hash)?, out.join(&hash))?;
-        code.push_str(&format!("\"{hash}\"=>Some(include_bytes!(\"{hash}\")),\n"));
+    if blobs.is_empty() {
+        code.push_str("fn blob(_hash:&str)->Option<&'static [u8]>{None}\n");
+    } else {
+        code.push_str("fn blob(hash:&str)->Option<&'static [u8]>{match hash {\n");
+        for hash in blobs {
+            fs::copy(lock::blob_path(project, &hash)?, out.join(&hash))?;
+            code.push_str(&format!("\"{hash}\"=>Some(include_bytes!(\"{hash}\")),\n"));
+        }
+        code.push_str("_=>None}}\n");
     }
-    code.push_str("_=>None}}");
     fs::write(out.join("defaults.rs"), code)?;
     Ok(())
 }
