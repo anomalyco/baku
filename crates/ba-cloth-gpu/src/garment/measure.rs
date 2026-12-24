@@ -121,7 +121,13 @@ pub struct Quality {
 impl Cloth {
     pub fn new(garments: &[Garment]) -> Result<Self> {
         // Vertices as given, whether or not their seams have closed.
-        let apart = vec![false; garments.iter().map(|g| g.seams.len()).sum()];
+        let apart = vec![
+            false;
+            garments
+                .iter()
+                .map(|g| g.seams.iter().map(|s| s.pairs.len()).sum::<usize>())
+                .sum()
+        ];
         let a = Assembly::sewn(garments, &apart)?;
         let corners = Assembly::sewn(garments, &vec![true; apart.len()])?.corners;
         Ok(Self {

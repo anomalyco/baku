@@ -100,7 +100,7 @@ pub struct Simulation {
     vertex_of: Vec<u32>,
     target_of: Vec<u32>,
     masses: Vec<f32>,
-    /// Per seam of all garments.
+    /// Per seam pair of all garments.
     closed: Vec<bool>,
     seams: Vec<SeamPair>,
     goal: Buffer,

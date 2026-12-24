@@ -7,6 +7,7 @@ use super::sim::{Core, Stage, Tick, V};
 use super::{Config, Frame};
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
+use glam::Vec4;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use wgpu::{Buffer, BufferUsages as Usage, ComputePass};
@@ -106,7 +107,9 @@ fn frames(seam: &SeamPair) -> u32 {
     seam.frames.max(1)
 }
 
-/// `closed` with the seams that have met by the end of `frame`, if any has.
+/// `closed` with the pairs that have met by the end of `frame`, if any has. What
+/// lies between two late edges may hold them apart for good, so the gap that
+/// counts as closed doubles with every frame past their time.
 pub(crate) fn met(
     seams: &[SeamPair],
     closed: &[bool],
@@ -115,14 +118,9 @@ pub(crate) fn met(
 ) -> Option<Vec<bool>> {
     let mut next = closed.to_vec();
     for s in seams {
-        next[s.seam as usize] = true;
-    }
-    for s in seams {
-        let [a, b] = s.ids.map(|i| points[i as usize]);
-        let gap = glam::Vec4::from(a).truncate() - glam::Vec4::from(b).truncate();
-        if frame < s.start_frame + frames(s) || gap.length() > s.reach {
-            next[s.seam as usize] = false;
-        }
+        let [a, b] = s.ids.map(|i| Vec4::from(points[i as usize]).truncate());
+        let late = frame as f32 - (s.start_frame + frames(s)) as f32;
+        next[s.index as usize] = late >= 0. && a.distance(b) <= s.reach * late.exp2();
     }
     (next != closed).then_some(next)
 }

@@ -43,8 +43,8 @@ pub(crate) struct Coupling {
 #[allow(dead_code)] // Until every stage has landed.
 pub(crate) struct SeamPair {
     pub ids: [u32; 2],
-    /// Index over the seams of all garments.
-    pub seam: u32,
+    /// Index over the seam pairs of all garments.
+    pub index: u32,
     pub start_frame: u32,
     pub frames: u32,
     /// Gap that counts as closed, m.
@@ -159,10 +159,12 @@ fn plate(material: &Material) -> DVec3 {
     DVec3::new(weft, warp, 2. * bias - 0.5 * (warp + weft))
 }
 
-/// Seams that need no closing.
+/// Seam pairs that need no closing, over all garments.
 pub(crate) fn closed_from_start(garments: &[Garment]) -> Vec<bool> {
     let seams = garments.iter().flat_map(|g| &g.seams);
-    seams.map(|s| s.start_frame + s.frames == 0).collect()
+    seams
+        .flat_map(|s| std::iter::repeat_n(s.start_frame + s.frames == 0, s.pairs.len()))
+        .collect()
 }
 
 /// Numbers vertices joined by `pairs` alike, in input order.
@@ -198,7 +200,7 @@ impl Assembly {
         Self::sewn(garments, &closed_from_start(garments))
     }
 
-    /// `closed` tells for every seam whether it is one row of vertices by now.
+    /// `closed` tells for every seam pair whether it is one vertex by now.
     /// Triangles keep their numbers. A hinge keeps its two triangles, but one across
     /// a seam goes where a third panel joins it.
     pub fn sewn(garments: &[Garment], closed: &[bool]) -> Result<Self> {
@@ -227,9 +229,9 @@ impl Assembly {
         let mut plates = vec![];
         for g in garments {
             g.validate()?;
-            let closed = &closed[first..first + g.seams.len()];
-            joints.extend(out.add(g, first as u32, closed)?);
-            first += g.seams.len();
+            let pairs = g.seams.iter().map(|s| s.pairs.len()).sum::<usize>();
+            joints.extend(out.add(g, first as u32, &closed[first..first + pairs])?);
+            first += pairs;
             plates.extend(plates_of(g, &out.corners[plates.len()..]));
         }
         out.hinges.append(&mut joints);
@@ -238,7 +240,7 @@ impl Assembly {
     }
 
     /// Returns the hinges across closed seams.
-    fn add(&mut self, g: &Garment, first_seam: u32, closed: &[bool]) -> Result<Vec<Hinge>> {
+    fn add(&mut self, g: &Garment, first_pair: u32, closed: &[bool]) -> Result<Vec<Hinge>> {
         let bad = |what: String| format!("garment '{}': {what}", g.name);
         let n = g.positions.len();
         let base = self.positions.len() as u32;
@@ -246,8 +248,13 @@ impl Assembly {
         let first_triangle = self.triangles.len() as u32;
         let first_material = self.materials.len() as u32;
         let or_one = |values: &[f32], i: usize| values.get(i).copied().unwrap_or(1.);
-        let sewn = g.seams.iter().zip(closed).filter(|(_, closed)| **closed);
-        let (own, count) = join(n, sewn.flat_map(|(s, _)| s.pairs.iter().copied()));
+        let pairs = || {
+            g.seams
+                .iter()
+                .flat_map(|s| s.pairs.iter().map(move |p| (s, *p)))
+        };
+        let sewn = pairs().zip(closed).filter(|(_, closed)| **closed);
+        let (own, count) = join(n, sewn.map(|((_, pair), _)| pair));
         let id = |i: u32| base + own[i as usize];
         let key = |a: u32, b: u32| [a.min(b), a.max(b)];
         let mut mass = vec![0f32; n];
@@ -454,20 +461,17 @@ impl Assembly {
         self.layers.extend(std::iter::repeat_n(g.layer, count));
         self.materials.extend(g.materials.iter().cloned());
         let thickest = g.materials.iter().fold(0f32, |t, m| t.max(m.thickness));
-        for ((k, seam), _) in (first_seam..)
-            .zip(&g.seams)
-            .zip(closed)
-            .filter(|(_, closed)| !**closed)
-        {
-            let pairs = seam.pairs.iter().map(|p| p.map(id));
-            self.seams
-                .extend(pairs.filter(|[a, b]| a != b).map(|ids| SeamPair {
+        for ((index, (seam, pair)), closed) in (first_pair..).zip(pairs()).zip(closed) {
+            let ids = pair.map(id);
+            if !closed && ids[0] != ids[1] {
+                self.seams.push(SeamPair {
                     ids,
-                    seam: k,
+                    index,
                     start_frame: seam.start_frame,
                     frames: seam.frames,
                     reach: 3. * thickest,
-                }));
+                });
+            }
         }
         self.chambers
             .extend(g.chambers.iter().map(|c| super::Chamber {
@@ -733,7 +737,7 @@ fn a_closed_seam_is_one_row_of_vertices_with_a_fold_across() {
     }];
     let apart = Assembly::new(std::slice::from_ref(&g)).unwrap();
     assert_eq!((apart.positions.len(), apart.seams.len()), (8, 2));
-    let sewn = Assembly::sewn(std::slice::from_ref(&g), &[true]).unwrap();
+    let sewn = Assembly::sewn(std::slice::from_ref(&g), &[true; 2]).unwrap();
     assert_eq!((sewn.positions.len(), sewn.seams.len()), (6, 0));
     assert_eq!(sewn.vertex_of, [0, 1, 2, 3, 1, 4, 5, 2]);
     assert_eq!((sewn.pins[2], sewn.target_of[2]), (0.5, 7));
