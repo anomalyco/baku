@@ -254,19 +254,17 @@ impl Simulation {
             core,
             config,
         };
-        sim.checkpoint = sim
-            .live()
-            .into_iter()
-            .map(|b| {
-                ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("cloth checkpoint"),
-                    size: b.size(),
-                    usage: Usage::COPY_DST | Usage::COPY_SRC,
-                    mapped_at_creation: false,
-                })
-            })
-            .collect();
+        sim.checkpoint = sim.live().iter().map(|b| sim.twin(b)).collect();
         Ok(sim)
+    }
+
+    fn twin(&self, live: &Buffer) -> Buffer {
+        self.core.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cloth checkpoint"),
+            size: live.size(),
+            usage: Usage::COPY_DST | Usage::COPY_SRC,
+            mapped_at_creation: false,
+        })
     }
 
     fn live(&self) -> Vec<&Buffer> {
@@ -499,6 +497,14 @@ impl Simulation {
 
 #[cfg(test)]
 impl Simulation {
+    /// Drops every other stage, to test one alone.
+    pub(crate) fn keep<T: Stage>(&mut self) {
+        let wanted = |s: &dyn Stage| (s as &dyn Any).is::<T>();
+        self.forces.retain(|s| wanted(&**s));
+        self.stages.retain(|s| wanted(&**s));
+        self.checkpoint = self.live().iter().map(|b| self.twin(b)).collect();
+    }
+
     pub(crate) fn set_velocity(&self, velocity: &[V]) {
         let queue = &self.core.ctx.queue;
         queue.write_buffer(&self.core.velocity, 0, bytemuck::cast_slice(velocity));
@@ -506,6 +512,10 @@ impl Simulation {
 
     pub(crate) fn forces(&self) -> &[Box<dyn Stage>] {
         &self.forces
+    }
+
+    pub(crate) fn core(&self) -> &Core {
+        &self.core
     }
 
     pub(crate) fn velocity(&self) -> Result<Vec<V>> {

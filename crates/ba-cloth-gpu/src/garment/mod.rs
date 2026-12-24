@@ -8,9 +8,11 @@
 
 mod air;
 mod assembly;
+mod bend;
 #[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
 mod bvh;
 pub mod cache;
+mod fabrics;
 #[cfg(test)]
 mod geometry;
 mod gpu;
@@ -41,6 +43,7 @@ fn stages(
     _bodies: &[Body],
 ) -> Result<Vec<Box<dyn Stage>>> {
     Ok(vec![
+        Box::new(bend::Bending::new(core, cloth)?),
         Box::new(membrane::Membrane::new(core, cloth)?),
         Box::new(seam::Seams::new(core, config, cloth)?),
     ])

@@ -16,11 +16,13 @@ pub struct Material {
     pub poisson: f32,
     /// Strain at which warp and weft stop giving, such as 0.01.
     pub max_stretch: [f32; 2],
-    /// Bending rigidity along warp, weft and bias, N·m.
+    /// Bending rigidity along warp, weft and bias, N·m. Bias is at least a quarter
+    /// of warp plus weft, which is what threads give that turn freely.
     pub bend: [f32; 3],
     /// Relative growth of bending rigidity with squared curvature, m².
     pub bend_hardening: f32,
-    /// Fold angle in radians past which a fold starts to stay. Infinity never creases.
+    /// Fold angle in radians, over 1 cm of cloth, past which a fold starts to
+    /// stay. Infinity never creases.
     pub crease_angle: f32,
     /// Share of the excess fold angle that stays, 1/s.
     pub crease_rate: f32,
@@ -60,7 +62,8 @@ pub enum RestFold {
 #[derive(Clone, Copy, Debug)]
 pub struct Crease {
     pub edge: [u32; 2],
-    /// Signed fold angle in radians, measured like `fold_angle`.
+    /// Signed fold angle in radians, 0 flat, positive where the cloth bends away
+    /// from the front of its triangles (a ridge), negative in a valley.
     pub angle: f32,
     /// Bending rigidity relative to the fabric across this edge.
     pub stiffness: f32,
@@ -251,6 +254,13 @@ impl Material {
             || !(0. ..0.5).contains(&self.poisson)
         {
             return Err(format!("fabric '{}' has an invalid value", self.name));
+        }
+        let [warp, weft, bias] = self.bend;
+        if bias < 0.2499 * (warp + weft) {
+            return Err(format!(
+                "fabric '{}' bends more easily along the bias than its threads allow",
+                self.name
+            ));
         }
         Ok(())
     }

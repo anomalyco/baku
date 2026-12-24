@@ -8,24 +8,27 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
     if i >= u.counts.x { return; }
     let p = x[i];
     origin[i] = p;
-    repair[i] = vec4f(0.);
     let g = goal[i];
     let hold = g.start.w;
     var target_point = g.end.xyz;
     if u.time.y < 1. { target_point = mix(g.start.xyz, g.end.xyz, u.time.y); }
     if hold == 1. {
         x[i] = vec4f(target_point, 0.);
+        repair[i] = vec4f(0.);
         return;
     }
     let dt = u.gravity.w;
     let vel = v[i].xyz + dt * u.gravity.xyz;
-    var q = p.xyz + dt * vel;
+    var way = dt * vel;
     if hold > 0. {
         // Implicit spring; it gets stiffer without bound as the weight nears 1.
         let k = 400. * dt * dt * hold / (1. - hold);
-        q = mix(q, target_point, k / (1. + k));
+        way = mix(way, target_point - p.xyz, k / (1. + k));
     }
+    let q = p.xyz + way;
     x[i] = vec4f(q, p.w);
+    // What rounding adds to the position is no speed.
+    repair[i] = vec4f((q - p.xyz) - way, 0.);
 }
 
 @compute @workgroup_size(256)
