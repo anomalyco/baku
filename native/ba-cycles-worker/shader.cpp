@@ -180,9 +180,10 @@ void parameter(Store &store, const Strings &strings, const Assets &assets,
   value.end();
 }
 
-std::string input_name(bool compact, std::string name)
+std::string input_name(bool compact, const NodeType &type, std::string name)
 {
-  if (compact) {
+  // Some nodes really call a socket by the compact name, like hair's coat.
+  if (compact && !type.find_input(ustring(name.c_str()))) {
     if (name == "coat" || name == "transmission")
       return name + "_weight";
     if (name == "color_ramp")
@@ -270,7 +271,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
       const auto sid = r.u32();
       require(!j || sid > last, "unordered shader parameters");
       last = sid;
-      auto socket = input_name(store.compact_registry, strings.at(sid));
+      auto socket = input_name(store.compact_registry, *type, strings.at(sid));
       const auto tag = r.u16();
       require(!r.u16(), "unsupported socket flags");
       Reader value{r.take(r.u32())};
@@ -300,7 +301,9 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
         continue;
       }
       const auto *input = type->find_input(ustring(socket.c_str()));
-      require(input && external(*input), "unknown or internal socket");
+      if (!input || !external(*input))
+        throw std::runtime_error("unknown or internal socket '" + socket + "' on " +
+                                 type->name.c_str());
       parameter(store, strings, assets, asset_hashes, *v.node, *input, tag, value, asset);
       require(v.assigned.insert(strings.at(sid)).second, "duplicate socket");
     }
@@ -377,7 +380,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     previous = {dst, input};
     auto &a = nodes.at(src), &b = nodes.at(dst);
     const auto &name = strings.at(input);
-    const auto socket = input_name(store.compact_registry, name);
+    const auto socket = input_name(store.compact_registry, *b.node->type, name);
     require((dst || name == "surface" || name == "volume" || (!world && name == "displacement")) &&
                 b.assigned.insert(name).second,
             "unsupported output or duplicate input");
