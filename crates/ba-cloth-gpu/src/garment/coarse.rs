@@ -11,6 +11,7 @@
 use super::Frame;
 use super::assembly::Assembly;
 use super::gpu::{self, Access};
+use super::membrane::Fabric;
 use super::sim::{Core, Stage, Tick, V};
 use crate::{Face, Result};
 use bytemuck::{Pod, Zeroable};
@@ -33,6 +34,8 @@ const SWEEPS: usize = 4;
 /// Steps on every other level, and how far each goes.
 const EASES: usize = 3;
 const EASE: f32 = 0.7;
+/// Share of the pull that a substep takes over from the last one.
+const KEEP: f32 = 0.5;
 const NONE: u32 = u32::MAX;
 
 /// Smallest turn between two frames.
@@ -587,6 +590,8 @@ pub(crate) struct Flat {
     /// Turns from the frame of the triangle to those of its three vertices.
     turns: [f32; 3],
     pad: f32,
+    /// Inverse stiffness: warp, weft, coupling, shear, m/N.
+    give: V,
 }
 
 struct Step {
@@ -604,6 +609,11 @@ pub(crate) struct Tension {
     pub turns: Vec<[f32; 3]>,
     /// First entry of each vertex, triangle and corner per entry, triangles.
     pub fans: [Buffer; 3],
+    /// Pull of every triangle, kept from one substep to the next.
+    pub pulls: Buffer,
+    /// Pulls are kept times the squared time step, so they change with it.
+    step_change: Buffer,
+    dt: f32,
 }
 
 fn six(m: Mat3) -> Six {
@@ -632,7 +642,7 @@ impl Tension {
         let surface = Surface::new(cloth);
         let levels = levels(&surface, cloth);
         let source = [
-            &format!("const ROOM = {ROOM}u;const SWEEPS = {SWEEPS}u;const EASE = {EASE:?};\n"),
+            &format!("const ROOM = {ROOM}u;const SWEEPS = {SWEEPS}u;const EASE = {EASE:?};const KEEP = {KEEP:?};\n"),
             include_str!("strain.wgsl"),
             include_str!("coarse.wgsl"),
         ]
@@ -670,6 +680,8 @@ impl Tension {
                 gradients: gradients(&surface.flat[t]),
                 turns: turns[t],
                 pad: 0.,
+                give: Fabric::from(&cloth.materials[cloth.triangle_material[t] as usize])
+                    .compliance,
             }
         };
         let flats: Vec<Flat> = cloth.triangles.iter().enumerate().map(flat).collect();
@@ -686,12 +698,27 @@ impl Tension {
         let fan_starts = gpu::upload(ctx, "cloth fan rows", &surface.fans.starts)?;
         let fans = gpu::upload(ctx, "cloth fans", &fans)?;
         let loads = vectors("cloth loads", core.vertices)?;
+        let pulls =
+            gpu::storage::<[V; 2]>(ctx, "cloth thread pulls", core.triangles, Usage::empty())?;
 
         // Up: strain at the vertices, then at the nodes of each level.
         let bends = gpu::storage::<[V; 3]>(ctx, "cloth bends", core.vertices, Usage::empty())?;
+        let step_change = gpu::upload(ctx, "cloth step change", &[1f32])?;
+        step(
+            "fade",
+            &[&step_change],
+            &[&pulls],
+            core.triangles.div_ceil(64),
+        );
+        step(
+            "resume",
+            &[&fan_starts, &fans, &flats, &pulls],
+            &[],
+            core.vertices.div_ceil(64),
+        );
         step(
             "measure",
-            &[&fan_starts, &fans, &flats],
+            &[&fan_starts, &fans, &flats, &pulls],
             &[&bends],
             core.vertices.div_ceil(64),
         );
@@ -802,6 +829,9 @@ impl Tension {
             loads,
             turns,
             fans: [fan_starts, fans, flats],
+            pulls,
+            step_change,
+            dt: 0.,
         })
     }
 }
@@ -823,7 +853,32 @@ fn follow(
 }
 
 impl Stage for Tension {
-    fn begin_frame(&mut self, _: &Core, _: &Frame, _: f32, _: f32) -> Result<()> {
+    fn state(&self) -> Vec<&Buffer> {
+        vec![&self.pulls]
+    }
+
+    fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
+        let before: &dyn std::any::Any = before;
+        let Some(before) = before.downcast_ref::<Self>() else {
+            return Err("a cloth stage lost its state where a seam closed".into());
+        };
+        self.dt = before.dt;
+        let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&before.pulls, 0, &self.pulls, 0, self.pulls.size());
+        core.ctx.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    fn begin_frame(&mut self, core: &Core, _: &Frame, dt: f32, _: f32) -> Result<()> {
+        let change = if self.dt > 0. {
+            (dt / self.dt).powi(2)
+        } else {
+            1.
+        };
+        core.ctx
+            .queue
+            .write_buffer(&self.step_change, 0, bytemuck::bytes_of(&change));
+        self.dt = dt;
         Ok(())
     }
 

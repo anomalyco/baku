@@ -181,7 +181,8 @@ fn solve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
                 + turned(loads[i.y].xyz, -t.turns.y, 1.)
                 + turned(loads[i.z].xyz, -t.turns.z, 1.)) / 3.;
             let area = 0.5 / abs(t.gradients.x * t.gradients.w - t.gradients.y * t.gradients.z);
-            pulls[k] = pull_of(area * load, s);
+            let more = pull_of(area * load, s);
+            pulls[k] = Pull(totals[t.id].weft + more.weft, totals[t.id].warp + more.warp);
         } else {
             pulls[k] = totals[t.id];
         }
@@ -201,7 +202,6 @@ fn solve(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
     for (var k = lane; k < count; k += WIDTH) { totals[triangles[p.triangles + k].id] = pulls[k]; }
 }
 
-struct Flat { ids: array<u32, 3>, area: f32, gradients: vec4f, turns: vec3f }
 @group(1) @binding(0) var<storage, read> fan_starts: array<u32>;
 @group(1) @binding(1) var<storage, read> fans: array<u32>; // triangle and corner
 @group(1) @binding(2) var<storage, read> flats: array<Flat>;

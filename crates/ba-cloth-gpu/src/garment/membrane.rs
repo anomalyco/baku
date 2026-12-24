@@ -45,9 +45,9 @@ struct Triangle {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Fabric {
+pub(crate) struct Fabric {
     /// Inverse stiffness: warp, weft, coupling, shear, m/N.
-    compliance: V,
+    pub compliance: V,
     /// Largest warp and weft strain, damping time.
     limits: V,
 }
@@ -125,8 +125,7 @@ impl Membrane {
         let second = first.between(&cloth.positions, &cloth.triangles, ROOM, ROOM_VERTICES);
         let fabrics: Vec<Fabric> = cloth.materials.iter().map(Fabric::from).collect();
         let fabrics = gpu::upload(ctx, "cloth fabrics", &fabrics)?;
-        let totals =
-            gpu::storage::<[V; 2]>(ctx, "cloth thread pulls", core.triangles, Usage::empty())?;
+        let totals = &tension.pulls;
         // Ten vectors per triangle, as in the shader.
         let plans = gpu::storage::<[V; 10]>(ctx, "cloth plans", core.triangles, Usage::empty())?;
         let mut colors = vec![];
@@ -198,7 +197,7 @@ impl Membrane {
                             &rounds,
                             &triangles,
                             &fabrics,
-                            &totals,
+                            totals,
                             &tension.loads,
                             &plans,
                         ],
@@ -209,7 +208,7 @@ impl Membrane {
         let spin = gpu::layout(ctx, "cloth spin", &[Access::Read; 4], false);
         let [starts, fans, flats] = &tension.fans;
         Ok(Self {
-            spin_bind: gpu::bind(ctx, &spin, &[starts, fans, flats, &totals]),
+            spin_bind: gpu::bind(ctx, &spin, &[starts, fans, flats, totals]),
             spin: gpu::kernel(ctx, &module, "spin", &core.layout, Some(&spin)),
             vertices: core.vertices,
             pipeline: gpu::kernel(ctx, &module, "solve", &core.layout, Some(&layout)),
@@ -399,5 +398,67 @@ mod tests {
             (a - angular).length() < 0.01 * angular.length(),
             "{angular} {a}"
         );
+    }
+
+    /// Energy of motion and height of a sheet, J.
+    fn energy(sim: &Simulation, points: &[Point], cloth: &Assembly) -> f32 {
+        let v = sim.velocity().unwrap();
+        let all = points
+            .iter()
+            .zip(v)
+            .zip(&cloth.inverse_mass)
+            .zip(&cloth.pins);
+        all.filter(|(_, pin)| **pin < 1.)
+            .map(|(((p, v), w), _)| {
+                (0.5 * Vec3::new(v[0], v[1], v[2]).length_squared() + 9.81 * p[2]) / w
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_swinging_sheet_keeps_its_energy() {
+        if !gpu() {
+            return;
+        }
+        let n = 16;
+        let mut g = standing(n, 0.3);
+        g.materials[0].damping = [0., 0.];
+        g.pins = vec![0.; g.positions.len()];
+        for pin in &mut g.pins[n * (n + 1)..] {
+            *pin = 1.;
+        }
+        // Swung out by 20 degrees around the held edge.
+        let (sin, cos) = 20f32.to_radians().sin_cos();
+        for p in &mut g.positions {
+            let down = 0.15 - p[2];
+            *p = [p[0], down * sin, 0.15 - down * cos];
+        }
+        g.folds = super::super::RestFold::Flat;
+        let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+        let config = Config {
+            air_density: 0.,
+            ..Default::default()
+        };
+        let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
+        let start = energy(&sim, &g.positions, &cloth);
+        let still = standing(n, 0.3).positions;
+        let lowest = still.iter().zip(&cloth.inverse_mass).zip(&cloth.pins);
+        let lowest: f32 = lowest
+            .filter(|(_, pin)| **pin < 1.)
+            .map(|((p, w), _)| 9.81 * p[2] / w)
+            .sum();
+        let mut last = start;
+        for _ in 0..48 {
+            let points = sim.advance(&Frame::default()).unwrap();
+            last = energy(&sim, &points, &cloth);
+            assert!(
+                last - start < 0.01 * (start - lowest),
+                "gained {}",
+                last - start
+            );
+        }
+        let lost = (start - last) / (start - lowest);
+        println!("LOST {lost}");
+        assert!(lost < 0.05, "{lost}");
     }
 }

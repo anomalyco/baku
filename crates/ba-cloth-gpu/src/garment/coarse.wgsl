@@ -1,5 +1,4 @@
 struct Entry { id: u32, weight: f32, turn: f32 }
-struct Flat { ids: array<u32, 3>, area: f32, gradients: vec4f, turns: vec3f }
 // Strain times area, and the response to stress that flat cloth does not have:
 // bent and crumpled threads pull their vertices even where the stress is even.
 struct Sum { strain: vec3f, line: vec3f, mixed: vec3f }
@@ -8,6 +7,8 @@ struct Block { m: array<f32, 9>, node: u32 }
 @group(1) @binding(0) var<storage, read> starts: array<u32>;
 @group(1) @binding(1) var<storage, read> fans: array<u32>; // triangle and corner
 @group(1) @binding(2) var<storage, read> flats: array<Flat>;
+
+@group(1) @binding(4) var<storage, read_write> bends_out: array<Sum>;
 
 fn slopes(g: vec4f, corner: u32) -> vec2f {
     switch corner {
@@ -29,7 +30,15 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
         let t = flats[fans[k] >> 2u];
         let turn = t.turns[corner];
         let s = strain(x[t.ids[0]].xyz, x[t.ids[1]].xyz, x[t.ids[2]].xyz, t.gradients);
-        strains += t.area / 3. * turned(s.value, turn, 0.5);
+        // Strain that the pull kept from the last substep does not explain.
+        let p = kept[fans[k] >> 2u];
+        let push = vec3f(
+            dot(p.warp, s.warp),
+            dot(p.weft, s.weft),
+            (dot(p.warp, s.by_warp) + dot(p.weft, s.by_weft)) / (dot(s.by_warp, s.by_warp) + dot(s.by_weft, s.by_weft)),
+        ) * (u.time.z * u.time.z / t.area);
+        let give = vec3f(t.give.x * push.x + t.give.z * push.y, t.give.z * push.x + t.give.y * push.y, t.give.w * push.z);
+        strains += t.area / 3. * turned(s.value + give, turn, 0.5);
         weft += t.area * (cos(turn) * s.weft - sin(turn) * s.warp);
         warp += t.area * (sin(turn) * s.weft + cos(turn) * s.warp);
     }
@@ -57,7 +66,7 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
         pull += t.area * transpose(mat3x3f(turned(own[0], turn, 0.5), turned(own[1], turn, 0.5), turned(own[2], turn, 0.5)));
     }
     let w = x[id.x].w;
-    sums_out[id.x] = Sum(
+    bends_out[id.x] = Sum(
         strains,
         w * vec3f(dot(pull[0], pull[0]), dot(pull[1], pull[1]), dot(pull[2], pull[2])),
         w * vec3f(dot(pull[0], pull[1]), dot(pull[0], pull[2]), dot(pull[1], pull[2])),
@@ -195,4 +204,32 @@ fn pull(@builtin(global_invocation_id) id: vec3u) {
         move_by += g.x * p.weft + g.y * p.warp;
     }
     shift(id.x, p, p.w * move_by);
+}
+
+// Starts from the pull at the end of the last substep, along the threads as they
+// lay then. A steady load is thus found once and not in every substep anew.
+@group(1) @binding(3) var<storage, read> kept: array<Pull>;
+@compute @workgroup_size(64)
+fn resume(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= u.counts.x { return; }
+    let p = x[id.x];
+    if p.w == 0. { return; }
+    var move_by = vec3f(0.);
+    for (var k = starts[id.x]; k < starts[id.x + 1u]; k++) {
+        let g = slopes(flats[fans[k] >> 2u].gradients, fans[k] & 3u);
+        let pull = kept[fans[k] >> 2u];
+        move_by += g.x * pull.weft + g.y * pull.warp;
+    }
+    shift(id.x, p, p.w * move_by);
+}
+
+@group(1) @binding(0) var<storage, read> step_change: array<f32>;
+@group(1) @binding(1) var<storage, read_write> fading: array<Pull>;
+// All of the old pull would make the cloth ring: what is wrong in it has to fade.
+@compute @workgroup_size(64)
+fn fade(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= u.counts.y { return; }
+    var part = KEEP;
+    if u.counts.z == 0u { part *= step_change[0]; }
+    fading[id.x] = Pull(part * fading[id.x].weft, part * fading[id.x].warp);
 }

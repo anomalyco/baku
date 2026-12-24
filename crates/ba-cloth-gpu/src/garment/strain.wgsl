@@ -1,3 +1,6 @@
+// A triangle at rest, as `Flat` in coarse.rs.
+struct Flat { ids: array<u32, 3>, area: f32, gradients: vec4f, turns: vec3f, give: vec4f }
+
 struct Strain {
     value: vec3f, // warp, weft, shear
     warp: vec3f, // thread directions

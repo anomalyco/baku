@@ -163,6 +163,7 @@ fn main() {
             }
             let config = Config {
                 substeps,
+                self_collision: std::env::var_os("GARMENT_NO_CONTACT").is_none(),
                 air_density: std::env::var("AIR").map_or(1.2, |s| s.parse().unwrap()),
                 ..Default::default()
             };

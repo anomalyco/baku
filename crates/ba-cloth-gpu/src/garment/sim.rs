@@ -121,6 +121,10 @@ pub struct Simulation {
     clock: Option<Clock>,
     /// Milliseconds the CPU took to record the last frame.
     encoding: f32,
+    /// Usual edge length, and the longest way of a vertex in the last frame.
+    edge: f32,
+    way: f32,
+    last: Vec<V>,
     frame: u32,
     #[cfg(test)]
     pub(crate) runs: u32,
@@ -169,6 +173,37 @@ impl Core {
     }
 }
 
+/// Speed at which a pull must cross the mesh, m/s. At 24 frames per second a
+/// sheet hung by two corners keeps its corners whole from 40 substeps on with
+/// 14 mm edges and from 120 on with 4.5 mm.
+const REACH: f32 = 13.5;
+/// Steps per second that falling and swinging need, however coarse the mesh.
+const RATE: f32 = 960.;
+
+/// Substeps for a frame of `seconds` in which nothing moves further than `way`:
+/// enough for pulls to spread, and for everything to move less than an edge at a time.
+fn choose(edge: f32, seconds: f32, way: f32) -> u32 {
+    let steps = ((REACH * seconds).max(way) / edge).max(RATE * seconds);
+    // Rounding must not add a step to a whole number.
+    (steps - 1e-3).ceil().max(1.) as u32
+}
+
+/// Edge length that nine in ten triangles exceed. A few slivers do not count.
+fn usual_edge(cloth: &Assembly) -> f32 {
+    let area = |c: &[glam::Vec2; 3]| 0.5 * (c[1] - c[0]).perp_dot(c[2] - c[0]).abs();
+    let mut edges: Vec<f32> = cloth
+        .corners
+        .iter()
+        .map(|c| (area(c) * 4. / 3f32.sqrt()).sqrt())
+        .collect();
+    edges.sort_unstable_by(f32::total_cmp);
+    edges[edges.len() / 10]
+}
+
+fn furthest<'a>(pairs: impl Iterator<Item = (&'a Point, &'a Point)>) -> f32 {
+    let far = |(a, b): (&Point, &Point)| glam::Vec3::from(*a).distance_squared((*b).into());
+    pairs.map(far).fold(0., f32::max).sqrt()
+}
 fn substeps(ctx: &GpuContext, stride: usize, count: u32) -> Buffer {
     ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("cloth substeps"),
@@ -264,6 +299,9 @@ impl Simulation {
             result: gpu::storage::<V>(&ctx, "cloth result", STATUS_WORDS / 4 + n, Usage::empty())?,
             clock: None,
             encoding: 0.,
+            edge: usual_edge(assembly),
+            way: 0.,
+            last: positions,
             predict: kernel("predict"),
             finish: kernel("finish"),
             shared: core.share(&uniform),
@@ -358,6 +396,24 @@ impl Simulation {
             stage.begin_frame(&self.core, frame, dt, seconds)?;
         }
         Ok(())
+    }
+
+    /// Substeps for the coming frame. Depends only on what is known before it.
+    fn plan(&self, frame: &Frame) -> u32 {
+        let seconds = 1. / self.config.fps;
+        let fall = glam::Vec3::from(self.config.gravity).length() * seconds * seconds;
+        let goals = self.goals.iter().zip(&self.target_of);
+        let pins = goals.filter(|(g, _)| g[0][3] > 0.).filter_map(|(g, &i)| {
+            let there = glam::Vec3::from(*frame.targets.get(i as usize)?);
+            Some(there.distance(Vec4::from(g[1]).truncate()))
+        });
+        let bodies = self
+            .bodies
+            .iter()
+            .flat_map(|b| &b.positions)
+            .zip(frame.bodies);
+        let way = pins.fold((self.way + fall).max(furthest(bodies)), f32::max);
+        choose(self.edge, seconds, way)
     }
 
     /// Forces, free flight, corrections and the new velocity, in order.
@@ -509,7 +565,7 @@ impl Simulation {
             let count = self.bodies.iter().map(|b| b.positions.len()).sum();
             crate::points(frame.bodies, count)?;
         }
-        let count = self.config.substeps.unwrap_or(40);
+        let count = self.config.substeps.unwrap_or_else(|| self.plan(frame));
         self.start_clock(count)?;
         self.begin(frame, count)?;
         self.run(count, false);
@@ -545,6 +601,17 @@ impl Simulation {
             for stage in self.forces.iter_mut().chain(&mut self.stages) {
                 stage.done(&status);
             }
+            self.way = points
+                .iter()
+                .zip(&self.last)
+                .map(|(a, b)| {
+                    (Vec4::from(*a) - Vec4::from(*b))
+                        .truncate()
+                        .length_squared()
+                })
+                .fold(0., f32::max)
+                .sqrt();
+            self.last.copy_from_slice(&points);
             self.frame += 1;
             let mut left = frame.bodies;
             for body in &mut self.bodies {
@@ -632,6 +699,8 @@ impl Simulation {
             new.resume(&next.core, &**old)?;
         }
         next.frame = self.frame;
+        next.way = self.way;
+        next.last.copy_from_slice(&x);
         *self = next;
         Ok(x)
     }
@@ -666,4 +735,14 @@ impl Simulation {
             .read_buffer_typed(&self.core.velocity, self.core.vertices)
             .map_err(|e| e.to_string())
     }
+}
+
+#[test]
+fn finer_and_faster_cloth_gets_more_substeps_without_a_ceiling() {
+    let frame = 1. / 24.;
+    assert_eq!(choose(0.014, frame, 0.), 41);
+    assert_eq!(choose(0.0045, frame, 0.), 125);
+    assert_eq!(choose(0.0045, frame, 0.45), 125);
+    assert_eq!(choose(0.0045, frame, 4.5), 1000);
+    assert_eq!(choose(1., frame, 0.), 40);
 }
