@@ -113,9 +113,10 @@ pub struct Garment {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wind {
     pub velocity: Point,
-    /// Relative strength of slow gusts.
+    /// Gusts of one to four seconds: rms change of the speed, relative to the mean.
     pub gust: f32,
-    /// Relative strength of eddies.
+    /// Eddies: rms velocity in each direction, relative to the mean speed. Open
+    /// ground has about 0.15, a street 0.3.
     pub turbulence: f32,
     /// Size of the largest eddy, m.
     pub eddy: f32,
@@ -185,19 +186,25 @@ impl Default for Config {
     }
 }
 
+impl Wind {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let strength = [self.gust, self.turbulence];
+        if !self.velocity.iter().all(|v| v.is_finite())
+            || !strength.iter().all(|v| v.is_finite() && *v >= 0.)
+            || !(self.eddy.is_finite() && self.eddy > 0.)
+        {
+            return Err("invalid wind".into());
+        }
+        Ok(())
+    }
+}
 impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
-        let w = &self.wind;
-        let finite = self
-            .gravity
-            .iter()
-            .chain(&w.velocity)
-            .chain([&w.gust, &w.turbulence])
-            .all(|v| v.is_finite());
+        self.wind.validate()?;
+        let finite = self.gravity.iter().all(|v| v.is_finite());
         if !(self.fps.is_finite() && self.fps > 0.)
             || self.substeps == Some(0)
             || !finite
-            || !(w.eddy > 0.)
             || !(self.damping >= 0. && self.air_density >= 0.)
         {
             return Err("invalid cloth settings".into());

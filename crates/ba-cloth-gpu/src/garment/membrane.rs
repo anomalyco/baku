@@ -283,6 +283,7 @@ mod tests {
         let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
         let config = Config {
             gravity: [0.; 3],
+            air_density: 0.,
             ..Default::default()
         };
         let spin = Vec3::new(0.5, 1.5, 0.8);

@@ -504,6 +504,10 @@ impl Simulation {
         queue.write_buffer(&self.core.velocity, 0, bytemuck::cast_slice(velocity));
     }
 
+    pub(crate) fn forces(&self) -> &[Box<dyn Stage>] {
+        &self.forces
+    }
+
     pub(crate) fn velocity(&self) -> Result<Vec<V>> {
         self.core
             .ctx

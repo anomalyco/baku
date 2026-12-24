@@ -6,6 +6,7 @@
 //! `stages` in order, and takes the new velocity from the distance covered.
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > 0.)` also catches NaN.
 
+mod air;
 mod assembly;
 #[cfg_attr(not(test), allow(dead_code))] // Until a contact stage searches it.
 mod bvh;
@@ -27,8 +28,8 @@ use assembly::Assembly;
 use sim::{Core, Stage};
 
 /// Stages that change velocities before the free flight.
-fn forces(_core: &Core, _config: &Config, _cloth: &Assembly) -> Result<Vec<Box<dyn Stage>>> {
-    Ok(vec![])
+fn forces(core: &Core, config: &Config, cloth: &Assembly) -> Result<Vec<Box<dyn Stage>>> {
+    Ok(vec![Box::new(air::Air::new(core, config, cloth)?)])
 }
 
 /// Stages that correct positions after it. The order is part of the method:

@@ -152,6 +152,7 @@ mod tests {
     fn still() -> Config {
         Config {
             gravity: [0.; 3],
+            air_density: 0.,
             ..Default::default()
         }
     }
