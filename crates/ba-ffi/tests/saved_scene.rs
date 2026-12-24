@@ -9,12 +9,45 @@ fn ok(status: BaStatus, what: &str) {
     assert_eq!(status, BaStatus::Ok, "{what}: {error:?}");
 }
 
-/// A triangle in front of an active camera. Returns the triangle.
-unsafe fn triangle_and_camera(scene: u64) -> u32 {
-    let xyz = [-9.0f32, -9.0, 0.0, 9.0, -9.0, 0.0, 0.0, 9.0, 0.0];
-    let (mut triangle, mut camera) = (0u32, 0u32);
+const DIM: BaMaterial = BaMaterial {
+    rgb: [0.0; 3],
+    metallic: 0.0,
+    roughness: 1.0,
+    emission: [0.0; 3],
+    strength: 1.0,
+    transmission: 0.0,
+    bump: 0.0,
+    noise_scale: 1.0,
+};
+
+/// A square of 2 m at height `z`, facing up, with UVs from corner to corner.
+unsafe fn square(scene: u64, name: &str, z: f32, material: u32) {
+    let xyz = [-1.0f32, -1.0, z, 1.0, -1.0, z, 1.0, 1.0, z, -1.0, 1.0, z];
+    let uv = [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let name = CString::new(name).unwrap();
+    let mut mesh = 0u32;
+    unsafe {
+        ok(
+            ba_scene_add_mesh(
+                scene,
+                name.as_ptr(),
+                xyz.as_ptr(),
+                4,
+                [0u32, 1, 2, 0, 2, 3].as_ptr(),
+                2,
+                &mut mesh,
+            ),
+            "mesh",
+        );
+        ok(ba_scene_uv(scene, mesh, uv.as_ptr(), 6), "uv");
+    }
+    ok(ba_scene_assign(scene, mesh, material), "assign");
+}
+
+/// Looks straight down on a square at height 0 and fills the frame with it.
+unsafe fn camera(scene: u64) {
     let view = BaCamera {
-        eye: [0.0, -0.1, 3.0],
+        eye: [0.0, -0.001, 2.5],
         target: [0.0; 3],
         lens_mm: 50.0,
         focus_m: 0.0,
@@ -24,26 +57,24 @@ unsafe fn triangle_and_camera(scene: u64) -> u32 {
         shutter_close: 0.0,
         continuous: 0,
     };
+    let mut camera = 0u32;
     unsafe {
-        ok(
-            ba_scene_add_mesh(
-                scene,
-                c"Triangle".as_ptr(),
-                xyz.as_ptr(),
-                3,
-                [0u32, 1, 2].as_ptr(),
-                1,
-                &mut triangle,
-            ),
-            "mesh",
-        );
         ok(
             ba_camera_add(scene, c"View".as_ptr(), &view, &mut camera),
             "camera",
         );
     }
     ok(ba_camera_set_active(scene, camera), "active camera");
-    triangle
+}
+
+unsafe fn material(scene: u64, name: &str) -> u32 {
+    let name = CString::new(name).unwrap();
+    let mut id = 0u32;
+    ok(
+        unsafe { ba_scene_material(scene, name.as_ptr(), &DIM, &mut id) },
+        "material",
+    );
+    id
 }
 
 /// `BA_STOCK_BLENDER`, else `~/opt/blender/blender`. None when it is not installed.
@@ -52,65 +83,33 @@ fn stock_blender() -> Option<PathBuf> {
         || Some(std::env::home_dir()?.join("opt/blender/blender")),
         |path| Some(path.into()),
     )?;
-    path.is_file().then_some(path)
+    let found = path.is_file().then_some(path);
+    if found.is_none() {
+        eprintln!("skipped: stock Blender is not installed");
+    }
+    found
 }
 
-#[test]
-fn blender_opens_and_renders_a_saved_image_texture() {
-    let Some(blender) = stock_blender() else {
-        eprintln!("skipped: stock Blender is not installed");
-        return;
-    };
+/// Save what `build` makes, open it in Blender, run `check` there and render 32x32 pixels.
+fn in_blender(blender: PathBuf, build: impl FnOnce(u64), check: &str) -> image::RgbImage {
     let dir = tempfile::tempdir().unwrap();
-    let texture = dir.path().join("red.png");
-    image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]))
-        .save(&texture)
-        .unwrap();
-    let texture = CString::new(texture.to_str().unwrap()).unwrap();
-
     let mut engine = NativeEngine::new().unwrap();
-    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
-        let triangle = triangle_and_camera(scene);
-        let black = BaMaterial {
-            rgb: [0.0; 3],
-            metallic: 0.0,
-            roughness: 1.0,
-            emission: [0.0; 3],
-            strength: 1.0,
-            transmission: 0.0,
-            bump: 0.0,
-            noise_scale: 1.0,
-        };
-        let mut material = 0u32;
-        ok(
-            ba_scene_material(scene, c"Glow".as_ptr(), &black, &mut material),
-            "material",
-        );
-        const EMISSION: u32 = 4;
-        ok(
-            ba_scene_map(scene, material, EMISSION, texture.as_ptr(), 1.0),
-            "emission map",
-        );
-        ok(ba_scene_assign(scene, triangle, material), "assign");
-    });
+    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, build);
     assert!(edited);
-    let blend = dir.path().join("textured.blend");
+    let blend = dir.path().join("saved.blend");
     std::fs::write(&blend, engine.exact_save()).unwrap();
-
+    let setup = "import bpy; s = bpy.context.scene; s.render.engine = 'CYCLES'; \
+                 s.cycles.samples = 4; s.cycles.use_denoising = False; \
+                 s.render.resolution_x = s.render.resolution_y = 32; \
+                 s.render.resolution_percentage = 100";
     let run = Command::new(blender)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup", "--disable-autoexec"])
         .arg(&blend)
-        .args([
-            "--python-exit-code",
-            "1",
-            "--python-expr",
-            "import bpy; s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cycles.samples = 1; \
-             s.cycles.use_denoising = False; s.render.resolution_x = s.render.resolution_y = 16; \
-             s.render.resolution_percentage = 100; s.view_settings.view_transform = 'Standard'",
-            "-o",
-        ])
+        .args(["--python-exit-code", "1", "--python-expr"])
+        .arg(format!("{setup}\n{check}"))
+        .arg("-o")
         .arg(dir.path().join("out#"))
         .args(["-F", "PNG", "-f", "1", "--", "--cycles-device", "CPU"])
         .output()
@@ -122,9 +121,182 @@ fn blender_opens_and_renders_a_saved_image_texture() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    let pixel = image::open(dir.path().join("out1.png")).unwrap().to_rgb8()[(8, 8)];
-    assert!(
-        pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40,
-        "the texture is missing from Blender's picture: {pixel:?}"
+    image::open(dir.path().join("out1.png")).unwrap().to_rgb8()
+}
+
+#[test]
+fn blender_opens_and_renders_a_saved_image_texture() {
+    let Some(blender) = stock_blender() else {
+        return;
+    };
+    let files = tempfile::tempdir().unwrap();
+    let texture = files.path().join("halves.png");
+    image::RgbImage::from_fn(8, 8, |x, _| image::Rgb(if x < 4 { [255, 0, 0] } else { [0, 255, 0] }))
+        .save(&texture)
+        .unwrap();
+    let texture = CString::new(texture.to_str().unwrap()).unwrap();
+    let picture = in_blender(
+        blender,
+        |scene| unsafe {
+            const EMISSION: u32 = 4;
+            let glow = material(scene, "Glow");
+            ok(
+                ba_scene_map(scene, glow, EMISSION, texture.as_ptr(), 1.0),
+                "emission map",
+            );
+            square(scene, "Square", 0.0, glow);
+            camera(scene);
+        },
+        "s.view_settings.view_transform = 'Standard'",
     );
+    let (left, right) = (picture[(6, 16)], picture[(26, 16)]);
+    assert!(
+        left[0] > 200 && left[1] < 40 && right[0] < 40 && right[1] > 200,
+        "the texture does not spread over the surface: {left:?} {right:?}"
+    );
+}
+
+/// Texture nodes and materials read back as Blender's own new ones do.
+#[test]
+fn blender_reads_saved_texture_nodes_and_materials_as_its_own() {
+    let Some(blender) = stock_blender() else {
+        return;
+    };
+    let picture = in_blender(
+        blender,
+        |scene| unsafe {
+            let mat = material(scene, "Textures");
+            for kind in [
+                c"image_texture",
+                c"environment_texture",
+                c"sky_texture",
+                c"noise_texture",
+                c"voronoi_texture",
+                c"wave_texture",
+                c"magic_texture",
+                c"brick_texture",
+                c"gradient_texture",
+                c"gabor_texture",
+                c"white_noise_texture",
+            ] {
+                let mut node = 0u32;
+                ok(
+                    ba_shader_node_add(scene, mat, kind.as_ptr(), &mut node),
+                    "texture node",
+                );
+            }
+            let (mut checker, mut glow) = (0u32, 0u32);
+            ok(
+                ba_shader_node_add(scene, mat, c"checker_texture".as_ptr(), &mut checker),
+                "checker",
+            );
+            ok(
+                ba_shader_node_add(scene, mat, c"emission".as_ptr(), &mut glow),
+                "emission",
+            );
+            ok(
+                ba_shader_link(
+                    scene,
+                    mat,
+                    checker,
+                    c"color".as_ptr(),
+                    glow,
+                    c"color".as_ptr(),
+                ),
+                "link",
+            );
+            ok(
+                ba_shader_output(scene, mat, c"surface".as_ptr(), glow, c"emission".as_ptr()),
+                "output",
+            );
+            square(scene, "Square", 0.0, mat);
+            camera(scene);
+        },
+        "s.view_settings.view_transform = 'Standard'
+def fields(value):
+    out = {}
+    for p in value.bl_rna.properties:
+        if p.type in ('POINTER', 'COLLECTION') or p.identifier == 'rna_type': continue
+        v = getattr(value, p.identifier)
+        out[p.identifier] = tuple(v) if getattr(p, 'is_array', False) else v
+    return out
+saved = bpy.data.materials['Textures']
+own = bpy.data.materials.new('Own')
+assert saved.use_transparent_shadow == own.use_transparent_shadow
+textures = [n for n in saved.node_tree.nodes if n.type not in ('BSDF_PRINCIPLED', 'OUTPUT_MATERIAL', 'EMISSION')]
+assert len(textures) == 12
+for node in textures:
+    assert node.bl_idname != 'NodeUndefined', node.name
+    fresh = own.node_tree.nodes.new(node.bl_idname)
+    for part in ('texture_mapping', 'color_mapping'):
+        if hasattr(fresh, part):
+            a, b = fields(getattr(node, part)), fields(getattr(fresh, part))
+            assert a == b, (node.name, part, a, b)",
+    );
+    let shades: std::collections::HashSet<_> = picture.pixels().map(|p| p[0] > 180).collect();
+    assert_eq!(shades.len(), 2, "the checker pattern is missing");
+}
+
+/// Light passes a clear surface, and the view keeps its look, exposure and gamma.
+#[test]
+fn blender_lights_through_clear_surfaces_and_keeps_the_view() {
+    let Some(blender) = stock_blender() else {
+        return;
+    };
+    let picture = in_blender(
+        blender,
+        |scene| unsafe {
+            let (floor, clear) = (material(scene, "Floor"), material(scene, "Clear"));
+            const PRINCIPLED: u32 = 1;
+            ok(
+                ba_shader_set_vec(
+                    scene,
+                    floor,
+                    PRINCIPLED,
+                    c"base_color".as_ptr(),
+                    [0.8f32; 3].as_ptr(),
+                ),
+                "floor colour",
+            );
+            let mut glass = 0u32;
+            ok(
+                ba_shader_node_add(scene, clear, c"transparent_bsdf".as_ptr(), &mut glass),
+                "transparent",
+            );
+            ok(
+                ba_shader_output(scene, clear, c"surface".as_ptr(), glass, c"BSDF".as_ptr()),
+                "output",
+            );
+            square(scene, "Floor", 0.0, floor);
+            square(scene, "Cover", 0.5, clear);
+            let sun = BaLight {
+                kind: 2,
+                eye: [0.0, 0.0, 9.0],
+                target: [0.0; 3],
+                rgb: [1.0; 3],
+                energy: 3.0,
+                size: 0.0,
+                kelvin: 0.0,
+                angle: 1.0,
+                blend: 0.0,
+            };
+            let mut id = 0u32;
+            ok(ba_scene_add_light(scene, &sun, &mut id), "sun");
+            camera(scene);
+            let view = BaColorConfig {
+                view_transform: c"AgX".as_ptr(),
+                look: c"AgX - Medium High Contrast".as_ptr(),
+                exposure: 0.5,
+                gamma: 1.25,
+            };
+            ok(ba_scene_set_color_config(scene, &view), "view");
+        },
+        "v = s.view_settings
+assert (v.view_transform, v.look) == ('AgX', 'AgX - Medium High Contrast'), (v.view_transform, v.look)
+assert (v.exposure, v.gamma) == (0.5, 1.25), (v.exposure, v.gamma)
+for m in s.world.node_tree.nodes if s.world and s.world.node_tree else []:
+    if m.type == 'BACKGROUND': m.inputs['Strength'].default_value = 0",
+    );
+    let floor = picture[(16, 16)];
+    assert!(floor[1] > 120, "the clear surface casts a solid shadow: {floor:?}");
 }

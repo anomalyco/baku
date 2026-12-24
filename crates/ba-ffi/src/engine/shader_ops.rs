@@ -1769,6 +1769,7 @@ fn create_node_template(
                 "Factor",
                 Def::F(0.0),
             )?;
+            add_storage(engine, node, "NodeTexChecker", &[])?;
         }
         "ShaderNodeTexGradient" => {
             add_input(
