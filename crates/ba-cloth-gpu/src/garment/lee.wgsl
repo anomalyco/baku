@@ -15,6 +15,8 @@ struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32, lee: 
 @group(1) @binding(8) var<storage, read> patches: array<u32>; // the triangle that looks upwind for each
 
 fn crosses(node: BvhNode, p: vec3f, inverse: vec3f) -> bool {
+    // Empty boxes are turned inside out, and too large to multiply.
+    if node.lo.x > node.hi.x { return false; }
     let a = (node.lo - p) * inverse;
     let b = (node.hi - p) * inverse;
     let near = min(a, b);
