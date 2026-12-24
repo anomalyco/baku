@@ -8,11 +8,14 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AttrElem {
     Bool(bool),
+    Int8(i8),
+    Int16_2([i16; 2]),
     Int(i32),
     Int2([i32; 2]),
     Float(f32),
     Float2([f32; 2]),
     Float3([f32; 3]),
+    Float4x4([f32; 16]),
     ColorFloat([f32; 4]),
     ColorByte([u8; 4]),
 }
@@ -21,11 +24,14 @@ impl AttrElem {
     pub fn zero_like(self) -> Self {
         match self {
             Self::Bool(_) => Self::Bool(false),
+            Self::Int8(_) => Self::Int8(0),
+            Self::Int16_2(_) => Self::Int16_2([0, 0]),
             Self::Int(_) => Self::Int(0),
             Self::Int2(_) => Self::Int2([0, 0]),
             Self::Float(_) => Self::Float(0.0),
             Self::Float2(_) => Self::Float2([0.0, 0.0]),
             Self::Float3(_) => Self::Float3([0.0, 0.0, 0.0]),
+            Self::Float4x4(_) => Self::Float4x4([0.0; 16]),
             Self::ColorFloat(_) => Self::ColorFloat([0.0, 0.0, 0.0, 1.0]),
             Self::ColorByte(_) => Self::ColorByte([0, 0, 0, 255]),
         }
@@ -147,6 +153,7 @@ impl AttrElem {
                 }
                 Self::ColorFloat(acc.map(|x| x * inv))
             }
+            Self::Int8(_) | Self::Int16_2(_) | Self::Float4x4(_) => first,
             Self::ColorByte(_) => {
                 let mut acc = [0.0f32; 4];
                 for &(el, w) in items {

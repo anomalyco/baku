@@ -134,9 +134,9 @@ impl Mesh {
     pub(super) fn bevel(&mut self, op: &Value, sel: &Selection) -> Result<()> {
         let mut profile = Profile {
             arcs: BTreeMap::new(),
-            width: number(op, "offset", 0.05),
+            width: number(op, "offset", 0.0),
             segments: count(op, "segments", 2, 32)?,
-            clamp: flag(op, "clamp_overlap", true),
+            clamp: flag(op, "clamp_overlap", false),
             curve: number(op, "profile", 0.5),
         };
         ensure!(

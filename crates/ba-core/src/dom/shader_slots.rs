@@ -1125,6 +1125,30 @@ impl NativeEngine {
         })
     }
 
+    /// Append an empty (unassigned) material slot, matching Blender's
+    /// `materials.append(None)`.
+    pub fn append_empty_material_slot(&mut self, handle: Handle) -> Result<()> {
+        let kind = self.kind(handle)?;
+        if !matches!(kind, Kind::Mesh | Kind::Curves | Kind::Volume | Kind::Object) {
+            return Err(ShimError::value("expected a mesh, curves, volume or object"));
+        }
+        self.writable(handle)?;
+        if kind == Kind::Object
+            && let Some(mesh) = self.object_mesh_handle(handle)?
+        {
+            self.writable(mesh)?;
+        }
+        self.check_driven(handle, "material_slots")?;
+        let object_id = handle.old();
+        self.edit(|edit| match kind {
+            Kind::Mesh | Kind::Curves | Kind::Volume => {
+                append_mesh_slot_edit(edit, object_id, 0)
+            }
+            Kind::Object => append_object_slot_edit(edit, object_id, 0),
+            _ => Err(ShimError::value("expected a mesh, curves, volume or object")),
+        })
+    }
+
     /// Clear all material slots on a geometry or object.
     pub fn clear_materials(&mut self, handle: Handle) -> Result<()> {
         let count = self.material_slots(handle)?.len();

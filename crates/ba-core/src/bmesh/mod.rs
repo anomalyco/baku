@@ -382,7 +382,7 @@ impl Mesh {
                 }
             }
             "recalc_normals" => self.orient(&sel.ids)?,
-            "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.001))?,
+            "merge_by_distance" => self.weld(&sel.ids, number(op, "distance", 0.0001))?,
             "extrude" | "inset" | "subdivide" | "triangulate" | "bevel" => {
                 let old = self.face_edges();
                 let loose = self.loose();
@@ -402,9 +402,22 @@ impl Mesh {
     pub(crate) fn normals(&self) -> Vec<Vec3> {
         let mut normals = vec![Vec3::ZERO; self.positions.len()];
         for face in &self.faces {
-            let area = face.area(&self.positions);
-            for c in &face.corners {
-                normals[c.vertex] += area;
+            let n = face.corners.len();
+            if n < 3 {
+                continue;
+            }
+            let fnorm = face.area(&self.positions).normalize_or_zero();
+            if fnorm == Vec3::ZERO {
+                continue;
+            }
+            for i in 0..n {
+                let prev = self.positions[face.corners[(i + n - 1) % n].vertex];
+                let curr = self.positions[face.corners[i].vertex];
+                let next = self.positions[face.corners[(i + 1) % n].vertex];
+                let e1 = (prev - curr).normalize_or_zero();
+                let e2 = (next - curr).normalize_or_zero();
+                let angle = e1.dot(e2).clamp(-1.0, 1.0).acos();
+                normals[face.corners[i].vertex] += fnorm * angle;
             }
         }
         normals.iter_mut().for_each(|v| *v = v.normalize_or_zero());

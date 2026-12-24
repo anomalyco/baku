@@ -860,6 +860,46 @@ impl NativeEngine {
     /// Replace a mesh's geometry, dropping old custom attributes whose domain
     /// counts change (used by callers such as `object.join` that immediately
     /// rewrite merged attributes for the new topology).
+    /// Clear vertex group names and deform-weight pointers on a mesh prior to
+    /// a topology-changing rewrite that immediately re-populates merged groups
+    /// (such as `object.join`).
+    pub fn mesh_clear_vertex_groups(&mut self, h: Handle) -> Result<()> {
+        let mesh = self.mesh_target_write(h)?;
+        let (names, has_vdata, has_dvert) = {
+            let me = self.value(mesh)?;
+            let has_vdata = me
+                .field("vdata")
+                .is_some_and(|c| c.int("totlayer") > 0 || c.ptr("layers") != 0);
+            if has_vdata && !vdata_only_holds_weights(me)? {
+                return Err(ShimError::unsupported(
+                    "mesh rewrite does not support legacy CustomData layers",
+                ));
+            }
+            let names: Vec<u64> = me.list("vertex_group_names").map(|g| g.old()).collect();
+            (names, has_vdata, me.ptr("dvert") != 0)
+        };
+        if names.is_empty() && !has_vdata && !has_dvert {
+            return Ok(());
+        }
+        let mesh_key = mesh.key;
+        self.edit(move |e| {
+            for old in names {
+                let k = Key::data(mesh_key.owner, old);
+                e.unlink(mesh_key, "vertex_group_names", k)?;
+                e.delete(k)?;
+            }
+            if has_dvert {
+                e.ptr(mesh_key, "dvert", 0)?;
+            }
+            if has_vdata {
+                e.int(mesh_key, "vdata.totlayer", 0)?;
+                e.int(mesh_key, "vdata.maxlayer", 0)?;
+                e.ptr(mesh_key, "vdata.layers", 0)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn mesh_replace_dropping_attrs(
         &mut self,
         h: Handle,
@@ -1696,18 +1736,22 @@ fn decode_attr_elems(
 ) -> Option<Vec<crate::bmesh::attrs::AttrElem>> {
     use crate::bmesh::attrs::AttrElem;
     let elem_size: usize = match data_type {
-        DT_BOOL => 1,
-        DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
+        DT_BOOL | 1 => 1,
+        2 | DT_INT32 | DT_FLOAT | DT_COLOR_BYTE => 4,
         DT_INT32_2D | DT_FLOAT2 => 8,
         DT_FLOAT3 => 12,
-        DT_COLOR_FLOAT => 16,
+        DT_COLOR_FLOAT | 11 | 13 => 16,
+        8 => 64,
         _ => return None,
     };
+    let read_i16 = |s: &[u8]| endian.u16(s.try_into().unwrap()) as i16;
     let read_i32 = |s: &[u8]| endian.u32(s.try_into().unwrap()) as i32;
     let read_f32 = |s: &[u8]| f32::from_bits(endian.u32(s.try_into().unwrap()));
     let parse_one = |chunk: &[u8]| -> AttrElem {
         match data_type {
             DT_BOOL => AttrElem::Bool(chunk[0] != 0),
+            1 => AttrElem::Int8(chunk[0] as i8),
+            2 => AttrElem::Int16_2([read_i16(&chunk[0..2]), read_i16(&chunk[2..4])]),
             DT_INT32 => AttrElem::Int(read_i32(&chunk[0..4])),
             DT_INT32_2D => AttrElem::Int2([read_i32(&chunk[0..4]), read_i32(&chunk[4..8])]),
             DT_FLOAT => AttrElem::Float(read_f32(&chunk[0..4])),
@@ -1718,12 +1762,19 @@ fn decode_attr_elems(
                 read_f32(&chunk[8..12]),
             ]),
             DT_COLOR_BYTE => AttrElem::ColorByte([chunk[0], chunk[1], chunk[2], chunk[3]]),
-            DT_COLOR_FLOAT => AttrElem::ColorFloat([
+            DT_COLOR_FLOAT | 11 | 13 => AttrElem::ColorFloat([
                 read_f32(&chunk[0..4]),
                 read_f32(&chunk[4..8]),
                 read_f32(&chunk[8..12]),
                 read_f32(&chunk[12..16]),
             ]),
+            8 => {
+                let mut m = [0.0f32; 16];
+                for (k, slot) in m.iter_mut().enumerate() {
+                    *slot = read_f32(&chunk[k * 4..k * 4 + 4]);
+                }
+                AttrElem::Float4x4(m)
+            }
             _ => unreachable!(),
         }
     };
@@ -1763,6 +1814,15 @@ fn encode_attr_elems(
     for &el in elems {
         match (data_type, el) {
             (DT_BOOL, AttrElem::Bool(b)) => out.push(u8::from(b)),
+            (1, AttrElem::Int8(v)) => out.push(v as u8),
+            (2, AttrElem::Int16_2([a, b])) => {
+                for v in [a, b] {
+                    match endian {
+                        Endian::Little => out.extend_from_slice(&v.to_le_bytes()),
+                        Endian::Big => out.extend_from_slice(&v.to_be_bytes()),
+                    }
+                }
+            }
             (DT_INT32, AttrElem::Int(v)) => put_i32(&mut out, v),
             (DT_INT32_2D, AttrElem::Int2([a, b])) => {
                 put_i32(&mut out, a);
@@ -1779,8 +1839,13 @@ fn encode_attr_elems(
                 put_f32(&mut out, c);
             }
             (DT_COLOR_BYTE, AttrElem::ColorByte(rgba)) => out.extend_from_slice(&rgba),
-            (DT_COLOR_FLOAT, AttrElem::ColorFloat(rgba)) => {
+            (DT_COLOR_FLOAT | 11 | 13, AttrElem::ColorFloat(rgba)) => {
                 for c in rgba {
+                    put_f32(&mut out, c);
+                }
+            }
+            (8, AttrElem::Float4x4(m)) => {
+                for c in m {
                     put_f32(&mut out, c);
                 }
             }

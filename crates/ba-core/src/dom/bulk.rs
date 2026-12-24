@@ -59,6 +59,7 @@ fn attr_layout(data_type: i64) -> Option<AttrLayout> {
         DT_FLOAT => (Scalar::Float, 1, 4),
         DT_FLOAT2 => (Scalar::Float, 2, 8),
         DT_FLOAT3 => (Scalar::Float, 3, 12),
+        8 => (Scalar::Float, 16, 64),
         DT_BYTE_COLOR => (Scalar::Float, 4, 4),
         DT_FLOAT_COLOR | DT_QUATERNION => (Scalar::Float, 4, 16),
         13 => (Scalar::Float, 4, 16),
