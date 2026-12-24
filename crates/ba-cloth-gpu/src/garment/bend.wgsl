@@ -3,7 +3,6 @@
 struct Pass { carry: f32, step: f32, room: f32, flags: u32 }
 struct Fold {
     ids: vec4u,
-    shares: vec4f,
     bound: f32,
     rigidity: f32,
     hardening: f32,
@@ -89,7 +88,7 @@ fn measure(j: u32) -> Turn {
     let ga = (1. - s) * gc + (1. - t) * gd;
     let gb = s * gc + t * gd;
     let squares = vec4f(dot(ga, ga), dot(gb, gb), dot(gc, gc), dot(gd, gd));
-    let mobility = dot(vec4f(a.w, b.w, c.w, d.w) * f.shares, squares);
+    let mobility = dot(vec4f(a.w, b.w, c.w, d.w), squares);
     let harder = f.hardening * past * past;
     let rate = f.damping / dt;
     // Folds of triangles that lost most of their height would act faster than
@@ -162,9 +161,5 @@ fn bend(@builtin(global_invocation_id) id: vec3u) {
     }
     if first { moves[i][0] = vec4f(0.); }
     moves[i][1u - (now.flags & 1u)] = vec4f(next, 0.);
-    if (now.flags & 4u) != 0u {
-        let q = p.xyz + next;
-        x[i] = vec4f(q, p.w);
-        repair[i] += vec4f((q - p.xyz) - next, 0.);
-    }
+    if (now.flags & 4u) != 0u { shift(i, p, next); }
 }

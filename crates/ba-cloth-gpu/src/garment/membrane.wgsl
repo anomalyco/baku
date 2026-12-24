@@ -103,9 +103,9 @@ fn solve(@builtin(global_invocation_id) id: vec3u) {
     let move_a = gy.x * along_warp + gx.x * along_weft + push.z * shear[0];
     let move_b = gy.y * along_warp + gx.y * along_weft + push.z * shear[1];
     let move_c = gy.z * along_warp + gx.z * along_weft + push.z * shear[2];
-    x[t.ids[0]] = vec4f(a.xyz + a.w * move_a, a.w);
-    x[t.ids[1]] = vec4f(b.xyz + b.w * move_b, b.w);
-    x[t.ids[2]] = vec4f(c.xyz + c.w * move_c, c.w);
+    shift(t.ids[0], a, a.w * move_a);
+    shift(t.ids[1], b, b.w * move_b);
+    shift(t.ids[2], c, c.w * move_c);
 }
 
 fn solve3(m: mat3x3f, r: vec3f) -> vec3f {

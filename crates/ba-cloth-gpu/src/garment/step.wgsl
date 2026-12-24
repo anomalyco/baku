@@ -25,10 +25,8 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
         let k = 400. * dt * dt * hold / (1. - hold);
         way = mix(way, target_point - p.xyz, k / (1. + k));
     }
-    let q = p.xyz + way;
-    x[i] = vec4f(q, p.w);
-    // What rounding adds to the position is no speed.
-    repair[i] = vec4f((q - p.xyz) - way, 0.);
+    repair[i] = vec4f(0.);
+    shift(i, p, way);
 }
 
 @compute @workgroup_size(256)

@@ -2,14 +2,17 @@
 //! the cloth at rest. Vertex and triangle ids are global.
 use super::{Garment, Material, Rest, RestFold};
 use crate::{Face, Point, Result};
-use glam::{DVec2, DVec3, Vec2, Vec3};
+use glam::{DMat2, DMat3, DVec2, DVec3, Vec2, Vec3};
 use std::collections::HashMap;
+use std::f64::consts::SQRT_2;
 use std::ops::Range;
 
 /// Cloth folded under on each side of a seam, m. It doubles the cloth there.
 const SEAM_ALLOWANCE: f32 = 0.01;
 /// Extra compliance of a fold, relative to its own.
 const EASE: f64 = 0.003;
+/// Share of the bending stiffness that acts per triangle.
+const RIPPLE: f64 = 0.2;
 
 /// Two triangles sharing the edge `ids[0]`–`ids[1]`, with opposite corners
 /// `ids[2]` in the first and `ids[3]` in the second.
@@ -21,7 +24,8 @@ pub(crate) struct Hinge {
     pub angle: f32,
     /// Bending rigidity relative to the fabric.
     pub stiffness: f32,
-    /// Torque per radian of this fold alone, N·m, with `stiffness` applied.
+    /// Torque per radian where the cloth around bends alike, N·m, with
+    /// `stiffness` applied.
     pub rigidity: f32,
     /// Width of cloth that bends in this fold, m: angle / width is a curvature.
     pub width: f32,
@@ -76,7 +80,8 @@ pub(crate) struct Assembly {
     /// Flat rest shape of every triangle in metres, x weft, y warp, elastic applied.
     pub corners: Vec<[Vec2; 3]>,
     pub hinges: Vec<Hinge>,
-    /// Torque on one fold per radian of another, N·m. Sorted, both ways round.
+    /// Torque on one fold per radian of another, N·m. Sorted, both ways round,
+    /// each fold with itself included.
     pub couplings: Vec<Coupling>,
     pub seams: Vec<SeamPair>,
     pub chambers: Vec<super::Chamber>,
@@ -137,10 +142,14 @@ impl Flank {
         DVec3::new(
             nn * n.x * n.x + ne * n.x * e.x + ee * e.x * e.x,
             nn * n.y * n.y + ne * n.y * e.y + ee * e.y * e.y,
-            (nn * n.x * n.y + 0.5 * ne * (n.x * e.y + n.y * e.x) + ee * e.x * e.y)
-                * std::f64::consts::SQRT_2,
+            (nn * n.x * n.y + 0.5 * ne * (n.x * e.y + n.y * e.x) + ee * e.x * e.y) * SQRT_2,
         )
     }
+}
+
+/// `n nᵀ` as (xx, yy, √2 xy), so that products are those of the tensors.
+fn square(n: DVec2) -> DVec3 {
+    DVec3::new(n.x * n.x, n.y * n.y, SQRT_2 * n.x * n.y)
 }
 
 /// Bending energy per area is ½ kᵀ C k with k = (Kxx, Kyy, √2 Kxy) and this
@@ -469,15 +478,17 @@ impl Assembly {
     }
 
     /// Torques of the folds. A stiffness per edge alone depends on how the mesh is
-    /// cut: with all squares split the same way it is off by up to four times,
-    /// whatever the stiffnesses. So the folds of a triangle give its curvature K
-    /// together: θ = Q K, and the energy is that of the plate for the smallest K
-    /// that explains them, ½ θᵀ (Q C⁻¹ Qᵀ / area)⁻¹ θ. A missing neighbour leaves
-    /// that direction without moment, which is what a free edge does.
+    /// cut, by up to three times, so folds act together. What bends is the mean
+    /// curvature around each vertex, ½ Σ l θ n nᵀ over its edges per area. As a sum
+    /// over angles that no ripple between the vertices can change, it leaves no
+    /// way to bend for less than the plate asks. Ripples that it does not see are
+    /// left to a small share per triangle, whose three folds give its curvature.
     fn couple(&mut self, plates: &[DVec3]) {
-        let mut folds = vec![];
-        let mut scales = vec![];
-        for id in 0..self.hinges.len() {
+        let count = self.hinges.len();
+        let mut flanks = Vec::with_capacity(count);
+        let mut scales = Vec::with_capacity(count);
+        let mut folds = Vec::with_capacity(2 * count);
+        for id in 0..count {
             let h = self.hinges[id];
             let pair = [false, true].map(|second| Flank::new(self, &h, second));
             let [s, r] = &pair;
@@ -494,16 +505,19 @@ impl Assembly {
             // Each side bends in its own cloth with the same moment, so two
             // different cloths add their compliances, not their stiffnesses.
             let [p, q] = [0, 1].map(|i| {
-                let n = pair[i].across;
-                let k = DVec3::new(n.x * n.x, n.y * n.y, std::f64::consts::SQRT_2 * n.x * n.y);
+                let k = square(pair[i].across);
                 (plates[h.triangles[i] as usize] * k).dot(k)
             });
             let series = 4. * p * q / (p + q).powi(2).max(f64::MIN_POSITIVE);
-            scales.push((series * f64::from(h.stiffness)).sqrt());
+            let scale = series * f64::from(h.stiffness);
+            scales.push(scale.sqrt());
+            let own = 0.5 * (p + q) * l * l / (s.area + r.area);
+            self.hinges[id].rigidity = (own * scale) as f32;
             self.hinges[id].width = geometry[0] as f32;
+            flanks.push(pair);
         }
+        let mut torques = self.around_vertices(plates, &flanks);
         folds.sort_unstable_by_key(|f| (f.0, f.1));
-        let mut torques = Vec::with_capacity(3 * folds.len());
         let mut m = vec![];
         for own in folds.chunk_by(|a, b| a.0 == b.0) {
             let c = plates[own[0].0 as usize];
@@ -521,14 +535,15 @@ impl Assembly {
             }
             invert(&mut m, n);
             for (k, torque) in m.iter().enumerate() {
-                torques.push((own[k / n].1, own[k % n].1, *torque));
+                torques.push((own[k / n].1, own[k % n].1, RIPPLE * torque));
             }
         }
-        let mut ends = vec![0; self.hinges.len() + 1];
+
+        let mut ends = vec![0; count + 1];
         for t in &torques {
             ends[t.0 as usize + 1] += 1;
         }
-        for i in 0..self.hinges.len() {
+        for i in 0..count {
             ends[i + 1] += ends[i];
         }
         let mut next = ends.clone();
@@ -538,27 +553,101 @@ impl Assembly {
             rows[*k] = (j, torque);
             *k += 1;
         }
-        for i in 0..self.hinges.len() {
+        for i in 0..count {
             let row = &mut rows[ends[i]..ends[i + 1]];
-            // Stable, so the two triangles of a fold add up in their order.
+            // Stable, so that the shares of a pair add up in a fixed order.
             row.sort_by_key(|t| t.0);
-            for same in row.chunk_by(|a, b| a.0 == b.0) {
-                let j = same[0].0;
-                let sum: f64 = same.iter().map(|t| t.1).sum();
-                let torque = (sum * scales[i] * scales[j as usize]) as f32;
-                if i as u32 == j {
-                    self.hinges[i].rigidity = torque;
-                } else {
-                    self.couplings.push(Coupling {
+            self.couplings
+                .extend(row.chunk_by(|a, b| a.0 == b.0).map(|same| {
+                    let j = same[0].0;
+                    let sum: f64 = same.iter().map(|t| t.1).sum();
+                    Coupling {
                         hinges: [i as u32, j],
-                        torque,
+                        torque: (sum * scales[i] * scales[j as usize]) as f32,
+                    }
+                }));
+        }
+    }
+
+    fn around_vertices(&self, plates: &[DVec3], flanks: &[[Flank; 2]]) -> Vec<(u32, u32, f64)> {
+        let mut starts = vec![0; self.positions.len() + 1];
+        for &i in self.hinges.iter().flat_map(|h| &h.ids[..2]) {
+            starts[i as usize + 1] += 1;
+        }
+        for i in 0..self.positions.len() {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts.clone();
+        let mut spokes = vec![0u32; 2 * self.hinges.len()];
+        for (h, id) in self.hinges.iter().zip(0..) {
+            for &i in &h.ids[..2] {
+                spokes[next[i as usize]] = id;
+                next[i as usize] += 1;
+            }
+        }
+        let mut torques = Vec::with_capacity(20 * self.hinges.len());
+        let mut left = vec![];
+        let mut fan: Vec<(u32, DMat2)> = vec![];
+        let mut turned = vec![];
+        for v in 0..self.positions.len() {
+            left.clear();
+            left.extend_from_slice(&spokes[starts[v]..starts[v + 1]]);
+            // Panels have their own grain, turned or mirrored. Going around the
+            // vertex, every fold is brought into the grain of the first triangle.
+            while let Some(&first) = left.first() {
+                fan.clear();
+                fan.push((self.hinges[first as usize].triangles[0], DMat2::IDENTITY));
+                turned.clear();
+                let mut grown = true;
+                while std::mem::take(&mut grown) {
+                    left.retain(|&id| {
+                        let known = |t: u32| fan.iter().find(|f| f.0 == t).map(|f| f.1);
+                        let [s, r] = &flanks[id as usize];
+                        let [one, two] = self.hinges[id as usize].triangles;
+                        let across = DMat2::from_cols(s.along, s.across)
+                            * DMat2::from_cols(r.along, r.across).transpose();
+                        let (grain, other) = match (known(one), known(two)) {
+                            (None, None) => return true,
+                            (Some(grain), _) => (grain, (two, grain * across)),
+                            (_, Some(grain)) => {
+                                let grain = grain * across.transpose();
+                                (grain, (one, grain))
+                            }
+                        };
+                        if known(other.0).is_none() {
+                            fan.push(other);
+                        }
+                        grown = true;
+                        let l = 0.5 * (s.length + r.length);
+                        turned.push((id, square(grain * s.across) * 0.5 * l));
+                        false
                     });
+                }
+                let mut area = 0.;
+                let mut plate = DMat3::ZERO;
+                for &(t, grain) in &fan {
+                    let [a, b, c] = self.corners[t as usize].map(|p| p.as_dvec2());
+                    let share = (b - a).perp_dot(c - a).abs() / 6.;
+                    area += share;
+                    let c = plates[t as usize] * share;
+                    // The columns are the threads and their diagonal.
+                    let [x, y] = [grain.x_axis, grain.y_axis];
+                    let bias = DVec3::new(x.x * y.x, x.y * y.y, 0.) * SQRT_2
+                        + DVec3::Z * (x.x * y.y + x.y * y.x);
+                    for (k, c) in [square(x), square(y), bias].into_iter().zip(c.to_array()) {
+                        plate += DMat3::from_cols(k * k.x, k * k.y, k * k.z) * c;
+                    }
+                }
+                let share = (1. - RIPPLE) / (area * area);
+                for &(i, a) in &turned {
+                    let moment = plate * a * share;
+                    torques.extend(turned.iter().map(|&(j, b)| (i, j, moment.dot(b))));
                 }
             }
         }
+        torques
     }
 }
-
 fn edges(face: &Face, triangle: u32) -> [Side; 3] {
     [0, 1, 2].map(|k| Side {
         edge: [face[k], face[(k + 1) % 3]],
@@ -771,9 +860,7 @@ mod tests {
                 let s = to.dot(e) / e.length_squared();
                 (z(c) - (1. - s) * z(a) - s * z(b)) / (to - s * e).length()
             };
-            let fold = slope(c) + slope(d);
-            folds.push(fold);
-            sum += 0.5 * f64::from(h.rigidity) * fold * fold;
+            folds.push(slope(c) + slope(d));
         }
         for c in &mesh.couplings {
             let [i, j] = c.hinges.map(|i| folds[i as usize]);
@@ -807,11 +894,13 @@ mod tests {
                 for k in 0..8 {
                     let angle = f64::from(k) * std::f64::consts::PI / 8.;
                     let (s, co) = angle.sin_cos();
-                    let q = DVec3::new(co * co, s * s, std::f64::consts::SQRT_2 * s * co);
+                    let q = DVec3::new(co * co, s * s, SQRT_2 * s * co);
                     let want = 0.5 * (c * q).dot(q);
                     let ratio = energy(&mesh, angle) / want;
+                    // A square split one way or the other leans either way.
+                    let most = if diagonal == 0 { 1.3 } else { 1.06 };
                     assert!(
-                        (0.93..1.02).contains(&ratio),
+                        (0.97..most).contains(&ratio),
                         "{bend:?} {amount} {diagonal} {k}: {ratio}"
                     );
                 }
@@ -837,18 +926,11 @@ mod tests {
         cut.rest = Rest::Pattern {
             corners: corners.collect(),
         };
-        // Mirroring alone changes nothing along the threads, only the bias.
         let [whole, cut] = [whole, cut].map(|g| Assembly::new(&[g]).unwrap());
-        for (a, b) in whole.hinges.iter().zip(&cut.hinges) {
-            let e = Vec3::from(whole.positions[a.ids[1] as usize])
-                - Vec3::from(whole.positions[a.ids[0] as usize]);
-            if e.x.abs() < 1e-6 || e.y.abs() < 1e-6 {
-                assert!(
-                    (a.rigidity - b.rigidity).abs() < 0.02 * a.rigidity,
-                    "{a:?} {b:?}"
-                );
-            }
-            assert!((a.width - b.width).abs() < 1e-5);
+        assert_eq!(whole.couplings.len(), cut.couplings.len());
+        for (a, b) in whole.couplings.iter().zip(&cut.couplings) {
+            assert_eq!(a.hinges, b.hinges);
+            assert!((a.torque - b.torque).abs() < 2e-3 * 2e-5, "{a:?} {b:?}");
         }
     }
 

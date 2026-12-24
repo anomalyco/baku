@@ -129,8 +129,8 @@ impl Material {
             shear: 27.,
             poisson: 0.3,
             max_stretch: [0.2, 0.35],
-            // 0.025 and 0.013 gf·cm²/cm.
-            bend: [2.5e-6, 1.3e-6, 1.5e-6],
+            // 0.025 to 0.05 gf·cm²/cm along the wales, half of it across.
+            bend: [3e-6, 1.7e-6, 1.9e-6],
             bend_hardening: 1.4e-6,
             crease_angle: 5.,
             crease_rate: 0.3,
@@ -178,8 +178,8 @@ impl Material {
             shear: 30.,
             poisson: 0.1,
             max_stretch: [0.015, 0.02],
-            // 163 g/m²: 0.285 gf·cm²/cm.
-            bend: [3.2e-5, 2.4e-5, 2.2e-5],
+            // 0.285 gf·cm²/cm finished, 0.49 raw, and a drape coefficient of 75 %.
+            bend: [4.2e-5, 3.1e-5, 2.9e-5],
             bend_hardening: 6e-7,
             crease_angle: 1.6,
             crease_rate: 2.5,
@@ -203,7 +203,7 @@ impl Material {
             poisson: 0.1,
             max_stretch: [0.035, 0.05],
             // 211 to 250 g/m²: 10.6 to 17 along the warp, 7.6 to 11 across.
-            bend: [1.25e-5, 8.5e-6, 8.5e-6],
+            bend: [1.4e-5, 9.5e-6, 9.5e-6],
             bend_hardening: 1e-6,
             crease_angle: 6.,
             crease_rate: 0.3,
@@ -228,7 +228,7 @@ impl Material {
             poisson: 0.1,
             max_stretch: [0.015, 0.02],
             // 0.273 gf·cm²/cm at 354 g/m², which grows with the cube of the weight.
-            bend: [1.1e-4, 5e-5, 6e-5],
+            bend: [1.5e-4, 7e-5, 8.2e-5],
             bend_hardening: 4e-6,
             crease_angle: 2.6,
             crease_rate: 0.6,
@@ -252,8 +252,8 @@ impl Material {
             shear: 3200.,
             poisson: 0.35,
             max_stretch: [0.05, 0.06],
-            // From bending lengths of 2.4 to 3.2 cm.
-            bend: [1.9e-4, 1.7e-4, 1.8e-4],
+            // From bending lengths of 2.4 to 3.2 cm and drape coefficients above 80 %.
+            bend: [2.4e-4, 2.2e-4, 2.3e-4],
             bend_hardening: 3e-6,
             crease_angle: 3.5,
             crease_rate: 0.4,

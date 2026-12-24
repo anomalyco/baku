@@ -127,7 +127,13 @@ fn press(@builtin(global_invocation_id) id: vec3u) {
     let through = dot(r, normal);
     // A third of 1/2 rho A for each corner.
     let k = air.density * doubled / 12.;
-    let lift = select(0., through / speed, speed > 0.);
+    var lift = 0.;
+    if speed > 0. {
+        lift = through / speed;
+        // Broadside the flow has long torn off. Lift would push a sheet that
+        // falls flat sideways, the faster it slides the more.
+        lift *= smoothstep(0., 0.3, sqrt(max(1. - lift * lift, 0.)));
+    }
     panels[id.x] = Panel(
         vec4f(normal, k * s.drag * abs(through)),
         vec4f(r, k * s.skin_drag * speed),
