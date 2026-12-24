@@ -79,7 +79,7 @@ pub fn MatGraph.principled_volume(g: MatGraph, density: f32, anisotropy: f32, co
     g.node("principled_volume")?.float("density", density)?.float("anisotropy", anisotropy)?.vec("color", color)?
 }
 pub fn MatGraph.principled_hair(g: MatGraph, melanin: f32, roughness: f32) -> ShaderNode needs { Baku } fails { BaError } {
-    g.node("principled_hair_bsdf")?.float("melanin", melanin)?.float("roughness", roughness)?
+    g.node("principled_hair_bsdf")?.text("parametrization", "Melanin concentration")?.float("melanin", melanin)?.float("roughness", roughness)?
 }
 pub fn MatGraph.glass(g: MatGraph, ior: f32, roughness: f32) -> ShaderNode needs { Baku } fails { BaError } {
     g.node("glass_bsdf")?.float("IOR", ior)?.float("roughness", roughness)?

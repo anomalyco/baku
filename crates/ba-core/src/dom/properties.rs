@@ -3378,6 +3378,18 @@ impl NativeEngine {
                     .map_or("MIX", |&(label, _)| label)
             ))),
             ("ShaderNodeMixRGB", "use_clamp") => Ok(Some(json!(v.int("custom2") & 2 != 0))),
+            ("ShaderNodeBsdfHairPrincipled", "model") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("model"));
+                Ok(Some(json!(if code == 1 { "HUANG" } else { "CHIANG" })))
+            }
+            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
+                let code = v.follow("storage").map_or(0, |s| s.int("parametrization"));
+                Ok(Some(json!(match code {
+                    1 => "MELANIN",
+                    2 => "ABSORPTION",
+                    _ => "COLOR",
+                })))
+            }
             ("ShaderNodeTexNoise", "noise_dimensions") => {
                 let code = v.follow("storage").map_or(3, |s| s.int("dimensions"));
                 Ok(Some(json!(match code {
@@ -3703,18 +3715,6 @@ impl NativeEngine {
             } else {
                 "Reflection"
             }))),
-            ("ShaderNodeBsdfHairPrincipled", "model") => Ok(Some(json!(if v.int("custom2") == 1 {
-                "HUANG"
-            } else {
-                "CHIANG"
-            }))),
-            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
-                Ok(Some(json!(match v.int("custom1") {
-                    0 => "ABSORPTION",
-                    2 => "COLOR",
-                    _ => "MELANIN",
-                })))
-            }
             ("ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld", "target") => {
                 Ok(Some(json!(match v.int("custom1") {
                     1 => "EEVEE",
@@ -4118,6 +4118,25 @@ impl NativeEngine {
                     let old = e.value(node_key)?.int("custom2");
                     e.int(node_key, "custom2", if flag { old | 2 } else { old & !2 })
                 })?;
+                Ok(true)
+            }
+            ("ShaderNodeBsdfHairPrincipled", "model" | "parametrization") => {
+                let label = value.as_str().ok_or_else(|| ShimError::value(path))?;
+                let code = match (path, label) {
+                    ("model", "CHIANG") | ("parametrization", "COLOR") => 0,
+                    ("model", "HUANG") | ("parametrization", "MELANIN") => 1,
+                    ("parametrization", "ABSORPTION") => 2,
+                    _ => return Err(ShimError::value(path)),
+                };
+                if storage_old == 0 {
+                    if self.document().dna().find("NodeShaderHairPrincipled").is_none() {
+                        return Ok(false);
+                    }
+                    self.create_node_storage(h, "NodeShaderHairPrincipled", &[])?;
+                }
+                let storage = Key::data(owner, self.value(h)?.ptr("storage"));
+                let field = path.to_owned();
+                self.edit(move |e| e.int(storage, &field, code))?;
                 Ok(true)
             }
             ("ShaderNodeTexNoise", "noise_dimensions" | "noise_type" | "normalize") => {
@@ -4794,25 +4813,6 @@ impl NativeEngine {
                 let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
                     "Reflection" => 0,
                     "Transmission" => 1,
-                    _ => return Err(ShimError::value(path)),
-                };
-                self.edit(move |e| e.int(node_key, "custom1", code))?;
-                Ok(true)
-            }
-            ("ShaderNodeBsdfHairPrincipled", "model") => {
-                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
-                    "CHIANG" => 0,
-                    "HUANG" => 1,
-                    _ => return Err(ShimError::value(path)),
-                };
-                self.edit(move |e| e.int(node_key, "custom2", code))?;
-                Ok(true)
-            }
-            ("ShaderNodeBsdfHairPrincipled", "parametrization") => {
-                let code = match value.as_str().ok_or_else(|| ShimError::value(path))? {
-                    "ABSORPTION" => 0,
-                    "MELANIN" => 1,
-                    "COLOR" => 2,
                     _ => return Err(ShimError::value(path)),
                 };
                 self.edit(move |e| e.int(node_key, "custom1", code))?;
