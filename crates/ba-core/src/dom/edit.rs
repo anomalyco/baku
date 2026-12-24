@@ -652,6 +652,7 @@ impl<'a> Edit<'a> {
                     | "CurveMapping"
                     | "CurveMapPoint"
                     | "Image"
+                    | "ImageTile"
                     | "PackedFile"
                     | "ImagePackedFile"
                     | "IDProperty"
