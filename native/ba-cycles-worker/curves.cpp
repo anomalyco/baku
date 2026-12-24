@@ -41,7 +41,7 @@ Geometry *sync_curves(Scene &scene, Store &store, Reader &r,
   require(shape <= 1 && strands && keys <= INT32_MAX && strands <= keys / 2,
           "invalid strand counts");
   auto positions = store.stream(r.hash(), 7, keys), radii = store.stream(r.hash(), 5, keys),
-       off = store.stream(r.hash(), 3, strands + 1);
+       off = store.stream(r.hash(), 3, size_t(strands) + 1);
   auto mat = materials.at(r.id());
   require(!mat.generated && !mat.uv, "unsupported curve texture coordinates");
   if (!changed)

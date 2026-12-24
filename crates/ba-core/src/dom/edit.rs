@@ -154,9 +154,14 @@ impl<'a> Edit<'a> {
         {
             return Err(ShimError::removed("unknown DATA owner"));
         }
-        if len > 512 << 20 || count == 0 {
+        if i64::try_from(len).is_err() || i64::try_from(count).is_err() || count == 0 {
             return Err(ShimError::range("invalid block size"));
         }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len)
+            .map_err(|_| ShimError::range("out of memory allocating block"))?;
+        payload.resize(len, 0);
         let old = self.next;
         self.next = old
             .checked_add(8)
@@ -174,7 +179,7 @@ impl<'a> Edit<'a> {
             },
         );
         self.added.push(key);
-        self.changed.insert(key, vec![0; len]);
+        self.changed.insert(key, payload);
         Ok(key)
     }
 
@@ -247,7 +252,8 @@ impl<'a> Edit<'a> {
     }
 
     pub fn raw(&mut self, owner: u64, bytes: &[u8]) -> Result<Key> {
-        let key = self.insert(Some(owner), *b"DATA", 0, 1, bytes.len().next_multiple_of(4))?;
+        let padded = bytes.len().checked_next_multiple_of(4).ok_or_else(|| ShimError::range("block size overflow"))?;
+        let key = self.insert(Some(owner), *b"DATA", 0, 1, padded)?;
         self.bytes_mut(key)?[..bytes.len()].copy_from_slice(bytes);
         Ok(key)
     }

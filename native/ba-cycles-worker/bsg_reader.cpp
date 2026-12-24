@@ -173,7 +173,8 @@ void Store::init(Bytes descriptor, Bytes arena,
         require(cached.kind == e.kind && cached.format == e.format &&
                     cached.stride == e.stride && cached.count == e.count &&
                     cached.size == size && cached.owner &&
-                    cached.offset + cached.size <= cached.owner->size(),
+                    cached.offset <= cached.owner->size() &&
+                    cached.size <= cached.owner->size() - cached.offset,
                 "resident slab metadata mismatch");
         e.payload = Bytes{cached.owner->data() + cached.offset, cached.size};
         next_resident.emplace(h, cached);

@@ -51,12 +51,22 @@ pub(crate) fn make_object(
     data: &StrandGeometry<'_>,
     material: Option<Handle>,
 ) -> Result<Handle> {
-    let curves = dom(engine.create(Kind::Curves, name))?;
-    write_geometry(engine, curves, data)?;
-    if let Some(material) = material {
-        dom(engine.append_material(curves, material))?;
-    }
-    dom(engine.create_object(name, Some(curves)))
+    let mut inner: Option<Result<Handle>> = None;
+    let deferred = engine.defer_evaluation(|engine| {
+        let res = (|| {
+            let curves = dom(engine.create(Kind::Curves, name))?;
+            write_geometry(engine, curves, data)?;
+            if let Some(material) = material {
+                dom(engine.append_material(curves, material))?;
+            }
+            dom(engine.create_object(name, Some(curves)))
+        })();
+        inner = Some(res);
+        Ok(())
+    });
+    let object = inner.unwrap_or_else(|| Err(invalid("failed to create curves object")))?;
+    dom(deferred)?;
+    Ok(object)
 }
 
 fn resolve(ctx: &EngineCtx<'_>, id: u32) -> Result<Handle> {
@@ -93,7 +103,13 @@ pub(crate) fn update(
     if dom(ctx.engine.curves_point_count(curves))? != positions.len() {
         return Err(invalid("curves update must keep the point count"));
     }
-    write_points(ctx.engine, curves, positions, radii)?;
+    let mut inner: Option<Result> = None;
+    let deferred = ctx.engine.defer_evaluation(|engine| {
+        inner = Some(write_points(engine, curves, positions, radii));
+        Ok(())
+    });
+    inner.unwrap_or(Ok(()))?;
+    dom(deferred)?;
     ctx.mark_edited();
     Ok(())
 }

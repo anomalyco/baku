@@ -2788,3 +2788,225 @@ fn host_api_v3_layout_and_size() {
         8 + 246 * std::mem::size_of::<usize>()
     );
 }
+
+#[test]
+fn dense_hair_curves_roundtrip_blend_and_bsg1_without_drop() {
+    // 100k strands x 12 points = 1.2M curve keys with per-strand UVs,
+    // per-strand float attribute, and per-point RGBA attribute.
+    let strands = 100_000usize;
+    let pts_per_strand = 12usize;
+    let points = strands * pts_per_strand;
+    let mut xyz = Vec::with_capacity(points * 3);
+    let mut radii = Vec::with_capacity(points);
+    let mut offsets = Vec::with_capacity(strands + 1);
+    let mut uvs = Vec::with_capacity(strands * 2);
+    let mut strand_id = Vec::with_capacity(strands);
+    let mut tint = Vec::with_capacity(points * 4);
+    for s in 0..strands {
+        offsets.push((s * pts_per_strand) as u32);
+        let x = (s % 500) as f32 * 0.002;
+        let y = (s / 500) as f32 * 0.002;
+        uvs.extend_from_slice(&[x.fract(), y.fract()]);
+        strand_id.push(s as f32 / strands as f32);
+        for p in 0..pts_per_strand {
+            xyz.extend_from_slice(&[x, y, p as f32 * 0.01]);
+            radii.push(0.001);
+            tint.extend_from_slice(&[0.5, 0.25, 0.1, 1.0]);
+        }
+    }
+    offsets.push(points as u32);
+
+    let mut engine = NativeEngine::new().expect("engine");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bsg_path = dir.path().join("dense.bsg");
+    let bin_path = dir.path().join("dense.bin");
+    let bsg_c = CString::new(bsg_path.to_str().unwrap()).unwrap();
+    let bin_c = CString::new(bin_path.to_str().unwrap()).unwrap();
+
+    let ((), edited) = ba_ffi::with_engine_scene(&mut engine, |scene| unsafe {
+        let mat = BaMaterial {
+            rgb: [0.2, 0.1, 0.05],
+            metallic: 0.0,
+            roughness: 0.4,
+            emission: [0.0; 3],
+            strength: 0.0,
+            transmission: 0.0,
+            bump: 0.0,
+            noise_scale: 1.0,
+        };
+        let mut mat_id = 0u32;
+        ok(
+            ba_scene_material(scene, c"HairMat".as_ptr(), &mat, &mut mat_id),
+            "material",
+        );
+        let (mut attr_tint, mut attr_sid, mut em) = (0u32, 0u32, 0u32);
+        ok(
+            ba_shader_node_add(scene, mat_id, c"attribute".as_ptr(), &mut attr_tint),
+            "attr tint",
+        );
+        ok(
+            ba_shader_set_str(
+                scene,
+                mat_id,
+                attr_tint,
+                c"attribute".as_ptr(),
+                c"tint".as_ptr(),
+            ),
+            "set tint",
+        );
+        ok(
+            ba_shader_node_add(scene, mat_id, c"attribute".as_ptr(), &mut attr_sid),
+            "attr sid",
+        );
+        ok(
+            ba_shader_set_str(
+                scene,
+                mat_id,
+                attr_sid,
+                c"attribute".as_ptr(),
+                c"strand_id".as_ptr(),
+            ),
+            "set sid",
+        );
+        ok(
+            ba_shader_node_add(scene, mat_id, c"emission".as_ptr(), &mut em),
+            "emission",
+        );
+        ok(
+            ba_shader_link(scene, mat_id, attr_tint, c"Color".as_ptr(), em, c"Color".as_ptr()),
+            "link tint",
+        );
+        ok(
+            ba_shader_link(
+                scene,
+                mat_id,
+                attr_sid,
+                c"Fac".as_ptr(),
+                em,
+                c"Strength".as_ptr(),
+            ),
+            "link sid",
+        );
+        ok(
+            ba_shader_output(scene, mat_id, c"Surface".as_ptr(), em, c"Emission".as_ptr()),
+            "output",
+        );
+
+        let mut id = 0u32;
+        ok(
+            ba_scene_curves_uv(
+                scene,
+                c"DenseGroom".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                radii.as_ptr(),
+                points,
+                offsets.as_ptr(),
+                strands,
+                uvs.as_ptr(),
+                &mut id,
+            ),
+            "ba_scene_curves_uv",
+        );
+        ok(
+            ba_curves_set_attribute(
+                scene,
+                id,
+                c"strand_id".as_ptr(),
+                1,
+                1,
+                strand_id.as_ptr(),
+                strands,
+            ),
+            "strand_id",
+        );
+        ok(
+            ba_curves_set_attribute(scene, id, c"tint".as_ptr(), 0, 4, tint.as_ptr(), points),
+            "tint",
+        );
+        ok(
+            ba_scene_export_bsg1(scene, bsg_c.as_ptr(), bin_c.as_ptr(), 32, 32, 1),
+            "export bsg1",
+        );
+
+        // Negative checks: malformed payloads must return explicit errors.
+        let mut bad_id = 0u32;
+        let bad_xyz = [0.0f32, 0.0, f32::NAN, 0.0, 0.0, 1.0];
+        let good_r = [0.01f32, 0.01];
+        let bad_r = [-0.01f32, 0.01];
+        let good_off = [0u32, 2];
+        let bad_off = [0u32, 1];
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadNan".as_ptr(),
+                mat_id,
+                bad_xyz.as_ptr(),
+                good_r.as_ptr(),
+                2,
+                good_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadRad".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                bad_r.as_ptr(),
+                2,
+                good_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_scene_curves(
+                scene,
+                c"BadOff".as_ptr(),
+                mat_id,
+                xyz.as_ptr(),
+                good_r.as_ptr(),
+                2,
+                bad_off.as_ptr(),
+                1,
+                &mut bad_id,
+            ),
+            BaStatus::Ok
+        );
+        assert_ne!(
+            ba_curves_set_attribute(scene, id, c"bad".as_ptr(), 0, 1, good_r.as_ptr(), 2),
+            BaStatus::Ok
+        );
+    });
+    assert!(edited);
+    assert!(std::fs::metadata(&bin_path).unwrap().len() > 100_000_000);
+
+    // Save and reload through .blend and verify zero dropped strands/attributes.
+    let saved = engine.exact_save().to_vec();
+    let reloaded = NativeEngine::from_bytes(&saved).expect("reload");
+    let snap = reloaded.snapshot();
+    let root = snap.root_record();
+    assert_eq!(ba_core::scene::ids(&snap, root.geometry).count(), 1);
+    let mut saw_hair01 = false;
+    let mut saw_hair03 = false;
+    for aid in ba_core::scene::ids(&snap, root.assets) {
+        let Some(bytes) = snap.asset(aid) else { continue };
+        if bytes.starts_with(b"BAHAIR01") {
+            assert_eq!(u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize, points);
+            assert_eq!(u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize, strands);
+            saw_hair01 = true;
+        } else if bytes.starts_with(b"BAHAIR03") {
+            assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize, points);
+            assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize, strands);
+            assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 2);
+            saw_hair03 = true;
+        }
+    }
+    assert!(saw_hair01, "missing BAHAIR01 after .blend reload");
+    assert!(saw_hair03, "missing BAHAIR03 after .blend reload");
+}

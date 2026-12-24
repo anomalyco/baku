@@ -495,8 +495,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
   Hash normals_hash{}, uv_hash{}, material_hash{}, flags_hash{};
   m.p = store.stream(positions, 7, v).bytes;
   m.i = store.stream(indices_hash, 9, t).bytes;
-  m.n = optional_with_hash(7, flags ? 3 * t : v, normals_hash);
-  m.uv = optional_with_hash(6, 3 * t, uv_hash);
+  m.n = optional_with_hash(7, flags ? size_t(t) * 3 : v, normals_hash);
+  m.uv = optional_with_hash(6, size_t(t) * 3, uv_hash);
   m.material = optional_with_hash(3, t, material_hash);
   m.flags = optional_with_hash(1, t, flags_hash);
   if (const auto attr_table_hash = r.hash(); attr_table_hash != Hash{}) {
@@ -614,7 +614,9 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutt
       }
       // With no source layer Cycles supplies its zero UV default.
     }
-    require(linked || !mat.uv || !m.uv.empty(), "texture requires UVs");
+    require(linked || !mat.uv || !m.uv.empty() ||
+                (keys && strand_attributes && strand_attributes->has_active_uv),
+            "texture requires UVs");
   }
   const bool use_face_normals = imported.blender && m.corner_normals &&
       std::none_of(instances.begin(), instances.end(), [&](const auto &user) {
@@ -1125,12 +1127,15 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
       if (auto it = strands.find({p,t}); it != strands.end()) {
         peek.take(32 * 5);
         const auto slots = peek.hash();
-        if (store.entries.at(slots).payload.size() == 16 && peek.hash() == Hash{})
-          keys = &it->second;
+        require(store.entries.at(slots).payload.size() == 16 && peek.hash() == Hash{},
+                "unsupported strand proxy binding");
+        keys = &it->second;
       }
     }
-    if (auto it = strand_tables.find(id); keys && it != strand_tables.end())
+    if (auto it = strand_tables.find(id); it != strand_tables.end()) {
+      require(keys != nullptr, "strand attributes missing matching curve keys");
       table = &it->second;
+    }
     const auto resident_type = keys ? 4u : subtype;
     if (previous && resident_type != shape.subtype) {
       if (shape.volume_shader)

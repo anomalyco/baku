@@ -1223,11 +1223,27 @@ fn render_view_with_cache<'a>(
             mesh.uv = Vec::new();
         }
     }
+    // BAHAIR01 binds to a curve proxy by its exact position slab hash; never
+    // rescale a proxy mesh in place or the worker will drop its strand keys.
+    let hair_proxy_positions: HashSet<ba_scene_graph::H> = scene
+        .assets
+        .0
+        .values()
+        .filter(|data| data.len() >= 40 && data.starts_with(b"BAHAIR01"))
+        .map(|data| data[8..40].try_into().unwrap())
+        .collect();
     for e in scene.entities.values_mut() {
         let Some(&scale) = used.get(&e.geometry) else {
             continue;
         };
         if scale == 1. || e.motion != ba_scene_graph::NULL {
+            continue;
+        }
+        if !hair_proxy_positions.is_empty()
+            && snapshot
+                .mesh(e.geometry)
+                .is_some_and(|m| hair_proxy_positions.contains(&m.positions))
+        {
             continue;
         }
         let mesh = scene.meshes.get_mut(&e.geometry).unwrap();

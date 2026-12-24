@@ -782,6 +782,13 @@ fn curve_has_radius(
     Some(false)
 }
 
+#[derive(Clone, Copy)]
+struct CurveCounts {
+    verts: usize,
+    corners: usize,
+    edges: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_curves_limit(
     offset_bytes: &[u8],
@@ -793,119 +800,204 @@ fn check_curves_limit(
     res_attr: Option<&NamedAttr<'_>>,
     endian: Endian,
     max_work: usize,
-) -> Option<()> {
-    if read_i32(offset_bytes, 0, endian)? != 0
-        || usize::try_from(read_i32(offset_bytes, curves * 4, endian)?).ok()? != points
-    {
-        return None;
+    proxy: bool,
+) -> crate::Result<Option<CurveCounts>> {
+    use crate::Error::Invalid;
+    let first = read_i32(offset_bytes, 0, endian).ok_or(Invalid("truncated curve offsets"))?;
+    let last_off = curves
+        .checked_mul(4)
+        .ok_or(Invalid("curve offset overflow"))?;
+    let last = read_i32(offset_bytes, last_off, endian).ok_or(Invalid("truncated curve offsets"))?;
+    if first != 0 || usize::try_from(last).ok() != Some(points) {
+        return Err(Invalid("curve offsets do not span point count"));
     }
     let mut prev = 0usize;
     let mut total_verts = 0usize;
     let mut total_corners = 0usize;
+    let mut total_edges = 0usize;
     for curve in 0..curves {
-        let next = usize::try_from(read_i32(offset_bytes, (curve + 1) * 4, endian)?).ok()?;
+        let next = read_i32(offset_bytes, (curve + 1) * 4, endian)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(Invalid("invalid curve offset"))?;
         if next <= prev || next > points {
-            return None;
+            return Err(Invalid("curve offsets must be strictly increasing"));
         }
         let n = next - prev;
         if n >= 2 {
-            let raw_type = type_attr.map_or(0, |a| a.bytes[if a.single { 0 } else { curve }] as i8);
-            let ty = if (0..=3).contains(&raw_type) {
-                raw_type
-            } else {
-                0
-            };
             let is_cyclic =
                 cyc_attr.is_some_and(|a| a.bytes[if a.single { 0 } else { curve }] != 0);
-            let steps = if ty == 0 {
-                let raw_res = res_attr.map_or(Some(12), |a| {
-                    let idx = if a.single { 0 } else { curve };
-                    read_i32(a.bytes, idx * 4, endian)
-                })?;
-                raw_res.max(1) as usize
-            } else {
-                1
-            };
             let segments = n - usize::from(!is_cyclic);
-            let eval_spans = segments.checked_mul(steps)?;
-            let corners = eval_spans.checked_mul(2 * TUBE_SIDES)?.checked_mul(3)?;
-            let verts = eval_spans
-                .checked_add(usize::from(!is_cyclic))?
-                .checked_mul(TUBE_SIDES)?;
-            i32::try_from(total_corners.checked_add(corners)?).ok()?;
-            i32::try_from(total_verts.checked_add(verts)?).ok()?;
-            if curve_has_radius(rad_attr, prev, next, ty == 0, endian)? {
-                total_verts += verts;
-                total_corners += corners;
-                if total_corners.max(total_verts) > max_work {
-                    return None;
+            if proxy {
+                // `tessellate_ribbon` emits 2 vertices per control point and
+                // 2 triangles (6 corners) per control-point segment without
+                // Catmull-Rom subdivision or 6-sided tube expansion.
+                let active = curve_has_radius(rad_attr, prev, next, false, endian)
+                    .ok_or(Invalid("non-finite or truncated curve radius"))?;
+                if active {
+                    let verts = n
+                        .checked_mul(2)
+                        .ok_or(Invalid("curves render proxy vertex count overflow"))?;
+                    let corners = segments
+                        .checked_mul(6)
+                        .ok_or(Invalid("curves render proxy corner count overflow"))?;
+                    let edges = if is_cyclic && n == 2 {
+                        6
+                    } else {
+                        segments
+                            .checked_mul(3)
+                            .and_then(|e| e.checked_add(n))
+                            .ok_or(Invalid("curves render proxy edge count overflow"))?
+                    };
+                    total_verts = total_verts
+                        .checked_add(verts)
+                        .filter(|&v| i32::try_from(v).is_ok())
+                        .ok_or(Invalid("curves render proxy exceeds 32-bit vertex index limit"))?;
+                    total_corners = total_corners
+                        .checked_add(corners)
+                        .filter(|&c| i32::try_from(c).is_ok())
+                        .ok_or(Invalid("curves render proxy exceeds 32-bit corner index limit"))?;
+                    total_edges = total_edges
+                        .checked_add(edges)
+                        .filter(|&e| i32::try_from(e).is_ok())
+                        .ok_or(Invalid("curves render proxy exceeds 32-bit edge index limit"))?;
+                    if total_corners.max(total_verts) > max_work {
+                        return Err(Invalid("curves render proxy exceeds work limit"));
+                    }
+                }
+            } else {
+                let raw_type =
+                    type_attr.map_or(0, |a| a.bytes[if a.single { 0 } else { curve }] as i8);
+                let ty = if (0..=3).contains(&raw_type) {
+                    raw_type
+                } else {
+                    0
+                };
+                let active = curve_has_radius(rad_attr, prev, next, ty == 0, endian)
+                    .ok_or(Invalid("non-finite or truncated curve radius"))?;
+                if active {
+                    let steps = if ty == 0 {
+                        let raw_res = res_attr
+                            .map_or(Some(12), |a| {
+                                let idx = if a.single { 0 } else { curve };
+                                read_i32(a.bytes, idx * 4, endian)
+                            })
+                            .ok_or(Invalid("truncated curve resolution"))?;
+                        raw_res.max(1) as usize
+                    } else {
+                        1
+                    };
+                    let eval_spans = segments
+                        .checked_mul(steps)
+                        .ok_or(Invalid("curves tessellation span overflow"))?;
+                    let corners = eval_spans
+                        .checked_mul(2 * TUBE_SIDES)
+                        .and_then(|c| c.checked_mul(3))
+                        .ok_or(Invalid("curves tessellation corner overflow"))?;
+                    let verts = eval_spans
+                        .checked_add(usize::from(!is_cyclic))
+                        .and_then(|v| v.checked_mul(TUBE_SIDES))
+                        .ok_or(Invalid("curves tessellation vertex overflow"))?;
+                    total_corners = total_corners
+                        .checked_add(corners)
+                        .filter(|&c| i32::try_from(c).is_ok())
+                        .ok_or(Invalid("curves tessellation exceeds 32-bit corner index limit"))?;
+                    total_verts = total_verts
+                        .checked_add(verts)
+                        .filter(|&v| i32::try_from(v).is_ok())
+                        .ok_or(Invalid("curves tessellation exceeds 32-bit vertex index limit"))?;
+                    if total_corners.max(total_verts) > max_work {
+                        return Err(Invalid("curves tessellation exceeds work limit"));
+                    }
                 }
             }
         }
         prev = next;
     }
-    (prev == points && total_corners > 0).then_some(())
+    if prev != points {
+        return Err(Invalid("curve offsets do not reach final point"));
+    }
+    if total_corners == 0 {
+        return Ok(None);
+    }
+    Ok(Some(CurveCounts {
+        verts: total_verts,
+        corners: total_corners,
+        edges: total_edges,
+    }))
 }
 
-fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
+fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> crate::Result<Option<Mesh>> {
+    use crate::Error::Invalid;
     let blend = id.file();
-    let point_i = int_field(&id, &["geometry.point_num", "geometry.point_size"])?;
-    let curve_i = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?;
-    let points = usize::try_from(point_i).ok()?;
-    let curves = usize::try_from(curve_i).ok()?;
+    let point_i = int_field(&id, &["geometry.point_num", "geometry.point_size"])
+        .ok_or(Invalid("missing curves point count"))?;
+    let curve_i = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])
+        .ok_or(Invalid("missing curves curve count"))?;
+    let points = usize::try_from(point_i).map_err(|_| Invalid("negative curves point count"))?;
+    let curves = usize::try_from(curve_i).map_err(|_| Invalid("negative curves curve count"))?;
+    if points == 0 && curves == 0 {
+        return Ok(None);
+    }
     if points == 0 || curves == 0 || points < curves {
-        return None;
+        return Err(Invalid("invalid curves point or curve count"));
     }
     let offset_ptr = id.ptr("geometry.curve_offsets");
     if offset_ptr == 0 {
-        return None;
+        return Err(Invalid("missing curve_offsets buffer"));
     }
-    let offset_bytes = id.data("geometry.curve_offsets")?;
+    let offset_bytes = id
+        .data("geometry.curve_offsets")
+        .ok_or(Invalid("unreadable curve_offsets buffer"))?;
     let endian = blend.header().endian;
-    let need = curves.checked_add(1)?.checked_mul(4)?;
+    let need = curves
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Invalid("curve_offsets size overflow"))?;
     if offset_bytes.len() < need {
-        return None;
+        return Err(Invalid("truncated curve_offsets buffer"));
     }
     let storage = match id.field("geometry.attribute_storage") {
-        Some(storage) => read_storage_attrs(blend, storage)?,
+        Some(storage) => read_storage_attrs(blend, storage)
+            .ok_or(Invalid("malformed curves attribute storage"))?,
         None => Vec::new(),
     };
 
-    let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)?;
+    let pos_attr = find_attr(&storage, "position", DOMAIN_POINT)
+        .ok_or(Invalid("missing curves position attribute"))?;
     if pos_attr.dtype != DT_FLOAT3 {
-        return None;
+        return Err(Invalid("curves position attribute must be float3"));
     }
-    validate_attr(pos_attr, points, 12)?;
+    validate_attr(pos_attr, points, 12).ok_or(Invalid("truncated curves position attribute"))?;
     let rad_attr = find_attr(&storage, "radius", DOMAIN_POINT);
     if let Some(attr) = rad_attr {
         if attr.dtype != DT_FLOAT {
-            return None;
+            return Err(Invalid("curves radius attribute must be float"));
         }
-        validate_attr(attr, points, 4)?;
+        validate_attr(attr, points, 4).ok_or(Invalid("truncated curves radius attribute"))?;
     }
     let type_attr = find_attr(&storage, "curve_type", DOMAIN_CURVE);
     if let Some(attr) = type_attr {
         if attr.dtype != DT_INT8 {
-            return None;
+            return Err(Invalid("curves curve_type attribute must be int8"));
         }
-        validate_attr(attr, curves, 1)?;
+        validate_attr(attr, curves, 1).ok_or(Invalid("truncated curves curve_type attribute"))?;
     }
     let cyc_attr = find_attr(&storage, "cyclic", DOMAIN_CURVE);
     if let Some(attr) = cyc_attr {
         if attr.dtype != DT_BOOL && attr.dtype != DT_INT8 {
-            return None;
+            return Err(Invalid("curves cyclic attribute must be bool or int8"));
         }
-        validate_attr(attr, curves, 1)?;
+        validate_attr(attr, curves, 1).ok_or(Invalid("truncated curves cyclic attribute"))?;
     }
     let res_attr = find_attr(&storage, "resolution", DOMAIN_CURVE);
     if let Some(attr) = res_attr {
         if attr.dtype != DT_INT32 {
-            return None;
+            return Err(Invalid("curves resolution attribute must be int32"));
         }
-        validate_attr(attr, curves, 4)?;
+        validate_attr(attr, curves, 4).ok_or(Invalid("truncated curves resolution attribute"))?;
     }
 
-    check_curves_limit(
+    let Some(counts) = check_curves_limit(
         offset_bytes,
         points,
         curves,
@@ -915,30 +1007,55 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
         res_attr,
         endian,
         max_work,
-    )?;
+        proxy,
+    )?
+    else {
+        return Ok(None);
+    };
 
-    let mut offsets = Vec::with_capacity(curves + 1);
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(curves + 1)
+        .map_err(|_| Invalid("out of memory allocating curve offsets"))?;
     for index in 0..=curves {
-        offsets.push(read_i32(offset_bytes, index * 4, endian)?);
+        offsets.push(
+            read_i32(offset_bytes, index * 4, endian).ok_or(Invalid("truncated curve offsets"))?,
+        );
     }
-    let positions = decode_f32x3(pos_attr, points, endian)?;
+    let positions = decode_f32x3(pos_attr, points, endian)
+        .ok_or(Invalid("non-finite or truncated curves position attribute"))?;
     let radii = match rad_attr {
-        Some(attr) => decode_f32(attr, points, endian)?,
-        None => vec![DEFAULT_RADIUS; points],
+        Some(attr) => decode_f32(attr, points, endian)
+            .ok_or(Invalid("non-finite or truncated curves radius attribute"))?,
+        None => {
+            let mut r = Vec::new();
+            r.try_reserve_exact(points)
+                .map_err(|_| Invalid("out of memory allocating default curve radii"))?;
+            r.resize(points, DEFAULT_RADIUS);
+            r
+        }
     };
     if radii.iter().any(|r| !r.is_finite()) {
-        return None;
+        return Err(Invalid("non-finite curves radius"));
     }
-    let curve_types = match type_attr {
-        Some(attr) => decode_i8(attr, curves)?,
-        None => vec![0; curves],
-    };
     let cyclic = match cyc_attr {
-        Some(attr) => decode_bool(attr, curves)?,
+        Some(attr) => {
+            decode_bool(attr, curves).ok_or(Invalid("truncated curves cyclic attribute"))?
+        }
         None => vec![false; curves],
     };
+    if proxy {
+        return tessellate_ribbon(&positions, &radii, &offsets, &cyclic, counts);
+    }
+    let curve_types = match type_attr {
+        Some(attr) => {
+            decode_i8(attr, curves).ok_or(Invalid("truncated curves curve_type attribute"))?
+        }
+        None => vec![0; curves],
+    };
     let resolutions = match res_attr {
-        Some(attr) => decode_i32(attr, curves, endian)?,
+        Some(attr) => decode_i32(attr, curves, endian)
+            .ok_or(Invalid("truncated curves resolution attribute"))?,
         None => vec![12; curves],
     };
     let resolutions: Vec<i32> = resolutions.into_iter().map(|r| r.max(1)).collect();
@@ -946,18 +1063,14 @@ fn read_curves(id: Value<'_>, max_work: usize, proxy: bool) -> Option<Mesh> {
         .into_iter()
         .map(|t| if (0..=3).contains(&t) { t } else { 0 })
         .collect();
-    if proxy {
-        tessellate_ribbon(&positions, &radii, &offsets, &cyclic)
-    } else {
-        tessellate_strands(
-            &positions,
-            &radii,
-            &offsets,
-            &curve_types,
-            &resolutions,
-            &cyclic,
-        )
-    }
+    Ok(tessellate_strands(
+        &positions,
+        &radii,
+        &offsets,
+        &curve_types,
+        &resolutions,
+        &cyclic,
+    ))
 }
 
 fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
@@ -1036,40 +1149,90 @@ fn read_pointcloud(id: Value<'_>, max_work: usize) -> Option<Mesh> {
     tessellate_points(&positions, &radii)
 }
 
+fn reserve_vec<T>(cap: usize, msg: &'static str) -> crate::Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| crate::Error::Invalid(msg))?;
+    Ok(v)
+}
+
+fn push_edge(edges: &mut Vec<[i32; 2]>, a: i32, b: i32) -> i32 {
+    let idx = edges.len() as i32;
+    edges.push(if a < b { [a, b] } else { [b, a] });
+    idx
+}
+
 fn tessellate_ribbon(
     positions: &[[f32; 3]],
     radii: &[f32],
     offsets: &[i32],
     cyclic: &[bool],
-) -> Option<Mesh> {
+    counts: CurveCounts,
+) -> crate::Result<Option<Mesh>> {
+    use crate::Error::Invalid;
     if positions.is_empty() || offsets.len() < 2 || positions.len() != radii.len() {
-        return None;
+        return Err(Invalid("invalid curves ribbon inputs"));
     }
     let curves = offsets.len() - 1;
     if cyclic.len() != curves {
-        return None;
+        return Err(Invalid("curves cyclic length mismatch"));
     }
-    if offsets[0] != 0 || offsets[curves] as usize != positions.len() {
-        return None;
+    if counts.verts == 0 || counts.corners == 0 {
+        return Ok(None);
     }
-    for pair in offsets.windows(2) {
-        if pair[1] <= pair[0] {
-            return None;
+    let face_count = counts.corners / 3;
+    const OOM: &str = "out of memory allocating curves render proxy";
+    // Each strand is a disjoint ribbon strip, so emit exact deduplicated
+    // edges and vertex normals in a single pass with no global HashMap.
+    let mut out_pos = reserve_vec::<[f32; 3]>(counts.verts, OOM)?;
+    let mut normals = reserve_vec::<[f32; 3]>(counts.verts, OOM)?;
+    let mut edges = reserve_vec::<[i32; 2]>(counts.edges, OOM)?;
+    let mut corner_verts = reserve_vec::<i32>(counts.corners, OOM)?;
+    let mut corner_edges = reserve_vec::<i32>(counts.corners, OOM)?;
+    let mut face_offsets = reserve_vec::<i32>(face_count + 1, OOM)?;
+    face_offsets.push(0);
+
+    let emit_tri = |a: i32,
+                    b: i32,
+                    c: i32,
+                    eab: i32,
+                    ebc: i32,
+                    eca: i32,
+                    out_pos: &[[f32; 3]],
+                    normals: &mut [[f32; 3]],
+                    corner_verts: &mut Vec<i32>,
+                    corner_edges: &mut Vec<i32>,
+                    face_offsets: &mut Vec<i32>| {
+        corner_verts.extend_from_slice(&[a, b, c]);
+        corner_edges.extend_from_slice(&[eab, ebc, eca]);
+        face_offsets.push(corner_verts.len() as i32);
+        let pa = out_pos[a as usize];
+        let pb = out_pos[b as usize];
+        let pc = out_pos[c as usize];
+        let n = cross(sub(pb, pa), sub(pc, pa));
+        if n.iter().all(|v| v.is_finite()) {
+            for idx in [a, b, c] {
+                let dst = &mut normals[idx as usize];
+                dst[0] += n[0];
+                dst[1] += n[1];
+                dst[2] += n[2];
+            }
         }
-    }
-    let mut builder = Builder::new();
+    };
+
     for curve in 0..curves {
-        let start = usize::try_from(offsets[curve]).ok()?;
-        let end = usize::try_from(offsets[curve + 1]).ok()?;
-        let slice = positions.get(start..end)?;
-        let rslice = radii.get(start..end)?;
+        let start = offsets[curve] as usize;
+        let end = offsets[curve + 1] as usize;
+        let slice = &positions[start..end];
+        let rslice = &radii[start..end];
         let count = slice.len();
-        if count < 2 || rslice.iter().all(|&r| r == 0.0) {
+        if count < 2 || rslice.iter().all(|&r| r <= 0.0) {
             continue;
         }
         let is_cyclic = cyclic[curve];
         let spans = if is_cyclic { count } else { count - 1 };
-        let base = i32::try_from(builder.positions.len()).ok()?;
+        let base_usize = out_pos.len();
+        let base = base_usize as i32;
         let mut side = [0.; 3];
         for i in 0..count {
             let prev = if i == 0 {
@@ -1096,33 +1259,112 @@ fn tessellate_ribbon(
                 side = normalize(projected).unwrap_or_else(|| perpendicular(tangent));
             }
             let offset = mul(side, rslice[i].max(0.0));
-            builder.add_vertex(add(slice[i], offset))?;
-            builder.add_vertex(sub(slice[i], offset))?;
+            let p0 = add(slice[i], offset);
+            let p1 = sub(slice[i], offset);
+            if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
+                return Err(Invalid("non-finite curves render proxy vertex"));
+            }
+            out_pos.push(p0);
+            out_pos.push(p1);
+            normals.push([0.0; 3]);
+            normals.push([0.0; 3]);
         }
-        for i in 0..spans {
-            let a0 = base.checked_add(i32::try_from(2 * i).ok()?)?;
-            let a1 = a0.checked_add(1)?;
-            let (b0, b1) = if i + 1 == count {
-                (base, base.checked_add(1)?)
-            } else {
-                (a0.checked_add(2)?, a1.checked_add(2)?)
-            };
-            builder.add_face(a0, a1, b0)?;
-            builder.add_face(a1, b1, b0)?;
+        let rung_base = edges.len() as i32;
+        for i in 0..count {
+            let a0 = base + (2 * i) as i32;
+            edges.push([a0, a0 + 1]);
+        }
+        if is_cyclic && count == 2 {
+            let (a0, a1, b0, b1) = (base, base + 1, base + 2, base + 3);
+            let (e_r0, e_r1) = (rung_base, rung_base + 1);
+            let e_left = push_edge(&mut edges, a0, b0);
+            let e_right = push_edge(&mut edges, a1, b1);
+            let e_d0 = push_edge(&mut edges, a1, b0);
+            let e_d1 = push_edge(&mut edges, b1, a0);
+            emit_tri(
+                a0, a1, b0, e_r0, e_d0, e_left, &out_pos, &mut normals, &mut corner_verts,
+                &mut corner_edges, &mut face_offsets,
+            );
+            emit_tri(
+                a1, b1, b0, e_right, e_r1, e_d0, &out_pos, &mut normals, &mut corner_verts,
+                &mut corner_edges, &mut face_offsets,
+            );
+            emit_tri(
+                b0, b1, a0, e_r1, e_d1, e_left, &out_pos, &mut normals, &mut corner_verts,
+                &mut corner_edges, &mut face_offsets,
+            );
+            emit_tri(
+                b1, a1, a0, e_right, e_r0, e_d1, &out_pos, &mut normals, &mut corner_verts,
+                &mut corner_edges, &mut face_offsets,
+            );
+        } else {
+            for i in 0..spans {
+                let j = if i + 1 == count { 0 } else { i + 1 };
+                let a0 = base + (2 * i) as i32;
+                let a1 = a0 + 1;
+                let b0 = base + (2 * j) as i32;
+                let b1 = b0 + 1;
+                let e_ra = rung_base + i as i32;
+                let e_rb = rung_base + j as i32;
+                let e_left = push_edge(&mut edges, a0, b0);
+                let e_right = push_edge(&mut edges, a1, b1);
+                let e_diag = push_edge(&mut edges, a1, b0);
+                emit_tri(
+                    a0, a1, b0, e_ra, e_diag, e_left, &out_pos, &mut normals, &mut corner_verts,
+                    &mut corner_edges, &mut face_offsets,
+                );
+                emit_tri(
+                    a1, b1, b0, e_right, e_rb, e_diag, &out_pos, &mut normals, &mut corner_verts,
+                    &mut corner_edges, &mut face_offsets,
+                );
+            }
+        }
+        for normal in &mut normals[base_usize..] {
+            *normal = normalize(*normal).unwrap_or([0.0, 0.0, 1.0]);
         }
     }
-    builder.finish()
+    let mut material_indices = reserve_vec::<i32>(face_count, OOM)?;
+    material_indices.resize(face_count, 0);
+    let mut sharp_face = reserve_vec::<bool>(face_count, OOM)?;
+    sharp_face.resize(face_count, false);
+    Ok(Some(Mesh {
+        positions: out_pos,
+        edges,
+        corner_verts,
+        corner_edges,
+        face_offsets,
+        material_indices,
+        sharp_face,
+        normals,
+        ..Default::default()
+    }))
+}
+
+/// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
+/// the control points for binding while the renderer evaluates the strands.
+///
+/// Returns `Ok(None)` when `old` is not a `Curves` ID, is empty, or has no
+/// positive-radius strand with at least two control points. Returns `Err` when
+/// a non-empty `Curves` ID is malformed, contains non-finite values, or exceeds
+/// signed 32-bit mesh indices.
+pub fn try_render_proxy(
+    file: &crate::Blend<'_>,
+    old: u64,
+) -> crate::Result<Option<crate::mesh::Mesh>> {
+    let Some(id) = file.get(old) else {
+        return Ok(None);
+    };
+    match id.ty() {
+        "Curves" => read_curves(id, usize::MAX, true),
+        _ => Ok(None),
+    }
 }
 
 /// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
 /// the control points for binding while the renderer evaluates the strands.
 #[must_use]
 pub fn render_proxy(file: &crate::Blend<'_>, old: u64) -> Option<crate::mesh::Mesh> {
-    let id = file.get(old)?;
-    match id.ty() {
-        "Curves" => read_curves(id, usize::MAX, true),
-        _ => None,
-    }
+    try_render_proxy(file, old).ok().flatten()
 }
 
 /// One named attribute of a Curves ID, widened to floats.
@@ -1136,19 +1378,23 @@ pub struct StrandAttribute {
 }
 
 /// Control point and strand counts with every numeric attribute of a Curves ID
-/// that is not part of its geometry.
-#[must_use]
-pub fn attributes(id: Value<'_>) -> Option<(usize, usize, Vec<StrandAttribute>)> {
+/// that is not part of its geometry, reporting malformed or non-finite
+/// attribute payloads as an error instead of dropping them.
+pub fn try_attributes(id: Value<'_>) -> crate::Result<Option<(usize, usize, Vec<StrandAttribute>)>> {
+    use crate::Error::Invalid;
     if id.ty() != "Curves" {
-        return None;
+        return Ok(None);
     }
     let endian = id.header().endian;
-    let points =
-        usize::try_from(int_field(&id, &["geometry.point_num", "geometry.point_size"])?).ok()?;
-    let strands =
-        usize::try_from(int_field(&id, &["geometry.curve_num", "geometry.curve_size"])?).ok()?;
+    let points = int_field(&id, &["geometry.point_num", "geometry.point_size"])
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or(Invalid("invalid curves point count"))?;
+    let strands = int_field(&id, &["geometry.curve_num", "geometry.curve_size"])
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or(Invalid("invalid curves curve count"))?;
     let storage = match id.field("geometry.attribute_storage") {
-        Some(storage) => read_storage_attrs(id.file(), storage)?,
+        Some(storage) => read_storage_attrs(id.file(), storage)
+            .ok_or(Invalid("malformed curves attribute storage"))?,
         None => Vec::new(),
     };
     let mut out = Vec::new();
@@ -1166,34 +1412,76 @@ pub fn attributes(id: Value<'_>) -> Option<(usize, usize, Vec<StrandAttribute>)>
         };
         let count = if per_strand { strands } else { points };
         let (width, stride) = match attr.dtype {
-            DT_BOOL | DT_INT8 => (1, 1),
+            DT_BOOL | DT_INT8 => (1u8, 1usize),
             DT_INT32 | DT_FLOAT => (1, 4),
             6 => (2, 8),
             DT_FLOAT3 => (3, 12),
             10 | 11 => (4, 16),
             _ => continue,
         };
-        validate_attr(&attr, count, stride)?;
-        let decode = |item: &[u8]| -> Vec<f32> {
+        validate_attr(&attr, count, stride).ok_or(Invalid("truncated curves attribute"))?;
+        let total = count
+            .checked_mul(usize::from(width))
+            .ok_or(Invalid("curves attribute size overflow"))?;
+        let mut values = reserve_vec::<f32>(total, "out of memory allocating curves attribute")?;
+        if attr.single {
+            let item = attr
+                .bytes
+                .get(..stride)
+                .ok_or(Invalid("truncated curves attribute"))?;
+            let mut single = [0.0f32; 4];
+            let w = usize::from(width);
             match attr.dtype {
-                DT_BOOL => vec![f32::from(u8::from(item[0] != 0))],
-                DT_INT8 => vec![f32::from(item[0] as i8)],
-                DT_INT32 => item
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| endian.u32(b) as i32 as f32)
-                    .collect(),
-                _ => item.as_chunks::<4>().0.iter().map(|&b| endian.f32(b)).collect(),
+                DT_BOOL => single[0] = f32::from(u8::from(item[0] != 0)),
+                DT_INT8 => single[0] = f32::from(item[0] as i8),
+                DT_INT32 => single[0] = endian.u32(item[..4].try_into().unwrap()) as i32 as f32,
+                _ => {
+                    for (dst, &b) in single[..w].iter_mut().zip(item.as_chunks::<4>().0) {
+                        let v = endian.f32(b);
+                        if !v.is_finite() {
+                            return Err(Invalid("non-finite curves attribute value"));
+                        }
+                        *dst = v;
+                    }
+                }
             }
-        };
-        let values: Vec<f32> = if attr.single {
-            decode(attr.bytes.get(..stride)?).repeat(count)
+            for _ in 0..count {
+                values.extend_from_slice(&single[..w]);
+            }
         } else {
-            attr.bytes.get(..count.checked_mul(stride)?)?.chunks(stride).flat_map(decode).collect()
-        };
-        if !values.iter().all(|v| v.is_finite()) {
-            return None;
+            let need = count
+                .checked_mul(stride)
+                .ok_or(Invalid("curves attribute byte size overflow"))?;
+            let raw = attr
+                .bytes
+                .get(..need)
+                .ok_or(Invalid("truncated curves attribute"))?;
+            match attr.dtype {
+                DT_BOOL => {
+                    for &b in raw {
+                        values.push(f32::from(u8::from(b != 0)));
+                    }
+                }
+                DT_INT8 => {
+                    for &b in raw {
+                        values.push(f32::from(b as i8));
+                    }
+                }
+                DT_INT32 => {
+                    for &b in raw.as_chunks::<4>().0 {
+                        values.push(endian.u32(b) as i32 as f32);
+                    }
+                }
+                _ => {
+                    for &b in raw.as_chunks::<4>().0 {
+                        let v = endian.f32(b);
+                        if !v.is_finite() {
+                            return Err(Invalid("non-finite curves attribute value"));
+                        }
+                        values.push(v);
+                    }
+                }
+            }
         }
         out.push(StrandAttribute {
             name: attr.name,
@@ -1202,7 +1490,14 @@ pub fn attributes(id: Value<'_>) -> Option<(usize, usize, Vec<StrandAttribute>)>
             values,
         });
     }
-    Some((points, strands, out))
+    Ok(Some((points, strands, out)))
+}
+
+/// Control point and strand counts with every numeric attribute of a Curves ID
+/// that is not part of its geometry.
+#[must_use]
+pub fn attributes(id: Value<'_>) -> Option<(usize, usize, Vec<StrandAttribute>)> {
+    try_attributes(id).ok().flatten()
 }
 
 /// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`
@@ -1229,7 +1524,7 @@ pub fn tessellate_with_limit(
 ) -> Option<crate::mesh::Mesh> {
     let id = file.get(old)?;
     match id.ty() {
-        "Curves" => read_curves(id, max_work, false),
+        "Curves" => read_curves(id, max_work, false).ok().flatten(),
         "PointCloud" => read_pointcloud(id, max_work),
         _ => None,
     }
@@ -1764,5 +2059,149 @@ mod tests {
         let mesh = tessellate_with_limit(&small_file, 1, 24).expect("exact limit fits");
         assert_eq!(mesh.corner_verts.len(), 24);
         assert_eq!(mesh.positions.len(), 6);
+    }
+
+    fn assert_unique_ribbon_edges(mesh: &Mesh) {
+        assert_valid(mesh);
+        let mut seen = std::collections::HashSet::new();
+        for &e in &mesh.edges {
+            assert!(e[0] < e[1], "edge must be canonical: {e:?}");
+            assert!(seen.insert(e), "duplicate edge: {e:?}");
+        }
+        for face in 0..mesh.face_count() {
+            let start = mesh.face_offsets[face] as usize;
+            let verts = &mesh.corner_verts[start..start + 3];
+            let cedges = &mesh.corner_edges[start..start + 3];
+            for k in 0..3 {
+                let a = verts[k];
+                let b = verts[(k + 1) % 3];
+                let want = if a < b { [a, b] } else { [b, a] };
+                assert_eq!(mesh.edges[cedges[k] as usize], want);
+            }
+        }
+    }
+
+    #[test]
+    fn render_proxy_ignores_catmull_rom_tube_expansion() {
+        // 1 segment with resolution 100_000_000 would be 3.6e9 tube corners
+        // (> i32::MAX), which used to make `render_proxy` silently return None.
+        let mut b = MiniBlend::new();
+        let cv = b.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        let attrs = b.add_struct(*b"DATA", 2, "Attribute", 2);
+        b.add_raw(
+            3,
+            [0i32, 2].into_iter().flat_map(i32::to_le_bytes).collect(),
+        );
+        b.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
+        b.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
+        b.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        b.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes", 2);
+        b.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes_num", 2);
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(&mut b, attrs, 0, 10, "position", DT_FLOAT3, DOMAIN_POINT, 2, false, pos);
+        push_attr(
+            &mut b,
+            attrs,
+            1,
+            20,
+            "resolution",
+            DT_INT32,
+            DOMAIN_CURVE,
+            1,
+            false,
+            100_000_000i32.to_le_bytes().to_vec(),
+        );
+        let file = b.finish();
+        assert!(tessellate(&file, 1).is_none());
+        let proxy = try_render_proxy(&file, 1)
+            .expect("no error")
+            .expect("ribbon proxy");
+        assert_eq!(proxy.positions.len(), 4);
+        assert_eq!(proxy.corner_verts.len(), 6);
+        assert_eq!(proxy.edges.len(), 5);
+        assert_unique_ribbon_edges(&proxy);
+    }
+
+    #[test]
+    fn render_proxy_cyclic_and_open_ribbon_edges_are_unique() {
+        let positions = [
+            // open 3-point strand
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.1, 0.0, 2.0],
+            // cyclic 2-point strand
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            // cyclic 3-point strand
+            [2.0, 0.0, 0.0],
+            [2.5, 0.0, 1.0],
+            [2.0, 0.5, 1.0],
+        ];
+        let radii = [0.01f32; 8];
+        let offsets = [0i32, 3, 5, 8];
+        let cyclic = [false, true, true];
+        let counts = CurveCounts {
+            verts: 16,
+            corners: (2 + 2 + 3) * 6,
+            edges: (3 + 6) + 6 + (3 + 9),
+        };
+        let mesh = tessellate_ribbon(&positions, &radii, &offsets, &cyclic, counts)
+            .expect("ok")
+            .expect("mesh");
+        assert_eq!(mesh.positions.len(), counts.verts);
+        assert_eq!(mesh.corner_verts.len(), counts.corners);
+        assert_eq!(mesh.edges.len(), counts.edges);
+        assert_unique_ribbon_edges(&mesh);
+    }
+
+    #[test]
+    fn try_render_proxy_and_try_attributes_report_malformed_payloads() {
+        // Empty Curves is Ok(None), not an error.
+        let mut empty = MiniBlend::new();
+        let cv = empty.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        empty.set_u64(cv, 0, "Curves", "geometry.point_size", 0);
+        empty.set_u64(cv, 0, "Curves", "geometry.curve_size", 0);
+        let empty_file = empty.finish();
+        assert!(try_render_proxy(&empty_file, 1).unwrap().is_none());
+
+        // Truncated offsets must return Err, not Ok(None).
+        let mut bad_off = MiniBlend::new();
+        let cv = bad_off.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        bad_off.add_raw(3, 0i32.to_le_bytes().to_vec());
+        bad_off.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
+        bad_off.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
+        bad_off.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        let bad_off_file = bad_off.finish();
+        assert!(try_render_proxy(&bad_off_file, 1).is_err());
+
+        // NaN named attribute must return Err from try_attributes.
+        let mut bad_attr = MiniBlend::new();
+        let cv = bad_attr.add_struct(*b"CV\0\0", 1, "Curves", 1);
+        let attrs = bad_attr.add_struct(*b"DATA", 2, "Attribute", 2);
+        bad_attr.add_raw(
+            3,
+            [0i32, 2].into_iter().flat_map(i32::to_le_bytes).collect(),
+        );
+        bad_attr.set_u64(cv, 0, "Curves", "geometry.point_size", 2);
+        bad_attr.set_u64(cv, 0, "Curves", "geometry.curve_size", 1);
+        bad_attr.set_u64(cv, 0, "Curves", "geometry.curve_offsets", 3);
+        bad_attr.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes", 2);
+        bad_attr.set_u64(cv, 0, "Curves", "geometry.attribute_storage.dna_attributes_num", 2);
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let nan_vals: Vec<u8> = [1.0f32, f32::NAN]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        push_attr(&mut bad_attr, attrs, 0, 10, "position", DT_FLOAT3, DOMAIN_POINT, 2, false, pos);
+        push_attr(&mut bad_attr, attrs, 1, 20, "weight", DT_FLOAT, DOMAIN_POINT, 2, false, nan_vals);
+        let bad_attr_file = bad_attr.finish();
+        let cv_val = bad_attr_file.get(1).unwrap();
+        assert!(try_attributes(cv_val).is_err());
     }
 }

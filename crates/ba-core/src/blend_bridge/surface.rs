@@ -571,7 +571,6 @@ pub(super) fn settings(file: &Blend<'_>, scene: &mut Scene, dir: &Path) -> Resul
         world_settings::apply(file, scene)?;
         light_settings::apply(file, scene);
         motion_samples::import(file, scene, dir)?;
-        shader_hair::stage(file, scene);
         hair_shape::stage(file, scene);
         shader_normals::stage(file, scene);
         super::camera_light::stage_camera(file, scene);

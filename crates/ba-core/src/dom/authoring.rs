@@ -647,7 +647,10 @@ impl NativeEngine {
         let point_num = i64::from(total);
         let endian = self.document().header().endian;
         let off_bytes = write_i32_bytes(endian, &offsets);
-        let pos_bytes = vec![0u8; (total as usize) * 12];
+        let pos_len = (total as usize).checked_mul(12).ok_or_else(|| ShimError::range("curve positions size overflow"))?;
+        let mut pos_bytes = Vec::new();
+        pos_bytes.try_reserve_exact(pos_len).map_err(|_| ShimError::range("out of memory allocating curve positions"))?;
+        pos_bytes.resize(pos_len, 0);
         let cv_key = curves.key;
         let owner = curves.old();
         self.edit(move |e| {
@@ -735,10 +738,10 @@ impl NativeEngine {
             "CURVE" => self.curves_curve_count(curves)?,
             _ => return Err(ShimError::value("Curves domain must be POINT or CURVE")),
         };
-        if values.len() != elem_count * width {
+        let expected = elem_count.checked_mul(width).ok_or_else(|| ShimError::range("curves attribute size overflow"))?;
+        if values.len() != expected {
             return Err(ShimError::value(format!(
-                "Curves attribute '{attr_name}' expected {} floats, got {}",
-                elem_count * width,
+                "Curves attribute '{attr_name}' expected {expected} floats, got {}",
                 values.len()
             )));
         }
