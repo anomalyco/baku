@@ -16,7 +16,33 @@ struct Substep {
 const FAIL_STATE: u32 = 1u;
 const FAIL_CAPACITY: u32 = 2u;
 
-fn fail(flag: u32) { atomicOr(&status[0], flag); }
+// Centralized status buffer word indices (mirrors `sim.rs`).
+const STATUS_FLAGS: u32 = 0u;
+const STATUS_BODY_LINKS: u32 = 4u;
+const STATUS_BODY_TOUCHES: u32 = 5u;
+const STATUS_BEND_URGE: u32 = 8u;
+const STATUS_NEED_PAIRS: u32 = 40u;
+const STATUS_NEED_CONTACTS: u32 = 41u;
+const STATUS_NEED_CUTS: u32 = 42u;
+const STATUS_STRAY: u32 = 43u;
+const STATUS_CROSSING: u32 = 44u;
+const STATUS_MORE: u32 = 45u;
+const STATUS_ALL_CUTS: u32 = 46u;
+const STATUS_ALL_TIES: u32 = 47u;
+const STATUS_ROUNDS: u32 = 48u;
+const STATUS_TOUCHING: u32 = 49u;
+const STATUS_LET_THROUGH: u32 = 50u;
+const STATUS_TANGLES: u32 = 51u;
+const STATUS_SEARCHES: u32 = 52u;
+const STATUS_MEAN: u32 = 53u; // 4 words: 53..57
+const STATUS_WIDEST: u32 = 57u;
+const STATUS_PUSHED: u32 = 58u;
+const STATUS_MOST_NEAR: u32 = 59u;
+const STATUS_CLOSE: u32 = 60u;
+const STATUS_NEED_MEETS: u32 = 61u;
+const STATUS_WILD: u32 = 62u;
+
+fn fail(flag: u32) { atomicOr(&status[STATUS_FLAGS], flag); }
 
 // Moves a vertex from `p`. Positions are coarse next to the way of a substep.
 // What rounding adds to it is no speed: it would shake light cloth and leak

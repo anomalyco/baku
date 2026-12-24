@@ -13,11 +13,84 @@ use std::sync::Arc;
 use wgpu::{Buffer, BufferUsages as Usage};
 
 pub(crate) type V = [f32; 4];
-pub(crate) const STATUS_WORDS: usize = 64;
+pub(crate) const STATUS_WORDS: usize = 80;
 /// Set in status word 0 by a stage whose buffers were too small. The frame is
 /// then restored, the buffers grown and the frame run again.
 pub(crate) const FAIL_CAPACITY: u32 = 2;
 const FAIL_STATE: u32 = 1;
+
+/// Centralized `status` buffer word indices (mirrors `core.wgsl`).
+pub(crate) const STATUS_FLAGS: usize = 0;
+pub(crate) const STATUS_BODY_LINKS: usize = 4;
+pub(crate) const STATUS_BODY_TOUCHES: usize = 5;
+pub(crate) const STATUS_BEND_URGE: usize = 8;
+pub(crate) const STATUS_CONTACT_BASE: usize = 40;
+pub(crate) const STATUS_NEED_PAIRS: usize = 40;
+pub(crate) const STATUS_NEED_CONTACTS: usize = 41;
+pub(crate) const STATUS_NEED_CUTS: usize = 42;
+pub(crate) const STATUS_STRAY: usize = 43;
+pub(crate) const STATUS_CROSSING: usize = 44;
+pub(crate) const STATUS_MORE: usize = 45;
+pub(crate) const STATUS_ALL_CUTS: usize = 46;
+pub(crate) const STATUS_ALL_TIES: usize = 47;
+pub(crate) const STATUS_ROUNDS: usize = 48;
+pub(crate) const STATUS_TOUCHING: usize = 49;
+pub(crate) const STATUS_LET_THROUGH: usize = 50;
+pub(crate) const STATUS_TANGLES: usize = 51;
+pub(crate) const STATUS_SEARCHES: usize = 52;
+pub(crate) const STATUS_MEAN: usize = 53; // 4 words: 53..57
+pub(crate) const STATUS_MEAN_LEN: usize = 4;
+pub(crate) const STATUS_WIDEST: usize = 57;
+pub(crate) const STATUS_PUSHED: usize = 58;
+pub(crate) const STATUS_MOST_NEAR: usize = 59;
+pub(crate) const STATUS_CLOSE: usize = 60;
+pub(crate) const STATUS_NEED_MEETS: usize = 61;
+pub(crate) const STATUS_WILD: usize = 62;
+
+const _: () = {
+    assert!(STATUS_WORDS.is_multiple_of(4));
+    let used: [usize; 27] = [
+        STATUS_FLAGS,
+        STATUS_BODY_LINKS,
+        STATUS_BODY_TOUCHES,
+        STATUS_BEND_URGE,
+        STATUS_NEED_PAIRS,
+        STATUS_NEED_CONTACTS,
+        STATUS_NEED_CUTS,
+        STATUS_STRAY,
+        STATUS_CROSSING,
+        STATUS_MORE,
+        STATUS_ALL_CUTS,
+        STATUS_ALL_TIES,
+        STATUS_ROUNDS,
+        STATUS_TOUCHING,
+        STATUS_LET_THROUGH,
+        STATUS_TANGLES,
+        STATUS_SEARCHES,
+        STATUS_MEAN,
+        STATUS_MEAN + 1,
+        STATUS_MEAN + 2,
+        STATUS_MEAN + 3,
+        STATUS_WIDEST,
+        STATUS_PUSHED,
+        STATUS_MOST_NEAR,
+        STATUS_CLOSE,
+        STATUS_NEED_MEETS,
+        STATUS_WILD,
+    ];
+    let mut i = 0;
+    while i < used.len() {
+        assert!(used[i] < STATUS_WORDS);
+        let mut j = i + 1;
+        while j < used.len() {
+            assert!(used[i] != used[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(STATUS_MEAN_LEN == 4);
+    assert!(STATUS_CONTACT_BASE == STATUS_NEED_PAIRS);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
