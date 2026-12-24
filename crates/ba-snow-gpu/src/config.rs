@@ -479,13 +479,27 @@ impl SnowConfig {
     /// Fastest surface point of any collider during the step that ends at `frame`, m/s.
     pub(crate) fn collider_speed(&self, frame: u32) -> f32 {
         let span = Vec3::from(self.max).distance(self.min.into());
+        let frame_dt = 1.0 / self.fps;
+        // Sample across the interval so oscillating colliders that reverse at a
+        // keyframe (zero endpoint velocity) still report their mid-frame peak.
+        let samples: &[f64] = if frame == 0 {
+            &[0.0]
+        } else {
+            &[1e-4, 0.25, 0.5, 0.75, 1.0]
+        };
+        let start = f64::from(frame.saturating_sub(1));
         self.colliders
             .iter()
             .filter(|c| c.solid.enabled)
             .map(|c| {
-                let pose = c.pose(f64::from(frame), 1.0 / self.fps);
-                pose.linear_velocity.length()
-                    + pose.angular_velocity.length() * c.radius().unwrap_or(span).min(span)
+                let r = c.radius().unwrap_or(span).min(span);
+                samples
+                    .iter()
+                    .map(|&u| {
+                        let pose = c.pose(start + u, frame_dt);
+                        pose.linear_velocity.length() + pose.angular_velocity.length() * r
+                    })
+                    .fold(0.0, f32::max)
             })
             .fold(0.0, f32::max)
     }
@@ -545,6 +559,46 @@ mod tests {
         let (a, b) = (solid.pose(6.0, dt), solid.pose(6.001, dt));
         assert!(
             ((b.translation - a.translation).x / (0.001 * dt) - a.linear_velocity.x).abs() < 0.02
+        );
+    }
+
+    #[test]
+    fn collider_speed_captures_mid_frame_peak_on_reversal() {
+        let shaker = SnowCollider::new(
+            "shaker",
+            ColliderShape::Sphere {
+                center: [0.0; 3],
+                radius: 0.1,
+            },
+        )
+        .keys(vec![
+            ColliderKeyframe {
+                frame: 0,
+                translation: [0.0, 0.0, 0.0],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+            ColliderKeyframe {
+                frame: 1,
+                translation: [0.1, 0.0, 0.0],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+            ColliderKeyframe {
+                frame: 2,
+                translation: [0.0, 0.0, 0.0],
+                rotation: Quat::IDENTITY.to_array(),
+            },
+        ]);
+        let cfg = SnowConfig {
+            fps: 24.0,
+            colliders: vec![shaker],
+            ..Default::default()
+        };
+        // Endpoint at frame 1 reverses direction (v = 0), yet mean speed across
+        // [0, 1] is 0.1 * 24 = 2.4 m/s and the Hermite peak exceeds it.
+        assert!(
+            cfg.collider_speed(1) >= 2.4,
+            "got {}",
+            cfg.collider_speed(1)
         );
     }
 }

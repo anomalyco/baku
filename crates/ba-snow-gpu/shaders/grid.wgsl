@@ -55,14 +55,17 @@ fn settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index)
       let away = dot(rel, h.normal);
       var slip = rel - away * h.normal;
       let speed = length(slip);
-      // The bond is a traction limit. What exceeds it is real sliding, and
-      // that weakens the bond, so a slab that lets go keeps going.
+      // The bond is a traction limit. Only shear beyond Coulomb friction loads
+      // it; what exceeds the bond is real sliding and weakens it, so a slab
+      // that lets go keeps going.
       let bond = pose.angular.w * frame.unit.z / mass;
-      let loose = max(length(vec2(speed, max(away, 0.0))) - bond, 0.0);
+      let coulomb = pose.linear.w * max(-away, 0.0);
+      let shear = max(speed - coulomb, 0.0);
+      let loose = max(length(vec2(shear, max(away, 0.0))) - bond, 0.0);
       let hold = bond * exp(-loose * frame.unit.y * 4.0);
       // Pull and shear share one bond.
       let pull = clamp(away, 0.0, hold);
-      let grip = pose.linear.w * max(-away, 0.0) + sqrt(max(hold * hold - pull * pull, 0.0));
+      let grip = coulomb + sqrt(max(hold * hold - pull * pull, 0.0));
       slip *= max(1.0 - grip / max(speed, 1e-12), 0.0);
       let next = wall + slip + h.normal * max(away - hold, 0.0);
       if (now.y != 0u) {

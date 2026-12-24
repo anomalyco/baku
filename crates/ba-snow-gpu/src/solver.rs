@@ -1198,7 +1198,13 @@ impl SnowSolver {
         while step < steps {
             self.encode_layout(&mut encoder, step);
             done += 1;
-            let end = (step + every).min(steps);
+            // Spread substeps evenly across the even `sorts` count so we do not
+            // finish one batch early on an odd parity (every batch stays <= `every`).
+            let end = if sorts <= steps {
+                ((u64::from(done) * u64::from(steps)) / u64::from(sorts)) as u32
+            } else {
+                (step + every).min(steps)
+            };
             if let Some((liq, _)) = coupled {
                 self.encode_steps_coupled(&mut encoder, step, end, liq);
             } else {
@@ -1207,6 +1213,9 @@ impl SnowSolver {
             step = end;
         }
         if done % 2 == 1 {
+            // Only reachable when `sorts > steps` (odd `steps` with `every == 1`).
+            // Return active particles to the starting `particle_side` so sleeping
+            // particles in `counters[1]..counters[0]` stay aligned for `full_sort`.
             self.encode_layout(&mut encoder, steps - 1);
             done += 1;
             self.record(
@@ -1215,6 +1224,9 @@ impl SnowSolver {
                 &[("step.observe_first", At::Row(2))],
                 steps - 1,
             );
+            // That trailing layout never ran `grid.settle`, so the live grid and
+            // its matching page table remain on the opposite layout side.
+            self.layout_side ^= 1;
         } else {
             self.record(
                 &mut encoder,
