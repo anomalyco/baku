@@ -1,5 +1,6 @@
 //! World-space cloth, SI units. Samples include the supplied rest frame.
 //! Uses Baku's lazy, shared GPU device; topology and materials need no adapter.
+pub mod garment;
 mod gpu;
 pub mod softbody;
 mod topology;

@@ -1,0 +1,112 @@
+//! Garments on the GPU: woven cloth that hardly stretches, folds instead of
+//! squashing, keeps its creases and stays outside bodies and inner layers.
+//!
+//! All garments of a scene are solved together, so layers push both ways. A
+//! frame is many short substeps. Each one runs `forces`, a free flight, then
+//! `stages` in order, and takes the new velocity from the distance covered.
+mod assembly;
+mod gpu;
+mod sim;
+mod types;
+pub use sim::Simulation;
+pub use types::*;
+
+use crate::Result;
+use assembly::Assembly;
+use sim::{Core, Stage};
+
+/// Stages that change velocities before the free flight.
+fn forces(_core: &Core, _config: &Config, _cloth: &Assembly) -> Result<Vec<Box<dyn Stage>>> {
+    Ok(vec![])
+}
+
+/// Stages that correct positions after it. The order is part of the method:
+/// bending, tension, seams, contact.
+fn stages(
+    _core: &Core,
+    _config: &Config,
+    _cloth: &Assembly,
+    _bodies: &[Body],
+) -> Result<Vec<Box<dyn Stage>>> {
+    Ok(vec![])
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::{Face, Point};
+
+    pub fn cotton() -> Material {
+        Material {
+            name: "cotton".into(),
+            kg_m2: 0.12,
+            stretch: [4000., 3000.],
+            shear: 120.,
+            poisson: 0.1,
+            max_stretch: [0.01, 0.012],
+            bend: [6e-6, 4e-6, 3e-6],
+            bend_hardening: 0.,
+            crease_angle: f32::INFINITY,
+            crease_rate: 0.,
+            damping: [0.001, 0.002],
+            thickness: 0.0004,
+            friction: [0.45, 0.35],
+            body_friction: [0.4, 0.3],
+            drag: 1.1,
+            skin_drag: 0.05,
+            lift: 0.6,
+        }
+    }
+
+    /// Flat sheet in the XY plane at `z`, `nx` by `ny` squares with alternating diagonals.
+    pub fn sheet(nx: usize, ny: usize, size: [f32; 2], z: f32) -> (Vec<Point>, Vec<Face>) {
+        let at = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+        let mut points = vec![];
+        for j in 0..=ny {
+            for i in 0..=nx {
+                points.push([
+                    (i as f32 / nx as f32 - 0.5) * size[0],
+                    (j as f32 / ny as f32 - 0.5) * size[1],
+                    z,
+                ]);
+            }
+        }
+        let mut faces = vec![];
+        for j in 0..ny {
+            for i in 0..nx {
+                let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                if (i + j) % 2 == 0 {
+                    faces.extend([[a, b, c], [a, c, d]]);
+                } else {
+                    faces.extend([[a, b, d], [b, c, d]]);
+                }
+            }
+        }
+        (points, faces)
+    }
+
+    #[test]
+    fn a_free_sheet_falls_and_pins_follow_their_target() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let (points, faces) = sheet(8, 8, [0.5, 0.5], 1.);
+        let mut g = Garment::new("sheet", points.clone(), faces, cotton());
+        g.pins = vec![0.; points.len()];
+        g.pins[0] = 1.;
+        let mut sim = Simulation::new(Config::default(), &[g], &[]).unwrap();
+        let mut targets = points.clone();
+        targets[0] = [3., 2., 1.];
+        let frame = Frame {
+            targets: &targets,
+            bodies: &[],
+            wind: None,
+        };
+        let out = sim.advance(&frame).unwrap();
+        assert_eq!(out[0], targets[0]);
+        let t = 1. / 24.;
+        let fall = 0.5 * 9.81 * t * t * (1. + 1. / 40.);
+        let last = out[points.len() - 1][2];
+        assert!((last - (1. - fall)).abs() < 2e-4, "{last}");
+    }
+}
