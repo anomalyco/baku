@@ -16,7 +16,7 @@ let part = s.rounded_box("Housing",1.0,0.5,0.8,0.03,5)?.mat(g.mat)?
 part.decal("bindings/blood/examples/gauge.png",baku.Decal { size_x: 0.5 })?
 ```
 
-Run `bindings/blood/scripts/baku-blood run shader_decal --still target/proof/shader-decal-wetblood.png --at f11 --samples 192` from the checkout root after creating `target/proof`. The example uses a transmission-only bounce card, so the red through the thin jet reads separately from the white reflected highlights.
+Run `ba run bindings/blood/examples/shader_decal.blood --session shader_decal --still target/proof/shader-decal-wetblood.png --at f11 --samples 192 --device OPTIX` from the checkout root after creating `target/proof`. The example uses a transmission-only bounce card, so the red through the thin jet reads separately from the white reflected highlights.
 
 ## Splatter mask
 

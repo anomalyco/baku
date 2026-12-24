@@ -618,6 +618,18 @@ fn path_matches(channel: u32, path: &str) -> bool {
         2 => path == "rotation_euler",
         3 => path == "scale",
         4 => shape_key,
+        5 => matches!(
+            path,
+            "energy" | "color" | "temperature" | "location" | "rotation_euler"
+        ),
+        6 => matches!(
+            path,
+            "location"
+                | "rotation_euler"
+                | "lens"
+                | "dof.focus_distance"
+                | "dof.aperture_fstop"
+        ),
         _ => false,
     }
 }
@@ -670,8 +682,8 @@ pub(crate) fn anim_set_interpolation(
     channel: u32,
     mode: u32,
 ) -> Result {
-    if channel > 4 {
-        return Err(invalid("interpolation channel out of range (0..=4)"));
+    if channel > 6 {
+        return Err(invalid("interpolation channel out of range (0..=6)"));
     }
     let interpolation: i64 = match mode {
         0 => 1, // linear
@@ -679,14 +691,31 @@ pub(crate) fn anim_set_interpolation(
         2 => 0, // constant/step
         _ => return Err(invalid("interpolation mode out of range (0..=2)")),
     };
-    let object = ctx.resolve_object(id)?;
+    let owners: Vec<Handle> = match channel {
+        5 => {
+            let (obj, data) = super::light_cam::light_data_and_object(ctx, id)?;
+            vec![data, obj]
+        }
+        6 => {
+            let (obj, data) = super::light_cam::camera_view(ctx)?;
+            vec![obj, data]
+        }
+        _ => {
+            let object = ctx.resolve_object(id)?;
+            let mut handles = vec![object];
+            if (channel == 0 || channel == 4)
+                && let Some(mesh) = mesh_data(ctx, object)?
+                && let Some(key) = ctx.engine.ptr(mesh, "key").map_err(shim_err)?
+            {
+                handles.push(key);
+            }
+            handles
+        }
+    };
     let mut edits = ctx.engine.field_edits();
-    let mut matched = stage_interpolation(ctx.engine, object, channel, interpolation, &mut edits)?;
-    if (channel == 0 || channel == 4)
-        && let Some(mesh) = mesh_data(ctx, object)?
-        && let Some(key) = ctx.engine.ptr(mesh, "key").map_err(shim_err)?
-    {
-        matched |= stage_interpolation(ctx.engine, key, channel, interpolation, &mut edits)?;
+    let mut matched = false;
+    for owner in owners {
+        matched |= stage_interpolation(ctx.engine, owner, channel, interpolation, &mut edits)?;
     }
     if matched {
         ctx.engine.apply_fields(edits).map_err(shim_err)?;

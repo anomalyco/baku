@@ -601,4 +601,27 @@ mod tests {
         assert_eq!(ns3, "custom_shot");
         assert_eq!(out3.lines().count(), s3.lines().count());
     }
+
+    #[test]
+    fn bundled_blood_examples_compile_for_ba_run() {
+        if discover_blood().is_err() {
+            return;
+        }
+        let runtime = tempfile::tempdir().expect("temp runtime");
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bindings/blood/examples");
+        for name in [
+            "demo_blood_rig.blood",
+            "diagnostics.blood",
+            "inspection.blood",
+            "shader_decal.blood",
+        ] {
+            let path = examples_dir.join(name);
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let compiled = compile_or_cached(runtime.path(), &source, name)
+                .unwrap_or_else(|e| panic!("compile {name} for ba run failed:
+{e}"));
+            assert!(compiled.plugin_path.is_file(), "{name} plugin missing");
+        }
+    }
 }

@@ -45,9 +45,8 @@ let diff = baku.visual_diff("before.png","after.png","diff.png")?
 | Missing or corrupt sheet | Check available space and quota under `/dev/shm` on Linux or `TMPDIR` elsewhere. Render one still with the same device and frame before retrying. |
 
 ```sh
-bb=bindings/blood/scripts/baku-blood
-"$bb" run my_film --still contact.png --at f8 --samples 64
-"$bb" run my_film --sheet check.png --frames 3,7,8,11,15,20 --columns 3 --size 640x360 --samples 32
+ba run my_shot.blood --session s01 --still contact.png --at f8 --samples 64 --device GPU
+ba --session s01 render.contact_sheet --path check.png --frames '[3,7,8,11,15,20]' --columns 3 --device GPU
 ```
 
 `s.frame(8)?` selects the sample for clearance and `s.lint()?`. Lint validates scene export, not lighting. After `s.render(film,"contact.png",8)?`, `baku.is_blank("contact.png")?` checks luminance and variance. A nonblank result can still be wrong. Inspect the still and every tile. For determinism, compare `11,3,11`. Raise samples only once timing, framing and material response are right.
