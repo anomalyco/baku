@@ -38,17 +38,15 @@ impl Multires {
         let v: Value<'_> = file.get(m.old).context("missing multires modifier")?;
         let settings = MultiresSettings::read(v).context("invalid multires modifier")?;
         anyhow::ensure!(
-            !settings.simple,
-            "unsupported simple-subdivision multires modifier"
-        );
-        anyhow::ensure!(
             settings.boundary_smooth == 0,
             "unsupported multires boundary smoothing"
         );
+        // Bit 4 (eMultiresModifierFlag_UseSculptBaseMesh) only affects
+        // interactive sculpt mode, not object/render evaluation.
         let flags = settings.flags;
         anyhow::ensure!(
-            flags & ((1 << 3) | (1 << 4)) == 0,
-            "unsupported multires custom normal or sculpt-base flag"
+            flags & (1 << 3) == 0,
+            "unsupported multires custom normal flag"
         );
         let render = file.evaluation() == ba_blend::scene::InstanceMode::Render;
         let grids = if settings.active_level(render) == 0 {
@@ -96,7 +94,7 @@ impl Multires {
         let steps = [Step::SubdivisionUv(
             Modifier::Subsurf(Subsurf {
                 levels: level,
-                simple: false,
+                simple: self.settings.simple,
             }),
             quality,
             self.settings.uv_smooth.clamp(0, 5) as u8,

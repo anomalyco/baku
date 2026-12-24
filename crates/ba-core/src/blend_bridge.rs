@@ -2100,8 +2100,9 @@ fn lower_impl(
         let l = lower_light_with_context(blend, id, l_data, pose, &mut scene, dir, &mut warnings)?;
         scene.lights.insert(id, l);
     }
-    let nodes_context =
-        eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_cache_meshes(&cache_meshes);
+    let nodes_context = eval::NodesContext::new(&objects, &skins, &worlds, &poses)
+        .with_cache_meshes(&cache_meshes)
+        .with_base_dir(dir);
     let authored_materials: Vec<_> = blend.materials().collect();
     let mut axes = HashMap::new();
     let recompute_axes = reuse.is_none() || !preserve_materials;
@@ -3539,7 +3540,7 @@ pub fn evaluate_polygon_mesh(
         return Some(mesh);
     }
     let slots: Vec<Id> = vec![[0u8; 16]; owner.material_slots.len().max(1)];
-    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses);
+    let nodes = eval::NodesContext::new(&objects, &skins, &worlds, &poses).with_base_dir(dir);
     let mut remaining = 64_000_000usize;
     let mut eval_cage = None;
     let mut warnings = Vec::new();

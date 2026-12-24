@@ -1584,11 +1584,15 @@ pub(super) fn target_mesh(
             file.get(object_old).is_some_and(|v| v.ptr("id.lib") == 0),
             "linked object info target"
         );
-        let object = nodes
-            .objects
-            .iter()
-            .find(|o| o.old == object_old)
-            .context("missing object info target")?;
+        let owned_object;
+        let object = if let Some(found) = nodes.objects.iter().find(|o| o.old == object_old) {
+            found
+        } else {
+            owned_object = file
+                .object(object_old)
+                .context("missing object info target")?;
+            &owned_object
+        };
         ensure!(
             object.ty == ba_blend::scene::ObjectType::Mesh,
             "unsupported object info target type"
@@ -1772,6 +1776,7 @@ fn run_stack<'a>(
     let mut masked_current = false;
     let mut ordered_current = false;
     let mut prev_deform_cos: Option<Vec<[f32; 3]>> = None;
+    let mut face_strength: Option<Vec<i32>> = None;
     let mut stack = Vec::new();
     let last_bevel = active.iter().rposition(|m| m.kind == "BEVEL");
     let mut active = active.into_iter().enumerate().peekable();
@@ -1793,6 +1798,11 @@ fn run_stack<'a>(
         } else {
             None
         };
+        let saved_face_strength = if partial_on_unsupported {
+            face_strength.clone()
+        } else {
+            None
+        };
         let prior_stack_len = stack.len();
         let mut flushed_this_step = false;
         let step_result = (|| -> Result<StepFlow> {
@@ -1806,69 +1816,199 @@ fn run_stack<'a>(
             prev_deform_cos = None;
             None
         };
-        // The general bevel depends on Blender's own edge order: it takes
-        // the authored mesh, or pending steps replayed from it in order,
-        // never a mesh another kernel has left in `current`. MOD_bevel
-        // clamps the material to the object's own slots.
+        // The general bevel follows Blender's bmesh_bevel.cc. It prefers the
+        // authored mesh or an ordered replay of pending steps; when an earlier
+        // modifier already produced `current`, it also runs on `current` (with
+        // edges reconstructed if needed) so hardened normals, vertex bevels,
+        // miters, vertex-group limits and face-strength modes work anywhere in
+        // a modifier stack. MOD_bevel clamps the material to the object's own
+        // slots.
         if m.kind == "BEVEL"
-            && current.is_none()
             && let Some(raw) = file.get(m.old)
             && let Some(own) = own_slots
-            && let Some((params, extra)) = bm_bevel::Params::decode_with_extra(raw, own)
-            && (params.limit != bm_bevel::Limit::Weight || stack.is_empty())
+            && let Some((mut params, mut extra)) = bm_bevel::Params::decode_with_extra(raw, own)
+            && (params.limit != bm_bevel::Limit::Weight
+                || extra.use_vgroup
+                || (stack.is_empty()
+                    && current.as_ref().is_none_or(|c| {
+                        c.edges.len() == source.edges.len()
+                            && c.positions.len() == source.positions.len()
+                    })))
         {
-            // The general port's work stays charged when it declines the
-            // input; the kernels below then see the stack as it was.
-            //
-            // Face selection breaks ties between a strip's two faces
-            // (choose_rep_face). Modifiers hand it on face by face, so a
-            // uniform selection needs no map; a mixed one starts from the
-            // authored mesh.
-            let mut selected = match file.selected_faces(source) {
-                Ok(Some(flags)) if flags.contains(&false) => Some(Some(flags)),
-                Ok(_) => Some(None),
-                Err(_) => None,
-            };
-            // The replay carries the active UV map alone: further corner
-            // layers, colours and custom normals would be lost on the way.
-            let mut generated = None;
-            if !stack.is_empty()
-                && source.uv_maps.len() <= 1
-                && source.float2_attributes.len() == source.uv_maps.len()
-                && source.colors.is_empty()
-                && source.custom_normals.is_none()
-                && let Some(selected) = selected.as_mut()
-            {
-                generated = evaluate_ordered(source, &stack, remaining, selected.as_mut()).ok();
-            }
-            let input = if stack.is_empty() {
-                Some(source)
+            let from_authored = current.is_none();
+            let mut selected = if from_authored {
+                match file.selected_faces(source) {
+                    Ok(Some(flags)) if flags.contains(&false) => Some(Some(flags)),
+                    Ok(_) => Some(None),
+                    Err(_) => None,
+                }
             } else {
-                generated.as_ref()
+                Some(None)
             };
-            let weights = if params.limit == bm_bevel::Limit::Weight {
-                file.bevel_weights(source, raw.string("edge_weight_name"))
-                    .ok()
+            let mut generated = None;
+            if from_authored && !stack.is_empty() {
+                if source.uv_maps.len() <= 1
+                    && source.float2_attributes.len() == source.uv_maps.len()
+                    && source.colors.is_empty()
+                    && source.custom_normals.is_none()
+                    && let Some(selected) = selected.as_mut()
+                {
+                    generated =
+                        evaluate_ordered(source, &stack, remaining, selected.as_mut()).ok();
+                }
+                if generated.is_none()
+                    && (extra.harden_normals
+                        || extra.affect_vertices
+                        || extra.use_vgroup
+                        || extra.face_str_mode != 0
+                        || params.miter_outer != bm_bevel::Miter::Sharp
+                        || params.miter_inner != bm_bevel::Miter::Sharp)
+                    && let Ok(mut flushed) = evaluate(source, &stack, remaining)
+                    && stack_geometry::edges(&mut flushed).is_ok()
+                {
+                    selected = Some(None);
+                    generated = Some(flushed);
+                }
+            } else if !from_authored {
+                if !stack.is_empty() {
+                    if let Some(cur) = current.as_ref()
+                        && let Ok(mut flushed) = evaluate(cur, &stack, remaining)
+                        && stack_geometry::edges(&mut flushed).is_ok()
+                    {
+                        generated = Some(flushed);
+                    }
+                } else if let Some(cur) = current.as_mut()
+                    && cur.corner_edges.len() != cur.corner_verts.len()
+                {
+                    let _ = stack_geometry::edges(cur);
+                }
+            }
+            let input = if !stack.is_empty() {
+                generated.as_ref()
+            } else if let Some(cur) = current.as_ref() {
+                Some(cur)
+            } else {
+                Some(source)
+            };
+            let weights: Option<Option<Vec<f32>>> = if extra.use_vgroup {
+                if let Some(inp) = input {
+                    let grp = if extra.vgroup_name.is_empty()
+                        || inp.weights.len() != inp.positions.len()
+                    {
+                        None
+                    } else {
+                        inp.vertex_groups
+                            .iter()
+                            .position(|g| g == &extra.vgroup_name)
+                    };
+                    if let Some(grp) = grp {
+                        let vw = |v: usize| -> f32 {
+                            let raw_w = inp.weights[v]
+                                .iter()
+                                .find(|&&(g, _)| g as usize == grp)
+                                .map_or(0.0, |&(_, w)| w);
+                            if extra.invert_vgroup {
+                                1.0 - raw_w
+                            } else {
+                                raw_w
+                            }
+                        };
+                        if extra.affect_vertices {
+                            // MOD_bevel.cc: vertex bevel with VGROUP selects
+                            // vertices with weight >= 0.5 and scales offset by
+                            // that weight.
+                            extra.vert_weights = Some(
+                                (0..inp.positions.len())
+                                    .map(|v| {
+                                        let w = vw(v);
+                                        if w >= 0.5 { w } else { 0.0 }
+                                    })
+                                    .collect(),
+                            );
+                            Some(None)
+                        } else {
+                            // MOD_bevel.cc: edge bevel with VGROUP tags an edge
+                            // when both endpoints have weight >= 0.5, using the
+                            // full bevel width.
+                            Some(Some(
+                                inp.edges
+                                    .iter()
+                                    .map(|&[a, b]| {
+                                        if vw(a as usize) >= 0.5 && vw(b as usize) >= 0.5 {
+                                            1.0
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .collect(),
+                            ))
+                        }
+                    } else {
+                        // Missing/empty vertex group: MOD_get_vgroup returns
+                        // null so all edges/vertices are beveled.
+                        params.limit = bm_bevel::Limit::None;
+                        Some(None)
+                    }
+                } else {
+                    None
+                }
+            } else if params.limit == bm_bevel::Limit::Weight {
+                if extra.affect_vertices {
+                    let attr_name = {
+                        let n = raw.string("vertex_weight_name");
+                        if n.is_empty() {
+                            "bevel_weight_vert"
+                        } else {
+                            n
+                        }
+                    };
+                    let vw = file.generic_attributes(source).ok().and_then(|(attrs, _)| {
+                        attrs.into_iter().find_map(|a| {
+                            if a.name == attr_name
+                                && a.domain == ba_blend::mesh::MeshDomain::Point
+                                && let ba_blend::mesh::AttributeValues::Float(vals) = a.values
+                            {
+                                Some(vals)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    extra.vert_weights = vw;
+                    Some(None)
+                } else {
+                    file.bevel_weights(source, raw.string("edge_weight_name"))
+                        .ok()
+                }
             } else {
                 Some(None)
             };
             // The bevel does not carry custom corner normals. It may run
-            // on them only ahead of a modifier that writes a fresh corner
-            // normal layer: Subsurf above level 0, or Weighted Normal.
-            let replaced = active.peek().is_some_and(|(_, next)| {
-                (next.kind == "SUBSURF" && next.render_levels.is_some_and(|l| l > 0))
-                    || next.kind == "WEIGHTED_NORMAL"
-            });
-            if let Some(weights) = weights
+            // on them when harden_normals replaces them, or ahead of a
+            // modifier that writes a fresh corner normal layer.
+            let replaced = extra.harden_normals
+                || active.peek().is_some_and(|(_, next)| {
+                    (next.kind == "SUBSURF" && next.render_levels.is_some_and(|l| l > 0))
+                        || next.kind == "WEIGHTED_NORMAL"
+                });
+            let allow_current = from_authored
+                || extra.harden_normals
+                || extra.affect_vertices
+                || extra.use_vgroup
+                || extra.face_str_mode != 0
+                || params.miter_outer != bm_bevel::Miter::Sharp
+                || params.miter_inner != bm_bevel::Miter::Sharp
+                || params.limit == bm_bevel::Limit::Weight;
+            if allow_current
+                && let Some(weights) = weights
                 && let Some(selected) = selected
                 && let Some(input) = input
                 && (replaced
                     || input.custom_normals.as_ref().is_none_or(|custom| {
                         matches!(custom, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|n| *n == [0, 0]))
                     }))
-                // Float corner normals are Blender's corner normals only as
-                // the reader resolved them, not as a modifier left them.
                 && (stack.is_empty()
+                    || extra.harden_normals
                     || !matches!(
                         input.custom_normals,
                         Some(ba_blend::mesh::CustomNormals::Float(..))
@@ -1880,21 +2020,23 @@ fn run_stack<'a>(
                     .max(input.positions.len())
                     .saturating_mul(4 * (1 + params.seg))
                 && charge(remaining, cost).is_ok()
-                && let Some(output) =
-                    bm_bevel::apply_with_extra(
-                        input,
-                        &params,
-                        &extra,
-                        weights.as_deref(),
-                        selected.as_deref(),
-                        cost,
-                        remaining,
-                    )
+                && let Some((output, out_strength)) = bm_bevel::apply_with_extra_and_strength(
+                    input,
+                    &params,
+                    &extra,
+                    weights.as_deref(),
+                    selected.as_deref(),
+                    face_strength.as_deref(),
+                    cost,
+                    remaining,
+                )
             {
+                face_strength = out_strength;
                 current = Some(output);
                 // A replay keeps the UV values but not the layer's name.
-                beveled = stack.is_empty();
-                stack.clear(); flushed_this_step = true;
+                beveled = from_authored && stack.is_empty();
+                stack.clear();
+                flushed_this_step = true;
                 return Ok(StepFlow::Continue);
             }
         }
@@ -1999,7 +2141,10 @@ fn run_stack<'a>(
                         || !generated.sharp_edge.is_empty(),
                     "missing generated sharp edges"
                 );
-                if m.kind == "EDGE_SPLIT" || keep_sharp {
+                let needs_edges = m.kind == "EDGE_SPLIT"
+                    || keep_sharp
+                    || !raw.string("defgrp_name").is_empty();
+                if needs_edges {
                     stack_geometry::edges(generated)?;
                 }
             }
@@ -2086,16 +2231,40 @@ fn run_stack<'a>(
                         weight_mix_geometry::apply(file, m.old, mesh)
                     }
                     "WEIGHTED_NORMAL" => {
+                        let raw_wn = file.get(m.old).context("missing weighted normal")?;
                         let mut output = if partial_on_unsupported {
                             current.as_ref().unwrap_or(source).clone()
                         } else {
                             current.take().unwrap_or_else(|| source.clone())
                         };
-                        weighted_geometry::apply(
-                            file.get(m.old).context("missing weighted normal")?,
-                            &mut output,
-                        )
-                        .map(|()| output)
+                        let authored_strength = if raw_wn.int("flag") & (1 << 2) != 0
+                            && face_strength
+                                .as_ref()
+                                .is_none_or(|s| s.len() != output.face_count())
+                            && output.face_count() == source.face_count()
+                        {
+                            file.generic_attributes(source).ok().and_then(|(attrs, _)| {
+                                attrs.into_iter().find_map(|a| {
+                                    if a.name == weighted_geometry::FACE_STRENGTH_ATTR
+                                        && a.domain == ba_blend::mesh::MeshDomain::Face
+                                        && let ba_blend::mesh::AttributeValues::Int(vals) =
+                                            a.values
+                                    {
+                                        Some(vals)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let strength_slice = face_strength
+                            .as_deref()
+                            .filter(|s| s.len() == output.face_count())
+                            .or(authored_strength.as_deref());
+                        weighted_geometry::apply_with_strength(raw_wn, &mut output, strength_slice)
+                            .map(|()| output)
                     }
                     "WAVE" => deform::apply_wave(file, m.old, mesh, object.old, nodes),
                     _ => deform::apply(file, m.old, mesh),
@@ -2372,8 +2541,15 @@ fn run_stack<'a>(
             return Ok(StepFlow::Continue);
         }
         if m.kind == "BOOLEAN" {
-            let operand =
-                boolean::decode(file, object, m, remaining).context("unsupported boolean")?;
+            let pushed_self = !nodes.active.borrow().contains(&object.old);
+            if pushed_self {
+                nodes.active.borrow_mut().push(object.old);
+            }
+            let decoded = boolean::decode_with_nodes(file, object, m, remaining, Some(nodes));
+            if pushed_self {
+                nodes.active.borrow_mut().pop();
+            }
+            let operand = decoded.context("boolean modifier decode failed")?;
             if let Some(cur) = current.as_mut() {
                 cur.custom_normals = None;
             }
@@ -2538,13 +2714,15 @@ fn run_stack<'a>(
             if let Modifier::Bevel(bevel) = &op
                 && raw.int("flags") & (1 << 15) != 0
             {
-                ensure!(
-                    stack.is_empty() && bevel.mode == ba_geonodes_gpu::BevelMode::Edges,
-                    "unsupported hardened bevel stack"
-                );
+                if !stack.is_empty() {
+                    current = Some(evaluate(mesh, &stack, remaining)?);
+                    stack.clear();
+                    flushed_this_step = true;
+                }
+                let base = current.as_ref().unwrap_or(source);
                 let segments = bevel.segments as usize;
-                let mut output = evaluate(mesh, &[Step::Geometry(op, angle)], remaining)?;
-                stack_geometry::harden(mesh, &mut output, segments)?;
+                let mut output = evaluate(base, &[Step::Geometry(op, angle)], remaining)?;
+                stack_geometry::harden(base, &mut output, segments)?;
                 current = Some(output);
                 return Ok(StepFlow::Continue);
             }
@@ -2597,6 +2775,7 @@ fn run_stack<'a>(
                 masked_current = saved_masked;
                 ordered_current = saved_ordered;
                 prev_deform_cos = saved_prev_deform;
+                face_strength = saved_face_strength;
                 if flushed_this_step {
                     stack.clear();
                 } else {

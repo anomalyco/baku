@@ -8,20 +8,41 @@
 
 use ba_blend::Value;
 use ba_blend::mesh::{CustomNormals, Mesh, MeshDomain};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 const VECTOR_EPS: f32 = 1e-6;
 const MODE_FACE: i64 = 0;
 const MODE_ANGLE: i64 = 1;
 const MODE_FACE_ANGLE: i64 = 2;
-const KEEP_SHARP: i64 = 1;
+const KEEP_SHARP: i64 = 1 << 0;
+const INVERT_VGROUP: i64 = 1 << 1;
+const FACE_INFLUENCE: i64 = 1 << 2;
+const KNOWN_FLAGS: i64 = KEEP_SHARP | INVERT_VGROUP | FACE_INFLUENCE;
 const CACHED_POWERS: usize = 128;
+const PAR_THRESHOLD: usize = 4096;
 
-/// Apply a supported Weighted Normal modifier in place.
-///
-/// Vertex groups, face influence, and unknown flags are unsupported and
-/// return `None` rather than producing partial or different shading.
+/// Blender 5.3 face-domain `INT` attribute storing per-face normal strength.
+pub(super) const FACE_STRENGTH_ATTR: &str = "__mod_weightednormals_faceweight";
+pub(super) const FACE_STRENGTH_WEAK: i32 = -16384;
+pub(super) const FACE_STRENGTH_MEDIUM: i32 = 0;
+pub(super) const FACE_STRENGTH_STRONG: i32 = 16384;
+
+/// Apply a Blender 5.3 Weighted Normal modifier in place without an external
+/// face-strength attribute slice.
+#[allow(dead_code)]
 pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
+    apply_with_strength(raw, mesh, None)
+}
+
+/// Apply a Blender 5.3 Weighted Normal modifier in place, optionally using
+/// per-face `__mod_weightednormals_faceweight` values when `use_face_influence`
+/// is enabled.
+pub(super) fn apply_with_strength(
+    raw: Value<'_>,
+    mesh: &mut Mesh,
+    face_strength: Option<&[i32]>,
+) -> Option<()> {
     if raw.ty() != "WeightedNormalModifierData" {
         return None;
     }
@@ -30,7 +51,7 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
         return None;
     }
     let flags = raw.int("flag");
-    if flags & !KEEP_SHARP != 0 || !raw.string("defgrp_name").is_empty() {
+    if flags & !KNOWN_FLAGS != 0 {
         return None;
     }
     let weight = raw.int("weight");
@@ -42,33 +63,140 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
         return None;
     }
     let keep_sharp = flags & KEEP_SHARP != 0;
+    let invert_vgroup = flags & INVERT_VGROUP != 0;
+    let use_face_influence = flags & FACE_INFLUENCE != 0;
+
+    let corners = mesh.corner_verts.len();
+    let verts = mesh.positions.len();
+    let edges = mesh.edges.len();
+    let faces = mesh.face_count();
+    if faces == 0 && corners == 0 {
+        return Some(());
+    }
+    if corners > i32::MAX as usize
+        || mesh.face_offsets.is_empty()
+        || mesh.face_offsets[0] != 0
+        || mesh.face_offsets.last().copied()? != i32::try_from(corners).ok()?
+    {
+        return None;
+    }
+    for pair in mesh.face_offsets.windows(2) {
+        if pair[1] < pair[0] || pair[1] - pair[0] < 3 {
+            return None;
+        }
+    }
+    for &vertex in &mesh.corner_verts {
+        if vertex < 0 || vertex as usize >= verts {
+            return None;
+        }
+    }
+    if !mesh.positions.iter().flatten().all(|x| x.is_finite()) {
+        return None;
+    }
+
+    // MOD_get_vgroup: a missing vertex group name or absent CD_MDEFORMVERT
+    // layer disables masking so every vertex is processed. When present,
+    // MOD_weighted_normal.cc tests group membership (BKE_defvert_find_index),
+    // so even an explicit weight of 0.0 counts as belonging to the group.
+    let defgrp_name = raw.string("defgrp_name");
+    let vgroup = if defgrp_name.is_empty() || mesh.weights.len() != verts {
+        None
+    } else {
+        mesh.vertex_groups.iter().position(|g| g == defgrp_name)
+    };
+    let vert_selected: Option<Vec<bool>> = vgroup.map(|grp| {
+        mesh.weights
+            .iter()
+            .map(|list| {
+                let in_group = list.iter().any(|&(g, _)| g as usize == grp);
+                if invert_vgroup { !in_group } else { in_group }
+            })
+            .collect()
+    });
+    let has_unselected = vert_selected
+        .as_ref()
+        .is_some_and(|sel| sel.iter().any(|&s| !s));
+
+    let strengths = if use_face_influence {
+        face_strength.filter(|s| s.len() == faces)
+    } else {
+        None
+    };
 
     let out = {
-        let corners = mesh.corner_verts.len();
-        let verts = mesh.positions.len();
-        let edges = mesh.edges.len();
-        let faces = mesh.face_count();
-        if corners > i32::MAX as usize
-            || mesh.face_offsets.is_empty()
-            || mesh.face_offsets[0] != 0
-            || mesh.face_offsets.last().copied()? != i32::try_from(corners).ok()?
-        {
-            return None;
+        let mut face_of_corner = vec![0usize; corners];
+        for face in 0..faces {
+            let start = mesh.face_offsets[face] as usize;
+            let end = mesh.face_offsets[face + 1] as usize;
+            face_of_corner[start..end].fill(face);
         }
-        for pair in mesh.face_offsets.windows(2) {
-            if pair[1] < pair[0] || pair[1] - pair[0] < 3 {
-                return None;
+
+        let need_area = mode == MODE_FACE || mode == MODE_FACE_ANGLE;
+        let (face_normals, face_areas): (Vec<[f32; 3]>, Vec<f32>) = if faces >= PAR_THRESHOLD {
+            (0..faces)
+                .into_par_iter()
+                .map(|face| {
+                    let start = mesh.face_offsets[face] as usize;
+                    let end = mesh.face_offsets[face + 1] as usize;
+                    let fv = &mesh.corner_verts[start..end];
+                    let n = face_normal(&mesh.positions, fv);
+                    let a = if need_area {
+                        face_area(&mesh.positions, fv)
+                    } else {
+                        0.
+                    };
+                    (n, a)
+                })
+                .unzip()
+        } else {
+            let mut normals = Vec::with_capacity(faces);
+            let mut areas = vec![0f32; faces];
+            for (face, area) in areas.iter_mut().enumerate() {
+                let start = mesh.face_offsets[face] as usize;
+                let end = mesh.face_offsets[face + 1] as usize;
+                let fv = &mesh.corner_verts[start..end];
+                normals.push(face_normal(&mesh.positions, fv));
+                if need_area {
+                    *area = face_area(&mesh.positions, fv);
+                }
             }
-        }
-        for &vertex in &mesh.corner_verts {
-            if vertex < 0 || vertex as usize >= verts {
-                return None;
+            (normals, areas)
+        };
+
+        let mut decoded_existing: Option<Vec<[f32; 3]>> = None;
+        let existing_borrowed: Option<&[[f32; 3]]> = match mesh.custom_normals.as_ref() {
+            None | Some(CustomNormals::Encoded(MeshDomain::Point | MeshDomain::Face, _)) => None,
+            Some(CustomNormals::Float(MeshDomain::Corner, values)) if values.len() == corners => {
+                Some(values.as_slice())
             }
-        }
-        if !mesh.positions.iter().flatten().all(|x| x.is_finite()) {
-            return None;
-        }
-        if keep_sharp {
+            Some(CustomNormals::Float(MeshDomain::Point, values)) if values.len() == verts => {
+                decoded_existing = Some(
+                    mesh.corner_verts
+                        .iter()
+                        .map(|&v| values[v as usize])
+                        .collect(),
+                );
+                None
+            }
+            Some(CustomNormals::Float(MeshDomain::Face, values)) if values.len() == faces => {
+                decoded_existing = Some(face_of_corner.iter().map(|&f| values[f]).collect());
+                None
+            }
+            Some(CustomNormals::Encoded(MeshDomain::Corner, values)) if values.len() == corners => {
+                if !values.iter().all(|p| *p == [0, 0]) {
+                    decoded_existing = Some(
+                        super::super::geometry::fan_normals(mesh, &face_normals, Some(values))
+                            .ok()?,
+                    );
+                }
+                None
+            }
+            _ => return None,
+        };
+        let existing = existing_borrowed.or(decoded_existing.as_deref());
+
+        let need_fans = keep_sharp || (has_unselected && existing.is_none());
+        if need_fans {
             if mesh.corner_edges.len() != corners {
                 return None;
             }
@@ -79,62 +207,26 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
             }
         }
 
-        let existing = match mesh.custom_normals.as_ref() {
-            None => None,
-            Some(CustomNormals::Float(MeshDomain::Corner, values)) if values.len() == corners => {
-                Some(values.as_slice())
-            }
-            Some(CustomNormals::Encoded(MeshDomain::Corner, values))
-                if values.len() == corners && values.iter().all(|p| *p == [0, 0]) =>
-            {
-                None
-            }
-            _ => return None,
-        };
-
-        let mut face_of_corner = vec![0usize; corners];
-        for face in 0..faces {
-            let start = mesh.face_offsets[face] as usize;
-            let end = mesh.face_offsets[face + 1] as usize;
-            face_of_corner[start..end].fill(face);
-        }
-
-        let mut face_normals = Vec::with_capacity(faces);
-        let mut face_areas = vec![0f32; faces];
-        for (face, area) in face_areas.iter_mut().enumerate() {
-            let start = mesh.face_offsets[face] as usize;
-            let end = mesh.face_offsets[face + 1] as usize;
-            let verts = &mesh.corner_verts[start..end];
-            face_normals.push(face_normal(&mesh.positions, verts));
-            if mode == MODE_FACE || mode == MODE_FACE_ANGLE {
-                *area = face_area(&mesh.positions, verts);
-            }
-        }
-
         let mut corner_angles = Vec::new();
         if mode == MODE_ANGLE || mode == MODE_FACE_ANGLE {
-            corner_angles.resize(corners, 0f32);
-            for face in 0..faces {
-                let start = mesh.face_offsets[face] as usize;
-                let end = mesh.face_offsets[face + 1] as usize;
-                for (corner, angle) in corner_angles.iter_mut().enumerate().take(end).skip(start) {
-                    let point = mesh.positions[mesh.corner_verts[corner] as usize];
-                    let previous = mesh.positions[mesh.corner_verts
-                        [if corner == start { end - 1 } else { corner - 1 }]
-                        as usize];
-                    let next = mesh.positions[mesh.corner_verts
-                        [if corner + 1 == end { start } else { corner + 1 }]
-                        as usize];
-                    let ray_previous = normalize(sub(previous, point));
-                    let ray_next = normalize(sub(point, next));
-                    *angle = std::f32::consts::PI - angle_normalized(ray_previous, ray_next);
-                }
+            let angle_at = |corner: usize| {
+                let (prev_c, next_c) = neighbors(corner, &face_of_corner, &mesh.face_offsets);
+                let point = mesh.positions[mesh.corner_verts[corner] as usize];
+                let previous = mesh.positions[mesh.corner_verts[prev_c] as usize];
+                let next = mesh.positions[mesh.corner_verts[next_c] as usize];
+                let ray_previous = normalize(sub(previous, point));
+                let ray_next = normalize(sub(point, next));
+                std::f32::consts::PI - angle_normalized(ray_previous, ray_next)
+            };
+            if corners >= PAR_THRESHOLD {
+                corner_angles = (0..corners).into_par_iter().map(angle_at).collect();
+            } else {
+                corner_angles = (0..corners).map(angle_at).collect();
             }
         }
 
-        let (space_of_corner, fan_normals, space_count) = if keep_sharp {
-            let (spaces, normals, count) = build_fans(mesh, &face_of_corner, &face_normals)?;
-            (spaces, normals, count)
+        let (space_of_corner, fan_normals, space_count) = if need_fans {
+            build_fans(mesh, &face_of_corner, &face_normals)?
         } else {
             (Vec::new(), Vec::new(), 0)
         };
@@ -159,7 +251,11 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
         if pairs.iter().any(|(value, _)| !value.is_finite()) {
             return None;
         }
-        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if pairs.len() >= PAR_THRESHOLD {
+            pairs.par_sort_by(|a, b| b.0.total_cmp(&a.0));
+        } else {
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
 
         let mut weight_factor = weight as f32 / 50.;
         if weight == 100 {
@@ -172,13 +268,18 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
 
         let mut items = vec![Aggregate::default(); if keep_sharp { space_count } else { verts }];
         let mut cached = [0f32; CACHED_POWERS];
+        let is_selected = |vertex: usize| vert_selected.as_ref().is_none_or(|sel| sel[vertex]);
         if mode == MODE_FACE {
             for &(value, face) in &pairs {
                 let normal = face_normals[face];
+                let strength = strengths.map(|s| s[face]);
                 let start = mesh.face_offsets[face] as usize;
                 let end = mesh.face_offsets[face + 1] as usize;
                 for (corner, &v) in mesh.corner_verts.iter().enumerate().take(end).skip(start) {
                     let vertex = v as usize;
+                    if !is_selected(vertex) {
+                        continue;
+                    }
                     let item = if keep_sharp {
                         space_of_corner[corner]
                     } else {
@@ -188,6 +289,7 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
                         &mut items[item],
                         normal,
                         value,
+                        strength,
                         thresh,
                         weight_factor,
                         &mut cached,
@@ -197,6 +299,11 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
         } else {
             for &(value, corner) in &pairs {
                 let vertex = mesh.corner_verts[corner] as usize;
+                if !is_selected(vertex) {
+                    continue;
+                }
+                let face = face_of_corner[corner];
+                let strength = strengths.map(|s| s[face]);
                 let item = if keep_sharp {
                     space_of_corner[corner]
                 } else {
@@ -204,8 +311,9 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
                 };
                 aggregate(
                     &mut items[item],
-                    face_normals[face_of_corner[corner]],
+                    face_normals[face],
                     value,
+                    strength,
                     thresh,
                     weight_factor,
                     &mut cached,
@@ -213,30 +321,50 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
             }
         }
 
-        for item in &mut items {
+        let normalize_item = |item: &mut Aggregate| {
             let normal = item.normal;
-            let length = length(normal);
-            item.normal = if length.is_finite() && length >= VECTOR_EPS {
-                scale(normal, 1. / length)
+            let len = length(normal);
+            item.normal = if len.is_finite() && len >= VECTOR_EPS {
+                scale(normal, 1. / len)
             } else {
                 [0.; 3]
             };
+        };
+        if items.len() >= PAR_THRESHOLD {
+            items.par_iter_mut().for_each(normalize_item);
+        } else {
+            items.iter_mut().for_each(normalize_item);
         }
+
+        let fallback_corner = |corner: usize| {
+            if let Some(old) = existing {
+                old[corner]
+            } else {
+                fan_normals[corner]
+            }
+        };
 
         let mut out = vec![[0.; 3]; corners];
         if keep_sharp {
-            for corner in 0..corners {
+            for (corner, dst) in out.iter_mut().enumerate() {
+                let vertex = mesh.corner_verts[corner] as usize;
+                if !is_selected(vertex) {
+                    *dst = fallback_corner(corner);
+                    continue;
+                }
                 let normal = items[space_of_corner[corner]].normal;
-                out[corner] = if normal != [0.; 3] {
+                *dst = if normal != [0.; 3] {
                     normal
-                } else if let Some(old) = existing {
-                    old[corner]
                 } else {
-                    fan_normals[corner]
+                    fallback_corner(corner)
                 };
             }
         } else {
-            let vertex_normals = (items.iter().any(|item| item.normal == [0.; 3])).then(|| {
+            let need_vnorms = items
+                .iter()
+                .enumerate()
+                .any(|(v, item)| is_selected(v) && item.normal == [0.; 3]);
+            let vertex_normals = need_vnorms.then(|| {
                 compute_vertex_normals(
                     &mesh.positions,
                     &mesh.corner_verts,
@@ -244,8 +372,12 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
                     &face_normals,
                 )
             });
-            for (dst, &v) in out.iter_mut().zip(&mesh.corner_verts) {
+            for (corner, (dst, &v)) in out.iter_mut().zip(&mesh.corner_verts).enumerate() {
                 let vertex = v as usize;
+                if !is_selected(vertex) {
+                    *dst = fallback_corner(corner);
+                    continue;
+                }
                 let normal = items[vertex].normal;
                 *dst = if normal != [0.; 3] {
                     normal
@@ -263,21 +395,45 @@ pub(super) fn apply(raw: Value<'_>, mesh: &mut Mesh) -> Option<()> {
     Some(())
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Aggregate {
     normal: [f32; 3],
     loops: usize,
     current: f32,
+    strength: i32,
+}
+
+impl Default for Aggregate {
+    fn default() -> Self {
+        Self {
+            normal: [0.; 3],
+            loops: 0,
+            current: 0.,
+            strength: i32::MIN,
+        }
+    }
 }
 
 fn aggregate(
     item: &mut Aggregate,
     face_normal: [f32; 3],
     value: f32,
+    strength: Option<i32>,
     thresh: f32,
     weight_factor: f32,
     cached: &mut [f32; CACHED_POWERS],
 ) {
+    if let Some(strength) = strength {
+        if strength < item.strength {
+            return;
+        }
+        if strength > item.strength {
+            item.strength = strength;
+            item.normal = [0.; 3];
+            item.loops = 0;
+            item.current = 0.;
+        }
+    }
     if item.current == 0. {
         item.current = value;
     }
@@ -299,7 +455,6 @@ fn aggregate(
         *sum += value * amount;
     }
 }
-
 #[derive(Clone, Copy)]
 enum EdgeInfo {
     Uninitialized,

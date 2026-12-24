@@ -622,13 +622,10 @@ fn deform_with_owner_world(
         return None;
     }
     let lattice = file.get(data_ptr).filter(|v| v.ty() == "Lattice")?;
-    if lattice.ptr("id.lib") != 0
-        || lattice.ptr("adt") != 0
-        || lattice.ptr("editlatt") != 0
-        || !lattice.string("vgroup").is_empty()
-    {
+    if lattice.ptr("id.lib") != 0 || lattice.ptr("adt") != 0 || lattice.ptr("editlatt") != 0 {
         return None;
     }
+    let lattice_vgroup = lattice.string("vgroup");
 
     let pntsu = lattice.int("pntsu");
     let pntsv = lattice.int("pntsv");
@@ -726,6 +723,39 @@ fn deform_with_owner_world(
     }
     let imat = invert(latmat)?;
 
+    // BKE_lattice_deform_data_create: optional vertex group on the lattice
+    // object itself scales each control point's displacement delta.
+    let lat_point_weights: Option<Vec<f32>> = if !lattice_vgroup.is_empty()
+        && lattice.ptr("dvert") != 0
+    {
+        let lat_group_idx = if lattice.field("vertex_group_names").is_some() {
+            lattice
+                .list("vertex_group_names")
+                .position(|g| g.string("name") == lattice_vgroup)
+        } else {
+            lattice_object
+                .list("defbase")
+                .position(|g| g.string("name") == lattice_vgroup)
+        };
+        if let Some(grp) = lat_group_idx {
+            let dverts = vertex_weights(lattice, total_points)?;
+            Some(
+                dverts
+                    .into_iter()
+                    .map(|list| {
+                        list.into_iter()
+                            .find(|&(id, _)| id == grp as i64)
+                            .map_or(0.0, |(_, w)| w)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut lattice_data = Vec::with_capacity(total_points);
     for (i, [x, y, z]) in control.into_iter().enumerate() {
         let [u, v, w] = [i % pntsu, (i / pntsu) % pntsv, i / (pntsu * pntsv)];
@@ -747,18 +777,15 @@ fn deform_with_owner_world(
         return Some(Vec::new());
     }
 
-    let group_index = if group_name.is_empty() {
+    // MOD_get_vgroup: a missing vertex group name or absent CD_MDEFORMVERT
+    // layer disables masking so every vertex receives the full deformation.
+    let group_index = if group_name.is_empty() || mesh.weights.len() != mesh.positions.len() {
         None
     } else {
         mesh.vertex_groups
             .iter()
             .position(|name| name == group_name)
     };
-    if !group_name.is_empty()
-        && (group_index.is_none() || mesh.weights.len() != mesh.positions.len())
-    {
-        return None;
-    }
     let use_mesh_weights = group_index.is_some();
     let invert = flags & LATTICE_INVERT_VGROUP != 0;
     let grid = LatticeGrid {
@@ -776,11 +803,10 @@ fn deform_with_owner_world(
         typew,
         latmat,
         data: &lattice_data,
+        point_weights: lat_point_weights.as_deref(),
     };
 
-    let mut deformed = Vec::with_capacity(positions.len());
-    for (index, &original) in positions.iter().enumerate() {
-        let mut co = original;
+    let eval_one = |index: usize, original: [f32; 3]| -> Option<[f32; 3]> {
         let weight = if use_mesh_weights {
             let group = group_index?;
             let raw = mesh.weights[index]
@@ -798,14 +824,29 @@ fn deform_with_owner_world(
             Some(strength)
         };
         if let Some(weight) = weight {
-            co = grid.eval(original, weight)?;
+            let co = grid.eval(original, weight)?;
             if co.iter().any(|v| !v.is_finite()) {
                 return None;
             }
+            Some(co)
+        } else {
+            Some(original)
         }
-        deformed.push(co);
+    };
+    if positions.len() >= 4096 {
+        use rayon::prelude::*;
+        positions
+            .par_iter()
+            .enumerate()
+            .map(|(index, &original)| eval_one(index, original))
+            .collect()
+    } else {
+        positions
+            .iter()
+            .enumerate()
+            .map(|(index, &original)| eval_one(index, original))
+            .collect()
     }
-    Some(deformed)
 }
 
 struct LatticeGrid<'a> {
@@ -823,6 +864,7 @@ struct LatticeGrid<'a> {
     typew: i64,
     latmat: Mat4,
     data: &'a [[f32; 3]],
+    point_weights: Option<&'a [f32]>,
 }
 
 impl LatticeGrid<'_> {
@@ -836,6 +878,7 @@ impl LatticeGrid<'_> {
         let idx_v_max = ((self.pntsv - 1) * self.pntsu) as i64;
         let idx_u_max = (self.pntsu - 1) as i64;
         let mut out = co;
+        let mut weight_blend = 0.0f32;
         for (k_w, &tw_value) in tw.iter().enumerate() {
             let ww = wi - 1 + k_w as i64;
             let idx_w = (ww * w_stride).clamp(0, idx_w_max);
@@ -853,8 +896,17 @@ impl LatticeGrid<'_> {
                     out[0] += point[0] * u_weight;
                     out[1] += point[1] * u_weight;
                     out[2] += point[2] * u_weight;
+                    if let Some(pw) = self.point_weights {
+                        weight_blend += u_weight * pw[idx];
+                    }
                 }
             }
+        }
+        // BKE_lattice_deform_data_eval_co: interp_v3_v3v3(co, co_prev, co, weight_blend).
+        if self.point_weights.is_some() {
+            out[0] = co[0] + (out[0] - co[0]) * weight_blend;
+            out[1] = co[1] + (out[1] - co[1]) * weight_blend;
+            out[2] = co[2] + (out[2] - co[2]) * weight_blend;
         }
         Some(out)
     }

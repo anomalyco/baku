@@ -833,32 +833,15 @@ pub(super) fn apply_with_options(
             }
         }
     }
-    let mut next: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+    // Group reversed boundary half-edges per start vertex so pinch vertices
+    // (multi-edge poles where two or more cap loops meet at one vertex) are
+    // decomposed cleanly into simple cycles.
+    let mut next: BTreeMap<u32, Vec<(u32, u32, u32)>> = BTreeMap::new();
     for ((a, b), (mat, sm)) in open {
-        ensure!(
-            next.insert(b, (a, mat, sm)).is_none(),
-            "unsupported bevel vertex configuration"
-        );
+        next.entry(b).or_default().push((a, mat, sm));
     }
-    while let Some((&first, &(_, mat, sm))) = next.first_key_value() {
-        let mut poly = Vec::new();
-        let mut cursor = first;
-        loop {
-            poly.push(cursor);
-            let (prev, _, _) = next
-                .remove(&cursor)
-                .ok_or_else(|| anyhow!("open bevel boundary"))?;
-            cursor = prev;
-            if cursor == first {
-                break;
-            }
-        }
+    let mut emit_cap = |poly: Vec<u32>, mat: u32, sm: u32| -> Result<()> {
         ensure!(poly.len() >= 3, "degenerate bevel cap");
-        for i in 0..poly.len() {
-            for j in (i + 1)..poly.len() {
-                ensure!(poly[i] != poly[j], "unsupported bevel vertex configuration");
-            }
-        }
         let mut uvs = Vec::with_capacity(poly.len());
         for &vid in &poly {
             let count = uv_count[vid as usize];
@@ -877,6 +860,59 @@ pub(super) fn apply_with_options(
             material: mat,
             smooth: sm,
         });
+        Ok(())
+    };
+    while let Some((&first, list)) = next.first_key_value() {
+        let (_, mat, sm) = list[0];
+        let mut walk = vec![first];
+        let mut cursor = first;
+        let mut prev_pos: Option<Vec3> = None;
+        loop {
+            let (target, remove_key) = {
+                let edges = next
+                    .get_mut(&cursor)
+                    .ok_or_else(|| anyhow!("open bevel boundary"))?;
+                // Prefer the outgoing edge closest to continuing the current
+                // cap loop (smallest turn away from the incoming chord) and
+                // matching material when a pinch vertex splits two loops.
+                let pick = if edges.len() == 1 {
+                    0
+                } else if let Some(pp) = prev_pos {
+                    let cp = positions[cursor as usize];
+                    let incoming = (cp - pp).normalize_or_zero();
+                    edges
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, (va, ma, _)), (_, (vb, mb, _))| {
+                            let da = (positions[*va as usize] - cp).normalize_or_zero();
+                            let db = (positions[*vb as usize] - cp).normalize_or_zero();
+                            (*ma == mat)
+                                .cmp(&(*mb == mat))
+                                .then_with(|| incoming.dot(da).total_cmp(&incoming.dot(db)))
+                        })
+                        .map_or(0, |(idx, _)| idx)
+                } else {
+                    0
+                };
+                let (t, _, _) = edges.swap_remove(pick);
+                (t, edges.is_empty())
+            };
+            if remove_key {
+                next.remove(&cursor);
+            }
+            prev_pos = Some(positions[cursor as usize]);
+            if let Some(pos) = walk.iter().position(|&v| v == target) {
+                let cycle: Vec<u32> = walk.drain(pos..).collect();
+                emit_cap(cycle, mat, sm)?;
+                if walk.is_empty() {
+                    break;
+                }
+                walk.push(target);
+            } else {
+                walk.push(target);
+            }
+            cursor = target;
+        }
     }
 
     // Validate the generated closed oriented mesh before uploading.

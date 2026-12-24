@@ -304,6 +304,17 @@ impl Bevel {
                 }
             }
             pro.plane_co = start;
+        } else if self.extra.affect_vertices {
+            pro.start = start;
+            pro.end = end;
+            pro.middle = bvco;
+            pro.super_r = self.pro_super_r;
+            let d1 = normalized(sub(bvco, start));
+            let d2 = normalized(sub(bvco, end));
+            pro.plane_no = normalized(cross(d1, d2));
+            pro.plane_co = bvco;
+            pro.proj_dir = [0.; 3];
+            do_linear_interp = nearly_parallel(d1, d2);
         } else if self.bnd[bndv].is_arc_start {
             pro.start = start;
             pro.end = end;

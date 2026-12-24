@@ -34,7 +34,9 @@ const NONE: usize = usize::MAX;
 
 #[cfg(test)]
 pub(super) use construct::apply;
+#[allow(unused_imports)]
 pub(super) use construct::apply_with_extra;
+pub(super) use construct::apply_with_extra_and_strength;
 
 type EH = usize;
 type BV = usize;
@@ -90,6 +92,12 @@ impl std::fmt::Debug for CustomSpacing {
 pub(super) struct ExtraParams {
     pub custom_profile: Option<CustomSpacing>,
     pub harden_normals: bool,
+    pub affect_vertices: bool,
+    pub face_str_mode: u8,
+    pub use_vgroup: bool,
+    pub vgroup_name: String,
+    pub invert_vgroup: bool,
+    pub vert_weights: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -980,9 +988,77 @@ impl Bevel {
         }
     }
 
+    /// build_boundary_vertex_only: one BoundVert per incident edge along that
+    /// edge at distance `offset` (scaled by per-vertex weight when present).
+    fn build_boundary_vertex_only(&mut self, bv: usize, construct: bool) {
+        let v = self.bvs[bv].v;
+        let vco = self.co(v);
+        let weight = self
+            .extra
+            .vert_weights
+            .as_ref()
+            .and_then(|w| w.get(v as usize).copied())
+            .unwrap_or(1.0);
+        let offset = self.p.offset * weight;
+        let first = self.bvs[bv].edges;
+        let count = self.bvs[bv].edgecount;
+        for i in 0..count {
+            let e = first + i;
+            let other = self.other_co(e, v);
+            let dir = normalized(sub(other, vco));
+            let co = madd(vco, dir, offset);
+            if construct {
+                let bndv = self.new_bound_vert(bv, co);
+                self.bnd[bndv].efirst = e;
+                self.bnd[bndv].elast = e;
+                self.bnd[bndv].eon = e;
+                self.bnd[bndv].ebev = NONE;
+                self.eh[e].leftv = bndv;
+                self.eh[e].rightv = bndv;
+            } else {
+                let bndv = self.eh[e].leftv;
+                if bndv != NONE {
+                    self.bnd[bndv].co = co;
+                }
+            }
+        }
+        if construct {
+            self.set_boundvert_indices(bv);
+            let vm = &mut self.bvs[bv].vmesh;
+            vm.kind = if vm.count <= 2 {
+                MeshKind::None
+            } else if vm.seg == 1 {
+                MeshKind::Poly
+            } else {
+                MeshKind::Adj
+            };
+        }
+    }
+
+    fn set_boundvert_indices(&mut self, bv: usize) {
+        let start = self.bvs[bv].vmesh.boundstart;
+        if start == NONE {
+            return;
+        }
+        let mut cur = start;
+        let mut idx = 0;
+        loop {
+            self.bnd[cur].index = idx;
+            idx += 1;
+            cur = self.bnd[cur].next;
+            if cur == start {
+                break;
+            }
+        }
+    }
+
     /// build_boundary: the cyclic BoundVert list around one beveled vertex.
     fn build_boundary(&mut self, bv: usize, construct: bool) {
         if self.bvs[bv].edgecount <= 1 {
+            return;
+        }
+        if self.extra.affect_vertices {
+            self.build_boundary_vertex_only(bv, construct);
             return;
         }
         let v = self.bvs[bv].v;

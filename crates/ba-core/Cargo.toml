@@ -19,6 +19,7 @@ getrandom.workspace = true
 glam = "0.30"
 memmap2 = "0.9"
 manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+rayon = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"

@@ -1406,6 +1406,7 @@ pub(crate) struct NodesContext<'a> {
     pub poses: &'a HashMap<u64, crate::blend_bridge::rigs::Pose>,
     pub cache_meshes:
         Option<&'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>>,
+    pub base_dir: Option<&'a std::path::Path>,
     pub active: RefCell<Vec<u64>>,
     pub(super) target_cache: std::cell::RefCell<
         std::collections::HashMap<u64, Option<std::sync::Arc<ba_blend::mesh::Mesh>>>,
@@ -1425,6 +1426,7 @@ impl<'a> NodesContext<'a> {
             worlds,
             poses,
             cache_meshes: None,
+            base_dir: None,
             active: Default::default(),
             target_cache: Default::default(),
         }
@@ -1435,6 +1437,11 @@ impl<'a> NodesContext<'a> {
         cache_meshes: &'a HashMap<u64, crate::blend_bridge::eval::cache_geometry::StagedCache>,
     ) -> Self {
         self.cache_meshes = Some(cache_meshes);
+        self
+    }
+
+    pub(in crate::blend_bridge) fn with_base_dir(mut self, dir: &'a std::path::Path) -> Self {
+        self.base_dir = Some(dir);
         self
     }
 }

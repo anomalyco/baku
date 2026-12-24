@@ -278,10 +278,16 @@ impl Params {
         material_slots: usize,
     ) -> Option<(Self, ExtraParams)> {
         let flags = raw.int("flags") as u16;
-        let miter = |name: &str| match raw.int(name) {
-            0 => Some(Miter::Sharp),
-            2 => Some(Miter::Arc),
-            _ => None,
+        let miter_outer = match raw.int("miter_outer") {
+            0 => Miter::Sharp,
+            1 => Miter::Patch,
+            2 => Miter::Arc,
+            _ => return None,
+        };
+        let miter_inner = match raw.int("miter_inner") {
+            0 => Miter::Sharp,
+            2 => Miter::Arc,
+            _ => return None,
         };
         let profile_type = raw.int("profile_type");
         let affect_type = if raw.field("affect_type").is_some() {
@@ -294,10 +300,11 @@ impl Params {
         } else {
             0.1
         };
-        if affect_type != 1
+        let face_str_mode = raw.int("face_str_mode");
+        if !matches!(affect_type, 0 | 1)
             || !matches!(profile_type, 0 | 1)
             || raw.int("vmesh_method") != 0
-            || raw.int("face_str_mode") != 0
+            || !(0..=3).contains(&face_str_mode)
             || raw.int("edge_flags") != 0
         {
             return None;
@@ -306,7 +313,7 @@ impl Params {
             (raw.float("value"), raw.float("profile"), raw.int("res"));
         if !(offset > 0.
             && offset.is_finite()
-            && (profile_type == 1 || (profile > 0. && profile < 0.95)))
+            && (profile_type == 1 || (0.0..=1.0).contains(&profile)))
             // RNA hard range of BevelModifier.segments (rna_modifier.cc).
             || segments > 1000
             || !spread.is_finite()
@@ -314,6 +321,23 @@ impl Params {
         {
             return None;
         }
+        let lim_flags = raw.int("lim_flags");
+        let use_vgroup = lim_flags == 32;
+        let affect_vertices = affect_type == 0;
+        let limit = match lim_flags {
+            0 => Limit::None,
+            // In Blender 5.3, ANGLE limit only applies to edge bevels; for
+            // vertex-only bevels it behaves as NONE.
+            8 => {
+                if affect_vertices {
+                    Limit::None
+                } else {
+                    Limit::Angle(raw.float("bevel_angle"))
+                }
+            }
+            16 | 32 => Limit::Weight,
+            _ => return None,
+        };
         let seg = usize::try_from(segments).ok()?.max(1);
         let custom_profile = if profile_type == 1 {
             let cp = raw
@@ -355,22 +379,27 @@ impl Params {
                 },
                 seg,
                 profile: raw.float("profile"),
-                limit: match raw.int("lim_flags") {
-                    0 => Limit::None,
-                    8 => Limit::Angle(raw.float("bevel_angle")),
-                    16 => Limit::Weight,
-                    _ => return None,
-                },
+                limit,
                 limit_offset: flags & (1 << 13) == 0,
                 loop_slide: flags & (1 << 14) == 0,
                 mat_nr: (raw.int("mat") as i32).clamp(-1, i32::try_from(material_slots).ok()? - 1),
-                miter_outer: miter("miter_outer")?,
-                miter_inner: miter("miter_inner")?,
+                miter_outer,
+                miter_inner,
                 spread,
             },
             ExtraParams {
                 custom_profile,
                 harden_normals: flags & (1 << 15) != 0,
+                affect_vertices,
+                face_str_mode: face_str_mode as u8,
+                use_vgroup,
+                vgroup_name: if use_vgroup {
+                    raw.string("defgrp_name").to_owned()
+                } else {
+                    String::new()
+                },
+                invert_vgroup: flags & (1 << 2) != 0,
+                vert_weights: None,
             },
         ))
     }
@@ -664,7 +693,7 @@ impl Bevel {
         if first_bme == NIL {
             first_bme = self.bm.verts.items[v as usize].e;
         }
-        if nsel == 0 {
+        if nsel == 0 && !self.extra.affect_vertices {
             self.bm.verts.items[v as usize].tag = false;
             return Ok(None);
         }
@@ -954,10 +983,38 @@ impl Bevel {
     fn bevel_limit_offset(&mut self) {
         let mut limited_offset = self.p.offset;
         let bvs = self.tagged_bevverts();
-        for &(_, bv) in &bvs {
-            let b = &self.bvs[bv];
-            for eh in b.edges..b.edges + b.edgecount {
-                limited_offset = limited_offset.min(self.geometry_collide_offset(eh));
+        if self.extra.affect_vertices {
+            let vw = |v: u32| -> f32 {
+                if !self.bm.verts.items[v as usize].tag {
+                    return 0.0;
+                }
+                self.extra
+                    .vert_weights
+                    .as_ref()
+                    .and_then(|w| w.get(v as usize).copied())
+                    .unwrap_or(1.0)
+            };
+            for &(v, bv) in &bvs {
+                let b = &self.bvs[bv];
+                let w1 = vw(v);
+                for eh in b.edges..b.edges + b.edgecount {
+                    let bme = self.eh[eh].e;
+                    let [a, c] = self.ends(bme);
+                    let other = if a == v { c } else { a };
+                    let w2 = vw(other);
+                    let denom = w1 + w2;
+                    if denom > EPSILON {
+                        let len = self.edge_length(bme);
+                        limited_offset = limited_offset.min(len / denom);
+                    }
+                }
+            }
+        } else {
+            for &(_, bv) in &bvs {
+                let b = &self.bvs[bv];
+                for eh in b.edges..b.edges + b.edgecount {
+                    limited_offset = limited_offset.min(self.geometry_collide_offset(eh));
+                }
             }
         }
         if limited_offset < self.p.offset {
@@ -999,7 +1056,7 @@ impl Bevel {
                 self.determine_uv_vert_connectivity(v);
             }
         }
-        if self.offset_adjust {
+        if self.offset_adjust && !self.extra.affect_vertices {
             self.adjust_offsets();
         }
         let bvs = self.tagged_bevverts();
@@ -1071,6 +1128,7 @@ pub(in crate::blend_bridge::eval) fn apply(
     )
 }
 
+#[allow(dead_code)]
 pub(in crate::blend_bridge::eval) fn apply_with_extra(
     mesh: &Mesh,
     params: &Params,
@@ -1080,6 +1138,30 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
     paid: usize,
     remaining: &mut usize,
 ) -> Option<Mesh> {
+    apply_with_extra_and_strength(
+        mesh,
+        params,
+        extra,
+        edge_weights,
+        selected,
+        None,
+        paid,
+        remaining,
+    )
+    .map(|(m, _)| m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend_bridge::eval) fn apply_with_extra_and_strength(
+    mesh: &Mesh,
+    params: &Params,
+    extra: &ExtraParams,
+    edge_weights: Option<&[f32]>,
+    selected: Option<&[bool]>,
+    prior_strength: Option<&[i32]>,
+    paid: usize,
+    remaining: &mut usize,
+) -> Option<(Mesh, Option<Vec<i32>>)> {
     let p = params.clone();
     let extra = extra.clone();
     if mesh.positions.is_empty()
@@ -1087,13 +1169,16 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
         || p.seg == 0
         || p.seg > 1000
         || !(p.offset > 0. && p.offset.is_finite())
-        || !(extra.custom_profile.is_some() || (p.profile > 0. && p.profile < 0.95))
-        || p.miter_outer == Miter::Patch
+        || !(extra.custom_profile.is_some() || (0.0..=1.0).contains(&p.profile))
         || p.miter_inner == Miter::Patch
         || !mesh.colors.is_empty()
         || !p.spread.is_finite()
         || matches!(p.limit, Limit::Angle(angle) if !angle.is_finite())
         || edge_weights.is_some_and(|w| w.iter().any(|x| !x.is_finite()))
+        || extra
+            .vert_weights
+            .as_ref()
+            .is_some_and(|w| w.len() != mesh.positions.len() || w.iter().any(|x| !x.is_finite()))
         || selected.is_some_and(|flags| flags.len() != mesh.face_count())
         || mesh.positions.iter().flatten().any(|x| !x.is_finite())
         || mesh.uvs.iter().flatten().any(|x| !x.is_finite())
@@ -1104,13 +1189,24 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
     {
         return None;
     }
-    let mut pro_super_r = -(2f32.ln()) / p.profile.sqrt().ln();
+    let mut pro_super_r = if p.profile <= 0.0 {
+        PRO_SQUARE_IN_R
+    } else if p.profile >= 0.9999 {
+        PRO_SQUARE_R
+    } else {
+        let r = -(2f32.ln()) / p.profile.sqrt().ln();
+        if !r.is_finite() || r > PRO_SQUARE_R {
+            PRO_SQUARE_R
+        } else if r < 1e-4 {
+            PRO_SQUARE_IN_R
+        } else {
+            r
+        }
+    };
     if (pro_super_r - PRO_CIRCLE_R).abs() < 1e-4 {
         pro_super_r = PRO_CIRCLE_R;
     } else if (pro_super_r - PRO_LINE_R).abs() < 1e-4 {
         pro_super_r = PRO_LINE_R;
-    } else if pro_super_r < 1e-4 {
-        return None;
     }
     let layers: Vec<usize> = mesh
         .uv_maps
@@ -1151,23 +1247,38 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
         Limit::Angle(angle) => (angle + 0.000000175).cos(),
         _ => 0.,
     };
-    for e in 0..bm.edges.len() {
-        let loops = bm.loops_of_edge(e as u32);
-        if loops.len() != 2 {
-            continue;
-        }
-        let tagged = match p.limit {
-            Limit::Angle(_) => {
-                let no = |l: u32| bm.faces.items[bm.loops.items[l as usize].f as usize].no;
-                dot(no(loops[0]), no(loops[1])) < threshold
+    if extra.affect_vertices {
+        for v in 0..bm.verts.len() {
+            let tagged = match p.limit {
+                Limit::Weight => extra
+                    .vert_weights
+                    .as_ref()
+                    .is_some_and(|w| w[v] > 0.0),
+                Limit::None | Limit::Angle(_) => true,
+            };
+            if tagged {
+                bm.verts.items[v].tag = true;
             }
-            Limit::Weight => edge_weights.is_some() && bm.edges.items[e].weight != 0.,
-            Limit::None => true,
-        };
-        if tagged {
-            bm.edges.items[e].tag = true;
-            for v in bm.edges.items[e].v {
-                bm.verts.items[v as usize].tag = true;
+        }
+    } else {
+        for e in 0..bm.edges.len() {
+            let loops = bm.loops_of_edge(e as u32);
+            if loops.len() != 2 {
+                continue;
+            }
+            let tagged = match p.limit {
+                Limit::Angle(_) => {
+                    let no = |l: u32| bm.faces.items[bm.loops.items[l as usize].f as usize].no;
+                    dot(no(loops[0]), no(loops[1])) < threshold
+                }
+                Limit::Weight => edge_weights.is_some() && bm.edges.items[e].weight != 0.,
+                Limit::None => true,
+            };
+            if tagged {
+                bm.edges.items[e].tag = true;
+                for v in bm.edges.items[e].v {
+                    bm.verts.items[v as usize].tag = true;
+                }
             }
         }
     }
@@ -1221,8 +1332,63 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
     // The work stays charged when the bevel declines.
     *remaining = bevel.remaining;
     done.ok()?;
-    bevel.harden_normals();
-    let out = bevel.bm.to_mesh(mesh, &layers);
+    let had_custom_normals = mesh.custom_normals.as_ref().is_some_and(|c| {
+        !matches!(c, ba_blend::mesh::CustomNormals::Encoded(_, v) if v.iter().all(|p| *p == [0, 0]))
+    });
+    bevel.harden_normals(had_custom_normals);
+    let face_str_mode = bevel.extra.face_str_mode;
+    let out_strength = (face_str_mode != 0).then(|| {
+        use weighted_geometry::{
+            FACE_STRENGTH_MEDIUM, FACE_STRENGTH_STRONG, FACE_STRENGTH_WEAK,
+        };
+        bevel
+            .bm
+            .faces
+            .items
+            .iter()
+            .enumerate()
+            .filter(|&(slot, _)| bevel.bm.faces.alive[slot])
+            .map(|(_, f)| {
+                let prev = prior_strength
+                    .and_then(|s| s.get(f.index as usize).copied())
+                    .unwrap_or(FACE_STRENGTH_MEDIUM);
+                match f.fkind {
+                    // F_VERT
+                    3 => FACE_STRENGTH_WEAK,
+                    // F_EDGE
+                    2 => FACE_STRENGTH_MEDIUM,
+                    // F_RECON
+                    1 if face_str_mode >= 2 => FACE_STRENGTH_STRONG,
+                    // F_ORIG
+                    0 if face_str_mode == 3 => FACE_STRENGTH_STRONG,
+                    _ => prev,
+                }
+            })
+            .collect::<Vec<i32>>()
+    });
+    let mut out = bevel.bm.to_mesh(mesh, &layers);
+    if bevel.extra.harden_normals && bevel.p.offset != 0.0 {
+        let mut custom = Vec::with_capacity(out.corner_verts.len());
+        for (slot, f) in bevel.bm.faces.items.iter().enumerate() {
+            if !bevel.bm.faces.alive[slot] {
+                continue;
+            }
+            let mut l = f.l_first;
+            for _ in 0..f.len {
+                let lp = &bevel.bm.loops.items[l as usize];
+                custom.push(lp.custom_no);
+                l = lp.next;
+            }
+        }
+        if let Ok(resolved) =
+            super::super::super::geometry::roundtrip_fan_normals(&out, &custom)
+        {
+            out.custom_normals = Some(ba_blend::mesh::CustomNormals::Float(
+                ba_blend::mesh::MeshDomain::Corner,
+                resolved,
+            ));
+        }
+    }
     (out.positions
         .iter()
         .flatten()
@@ -1233,5 +1399,5 @@ pub(in crate::blend_bridge::eval) fn apply_with_extra(
                 .flat_map(|layer| layer.values.iter().flatten()),
         )
         .all(|x| x.is_finite()))
-    .then_some(out)
+    .then_some((out, out_strength))
 }
