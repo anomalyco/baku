@@ -134,11 +134,12 @@ fn block(b: Block) -> mat3x3f {
     return mat3x3f(b.m[0], b.m[1], b.m[2], b.m[3], b.m[4], b.m[5], b.m[6], b.m[7], b.m[8]);
 }
 
-fn own_response(i: u32) -> mat3x3f {
+// Response of a node to its own stress. Its block comes first in its row.
+fn own_response(i: u32, s: Sum) -> mat3x3f {
     let g = gives[i];
     let rate = u.time.z * u.time.z;
-    let s = sums[i];
-    return full(s.line + rate * vec3f(g[0], g[1], g[2]), s.mixed + rate * vec3f(g[3], g[4], g[5]));
+    let m = full(s.line + rate * vec3f(g[0], g[1], g[2]), s.mixed + rate * vec3f(g[3], g[4], g[5]));
+    return m + block(blocks[starts[i]]);
 }
 
 @compute @workgroup_size(64)
@@ -146,14 +147,19 @@ fn ease(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if i >= arrayLength(&sums) || i + 1u >= arrayLength(&starts) { return; }
     if starts[i] == starts[i + 1u] { return; }
-    var own = own_response(i);
+    let sum = sums[i];
+    let own = own_response(i, sum);
     let stress = stress_in[i].xyz;
-    var left = -sums[i].strain - own * stress;
-    for (var k = starts[i]; k < starts[i + 1u]; k++) {
-        let b = blocks[k];
-        let m = block(b);
-        left -= m * stress_in[b.node].xyz;
-        if b.node == i { own += m; }
+    var left = -sum.strain - own * stress;
+    // Four at a time, so that the reads do not wait for each other.
+    let end = starts[i + 1u];
+    for (var k = starts[i] + 1u; k < end; k += 4u) {
+        let a = blocks[k];
+        let b = blocks[k + 1u];
+        let c = blocks[k + 2u];
+        let d = blocks[k + 3u];
+        left -= block(a) * stress_in[a.node].xyz + block(b) * stress_in[b.node].xyz
+            + block(c) * stress_in[c.node].xyz + block(d) * stress_in[d.node].xyz;
     }
     stress_out[i] = vec4f(stress + pace[0] * solve3(own, left), 0.);
 }
@@ -170,25 +176,33 @@ var<workgroup> next: array<vec3f, ROOM>;
 fn solve_all(@builtin(local_invocation_index) lane: u32) {
     let count = arrayLength(&starts) - 1u;
     for (var i = lane; i < count; i += 256u) {
-        let g = gives[i];
-        let rate = u.time.z * u.time.z;
+        let first = starts[i];
+        let last = starts[i + 1u];
+        if first == last {
+            node[i] = Node(vec3f(0.), first, vec3f(0.), last, vec3f(1.), vec3f(0.));
+            continue;
+        }
         let s = sums[i];
-        var line = s.line + rate * vec3f(g[0], g[1], g[2]);
-        var mixed = s.mixed + rate * vec3f(g[3], g[4], g[5]);
-        node[i] = Node(vec3f(0.), starts[i], s.strain, starts[i + 1u], line, mixed);
+        let own = own_response(i, s);
+        node[i] = Node(
+            vec3f(0.), first, s.strain, last,
+            vec3f(own[0][0], own[1][1], own[2][2]), vec3f(own[0][1], own[0][2], own[1][2]),
+        );
     }
     for (var step = 0u; step < STEPS; step++) {
         workgroupBarrier();
         for (var i = lane; i < count; i += 256u) {
             let n = node[i];
             if n.first == n.last { continue; }
-            var own = full(n.line, n.mixed);
+            let own = full(n.line, n.mixed);
             var left = -n.strain - own * n.stress;
-            for (var k = n.first; k < n.last; k++) {
-                let b = blocks[k];
-                let m = block(b);
-                left -= m * node[b.node].stress;
-                if b.node == i { own += m; }
+            for (var k = n.first + 1u; k < n.last; k += 4u) {
+                let a = blocks[k];
+                let b = blocks[k + 1u];
+                let c = blocks[k + 2u];
+                let d = blocks[k + 3u];
+                left -= block(a) * node[a.node].stress + block(b) * node[b.node].stress
+                    + block(c) * node[c.node].stress + block(d) * node[d.node].stress;
             }
             next[i] = n.stress + paces[step] * solve3(own, left);
         }
