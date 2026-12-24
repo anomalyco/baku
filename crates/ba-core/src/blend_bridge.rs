@@ -10,6 +10,8 @@ mod eval;
 mod eval_plan;
 mod generated;
 mod geometry;
+mod grease_pencil;
+pub use grease_pencil::{GpCacheStats, cache_stats as gp_cache_stats};
 mod groups;
 mod image;
 pub use image::texture;
@@ -932,6 +934,8 @@ fn time_modifier(kind: &str) -> bool {
             | "WAVE"
             | "BUILD"
             | "EXPLODE"
+            | "GP_TIME"
+            | "GP_NOISE"
     )
 }
 
@@ -960,6 +964,9 @@ fn scene_has_time_mods(
         return true;
     }
     if blend.ids("VO").any(|vol| vol.int("is_sequence") != 0) {
+        return true;
+    }
+    if blend.ids("GP").next().is_some() {
         return true;
     }
     blend.ids("ME").any(|mesh| {
@@ -2511,6 +2518,20 @@ fn lower_impl(
         frame,
         &mut remaining,
         &nodes_context,
+    )?;
+    grease_pencil::stage(
+        blend,
+        dir,
+        &mut scene,
+        &objects,
+        membership.as_ref(),
+        &worlds,
+        &poses,
+        document_id,
+        namespace,
+        frame,
+        &mut used_meshes,
+        &mut warnings,
     )?;
     attach_object_attributes(blend, &mut scene, &objects, namespace, &dupli_order)?;
     if blend.evaluation() == ba_blend::scene::InstanceMode::Render {

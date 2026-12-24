@@ -600,6 +600,85 @@ fn deform(
     )
 }
 
+/// Deform arbitrary object-space points (e.g. Grease Pencil v3 strokes) with a
+/// Blender `Lattice` object, applying optional per-point influence weights.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend_bridge) fn deform_points(
+    file: &Blend<'_>,
+    lattice_old: u64,
+    positions: &[[f32; 3]],
+    point_weights: Option<&[f32]>,
+    strength: f32,
+    target_world: Mat4,
+    lattice_world: Mat4,
+    poses: &std::collections::HashMap<u64, crate::blend_bridge::rigs::Pose>,
+) -> Option<Vec<[f32; 3]>> {
+    if lattice_old == 0 || !strength.is_finite() {
+        return None;
+    }
+    let lattice_object = file.get(lattice_old).filter(|v| v.ty() == "Object")?;
+    if lattice_object.int("type") != OB_LATTICE {
+        return None;
+    }
+    let proxy = Mesh {
+        positions: positions.to_vec(),
+        ..Mesh::default()
+    };
+    let deformed = if let Some(rig) = armature_of(lattice_object) {
+        let pose = poses.get(&rig)?;
+        let hooks = Hooks {
+            rig,
+            pose,
+            world: lattice_world,
+        };
+        deform_with_params(
+            file,
+            0,
+            strength,
+            "",
+            lattice_object,
+            &proxy,
+            positions,
+            target_world,
+            lattice_world,
+            Some(&hooks),
+        )?
+    } else {
+        deform_with_params(
+            file,
+            0,
+            strength,
+            "",
+            lattice_object,
+            &proxy,
+            positions,
+            target_world,
+            lattice_world,
+            None,
+        )?
+    };
+    if let Some(weights) = point_weights
+        && weights.len() == positions.len()
+    {
+        return Some(
+            positions
+                .iter()
+                .zip(deformed.iter())
+                .zip(weights.iter())
+                .map(|((orig, def), &w)| {
+                    let w = w.clamp(0.0, 1.0);
+                    [
+                        orig[0] + (def[0] - orig[0]) * w,
+                        orig[1] + (def[1] - orig[1]) * w,
+                        orig[2] + (def[2] - orig[2]) * w,
+                    ]
+                })
+                .collect(),
+        );
+    }
+    Some(deformed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deform_with_owner_world(
     file: &Blend<'_>,
@@ -613,10 +692,37 @@ fn deform_with_owner_world(
 ) -> Option<Vec<[f32; 3]>> {
     let flags = value.int("flag");
     let strength = value.float("strength");
+    let group_name = value.string("name");
+    deform_with_params(
+        file,
+        flags,
+        strength,
+        group_name,
+        lattice_object,
+        mesh,
+        positions,
+        target_world,
+        lattice_world,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deform_with_params(
+    file: &Blend<'_>,
+    flags: i64,
+    strength: f32,
+    group_name: &str,
+    lattice_object: Value<'_>,
+    mesh: &Mesh,
+    positions: &[[f32; 3]],
+    target_world: Mat4,
+    lattice_world: Mat4,
+    hooks: Option<&Hooks<'_>>,
+) -> Option<Vec<[f32; 3]>> {
     if flags & !LATTICE_INVERT_VGROUP != 0 || !strength.is_finite() {
         return None;
     }
-    let group_name = value.string("name");
     let data_ptr = lattice_object.ptr("data");
     if data_ptr == 0 {
         return None;

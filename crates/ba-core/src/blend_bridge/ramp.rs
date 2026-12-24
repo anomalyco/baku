@@ -239,6 +239,21 @@ pub(super) fn interpolate(band: &ColorRamp) -> bool {
     band.interpolation != INTERP_CONSTANT
 }
 
+/// Evaluate a Blender `ColorRamp` at `t` in `[0, 1]`.
+pub(super) fn evaluate(band: &ColorRamp, t: f32) -> [f32; 4] {
+    if band.stops.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let stops = sorted_stops(band);
+    eval(
+        &stops,
+        band.interpolation,
+        band.hue_interpolation,
+        band.color_mode,
+        t.clamp(0.0, 1.0),
+    )
+}
+
 pub(super) fn ramp(scene: &mut Scene, band: &ColorRamp) -> Result<Value> {
     ensure!(!band.stops.is_empty(), "empty color ramp");
     let stops = sorted_stops(band);
