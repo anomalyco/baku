@@ -17,6 +17,7 @@ pub use geometry::smooth_by_angle;
 pub use surface::{add_medium, add_smoke, add_smoke_ex, material_graph};
 mod modifiers;
 mod operations;
+pub mod osl;
 mod ramp;
 mod rigs;
 mod shapes;
@@ -807,6 +808,7 @@ fn is_material_asset(data: &[u8]) -> bool {
         b"BACL0001",
         b"BACL0002",
         b"BACRV001",
+        b"BAOSL001",
     ]
     .into_iter()
     .any(|magic| data.starts_with(magic))

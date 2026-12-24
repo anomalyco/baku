@@ -504,6 +504,20 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   // A lease supplies local-space positions. Keep transforms on the TLAS.
   scene_params.bvh_type = (live || leased) ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
   scene_params.use_texture_cache = false;
+  std::vector<uint8_t> pre_descriptor, pre_arena;
+  std::unique_ptr<Store> pre_store;
+  if (!live) {
+    pre_descriptor = load(options.at("--scene"));
+    pre_arena = load(options.at("--arena"));
+    pre_store = std::make_unique<Store>(pre_descriptor, pre_arena);
+    if (pre_store->has_osl_asset()) {
+#ifdef WITH_OSL
+      scene_params.shadingsystem = SHADINGSYSTEM_OSL;
+#else
+      throw std::runtime_error("OSL ShaderNodeScript requires ba-cycles-worker built with WITH_CYCLES_OSL");
+#endif
+    }
+  }
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles device initialization failed");
   checkpoint("session");
@@ -514,9 +528,7 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
   Settings settings;
   Sync sync;
   {
-    auto descriptor = load(options.at("--scene"));
-    auto arena = load(options.at("--arena"));
-    Store store(descriptor, arena);
+    Store &store = *pre_store;
     settings = populate(*session.scene, store, scratch.path, sync);
     check_gpu_work(gpu_work_states(*session.device), settings.width, settings.height,
                    settings.samples);
@@ -530,6 +542,11 @@ ba-cycles-worker --dump-node-registry | --version [--features] | --features | --
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
               << ",\"slabs\":" << store.entries.size() << "}\n";
+    pre_store.reset();
+    pre_descriptor.clear();
+    pre_descriptor.shrink_to_fit();
+    pre_arena.clear();
+    pre_arena.shrink_to_fit();
   }
   if (validate)
     return 0;

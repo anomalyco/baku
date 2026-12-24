@@ -269,28 +269,46 @@ fn sample_actions(
     let mut animated = HashMap::new();
     for o in objects.iter() {
         let Some(raw) = file.get(o.old) else { continue };
-        let Some(data) = action::anim_data(raw) else {
-            continue;
-        };
-        if data.action == 0 && data.tracks.is_empty() {
+        let has_drivers = raw
+            .follow("adt")
+            .is_some_and(|adt| adt.ptr("drivers.first") != 0);
+        let data = action::anim_data(raw);
+        let has_action = data
+            .as_ref()
+            .is_some_and(|d| d.action != 0 || !d.tracks.is_empty());
+        if !has_action && !has_drivers {
             continue;
         }
-        let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
-            if let Some(pair) = cached_actions {
-                pair
-            } else {
-                let (acts, st) = owned_actions.get_or_insert_with(|| {
-                    let actions: Vec<_> = file.actions().collect();
-                    let stacks = fmodifier::stacks(file, &actions);
-                    (actions, stacks)
-                });
-                (acts.as_slice(), st)
-            };
-        let Ok(values) =
-            action::evaluate_with(&data, actions, frame, &action::Values::new(), stacks)
-        else {
+        let mut values = action::Values::new();
+        if has_action && let Some(data) = &data {
+            let (actions, stacks): (&[ba_blend::rig::Action], &fmodifier::Stacks) =
+                if let Some(pair) = cached_actions {
+                    pair
+                } else {
+                    let (acts, st) = owned_actions.get_or_insert_with(|| {
+                        let actions: Vec<_> = file.actions().collect();
+                        let stacks = fmodifier::stacks(file, &actions);
+                        (actions, stacks)
+                    });
+                    (acts.as_slice(), st)
+                };
+            if let Ok(sampled) =
+                action::evaluate_with(data, actions, frame, &action::Values::new(), stacks)
+            {
+                values = sampled;
+            }
+        }
+        if has_drivers
+            && let Ok(drivers) = ba_anim::driver::Drivers::read_at(raw, frame)
+        {
+            let mut driven = values.clone();
+            if drivers.evaluate(frame, &mut driven).is_ok() {
+                values = driven;
+            }
+        }
+        if values.is_empty() {
             continue;
-        };
+        }
         if raw.ptr("constraints.first") != 0 {
             for ((path, index), &value) in &values {
                 if matches!(*index, 0 | -1)

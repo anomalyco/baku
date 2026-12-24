@@ -733,6 +733,47 @@ fn graph_with_context(
     {
         warn_unsupported(warnings, &mut warned_nodes, context, node, &active.name, "Volume");
     }
+    let force_osl_runtime = std::env::var_os("BAKU_FORCE_OSL")
+        .is_some_and(|v| v == "1" || v == "true" || v == "TRUE");
+    let expand_script = |node: &BlenderNode,
+                         graph: &mut MaterialGraph,
+                         next_id: &mut u32,
+                         staged: &mut Vec<(ba_scene_graph::H, Vec<u8>)>|
+     -> Option<super::osl::LoweredScript> {
+        let original;
+        let mut owner = (file, dir);
+        let target = if let Some(&old) = flat.as_ref().and_then(|f| f.original.get(&node.old)) {
+            if let Some((source, base)) = libraries.owner(node.old) {
+                owner = (source, base);
+            }
+            original = BlenderNode {
+                old,
+                ..node.clone()
+            };
+            &original
+        } else {
+            node
+        };
+        let linked: std::collections::HashSet<u64> = node
+            .inputs
+            .iter()
+            .filter(|s| sources.upstream(node, s).is_some())
+            .map(|s| s.old)
+            .collect();
+        let mut lowered = super::osl::lower_script_node(
+            owner.0,
+            target,
+            owner.1,
+            &linked,
+            graph,
+            next_id,
+            force_osl_runtime,
+        )?;
+        if let Some(asset) = lowered.asset.take() {
+            staged.push(asset);
+        }
+        Some(lowered)
+    };
     let mut lower = |root: Option<(&BlenderNode, &Socket)>,
                      inlet: &'static str,
                      method: &'static str,
@@ -748,153 +789,354 @@ fn graph_with_context(
         } else {
             "Surface"
         };
-        let pointiness = shader_attributes::pointiness_socket(root, &socket.identifier);
-        let def = if pointiness {
-            Some(shader_attributes::curvature())
-        } else {
-            definition(root, scene)?
-        };
-        let Some(def) = def else {
-            warn_unsupported(
-                warnings,
-                &mut warned_nodes,
-                context,
-                root,
-                &active.name,
-                target_socket,
-            );
-            return Ok(None);
-        };
-        let Some(out) = def.outlet(root, socket) else {
-            let message = format!(
-                "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
-                root.name, root.idname, socket.name, active.name, target_socket
-            );
-            if !warnings.contains(&message) {
-                warnings.push(message);
-            }
-            return Ok(None);
-        };
         let mut graph = MaterialGraph {
             nodes: BTreeMap::new(),
-            links: vec![Link {
-                src: 1,
-                out,
-                dst: 0,
-                inlet,
-            }],
+            links: Vec::new(),
         };
+        let mut next_id = 1u32;
         // Keep definitions, not just node IDs: one node can feed several
         // distinct outputs to different sockets in the same DAG.
-        let mut ids = HashMap::from([((root.old, pointiness), 1u32)]);
-        let mut pending = vec![(root, def)];
-        let mut index = 0;
-        while index < pending.len() {
-            let (node, def) = &mut pending[index];
-            let node = *node;
-            let inputs = std::mem::take(&mut def.inputs);
-            let mut record = Node {
-                ty: def.node.ty,
-                params: std::mem::take(&mut def.node.params),
+        let mut ids: HashMap<(u64, bool), usize> = HashMap::new();
+        let mut pending: Vec<(u32, &BlenderNode, Definition)> = Vec::new();
+        let mut script_outputs: HashMap<u64, HashMap<String, (u32, &'static str)>> = HashMap::new();
+        let mut script_sinks: Vec<(&BlenderNode, u64, u32, &'static str, LinkKind)> = Vec::new();
+        let mut used_script = false;
+
+        let (root_src, root_out) = if root.idname == "ShaderNodeScript" {
+            let Some(lowered) = expand_script(root, &mut graph, &mut next_id, &mut staged) else {
+                warn_unsupported(
+                    warnings,
+                    &mut warned_nodes,
+                    context,
+                    root,
+                    &active.name,
+                    target_socket,
+                );
+                return Ok(None);
             };
-            for (port, inlet) in inputs {
-                let Some(input) = port.resolve(&node.inputs) else {
-                    continue;
-                };
-                let Some(kind) = record.input_kind(inlet) else {
-                    continue;
-                };
-                if let Some(value) = default_value(node, record.ty, inlet, input, kind) {
-                    record.params.insert(inlet, value);
+            used_script = true;
+            for (sock_old, dst, dst_inlet, kind) in lowered.input_sinks {
+                script_sinks.push((root, sock_old, dst, dst_inlet, kind));
+            }
+            let found = lowered
+                .outputs
+                .get(&socket.identifier)
+                .or_else(|| lowered.outputs.get(&socket.name))
+                .copied();
+            script_outputs.insert(root.old, lowered.outputs);
+            let Some(pair) = found else {
+                let message = format!(
+                    "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                    root.name, root.idname, socket.name, active.name, target_socket
+                );
+                if !warnings.contains(&message) {
+                    warnings.push(message);
                 }
-                let Some((source, socket)) = sources.upstream(node, input) else {
+                return Ok(None);
+            };
+            pair
+        } else {
+            let pointiness = shader_attributes::pointiness_socket(root, &socket.identifier);
+            let def = if pointiness {
+                Some(shader_attributes::curvature())
+            } else {
+                definition(root, scene)?
+            };
+            let Some(def) = def else {
+                warn_unsupported(
+                    warnings,
+                    &mut warned_nodes,
+                    context,
+                    root,
+                    &active.name,
+                    target_socket,
+                );
+                return Ok(None);
+            };
+            let Some(out) = def.outlet(root, socket) else {
+                let message = format!(
+                    "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                    root.name, root.idname, socket.name, active.name, target_socket
+                );
+                if !warnings.contains(&message) {
+                    warnings.push(message);
+                }
+                return Ok(None);
+            };
+            let id = next_id;
+            next_id += 1;
+            ids.insert((root.old, pointiness), 0);
+            pending.push((id, root, def));
+            (id, out)
+        };
+        graph.links.push(Link {
+            src: root_src,
+            out: root_out,
+            dst: 0,
+            inlet,
+        });
+
+        let mut index = 0usize;
+        let mut sink_index = 0usize;
+        while index < pending.len() || sink_index < script_sinks.len() {
+            while index < pending.len() {
+                let (node_id, node, def) = &mut pending[index];
+                let node_id = *node_id;
+                let node = *node;
+                let inputs = std::mem::take(&mut def.inputs);
+                let mut record = Node {
+                    ty: def.node.ty,
+                    params: std::mem::take(&mut def.node.params),
+                };
+                for (port, inlet) in inputs {
+                    let Some(input) = port.resolve(&node.inputs) else {
+                        continue;
+                    };
+                    let Some(kind) = record.input_kind(inlet) else {
+                        continue;
+                    };
+                    if let Some(value) = default_value(node, record.ty, inlet, input, kind) {
+                        record.params.insert(inlet, value);
+                    }
+                    let Some((source, socket)) = sources.upstream(node, input) else {
+                        continue;
+                    };
+                    if is_volume(source) && !volume_context {
+                        // A volume closure is not a surface or a numeric value.
+                        continue;
+                    }
+                    // Fold simple constants, but let Cycles perform all changing
+                    // or colour-space-dependent conversions via ShaderGraph::connect.
+                    let color = matches!(kind, LinkKind::Color | LinkKind::Vector);
+                    let value = match source.idname.as_str() {
+                        "NodeReroute" | "ShaderNodeValue" => numeric(socket, kind),
+                        "ShaderNodeRGB"
+                            if color || matches!(socket.default, SocketValue::Vector(_)) =>
+                        {
+                            numeric(socket, kind)
+                        }
+                        "ShaderNodeMix" | "ShaderNodeMixRGB"
+                            if !matches!(kind, LinkKind::Closure | LinkKind::Integer)
+                                && flat.is_none()
+                                && !source
+                                    .inputs
+                                    .iter()
+                                    .any(|s| sources.links.contains_key(&(source.old, s.old))) =>
+                        {
+                            source.mix().and_then(|m| mix_value(m, color))
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        record.params.insert(inlet, value);
+                        continue;
+                    }
+                    let (src, out) = if source.idname == "ShaderNodeScript" {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            script_outputs.entry(source.old)
+                        {
+                            let Some(lowered) =
+                                expand_script(source, &mut graph, &mut next_id, &mut staged)
+                            else {
+                                warn_unsupported(
+                                    warnings,
+                                    &mut warned_nodes,
+                                    context,
+                                    source,
+                                    &node.name,
+                                    &input.name,
+                                );
+                                continue;
+                            };
+                            used_script = true;
+                            for (sock_old, dst, dst_inlet, skind) in lowered.input_sinks {
+                                script_sinks.push((source, sock_old, dst, dst_inlet, skind));
+                            }
+                            entry.insert(lowered.outputs);
+                        }
+                        let outs = &script_outputs[&source.old];
+                        let Some(&pair) = outs
+                            .get(&socket.identifier)
+                            .or_else(|| outs.get(&socket.name))
+                        else {
+                            let message = format!(
+                                "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                                source.name, source.idname, socket.name, node.name, input.name
+                            );
+                            if !warnings.contains(&message) {
+                                warnings.push(message);
+                            }
+                            continue;
+                        };
+                        pair
+                    } else {
+                        let pointiness =
+                            shader_attributes::pointiness_socket(source, &socket.identifier);
+                        if let Some(&pidx) = ids.get(&(source.old, pointiness)) {
+                            let (src_id, _, ref pdef) = pending[pidx];
+                            let Some(out) = pdef.outlet(source, socket) else {
+                                continue;
+                            };
+                            (src_id, out)
+                        } else {
+                            let definition = if pointiness {
+                                Some(shader_attributes::curvature())
+                            } else {
+                                definition(source, scene)?
+                            };
+                            let Some(def) = definition else {
+                                warn_unsupported(
+                                    warnings,
+                                    &mut warned_nodes,
+                                    context,
+                                    source,
+                                    &node.name,
+                                    &input.name,
+                                );
+                                continue;
+                            };
+                            let Some(out) = def.outlet(source, socket) else {
+                                let message = format!(
+                                    "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
+                                    source.name, source.idname, socket.name, node.name, input.name
+                                );
+                                if !warnings.contains(&message) {
+                                    warnings.push(message);
+                                }
+                                continue;
+                            };
+                            let src = next_id;
+                            next_id += 1;
+                            let pidx = pending.len();
+                            pending.push((src, source, def));
+                            ids.insert((source.old, pointiness), pidx);
+                            (src, out)
+                        }
+                    };
+                    record.params.remove(inlet);
+                    graph.links.push(Link {
+                        src,
+                        out,
+                        dst: node_id,
+                        inlet,
+                    });
+                }
+                graph.nodes.insert(node_id, record);
+                index += 1;
+            }
+            while sink_index < script_sinks.len() {
+                let (snode, sock_old, dst_id, dst_inlet, kind) = script_sinks[sink_index];
+                sink_index += 1;
+                let Some(input) = snode.inputs.iter().find(|s| s.old == sock_old) else {
+                    continue;
+                };
+                let Some((source, socket)) = sources.upstream(snode, input) else {
                     continue;
                 };
                 if is_volume(source) && !volume_context {
-                    // A volume closure is not a surface or a numeric value.
                     continue;
                 }
-                // Fold simple constants, but let Cycles perform all changing
-                // or colour-space-dependent conversions via ShaderGraph::connect.
                 let color = matches!(kind, LinkKind::Color | LinkKind::Vector);
-                let value = match source.idname.as_str() {
+                let folded = match source.idname.as_str() {
                     "NodeReroute" | "ShaderNodeValue" => numeric(socket, kind),
                     "ShaderNodeRGB"
                         if color || matches!(socket.default, SocketValue::Vector(_)) =>
                     {
                         numeric(socket, kind)
                     }
-                    "ShaderNodeMix" | "ShaderNodeMixRGB"
-                        if !matches!(kind, LinkKind::Closure | LinkKind::Integer)
-                            && flat.is_none()
-                            && !source
-                                .inputs
-                                .iter()
-                                .any(|s| sources.links.contains_key(&(source.old, s.old))) =>
-                    {
-                        source.mix().and_then(|m| mix_value(m, color))
-                    }
                     _ => None,
                 };
-                if let Some(value) = value {
-                    record.params.insert(inlet, value);
+                if let Some(value) = folded {
+                    if let Some(dst_node) = graph.nodes.get_mut(&dst_id) {
+                        dst_node.params.insert(dst_inlet, value);
+                    }
                     continue;
                 }
-                let pointiness = shader_attributes::pointiness_socket(source, &socket.identifier);
-                let (src, out) = if let Some(&src) = ids.get(&(source.old, pointiness)) {
-                    let Some(out) = pending[src as usize - 1].1.outlet(source, socket) else {
-                        continue;
-                    };
-                    (src, out)
-                } else {
-                    let definition = if pointiness {
-                        Some(shader_attributes::curvature())
-                    } else {
-                        definition(source, scene)?
-                    };
-                    let Some(def) = definition else {
-                        warn_unsupported(
-                            warnings,
-                            &mut warned_nodes,
-                            context,
-                            source,
-                            &node.name,
-                            &input.name,
-                        );
-                        continue;
-                    };
-                    let Some(out) = def.outlet(source, socket) else {
-                        let message = format!(
-                            "{context}: shader node '{}' ({}) output '{}' connected to '{}.{}' could not be lowered and was skipped",
-                            source.name, source.idname, socket.name, node.name, input.name
-                        );
-                        if !warnings.contains(&message) {
-                            warnings.push(message);
+                let (src, out) = if source.idname == "ShaderNodeScript" {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        script_outputs.entry(source.old)
+                    {
+                        let Some(lowered) =
+                            expand_script(source, &mut graph, &mut next_id, &mut staged)
+                        else {
+                            warn_unsupported(
+                                warnings,
+                                &mut warned_nodes,
+                                context,
+                                source,
+                                &snode.name,
+                                &input.name,
+                            );
+                            continue;
+                        };
+                        used_script = true;
+                        for (so, d, di, sk) in lowered.input_sinks {
+                            script_sinks.push((source, so, d, di, sk));
                         }
+                        entry.insert(lowered.outputs);
+                    }
+                    let outs = &script_outputs[&source.old];
+                    let Some(&pair) = outs
+                        .get(&socket.identifier)
+                        .or_else(|| outs.get(&socket.name))
+                    else {
                         continue;
                     };
-                    pending.push((source, def));
-                    let src = pending.len() as u32;
-                    ids.insert((source.old, pointiness), src);
-                    (src, out)
+                    pair
+                } else {
+                    let pointiness =
+                        shader_attributes::pointiness_socket(source, &socket.identifier);
+                    if let Some(&pidx) = ids.get(&(source.old, pointiness)) {
+                        let (src_id, _, ref pdef) = pending[pidx];
+                        let Some(out) = pdef.outlet(source, socket) else {
+                            continue;
+                        };
+                        (src_id, out)
+                    } else {
+                        let definition = if pointiness {
+                            Some(shader_attributes::curvature())
+                        } else {
+                            definition(source, scene)?
+                        };
+                        let Some(def) = definition else {
+                            warn_unsupported(
+                                warnings,
+                                &mut warned_nodes,
+                                context,
+                                source,
+                                &snode.name,
+                                &input.name,
+                            );
+                            continue;
+                        };
+                        let Some(out) = def.outlet(source, socket) else {
+                            continue;
+                        };
+                        let src = next_id;
+                        next_id += 1;
+                        let pidx = pending.len();
+                        pending.push((src, source, def));
+                        ids.insert((source.old, pointiness), pidx);
+                        (src, out)
+                    }
                 };
-                record.params.remove(inlet);
+                if let Some(dst_node) = graph.nodes.get_mut(&dst_id) {
+                    dst_node.params.remove(dst_inlet);
+                }
                 graph.links.push(Link {
                     src,
                     out,
-                    dst: index as u32 + 1,
-                    inlet,
+                    dst: dst_id,
+                    inlet: dst_inlet,
                 });
             }
-            graph.nodes.insert(index as u32 + 1, record);
-            index += 1;
         }
         if inlet == "displacement" && method != "bump" {
-            let root_ty = graph.nodes.get(&1).map(|n| n.ty).unwrap_or("");
+            let root_ty = graph.nodes.get(&root_src).map(|n| n.ty).unwrap_or("");
             if matches!(root_ty, "displacement" | "vector_displacement") {
                 graph
                     .nodes
-                    .get_mut(&1)
+                    .get_mut(&root_src)
                     .unwrap()
                     .params
                     .insert("displacement_method", Value::Enum(method.to_owned()));
@@ -919,7 +1161,7 @@ fn graph_with_context(
                     .context("missing displacement output link")?
                     .out;
                 graph.links.push(Link {
-                    src: 1,
+                    src: root_src,
                     out,
                     dst: id,
                     inlet: "vector",
@@ -933,7 +1175,8 @@ fn graph_with_context(
                 link.out = "displacement";
             }
         }
-        for (index, (_, def)) in pending.iter_mut().enumerate() {
+        for (node_id, _, def) in &mut pending {
+            let node_id = *node_id;
             if let Some(bytes) = def.curve.take() {
                 let hash = ba_scene_graph::wire::slab_hash(13, 1, 1, bytes.len() as u64, &bytes);
                 staged.push((hash, bytes));
@@ -949,7 +1192,7 @@ fn graph_with_context(
                     } else {
                         "color"
                     },
-                    dst: index as u32 + 1,
+                    dst: node_id,
                     inlet: "b",
                 });
             }
@@ -962,12 +1205,14 @@ fn graph_with_context(
                     bytes[..8].copy_from_slice(b"BACL0002");
                     bytes.extend(binding);
                 }
-                let Some(hash) = shader_closure::attach(&mut graph, index as u32 + 1, &mut bytes)
-                else {
+                let Some(hash) = shader_closure::attach(&mut graph, node_id, &mut bytes) else {
                     return Ok(None);
                 };
                 staged.push((hash, bytes));
             }
+        }
+        if used_script {
+            super::osl::prune_and_compact(&mut graph);
         }
         // A malformed material must not prevent other objects from importing.
         // The encoder checks exact socket tags, reachability, cycles and the

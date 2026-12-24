@@ -92,6 +92,15 @@ public:
   Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);
   Reader stream(const Hash &h, uint16_t format, size_t count);
   void finish() const;
+  bool has_osl_asset() const
+  {
+    for (const auto &[_, e] : entries) {
+      if (e.kind == 13 && e.payload.size() >= 8 &&
+          std::equal(e.payload.begin(), e.payload.begin() + 8, "BAOSL001"))
+        return true;
+    }
+    return false;
+  }
 };
 
 struct MeshColor {
@@ -177,7 +186,7 @@ struct TextureAsset {
   std::vector<PixelTile> pixels;
   std::string path, ies;
   std::vector<int> tiles;
-  std::vector<uint8_t> sky, closure, curve;
+  std::vector<uint8_t> sky, closure, curve, osl;
   Hash volume_binding{};
   uint32_t alpha = 0;
   bool operator==(const TextureAsset &) const = default;

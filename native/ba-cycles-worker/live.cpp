@@ -215,6 +215,13 @@ void bake_request(const Request &job, SessionParams params, const fs::path &scra
   SceneParams scene_params;
   scene_params.use_texture_cache = false;
   scene_params.bvh_type = BVH_TYPE_STATIC;
+  if (store.has_osl_asset()) {
+#ifdef WITH_OSL
+    scene_params.shadingsystem = SHADINGSYSTEM_OSL;
+#else
+    throw std::runtime_error("OSL ShaderNodeScript requires ba-cycles-worker built with WITH_CYCLES_OSL");
+#endif
+  }
   params.use_sample_subset = false;
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles bake device initialization failed");

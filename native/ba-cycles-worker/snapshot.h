@@ -125,6 +125,10 @@ static TextureAsset stage_texture(Bytes data, const fs::path &scratch, const Has
     payload.assign(data.begin(), data.end());
     return result;
   }
+  if (starts(data, "BAOSL001")) {
+    result.osl.assign(data.begin(), data.end());
+    return result;
+  }
   if (starts(data, "BASKY001")) {
     require(data.size() == 68, "invalid sky asset");
     result.sky.assign(data.begin(), data.end());
@@ -992,7 +996,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
         (std::equal(data.begin(), data.begin() + 8, "BACRV001") ||
          std::equal(data.begin(), data.begin() + 8, "BACL0001") ||
          std::equal(data.begin(), data.begin() + 8, "BACL0002") ||
-         std::equal(data.begin(), data.begin() + 8, "BASKY001"));
+         std::equal(data.begin(), data.begin() + 8, "BASKY001") ||
+         std::equal(data.begin(), data.begin() + 8, "BAOSL001"));
     auto [slot, inserted] = assets.try_emplace(h);
     require(inserted, "duplicate asset");
     if (auto found = sync.images.find(h); found != sync.images.end())

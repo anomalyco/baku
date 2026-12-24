@@ -79,7 +79,7 @@ files = sorted(pkg.rglob('*'))
 for p in files:
     rel = p.relative_to(pkg)
     check(not p.is_symlink() and (p.is_file() or p.is_dir()), f'Unexpected entry: {p}')
-    check(rel.parts[0] in {'lib', 'source', 'license', 'colormanagement', exe.name}, f'Unexpected file: {p}')
+    check(rel.parts[0] in {'lib', 'source', 'shader', 'license', 'colormanagement', exe.name}, f'Unexpected file: {p}')
     check(not forbidden.search(p.name), f'Forbidden file: {p}')
     if p == exe or (p.parent == pkg / 'lib' and not p.name.startswith('kernel_')):
         inspect(p)
