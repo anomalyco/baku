@@ -11,6 +11,8 @@ use std::sync::Arc;
 /// Commit with [`NativeEngine::apply_fields`]. Dropping a batch discards its writes.
 pub struct FieldEdits {
     source: Arc<crate::blend_bridge::BlendSidecar>,
+    /// Holds the laid-out view of an edited source, which fields come from.
+    lazy: Arc<super::LazyDoc>,
     writes: Vec<(Key, usize, Vec<u8>)>,
 }
 
@@ -19,6 +21,7 @@ impl NativeEngine {
     pub fn field_edits(&self) -> FieldEdits {
         FieldEdits {
             source: self.doc.file.clone(),
+            lazy: self.doc.lazy.clone(),
             writes: Vec::new(),
         }
     }
@@ -64,8 +67,11 @@ enum FieldType {
 
 impl FieldEdits {
     fn stage(&mut self, field: Value<'_>, kind: FieldType, bytes: Vec<u8>) -> Result<()> {
-        let file = self.source.blend();
         let invalid = || ShimError::value("expected a field of the current authored document");
+        let file = match self.source.blend() {
+            live if live.is_edited() => self.lazy.laid_out.get().ok_or_else(invalid)?,
+            live => live,
+        };
         if !std::ptr::eq(field.file(), file) || field.bytes().len() != bytes.len() {
             return Err(invalid());
         }

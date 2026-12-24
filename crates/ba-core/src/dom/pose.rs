@@ -41,7 +41,7 @@ impl NativeEngine {
     /// bones in depth-first order. Does not touch the document when the pose already matches.
     pub fn ensure_object_pose(&mut self, object: Handle) -> Result<Option<Handle>> {
         let (armature, up_to_date) = {
-            let obj = self.value(object)?;
+            let obj = self.live_value(object)?;
             if obj.ty() != "Object" {
                 return Ok(None);
             }
@@ -52,7 +52,7 @@ impl NativeEngine {
             let bones = self.bones(arm_handle)?;
             let mut bone_specs = Vec::with_capacity(bones.len());
             for &b in &bones {
-                let bv = self.value(b)?;
+                let bv = self.live_value(b)?;
                 let name = bv.string("name").to_owned();
                 let parent_name = bv
                     .follow("parent")
@@ -96,7 +96,7 @@ impl NativeEngine {
         let bones = self.bones(armature)?;
         let mut bone_specs = Vec::with_capacity(bones.len());
         for b in bones {
-            let bv = self.value(b)?;
+            let bv = self.live_value(b)?;
             let name = bv.string("name").to_owned();
             let parent_name = bv
                 .follow("parent")
@@ -217,7 +217,7 @@ impl NativeEngine {
             .items(super::Kind::Object)
             .into_iter()
             .filter(|&ob| {
-                self.value(ob)
+                self.live_value(ob)
                     .is_ok_and(|v| v.ptr("id.lib") == 0 && v.ptr("data") == arm_old)
             })
             .collect();
@@ -234,13 +234,13 @@ impl NativeEngine {
     /// Fails with the evaluator's reason when it cannot solve the rig: a constraint kind
     /// or space it does not know, a missing target, or a transform that is no number.
     pub fn evaluated_bone_matrices(&self, armature: Handle) -> Result<EvaluatedPose> {
-        let object = self.value(armature)?;
+        let object = self.live_value(armature)?;
         let data = object
             .follow("data")
             .filter(|data| object.ty() == "Object" && data.ty() == "bArmature")
             .ok_or_else(|| ShimError::invalid("expected an armature object"))?;
         let name = object.id_name();
-        let file = self.document();
+        let file = self.live_document();
         // The evaluator binds the rig by name.
         if file
             .ids("OB")

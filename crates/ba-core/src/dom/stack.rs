@@ -60,7 +60,7 @@ impl NativeEngine {
     /// few times: ask when a mesh is about to be taken for evaluated, not for every object.
     pub fn mesh_stack_decline(&self, object: Handle) -> Result<Option<StackDecline>> {
         // By its type: the mesh data of a linked object is in another file.
-        let value = self.value(object)?;
+        let value = self.live_value(object)?;
         if value.ty() != "Object" || value.int("type") != OBJECT_MESH {
             return Err(ShimError::invalid("expected a mesh object"));
         }

@@ -380,6 +380,7 @@ impl DomCache {
 
 #[derive(Default)]
 struct LazyDoc {
+    laid_out: OnceLock<Blend<'static>>,
     flushed: OnceLock<Arc<Document>>,
     published: AtomicU64,
 }
@@ -705,6 +706,17 @@ impl Document {
             .as_deref()
             .unwrap_or_else(|| self.file.blend())
     }
+    /// The document with every block where the saved bytes have it.
+    fn laid_out(&self) -> &Blend<'static> {
+        let live = self.blend();
+        if !live.is_edited() {
+            return live;
+        }
+        self.lazy.laid_out.get_or_init(|| {
+            live.compacted()
+                .expect("an edited document lays out as the file its edits describe")
+        })
+    }
     pub(super) fn id_users(&self, old: u64) -> i64 {
         let map = self
             .users_cache
@@ -1018,7 +1030,7 @@ impl Checkpoint {
         self.document.doc_generation
     }
     pub fn document(&self) -> &Blend<'static> {
-        self.document.blend()
+        self.document.laid_out()
     }
     fn snapshot_arc(&self) -> &Arc<Snapshot> {
         self.evaluated.get_or_init(|| {
@@ -1172,7 +1184,13 @@ impl NativeEngine {
             .is_none_or(LiveRenderer::is_explicit_only)
             && self.epochs.readers.iter().all(|r| r.strong_count() == 0))
     }
+    /// The authored document. Block positions are offsets into its bytes.
     pub fn document(&self) -> &Blend<'static> {
+        self.doc.laid_out()
+    }
+    /// The authored document without laying it out after an edit, for code that
+    /// reads between edits. Positions of new blocks are not file offsets here.
+    pub fn live_document(&self) -> &Blend<'static> {
         self.doc.blend()
     }
     /// Run a batch of authored SDNA edits (such as interactive clip switching or timeline/pose
@@ -1207,7 +1225,7 @@ impl NativeEngine {
         if !(-1_048_574..=1_048_574).contains(&frame) {
             return Err(ShimError::range("frame outside scene limits"));
         }
-        if self.value(action)?.ty() != "bAction" {
+        if self.live_value(action)?.ty() != "bAction" {
             return Err(ShimError::invalid("expected an action"));
         }
         let scene_h = self.active_scene()?;
@@ -1248,12 +1266,12 @@ impl NativeEngine {
         slot: i32,
         frame: i32,
     ) -> Result<()> {
-        let value = self.value(owner)?;
+        let value = self.live_value(owner)?;
         let adt = value
             .follow("adt")
             .filter(|a| a.ty() == "AnimData")
             .ok_or_else(|| ShimError::missing("the ID has no animation data"))?;
-        if self.value(action)?.ty() != "bAction" {
+        if self.live_value(action)?.ty() != "bAction" {
             return Err(ShimError::invalid("expected an action"));
         }
         let slot_field = if adt.field("slot_handle").is_some() {
@@ -1519,7 +1537,7 @@ impl NativeEngine {
             frame_eval_active: false,
         };
         let result = run(&mut staged)?;
-        let changed = staged.document().as_bytes() != self.document().as_bytes();
+        let changed = staged.live_document().as_bytes() != self.live_document().as_bytes();
         if changed {
             let doc = if staged.doc.dirty {
                 let flushed = staged.doc.flush_document()?;
@@ -1536,7 +1554,7 @@ impl NativeEngine {
         Ok(result)
     }
     fn replace_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
-        if bytes == self.document().as_bytes() {
+        if bytes == self.live_document().as_bytes() {
             return Ok(());
         }
         if self.defer_eval {
@@ -1585,7 +1603,7 @@ impl NativeEngine {
             self.materialize_pending_link()?;
         }
         let mut editor = Edit::with_cache(
-            self.document(),
+            self.live_document(),
             Arc::clone(&self.doc.cache),
             self.doc.next_addr,
         );
@@ -1743,7 +1761,7 @@ impl NativeEngine {
                 Ok(())
             })
         };
-        if self.frame_eval_active || !frame_data::has_bindings(self.document()) {
+        if self.frame_eval_active || !frame_data::has_bindings(self.live_document()) {
             return seek(self);
         }
         // Publish the new frame and the data computed for it together.
@@ -1791,18 +1809,26 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::removed("unknown handle"))?;
         Ok(Handle { key, generation })
     }
+    /// The record a handle names, in [`Self::document`].
     pub fn value(&self, h: Handle) -> Result<Value<'_>> {
         if self.handle(h.key)? != h {
             return Err(ShimError::removed("stale handle"));
         }
         h.key.value(self.document())
     }
+    /// [`Self::value`] in [`Self::live_document`], for code that reads between edits.
+    pub fn live_value(&self, h: Handle) -> Result<Value<'_>> {
+        if self.handle(h.key)? != h {
+            return Err(ShimError::removed("stale handle"));
+        }
+        h.key.value(self.live_document())
+    }
     pub fn kind(&self, h: Handle) -> Result<Kind> {
-        Ok(Kind::from_type(self.value(h)?.ty()))
+        Ok(Kind::from_type(self.live_value(h)?.ty()))
     }
     fn writable(&self, h: Handle) -> Result<()> {
-        self.value(h)?;
-        let owner = Key::id(h.key.owner).value(self.document())?;
+        self.live_value(h)?;
+        let owner = Key::id(h.key.owner).value(self.live_document())?;
         if owner.ty() == "ID" || owner.ptr("id.lib") != 0 {
             return Err(ShimError::linked(
                 "linked datablock: create a local override first",
@@ -1814,13 +1840,13 @@ impl NativeEngine {
         if kind.code().is_empty() {
             return vec![];
         }
-        self.document()
+        self.live_document()
             .ids(kind.code())
             .filter_map(|v| self.handle(Key::id(v.old())).ok())
             .collect()
     }
     pub fn find(&self, kind: Kind, name: &str) -> Result<Handle> {
-        self.document()
+        self.live_document()
             .ids(kind.code())
             .filter(|v| v.id_name() == name)
             .min_by_key(|v| v.ptr("id.lib") != 0)
@@ -1829,15 +1855,15 @@ impl NativeEngine {
     }
     pub fn active_scene(&self) -> Result<Handle> {
         self.handle(Key::id(
-            scene(self.document())
+            scene(self.live_document())
                 .ok_or_else(|| ShimError::missing("no scene"))?
                 .old(),
         ))
     }
     pub fn view_layer(&self) -> Result<Handle> {
-        let sc = self.value(self.active_scene()?)?;
+        let sc = self.live_value(self.active_scene()?)?;
         let active = self
-            .document()
+            .live_document()
             .ids("GLOB")
             .next()
             .map_or(0, |g| g.ptr("cur_view_layer"));
@@ -1849,11 +1875,11 @@ impl NativeEngine {
         self.handle(Key::data(sc.old(), layer.old()))
     }
     pub fn active_object(&self) -> Option<Handle> {
-        let base = self.value(self.view_layer().ok()?).ok()?.follow("basact")?;
+        let base = self.live_value(self.view_layer().ok()?).ok()?.follow("basact")?;
         self.handle(Key::id(base.ptr("object"))).ok()
     }
     pub fn selected_objects(&self) -> Result<Vec<Handle>> {
-        self.value(self.view_layer()?)?
+        self.live_value(self.view_layer()?)?
             .list("object_bases")
             .filter(|b| b.int("flag") & 1 != 0)
             .map(|b| self.handle(Key::id(b.ptr("object"))))
@@ -1905,7 +1931,7 @@ impl NativeEngine {
     }
     pub fn file_open(&mut self, path: impl AsRef<Path>) -> Result<i32> {
         let next = Self::open(path)?;
-        let count = next.document().ids("OB").count() as i32;
+        let count = next.live_document().ids("OB").count() as i32;
         // Opening a different .blend replaces the scene; drop any prior
         // persistent Cycles worker and clear cached lowering state so stale
         // scene/attribute state never leaks.
@@ -1968,7 +1994,7 @@ impl NativeEngine {
         // that lacks them keeps the last evaluated graph, as a save-as does.
         if moved
             && let Ok(mut doc) = Document::parse_from(
-                self.document().as_bytes(),
+                self.live_document().as_bytes(),
                 self.doc.path.clone(),
                 Some(&self.doc),
                 false,
@@ -1984,20 +2010,20 @@ impl NativeEngine {
     // The legacy exact copy is always an uncompressed stream: digests and
     // restores parse its blocks. `exact_save` keeps the original encoding.
     pub fn file_save_exact_bytes(&self, _path: impl AsRef<Path>) -> Result<Vec<u8>> {
-        Ok(self.document().as_bytes().to_vec())
+        Ok(self.live_document().as_bytes().to_vec())
     }
     pub fn file_save_exact_against(&self, _path: impl AsRef<Path>, _base: &[u8]) -> Result<&[u8]> {
-        Ok(self.document().as_bytes())
+        Ok(self.live_document().as_bytes())
     }
     pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
-        write_file(path.as_ref(), self.document().as_bytes())
+        write_file(path.as_ref(), self.live_document().as_bytes())
     }
     pub fn file_save(&mut self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
         let path = path.as_ref();
         let len = if compress {
-            write_file(path, &self.document().to_bytes(Compression::Zstd)?)?
+            write_file(path, &self.live_document().to_bytes(Compression::Zstd)?)?
         } else {
-            write_file(path, self.document().as_bytes())?
+            write_file(path, self.live_document().as_bytes())?
         };
         if !copy {
             self.doc.path = path.to_owned();

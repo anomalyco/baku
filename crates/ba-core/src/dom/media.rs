@@ -492,7 +492,7 @@ fn resolve_document_image(doc_path: &Path, name: &str) -> Result<Option<PathBuf>
 
 impl NativeEngine {
     pub fn text_line_bytes(&self, text: Handle) -> Result<Vec<Vec<u8>>> {
-        let value = self.value(text)?;
+        let value = self.live_value(text)?;
         if value.ty() != "Text" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Text",
@@ -554,7 +554,7 @@ impl NativeEngine {
         if encoded.is_empty() {
             encoded.push(Vec::new());
         }
-        let value = self.value(text)?;
+        let value = self.live_value(text)?;
         if value.ty() != "Text" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Text",
@@ -576,7 +576,7 @@ impl NativeEngine {
     }
 
     pub fn text_filepath(&self, text: Handle) -> Result<String> {
-        let value = self.value(text)?;
+        let value = self.live_value(text)?;
         if value.ty() != "Text" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Text",
@@ -584,11 +584,11 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        read_path(value, self.document(), "Text")
+        read_path(value, self.live_document(), "Text")
     }
 
     pub fn set_text_filepath(&mut self, text: Handle, path: &str) -> Result<()> {
-        let value = self.value(text)?;
+        let value = self.live_value(text)?;
         if value.ty() != "Text" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Text",
@@ -611,7 +611,7 @@ impl NativeEngine {
     }
 
     pub fn font_filepath(&self, font: Handle) -> Result<String> {
-        let value = self.value(font)?;
+        let value = self.live_value(font)?;
         if value.ty() != "VFont" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not VFont",
@@ -619,11 +619,11 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        read_path(value, self.document(), "VFont")
+        read_path(value, self.live_document(), "VFont")
     }
 
     pub fn set_font_filepath(&mut self, font: Handle, path: &str) -> Result<()> {
-        let value = self.value(font)?;
+        let value = self.live_value(font)?;
         if value.ty() != "VFont" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not VFont",
@@ -638,7 +638,7 @@ impl NativeEngine {
     }
 
     pub fn volume_filepath(&self, volume: Handle) -> Result<String> {
-        let value = self.value(volume)?;
+        let value = self.live_value(volume)?;
         if value.ty() != "Volume" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Volume",
@@ -646,11 +646,11 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        read_path(value, self.document(), "Volume")
+        read_path(value, self.live_document(), "Volume")
     }
 
     pub fn set_volume_filepath(&mut self, volume: Handle, path: &str) -> Result<()> {
-        let value = self.value(volume)?;
+        let value = self.live_value(volume)?;
         if value.ty() != "Volume" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Volume",
@@ -671,7 +671,7 @@ impl NativeEngine {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -706,7 +706,7 @@ impl NativeEngine {
         float_buffer: bool,
         alpha: bool,
     ) -> Result<()> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -766,7 +766,7 @@ impl NativeEngine {
     /// Whether `image` stores HDR / floating-point pixel data (generated float
     /// buffer, packed OpenEXR/HDR bytes, or an external `.exr`/`.hdr` file).
     pub fn image_is_float(&self, image: Handle) -> bool {
-        let Ok(value) = self.value(image) else {
+        let Ok(value) = self.live_value(image) else {
             return false;
         };
         if value.ty() != "Image" {
@@ -787,7 +787,7 @@ impl NativeEngine {
         {
             return true;
         }
-        if let Ok(path) = read_path(value, self.document(), "Image") {
+        if let Ok(path) = read_path(value, self.live_document(), "Image") {
             let lower = path.to_ascii_lowercase();
             if lower.ends_with(".exr") || lower.ends_with(".hdr") {
                 return true;
@@ -797,7 +797,7 @@ impl NativeEngine {
     }
 
     pub fn image_filepath(&self, image: Handle) -> Result<String> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -805,11 +805,11 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        read_path(value, self.document(), "Image")
+        read_path(value, self.live_document(), "Image")
     }
 
     pub fn set_image_filepath(&mut self, image: Handle, path: &str) -> Result<()> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -833,7 +833,7 @@ impl NativeEngine {
     }
 
     pub fn image_packed_bytes(&self, image: Handle) -> Result<Option<Vec<u8>>> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -867,7 +867,7 @@ impl NativeEngine {
     }
 
     pub fn set_image_packed_bytes(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -875,7 +875,7 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        let path_field = field_info(self.document(), "Image", &["filepath", "name"])
+        let path_field = field_info(self.live_document(), "Image", &["filepath", "name"])
             .ok_or_else(|| ShimError::unsupported("Image has no filepath field"))?
             .0;
         let path = value.string(path_field).to_owned();
@@ -886,7 +886,7 @@ impl NativeEngine {
     }
 
     pub fn set_image_packed_bytes_for_export(&mut self, image: Handle, bytes: &[u8]) -> Result<()> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -894,7 +894,7 @@ impl NativeEngine {
                 value.ty()
             )));
         }
-        let path_field = field_info(self.document(), "Image", &["filepath", "name"])
+        let path_field = field_info(self.live_document(), "Image", &["filepath", "name"])
             .ok_or_else(|| ShimError::unsupported("Image has no filepath field"))?
             .0;
         let path = value.string(path_field).to_owned();
@@ -904,7 +904,7 @@ impl NativeEngine {
     }
 
     pub fn image_pixels(&self, image: Handle) -> Result<ImagePixels> {
-        let value = self.value(image)?;
+        let value = self.live_value(image)?;
         if value.ty() != "Image" {
             return Err(ShimError::invalid(format!(
                 "'{}' is {}, not Image",
@@ -926,7 +926,7 @@ impl NativeEngine {
         } else {
             value.floats::<4>("gen_color")
         };
-        let path = field_info(self.document(), "Image", &["filepath", "name"])
+        let path = field_info(self.live_document(), "Image", &["filepath", "name"])
             .map(|(field, _, _)| value.string(field).to_owned())
             .unwrap_or_default();
         let name = value.id_name().to_owned();

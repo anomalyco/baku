@@ -653,3 +653,24 @@ fn millions_of_strand_points_reach_the_scene() {
     let count = |r: &Vec<u8>| u32::from_le_bytes(r[72..76].try_into().unwrap()) as usize;
     assert!(records.iter().any(|record| count(record) == points));
 }
+
+/// Between edits new blocks have no place in the file yet. What callers see
+/// must still be the saved file, byte for byte.
+#[test]
+fn an_edited_document_is_the_file_it_saves() {
+    let mut engine = NativeEngine::new().unwrap();
+    on(&mut engine, |s| hair(s));
+    let object = engine.find(Kind::Object, "Patch").unwrap();
+    let file = engine.document();
+    let bytes = file.as_bytes();
+    let parsed = ba_blend::Blend::parse(bytes).unwrap();
+    assert_eq!(file.blocks(), parsed.blocks());
+    assert_eq!(bytes, engine.exact_save());
+    let live = engine.live_document();
+    for block in parsed.blocks().iter().filter(|b| b.code != *b"DATA" && b.sdna != 0) {
+        let copy = live.block(block.old).unwrap();
+        assert_eq!(live.payload(copy), parsed.payload(block));
+    }
+    let name = engine.value(object).unwrap().field("id.name").unwrap().bytes();
+    assert!(bytes.as_ptr_range().contains(&name.as_ptr()));
+}

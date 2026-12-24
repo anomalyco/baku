@@ -188,7 +188,7 @@ pub(crate) fn remove_object_and_orphan_mesh(engine: &mut NativeEngine, name: &st
     if let Some(mesh) = data
         && engine.kind(mesh).map_err(shim_err)? == Kind::Mesh
     {
-        let users = engine.value(mesh).map_err(shim_err)?.int("id.us");
+        let users = engine.live_value(mesh).map_err(shim_err)?.int("id.us");
         if users == 0 {
             engine.remove(mesh).map_err(shim_err)?;
         }
@@ -737,7 +737,7 @@ pub fn engine_qa_summary_with_overlay(
     engine: &NativeEngine,
     overlay: Option<&EngineOverlay>,
 ) -> serde_json::Value {
-    let blend = engine.document();
+    let blend = engine.live_document();
     let mut object_count = 0u64;
     let mut mesh_count = 0u64;
     let mut light_count = 0u64;

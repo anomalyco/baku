@@ -1224,7 +1224,7 @@ pub(crate) fn join(ctx: &mut EngineCtx<'_>, target_id: u32, other_ids: &[u32]) -
         return Ok(());
     }
     let (active_uv, default_uv, active_color, default_color) = {
-        let value = dom(ctx.engine.value(target_mesh))?;
+        let value = dom(ctx.engine.live_value(target_mesh))?;
         (
             value.string("active_uv_map_attribute").to_owned(),
             value.string("default_uv_map_attribute").to_owned(),
@@ -1930,7 +1930,7 @@ fn shape_key_block_by_name(
 ) -> Result<Handle> {
     let blocks = shape_key_blocks(engine, mesh_h)?;
     for block in blocks {
-        let name = dom(engine.value(block))?.string("name").to_owned();
+        let name = dom(engine.live_value(block))?.string("name").to_owned();
         if name == key_name {
             return Ok(block);
         }
@@ -1953,7 +1953,7 @@ pub(crate) fn add_shape_key(
         return Err(invalid("shape key point count"));
     }
     for block in shape_key_blocks(ctx.engine, mesh_h)? {
-        if dom(ctx.engine.value(block))?.string("name") == name {
+        if dom(ctx.engine.live_value(block))?.string("name") == name {
             return Err(invalid("duplicate shape key"));
         }
     }

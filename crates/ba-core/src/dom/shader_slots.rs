@@ -74,7 +74,7 @@ fn is_material(blend: &Blend<'_>, old: u64) -> bool {
 fn resolve_material(engine: &NativeEngine, old: u64) -> Option<Handle> {
     if old == 0
         || engine
-            .document()
+            .live_document()
             .get(old)
             .is_none_or(|v| v.ty() != "Material")
     {
@@ -1074,8 +1074,8 @@ impl NativeEngine {
     /// Material slots of a mesh or object, in slot order. Empty and dangling
     /// references are reported as `None`.
     pub fn material_slots(&self, handle: Handle) -> Result<Vec<Option<Handle>>> {
-        let blend = self.document();
-        let value = self.value(handle)?;
+        let blend = self.live_document();
+        let value = self.live_value(handle)?;
         let materials = match self.kind(handle)? {
             Kind::Mesh | Kind::Curves | Kind::Volume => mesh_materials_value(blend, value),
             Kind::Object => object_materials_value(blend, value),
@@ -1088,7 +1088,7 @@ impl NativeEngine {
     }
 
     fn object_mesh_handle(&self, object: Handle) -> Result<Option<Handle>> {
-        let value = self.value(object)?;
+        let value = self.live_value(object)?;
         let mesh_old = value
             .follow("data")
             .filter(|data| matches!(data.ty(), "Mesh" | "Curves" | "Volume"))
@@ -1143,7 +1143,7 @@ impl NativeEngine {
         if kind == Kind::Object
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
-            let mesh_count = mesh_slots_edit_from_blend(self.document(), mesh.old()).len();
+            let mesh_count = mesh_slots_edit_from_blend(self.live_document(), mesh.old()).len();
             if index < mesh_count {
                 self.writable(mesh)?;
             }
@@ -1177,7 +1177,7 @@ impl NativeEngine {
             && let Some(mesh) = self.object_mesh_handle(handle)?
         {
             let linked_slot = {
-                let value = self.value(handle)?;
+                let value = self.live_value(handle)?;
                 value
                     .data("matbits")
                     .and_then(|bits| bits.get(index))
@@ -1206,7 +1206,7 @@ impl NativeEngine {
         if self.kind(handle)? != Kind::Object {
             return Ok("DATA");
         }
-        let value = self.value(handle)?;
+        let value = self.live_value(handle)?;
         let linked = value
             .data("matbits")
             .and_then(|bits| bits.get(index))
@@ -1299,7 +1299,7 @@ impl NativeEngine {
         }
         self.writable(handle)?;
         self.check_driven(handle, "use_nodes")?;
-        let value = self.value(handle)?;
+        let value = self.live_value(handle)?;
         let has_tree = value
             .follow("nodetree")
             .is_some_and(|tree| tree.ty() == "bNodeTree");
@@ -1344,7 +1344,7 @@ impl NativeEngine {
         if self.kind(mesh)? != Kind::Mesh {
             return Err(ShimError::value("expected a mesh"));
         }
-        let mesh = self.document().mesh(mesh.old())?;
+        let mesh = self.live_document().mesh(mesh.old())?;
         Ok(mesh
             .material_indices
             .into_iter()
@@ -1359,7 +1359,7 @@ impl NativeEngine {
         }
         self.writable(mesh)?;
         self.check_driven(mesh, &format!("polygons[{face}].material_index"))?;
-        let slot_count = mesh_slots_edit_from_blend(self.document(), mesh.old()).len();
+        let slot_count = mesh_slots_edit_from_blend(self.live_document(), mesh.old()).len();
         if (slot_count == 0 && slot != 0) || (slot_count != 0 && slot >= slot_count) {
             return Err(range_error("material slot index out of range"));
         }

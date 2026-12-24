@@ -37,7 +37,7 @@ fn arr4(v: [f32; 4]) -> Json {
 
 fn scene_value<'a>(engine: &'a NativeEngine) -> Result<Value<'a>> {
     let handle = engine.active_scene()?;
-    engine.value(handle)
+    engine.live_value(handle)
 }
 
 fn name_of_old(file: &Blend<'_>, old: u64) -> Option<String> {
@@ -1202,7 +1202,7 @@ fn scene_full_collections(file: &Blend<'_>, scene: Value<'_>) -> Json {
 
 fn scene_inspect_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
-    let file = engine.document();
+    let file = engine.live_document();
     let rows = basic_scene_rows(file, scene);
     let camera = scene.ptr("camera");
     let camera = name_of_old(file, camera)
@@ -1225,7 +1225,7 @@ fn scene_inspect_value(engine: &NativeEngine) -> Result<Json> {
 
 fn scene_full_value(engine: &NativeEngine, include_bounds: bool) -> Result<Json> {
     let scene = scene_value(engine)?;
-    let file = engine.document();
+    let file = engine.live_document();
     let snapshot = engine.snapshot();
     let eval_file = engine.doc.evaluated().blend();
     let rows = full_object_rows(file, eval_file, &snapshot, include_bounds);
@@ -1363,7 +1363,7 @@ fn object_detail_value(
     frame: Option<i32>,
 ) -> Result<Json> {
     let scene = scene_value(engine)?;
-    let file = engine.document();
+    let file = engine.live_document();
     let object = file
         .objects()
         .filter(|o| o.name == name)
@@ -1549,7 +1549,7 @@ fn object_detail_value(
 
 fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
-    let file = engine.document();
+    let file = engine.live_document();
     let snapshot = engine.snapshot();
     let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
     let camera_old = scene.ptr("camera");
@@ -1608,7 +1608,7 @@ fn validate_facts_value(engine: &NativeEngine) -> Result<Json> {
 
 fn overview_value(engine: &NativeEngine) -> Result<Json> {
     let scene = scene_value(engine)?;
-    let file = engine.document();
+    let file = engine.live_document();
     let snapshot = engine.snapshot();
     let snap_map = snapshot_entities_map(file, Some(scene), &snapshot);
     let objects: Vec<Object> = file.objects().collect();
@@ -2044,7 +2044,7 @@ fn expand_path(raw: &str, file_path: &str) -> String {
 }
 
 fn external_paths(engine: &NativeEngine) -> Vec<String> {
-    let file = engine.document();
+    let file = engine.live_document();
     let file_path = engine.file_path();
     let mut paths = Vec::new();
     for ext in file.external_files() {
@@ -2102,7 +2102,7 @@ impl NativeEngine {
     }
 
     pub fn inspect_objects(&self, include_bounds: bool) -> Result<Vec<Json>> {
-        let file = self.document();
+        let file = self.live_document();
         let eval_file = self.doc.evaluated().blend();
         let snapshot = self.snapshot();
         Ok(full_object_rows(file, eval_file, &snapshot, include_bounds))

@@ -666,8 +666,8 @@ fn range_digest(
     let mut hash = blake3::Hasher::new();
     for frame in range {
         let request = request(
-            engine.document(),
-            engine.value(object)?,
+            engine.live_document(),
+            engine.live_value(object)?,
             binding,
             &actor,
             frame as f32,
@@ -712,8 +712,8 @@ fn simulate(
             hash.update(&v.to_le_bytes());
         });
         let request = request(
-            ctx.engine.document(),
-            ctx.engine.value(object)?,
+            ctx.engine.live_document(),
+            ctx.engine.live_value(object)?,
             &binding,
             &actor,
             frame as f32,
@@ -793,9 +793,9 @@ pub(super) fn drop_misfit(ctx: &mut EngineCtx<'_>, entity: &str) -> Result {
     let cache = bake_cache::open(&bake.path, bake.key).map_err(shim_err)?;
     let actor = describe(&binding.eval_id).map_err(shim_err)?;
     let time = ctx.engine.frame() as f32 + ctx.engine.subframe();
-    let value = ctx.engine.value(object).map_err(shim_err)?;
+    let value = ctx.engine.live_value(object).map_err(shim_err)?;
     let request =
-        request(ctx.engine.document(), value, &binding, &actor, time).map_err(shim_err)?;
+        request(ctx.engine.live_document(), value, &binding, &actor, time).map_err(shim_err)?;
     let output = evaluate(&binding.eval_id, &request, &[]).map_err(shim_err)?;
     if cache.fits(&output).is_err() {
         binding.bake = None;

@@ -342,7 +342,7 @@ fn resident(binding: &Binding, holds: impl Fn(&Part) -> bool) -> Vec<u64> {
 }
 
 pub(crate) fn read_binding(engine: &NativeEngine, object: Handle) -> DomResult<Option<Binding>> {
-    frame_data::binding(engine.value(object)?)
+    frame_data::binding(engine.live_value(object)?)
         .map(Binding::decode)
         .transpose()
 }
@@ -359,14 +359,14 @@ fn refresh_object(engine: &mut NativeEngine, object: Handle) -> DomResult<()> {
     let Some(mut binding) = read_binding(engine, object)? else {
         return Ok(());
     };
-    let entity = engine.value(object)?.id_name().to_owned();
+    let entity = engine.live_value(object)?.id_name().to_owned();
     let named = |error: ShimError| fail(format!("actor '{entity}': {}", error.message));
     let actor = describe(&binding.eval_id).map_err(named)?;
     let time = engine.frame() as f32 + engine.subframe();
     advance_cache(time);
     let request = {
-        let blend = engine.document();
-        let value = engine.value(object)?;
+        let blend = engine.live_document();
+        let value = engine.live_value(object)?;
         request(blend, value, &binding, &actor, time).map_err(named)?
     };
     let bake = binding.bake.as_ref().map_or(0, |bake| bake.key);
@@ -397,7 +397,7 @@ impl FrameEvaluator for ActorHost {
             .into_iter()
             .filter(|&object| {
                 engine
-                    .value(object)
+                    .live_value(object)
                     .is_ok_and(|value| frame_data::binding(value).is_some())
             })
             .collect();
@@ -579,7 +579,7 @@ pub unsafe extern "C" fn ba_actor_bind(
             let state = if slot_id.is_empty() {
                 Vec::new()
             } else {
-                match id_bytes(ctx.engine.value(object).map_err(shim_err)?, &key) {
+                match id_bytes(ctx.engine.live_value(object).map_err(shim_err)?, &key) {
                     Some(bytes) => bytes,
                     None => {
                         let bytes = registry.default_state(&slot_id).map_err(crate::engine)?;
@@ -763,8 +763,8 @@ pub unsafe extern "C" fn ba_actor_eval(
         let bytes = engine::with_engine(scene, |ctx| {
             let (object, binding) = bound(ctx, &entity)?;
             let actor = describe(&binding.eval_id).map_err(shim_err)?;
-            let value = ctx.engine.value(object).map_err(shim_err)?;
-            let request = request(ctx.engine.document(), value, &binding, &actor, frame)
+            let value = ctx.engine.live_value(object).map_err(shim_err)?;
+            let request = request(ctx.engine.live_document(), value, &binding, &actor, frame)
                 .map_err(shim_err)?;
             let inputs = encode_inputs(request.frame, request.fps, &request.inputs, &[]);
             native_ext_registry()

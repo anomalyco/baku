@@ -1626,10 +1626,10 @@ const SHADER_VECTOR_MATH_OPS: &[(&str, i64)] = &[
 impl NativeEngine {
     fn driven_adt_and_path(&self, h: Handle, path: &str) -> Result<Option<(Record<'_>, String)>> {
         let h = self.driver_base(h, path);
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         let ty = value.ty();
         if matches!(ty, "bNode" | "bNodeSocket") {
-            let Some(owner) = self.document().get(h.key.owner) else {
+            let Some(owner) = self.live_document().get(h.key.owner) else {
                 return Ok(None);
             };
             let tree = if owner.ty() == "bNodeTree" {
@@ -1700,13 +1700,13 @@ impl NativeEngine {
         }
         if ty == "bPoseChannel" {
             let owner_old = if self
-                .document()
+                .live_document()
                 .get(h.key.owner)
                 .is_some_and(|owner| owner.ty() == "Object")
             {
                 h.key.owner
             } else {
-                self.document()
+                self.live_document()
                     .ids("OB")
                     .find(|object| {
                         object
@@ -1717,7 +1717,7 @@ impl NativeEngine {
                     .old()
             };
             let owner = self
-                .document()
+                .live_document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let Some(adt) = owner.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
@@ -1727,7 +1727,7 @@ impl NativeEngine {
             return Ok(Some((adt, join_rna_path(&prefix, path))));
         }
         let owner_handle = self.handle(Key::id(h.key.owner))?;
-        let owner = self.value(owner_handle)?;
+        let owner = self.live_value(owner_handle)?;
         let prefix = if h.key.old == h.key.owner {
             String::new()
         } else if ty.ends_with("ModifierData") {
@@ -1785,7 +1785,7 @@ impl NativeEngine {
         let owner_handle = self.handle(Key::id(h.key.owner))?;
         match ty {
             "bNode" | "bNodeSocket" => {
-                let owner = self.value(owner_handle)?;
+                let owner = self.live_value(owner_handle)?;
                 let tree = if owner.ty() == "bNodeTree" {
                     Some(owner)
                 } else {
@@ -1826,13 +1826,13 @@ impl NativeEngine {
                 let mut names = Vec::new();
                 for bone in self.collection_items(owner_handle, "bones")? {
                     if bone.key != h.key {
-                        names.push(self.value(bone)?.string("name").to_owned());
+                        names.push(self.live_value(bone)?.string("name").to_owned());
                     }
                 }
                 Ok(Some(names))
             }
             _ if ty.ends_with("ModifierData") => {
-                let owner = self.value(owner_handle)?;
+                let owner = self.live_value(owner_handle)?;
                 let names = owner
                     .list("modifiers")
                     .filter(|item| item.old() != h.old())
@@ -1841,7 +1841,7 @@ impl NativeEngine {
                 Ok(Some(names))
             }
             "bConstraint" => {
-                let owner = self.value(owner_handle)?;
+                let owner = self.live_value(owner_handle)?;
                 let constraints: Vec<_> = owner.list("constraints").collect();
                 if constraints.iter().any(|item| item.old() == h.old()) {
                     return Ok(Some(
@@ -1884,7 +1884,7 @@ impl NativeEngine {
         path: &str,
         index: Option<i32>,
     ) -> Result<()> {
-        self.value(h)?;
+        self.live_value(h)?;
         let Some((adt, full_path)) = self.driven_adt_and_path(h, path)? else {
             return Ok(());
         };
@@ -1909,7 +1909,7 @@ impl NativeEngine {
     }
     pub fn get_json(&self, h: Handle, path: &str) -> Result<Value> {
         use Field::*;
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         let kind = Kind::from_type(v.ty());
         match (kind, path) {
             (Kind::Socket, "default_value") => return socket_default(v),
@@ -1969,7 +1969,7 @@ impl NativeEngine {
                     ]));
                 }
                 return Ok(json!(
-                    self.document()
+                    self.live_document()
                         .object_world(h.old())
                         .ok_or_else(|| ShimError::missing("object world"))?
                         .as_flattened()
@@ -2098,7 +2098,7 @@ impl NativeEngine {
                 | "use_face_collision" | "use_edge_collision" | "vertex_group_goal",
             ) => {
                 let owner_v = self
-                    .document()
+                    .live_document()
                     .get(h.owner())
                     .ok_or_else(|| ShimError::removed("missing SoftBody owner"))?;
                 let sf = owner_v.int("softflag");
@@ -2221,7 +2221,7 @@ impl NativeEngine {
         use Field::*;
         self.writable(h)?;
         self.check_driven_indexed(h, path, index)?;
-        let kind = Kind::from_type(self.value(h)?.ty());
+        let kind = Kind::from_type(self.live_value(h)?.ty());
         if kind == Kind::Node && self.set_node_extra(h, path, &value)? {
             self.note_animated_write(h, path, -1);
             return Ok(());
@@ -2234,7 +2234,7 @@ impl NativeEngine {
             self.note_animated_write(h, path, -1);
             return Ok(());
         }
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         let has_use_nodes = v.field("use_nodes").is_some();
         let key = h.key;
         let string = || {
@@ -2308,7 +2308,7 @@ impl NativeEngine {
             (Kind::Bone, "head" | "tail" | "roll") => return Err(ShimError::read_only(path)),
             (Kind::Object, "matrix_world") => {
                 let target = object_matrix(&value)?;
-                let object = self.value(h)?;
+                let object = self.live_value(h)?;
                 let parent_old = object.ptr("parent");
                 let rotation_mode = if object.field("rotmode").is_some() {
                     object.int("rotmode") as i32
@@ -2439,9 +2439,9 @@ impl NativeEngine {
                         kind.code().to_owned()
                     };
                     let unique = if kind.code().is_empty() {
-                        unique_name_for_code(self.document(), &code, name)?
+                        unique_name_for_code(self.live_document(), &code, name)?
                     } else {
-                        unique_name(self.document(), kind, name)?
+                        unique_name(self.live_document(), kind, name)?
                     };
                     format!("{code}{unique}")
                 } else if v.field(k).is_some()
@@ -2789,7 +2789,7 @@ impl NativeEngine {
     /// scene's system properties when they hold the add-on's group, else its custom
     /// properties. `None` for a setting that was never stored.
     pub fn scene_cycles_setting(&self, scene: Handle, key: &str) -> Result<Option<Value>> {
-        let id = self.value(scene)?;
+        let id = self.live_value(scene)?;
         if let Some(group) = system_group(id, "cycles") {
             return Ok(group_member(group, key).and_then(member_json));
         }
@@ -2893,7 +2893,7 @@ impl NativeEngine {
     /// What a Cycles material setting `key` is stored as, in the material's system
     /// properties when it has the add-on's group, else among its custom properties.
     pub fn material_cycles_setting(&self, material: Handle, key: &str) -> Result<Option<Value>> {
-        let id = self.value(material)?;
+        let id = self.live_value(material)?;
         if let Some(group) = system_group(id, "cycles") {
             return Ok(group_member(group, key).and_then(member_json));
         }
@@ -3006,7 +3006,7 @@ impl NativeEngine {
         key: &str,
         stored: Value,
     ) -> Result<()> {
-        if system_group(self.value(id)?, group_name).is_none() {
+        if system_group(self.live_value(id)?, group_name).is_none() {
             let mut group = self
                 .idprop_get(id, group_name)
                 .ok()
@@ -3047,7 +3047,7 @@ impl NativeEngine {
         }
         let owner = id.owner();
         let (group, member, text) = {
-            let group = system_group(self.value(id)?, group_name)
+            let group = system_group(self.live_value(id)?, group_name)
                 .ok_or_else(|| ShimError::missing(format!("ID.{group_name}")))?;
             let member = group_member(group, key);
             if let Some(member) = member
@@ -3148,7 +3148,7 @@ impl NativeEngine {
     }
 
     fn get_scene_cycles_curves(&self, scene: Handle, key: &str) -> Result<Value> {
-        let id = self.value(scene)?;
+        let id = self.live_value(scene)?;
         let raw = if let Some(group) = system_group(id, "cycles_curves") {
             group_member(group, key).and_then(member_json)
         } else {
@@ -3202,7 +3202,7 @@ impl NativeEngine {
     }
 
     fn get_node_extra(&self, h: Handle, path: &str) -> Result<Option<Value>> {
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         let idname = v.string("idname");
         match (idname, path) {
             (_, "select") => Ok(Some(json!(v.int("flag") & 1 != 0))),
@@ -3734,7 +3734,7 @@ impl NativeEngine {
     }
 
     fn set_node_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         let idname = v.string("idname").to_owned();
         let node_key = h.key;
         let owner = h.owner();
@@ -3759,7 +3759,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderAttribute", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "name", &s))?;
                 Ok(true)
@@ -3779,7 +3779,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderAttribute", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "type", code))?;
                 Ok(true)
@@ -3792,7 +3792,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderVertexColor", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "layer_name", &s))?;
                 Ok(true)
@@ -3805,7 +3805,7 @@ impl NativeEngine {
                 if storage_old == 0 {
                     self.create_node_storage(h, "NodeShaderUVMap", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.string(sk, "uv_map", &s))?;
                 Ok(true)
@@ -3836,7 +3836,7 @@ impl NativeEngine {
                     _ => "base.tex_mapping.size",
                 };
                 if self
-                    .value(h)?
+                    .live_value(h)?
                     .follow("storage")
                     .is_none_or(|s| s.field(field).is_none())
                 {
@@ -3890,7 +3890,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("CompositorNodeGlare", "glare_type" | "quality" | "threshold" | "size" | "mix") => {
-                if storage_old == 0 && self.document().dna().find("NodeGlare").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeGlare").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeGlare",
@@ -3902,7 +3902,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4004,7 +4004,7 @@ impl NativeEngine {
             ("ShaderNodeMapRange", "clamp") => {
                 let flag = value.as_bool().ok_or_else(|| ShimError::value(path))?;
                 if storage_old == 0 {
-                    if self.document().dna().find("NodeMapRange").is_none() {
+                    if self.live_document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4017,7 +4017,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "clamp", i64::from(flag)))?;
                 Ok(true)
@@ -4032,7 +4032,7 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.document().dna().find("NodeMapRange").is_none() {
+                    if self.live_document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4045,7 +4045,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "interpolation_type", code))?;
                 Ok(true)
@@ -4058,7 +4058,7 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.document().dna().find("NodeMapRange").is_none() {
+                    if self.live_document().dna().find("NodeMapRange").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4071,7 +4071,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, "data_type", code))?;
                 Ok(true)
@@ -4133,12 +4133,12 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(path)),
                 };
                 if storage_old == 0 {
-                    if self.document().dna().find("NodeShaderHairPrincipled").is_none() {
+                    if self.live_document().dna().find("NodeShaderHairPrincipled").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(h, "NodeShaderHairPrincipled", &[])?;
                 }
-                let storage = Key::data(owner, self.value(h)?.ptr("storage"));
+                let storage = Key::data(owner, self.live_value(h)?.ptr("storage"));
                 let field = path.to_owned();
                 self.edit(move |e| e.int(storage, &field, code))?;
                 Ok(true)
@@ -4172,7 +4172,7 @@ impl NativeEngine {
                     ),
                 };
                 if storage_old == 0 {
-                    if self.document().dna().find("NodeTexNoise").is_none() {
+                    if self.live_document().dna().find("NodeTexNoise").is_none() {
                         return Ok(false);
                     }
                     self.create_node_storage(
@@ -4185,7 +4185,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 let sk = Key::data(owner, st_old);
                 self.edit(move |e| e.int(sk, field, code))?;
                 Ok(true)
@@ -4194,7 +4194,7 @@ impl NativeEngine {
                 "ShaderNodeMix",
                 "data_type" | "blend_type" | "factor_mode" | "clamp_factor" | "clamp_result",
             ) => {
-                if storage_old == 0 && self.document().dna().find("NodeShaderMix").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeShaderMix").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeShaderMix",
@@ -4207,7 +4207,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4253,14 +4253,14 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeNormalMap", "space" | "uv_map" | "convention" | "base") => {
-                if storage_old == 0 && self.document().dna().find("NodeShaderNormalMap").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeShaderNormalMap").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeShaderNormalMap",
                         &[super::StorageField::Int("space", 0)],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4339,14 +4339,14 @@ impl NativeEngine {
                     "HSL" => 2,
                     _ => return Err(ShimError::value(path)),
                 };
-                if storage_old == 0 && self.document().dna().find("NodeCombSepColor").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeCombSepColor").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeCombSepColor",
                         &[super::StorageField::Int("mode", code)],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 self.edit(move |e| {
                     e.int(node_key, "custom1", code)?;
                     if st_old != 0 {
@@ -4384,7 +4384,7 @@ impl NativeEngine {
             }
             ("ShaderNodeVectorTransform", "vector_type" | "convert_from" | "convert_to") => {
                 if storage_old == 0
-                    && self.document().dna().find("NodeShaderVectTransform").is_some()
+                    && self.live_document().dna().find("NodeShaderVectTransform").is_some()
                 {
                     self.create_node_storage(
                         h,
@@ -4396,7 +4396,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4426,7 +4426,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexVoronoi", "voronoi_dimensions" | "feature" | "distance" | "normalize") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexVoronoi").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexVoronoi").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexVoronoi",
@@ -4438,7 +4438,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4487,10 +4487,10 @@ impl NativeEngine {
                 "ShaderNodeTexWave",
                 "wave_type" | "bands_direction" | "rings_direction" | "wave_profile",
             ) => {
-                if storage_old == 0 && self.document().dna().find("NodeTexWave").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexWave").is_some() {
                     self.create_node_storage(h, "NodeTexWave", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4528,10 +4528,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexGradient", "gradient_type") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexGradient").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexGradient").is_some() {
                     self.create_node_storage(h, "NodeTexGradient", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4565,7 +4565,7 @@ impl NativeEngine {
                 | "turbidity"
                 | "ground_albedo",
             ) => {
-                if storage_old == 0 && self.document().dna().find("NodeTexSky").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexSky").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexSky",
@@ -4575,7 +4575,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4608,10 +4608,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexEnvironment", "projection" | "interpolation") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexEnvironment").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexEnvironment").is_some() {
                     self.create_node_storage(h, "NodeTexEnvironment", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4641,7 +4641,7 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexBrick", "offset" | "offset_frequency" | "squash" | "squash_frequency") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexBrick").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexBrick").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexBrick",
@@ -4653,7 +4653,7 @@ impl NativeEngine {
                         ],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4676,14 +4676,14 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexMagic", "turbulence_depth") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexMagic").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexMagic").is_some() {
                     self.create_node_storage(
                         h,
                         "NodeTexMagic",
                         &[super::StorageField::Int("depth", 2)],
                     )?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4704,10 +4704,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexGabor", "gabor_type") => {
-                if storage_old == 0 && self.document().dna().find("NodeTexGabor").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeTexGabor").is_some() {
                     self.create_node_storage(h, "NodeTexGabor", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4721,10 +4721,10 @@ impl NativeEngine {
                 Ok(true)
             }
             ("ShaderNodeTexIES", "mode" | "filepath") => {
-                if storage_old == 0 && self.document().dna().find("NodeShaderTexIES").is_some() {
+                if storage_old == 0 && self.live_document().dna().find("NodeShaderTexIES").is_some() {
                     self.create_node_storage(h, "NodeShaderTexIES", &[])?;
                 }
-                let st_old = self.value(h)?.ptr("storage");
+                let st_old = self.live_value(h)?.ptr("storage");
                 if st_old == 0 {
                     return Ok(false);
                 }
@@ -4926,7 +4926,7 @@ impl NativeEngine {
     }
 
     fn set_constraint_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         let data_old = v.ptr("data");
         let Some(data) = v.follow("data") else {
             return Ok(false);
@@ -5041,13 +5041,13 @@ impl NativeEngine {
     ) -> Result<()> {
         self.writable(modifier)?;
         self.check_driven(modifier, "object")?;
-        if self.value(modifier)?.ty() != "DataTransferModifierData" {
+        if self.live_value(modifier)?.ty() != "DataTransferModifierData" {
             return Err(ShimError::invalid("expected DataTransferModifierData"));
         }
         let target_old = match source {
             None => 0,
             Some(target) => {
-                let tv = self.value(target)?;
+                let tv = self.live_value(target)?;
                 if tv.ty() != "Object" || tv.int("type") != 1 {
                     return Err(ShimError::value(
                         "DataTransferModifier.object expects a mesh Object",
@@ -5085,7 +5085,7 @@ impl NativeEngine {
                 let src_old = v.ptr("ob_source");
                 if src_old == 0 {
                     Value::Null
-                } else if let Some(src) = self.document().get(src_old) {
+                } else if let Some(src) = self.live_document().get(src_old) {
                     json!(src.id_name())
                 } else {
                     Value::Null
@@ -5213,14 +5213,14 @@ impl NativeEngine {
         if obj_old == 0 {
             return Vec::new();
         }
-        let Some(obj) = self.document().get(obj_old) else {
+        let Some(obj) = self.live_document().get(obj_old) else {
             return Vec::new();
         };
         let mesh_old = obj.ptr("data");
         if mesh_old == 0 {
             return Vec::new();
         }
-        let Ok(mesh) = self.document().mesh(mesh_old) else {
+        let Ok(mesh) = self.live_document().mesh(mesh_old) else {
             return Vec::new();
         };
         match slot {
@@ -5243,7 +5243,7 @@ impl NativeEngine {
     }
 
     fn set_modifier_extra(&mut self, h: Handle, path: &str, value: &Value) -> Result<bool> {
-        let v = self.value(h)?;
+        let v = self.live_value(h)?;
         if v.ty() != "DataTransferModifierData" {
             return Ok(false);
         }

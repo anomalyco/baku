@@ -98,7 +98,7 @@ fn add_storage(
     ty: &str,
     fields: &[StorageField<'_>],
 ) -> Result<()> {
-    if engine.document().dna().find(ty).is_some() {
+    if engine.live_document().dna().find(ty).is_some() {
         engine
             .create_node_storage(node, ty, fields)
             .map_err(shim_err)?;
@@ -3712,14 +3712,14 @@ fn norm_name(text: &str) -> String {
 
 fn node_idname(engine: &NativeEngine, node: Handle) -> Result<String> {
     Ok(engine
-        .value(node)
+        .live_value(node)
         .map_err(shim_err)?
         .string("idname")
         .to_owned())
 }
 
 fn storage_int(engine: &NativeEngine, node: Handle, field: &str) -> Option<i64> {
-    let value = engine.value(node).ok()?;
+    let value = engine.live_value(node).ok()?;
     let storage = value.follow("storage")?;
     let field_value = storage.field(field)?;
     Some(field_value.int(""))
@@ -3991,7 +3991,7 @@ fn resolve_io_socket(
     );
     for candidate in &candidates {
         for &socket in &sockets {
-            let value = engine.value(socket).map_err(shim_err)?;
+            let value = engine.live_value(socket).map_err(shim_err)?;
             if value.string("identifier") == candidate || value.string("name") == candidate {
                 return Ok(Some(socket));
             }
@@ -3999,7 +3999,7 @@ fn resolve_io_socket(
     }
     let candidate_norms: Vec<String> = candidates.iter().map(|s| norm_name(s)).collect();
     for &socket in &sockets {
-        let value = engine.value(socket).map_err(shim_err)?;
+        let value = engine.live_value(socket).map_err(shim_err)?;
         let identifier = norm_name(value.string("identifier"));
         let name = norm_name(value.string("name"));
         if candidate_norms
@@ -4023,7 +4023,7 @@ fn required_output(engine: &NativeEngine, node: Handle, key: &str) -> Result<Han
 }
 
 fn socket_float_value(engine: &NativeEngine, socket: Handle) -> Result<f32> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4036,7 +4036,7 @@ fn socket_float_value(engine: &NativeEngine, socket: Handle) -> Result<f32> {
 }
 
 fn socket_vec3_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 3]> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4045,7 +4045,7 @@ fn socket_vec3_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 3]> 
 }
 
 fn socket_color_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 4]> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     let Some(default) = value.follow("default_value") else {
         return Err(invalid("socket has no default value"));
     };
@@ -4058,29 +4058,29 @@ fn socket_color_value(engine: &NativeEngine, socket: Handle) -> Result<[f32; 4]>
 }
 
 fn socket_is_color(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 2)
 }
 
 fn socket_is_vector(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 1)
 }
 
 fn socket_is_bool(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 4)
 }
 
 fn socket_is_int(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 6)
 }
 
 fn has_incoming_link(engine: &NativeEngine, tree: Handle, socket: Handle) -> Result<bool> {
     let old = socket.old();
     for link in engine.links(tree).map_err(shim_err)? {
-        if engine.value(link).map_err(shim_err)?.ptr("tosock") == old {
+        if engine.live_value(link).map_err(shim_err)?.ptr("tosock") == old {
             return Ok(true);
         }
     }
@@ -4094,7 +4094,7 @@ fn incoming_link(
 ) -> Result<Option<(Handle, u64)>> {
     let old = socket.old();
     for link in engine.links(tree).map_err(shim_err)? {
-        let value = engine.value(link).map_err(shim_err)?;
+        let value = engine.live_value(link).map_err(shim_err)?;
         if value.ptr("tosock") == old {
             return Ok(Some((link, value.ptr("fromnode"))));
         }
@@ -4106,7 +4106,7 @@ fn unlink_incoming(engine: &mut NativeEngine, tree: Handle, socket: Handle) -> R
     let old = socket.old();
     let mut remove = Vec::new();
     for link in engine.links(tree).map_err(shim_err)? {
-        if engine.value(link).map_err(shim_err)?.ptr("tosock") == old {
+        if engine.live_value(link).map_err(shim_err)?.ptr("tosock") == old {
             remove.push(link);
         }
     }
@@ -4127,7 +4127,7 @@ fn output_has_cycle(
     }
     let mut adjacency: HashMap<u64, Vec<u64>> = HashMap::new();
     for link in engine.links(tree).map_err(shim_err)? {
-        let value = engine.value(link).map_err(shim_err)?;
+        let value = engine.live_value(link).map_err(shim_err)?;
         adjacency
             .entry(value.ptr("fromnode"))
             .or_default()
@@ -4238,7 +4238,7 @@ fn ordered_shader_nodes(engine: &NativeEngine, tree: Handle) -> Result<Vec<Handl
     let mut principled = None;
     let mut others = Vec::new();
     for node in engine.nodes(tree).map_err(shim_err)? {
-        let value = engine.value(node).map_err(shim_err)?;
+        let value = engine.live_value(node).map_err(shim_err)?;
         let idname = value.string("idname");
         let name = value.string("name");
         if matches!(idname, "ShaderNodeOutputMaterial" | "ShaderNodeOutputWorld") {
@@ -4254,7 +4254,7 @@ fn ordered_shader_nodes(engine: &NativeEngine, tree: Handle) -> Result<Vec<Handl
     if principled.is_none()
         && let Some(index) = others.iter().position(|&node| {
             engine
-                .value(node)
+                .live_value(node)
                 .is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
         })
     {
@@ -4279,7 +4279,7 @@ fn resolve_shader_node(
             .ok_or_else(|| invalid("material has no output node"));
     }
     if let Some(&node) = ctx.map.shader_nodes.get(&(mat_id, node_id)) {
-        ctx.engine.value(node).map_err(shim_err)?;
+        ctx.engine.live_value(node).map_err(shim_err)?;
         return Ok(node);
     }
     if node_id == 1 {
@@ -4763,7 +4763,7 @@ fn set_image_alpha_metadata(engine: &mut NativeEngine, image: Handle, alpha: &st
 }
 
 fn read_image_handle(engine: &NativeEngine, node: Handle) -> Result<Option<Handle>> {
-    let old = engine.value(node).map_err(shim_err)?.ptr("id");
+    let old = engine.live_value(node).map_err(shim_err)?.ptr("id");
     if old == 0 {
         return Ok(None);
     }
@@ -4840,7 +4840,7 @@ pub(crate) fn find_principled_bsdf(
         return Ok(None);
     };
     for node in engine.nodes(tree).map_err(shim_err)? {
-        if engine.value(node).map_err(shim_err)?.string("idname") == "ShaderNodeBsdfPrincipled" {
+        if engine.live_value(node).map_err(shim_err)?.string("idname") == "ShaderNodeBsdfPrincipled" {
             return Ok(Some((node, tree)));
         }
     }
@@ -5376,7 +5376,7 @@ pub(crate) fn install_material_graph(
         .into_iter()
         .find(|&node| {
             engine
-                .value(node)
+                .live_value(node)
                 .is_ok_and(|value| value.string("idname") == "ShaderNodeBsdfPrincipled")
         });
     let mut handles: HashMap<u32, Handle> = HashMap::new();
@@ -5619,14 +5619,14 @@ fn material_color_param(param: u32) -> Result<(&'static str, bool, Option<&'stat
 
 fn material_has_tree(engine: &NativeEngine, mat: Handle) -> Result<bool> {
     Ok(engine
-        .value(mat)
+        .live_value(mat)
         .map_err(shim_err)?
         .follow("nodetree")
         .is_some_and(|tree| tree.ty() == "bNodeTree"))
 }
 
 fn material_use_nodes(engine: &NativeEngine, mat: Handle) -> Result<bool> {
-    let value = engine.value(mat).map_err(shim_err)?;
+    let value = engine.live_value(mat).map_err(shim_err)?;
     Ok(value.field("use_nodes").is_none() || value.int("use_nodes") != 0)
 }
 
@@ -6192,7 +6192,7 @@ pub(crate) fn shader_set_str(
 }
 
 fn socket_is_string(engine: &NativeEngine, socket: Handle) -> Result<bool> {
-    let value = engine.value(socket).map_err(shim_err)?;
+    let value = engine.live_value(socket).map_err(shim_err)?;
     Ok(value.int("type") == 7)
 }
 
@@ -6340,7 +6340,7 @@ pub(crate) fn shader_set_ramp<R: RgbaStops + ?Sized>(
                 "ShaderNodeVectorCurve" => 3,
                 _ => 1,
             };
-            if ctx.engine.value(node).map_err(shim_err)?.ptr("storage") == 0 {
+            if ctx.engine.live_value(node).map_err(shim_err)?.ptr("storage") == 0 {
                 let (low, high) = if idname == "ShaderNodeVectorCurve" {
                     (-1.0, 1.0)
                 } else {
@@ -6393,8 +6393,8 @@ pub(crate) fn shader_link(
     let dst_node = resolve_shader_node(ctx, mat_id, tree, dst_id)?;
     let from = required_output(ctx.engine, src_node, out_name)?;
     let to = required_input(ctx.engine, dst_node, in_name)?;
-    let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
-    let to_type = ctx.engine.value(to).map_err(shim_err)?.int("type");
+    let from_type = ctx.engine.live_value(from).map_err(shim_err)?.int("type");
+    let to_type = ctx.engine.live_value(to).map_err(shim_err)?.int("type");
     if (from_type == 3) != (to_type == 3) {
         return Err(invalid("incompatible shader sockets"));
     }
@@ -6425,7 +6425,7 @@ pub(crate) fn shader_output(
     let src_node = resolve_shader_node(ctx, mat_id, tree, src_id)?;
     let from = required_output(ctx.engine, src_node, out_name)?;
     let to = required_input(ctx.engine, output, input_name)?;
-    let from_type = ctx.engine.value(from).map_err(shim_err)?.int("type");
+    let from_type = ctx.engine.live_value(from).map_err(shim_err)?.int("type");
     if matches!(slot_norm.as_str(), "surface" | "volume") && from_type != 3 {
         return Err(invalid("incompatible shader sockets"));
     }

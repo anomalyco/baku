@@ -1238,7 +1238,7 @@ pub(crate) fn shot(ctx: &mut EngineCtx<'_>, frame: u32, name: &str, cam: &BaCame
         .collection_items(scene, "timeline_markers")
         .map_err(shim_err)?;
     for marker in markers {
-        let marker_frame = ctx.engine.value(marker).map_err(shim_err)?.int("frame");
+        let marker_frame = ctx.engine.live_value(marker).map_err(shim_err)?.int("frame");
         if marker_frame == i64::from(frame_i) {
             ctx.engine
                 .timeline_marker_remove(scene, marker)

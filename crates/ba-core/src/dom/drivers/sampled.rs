@@ -19,7 +19,7 @@ impl NativeEngine {
         let Ok(target) = self.driver_full_path(h, path) else {
             return Ok(None);
         };
-        let file = self.document();
+        let file = self.live_document();
         let id = target.target_key.value(file)?;
         let Some(adt) = id.follow("adt") else {
             return Ok(None);
@@ -36,7 +36,7 @@ impl NativeEngine {
                         .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
                 })
         };
-        let scene = self.value(self.active_scene()?)?;
+        let scene = self.live_value(self.active_scene()?)?;
         let frame = scene.int("r.cfra") as f32 + scene.float("r.subframe");
         let mut action_vals = Values::new();
         if let Some(data) = ba_anim::action::anim_data(id)

@@ -789,13 +789,13 @@ struct DriverTargetInfo {
 
 impl NativeEngine {
     fn node_tree_path(&self, h: Handle) -> Result<Option<(Key, String)>> {
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         let ty = value.ty();
         if !matches!(ty, "bNode" | "bNodeSocket") {
             return Ok(None);
         }
         let owner = self
-            .document()
+            .live_document()
             .get(h.owner())
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
         let Some(tree) = owned_node_tree(owner) else {
@@ -841,7 +841,7 @@ impl NativeEngine {
         let animated = |id: Value<'_>| {
             ba_blend::rig::anim_data(id).is_some_and(|data| data.action != 0)
         };
-        self.document().get(h.owner()).is_some_and(|owner| {
+        self.live_document().get(h.owner()).is_some_and(|owner| {
             animated(owner) || owned_node_tree(owner).is_some_and(animated)
         })
     }
@@ -884,7 +884,7 @@ impl NativeEngine {
                 None => {
                     record.owner() == h.owner()
                         && record.old() != record.owner()
-                        && self.value(record)?.ty() != "bNodeTree"
+                        && self.live_value(record)?.ty() != "bNodeTree"
                 }
             };
         if !inside {
@@ -911,7 +911,7 @@ impl NativeEngine {
         let Ok(owner) = self.handle(target.target_key) else {
             return Vec::new();
         };
-        let Ok(value) = self.value(owner) else {
+        let Ok(value) = self.live_value(owner) else {
             return Vec::new();
         };
         value
@@ -945,7 +945,7 @@ impl NativeEngine {
     }
 
     fn driver_record_path(&self, h: Handle, path: &str) -> Result<DriverTargetInfo> {
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         let ty = value.ty();
         if h.old() == h.owner() || ty == "bNodeTree" || value.field("adt").is_some() {
             return Ok(DriverTargetInfo {
@@ -964,7 +964,7 @@ impl NativeEngine {
         if ty == "Bone" {
             let armature_old = h.owner();
             let object = self
-                .document()
+                .live_document()
                 .ids("OB")
                 .find(|object| object.ptr("data") == armature_old)
                 .ok_or_else(|| ShimError::missing("no object using this armature"))?;
@@ -979,13 +979,13 @@ impl NativeEngine {
         if ty == "bPoseChannel" {
             let owner_old = h.owner();
             let object_old = if self
-                .document()
+                .live_document()
                 .get(owner_old)
                 .is_some_and(|object| object.ty() == "Object")
             {
                 owner_old
             } else {
-                self.document()
+                self.live_document()
                     .ids("OB")
                     .find(|object| {
                         object
@@ -1005,7 +1005,7 @@ impl NativeEngine {
         if ty.ends_with("ModifierData") {
             let owner_old = h.owner();
             let owner = self
-                .document()
+                .live_document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let item = owner
@@ -1027,7 +1027,7 @@ impl NativeEngine {
         if ty == "bConstraint" {
             let owner_old = h.owner();
             let owner = self
-                .document()
+                .live_document()
                 .get(owner_old)
                 .ok_or_else(|| ShimError::removed("missing owning ID"))?;
             let name = value.string("name");
@@ -1068,7 +1068,7 @@ impl NativeEngine {
         }
         let id_old = h.owner();
         let owner = self
-            .document()
+            .live_document()
             .get(id_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
         let dna = owner.file().dna();
@@ -1105,7 +1105,7 @@ impl NativeEngine {
     }
 
     fn driver_channel_key(&self, h: Handle) -> Result<Key> {
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         let key = match value.ty() {
             "ChannelDriver" => Key::data(h.owner(), h.old()),
             "FCurve" => {
@@ -1121,7 +1121,7 @@ impl NativeEngine {
                 ));
             }
         };
-        let channel = key.value(self.document())?;
+        let channel = key.value(self.live_document())?;
         if channel.ty() != "ChannelDriver" {
             return Err(ShimError::missing("invalid ChannelDriver"));
         }
@@ -1163,7 +1163,7 @@ impl NativeEngine {
                 if let Some(key) = simple_custom_property_path(&leaf) {
                     self.idprop_get(record, &key)?
                 } else {
-                    let value = self.value(record)?;
+                    let value = self.live_value(record)?;
                     // A bone handle stands for its pose channel; a bone
                     // reached through its armature is the rest bone.
                     let posed = (value.ty() != "Bone" || record.key == h.key)
@@ -1366,7 +1366,7 @@ impl NativeEngine {
     pub fn driver_set_expression(&mut self, curve: Handle, expression: &str) -> Result<()> {
         self.writable(curve)?;
         let channel_key = self.driver_channel_key(curve)?;
-        let names = Self::variable_names(channel_key.value(self.document())?);
+        let names = Self::variable_names(channel_key.value(self.live_document())?);
         Self::validate_stored_expression(expression, &names)?;
         self.edit(move |e| e.string(channel_key, "expression", expression))
     }
@@ -1392,7 +1392,7 @@ impl NativeEngine {
     }
 
     pub fn driver_type_name(&self, curve: Handle) -> Result<&'static str> {
-        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        let channel = self.driver_channel_key(curve)?.value(self.live_document())?;
         Ok(match channel.int("type") {
             0 => "AVERAGE",
             1 => "SCRIPTED",
@@ -1420,7 +1420,7 @@ impl NativeEngine {
     }
 
     pub fn driver_is_valid(&self, curve: Handle) -> Result<bool> {
-        let channel = self.driver_channel_key(curve)?.value(self.document())?;
+        let channel = self.driver_channel_key(curve)?.value(self.live_document())?;
         if channel.int("flag") & (1 << 5) != 0 {
             return Ok(false);
         }
@@ -1436,7 +1436,7 @@ impl NativeEngine {
 
     pub fn driver_variables(&self, curve: Handle) -> Result<Vec<Handle>> {
         let channel_key = self.driver_channel_key(curve)?;
-        let channel = channel_key.value(self.document())?;
+        let channel = channel_key.value(self.live_document())?;
         let mut out = Vec::new();
         for v in channel.list("variables") {
             out.push(self.handle(Key::data(channel_key.owner, v.old()))?);
@@ -1445,7 +1445,7 @@ impl NativeEngine {
     }
 
     pub fn driver_variable_type_name(&self, variable: Handle) -> Result<&'static str> {
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1460,7 +1460,7 @@ impl NativeEngine {
     }
 
     pub fn driver_target_count(&self, variable: Handle) -> Result<usize> {
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1478,7 +1478,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1496,7 +1496,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1516,7 +1516,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1631,7 +1631,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1699,7 +1699,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1756,7 +1756,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1824,7 +1824,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1921,7 +1921,7 @@ impl NativeEngine {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
-        let var = self.value(variable)?;
+        let var = self.live_value(variable)?;
         if var.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -1968,7 +1968,7 @@ impl NativeEngine {
         };
         let id_old = var_key.owner;
         let children = {
-            let var = self.value(variable)?;
+            let var = self.live_value(variable)?;
             let mut keys = Vec::new();
             if let Some(targets) = var.field("targets") {
                 for target in 0..DRIVER_TARGETS {
@@ -2040,7 +2040,7 @@ impl NativeEngine {
         if let Some(id) = id
             && let Some(id_handle) = id
         {
-            let value = self.value(id_handle)?;
+            let value = self.live_value(id_handle)?;
             if id_handle.old() != id_handle.owner() {
                 return Err(ShimError::invalid(format!(
                     "driver target must be a datablock, not {}",
@@ -2048,7 +2048,7 @@ impl NativeEngine {
                 )));
             }
             let block = self
-                .document()
+                .live_document()
                 .block(id_handle.old())
                 .ok_or_else(|| ShimError::removed("missing driver target ID"))?;
             target_idtype = Some(i32::from(u16::from_le_bytes([
@@ -2103,7 +2103,7 @@ impl NativeEngine {
     }
 
     fn driver_variable_key(&self, variable: Handle) -> Result<Key> {
-        let value = self.value(variable)?;
+        let value = self.live_value(variable)?;
         if value.ty() != "DriverVar" {
             return Err(ShimError::invalid("expected a driver variable"));
         }
@@ -2113,7 +2113,7 @@ impl NativeEngine {
     fn variable_parent(&self, variable: Handle) -> Result<Option<VariableParent>> {
         let var_old = variable.old();
         let owner_old = variable.owner();
-        let file = self.document();
+        let file = self.live_document();
         let owner = file
             .get(owner_old)
             .ok_or_else(|| ShimError::removed("missing owning ID"))?;
@@ -2178,7 +2178,7 @@ impl NativeEngine {
     }
 
     fn active_action_name(&self, target_key: Key, data_path: &str, index: i32) -> Option<String> {
-        let file = self.document();
+        let file = self.live_document();
         let target = target_key.value(file).ok()?;
         let data = ba_blend::rig::anim_data(target)?;
         let action_old = data.action;
@@ -2193,7 +2193,7 @@ impl NativeEngine {
     }
 
     fn id_label(&self, id_old: u64) -> String {
-        let Some(id) = self.document().get(id_old) else {
+        let Some(id) = self.live_document().get(id_old) else {
             return "an ID".to_owned();
         };
         let kind = match id.ty() {
@@ -2221,7 +2221,7 @@ impl NativeEngine {
     /// emitted by `animated_writes`.
     pub fn note_animated_write(&mut self, h: Handle, data_path: &str, index: i32) {
         let is_node = self
-            .value(h)
+            .live_value(h)
             .is_ok_and(|value| matches!(value.ty(), "bNode" | "bNodeSocket"));
         if is_node && !self.node_may_be_animated(h) {
             return;

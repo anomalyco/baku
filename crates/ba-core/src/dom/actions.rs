@@ -15,7 +15,7 @@ fn slot_field(adt: ba_blend::Value<'_>) -> &'static str {
 impl NativeEngine {
     /// The action the ID's animation data is bound to, if any.
     pub fn bound_action(&self, owner: Handle) -> Result<Option<BoundAction>> {
-        let value = self.value(owner)?;
+        let value = self.live_value(owner)?;
         let Some(adt) = value.follow("adt").filter(|adt| adt.ty() == "AnimData") else {
             return Ok(None);
         };
@@ -30,7 +30,7 @@ impl NativeEngine {
     /// Bind the ID's animation data to an action and slot, or to none. The
     /// ID must already have animation data.
     pub fn bind_action(&mut self, owner: Handle, action: Option<BoundAction>) -> Result<()> {
-        let value = self.value(owner)?;
+        let value = self.live_value(owner)?;
         let adt = value
             .follow("adt")
             .filter(|adt| adt.ty() == "AnimData")
@@ -39,7 +39,7 @@ impl NativeEngine {
         let key = Key::data(owner.key.owner, adt.old());
         let (address, slot) = match action {
             Some((action, slot)) => {
-                if self.value(action)?.ty() != "bAction" {
+                if self.live_value(action)?.ty() != "bAction" {
                     return Err(ShimError::invalid("expected an action"));
                 }
                 (action.old(), slot)

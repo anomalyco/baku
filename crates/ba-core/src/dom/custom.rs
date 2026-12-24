@@ -1144,7 +1144,7 @@ fn adapter_entry(prop: BlendValue<'_>) -> Result<Option<JsonValue>> {
 
 impl NativeEngine {
     fn id_value_with_props(&self, h: Handle) -> Result<BlendValue<'_>> {
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         let dna = value.file().dna();
         if id_properties_path(dna, value.ty()).is_none() {
             return Err(ShimError::invalid(format!(

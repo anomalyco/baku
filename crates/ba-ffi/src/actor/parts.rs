@@ -26,7 +26,7 @@ pub(super) fn remove(engine: &mut NativeEngine, part: &Part) -> DomResult<()> {
         return Ok(());
     };
     engine.remove_object_unlinking(object)?;
-    if engine.value(data)?.int("id.us") == 0 {
+    if engine.live_value(data)?.int("id.us") == 0 {
         engine.remove(data)?;
     }
     Ok(())
@@ -209,7 +209,7 @@ fn subdivide(engine: &mut NativeEngine, object: Handle, viewport: u32, render: u
     let existing = engine
         .collection_items(object, "modifiers")?
         .into_iter()
-        .find(|&m| engine.value(m).is_ok_and(|v| v.string("modifier.name") == SUBDIVISION || v.string("name") == SUBDIVISION));
+        .find(|&m| engine.live_value(m).is_ok_and(|v| v.string("modifier.name") == SUBDIVISION || v.string("name") == SUBDIVISION));
     if viewport == 0 && render == 0 {
         if let Some(modifier) = existing {
             engine.remove_modifier(object, modifier)?;
@@ -310,7 +310,7 @@ fn apply_mesh(
         }
     };
     write_normals(engine, data, mesh.normals.as_ref())?;
-    let object_name = engine.value(object)?.id_name().to_owned();
+    let object_name = engine.live_value(object)?.id_name().to_owned();
     if resident.is_none_or(|(part, _)| part.extras != settings) {
         for attribute in &mesh.attributes {
             write_mesh_attribute(engine, data, attribute)?;
@@ -381,7 +381,7 @@ fn apply_curves(
         engine::curve_ops::write_geometry(engine, data, &geometry).map_err(failure)?;
         (attach(engine, entity, &name, data)?, data)
     };
-    let object_name = engine.value(object)?.id_name().to_owned();
+    let object_name = engine.live_value(object)?.id_name().to_owned();
     if resident.is_none_or(|(part, _)| part.extras != settings) {
         for a in &curves.attributes {
             let domain = match a.domain {

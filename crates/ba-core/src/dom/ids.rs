@@ -57,7 +57,7 @@ fn fail(message: impl Into<String>) -> ShimError {
 
 fn collection_target(engine: &NativeEngine, handle: Handle) -> Result<Handle> {
     let ty = {
-        let value = engine.value(handle)?;
+        let value = engine.live_value(handle)?;
         value.ty()
     };
     match ty {
@@ -70,7 +70,7 @@ fn collection_target(engine: &NativeEngine, handle: Handle) -> Result<Handle> {
 }
 
 fn object_target(engine: &NativeEngine, handle: Handle) -> Result<u64> {
-    let value = engine.value(handle)?;
+    let value = engine.live_value(handle)?;
     if value.ty() != "Object" {
         return Err(fail(format!("expected Object, got {}", value.ty())));
     }
@@ -954,7 +954,7 @@ impl NativeEngine {
         let scene = self.active_scene()?;
         self.writable(scene)?;
         let (object_type, data_old) = if let Some(data) = data {
-            let value = self.value(data)?;
+            let value = self.live_value(data)?;
             let ty = value.ty();
             let object_type = object_type_for_ty(ty)
                 .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
@@ -991,7 +991,7 @@ impl NativeEngine {
         self.writable(scene)?;
         self.writable(master)?;
         let (object_type, data_old) = if let Some(data) = data {
-            let value = self.value(data)?;
+            let value = self.live_value(data)?;
             let ty = value.ty();
             let object_type = object_type_for_ty(ty)
                 .ok_or_else(|| fail(format!("cannot use {ty} as object data")))?;
@@ -1095,12 +1095,12 @@ impl NativeEngine {
         if base_doc.next_addr != object_old {
             return Ok(false);
         }
-        let block = match self.document().block(object_old) {
+        let block = match self.live_document().block(object_old) {
             Some(block) if block.code == *b"OB\0\0" && block.old == object_old => *block,
             _ => return Ok(false),
         };
         let data = {
-            let file = self.document();
+            let file = self.live_document();
             let Ok(value) = collection_key.value(file) else {
                 return Ok(false);
             };
@@ -1112,7 +1112,7 @@ impl NativeEngine {
         }
         let link_old = links[0];
         let scenes: Vec<(Key, Option<Key>, Vec<Key>)> = self
-            .document()
+            .live_document()
             .ids("SC")
             .map(|value| {
                 let scene = Key::id(value.old());
@@ -1136,7 +1136,7 @@ impl NativeEngine {
         for (_, _, layers) in &scenes {
             for &view_layer in layers {
                 let view = {
-                    let file = self.document();
+                    let file = self.live_document();
                     let Ok(value) = view_layer.value(file) else {
                         continue;
                     };
@@ -1152,7 +1152,7 @@ impl NativeEngine {
             }
         }
         let generation = self.doc.lifetimes.get(&Key::id(object_old)).copied();
-        let payload = self.document().payload(&block).to_vec();
+        let payload = self.live_document().payload(&block).to_vec();
         let mut editor = Edit::with_cache(
             base_doc.file.blend(),
             std::sync::Arc::clone(&base_doc.cache),
@@ -1163,7 +1163,7 @@ impl NativeEngine {
             return Ok(false);
         }
         let finished = editor.finish_meta()?;
-        let old_file = self.document();
+        let old_file = self.live_document();
         base_doc
             .cache
             .apply_edit(&ops, &[], &[], old_file, old_file);
@@ -1390,7 +1390,7 @@ impl NativeEngine {
     pub fn remove(&mut self, handle: Handle) -> Result<()> {
         self.writable(handle)?;
         let kind = {
-            let value = self.value(handle)?;
+            let value = self.live_value(handle)?;
             Kind::from_type(value.ty())
         };
         if handle.key.owner != handle.key.old {
@@ -1435,7 +1435,7 @@ impl NativeEngine {
         }
         if matches!(kind, Kind::Collection) {
             let is_master = self
-                .document()
+                .live_document()
                 .ids("SC")
                 .any(|scene| scene.ptr("master_collection") == old);
             if is_master {

@@ -131,14 +131,14 @@ fn unique_child_name_in(base: &str, max_len: usize, existing: &[String]) -> Stri
 impl NativeEngine {
     /// Update an FCurve's `data_path` (`rna_path` string allocation).
     pub fn set_fcurve_data_path(&mut self, curve: Handle, path: &str) -> Result<()> {
-        if self.value(curve)?.ty() != "FCurve" {
+        if self.live_value(curve)?.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
         if path.is_empty() || path.contains('\0') || path.len() > 4096 {
             return Err(ShimError::value("invalid animation data path"));
         }
         let owner = curve.owner();
-        if let Some(owner_val) = self.document().get(owner)
+        if let Some(owner_val) = self.live_document().get(owner)
             && owner_val.ptr("id.lib") != 0
         {
             return Err(ShimError::linked("cannot edit linked data"));
@@ -161,7 +161,7 @@ impl NativeEngine {
     // ---- Timeline markers ----
 
     pub fn timeline_marker_new(&mut self, scene: Handle, name: &str, frame: i32) -> Result<Handle> {
-        if self.value(scene)?.ty() != "Scene" {
+        if self.live_value(scene)?.ty() != "Scene" {
             return Err(ShimError::invalid("expected a Scene"));
         }
         if name.contains('\0') || name.len() >= 64 {
@@ -182,10 +182,10 @@ impl NativeEngine {
     }
 
     pub fn timeline_marker_remove(&mut self, scene: Handle, marker: Handle) -> Result<()> {
-        if self.value(scene)?.ty() != "Scene" {
+        if self.live_value(scene)?.ty() != "Scene" {
             return Err(ShimError::invalid("expected a Scene"));
         }
-        if self.value(marker)?.ty() != "TimeMarker" {
+        if self.live_value(marker)?.ty() != "TimeMarker" {
             return Err(ShimError::invalid("expected a TimelineMarker"));
         }
         self.writable(scene)?;
@@ -215,7 +215,7 @@ impl NativeEngine {
         if base.contains('\0') || base.len() >= 64 {
             return Err(ShimError::value("vertex group name must be 1..63 bytes without NUL"));
         }
-        let obj_v = self.value(h)?;
+        let obj_v = self.live_value(h)?;
         let (target_owner, target_key, list_field, act_field) = if obj_v.ty() == "Object" {
             self.writable(h)?;
             if obj_v.int("type") != 1 {
@@ -249,7 +249,7 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected a mesh Object"));
         };
         let existing: Vec<String> = self
-            .value(target_key.value(self.document()).ok().map_or(h, |_| {
+            .live_value(target_key.value(self.live_document()).ok().map_or(h, |_| {
                 self.handle(target_key).unwrap_or(h)
             }))?
             .list(list_field)
@@ -272,7 +272,7 @@ impl NativeEngine {
     }
 
     pub fn vertex_group_active_index(&self, object: Handle) -> Result<i32> {
-        let v = self.value(object)?;
+        let v = self.live_value(object)?;
         if v.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -293,7 +293,7 @@ impl NativeEngine {
     }
 
     pub fn set_vertex_group_active_index(&mut self, object: Handle, index: i32) -> Result<()> {
-        let v = self.value(object)?;
+        let v = self.live_value(object)?;
         if v.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -336,7 +336,7 @@ impl NativeEngine {
         name: &str,
         from_mix: bool,
     ) -> Result<Handle> {
-        let ob = self.value(object)?;
+        let ob = self.live_value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -350,12 +350,12 @@ impl NativeEngine {
         self.writable(mesh_h)?;
         let mesh_geom = self.mesh_read(mesh_h)?;
         let base_positions = mesh_geom.positions;
-        let existing_key_old = self.value(mesh_h)?.ptr("key");
+        let existing_key_old = self.live_value(mesh_h)?.ptr("key");
 
         let mut points = base_positions.clone();
         if from_mix
             && existing_key_old != 0
-            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.value(mesh_h)?)
+            && let Ok(Some(sk)) = ba_blend::shape::shape_keys(self.live_value(mesh_h)?)
             && sk.relative
             && !sk.blocks.is_empty()
         {
@@ -379,7 +379,7 @@ impl NativeEngine {
             }
         }
 
-        let endian = self.document().header().endian;
+        let endian = self.live_document().header().endian;
         let flat: Vec<f32> = points.iter().flatten().copied().collect();
         let raw_bytes = write_f32_bytes(endian, &flat);
         let totelem = points.len() as i64;
@@ -456,11 +456,11 @@ impl NativeEngine {
     }
 
     pub fn shape_key_remove(&mut self, object: Handle, key_block: Handle) -> Result<()> {
-        let ob = self.value(object)?;
+        let ob = self.live_value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
-        if self.value(key_block)?.ty() != "KeyBlock" {
+        if self.live_value(key_block)?.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a ShapeKey"));
         }
         self.writable(object)?;
@@ -471,7 +471,7 @@ impl NativeEngine {
             .ok_or_else(|| ShimError::invalid("Object has no Mesh"))?;
         let mesh_h = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_h)?;
-        let key_old = self.value(mesh_h)?.ptr("key");
+        let key_old = self.live_value(mesh_h)?.ptr("key");
         if key_old == 0 || key_block.owner() != key_old {
             return Err(ShimError::missing("ShapeKey does not belong to this object"));
         }
@@ -530,7 +530,7 @@ impl NativeEngine {
     }
 
     pub fn shape_key_clear(&mut self, object: Handle) -> Result<()> {
-        let ob = self.value(object)?;
+        let ob = self.live_value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -540,7 +540,7 @@ impl NativeEngine {
         };
         let mesh_h = self.handle(Key::id(mesh_old))?;
         self.writable(mesh_h)?;
-        let key_old = self.value(mesh_h)?.ptr("key");
+        let key_old = self.live_value(mesh_h)?.ptr("key");
         if key_old == 0 {
             return Ok(());
         }
@@ -557,7 +557,7 @@ impl NativeEngine {
     }
 
     pub fn key_block_points(&self, kb: Handle) -> Result<Vec<[f32; 3]>> {
-        let v = self.value(kb)?;
+        let v = self.live_value(kb)?;
         if v.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a KeyBlock"));
         }
@@ -566,7 +566,7 @@ impl NativeEngine {
             return Ok(Vec::new());
         }
         let bytes = v.data("data").ok_or_else(|| ShimError::missing("KeyBlock data"))?;
-        let floats = read_f32s(self.document().header().endian, bytes);
+        let floats = read_f32s(self.live_document().header().endian, bytes);
         Ok(floats.as_chunks::<3>().0.iter().take(count).copied().collect())
     }
 
@@ -587,7 +587,7 @@ impl NativeEngine {
         if !flat.iter().all(|c| c.is_finite()) {
             return Err(ShimError::value("non-finite shape key coordinate"));
         }
-        let v = self.value(kb)?;
+        let v = self.live_value(kb)?;
         if v.ty() != "KeyBlock" {
             return Err(ShimError::invalid("expected a KeyBlock"));
         }
@@ -602,7 +602,7 @@ impl NativeEngine {
         let owner_h = self.handle(Key::id(kb.owner()))?;
         self.writable(owner_h)?;
         let data_old = v.ptr("data");
-        let raw = write_f32_bytes(self.document().header().endian, flat);
+        let raw = write_f32_bytes(self.live_document().header().endian, flat);
         let kb_key = kb.key;
         let key_owner = kb.owner();
         self.edit(move |e| {
@@ -626,7 +626,7 @@ impl NativeEngine {
     // ---- Hair Curves (`CV` / `Curves`) ----
 
     pub fn curves_add(&mut self, curves: Handle, sizes: &[i32]) -> Result<()> {
-        let v = self.value(curves)?;
+        let v = self.live_value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -645,7 +645,7 @@ impl NativeEngine {
         }
         let curve_num = sizes.len() as i64;
         let point_num = i64::from(total);
-        let endian = self.document().header().endian;
+        let endian = self.live_document().header().endian;
         let off_bytes = write_i32_bytes(endian, &offsets);
         let pos_bytes = vec![0u8; (total as usize) * 12];
         let cv_key = curves.key;
@@ -694,7 +694,7 @@ impl NativeEngine {
     }
 
     pub fn curves_point_count(&self, curves: Handle) -> Result<usize> {
-        let v = self.value(curves)?;
+        let v = self.live_value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -707,7 +707,7 @@ impl NativeEngine {
     }
 
     pub fn curves_curve_count(&self, curves: Handle) -> Result<usize> {
-        let v = self.value(curves)?;
+        let v = self.live_value(curves)?;
         if v.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -751,7 +751,7 @@ impl NativeEngine {
         };
         let dom_id: u64 = if domain == "CURVE" { 4 } else { 0 };
         self.writable(curves)?;
-        let endian = self.document().header().endian;
+        let endian = self.live_document().header().endian;
         let raw_bytes = write_f32_bytes(endian, values);
         let cv_key = curves.key;
         let owner = curves.old();
@@ -870,7 +870,7 @@ impl NativeEngine {
         attr_name: &str,
         width: usize,
     ) -> Result<Vec<f32>> {
-        let cv = self.value(curves)?;
+        let cv = self.live_value(curves)?;
         if cv.ty() != "Curves" {
             return Err(ShimError::invalid("expected Curves"));
         }
@@ -893,7 +893,7 @@ impl NativeEngine {
                     let bytes = arr
                         .data("data")
                         .ok_or_else(|| ShimError::missing("Curves attribute data"))?;
-                    let mut out = read_f32s(self.document().header().endian, bytes);
+                    let mut out = read_f32s(self.live_document().header().endian, bytes);
                     out.truncate(size * width);
                     return Ok(out);
                 }
@@ -911,16 +911,16 @@ impl NativeEngine {
             return Err(ShimError::value("expected a World"));
         }
         self.writable(world)?;
-        let has_tree = self.value(world)?.ptr("nodetree") != 0;
+        let has_tree = self.live_value(world)?.ptr("nodetree") != 0;
         if has_tree {
-            if self.value(world)?.field("use_nodes").is_some() {
+            if self.live_value(world)?.field("use_nodes").is_some() {
                 let key = world.key;
                 self.edit(move |e| e.int(key, "use_nodes", 1))?;
             }
             return Ok(());
         }
         let rgb = {
-            let v = self.value(world)?;
+            let v = self.live_value(world)?;
             [v.float("horr"), v.float("horg"), v.float("horb"), 1.0]
         };
         let tree = self.ensure_node_tree(world, "World Nodetree")?;
@@ -943,9 +943,9 @@ impl NativeEngine {
             return Err(ShimError::value("expected a Scene"));
         }
         self.writable(scene)?;
-        let has_tree = self.value(scene)?.ptr("nodetree") != 0;
+        let has_tree = self.live_value(scene)?.ptr("nodetree") != 0;
         if has_tree {
-            if self.value(scene)?.field("use_nodes").is_some() {
+            if self.live_value(scene)?.field("use_nodes").is_some() {
                 let key = scene.key;
                 self.edit(move |e| e.int(key, "use_nodes", 1))?;
             }
@@ -963,12 +963,12 @@ impl NativeEngine {
     }
 
     pub fn node_tree_active_get(&self, tree: Handle) -> Result<Option<Handle>> {
-        if self.value(tree)?.ty() != "bNodeTree" {
+        if self.live_value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         let nodes = self.nodes(tree)?;
         for &n in &nodes {
-            if self.value(n)?.int("flag") & (1 << 4) != 0 {
+            if self.live_value(n)?.int("flag") & (1 << 4) != 0 {
                 return Ok(Some(n));
             }
         }
@@ -976,7 +976,7 @@ impl NativeEngine {
     }
 
     pub fn node_tree_active_set(&mut self, tree: Handle, active: Option<Handle>) -> Result<()> {
-        if self.value(tree)?.ty() != "bNodeTree" {
+        if self.live_value(tree)?.ty() != "bNodeTree" {
             return Err(ShimError::invalid("expected a node tree"));
         }
         let owner_h = self.handle(Key::id(tree.owner()))?;
@@ -992,7 +992,7 @@ impl NativeEngine {
             .map(|&n| {
                 let is_target = active == Some(n);
                 let is_tex = self
-                    .value(n)
+                    .live_value(n)
                     .is_ok_and(|v| v.string("idname").contains("Tex"));
                 (n.key, is_target, is_tex)
             })
@@ -1021,7 +1021,7 @@ impl NativeEngine {
     // ---- EditBone use_deform ----
 
     pub fn edit_bone_use_deform_get(&self, bone: Handle) -> Result<bool> {
-        let v = self.value(bone)?;
+        let v = self.live_value(bone)?;
         if v.ty() != "Bone" {
             return Err(ShimError::invalid("expected a Bone"));
         }
@@ -1029,7 +1029,7 @@ impl NativeEngine {
     }
 
     pub fn edit_bone_use_deform_set(&mut self, bone: Handle, use_deform: bool) -> Result<()> {
-        let v = self.value(bone)?;
+        let v = self.live_value(bone)?;
         if v.ty() != "Bone" {
             return Err(ShimError::invalid("expected a Bone"));
         }
@@ -1050,7 +1050,7 @@ impl NativeEngine {
     // ---- Object bounds, dimensions and local ray_cast ----
 
     fn object_local_positions(&self, object: Handle, evaluated: bool) -> Result<Vec<[f32; 3]>> {
-        let ob = self.value(object)?;
+        let ob = self.live_value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -1130,7 +1130,7 @@ impl NativeEngine {
         distance: f32,
         evaluated: bool,
     ) -> Result<(bool, [f32; 3], [f32; 3], i32)> {
-        let ob = self.value(object)?;
+        let ob = self.live_value(object)?;
         if ob.ty() != "Object" {
             return Err(ShimError::invalid("expected an Object"));
         }
@@ -1291,7 +1291,7 @@ impl NativeEngine {
             }
         }
         let scaled = super::media::ImagePixels::new(new_w, new_h, out)?;
-        let is_float = self.value(image)?.int("gen_flag") & 1 != 0
+        let is_float = self.live_value(image)?.int("gen_flag") & 1 != 0
             || scaled.rgba.iter().any(|&v| !(0.0..=1.0).contains(&v));
         let key = image.key;
         self.edit(move |e| {
@@ -1311,7 +1311,7 @@ impl NativeEngine {
     // ---- ID.copy() and D.orphans_purge() ----
 
     pub fn copy_id(&mut self, source: Handle) -> Result<Handle> {
-        let src_val = self.value(source)?;
+        let src_val = self.live_value(source)?;
         if src_val.field("id.name").is_none() || source.key.old != source.key.owner {
             return Err(ShimError::invalid("copy() requires a top-level ID data-block"));
         }
@@ -1491,7 +1491,7 @@ impl NativeEngine {
         let mut total_removed = 0usize;
         loop {
             let to_delete: Vec<u64> = {
-                let file = self.document();
+                let file = self.live_document();
                 let dna = file.dna();
                 let ptr_size = file.header().pointer_size;
                 let endian = file.header().endian;

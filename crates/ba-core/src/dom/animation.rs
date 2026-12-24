@@ -1109,8 +1109,8 @@ fn join_rna_path(prefix: &str, path: &str) -> String {
 
 impl NativeEngine {
     fn animation_owner(&self, h: Handle, path: &str) -> Result<AnimOwner> {
-        let value = self.value(h)?;
-        let file = self.document();
+        let value = self.live_value(h)?;
+        let file = self.live_document();
         let mut target = value;
         let mut namespace_owner = h.key.owner;
         let mut action_path = path.to_owned();
@@ -1363,20 +1363,20 @@ impl NativeEngine {
     ) -> Option<Vec<f32>> {
         match value.ty() {
             "bPoseChannel" if pose_property_name(path) => {
-                simple_property_values(self.document(), value, path)
+                simple_property_values(self.live_document(), value, path)
             }
             "Bone" if pose_property_name(path) => {
                 let armature = h.key.owner;
                 let name = value.string("name");
-                self.document()
+                self.live_document()
                     .get(armature)
                     .filter(|data| data.ty() == "bArmature" && armature_has_bone(*data, name))?;
                 let object = self
-                    .document()
+                    .live_document()
                     .ids("OB")
                     .find(|object| object.ptr("data") == armature)?;
                 if let Some(channel) = find_pose_channel(object, name)
-                    && let Some(values) = simple_property_values(self.document(), channel, path)
+                    && let Some(values) = simple_property_values(self.live_document(), channel, path)
                 {
                     return Some(values);
                 }
@@ -1400,7 +1400,7 @@ impl NativeEngine {
                         return None;
                     }
                     if let Some(channel) = find_pose_channel(value, name)
-                        && let Some(values) = simple_property_values(self.document(), channel, prop)
+                        && let Some(values) = simple_property_values(self.live_document(), channel, prop)
                     {
                         return Some(values);
                     }
@@ -1483,7 +1483,7 @@ impl NativeEngine {
     }
 
     fn relative_collection_items(&self, handle: Handle, key: &str) -> Result<Option<Vec<Handle>>> {
-        let value = self.value(handle)?;
+        let value = self.live_value(handle)?;
         if value.ty() == "bPose" && matches!(key, "bones" | "chanbase") {
             let owner = handle.owner();
             let mut items = Vec::new();
@@ -1524,8 +1524,8 @@ impl NativeEngine {
     }
 
     fn relative_item_matches_name(&self, h: Handle, wanted: &str) -> Result<bool> {
-        let value = self.value(h)?;
-        let document = self.document();
+        let value = self.live_value(h)?;
+        let document = self.live_document();
         let is_id = document
             .block(h.old())
             .is_some_and(|block| block.code != *b"DATA");
@@ -1569,8 +1569,8 @@ impl NativeEngine {
                 let base = match self.get_json(handle, &base_name) {
                     Ok(value) => value,
                     Err(error) => match simple_property_values(
-                        self.document(),
-                        self.value(handle)?,
+                        self.live_document(),
+                        self.live_value(handle)?,
                         &base_name,
                     ) {
                         Some(values) => {
@@ -1590,7 +1590,7 @@ impl NativeEngine {
     }
 
     pub(super) fn property_values(&self, h: Handle, path: &str) -> Result<Vec<f32>> {
-        let value = self.value(h)?;
+        let value = self.live_value(h)?;
         if let Some(values) = self.pose_property_values(h, value, path) {
             return Ok(values);
         }
@@ -1600,9 +1600,9 @@ impl NativeEngine {
         }
         match self.get_json(h, path) {
             Ok(json) => json_components(&json)
-                .or_else(|error| simple_property_values(self.document(), value, path).ok_or(error)),
+                .or_else(|error| simple_property_values(self.live_document(), value, path).ok_or(error)),
             Err(error) => {
-                if let Some(values) = simple_property_values(self.document(), value, path) {
+                if let Some(values) = simple_property_values(self.live_document(), value, path) {
                     return Ok(values);
                 }
                 match self.relative_property_json(h, path) {
@@ -1725,7 +1725,7 @@ impl NativeEngine {
         self.writable(h)?;
         let mut first_owner: Option<AnimOwner> = None;
         let mut prepared: Vec<PreparedChannel> = Vec::with_capacity(channels.len());
-        let id_value = self.value(h)?;
+        let id_value = self.live_value(h)?;
         let is_id_owner = id_value.field("id.name").is_some();
         let has_drivers = id_value
             .follow("adt")
@@ -1908,7 +1908,7 @@ impl NativeEngine {
     /// Create or return the `AnimData` record on an ID datablock (`ob.animation_data_create()`).
     pub fn animation_data_create(&mut self, h: Handle) -> Result<Handle> {
         let existing = {
-            let v = self.value(h)?;
+            let v = self.live_value(h)?;
             if v.field("adt").is_none() {
                 return Err(ShimError::unsupported(format!(
                     "{} has no animation data",
@@ -1944,7 +1944,7 @@ impl NativeEngine {
         path: &str,
         index: i32,
     ) -> Result<Handle> {
-        if self.value(action)?.ty() != "bAction" {
+        if self.live_value(action)?.ty() != "bAction" {
             return Err(ShimError::invalid("expected an Action"));
         }
         if path.is_empty() || path.contains('\0') || path.len() > 4096 {
@@ -2025,7 +2025,7 @@ impl NativeEngine {
     }
 
     pub fn fcurve_keyframe_count(&self, curve: Handle) -> Result<usize> {
-        let v = self.value(curve)?;
+        let v = self.live_value(curve)?;
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
@@ -2033,7 +2033,7 @@ impl NativeEngine {
     }
 
     pub fn fcurve_keyframe_points_add(&mut self, curve: Handle, count: usize) -> Result<()> {
-        let v = self.value(curve)?;
+        let v = self.live_value(curve)?;
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
@@ -2115,7 +2115,7 @@ impl NativeEngine {
     }
 
     pub fn fcurve_keyframe_points_get_co(&self, curve: Handle) -> Result<Vec<f32>> {
-        let v = self.value(curve)?;
+        let v = self.live_value(curve)?;
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
@@ -2123,8 +2123,8 @@ impl NativeEngine {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let layout = bez_layout(self.document())?;
-        let endian = self.document().header().endian;
+        let layout = bez_layout(self.live_document())?;
+        let endian = self.live_document().header().endian;
         let bytes = v
             .data("bezt")
             .ok_or_else(|| ShimError::missing("FCurve has no BezTriple block"))?;
@@ -2145,7 +2145,7 @@ impl NativeEngine {
     }
 
     pub fn fcurve_keyframe_points_set_co(&mut self, curve: Handle, co: &[f32]) -> Result<()> {
-        let v = self.value(curve)?;
+        let v = self.live_value(curve)?;
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }
@@ -2199,7 +2199,7 @@ impl NativeEngine {
     }
 
     pub fn fcurve_update(&mut self, curve: Handle) -> Result<()> {
-        let v = self.value(curve)?;
+        let v = self.live_value(curve)?;
         if v.ty() != "FCurve" {
             return Err(ShimError::invalid("expected an FCurve"));
         }

@@ -46,7 +46,7 @@ impl RnaRef {
     pub fn named(&self, engine: &NativeEngine, name: &str) -> Result<Option<Handle>> {
         let mut linked = None;
         for h in self.items(engine)? {
-            let v = engine.value(h)?;
+            let v = engine.live_value(h)?;
             let is_id = v.field("id.name").is_some();
             let label = if v.ty() == "LayerCollection" {
                 v.follow("collection").map(|c| c.id_name()).unwrap_or("")
@@ -108,7 +108,7 @@ impl RnaRef {
                 _ => Err(ShimError::missing(key)),
             },
             Self::Record(h) => {
-                engine.value(*h)?;
+                engine.live_value(*h)?;
                 if let Ok(value) = engine.ptr(*h, key) {
                     return Ok(ptr(value));
                 }

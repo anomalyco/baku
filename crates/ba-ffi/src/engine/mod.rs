@@ -367,13 +367,13 @@ pub(crate) fn with_engine<V>(
 
 pub(crate) fn read_id_name(engine: &NativeEngine, h: Handle) -> String {
     engine
-        .value(h)
+        .live_value(h)
         .map(|value| value.id_name().to_owned())
         .unwrap_or_default()
 }
 
 pub(crate) fn object_kind_code(engine: &NativeEngine, obj: Handle) -> u32 {
-    let Ok(value) = engine.value(obj) else {
+    let Ok(value) = engine.live_value(obj) else {
         return BA_OBJ_UNKNOWN;
     };
     if value.ty() != "Object" {

@@ -21,7 +21,7 @@ fn nonnegative(values: impl IntoIterator<Item = f32>) -> bool {
 }
 
 fn object_is_hidden(ctx: &EngineCtx<'_>, object: Handle) -> Result<bool> {
-    let value = dom(ctx.engine.value(object))?;
+    let value = dom(ctx.engine.live_value(object))?;
     let flags = if value.field("visibility_flag").is_some() {
         value.int("visibility_flag")
     } else {
@@ -38,7 +38,7 @@ fn mesh_sdna_count(value: &ba_blend::Value<'_>, primary: &str, fallback: &str) -
 pub(crate) fn scene_info(ctx: &mut EngineCtx<'_>) -> Result<BaSceneInfo> {
     let scene = dom(ctx.engine.active_scene())?;
     let (frame_start, frame_end, fps, fps_base, active_camera) = {
-        let view = dom(ctx.engine.value(scene))?;
+        let view = dom(ctx.engine.live_value(scene))?;
         (
             view.int("r.sfra"),
             view.int("r.efra"),
@@ -81,7 +81,7 @@ pub(crate) fn scene_info(ctx: &mut EngineCtx<'_>) -> Result<BaSceneInfo> {
                 if let Some(data) = dom(ctx.engine.ptr(object, "data"))?
                     && dom(ctx.engine.kind(data))? == Kind::Mesh
                 {
-                    let value = dom(ctx.engine.value(data))?;
+                    let value = dom(ctx.engine.live_value(data))?;
                     total_vertices = total_vertices
                         .checked_add(mesh_sdna_count(&value, "totvert", "verts_num")?)
                         .ok_or_else(|| invalid("scene vertex count overflow"))?;
@@ -262,7 +262,7 @@ pub(crate) fn collections(ctx: &mut EngineCtx<'_>) -> Result<Vec<u32>> {
 
 pub(crate) fn collection_name(ctx: &EngineCtx<'_>, id: u32) -> Result<String> {
     let collection = ctx.resolve_collection(id)?;
-    Ok(dom(ctx.engine.value(collection))?.id_name().to_owned())
+    Ok(dom(ctx.engine.live_value(collection))?.id_name().to_owned())
 }
 
 pub(crate) fn collection_objects(
@@ -420,7 +420,7 @@ pub(crate) fn beat(ctx: &mut EngineCtx<'_>, frame: u32, name: &str) -> Result {
     let scene = dom(ctx.engine.active_scene())?;
     let markers = dom(ctx.engine.collection_items(scene, "timeline_markers"))?;
     for marker in markers {
-        let current = dom(ctx.engine.value(marker))?.int("frame");
+        let current = dom(ctx.engine.live_value(marker))?.int("frame");
         if current == i64::from(frame) {
             dom(ctx.engine.timeline_marker_remove(scene, marker))?;
         }
@@ -462,7 +462,7 @@ fn world_tree_and_output(
         let nodes = dom(ctx.engine.nodes(tree))?;
         let mut found = None;
         for node in nodes {
-            let idname = dom(ctx.engine.value(node))?.string("idname").to_owned();
+            let idname = dom(ctx.engine.live_value(node))?.string("idname").to_owned();
             if idname == "ShaderNodeOutputWorld" {
                 found = Some(node);
                 break;
@@ -498,7 +498,7 @@ fn is_fog_node(idname: &str) -> bool {
 fn clear_world_surface(ctx: &mut EngineCtx<'_>, tree: Handle) -> Result<()> {
     let nodes = dom(ctx.engine.nodes(tree))?;
     for node in nodes.into_iter().rev() {
-        let idname = dom(ctx.engine.value(node))?.string("idname").to_owned();
+        let idname = dom(ctx.engine.live_value(node))?.string("idname").to_owned();
         if idname == "ShaderNodeOutputWorld" || is_fog_node(&idname) {
             continue;
         }
@@ -671,7 +671,7 @@ pub(crate) fn world_sky(ctx: &mut EngineCtx<'_>, cfg: &BaWorldSky) -> Result {
 fn clear_world_fog(ctx: &mut EngineCtx<'_>, tree: Handle) -> Result<()> {
     let nodes = dom(ctx.engine.nodes(tree))?;
     for node in nodes.into_iter().rev() {
-        let idname = dom(ctx.engine.value(node))?.string("idname").to_owned();
+        let idname = dom(ctx.engine.live_value(node))?.string("idname").to_owned();
         if is_fog_node(&idname) {
             dom(ctx.engine.remove_node(tree, node))?;
         }

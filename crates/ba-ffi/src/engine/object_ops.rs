@@ -50,7 +50,7 @@ fn write_vec3(
 
 /// The authored inverse-parent matrix of an Object (identity when unset).
 fn parent_inverse(engine: &NativeEngine, object: Handle) -> Result<Mat4> {
-    let value = engine.value(object).map_err(shim_err)?;
+    let value = engine.live_value(object).map_err(shim_err)?;
     if value.field("parentinv").is_none() {
         return Ok(Mat4::IDENTITY);
     }
@@ -267,7 +267,7 @@ pub(crate) fn children(ctx: &mut EngineCtx<'_>, id: u32) -> Result<Vec<u32>> {
     let old = object.old();
     let mut found = Vec::new();
     for candidate in ctx.engine.items(Kind::Object) {
-        let parent = ctx.engine.value(candidate).map_err(shim_err)?.ptr("parent");
+        let parent = ctx.engine.live_value(candidate).map_err(shim_err)?.ptr("parent");
         if parent == old {
             found.push(candidate);
         }
@@ -512,7 +512,7 @@ pub(crate) fn modifiers(ctx: &mut EngineCtx<'_>, id: u32) -> Result<Vec<String>>
     let list = ctx.engine.modifiers(object).map_err(shim_err)?;
     let mut names = Vec::with_capacity(list.len());
     for modifier in list {
-        let value = ctx.engine.value(modifier).map_err(shim_err)?;
+        let value = ctx.engine.live_value(modifier).map_err(shim_err)?;
         let name = value.string("modifier.name");
         names.push(if name.is_empty() {
             value.string("name").to_owned()
@@ -528,7 +528,7 @@ pub(crate) fn shape_keys(ctx: &mut EngineCtx<'_>, id: u32) -> Result<Vec<String>
     let Some(data) = object_data(ctx, object)? else {
         return Ok(Vec::new());
     };
-    let value = ctx.engine.value(data).map_err(shim_err)?;
+    let value = ctx.engine.live_value(data).map_err(shim_err)?;
     if value.ptr("key") == 0 {
         return Ok(Vec::new());
     }
@@ -644,7 +644,7 @@ fn stage_interpolation(
     let Some((action, slot)) = engine.bound_action(owner).map_err(shim_err)? else {
         return Ok(false);
     };
-    let action_value = engine.value(action).map_err(shim_err)?;
+    let action_value = engine.live_value(action).map_err(shim_err)?;
     let parsed =
         ba_blend::rig::action(action_value).ok_or_else(|| invalid("invalid action data"))?;
     let mut curves: Vec<(u64, String)> = parsed

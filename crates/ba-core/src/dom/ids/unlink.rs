@@ -217,7 +217,7 @@ impl NativeEngine {
     pub fn remove_unlinking(&mut self, handle: Handle) -> Result<usize> {
         self.writable(handle)?;
         let kind = {
-            let value = self.value(handle)?;
+            let value = self.live_value(handle)?;
             Kind::from_type(value.ty())
         };
         if handle.key.owner != handle.key.old {
@@ -261,7 +261,7 @@ impl NativeEngine {
         }
         if matches!(kind, Kind::Collection) {
             let is_master = self
-                .document()
+                .live_document()
                 .ids("SC")
                 .any(|scene| scene.ptr("master_collection") == old);
             if is_master {

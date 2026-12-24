@@ -181,7 +181,7 @@ impl NativeEngine {
         &self,
         object: super::Handle,
     ) -> Result<Option<ba_blend::mesh::Mesh>> {
-        let value = self.value(object)?;
+        let value = self.live_value(object)?;
         if value.ty() != "Object" || value.int("type") != 1 {
             return Err(ShimError::invalid("expected a mesh object"));
         }
@@ -192,7 +192,7 @@ impl NativeEngine {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         Ok(blend_bridge::evaluate_polygon_mesh(
-            self.document(),
+            self.live_document(),
             dir,
             object.old(),
         ))
