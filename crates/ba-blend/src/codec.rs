@@ -78,7 +78,14 @@ impl NameIndex {
         let mut names = HashSet::new();
         if let Ok(code) = std::str::from_utf8(&key) {
             for value in file.ids(code) {
-                names.insert(value.id_name().to_owned());
+                let lib = if value.ty() == "ID" {
+                    value.ptr("lib")
+                } else {
+                    value.ptr("id.lib")
+                };
+                if lib == 0 {
+                    names.insert(value.id_name().to_owned());
+                }
             }
         }
         inner.names.insert(key, names);

@@ -3351,6 +3351,7 @@ mod tests {
         let camera = engine.create(Kind::Camera, "Cam")?;
         engine.keyframe_insert(camera, "dof.focus_distance", -1, Some(1.0))?;
         let material = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(material)?;
         let tree = engine.create_node_tree(material, "Tree")?;
         let node = engine.create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")?;
         let _socket =
@@ -3388,6 +3389,7 @@ mod tests {
     fn node_tree_sockets_on_world_lamp_and_outputs_keyframe() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let world = engine.create(Kind::World, "World")?;
+        engine.remove_node_tree(world)?;
         let tree = engine.create_node_tree(world, "Tree")?;
         let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
         let output = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
@@ -3476,6 +3478,7 @@ mod tests {
         engine.keyframe_insert(bone, "[\"ctrl\"]", -1, Some(1.0))?;
 
         let material = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(material)?;
         let tree = engine.create_node_tree(material, "Tree")?;
         let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
         engine.idprop_set(node, "ctrl", json!(2.0))?;

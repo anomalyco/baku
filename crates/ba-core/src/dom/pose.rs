@@ -192,6 +192,19 @@ impl NativeEngine {
                     if has_custom_scale_xyz {
                         e.floats(ch, "custom_scale_xyz", &[1.0, 1.0, 1.0])?;
                     }
+                    if let Some(s) = e.file.dna().find("bPoseChannel") {
+                        if e.file.dna().field(s, "scale_in").is_some() {
+                            e.floats(ch, "scale_in", &[1.0, 1.0, 1.0])?;
+                        }
+                        if e.file.dna().field(s, "scale_out").is_some() {
+                            e.floats(ch, "scale_out", &[1.0, 1.0, 1.0])?;
+                        }
+                        if e.file.dna().field(s, "limitmin").is_some() {
+                            let p = std::f32::consts::PI;
+                            e.floats(ch, "limitmin", &[-p, -p, -p])?;
+                            e.floats(ch, "limitmax", &[p, p, p])?;
+                        }
+                    }
                     e.floats(ch, "chan_mat", &IDENTITY4)?;
                     e.floats(ch, "pose_mat", &IDENTITY4)?;
                     e.floats(ch, "constinv", &IDENTITY4)?;

@@ -100,6 +100,47 @@ fn count_modifiers(object: Value<'_>, known: &HashSet<u64>, counts: &mut HashMap
     }
 }
 
+fn count_constraints(owner: Value<'_>, known: &HashSet<u64>, counts: &mut HashMap<u64, i64>) {
+    if owner.field("constraints").is_none() {
+        return;
+    }
+    for con in owner.list("constraints") {
+        if let Some(data) = con.follow("data")
+            && data.ty() == "bActionConstraint"
+            && data.field("act").is_some()
+        {
+            bump(counts, known, data.ptr("act"));
+        }
+    }
+}
+
+fn count_id_properties(prop: Value<'_>, known: &HashSet<u64>, counts: &mut HashMap<u64, i64>) {
+    const IDP_GROUP: i64 = 6;
+    const IDP_ID: i64 = 7;
+    const IDP_IDPARRAY: i64 = 9;
+    match prop.int("type") {
+        IDP_ID => bump(counts, known, prop.ptr("data.pointer")),
+        IDP_GROUP => {
+            for child in prop.list("data.group") {
+                if child.ty() == "IDProperty" {
+                    count_id_properties(child, known, counts);
+                }
+            }
+        }
+        IDP_IDPARRAY => {
+            let len = usize::try_from(prop.int("len").max(0)).unwrap_or(0);
+            if let Some(arr) = prop.follow("data.pointer") {
+                for i in 0..len {
+                    if let Some(elem) = arr.at(i) {
+                        count_id_properties(elem, known, counts);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Compute exact Blender 5.3 `ID.users` counts for every top-level datablock in `file`.
 pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
     let mut known = HashSet::new();
@@ -121,6 +162,15 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         bump(&mut counts, &known, ob.ptr("data"));
         count_material_slots(file, ob, &known, &mut counts);
         count_modifiers(ob, &known, &mut counts);
+        count_constraints(ob, &known, &mut counts);
+        if let Some(pose) = ob.follow("pose") {
+            for pchan in pose.list("chanbase") {
+                count_constraints(pchan, &known, &mut counts);
+                if let Some(prop) = pchan.follow("prop").filter(|p| p.ty() == "IDProperty") {
+                    count_id_properties(prop, &known, &mut counts);
+                }
+            }
+        }
         count_anim_data(ob, &known, &mut counts);
         if ob.field("instance_collection").is_some() {
             bump(&mut counts, &known, ob.ptr("instance_collection"));
@@ -168,11 +218,15 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         if let Some(tree) = sc.follow("nodetree").filter(|t| t.ty() == "bNodeTree") {
             count_node_tree(tree, &known, &mut counts);
         }
-        count_anim_data(sc, &known, &mut counts);
-        let entry = counts.entry(sc.old()).or_insert(0);
-        if *entry == 0 {
-            *entry = 1;
+        for vl in sc.list("view_layers") {
+            if vl.field("mat_override").is_some() {
+                bump(&mut counts, &known, vl.ptr("mat_override"));
+            }
+            if vl.field("world_override").is_some() {
+                bump(&mut counts, &known, vl.ptr("world_override"));
+            }
         }
+        count_anim_data(sc, &known, &mut counts);
     }
 
     // Materials, Worlds, Lights: embedded node trees and animation data.
@@ -194,6 +248,19 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
     for code in ["CA", "AR", "KE", "CF", "SP", "LP", "LT", "PA"] {
         for v in file.ids(code) {
             count_anim_data(v, &known, &mut counts);
+            if code == "CA" && v.field("bgpic").is_some() {
+                for bg in v.list("bgpic") {
+                    if bg.field("ima").is_some() {
+                        bump(&mut counts, &known, bg.ptr("ima"));
+                    }
+                    if bg.field("clip").is_some() {
+                        bump(&mut counts, &known, bg.ptr("clip"));
+                    }
+                }
+            }
+            if code == "LT" && v.field("key").is_some() {
+                bump(&mut counts, &known, v.ptr("key"));
+            }
         }
     }
 
@@ -226,8 +293,21 @@ pub(super) fn compute_id_users(file: &Blend<'_>) -> HashMap<u64, i64> {
         } else {
             continue;
         };
+        if !is_stub {
+            for field in ["id.properties", "id.system_properties"] {
+                if let Some(prop) = v.follow(field).filter(|p| p.ty() == "IDProperty") {
+                    count_id_properties(prop, &known, &mut counts);
+                }
+            }
+        }
         if flag & ID_FLAG_FAKEUSER != 0 {
             *counts.entry(old).or_insert(0) += 1;
+        }
+        if code == *b"SC" {
+            let entry = counts.entry(old).or_insert(0);
+            if *entry == 0 {
+                *entry = 1;
+            }
         }
         if lib != 0 && code != *b"LI" {
             bump(&mut counts, &known, lib);

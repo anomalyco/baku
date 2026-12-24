@@ -831,7 +831,7 @@ fn add_socket(
     Ok(key)
 }
 
-fn write_shader_tree(
+pub(super) fn write_shader_tree(
     edit: &mut Edit,
     material_id: u64,
     base_color: [f32; 4],
@@ -840,6 +840,7 @@ fn write_shader_tree(
 ) -> Result<Key> {
     let tree = edit.add(material_id, "bNodeTree", 1)?;
     edit.string(tree, "id.name", "NTShader Nodetree")?;
+    edit.int(tree, "id.flag", 1024)?;
     edit.int(tree, "id.us", 1)?;
     edit.string(tree, "idname", "ShaderNodeTree")?;
     edit.int(tree, "type", 0)?;
@@ -1493,6 +1494,9 @@ mod tests {
     fn enable_nodes_creates_one_embedded_shader_tree() -> Result<()> {
         let mut engine = factory()?;
         let material = engine.create(Kind::Material, "Shiny")?;
+        assert_eq!(engine.value(material)?.int("use_nodes"), 1);
+        assert!(engine.value(material)?.follow("nodetree").is_some());
+        engine.remove_node_tree(material)?;
         assert_eq!(engine.value(material)?.int("use_nodes"), 0);
         assert!(engine.value(material)?.follow("nodetree").is_none());
 

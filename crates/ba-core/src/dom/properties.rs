@@ -1,6 +1,6 @@
 //! Writable RNA properties map to explicit SDNA fields. Never expose raw
 //! pointers, length fields, internal flags or cache state as numeric setters.
-use super::{Handle, Key, Kind, NativeEngine, Result, ShimError, unique_name};
+use super::{Handle, Key, Kind, NativeEngine, Result, ShimError};
 use ba_blend::{Blend, Value as Record};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -145,14 +145,18 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     if !existing.iter().any(|name| name == base) {
         return base.to_owned();
     }
+    let stem = base
+        .rsplit_once('.')
+        .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(base, |(s, _)| s);
     let mut index = 1usize;
     loop {
         let suffix = format!(".{index:03}");
-        let mut end = base.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
-        while end > 0 && !base.is_char_boundary(end) {
+        let mut end = stem.len().min(MAX_CHILD_NAME.saturating_sub(suffix.len()));
+        while end > 0 && !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let candidate = format!("{}{suffix}", &base[..end]);
+        let candidate = format!("{}{suffix}", &stem[..end]);
         if !existing.iter().any(|name| name == &candidate) {
             return candidate;
         }
@@ -160,26 +164,49 @@ fn unique_child_name(base: &str, existing: &[String]) -> String {
     }
 }
 
-fn unique_name_for_code(file: &Blend<'_>, code: &str, name: &str) -> Result<String> {
-    if name.is_empty() || name.contains('\0') || code.is_empty() {
+fn unique_name_for_code(
+    file: &Blend<'_>,
+    code: &str,
+    name: &str,
+    exclude_old: u64,
+    lib_old: u64,
+) -> Result<String> {
+    if name.contains('\0') || code.is_empty() {
         return Err(ShimError::value("expected a named ID"));
     }
-    let used: std::collections::HashSet<_> = file.ids(code).map(|v| v.id_name()).collect();
+    let base = if name.is_empty() {
+        super::types::default_id_name(code)
+    } else {
+        name
+    };
+    let used: std::collections::HashSet<_> = file
+        .ids(code)
+        .filter(|v| {
+            if v.old() == exclude_old {
+                return false;
+            }
+            let vlib = if v.ty() == "ID" {
+                v.ptr("lib")
+            } else {
+                v.ptr("id.lib")
+            };
+            vlib == lib_old
+        })
+        .map(|v| v.id_name())
+        .collect();
     let max = file
         .dna()
         .find("ID")
         .and_then(|i| file.dna().field(i, "name"))
         .map_or(63, |f| f.size.saturating_sub(3));
-    if name.len() > max {
-        return Err(ShimError::range("datablock name too long"));
+    let truncated = &base[..base.floor_char_boundary(max.min(base.len()))];
+    if !used.contains(truncated) {
+        return Ok(truncated.into());
     }
-    if !used.contains(name) {
-        return Ok(name.into());
-    }
-    let stem = name
+    let stem = truncated
         .rsplit_once('.')
         .filter(|(_, s)| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(name, |(s, _)| s);
+        .map_or(truncated, |(s, _)| s);
     for i in 1..=used.len() + 1 {
         let suffix = format!(".{i:03}");
         let end = stem.floor_char_boundary(max.saturating_sub(suffix.len()).min(stem.len()));
@@ -489,6 +516,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Object", "rotation_quaternion") => Vector("quat", 4),
         ("Object", "delta_location") => Vector("dloc", 3),
         ("Object", "delta_rotation_euler") => Vector("drot", 3),
+        ("Object", "delta_rotation_quaternion") => Vector("dquat", 4),
         ("Object", "delta_scale") => Vector("dscale", 3),
         ("Object", "rotation_mode") => Enum(
             "rotmode",
@@ -574,7 +602,22 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Camera", "sensor_height") => Number("sensor_y", 1., MAX),
         ("Camera", "shift_x") => Number("shiftx", -MAX, MAX),
         ("Camera", "shift_y") => Number("shifty", -MAX, MAX),
-        ("Camera", "type") => Enum("type", &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2)]),
+        ("Camera", "type") => Enum(
+            "type",
+            &[("PERSP", 0), ("ORTHO", 1), ("PANO", 2), ("CUSTOM", 3)],
+        ),
+        ("Camera", "panorama_type") => Enum(
+            "panorama_type",
+            &[
+                ("EQUIRECTANGULAR", 0),
+                ("FISHEYE_EQUIDISTANT", 1),
+                ("FISHEYE_EQUISOLID", 2),
+                ("MIRRORBALL", 3),
+                ("FISHEYE_LENS_POLYNOMIAL", 4),
+                ("EQUIANGULAR_CUBEMAP_FACE", 5),
+                ("CENTRAL_CYLINDRICAL", 6),
+            ],
+        ),
         ("Camera", "sensor_fit") => Enum(
             "sensor_fit",
             &[("AUTO", 0), ("HORIZONTAL", 1), ("VERTICAL", 2)],
@@ -612,7 +655,17 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("Lamp" | "Light", "use_shadow") => Bit("mode", 1),
         ("Lamp" | "Light", "spread") => Number("area_spread", 0., std::f64::consts::PI),
         ("Lamp" | "Light", "temperature") => Number("temperature", 0., MAX),
+        ("Lamp" | "Light", "shape") => Enum(
+            "area_shape",
+            &[("SQUARE", 0), ("RECTANGLE", 1), ("DISK", 4), ("ELLIPSE", 5)],
+        ),
+        ("Lamp" | "Light", "use_soft_falloff") => Bit("mode", 1 << 21),
         ("Lamp" | "Light", "use_temperature") => Bit("mode", 1 << 24),
+        ("Lamp" | "Light", "normalize") => InvBit("mode", 1 << 25),
+        ("Lamp" | "Light", "diffuse_factor") => Number("diff_fac", 0., MAX),
+        ("Lamp" | "Light", "specular_factor") => Number("spec_fac", 0., MAX),
+        ("Lamp" | "Light", "transmission_factor") => Number("transmission_fac", 0., MAX),
+        ("Lamp" | "Light", "volume_factor") => Number("volume_fac", 0., MAX),
         ("Lamp" | "Light", "exposure") => Number("exposure", -MAX, MAX),
         ("World", "color") => Color(&["horr", "horg", "horb"]),
         ("Material", "diffuse_color") => Color(&["r", "g", "b", "a"]),
@@ -690,7 +743,7 @@ fn mapping(record: Record<'_>, name: &str) -> Option<Field> {
         ("bNode", "mute") => Bit("flag", 1 << 9),
         ("bConstraint", "influence") => Number("enforce", 0., 1.),
         ("bConstraint", "head_tail") => Number("headtail", 0., 1.),
-        ("bConstraint", "mute") => Bit("flag", 1 << 10),
+        ("bConstraint", "mute") => Bit("flag", 1 << 9),
         ("FCurve", "mute") => Bit("flag", 1 << 4),
         ("FCurve", "array_index") => Int("array_index", 0, i32::MAX as i64),
         ("TimeMarker", "frame") => Int("frame", -1_048_574, 1_048_574),
@@ -1101,6 +1154,143 @@ fn matrix_euler(rotation: &Mat3, mode: i32) -> [f32; 3] {
 
 type DecomposedTransform = ([f32; 3], [f32; 3], [f32; 3], Quat, ([f32; 3], f32));
 
+fn euler_to_mat3_mode(e: [f32; 3], mode: i32) -> Mat3 {
+    let rx = Mat3::from_rotation_x(e[0]);
+    let ry = Mat3::from_rotation_y(e[1]);
+    let rz = Mat3::from_rotation_z(e[2]);
+    // Blender extrinsic Euler rotation orders (ROT_MODE_XYZ = 1 .. ROT_MODE_ZYX = 6).
+    match mode {
+        2 => ry * rz * rx, // XZY
+        3 => rz * rx * ry, // YXZ
+        4 => rx * rz * ry, // YZX
+        5 => ry * rx * rz, // ZXY
+        6 => rx * ry * rz, // ZYX
+        _ => rz * ry * rx, // XYZ
+    }
+}
+
+fn quat_wxyz_to_mat3(q: [f32; 4]) -> Mat3 {
+    let quat = Quat::from_xyzw(q[1], q[2], q[3], q[0]);
+    if quat.length_squared() > 0.0 && quat.is_finite() {
+        Mat3::from_quat(quat.normalize())
+    } else {
+        Mat3::from_quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0))
+    }
+}
+
+fn axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> Mat3 {
+    let v = Vec3::from_array(axis);
+    if v.length_squared() > 1e-20 && v.is_finite() && angle.is_finite() {
+        Mat3::from_axis_angle(v.normalize(), angle)
+    } else {
+        Mat3::IDENTITY
+    }
+}
+
+fn object_basis_matrix(v: Record<'_>, with_deltas: bool) -> Mat4 {
+    let mut loc = v.floats::<3>("loc");
+    let mut scale = if v.field("scale").is_some() {
+        v.floats::<3>("scale")
+    } else {
+        v.floats::<3>("size")
+    };
+    let mode = if v.field("rotmode").is_some() {
+        v.int("rotmode") as i32
+    } else {
+        1
+    };
+    let mut rot = match mode {
+        0 => quat_wxyz_to_mat3(v.floats::<4>("quat")),
+        -1 => axis_angle_to_mat3(v.floats::<3>("rotAxis"), v.float("rotAngle")),
+        _ => euler_to_mat3_mode(v.floats::<3>("rot"), mode),
+    };
+    if with_deltas {
+        if v.field("dloc").is_some() {
+            let d = v.floats::<3>("dloc");
+            for i in 0..3 {
+                loc[i] += d[i];
+            }
+        }
+        if v.field("dscale").is_some() {
+            let d = v.floats::<3>("dscale");
+            for i in 0..3 {
+                scale[i] *= d[i];
+            }
+        }
+        let drot = match mode {
+            0 if v.field("dquat").is_some() => quat_wxyz_to_mat3(v.floats::<4>("dquat")),
+            -1 if v.field("drotAxis").is_some() && v.field("drotAngle").is_some() => {
+                axis_angle_to_mat3(v.floats::<3>("drotAxis"), v.float("drotAngle"))
+            }
+            _ if v.field("drot").is_some() => euler_to_mat3_mode(v.floats::<3>("drot"), mode),
+            _ => Mat3::IDENTITY,
+        };
+        rot = drot * rot;
+    }
+    let scaled = Mat3::from_cols(
+        rot.x_axis * scale[0],
+        rot.y_axis * scale[1],
+        rot.z_axis * scale[2],
+    );
+    Mat4::from_mat3_translation(scaled, Vec3::from_array(loc))
+}
+
+fn decompose_object_matrix(
+    object: Record<'_>,
+    local: &Mat4,
+    mode: i32,
+    strip_deltas: bool,
+) -> Result<DecomposedTransform> {
+    if !strip_deltas {
+        return decompose_matrix(local, mode);
+    }
+    let (mut loc, mut scale, _, quat, _) = decompose_matrix(local, mode)?;
+    if object.field("dloc").is_some() {
+        let dloc = object.floats::<3>("dloc");
+        for i in 0..3 {
+            loc[i] -= dloc[i];
+        }
+    }
+    if object.field("dscale").is_some() {
+        let dscale = object.floats::<3>("dscale");
+        for i in 0..3 {
+            if dscale[i].abs() > 1e-20 && dscale[i].is_finite() {
+                scale[i] /= dscale[i];
+            }
+        }
+    }
+    let drot = match mode {
+        0 if object.field("dquat").is_some() => quat_wxyz_to_mat3(object.floats::<4>("dquat")),
+        -1 if object.field("drotAxis").is_some() && object.field("drotAngle").is_some() => {
+            axis_angle_to_mat3(object.floats::<3>("drotAxis"), object.float("drotAngle"))
+        }
+        _ if object.field("drot").is_some() => {
+            euler_to_mat3_mode(object.floats::<3>("drot"), mode)
+        }
+        _ => Mat3::IDENTITY,
+    };
+    let rot_mat = drot.transpose() * Mat3::from_quat(quat);
+    let mut out_quat = Quat::from_mat3(&rot_mat);
+    if !out_quat.is_finite() {
+        out_quat = Quat::IDENTITY;
+    } else if out_quat.length_squared() > 0.0 {
+        out_quat = out_quat.normalize();
+    }
+    let euler = matrix_euler(&rot_mat, mode);
+    let (axis, angle) = out_quat.to_axis_angle();
+    let (axis, angle) = if axis.is_finite() && angle.is_finite() {
+        let axis = if axis.length_squared() > 1e-20 {
+            axis.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        (axis, angle)
+    } else {
+        ([0.0, 1.0, 0.0], 0.0)
+    };
+    Ok((loc, scale, euler, out_quat, (axis, angle)))
+}
+
 fn decompose_matrix(matrix: &Mat4, mode: i32) -> Result<DecomposedTransform> {
     let translation = [matrix.w_axis.x, matrix.w_axis.y, matrix.w_axis.z];
     let mut columns = [
@@ -1308,8 +1498,8 @@ const CYCLES_DENOISER: &[(&str, i64)] = &[
 ];
 
 const CYCLES_PREVIEW_DENOISER: &[(&str, i64)] = &[
-    ("NONE", 0),
     ("AUTO", 0),
+    ("NONE", 0),
     ("OPTIX", 2),
     ("OPENIMAGEDENOISE", 4),
     ("DLSS", 8),
@@ -1429,7 +1619,7 @@ fn cycles_enum_spec(key: &str) -> Option<(&'static [(&'static str, i64)], &'stat
     Some(match key {
         "device" => (CYCLES_DEVICE, "CPU"),
         "denoiser" => (CYCLES_DENOISER, "OPENIMAGEDENOISE"),
-        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "NONE"),
+        "preview_denoiser" => (CYCLES_PREVIEW_DENOISER, "AUTO"),
         "denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "ACCURATE"),
         "preview_denoising_prefilter" => (CYCLES_DENOISING_PREFILTER, "FAST"),
         "denoising_quality" => (CYCLES_DENOISING_QUALITY, "HIGH"),
@@ -1978,6 +2168,25 @@ impl NativeEngine {
                         .as_flattened()
                 ));
             }
+            (Kind::Object, "matrix_basis") => {
+                let m = object_basis_matrix(v, false);
+                return Ok(json!(m.to_cols_array()));
+            }
+            (Kind::Object, "matrix_local") => {
+                let local = object_basis_matrix(v, true);
+                let m = if v.ptr("parent") != 0 && v.field("parentinv").is_some() {
+                    let values = v.floats::<16>("parentinv");
+                    let pinv = if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    };
+                    pinv * local
+                } else {
+                    local
+                };
+                return Ok(json!(m.to_cols_array()));
+            }
             (Kind::Object, "rotation_axis_angle") => {
                 let axis = if v.field("rotAxis").is_some() {
                     v.floats::<3>("rotAxis")
@@ -1989,7 +2198,7 @@ impl NativeEngine {
                 } else {
                     0.0
                 };
-                return Ok(json!([axis[0], axis[1], axis[2], angle]));
+                return Ok(json!([angle, axis[0], axis[1], axis[2]]));
             }
             (Kind::Image, "filepath") => return Ok(json!(self.image_filepath(h)?)),
             (Kind::Text, "filepath") => return Ok(json!(self.text_filepath(h)?)),
@@ -2354,7 +2563,60 @@ impl NativeEngine {
                     return Err(ShimError::value("non-finite transform value"));
                 }
                 let (location, scale, euler, quat, (axis, angle)) =
-                    decompose_matrix(&local, rotation_mode)?;
+                    decompose_object_matrix(object, &local, rotation_mode, true)?;
+                let key = h.key;
+                return self.edit(move |e| {
+                    e.floats(key, "loc", &location)?;
+                    e.floats(key, scale_key, &scale)?;
+                    match rotation_mode {
+                        0 => e.floats(key, "quat", &[quat.w, quat.x, quat.y, quat.z])?,
+                        -1 if has_rot_axis => {
+                            e.floats(key, "rotAxis", &axis)?;
+                            e.floats(key, "rotAngle", &[angle])?;
+                        }
+                        _ => e.floats(key, "rot", &euler)?,
+                    }
+                    Ok(())
+                });
+            }
+            (Kind::Object, "matrix_local" | "matrix_basis") => {
+                let target = object_matrix(&value)?;
+                let object = self.value(h)?;
+                let with_deltas = path == "matrix_local";
+                let rotation_mode = if object.field("rotmode").is_some() {
+                    object.int("rotmode") as i32
+                } else {
+                    1
+                };
+                let has_rot_axis =
+                    object.field("rotAxis").is_some() && object.field("rotAngle").is_some();
+                let scale_key = if object.field("scale").is_some() {
+                    "scale"
+                } else {
+                    "size"
+                };
+                let local = if with_deltas
+                    && object.ptr("parent") != 0
+                    && object.field("parentinv").is_some()
+                {
+                    let values = object.floats::<16>("parentinv");
+                    let pinv = if values == [0.0; 16] {
+                        Mat4::IDENTITY
+                    } else {
+                        Mat4::from_cols_array(&values)
+                    };
+                    let det = pinv.determinant();
+                    if !det.is_finite() || det.abs() <= 1e-30 {
+                        return Err(ShimError::value(
+                            "matrix_local parent inverse is not invertible",
+                        ));
+                    }
+                    pinv.inverse() * target
+                } else {
+                    target
+                };
+                let (location, scale, euler, quat, (axis, angle)) =
+                    decompose_object_matrix(object, &local, rotation_mode, with_deltas)?;
                 let key = h.key;
                 return self.edit(move |e| {
                     e.floats(key, "loc", &location)?;
@@ -2374,8 +2636,8 @@ impl NativeEngine {
                 let values = vector(&value, 4)?;
                 let key = h.key;
                 return self.edit(move |e| {
-                    e.floats(key, "rotAxis", &values[..3])?;
-                    e.floats(key, "rotAngle", &values[3..])?;
+                    e.floats(key, "rotAngle", &values[..1])?;
+                    e.floats(key, "rotAxis", &values[1..])?;
                     Ok(())
                 });
             }
@@ -2424,12 +2686,12 @@ impl NativeEngine {
             }
             (_, "name") => {
                 let name = string()?;
-                if name.is_empty() {
+                let k = name_path(v);
+                if name.is_empty() && k != "id.name" {
                     return Err(ShimError::value("empty name"));
                 }
-                let k = name_path(v);
                 let new = if k == "id.name" {
-                    if name == v.id_name() {
+                    if !name.is_empty() && name == v.id_name() {
                         return Ok(());
                     }
                     let code = if kind.code().is_empty() {
@@ -2441,11 +2703,12 @@ impl NativeEngine {
                     } else {
                         kind.code().to_owned()
                     };
-                    let unique = if kind.code().is_empty() {
-                        unique_name_for_code(self.document(), &code, name)?
-                    } else {
-                        unique_name(self.document(), kind, name)?
-                    };
+                    let lib_old = v.ptr("id.lib");
+                    let unique =
+                        unique_name_for_code(self.document(), &code, name, h.old(), lib_old)?;
+                    if unique == v.id_name() {
+                        return Ok(());
+                    }
                     format!("{code}{unique}")
                 } else if v.field(k).is_some()
                     && v.ptr(k) == 0
@@ -5892,20 +6155,20 @@ mod tests {
     fn use_nodes_toggles_material_and_world() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
-        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
-        engine.set_bool(mat, "use_nodes", true)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 1);
         engine.set_bool(mat, "use_nodes", false)?;
         assert_eq!(engine.get_json(mat, "use_nodes")?, json!(false));
         assert_eq!(engine.value(mat)?.int("use_nodes"), 0);
+        engine.set_bool(mat, "use_nodes", true)?;
+        assert_eq!(engine.get_json(mat, "use_nodes")?, json!(true));
         let world = engine.create(Kind::World, "W")?;
-        assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
-        engine.set_bool(world, "use_nodes", true)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         assert!(engine.node_tree(world)?.is_some());
         engine.set_bool(world, "use_nodes", false)?;
         assert_eq!(engine.get_json(world, "use_nodes")?, json!(false));
+        engine.set_bool(world, "use_nodes", true)?;
+        assert_eq!(engine.get_json(world, "use_nodes")?, json!(true));
         Ok(())
     }
 
@@ -5928,6 +6191,7 @@ mod tests {
         assert_eq!(engine.value(c2)?.string("name"), "CL.001");
 
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let _n1 = engine.create_node(tree, "ShaderNodeBump", "N")?;
         let n2 = engine.create_node(tree, "ShaderNodeBump", "N")?;
@@ -5959,6 +6223,7 @@ mod tests {
     fn socket_default_write_notes_animated_write() -> Result<()> {
         let mut engine = NativeEngine::new()?;
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "MatTree")?;
         let node = engine.create_node(tree, "ShaderNodeValue", "Value")?;
         let socket = engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
@@ -6051,6 +6316,7 @@ mod tests {
         };
         assert!(has_location || (has_locx && has_locy));
         let mat = engine.create(Kind::Material, "Mat")?;
+        engine.remove_node_tree(mat)?;
         let tree = engine.create_node_tree(mat, "Tree")?;
         let node = engine.create_node_at(tree, "ShaderNodeMath", "Math", [1.0, 2.0])?;
         assert_eq!(engine.get_json(node, "location")?, json!([1.0, 2.0]));

@@ -280,7 +280,7 @@ impl NativeEngine {
         self.writable(node)?;
         self.edit(move |e| {
             let cm_struct = e.add(owner, "CurveMapping", 1)?;
-            e.int(cm_struct, "flag", 1)?; // CUMA_DO_CLIP
+            e.int(cm_struct, "flag", 1 | 16)?; // CUMA_DO_CLIP | CUMA_EXTEND_EXTRAPOLATE
             e.floats(cm_struct, "curr.xmin", &[min_v])?;
             e.floats(cm_struct, "curr.xmax", &[max_v])?;
             e.floats(cm_struct, "curr.ymin", &[min_v])?;
@@ -357,10 +357,10 @@ impl NativeEngine {
         };
         let flag = cm.int("flag");
         let use_clip = flag & 1 != 0;
-        let extend = if flag & 2 != 0 {
-            "HORIZONTAL"
-        } else {
+        let extend = if flag & 16 != 0 {
             "EXTRAPOLATED"
+        } else {
+            "HORIZONTAL"
         };
         let mut curves = Vec::with_capacity(default_curves);
         if let Some(cm_arr) = cm.field("cm") {
@@ -410,12 +410,12 @@ impl NativeEngine {
         self.edit(move |e| {
             let cm_key = Key::data(owner, st_old);
             let old_flag = e.value(cm_key)?.int("flag");
-            let mut next_flag = old_flag & !3;
+            let mut next_flag = old_flag & !(1 | 16);
             if use_clip {
                 next_flag |= 1;
             }
-            if extend_horiz {
-                next_flag |= 2;
+            if !extend_horiz {
+                next_flag |= 16;
             }
             e.int(cm_key, "flag", next_flag)?;
             let pt_size = e

@@ -2640,6 +2640,7 @@ mod tests {
     fn embedded_node_tree_driver_targets_tree_animdata() {
         let mut engine = factory_engine();
         let mat = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(mat).unwrap();
         let tree = engine.create_node_tree(mat, "MatTree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2790,6 +2791,7 @@ mod tests {
     fn animated_write_tracks_embedded_tree_socket() {
         let mut engine = factory_engine();
         let mat = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(mat).unwrap();
         let tree = engine.create_node_tree(mat, "MatTree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2854,6 +2856,7 @@ mod tests {
         }
 
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2906,6 +2909,7 @@ mod tests {
     fn node_drivers_alias_indexed_and_named_socket_paths() {
         let mut engine = factory_engine();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2951,6 +2955,7 @@ mod tests {
         }
         assert_eq!(engine.exact_save(), before);
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")
@@ -2973,6 +2978,7 @@ mod tests {
     fn driven_checks_see_node_drivers_from_the_tree_and_its_owner() {
         let mut engine = factory_engine();
         let material = engine.create(Kind::Material, "Mat").unwrap();
+        engine.remove_node_tree(material).unwrap();
         let tree = engine.create_node_tree(material, "Tree").unwrap();
         let node = engine
             .create_node(tree, "ShaderNodeBsdfPrincipled", "Principled BSDF")

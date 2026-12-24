@@ -1023,8 +1023,18 @@ impl NativeEngine {
         let update_object_data_users =
             matches!(spec.check, TargetCheck::ObjectData) && old_address != address;
         let preserve_plan = value_ty == "Scene" && key == "camera";
+        let reset_parentinv = value_ty == "Object" && key == "parent";
         self.edit_with_revs(false, preserve_plan, move |e| {
             e.ptr(key_owner, &field, address)?;
+            if reset_parentinv
+                && e.value(key_owner)
+                    .is_ok_and(|v| v.field("parentinv").is_some())
+            {
+                const IDENT4: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ];
+                e.floats(key_owner, "parentinv", &IDENT4)?;
+            }
             if update_object_data_users {
                 if old_address != 0 {
                     let old_key = Key::id(old_address);
