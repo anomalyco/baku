@@ -50,7 +50,8 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     }
     let dt=u.gravity.w;
     let carried=(goal-anchor(i,u.time.y))/dt;
-    var vel=mix(particles[i].vel.xyz,carried,u.follow.y);
+    var vel=particles[i].vel.xyz;
+    if u.follow.y>0. {vel=mix(vel,carried,u.follow.y);}
     if u.time.w>0. {
         // Symmetric one-ring dashpots damp relative motion, leaving
         // translation unchanged. Frozen inverse masses, common pair
@@ -75,7 +76,9 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
             force+=0.102*length(area)*abs(vn)*(u.air.x*rel+u.air.y*(vn*normal-rel));
         }
     }
-    let v=vel*u.wind.w+u.follow.x*(1.-u.wind.w)*carried+dt*u.gravity.xyz+cap(dt*p.w*force,length(rel));
+    var v=vel*u.wind.w+dt*u.gravity.xyz+cap(dt*p.w*force,length(rel));
+    // Kept out of the sum above: it would round differently even at zero.
+    if u.follow.x>0. {v+=u.follow.x*(1.-u.wind.w)*carried;}
     let pin=motion[i].a.w;
     let weight=p.w*dt*dt*pin;
     let blend=weight/max(weight+u.distances.z*(1.-pin),1e-20);
