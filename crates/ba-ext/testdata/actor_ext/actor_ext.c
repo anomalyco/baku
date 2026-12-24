@@ -187,7 +187,8 @@ static int32_t eval(void *ctx, const uint8_t *slot, size_t slot_len, float frame
     const int strands_held = ba_inputs_resident(in, in_len, strand_hash);
     const BaEvalAttribute strand_attributes[2] = {{"tint", BA_EVAL_DOMAIN_STRAND, 4, tint},
                                                   {"along", BA_EVAL_DOMAIN_POINT, 1, along}};
-    const BaEvalSim sim = {BA_EVAL_SIM_STRANDS, 0, 0, 0.6f, 0.4f, 1.0f, 0.004f, 0.4f, 1300.0f, NULL};
+    const BaEvalSim sim = {.kind = BA_EVAL_SIM_STRANDS, .stiffness = 0.6f, .damping = 0.4f,
+        .gravity = 1.0f, .thickness = 0.004f, .friction = 0.4f, .mass = 1300.0f};
     BaEvalCurves hair;
     memset(&hair, 0, sizeof hair);
     hair.name = "Strands";

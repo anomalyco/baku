@@ -548,10 +548,13 @@ fn damping_can_travel_with_the_targets() {
     };
     let (air, body) = (lag(0.), lag(1.));
     assert!(air > 1e-4 && body.abs() < 0.1 * air, "{air} {body}");
-    // Over targets that stand still there is nothing to travel with.
+    // Over targets that stand still there is nothing to travel with, to the last bit.
     let still = |follow: f32| {
         let settings = Settings { damping: 20., follow, ..Default::default() };
         let mut solver = Solver::new(sheet(), settings, &[], &[]).unwrap();
+        if follow > 0. {
+            solver.launch();
+        }
         let goals = [[0., 0., 0.02], [0.1, 0., 0.02], [0., 0.1, 0.02], [0.1, 0.1, 0.02]];
         (0..12).map(|_| solver.advance(&goals, &[]).unwrap()).next_back().unwrap()
     };

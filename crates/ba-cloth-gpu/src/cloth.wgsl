@@ -49,7 +49,8 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     let dt=u.gravity.w;
-    let carried=(goal-anchor(i,u.time.y))/dt;
+    // From the ends of the frame, so that a target at rest has no speed at all.
+    let carried=(motion[i].b.xyz-motion[i].a.xyz)*((u.time.x-u.time.y)/dt);
     var vel=particles[i].vel.xyz;
     if u.follow.y>0. {vel=mix(vel,carried,u.follow.y);}
     if u.time.w>0. {
