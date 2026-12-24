@@ -302,6 +302,8 @@ impl Assembly {
                 pressed: crease.is_some(),
             }
         };
+        // Of every edge as cut, before elastic pulls it in.
+        let mut lengths: Vec<[f32; 3]> = Vec::with_capacity(g.triangles.len());
         for (t, face) in g.triangles.iter().enumerate() {
             let mut flat = match &g.rest {
                 Rest::Pattern { corners } => corners[t].map(Vec2::from),
@@ -328,6 +330,7 @@ impl Assembly {
             if !(area > 1e-12) {
                 return Err(bad(format!("triangle {t} has no area at rest")));
             }
+            lengths.push([0, 1, 2].map(|k| flat[k].distance(flat[(k + 1) % 3])));
             let local = g.triangle_material.get(t).copied().unwrap_or(0);
             let density = g.materials[local as usize].kg_m2;
             for &i in face {
@@ -369,6 +372,11 @@ impl Assembly {
         }
         let mut joints = vec![];
         if count < n {
+            let edge_of = |side: &Side| {
+                let t = (side.triangle - first_triangle) as usize;
+                let k = g.triangles[t].iter().position(|&i| i == side.edge[0]);
+                (t, k.expect("a side belongs to its triangle"))
+            };
             // Where three or more panels meet there is no single fold to resist.
             let mut rows: Vec<Vec<Side>> = vec![];
             let mut row_of: HashMap<[u32; 2], usize> = HashMap::new();
@@ -383,6 +391,23 @@ impl Assembly {
                 }
             }
             for row in &rows {
+                // The stitches hold the longer edge in folds finer than the mesh.
+                // Its own length would push the shorter one apart instead.
+                let length = |side: &Side| {
+                    let (t, k) = edge_of(side);
+                    lengths[t][k]
+                };
+                let shortest = row.iter().map(length).fold(f32::INFINITY, f32::min);
+                for side in row {
+                    let (t, k) = edge_of(side);
+                    let flat = &mut self.corners[first_triangle as usize + t];
+                    let along = (flat[(k + 1) % 3] - flat[k]).normalize();
+                    let tip = flat[(k + 2) % 3];
+                    for i in [k, (k + 1) % 3] {
+                        let past = (flat[i] - tip).dot(along);
+                        flat[i] += along * past * (shortest / length(side) - 1.);
+                    }
+                }
                 if let [first, second] = &row[..]
                     && id(first.corner) != id(second.corner)
                 {
@@ -643,6 +668,36 @@ fn a_closed_seam_is_one_row_of_vertices_with_a_fold_across() {
     let error = Assembly::sewn(&[g], &[true]).err().unwrap();
     assert!(error.contains("triangle 0"), "{error}");
 }
+#[test]
+fn a_longer_edge_is_eased_into_the_shorter_one() {
+    let points = vec![
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0.5, 0., 1.],
+        [0., 0., -1.],
+        [1.5, 0., -1.],
+        [0.75, 0., -2.],
+    ];
+    let faces = vec![[0, 1, 2], [4, 3, 5]];
+    let mut g = Garment::new("frill", points, faces, super::testing::cotton());
+    g.elastic = vec![[1., 0.8], [1., 0.8], [1., 0.8], [1.; 2], [1.; 2], [1.; 2]];
+    g.seams = vec![super::Seam {
+        pairs: vec![[0, 3], [1, 4]],
+        start_frame: 0,
+        frames: 0,
+    }];
+    let cloth = Assembly::new(&[g]).unwrap();
+    let edge = |t: usize| cloth.corners[t][0].distance(cloth.corners[t][1]);
+    // Elastic pulls in its own cloth only.
+    assert!((edge(0) - 0.8).abs() < 1e-6 && (edge(1) - 1.).abs() < 1e-6);
+    let [a, b, c] = cloth.corners[1];
+    assert!(((b - a).perp_dot(c - a).abs() - 1.).abs() < 1e-6);
+    assert!(
+        (1. / cloth.inverse_mass.iter().map(|w| 1. / w).sum::<f32>() * 0.12 * 1.25 - 1.).abs()
+            < 1e-5
+    );
+}
+
 #[test]
 fn a_folded_pair_keeps_its_angle_and_a_crease_overrides_it() {
     let points = vec![[0., 0., 0.], [1., 0., 0.], [0.5, 1., 0.], [0.5, 0., 1.]];

@@ -237,4 +237,174 @@ mod tests {
             assert_eq!(sim.open_seams().is_empty(), frame >= 16);
         }
     }
+
+    #[test]
+    fn panels_that_meet_in_one_point_close_seam_by_seam() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        // Four quarters of a square, pulled apart from its middle.
+        let n = 8;
+        let (flat, faces) = sheet(n, n, [0.1, 0.1], 0.);
+        let row = flat.len() as u32;
+        let quarters = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        let points: Vec<Point> = quarters
+            .iter()
+            .flat_map(|[x, y]| {
+                flat.iter()
+                    .map(move |p| [p[0] + 0.06 * x, p[1] + 0.06 * y, 0.])
+            })
+            .collect();
+        let copies = (0..4).flat_map(|k| faces.iter().map(move |f| f.map(|i| i + k * row)));
+        let mut g = Garment::new("quarters", points, copies.collect(), cotton());
+        g.rest = super::super::Rest::Shape {
+            positions: g.positions.clone(),
+            warp: [0., 1., 0.],
+        };
+        let at = |k: u32, i: usize, j: usize| k * row + (j * (n + 1) + i) as u32;
+        let seam = |k: usize, pair: &dyn Fn(usize) -> [u32; 2]| Seam {
+            pairs: (0..=n).map(pair).collect(),
+            start_frame: 2 * k as u32,
+            frames: 8,
+        };
+        g.seams = vec![
+            seam(0, &|t| [at(0, n, t), at(1, 0, t)]),
+            seam(1, &|t| [at(1, t, n), at(2, t, 0)]),
+            seam(2, &|t| [at(2, 0, t), at(3, n, t)]),
+            seam(3, &|t| [at(3, t, 0), at(0, t, n)]),
+        ];
+        let cloth = Assembly::new(std::slice::from_ref(&g)).unwrap();
+        let mut sim = Simulation::new(still(), std::slice::from_ref(&g), &[]).unwrap();
+        let mut points = vec![];
+        for frame in 1..=20 {
+            points = sim.advance(&Frame::default()).unwrap();
+            for s in &g.seams {
+                let closed = s
+                    .pairs
+                    .iter()
+                    .all(|[a, b]| points[*a as usize] == points[*b as usize]);
+                assert_eq!(closed, frame >= s.start_frame + s.frames, "frame {frame}");
+            }
+        }
+        let middle = [at(0, n, n), at(1, 0, n), at(2, 0, 0), at(3, n, 0)];
+        assert!(
+            middle
+                .iter()
+                .all(|&i| points[i as usize] == points[middle[0] as usize])
+        );
+        assert!(Vec3::from(points[middle[0] as usize]).length() < 1e-3);
+        let strain = measure::strain(&points, &g.triangles, &cloth.corners);
+        assert!(strain.warp.max.max(strain.weft.max) < 0.01, "{strain:?}");
+    }
+
+    #[test]
+    fn a_longer_edge_is_gathered_into_a_shorter_one() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        // A frill half as wide again as the held band above it.
+        let (n, m) = (48, 16);
+        let (width, ease) = (0.24, 1.5);
+        let place = |z: f32, scale: f32, bump: f32| {
+            let (flat, faces) = sheet(n, m, [width, 0.08], 0.);
+            let points = flat.into_iter().enumerate().map(move |(i, p)| {
+                let wave = bump * (i % (n + 1)) as f32;
+                [p[0] * scale, 0.001 * wave.sin(), p[1] + z]
+            });
+            (points.collect::<Vec<Point>>(), faces)
+        };
+        let (mut points, mut faces) = place(0.05, 1., 0.);
+        let (frill, below) = place(-0.05, ease, 0.9);
+        let row = points.len() as u32;
+        points.extend(frill);
+        faces.extend(below.iter().map(|f| f.map(|i| i + row)));
+        let mut g = Garment::new("frill", points, faces, cotton());
+        g.folds = super::super::RestFold::Flat;
+        g.pins = vec![0.; g.positions.len()];
+        g.pins[..row as usize].fill(1.);
+        let top = m * (n + 1);
+        g.seams = vec![Seam {
+            pairs: (0..=n as u32).map(|i| [i, row + top as u32 + i]).collect(),
+            start_frame: 0,
+            frames: 12,
+        }];
+        let mut sim = Simulation::new(still(), std::slice::from_ref(&g), &[]).unwrap();
+        let mut points = vec![];
+        for _ in 0..36 {
+            points = sim.advance(&Frame::default()).unwrap();
+        }
+        assert!(sim.open_seams().is_empty());
+        for [a, b] in &g.seams[0].pairs {
+            assert_eq!(points[*a as usize], g.positions[*a as usize]);
+            assert_eq!(points[*b as usize], points[*a as usize]);
+        }
+        // Two centimetres below, the cloth that has no room in width stands out.
+        let line = row as usize + top - 4 * (n + 1);
+        let line = &points[line..line + n + 1];
+        let length: f32 = line
+            .windows(2)
+            .map(|p| Vec3::from(p[0]).distance(p[1].into()))
+            .sum();
+        let span = Vec3::from(line[0]).distance(line[n].into());
+        let out = line.iter().map(|p| p[1].abs()).fold(0., f32::max);
+        assert!((length / (width * ease) - 1.).abs() < 0.03, "{length}");
+        assert!(out > 0.01 && span < 0.95 * length, "{out} {span}");
+    }
+
+    /// A tube along Z with an elastic band around its top.
+    fn banded(n: usize, m: usize, radius: f32, rows: usize, scale: f32) -> Garment {
+        let (flat, faces) = sheet(n, m, [1., 0.3], 0.);
+        let points = flat.iter().map(|p| {
+            let a = p[0] * std::f32::consts::TAU;
+            [radius * a.cos(), radius * a.sin(), p[1]]
+        });
+        let mut g = Garment::new("tube", points.collect(), faces, cotton());
+        g.folds = super::super::RestFold::Flat;
+        g.seams = vec![Seam {
+            pairs: (0..=m)
+                .map(|j| [(j * (n + 1)) as u32, (j * (n + 1) + n) as u32])
+                .collect(),
+            start_frame: 0,
+            frames: 0,
+        }];
+        g.elastic = (0..g.positions.len())
+            .map(|i| match i / (n + 1) >= m - rows {
+                true => [1., scale],
+                false => [1.; 2],
+            })
+            .collect();
+        g
+    }
+
+    #[test]
+    fn an_elastic_band_pulls_in_and_gathers_the_cloth_below() {
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let (n, m, radius) = (96, 40, 0.1);
+        let g = banded(n, m, radius, 6, 0.75);
+        let config = Config {
+            damping: 4.,
+            ..still()
+        };
+        let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
+        let mut points = vec![];
+        for _ in 0..48 {
+            points = sim.advance(&Frame::default()).unwrap();
+        }
+        let ring = |j: usize| -> (f32, f32) {
+            let ring = &points[j * (n + 1)..(j + 1) * (n + 1)];
+            let around = ring
+                .windows(2)
+                .map(|p| Vec3::from(p[0]).distance(p[1].into()));
+            let out = ring.iter().map(|p| p[0].hypot(p[1]));
+            (around.sum(), out.sum::<f32>() / (n + 1) as f32)
+        };
+        let whole = std::f32::consts::TAU * radius;
+        let (band, _) = ring(m - 1);
+        let (below, out) = ring(m - 12);
+        assert!((band / whole - 0.75).abs() < 0.015, "{band} {whole}");
+        assert!((below / whole - 1.).abs() < 0.015, "{below} {whole}");
+        assert!(out < 0.97 * radius, "{out}");
+    }
 }

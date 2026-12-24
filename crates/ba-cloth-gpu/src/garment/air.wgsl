@@ -17,7 +17,7 @@ struct Air {
     gust: f32, gust_part: f32, gust_cell: i32, gust_rate: f32,
     octaves: array<Octave, 4>,
 }
-struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32 }
+struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32, lee: u32 }
 struct Panel { normal: vec4f, relative: vec4f, wind: vec4f } // w = pressure, friction, lift per corner
 @group(1) @binding(0) var<uniform> air: Air;
 @group(1) @binding(1) var<storage, read> surface: array<Surface>;
@@ -119,7 +119,7 @@ fn press(@builtin(global_invocation_id) id: vec3u) {
     let doubled = length(across);
     var normal = vec3f(0.);
     if doubled > 0. { normal = across / doubled; }
-    let lee = mix(shelter[id.x][0], shelter[id.x][1], u.time.y);
+    let lee = mix(shelter[s.lee][0], shelter[s.lee][1], u.time.y);
     let wind = lee.xyz + (1. - lee.w) * wind_at((a + b + c) / 3., u.time.y * air.seconds);
     let own = (v[s.ids[0]].xyz + v[s.ids[1]].xyz + v[s.ids[2]].xyz) / 3.;
     let r = wind - own;

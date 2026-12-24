@@ -3,7 +3,7 @@
 // the wind that a surface straight upwind blocks, and for less the further away
 // it is: wakes fill up again.
 struct Air { wind: vec4f }
-struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32 }
+struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32, lee: u32 }
 @group(1) @binding(0) var<uniform> air: Air;
 @group(1) @binding(1) var<storage, read> surface: array<Surface>;
 @group(1) @binding(2) var<storage, read_write> shelter: array<array<vec4f, 2>>; // share of the wind kept off, times the speed there
@@ -12,6 +12,7 @@ struct Surface { ids: array<u32, 3>, drag: f32, skin_drag: f32, lift: f32 }
 @group(1) @binding(5) var<storage, read> body_faces: array<array<u32, 3>>;
 @group(1) @binding(6) var<storage, read> body_points: array<vec4f>;
 @group(1) @binding(7) var<storage, read> body_speeds: array<vec4f>;
+@group(1) @binding(8) var<storage, read> patches: array<u32>; // the triangle that looks upwind for each
 
 fn crosses(node: BvhNode, p: vec3f, inverse: vec3f) -> bool {
     let a = (node.lo - p) * inverse;
@@ -38,8 +39,8 @@ fn blocks(p: vec3f, way: vec3f, a: vec3f, b: vec3f, c: vec3f) -> f32 {
 
 @compute @workgroup_size(64)
 fn hide(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= u.counts.y { return; }
-    let ids = surface[id.x].ids;
+    if id.x >= arrayLength(&patches) { return; }
+    let ids = surface[patches[id.x]].ids;
     let p = (x[ids[0]].xyz + x[ids[1]].xyz + x[ids[2]].xyz) / 3.;
     let way = -air.wind.xyz / air.wind.w;
     // Axes the ray does not move along: far beyond any box instead of infinite.

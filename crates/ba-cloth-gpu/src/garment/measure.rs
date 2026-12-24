@@ -99,7 +99,8 @@ pub struct Motion {
 #[derive(Clone, Debug)]
 pub struct Cloth {
     pub triangles: Vec<Face>,
-    /// Flat rest shape in metres, x weft and y warp, elastic applied.
+    /// Flat rest shape in metres, x weft and y warp, elastic applied, once all
+    /// seams have closed.
     pub corners: Vec<[Vec2; 3]>,
     /// kg per vertex, also of pinned ones.
     pub masses: Vec<f32>,
@@ -122,11 +123,12 @@ impl Cloth {
         // Vertices as given, whether or not their seams have closed.
         let apart = vec![false; garments.iter().map(|g| g.seams.len()).sum()];
         let a = Assembly::sewn(garments, &apart)?;
+        let corners = Assembly::sewn(garments, &vec![true; apart.len()])?.corners;
         Ok(Self {
             masses: a.inverse_mass.iter().map(|w| 1. / w).collect(),
             seams: a.seams.iter().map(|s| s.ids).collect(),
             triangles: a.triangles,
-            corners: a.corners,
+            corners,
         })
     }
 

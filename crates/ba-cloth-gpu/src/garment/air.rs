@@ -17,6 +17,8 @@ const OCTAVES: usize = 4;
 const GUST: f64 = 4.;
 /// Length of the wake behind a surface, m: a few widths of a torso or a sleeve.
 const WAKE: f32 = 1.;
+/// Radius of cloth that shares one look upwind, m. Wakes are not finer than that.
+const PATCH: f32 = 0.015;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -49,6 +51,16 @@ struct Params {
     /// Gust cells per second.
     gust_rate: f32,
     octaves: [Octave; OCTAVES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Surface {
+    ids: Face,
+    drag: f32,
+    skin_drag: f32,
+    lift: f32,
+    patch: u32,
 }
 
 /// How far the wind has come. In double precision, so that hours of wind stay smooth.
@@ -91,7 +103,8 @@ pub(crate) struct Air {
     travel: Travel,
     scene: Scene,
     lee: Option<Lee>,
-    /// Air that each triangle finds instead of the wind, at both ends of the frame.
+    patches: Patches,
+    /// Air that each patch finds instead of the wind, at both ends of the frame.
     shelter: Buffer,
     #[cfg(test)]
     panels: Buffer,
@@ -117,6 +130,47 @@ pub(crate) fn around(faces: &[Face], vertices: usize) -> (Vec<u32>, Vec<u32>) {
     (start, list)
 }
 
+/// Compact pieces of the surface.
+struct Patches {
+    /// Triangle in the middle of each patch.
+    middle: Vec<u32>,
+    patch_of: Vec<u32>,
+}
+
+impl Patches {
+    fn new(cloth: &Assembly, start: &[u32], list: &[u32]) -> Self {
+        let center = |t: u32| {
+            let corners = cloth.triangles[t as usize].map(|i| cloth.positions[i as usize]);
+            corners.into_iter().map(Vec3::from).sum::<Vec3>() / 3.
+        };
+        let mut patch_of = vec![u32::MAX; cloth.triangles.len()];
+        let mut middle = vec![];
+        let mut open = vec![];
+        for first in 0..cloth.triangles.len() as u32 {
+            if patch_of[first as usize] != u32::MAX {
+                continue;
+            }
+            let patch = middle.len() as u32;
+            let from = center(first);
+            middle.push(first);
+            patch_of[first as usize] = patch;
+            open.push(first);
+            while let Some(t) = open.pop() {
+                for i in cloth.triangles[t as usize].map(|i| i as usize) {
+                    for &next in &list[start[i] as usize..start[i + 1] as usize] {
+                        let own = &mut patch_of[next as usize];
+                        if *own == u32::MAX && center(next).distance(from) < PATCH {
+                            *own = patch;
+                            open.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        Self { middle, patch_of }
+    }
+}
+
 impl Air {
     pub fn new(core: &Core, config: &Config, cloth: &Assembly, bodies: &[Body]) -> Result<Self> {
         let ctx = &core.ctx;
@@ -133,23 +187,24 @@ impl Air {
             ],
             false,
         );
-        let surface: Vec<([u32; 3], [f32; 3])> = cloth
+        let (start, list) = around(&cloth.triangles, core.vertices);
+        let patches = Patches::new(cloth, &start, &list);
+        let fabrics = cloth.triangle_material.iter().zip(&patches.patch_of);
+        let surface: Vec<Surface> = cloth
             .triangles
             .iter()
-            .zip(&cloth.triangle_material)
-            .map(|(&face, &m)| {
+            .zip(fabrics)
+            .map(|(&ids, (&m, &patch))| {
                 let m = &cloth.materials[m as usize];
-                (face, [m.drag, m.skin_drag, m.lift])
+                Surface {
+                    ids,
+                    drag: m.drag,
+                    skin_drag: m.skin_drag,
+                    lift: m.lift,
+                    patch,
+                }
             })
             .collect();
-        let surface: Vec<[u32; 6]> = surface
-            .into_iter()
-            .map(|([a, b, c], k)| {
-                let [drag, skin, lift] = k.map(f32::to_bits);
-                [a, b, c, drag, skin, lift]
-            })
-            .collect();
-        let (start, list) = around(&cloth.triangles, core.vertices);
         let params = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cloth wind"),
             size: size_of::<Params>() as u64,
@@ -158,7 +213,8 @@ impl Air {
         });
         let panels =
             gpu::storage::<[V; 3]>(ctx, "cloth air panels", core.triangles, Usage::empty())?;
-        let shelter = gpu::storage::<[V; 2]>(ctx, "cloth lee", core.triangles, Usage::empty())?;
+        let shelter =
+            gpu::storage::<[V; 2]>(ctx, "cloth lee", patches.middle.len(), Usage::empty())?;
         let mut body_faces = vec![];
         let mut body: Vec<V> = vec![];
         for b in bodies {
@@ -201,6 +257,7 @@ impl Air {
             },
             scene,
             lee: None,
+            patches,
             shelter,
             #[cfg(test)]
             panels,
@@ -228,6 +285,7 @@ impl Air {
             Access::Read,
             Access::Read,
             Access::Read,
+            Access::Read,
         ];
         let layout = gpu::layout(ctx, "cloth lee", &access, false);
         let source = format!(
@@ -245,6 +303,7 @@ impl Air {
             &gpu::upload(ctx, "cloth lee faces", &scene.body_faces)?,
             &scene.body_points,
             &scene.body_speeds,
+            &gpu::upload(ctx, "cloth lee patches", &self.patches.middle)?,
         ];
         Ok(Lee {
             hide: gpu::kernel(ctx, &module, "hide", &core.layout, Some(&layout)),
@@ -338,7 +397,7 @@ impl Stage for Air {
             lee.body.encode(core, pass);
             pass.set_bind_group(1, &lee.bind, &[]);
             pass.set_pipeline(&lee.hide);
-            core.dispatch(pass, core.triangles, 64);
+            core.dispatch(pass, self.patches.middle.len(), 64);
         }
         pass.set_bind_group(1, &self.bind, &[]);
         pass.set_pipeline(&self.press);
@@ -356,7 +415,17 @@ impl Stage for Air {
         let before = before.downcast_ref::<Self>().ok_or("the wind was lost")?;
         (self.wind, self.travel) = (before.wind, before.travel);
         let mut encoder = core.ctx.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&before.shelter, 0, &self.shelter, 0, self.shelter.size());
+        let size = size_of::<[V; 2]>() as u64;
+        for (to, &t) in (0..).zip(&self.patches.middle) {
+            let from = u64::from(before.patches.patch_of[t as usize]);
+            encoder.copy_buffer_to_buffer(
+                &before.shelter,
+                from * size,
+                &self.shelter,
+                to * size,
+                size,
+            );
+        }
         core.ctx.queue.submit([encoder.finish()]);
         Ok(())
     }
