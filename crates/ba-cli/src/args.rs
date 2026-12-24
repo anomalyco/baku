@@ -19,7 +19,7 @@
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
 //!   * `--params` is an alias of `--json` except on commands that declare a
-//!     parameter named `params` (script.run, custom properties),
+//!     parameter named `params` (custom properties),
 //!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;
@@ -551,7 +551,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
         "run" => Invocation::RunScript(rest),
-        "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
         "mesh"
@@ -606,10 +605,7 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
     let name = name.split_once('=').map_or(name, |(name, _)| name);
     // The command: the first word that names one (flag values, the misplaced one's included,
     // are skipped).
-    let command_of = |word: &str| match word {
-        "script" => Some("script.run".to_string()),
-        other => ba_spec::SpecRegistry::find_command(other).map(|_| other.to_string()),
-    };
+    let command_of = |word: &str| ba_spec::SpecRegistry::find_command(word).map(|_| word.to_string());
     let found = after
         .iter()
         .take_while(|word| *word != "--")
@@ -682,10 +678,9 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
             "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
             "  --format bfluid|ply|obj|vdb or --no-mesh. See ba fluid presets and ba fluid --help.\n",
-            "script.run: await ba.fluid.solve({scene:\"blood\",frames:24})\n",
             "  Runs in the session and can publish the surface into the scene. For collider,\n",
             "  wetting and cache options see ba describe bake.physics --full.\n\n",
-            "Rain: pinned puddle and glass droplets (script.run, world metres):\n",
+            "Rain: pinned puddle and glass droplets (world metres):\n",
             "  await ba.fluid.solve({scenario:'rain',frames:8,playback:'keyed',output_object:'Rain',\n",
             "    rain:{preset:'heavy_downpour',show_streaks:false,\n",
             "      puddle:{preset:'asphalt_puddle',center:[0,-1],radius:[1.5,1],road_z:0},\n",
@@ -705,7 +700,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  For macro, use a small shot patch and subdivisions:48. For Cycles shadow caustics,\n",
             "  name both caustic_light and caustic_receiver (a separate diffuse backing).\n",
             "  Set glass_contact:true only against solid refractive glass; leave false for a transparent proxy.\n\n",
-            "Terrain example (script.run, metres):\n",
+            "Terrain example (metres):\n",
             "  await ba.fluid.solve({preset:'water',frames:48,fps:24,layers:['shallow_water'],\n",
             "    sequence_dir:'sheet',playback:'none',shallow_water:{resolution:[128,128],\n",
             "      origin_xy:[0,0],size_xy:[4,4],surface_z:0,base_depth_m:0.002,drag_rate:1,\n",
@@ -843,20 +838,6 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         #[cfg(feature = "farm")]
         "worker" => WORKER_USAGE,
-        "script" => concat!(
-            "Usage: ba script <FILE | - | --text NAME> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
-            "                 [--post JSON] [--timeout_ms N]\n\n",
-            "Run one JavaScript program with script.run in the session's daemon and print its\n",
-            "result: the FILE, stdin (\"-\"), or --text NAME, a Text datablock the open .blend\n",
-            "carries. Exactly one source. A program a .blend carries (--text) is compiled as\n",
-            "Psychoscript JavaScript and runs in the closed in-memory scene-editing profile, so\n",
-            "Python syntax does not compile and config, session, asset, render, snapshot and\n",
-            "filesystem commands are refused. ba describe script.run --full shows the program's\n",
-            "globals. FILE's relative imports resolve next to it and errors name it.\n",
-            "--module_paths takes a path list separated by the platform's path separator (or a\n",
-            "JSON array); relative paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}'\n",
-            "renders one preview after a successful caller program.\n"
-        ),
         "guide" | "help" => concat!(
             "Usage: ba guide [TOPIC|CMD]\n       ba help [TOPIC|CMD]\n\n",
             "Print the full reference, one topic (e.g. physics or \"The loop\"),\n",
@@ -878,102 +859,6 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         _ => return None,
     })
-}
-
-/// "ba script FILE|-": script.run with the program read from FILE or stdin; other flags
-/// pass through (--params, --timeout_ms, ...). Without a positional it is plain script.run.
-fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
-    let is_blood = rest.iter().any(|t| t == "--blood")
-        || rest
-            .iter()
-            .find(|t| *t == "-" || !t.starts_with('-'))
-            .is_some_and(|s| s.ends_with(".blood"));
-    if is_blood {
-        return Ok(Invocation::RunScript(rest));
-    }
-    let mut args = Vec::with_capacity(rest.len() + 1);
-    let mut source = None;
-    let mut tokens = rest.into_iter().peekable();
-    while let Some(token) = tokens.next() {
-        if source.is_none() && (token == "-" || !token.starts_with('-')) {
-            source = Some(token);
-        } else if let Some(key) = path_flag(&token) {
-            // Directories for the daemon, which has its own working directory.
-            let value = match token.split_once('=') {
-                Some((_, value)) => Some(value.to_string()),
-                None => tokens.next(),
-            };
-            let Some(value) = value else {
-                return Err(CliError::validation(format!("--{key} needs a value")));
-            };
-            args.push(format!("--{key}={}", path_value(key, &value)?));
-        } else {
-            // A flag takes the next token as its value, unless that is the program
-            // (a bare boolean flag before the file or -).
-            let program_next = |next: &String| {
-                source.is_none() && (next == "-" || std::path::Path::new(next).is_file())
-            };
-            let pairs = token.starts_with("--") && !token.contains('=');
-            args.push(token);
-            if pairs && let Some(value) = tokens.next_if(|next| !program_next(next)) {
-                args.push(value);
-            }
-        }
-    }
-    if let Some(source) = source {
-        // A file is the daemon's to read (script.run path), so one place reads it; stdin has
-        // no file, so its program goes as code.
-        if source == "-" {
-            let mut code = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut code).map_err(|error| {
-                CliError::validation(format!("failed to read the script from stdin: {error}"))
-            })?;
-            args.insert(0, format!("--code={code}"));
-        } else {
-            let path = absolute(&source);
-            let path = std::fs::canonicalize(&path).unwrap_or(path);
-            args.insert(0, format!("--path={}", path.display()));
-        }
-    }
-    Ok(Invocation::Run {
-        cmd: "script.run".to_string(),
-        args,
-    })
-}
-
-/// script.run's directory flags: --module_paths and --root.
-fn path_flag(token: &str) -> Option<&'static str> {
-    match token.split_once('=').map_or(token, |(name, _)| name) {
-        "--module_paths" => Some("module_paths"),
-        "--root" => Some("root"),
-        _ => None,
-    }
-}
-
-/// --root DIR, or --module_paths as a path list (the platform separator) or a JSON array,
-/// with relative paths made absolute.
-fn path_value(key: &str, value: &str) -> Result<String, CliError> {
-    if key == "root" {
-        return Ok(absolute(value).display().to_string());
-    }
-    let list: Vec<String> = if value.trim_start().starts_with('[') {
-        serde_json::from_str(value).map_err(|error| {
-            let example = if cfg!(windows) { "a;b" } else { "a:b" };
-            CliError::validation(format!("--module_paths: {error}")).with_hint(format!(
-                "Pass a path list ({example}) or a JSON array of strings."
-            ))
-        })?
-    } else {
-        std::env::split_paths(value)
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect()
-    };
-    let list: Vec<String> = list
-        .iter()
-        .map(|path| absolute(path).display().to_string())
-        .collect();
-    Ok(serde_json::to_string(&list).unwrap_or_default())
 }
 
 /// `path` with `~` expanded and made absolute, without requiring it to exist. On Windows this
@@ -1380,69 +1265,7 @@ mod tests {
         assert_eq!(err.exit, 2);
     }
 
-    #[test]
-    fn script_sends_the_file_as_path_and_passes_flags() {
-        let path = std::env::temp_dir().join(format!("ba-script-args-{}.js", std::process::id()));
-        std::fs::write(&path, "return 1 + 1 // a=b").unwrap();
-        let file = path.to_string_lossy().to_string();
-        let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
-        let flag_first = parsed_for(&["script", "--background", &file]);
-        let path_list = std::env::join_paths(["k1", "rel/k2"]).unwrap();
-        let path_list = path_list.to_str().unwrap();
-        let with_paths = parsed_for(&["script", &file, "--module_paths", path_list, "--root=r"]);
-        let path_flag = format!("--path={}", std::fs::canonicalize(&path).unwrap().display());
-        std::fs::remove_file(&path).ok();
-        match with_paths.invocation {
-            Invocation::Run { args, .. } => {
-                assert_eq!(args.len(), 3, "{args:?}");
-                assert_eq!(args[0], path_flag);
-                let modules: Vec<PathBuf> =
-                    serde_json::from_str(args[1].strip_prefix("--module_paths=").unwrap()).unwrap();
-                assert_eq!(modules.len(), 2, "{modules:?}");
-                // Component-wise: Windows normalises '/' to '\' in the absolute paths.
-                assert!(
-                    modules[0].is_absolute() && modules[0].ends_with("k1"),
-                    "{modules:?}"
-                );
-                assert!(
-                    modules[1].is_absolute() && modules[1].ends_with("rel/k2"),
-                    "{modules:?}"
-                );
-                let root = Path::new(args[2].strip_prefix("--root=").unwrap());
-                assert!(root.is_absolute() && root.ends_with("r"), "{root:?}");
-            }
-            other => panic!("expected script.run, got {other:?}"),
-        }
-        match flag_first.invocation {
-            Invocation::Run { args, .. } => {
-                // The daemon reads the file: only its path is sent.
-                assert_eq!(args, vec![&path_flag, "--background"]);
-            }
-            other => panic!("expected script.run, got {other:?}"),
-        }
-        match parsed.invocation {
-            Invocation::Run { cmd, args } => {
-                assert_eq!(cmd, "script.run");
-                assert_eq!(args, vec![&path_flag, "--timeout_ms", "50"]);
-            }
-            other => panic!("expected script.run, got {other:?}"),
-        }
-        match parsed_for(&["script", "--code", "return 2"]).invocation {
-            Invocation::Run { cmd, args } => {
-                assert_eq!(cmd, "script.run");
-                assert_eq!(args, vec!["--code", "return 2"]);
-            }
-            other => panic!("expected script.run, got {other:?}"),
-        }
-        // A text block's name passes straight through: the daemon reads it from the open file.
-        match parsed_for(&["script", "--text", "Build"]).invocation {
-            Invocation::Run { cmd, args } => {
-                assert_eq!(cmd, "script.run");
-                assert_eq!(args, vec!["--text", "Build"]);
-            }
-            other => panic!("expected script.run, got {other:?}"),
-        }
-    }
+
 
     /// Windows spellings are values, never flags: a drive letter starts with a letter, and a
     /// backslash-separated path must not be split or normalised on a Unix host either.

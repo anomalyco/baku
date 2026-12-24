@@ -123,7 +123,7 @@ const CREATING_COMMANDS: [&str; 2] = ["session.open", "session.reset"];
 /// Commands that need an existing session ([ToolPolicy::Existing]): DESIGN.md §3's audit
 /// table, exhaustive for the registry. `asset.import` joins it when `origin/no-python` lands;
 /// until then an unlisted name already fails closed to this policy.
-const EXISTING_COMMANDS: [&str; 33] = [
+const EXISTING_COMMANDS: [&str; 32] = [
     "session.ping",
     "session.info",
     "session.save",
@@ -138,8 +138,7 @@ const EXISTING_COMMANDS: [&str; 33] = [
     "snapshot.save",
     "snapshot.restore",
     "snapshot.diff",
-    "script.run",
-    "script.run_blood",
+    "program.run",
     "render.frame",
     "render.sequence",
     "render.contact_sheet",
@@ -474,20 +473,6 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     };
     merge_root_alternatives(&mut root, false);
     if let Some(Value::Object(props)) = root.get_mut("properties") {
-        // Keep the published tools/list annotations stable for existing clients. Omitted
-        // budgets are resolved by script.run; ba_describe reports the current limits.
-        if spec.name == "script.run" {
-            props.remove("typescript");
-            for (key, value) in [
-                ("max_heap_mb", 1024),
-                ("max_objects", 2_000_000),
-                ("max_strings", 4_000_000),
-            ] {
-                if let Some(prop) = props.get_mut(key) {
-                    prop["default"] = json!(value);
-                }
-            }
-        }
         // Keep the existing bake tools byte-stable. The rigid alias and
         // backend controls are discoverable through ba_describe / ba_exec.
         if matches!(spec.name.as_str(), "bake.physics" | "bake.clear") {
@@ -517,18 +502,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 "bloom",
                 "auto_bake",
             ],
-            "session.open" => &[
-                "read_only",
-                "no_default_extensions",
-                "disable_extension",
-                "offline_assets",
-            ],
-            "script.run" => &[
-                "rollback",
-                "no_default_extensions",
-                "disable_extension",
-                "offline_assets",
-            ],
+            "session.open" => &["read_only"],
             _ => &[],
         };
         for key in advanced {
@@ -642,7 +616,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
                 props.remove(key);
             }
         }
-        if matches!(spec.name.as_str(), "bake.physics" | "script.run") {
+        if spec.name == "bake.physics" {
             props.remove("rigid_preset");
             props.remove("gpu_wait_ms");
             props.remove("gpu_slot");

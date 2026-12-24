@@ -2183,36 +2183,141 @@ mod tests {
         from_instancer: bool,
         secondary: bool,
     ) -> Result<std::path::PathBuf> {
-        std::fs::write(dir.join("atlas.png"), PNG)?;
-        let code = format!(
-            r#"
-            bpy.ops.mesh.primitive_plane_add({{name:"Quad"}});
-            const ob=D.objects["Quad"];
-            const mat=D.materials.new("M"); mat.use_nodes=true;
-            ob.data.materials.append(mat);
-            const nt=mat.node_tree, tex=nt.nodes.new("ShaderNodeTexImage"), uv=nt.nodes.new("ShaderNodeUVMap");
-            tex.image=D.images.load("atlas.png");
-            uv.uv_map="{uv_map}";
-            nt.links.new(uv.outputs["UV"], tex.inputs["Vector"]);
-            nt.links.new(tex.outputs["Color"], nt.nodes.get("Principled BSDF").inputs["Base Color"]);
-            const unused=nt.nodes.new("ShaderNodeUVMap"); unused.uv_map="{uv_map}";
-            "#
-        );
-        let session = dir.join(format!("session-{uv_map}-{from_instancer}-{secondary}"));
-        std::fs::create_dir_all(&session)?;
-        ba_native_script::execute(
-            &session,
-            "script.run",
-            &serde_json::json!({ "root": dir, "code": code }),
-        )
-        .context("script.run")?;
+        let atlas_path = dir.join("atlas.png");
+        std::fs::write(&atlas_path, PNG)?;
         let blend_path = dir.join("uv.blend");
-        ba_native_script::execute(
-            &session,
-            "session.save",
-            &serde_json::json!({ "path": blend_path }),
-        )
-        .context("session.save")?;
+        let mut engine = ba_core::dom::NativeEngine::new()
+            .map_err(|e| anyhow::anyhow!("NativeEngine::new: {e}"))?;
+        let cstr = |s: &str| std::ffi::CString::new(s).expect("cstr");
+        let check = |status: crate::BaStatus, label: &str| -> Result<()> {
+            ensure!(
+                status == crate::BaStatus::Ok,
+                "{label} failed: {status:?} ({})",
+                crate::last_error_string()
+            );
+            Ok(())
+        };
+        let (res, _) = crate::with_engine_scene(&mut engine, |s| -> Result<()> {
+            let mut obj_id = 0u32;
+            let mut mat_id = 0u32;
+            let mut tex_id = 0u32;
+            let mut uv_id = 0u32;
+            let mut unused_id = 0u32;
+            let mat = crate::film::BaMaterial {
+                rgb: [0.8, 0.8, 0.8],
+                metallic: 0.0,
+                roughness: 0.5,
+                emission: [0.0, 0.0, 0.0],
+                strength: 0.0,
+                transmission: 0.0,
+                bump: 0.0,
+                noise_scale: 0.0,
+            };
+            unsafe {
+                check(
+                    crate::film::ba_scene_primitive(
+                        s,
+                        cstr("Quad").as_ptr(),
+                        1,
+                        2.0,
+                        2.0,
+                        0.0,
+                        0,
+                        &mut obj_id,
+                    ),
+                    "ba_scene_primitive",
+                )?;
+                check(
+                    crate::film::ba_scene_material(s, cstr("M").as_ptr(), &mat, &mut mat_id),
+                    "ba_scene_material",
+                )?;
+                check(crate::film::ba_scene_assign(s, obj_id, mat_id), "ba_scene_assign")?;
+                check(
+                    crate::shader::ba_shader_node_add(
+                        s,
+                        mat_id,
+                        cstr("image_texture").as_ptr(),
+                        &mut tex_id,
+                    ),
+                    "add image_texture",
+                )?;
+                check(
+                    crate::shader::ba_shader_set_image(
+                        s,
+                        mat_id,
+                        tex_id,
+                        cstr(&atlas_path.to_string_lossy()).as_ptr(),
+                    ),
+                    "set_image",
+                )?;
+                check(
+                    crate::shader::ba_shader_node_add(
+                        s,
+                        mat_id,
+                        cstr("uv_map").as_ptr(),
+                        &mut uv_id,
+                    ),
+                    "add uv_map",
+                )?;
+                check(
+                    crate::shader::ba_shader_set_str(
+                        s,
+                        mat_id,
+                        uv_id,
+                        cstr("uv_map").as_ptr(),
+                        cstr(uv_map).as_ptr(),
+                    ),
+                    "set uv_map",
+                )?;
+                check(
+                    crate::shader::ba_shader_link(
+                        s,
+                        mat_id,
+                        uv_id,
+                        cstr("UV").as_ptr(),
+                        tex_id,
+                        cstr("Vector").as_ptr(),
+                    ),
+                    "link uv->tex",
+                )?;
+                check(
+                    crate::shader::ba_shader_link(
+                        s,
+                        mat_id,
+                        tex_id,
+                        cstr("Color").as_ptr(),
+                        1,
+                        cstr("Base Color").as_ptr(),
+                    ),
+                    "link tex->bsdf",
+                )?;
+                check(
+                    crate::shader::ba_shader_node_add(
+                        s,
+                        mat_id,
+                        cstr("uv_map").as_ptr(),
+                        &mut unused_id,
+                    ),
+                    "add unused uv_map",
+                )?;
+                check(
+                    crate::shader::ba_shader_set_str(
+                        s,
+                        mat_id,
+                        unused_id,
+                        cstr("uv_map").as_ptr(),
+                        cstr(uv_map).as_ptr(),
+                    ),
+                    "set unused uv_map",
+                )?;
+                check(
+                    crate::ba_scene_save_blend(s, cstr(&blend_path.to_string_lossy()).as_ptr()),
+                    "save_blend",
+                )?;
+            }
+            Ok(())
+        });
+        res?;
         let saved = std::fs::read(&blend_path)?;
         let mut bytes = Blend::parse(&saved)?.to_bytes(Compression::Raw)?;
         if from_instancer {

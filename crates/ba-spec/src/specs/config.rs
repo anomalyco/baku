@@ -68,7 +68,7 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 1,
             "maximum": 86400000,
-            "description": "Budget of a script.run that passes no timeout_ms: its own work, excluding frame, sheet and sequence renders, GPU admission and initial Cycles kernel compilation; a run past it stops with TIMEOUT and is rolled back. Nothing else bounds a command; clients wait as long as the daemon works on it. Without persist, config.set applies it to this session's next script.run. Env BAKU_DEFAULT_TIMEOUT_MS."
+            "description": "Default timeout budget in milliseconds. Env BAKU_DEFAULT_TIMEOUT_MS."
         },
         "idle_shutdown_secs": {
             "type": "integer",
@@ -135,20 +135,20 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
             "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
-            "description": "Cap on a script.run program's UTF-8 source, each imported module and each fs text or binary transfer. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
+            "description": "Cap on program source UTF-8 bytes. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
         },
         "file_rollback_max_bytes": {
             "type": "integer",
             "minimum": 0,
             "maximum": FILE_ROLLBACK_MAX_BYTES_CEILING,
             "default": DEFAULT_FILE_ROLLBACK_MAX_BYTES,
-            "description": "Cap on the previous contents kept of files image.save and fs.write overwrite, for script.run atomic and snapshot.restore."
+            "description": "Cap on the previous contents kept of overwritten files for rollback and snapshot.restore."
         },
         "script_module_paths": {
             "type": "array",
             "items": {"type": "string"},
             "default": [],
-            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
+            "description": "Read-only directories for auxiliary module paths. Env BAKU_SCRIPT_MODULE_PATHS (';' on Windows, ':' on Unix)."
         },
         "max_gpu_sessions": {
             "type": "integer",
@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Configure this session. persist:true updates all daemons. → script.run: scene settings.".into(),
+            summary: "Configure this session. persist:true updates all daemons. → program.run: scene settings.".into(),
             description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu, cache_dir and shader_cache_size are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
             side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
@@ -260,7 +260,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // The first example's keys lead the short signature: 23 parameters don't all fit,
             // and script_module_paths is the one an agent most needs to know about.
             examples: vec![
-                CommandExample { params: json!({"script_module_paths": []}), note: "No module directories for script.run imports.".into() },
+                CommandExample { params: json!({"script_module_paths": []}), note: "Clear configured module search directories.".into() },
                 CommandExample { params: json!({"log_level": "debug"}), note: "Verbose logs.".into() },
                 CommandExample { params: json!({"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],

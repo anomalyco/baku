@@ -295,26 +295,6 @@ fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
 
 #[test]
 fn a_parameter_named_params_takes_the_params_flag() {
-    assert_eq!(
-        run(
-            "script.run",
-            &["--code", "return params", "--params", r#"{"segments":48}"#]
-        )
-        .unwrap(),
-        json!({"code": "return params", "params": {"segments": 48}})
-    );
-    assert_eq!(
-        run(
-            "script.run",
-            &["--json", r#"{"code":"return 1"}"#, "--params={}"]
-        )
-        .unwrap(),
-        json!({"code": "return 1", "params": {}})
-    );
-    rejected(
-        run("script.run", &["--code", "return 1", "--params", "[1]"]),
-        Some("--params"),
-    );
     // Commands without a 'params' parameter keep --params as the whole-object source.
     assert_eq!(
         run("scene.inspect", &["--params", r#"{"detail":true}"#]).unwrap(),
@@ -509,17 +489,17 @@ fn an_unknown_flag_names_the_parameter_it_probably_meant() {
 
 #[test]
 fn a_command_parameter_before_the_command_names_its_place() {
-    let argv: Vec<String> = ["--session", "s", "--timeout_ms", "5000", "script", "-"]
+    let argv: Vec<String> = ["--session", "s", "--include_qa", "false", "program.run"]
         .iter()
         .map(|arg| arg.to_string())
         .collect();
     let error = args::parse(&argv).expect_err("a command parameter given as a global flag");
     assert_eq!(error.code, "PARSE_ERROR");
     let details = error.details.clone().expect("details");
-    assert_eq!(details["flag"], "--timeout_ms", "{error:?}");
-    assert_eq!(details["command"], "script.run", "{error:?}");
+    assert_eq!(details["flag"], "--include_qa", "{error:?}");
+    assert_eq!(details["command"], "program.run", "{error:?}");
     let hint = error.fix_hint.clone().unwrap_or_default();
-    assert!(hint.contains("script --timeout_ms"), "{error:?}");
+    assert!(hint.contains("program.run --include_qa"), "{error:?}");
 
     // The --name=value form and a registry command name it the same way.
     let argv: Vec<String> = ["--samples=4", "render.frame", "--path", "/tmp/x.png"]

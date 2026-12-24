@@ -6,11 +6,8 @@
 //! - Project lockfile (`baku.extensions.lock`) with CAS blob store and atomic generations
 //! - Offline inverted index with precomputed <=512B cards, exact `tag:`/`cap:`/`id:` filters,
 //!   ranked free-text search, `QUERY_REQUIRED` guard (never dumps full catalog), <=2 KiB replies
-//! - Verified Psychoscript ESM pin resolver (`ext:<32hex>`) enforcing closed per-operation
-//!   import graphs, pre-invocation opt-in grant checks, and `INDEX_CHANGED` fencing.
-//!   Enabled extensions run in `script.run`'s normal Psychoscript sandbox (no network,
-//!   no processes, no native code, full atomic rollback); `effects`/`grants` are declared
-//!   metadata and pre-invocation gates, not an in-realm JS sandbox.
+//! - Native v2 Blood/C-ABI extensions (`native_v2.rs`, `panel.rs`, `overlay.rs`, `extension.toml`)
+//!   loaded via `ba-ffi` with verified binary state slots and panels.
 
 pub mod archive;
 pub mod assets;
@@ -24,7 +21,6 @@ pub use panel::{MAX_PANEL_BYTES, PanelSpec, validate_panel};
 #[cfg(feature = "test-hooks")]
 pub use transport::resolve_scripted;
 pub mod error;
-pub mod esm_scan;
 pub mod index;
 pub mod jcs;
 pub mod lock;

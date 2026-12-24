@@ -1,4 +1,3 @@
-#![cfg(feature = "script")]
 mod common;
 
 use ba_ext::native_v2::{
@@ -138,7 +137,7 @@ fn call_cmd(sock: &Path, cmd: &str, params: Value) -> Response {
 }
 
 #[test]
-fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
+fn daemon_bku2_ext_v2_and_rpc_coediting() {
     let root = common::root("native-ext-v2");
     let ext_dir = compile_test_ext(&root);
     let sock = root.join("daemon.sock");
@@ -270,31 +269,43 @@ fn daemon_bku2_ext_v2_and_psychoscript_coediting() {
     let new_w = f32::from_le_bytes(updated[4..8].try_into().unwrap());
     assert!((new_w - 3.0).abs() < 1e-5);
 
-    // 6. Verify Psychoscript (`ba script`) reads & writes the exact same binary state slot via Uint8Array!
-    let script_resp = call_cmd(
+    // 6. Verify ext.v2.* JSON RPC reads & writes the exact same binary state slot!
+    use base64::Engine as _;
+    let list_resp = call_cmd(&sock, "ext.v2.list", json!({}));
+    assert!(list_resp.ok, "ext.v2.list failed: {:?}", list_resp.error);
+    let get_resp = call_cmd(
         &sock,
-        "script.run",
-        json!({
-            "code": r#"
-                const list = ba.ext.list();
-                const got = ba.ext.getState("", "baku.test_ext.box.v1");
-                if (!(got instanceof Uint8Array) || got.length !== 20) throw new Error("bad state len");
-                const dv = new DataView(got.buffer, got.byteOffset, got.byteLength);
-                const beforeW = dv.getFloat32(4, true);
-                dv.setFloat32(4, 4.25, true);
-                ba.ext.setState("", "baku.test_ext.box.v1", got);
-                const resp = ba.ext.call("baku.test_ext.spawn", got);
-                const rdv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
-                return { exts: list.map(e => e.id), beforeW, afterW: rdv.getFloat32(4, true), respLen: resp.length };
-            "#
-        }),
+        "ext.v2.state_get",
+        json!({ "entity": "", "slot_id": "baku.test_ext.box.v1" }),
     );
-    assert!(script_resp.ok, "script.run failed: {:?}", script_resp.error);
-    let res = script_resp.result.unwrap();
-    let out = if !res["result"].is_null() { &res["result"] } else { &res["value"] };
-    assert!((out["beforeW"].as_f64().unwrap() - 3.0).abs() < 1e-4);
-    assert!((out["afterW"].as_f64().unwrap() - 4.25).abs() < 1e-4);
-    assert_eq!(out["respLen"].as_u64().unwrap(), 20);
+    assert!(get_resp.ok, "ext.v2.state_get failed: {:?}", get_resp.error);
+    let get_res = get_resp.result.unwrap();
+    let mut got = base64::engine::general_purpose::STANDARD
+        .decode(get_res["bytes_b64"].as_str().expect("bytes_b64"))
+        .unwrap();
+    assert_eq!(got.len(), 20);
+    let before_w = f32::from_le_bytes(got[4..8].try_into().unwrap());
+    assert!((before_w - 3.0).abs() < 1e-4, "before_w={before_w}");
+    got[4..8].copy_from_slice(&4.25f32.to_le_bytes());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&got);
+    let set_resp = call_cmd(
+        &sock,
+        "ext.v2.state_set",
+        json!({ "entity": "", "slot_id": "baku.test_ext.box.v1", "bytes": b64 }),
+    );
+    assert!(set_resp.ok, "ext.v2.state_set failed: {:?}", set_resp.error);
+    let call_resp = call_cmd(
+        &sock,
+        "ext.v2.call",
+        json!({ "op": "baku.test_ext.spawn", "bytes": b64 }),
+    );
+    assert!(call_resp.ok, "ext.v2.call failed: {:?}", call_resp.error);
+    let resp_bytes = base64::engine::general_purpose::STANDARD
+        .decode(call_resp.result.unwrap()["bytes_b64"].as_str().expect("bytes_b64"))
+        .unwrap();
+    assert_eq!(resp_bytes.len(), 20);
+    let after_w = f32::from_le_bytes(resp_bytes[4..8].try_into().unwrap());
+    assert!((after_w - 4.25).abs() < 1e-4, "after_w={after_w}");
 
     // 7. Save .blend and reopen -> verify binary state_slot persisted losslessly!
     let save_resp = call_cmd(&sock, "session.save", json!({ "path": blend_path }));

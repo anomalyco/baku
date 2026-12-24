@@ -1,0 +1,15 @@
+[package]
+name = "ba-shape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ba-geonodes-gpu = { path = "../ba-geonodes-gpu" }
+glam = "0.30"
+manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

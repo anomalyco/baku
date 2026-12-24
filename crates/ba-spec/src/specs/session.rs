@@ -171,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.reset".into(),
             category: "session".into(),
             summary: "Resets to an empty factory scene with the given resolution, EEVEE samples and FPS. → snapshot.restore: back to a checkpoint.".into(),
-            description: "Discards every object and datablock in memory, including unsaved edits, scene settings, compositor, markers and view layers.\nClears the active filepath.\nOn-disk snapshots survive unless clear_snapshots=true.\nsession.open loads an existing .blend; script.run sets the scene's render settings without discarding it.".into(),
+            description: "Discards every object and datablock in memory, including unsaved edits, scene settings, compositor, markers and view layers.\nClears the active filepath.\nOn-disk snapshots survive unless clear_snapshots=true.\nsession.open loads an existing .blend; program.run edits the scene in place without discarding it.".into(),
             side_effects: "Destroys all in-memory objects/datablocks and undo history, and resets the active filepath and dirty flag.".into(),
             cost_hint: "Independent of scene size: a factory-settings reload.".into(),
             params_schema: json!({
@@ -208,18 +208,14 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.open".into(),
             category: "session".into(),
             summary: "Opens a .blend file, replacing the current scene data. → asset.load: add another .blend's data-blocks.".into(),
-            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nOpening never runs what Blender itself would: a file's scripts are Text datablocks, and with run_scripts: true (default off) every one marked Register (use_module) runs after the open, in datablock order, each atomic and with the default runtime caps; the result lists them in scripts_ran. A text block is compiled as Psychoscript JavaScript, not Python: Python syntax fails to compile (there is no CPython), and the failure names the block.\nThose blocks run under the closed profile of a program the file carries: in-memory scene editing (D, C, bpy.ops on scene data and the animation/bulk/camera/collection/inspect/light/material/mesh/modifier/node/object/rig/scene/schema commands), and nothing else: a refused command names it and the origin (PERMISSION_DENIED).\nrun_scripts: true is also the opt-in for the file's Freestyle style modules: opening with it allows the Psychoscript style modules the file carries to run, while a plain open keeps them fail-closed. A rollback restores the previous session's setting with it.\nThe open is one transaction. With run_scripts, the session as it stands is captured before the file is opened — an exact .blend copy plus the unsaved pixel buffers of its images, which no .blend carries — and a failing block puts all of it back: the file, its filepath, its dirty flag, its objects, its Freestyle style permission and the painted pixels of generated, packed and edited file images, with details.rolled_back true. A buffer whose pixels no longer fit is named in details.pixels_not_restored instead of being lost silently, and a failed filepath restore in details.filepath_error. If the rollback itself fails, the error says details.committed with what is open now (filepath, object_count, dirty, scripts_ran, restore_error) rather than claiming the old session is back, and keeps the prior copy at details.recovery_file so session.open can recover it.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
-            side_effects: "Replaces all scene data and the active filepath; with run_scripts, also runs the file's registered Psychoscript in its closed profile and allows its Freestyle Psychoscript style modules to run, which change whatever they change. A failed block leaves the prior session in place.".into(),
+            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nOpening never executes scripts embedded in the .blend file; Text datablocks are preserved losslessly on open and save, with an advisory warning if Python Text datablocks are present.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
+            side_effects: "Replaces all scene data and the active filepath.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
-                    "read_only": {"type": "boolean", "default": false, "description": "Inspect or render concurrently without taking the shot's edit lease. Saves are refused; superseded takes open this way automatically."},
-                    "offline_assets":{"type":"boolean","description":"Only resolve extension assets from the local project or user cache."},
-                    "no_default_extensions":{"type":"boolean","description":"Exclude bundled extensions in registered scripts."},
-                    "disable_extension":{"type":"array","items":{"type":"string"},"description":"Extension IDs excluded in registered scripts."},
-                    "run_scripts": {"type": "boolean", "default": false, "description": "After opening, run the file's registered text blocks (Text datablocks with use_module, Blender's Register flag) in the confined VM, in datablock order, and allow the file's Freestyle Psychoscript style modules to run. Off by default: opening executes nothing and a file's styles stay fail-closed. The blocks are compiled as Psychoscript JavaScript, so Python syntax in one fails to compile and the error names it; a block that does run edits the open scene in memory only (the scene-editing command roots, no configuration, session lifecycle, asset, render, bake, snapshot or filesystem authority). The open is one transaction: a failing block restores the prior session, unsaved image pixels included."}
+                    "read_only": {"type": "boolean", "default": false, "description": "Inspect or render concurrently without taking the shot's edit lease. Saves are refused; superseded takes open this way automatically."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -228,17 +224,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "object_count": {"type": "integer", "description": "Objects in Main (bpy.data.objects), the count a plain open reports; with run_scripts it is read after the blocks ran, so an object one added is counted."},
-                    "dirty": {"type": "boolean", "description": "Whether the opened session has unsaved edits. false for a plain open; with run_scripts, the live flag after the blocks, so a block that changed the scene reports true."},
-                    "filepath": {"type": ["string", "null"], "description": "With run_scripts: the .blend the session is on after the blocks (a block may have saved it under another path), or null when it is a scene with no file. A plain open omits it; path is the file that was opened."},
-                    "scripts_ran": {"type": "array", "items": {"type": "string"}, "description": "Present with run_scripts: the text blocks run, in order."},
+                    "object_count": {"type": "integer", "description": "Objects in Main."},
+                    "dirty": {"type": "boolean", "description": "Whether the opened session has unsaved edits (false for a plain open)."},
                     "warnings": {"type": "array", "items": {"type": "string"}, "description": "Present when the opened file has unsupported/missing mesh caches or Python auto-execute / bpy.app.handlers text blocks that Baku cannot run."}
                 },
                 "required": ["path", "object_count"]
             }),
             examples: vec![
                 CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; its text blocks stay text, nothing runs.".into() },
-                CommandExample { params: json!({"path": "/tmp/trusted.blend", "run_scripts": true}), note: "Load a file and run its registered Psychoscript text blocks.".into() },
             ],
             mutating: true,
             scene_write: crate::schema::SceneWrite::Always,
@@ -250,7 +243,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "session".into(),
             summary: "Write the current scene to a .blend file. → snapshot.save: RAM checkpoints.".into(),
             description: "As Blender's save: data-blocks nothing uses (zero users, no fake user) are not written; snapshot.save keeps them.\nUse asset.export for glTF/USD/FBX exchange formats.".into(),
-            side_effects: "Writes or overwrites the target file, which stays when an atomic script.run fails or a snapshot is restored; with copy=false also changes the session filepath and clears dirty.".into(),
+            side_effects: "Writes or overwrites the target file, which stays when a snapshot is restored; with copy=false also changes the session filepath and clears dirty.".into(),
             cost_hint: "Grows with scene size and compression.".into(),
             params_schema: json!({
                 "type": "object",
@@ -269,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bytes": {"type": "integer", "description": "Size of the written file."},
                     "problems": {
                         "type": "object",
-                        "description": "Present only when the saved file holds data a reopen loses, as script.run's problems: one warning per kind with its count, a few names and \"N more\" (override_copy_dropped, override_property_dropped, override_stale_rule, missing_library).",
+                        "description": "Present only when the saved file holds data a reopen loses: one warning per kind with its count, a few names and \"N more\" (override_copy_dropped, override_property_dropped, override_stale_rule, missing_library).",
                         "properties": {
                             "errors": {"type": "integer", "minimum": 0},
                             "warnings": {"type": "integer", "minimum": 0},

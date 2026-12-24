@@ -1,4 +1,4 @@
-//! Native CPU map generation. Exposed through script.run and ba_exec without a dedicated MCP listing.
+//! Native CPU map generation. Exposed through CLI and ba_exec without a dedicated MCP listing.
 use crate::schema::{CommandExample, CommandPlane, CommandSpec, SceneWrite};
 use serde_json::json;
 
@@ -130,7 +130,7 @@ fn spec(op: &str) -> CommandSpec {
         category: "texture".into(),
         summary: summary.into(),
         description: format!(
-            "{description} In script.run, pass root for file access; module paths are read-only. Via MCP use ba_exec with command and params or call await ba.texture.{op}(params) in script_run."
+            "{description} Via MCP use ba_exec with command and params."
         ),
         side_effects: side_effects.into(),
         cost_hint: "CPU work scales with output pixels, views and geometry.".into(),

@@ -1,4 +1,4 @@
-//! bulk.*: script.run's functions that take or give typed arrays without JSON. They are script
+//! bulk.*: helper schemas for typed array mesh and vertex-group buffers.
 //! functions, not commands: `ba describe` and `ba.describe` resolve them, and the script
 //! validates each call's argument against these schemas. "Float32Array", "Uint32Array" and "Int32Array" are
 //! the typed-array types.
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bulk.mesh_upload".into(),
             category: "bulk".into(),
             summary: "Replaces a mesh object's geometry from flat typed arrays.".into(),
-            description: "Called in script.run as await bulk.mesh_upload({...}) (also ba.bulk).".into(),
+            description: "Upload typed mesh buffers directly.".into(),
             side_effects: "Replaces the mesh's vertices, edges and faces.".into(),
             cost_hint: "Linear in the array sizes; no JSON.".into(),
             params_schema: json!({
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bulk.mesh_read".into(),
             category: "bulk".into(),
             summary: "Reads evaluated or base mesh arrays; for .glb use asset.export (apply_modifiers:true).".into(),
-            description: "In script.run use bulk.mesh_read({object:'Cube'}) (also ba.bulk). Object-local coordinates, polygon order as in mesh_upload. Includes viewport modifiers and Geometry Nodes by default; realize instances first. For a .glb file use asset.export with apply_modifiers:true (default).".into(),
+            description: "Read mesh buffers in object-local coordinates. Includes viewport modifiers and Geometry Nodes by default; realize instances first. For a .glb file use asset.export with apply_modifiers:true (default).".into(),
             side_effects: "None; the arrays are independent copies.".into(),
             cost_hint: "One bulk read per attribute, plus depsgraph evaluation when requested; no JSON.".into(),
             params_schema: json!({
@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bulk.mesh_distance".into(),
             category: "bulk".into(),
             summary: "Nearest distances to an evaluated mesh surface in metres.".into(),
-            description: "In script.run use bulk.mesh_distance (also ba.bulk). Includes viewport modifiers at the current frame. Negative inside a consistently wound closed manifold; open meshes give unsigned distances. Requires at least one triangle.".into(),
+            description: "Compute signed/unsigned distances to a mesh including viewport modifiers at the current frame. Negative inside a consistently wound closed manifold; open meshes give unsigned distances. Requires at least one triangle.".into(),
             side_effects: "None.".into(),
             cost_hint: "One world-space BVH per batch; no JSON.".into(),
             params_schema: json!({
@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bulk.vertex_groups".into(),
             category: "bulk".into(),
             summary: "Writes vertex-group weights from typed arrays, removes and clears groups.".into(),
-            description: "Called in script.run as await bulk.vertex_groups({...}) (also ba.bulk). Order: clear, remove, then groups (a missing group is created). A zero weight leaves the vertex unassigned.".into(),
+            description: "Write vertex groups in order: clear, remove, then groups (a missing group is created). A zero weight leaves the vertex unassigned.".into(),
             side_effects: "Creates, changes and removes the object's vertex groups.".into(),
             cost_hint: "Linear in the weights; no JSON.".into(),
             params_schema: json!({
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bulk.vertex_group_weights".into(),
             category: "bulk".into(),
             summary: "Reads vertex-group weights as one Float32Array per group.".into(),
-            description: "Called in script.run as await bulk.vertex_group_weights({...}) (also ba.bulk). An unassigned vertex reads 0.".into(),
+            description: "Read vertex group weights. An unassigned vertex reads 0.".into(),
             side_effects: "None.".into(),
             cost_hint: "Linear in vertices times groups; no JSON.".into(),
             params_schema: json!({

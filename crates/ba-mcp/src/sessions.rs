@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const LIST: &str = "session_list";
-pub const GUIDE: &str = r#"No current session. session_open({session:"shot",path:"/film/a.blend"}) or session_reset({session:"shot"}) creates or replaces that scene. Omit session for a new id. Unnamed foreground resets start Blender on first use and expire after 10 idle minutes. Pass session to every Blender tool: script_run({session,code}). Inner ba calls inherit it. Parallel edits: one call per session. Reconnect via session_list({}), never open/reset. Use absolute paths or //. Keep {session,job_id} for job_wait. Reuse request_key only to retry the same open/reset within 24 h."#;
-pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a running session to each Blender tool. Schema tools can use any running worker. session_open and session_reset replace the current scene; never use them to reconnect. Inside script_run, ba calls inherit its session.";
+pub const GUIDE: &str = r#"No current session. session_open({session:"shot",path:"/film/a.blend"}) or session_reset({session:"shot"}) creates or replaces that scene. Omit session for a new id. Unnamed foreground resets start Blender on first use and expire after 10 idle minutes. Pass session to every Blender tool: program_run({session,code}). Parallel edits: one call per session. Reconnect via session_list({}), never open/reset. Use absolute paths or //. Keep {session,job_id} for job_wait. Reuse request_key only to retry the same open/reset within 24 h."#;
+pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a running session to each Blender tool. Schema tools can use any running worker. session_open and session_reset replace the current scene; never use them to reconnect.";
 
 pub fn list_definition(modern: bool) -> Value {
     let description = if modern {

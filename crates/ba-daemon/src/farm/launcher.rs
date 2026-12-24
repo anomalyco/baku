@@ -135,7 +135,7 @@ fn base_abi_hasher(ocio: &Path) -> Result<Sha256> {
     let commit = env!("BA_FARM_COMMIT");
     h.update(commit);
     h.update(env!("BA_BUILD_VERSION"));
-    h.update([u8::from(cfg!(feature = "script"))]);
+    h.update([0u8]);
     fingerprint(&mut h, ocio)?;
     Ok(h)
 }

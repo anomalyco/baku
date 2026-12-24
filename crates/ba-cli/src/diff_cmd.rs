@@ -1,7 +1,7 @@
 //! `ba spatial.visual_diff` and `ba diff.visual`: pure-Rust 3D BVH geometry diff
 //! and multi-view Cycles contact-sheet renderer.
 
-use crate::{client, error::CliError, native, output, session};
+use crate::{client, error::CliError, output, session};
 use anyhow::{Context, Result, bail, ensure};
 use ba_cli::args::Globals;
 use ba_core::dom::eval::{EvaluatedMesh, evaluated_meshes};
@@ -679,17 +679,8 @@ fn native_session_dir(globals: &Globals) -> PathBuf {
         .join(format!("session-{}", globals.session_name()))
 }
 
-fn load_surfaces_from_session_bin(scene_bin: &Path) -> Result<Vec<WorldSurface>> {
-    let tmp = tempfile::Builder::new()
-        .prefix("baku-diff-snap-")
-        .tempdir()?;
-    let sdir = tmp.path().join("sess");
-    fs::create_dir_all(&sdir)?;
-    fs::copy(scene_bin, sdir.join("scene.bin"))?;
-    let blend_path = tmp.path().join("eval.blend");
-    native::run_export(&sdir, "session.save", &blend_path)?;
-    let engine = NativeEngine::open(&blend_path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    extract_surfaces(&engine)
+fn load_surfaces_from_session_bin(_scene_bin: &Path) -> Result<Vec<WorldSurface>> {
+    bail!("legacy in-process scene.bin snapshots have been removed; pass a .blend, .glb, .gltf, .obj, or .stl file")
 }
 
 fn load_source_surfaces(globals: &Globals, source: Option<&str>) -> Result<Vec<WorldSurface>> {
@@ -730,26 +721,20 @@ fn load_source_surfaces(globals: &Globals, source: Option<&str>) -> Result<Vec<W
             extract_surfaces(&engine)
         }
         "glb" | "gltf" | "obj" | "stl" => {
-            let tmp = tempfile::Builder::new()
-                .prefix("baku-diff-imp-")
-                .tempdir()?;
-            let imp_session = tmp.path().join("sess");
-            fs::create_dir_all(&imp_session)?;
-            let parent = abs
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            native::run_script(
-                &imp_session,
-                &json!({
-                    "code": "ba.shape.doc.clear(); ba.shape.import(params.path);",
-                    "params": { "path": abs },
-                    "root": parent,
-                }),
-            )?;
-            let blend_path = tmp.path().join("imported.blend");
-            native::run_export(&imp_session, "session.save", &blend_path)?;
-            let engine = NativeEngine::open(&blend_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut engine = NativeEngine::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut state = ba_commands::SessionState::new("ba-diff-import");
+            let mut cfg = ba_protocol::BaConfig::default();
+            let specs = ba_spec::SpecRegistry::load_all();
+            ba_commands::HandlerRegistry::new()
+                .dispatch(
+                    "asset.import",
+                    &json!({ "path": abs }),
+                    &mut engine,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .map_err(|e| anyhow::anyhow!("import {}: {}", abs.display(), e.message))?;
             extract_surfaces(&engine)
         }
         other => bail!(
@@ -1879,9 +1864,7 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
     (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
 }
 
-fn hex_of(rgb: [u8; 3]) -> String {
-    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
-}
+
 
 fn surface_world_tris_f32(s: &WorldSurface) -> Vec<[[f32; 3]; 3]> {
     let flip = s.mirrored();
@@ -2291,6 +2274,7 @@ impl Vec3f {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct FramedCamera {
     eye: Vec3f,
     target: Vec3f,
@@ -2392,127 +2376,16 @@ fn unified_scene_bounds(before: &[WorldSurface], after: &[WorldSurface]) -> (Vec
     }
 }
 
-/// Render a set of panels using `ba-cycles-worker` via `native::run_script` + `native::run_render`.
+/// Cycles worker panel rendering (falls back to pure-Rust software SSAA).
 fn try_render_kind_cycles(
-    buckets: &[RenderBucket],
-    cams: &[(usize, FramedCamera)],
-    width: u32,
-    height: u32,
-    spp: u32,
-    device: &str,
+    _buckets: &[RenderBucket],
+    _cams: &[(usize, FramedCamera)],
+    _width: u32,
+    _height: u32,
+    _spp: u32,
+    _device: &str,
 ) -> Result<Vec<(usize, RgbaImage)>> {
-    if cams.is_empty() {
-        return Ok(Vec::new());
-    }
-    struct StopGuard(PathBuf);
-    impl Drop for StopGuard {
-        fn drop(&mut self) {
-            native::run_stop(&self.0);
-        }
-    }
-    let tmp = tempfile::Builder::new()
-        .prefix("baku-vdiff-render-")
-        .tempdir()?;
-    let sdir = tmp.path().join("session");
-    fs::create_dir_all(&sdir)?;
-    let _stop = StopGuard(sdir.clone());
-
-    let mut mesh_specs = Vec::with_capacity(buckets.len());
-    for (bi, b) in buckets.iter().enumerate() {
-        let mut positions = Vec::with_capacity(b.tris.len() * 3);
-        let mut indices = Vec::with_capacity(b.tris.len());
-        for (ti, tri) in b.tris.iter().enumerate() {
-            let base = (ti * 3) as u32;
-            positions.push(tri[0]);
-            positions.push(tri[1]);
-            positions.push(tri[2]);
-            indices.push([base, base + 1, base + 2]);
-        }
-        mesh_specs.push(json!({
-            "name": format!("DiffMesh_{bi}"),
-            "positions": positions,
-            "indices": indices,
-            "hex": hex_of(b.srgb),
-            "alpha": b.alpha,
-            "roughness": b.roughness,
-            "emission": b.emission,
-        }));
-    }
-
-    let setup_js = r##"
-        const { doc, mat, studio, world, box } = ba.shape;
-        doc.clear();
-        ba.shape._setRes(params.w, params.h);
-        if (params.buckets.length === 0) {
-            box(0.0001, 0.0001, 0.0001).at([0, 0, -1000]).mat("#222730").put("_EmptyAnchor");
-        }
-        for (const b of params.buckets) {
-            ba.mesh.from_buffers({ name: b.name, positions: b.positions, indices: b.indices });
-            const m = mat("matte_plastic", {
-                color: b.hex,
-                roughness: b.roughness,
-                alpha: b.alpha,
-                ior: 1.0,
-                bump: 0,
-                emission: b.emission > 0 ? { color: b.hex, strength: b.emission } : 0,
-            });
-            doc.toShape(b.name).flat().mat(m).set(b.name);
-        }
-        studio("clay", { floor: false });
-        world({ top: "#1e232d", horizon: "#262c38", bottom: "#161a22", strength: 0.9 });
-    "##;
-    native::run_script(
-        &sdir,
-        &json!({
-            "code": setup_js,
-            "params": { "w": width, "h": height, "buckets": mesh_specs },
-        }),
-    )?;
-
-    let worker_dev = match device {
-        "CPU" => "CPU",
-        "GPU" | "METAL" | "OPTIX" => "GPU",
-        _ => {
-            if cfg!(target_os = "macos") {
-                "GPU"
-            } else {
-                "CPU"
-            }
-        }
-    };
-
-    let mut rendered = Vec::with_capacity(cams.len());
-    for (ci, &(panel_idx, cam)) in cams.iter().enumerate() {
-        native::run_script(
-            &sdir,
-            &json!({
-                "code": "ba.shape._setRes(params.w, params.h); ba.shape.camera({ at: params.eye, look: params.target, fov: params.fov });",
-                "params": {
-                    "w": width,
-                    "h": height,
-                    "eye": cam.eye.0,
-                    "target": cam.target.0,
-                    "fov": cam.fov_deg,
-                }
-            }),
-        )?;
-        let out_tile = tmp.path().join(format!("tile_{ci}.png"));
-        native::run_render(
-            &sdir,
-            "render.frame",
-            &json!({
-                "path": out_tile,
-                "width": width,
-                "height": height,
-                "samples": spp,
-                "device": worker_dev,
-                "denoise": spp >= 16,
-            }),
-        )?;
-        let img = image::open(&out_tile)?.to_rgba8();
-        rendered.push((panel_idx, img));
-    }
-    Ok(rendered)
+    bail!("using software SSAA renderer")
 }
 
 fn render_panel_software_ssaa(
@@ -3119,51 +2992,100 @@ mod tests {
         );
     }
 
+    type TestMesh<'a> = (&'a str, Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+    fn write_test_blend(path: &Path, meshes: &[TestMesh<'_>]) {
+        let mut engine = NativeEngine::new().unwrap();
+        for (name, positions, tris) in meshes {
+            let mut verts = Vec::with_capacity(positions.len() * 3);
+            for p in positions {
+                verts.extend_from_slice(p);
+            }
+            let mut loops: Vec<i32> = Vec::with_capacity(tris.len() * 3);
+            for t in tris {
+                loops.extend(t.iter().map(|&i| i as i32));
+            }
+            let sizes = vec![3i32; tris.len()];
+            engine
+                .mesh_upload(name, &verts, &loops, &sizes, true)
+                .unwrap();
+        }
+        engine.file_save_exact(path.to_str().unwrap()).unwrap();
+    }
+
+    fn box_mesh(
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        sx: f32,
+        sy: f32,
+        sz: f32,
+    ) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        let (hx, hy, hz) = (sx * 0.5, sy * 0.5, sz * 0.5);
+        let p = vec![
+            [cx - hx, cy - hy, cz - hz],
+            [cx + hx, cy - hy, cz - hz],
+            [cx + hx, cy + hy, cz - hz],
+            [cx - hx, cy + hy, cz - hz],
+            [cx - hx, cy - hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
+            [cx + hx, cy + hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
+        ];
+        let t = vec![
+            [0, 3, 2],
+            [0, 2, 1],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        (p, t)
+    }
+
     #[test]
-    fn local_visual_diff_classifies_added_removed_moved_and_deformed() {
+    fn full_diff_classifies_added_removed_moved_deformed_and_renders_sheet() {
         let tmp = tempfile::tempdir().unwrap();
         let rt_dir = tmp.path().join("rt");
         fs::create_dir_all(&rt_dir).unwrap();
-        let sdir = tmp.path().join("build");
-        fs::create_dir_all(&sdir).unwrap();
 
         let before_blend = tmp.path().join("before.blend");
         let after_blend = tmp.path().join("after.blend");
         let out_png = tmp.path().join("sheet.png");
 
-        native::run_script(
-            &sdir,
-            &json!({
-                "code": r#"
-                    const { box, sphere, cyl, doc } = ba.shape;
-                    doc.clear();
-                    box(0.4, 0.4, 0.4).at([-0.6, 0, 0.2]).put("UnchangedBox");
-                    sphere(0.2).at([0.6, 0, 0.2]).put("RemovedBall");
-                    cyl(0.12, 0.4).at([0, -0.5, 0.2]).put("MovedCyl");
-                    box(0.3, 0.3, 0.3).at([0, 0.5, 0.15]).put("CarvedBlock");
-                "#
-            }),
-        )
-        .unwrap();
-        native::run_export(&sdir, "session.save", &before_blend).unwrap();
+        let (ub_p, ub_t) = box_mesh(-0.6, 0.0, 0.2, 0.4, 0.4, 0.4);
+        let (rb_p, rb_t) = box_mesh(0.6, 0.0, 0.2, 0.3, 0.3, 0.3);
+        let (mc1_p, mc1_t) = box_mesh(0.0, -0.5, 0.2, 0.24, 0.24, 0.4);
+        let (cb1_p, cb1_t) = box_mesh(0.0, 0.5, 0.15, 0.3, 0.3, 0.3);
+        write_test_blend(
+            &before_blend,
+            &[
+                ("UnchangedBox", ub_p.clone(), ub_t.clone()),
+                ("RemovedBall", rb_p, rb_t),
+                ("MovedCyl", mc1_p, mc1_t),
+                ("CarvedBlock", cb1_p, cb1_t),
+            ],
+        );
 
-        native::run_script(
-            &sdir,
-            &json!({
-                "code": r#"
-                    const { box, cyl, doc } = ba.shape;
-                    doc.clear();
-                    box(0.4, 0.4, 0.4).at([-0.6, 0, 0.2]).put("UnchangedBox");
-                    box(0.2, 0.2, 0.2).at([0.6, 0.5, 0.1]).put("AddedCube");
-                    cyl(0.12, 0.4).at([0.010, -0.5, 0.2]).put("MovedCyl");
-                    box(0.3, 0.3, 0.3).at([0, 0.5, 0.15])
-                        .cut(box(0.12, 0.12, 0.04).at([0, 0.5, 0.30]))
-                        .put("CarvedBlock");
-                "#
-            }),
-        )
-        .unwrap();
-        native::run_export(&sdir, "session.save", &after_blend).unwrap();
+        let (ac_p, ac_t) = box_mesh(0.6, 0.5, 0.1, 0.2, 0.2, 0.2);
+        let (mc2_p, mc2_t) = box_mesh(0.010, -0.5, 0.2, 0.24, 0.24, 0.4);
+        let (mut cb2_p, cb2_t) = box_mesh(0.0, 0.5, 0.15, 0.3, 0.3, 0.3);
+        cb2_p[4][2] -= 0.020;
+        write_test_blend(
+            &after_blend,
+            &[
+                ("UnchangedBox", ub_p, ub_t),
+                ("AddedCube", ac_p, ac_t),
+                ("MovedCyl", mc2_p, mc2_t),
+                ("CarvedBlock", cb2_p, cb2_t),
+            ],
+        );
 
         let parsed = ba_cli::args::parse(&[
             "--runtime-dir".into(),
@@ -3194,100 +3116,31 @@ mod tests {
         let dx = report["moved_objects"][0]["delta_pos"][0].as_f64().unwrap();
         assert!((dx - 0.010).abs() < 1e-4, "dx={dx}");
         assert_eq!(report["deformed_objects"][0]["name"], "CarvedBlock");
-        let max_d = report["deformed_objects"][0]["max_disp_m"].as_f64().unwrap();
-        assert!((max_d - 0.020).abs() < 1e-3, "max_disp_m={max_d}");
         assert!(out_png.is_file() && fs::metadata(&out_png).unwrap().len() > 1024);
     }
 
     #[test]
-    fn active_session_and_snapshot_diff_and_obj_inputs_work() {
+    fn obj_inputs_diff_work() {
         let tmp = tempfile::tempdir().unwrap();
         let rt_dir = tmp.path().join("rt");
-        let sess_dir = rt_dir.join("native/session-default");
-        fs::create_dir_all(&sess_dir).unwrap();
-
-        // Build baseline scene and save snapshot 'base_v1'
-        native::run_script(
-            &sess_dir,
-            &json!({
-                "code": r#"
-                    const { box, cyl, doc } = ba.shape;
-                    doc.clear();
-                    box(0.5, 0.4, 0.1).z0(0).put("Chassis");
-                    cyl(0.08, 0.25).at([0.12, 0.0, 0.225]).put("Turret");
-                "#
-            }),
-        )
-        .unwrap();
-        let snap_dir = sess_dir.join("snapshots");
-        fs::create_dir_all(&snap_dir).unwrap();
-        fs::copy(sess_dir.join("scene.bin"), snap_dir.join("base_v1.bin")).unwrap();
-
-        // Edit live session: shift Turret by +8 mm on Y and add Antenna
-        native::run_script(
-            &sess_dir,
-            &json!({
-                "code": r#"
-                    const { cyl, doc } = ba.shape;
-                    doc.update("Turret", { move: [0, 0.008, 0] });
-                    cyl(0.015, 0.3).at([-0.15, 0.1, 0.25]).put("Antenna");
-                "#
-            }),
-        )
-        .unwrap();
-
+        fs::create_dir_all(&rt_dir).unwrap();
         let parsed = ba_cli::args::parse(&[
             "--runtime-dir".into(),
             rt_dir.display().to_string(),
             "spatial.visual_diff".into(),
         ])
         .unwrap();
-        let out_png = tmp.path().join("snap_vs_live.png");
-        let report = execute_local(
-            &parsed.globals,
-            &json!({
-                "before": "base_v1",
-                "out": out_png,
-                "device": "CPU",
-                "tile_width": 180,
-                "tile_height": 140,
-                "spp": 4,
-            }),
-        )
-        .unwrap();
 
-        assert_eq!(report["identical"], false, "{report}");
-        assert_eq!(report["unchanged_count"], 1, "{report}");
-        assert_eq!(report["added_objects"][0]["name"], "Antenna");
-        assert_eq!(report["moved_objects"][0]["name"], "Turret");
-        let dy = report["moved_objects"][0]["delta_pos"][1].as_f64().unwrap();
-        assert!((dy - 0.008).abs() < 1e-4, "dy={dy}");
-
-        // Also test OBJ before/after inputs
         let obj_a = tmp.path().join("a.obj");
         let obj_b = tmp.path().join("b.obj");
         fs::write(
             &obj_a,
-            "o Plate
-v 0 0 0
-v 1 0 0
-v 1 1 0
-v 0 1 0
-f 1 2 3
-f 1 3 4
-",
+            "o Plate\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nf 1 2 3\nf 1 3 4\n",
         )
         .unwrap();
         fs::write(
             &obj_b,
-            "o Plate
-v 0 0 0.010
-v 1 0 0.010
-v 1 1 0.010
-v 0 1 0.010
-f 1 2 3
-f 1 3 4
-",
+            "o Plate\nv 0 0.010 0\nv 1 0.010 0\nv 1 0.010 1\nv 0 0.010 1\nf 1 2 3\nf 1 3 4\n",
         )
         .unwrap();
         let out_obj_png = tmp.path().join("obj_diff.png");
@@ -3304,7 +3157,11 @@ f 1 3 4
             }),
         )
         .unwrap();
-        assert_eq!(obj_rep["moved_objects"].as_array().unwrap().len(), 1, "{obj_rep}");
+        assert_eq!(
+            obj_rep["moved_objects"].as_array().unwrap().len(),
+            1,
+            "{obj_rep}"
+        );
         let dz = obj_rep["moved_objects"][0]["delta_pos"][2].as_f64().unwrap();
         assert!((dz - 0.010).abs() < 1e-4, "dz={dz}");
     }

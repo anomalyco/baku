@@ -10,49 +10,15 @@ Model
   Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm Blender 5.3 per session. Every command has the
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
-  (dots become _) and, inside script.run, `await ba.render.frame({frame: 12})`.
+  (dots become _).
   Open a .blend once. Edit the live scene with
-  bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
+  Blood 0.0.20 programs via `ba run scene.blood` or `program.run`, save,
   render, look at the images. Never reopen a source .blend twice.
-  A round is one script.run. For a milestone copy and preview, use post:
-  {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",
-   post:{save:"//take01.blend",preview:{reference:"//target.png"},
-         log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
-  // is the open .blend's directory. save writes a fresh copy without switching files.
-  Choose a fresh path; existing outputs are refused. Use snapshots for routine rollback.
-  preview uses render.frame; with save, it defaults to a sibling PNG at scene settings and
-  attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
-  Optional log appends a JSON object with the output paths under root after all steps succeed.
-  New files need a filesystem with hard links. By default a throw undoes scene edits,
-  fs.write, fs.write_bytes and image.save. Posted copies, renders and log entries persist across restores.
-  To measure temporary text or geometry, use script.run {rollback:true,code:...} and return JSON.
-  The scene and tracked files are restored even on success. Keep atomic:true, omit post; save,
-  render and other persistent commands are refused. Read ba describe script.run --full for limits.
-  Check post.error: the edit and completed files stand; retry only missing work.
-  Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
-  pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
-  (first of two numbers) can mean noise or texture. Inspect samples before retuning lights.
-  If a round helper needs a measurement before commit, use `await ba.render.frame` inline
-  with attach:"none" for numeric trials. Look at the selected view, not every trial.
-  Reusable helpers live in ESM .js modules under module_paths, applied to the open scene; no
-  builder scripts that rebuild a scene. A helper the next programs need again (a projection, image
-  loading): pass root and module_paths both as the work directory (fs writes only under
-  root), fs.write('h.js', src) once, then import { f } from './h.js' instead of re-sending it; a
-  rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
-  import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
-  programs also have D, C, bpy and the mathutils names as globals.
-  Use .ts/.mts files or typescript:true for erasable TypeScript (no type checking).
-  An absolute script path may be outside root. Sibling imports do not grant fs access.
-  script.run takes the program inline as code, path for an existing file, or text, the name of
-  a Text datablock; session.open {run_scripts: true} runs a .blend's registered (use_module) ones.
-  A program a file carries (text, or a run_scripts block) runs in a closed in-memory
-  scene-editing profile: D and C on the open scene, bpy.ops on scene data, and exactly the
-  animation, bulk, camera, collection, inspect, light, material, mesh, modifier, node, object,
-  rig, scene and schema commands. Anything else is refused by name (PERMISSION_DENIED), and
-  session.open {run_scripts: true} is also the opt-in that lets a file's Freestyle style modules
-  run. Its body is Psychoscript JavaScript, so Python syntax in a text block fails to compile
-  (no CPython).
-  post.inspect reads the committed scene before save; post.checkpoint names a snapshot after preview.
+  A round is one program.run (or `ba run scene.blood`) against the warm session's NativeEngine.
+  Pass code or path (a .blood file defining `pub fn run(s: baku.Scene)`) with optional render/views.
+  Edits execute atomically in place with rollback on failure; rendered previews attach automatically.
+  Read ba describe program.run --full for all options.
+  session.open preserves embedded .blend Text datablocks losslessly without executing them.
   After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
@@ -81,7 +47,7 @@ The loop
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
-     Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Optional: ba lint --frames 1:48 --step 2.
      Add --near-gap-mm 5 (near_gap_mm:5) to warn on floating props, including stationary pairs.
      Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
@@ -90,7 +56,7 @@ The loop
      --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
      0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
      See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
-  3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
+  3. Keep Blood programs as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
   4. Inspect multiple custom 3D viewpoints without creating cameras or modifying the scene:
@@ -228,7 +194,7 @@ Errors, jobs, config
     Inspect error.details.first_difference (kind, name, section, block) and run scene.validate.
     Compare the named datablock before/after reopening a copy in a fresh session. Keep the original
     open; if unexpected, report the .blend, build and differing field. Retrying unchanged is not a fix.
-  background: true on any command but job.* returns a job_id (refused inside script.run);
+  background: true on any command but job.* returns a job_id;
   job.wait {job_id} blocks until done. Check success before assembly; never poll files/processes.
   A job holds its session: work in another named one.
   High queue_wait_ms: a busy session or GPU, not a slow scene. Switch --session; don't overlap GPU jobs.
@@ -240,9 +206,9 @@ Errors, jobs, config
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
-  disconnecting, or session.shutdown; a script.run cancelled that way is rolled back, and
+  disconnecting, or session.shutdown; a program.run cancelled that way is rolled back, and
   details.saved lists the files it saved, which keep its edits. ba and MCP wait as long as
-  the daemon works on a command; a script's one limit is timeout_ms (ba script --timeout_ms N,
+  the daemon works on a command (
   after the command), default config default_timeout_ms (config.set it for the session); time
   rendering frames, sheets and sequences or waiting for a GPU is not counted.
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
@@ -259,13 +225,13 @@ extensions
   for project scope. Settings: extensions.disabled and extensions.defaults_enabled in
   the user baku/extensions.json or project .baku/extensions/policy.json.
   For one invocation: --no-default-extensions or --disable-extension ID (repeatable);
-  BAKU_NO_DEFAULT_EXTENSIONS=1 or BAKU_DISABLE_EXTENSIONS=id1,id2. script.run accepts
+  BAKU_NO_DEFAULT_EXTENSIONS=1 or BAKU_DISABLE_EXTENSIONS=id1,id2. Native v2 Blood extensions run via `ba ext native-list` and `ba ext call`.
   no_default_extensions:true and disable_extension:["id"]. Any exclusion wins (EXT_DISABLED).
   Search installed extensions first; use matching operations instead of loose scripts.
   Query: ba_describe {topic:"extensions", query:"<terms> [tag:x] [cap:x] [id:x]"}.
   Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
   ext:<32hex> selector, import, entrypoint, minimal example and effects.
-  Invoke immediately: script_run with params {module: hit.module, input} and the code
+  Invoke native v2 extensions via `ba ext call` or `ext.v2.call`.
     const {module, input} = params; const {submit} = await import(module); return await submit(input)
   or: return await ba.extensions.use(params).
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
@@ -403,17 +369,10 @@ physics
   Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
-  Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
-  Rain: pinned puddle and glass droplets together (script.run, world metres):
-    await ba.fluid.solve({scenario:"rain",frames:8,playback:"keyed",output_object:"Rain",
-      rain:{preset:"heavy_downpour",show_streaks:false,
-        puddle:{preset:"asphalt_puddle",center:[0,-1],radius:[1.5,1],road_z:0},
-        surface_drops:{preset:"glass_rain",origin:[-1,2,0.5],width_m:2,height_m:1.5,
-          count:4000,sliding:500}}});
+  CLI, no Blender: ba fluid solve|bench|presets. Blood programs use `bindings/blood/fluid.blood`.
   CLI: pass just the inner rain object to --rain. Choose a new or empty directory:
     ba fluid solve --scene rain --frames 8 --rain '{"show_streaks":false,"puddle":{"preset":"asphalt_puddle","radius":[1.5,1]},"surface_drops":{"preset":"glass_rain"}}' --out-dir /tmp/rain-cache
-  Import the CLI cache in script.run:
-    await ba.fluid.import_sequence({sequence_dir:"/tmp/rain-cache"});
+  Use `bindings/blood/fluid.blood` or `bake.physics` for scene fluid caches.
   ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.
   Use either or both receivers. show_streaks:false hides airborne streaks but keeps impacts and beads.
   Puddle: center:[x,y], radius:[rx,ry], road_z at the road surface. loop_frames:24 repeats only
@@ -518,34 +477,17 @@ CLI
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
-  Macros: ba macro run qa_audit <dir_or_glob>; ba macro run <preset_or_path> <inputs...> --out <dir> (zero-token parallel batch replay; ba macro list|show|save|record).
   ba update --check verifies signed checksums and compares versions without installing.
   ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.
   Use --channel stable|dev to switch, --force to reinstall. --prefix DIR and --install-dir DIR
   override BAKU_PREFIX (version tree) and BAKU_INSTALL (command links). See ba update --help.
 
-```js
-// @input: js <<'END'
-await ba.session.open({path: '/path/to/shot.blend'});
-D.objects.get('Hero').location = [1, 0, 0];
-await ba.session.save({path: '/path/to/shot.blend'});
-return await ba.render.frame({path: '/path/to/r1.png', preset: 'workbench'});
-
-END
-const run = await tools.shell({
-  workdir: "linux:/path/to",
-  command: "ba --session s1 script - <<'EOF'\n" + inputs.js + "\nEOF",
-});
-if (run.exitCode !== 0) throw new Error(run.output);
-const out = JSON.parse(run.output);
-for (const p of out.previews ?? []) {
-  await tools.read({path: "linux:" + p});
-}
-return out;
+```bash
+ba --session s1 run scene.blood --render /path/to/r1.png
+ba --session s1 program.run --path scene.blood --render /path/to/r1.png
 ```
-  `script -` reads the program from stdin; out.previews holds the renders, model-sized. The
-  heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
+  `ba run <file.blood>` (or `ba program.run`) compiles and executes Blood 0.0.20 in-place on the warm session; out.previews holds rendered previews.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
   Task coordination (config tasks, on by default); every
@@ -574,12 +516,7 @@ return out;
 
 shape
   Native JS. Z up, metres, degrees. Shapes are centered; chains return new shapes. Only .commit(name) adds to the scene.
-  ba --native-strict --session demo script - <<'JS'
-ba.session.reset({width:960,height:960}); const s=ba.shape;
-const base=s.box(1.6,1,.08,{z0:0}).fillet("all",.025).mat("walnut").commit("Base");
-s.cyl(.32,.45).fillet("top_rim",.02).on(base).mat(ba.mat("brass",{roughness:.24})).commit("Drum");
-ba.studio("product"); ba.camera.frame("all",{azimuth:32,elevation:22,fill:.86}); return base.stats();
-JS
+  ba --session demo run scene.blood --render still.png --size 960x960 --spp 32
   ba --session demo render.frame --width 960 --height 960 --samples 32 --path still.png   # optional: --device GPU
   ba --session demo export.glb --path model.glb   # or: ba --session demo session.save --path scene.blend
   const s=ba.shape; s.box(sx,sy=sx,sz=sy), cyl(r,h,{axis:"z"}), cone(r0,r1,h), sphere(r), icosphere(r,subdiv),
@@ -605,41 +542,16 @@ JS
 MCP primer
   Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
-  In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
   ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
-  Topics: {"topic":"Actions, slots, keys"}, 'bpy to JS', 'Blender 5.3 itself'. RNA: schema_search, schema_describe.
-  script_run: JavaScript (D=bpy.data, C=bpy.context), code or existing path.
-  One round = one script_run: edit, await ba.session.save, await ba.render.frame;
-  post runs both after commit, no separate render_frame. // = .blend directory:
-  {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",post:{save:"//take01.blend",preview:{reference:"//target.png"},log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
-  post.save: new name each round (take02…); existing paths are refused. Copy + sibling PNG at scene settings,
-  current view attached. Optional log adds absolute blend and png on success.
-  On post.error edits and outputs stand. Throws undo edits, fs.write and image.save by default.
-  Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
-  stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
-  Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
+  RNA: schema_search, schema_describe.
+  program_run: Blood 0.0.20 (`pub fn run(s: baku.Scene)`), pass code or path with optional render/views/size/spp/device.
+  One round = one program_run against the warm session's NativeEngine, with atomic rollback on failure and automatic preview attachment.
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).
-  Pose: camera_fit points. Refine a close view before edits:
-  await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
-  Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
+  Pose: camera_fit points. Refine a close view before edits: camera_fit {reference:target, render:lastPng, apply:true}; verify the render, not just rms_px.
   Errors: {code,fix_hint,retryable,details}. Check details.rolled_back; apply details.fix. Retry only if retryable.
-  background:true is refused inside script_run; submit outside, job_wait with job_id.
   A job holds its session; work in another. No GPU? Cycles CPU. Save before session_shutdown. Close only yours.
-  JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Vector([1,2,3]); Array.from(D.objects).
-  Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i) are methods.
-  f(k=v) becomes f({k:v}); temp_override is an operator's second argument. coll.get(name) for keys
-  like keys/get/new; ob.typo=v is refused, ob['k']=v sets a custom property.
-  C.view_layer.update() before reading matrix_world. Set root for fs.read, fs.write, fs.list,
-  fs.exists, fs.stat (UTF-8 text; stat accepts binary). No writeFile or appendFile;
-  append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
-  Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
-  Save with await ba.image.save({image:im.name,path}), not im.save().
-  Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16;
-  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check UV texel-centre coverage.
-  bpy.ops.export_scene.gltf uses the native exporter.
-  Binary glTF: .glb path, omit format. To append:
-  const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
-  Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use
+  Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16; EXR 16 (half) or 32 (default).
+  Native v2 extensions: ba ext native-list / ext.v2.call.

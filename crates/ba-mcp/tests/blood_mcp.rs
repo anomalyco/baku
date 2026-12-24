@@ -1,4 +1,4 @@
-//! MCP surface for script.run_blood: listed tool, CLI bridge for code/path,
+//! MCP surface for program.run: listed tool, CLI bridge for code/path,
 //! previews attachment, and compact ba_run blood flag.
 
 use ba_mcp::client::{ClientError, RpcClient, SessionClientOptions};
@@ -80,23 +80,25 @@ fn image_blocks(result: &Value) -> Vec<&Value> {
 }
 
 #[test]
-fn script_run_blood_spec_is_listed_and_classified() {
+fn program_run_spec_is_listed_and_classified() {
     let registry = SpecRegistry::load_all();
-    let spec = registry.get("script.run_blood").expect("script.run_blood");
-    assert_eq!(spec.category, "script");
+    assert!(registry.get("script.run").is_none(), "script.run must be removed");
+    assert!(registry.get("script.run_blood").is_none(), "script.run_blood must be removed");
+    let spec = registry.get("program.run").expect("program.run");
+    assert_eq!(spec.category, "program");
     assert!(spec.mutating);
     assert!(spec.returns_image);
-    assert!(ba_mcp::tools::classified("script.run_blood"));
+    assert!(ba_mcp::tools::classified("program.run"));
     assert_eq!(
-        ba_mcp::tools::policy("script.run_blood"),
+        ba_mcp::tools::policy("program.run"),
         ToolPolicy::Existing
     );
     assert!(
         registry
             .mcp_commands()
             .iter()
-            .any(|s| s.name == "script.run_blood"),
-        "script.run_blood must be a listed MCP command"
+            .any(|s| s.name == "program.run"),
+        "program.run must be a listed MCP command"
     );
 }
 
@@ -147,7 +149,7 @@ fn legacy_blood_code_runs_cli_and_attaches_render_preview() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "script_run_blood",
+                "name": "program_run",
                 "arguments": {"code": code, "render": png_str}
             }
         }))
@@ -216,7 +218,7 @@ fn modern_blood_path_forwards_session_and_attaches_contact_sheet() {
     let response = mcp
         .handle_message(modern_call(
             2,
-            "script_run_blood",
+            "program_run",
             json!({"session": "hero", "path": script_str, "views": "four_angles"}),
         ))
         .unwrap();
@@ -271,7 +273,7 @@ fn modern_blood_missing_session_is_a_validation_error() {
     let response = mcp
         .handle_message(modern_call(
             2,
-            "script_run_blood",
+            "program_run",
             json!({"code": "use baku\npub fn run(s: baku.Scene) {}"}),
         ))
         .unwrap();
@@ -360,7 +362,7 @@ fn compact_ba_run_forwards_blood_and_keeps_tools_list_under_2560_bytes() {
 }
 
 #[test]
-fn script_run_blood_rejects_bad_source_combinations_before_exec() {
+fn program_run_rejects_bad_source_combinations_before_exec() {
     let called = Arc::new(AtomicBool::new(false));
     let called_c = called.clone();
     let mut mcp = McpServer::try_new(Box::new(NeverRpc), SpecRegistry::load_all()).unwrap();
@@ -386,7 +388,7 @@ fn script_run_blood_rejects_bad_source_combinations_before_exec() {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "script_run_blood", "arguments": arguments}
+                "params": {"name": "program_run", "arguments": arguments}
             }))
             .unwrap();
         let result = &response["result"];

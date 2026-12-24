@@ -1950,30 +1950,6 @@ Frame Time: 0.0333333
         assert_eq!(smpl_res["applied"]["anatomy_qa"]["pass"], true);
         assert_eq!(smpl_res["applied"]["contact_qa"]["pass"], true);
 
-        // 6. Verify Psychoscript ba.mocap.* bindings under confined --root
-        #[cfg(feature = "script")]
-        {
-            let ps_res = handlers
-                .dispatch(
-                    "script.run",
-                    &json!({
-                        "root": dir.path(),
-                        "code": r#"
-                            const info = await ba.mocap.info({ path: "walk_bvh.bmot" });
-                            const app = await ba.mocap.apply_bmot({ path: "walk_bvh.bmot", actor: "Human", clip: "ps_walk" });
-                            const exp = await ba.mocap.export_bmot({ path: "ps_out.bmot", actor: "Human", clip: "ps_walk" });
-                            return { version: info.version, pass: app.anatomy_qa.pass && app.contact_qa.pass, bytes: exp.bytes };
-                        "#
-                    }),
-                    &mut engine,
-                    &mut state,
-                    &mut cfg,
-                    &specs,
-                )
-                .expect("script.run ba.mocap.*");
-            assert_eq!(ps_res["result"]["version"], 1);
-            assert_eq!(ps_res["result"]["pass"], true);
-            assert!(ps_res["result"]["bytes"].as_u64().unwrap() > 128);
-        }
+
     }
 }

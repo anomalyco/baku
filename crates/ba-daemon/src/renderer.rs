@@ -228,15 +228,6 @@ impl Lane {
                     "GPU render cancelled",
                 ));
             }
-            // The script owns its per-call timeout_ms; that clock excludes
-            // renders and GPU waits. The frame and transport watchdogs below run independently.
-            if ba_commands::handlers::script::budget_expired() {
-                self.terminate();
-                return Err(CommandError::new(
-                    ErrorCode::Timeout,
-                    "script.run exhausted its budget during GPU rendering",
-                ));
-            }
             if let Some(watch) = watch.as_deref()
                 && watch.expired(self.clock.now())
             {

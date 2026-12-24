@@ -6,7 +6,7 @@ use ba_geonodes_gpu::{
     Array as GnArray, Engine as GnEngine, Mesh as GnMesh, Mirror as GnMirror,
     Solidify as GnSolidify, Subsurf as GnSubsurf, Topology as GnTopology,
 };
-use ba_native_script::{Geometry as Triangles, model};
+use ba_shape::{Geometry as Triangles, model};
 use ba_remesh_gpu::{Decimate as RemeshDecimate, Mesh as RemeshMesh, Settings as RemeshSettings};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;

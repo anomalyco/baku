@@ -16,7 +16,7 @@ fn material_slots() -> Value {
 fn world_bbox() -> Value {
     json!({
         "type": "object",
-        "description": "Evaluated world-space axis-aligned bounding box, its corners only (centre and size are their mean and difference; script.run's ob.bound_box with ob.matrix_world gives the oriented box).",
+        "description": "Evaluated world-space axis-aligned bounding box, its corners only (centre and size are their mean and difference).",
         "properties": {
             "min": vec3(),
             "max": vec3()
@@ -161,7 +161,7 @@ fn driver_summary() -> Value {
             "source": {"type": "string", "description": "object, data or shape_keys."},
             "data_path": {"type": "string"},
             "index": {"type": "integer"},
-            "rna_path": {"type": "string", "description": "RNA path, e.g. objects[\"Crate\"].animation_data.drivers[0]; read or repair it from script.run (D and C), appending .driver.expression or .driver.variables[0].targets[0].data_path as needed."},
+            "rna_path": {"type": "string", "description": "RNA path, e.g. objects[\"Crate\"].animation_data.drivers[0]; read or repair via the native scene engine."},
             "expression": {"type": "string", "description": "Simple expression or Python expression source."},
             "is_simple_expression": {"type": "boolean", "description": "True when the expression is evaluated natively without Python."},
             "is_valid": {"type": "boolean"},
@@ -702,7 +702,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
             summary: "Returns one object's detail at a frame (matrix, bounds, mesh stats, shape keys, properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
-            description: "Modes: name alone (optionally with frame) -> full detail; objects, frames or bones, or no name -> evaluated rows.\nFull detail reports the raw local transform in radians and degrees; world matrix and bounds come from the depsgraph.\nUse scene.inspect for a whole-scene overview and script.run (D and C) for RNA properties not covered here.".into(),
+            description: "Modes: name alone (optionally with frame) -> full detail; objects, frames or bones, or no name -> evaluated rows.\nFull detail reports the raw local transform in radians and degrees; world matrix and bounds come from the depsgraph.\nUse scene.inspect for a whole-scene overview and program.run for Blood scene queries and edits.".into(),
             side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({

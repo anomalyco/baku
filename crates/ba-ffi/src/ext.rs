@@ -4,7 +4,7 @@
 //! evaluators, `baku.panel/2`, `baku.overlay/1`) dispatches generically through
 //! `ba_ext::native_v2::NativeExtRegistry`. Works identically for standalone compiled Blood
 //! films linking `libba_ffi`, warm-session `ba run *.blood` (`BaHostApi`), `ba-daemon`,
-//! and Psychoscript `ba.ext.*`.
+//! and `ext.v2.*` RPC.
 
 use super::*;
 use ba_ext::native_v2::NativeExtRegistry;
@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 static NATIVE_EXT_REGISTRY: OnceLock<NativeExtRegistry> = OnceLock::new();
 
 /// Process-wide generic `ba-ext` v2 registry shared by `libba_ffi`, `ba-daemon`,
-/// `ba run *.blood`, and Psychoscript `ba.ext.*`.
+/// `ba run *.blood`, and `ext.v2.*` RPC.
 pub fn native_ext_registry() -> &'static NativeExtRegistry {
     NATIVE_EXT_REGISTRY.get_or_init(NativeExtRegistry::new)
 }

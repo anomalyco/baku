@@ -1,6 +1,6 @@
 //! What a direct MCP client sees first (the instructions and the slim `--no-output-schema`
-//! tools/list) carries the turn-1 cues: the primer's recipes, script_run's fs methods and the
-//! parameter titles that become descriptions in inputSchema.
+//! tools/list) carries the turn-1 cues: the primer's recipes and parameter titles that become
+//! descriptions in inputSchema.
 
 use ba_mcp::server::instructions;
 use ba_mcp::tools::input_schema;
@@ -10,43 +10,34 @@ use ba_spec::SpecRegistry;
 fn the_instructions_carry_the_primer_recipes() {
     let text = instructions();
     for cue in [
-        "fs.read, fs.write, fs.list",
-        "One round = one script_run",
+        "program_run: Blood 0.0.20",
+        "One round = one program_run against the warm session's NativeEngine",
         "A job holds its session; work in another",
-        "background:true is refused",
         "{code,fix_hint,retryable,details}",
         "Check details.rolled_back",
-        "Blender 5.3 itself",
-        "Actions, slots, keys",
         "render_contact_sheet",
         r#"Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet"#,
         "Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).",
         "render_sequence",
-        "new name each round",
-        "existing paths are refused",
-        r#"save:"//take01.blend",preview:{reference:"//target.png"}"#,
-        "post.preview.reference.guide",
-        r#"attach:"none""#,
-        "module_paths=[dir]",
-        "m.row(i), m.col(i)",
-        "im.pixels.foreach_get(px)",
-        "ba.image.save({image:im.name,path})",
-        "ba.camera.fit({reference:target, render:lastPng, apply:true})",
-        r#"Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
+        "camera_fit {reference:target, render:lastPng, apply:true}",
+        "Native v2 extensions: ba ext native-list / ext.v2.call.",
     ] {
         assert!(text.contains(cue), "instructions lost {cue:?}");
     }
+    assert!(!text.contains("script_run"), "instructions must not mention script_run");
+    assert!(!text.contains("script.run"), "instructions must not mention script.run");
 }
 
 #[test]
-fn the_listed_schemas_describe_module_paths_points_and_reference() {
+fn the_listed_schemas_describe_program_run_and_camera_fit() {
     let registry = SpecRegistry::load_all();
-    let script = input_schema(registry.get("script.run").expect("script.run"));
+    assert!(registry.get("script.run").is_none());
+    let prog = input_schema(registry.get("program.run").expect("program.run"));
     assert!(
-        script["properties"]["module_paths"]["description"]
+        prog["properties"]["code"]["description"]
             .as_str()
-            .is_some_and(|d| d.contains("[root]")),
-        "{script}"
+            .is_some_and(|d| d.contains("Blood 0.0.20")),
+        "{prog}"
     );
     let fit = input_schema(registry.get("camera.fit").expect("camera.fit"));
     for key in ["points", "reference"] {

@@ -1,6 +1,5 @@
 //! Automatic .bfluid proxy playback vs the RNA fallback on the same device.
 #![cfg(all(
-    feature = "script",
     feature = "farm",
     any(target_os = "macos", target_os = "linux")
 ))]

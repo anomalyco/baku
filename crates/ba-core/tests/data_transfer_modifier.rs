@@ -901,7 +901,7 @@ fn max_distance_vgroup_mask_inversion_and_all_mix_modes() -> Result<()> {
     assert!((ev_below.positions[0][2] - (17.2 / 11.0)).abs() < 1e-5);
     assert!((ev_below.positions[1][2] - (19.6 / 13.0)).abs() < 1e-5);
 
-    // Also verify RNA path round-tripping (`rna_set_any_json` / `rna_get_json`) for Psychoscript parity!
+    // Also verify RNA path round-tripping (`rna_set_any_json` / `rna_get_json`)!
     engine.rna_set_any_json(
         "bpy.data.objects['MixDst'].modifiers['DT'].mix_mode",
         "\"REPLACE\"",

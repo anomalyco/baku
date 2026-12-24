@@ -10,8 +10,6 @@ mod linked;
 mod linux_pool;
 #[cfg(target_os = "macos")]
 mod metal;
-#[cfg(all(test, target_os = "linux", feature = "script"))]
-mod physical;
 mod scratch;
 #[cfg(unix)]
 mod shader;

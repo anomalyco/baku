@@ -404,7 +404,7 @@ fn check_modern_catalog(
             "{name}"
         );
     }
-    assert_eq!(required, if creation_takes_a_name { 33 } else { 35 });
+    assert_eq!(required, if creation_takes_a_name { 32 } else { 34 });
     let creations_omitted = if creation_takes_a_name { 2 } else { 0 };
     assert_eq!(
         optional,
@@ -1417,15 +1417,12 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
     );
     let modern = replies[0]["result"]["instructions"].as_str().unwrap();
     for rule in [
-        "v*2",
-        "f({k:v})",
-        "ob.typo",
+        "program_run: Blood 0.0.20",
+        "One round = one program_run",
         "details.fix",
-        "background:true",
-        "stats.mean_luma",
-        "stats.clipped_pct",
-        "result.reference",
-        "post.error",
+        "render_contact_sheet",
+        "camera_fit",
+        "Native v2 extensions",
     ] {
         assert!(modern.contains(rule) && legacy.contains(rule), "{rule}");
     }
@@ -1434,7 +1431,7 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
         "await tools.baku.<tool>(args)",
         r#"{"errors":true}"#,
         "isError",
-        "reference:params.target",
+        "program_run: Blood 0.0.20",
     ] {
         assert!(modern.contains(text) && legacy.contains(text), "{text}");
         assert!(
@@ -1449,7 +1446,7 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
         .split_once("\n\n")
         .unwrap()
         .0;
-    assert!(model.contains("round helper") && !model.contains("ba_describe"));
+    assert!(model.contains("program.run") && !model.contains("ba_describe"));
     assert!(
         modern.len() > legacy.len(),
         "the stateless route carries its own session guide: {modern}"
@@ -1854,19 +1851,6 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 assert!(validate_params(&args, &spec.params_schema).is_empty());
                 continue;
             }
-            if spec.name == "script.run" && key == "typescript" {
-                // The default depends on the entry extension; the full
-                // schema documents it, and tools/list stays open to it.
-                assert!(props.get(&key).is_none());
-                assert_ne!(schema["additionalProperties"], false);
-                assert_eq!(value["type"], "boolean");
-                assert!(value.get("default").is_none());
-                assert!(value["description"].as_str().unwrap().contains(".mts"));
-                let args = json!({"code":"const x: number = 1;", "typescript":true});
-                assert!(validate_params(&args, &schema).is_empty());
-                assert!(validate_params(&args, &spec.params_schema).is_empty());
-                continue;
-            }
             if matches!(spec.name.as_str(), "render.frame" | "render.sequence") && key == "bloom" {
                 assert!(props.get(&key).is_none());
                 let mut args = json!({"bloom":{"strength":0.4}});
@@ -1911,29 +1895,9 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
                 continue;
             }
-            // Per-request extension restrictions are advanced parameters:
-            // documented by full describe, accepted by the open wire schema.
-            if matches!(spec.name.as_str(), "script.run" | "session.open")
-                && matches!(
-                    key.as_str(),
-                    "disable_extension" | "no_default_extensions" | "offline_assets"
-                )
-            {
-                assert!(props.get(&key).is_none());
-                assert_ne!(schema["additionalProperties"], false);
-                assert!(value["description"].is_string());
-                if key == "disable_extension" {
-                    assert_eq!(value["type"], "array");
-                    assert_eq!(value["items"]["type"], "string");
-                } else {
-                    assert_eq!(value["type"], "boolean");
-                }
-                continue;
-            }
             if matches!(
                 (spec.name.as_str(), key.as_str()),
-                ("script.run", "rollback")
-                    | ("session.open", "read_only")
+                ("session.open", "read_only")
                     | ("render.frame" | "render.sequence", "strict_warnings")
             ) {
                 assert!(props.get(&key).is_none());
@@ -2029,7 +1993,7 @@ fn all_param_calls_built_from_mcp_schemas_pass_daemon_validation() {
         "render.frame",
         "render.sequence",
         "bake.physics",
-        "script.run",
+        "program.run",
         "camera.project",
         "scene.inspect",
     ] {
@@ -2246,7 +2210,7 @@ fn ba_describe_serves_server_tools_and_prefixed_names() {
     assert!(fake.calls().is_empty());
 }
 
-/// ba_describe also describes script.run's bulk.* functions (not tools): their full spec.
+/// ba_describe also describes bulk.* helper functions (not tools): their full spec.
 #[test]
 fn ba_describe_serves_script_functions() {
     let fake = FakeClient::ok(json!({}));
@@ -2558,17 +2522,17 @@ fn only_previews_that_cannot_be_read_are_reported() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
-/// script.run's result lists the previews of every image its calls rendered: each is attached,
+/// program.run's result lists the previews of every image its calls rendered: each is attached,
 /// in order and once, as a render_frame preview is; one that cannot be read is reported.
 #[test]
-fn script_run_attaches_every_preview_it_lists() {
+fn program_run_attaches_every_preview_it_lists() {
     let dir = temp_dir("script-previews");
     let png = dir.join("a.png");
     std::fs::write(&png, png_bytes()).unwrap();
     let jpg = dir.join("b.jpg");
     std::fs::write(&jpg, [0xff, 0xd8, 0xff, 0xe0, 0, 0]).unwrap();
     let missing = dir.join("gone.png");
-    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let spec = SpecRegistry::find_command("program.run").expect("program.run");
     let call = |result: Value| {
         let mut mcp = server(FakeClient::ok(result), vec![spec.clone()]);
         let response = roundtrip(
@@ -2577,7 +2541,7 @@ fn script_run_attaches_every_preview_it_lists() {
                 "jsonrpc": "2.0",
                 "id": 36,
                 "method": "tools/call",
-                "params": {"name": "script_run", "arguments": {"code": "return 1;"}}
+                "params": {"name": "program_run", "arguments": {"plugin": "/tmp/p.so"}}
             })],
         );
         response[0]["result"].clone()
@@ -2756,7 +2720,7 @@ fn legacy_script_call() -> Value {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": "script_run", "arguments": {"code": "return 1;"}}
+        "params": {"name": "program_run", "arguments": {"plugin": "/tmp/p.so"}}
     })
 }
 
@@ -2772,15 +2736,15 @@ fn stateless_lines(tag: &str, reply: Value) -> Vec<String> {
         respect_env: false,
         ..SessionClientOptions::default()
     };
-    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let spec = SpecRegistry::find_command("program.run").expect("program.run");
     let mut mcp = modern_server(FakeClient::ok(json!({})), vec![spec], options);
     let lines = serve_lines(
         &mut mcp,
         &[
             modern_call(
                 1,
-                "script_run",
-                json!({"session": "hero", "code": "return 1;"}),
+                "program_run",
+                json!({"session": "hero", "plugin": "/tmp/p.so"}),
             ),
             modern_request("ping", 2, json!({})),
         ],
@@ -2803,7 +2767,7 @@ fn posted_review_skips_only_the_trials_on_both_mcp_routes() {
         "post":{"preview":{"trials_omitted":2}},
         "warnings":["Two trials not attached"]
     });
-    let spec = SpecRegistry::find_command("script.run").unwrap();
+    let spec = SpecRegistry::find_command("program.run").unwrap();
     let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
     for lines in [
         serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
@@ -2827,7 +2791,7 @@ fn many_large_previews_stay_within_the_client_frame() {
     let paths = large_previews(&dir, 20);
     let result = json!({"summary": {}, "truncated": false, "result": "ranked", "previews": paths});
 
-    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let spec = SpecRegistry::find_command("program.run").expect("program.run");
     let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
     check_bounded_previews(
         &serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
@@ -2842,7 +2806,7 @@ fn many_large_previews_stay_within_the_client_frame() {
 #[test]
 fn an_oversized_text_result_becomes_a_bounded_error() {
     let result = json!({"summary": {}, "truncated": false, "result": "x".repeat(13 << 20)});
-    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let spec = SpecRegistry::find_command("program.run").expect("program.run");
     let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
     check_oversized_text(&serve_lines(
         &mut legacy,

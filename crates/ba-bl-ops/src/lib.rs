@@ -1,4 +1,4 @@
-//! Native Rust + Psychoscript implementations of Blender 5.3 headless-useful
+//! Native Rust metadata table of Blender 5.3 headless-useful
 //! scripts/startup/bl_operators/ operators and of the pose_library add-on (scripts/addons_core/
 //! pose_library/), as the "bl_ops" builtin module.
 //!
@@ -6,7 +6,7 @@
 //! description, options and every declared property (name, type, subtype, default, range,
 //! enum items), plus the three facts the table owns beyond RNA: whether the body is JavaScript
 //! (`OpDispatch::Js`) or runs in the host (`OpDispatch::Host`), whether the operator reads or
-//! writes a file, and the context its poll() needs. js_module_source() concatenates the modular
+//! writes a file, and the context its poll() needs. Pure-Rust metadata table with zero JS.
 //! JavaScript implementation with this table as JSON, so the runtime defaults, schemas and
 //! operator bodies cannot drift apart.
 //!
@@ -1380,107 +1380,6 @@ pub fn find_spec(id: &str) -> Option<&'static OpSpec> {
     all_specs().iter().find(|spec| spec.id == id)
 }
 
-/// The JavaScript parts of the "bl_ops" builtin module, concatenated in this order. Every batch
-/// after the first adds its operators in its own file, so parallel work never touches one file;
-/// addon_poselib.js is the add-on module (scripts/addons_core/pose_library) rather than a batch
-/// of startup operators.
-pub const JS_PARTS: [&str; 7] = [
-    include_str!("js/runtime.js"),
-    include_str!("js/b1_core_object_mesh.js"),
-    include_str!("js/b2_uv_paint_img_gn.js"),
-    include_str!("js/b3_fx_physics_constraints.js"),
-    include_str!("js/b4_anim_rig_transform.js"),
-    include_str!("js/b5_seq_freestyle_props.js"),
-    include_str!("js/addon_poselib.js"),
-];
-
-/// The JavaScript parts by file name, for the host and the tests: the runtime first, then one
-/// file per batch and the pose-library add-on.
-pub const JS_PART_NAMES: [&str; 7] = [
-    "runtime.js",
-    "b1_core_object_mesh.js",
-    "b2_uv_paint_img_gn.js",
-    "b3_fx_physics_constraints.js",
-    "b4_anim_rig_transform.js",
-    "b5_seq_freestyle_props.js",
-    "addon_poselib.js",
-];
-
-/// The JavaScript parts as (file name, source): the modular chunks the "bl_ops" module is made
-/// of. They share one module scope (a batch registers with the runtime's register() without an
-/// import), so they are chunks of one module rather than separately importable modules; a host
-/// that serves them one by one must still evaluate them in this order in one scope.
-pub fn javascript_parts() -> [(&'static str, &'static str); 7] {
-    let mut out = [("", ""); 7];
-    for index in 0..JS_PARTS.len() {
-        out[index] = (JS_PART_NAMES[index], JS_PARTS[index]);
-    }
-    out
-}
-
-/// The builtin modules this crate provides, as (module name, source): one "bl_ops" module whose
-/// parts are `javascript_parts`. The table and the environment's datafiles roots are appended
-/// after the bodies, so a batch registers before the specs exist and install_specs() can freeze
-/// the registry.
-pub fn builtin_modules() -> Vec<(&'static str, String)> {
-    vec![("bl_ops", js_module_source())]
-}
-
-/// The source of the "bl_ops" builtin module: the runtime and batch files, then the operator
-/// table as JSON and the datafiles roots the environment names. A single module scope, so a batch
-/// file registers through the runtime's register without imports.
-pub fn js_module_source() -> String {
-    let mut out = String::new();
-    for part in JS_PARTS {
-        out.push_str(part);
-        if !part.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    // Keep metadata out of the module's instruction stream. A run only needs to
-    // materialize the specs of the JS operators it actually calls.
-    out.push_str("__bl_install_specs(new Map([");
-    for spec in js_ops() {
-        out.push('[');
-        push_json_string(&mut out, spec.id);
-        out.push(',');
-        push_json_string(&mut out, &spec_json(spec));
-        out.push_str("],");
-    }
-    out.push_str("]));\n");
-    let roots = installed_datafiles();
-    out.push_str("__bl_install_datafiles([");
-    for (i, root) in roots.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_json_string(&mut out, root);
-    }
-    out.push_str("]);\n");
-    out
-}
-
-/// Where an install keeps Blender's datafiles, as the environment names them: operators that load
-/// shipped assets (object.quick_fur's hair node groups) read them before the program-relative
-/// places, because a run whose program is not an install (a test binary in a target tree, a
-/// daemon started through another program) still has its distribution's datafiles.
-///
-/// `BLENDER_SYSTEM_DATAFILES` is the datafiles directory itself and `BLENDER_SYSTEM_RESOURCES` its
-/// parent, as Blender reads them.
-fn installed_datafiles() -> Vec<String> {
-    let mut roots = Vec::new();
-    if let Some(dir) = std::env::var_os("BLENDER_SYSTEM_DATAFILES") {
-        roots.push(std::path::PathBuf::from(dir));
-    }
-    if let Some(dir) = std::env::var_os("BLENDER_SYSTEM_RESOURCES") {
-        roots.push(std::path::PathBuf::from(dir).join("datafiles"));
-    }
-    roots
-        .into_iter()
-        .map(|root| root.to_string_lossy().into_owned())
-        .collect()
-}
-
 /// The complete operator table as JSON, including host operators: defaults, ranges and enum
 /// items included, so bpy.ops applies exactly stock's defaults.
 pub fn specs_json() -> String {
@@ -2063,53 +1962,6 @@ mod tests {
     }
 
     #[test]
-    fn every_javascript_operator_has_one_body_and_every_host_operator_none() {
-        let source = js_module_source();
-        // The two indirect registrations go through one helper, named here so a new indirect
-        // registration cannot hide an operator without a body.
-        let indirect = [
-            "anim.slot_unassign_from_nla_strip",
-            "anim.slot_unassign_from_constraint",
-        ];
-        let mut registered = 0;
-        for spec in all_specs() {
-            let direct = format!("__bl_register(\"{}\"", spec.id);
-            let helper = format!("__b4_register_slot_unassign(\"{}\"", spec.id);
-            let has_body = source.contains(&direct) || source.contains(&helper);
-            if spec.dispatch == OpDispatch::Js {
-                assert!(has_body, "{} is JavaScript with no body", spec.id);
-                assert!(
-                    source.contains(&direct) || indirect.contains(&spec.id),
-                    "{} registers through an undocumented helper",
-                    spec.id
-                );
-                registered += 1;
-            } else {
-                assert!(
-                    !has_body,
-                    "{} is host-dispatched but also registers a JavaScript body",
-                    spec.id
-                );
-            }
-        }
-        assert_eq!(registered, js_ops().count());
-        assert_eq!(
-            js_ops().count() + host_ops().count(),
-            all_specs().len(),
-            "every operator is either JavaScript or host-dispatched"
-        );
-        // One dispatch function per host operator: is_host_dispatched is the table's flag.
-        for spec in all_specs() {
-            assert_eq!(
-                is_host_dispatched(spec.id),
-                spec.dispatch == OpDispatch::Host,
-                "{}",
-                spec.id
-            );
-        }
-    }
-
-    #[test]
     fn the_file_operators_are_the_ones_that_touch_files() {
         let mut expected = BTreeSet::new();
         for id in [
@@ -2238,24 +2090,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_module_source_installs_the_table_last() {
-        let modules = builtin_modules();
-        assert_eq!(modules.len(), 1);
-        assert_eq!(modules[0].0, "bl_ops");
-        let source = js_module_source();
-        assert_eq!(source, modules[0].1);
-        assert!(source.contains("function __bl_register"));
-        assert!(source.contains("__bl_install_specs("));
-        // The table and the datafiles roots are installed after every body, so no batch can
-        // register after the registry freezes.
-        let install = source.rfind("__bl_install_specs(").expect("install");
-        let last_register = source.rfind("__bl_register(\"").expect("register");
-        assert!(install > last_register);
-        assert!(source.trim_end().ends_with(");"));
-        for (name, part) in javascript_parts() {
-            assert!(!part.is_empty(), "{name} is empty");
-            assert!(source.contains(part), "{name} is not in the module");
-        }
-    }
 }

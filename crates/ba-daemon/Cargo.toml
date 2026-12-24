@@ -41,9 +41,7 @@ farm = [
     "dep:hostname", "dep:ba-remote-edit", "dep:memmap2", "dep:ba-farm", "dep:anyhow", "dep:tokio", "dep:tempfile", "dep:sha2",
     "ba-protocol/farm", "ba-supervisor/farm", "ba-commands/farm",
 ]
-default = ["script", "farm"]
-# script.run's JavaScript VM (psychoscript); --no-default-features leaves it out.
-script = ["ba-commands/script"]
+default = ["farm"]
 
 [dev-dependencies]
 ba-commands = { path = "../ba-commands", features = ["test-hooks"] }

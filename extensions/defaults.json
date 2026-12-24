@@ -1,8 +1,1 @@
-[
-  {
-    "directory": "baku-blood-motion",
-    "id": "baku.blood-motion",
-    "grants": ["read", "scene", "render", "fs_stage"],
-    "pkg": "0279325f7cdaa3040478da68470e4cbcbc081c7d91347606d379978dbd7d4c32"
-  }
-]
+[]

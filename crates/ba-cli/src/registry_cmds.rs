@@ -7,7 +7,7 @@ use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
 const STUDIO: &str = r#"Quick start: ba-core studio (default; nothing else to install)
-ba script - <<'JS'
+ba run scene.blood
 ba.session.reset();
 ba.material.create({name:"Clay", base_color:[0.6,0.25,0.1,1], roughness:0.5});
 ba.mesh.cube({name:"Box", size:2, material:"Clay", location:[0,0,1]});
@@ -45,7 +45,7 @@ Quick start: native `ba.shape` studio (nothing else to install)
   Native rendering and baking require ba-cycles-worker.
 
 Capabilities
-  Scene       ba script | ba session.open | ba scene.inspect | ba session.save
+  Scene       ba run | ba program.run | ba session.open | ba scene.inspect | ba session.save
   Mesh        ba mesh.boolean | ba mesh.remesh | ba mesh.decimate
   Sculpt      ba mesh.sculpt_strokes | ba snapshot.save | ba snapshot.restore
   Texture     ba texture extract | ba texture delight | ba texture project
@@ -53,7 +53,6 @@ Capabilities
   Render      ba render.frame | ba render.contact_sheet | ba render.sequence
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
   Checks      ba lint | ba image stats | ba image diff
-  Macros      ba macro list | ba macro run | ba macro save | ba macro record
   Assets      ba asset.import | ba asset.export | ba export.glb
   Edit        ba edit (video and audio)
   Physics     ba fluid | ba rigid | ba cloth | ba softbody

@@ -10,27 +10,7 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[example]]
-name = "cycles_stream"
-required-features = ["script"]
-
-[[example]]
 name = "gltf_upstream"
-
-[[example]]
-name = "mesh_buffers"
-required-features = ["script"]
-
-[[example]]
-name = "mesh_eval"
-required-features = ["script"]
-
-[[example]]
-name = "script_perf"
-required-features = ["script"]
-
-[[example]]
-name = "sequence_1080p"
-required-features = ["script"]
 
 [[test]]
 name = "pbt_oblit_pr5a"
@@ -39,16 +19,6 @@ path = "../../tear/tests/pbt_oblit_pr5a.rs"
 [[test]]
 name = "pbt_oblit_pr5b"
 path = "../../tear/tests/pbt_oblit_pr5b.rs"
-
-[[test]]
-name = "pbt_oblit_pr5c"
-path = "../../tear/tests/pbt_oblit_pr5c.rs"
-required-features = ["test-hooks", "script"]
-
-[[test]]
-name = "pbt_oblit_pr6"
-path = "../../tear/tests/pbt_oblit_pr6.rs"
-required-features = ["script"]
 
 [dependencies]
 ba-edit = { path = "../ba-edit" }
@@ -67,11 +37,6 @@ ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
 ba-ffi = { path = "../ba-ffi", default-features = false }
-ba-native-script = { path = "../ba-native-script" }
-oxc_allocator = "0.159"
-oxc_ast = "0.159"
-oxc_parser = { version = "0.159", default-features = false }
-oxc_span = "0.159"
 ba-blend = { path = "../ba-blend" }
 ba-anim = { path = "../ba-anim" }
 ba-scene-graph = { path = "../ba-scene-graph" }
@@ -99,16 +64,8 @@ ufbx = "0.11.7"
 ruzstd = "0.9.1"
 meshopt-pure = "1.3.0"
 draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
-# Without default features: their serde_json preserve_order would change every crate's JSON maps,
-# and the ICU locale data stays out.
-psychoscript = { version = "=0.10.1", default-features = false, optional = true }
-# script.run's ES modules (static and dynamic import, live bindings).
-psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"], optional = true }
-
 [features]
 farm = ["ba-protocol/farm", "ba-supervisor/farm"]
-# script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
-script = ["dep:psychoscript", "dep:psychoscript-std"]
 # Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
 test-hooks = []
 

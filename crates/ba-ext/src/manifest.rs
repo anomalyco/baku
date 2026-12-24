@@ -2,9 +2,8 @@
 //! schema checking, and dependency DAG verification.
 
 use crate::error::{ExtError, ExtErrorCode, ExtResult};
-use crate::esm_scan::{ALLOWED_BUILTINS, scan_imports};
 use crate::jcs::{decode_hex32, jcs_blake3_raw, parse_json_strict};
-use crate::path_hygiene::{check_no_collisions, resolve_package_relative, validate_rel_path};
+use crate::path_hygiene::{check_no_collisions, validate_rel_path};
 use crate::semver::SemVer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Supported extension manifest schema identifier.
 pub const EXTENSION_SCHEMA: &str = "baku.extension/1";
-/// Supported Psychoscript ESM runtime ABI.
+/// Supported extension runtime ABI.
 pub const HOST_RUNTIME_ABI: &str = "baku.ps-esm/1";
 /// Supported Blender major.minor version.
 pub const HOST_BLENDER_VERSION: &str = "5.3";
@@ -629,8 +628,7 @@ impl ExtensionManifest {
             }
         }
 
-        // 3. Scan every JS/MJS file in integrity.json to build & verify the closed import DAG.
-        let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // 3. Enforce lowercase '.js'/'.mjs' naming on declared ESM entries.
         for (rel, entry) in integrity {
             let lower = rel.to_ascii_lowercase();
             if (entry.kind == "esm" || lower.ends_with(".js") || lower.ends_with(".mjs"))
@@ -642,79 +640,6 @@ impl ExtensionManifest {
                 ));
             }
         }
-        for (rel, bytes) in files {
-            if is_integrity_excluded(rel) || !is_esm_path(rel) {
-                continue;
-            }
-            let src = std::str::from_utf8(bytes).map_err(|_| {
-                ExtError::new(
-                    ExtErrorCode::InvalidManifest,
-                    format!("ESM module '{rel}' is not valid UTF-8"),
-                )
-            })?;
-            let specs = scan_imports(src, rel)?;
-            let mut edges = Vec::new();
-            for spec in specs {
-                if ALLOWED_BUILTINS.contains(&spec.as_str()) {
-                    continue;
-                }
-                let target = resolve_package_relative(rel, &spec)?;
-                validate_esm_rel_path(&target)?;
-                if !integrity.contains_key(&target) {
-                    return Err(ExtError::new(
-                        ExtErrorCode::UndeclaredImport,
-                        format!(
-                            "module '{rel}' imports '{spec}' (resolved '{target}'), which is not declared in integrity.json"
-                        ),
-                    ));
-                }
-                edges.push(target);
-            }
-            graph.insert(rel.clone(), edges);
-        }
-
-        // 4. Reject cycles in the ESM import DAG.
-        detect_cycle(&graph)?;
-
-        // 5. Verify each operation's reachable imports stay within its declared closure
-        // (entry file's local imports + declared `needs` + `optional` modules + adapter).
-        for (op_name, op) in &self.operations {
-            let mut allowed_roots: BTreeSet<String> = BTreeSet::new();
-            let (entry_file, _) = parse_entry_spec(&op.entry)?;
-            allowed_roots.insert(entry_file.to_string());
-            for key in op.needs.iter().chain(op.optional.iter()) {
-                if let Some(path) = self.modules.get(key) {
-                    allowed_roots.insert(path.clone());
-                }
-            }
-            if let Some(adapter) = self
-                .quickstart
-                .get(op_name)
-                .and_then(|q| q.adapter.as_deref())
-            {
-                let (file, _) = parse_entry_spec(adapter)?;
-                allowed_roots.insert(file.to_string());
-            }
-            // Any file in `self.modules` that is NOT in `needs` or `optional` must NOT be
-            // imported by this operation's closure (enforces lazy area isolation!).
-            let forbidden_module_files: BTreeSet<&str> = self
-                .modules
-                .iter()
-                .filter(|(k, _)| !op.needs.contains(k) && !op.optional.contains(k))
-                .map(|(_, v)| v.as_str())
-                .collect();
-            let reachable = collect_reachable(&allowed_roots, &graph);
-            for file in &reachable {
-                if forbidden_module_files.contains(file.as_str()) && !allowed_roots.contains(file) {
-                    return Err(ExtError::new(
-                        ExtErrorCode::UndeclaredImport,
-                        format!(
-                            "operation '{op_name}' imports '{file}', which belongs to a module not listed in needs/optional"
-                        ),
-                    ));
-                }
-            }
-        }
 
         Ok(())
     }
@@ -723,7 +648,7 @@ impl ExtensionManifest {
     pub fn operation_closure(
         &self,
         op_name: &str,
-        files: &BTreeMap<String, Vec<u8>>,
+        _files: &BTreeMap<String, Vec<u8>>,
     ) -> ExtResult<BTreeSet<String>> {
         let op = self.operations.get(op_name).ok_or_else(|| {
             ExtError::new(
@@ -731,29 +656,6 @@ impl ExtensionManifest {
                 format!("operation '{op_name}' not found in '{}'", self.id),
             )
         })?;
-        let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (rel, bytes) in files {
-            if is_integrity_excluded(rel) || !is_esm_path(rel) {
-                continue;
-            }
-            let src = std::str::from_utf8(bytes).map_err(|_| {
-                ExtError::new(
-                    ExtErrorCode::InvalidManifest,
-                    format!("ESM module '{rel}' is not valid UTF-8"),
-                )
-            })?;
-            let specs = scan_imports(src, rel)?;
-            let mut edges = Vec::new();
-            for spec in specs {
-                if ALLOWED_BUILTINS.contains(&spec.as_str()) {
-                    continue;
-                }
-                let target = resolve_package_relative(rel, &spec)?;
-                validate_esm_rel_path(&target)?;
-                edges.push(target);
-            }
-            graph.insert(rel.clone(), edges);
-        }
         let mut roots = BTreeSet::new();
         let (entry_file, _) = parse_entry_spec(&op.entry)?;
         roots.insert(entry_file.to_string());
@@ -770,7 +672,7 @@ impl ExtensionManifest {
             let (file, _) = parse_entry_spec(adapter)?;
             roots.insert(file.to_string());
         }
-        Ok(collect_reachable(&roots, &graph))
+        Ok(roots)
     }
 }
 
@@ -798,61 +700,6 @@ fn blender_version_compatible(spec: &str) -> bool {
         return matched;
     }
     false
-}
-
-fn detect_cycle(graph: &BTreeMap<String, Vec<String>>) -> ExtResult<()> {
-    // 0 = unvisited, 1 = visiting, 2 = visited
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    fn dfs<'a>(
-        node: &'a str,
-        graph: &'a BTreeMap<String, Vec<String>>,
-        state: &mut BTreeMap<&'a str, u8>,
-    ) -> ExtResult<()> {
-        state.insert(node, 1);
-        if let Some(neighbors) = graph.get(node) {
-            for next in neighbors {
-                match state.get(next.as_str()).copied().unwrap_or(0) {
-                    1 => {
-                        return Err(ExtError::new(
-                            ExtErrorCode::InvalidManifest,
-                            format!("cyclic ESM import detected involving '{node}' -> '{next}'"),
-                        ));
-                    }
-                    0 => dfs(next, graph, state)?,
-                    _ => {}
-                }
-            }
-        }
-        state.insert(node, 2);
-        Ok(())
-    }
-    for node in graph.keys() {
-        if state.get(node.as_str()).copied().unwrap_or(0) == 0 {
-            dfs(node, graph, &mut state)?;
-        }
-    }
-    Ok(())
-}
-
-fn collect_reachable(
-    roots: &BTreeSet<String>,
-    graph: &BTreeMap<String, Vec<String>>,
-) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<String> = roots.iter().cloned().collect();
-    while let Some(node) = stack.pop() {
-        if !visited.insert(node.clone()) {
-            continue;
-        }
-        if let Some(neighbors) = graph.get(&node) {
-            for next in neighbors {
-                if !visited.contains(next) {
-                    stack.push(next.clone());
-                }
-            }
-        }
-    }
-    visited
 }
 
 fn validate_example_against_schema(

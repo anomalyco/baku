@@ -10,7 +10,7 @@
 //!   zero QuickJS, zero mesh vertex skinning) and `ClipSelect` (`< 5 ms`, session-cached 96-frame
 //!   `.bmot` v1 chunks without invalidating `MeshRest` or `SkinWeights`).
 
-use super::{ActorMsg, InFlight, Shared, Work, admit, peer_closed, session_rpc};
+use super::{ActorMsg, InFlight, Shared, peer_closed, session_rpc};
 use crate::ServerOptions;
 use ba_anim::fullbody_ik::{
     DragMode, DragTarget, FullBodyIkRequest, HumanoidRole, JointInput, PinConstraint, PinMode,
@@ -26,7 +26,7 @@ use ba_core::perf_ring::{
 };
 #[cfg(unix)]
 use ba_core::perf_ring::{FLAG_POOL_SLOT, FLAG_REGION_FD};
-use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, transport::Stream};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, transport::Stream};
 use ba_spec::SpecRegistry;
 use ba_ui_rpc::binary::{
     self, AnimKey, AnimTrack, BinVal, Camera as BinCamera, Delta, Entity as BinEntity,
@@ -5050,59 +5050,14 @@ fn execute_ext_invoke(
 }
 
 fn dispatch_ext_script(
-    project: Option<std::path::PathBuf>,
-    selector: &str,
-    input: Value,
-    read_only: bool,
-    shared: &Shared,
-    tx: &Sender<ActorMsg>,
+    _project: Option<std::path::PathBuf>,
+    _selector: &str,
+    _input: Value,
+    _read_only: bool,
+    _shared: &Shared,
+    _tx: &Sender<ActorMsg>,
 ) -> Result<(Value, u64), String> {
-    let mut script = Request::new(
-        "script.run",
-        json!({
-            "code": "return (await ba.extensions.use(params)).output;",
-            "params": {"module": selector, "input": input},
-            "atomic": true,
-            "rollback": read_only,
-            "max_result_mb": 1,
-        }),
-    );
-    script.extensions = project.map(|p| p.to_string_lossy().into_owned());
-    let admitted = admit(&script)
-        .map_err(|e| e.to_string())?
-        .inline_script_result();
-    let work = if read_only {
-        Work::Panel(admitted)
-    } else {
-        Work::Invoke(admitted)
-    };
-    let (reply_tx, reply_rx) = mpsc::channel();
-    let gone = Arc::new(AtomicBool::new(false));
-    {
-        let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stopping() || shared.parking() {
-            return Err("session stopping or parking".into());
-        }
-        tx.send(ActorMsg::Dispatch {
-            req: Box::new(script),
-            work,
-            reply: reply_tx,
-            gone,
-            scene_replace: false,
-        })
-        .map_err(|_| "actor stopped".to_owned())?;
-    }
-    let resp = reply_rx
-        .recv()
-        .map_err(|_| "actor disconnected".to_owned())?;
-    if let Some(err) = resp.error {
-        return Err(err.message);
-    }
-    let mut receipt = resp.result.ok_or("missing extension result")?;
-    let rev = receipt["scene_revision"]
-        .as_u64()
-        .unwrap_or_else(|| *shared.scene_revision.lock().unwrap());
-    Ok((receipt["result"].take(), rev))
+    Err("v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions".into())
 }
 
 #[allow(dead_code)]

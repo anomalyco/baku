@@ -860,7 +860,7 @@ fn connection_loop(
             }
             break;
         }
-        // Internal lifecycle request; never dispatchable through script.run.
+        // Internal lifecycle request; never dispatchable through program.run.
         // No shutdown, signal, or queued job cancellation on this path.
         if req.cmd == "session.park_clean" {
             let epoch = shared.work_sequence();

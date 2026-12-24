@@ -24,7 +24,6 @@ fn standalone_motion_interop() {
 mod standalone {
     use ba_ffi::*;
     use ba_scene_graph::{Validated, shader::Value};
-    use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,
@@ -47,21 +46,84 @@ mod standalone {
         assert_eq!(rc, BaStatus::Ok, "{}", error());
     }
 
-    // Generate real SDNA with the native author, then cross the C ABI.
-    fn author(root: &Path, code: &str, params: serde_json::Value) {
-        let state = root.join("state");
-        ba_native_script::execute(
-            &state,
-            "script.run",
-            &json!({"root":root,"code":code,"params":params}),
-        )
-        .unwrap();
-        ba_native_script::execute(
-            &state,
-            "session.save",
-            &json!({"path":root.join("test.blend")}),
-        )
-        .unwrap();
+    // Generate real SDNA with NativeEngine + ba-ffi, then cross the C ABI.
+    fn author_glow(root: &Path, png: &Path, t: f32, packed: bool) {
+        let mut engine = ba_core::dom::NativeEngine::new().unwrap();
+        let ((), _) = ba_ffi::with_engine_scene(&mut engine, |s| unsafe {
+            let mut mat_id = 0u32;
+            let mut obj_id = 0u32;
+            let mut tex_id = 0u32;
+            let mat = BaMaterial {
+                rgb: [0.8, 0.8, 0.8],
+                metallic: 0.0,
+                roughness: 0.5,
+                emission: [1.0, t, 0.0],
+                strength: 2.0 + t,
+                transmission: t,
+                bump: 0.0,
+                noise_scale: 0.0,
+            };
+            let glow = CString::new("Glow").unwrap();
+            let hero = CString::new("Hero").unwrap();
+            let img_ty = CString::new("image_texture").unwrap();
+            let color = CString::new("Color").unwrap();
+            let base_color = CString::new("Base Color").unwrap();
+            ok(ba_scene_material(s, glow.as_ptr(), &mat, &mut mat_id));
+            ok(ba_shader_node_add(s, mat_id, img_ty.as_ptr(), &mut tex_id));
+            ok(ba_shader_set_image(s, mat_id, tex_id, path(png).as_ptr()));
+            ok(ba_shader_link(s, mat_id, tex_id, color.as_ptr(), 1, base_color.as_ptr()));
+            ok(ba_scene_primitive(s, hero.as_ptr(), 0, 2.0, 2.0, 2.0, 0, &mut obj_id));
+            ok(ba_scene_assign(s, obj_id, mat_id));
+        });
+        if packed {
+            engine.pack_all_external().unwrap();
+        }
+        engine
+            .file_save_exact(root.join("test.blend").to_str().unwrap())
+            .unwrap();
+    }
+
+    fn author_hero(root: &Path) {
+        let mut engine = ba_core::dom::NativeEngine::new().unwrap();
+        let ((), _) = ba_ffi::with_engine_scene(&mut engine, |s| unsafe {
+            let mut mat_id = 0u32;
+            let mut obj_id = 0u32;
+            let mat = BaMaterial {
+                rgb: [0.0, 0.0, 0.0],
+                metallic: 0.0,
+                roughness: 0.5,
+                emission: [1.0, 0.5, 0.25],
+                strength: 4.0,
+                transmission: 0.0,
+                bump: 0.0,
+                noise_scale: 0.0,
+            };
+            let lamp = CString::new("Lamp").unwrap();
+            let hero = CString::new("Hero").unwrap();
+            ok(ba_scene_material(s, lamp.as_ptr(), &mat, &mut mat_id));
+            ok(ba_scene_primitive(s, hero.as_ptr(), 2, 0.7, 0.7, 0.7, 32, &mut obj_id));
+            ok(ba_scene_assign(s, obj_id, mat_id));
+            let trs = [0.0f32, 0.62, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            ok(ba_scene_set_transform(s, obj_id, trs.as_ptr()));
+            let cam_name = CString::new("Camera").unwrap();
+            let cam = BaCamera {
+                eye: [0.0, 0.0, 5.0],
+                target: [0.0, 0.0, 0.0],
+                lens_mm: 50.0,
+                focus_m: 0.0,
+                fstop: 0.0,
+                shutter: 0.0,
+                shutter_open: 0.0,
+                shutter_close: 0.0,
+                continuous: 0,
+            };
+            let mut cam_id = 0u32;
+            ok(ba_camera_add(s, cam_name.as_ptr(), &cam, &mut cam_id));
+            ok(ba_camera_set_active(s, cam_id));
+        });
+        engine
+            .file_save_exact(root.join("test.blend").to_str().unwrap())
+            .unwrap();
     }
     fn export(root: &Path) {
         let mut h = 0;
@@ -94,22 +156,7 @@ mod standalone {
                 .save(&png)
                 .unwrap();
             let packed = i % 2 == 0;
-            author(
-                root,
-                r#"
-                const m=D.materials.new("Glow"); m.use_nodes=true;
-                const nt=m.node_tree, b=nt.nodes.get("Principled BSDF");
-                b.inputs.get("Emission Color").default_value=[1,params.t,0,1];
-                b.inputs.get("Emission Strength").default_value=2+params.t;
-                b.inputs.get("Transmission Weight").default_value=params.t;
-                const tex=nt.nodes.new("ShaderNodeTexImage");
-                tex.image=D.images.load("tex.png");
-                if(params.packed)tex.image.pack();
-                nt.links.new(tex.outputs.get("Color"), b.inputs.get("Base Color"));
-                ba.mesh.cube({name:"Hero",material:"Glow"});
-            "#,
-                json!({"t":t,"packed":packed}),
-            );
+            author_glow(root, &png, t, packed);
             let bytes = fs::read(&png).unwrap();
             if packed {
                 fs::remove_file(&png).unwrap();
@@ -179,15 +226,7 @@ mod standalone {
     }
 
     fn hero(root: &Path) {
-        author(
-            root,
-            r#"
-            ba.material.create({name:"Lamp",base_color:[0,0,0,1],emission_color:[1,0.5,0.25],emission_strength:4,transmission:0});
-            ba.mesh.uv_sphere({name:"Hero",location:[0,0.62,0],radius:0.7,material:"Lamp"});
-            ba.camera.add({location:[0,0,5],rotation:[0,0,0],lens:50});
-        "#,
-            json!({}),
-        );
+        author_hero(root);
         export(root);
     }
     type Planes = BTreeMap<String, Vec<f32>>;

@@ -426,8 +426,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.bmesh_ops".into(),
             category: "mesh".into(),
-            summary: "Runs ordered destructive bmesh operations (subdivide, extrude, bevel, ...) on a mesh. → script.run: other edits.".into(),
-            description: "Transactional: if any operation fails, the mesh is left unchanged.\nBuild exact topology from scratch from script.run.".into(),
+            summary: "Runs ordered destructive bmesh operations (subdivide, extrude, bevel, ...) on a mesh. → program.run: Blood edits.".into(),
+            description: "Transactional: if any operation fails, the mesh is left unchanged.\nBuild exact topology from scratch via program.run.".into(),
             side_effects: "Rewrites the object's mesh vertices/edges/faces and shading flags; modifiers, materials and the object transform are untouched.".into(),
             cost_hint: "Grows with vertex count times number of operations.".into(),
             params_schema: json!({

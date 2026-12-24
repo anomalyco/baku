@@ -494,22 +494,14 @@ fn main() {
     }
 
     fn studio_blend(dir: &Path) -> PathBuf {
-        let session_dir = dir.join("studio");
-        fs::create_dir_all(&session_dir).unwrap();
-        ba_native_script::execute(
-            &session_dir,
-            "script.run",
-            &json!({
-                "code": r#"
-                    ba.mesh.cube({name: "Box", size: 2});
-                    ba.camera.add({location: [0, -6, 2], rotation: [1.2, 0, 0], lens: 50});
-                    ba.light.add({type: "POINT", energy: 500, location: [2, -3, 4]});
-                "#
-            }),
-        )
-        .unwrap();
+        let bytes = ba_core::dom::ResetSpec {
+            factory: true,
+            ..Default::default()
+        }
+        .encode()
+        .expect("factory scene");
         let blend = dir.join("scene.blend");
-        ba_native_script::execute(&session_dir, "session.save", &json!({"path": &blend})).unwrap();
+        fs::write(&blend, &bytes).unwrap();
         blend
     }
 
