@@ -87,6 +87,11 @@ pub(crate) trait Stage: Send + Any {
     fn name(&self) -> &'static str {
         std::any::type_name::<Self>().rsplit("::").next().unwrap()
     }
+    /// Fewest substeps this stage needs in a frame of that length, where the caller
+    /// leaves the choice.
+    fn substeps(&self, _seconds: f32) -> u32 {
+        1
+    }
     /// Called with the status words after `FAIL_CAPACITY`. True when something grew.
     fn grow(&mut self, _core: &Core, _status: &[u32]) -> Result<bool> {
         Ok(false)
@@ -619,7 +624,11 @@ impl Simulation {
             let count = self.bodies.iter().map(|b| b.positions.len()).sum();
             crate::points(frame.bodies, count)?;
         }
-        let count = self.config.substeps.unwrap_or_else(|| self.plan(frame));
+        let count = self.config.substeps.unwrap_or_else(|| {
+            let stages = self.forces.iter().chain(&self.stages);
+            let needs = stages.map(|s| s.substeps(1. / self.config.fps));
+            needs.fold(self.plan(frame), u32::max)
+        });
         self.start_clock(count)?;
         self.begin(frame, count)?;
         self.run(count, false);

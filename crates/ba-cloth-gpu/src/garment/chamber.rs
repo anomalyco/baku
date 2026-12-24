@@ -14,6 +14,9 @@ use wgpu::Buffer;
 
 /// Items that one invocation adds up.
 const PART: usize = 64;
+/// How far the pressure may throw the bare cloth in one substep, in edges of its
+/// mesh. The threads then find their tension to about 3 % of strain.
+const THROW: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -48,6 +51,8 @@ pub(crate) struct Chambers {
     kernels: [wgpu::ComputePipeline; 5],
     bind: Option<wgpu::BindGroup>,
     pockets: Vec<Pocket>,
+    /// Largest acceleration by the pressure alone, in edges of the mesh, 1/s².
+    urge: f32,
     pocket_buffer: Buffer,
     #[cfg(test)]
     pressure: Buffer,
@@ -159,11 +164,22 @@ impl Chambers {
         let mut nodes: Vec<Node> = vec![];
         let mut corners: Vec<u32> = vec![];
         let mut parts: Vec<[u32; 4]> = vec![];
+        let mut urge = 0f32;
         for (k, chamber) in cloth.chambers.iter().enumerate() {
             if chamber.triangles.is_empty() {
                 return Err(format!("air chamber {k} has no triangles"));
             }
             let faces = outward(cloth, k, &row_of, |i| given[i as usize])?;
+            let (mut surface, mut weight) = (0., 0.);
+            for &t in &chamber.triangles {
+                let [a, b, c] = cloth.corners[t as usize];
+                let area = 0.5 * (b - a).perp_dot(c - a).abs();
+                surface += area;
+                weight +=
+                    area * cloth.materials[cloth.triangle_material[t as usize] as usize].kg_m2;
+            }
+            let edge = (2. * surface / chamber.triangles.len() as f32).sqrt();
+            urge = urge.max(chamber.pressure.abs() * surface / (weight * edge));
             let mut amount = chamber.pressure;
             if chamber.sealed {
                 let used = faces.iter().flatten();
@@ -267,6 +283,7 @@ impl Chambers {
             bind: (!pockets.is_empty()).then(|| gpu::bind(ctx, &layout, &buffers)),
             kernels,
             pockets,
+            urge,
             pocket_buffer,
             #[cfg(test)]
             pressure,
@@ -298,6 +315,10 @@ impl Stage for Chambers {
                 core.dispatch(pass, items, 64);
             }
         }
+    }
+
+    fn substeps(&self, seconds: f32) -> u32 {
+        (seconds * (self.urge / THROW).sqrt()).ceil() as u32
     }
 
     fn resume(&mut self, core: &Core, before: &dyn Stage) -> Result<()> {
@@ -512,6 +533,65 @@ mod tests {
             .iter()
             .map(|v| Vec3::new(v[0], v[1], v[2]).length_squared());
         (sum.sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn a_light_quilted_pocket_fills_like_a_paper_bag() {
+        if !gpu() {
+            return;
+        }
+        let shell = Material {
+            kg_m2: 0.08,
+            ..cotton()
+        };
+        for sealed in [false, true] {
+            let mut g = pocket(shell.clone(), [0.1, 0.1], [20, 20]);
+            // Four millimetres of air at the start.
+            for (i, p) in g.positions.iter_mut().enumerate() {
+                let side = if i < 21 * 21 { 1. } else { -1. };
+                let room = (0.05 - p[0].abs()) * (0.05 - p[1].abs()) / 0.0025;
+                p[2] = 0.002 * side * room.max(0.).sqrt();
+            }
+            g.chambers = chamber(&g, 100., sealed);
+            let own = |points: &[Point]| {
+                let mut g = g.clone();
+                g.triangles[800..].iter_mut().for_each(|f| f.swap(1, 2));
+                volume(&g, points)
+            };
+            let config = Config {
+                damping: 1.,
+                ..weightless()
+            };
+            let mut sim = Simulation::new(config, std::slice::from_ref(&g), &[]).unwrap();
+            let mut points = vec![];
+            for _ in 0..72 {
+                points = sim.advance(&Frame::default()).unwrap();
+            }
+            // Volume of a square paper bag that cannot stretch, after Robin.
+            let bag = 1e-3 * (1. / PI - 0.142 * (1. - 0.1));
+            let (p, after) = (pressure(&sim), own(&points));
+            if sealed {
+                let before = own(&g.positions);
+                assert!(
+                    (p * after / (100. * before) - 1.).abs() < 5e-3,
+                    "{p} {after}"
+                );
+                assert!((after / bag - 1.).abs() < 0.07, "{after} {bag}");
+            } else {
+                // The threads give a little under this load.
+                assert!((1. ..1.15).contains(&(after / bag)), "{after} {bag}");
+            }
+            // What is left moves without any pressure too and halves with the length
+            // of the substep: it is the error of the solver, not of the air.
+            let center = points.iter().map(|p| Vec3::from(*p)).sum::<Vec3>() / 882.;
+            let v = sim.velocity().unwrap();
+            let still = (0..441).map(|i| {
+                let v = Vec3::new(v[i][0], v[i][1], v[i][2]);
+                v.dot((Vec3::from(points[i]) - center).normalize()).powi(2)
+            });
+            let flutter = (still.sum::<f32>() / 441.).sqrt();
+            assert!(flutter < 0.03, "{flutter}");
+        }
     }
 
     #[test]
